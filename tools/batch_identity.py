@@ -4,8 +4,7 @@
                                     [--out FILE.json] [-- ENGINE ARGS...]
 
 The serve-level batch check of any model (docs/architecture/batching.md). First each prompt (the bench fixtures conv, struct,
-prose) runs in an engine of one slot (`--serve --batch 1`, the same code as `--parallel 1`): the reference. Then for each
-slot count N the engine runs as `--serve --batch N`: each of N prompts (the fixtures in turn) runs alone in slot 0, then
+prose) runs in an engine of one slot: the reference. Then for each slot count N the engine runs N slots (`--max-running N`): each of N prompts (the fixtures in turn) runs alone in slot 0, then
 all N run together, one per slot, at temperature 0. Every slot's tokens, alone and together, must equal the reference.
 
 Prints per slot count the aggregate tokens per second of the together run (every slot's tokens over the wall time from the
@@ -72,12 +71,14 @@ def ram_experts(log: Path) -> int:
 
 def run_slots(eng: Engine, jobs: list[tuple[int, str]], max_new: int) -> tuple[dict[int, list[int]], float]:
     """Starts every (slot, ids) request, one BGEN after the other as each is admitted, and reads until all are done: each
-    slot's tokens and the wall time."""
+    slot's tokens and the wall time. A request the KV pool has no room for (BWAIT) asks again after the next BDONE, as the
+    server does."""
     toks: dict[int, list[int]] = {b: [] for b, _ in jobs}
     live: set[int] = set()
+    waiting: list[tuple[int, str]] = []
     t0 = time.monotonic()
 
-    def handle(line: str, admitting: int) -> int | None:
+    def handle(line: str, admitting: int) -> str | None:
         f = line.split()
         if not f:
             return None
@@ -87,21 +88,40 @@ def run_slots(eng: Engine, jobs: list[tuple[int, str]], max_new: int) -> tuple[d
             toks[int(f[1])].extend(int(x) for x in f[2:])
         elif f[0] == "BDONE":
             live.discard(int(f[1]))
-        elif f[0] == "BADM":
-            b = int(f[1])
+            return "done"
+        elif f[0] == "BADM" and int(f[1]) == admitting:
             if f[2] != "0":
-                live.add(b)
-            return b
+                live.add(admitting)
+            return "admitted"
+        elif f[0] == "BWAIT" and int(f[1]) == admitting:
+            return "wait"
         elif f[0] == "ERR":
             raise RuntimeError(line)
         return None
 
-    for b, ids in jobs:
+    def admit(b: int, ids: str) -> int:
+        """BGEN, then lines until its answer; the BDONE lines read meanwhile."""
         eng.send(f"BGEN {b} {max_new} {ids}")
-        while handle(eng.read(), b) != b:
-            pass
-    while live:
-        handle(eng.read(), -1)
+        ends = 0
+        while True:
+            r = handle(eng.read(), b)
+            if r == "done":
+                ends += 1
+            elif r == "admitted":
+                return ends
+            elif r == "wait":
+                waiting.append((b, ids))
+                return ends
+
+    for b, ids in jobs:
+        admit(b, ids)
+    while live or waiting:
+        if not live:
+            raise RuntimeError(f"slot {waiting[0][0]} waits for room with nothing running")
+        ends = 1 if handle(eng.read(), -1) == "done" else 0
+        while ends and waiting:
+            ends -= 1
+            ends += admit(*waiting.pop(0))
     return toks, time.monotonic() - t0
 
 
@@ -125,12 +145,13 @@ def main() -> int:
     def prompt_ids(name: str) -> str:
         ids = fixture_ids(fixtures, name)
         return ",".join(ids.split(",")[:a.prompt_tokens]) if a.prompt_tokens > 0 else ids
+    flag = "--max-running"
     report: dict = {"slots": {}}
     differs = False
     # the reference: each prompt in an engine of one slot
     log = Path(a.log_dir) / "batch_identity.ref.log"
     try:
-        eng = Engine([a.engine, "--model", a.model, "--serve", "--batch", "1", "--prompt-cache", "0"] + extra, log)
+        eng = Engine([a.engine, "--model", a.model, "--serve", flag, "1", "--prompt-cache", "0"] + extra, log)
         ref = {name: run_slots(eng, [(0, prompt_ids(name))], a.tokens)[0][0] for name in PROMPTS}
         eng.stop()
     except RuntimeError as e:
@@ -140,7 +161,7 @@ def main() -> int:
     for n in [int(s) for s in a.slots.split(",")]:
         ids = [prompt_ids(PROMPTS[j % len(PROMPTS)]) for j in range(n)]
         log = Path(a.log_dir) / f"batch_identity.{n}.log"
-        cmd = [a.engine, "--model", a.model, "--serve", "--batch", str(max(n, 2)), "--prompt-cache", "0"] + extra
+        cmd = [a.engine, "--model", a.model, "--serve", flag, str(max(n, 2)), "--prompt-cache", "0"] + extra
         try:
             eng = Engine(cmd, log)
         except RuntimeError as e:

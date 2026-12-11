@@ -1,0 +1,36 @@
+{
+  "submitter": "Racalniog",
+  "date": "2026-12-09",
+  "commit": "eb92b199b8",
+  "engine_version": "0.7.2",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.9
+    }
+  ],
+  "ram_gib": 31,
+  "cpu": "AMD Ryzen 7 9800X3D, 8 cores",
+  "ram_gbps": 51.0,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 12681.4,
+  "prefill_64k_tps": 17793.0,
+  "decode_tps": 493.5,
+  "decode_conv_tps": 270.3,
+  "decode_struct_tps": 719.7,
+  "decode_prose_tps": 235.5,
+  "accept_conv_pct": 63.8,
+  "accept_struct_pct": 94.9,
+  "accept_prose_pct": 57.4,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

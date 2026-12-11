@@ -4,6 +4,7 @@
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "resident_plan.cuh"
 #include "basalt/kernels/gdn_commit.cuh"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/kernels/dp4a.hpp"
@@ -72,6 +73,7 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_seg_kernel(const SegRow* __rest
     __shared__ float part[S / 32];
     const int t = blockIdx.y;
     const SegRow r = rows[t];
+    if (r.slot < 0) return;
     const float* hist = r.gdn + hist_off;
     const int c = blockIdx.x * S + threadIdx.x;
     float win[3];
@@ -286,12 +288,28 @@ __device__ __forceinline__ void spin_until_eq(const uint32_t* p, uint32_t want, 
     __syncthreads();
 }
 
+// The layers whose windows wrote them in place (GdnCommitLayers::in_place): every one (nothing left to claim), or the
+// one item's layer
+__device__ __forceinline__ bool all_in_place(const GdnCommitLayers& a) {
+    if (a.in_place == nullptr) return false;
+    for (int l = 0; l < a.n_layers; ++l)
+        if (__ldcg(a.in_place + l) == 0) return false;
+    return true;
+}
+__device__ __forceinline__ bool in_place_item(const GdnCommitLayers& a, int i, int per_layer) {
+    return a.in_place != nullptr && __ldcg(a.in_place + i / per_layer) != 0;
+}
+__device__ __forceinline__ int commit_total(const GdnCommitLayers& a, int conv_blocks) {
+    return all_in_place(a) ? 0 : (a.h_v * (S / 32) + conv_blocks) * a.n_layers;
+}
+
 // Items claimed one counter step ahead of the loads, which are one item ahead of the run: the next item's loads and the
 // claim after it are in flight while this item computes.  Finished items are added to `done` four at a time (one fence
 // per batch) and at the end.
 __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, int conv_blocks, uint32_t* claim,
                                              uint32_t* done) {
-    const int per_state = a.h_v * (S / 32), per_layer = per_state + conv_blocks, total = per_layer * a.n_layers;
+    const int per_state = a.h_v * (S / 32), per_layer = per_state + conv_blocks, total = commit_total(a, conv_blocks);
+    if (total == 0) return;
     __shared__ uint32_t s_c[2];
     const bool lead = threadIdx.x == 0 && threadIdx.y == 0;
     if (lead) {
@@ -301,18 +319,25 @@ __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, in
     __syncthreads();
     int i = (int) s_c[0], in = (int) s_c[1];
     __syncthreads();
-    CommitPre<kVerifyMaxT> cur, nxt;
-    bool cur_state = i < total && i % per_layer < per_state;
+    CommitPre<kVerifySegMaxT> cur, nxt;
+    bool cur_state = i < total && i % per_layer < per_state && !in_place_item(a, i, per_layer);
     if (cur_state) commit_pre_load(a, per_layer, n, i, cur);
     int unpub = 0;
+    // The next claim travels through s_c[slot], and the slot alternates.  With one slot the lead's write of the
+    // NEXT claim (below, before this iteration's barrier) could land before a slower warp had read the CURRENT one
+    // after the previous barrier - only one iteration in four (`flush`) has a barrier between that read and that
+    // write.  The late warp then took the newer claim, skipped an item, and left the loop on a different iteration
+    // from the rest of the block, so the warps met at different barriers.  With two slots the slot written in
+    // iteration k + 2 was last read in iteration k, and every thread has passed iteration k + 1's barrier since.
+    int slot = 0;
     while (i < total) {
         uint32_t nn = 0;
         if (lead) nn = atomicAdd(claim, 1u);
-        const bool next_state = in < total && in % per_layer < per_state;
+        const bool next_state = in < total && in % per_layer < per_state && !in_place_item(a, in, per_layer);
         if (next_state) commit_pre_load(a, per_layer, n, in, nxt);
         if (cur_state) {
             commit_pre_run(a, per_layer, n, i, cur);
-        } else {
+        } else if (i % per_layer >= per_state && !in_place_item(a, i, per_layer)) {
             const int l = i / per_layer, j = i - l * per_layer;
             gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + (size_t) S * a.h_v * S,
                               a.qkv + (size_t) l * a.h_stride, a.C, n,
@@ -325,12 +350,13 @@ __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, in
                 __threadfence();
                 atomicAdd(done, 4u);
             }
-            s_c[0] = nn;
+            s_c[slot] = nn;
         }
         if (flush) unpub = 0;
         __syncthreads();
         i = in;
-        in = (int) s_c[0];
+        in = (int) s_c[slot];
+        slot ^= 1;
         cur_state = next_state;
         if (next_state) cur = nxt;
     }
@@ -362,7 +388,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_dyn_kernel(GdnCommi
     const uint32_t e = ctl->w[kCtlWords * 8];
     const int set = (int) (e & 1u);
     if (blockIdx.x == 0 && threadIdx.x == 0 && threadIdx.y == 0) st_release(ctl_word(ctl, set, 3), e);
-    commit_drain(a, min(*a.n_keep, kVerifyMaxT), conv_blocks, ctl_word(ctl, set, 0), ctl_word(ctl, set, 1));
+    commit_drain(a, min(*a.n_keep, kVerifySegMaxT), conv_blocks, ctl_word(ctl, set, 0), ctl_word(ctl, set, 1));
 }
 
 // The first node of a window: when the newest epoch has not been finished by a finisher yet, claims what the commit
@@ -380,9 +406,9 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_finish_kernel(GdnCommitLay
     if (e == s_f) return;
     const int set = (int) (e & 1u);
     spin_until_eq(ctl_word(ctl, set, 2), e, abort, 1);
-    const int n = min(__ldcg(a.n_keep), kVerifyMaxT);
+    const int n = min(__ldcg(a.n_keep), kVerifySegMaxT);
     commit_drain(a, n, conv_blocks, ctl_word(ctl, set, 0), ctl_word(ctl, set, 1));
-    const int total = (a.h_v * (S / 32) + conv_blocks) * a.n_layers;
+    const int total = commit_total(a, conv_blocks);
     spin_until_eq(ctl_word(ctl, set, 1), (uint32_t) total, abort, 2);
     spin_until_eq(ctl_word(ctl, set, 3), e, abort, 3);
     if (blockIdx.x == 0 && threadIdx.x == 0 && threadIdx.y == 0) {
@@ -397,15 +423,16 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_finish_kernel(GdnCommitLay
 // commits every item it claims.
 constexpr int kLazyPfBlocks = 32;          // the blocks that read ahead into L2
 constexpr uint64_t kLazyPfStep = 128 << 10;  // bytes a block requests before it looks at the stop word again
+constexpr unsigned long long kLazyPfWaitNs = 1000000;   // how long a block waits for the combine to start its wait
 __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayers a, int conv_blocks, CommitCtl* ctl,
                                                                   int must_layers, const uint32_t* stop,
                                                                   uint32_t stop_value, GdnLazyPf pf) {
-    const int per_state = a.h_v * (S / 32), per_layer = per_state + conv_blocks, total = per_layer * a.n_layers;
+    const int per_state = a.h_v * (S / 32), per_layer = per_state + conv_blocks, total = commit_total(a, conv_blocks);
     const int must = per_layer * must_layers;
     uint32_t* const claim = ctl->w + (size_t) kCtlWords * 10;
     __shared__ int s_i;
     const bool lead = threadIdx.x == 0 && threadIdx.y == 0;
-    const int n = min(__ldcg(a.n_keep), kVerifyMaxT);
+    const int n = min(__ldcg(a.n_keep), kVerifySegMaxT);
     for (;;) {
         if (lead) {
             const int c = (int) min(__ldcg(claim), (uint32_t) total);
@@ -416,9 +443,10 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
         const int i = s_i;
         __syncthreads();
         if (i >= total) break;
+        if (in_place_item(a, i, per_layer)) continue;   // its window wrote it
         const int l = i / per_layer, j = i - l * per_layer;
         if (j < per_state) {
-            CommitPre<kVerifyMaxT> p;
+            CommitPre<kVerifySegMaxT> p;
             commit_pre_load(a, per_layer, n, i, p);
             commit_pre_run(a, per_layer, n, i, p);
         } else {
@@ -440,17 +468,23 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
     }
     __syncthreads();
     if (s_i == 0 || !lead) return;
-    // the combine marks its wait: the ring with bit 31 (the CPU pool) or bit 30 (only the peers' rows)
+    // the combine marks its wait: the ring with bit 31 (the CPU pool) or bit 30 (only the peers' rows).  The wait for
+    // the combine to start is bounded: a block waiting here holds its SM (one block an SM: every SM) at a shared memory
+    // configuration a launch the combine waits for may not fit beside (the shared expert's, on its side stream), so
+    // past the bound the combine may be waiting on this launch and the read-ahead is given up.
     auto tier_wait = [&](uint32_t w) { return w == (stop_value | 0x80000000u) || w == (stop_value | 0x40000000u); };
-    uint32_t v;
-    while (!tier_wait(v = ld_acquire(stop)) && v != stop_value) __nanosleep(256);
+    uint32_t v = ld_acquire(stop);
+    for (const unsigned long long t0 = globaltimer(); !tier_wait(v) && v != stop_value && globaltimer() - t0 < kLazyPfWaitNs;
+         v = ld_acquire(stop))
+        __nanosleep(256);
     if (!tier_wait(v)) return;
     // step k of every block covers [k * blocks + b, +1) * step of the ranges laid end to end; after its requests a block
     // reads the step's last word (it lands once that part is in L2), then looks at the stop word again
     uint64_t total_b = 0;
     for (int r = 0; r < kLazyPfRanges; ++r) total_b += pf.n[r];
+    const int pf_blocks = min((int) gridDim.x, kLazyPfBlocks);
     uint32_t acc = 0;
-    for (uint64_t o0 = (uint64_t) blockIdx.x * kLazyPfStep; o0 < total_b; o0 += (uint64_t) kLazyPfBlocks * kLazyPfStep) {
+    for (uint64_t o0 = (uint64_t) blockIdx.x * kLazyPfStep; o0 < total_b; o0 += (uint64_t) pf_blocks * kLazyPfStep) {
         const uint64_t o1 = min(o0 + kLazyPfStep, total_b);
         const char* last = nullptr;
         for (uint64_t o = o0; o < o1;) {
@@ -474,21 +508,75 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
     if (acc == 0x9e3779b9u) ctl->w[(size_t) kCtlWords * 10 + 1] = acc;   // keeps the reads (never in practice)
 }
 
-// the same over a segmented window: blockIdx.y = the window row whose segment it commits (only a segment's first row)
-__global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(GdnCommitSeg s, int conv_blocks) {
-    const SegRow r = s.rows[blockIdx.y];
-    const int n = min(r.n_keep, kVerifyMaxT);
-    if (r.j != 0 || n <= 0) return;
+// The commit over a segmented window, from gridDim.x persistent blocks: the items (state columns and conv histories,
+// layer by layer) of every segment's first row are dealt out in one sequence, so the blocks stay few however many segments
+// the window has and leave the rest of the device to the work that runs beside the commit.  A block takes every
+// gridDim.x-th item of that sequence and loads its next item while the current one runs.
+struct SegCommitItem {
+    int r = 0, i = 0, n = 0;
+    bool state = false;
+    GdnCommitLayers a;
+    CommitPre<kVerifySegMaxT> p;
+};
+
+__device__ __forceinline__ GdnCommitLayers seg_commit_args(const GdnCommitSeg& s, const SegRow& r) {
     GdnCommitLayers a;
     a.state = r.gdn + s.state_off;
     a.h = s.h + (size_t) r.row0 * s.C; a.qkv = s.qkv + (size_t) r.row0 * s.C;
     a.gate = s.gate + (size_t) r.row0 * s.h_v; a.beta = s.beta + (size_t) r.row0 * s.h_v;
     a.state_stride = s.state_stride; a.h_stride = s.h_stride; a.gb_stride = s.gb_stride;
     a.C = s.C; a.h_k = s.h_k; a.h_v = s.h_v; a.n_layers = s.n_layers;
-    commit_layers_body<kVerifyMaxT>(a, n, conv_blocks);
+    a.conv_only = s.single_in_place != 0 && r.n == 1;
+    return a;
 }
 
-// n tokens from `state` (written back when `write`)
+// Moves (r, i) on to the next item at or after it that a row commits: rows that keep nothing or are not a segment's first
+// row have none, and a one-row window that wrote its state in place has only its conv items.
+__device__ __forceinline__ void seg_commit_settle(const GdnCommitSeg& s, int per_state, int per_layer, int per_row, int& r,
+                                                  int& i) {
+    while (r < s.n_rows) {
+        if (i >= per_row) { i -= per_row; ++r; continue; }
+        const SegRow row = s.rows[r];
+        if (row.j != 0 || row.n_keep <= 0) { ++r; continue; }
+        if (s.single_in_place != 0 && row.n == 1 && i % per_layer < per_state) { i += (int) gridDim.x; continue; }
+        return;
+    }
+}
+
+__device__ __forceinline__ void seg_commit_load(const GdnCommitSeg& s, int per_layer, int per_state, SegCommitItem& it) {
+    const SegRow row = s.rows[it.r];
+    it.a = seg_commit_args(s, row);
+    it.n = min(row.n_keep, kVerifySegMaxT);
+    it.state = it.i % per_layer < per_state;
+    if (it.state) commit_pre_load(it.a, per_layer, it.n, it.i, it.p);
+}
+
+__global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(GdnCommitSeg s, int conv_blocks) {
+    const int per_state = s.h_v * (S / 32), per_layer = per_state + conv_blocks, per_row = per_layer * s.n_layers;
+    SegCommitItem cur, nxt;
+    cur.r = 0;
+    cur.i = (int) blockIdx.x;
+    seg_commit_settle(s, per_state, per_layer, per_row, cur.r, cur.i);
+    if (cur.r < s.n_rows) seg_commit_load(s, per_layer, per_state, cur);
+    while (cur.r < s.n_rows) {
+        nxt.r = cur.r;
+        nxt.i = cur.i + (int) gridDim.x;
+        seg_commit_settle(s, per_state, per_layer, per_row, nxt.r, nxt.i);
+        if (nxt.r < s.n_rows) seg_commit_load(s, per_layer, per_state, nxt);
+        if (cur.state) {
+            commit_pre_run(cur.a, per_layer, cur.n, cur.i, cur.p);
+        } else {
+            const int l = cur.i / per_layer, j = cur.i - l * per_layer;
+            gdn_conv_commit_n(cur.a.state + (size_t) l * cur.a.state_stride + (size_t) S * cur.a.h_v * S,
+                              cur.a.qkv + (size_t) l * cur.a.h_stride, cur.a.C, cur.n,
+                              (j - per_state) * 32 * RG + threadIdx.y * 32 + threadIdx.x);
+        }
+        cur = nxt;
+    }
+}
+
+// n tokens from `state` (written back when `write`); SILU: the output gate is silu(z), else sigmoid(z)
+template <bool SILU>
 __device__ __forceinline__ void gdn_step_norm_body(float* __restrict__ state, const float* __restrict__ hbuf, int C,
                                                    const float* __restrict__ gate, const float* __restrict__ beta,
                                                    const float* __restrict__ z, const float* __restrict__ gamma,
@@ -552,7 +640,7 @@ __device__ __forceinline__ void gdn_step_norm_body(float* __restrict__ state, co
             const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
             const float scale = rsqrtf(ss / (float) S + eps);
             const float zz = z[(size_t) t * value_dim + head * S + col];
-            y[(size_t) t * value_dim + head * S + col] = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
+            y[(size_t) t * value_dim + head * S + col] = oc * scale * gamma[col] * (SILU ? zz / (1.0f + __expf(-zz)) : 1.0f / (1.0f + __expf(-zz)));
         }
     }
     if (write && n > 0) {
@@ -561,6 +649,7 @@ __device__ __forceinline__ void gdn_step_norm_body(float* __restrict__ state, co
     }
 }
 
+template <bool SILU>
 __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __restrict__ state,
                                                                      const float* __restrict__ hbuf, int C,
                                                                      const float* __restrict__ gate,
@@ -570,11 +659,12 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
                                                                      float* __restrict__ y, int h_k, int h_v, int T,
                                                                      const int32_t* __restrict__ n_keep, int t_out_begin) {
     pdl_wait();
-    gdn_step_norm_body(state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, n_keep ? *n_keep : T, n_keep != nullptr,
+    gdn_step_norm_body<SILU>(state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, n_keep ? *n_keep : T, n_keep != nullptr,
                        t_out_begin);
 }
 
 // the verify form over a segmented window: block row y is a segment's first row; the state is only read
+template <bool SILU>
 __global__ void __launch_bounds__(S * RG) gdn_step_norm_seg_kernel(const SegRow* __restrict__ rows, size_t state_off,
                                                                    const float* __restrict__ hbuf, int C,
                                                                    const float* __restrict__ gate,
@@ -586,7 +676,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_seg_kernel(const SegRow*
     const SegRow r = rows[blockIdx.y];
     if (r.j != 0) return;
     const size_t vd = (size_t) S * h_v;
-    gdn_step_norm_body(r.gdn + state_off, hbuf + (size_t) r.row0 * C, C, gate + (size_t) r.row0 * h_v,
+    gdn_step_norm_body<SILU>(r.gdn + state_off, hbuf + (size_t) r.row0 * C, C, gate + (size_t) r.row0 * h_v,
                        beta + (size_t) r.row0 * h_v, z + r.row0 * vd, gamma, eps, y + r.row0 * vd, h_k, h_v, r.n, false, 0);
 }
 
@@ -630,6 +720,7 @@ __global__ void ple_hist_seg_kernel(float* __restrict__ work, float* const* __re
                                     const SegRow* __restrict__ rows, int64_t n, int dir) {
     const int t = blockIdx.y;
     const SegRow r = rows[t];
+    if (r.slot < 0) return;
     float* slot = slots[r.slot];
     const float* src = nullptr;
     float* dst = nullptr;
@@ -791,6 +882,26 @@ void mtp_take_row(float* R, int64_t R_stride, float* inj, int64_t inj_stride, fl
     check("mtp_take_row");
 }
 
+namespace {
+// Whether the chain goes on past draft j (probability p, the earlier ones in hist): the same arithmetic, in the same
+// order, as the host's (draft_keep with the threshold at th_bits[0], or the DraftRule that follows it when on).
+__device__ bool mtp_chain_keep(const float* hist, float p, int j, const int32_t* th_bits) {
+    const basalt::core::DraftRule* r = (const basalt::core::DraftRule*) (th_bits + 1);
+    if (r->on > 0.5f) {
+        if (j >= basalt::core::kDraftRuleMax) return false;
+        float pr[basalt::core::kDraftRuleMax];
+        for (int i = 0; i < j; ++i) pr[i] = ((const volatile float*) hist)[i];
+        pr[j] = p;
+        return basalt::core::draft_rule_keep(pr, j, *r);
+    }
+    float c = 1.0f;
+    constexpr basalt::core::DraftCumTable kTable = basalt::core::DraftCumTable::Mtp;   // the MTP chain's bins
+    for (int i = 0; i < j; ++i) c = c * basalt::core::draft_cum_acc(kTable, ((const volatile float*) hist)[i]);
+    c = c * basalt::core::draft_cum_acc(kTable, p);
+    return c >= __int_as_float(*th_bits);
+}
+}  // namespace
+
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
 namespace {
 struct CondHandles { unsigned long long h[16]; };
@@ -798,11 +909,7 @@ __global__ void mtp_draft_cond_kernel(CondHandles hs, int n, const float* __rest
                                       const int32_t* __restrict__ row, const int32_t* __restrict__ th_bits,
                                       const float* hist, int j) {
     const float p = probs[*row];
-    // the same products, in the same order, as draft_keep on the host
-    float c = 1.0f;
-    for (int i = 0; i < j; ++i) c = c * basalt::core::draft_cum_acc(((const volatile float*) hist)[i]);
-    c = c * basalt::core::draft_cum_acc(p);
-    const bool keep = c >= __int_as_float(*th_bits);
+    const bool keep = mtp_chain_keep(hist, p, j, th_bits);
     cudaGraphSetConditional((cudaGraphConditionalHandle) hs.h[0], keep ? 1u : 0u);
     for (int k = 1; k < n; ++k) cudaGraphSetConditional((cudaGraphConditionalHandle) hs.h[k], 0u);
 }
@@ -876,11 +983,7 @@ __global__ void mtp_step_end_kernel(const int32_t* __restrict__ ids, const int32
     ((volatile int32_t*) out)[j] = tok;
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
     if (n <= 0) return;
-    // the same products, in the same order, as draft_keep on the host
-    float c = 1.0f;
-    for (int i = 0; i < j; ++i) c = c * basalt::core::draft_cum_acc(((const volatile float*) hist)[i]);
-    c = c * basalt::core::draft_cum_acc(p);
-    const bool keep = c >= __int_as_float(*th_bits);
+    const bool keep = mtp_chain_keep(hist, p, j, th_bits);
     cudaGraphSetConditional((cudaGraphConditionalHandle) hs.h[0], keep ? 1u : 0u);
     for (int k = 1; k < n; ++k) cudaGraphSetConditional((cudaGraphConditionalHandle) hs.h[k], 0u);
 #endif
@@ -951,21 +1054,24 @@ void gdn_conv_l2_seg(const SegRow* rows, size_t hist_off, const float* qkv, cons
 
 void gdn_step_norm_seg(const SegRow* rows, size_t state_off, const float* h, int conv_channels, const float* gate,
                        const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v,
-                       int n_rows, void* stream) {
+                       int n_rows, void* stream, bool silu) {
     if (!rows || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k || n_rows < 1) {
         basalt::log::error("basalt", "gdn_step_norm_seg: invalid arguments");
         std::exit(1);
     }
-    launch_pdl(gdn_step_norm_seg_kernel, dim3((unsigned) h_v, (unsigned) n_rows), dim3(S, RG), 0, (cudaStream_t) stream,
-               rows, state_off, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v);
+    if (silu)
+        launch_pdl(gdn_step_norm_seg_kernel<true>, dim3((unsigned) h_v, (unsigned) n_rows), dim3(S, RG), 0, (cudaStream_t) stream,
+                   rows, state_off, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v);
+    else
+        launch_pdl(gdn_step_norm_seg_kernel<false>, dim3((unsigned) h_v, (unsigned) n_rows), dim3(S, RG), 0, (cudaStream_t) stream,
+                   rows, state_off, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v);
     check("gdn_step_norm_seg");
 }
 
 void gdn_commit_layers_seg(const GdnCommitSeg& a, void* stream, int blocks) {
     if (a.n_layers <= 0 || a.n_rows <= 0) return;
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
-    gdn_commit_layers_seg_kernel<<<dim3((unsigned) (blocks > 0 ? blocks : 1), (unsigned) a.n_rows), dim3(32, RG), 0,
-                                   (cudaStream_t) stream>>>(a, conv_blocks);
+    gdn_commit_layers_seg_kernel<<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(a, conv_blocks);
     check("gdn_commit_layers_seg");
 }
 
@@ -1006,12 +1112,8 @@ bool gdn_commit_lazy_none(CommitCtl* ctl) {
 }
 
 
-void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
-                  float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
-    if (n_embd % 8 != 0 || n_tok < 1 || n_tok > kVerifyMaxT) {
-        basalt::log::error("basalt", "gdn_ab_multi: invalid arguments");
-        std::exit(1);
-    }
+static void gdn_ab_multi_tile(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
+                              float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
     const unsigned blocks = (unsigned) ((2 * h_v + 1) / 2);
     if (n_embd == 32 * 8 * 10) {   // rows of 2560 take the unrolled kernel (the same bits)
         if (n_tok <= 4)
@@ -1021,23 +1123,36 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
             launch_pdl(gdn_ab_multi_unrolled_kernel<6, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
                        x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
         else
-            launch_pdl(gdn_ab_multi_unrolled_kernel<kVerifyMaxT, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+            launch_pdl(gdn_ab_multi_unrolled_kernel<kVerifySegMaxT, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
                        x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
     } else if (n_tok <= 4) {
         launch_pdl(gdn_ab_multi_kernel<4>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
                    x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
     } else {
-        launch_pdl(gdn_ab_multi_kernel<kVerifyMaxT>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+        launch_pdl(gdn_ab_multi_kernel<kVerifySegMaxT>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
                    x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
     }
     check("gdn_ab_multi");
 }
 
+// A window of more rows than a segment takes runs in tiles of kVerifySegMaxT rows (each row's dots are its own, so a
+// row's bits do not depend on the tile).
+void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
+                  float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
+    if (n_embd % 8 != 0 || n_tok < 1 || n_tok > kVerifyMaxT) {
+        basalt::log::error("basalt", "gdn_ab_multi: invalid arguments");
+        std::exit(1);
+    }
+    for (int t0 = 0; t0 < n_tok; t0 += kVerifySegMaxT)
+        gdn_ab_multi_tile(x + (size_t) t0 * n_embd, w_alpha, w_beta, dt, ssm_a, gate + (size_t) t0 * h_v,
+                          beta + (size_t) t0 * h_v, n_embd, h_v, std::min(kVerifySegMaxT, n_tok - t0), stream);
+}
+
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
-                         const int32_t* n_keep, void* stream, int t_out_begin) {
+                         const int32_t* n_keep, void* stream, int t_out_begin, bool silu) {
     if (!state || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k || n_tok < 1 ||
-        n_tok > kVerifyMaxT) {
+        n_tok > kVerifySegMaxT) {
         basalt::log::error("basalt", "gdn_step_norm_multi: invalid arguments");
         std::exit(1);
     }
@@ -1045,107 +1160,23 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         gdn_step_commit_kernel<<<dim3((unsigned) h_v, 4u), dim3(32, RG), 0, (cudaStream_t) stream>>>(
             state, h, conv_channels, gate, beta, h_k, h_v, n_keep);
     } else {
-        launch_pdl(gdn_step_norm_multi_kernel, dim3((unsigned) h_v), dim3(S, RG), 0, (cudaStream_t) stream,
-                   state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin);
+        if (silu)
+            launch_pdl(gdn_step_norm_multi_kernel<true>, dim3((unsigned) h_v), dim3(S, RG), 0, (cudaStream_t) stream,
+                       state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin);
+        else
+            launch_pdl(gdn_step_norm_multi_kernel<false>, dim3((unsigned) h_v), dim3(S, RG), 0, (cudaStream_t) stream,
+                       state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin);
     }
     check("gdn_step_norm_multi");
 }
 
 namespace {
-// one thread per window entry: up to kVerifyMaxT tokens x 10 routed experts (80), so 128 (a smaller table drops the last entries of a long window)
-constexpr int kResidentPlanMax = 128;
-static_assert(kVerifyMaxT * 10 <= kResidentPlanMax, "resident_plan: one thread per entry");
 __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
                                      int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
                                      long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
-                                     uint32_t ring, volatile uint32_t* plan_err) {
-    __shared__ int32_t s_ids[kResidentPlanMax];
-    __shared__ unsigned long long s_ptr[kResidentPlanMax];
-    __shared__ int32_t s_first[kResidentPlanMax];
-    __shared__ int32_t s_cnt[kResidentPlanMax];
-    __shared__ int32_t s_gstart[kResidentPlanMax];
-    __shared__ int s_bad;
-    const int tid = threadIdx.x;
-    if (tid == 0) s_bad = 0;
-    __syncthreads();
-
-    int32_t eid = -1;
-    if (tid < n) {
-        eid = ids[tid];
-        s_ids[tid] = eid;
-        const int32_t slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
-        if (slot < 0) {
-            atomicOr(&s_bad, 1);
-        } else {
-            s_ptr[tid] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
-        }
-    }
-    __syncthreads();
-    if (s_bad) {
-        if (tid == 0 && skip != nullptr) *skip = 0;
-        if (tid == 0 && skip == nullptr) {   // no host plan to fall back on: an empty plan, and the host is told
-            pl[0] = 0; pl[1] = 0; pl[2] = 0;
-            if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
-        }
-        return;
-    }
-
-    int first_j = tid;
-    int rank_in_group = 0;
-    int count_same = 0;
-    if (tid < n) {
-        for (int j = 0; j < n; ++j) {
-            if (s_ids[j] == eid) {
-                if (j < first_j) first_j = j;
-                if (j < tid) ++rank_in_group;
-                ++count_same;
-            }
-        }
-        const bool is_first = (first_j == tid);
-        s_first[tid] = is_first ? 1 : 0;
-        s_cnt[tid] = is_first ? count_same : 0;
-    }
-    __syncthreads();
-
-    int32_t* counts = pl;
-    int32_t* start = pl + 4;
-    int32_t* dst = start + capx + 1;
-    int32_t* tok = dst + capx;
-    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
-    unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
-    int32_t* start2 = pl + ptr_off + 4 * capx;
-
-    if (tid < n && first_j == tid) {
-        int grp_idx = 0;
-        int ent_start = 0;
-        for (int j = 0; j < tid; ++j) {
-            grp_idx += s_first[j];
-            ent_start += s_cnt[j];
-        }
-        ptr[grp_idx] = s_ptr[tid];
-        start[grp_idx] = ent_start;
-        s_gstart[tid] = ent_start;
-    }
-    __syncthreads();
-
-    if (tid < n) {
-        const int out_idx = s_gstart[first_j] + rank_in_group;
-        dst[out_idx] = tid;
-        tok[out_idx] = tid / k;
-    }
-    if (tid == 0) {
-        int groups = 0;
-        for (int j = 0; j < n; ++j) groups += s_first[j];
-        start[groups] = n;
-        start2[0] = n;
-        counts[0] = groups;
-        counts[1] = n;
-        counts[2] = 0;
-        if (skip != nullptr) {
-            __threadfence();
-            *skip = ring;
-        }
-    }
+                                     uint32_t ring, volatile uint32_t* plan_err, uint32_t* tally) {
+    resident_plan_block((int) threadIdx.x, ids, n, k, res, n_expert, cache_base, slot_off, blob, pl, capx, skip, ring,
+                        plan_err, tally);
 }
 __global__ void wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t value, const volatile uint32_t* skip) {
     if (*skip == value) return;
@@ -1167,9 +1198,9 @@ __global__ void copy_or_zero_kernel(float4* __restrict__ dst, const volatile flo
 
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
-                   long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err) {
+                   long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err, uint32_t* tally) {
     resident_plan_kernel<<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
-                                                              blob, plan, capx, skip, ring, plan_err);
+                                                              blob, plan, capx, skip, ring, plan_err, tally);
     check("resident_plan");
 }
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream) {

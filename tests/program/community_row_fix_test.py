@@ -81,6 +81,8 @@ with tempfile.TemporaryDirectory() as d:
         community = fresh(d)
         ran = subprocess.run([exe, "--apply", community, case], capture_output=True, text=True)
         want = os.path.join(community, cb.RUNS_DIR, cb.run_path(r))
+        if os.path.isfile(want):
+            r["engine_version"] = json.loads(read(want))["engine_version"]
         ok = ran.returncode == 0 and os.path.normpath(ran.stdout.strip()) == os.path.normpath(want) and os.path.isfile(want) and read(want) == cb.canonical_row(r).encode("utf-8")
         report(f"{case} file is the house format at the checker's path", ok, ran.stdout, ran.stderr)
         report(f"{case} file passes the checker", check(community)[0] == 0, check(community)[1])

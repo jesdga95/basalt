@@ -225,24 +225,157 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
         b.add("basalt_decode_seconds_total", "counter", "Total time spent in token generation in seconds.",
               ml, float(totals.get("decode_ms") or 0.0) / 1000.0)
         spill = engine.get("spill")
+        spill_bytes = spill.get("bytes") if isinstance(spill, dict) else None
         if isinstance(spill, dict):
             spill = spill.get("experts")
         if spill is not None:
             b.add("basalt_experts_spilled", "gauge", "Number of routed experts spilled to disk.",
                   ml, int(spill))
+        if spill_bytes is not None:
+            b.add("basalt_experts_spilled_bytes", "gauge", "Bytes of routed experts spilled to disk.",
+                  ml, int(spill_bytes))
         if engine.get("expert_total") is not None:
             b.add("basalt_experts", "gauge", "Total number of routed experts.",
                   ml, int(engine["expert_total"]))
 
-        refused = (m.get("conversation") or {}).get("refused")
-        if refused is not None:
+        lookups = p.get("expert_lookups")
+        if isinstance(lookups, dict):
+            for tier in ("vram", "peer", "ram", "ssd"):
+                if lookups.get(tier) is not None:
+                    b.add("basalt_expert_lookups_total", "counter",
+                          "Total routed expert lookups served by tier since the engine started.",
+                          ml + [("tier", tier)], int(lookups[tier]))
+
+        accept_pos = p.get("accept_pos")
+        if accept_pos:
+            for pos, (acc, off) in enumerate(accept_pos, start=1):
+                pl = ml + [("position", str(pos))]
+                b.add("basalt_draft_position_offered_total", "counter",
+                      "Total speculative draft tokens proposed at each 1-based draft position since the engine started.",
+                      pl, int(off))
+                b.add("basalt_draft_position_accepted_total", "counter",
+                      "Total speculative draft tokens accepted at each 1-based draft position since the engine started.",
+                      pl, int(acc))
+
+        conv = m.get("conversation") or {}
+        if conv.get("parked") is not None:
+            b.add("basalt_conversation_cache_parked", "gauge",
+                  "Number of conversations currently parked in the conversation cache.", ml, int(conv["parked"]))
+        if conv.get("bytes") is not None:
+            b.add("basalt_conversation_cache_bytes", "gauge",
+                  "Bytes currently held in the conversation cache.", ml, int(conv["bytes"]))
+        if conv.get("evictions") is not None:
+            b.add("basalt_conversation_cache_evictions_total", "counter",
+                  "Conversations evicted from the conversation cache since the engine started.",
+                  ml, int(conv["evictions"]))
+        if conv.get("refused") is not None:
             b.add("basalt_conversation_parking_refused_total", "counter",
-                  "Conversation-cache parkings refused by RAM admission since the engine started.", ml, int(refused))
+                  "Conversation-cache parkings refused by RAM admission since the engine started.",
+                  ml, int(conv["refused"]))
+        # The disk tier's own figures: a write or a read that went to disk is not the RAM tier's business, and a
+        # counter that mixes the two cannot tell a tier that is working from one that is being refused.
+        if conv.get("disk_files") is not None:
+            b.add("basalt_conversation_disk_conversations", "gauge",
+                  "Conversations of this model the disk tier keeps.", ml, int(conv["disk_files"]))
+            b.add("basalt_conversation_disk_bytes", "gauge",
+                  "Bytes of this model's conversation files on disk.", ml, int(conv["disk_bytes"]))
+        if conv.get("disk_counted") is not None:
+            b.add("basalt_conversation_disk_counted_bytes", "gauge",
+                  "Bytes the disk tier's budget holds, every setting's files included.",
+                  ml, int(conv["disk_counted"]))
+        if conv.get("disk_budget") is not None:
+            b.add("basalt_conversation_disk_budget_bytes", "gauge",
+                  "The disk tier's byte budget (--conversation-cache-disk-mib).", ml, int(conv["disk_budget"]))
+        if conv.get("disk_written") is not None:
+            b.add("basalt_conversation_disk_writes_total", "counter",
+                  "Conversations the disk tier wrote since the engine started.", ml, int(conv["disk_written"]))
+        if conv.get("disk_written_bytes") is not None:
+            b.add("basalt_conversation_disk_written_bytes_total", "counter",
+                  "Bytes the disk tier's writes put in its folder since the engine started.",
+                  ml, int(conv["disk_written_bytes"]))
+        if conv.get("disk_whole_bytes") is not None:
+            b.add("basalt_conversation_disk_whole_bytes_total", "counter",
+                  "Bytes those conversations hold, the shared files they reuse counted in full.",
+                  ml, int(conv["disk_whole_bytes"]))
+        if conv.get("disk_read_bytes") is not None:
+            b.add("basalt_conversation_disk_read_bytes_total", "counter",
+                  "Bytes read back from the disk tier since the engine started.", ml, int(conv["disk_read_bytes"]))
+        if conv.get("disk_restored") is not None:
+            b.add("basalt_conversation_disk_restores_total", "counter",
+                  "Conversations the disk tier read back since the engine started.", ml, int(conv["disk_restored"]))
+        if conv.get("disk_evicted") is not None:
+            b.add("basalt_conversation_disk_evictions_total", "counter",
+                  "Conversations the disk tier evicted for its budget since the engine started.",
+                  ml, int(conv["disk_evicted"]))
+        if conv.get("disk_dropped") is not None:
+            b.add("basalt_conversation_disk_dropped_total", "counter",
+                  "Conversation files the disk tier dropped since the engine started.", ml, int(conv["disk_dropped"]))
+        if conv.get("disk_streamed") is not None:
+            b.add("basalt_conversation_disk_streamed_writes_total", "counter",
+                  "Of the disk tier's writes, those written a piece at a time from the session, with no image of the "
+                  "conversation in RAM.", ml, int(conv["disk_streamed"]))
+        if conv.get("disk_streamed_bytes") is not None:
+            b.add("basalt_conversation_disk_streamed_written_bytes_total", "counter",
+                  "Bytes those streamed writes put in the disk tier's folder.", ml, int(conv["disk_streamed_bytes"]))
+        if conv.get("disk_kv_in_files") is not None:
+            b.add("basalt_conversation_disk_kv_in_files_reads_total", "counter",
+                  "Of the disk tier's reads, those whose K/V stayed in its files until the model took it.",
+                  ml, int(conv["disk_kv_in_files"]))
+        for gate in ("budget", "volume", "queue"):
+            if conv.get("disk_refused_" + gate) is not None:
+                b.add("basalt_conversation_disk_refusals_total", "counter",
+                      "Times a disk-tier gate refused a write before it began, by gate: the budget, the volume's free "
+                      "space, or the write queue.", ml + [("gate", gate)], int(conv["disk_refused_" + gate]))
+        ct = p.get("conversation_totals")
+        if isinstance(ct, dict):
+            b.add("basalt_conversation_cache_restores_total", "counter",
+                  "Conversation-cache restores since the engine started.", ml, int(ct.get("restores") or 0))
+            b.add("basalt_conversation_cache_restored_tokens_total", "counter",
+                  "Total tokens restored from the conversation cache since the engine started.",
+                  ml, int(ct.get("restored_tokens") or 0))
+            b.add("basalt_conversation_cache_restore_seconds_total", "counter",
+                  "Total time spent restoring from the conversation cache in seconds since the engine started.",
+                  ml, float(ct.get("restored_ms") or 0.0) / 1000.0)
+
+        gaps = m.get("gaps")
+        if isinstance(gaps, dict):
+            for cause, count in (gaps.get("counts") or {}).items():
+                b.add("basalt_decode_gaps_over_bar_total", "counter",
+                      "Decode gaps over the bar by cause since the engine started.", ml + [("cause", str(cause))],
+                      int(count))
+            for slot, gap in (gaps.get("slots") or {}).items():
+                b.add("basalt_decode_gap_last_ms", "gauge", "The slot's last decode gap in milliseconds.",
+                      ml + [("slot", str(slot))], float(gap))
+            b.add("basalt_decode_gap_max_ms", "gauge",
+                  "The largest decode gap over the bar since the engine started, in milliseconds.",
+                  ml, float(gaps.get("gap_max_ms") or 0.0))
+            b.add("basalt_engine_decode_busy_seconds_total", "counter",
+                  "Engine time inside the model's decode calls, in seconds: the decode windows only (no prompt reads, "
+                  "no first window of a request, no waits or writes). With basalt_engine_decode_tokens_total it gives "
+                  "the decode rate of the windows.",
+                  ml, float(gaps.get("decode_busy_s") or 0.0))
+            b.add("basalt_engine_decode_tokens_total", "counter",
+                  "Tokens from the windows counted in basalt_engine_decode_busy_seconds_total.",
+                  ml, int(gaps.get("decode_tokens") or 0))
+
+        # ---- Per-model GPU memory breakdown and expert slots ----
+        hw = m.get("hardware") or {}
+        hw_static_gpus = (m.get("hardware_static") or {}).get("gpus") or []
+        for i, g in enumerate(hw.get("gpus") or []):
+            gname = g.get("name") or (hw_static_gpus[i].get("name") if i < len(hw_static_gpus) else None) or f"gpu{i}"
+            mgl = ml + [("gpu", str(i)), ("name", str(gname))]
+            if g.get("expert_slots") is not None:
+                b.add("basalt_gpu_expert_slots", "gauge",
+                      "Number of routed expert slots currently held on the GPU.", mgl, int(g["expert_slots"]))
+            vp = g.get("vram_parts")
+            if isinstance(vp, dict):
+                for part in ("experts", "kv", "other"):
+                    if vp.get(part) is not None:
+                        b.add("basalt_gpu_memory_part_bytes", "gauge",
+                              "GPU memory breakdown in bytes by part.", mgl + [("part", part)], int(vp[part]))
 
         # ---- Host / GPU hardware metrics (emitted once per scrape) ----
         if not hw_emitted:
-            hw = m.get("hardware") or {}
-            hw_static_gpus = (m.get("hardware_static") or {}).get("gpus") or []
             for i, g in enumerate(hw.get("gpus") or []):
                 gname = g.get("name") or (hw_static_gpus[i].get("name") if i < len(hw_static_gpus) else None) or f"gpu{i}"
                 gl = [("gpu", str(i)), ("name", str(gname))]
@@ -262,5 +395,18 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
             if hw.get("ram_total") is not None:
                 b.add("basalt_ram_total_bytes", "gauge", "Host RAM total in bytes.", [], int(hw["ram_total"]))
             hw_emitted = True
+
+    # Host RAM breakdown (emitted once per scrape, preferring a loaded model's ram_parts)
+    ram_parts = None
+    for m, _ in entries:
+        rp = (m.get("hardware") or {}).get("ram_parts")
+        if isinstance(rp, dict):
+            if ram_parts is None or (rp.get("experts") or 0) > (ram_parts.get("experts") or 0):
+                ram_parts = rp
+    if isinstance(ram_parts, dict):
+        for part in ("experts", "page_cache", "other"):
+            if ram_parts.get(part) is not None:
+                b.add("basalt_ram_part_bytes", "gauge",
+                      "Host RAM breakdown in bytes by part.", [("part", part)], int(ram_parts[part]))
 
     return b.render()

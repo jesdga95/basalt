@@ -26,8 +26,8 @@ enum class PeerDeal {
 /// What a model divides among its peers, stated once each peer's own buffers are open.
 struct PeerSpec {
     PeerDeal deal = PeerDeal::None;
-    /// Blocks: per layer, one expert's bytes on a card. Experts: each expert the main card does not hold, hottest first,
-    /// its bytes on a card (empty: the main card holds every expert).
+    /// Blocks: per layer, one expert's bytes on a card. Experts: each expert a peer may take, in the order it takes them
+    /// until its room is gone, its bytes on a card (empty: no expert to deal).
     std::vector<uint64_t> unit;
     int block_most = 0;             ///< Blocks: the most experts a layer gives its peer (its experts)
     uint64_t reserve = 0;           ///< what each peer leaves free past what it is dealt
@@ -89,6 +89,7 @@ public:
     const PeerPlacement& peer_placement() const { return placed_; }
     /// The prompt stages dealt are not read after all (their buffers do not fit): the start line shows none.
     void peer_drop_stages() { placed_.stage_first.clear(); }
+    void peer_set_stages(std::vector<int> first) { placed_.stage_first = std::move(first); }
 
 protected:
     // ---- the hooks a model writes (docs/architecture/multi-gpu.md, "Peer")

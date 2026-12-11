@@ -21,19 +21,37 @@ using namespace detail;
 bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
     const int64_t T = chunk_len(c0);
     auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
-    int32_t pv[2] = {at(c0), at(c0 + 1)};
-    for (int64_t t = 0; t < T; ++t) {
-        const int32_t tok = (int32_t) tokens[c0 + t];
-        basalt::kernels::ngram_rows(&tok, pv, 1, ss.ple.consts,
-                                    m.ple_rows[buf].data() + t * basalt::kernels::PLE_N_HEADS);
-        pv[0] = pv[1];
-        pv[1] = tok;
-    }
-    return ss.ple.table->gather_rows(m.ple_rows[buf].data(), (size_t) T, m.ple_emb_host[buf], e);
+    // tokens [a, b): their rows' ids, then the rows.  A long chunk's share runs on several threads: the first chunk's
+    // gather runs beside layer 0 alone, and one thread's random reads of the table outlast that layer several times
+    auto part = [&](int64_t a, int64_t b, std::string& pe) {
+        int32_t pv[2] = {at(c0 + a), at(c0 + a + 1)};
+        uint32_t* const ids = m.ple_rows[buf].data();
+        for (int64_t t = a; t < b; ++t) {
+            const int32_t tok = (int32_t) tokens[c0 + t];
+            basalt::kernels::ngram_rows(&tok, pv, 1, ss.ple.consts, ids + t * basalt::kernels::PLE_N_HEADS);
+            pv[0] = pv[1];
+            pv[1] = tok;
+        }
+        return ss.ple.table->gather_rows(ids + a * basalt::kernels::PLE_N_HEADS, (size_t) (b - a),
+                                         m.ple_emb_host[buf] + a * N, pe);
+    };
+    constexpr int64_t kPerThread = 2048;
+    const int nt = (int) std::clamp<int64_t>(T / kPerThread, 1, 8);
+    if (nt == 1) return part(0, T, e);
+    std::vector<std::string> errs((size_t) nt);
+    std::vector<std::future<bool>> fut;
+    for (int w = 1; w < nt; ++w)
+        fut.push_back(std::async(std::launch::async, part, T * w / nt, T * (w + 1) / nt, std::ref(errs[(size_t) w])));
+    bool ok = part(0, T / nt, errs[0]);
+    for (std::future<bool>& f : fut) ok = f.get() && ok;
+    if (!ok)
+        for (const std::string& x : errs)
+            if (!x.empty()) { e = x; break; }
+    return ok;
 }
 
 // the chunk's rows onto the device just before layer 1 reads them, and the next chunk's gather started
-bool Prefill::Run::Chunk::ple_land() {
+bool Prefill::Run::Chunk::ple_land(bool side) {
     if (!ple_pending) return true;
     ple_pending = false;
     const auto tp = Clock::now();
@@ -41,9 +59,13 @@ bool Prefill::Run::Chunk::ple_land() {
         err = ple_next_err;
         return false;
     }
-    if (cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, m.cs) !=
+    // (a pinned buffer only: a pageable copy stages through the host)
+    side = side && m.ple_go != nullptr && m.ple_pageable[ple_buf].empty();
+    cudaStream_t const up = side ? m.copy : m.cs;
+    if ((side && (cudaEventRecord(m.ple_go, m.cs) != cudaSuccess || cudaStreamWaitEvent(m.copy, m.ple_go) != cudaSuccess)) ||
+        cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, up) !=
             cudaSuccess ||
-        cudaEventRecord(m.ple_copied[ple_buf], m.cs) != cudaSuccess) {
+        cudaEventRecord(m.ple_copied[ple_buf], up) != cudaSuccess) {
         err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
@@ -57,6 +79,7 @@ bool Prefill::Run::Chunk::ple_land() {
             return run.ple_gather(c1, b, run.ple_next_err);
         });
     }
+    if (side) ple_wait = m.ple_copied[ple_buf];
     ple_buf ^= 1;
     if (m.warm.pending && m.warm.run_pos0 == pos0) {
         m.warm.pending = false;
@@ -95,12 +118,21 @@ bool Prefill::Run::Chunk::ple_land() {
 }
 
 bool Prefill::Run::Chunk::ple_layer(int64_t l) {
-    if (l == 1 && ple_on && ple_batch) {
+    if (l != 1 || !ple_on) return true;
+    // the PLE block works on the FP32 rows
+    r_widen(m.Rb, T * D, m.cs);
+    const bool ok = ple_rows();
+    r_narrow(m.Rb, T * D, m.cs);
+    return ok;
+}
+
+bool Prefill::Run::Chunk::ple_rows() {
+    if (ple_batch) {
         // the whole chunk at once, in sub-batches carved from the idle scratch region: the key and value
         // projections as GEMMs (a token at a time they re-read the whole BF16 key per token), the rest with the per-token kernels' arithmetic (native_ple_postops_batch)
         const auto tp = Clock::now();
         const basalt::kernels::PleWeights& pw = ss.ple.w;
-        constexpr int64_t HD = basalt::kernels::NG_HC_DIM;
+        const int64_t HD = basalt::kernels::ple_hc_dim();
         const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * 2 + 4096;
         const int64_t SB = std::min<int64_t>(T, (int64_t) (m.region_bytes / per_token));
         for (int64_t s0 = 0; s0 < T; s0 += SB) {
@@ -109,7 +141,6 @@ bool Prefill::Run::Chunk::ple_layer(int64_t l) {
             auto carve_f = [&](size_t n) { float* p = (float*) q; q += (n * 4 + 255) & ~(size_t) 255; return p; };
             float* key = carve_f((size_t) nb * HD);
             float* qn = carve_f((size_t) nb * HD);
-            float* gated = carve_f((size_t) nb * HD);
             float* val = carve_f((size_t) nb * N);
             float* gate = carve_f((size_t) nb * 4);
             uint16_t* e16 = (uint16_t*) carve_f((size_t) nb * N / 2);
@@ -124,12 +155,11 @@ bool Prefill::Run::Chunk::ple_layer(int64_t l) {
             }
             m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
             try {
-                basalt::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gated,
-                                                          gate, (int) nb, m.cs);
+                basalt::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gate, (int) nb, m.cs);
             } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
         }
         owner.stats_.ms_ple += ms_since(tp);
-    } else if (l == 1 && ple_on) {
+    } else {
         const auto tp = Clock::now();
         for (int64_t t = 0; t < T; ++t) {
             basalt::kernels::PleOut po;

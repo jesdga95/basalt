@@ -1,19 +1,20 @@
 # Arm64 and the integrated Blackwell GPU
 
-Basalt builds for Arm64 Linux with an integrated Blackwell GPU of compute capability 12.1: the GB10 of the DGX Spark and the
-machines built on it. A build is for one CPU architecture and one compute capability. x86-64 with 12.0 is the default and is
-described in [platforms](platforms.md). Windows on Arm is not supported.
+Basalt builds for Arm64 with an integrated Blackwell GPU of compute capability 12.1: on Linux, the GB10 of the DGX Spark and the
+machines built on it; on Windows on Arm, the N1X of the RTX Spark laptops. A build is for one CPU architecture and one compute
+capability. x86-64 with 12.0 is the default and is described in [platforms](platforms.md).
 
 ## Building
 
-Each release carries a `linux-arm64` archive built for 12.1 ([release archives](platforms.md#release-archives)); to build from source:
+Each release carries a `linux-arm64` and a `windows-arm64` archive, both built for 12.1
+([release archives](platforms.md#release-archives)); to build from source:
 
-Needs CUDA 13, GCC 13+ and CMake 3.24+, as on x86.
+Linux needs CUDA 13, GCC 13+, CMake 3.24+ and Ninja, as on x86.
 
 ```sh
 export CUDACXX=/usr/local/cuda/bin/nvcc
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=121 -DBASALT_MODELS=all
-cmake --build build -j
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=121 -DBASALT_MODELS=all -DBUILD_TESTING=ON
+cmake --build build
 ctest --test-dir build -L cpu -LE avx512 -j 8 --output-on-failure
 ```
 
@@ -26,13 +27,30 @@ A binary holds the code of one capability and refuses a card of another at start
 
 The tests that need a GPU run on the machine as they do on x86. The AVX tests and benches of the x86 kernels are not built on Arm64.
 
+### Windows on Arm
+
+Needs CUDA 13.4 or newer (CUDA's support for Windows on Arm begins with 13.4, its `windows-arm64` packages with 13.4.1; 13.5 and
+MSVC 19.52 are tested) and an MSVC toolchain with the Arm64 compilers. From an Arm64 developer prompt, or after
+`vcvarsarm64.bat`, as in [building on Windows](platforms.md#building-on-windows):
+
+```bat
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=121 -DBASALT_MODELS=all -DBUILD_TESTING=ON
+cmake --build build
+ctest --test-dir build -L cpu -LE avx512 -j 8 --output-on-failure
+```
+
+The prompt is what chooses the architecture on Windows: an x64 prompt builds an x86-64 binary, which then refuses this GPU at
+start. The NEON kernels are the same sources under MSVC as under GCC, and CMake finds the toolkit's `lib/arm64` import libraries
+itself. Serve it with an Arm64 Python.
+
 ## What an Arm64 build changes
 
 - **CPU kernels are NEON.** The dot products and activation quantizers of every format a pack uses are generated from llama.cpp's
   Arm code (`tools/port/extract_ggml_neon.py`), NVFP4, MXFP8 and Q2_0 rows are Basalt's own, and the vision encoder's CPU product folds its
-  lanes in the AVX2 file's order. They need the Armv8.2 dot product (`-march=armv8.2-a+dotprod`).
+  lanes in the AVX2 file's order. They need the Armv8.2 dot product: GCC and Clang are passed `-march=armv8.2-a+dotprod`, MSVC has
+  no such switch, so its gate is the run-time probe (`cpu_has_arm_dotprod`) the dispatch already consults.
 - **No fused multiply-add the source did not ask for.** The build sets `-ffp-contract=off`, so a scalar reference rounds as it does
-  on x86; the kernels ask for the FMAs they want.
+  on x86; the kernels ask for the FMAs they want. MSVC contracts nothing on its own and needs no switch.
 - **Memory ordering.** x86 keeps loads and stores in order; Arm64 does not. The platform layer (`compiler.hpp`) has `store_fence`,
   `load_fence`, `prefetch` and `cpu_relax` (`isb`); a host thread that polls a word the GPU or another thread wrote takes a load
   fence before it reads what the word covers, and one that publishes takes a store fence first.
@@ -43,9 +61,11 @@ The tests that need a GPU run on the machine as they do on x86. The AVX tests an
 
 The CPU and the GPU share one pool of memory. The GB10's driver reports the system's free memory (MemFree) as the GPU's free
 memory, so the page cache counts as used: right after a large download or file read it can report a small fraction of what the
-system has available. Its allocations take the page cache back on demand, so the planners read an integrated GPU's free memory
-as the host's MemAvailable (`core/gpu_mem_info.hpp`), at most the pool's total. At start Basalt logs one line per integrated card
-with the driver's own figure beside the host's:
+system has available. Its allocations take the page cache back on demand, so where NVML gives the card no size the planners read an
+integrated GPU's free memory as the host's available RAM (`core/gpu_mem_info.hpp`), at most the pool's total: `MemAvailable` on
+Linux, and on Windows `GlobalMemoryStatusEx`, which holds the file cache out of what it calls available and so gives the room the OS
+counts rather than the room an allocation could win back by eviction. Where NVML does report a size, each figure is at most NVML's
+and the host's is only logged. At start Basalt logs one line per integrated card with the driver's own figure beside the host's:
 
 ```
 basalt: gpu 0 is integrated: cudaMemGetInfo <free> MiB free of <total> MiB; host RAM <avail> MiB available of <total> MiB; --vram-reserve-mib <n>
@@ -55,10 +75,17 @@ The planner sizes the weights and caches from what is available and keeps the re
 comes out of the same pool, so `--vram-reserve-mib` and `--ram-reserve-mib` together are the room left for the rest of the system.
 The reserve has no integrated-GPU default: set it to what the OS and anything else on the machine need (a few GiB).
 
+Under Windows the GPU has memory of its own: a carve-out sized in the NVIDIA Control Panel, which Windows does not see; a larger
+one holds more experts on the GPU and leaves Windows less RAM. `cudaMemGetInfo` adds a shared segment of Windows' RAM to the
+carve-out and leaves out what the virtual memory API maps (the elastic KV, a segmented expert cache), so the planners read each
+figure as at most NVML's, which counts the carve-out alone. The GPU has no DXGI non-local budget: host registrations take what the
+driver grants, as on Linux.
+
 ## Benchmarks
 
-NVML reads an integrated GPU's name only: no memory size, power limit or PCIe link. `basalt-bench --hardware` shows it as
-`integrated`, and an Arm CPU is named by its core types from `/proc/cpuinfo` (`10x Cortex-A725 + 10x Cortex-X925`). A
+NVML reads little of an integrated GPU: on Linux its name only, no memory size, power limit or PCIe link.
+`basalt-bench --hardware` shows such a card as `integrated`, and an Arm CPU is named by its core types from `/proc/cpuinfo`
+(`10x Cortex-A725 + 10x Cortex-X925`); Windows names it from the registry instead (`NVIDIA RTX Spark N1X, 20 cores`). A
 `--community` row records the machine's memory as the GPU's and takes its power from `--power-label W`, which it requires on an
 integrated GPU (the SoC's limit is the system's, not the GPU's) and refuses beside a discrete card.
 
@@ -69,8 +96,13 @@ experts are not bit-identical to an x86 build.
 
 ## Limits
 
-- Linux only. The platform seams have no Windows-on-Arm body.
+- Windows on Arm's quality is not measured. `basalt-bench --community` writes no row there: NVML gives the N1X a memory size, so
+  the bench takes it for a discrete card, whose power limit NVML cannot read, and `--hardware` shows the link it invents for a
+  card that hangs off none (`PCIe 1.0 x1`) rather than the word `integrated`.
+- Windows on Arm: with the display off (Modern Standby) the driver moves the GPU's memory out to RAM and the page file, and a
+  running engine stalls. Keep the display on while Basalt serves.
 - The GPU kernels are the ones of the discrete card, compiled for 12.1; nothing is tuned for the integrated GPU's memory.
 - Output of the NEON kernels is not bit-identical to the x86 kernels: greedy tokens can differ from an x86 build of the same pack
   when experts run on the CPU.
+- No NEON EXL3 kernels: an EXL3 pack is refused on Arm64.
 - No NEON MXFP4 dot: a pack with MXFP4 experts (DeepSeek UD-Q2_K_XL) needs them on the GPU on Arm64.

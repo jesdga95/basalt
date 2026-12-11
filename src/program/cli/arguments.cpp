@@ -2,9 +2,11 @@
 #include "help.hpp"
 #include "tokens.hpp"
 
+#include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/program/options.hpp"
 
 #include <algorithm>
@@ -17,6 +19,7 @@
 namespace basalt::program::cli {
 std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const model::ModelAdapter* adapter) {
     bool have_tokens = false;
+    const bool batches = adapter == nullptr || adapter->max_slots() > 1;   // a one-slot model has no slot flags
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> const char* {
@@ -115,12 +118,18 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--ppl-base") o.ppl_base = next("--ppl-base");
         else if (a == "--ppl-out") o.ppl_out = next("--ppl-out");
         else if (a == "--vram-reserve-mib") { o.vram_reserve_mib = std::atoi(next("--vram-reserve-mib")); o.vram_reserve_given = true; }
-        else if (a == "--batch") o.batch = std::atoi(next("--batch"));
-        else if (a == "--slots") o.batch = std::atoi(next("--slots"));   // the same as --batch
+        else if (a == "--max-running" && batches) o.max_running = std::max(std::atoi(next("--max-running")), 0);
         else if (a == "--grammar") {
             const std::string v = next("--grammar");
             if (v != "on" && v != "off") { basalt::log::error("basalt", "--grammar: on or off"); return 2; }
             o.grammar = v == "on";
+        }
+        else if (a == "--script-filter") {
+            const std::string v = next("--script-filter");
+            if (v == "auto") o.script_filter = basalt::program::CommonOptions::ScriptFilter::auto_mode;
+            else if (v == "ban-cjk") o.script_filter = basalt::program::CommonOptions::ScriptFilter::ban_cjk;
+            else if (v == "off") o.script_filter = basalt::program::CommonOptions::ScriptFilter::off;
+            else { basalt::log::error("basalt", "--script-filter: auto, ban-cjk or off"); return 2; }
         }
         else if (a == "--more-samplers") {
             const std::string v = next("--more-samplers");
@@ -132,33 +141,103 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             if (v != "on" && v != "off") { basalt::log::error("basalt", "--kv-pool: on or off"); return 2; }
             o.kv_pool = v == "on";
         }
+        else if (a == "--gap-warnings" || a.rfind("--gap-warnings=", 0) == 0) {
+            basalt::core::Diag& d = basalt::core::diagnostics();
+            d.gap_warnings = true;
+            const bool eq = a.size() > 14 && a[14] == '=';   // the value after the =
+            std::string v = eq ? a.substr(15) : std::string();
+            if (!eq && i + 1 < argc) {   // the server splits --flag=VALUE into two words: consume the next only when it is a value
+                const std::string nx = argv[i + 1];
+                char* e = nullptr;
+                std::strtod(nx.c_str(), &e);   // whatever its value: a number is this flag's word, judged below
+                if (nx == "all" || (e != nx.c_str() && *e == '\0')) { v = nx; ++i; }
+            }
+            if (eq && v.empty()) { basalt::log::error("basalt", "--gap-warnings: N > 0 or all"); return 2; }
+            if (!v.empty()) {   // all: no per-slot limit; N: the bar in ms, a finite number > 0
+                if (v == "all") d.gap_warnings_all = true;
+                else {
+                    char* end = nullptr;
+                    const double bar = std::strtod(v.c_str(), &end);
+                    if (!(end != v.c_str() && *end == '\0' && std::isfinite(bar) && bar > 0.0)) {
+                        basalt::log::error("basalt", "--gap-warnings: N > 0 or all");
+                        return 2;
+                    }
+                    d.gap_warnings_bar_ms = bar;
+                }
+            }
+        }
+        else if (a == "--trace-ring" || a.rfind("--trace-ring=", 0) == 0) {
+            const bool eq = a.size() > 12 && a[12] == '=';   // the value after the =
+            std::string v = eq ? a.substr(13) : std::string("10");   // bare --trace-ring: 10 s of history
+            if (!eq && i + 1 < argc) {   // the server splits --flag=VALUE into two words: consume the next only when it is a number
+                const std::string nx = argv[i + 1];
+                char* e = nullptr;
+                std::strtod(nx.c_str(), &e);   // a number is this flag's word, judged below
+                if (e != nx.c_str() && *e == '\0') { v = nx; ++i; }
+            }
+            char* end = nullptr;
+            const double s = std::strtod(v.c_str(), &end);   // --trace-ring= with nothing after the = fails here
+            if (!(end != v.c_str() && *end == '\0' && std::isfinite(s) && s > 0.0 && s <= 60.0)) {
+                basalt::log::error("basalt", "--trace-ring: SECONDS in (0, 60]");
+                return 2;
+            }
+            basalt::core::diagnostics().trace_ring_s = s;
+        }
+        else if (a == "--trace-gap-ms" || a.rfind("--trace-gap-ms=", 0) == 0) {
+            const bool eq = a.size() > 14 && a[14] == '=';   // the value after the =
+            std::string v;   // a value is required: --trace-gap-ms=MS or --trace-gap-ms MS
+            if (eq) v = a.substr(15);
+            else if (i + 1 < argc) { v = argv[i + 1]; ++i; }
+            char* end = nullptr;
+            const double ms = std::strtod(v.c_str(), &end);   // --trace-gap-ms with no value fails here
+            if (!(end != v.c_str() && *end == '\0' && std::isfinite(ms) && ms > 0.0)) {
+                basalt::log::error("basalt", "--trace-gap-ms: MS is a finite number > 0");
+                return 2;
+            }
+            basalt::core::diagnostics().trace_gap_ms = ms;
+        }
+        else if (a == "--trace-dir") basalt::core::diagnostics().trace_dir = next("--trace-dir");
         else if (a == "--stop-eos") o.stop_eos = true;
         else if (a == "--serve") o.serve = true;
+        else if (a == "--reproducible") o.reproducible = true;
         else if (a == "--vision") { o.vision = true; o.vision_in_engine = true; }
         else if (a == "--vision-external") o.vision = true;
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
         else if (a == "--conversation-cache-dir") o.conversation_cache_dir = next("--conversation-cache-dir");
-        else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
+        else if (a == "--conversation-cache-prefault-mib" || a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
                  a == "--conversation-cache-min-free-mib" || a == "--conversation-cache-disk-mib" ||
-                 a == "--conversation-cache-min-tokens" || a == "--ram-reserve-mib" || a == "--checkpoint-pool-mib") {
+                 a == "--conversation-cache-min-tokens" || a == "--conversation-cache-disk-min-tokens" ||
+                 a == "--conversation-cache-disk-queue-mib" || a == "--ram-reserve-mib" ||
+                 a == "--checkpoint-pool-mib") {
             const std::string value = next(a.c_str());
             int64_t number = 0;
             const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
-            const int64_t limit = a == "--conversation-cache-slots" || a == "--conversation-cache-min-tokens"
+            const int64_t limit = a == "--conversation-cache-slots" || a == "--conversation-cache-min-tokens" ||
+                                  a == "--conversation-cache-disk-min-tokens"
                                   ? INT32_MAX : INT64_MAX / (1024 * 1024);
             if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || number < 0 || number > limit) {
                 basalt::log::error("basalt", "%s needs a nonnegative integer within range", a.c_str());
                 return 2;
             }
-            if (a == "--conversation-cache-mib") o.conversation_cache_mib = number;
+            if (a == "--conversation-cache-prefault-mib") o.conversation_cache_prefault_mib = number;
+            else if (a == "--conversation-cache-mib") o.conversation_cache_mib = number;
             else if (a == "--conversation-cache-min-free-mib") o.conversation_cache_min_free_mib = number;
             else if (a == "--conversation-cache-disk-mib") o.conversation_cache_disk_mib = number;
+            else if (a == "--conversation-cache-disk-queue-mib") o.conversation_cache_disk_queue_mib = number;
             else if (a == "--conversation-cache-min-tokens") o.conversation_cache_min_tokens = (int) number;
+            else if (a == "--conversation-cache-disk-min-tokens") o.conversation_cache_disk_min_tokens = (int) number;
             else if (a == "--ram-reserve-mib") o.ram_reserve_mib = number;
             else if (a == "--checkpoint-pool-mib") o.checkpoint_pool_mib = number;
             else o.conversation_cache_slots = (int) number;
         }
+        else if (a == "--conversation-cache-eviction") {
+            const std::string v = next("--conversation-cache-eviction");
+            if (v != "lru" && v != "value") { basalt::log::error("basalt", "--conversation-cache-eviction: lru or value"); return 2; }
+            o.conversation_cache_eviction = v == "lru" ? CommonOptions::ConversationEviction::Lru
+                                                       : CommonOptions::ConversationEviction::Value;
+        }
         else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
+        else if (a == "--stall-seconds") o.stall_seconds = std::atoi(next("--stall-seconds"));
         else if (a == "--turn-token") { o.turn_token = std::atoll(next("--turn-token")); o.turn_token_given = true; }
         else if (a == "--tail-role-token") o.tail_role_token = std::atoll(next("--tail-role-token"));
         else if (a == "--eos-ids") {
@@ -196,14 +275,22 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
     basalt::platform::set_ram_reserve((uint64_t) o.ram_reserve_mib << 20);
     if (o.serve && o.ram_reserve_mib == 0 && !o.gpu_plan)
         basalt::log::warn("basalt", "RAM guard off (--ram-reserve-mib 0): low RAM can stop the engine or the machine");
+    // a served start runs --max-running slots; 1 given is the same as unset (flag_rules.hpp): a pooled start runs one slot
+    // over the KV pool, any other its solo session; a model of one slot has no slot flags
+    if (adapter != nullptr && adapter->max_slots() > 1)
+        o.batch = resolve_batch_slots(o.max_running, o.serve, adapter->pooled_slots(o));
     if (adapter != nullptr)
         if (const std::optional<int> code = adapter->finish_flags(o)) return code;
     if (adapter != nullptr && o.batch > adapter->max_slots()) {
-        basalt::log::error("basalt", "--batch %d: %s batches at most %d slots", o.batch, adapter->arch(), adapter->max_slots());
+        basalt::log::error("basalt", "--max-running %d: %s batches at most %d slots", o.batch, adapter->arch(), adapter->max_slots());
+        return 2;
+    }
+    if (o.stall_seconds < 0) {
+        basalt::log::error("basalt", "--stall-seconds %d: a count of seconds, 0 = never", o.stall_seconds);
         return 2;
     }
     if (!o.kv_pool && o.batch <= 1) {
-        basalt::log::error("basalt", "--kv-pool off takes --batch 2 or more; with one slot leave it out (the default pool "
+        basalt::log::error("basalt", "--kv-pool off takes --max-running 2 or more; with one slot leave it out (the default pool "
                                      "backs the slot's KV as its conversation grows)");
         return 2;
     }

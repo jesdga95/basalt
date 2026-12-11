@@ -1,0 +1,36 @@
+{
+  "submitter": "blakkd",
+  "date": "2026-12-07",
+  "commit": "7240c5f1e2",
+  "engine_version": "0.7.1",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX PRO 4500 Blackwell",
+      "vram_gib": 32,
+      "power_w": 200,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.2
+    }
+  ],
+  "ram_gib": 78,
+  "cpu": "AMD Ryzen 9 5950X, 16 cores",
+  "ram_gbps": 39.6,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 10076.1,
+  "prefill_64k_tps": 13962.9,
+  "decode_tps": 674.4,
+  "decode_conv_tps": 414.6,
+  "decode_struct_tps": 891.9,
+  "decode_prose_tps": 321.7,
+  "accept_conv_pct": 67.5,
+  "accept_struct_pct": 95.4,
+  "accept_prose_pct": 58.9,
+  "draft_len_conv": 2.5,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.5,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

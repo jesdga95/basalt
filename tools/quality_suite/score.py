@@ -1,8 +1,9 @@
 """Scorer for quality suite v2.
-  score.py ref.safetensors test.bin [--role assistant|other|all] [--test2 other.bin] [--boot 2000]
+  score.py ref.safetensors test.bin [--role assistant|other|all] [--test2 other.bin | --basalt2 FILES] [--boot 2000]
 test.bin: llama_project output (per scored row: float lp[k] at the reference ids, float leftover, int32 top1), in
 reference order. Everything is computed over scored rows; error bars bootstrap whole conversations."""
-import argparse, json, sys
+import argparse, json, re, sys
+from pathlib import Path
 import numpy as np
 from safetensors import safe_open
 from safetensors.numpy import load_file
@@ -23,50 +24,109 @@ def load(ref, test, sel=None):
     conv = np.searchsorted(t["conv_off"], rows, side="right") - 1
     return dict(t=t, rows=rows, k=k, starts=starts, tlp=tlp, tleft=tleft, ttop1=ttop1, conv=conv, role=roles[rows + 1])
 
-def load_basalt(ref, files, binary=0, sel=None):
-    """Test input from Basalt `--ppl-out` files (one file per conversation, in reference conversation order).
+def by_name(files, sel, n_convs):
+    """Files named conv_N.txt (as basalt_score.py writes them) score conversation N: without a selection they select the
+    conversations they name (basalt_score.py skips those longer than its --max-context), with one they must name exactly
+    those. Returns the files in conversation order and the selection; other names are taken in order, as given."""
+    ids = [int(m.group(1)) if (m := re.fullmatch(r"conv_(\d+)\.txt", Path(fn).name)) else None for fn in files]
+    if not files or None in ids:
+        return files, sel
+    if len(set(ids)) != len(ids):
+        raise ValueError(f"conversation {next(c for c in ids if ids.count(c) > 1)} has more than one file")
+    if max(ids) >= n_convs:
+        raise ValueError(f"{files[ids.index(max(ids))]}: the reference has {n_convs} conversations")
+    if sel is not None and set(ids) != set(sel):
+        some = lambda what, cs: f"{what} {cs[:10]}{' ...' if len(cs) > 10 else ''}" if cs else None
+        parts = some("missing", sorted(set(sel) - set(ids))), some("not selected", sorted(set(ids) - set(sel)))
+        raise ValueError("the files do not cover the selected conversations: " + ", ".join(x for x in parts if x))
+    if sel is None and len(ids) < n_convs:
+        print(f"note: scoring the {len(ids)} of {n_convs} conversations the files name", file=sys.stderr)
+    sel = sorted(ids)
+    return [dict(zip(ids, files))[c] for c in sel], sel
+
+
+def load_basalt(ref, files, binary=0, sel=None, position=None):
+    """Test input from Basalt `--ppl-out` files (one file per conversation, in reference conversation order, or named
+    conv_N.txt for conversation N: see by_name).
     Text rows (score_top=K>=1): `pos target lp_target lse id:lp id:lp ...`; binary rows (score_top=0, pass
     --basalt-vocab N): int64 pos, int32 target, N float32 log-probs. `pos` is matched either as the source
-    position (target == tokens[pos+1]) or as the target index (target == tokens[pos]), detected on the first
-    row. Reference ids missing from a text row's top-K get that row's smallest listed log-prob (an upper
+    position (target == tokens[pos+1]) or as the target index (target == tokens[pos]). Every scored target
+    must match. Pass position="source" or "target" when repeated ids make detection ambiguous.
+    Reference ids missing from a text row's top-K get that row's smallest listed log-prob (an upper
     bound) and are counted; use K large enough to cover the reference ids."""
     t = load_file(ref); ro = t["row_off"]; conv_off = t["conv_off"]; tok = t["tokens"]
+    files, sel = by_name(files, sel, len(conv_off) - 1)
     rl = np.diff(ro); rows = np.nonzero(rl > 0)[0]
     convs = list(range(len(conv_off) - 1)) if sel is None else list(sel)
     if sel is not None: rows = rows[np.isin(np.searchsorted(conv_off, rows, side="right") - 1, sel)]
-    assert len(files) == len(convs), "need one file per selected reference conversation"
+    if len(files) != len(convs):
+        raise ValueError("need one file per selected reference conversation")
     out_lp, out_left, out_top1, missing = [], [], [], 0
-    shift = None
+    offset = {None: None, "source": 0, "target": 1}[position]
     for c, fn in zip(convs, files):
         a = int(conv_off[c]); crow = rows[(rows >= a) & (rows < conv_off[c + 1])]
+        where = f"{fn} (conversation {c})"
         recs = {}
+
+        def add(pos, target, data, lp_target=None):
+            if pos in recs:
+                raise ValueError(f"{where}: duplicate position {pos}")
+            recs[pos] = target, data, lp_target
+
         if not binary:
-            for line in open(fn):
-                w = line.split()
-                if not w:
-                    continue
-                pos, target = int(w[0]), int(w[1])
-                recs[pos] = (target, {int(x.split(":")[0]): float(x.split(":")[1]) for x in w[4:]})
+            with open(fn, encoding="utf-8") as f:
+                for line in f:
+                    w = line.split()
+                    if not w:
+                        continue
+                    pos, target = int(w[0]), int(w[1])
+                    add(pos, target, {int(x.split(":")[0]): float(x.split(":")[1]) for x in w[4:]}, float(w[2]))
         else:
             rs = 8 + 4 + binary * 4
-            raw = np.memmap(fn, dtype=np.uint8, mode="r")
-            for r in range(len(raw) // rs):
-                b = np.asarray(raw[r * rs:(r + 1) * rs])
-                recs[int(b[:8].view(np.int64)[0])] = (int(b[8:12].view(np.int32)[0]), b[12:].view(np.float32))
-        if shift is None:
-            p0 = min(recs); tg = recs[p0][0]
-            shift = 1 if tok[a + p0 + 1] == tg else 0
-            assert shift or tok[a + p0] == tg, "cannot align Basalt pos/target with the reference tokens"
+            size = Path(fn).stat().st_size
+            if size % rs:
+                raise ValueError(f"{where}: incomplete binary record at byte {size // rs * rs}")
+            if size:
+                raw = np.memmap(fn, dtype=np.uint8, mode="r")
+                for r in range(size // rs):
+                    b = np.asarray(raw[r * rs:(r + 1) * rs])
+                    add(int(b[:8].view(np.int64)[0]), int(b[8:12].view(np.int32)[0]), b[12:].view(np.float32))
+        if not len(crow):
+            continue
+
+        def mismatch(delta):
+            for i in crow:
+                key = i - a + delta
+                row = recs.get(key)
+                if row is None:
+                    return f"missing position {key} for reference row {i - a}"
+                if row[0] != tok[i + 1]:
+                    return f"position {key} has target {row[0]}, expected {tok[i + 1]}"
+            return None
+
+        if offset is None:
+            source_err, target_err = mismatch(0), mismatch(1)
+            if source_err and target_err:
+                raise ValueError(f"{where}: source positions: {source_err}; target positions: {target_err}")
+            if not source_err and not target_err:
+                raise ValueError(f"{where}: ambiguous positions; specify --basalt-position source or target")
+            offset = 1 if source_err else 0
+        elif error := mismatch(offset):
+            raise ValueError(f"{where}: {error}")
         for i in crow:
-            key = i - a if shift else i - a + 1
-            target, d = recs[key]
+            target, d, lp_target = recs[i - a + offset]
             ids = t["topk_ids"][ro[i]:ro[i + 1]]
             if binary:
                 lp = d[ids].astype(np.float32); top1 = int(np.argmax(d))
             else:
-                mn = min(d.values()); lp = np.array([d.get(int(x), mn) for x in ids], np.float32)
-                missing += sum(int(x) not in d for x in ids); top1 = max(d, key=d.get)
+                mn = min(d.values()); top1 = max(d, key=d.get)
+                missing += sum(int(x) not in d for x in ids)
+                if lp_target is not None:
+                    d.setdefault(target, lp_target)   # the target's own log-prob sits outside the top-K
+                lp = np.array([d.get(int(x), mn) for x in ids], np.float32)
             out_lp.append(lp); out_left.append(max(0.0, 1.0 - float(np.exp(lp.astype(np.float64)).sum()))); out_top1.append(top1)
+    if not out_lp:
+        raise ValueError("no Basalt rows to score")
     if missing:
         print(f"WARNING: {missing} reference ids were not in the Basalt top-K rows (bounded by the row minimum)", file=sys.stderr)
     conv = np.searchsorted(conv_off, rows, side="right") - 1
@@ -151,11 +211,18 @@ def fmt(name, v):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("ref"); ap.add_argument("test", nargs="?"); ap.add_argument("--test2")
+    ap.add_argument("--basalt2", nargs="+", help="Basalt --ppl-out files of the second build, read like --basalt, instead of --test2")
     ap.add_argument("--role", default="assistant", choices=["assistant", "other", "all"]); ap.add_argument("--boot", type=int, default=2000)
-    ap.add_argument("--smoke", action="store_true", help="only the fixed smoke slice of conversations (common.smoke_convs); test files must cover exactly those"); ap.add_argument("--json"); ap.add_argument("--basalt", nargs="+", help="Basalt --ppl-out files, one per conversation, instead of test.bin"); ap.add_argument("--basalt-vocab", type=int, default=0, help="n_vocab for binary (score_top=0) files"); a = ap.parse_args()
+    ap.add_argument("--smoke", action="store_true", help="only the fixed smoke slice of conversations (common.smoke_convs); test files must cover exactly those"); ap.add_argument("--json"); ap.add_argument("--basalt", nargs="+", help="Basalt --ppl-out files, one per conversation, instead of test.bin; files named conv_N.txt select the conversations they name"); ap.add_argument("--basalt-vocab", type=int, default=0, help="n_vocab for binary (score_top=0) files")
+    ap.add_argument("--basalt-position", choices=("source", "target"), help="position convention for ambiguous --basalt rows")
+    a = ap.parse_args()
     from common import smoke_convs
     sel = smoke_convs(load_file(a.ref)["conv_off"]) if a.smoke else None
-    d = load_basalt(a.ref, a.basalt, a.basalt_vocab, sel) if a.basalt else load(a.ref, a.test, sel); pr = per_row(d)
+    try:
+        d = load_basalt(a.ref, a.basalt, a.basalt_vocab, sel, a.basalt_position) if a.basalt else load(a.ref, a.test, sel)
+    except ValueError as e:
+        ap.error(str(e))
+    pr = per_row(d)
     mask = {"assistant": d["role"] == 1, "other": d["role"] == 2, "all": d["role"] > 0}[a.role]
     out, info = summarize(d, pr, mask, a.boot)
     print(f"rows={info["n_rows"]} conversations={info["n_convs"]} role={a.role}  (+- = conversation bootstrap, {a.boot} resamples)")
@@ -171,9 +238,15 @@ if __name__ == "__main__":
     print(fmt("ln(PPL Q/base)", out["ln_ppl_ratio"])); print(fmt("PPL(Q)/PPL(base)", out["ppl_ratio"]))
     print("rows with next token outside top-K (excluded from PPL):", info["rows_target_outside_topk"])
     res = dict(single=dict(stats={k: list(map(float, v)) for k, v in out.items()}, info=info))
-    if a.test2:
-        d2 = load(a.ref, a.test2); pr2 = per_row(d2)
-        assert (d2["rows"] == d["rows"]).all()
+    if a.test2 or a.basalt2:
+        try:
+            d2 = load_basalt(a.ref, a.basalt2, a.basalt_vocab, sel, a.basalt_position) if a.basalt2 else load(a.ref, a.test2, sel)
+        except ValueError as e:
+            ap.error(str(e))
+        if len(d2["rows"]) != len(d["rows"]) or (d2["rows"] != d["rows"]).any():
+            ap.error(f"A and B cover different conversations ({len(np.unique(d['conv']))} and {len(np.unique(d2['conv']))}): "
+                     "pair runs of the same conversations")
+        pr2 = per_row(d2)
         pp = paired(d, pr, d2, pr2, mask, a.boot); res["paired"] = pp
         print("====== Paired A (test) vs B (test2), same positions ======")
         for k, v in pp.items():

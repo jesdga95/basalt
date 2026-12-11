@@ -96,8 +96,12 @@ avoids the fused-MoE JIT (it can start many compiler processes and fill RAM): `-
 Generation is limited by the KV cache and, with offload, by PCIe; extraction is prefill only and runs faster per token.
 `extract.py --model-name` and `--model-sha` set the name and checkpoint hash recorded in the metadata.
 
-The corpus builder and the role masks read Gemma 4's chat markup (turn, thought-channel and tool-response tokens, and its tool-call
-format). Another model family needs its own markup in `common.py` and `gen.py` before it can have a reference.
+The corpus builder and the role masks read the chat markup of the checkpoint's family, picked from its `config.json` `model_type`:
+Gemma 4 (turn, thought-channel and tool-response tokens, and its tool-call format, from the chat template) and Qwen4 (the
+checkpoint's own encoder, `encoding_qwen4.py`, with reasoning effort off: the empty `<think></think>` is part of the prompt, a tool
+call ends its turn with `<|im_end|>` and the canned response is a `tool` turn). Another model family needs its own markup in
+`common.py` and `gen.py` before it can have a reference. A Qwen4 checkpoint needs a vLLM with Qwen4 support (vLLM PR #71659 or later),
+run with `VLLM_ENABLE_V1_MULTIPROCESSING=0` (CUDA is already initialized when its engine process would be forked).
 
 ## Score a Basalt pack
 
@@ -120,6 +124,13 @@ same protocol and save per-conversation row files:
 python3 tools/quality_suite/basalt_score.py --pack PACK.basalt --ref ref.safetensors --out DIR [--smoke]
 python3 tools/quality_suite/score.py ref.safetensors --basalt DIR/conv_*.txt [--smoke]
 ```
+
+`basalt_score.py` skips conversations longer than its `--max-context` (default 5,120 tokens). `score.py` reads the conversation
+from each file's name, `conv_N.txt`, so it scores the conversations that ran. With `--smoke`, the files must be exactly the smoke
+slice. In a paired comparison, both builds must cover the same conversations, so score both with the same `--max-context`.
+
+The scorer checks each scored row's target token against the reference. If repeated tokens make the position convention ambiguous,
+pass `--basalt-position source` for the position before the target or `--basalt-position target` for the target's position.
 
 Which models: any model whose session returns head logits (`copy_logits`), which every model in the tree does. The request goes
 through the shared serving loop and the same teacher-forced path as the wikitext gate (`ppl=K`), so the model plugs in nothing of
@@ -151,10 +162,12 @@ python3 tools/quality_suite/score.py ref.safetensors test.bin [--role assistant|
 
 ```sh
 python3 tools/quality_suite/score.py ref.safetensors a.bin --test2 b.bin
+python3 tools/quality_suite/score.py ref.safetensors --basalt A/conv_*.txt --basalt2 B/conv_*.txt [--smoke]
 ```
 
-Reports A, B and A minus B on the same positions, with the paired and the unpaired error bar. A difference smaller than the paired
-error bar is noise.
+`--basalt2` takes the second build's `basalt_score.py` row files as `--basalt` takes the first's; either form of A pairs with
+either form of B. Reports A, B and A minus B on the same positions, with the paired and the unpaired error bar. A difference
+smaller than the paired error bar is noise.
 
 ## Bias check
 

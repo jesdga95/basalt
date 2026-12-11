@@ -36,10 +36,10 @@ public:
 
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
 
-    // the routing order of the experts and the drafter's ranking of each stage's experts
+    // the routing order of the experts, and the drafter's ranking of each stage's experts (one for every pack)
     std::vector<std::string> shipped_profiles(const std::string& key) const override {
-        if (key != "deepseek41-40x384") return {};
-        return {key + ".prof", key + "-dspark.prof"};
+        if (key == "deepseek41-40x384") return {key + ".prof", dspark_ranking_file()};
+        return {dspark_ranking_file()};
     }
 
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<DsModel>(); }
@@ -72,17 +72,20 @@ public:
 
     PreTokenizer pretokenizer() const override { return {"joyai-llm", pretok_joyai}; }
 
-    /// Peer: the second cards hold experts, each a contiguous block of layers.
-    int max_slots() const override { return kMaxT; }   // one row each of a window
-    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 0, 0}; }
+    /// Peer: the second cards hold experts, each a contiguous block of layers. Split: the layers divide between two cards.
+    int max_slots() const override { return kMaxRows; }   // one row each of a batch window
+    // the compressed caches always back from each card's pool (--kv-pool off is refused at the flags)
+    bool pooled_slots(const program::CommonOptions&) const override { return true; }
+    // a prompt reads on the serving thread with the windows between its chunks (Session::prefill_beside_rows)
+    bool reads_beside(const program::CommonOptions&) const override { return false; }
+    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer/split; peer_ada: prefill_ffn.cu builds for sm_89
 
-    const char* model_name(const core::Json&) const override { return "DeepSeek-V4.1-Flash"; }
-    const char* community_kv() const override { return "fp8"; }
 
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
         if (model::parse_route_flag(a, args, o.route, code)) {}
         else if (a == "--no-prompt-skip") o.no_prompt_skip = true;
         else if (a == "--spec") { o.spec = std::atoi(args.next("--spec")); o.spec_given = true; }
+        else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
         else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
         else if (a == "--kv") o.kv = args.next("--kv");
         else if (a == "--ple-io") o.ple_io = args.next("--ple-io");
@@ -107,6 +110,10 @@ public:
             basalt::log::error("basalt deepseek41", "--ple-io %s: direct (the default) or ram", o.ple_io.c_str());
             return 2;
         }
+        if (!o.kv_pool) {
+            basalt::log::error("basalt deepseek41", "--kv-pool off: DeepSeek's caches always back from each card's KV pool");
+            return 2;
+        }
         if (o.draft_experts < 0 || o.draft_experts > 128 || o.draft_experts % 32 != 0) {
             basalt::log::error("basalt deepseek41", "--draft-experts %d: 32, 64, 96 or 128, or 0 for all", o.draft_experts);
             return 2;
@@ -118,10 +125,11 @@ public:
         // the pack's drafter offers a whole block (the window policy takes the rows that pay) unless --spec caps it;
         // a token file drafts in its place
         if (!o.spec_given) {
-            o.spec = drafter ? kDsparkBlock + 1 : 0;
-            if (opened && !drafter) basalt::log::info("basalt deepseek41", "no dspark/gguf section: plain decode");
+            o.spec = drafter ? (o.suffix_draft > 0 ? kMaxT : kDsparkBlock + 1) : (o.suffix_draft > 0 ? kMaxT : 0);
+            if (opened && !drafter)
+                basalt::log::info("basalt deepseek41", "no dspark/gguf section: %s", o.spec >= 2 ? "prompt lookup" : "plain decode");
         }
-        if (o.spec >= 2 && o.spec_oracle.empty() && !drafter) {
+        if (o.spec >= 2 && o.spec_oracle.empty() && !drafter && o.suffix_draft <= 0) {
             basalt::log::warn("basalt deepseek41", "--spec %d off: the pack has no dspark/gguf section", o.spec);
             o.spec = 0;
         }
@@ -142,7 +150,7 @@ public:
     // The disk tier's records count positional cells; this model's caches keep compressed rows.
     model::TokenNames token_names() const override {
         return {{"<\xef\xbd\x9c" "end\xe2\x96\x81of\xe2\x96\x81sentence\xef\xbd\x9c>"}, "<\xef\xbd\x9cUser\xef\xbd\x9c>",
-                "<\xef\xbd\x9c" "deepseek_image\xef\xbd\x9c>", "", ""};   // its User token opens no reply
+                "<\xef\xbd\x9c" "deepseek_image\xef\xbd\x9c>", "", "", ""};   // its User token opens no reply
     }
 };
 

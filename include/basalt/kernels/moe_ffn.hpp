@@ -10,13 +10,20 @@
 #include <cstddef>
 #include <cstdint>
 
+namespace basalt::kernels {
+struct NativeExpertLayout;
+}
+
 namespace basalt::kernels::moe {
 
-/// The expert tables of one layer: `n_expert` blobs `blob` bytes apart from `base` (device).
+/// The expert tables of one layer: `n_expert` blobs `blob` bytes apart from `base` (device). `type`: the blobs' format,
+/// NVFP4 (40, as above) or MXFP8 (46: per 128 values four UE8M0 scales of 32, then 128 E4M3 codes; no tail), gate, up
+/// and down alike.
 struct Experts {
     const uint8_t* base = nullptr;
     size_t blob = 0;
     int n_expert = 0, hidden = 0, ff = 0;
+    int type = 40;
 };
 
 /// Where an expert's FP32 tail {s_gate, s_up, s_down, 0} lies in its blob, and the blob's bytes (the tail rounded up to a
@@ -27,10 +34,6 @@ size_t blob_bytes(int hidden, int ff);
 /// logits[t][r] = x_t . w_r for the `rows` rows of w (BF16 [rows][hidden]: the router's, then the shared expert's gate), x
 /// FP32 [T][hidden]; hidden 2048.  Rows of logits are `ld` floats apart.
 void router(const float* x, const uint16_t* w, int T, int hidden, int rows, float* logits, int ld, void* stream);
-
-/// x [rows][cols] rounded to INT8 (q) with a scale per 16 values (s [rows][cols / 16]), each group's values in the order the
-/// experts' code nibbles come: v0 v8 v1 v9, then the same pairs up to v7 v15.  cols a multiple of 16.
-void quantize(const float* x, int rows, int cols, int8_t* q, float* s, void* stream);
 
 /// For each of T tokens (rows of `logits`, `ld` floats apart; the router's `n_expert` outputs come first): softmax over the
 /// `n_expert` logits, the `n_used` largest (the lower expert first on a tie) as
@@ -43,12 +46,43 @@ void top_k(const float* logits, int ld, int T, int n_expert, int n_used, int32_t
 /// dst[i] and its expert exp[i].  The entries of an expert are in no fixed order.  T * n_used at most 32768.
 void group(const int32_t* idx, int T, int n_used, int n_expert, int32_t* bounds, int32_t* tok, int32_t* dst, int32_t* exp, void* stream);
 
-/// h[p][r] = silu(gate_e r . x_t) * (up_e r . x_t) for the pair p = t * n_used + k, e = idx[p], r < ff.  x_t as quantize()
-/// gave it (xq [T][hidden], xs [T][hidden / 16]).
-void gate_up(const Experts& e, const int8_t* xq, const float* xs, const int32_t* idx, int T, int n_used, float* h, void* stream);
+/// A decode window's experts on tensor cores (FP32 accumulation; kernels/cuda/expert_tile.cuh), hidden 2048 and width 512:
+/// the normed rows x [rows][hidden] (FP32), moe_plan's groups (expert_plan.hpp; blobs: each expert's address), then h
+/// [entry][ff] (at xh_pos) and y [pair][hidden] (FP32, the pair p = t * n_used + k). NVFP4 is W4A16 with f16 activations
+/// (x rounded to f16 as the kernels read it; a wide window, moe_tile.cu, first writes it to xh [rows][hidden] as f16 at
+/// xt::xh_pos) and an f16 h; MXFP8 is W8A16 with bf16 activations (x always first written to xh as bf16 at xh_pos) and
+/// a bf16 h. A pair's sums are the same at any pair count, tile shape or company.
+struct TilePlan {
+    const unsigned long long* ptr = nullptr;
+    const int32_t* start = nullptr;
+    const int32_t* n_groups = nullptr;
+    const int32_t* dst = nullptr;
+    const int32_t* tok = nullptr;
+    int pairs = 0;
+};
+void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, void* stream);
+void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, void* stream);
 
-/// y[p][c] = down_e c . h_p for every pair p (h_p rounded to INT8 as quantize() does).  h [T * n_used][ff], y [T * n_used][hidden].
-void down(const Experts& e, const float* h, const int32_t* idx, int T, int n_used, float* y, void* stream);
+
+/// The peer tier's tile products: a layer whose layout is NVFP4 or MXFP8 (gate, up and down one type, the SwiGLU as the
+/// layout names it) at a width the launcher is built for takes them in place of native_expert_grouped. The activations
+/// come as rows_xh's f16 (NVFP4) or bf16 (MXFP8) rows at xt::xh_pos; an entry's bits are those of gate_up_tile /
+/// down_tile on the same rows (expert_tile.cuh), whatever the card, the tile shape or the pairs beside it.
+bool tile_layout_ok(const NativeExpertLayout& L);
+/// Bytes of one activation row (rows_xh's) of n_embd values.
+size_t tile_row_bytes(int64_t n_embd);
+/// xh [rows][n_embd] from the FP32 rows x (null with rows 0: none), and in the same launch `n_words` 32-bit words from
+/// `src` to `dst` (the plan block of a host-planned share; null with 0: none). Every pointer may be mapped host memory.
+void rows_xh(const NativeExpertLayout& L, const float* x, int rows, uint16_t* xh, const void* src, void* dst, int n_words,
+             void* stream);
+/// gate_up_tile / down_tile for a layout `tile_layout_ok` accepts, on rows already in xh: h [entry][n_ff] then y
+/// [pair][n_embd] (FP32, at the plan's dst). `n_expert` bounds the groups; p.pairs the entries (the grid's size: a plan
+/// whose counts are read on the device may hold fewer).
+void gate_up_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* xh, uint16_t* h, void* stream);
+void down_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* h, float* y, void* stream);
+/// Runs every tile shape the layout's launches can choose once over `p` (a plan holding no group), so a kernel is loaded
+/// before the first window needs it.
+void warm_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p, uint16_t* xh, uint16_t* h, float* y, void* stream);
 
 /// resid[t][c] (BF16) = resid[t][c] + sum_k wgt[t][k] y[t * n_used + k][c] + sigmoid(sgate[t * ld]) shared[t][c], in fp32,
 /// rounded once.

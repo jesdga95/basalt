@@ -9,7 +9,7 @@ Routing counts rank the experts not in VRAM. A round swaps the most-routed ones 
 takes three windows: copy out, copy in on a side stream, then use. Counts decay after each round. On the main card every layer ranks
 together; on a peer card the main card takes its share first. Moving experts changes rounding, so a token's output depends on where the experts were when it ran. Rounds count windows and the window sizes follow the
 drafts' outcomes, never the clock, so greedy output is the same run to run for the same session history (the same requests in the same order). A
-different history, or a different `adapt-every`, places the experts differently and can change it. Requests running at the same time in `parallel`
+different history, or a different `adapt-every`, places the experts differently and can change it. Requests running at the same time in several
 slots still depend on when each arrives.
 
 ## Settings
@@ -26,4 +26,4 @@ slots still depend on when each arrives.
 
 ## Cadence
 
-A long cadence is what hurts: the first round of a fresh engine and every topic change wait for it. Small rounds can win where the card is small, since each round moves fewer experts over the link. [basalt-probe](../probe.md) tries these values on your machine, small rounds included.
+A long cadence is what hurts: the first round of a fresh engine and every topic change wait for it. Small rounds can win where the card is small, since each round moves fewer experts over the link.

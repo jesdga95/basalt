@@ -1,6 +1,7 @@
 // tests/platform/memory_test.cpp - lock_resident on 256 MiB (or what the locked-memory limit allows), the RAM floor, the
 // file cache decisions and the read-ahead hint on a mapped file view (CPU only, no GPU, no model; one temp file).
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/working_set.hpp"
 
 #include "basalt/platform/file.hpp"
 
@@ -21,6 +22,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -223,6 +225,7 @@ int drop_view_cases() {
         {"zero length", 5, 0, true},
         {"range past the end of the view", bytes - 100, 200, false},
         {"offset past the end of the view", bytes + 1, 1, false},
+        {"wrapping uint64 off + bytes overflow", UINT64_MAX - 10, 20, false},
     };
     for (const Case& c : cases) {
         volatile uint8_t sink = 0;
@@ -626,6 +629,43 @@ uint64_t lock_test_bytes(bool& reduced) {
     return half >= 16 * page ? half : 0;
 #endif
 }
+#if !defined(_WIN32)
+// A child process with the given locked-memory limits locks 64 MiB: a soft limit below a hard one that holds the
+// region is raised and the lock completes; a hard limit below the region stops it with the limit and the fix named.
+int memlock_limit_cases() {
+    int fail = 0;
+    struct Case { const char* name; uint64_t soft, hard; bool want_ok; };
+    const uint64_t MiB = 1ull << 20;
+    const Case cases[] = {{"soft 8 MiB, hard unlimited", 8 * MiB, ~0ull, true},
+                          {"soft and hard 8 MiB", 8 * MiB, 8 * MiB, false}};
+    for (const Case& c : cases) {
+        const pid_t pid = fork();
+        if (pid == 0) {
+            struct rlimit rl {};
+            rl.rlim_cur = c.soft == ~0ull ? RLIM_INFINITY : (rlim_t) c.soft;
+            rl.rlim_max = c.hard == ~0ull ? RLIM_INFINITY : (rlim_t) c.hard;
+            if (setrlimit(RLIMIT_MEMLOCK, &rl) != 0) _exit(3);   // the parent's own hard limit is below the case
+            const uint64_t bytes = 64 * MiB;
+            void* p = std::malloc(bytes);
+            std::memset(p, 1, bytes);
+            const basalt::platform::LockResult r = basalt::platform::lock_resident(p, bytes);
+            std::printf("memlock %-28s -> ok=%d locked=%llu MiB (%s)\n", c.name, (int) r.ok,
+                        (unsigned long long) (r.locked_bytes >> 20), r.note.c_str());
+            std::fflush(stdout);
+            const bool good = c.want_ok ? (r.ok && r.locked_bytes == bytes)
+                                        : (r.locked_bytes < bytes && r.note.find("ulimit -l") != std::string::npos &&
+                                           r.note.find("LimitMEMLOCK") != std::string::npos);
+            _exit(good ? 0 : 1);
+        }
+        int st = 0;
+        waitpid(pid, &st, 0);
+        const int code = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+        if (code == 3) { std::printf("memlock %-28s -> SKIPPED (this process's hard limit is lower)\n", c.name); continue; }
+        if (code != 0) { std::printf("memlock %-28s -> WRONG\n", c.name); fail = 1; }
+    }
+    return fail;
+}
+#endif
 // The transparent-hugepage hint on aligned, small, unaligned and null ranges. Whether the OS actually promotes pages
 // depends on kernel policy and is not what the seam promises, so this asserts every shape returns without faulting
 // and leaves bytes intact.
@@ -668,13 +708,306 @@ int hugepages_hint_cases() {
     free_aligned(buf);
     return fail;
 }
+// The transparent-hugepage defrag decision the huge-page requests are gated on: the mode named by a sysfs line,
+// and which of those modes put a huge-page fault on synchronous reclaim and compaction.
+int thp_defrag_cases() {
+    using namespace basalt::platform;
+    int fail = 0;
+    struct Case {
+        const char* line;
+        const char* mode;
+        bool stalls;
+    };
+    const Case cases[] = {
+        {"always defer defer+madvise [madvise] never", "madvise", true},
+        {"[always] madvise never", "always", true},
+        {"always [defer+madvise] defer madvise never", "defer+madvise", true},
+        {"always [defer] defer+madvise madvise never", "defer", false},
+        {"always defer defer+madvise madvise [never]", "never", false},
+        {"always defer defer+madvise madvise never", "", false},
+        {"", "", false},
+        {"always [defer", "", false},
+    };
+    for (const Case& c : cases) {
+        const std::string mode = thp_defrag_mode(c.line);
+        const bool stalls = thp_defrag_stalls(mode);
+        const bool ok = mode == c.mode && stalls == c.stalls;
+        std::printf("thp defrag %-44s -> mode %-14s stalls %-3s%s\n", c.line, mode.c_str(), stalls ? "yes" : "no",
+                    ok ? "" : "   <-- WRONG");
+        fail |= !ok;
+    }
+    const bool set_ok = thp_defrag_stalls("always") && thp_defrag_stalls("madvise") &&
+                        thp_defrag_stalls("defer+madvise") && !thp_defrag_stalls("defer") &&
+                        !thp_defrag_stalls("never") && !thp_defrag_stalls("sometimes");
+    std::printf("thp defrag %-44s -> %s\n", "stall set {always, madvise, defer+madvise}", set_ok ? "ok" : "   <-- WRONG");
+    fail |= !set_ok;
+    const bool def_ok = thp_default_faults_stall("always", "always") &&
+                        !thp_default_faults_stall("always", "madvise") &&
+                        !thp_default_faults_stall("madvise", "always") &&
+                        !thp_default_faults_stall("madvise", "madvise") &&
+                        !thp_default_faults_stall("always", "defer") &&
+                        !thp_default_faults_stall("never", "always");
+    std::printf("thp defrag %-44s -> %s\n", "default-fault stall (always+always only)", def_ok ? "ok" : "   <-- WRONG");
+    fail |= !def_ok;
+    return fail;
+}
+
+// Ready-hugepage buddyinfo parsing, CMA/cgroup/margin budgeting, and multi-allocation tracker for stalling defrag.
+int thp_budget_cases() {
+    using namespace basalt::platform;
+    constexpr uint64_t MiB = 1ull << 20;
+    constexpr uint64_t GiB = 1ull << 30;
+    int fail = 0;
+    auto check = [&](const char* name, bool ok) {
+        std::printf("thp budget %-48s -> %s\n", name, ok ? "ok" : "WRONG");
+        fail |= !ok;
+    };
+
+    // 1. /proc/buddyinfo parsing: 4 KiB pages (order 9 = 2 MiB, order 10 = 4 MiB); DMA and DMA32 skipped when Normal exists.
+    const char* single_node =
+        "Node 0, zone      DMA      0      0      0      0      0      0      0      0      1      5     10 \n"
+        "Node 0, zone    DMA32    100     50     20     10      5      2      1      1      1     20     30 \n"
+        "Node 0, zone   Normal    200    100     50     25     12      6      3      2      1    100    250 \n";
+    // Normal: 100*2 + 250*4 = 1200 MiB (DMA's 50 MiB and lowmem-reserved DMA32's 160 MiB excluded).
+    check("buddyinfo single-node skips DMA & DMA32", thp_ready_huge_bytes(single_node, 4096) == 1200 * MiB);
+
+    // Fragmented Normal (0 order 9+) with 2 GiB free in DMA32 -> must report 0 (DMA32 is lowmem-reserved).
+    const char* frag_normal =
+        "Node 0, zone    DMA32      0      0      0      0      0      0      0      0      0      0    512 \n"
+        "Node 0, zone   Normal  50000  20000      0      0      0      0      0      0      0      0      0 \n";
+    check("buddyinfo fragmented Normal ignores DMA32", thp_ready_huge_bytes(frag_normal, 4096) == 0);
+
+    // Small <= 4 GiB node without Normal falls back to DMA32.
+    const char* dma32_only =
+        "Node 0, zone      DMA      0      0      0      0      0      0      0      0      1      5     10 \n"
+        "Node 0, zone    DMA32    100     50     20     10      5      2      1      1      1     20     30 \n";
+    check("buddyinfo DMA32-only node uses DMA32", thp_ready_huge_bytes(dma32_only, 4096) == 160 * MiB);
+
+    // 64 KiB ARM64 pages with 512 MiB PMD huge pages (order 13 = 512 MiB): lower orders ignored, order 13 counted.
+    const char* arm64_64k = "Node 0, zone Normal 10 20 30 40 50 100 50 0 0 0 0 0 0 3\n";
+    check("buddyinfo 64 KiB pages 512 MiB PMD (order 13)",
+          thp_ready_huge_bytes(arm64_64k, 65536, 512 * MiB) == 1536 * MiB);
+
+    // Multi-node balanced: Node 0 = 4 GiB, Node 1 = 4 GiB -> 8 GiB.
+    const char* numa_bal =
+        "Node 0, zone Normal 10 0 0 0 0 0 0 0 0 0 1024\n"
+        "Node 1, zone Normal 10 0 0 0 0 0 0 0 0 0 1024\n";
+    check("buddyinfo multi-node balanced", thp_ready_huge_bytes(numa_bal, 4096) == 8 * GiB);
+
+    // Multi-node asymmetric: Node 0 fragmented (only 4 KiB free, 0 order 9+), Node 1 has 4 GiB -> 0.
+    const char* numa_asym =
+        "Node 0, zone Normal 50000 0 0 0 0 0 0 0 0 0 0\n"
+        "Node 1, zone Normal 10 0 0 0 0 0 0 0 0 0 1024\n";
+    check("buddyinfo multi-node fragmented node caps to 0", thp_ready_huge_bytes(numa_asym, 4096) == 0);
+
+    // Multi-node with empty device-only node: Node 1 has zero free pages -> ignored, Node 0 keeps 4 GiB.
+    const char* numa_empty =
+        "Node 0, zone Normal 10 0 0 0 0 0 0 0 0 0 1024\n"
+        "Node 1, zone Normal 0 0 0 0 0 0 0 0 0 0 0\n";
+    check("buddyinfo skips unpopulated node", thp_ready_huge_bytes(numa_empty, 4096) == 4 * GiB);
+
+    check("buddyinfo invalid page/huge size / empty",
+          thp_ready_huge_bytes(single_node, 0) == 0 && thp_ready_huge_bytes(single_node, 3000) == 0 &&
+              thp_ready_huge_bytes(single_node, 4 * MiB) == 0 &&
+              thp_ready_huge_bytes(single_node, 4096, 3 * MiB) == 0 && thp_ready_huge_bytes("", 4096) == 0);
+
+    // 2. thp_safe_huge_bytes policy & budget cases.
+    ThpBudgetInput base;
+    base.enabled = "madvise";
+    base.defrag = "madvise";
+    base.request = 60 * GiB;
+    base.ready_huge = 100 * GiB;
+    base.mem_free = 110 * GiB;
+    base.total_ram = 128 * GiB;   // margin = clamp(4 GiB, 256 MiB, 4 GiB) = 4 GiB
+    check("default madvise+madvise with ready pool -> full", thp_safe_huge_bytes(base) == 60 * GiB);
+
+    {
+        ThpBudgetInput in = base;
+        in.enabled = "never";
+        check("enabled=never -> 0", thp_safe_huge_bytes(in) == 0);
+    }
+    {
+        ThpBudgetInput in = base;
+        in.defrag = "defer";
+        in.ready_huge = 0;
+        check("defrag=defer -> full even with 0 ready", thp_safe_huge_bytes(in) == 60 * GiB);
+    }
+    {
+        // #1283 fragmented host: enabled=always, defrag=madvise, only 2 GiB ready (< 4 GiB margin) -> 0.
+        ThpBudgetInput in = base;
+        in.enabled = "always";
+        in.ready_huge = 2 * GiB;
+        check("fragmented #1283 host -> 0", thp_safe_huge_bytes(in) == 0);
+    }
+    {
+        // Partial ready pool: 34 GiB ready - 4 GiB margin = 30 GiB granted of 60 GiB requested.
+        ThpBudgetInput in = base;
+        in.ready_huge = 34 * GiB;
+        check("partial ready pool -> 30 of 60 GiB", thp_safe_huge_bytes(in) == 30 * GiB);
+    }
+    {
+        // CMA subtraction: 10 GiB ready - 8 GiB CmaFree - 1 GiB margin (32 GiB RAM) = 1 GiB.
+        ThpBudgetInput in = base;
+        in.total_ram = 32 * GiB;
+        in.ready_huge = 10 * GiB;
+        in.mem_free = 12 * GiB;
+        in.cma_free = 8 * GiB;
+        check("CMA free subtracted conservatively", thp_safe_huge_bytes(in) == 1 * GiB);
+    }
+    {
+        // Cgroup non-reclaim cap: host has 100 GiB ready, container only 10 GiB under memory.max -> 6 GiB.
+        ThpBudgetInput in = base;
+        in.cgroup_free = 10 * GiB;
+        check("cgroup non-reclaim cap -> 6 GiB", thp_safe_huge_bytes(in) == 6 * GiB);
+    }
+
+    // 3. ThpBudgetTracker across sequential unfaulted allocations (40 layers x 2 GiB with 30 GiB safe pool).
+    ThpBudgetTracker tr;
+    uint64_t total_granted = 0;
+    ThpBudgetInput layer = base;
+    layer.request = 2 * GiB;
+    layer.ready_huge = 34 * GiB;   // safe = 30 GiB
+    uint64_t rss = 1 * GiB, vsize = 2 * GiB;
+    for (int l = 0; l < 40; ++l) {
+        vsize += 2 * GiB;
+        total_granted += tr.reserve(layer, rss, vsize);
+    }
+    check("tracker caps 40 unfaulted 2 GiB layers to 30 GiB", total_granted == 30 * GiB && tr.outstanding == 30 * GiB);
+
+    // After LoadPlan faults 30 GiB into RSS, outstanding retires to 0 and fresh buddyinfo grants new THP.
+    rss += 30 * GiB;
+    ThpBudgetInput ple = base;
+    ple.request = 10 * GiB;
+    ple.ready_huge = 20 * GiB;     // safe = 16 GiB
+    const uint64_t ple_grant = tr.reserve(ple, rss, vsize);
+    check("tracker retires outstanding on RSS growth", ple_grant == 10 * GiB && tr.outstanding == 10 * GiB);
+
+    // Failed madvise rolls back outstanding budget cleanly.
+    tr.release(4 * GiB);
+    check("tracker release rolls back failed grant", tr.outstanding == 6 * GiB);
+
+    // Unmapping an unfaulted region shrinks vsize and retires its outstanding grant.
+    vsize -= 10 * GiB;
+    ThpBudgetInput after_unmap = ple;
+    after_unmap.request = 16 * GiB;
+    const uint64_t after_grant = tr.reserve(after_unmap, rss, vsize);
+    check("tracker retires outstanding on VSize shrink", after_grant == 16 * GiB);
+
+    return fail;
+}
+// Collapsing a region filled on base pages into huge pages: the bytes survive, ranges without a whole 2 MiB part are
+// left alone, and where the kernel collapses (MADV_COLLAPSE) the range's pages are huge afterwards.
+int collapse_cases() {
+    using namespace basalt::platform;
+    constexpr uint64_t kHuge = 2ull << 20, kBytes = 8ull << 20;
+    int fail = 0;
+    const bool null_ok = collapse_hugepages(nullptr, kBytes) == Collapse::Unavailable;
+    std::printf("collapse %-50s -> %s%s\n", "null pointer", null_ok ? "unavailable" : "WRONG", null_ok ? "" : "   <-- WRONG");
+    fail |= !null_ok;
+    std::vector<uint8_t> small(4096, 0x5a);
+    const bool small_ok = collapse_hugepages(small.data(), small.size()) == Collapse::Unavailable;
+    std::printf("collapse %-50s -> %s%s\n", "range under 2 MiB", small_ok ? "unavailable" : "WRONG", small_ok ? "" : "   <-- WRONG");
+    fail |= !small_ok;
+    auto* buf = (uint8_t*) alloc_aligned((size_t) kBytes, (size_t) kHuge);
+    if (buf == nullptr) {
+        std::printf("collapse %-50s   <-- alloc_aligned failed\n", "8 MiB aligned allocation");
+        return fail | 1;
+    }
+    for (uint64_t i = 0; i < kBytes; i += 4096) buf[i] = (uint8_t) ((i >> 12) * 29u + 7u);   // base pages: no hint was given
+    const Collapse c = collapse_hugepages(buf + 123, kBytes - 123);   // the aligned interior only
+    bool intact = true;
+    for (uint64_t i = 0; i < kBytes; i += 4096) intact &= buf[i] == (uint8_t) ((i >> 12) * 29u + 7u);
+    std::printf("collapse %-50s -> %s, bytes %s%s\n", "8 MiB filled range, unaligned start",
+                c == Collapse::Done ? "collapsed" : c == Collapse::Deferred ? "deferred" : "unavailable",
+                intact ? "intact" : "CHANGED", intact ? "" : "   <-- WRONG");
+    fail |= !intact;
+#if !defined(_WIN32)
+    if (c == Collapse::Done) {   // the kernel says it collapsed: AnonHugePages of the range's mapping is non-zero
+        std::ifstream sm("/proc/self/smaps");
+        std::string line;
+        uint64_t huge_kb = 0;
+        bool in_range = false;
+        while (std::getline(sm, line)) {
+            unsigned long long lo = 0, hi = 0;
+            if (std::sscanf(line.c_str(), "%llx-%llx ", &lo, &hi) == 2) in_range = (uintptr_t) buf >= lo && (uintptr_t) buf < hi;
+            else if (in_range && line.rfind("AnonHugePages:", 0) == 0) huge_kb = std::strtoull(line.c_str() + 14, nullptr, 10);
+        }
+        const bool huge = huge_kb >= (kBytes - 2 * kHuge) / 1024;
+        std::printf("collapse %-50s -> %llu kB huge%s\n", "AnonHugePages after a collapse", (unsigned long long) huge_kb,
+                    huge ? "" : "   <-- WRONG");
+        fail |= !huge;
+    }
+#endif
+    free_aligned(buf);
+    return fail;
+}
+
+// The working-set minimum as regions are locked and released in any order: it follows the bytes held now.
+int working_set_ledger_cases() {
+    using basalt::platform::WorkingSetLedger;
+    constexpr uint64_t MiB = uint64_t(1) << 20, GiB = uint64_t(1) << 30, slack = WorkingSetLedger::kSlack;
+    int fail = 0;
+    auto check = [&](bool ok, const char* what) {
+        if (!ok) { std::printf("working-set ledger: %s   <-- WRONG\n", what); fail = 1; }
+    };
+    const uint64_t base = 64 * MiB;
+    {   // regions held and released in a different order
+        WorkingSetLedger l(base);
+        check(l.minimum() == base && l.held() == 0, "a fresh ledger leaves the process minimum alone");
+        check(l.hold(17 * GiB) && l.minimum() == base + 17 * GiB + slack, "the first region raises the minimum with slack");
+        check(l.hold(10 * GiB) && l.minimum() == base + 27 * GiB + slack, "a second adds its own bytes, not another slack");
+        check(l.hold(4 * GiB) && l.minimum() == base + 31 * GiB + slack, "a third the same");
+        check(l.release(17 * GiB) && l.minimum() == base + 14 * GiB + slack, "the first, released last-but-not-least, gives its room back");
+        check(l.release(4 * GiB) && l.minimum() == base + 10 * GiB + slack, "the third");
+        check(l.release(10 * GiB) && l.minimum() == base && l.held() == 0, "the last restores the process's own minimum");
+    }
+    {   // a region locked and released again and again, as a parked conversation is, stays inside the band
+        WorkingSetLedger l(base);
+        l.hold(20 * GiB);
+        const uint64_t steady = l.minimum();
+        int changes = 0;
+        for (int i = 0; i < 1000; ++i) {
+            changes += l.hold(128 * MiB);
+            changes += l.release(128 * MiB);
+            check(l.minimum() == steady, "the minimum does not move for a park inside the slack");
+        }
+        check(changes == 0 && l.held() == 20 * GiB, "no change is asked for, and nothing is left held");
+        for (int i = 0; i < 1000; ++i) {   // many ranges of one park, then all of them released
+            for (int r = 0; r < 100; ++r) l.hold(2 * MiB);
+            for (int r = 0; r < 100; ++r) l.release(2 * MiB);
+        }
+        check(l.held() == 20 * GiB && l.minimum() <= base + l.held() + 2 * slack, "the minimum stays within the band over many parks");
+    }
+    {   // a park larger than the slack raises the minimum once and gives it back when released
+        WorkingSetLedger l(base);
+        l.hold(1 * GiB);
+        const uint64_t before = l.minimum();
+        check(l.hold(8 * GiB) && l.minimum() == base + 9 * GiB + slack, "a large park raises the minimum");
+        check(l.release(8 * GiB) && l.minimum() == before, "and releasing it lowers the minimum to where it was");
+    }
+    {   // over-release is clamped; a refused raise leaves the old minimum in force and is retried by the next hold
+        WorkingSetLedger l(base);
+        l.hold(1 * GiB);
+        check(l.release(5 * GiB) && l.held() == 0 && l.minimum() == base, "releasing more than is held releases what is");
+        const uint64_t prev = l.minimum();
+        l.hold(2 * GiB);
+        l.refused(prev);
+        check(l.minimum() == prev && l.held() == 2 * GiB, "a refused minimum stays at what was in force");
+        check(l.hold(1 * MiB) && l.minimum() == base + 2 * GiB + 1 * MiB + slack, "the next hold asks again");
+    }
+    std::printf("working-set ledger: %s\n", fail ? "FAILED" : "OK");
+    return fail;
+}
 }  // namespace
 
 int main() {
     int fail_keeps = file_cache_keeps_cases() | ram_reserve_cases() | read_ahead_cases() | drop_view_cases() |
-                    guard_reclaim_cases() | reclaim_due_cases() | exhausted_message_cases() | ram_level_cases() |
+                    working_set_ledger_cases() | guard_reclaim_cases() | reclaim_due_cases() | exhausted_message_cases() | ram_level_cases() |
                     admit_wait_cases() | guard_pause_cases() | stall_parse_cases() | stop_message_cases() |
-                    hugepages_hint_cases();
+#if !defined(_WIN32)
+                    memlock_limit_cases() |
+#endif
+                    hugepages_hint_cases() | thp_defrag_cases() | thp_budget_cases() | collapse_cases();
     bool reduced = false;
     const uint64_t bytes = lock_test_bytes(reduced);
     if (bytes == 0) {
@@ -692,7 +1025,6 @@ int main() {
     std::printf("lock_resident: ok=%d locked=%llu KiB of %llu KiB (%s)\n", (int) r.ok,
                 (unsigned long long) (r.locked_bytes >> 10), (unsigned long long) (bytes >> 10), r.note.c_str());
     int fail = !(r.ok && r.locked_bytes == bytes) || fail_keeps;
-    basalt::platform::unlock_resident(p, bytes);
 #if defined(_WIN32)
     // A successful lock proves nothing on its own: an elevated token locks the region with a soft minimum too. The
     // flag readback is what shows the quota call set the minimum as hard, and only a hard minimum keeps the locked
@@ -704,6 +1036,17 @@ int main() {
     std::printf("working set: min=%llu KiB max=%llu KiB hard-min=%d%s\n", (unsigned long long) (ws_min >> 10),
                 (unsigned long long) (ws_max >> 10), (int) hard_min, hard_min ? "" : "   <-- WRONG");
     fail |= r.ok && !hard_min;
+#endif
+    basalt::platform::unlock_resident(p, bytes);
+#if defined(_WIN32)
+    // Released, the process's own minimum is back: the locked bytes took their room with them.
+    SIZE_T back_min = 0, back_max = 0;
+    DWORD back_flags = 0;
+    const bool restored = GetProcessWorkingSetSizeEx(GetCurrentProcess(), &back_min, &back_max, &back_flags) &&
+                          back_min < ws_min && !(back_flags & QUOTA_LIMITS_HARDWS_MIN_ENABLE);
+    std::printf("working set after unlock: min=%llu KiB%s\n", (unsigned long long) (back_min >> 10),
+                restored ? "" : "   <-- WRONG");
+    fail |= !restored;
 #endif
     // With a progress callback the lock runs in chunks: the counts only rise and the last one is the whole region.
     std::vector<uint64_t> seen;
@@ -717,5 +1060,10 @@ int main() {
     basalt::platform::unlock_resident(p, bytes);
     std::free(p);
     std::printf("platform_memory_test: %s\n", fail ? "FAILED" : "OK");
+    // Watchdog rapid start/stop/restart cycling must join cleanly without racing or leaking threads.
+    for (int i = 0; i < 5; ++i) {
+        basalt::platform::start_memory_watchdog(1);
+        basalt::platform::stop_memory_watchdog();
+    }
     return fail;
 }

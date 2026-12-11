@@ -20,6 +20,20 @@ Download it from [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt)
 [model file](../model-file/hy4-flash.md#hy4-flash-nvfp4-pack). A test pack from AngelSlim's Q4_K_M GGUF converts too
 ([model file](../model-file/hy4-flash.md#hy4-flash-test-pack)).
 
+### Community hybrid packs
+
+Three deterministic, uncalibrated hybrid packs built directly from Tencent's BF16 checkpoint keep the 25 most sensitive MoE
+layers (`L01..08`, `L17..33`) at higher precision than the 16 less sensitive layers (`L09..16`, `L34..41`). All three keep the
+same Q8_0 dense weights, E4M3 Engram table (59.0 GiB in the file, not in loaded RAM), BF16 head, vision projector and DFly2
+drafter. Precision figures: [precision](../precision/hy4-flash.md#hybrid-k-quant-packs).
+
+| Pack | Sensitive 25L / Other 16L | Disk | RAM loaded (+ ~7.2 GiB GPU) | System RAM |
+|---|---|---:|---:|---|
+| [25L-Q6_K / 16L-NVFP4](https://huggingface.co/florian862-art/Hy4-flash-Hybrid-Q6_K-NVFP4-Basalt) | Q6_K / NVFP4 | 169.6 GiB | 100.0 GiB (107.2 tot.) | 192 GB (128 GB tight) |
+| [25L-Q5_K / 16L-Q4_K-Q5_K](https://huggingface.co/florian862-art/Hy4-flash-Hybrid-Q5_K-Q4_K-Basalt) | Q5_K / Q4_K gate+up, Q5_K down | 159.7 GiB | 91.0 GiB (98.2 tot.) | 128 to 192 GB |
+| Official [Hy4-flash-NVFP4](https://huggingface.co/jesdga/Hy4-flash-Basalt) | NVFP4 / NVFP4 | 147.8 GiB | 77.8 GiB (85.4 tot.) | 128 GB (96 GB tight) |
+| [25L-Q4_K / 16L-Q3_K](https://huggingface.co/florian862-art/Hy4-flash-Hybrid-Q4_K-Q3_K-Basalt) | Q4_K / Q3_K | 139.7 GiB | 71.0 GiB (78.2 tot.) | 96 GB (64 GB with SSD spill or 2-GPU `--peer-exclusive`) |
+
 ## Architecture
 
 The `hy4flash` architecture (code in `src/models/hy4flash`): 42 layers over four identity hyper-connection streams.
@@ -42,6 +56,10 @@ The `hy4flash` architecture (code in `src/models/hy4flash`): 42 layers over four
   experts by the shipped routing profile `data/profiles/hy4flash-42x512.prof`, so the first request after a start finds the
   most routed ones resident. The early layers route more widely and get more of the main card's copies (layers 0 to 3 about
   1.4 times the mean, the quietest 0.73), the same total.
+- **Experts beyond RAM:** when RAM cannot take every expert (the start warns `N experts on SSD`), the least routed stay in the
+  pack. Decode reads the ones a token routes to into the RAM tier and the CPU computes them there; a prompt chunk reads its
+  file experts through two pinned buffers of 16 blobs straight to the card, one buffer filling while the other's copies run.
+  A long prompt rereads them every chunk, so it reads slower than with every expert in RAM.
 - **Copies give way by use:** an expert that earns a main card slot takes the one whose expert was looked up least lately (every
   lookup counts, up to 15; the counts halve every 256 tokens and start again with each prompt), the one used longest ago among
   equals. An expert that recurs every few tokens keeps its copy through runs of experts that come once, and the experts of an
@@ -51,9 +69,10 @@ The `hy4flash` architecture (code in `src/models/hy4flash`): 42 layers over four
 - **Waits:** while a decode layer's expert sum waits for the CPU's and a peer's rows, the main card's memory is idle
   once its own experts are done. It then reads the next layer's attention gate and output products (the head after the last
   layer) into its L2, up to 56 MB, and stops when the rows are in; those products then read L2 instead of memory.
-- **Engram table:** read by row from the pack by default (`--ple-io direct`), so it takes no RAM of its own; `--ple-io ram` maps
-  the table at start (reserving its RAM before the expert tier is sized) and locks it in RAM once the experts load (or touches it
-  into the OS page cache when locking is refused).
+- **Engram table:** read by row from the pack by default (`--ple-io direct`), so it takes no RAM of its own; `--ple-io ram`
+  reserves its RAM before the expert tier is sized, then stages the table sequentially into 2 MiB-aligned anonymous memory
+  (hugetlb / transparent huge pages via `MADV_HUGEPAGE`, reading unbuffered where supported) and locks it in RAM once the
+  experts load, falling back to a read-only file mapping if anonymous allocation fails.
 - **Context:** `--max-context` from 1,024 up to 1,048,576, default 8,192. The 12 sparse layers keep a row of every position;
   the window layers' rings do not grow.
 - **Cache precision:** `--kv fp16` (default) keeps the rows in fp16; `--kv fp8` stores vLLM's 656-byte FP8 row
@@ -64,27 +83,34 @@ The `hy4flash` architecture (code in `src/models/hy4flash`): 42 layers over four
   | `--kv fp16` | 14.6 KB | 1.8 GiB | 3.6 GiB | 14.3 GiB |
   | `--kv fp8` | 8.6 KB | 1.1 GiB | 2.1 GiB | 8.4 GiB |
 
-- **Elastic caches:** as Flash-Next's. With `--max-context` above 32,768 a session backs its first 32,768 positions at start;
-  the start is refused only when those need more than half the memory the weights leave. A prompt or a generation that needs
-  more positions takes them from the expert tier (its spare slots first, then the slots it lends), and a later prompt that needs
-  fewer gives them back. A prompt whose positions would leave the tier below a prompt chunk's needs is refused with an error and
-  the engine serves the next request. The start line `elastic KV: ...` and `/v1/status` (`context.elastic_kv_ceiling`) give the
-  positions that fit.
+- **KV pool:** every conversation backs its caches, and its slot's rings and logits, from each card's KV pool as it grows
+  ([continuous batching](../architecture/continuous.md)). The pool holds one conversation of the whole `--max-context`; the
+  expert tier gives its copies way to the caches as they grow and takes the room back once idle conversations leave VRAM. A
+  prompt whose positions the pool cannot back is refused.
 - **VRAM:** `--vram-reserve-mib` and `POST /v1/vram` set what stays free, as for DeepSeek.
 
 ## Cards
 
 `gpu` names the cards and `gpu-mode` what they do ([GPUs](../configuration/gpus.md)): `"gpu": "all", "gpu-mode": "peer"` on a
-machine with several. The model runs `peer` only, on up to four cards (the main card and three peers); `split` and `tensor` are
+machine with several. The model runs `peer` on up to four cards (the main card and three peers) and `split` on two; `tensor` is
 refused with the modes it runs.
 
 - **Peer:** the shared expert tier as DeepSeek's: each peer holds the experts of one block of layers, sized to its free memory (or by
   `gpu-share`), computes them in every decode window and takes its share of each prompt chunk. A peer that would hold nothing is
-  refused; an sm_89 peer is refused too.
+  refused. An sm_89 peer is taken in a `-DPEER_ADA=ON` build ([older peer card](../configuration/gpus.md#an-older-peer-card)). Best for
+  asymmetric pairs (such as a 32 GB main card paired with a 16 GB peer) or three to four cards.
+- **Split:** a two-card layer split: the first card runs embeddings, vision, and layers `0..cut-1`, the second runs layers `cut..41`
+  with the output head, sampling, and the DFly2 drafter; each card runs its own expert tier over one shared CPU expert pool and
+  its own KV pool, and the slots work across both cards. The automatic cut weights each routed layer by its share of both cards' leftover
+  expert VRAM so both cards balance expert hit rates; a cut past layer 25 is refused while drafting (the drafter reads target layers
+  25..41 on the second card). Best for two symmetric smaller Blackwell cards (such as two 16 GB cards), where splitting dense weights,
+  caches, and expert slots raises per-layer VRAM residency over `peer`; on a single 32 GB card or strongly asymmetric dual-GPU setups,
+  single-GPU or `peer` remains faster.
 
 ## Long prompts
 
-- Chunks are up to 16,384 tokens, halved to fit memory. Inside a chunk the attention runs in steps of 2,048 rows.
+- Chunks are up to 16,384 tokens, halved to fit memory. Inside a chunk the attention runs in steps of 2,048 rows; the window
+  layers' rings and the indexer's rows of the last positions take a step's rows 256 at a time, so a slot's rings stay small.
 - A prompt of 1,024 tokens or more borrows only the tier slots its buffers and the expert ring need; the ring copies the next
   layer's experts to the card while a layer computes. The slots it leaves keep their experts, and the next turn finds them. A
   shorter prompt keeps the card's slots and puts its buffers beside them; the CPU takes RAM experts of 8 rows or fewer.
@@ -115,9 +141,13 @@ basalt hy4flash: drafter: 5 layers reading target layers 25..41, 0.66 GiB on the
 
 ## Parallel slots
 
-`--parallel N` starts N sessions, each with its own caches, rings and drafter context, over the one expert tier and one forward
-scratch. The busy slots decode together, one pass of up to 8 rows ([batched decoding](../architecture/batching.md)); a request alone in
-its slot gives the tokens it gives with `--parallel 1`. Speed with several slots is not measured.
+Slots come from the KV pool: one request runs at a time unless `--max-running N` (the server's `max-running`) asks for up to 64
+([continuous batching](../architecture/continuous.md)). An idle slot holds
+nothing: its rings, logits and drafter are made with its first position and go with its last. The busy slots decode together
+in batch windows of 8 rows a slot up to 64 (sized for N at start), the experts of a window asked of the tier once for all its rows, so an expert's weights are
+read once for every row that routed to it. A prompt reads alone, the other slots waiting between its chunks (its chunks lend
+the expert tier and the CPU pool). With experts in RAM a row's expert can run on the card in a batch and on the CPU alone, so
+a request's tokens are not guaranteed the same alone and batched (as DeepSeek's).
 
 ## Images
 
@@ -150,7 +180,7 @@ different tier size can change the text ([precision](../precision/hy4-flash.md#e
 ## Limits
 
 - No video.
-- No split: further cards are peers that hold experts.
+- `split` takes two cards; three or four cards use `peer`.
 - After a very long prompt the main card holds fewer expert slots, as the caches took their room: 75 of 129 per layer after
   1,015,207 tokens with `--kv fp8`, against 114 to 122 after 253,410. Decode then computes more experts on the CPU.
 

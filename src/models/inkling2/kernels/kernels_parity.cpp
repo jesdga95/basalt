@@ -59,9 +59,13 @@ std::vector<float> fixed_values(size_t n, float scale, uint32_t state) {
     }
     return v;
 }
+// Exact bytes, no slack: a read past the end of a tensor runs into the guard band that
+// `compute-sanitizer --tool memcheck --padding 65536` puts after every allocation, and faults there. The slack
+// this used to add was as wide as one `uint4` load, so it hid exactly the 16-byte over-reads the guard band is
+// there to catch.
 template <class T> T* dev(const std::vector<T>& h) {
     T* p = nullptr;
-    cudaMalloc(&p, h.size() * sizeof(T) + 16);
+    cudaMalloc(&p, h.size() * sizeof(T));
     basalt::core::device_copy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
     return p;
 }
@@ -73,14 +77,14 @@ template <class T> std::vector<T> host(const T* d, size_t n) {
 // Device memory of `n` bytes filled with 0xa5: what a kernel leaves unwritten shows.
 uint8_t* poisoned(size_t n) {
     uint8_t* p = nullptr;
-    cudaMalloc(&p, n + 16);
-    cudaMemset(p, 0xa5, n + 16);
+    cudaMalloc(&p, n);
+    cudaMemset(p, 0xa5, n);
     return p;
 }
 template <class T> T* zeros(size_t n) {
     T* p = nullptr;
-    cudaMalloc(&p, n * sizeof(T) + 16);
-    cudaMemset(p, 0, n * sizeof(T) + 16);
+    cudaMalloc(&p, n * sizeof(T));
+    cudaMemset(p, 0, n * sizeof(T));
     return p;
 }
 

@@ -8,8 +8,9 @@
 // pool thread launches them on the peer right after publishing the primary's plan, the CPU computes the rest at
 // the same time, and the peer's rows are written into the same mapped rows before the pool returns.
 //
-// The peer computes with the SAME kernels as the primary's hit path (q8_1 activations + native_expert_grouped),
-// from the same activation values, so an expert gives bit-identical rows on either card.
+// The peer computes with the SAME kernels as the primary's hit path, from the same activation values, so an expert gives
+// bit-identical rows on either card: a layer of NVFP4 or MXFP8 experts at a width moe::tile_layout_ok names runs the
+// tensor-core tiles on 16-bit activations (moe_ffn.hpp), any other layer q8_1 activations + native_expert_grouped.
 //
 // The tier follows the conversation like the primary's: `adapt` swaps the most-routed experts that neither card
 // holds into the peer's least-used slots (per layer, so a slot keeps its layer's blob size).
@@ -92,10 +93,14 @@ public:
     bool open_scratch(int n, uint64_t bytes, std::string& err);
     /// Scratch slots still free for the armed share (all of them again once the next one is armed).
     int scratch_free() const { return (int) scratch_.size() - scratch_used_; }
+    /// Wait for the previous share before submitting peer copies.
+    bool prepare_for_copy_pump(std::string& err);
     /// Whether a share is armed and not raised yet.
     bool armed() const { return armed_; }
     /// Whether the armed share holds `expert` in a scratch slot (fetch).
     bool fetched(int64_t expert) const;
+    /// Non-blocking check whether the armed share's peer PCIe fetch copies are still in flight.
+    bool fetch_busy() const;
     /// Copies `bytes` at `src` (pinned host memory) into a free scratch slot for `expert`, over this card's own link on a
     /// stream of its own; the slot, or null when none is free.  The armed share's next `raise` plans the expert's entries
     /// where kind is 3, and `run_fetched` queues them behind the copies.
@@ -111,6 +116,9 @@ public:
     static uint64_t device_overhead_bytes(int64_t n_embd, int64_t n_ff);
     /// The least scratch a tier opens with, for a model whose experts need more than the native kernels (before any open).
     static void set_min_scratch(size_t bytes);
+    /// The most entries (rows x routed experts) a launch takes, for a model whose wide windows use the tier (before any open); never less than the default.
+    static void set_capacity(int64_t entries);
+    static int64_t capacity();
     bool valid() const { return device_ >= 0; }
     int device() const { return device_; }
 
@@ -195,6 +203,23 @@ public:
     int64_t entries() const { return entries_; }      ///< routed entries the peer computed
     int64_t experts() const { return experts_; }      ///< distinct (layer, expert) the peer computed
     int64_t swaps() const { return swaps_; }
+    struct RefillSkips {
+        uint64_t no_source_mapping = 0;
+        uint64_t source_in_flight = 0;
+        uint64_t destination_mapped = 0;
+        uint64_t missing_host_copy = 0;
+        uint64_t destination_in_flight = 0;
+    };
+    struct SlotStats {
+        size_t allocated = 0;
+        size_t mapped = 0;
+        size_t in_flight = 0;   ///< includes evictions whose source is still mapped
+        size_t loaned = 0;      ///< until the borrowed slots have been refilled and remapped
+        int64_t unaccounted = 0;
+        RefillSkips skipped_refills;
+    };
+    /// Read on the tier's owning thread, outside the decode loop.
+    SlotStats slot_stats() const;
     double ms_wait = 0;                               ///< host time spent in finish() waiting for the peer
 
 private:
@@ -203,6 +228,8 @@ private:
     ExpertCache cache_;
     ExpertSource* src_ = nullptr;
     std::vector<int32_t> res_;                        ///< [n_layers * n_expert] -> peer slot or -1
+    size_t loaned_ = 0;
+    RefillSkips refill_skips_;
     std::vector<std::pair<int32_t, int32_t>> pending_;   ///< (residency index, slot) once the copies land
     FileExpertSource* fsrc_ = nullptr;                ///< set with --peer-exclusive
     std::vector<std::pair<int32_t, int32_t>> asleep_; ///< (residency index, slot) that `sleep` took out
@@ -223,7 +250,7 @@ private:
     float* h_x_ = nullptr;   float* d_x_ = nullptr;   // n_tok x n_embd
     float* h_out_ = nullptr; float* d_out_ = nullptr; // compact rows
     void* h_meta_ = nullptr; void* d_meta_ = nullptr; // groups: ptr | start | dst | tok | count
-    uint8_t* d_q8_ = nullptr;
+    uint8_t* d_q8_ = nullptr;                         ///< activation rows: q8_1 blocks, or the tiles' f16 / bf16 rows
     void* d_scratch_ = nullptr;
     std::vector<int32_t> row_of_;                     ///< compact row -> original entry
     int64_t launched_rows_ = 0;

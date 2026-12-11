@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -28,7 +29,7 @@ from serve.config import (  # noqa: E402
     engine_flags_of,
     load_config_file,
     model_settings,
-    parallel_count,
+    running_count,
     parse_settings,
     sampling_defaults_from_config,
     sampling_items,
@@ -44,6 +45,7 @@ from serve.security import exposed_without_key  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TMP = tempfile.TemporaryDirectory()
+posix_only = unittest.skipUnless(os.name == "posix", "POSIX paths and symlinks")
 
 
 def write(text: str, name: str | None = None) -> str:
@@ -90,6 +92,23 @@ def engine_parser_flags() -> dict:
 
 
 class ConfigFile(unittest.TestCase):
+    def test_line_comments_in_the_config(self):
+        alias = 'https://example.test/a"//b\\'
+        entry = json.dumps({"model": "m.basalt", "alias": alias})
+        path = write('// whole line\n{"models": [\n  ' + entry + ' // "unfinished\n]} // end')
+        (a, _, _, _), = model_settings(build_parser(), ["--config", path])
+        self.assertEqual(a.alias, alias)
+
+    def test_error_positions_after_comments(self):
+        prefix, comment = '{"models": [', '// models'
+        for invalid in ('@]}', '{"model":"unterminated // value', '{"model":"m"},]}', '/* model */]}'):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(json.JSONDecodeError) as expected:
+                    json.loads(prefix + " " * len(comment) + "\n" + invalid)
+                with self.assertRaises(ValueError) as actual:
+                    load_config_file(write(prefix + comment + "\n" + invalid), build_parser())
+                self.assertEqual(str(actual.exception), f"not valid JSON: {expected.exception}")
+
     def test_blocks(self):
         cfg = load_config_file(conf({"version": 2, "server": {"port": 9000, "lazy": False, "allowed-host": ["a", "b"]},
                                      "engine": {"--kv": "int8", "resident-experts": True, "vision": 2},
@@ -104,22 +123,34 @@ class ConfigFile(unittest.TestCase):
     def test_paths_are_relative_to_the_file(self):
         p = conf({"server": {"tokenizer": "tok"}, "models": [{"model": "m/x.basalt"}]})
         cfg = load_config_file(p, build_parser())
-        here = Path(p).resolve().parent
+        here = Path(os.path.abspath(p)).parent
         self.assertEqual(cfg.server_argv, ["--tokenizer", str(here / "tok")])
         self.assertEqual(cfg.models[0].argv, ["--model", str(here / "m" / "x.basalt")])
         self.assertEqual(cfg.models[0].path, str(here / "m" / "x.basalt"))
 
+    @posix_only
+    def test_paths_are_relative_to_the_name_not_a_symlink_target(self):
+        # a config reached through a symlink (a Hugging Face cache snapshot, say): its relative paths resolve beside
+        # the name, where its files are, not beside the symlink's target
+        real, named = Path(TMP.name) / "real-link", Path(TMP.name) / "named-link"
+        real.mkdir(exist_ok=True)
+        named.mkdir(exist_ok=True)
+        (real / "config.json").write_text(json.dumps({"version": 2, "models": [{"model": "m.basalt"}]}))
+        (named / "config.json").symlink_to(real / "config.json")
+        cfg = load_config_file(str(named / "config.json"), build_parser())
+        self.assertEqual(cfg.models[0].path, str(named / "m.basalt"))
+
     def test_the_exact_shape(self):
         p = conf({"engine": {"conversation-cache-disk-mib": 32768, "idle-sleep": 300, "pool-workers": 8, "vram-reserve-mib": 500},
                   "models": [{"alias": "Qwen 3.8 FN", "gpu": "all", "gpu-mode": "peer", "kv": "int8", "max-context": 262144,
-                              "model": "a.basalt", "parallel": 4, "vision": "dynamic"},
+                              "model": "a.basalt", "max-running": 4, "vision": "dynamic"},
                              {"alias": "DeepSeek V4.1 Flash", "gpu": [0, 1], "gpu-mode": "peer", "gpu-share": [3, 1], "max-context": 1048576,
                               "model": "b.basalt", "vision": "dynamic"}],
                   "server": {"host": "0.0.0.0", "port": 8080}})
         (qwen, _, qfile, _), (ds, _, dfile, _) = model_settings(build_parser(), ["--config", p])
-        self.assertEqual((qwen.alias, qwen.parallel, qwen.gpu, qwen.gpu_mode, qwen.gpu_share, qwen.vision, qwen.idle_sleep, qwen.host, qwen.port),
+        self.assertEqual((qwen.alias, qwen.max_running, qwen.gpu, qwen.gpu_mode, qwen.gpu_share, qwen.vision, qwen.idle_sleep, qwen.host, qwen.port),
                          ("Qwen 3.8 FN", 4, "all", "peer", None, "dynamic", 300, "0.0.0.0", 8080))
-        self.assertEqual((ds.alias, ds.parallel, ds.gpu, ds.gpu_mode, ds.gpu_share, ds.vision, ds.idle_sleep, ds.host, ds.port),
+        self.assertEqual((ds.alias, ds.max_running, ds.gpu, ds.gpu_mode, ds.gpu_share, ds.vision, ds.idle_sleep, ds.host, ds.port),
                          ("DeepSeek V4.1 Flash", None, "0,1", "peer", "3,1", "dynamic", 300, "0.0.0.0", 8080))
         for words in (qfile, dfile):
             self.assertEqual(flag_value(words, "--pool-workers"), "8")
@@ -127,7 +158,7 @@ class ConfigFile(unittest.TestCase):
             self.assertEqual(flag_value(words, "--conversation-cache-disk-mib"), "32768")
         self.assertEqual(flag_value(qfile, "--kv"), "int8")
         self.assertIsNone(flag_value(dfile, "--kv"))
-        self.assertEqual(flag_value(qfile, "--batch"), "4")
+        self.assertEqual(flag_value(qfile, "--max-running"), "4")
         self.assertEqual(flag_value(qfile, "--max-context"), "262144")     # every slot reaches the whole context
         self.assertEqual(flag_value(dfile, "--max-context"), "1048576")
 
@@ -141,8 +172,8 @@ class ConfigFile(unittest.TestCase):
                 "route-tail-skip": 7,
             },
             "models": [
-                {"model": "a.basalt", "parallel": 2, "max-context": 8192},
-                {"model": "b.basalt", "parallel": 2, "max-context": 8192,
+                {"model": "a.basalt", "max-running": 2, "max-context": 8192},
+                {"model": "b.basalt", "max-running": 2, "max-context": 8192,
                  "fit-max-tokens": False, "grammar": False,
                  "resident-experts": False, "route-tail-skip": False},
             ],
@@ -175,7 +206,7 @@ class ConfigFile(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             load_config_file(p, ap)
         words = str(cm.exception).split("upgrade: ", 1)[1].split()       # a command that runs as printed
-        self.assertEqual((words[0], words[2], words[3]), ("python3", str(Path(p).resolve()), "-o"))
+        self.assertEqual((words[0], words[2], words[3]), ("python3", str(Path(os.path.abspath(p))), "-o"))
         self.assertTrue(Path(words[1]).is_file())
         self.assertTrue(words[4].endswith(".v2.json"))
         with self.assertRaisesRegex(ValueError, "this is a v3 config; this Basalt reads v2"):
@@ -207,7 +238,7 @@ class ConfigFile(unittest.TestCase):
                 model_settings(build_parser(), ["--config", p, *extra])
 
     def test_the_command_line_applies_to_every_model(self):
-        p = conf({"models": [{"model": "a.basalt", "parallel": 2, "max-context": 8192}, {"model": "b.basalt"}]})
+        p = conf({"models": [{"model": "a.basalt", "max-running": 2, "max-context": 8192}, {"model": "b.basalt"}]})
         (a, _, afile, acli), (b, _, _, bcli) = model_settings(build_parser(), ["--config", p, "--vision", "cpu", "--kv", "int8"])
         self.assertEqual((a.vision, b.vision), ("cpu", "cpu"))
         self.assertEqual(acli, ["--kv", "int8"])
@@ -225,12 +256,12 @@ class ConfigFile(unittest.TestCase):
                          ({"models": [{"model": 3}]}, 'models\\[0\\]: "model" names'),
                          ({"models": [entry, {"model": "b", "port": 1}]}, "models\\[1\\].port: a server option"),
                          ({"models": [{"model": "b", "vision": True}]}, "vision: use one of"),
-                         ({"models": [{"model": "b", "parallel": [1]}]}, "one value"),
+                         ({"models": [{"model": "b", "max-running": [1]}]}, "one value"),
                          ({"models": [{"model": "b", "fit-max-tokens": 1}]}, "true or false"),
                          ({"models": [entry], "server": {"nope": 1}}, "not a server option"),
                          ({"models": [entry], "server": {"spec": 7}}, "not a server option \\(engine flags go under"),
                          ({"models": [entry], "server": {"engine-bin": "/x/basalt"}}, "engine-bin is set by basalt serve"),
-                         ({"models": [entry], "server": {"parallel": 2}}, "a model setting"),
+                         ({"models": [entry], "server": {"max-running": 2}}, "a model setting"),
                          ({"models": [entry], "server": {"model": "m"}}, "a model setting"),
                          ({"models": [entry], "server": {"port": [1]}}, "one value"),
                          ({"models": [entry], "server": {"config": "x"}}, "not a server option"),
@@ -467,69 +498,62 @@ class ThinkingBudget(unittest.TestCase):
 
 
 class SlotContext(unittest.TestCase):
-    """Every --parallel slot reaches the whole --max-context."""
+    """Every slot reaches the whole --max-context."""
 
     def context(self, cli, cfg=None):
         _, _, file_words, cli_words = parse(cli, cfg)
         return flag_value(file_words + cli_words, "--max-context")
 
     def test_every_slot_reaches_the_whole_context(self):
-        self.assertEqual(self.context(["--parallel", "4", "--max-context", "262144"]), "262144")
+        self.assertEqual(self.context(["--max-running", "4", "--max-context", "262144"]), "262144")
         self.assertEqual(self.context(["--max-context", "262144"]), "262144")
-        self.assertEqual(self.context(["--parallel", "4"], {"engine": {"max-context": 8192}}), "8192")
-        self.assertIsNone(self.context(["--parallel", "4"]))                    # the engine's own default
+        self.assertEqual(self.context(["--max-running", "4"], {"engine": {"max-context": 8192}}), "8192")
+        self.assertIsNone(self.context(["--max-running", "4"]))                    # the engine's own default
 
-    def test_parallel_takes_up_to_64(self):
-        a, *_ = parse(["--parallel", "64", "--max-context", "262144"])
-        self.assertEqual(a.parallel, 64)
+    def test_max_running_takes_up_to_64(self):
+        a, *_ = parse(["--max-running", "64", "--max-context", "262144"])
+        self.assertEqual(a.max_running, 64)
         for bad in ("0", "65"):
             with self.subTest(value=bad), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                parse(["--parallel", bad])
+                parse(["--max-running", bad])
 
     def test_the_slot_line_shows_each_slots_reach(self):
         from serve.config import slots_text
         self.assertEqual(slots_text(8, 262144, True), "slots 8 \u00d7 up to 262144 ctx")
 
-    def test_parallel_conflicts_with_batch_and_slots(self):
-        for flag in ("--batch", "--slots"):
-            with self.assertRaisesRegex(ValueError, f"parallel and engine {flag} both set"):
-                parse(["--parallel", "2", flag, "3"])
-            with self.assertRaisesRegex(ValueError, f"parallel and engine {flag} both set"):
-                parse(["--parallel", "2"], {"engine": {flag: 3}})
-        _, _, file_words, cli_words = parse(["--parallel", "2"])
-        self.assertEqual(flag_value(cli_words, "--batch"), "2")
+    def test_parallel_is_not_a_setting(self):
+        """Not a server option: an engine word, which the engine refuses."""
+        (_, _, file_words, _), = model_settings(build_parser(), ["--config", conf({"models": [{"model": "a.basalt", "parallel": 2}]})])
+        with self.assertRaisesRegex(ValueError, "--parallel is not an engine flag"):
+            check_engine_flags(file_words, {"--max-running", "--max-context"}, "config")
 
     def test_engine_line_shows_the_context_as_given(self):
         ap = build_parser()
-        _, _, file_words, cli_words = parse_settings(ap, ["--parallel", "4", "--max-context", "65536"])
+        _, _, file_words, cli_words = parse_settings(ap, ["--max-running", "4", "--max-context", "65536"])
         self.assertIn("ctx=65536", start_items(file_words, cli_words))
 
     def test_slot_full_context_is_gone(self):
         """No longer a server option: an engine word, which the engine refuses."""
-        _, _, file_words, cli_words = parse(["--parallel", "4", "--slot-full-context"])
+        _, _, file_words, cli_words = parse(["--max-running", "4", "--slot-full-context"])
         self.assertIn("--slot-full-context", cli_words)
         with self.assertRaisesRegex(ValueError, "--slot-full-context is not an engine flag"):
-            check_engine_flags(cli_words, {"--batch", "--max-context"}, "command line")
+            check_engine_flags(cli_words, {"--max-running", "--max-context"}, "command line")
         (_, _, file_words, _), = model_settings(build_parser(), ["--config", conf({"models": [{"model": "a.basalt", "slot-full-context": True}]})])
         self.assertIn("--slot-full-context", file_words)
 
     def test_kv_pool_setting(self):
         """On by default (no engine word); --no-kv-pool or "kv-pool": false asks the engine for --kv-pool off, and the
-        context stays per slot as given; off with one slot is refused."""
-        _, _, file_words, cli_words = parse(["--parallel", "4", "--max-context", "65536"])
+        context stays per slot as given; the engine refuses it with one slot."""
+        _, _, file_words, cli_words = parse(["--max-running", "4", "--max-context", "65536"])
         self.assertNotIn("--kv-pool", file_words + cli_words)
-        a, _, file_words, cli_words = parse(["--parallel", "4", "--max-context", "65536", "--no-kv-pool"])
+        a, _, file_words, cli_words = parse(["--max-running", "4", "--max-context", "65536", "--no-kv-pool"])
         self.assertFalse(a.kv_pool)
         self.assertEqual(flag_value(cli_words, "--kv-pool"), "off")
+        self.assertEqual(flag_value(cli_words, "--max-running"), "4")
         self.assertEqual(flag_value(cli_words, "--max-context"), "65536")
-        (a, _, file_words, _), = model_settings(build_parser(), ["--config", conf({"models": [{"model": "a.basalt", "parallel": 2, "kv-pool": False}]})])
+        (a, _, file_words, _), = model_settings(build_parser(), ["--config", conf({"models": [{"model": "a.basalt", "max-running": 2, "kv-pool": False}]})])
         self.assertFalse(a.kv_pool)
         self.assertEqual(flag_value(file_words, "--kv-pool"), "off")
-        # one slot: refused (its pool already backs only what the conversation reaches)
-        with self.assertRaisesRegex(ValueError, "kv-pool off takes parallel 2 or more"):
-            parse(["--max-context", "65536", "--no-kv-pool"])
-        with self.assertRaisesRegex(ValueError, "kv-pool off takes parallel 2 or more"):
-            model_settings(build_parser(), ["--config", conf({"models": [{"model": "a.basalt", "kv-pool": False}]})])
         from serve.config import slots_text
         self.assertEqual(slots_text(4, 65536, True), "slots 4 \u00d7 up to 65536 ctx")
         self.assertEqual(slots_text(4, 65536, False), "slots 4 \u00d7 65536 ctx")
@@ -561,7 +585,7 @@ class EveryOption(unittest.TestCase):
             return True
         if act.choices:
             return [c for c in act.choices][-1]
-        if act.type is int or act.type is parallel_count or act.type is budget_count:
+        if act.type is int or act.type is running_count or act.type is budget_count:
             return 7
         if act.dest == "answer_room":
             return 7
@@ -580,7 +604,7 @@ class EveryOption(unittest.TestCase):
     def test_every_server_option_by_both_paths(self):
         ap = build_parser()
         for name, act in server_options(ap).items():
-            # grammar and kv-pool are on by default: their no- forms differ (test_grammar, test_kv_pool_setting); --no-kv-pool also needs parallel 2 or more
+            # grammar and kv-pool are on by default: their no- forms differ (test_grammar, test_kv_pool_setting)
             if name in ("api-key", "api-key-file", "engine-bin", "grammar", "kv-pool", "no-kv-pool"):
                 continue
             v = "localhost" if name == "host" else self.sample(act)
@@ -602,8 +626,8 @@ class EveryOption(unittest.TestCase):
         # A parse that came back empty or cut short would make the loop below vacuous.
         self.assertIn("--help", flags)
         self.assertTrue(any(f[2:] not in server for f in flags), "no engine-only flags parsed")
-        engine_bin = write("\0".join(flags) + "\0", "fake-engine")
-        known = engine_flags_of(engine_bin)
+        with mock.patch("serve.config.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "\n".join(flags) + "\n", "")):
+            known = engine_flags_of("/e/basalt")
         self.assertEqual(known, set(flags))
         for flag, takes_value in flags.items():
             if flag == "--help":                           # the server answers its own help
@@ -731,6 +755,17 @@ class Startup(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn(f"[server] error: model: file not found: {gone} (--model)", r.stderr)
         self.assertNotIn("Errno", r.stderr)
+
+    def test_script_filter(self):
+        from serve.config import checked_sampling
+        from serve.engine.process import ProcessEngine
+        for mode in ("off", "auto", "ban-cjk"):
+            checked_sampling({"script_filter": mode})
+            self.assertIn(f"script_filter={mode}", ProcessEngine.sampling_keys({"script_filter": mode}))
+        checked_sampling({"script_filter": None})
+        self.assertNotIn("script_filter=", ProcessEngine.sampling_keys({}))
+        with self.assertRaisesRegex(ValueError, "script_filter"):
+            checked_sampling({"script_filter": "invalid"})
 
 
 if __name__ == "__main__":

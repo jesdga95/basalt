@@ -1,5 +1,5 @@
-// tests/ngram/ple_reader_ram_test.cpp - CPU unit test for PleReader::open_ram (--ple-io ram):
-// byte-for-byte parity with Direct reads across misaligned rows, straddles, duplicates, out-of-range
+// tests/ngram/ple_reader_ram_test.cpp - CPU unit test for PleReader::open_ram (--ple-io ram), rows of a table held
+// in memory: byte-for-byte parity with Direct reads across misaligned rows, straddles, duplicates, out-of-range
 // zero-fill, empty tickets, concurrent issue/collect, mode switching, RAM accounting and error paths.
 #include "basalt/ngram/ple_reader.hpp"
 
@@ -100,24 +100,24 @@ void test_row_size(const std::filesystem::path& dir, uint32_t rb) {
     std::string err;
     CHECK(rd.open(spath, kHeader, n_rows, 16, 256, err, rb), "rb=%u: direct open: %s", rb, err.c_str());
     CHECK(rd.is_open(), "rb=%u: direct is_open", rb);
-    CHECK(!rd.locked(), "rb=%u: direct !locked", rb);
     CHECK(rd.ram_bytes() == 0, "rb=%u: direct ram_bytes == 0", rb);
-    rd.lock_ram();   // no-op in direct mode
-    CHECK(!rd.locked(), "rb=%u: direct lock_ram no-op", rb);
     std::vector<uint8_t> direct_bytes;
     check_batch(rd, probe, n_rows, rb, &direct_bytes, "direct");
 
-    for (bool lock : {false, true}) {
-        CHECK(rd.open_ram(spath, kHeader, n_rows, err, rb, lock), "rb=%u lock=%d: open_ram: %s", rb, (int) lock, err.c_str());
-        CHECK(rd.is_open(), "rb=%u lock=%d: is_open", rb, (int) lock);
-        CHECK(rd.row_bytes() == rb, "rb=%u lock=%d: row_bytes", rb, (int) lock);
-        CHECK(rd.ram_bytes() == expected_bytes, "rb=%u lock=%d: ram_bytes=%llu want=%llu", rb, (int) lock,
+    // the table as its opener holds it in memory: the file's rows, read whole
+    std::vector<uint8_t> table(expected_bytes);
+    {
+        std::ifstream f(path, std::ios::binary);
+        f.seekg((std::streamoff) kHeader);
+        f.read((char*) table.data(), (std::streamsize) table.size());
+        CHECK(f.good(), "rb=%u: read the table back", rb);
+    }
+    {
+        CHECK(rd.open_ram(table.data(), n_rows, err, rb), "rb=%u: open_ram: %s", rb, err.c_str());
+        CHECK(rd.is_open(), "rb=%u: is_open", rb);
+        CHECK(rd.row_bytes() == rb, "rb=%u: row_bytes", rb);
+        CHECK(rd.ram_bytes() == expected_bytes, "rb=%u: ram_bytes=%llu want=%llu", rb,
               (unsigned long long) rd.ram_bytes(), (unsigned long long) expected_bytes);
-        if (!lock) {
-            CHECK(!rd.locked(), "rb=%u: lock=false must report !locked before lock_ram()", rb);
-            // Deferred lock_ram() (the attach() path after expert-tier reads finish).
-            rd.lock_ram();
-        }
 
         // Keep-alive calls are safe no-ops in RAM mode.
         rd.set_keepalive(40.0, 60.0);
@@ -126,16 +126,16 @@ void test_row_size(const std::filesystem::path& dir, uint32_t rb) {
         // Byte-for-byte parity with Direct mode.
         std::vector<uint8_t> ram_bytes_out;
         check_batch(rd, probe, n_rows, rb, &ram_bytes_out, "ram");
-        CHECK(ram_bytes_out == direct_bytes, "rb=%u lock=%d: RAM bytes differ from Direct bytes", rb, (int) lock);
+        CHECK(ram_bytes_out == direct_bytes, "rb=%u: RAM bytes differ from Direct bytes", rb);
 
         // Empty ticket (n == 0).
         check_batch(rd, {}, n_rows, rb, nullptr, "ram empty");
 
         // Stats contract: requests counted, zero SSD reads/bytes.
         const ng::ReaderStats st = rd.snapshot();
-        CHECK(st.requests == probe.size(), "rb=%u lock=%d: requests=%llu want=%zu", rb, (int) lock,
+        CHECK(st.requests == probe.size(), "rb=%u: requests=%llu want=%zu", rb,
               (unsigned long long) st.requests, probe.size());
-        CHECK(st.reads == 0 && st.bytes == 0, "rb=%u lock=%d: expected zero SSD reads/bytes", rb, (int) lock);
+        CHECK(st.reads == 0 && st.bytes == 0, "rb=%u: expected zero SSD reads/bytes", rb);
 
         // Ticket validation: unknown ticket and double-collect must both fail.
         std::string terr;
@@ -171,46 +171,38 @@ void test_row_size(const std::filesystem::path& dir, uint32_t rb) {
             });
         }
         for (auto& th : threads) th.join();
-        CHECK(bad.load() == 0, "rb=%u lock=%d: concurrent issue/collect had %d failures", rb, (int) lock, bad.load());
+        CHECK(bad.load() == 0, "rb=%u: concurrent issue/collect had %d failures", rb, bad.load());
     }
 
     // Reopen in Direct mode directly from RAM mode without explicit close().
     CHECK(rd.open(spath, kHeader, n_rows, 8, 64, err, rb), "rb=%u: direct reopen: %s", rb, err.c_str());
-    CHECK(rd.ram_bytes() == 0 && !rd.locked(), "rb=%u: direct reopen state", rb);
+    CHECK(rd.ram_bytes() == 0, "rb=%u: direct reopen state", rb);
     check_batch(rd, probe, n_rows, rb, nullptr, "direct reopen");
 
     rd.close();
-    CHECK(!rd.is_open() && rd.ram_bytes() == 0 && !rd.locked(), "rb=%u: closed state", rb);
+    CHECK(!rd.is_open() && rd.ram_bytes() == 0, "rb=%u: closed state", rb);
 }
 
-void test_errors(const std::filesystem::path& dir) {
-    const std::filesystem::path path = dir / "ple_reader_ram_test_err.bin";
-    struct Guard {
-        std::filesystem::path p;
-        ~Guard() {
-            std::error_code ec;
-            std::filesystem::remove(p, ec);
-        }
-    } guard{path};
-    CHECK(make_table(path, 16, 96), "write err table");
-
+void test_errors() {
     ng::PleReader rd;
     std::string err;
-
-    CHECK(!rd.open_ram((dir / "does_not_exist_ple_ram.bin").string(), 0, 1, err, 96, false) && !err.empty(),
-          "missing file must fail");
+    const std::vector<uint8_t> table(16 * 96);
+    CHECK(!rd.open_ram(table.data(), 16, err, 0) && !err.empty(), "row_bytes == 0 must fail");
+    err.clear();
+    CHECK(!rd.open_ram(table.data(), 16, err, ng::PAGE + 1) && !err.empty(), "row_bytes > PAGE must fail");
+    err.clear();
+    CHECK(!rd.open_ram(table.data(), UINT64_MAX / 96 + 1, err, 96) && !err.empty(), "n_rows overflow must fail");
+    err.clear();
+    CHECK(!rd.open_ram(nullptr, 16, err, 96) && !err.empty(), "rows without a table must fail");
     CHECK(!rd.is_open() && rd.ram_bytes() == 0, "failed open leaves reader closed");
-
-    err.clear();
-    CHECK(!rd.open_ram(path.string(), kHeader, 16, err, 0, false) && !err.empty(), "row_bytes == 0 must fail");
-    err.clear();
-    CHECK(!rd.open_ram(path.string(), kHeader, 16, err, ng::PAGE + 1, false) && !err.empty(), "row_bytes > PAGE must fail");
-    err.clear();
-    CHECK(!rd.open_ram(path.string(), kHeader, UINT64_MAX / 96 + 1, err, 96, false) && !err.empty(), "n_rows overflow must fail");
-    err.clear();
-    CHECK(!rd.open_ram(path.string(), kHeader, 17, err, 96, false) && !err.empty(), "table past EOF must fail");
-    err.clear();
-    CHECK(!rd.open_ram(path.string(), kHeader + 16 * 96 + 1, 0, err, 96, false) && !err.empty(), "offset past EOF must fail");
+    // a table of no rows reads every row as zeros
+    CHECK(rd.open_ram(nullptr, 0, err, 96), "zero-row: open_ram: %s", err.c_str());
+    CHECK(rd.is_open() && rd.ram_bytes() == 0, "zero-row: state");
+    std::vector<uint32_t> zrows = {0, 1, 99};
+    std::vector<uint8_t> zout(zrows.size() * 96, 0xAA);
+    const auto tk = rd.issue(zrows.data(), zrows.size(), zout.data());
+    CHECK(rd.collect(tk, err), "zero-row: collect: %s", err.c_str());
+    for (uint8_t b : zout) CHECK(b == 0, "zero-row: an out-of-range row must read as zeros");
 }
 
 }  // namespace
@@ -226,7 +218,7 @@ int main() {
     }
 
     for (uint32_t rb : {ng::ROW_BYTES, 96u, 176u}) test_row_size(dir, rb);
-    test_errors(dir);
+    test_errors();
 
     std::filesystem::remove_all(dir, ec);
     if (g_fail == 0) std::printf("ple_reader_ram_test: ok\n");

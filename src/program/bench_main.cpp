@@ -30,17 +30,16 @@
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
 #include "basalt/program/community_row.hpp"
+#include "basalt/program/model_registry.hpp"
 #include "basalt/program/host_rates.hpp"
 #include "basalt/program/engine_session.hpp"
 #include "basalt/program/gpu_select.hpp"
 #include "basalt/program/options.hpp"
 #include "quality_suite.hpp"
+#include "basalt_version.h"
 
 #include <errno.h>
 
-#ifndef BASALT_VERSION
-#define BASALT_VERSION "unknown"
-#endif
 #ifndef BASALT_BENCH_ENGINE
 #define BASALT_BENCH_ENGINE ""
 #endif
@@ -73,7 +72,9 @@ namespace {
 // ---------------------------------------------------------------------------------------------- small helpers
 
 // Without --engine / --fixtures: the install's own (an unpacked release has them beside this program), else the build's.
+// The device the hardware measurements run through follows the same rule.
 std::string engine_default() { return default_engine(basalt::platform::module_path(), BASALT_BENCH_ENGINE); }
+std::string device_default() { return default_beside(basalt::platform::module_path(), "basalt-device", BASALT_BENCH_DEVICE); }
 std::string fixtures_default() { return default_fixtures(basalt::platform::install_root(), BASALT_BENCH_FIXTURES); }
 
 std::string fmt(const char* f, ...) {
@@ -131,6 +132,7 @@ public:
         std::string name;
         double power_limit_w = -1, power_max_w = -1;
         double power_enforced_w = -1;   // the limit the driver applies now (the management limit when it cannot say)
+        double effective_power_limit_w() const { return power_limit_w > 0 ? power_limit_w : power_enforced_w; }
         double vram_gib = -1;
         int sm_mhz = -1, mem_mhz = -1;
         int pcie_gen = -1, pcie_width = -1;   // the link's maximum generation and its current width: the generation drops at idle, the width does not, and the
@@ -266,8 +268,10 @@ void usage(const std::string& engine) {
         "usage: basalt-bench --model FILE.basalt [options] [-- ENGINE ARGS...]\n"
         "\n"
         "what to run (default: -p 16384 -t conv,struct,prose; giving one of -p / -t runs only what is given)\n"
-        "  -t LIST            decode fixtures, any of conv,struct,prose; they always run in that order, because\n"
-        "                     draft state carries across requests: one fixture alone does not match a full run\n"
+        "  -t LIST            decode fixtures, any of conv,struct,prose,grammar (grammar is opt-in: runs struct.ids\n"
+        "                     under a matching JSON-array schema and passes --grammar on unless overridden); they\n"
+        "                     always run in that order, because draft state carries across requests: one fixture\n"
+        "                     alone does not match a full run\n"
         "  -p LIST            prefill depths in tokens (16384,32768,65536,131072; 32k style also accepted)\n"
         "  -r N               repetitions of the whole set (default 1); with N > 1 the table shows mean +- stddev\n"
         "                     and the first repetition is the cold one\n"
@@ -487,8 +491,8 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
     if (o.quality_max_context < 2) { err = "--quality-max-context needs a value >= 2"; return false; }
     if (o.quality_boot < 0) { err = "--quality-boot needs a value >= 0"; return false; }
     for (const auto& s : o.decode)
-        if (s != "conv" && s != "struct" && s != "prose") {
-            err = "-t: unknown fixture " + s + " (conv, struct, prose)";
+        if (s != "conv" && s != "struct" && s != "prose" && s != "grammar") {
+            err = "-t: unknown fixture " + s + " (conv, struct, prose, grammar)";
             return false;
         }
     if (o.model.empty() && o.passthrough.empty() && !o.hardware) {
@@ -505,14 +509,31 @@ struct Fixture {
     const char* file;
     long long max_new;
     double temperature;   // 0: greedy
+    const char* grammar;  // nullptr: unconstrained; else compact ASCII JSON passed as grammar=...
 };
 
+// Compact JSON-object schema constraining conv.ids (B-tree vs LSM-tree) into a structured multi-field reply.
+constexpr const char* kConvGrammar =
+    R"({"kind":"json_schema","schema":{"type":"object","properties":{)"
+    R"("topic":{"type":"string"},"summary":{"type":"string"},)"
+    R"("comparison":{"type":"array","minItems":4,"items":{"type":"object","properties":{)"
+    R"("dimension":{"type":"string"},"btree_behavior":{"type":"string"},)"
+    R"("lsm_tree_behavior":{"type":"string"},)"
+    R"("winner":{"type":"string","enum":["btree","lsm_tree","depends"]}},)"
+    R"("required":["dimension","btree_behavior","lsm_tree_behavior","winner"],"additionalProperties":false}},)"
+    R"("btree_worked_example":{"type":"string"},"lsm_tree_worked_example":{"type":"string"}},)"
+    R"("required":["topic","summary","comparison","btree_worked_example","lsm_tree_worked_example"],)"
+    R"("additionalProperties":false}})";
+
 // Same content and order as the standard decode set; sampling keys as a server config sends them.
+// "grammar" is opt-in (-t grammar) so default and --community runs stay comparable.
 const Fixture kDecode[] = {
-    {"conv", "conv.ids", 1200, 0.6},
-    {"struct", "struct.ids", 8192, 0.0},
-    {"prose", "prose.ids", 1200, 0.6},
+    {"conv", "conv.ids", 1200, 0.6, nullptr},
+    {"struct", "struct.ids", 8192, 0.0, nullptr},
+    {"prose", "prose.ids", 1200, 0.6, nullptr},
+    {"grammar", "conv.ids", 2048, 0.0, kConvGrammar},
 };
+constexpr size_t kDecodeCount = std::size(kDecode);
 constexpr long long kPrefillBase = 16384;   // the base body's depth in tokens
 constexpr long long kCommunityPrefillShort = 16384, kCommunityPrefillLong = 65536;   // the community preset's depths
 constexpr long long kPrefillBaseDecode = 32;
@@ -704,7 +725,7 @@ Hardware measure_hardware() {
     const basalt::platform::CpuInfo c = basalt::platform::cpu_info();
     h.cpu = basalt::program::cpu_label(c.name, c.physical_cores);
     h.ram_gbps = basalt::program::measure_ram_read_gbps();
-    const std::string dev = BASALT_BENCH_DEVICE;
+    const std::string dev = device_default();
     if (!dev.empty() && fs::exists(dev))
         if (const auto out = basalt::platform::capture_output({dev, "--link-rates"}, false)) h.h2d = basalt::program::parse_link_rates(*out);
     return h;
@@ -910,10 +931,10 @@ int main(int argc, char** argv) {
         if (window > 0) o.kld_t = std::min(o.kld_t, window);
     }
     // fixtures, read before anything is started
-    std::vector<std::vector<int64_t>> decode_ids(3);
+    std::vector<std::vector<int64_t>> decode_ids(kDecodeCount);
     std::vector<std::vector<int64_t>> prefill_parts;
     if (do_decode)
-        for (size_t i = 0; i < 3; ++i) {
+        for (size_t i = 0; i < kDecodeCount; ++i) {
             if (!wants(kDecode[i].name)) continue;
             std::vector<std::vector<int64_t>> lines;
             if (!read_id_lines((fs::path(o.fixtures) / kDecode[i].file).string(), lines, err) || lines.empty()) {
@@ -935,7 +956,7 @@ int main(int argc, char** argv) {
     if (!user_max_context) {
         if (do_perf) {
             long long need = basalt::program::kDefaultContext;
-            for (size_t i = 0; i < 3; ++i)
+            for (size_t i = 0; i < kDecodeCount; ++i)
                 if (!decode_ids[i].empty()) need = std::max(need, (long long) decode_ids[i].size() + kDecode[i].max_new + 16);
             if (do_prefill)
                 for (long long depth : o.depths) {
@@ -952,6 +973,8 @@ int main(int argc, char** argv) {
     }
     if (!do_perf && do_quality && !has_arg(args, "--prompt-cache"))
         set_arg(args, "--prompt-cache", "0");
+    if (wants("grammar") && !has_arg(args, "--grammar"))
+        set_arg(args, "--grammar", "on");
     if (!community_kv.empty()) set_arg(args, "--kv", community_kv);
     if (o.print_command) {
         std::printf("%s --serve", engine_bin.c_str());
@@ -1043,7 +1066,11 @@ int main(int argc, char** argv) {
         } else {
             sessions.push_back({o.decode, o.depths});
         }
-        std::mt19937_64 rng((uint64_t) std::chrono::steady_clock::now().time_since_epoch().count() ^ ((uint64_t) basalt::platform::process_id() << 32));
+        // --seed also seeds the prompts' random part, so two runs of a depth send the same tokens (the nonce below is the
+        // only random part of a prefill prompt); without it the prompts differ between invocations as before
+        std::mt19937_64 rng(o.seed > 0 ? (uint64_t) o.seed * 0x9E3779B97F4A7C15ull
+                                       : (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count() ^
+                                             ((uint64_t) basalt::platform::process_id() << 32));
         int n_requests = 0, n_decode_requests = 0;
         bool failed = false;
         for (size_t si = 0; si < sessions.size() && !failed; ++si) {
@@ -1125,12 +1152,17 @@ int main(int argc, char** argv) {
             return nvml.snap(0);
         };
         for (int run = 1; run <= o.reps && !failed; ++run) {
-            for (size_t i = 0; i < 3 && !failed; ++i) {
+            for (size_t i = 0; i < kDecodeCount && !failed; ++i) {
                 if (std::find(sess.decode.begin(), sess.decode.end(), kDecode[i].name) == sess.decode.end()) continue;
                 Result r;
                 r.name = kDecode[i].name;
                 r.run = run;
-                if (!eng.request(sampling_keys(kDecode[i].temperature, o.seed), kDecode[i].max_new, decode_ids[i], r.d)) {
+                std::string keys = sampling_keys(kDecode[i].temperature, o.seed);
+                if (kDecode[i].grammar != nullptr) {
+                    keys += " grammar=";
+                    keys += kDecode[i].grammar;
+                }
+                if (!eng.request(keys, kDecode[i].max_new, decode_ids[i], r.d)) {
                     basalt::log::error("basalt-bench", "%s (run %d): %s", r.name.c_str(), run, r.d.err.c_str());
                     failed = true;
                     break;
@@ -1298,7 +1330,7 @@ int main(int argc, char** argv) {
                     if (ok) {
                         quality.missing_ref_ids = scorer.missing_ref_ids();
                         if (quality.missing_ref_ids > 0) {
-                            basalt::log::warn("basalt-bench", "%lld reference ids were not in the engine top-K rows (bounded by row minimum)",
+                            basalt::log::warn("basalt-bench", "%lld reference ids were not in the engine top-K rows (non-target ids bounded by row minimum)",
                                               (long long) quality.missing_ref_ids);
                         }
                         if (!basalt::program::quality::summarize(scorer.scored_rows(), o.quality_role, o.quality_boot, 0, quality, quality.err)) {
@@ -1378,6 +1410,20 @@ int main(int argc, char** argv) {
     // ---- report
     const std::string model = arg_value(args, "--model");
 
+    // First finite positive value on the first line of an nvidia-smi CSV reply (e.g. "[N/A], 250.00" -> 250.0).
+    auto first_positive_csv = [](const std::string& csv) -> double {
+        const size_t nl = csv.find_first_of("\r\n");
+        const std::string line = nl == std::string::npos ? csv : csv.substr(0, nl);
+        for (const std::string& field : split(line, ',')) {
+            char* end = nullptr;
+            const double v = std::strtod(field.c_str(), &end);
+            if (end == field.c_str()) continue;
+            while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) ++end;
+            if (*end == '\0' && std::isfinite(v) && v > 0) return v;
+        }
+        return -1;
+    };
+
     // the power limit of the primary GPU (the first card the engine reports, by PCI bus id): as set now, or the label the caller gave
     std::string primary_bus;
     if (info.count("gpus")) primary_bus = info["gpus"].substr(0, info["gpus"].find(','));
@@ -1387,18 +1433,20 @@ int main(int argc, char** argv) {
     if (!o.power_label.empty()) {
         power = o.power_label;
         if (all_digits(power)) power += " W";
-    } else if (have_primary && primary.power_limit_w > 0) {
-        power = fmt("%.0f W", primary.power_limit_w);
-    } else if (primary_bus.empty() && !gpus_start.empty() && gpus_start[0].power_limit_w > 0) {
-        power = fmt("%.0f W", gpus_start[0].power_limit_w);
+    } else if (have_primary && primary.effective_power_limit_w() > 0) {
+        power = fmt("%.0f W", primary.effective_power_limit_w());
+    } else if (primary_bus.empty() && !gpus_start.empty() && gpus_start[0].effective_power_limit_w() > 0) {
+        power = fmt("%.0f W", gpus_start[0].effective_power_limit_w());
     } else if (const auto smi = basalt::platform::capture_output(
-                   {"nvidia-smi", "-i", primary_bus.empty() ? "0" : primary_bus, "--query-gpu=power.limit", "--format=csv,noheader,nounits"}, false);
-               smi && std::atof(smi->c_str()) > 0) {
-        power = fmt("%.0f W", std::atof(smi->c_str()));
+                   {"nvidia-smi", "-i", primary_bus.empty() ? "0" : primary_bus,
+                    "--query-gpu=power.limit,enforced.power.limit", "--format=csv,noheader,nounits"}, false);
+               smi) {
+        if (const double w = first_positive_csv(*smi); w > 0) power = fmt("%.0f W", w);
     }
-    // an integrated GPU has no power limit NVML reads (the system's is not the GPU's): no warning, the table says unknown
+    // an integrated GPU has no power limit NVML reads (the system's is not the GPU's): no warning, the table says unknown.
+    // Under --community a discrete GPU cannot use --power-label; the community-row check below reports any unread limit.
     const bool primary_integrated = have_primary && primary.vram_gib <= 0;
-    if (power == "unknown" && !primary_integrated)
+    if (power == "unknown" && !primary_integrated && !o.community)
         basalt::log::warn("basalt-bench", "the power limit could not be read; pass --power-label W");
 
     // one table row per test: values over the repetitions
@@ -1416,7 +1464,7 @@ int main(int argc, char** argv) {
             if (x.name == "prefill" && x.depth == depth) r.ts.push_back(prefill_engine_ts(x.d));
         if (!r.ts.empty()) rows.push_back(std::move(r));
     }
-    for (size_t i = 0; i < 3; ++i) {
+    for (size_t i = 0; i < kDecodeCount; ++i) {
         Row r;
         r.test = std::string("tg ") + kDecode[i].name;
         r.decode = true;
@@ -1548,6 +1596,7 @@ int main(int argc, char** argv) {
         crow.submitter = o.submitter;
         crow.date = day;
         crow.commit = BASALT_BENCH_GIT;
+        crow.engine_version = BASALT_VERSION;
         crow.preset = "community-1";
         crow.model = community_model;
         if (!info.count("kv") || info["kv"].empty()) {
@@ -1559,7 +1608,7 @@ int main(int argc, char** argv) {
         crow.cpu = hw.cpu;
         crow.ram_gbps = hw.ram_gbps;
         crow.os = basalt::platform::host_os_name();
-        crow.quant = info.count("quant") ? info["quant"] : "unknown";
+        crow.quant = info.count("quant") ? info["quant"] : basalt::program::kUnknownLabel;
         crow.prefill_16k_tps = pre_tps[0];
         crow.prefill_64k_tps = pre_tps[1];
         crow.decode_tps = dec_tok / (dec_ms / 1000.0);
@@ -1604,7 +1653,7 @@ int main(int argc, char** argv) {
             if (quality.rows_target_outside_topk > 0)
                 rep += fmt("rows with next token outside top-K (excluded from PPL): %lld\n", (long long) quality.rows_target_outside_topk);
             if (quality.missing_ref_ids > 0)
-                rep += fmt("warning: %lld reference ids missing from top-K rows (bounded by row minimum)\n", (long long) quality.missing_ref_ids);
+                rep += fmt("warning: %lld reference ids missing from top-K rows (non-target ids bounded by row minimum)\n", (long long) quality.missing_ref_ids);
         }
     }
     if (o.format == "md" && do_kld) {
@@ -1636,7 +1685,7 @@ int main(int argc, char** argv) {
         for (const auto& g : gpus_start) {
             j.begin_obj();
             j.key("name"); j.str(g.name);
-            j.key("power_limit_w"); j.num(g.power_limit_w);
+            j.key("power_limit_w"); j.num(g.effective_power_limit_w());
             j.key("power_max_w"); j.num(g.power_max_w);
             j.key("sm_mhz"); j.integer(g.sm_mhz);
             j.key("mem_mhz"); j.integer(g.mem_mhz);
@@ -1794,7 +1843,13 @@ int main(int argc, char** argv) {
         const std::string dir = o.community_dir.empty() ? std::string(BASALT_BENCH_SOURCE_DIR) + "/docs/community" : o.community_dir;
         std::string why;
         basalt::program::CommunityEdit edit;
-        const bool added = basalt::program::community_write_run(dir, crow, why, &edit);
+        bool added = false;
+        std::error_code dir_ec;
+        // a release build names the checkout of the machine that built it: never create that path here
+        if (o.community_dir.empty() && !fs::is_directory(dir, dir_ec))
+            why = "the checkout this build came from is not on this machine; give --community-dir DIR";
+        else
+            added = basalt::program::community_write_run(dir, crow, why, &edit);
         std::printf("\nCOMMUNITY ROW:\n%s\n", (added ? edit.row_text : community_row).c_str());
         std::fflush(stdout);
         if (added && edit.replaced) {

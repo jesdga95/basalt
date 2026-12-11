@@ -2,11 +2,13 @@
 
 Sent only for a request with tools or a JSON response format, and only when the server option is on or the request
 sets strict: true on the schema or on a tool function. A JSON format with tools offered (tool_choice auto) holds the
-answer to tool calls or the JSON value; a forced call keeps the tools grammar alone. For a model that thinks in blocks
-of its reply, a request whose thinking is off also says "think": false (Service.run): it answers at once. Without any
-grammar that request sends {"kind": "text", "calls": <tools offered>, "think": false}."""
+answer to tool calls or the JSON value; a forced call keeps the tools grammar alone. A request whose thinking is off also
+says "think": false (Service.run) for a model that thinks in blocks of its reply or whose dialect bans thinking in the
+grammar: it answers at once and never opens a thinking block. Without any grammar a reply of blocks sends
+{"kind": "text", "calls": <tools offered>, "think": false}."""
 from __future__ import annotations
 
+import copy
 import json
 
 from serve.frontend import tool_choice_of
@@ -45,7 +47,13 @@ def grammar_spec(enabled: bool, tools, tool_choice, raw_tools, response_format) 
         answer = {"kind": "json_object"}
     if not tools:
         return answer
-    calls = [_as_function(t) for t in tools]
+    calls = [copy.deepcopy(_as_function(t)) for t in tools]
+    for call in calls:
+        fn = call["function"]
+        if not fn.get("strict"):
+            params = fn.setdefault("parameters", {})
+            if isinstance(params, dict) and "additionalProperties" not in params:
+                params["additionalProperties"] = True
     kind_tc, forced_name = tool_choice_of(tool_choice)
     if answer and kind_tc == "auto":
         return dict(answer, tools=calls)

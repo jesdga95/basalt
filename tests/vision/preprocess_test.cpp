@@ -37,6 +37,49 @@ int main() {
             ++failures;
         }
     }
+    // the default geometry is the Qwen3-VL processors' (65,536 to 16,777,216 pixels, here capped at 4096 tokens): a picture
+    // under the minimum is scaled up to it (grids from transformers 5.26's Qwen2VLImageProcessor, 16-pixel patches)
+    {
+        struct Small { int w, h, ow, oh; };
+        const Small small[] = {{224, 224, 256, 256}, {67, 47, 320, 224}, {1000, 10, 2560, 32}, {640, 480, 640, 480}};
+        for (const Small& c : small) {
+            const Size got = fit_size(c.w, c.h, Geometry{});
+            if (got.w != c.ow || got.h != c.oh) {
+                std::fprintf(stderr, "FAIL fit_size %dx%d (default geometry): %dx%d, want %dx%d\n", c.w, c.h, got.w, got.h, c.ow, c.oh);
+                ++failures;
+            }
+        }
+        // the processor's fused rescale and normalise: (v - 127.5) / 127.5
+        Image px{2, 1, {0, 128, 255, 255, 1, 127}};
+        std::vector<float> planar;
+        normalize_planar(px, planar);
+        if (planar.size() != 6 || planar[0] != -1.0f || planar[1] != 1.0f || planar[2] != (128.0f - 127.5f) / 127.5f ||
+            planar[3] != (1.0f - 127.5f) / 127.5f || planar[4] != 1.0f || planar[5] != (127.0f - 127.5f) / 127.5f) {
+            std::fprintf(stderr, "FAIL normalize_planar: not (v - 127.5) / 127.5\n");
+            ++failures;
+        }
+    }
+
+    // Extreme aspect ratio must still stay within max_tokens, and min_tokens == 0 must not leave a zero side.
+    {
+        const Size extreme = fit_size(300000, 20, g);
+        if (extreme.w <= 0 || extreme.h <= 0 || extreme.w % 32 != 0 || extreme.h % 32 != 0 ||
+            (int64_t) (extreme.w / 32) * (extreme.h / 32) > g.max_tokens) {
+            std::fprintf(stderr, "FAIL fit_size 300000x20 exceeded max_tokens: %dx%d\n", extreme.w, extreme.h);
+            ++failures;
+        }
+        const Geometry g0{16, 2, 0, 4096};
+        const Size thin = fit_size(100, 10, g0);
+        if (thin.w < 32 || thin.h < 32 || thin.w % 32 != 0 || thin.h % 32 != 0) {
+            std::fprintf(stderr, "FAIL fit_size 100x10 with min_tokens=0: %dx%d\n", thin.w, thin.h);
+            ++failures;
+        }
+        const Geometry gbad{0, 2, 8, 4096};
+        if (!(fit_size(100, 100, gbad) == Size{0, 0})) {
+            std::fprintf(stderr, "FAIL fit_size accepted patch == 0\n");
+            ++failures;
+        }
+    }
 
     // a source that is neither constant nor separable, one side down and one up; one canvas row per line
     Image src{13, 7, std::vector<uint8_t>(13 * 7 * 3)};

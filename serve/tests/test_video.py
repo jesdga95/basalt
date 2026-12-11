@@ -28,6 +28,8 @@ CTX = 4096
 class FakeVision:
     """An encoder that says it reads video and answers each item with fixed rows; it records what it was given."""
 
+    mode = "cpu"
+
     def __init__(self, d, state="on FFmpeg 8 (test)", video=VideoRows(2, 3, [0.25, 1.375]), image_rows=4):
         self.dir, self.state, self.video, self.image_rows, self.jobs = Path(d), state, video, image_rows, []
 
@@ -102,7 +104,11 @@ class Prompt(unittest.TestCase):
         # the whole <|vision_start|><|video_pad|><|vision_end|> becomes, per group, "<t seconds>" and its own pad run
         with tempfile.TemporaryDirectory() as d:
             tok, svc = service(FakeVision(d))
-            ids, _, _ = svc.prepare(user({"type": "text", "text": "watch "}, VIDEO), None, {})
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                ids, _, _ = svc.prepare(user({"type": "text", "text": "watch "}, VIDEO), None, {})
+            self.assertRegex(output.getvalue(), r"images=0 videos=1 image_tokens=0 vision_mode=cpu media_ms=\d+\.\d")
+            self.assertNotIn("clip.mp4", output.getvalue())
             text = tok.decode(ids)
             pads = "<|video_pad|>" * 3
             self.assertIn(f"watch <0.2 seconds><|vision_start|>{pads}<|vision_end|><1.4 seconds><|vision_start|>{pads}"
@@ -116,8 +122,13 @@ class Prompt(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             vision = FakeVision(d)
             tok, svc = service(vision)
-            ids, _, _ = svc.prepare(user({"type": "image", "source": "a.png"}, {"type": "text", "text": "then"},
-                                         dict(VIDEO, fps=1, max_frames=8)), None, {})
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                ids, _, _ = svc.prepare(user({"type": "image", "source": "a.png"}, {"type": "text", "text": "then"},
+                                             dict(VIDEO, fps=1, max_frames=8)), None, {})
+            self.assertRegex(output.getvalue(), r"images=1 videos=1 image_tokens=4 vision_mode=cpu media_ms=\d+\.\d")
+            self.assertNotIn("a.png", output.getvalue())
+            self.assertNotIn("clip.mp4", output.getvalue())
             self.assertEqual([(k, o) for k, _, o in vision.jobs],
                              [("image", None), ("video", {"max_tokens": 8192, "fps": 1, "max_frames": 8})])
             ipad = tok.encode("<|image_pad|>", parse_special=True)[0]

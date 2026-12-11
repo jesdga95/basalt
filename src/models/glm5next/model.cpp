@@ -1,5 +1,7 @@
 // src/models/glm5next/model.cpp - loads a glm5-next pack onto the GPU, then sizes the caches and one session from
 // the pack geometry (§5.1).
+#include "basalt/models/vram_reserve.hpp"
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/artifact/gguf_reader.hpp"   // ggml_type_name, for the expert types a pack carries
 #include "basalt/core/expert_tier.hpp"
@@ -9,6 +11,7 @@
 #include "models/glm5next/cache.hpp"
 #include "models/glm5next/prefill_plan.hpp"      // window_bytes/kMaxChunk: what a prompt's window costs beside the homes
 #include "models/glm5next/forward.hpp"             // forward_footprint_bytes, what the pass keeps off its window
+#include "models/glm5next/prompt_moe.hpp"          // the prompt path's staging, which a second card shares
 #include "models/glm5next/kernels/expert_sum.hpp"   // kMaxExpertsPerToken, the sum's own bound
 #include "models/glm5next/session.hpp"
 
@@ -30,6 +33,13 @@ constexpr uint64_t kExpertLendSegment = 256ull << 20;
 /// The window a first or short request runs, which is what the tier prices in `beside_homes` (deepseek41's
 /// prefillp::kShortChunk is the same number for the same reason).
 constexpr int kShortWindow = 1024;
+// The main card's placement policy, the one deepseek41 and hy4flash run (core::ExpertTierSpec): copies a decode window
+// may claim per row; the tokens after which the lookup counts that choose the card's victims halve, so the experts that
+// recur over hundreds of tokens keep their slots through runs of experts that come once (a prompt clears the counts,
+// session.cpp); and how many more lookups an admitted miss needs over its victim before it is promoted.
+constexpr int kClaimsPerRow = 128;
+constexpr int kVictimHalfLife = 256;
+constexpr int kAdmitMargin = 2;
 const ExpertLayer kNoExperts{};                // a layer the pack's expert layout does not list
 }  // namespace
 
@@ -289,7 +299,7 @@ model::Result GlmModel::plan(const model::LoadRequest& req, core::LoadPlan& read
     req_ = req;
     req_.sessions = 1;
     cache_bytes_ = cache_bytes(dims, (uint64_t) context, 1);
-    footprint_ = forward_footprint_bytes(g, pack_);
+    footprint_ = forward_footprint_bytes(g, pack_, wide_windows_asked());
     if (!ensure_tier(reads, err)) return {model::Status::Error, "glm5next: " + err};
     // A drafter that cannot open its tier is a loss of speed, not of correctness: every draft the engine would verify
     // simply never happens, and the pass says so once at load.
@@ -340,6 +350,15 @@ core::ExpertTierSpec GlmModel::tier_spec() const {
     s.pool_affinity_given = req_.pool_affinity_given;
     s.expert_profile = req_.expert_profile;
     s.lend_segment = kExpertLendSegment;
+    s.claims_per_row = kClaimsPerRow;
+    s.victim_half_life = kVictimHalfLife;
+    s.admit_margin = kAdmitMargin;
+    // A prompt chunk's experts run batched per expert (prompt_moe.hpp), and a second card takes its share of them in
+    // buffers of its own, sized for the longest chunk and the widest staged expert.
+    if (prompt_moe_usable(pack_)) {
+        s.share_stride = prompt_stage_stride(pack_);
+        s.share_max_tokens = prefillp::kMaxChunk;
+    }
     return s;
 }
 
@@ -350,7 +369,9 @@ bool GlmModel::ensure_tier(core::LoadPlan& reads, std::string& err) {
     // window goes on top of them. Leave the card room for the pass and a window, or the first request runs out of
     // memory part way through the layers while the tier sits on the room they needed.
     const int own_mib = (int) (footprint_ / (1ull << 20));
-    if (req_.vram_reserve_mib < kScratchReserveMib + own_mib) req_.vram_reserve_mib = kScratchReserveMib + own_mib;
+    const program::VramReserve reserve = program::resolve_vram_reserve(req_.vram_reserve_given, req_.vram_reserve_mib, models::kGlm5nextReserve.mib, kScratchReserveMib + own_mib);
+    program::log_vram_reserve("basalt glm5next", reserve);
+    req_.vram_reserve_mib = reserve.mib;
     basalt::log::info("basalt glm5next", "the pass holds %d MiB on the card outside a window, so the tier leaves at least %d MiB free",
                       own_mib, req_.vram_reserve_mib);
     // Portable as well as mapped: a second card reads the rows its experts compute land in, and the activations it
@@ -405,6 +426,7 @@ core::ExpertTierSpec GlmModel::draft_spec() const {
     // The drafter's tier runs on the main card alone: a peer would take its own buffers on the second card for the one
     // layer this tier knows, and a draft is a single row whose experts the RAM tier reads beside the model's anyway.
     s.gpus.mode = program::GpuMode::One;
+    s.share_max_tokens = 0;   // and it runs no prompt chunks: the drafter's rows go through its decode blocks
     s.area = "basalt glm5next drafter";
     s.name = "glm5next-mtp";
     s.n_layers = 1;   // the block is not a model layer, and it is the only one this tier places

@@ -22,6 +22,22 @@ MXFP8; [how](../model-file/deepseek.md#deepseek-nvfp4-pack)). It is meant for
 machines whose RAM holds most of its experts (about 320 GB or more); with less, most experts are read from the SSD and decode
 is slow (2.8 tok/s with 172.8 GiB of experts on the SSD, 121 GiB of RAM, 400 W + 180 W).
 
+### Community STQ packs
+
+STQ-Trellis (`PAIR1`, `experts.layout` v8) packs quantize each routed expert individually between 1.50 and 4.00 bpw while keeping a Q8_0 trunk, Q6_K output head, Q5_K Engram table (read from disk), Q8_0 DSpark drafter and vision projector. Published on [Hugging Face](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1017-STQ-Basalt) ([precision](../precision/deepseek41.md#where-each-stage-rounds)):
+
+| Pack | Routed experts avg bpw | Disk | Loaded (RAM + VRAM) | System RAM |
+|---|---:|---:|---:|---|
+| `DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt` | 1.75 | 254.1 GiB | 121.0 GiB | 128 to 192 GB |
+| `DeepSeek-V4.1-Flash-1017-STQ-FullLoopCoda.basalt` | 2.14 | 278.7 GiB | 145.6 GiB | 192 GB |
+
+Run on one GPU or two GPUs in `split` mode (`--gpu-mode peer` is currently refused before loading; peer support to follow):
+
+```sh
+bin/basalt serve DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt
+bin/basalt serve DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt --gpu 0,1 --gpu-mode split
+```
+
 ## Memory
 
 - **Start:** experts are dealt out in routing order and loaded once per start, the same way on one card and two. A peer card
@@ -39,9 +55,10 @@ is slow (2.8 tok/s with 172.8 GiB of experts on the SSD, 121 GiB of RAM, 400 W +
   the homes and the copies are planned exactly as with `--vision off`. The tier then leaves `--ram-reserve-mib` free beside the driver's tracking of its
   pinned pages (`RAM floor X GiB of N GiB free`). N places short puts N experts of every layer in the file, with a warning naming
   the RAM to free.
-- **Engram table:** read by row from the pack by default (`--ple-io direct`), so it takes no RAM of its own; `--ple-io ram` maps
-  the table at start (reserving its RAM before the expert tier is sized) and locks it in RAM once the experts load (or touches it
-  into the OS page cache when locking is refused).
+- **Engram table:** read by row from the pack by default (`--ple-io direct`), so it takes no RAM of its own; `--ple-io ram`
+  reserves its RAM before the expert tier is sized, then stages the table sequentially into 2 MiB-aligned anonymous memory
+  (hugetlb / transparent huge pages via `MADV_HUGEPAGE`, reading unbuffered where supported) and locks it in RAM once the
+  experts load, falling back to a read-only file mapping if anonymous allocation fails.
 - **Slots follow routing:** an expert that keeps missing takes the slot used longest ago, on either card.
 - **Experts in the file:** with experts left in the file, the RAM tier is also a cache of it. A decode step that routes to a file
   expert reads it whole into the place of the layer's pinned expert used longest ago, around the OS file cache, while the CPU
@@ -65,15 +82,23 @@ is slow (2.8 tok/s with 172.8 GiB of experts on the SSD, 121 GiB of RAM, 400 W +
 ## Cards
 
 `gpu` names the cards and `gpu-mode` what they do ([GPUs](../configuration/gpus.md)); `"gpu": "0,1", "gpu-mode": "peer"`, or `"gpu":
-"all"`. The model runs `peer` only, on up to five cards (the main card and four peers); `split` and `tensor` are refused with the
+"all"`. The model runs `peer` on up to five cards (the main card and four peers) and `split` on two; `tensor` is refused with the
 modes it runs.
 
 - **Peer:** each card after the main one holds the second-card experts of one contiguous block of layers, the blocks sized to each
   card's free memory (or by `gpu-share`) so that every layer keeps the same number of peer slots. A peer that would hold nothing is
-  refused. The peer computes its experts in every decode window and its share of each prompt chunk. An sm_89 peer is refused: its
-  kernels are built for sm_120 only.
+  refused. The peer computes its experts in every decode window and its share of each prompt chunk. An sm_89 peer is taken in a
+  `-DPEER_ADA=ON` build ([older peer card](../configuration/gpus.md#an-older-peer-card)). Best for strongly asymmetric pairs (such as a large main card with a smaller/slower peer) or
+  three to five cards.
+- **Split:** a two-card layer split: the first card runs embeddings, vision, and layers `0..cut-1`, the second runs layers `cut..39`
+  with the output head and sampling; each card runs its own expert tier over one shared CPU expert pool, and the DSpark drafter is
+  placed dynamically on whichever card balances memory better (streaming target features asynchronously across the cut). The cut is
+  chosen automatically from live free VRAM on cache-owning layer boundaries. Best for two symmetric smaller cards (such as two 16 GB
+  cards), where splitting dense weights and KV caches raises per-layer VRAM residency on both cards; on strongly asymmetric pairs,
+  `peer` stays faster because the slower card paces its layers.
 - **Quality:** against one card a peer differs at CPU-against-GPU expert rounding (KLD 0.01 on the reference's own picks, BF16 KLD gate
   0.2805 against 0.2794); the same text with the tier frozen.
+- **STQ (`v8`) packs:** supported on a single GPU and two-GPU `split`; `--gpu-mode peer` is currently refused before loading (peer support to follow).
 
 ## Long prompts
 
@@ -84,6 +109,14 @@ modes it runs.
 - With a peer card, each layer of a chunk splits its experts: the card holding that layer computes its own and a share of the
   RAM ones, read over its own PCIe link, while the main card computes the rest; the share is priced from each card's link and SM
   clock. Each peer card's prompt buffers come out of its own memory before its slots are sized.
+- Under `--gpu A,B --gpu-mode split`, prompts of at least 128 tokens automatically open temporary split-mode `PeerShare` helpers
+  borrowing the idle partner GPU (`2048`-row / 3-buf, falling back to `1024`-row / 2-buf or off when free VRAM is tight) and close
+  them at prompt end so decode retains full VRAM. No extra flag is required. Prefill gains scale with host DRAM and PCIe
+  bandwidth: largest on multi-channel workstations (quad- or octa-channel DDR5 with dual x16 PCIe links and ample VRAM headroom),
+  and smaller on dual-channel desktop systems or x8+x8 split topologies where host RAM or shared PCIe root bandwidth caps
+  concurrent expert streaming.
+- Short prompts and chunk tails under 48 tokens run through batched decode windows beside the hot VRAM expert tier without
+  lending it (`lends=0`), avoiding tier eviction and refill overhead on short multi-turn or agentic follow-ups.
 - `--no-prompt-skip` runs every row through every layer. Without it, rows further than 2,668 positions from the read's end stop
   at layer 20 (the math is the same; rounding differs; [precision](../precision/deepseek41.md#prompt-skip)).
 - A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. `pp=N/Mc` in the `done` line shows how many
@@ -91,13 +124,16 @@ modes it runs.
 
 ## Drafting
 
-On when the pack has the DSpark drafter. One block pass drafts up to 5 tokens and states each one's chance of acceptance. Each
+On when the pack has the DSpark drafter. One block pass drafts up to 5 tokens and states each one's chance of acceptance. Under
+unseeded stochastic sampling (`temperature > 0`, `top_k <= 64`), the drafter draws drafts stochastically from its own proposal
+distribution and verifies them with lossless rejection sampling against the target logits, raising acceptance on sampled prose
+and conversation without changing the output distribution; seeded and greedy runs use deterministic argmax drafting. Each
 window takes the drafts that pay: of the windows of 1 to 6 rows, the one with the most expected tokens per millisecond, from those
 chances (calibrated by how often drafts of that chance were accepted) and the round times this machine measured for each window
 size (`include/basalt/spec/draft_policy.hpp`). The block drafts at most one token more than the last window used, and at least 2.
 `--spec N` caps the window (default 6: the last accepted token plus the whole block; at most 8). `--spec 0` turns it off. Each
 drafter stage keeps its 32 most routed experts (`--draft-experts`, default 32; 64, 96, 128 or 0 for all), ranked by
-`data/profiles/deepseek41-40x384-dspark.prof`. The start line:
+`data/profiles/deepseek41-dspark-3x128.prof`, the same file for a pack with fewer routed experts of its own. The start line:
 
 ```
 basalt deepseek41: drafter on GPU 0: 2.41 GiB, 32 of 128 experts per stage, windows of at most 6 tokens (--spec 0: off)
@@ -124,21 +160,20 @@ Measured on the UD-IQ1_M pack, 400 W + 180 W, 121 GiB of RAM, `--pool-workers 8`
 ## Parallel slots
 
 Slots share one decode stream through the shared batch driver ([batching](../architecture/batching.md)), as on every model: a round
-runs the busy slots' windows as one batch of up to 8 rows. Each slot drafts as a single stream does, from the drafter's window
-rows of its own conversation. The slots share one drafter, so `--parallel` adds no drafter memory. A request alone in its slot
-gives the same greedy tokens as with `--parallel 1` (tiers pinned), and a batch's rows give bitwise their solo windows' picks and
-logits (`--diag-batch-check`, frozen tier).
+runs the busy slots' windows as one batch of 8 rows a slot up to 64 (sized for `--max-running` at start), each slot's window at most 8. The attention's projections (window latent,
+query path, grouped output) run once over every row, each slot's ring, compressor, indexer and sparse attention on its own
+conversation; the routed experts of the batch are one lookup, each distinct expert computed once over the rows that routed to it.
+The lossy routing flags route a batch's rows as they route a solo window. Each slot drafts as a single stream does, from the
+drafter's window rows of its own conversation, and a calibrated window cost model (`measured_rounds` + `routed_experts`) prices
+each draft row by its acceptance chance against the round's measured cost, pruning low-value drafts down to one row per slot while
+keeping high-confidence drafts in one unsplit batch window. The slots share one drafter.
 
-With experts in RAM a batch's rows reach a wider union of experts than one slot's window, and the 8-row cap trims each slot's
-drafts (about 2 rows a slot at four slots, against 6-row windows alone), so on two cards batching is slower than running each
-slot's window in turn. Aggregate tok/s, two cards (400 W + 180 W), drafted, tiers unfrozen, 256 tokens a slot, ABBA:
-
-| Slots | In turn (A1 / A2) | Batched (B1 / B2) | Change |
-| --- | --- | --- | --- |
-| 1 | 89.3 / 87.0 | 87.0 / 92.8 | none: one slot runs its solo window, the same code |
-| 2 | 85.0 / 82.7 | 85.4 / 80.4 | -1.1% |
-| 4 | 71.5 / 70.0 | 63.8 / 62.1 | -11.0% |
-| 8 | 76.9 / 77.2 | 54.6 / 51.1 | -31.4% |
+One request runs at a time unless `--max-running N` asks for up to 64 slots, on one card or two alike. A slot costs nothing idle: its
+rings, compressor state, logits and drafter rows are one region of the card's KV pool, mapped with its first position, and its
+compressed caches come from the same pool as the conversation grows; the expert tier is sized beside one conversation of the whole
+context, as with one slot. A slot's prompt reads in 4,096-token chunks of the canonical grid with the other slots' windows between
+them ([continuous batching](../architecture/continuous.md#experts-in-ram)). With experts in RAM a batch's rows reach other experts
+than one slot's window, so a request's tokens are not the same alone and batched.
 
 ## Lossy flags
 

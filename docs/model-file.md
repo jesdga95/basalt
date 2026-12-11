@@ -34,6 +34,8 @@ Built from NVIDIA's checkpoint: [DeepSeek packs](model-file/deepseek.md#deepseek
 
 NVFP4, QAD and FP4-Local: [Flash-Next packs](model-file/qwen38-flash-next.md).
 
+EXL3 (converted from an ExLlamaV3 checkpoint): [Flash-Next EXL3 pack](model-file/qwen38-flash-next.md#flash-next-exl3-pack).
+
 ## Qwen3.8-27B pack
 
 Sections, both checkpoints and the `NVFP4_PLANES` tensor type: [Qwen3.8-27B pack](model-file/qwen38-27b.md).
@@ -41,6 +43,10 @@ Sections, both checkpoints and the `NVFP4_PLANES` tensor type: [Qwen3.8-27B pack
 ## Qwen3.6-35B-A3B pack
 
 Built from the BF16 checkpoint with GPU-quantized NVFP4 routed experts: [Qwen3.6-35B-A3B pack](model-file/qwen36-35b-a3b.md).
+
+## Qwen4-35B-A3B pack
+
+Sections, the calibrated experts and the int8 dense copy: [Qwen4-35B-A3B pack](model-file/qwen4-35b-a3b.md). The published pack: [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt); how to run it: [guide](models/qwen4-35b-a3b.md).
 
 ## Hy4-flash NVFP4 pack
 

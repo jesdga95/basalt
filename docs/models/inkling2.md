@@ -48,6 +48,16 @@ the text model.
   with `--kv fp8`, or 10 KiB with `--kv nvfp4` (E2M1 codes with an E4M3 scale per 16 channels, keys and queries turned by a
   normalized 128-point Hadamard transform; the 40 fixed-size sliding-window rings stay FP8 at 84.5 MiB total), plus the drafter's
   full layer (4 KiB fp16, 2.06 KiB int8 with `--kv int8`); the window layers' rings do not grow.
+- **What the plan charges beside the experts:** the card's spare (1 GiB, or `--vram-reserve-mib N`, less the image
+  encoder's modules), each slot's own buffers, and what the slots share: 768 MiB for the prompt path and the kernels'
+  books, the batch-width scratch (128 MiB at a window of 320 rows, scaled down to the rows a lone slot can hold), the
+  drafter's tap and the sampler's list, plus a VMM margin of 16 MiB and 2% of the bytes the pool backs, capped at
+  128 MiB. Lowering `--vram-reserve-mib` trades the spare for context one for one, and a context refused for want of
+  room names the largest one that fits.
+- **Startup reconciliation:** with automatic expert placement on one card, a KV-budget shortfall after mapping the
+  experts triggers up to three replans. Each releases the rejected expert placement, reads free memory again and
+  moves more fixed experts to RAM, retaining the requested context and elastic copies. Exhausted retries, a CUDA
+  error or a cleanup failure refuse startup. Explicit expert caps and multi-card placement do not retry.
 - **Experts in RAM when the context needs the room:** when the asked context does not fit beside every expert, the least
   routed experts (by the shipped profile `data/profiles/inkling2-24x128.prof`) are planned into page-locked RAM, just enough,
   and decode computes them on the CPU. After routing, a visit with RAM experts publishes its choices and the input rows
@@ -59,22 +69,32 @@ the text model.
   resumes needing at most half the positions the caches back (a compacted one, or another on a shared prefix), trims them
   to what its prompt needs and copies experts back into the memory freed; a conversation's own turns never trim. A short chat at
   `--max-context 1048576 --kv fp8` keeps every expert on the card. The copies leave the card's spare
-  free: 1 GiB at the start and 512 MiB after a cache grow, or `--vram-reserve-mib N` for both (at least 128, 256 where the
-  driver pages GPU memory); with the flag they also leave 256 MiB for what loads after them (kernels at their first launch,
-  the windows' graphs). The flag is a load-time promise, not just a runtime floor: the load sizes the sessions and the
-  spill so the card holds the asked reserve after loading — the fit check refuses a `--max-context` that cannot leave it
-  room, and a load that still leaves less than the asked reserve is refused with an error naming the knobs (lower
-  `--max-context` or `--spec`, or use a bigger card) — so a reserve that cannot be met is never silently served at a
-  smaller one. The spare is where the copies stop, not a floor: a cache grow with no copy left to send back, or
+  free: 1 GiB at the start, and after a cache grow a counted headroom for what loads later that placement does not
+  count. That headroom is a target built from estimates, not a bound: one slot's 16 window graphs at an estimated
+  10 MiB each, a batch's graphs at an estimated 3 MiB each (16 a slot up to 128, with two slots or more), and 32 MiB for kernels at their
+  first launch, over the free VRAM below which the driver pages GPU memory (128 MiB on native Linux, 256 MiB on Windows
+  and WSL2): 320 MiB on native Linux and 448 MiB on Windows and WSL2 with one slot; with two or more, 48 MiB more for each slot, 704 and 832 MiB from 8 slots. Each slot
+  that takes a conversation beside another one counts its own window graphs (160 MiB) while it holds it, and drops them
+  when its conversation leaves the card, so the start's placement does not depend on how many slots it made.
+  `--vram-reserve-mib N` sets both (a smaller value is raised to that floor); with the flag they also leave 256 MiB for what loads after
+  them (kernels at their first launch, the windows' graphs), a promotion policy of the flag alone. The flag is a
+  load-time promise, not just a runtime floor: the load sizes the sessions and the spill so the card holds the asked
+  reserve after loading — the fit check refuses a `--max-context` that cannot leave it room, and a load that still
+  leaves less than the asked reserve is refused with an error naming the knobs (lower `--max-context` or `--spec`, or
+  use a bigger card) — so a reserve that cannot be met is never silently served at a smaller one. The spare is where the
+  copies stop, not a floor: a cache grow with no copy left to send back, or
   another program, can take it. Placement counts the card's free memory itself: it reads it when the copies are first
-  placed, at a VRAM resize and at a wake, and counts every map and release of the copies and the caches after that (what
+  placed, once more before the first request (the server's own buffers, such as the checkpoint spare, are in place
+  then), at a VRAM resize and at a wake, and counts every map and release of the copies and the caches after that (what
   loads later comes out of the spare and the 256 MiB). A grow or a copy that cannot map what was counted (another
   program took the memory, or graphs and modules needed more than the spare) reads the card again, sends copies back for it
   and goes on; a grow that does not fit even then refuses its request, as when the context does not fit. The log says
   `placement changed by a memory shortage at` the position (or the start, wake or resize) where it happened. The copies
-  lie back to back in one address range; a demote packs the survivors together so whole pages go back. A window whose
-  graph finds no device memory runs direct, and windows of its shape keep running without a graph (no copy moves); a
-  batched window's graph has no such fallback. A VRAM resize the copies cannot meet is refused before any copy moves. A
+  lie back to back in one address range; a demote packs the survivors together so whole pages go back. A slot keeps the
+  graphs of its 16 most recently run window shapes: the least recently run goes before the next is captured. A window whose
+  graph finds no device memory lets one more go and tries once again, then runs direct, and windows of its shape keep
+  running without a graph (no copy moves); a batched
+  window's graph has no such fallback. A VRAM resize the copies cannot meet is refused before any copy moves. A
   copy table update, a copy's upload, or a map or cache backing that fails for any reason but a clean lack of memory (a
   CUDA failure) stops the engine: every later request is refused. With one session, a refused decode window ends its
   request with an error and the engine serves the next. Nothing changes when everything fits.
@@ -115,10 +135,14 @@ and the elastic copies bring them back while the caches leave room, so most runs
 small or held back (a desktop, another process).
 
 - **Peer:** the main card runs every layer, and the hottest experts that spilled from it live in the second card's VRAM (no RAM
-  copy). In decode the peer computes those experts' rows beside the CPU pool and the card merges them; in a prompt the
-  rows with an expert on the peer go to the peer and its partial sums come back. The elastic copies also bring a peer's experts to
-  the main card while it has room, and a layer all of whose experts are copied runs on the main card alone. A peer that would hold
-  nothing (the main card holds every expert) is refused with `use gpu 0`.
+  copy). In decode the peer computes those experts' rows beside the CPU pool and the card merges them; in a prompt a layer the arena
+  does not cover sends its peer-held rows to the peer and its partial sums come back. The elastic copies also bring a peer's experts
+  to the main card while it has room, and a layer all of whose experts are copied runs on the main card alone. A peer that would
+  hold nothing (the main card holds every expert) is refused with `use gpu 0`. A layer is held in the peer prefill arena when the
+  second card's host link is the slower of the two and the price's win clears the margin, and the price then decides, per chunk, how
+  many of the layer's second-card experts the second card computes; a layer whose share does not clear it is not held in the peer
+  prefill arena and crosses to the second card as before, and the load logs how many layers declined
+  ([GPUs](../configuration/gpus.md)).
   - Speed (RTX 5090 at 400 W, RTX 5060 Ti at 180 W, `--max-context 262144 --kv fp8`, ABBA x1, one card with the CPU experts against
     the peer, with `--expert-cache` forcing the spill):
 
@@ -173,7 +197,7 @@ windows, because a chunk's fixed cost there is more than eight windows. The draf
 chunk stages each spilled layer's experts on the card, each from its card copy while the spill still holds one and from RAM
 where the caches' growth sent it back; a chunk of at most 1,024 rows (a tool result, a short turn) stages only the experts its
 rows route to; a longer chunk copies a layer's experts on a second stream once the spilled visit before it has read the
-staging, under the kernels in between. A read of more than 4,096 tokens with experts in RAM runs chunks of up to 8,192 rows,
+staging, under the kernels in between. A single session's read of more than 4,096 tokens with experts in RAM runs chunks of up to 8,192 rows,
 half the stagings, when the card's copies can make room for the wider buffers (about 1 GiB, and the drafter's 288 MiB tap):
 the lowest-ranked copies go back to RAM for the read and the same copies return after it, so shorter reads and decode keep
 the placement they had. At `--max-context 1048576 --kv fp8` on an RTX 5090, needles at 131K and 400K are found; decode runs
@@ -195,10 +219,19 @@ threshold stays 3.
 
 ## Parallel slots
 
-`--parallel N` starts N sessions, each with its own caches, rings and drafter context; the forward's scratch, the prompt path
-and the drafter's tap are one for all of them. The busy slots decode together, one pass through the weights of up to 8 rows
-([batched decoding](../architecture/batching.md)), the rows going to the drafts likeliest kept. A request alone in its slot gives the
-same greedy tokens as with `--parallel 1`, and requests decoding together each give the tokens they give alone.
+A served pack runs one request at a time unless `--max-running N` asks for up to 64 slots, on one card or two, each with its own
+caches, rings and drafter context, its batch windows sized for N (16 rows a slot up to 320);
+outside `gpu-mode split`, the slots whose own buffers and the batch's shared ones do not fit beside one conversation of the whole `--max-context`
+(with every expert that must leave in RAM) are not made, and the start log says how many were;
+the forward's scratch, the prompt path and the drafter's tap are one for all of them. A slot's rings come from the KV pool
+while it holds a conversation, so idle slots leave the card to the expert copies. A slot alone drafts as the solo loop does
+(prompt lookup beside the drafter, a long match taking the window, confident drafts continued from the conversation). The busy slots decode together, one pass through the weights of up to 8 rows
+([batched decoding](../architecture/batching.md)), the rows going to the drafts likeliest kept. Their full visits' cells come
+from the card's KV pool as each conversation grows, and a new request's prompt reads in 4,096-row chunks of the canonical
+grid beside the other slots' windows ([continuous batching](../architecture/continuous.md)), staging its RAM experts from RAM.
+A request alone in its slot gives the same greedy tokens as with one slot, and requests decoding together each give the
+tokens they give alone while their decode finds every expert it routes to on the card; a conversation whose cache grow sends
+copies a request routes to back to RAM ends that ([where invariance ends](../architecture/continuous.md#experts-in-ram)).
 
 ## Images
 
@@ -226,8 +259,9 @@ checkerboard (8 x 8 squares of 204 and 153), as the model saw in training; the m
   The server also reads the forms the model drifts into: a call whose header has no name, or has no header at all (the name
   is in its JSON), a call written after a block it left open or cut off before its end, and a call written as XML
   (`<invoke name="..."><parameter name="...">...</parameter></invoke>`, bare or inside `<tool_call><function_calls>`, with
-  or without `string="true"`) when it names one of the request's tools. Tags quoted in code, or naming no tool of the
-  request, stay text. A call cut off by `max_tokens` is not a call (the finish is `length`), but the arguments it streamed
+  or without `string="true"`, or the same parameters under `<functions.name>`) or as a JSON object holding the name and
+  the arguments (`{"name": "...", "arguments" | "args": {...}}`, bare or inside `<tool_call>`) when it names one of the
+  request's tools. Tags quoted in code, or naming no tool of the request, stay text. A call cut off by `max_tokens` is not a call (the finish is `length`), but the arguments it streamed
   are closed into valid JSON.
 
 ## Limits

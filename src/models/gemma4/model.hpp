@@ -4,6 +4,7 @@
 #pragma once
 
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -87,7 +88,7 @@ public:
     const Geometry& geo() const { return pack_.geo; }
     bool mxfp8_experts() const { return mxfp8_experts_; }   ///< some layer's experts are MXFP8
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
-    const uint16_t* embedding() const { return embd_dev_; }   ///< BF16 [n_vocab][n_embd], mapped host memory
+    const uint16_t* embedding() const { return embd_dev_; }   ///< BF16 [n_vocab][n_embd], mapped host memory or VRAM fallback
     const Mat& head() const { return head_; }               ///< rows n_vocab, a scale per row
     const float* output_norm() const { return output_norm_; }
     const float* ones() const { return ones_; }               ///< [n_embd] of 1: the router input's unweighted norm
@@ -113,6 +114,28 @@ public:
     /// and the bytes of each.
     int stage_experts() const { return stage_experts_; }
     uint64_t stage_slot() const { return stage_slot_; }
+    /// A pack served on one card backs every session from a KV pool (model/adapter.hpp kv_back): its full layers' cells as
+    /// its conversation grows, its rings and logits while it holds one.
+    bool pooled() const { return pooled_; }
+    /// Each layer's projection bytes on the card (the server's weight map of a dense pack).
+    const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
+    uint64_t weight_bytes() const { return weight_bytes_; }   ///< the card's projection and head bytes (the load log's figure)
+    uint64_t embedding_bytes() const { return (uint64_t) pack_.geo.n_vocab * pack_.geo.n_embd * 2; }   ///< the BF16 token embedding
+    bool embedding_in_ram() const { return embd_host_ != nullptr; }
+    /// Some routed expert is off the card: a window's pairs then fit the host hand-off (kMoePairs) and a prompt stages the
+    /// experts through the tier, so windows stay at kRows rows and prompt chunks read between windows.
+    bool experts_off() const;
+    /// The rows of a batch window (model::batch_window_rows): the sessions' windows of kRows each, at most kBatchRows (kRows
+    /// for a pack with experts without the KV pool or with experts off the card).
+    int window_rows() const;
+    core::SharedKvPool& kv_pool() { return kv_pool_; }
+    cudaStream_t clear_stream() const { return clear_stream_; }   ///< new pool pages are cleared here (the greatest priority)
+    /// What a running session takes from the pool at least (set by each session made).
+    void set_least(uint64_t bytes) { least_ = bytes; }
+    /// The full layers' bytes of one position.
+    uint64_t position_bytes() const;
+    /// One conversation's window rings, whole (the KV pool maps them as far as the conversation reaches).
+    uint64_t rings_bytes() const;
 
 private:
     bool mxfp8_experts_ = false;
@@ -125,6 +148,11 @@ private:
     ExpertRoom expert_room() const;
     bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err);
     std::unique_ptr<core::ExpertTier> tier_;
+    bool pooled_ = false;
+    core::SharedKvPool kv_pool_;
+    cudaStream_t clear_stream_ = nullptr;
+    uint64_t least_ = 0, pool_spare_ = 0;
+    uint64_t pool_room() const;   ///< the device memory the pool may take now
     std::unique_ptr<TierExperts> experts_;
     float* tier_rows_ = nullptr;   ///< mapped [kMoePairs][n_embd]: the host's expert rows
     int stage_experts_ = 0;
@@ -149,6 +177,7 @@ private:
     int64_t n_ff_pad_ = 0;
     bool mlp_nvfp4_ = false;
     uint64_t weight_bytes_ = 0;              ///< the card's projection and head bytes
+    std::vector<uint64_t> layer_bytes_;      ///< each layer's projection bytes (the server's weight map)
     KvType kv_ = KvType::F16;
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
@@ -164,7 +193,8 @@ std::unique_ptr<model::ModelSession> make_session(Gemma4Model& model, std::strin
 /// chunk's rows, a full layer's cells), its logits and graphs.
 uint64_t session_bytes(const Geometry& g, int64_t context, KvType kv);
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
-uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8);
+uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool pooled,
+                      int sessions);
 /// The split-K workspace of the decode window's NVFP4 MLP products (floats of partial sums, tickets); 0 for FP8.
 void mlp_workspace(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, size_t& partial, size_t& tickets);
 

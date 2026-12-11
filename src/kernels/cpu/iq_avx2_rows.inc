@@ -424,7 +424,7 @@ inline void row_dot_iq2s(const uint8_t* row, int nblocks, const block_q8_K* cons
 // shifts, a xor and ggml's bit_helper pshufb) and the per-half sign vectors come out of shuffles of one
 // 32-byte load.  The 8 scale bytes become all 16 half-scales with ggml's unpack trick.  The grid lookups
 // stay scalar loads into set_epi64x (ggml does the same).  Every token still only pays a load, a sign,
-// a maddubs, a madd and an add per half, into alternating accumulators.
+// a maddubs, a madd and an add per half, into alternating accumulators (a single accumulator at NT >= 3).
 template <int NT, bool Exact = false>
 inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     static const uint8_t bit_sel[32] = {
@@ -467,8 +467,10 @@ inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* con
         __m128i st = _mm_set1_epi64x((long long) u64(blk + 66));
         st = _mm_unpacklo_epi8(_mm_and_si128(st, m4), _mm_and_si128(_mm_srli_epi16(st, 4), m4));
         const __m128i scales = _mm_add_epi8(_mm_slli_epi16(st, 1), m1);
-        __m256i acc[NT][2];
-        for (int t = 0; t < NT; ++t) acc[t][0] = acc[t][1] = _mm256_setzero_si256();
+        constexpr int kAcc = NT <= 2 ? 2 : 1;
+        __m256i acc[NT][kAcc];
+        for (int t = 0; t < NT; ++t)
+            for (int c = 0; c < kAcc; ++c) acc[t][c] = _mm256_setzero_si256();
         for (int jj = 0; jj < 2; ++jj) {   // 128 values (16 u16) per step
             const __m256i q2 = _mm256_loadu_si256((const __m256i*) (blk + 2 + 32 * jj));
             const __m256i p7 = _mm256_srli_epi16(q2, 9);              // 7 sign bits per u16, even bytes
@@ -491,17 +493,19 @@ inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* con
                 const __m256i sc = _mm256_cvtepi8_epi16(
                     _mm_shuffle_epi8(scales, _mm_loadu_si128((const __m128i*) k_sc_shuffle + H)));
                 const int off = 128 * jj + 32 * h;
+                const int slot = kAcc == 2 ? (h & 1) : 0;
                 for (int t = 0; t < NT; ++t) {
                     const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off));
                     const __m256i ys = _mm256_sign_epi8(yv, sgn);
-                    acc[t][h & 1] = iq_acc(acc[t][h & 1], _mm256_maddubs_epi16(g, ys), sc);
+                    acc[t][slot] = iq_acc(acc[t][slot], _mm256_maddubs_epi16(g, ys), sc);
                 }
             }
         }
         const float dx = Exact ? h2f(u16(blk)) : h2f(u16(blk)) * 0.125f;
-        for (int t = 0; t < NT; ++t)
-            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d),
-                _mm256_cvtepi32_ps(_mm256_add_epi32(acc[t][0], acc[t][1])), accf[t]);
+        for (int t = 0; t < NT; ++t) {
+            const __m256i sum = kAcc == 2 ? _mm256_add_epi32(acc[t][0], acc[t][1]) : acc[t][0];
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(sum), accf[t]);
+        }
     }
     if constexpr (Exact) {
         for (int t = 0; t < NT; ++t) res[t] = 0.125f * hsum8_ggml(accf[t]);
@@ -582,7 +586,10 @@ void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act,
 template <int TY, int M>
 void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                 float* const* ff, int r0, int r1) {
-    for (int t0 = 0; t0 < nt; t0 += 8) {
+    if (nt <= 0 || r0 >= r1) return;
+    // Eight tokens a pass decode each weight block once for all of them (a window's tokens, or a prompt's, on the
+    // pool's eight-token jobs); a narrower tile decodes it again for the next tokens.
+    for (int t0 = 0; t0 < nt;) {
         const int k = nt - t0 < 8 ? nt - t0 : 8;
         switch (k) {
             case 1: gu_rows<TY, 1, M>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
@@ -595,21 +602,34 @@ void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n
             case 8: gu_rows<TY, 8, M>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
             default: break;
         }
+        t0 += k;
     }
 }
 
 template <int TY, int M, bool Exact = false>
 void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0,
                  int r1) {
-    for (int t0 = 0; t0 < nt; t0 += 4) {
-        const int k = nt - t0 < 4 ? nt - t0 : 4;
+    if (nt <= 0 || r0 >= r1) return;
+    // Gathered M == 1 rows keep two int32 accumulators per token (acc[NT][2]), so keep them <= 4 tokens;
+    // single-accumulator formats (including IQ2_XS at NT >= 3) keep up to 6 tokens in registers without spilling.
+    constexpr bool kCap4 = (M == 1);
+    for (int t0 = 0; t0 < nt;) {
+        const int rem = nt - t0;
+        const int k = kCap4 ? (rem < 4 ? rem : 4) : (rem >= 7 ? 4 : rem);
         switch (k) {
             case 1: dot_rows<TY, 1, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
             case 2: dot_rows<TY, 2, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
             case 3: dot_rows<TY, 3, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
             case 4: dot_rows<TY, 4, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+            case 5:
+                if constexpr (!kCap4) dot_rows<TY, 5, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1);
+                break;
+            case 6:
+                if constexpr (!kCap4) dot_rows<TY, 6, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1);
+                break;
             default: break;
         }
+        t0 += k;
     }
 }
 

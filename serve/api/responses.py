@@ -2,9 +2,16 @@
 
 A request becomes the chat path's template messages and tools; Service.run's events come back as Responses items and
 typed SSE events.
-  * Stateless: the client resends the whole conversation in `input` (`store: false`).
+  * Stateless: the client resends the whole conversation in `input` (`store: false`). Nothing is kept between
+    requests, so a response id cannot be continued: `previous_response_id`, `conversation` and `background` are
+    refused (400, `unsupported_parameter`), stored prompt templates too, and `GET /v1/responses/{id}` and the
+    `/cancel` route are a 404 (`not_found`) naming the stateless contract. A `store: true` is not refused (OpenAI's
+    SDKs send `store: false`; a client that asks is served the answer it wants and just cannot retrieve it later).
   * Leading `instructions`/`developer` messages merge into one system message so the cache prefix is stable.
-  * Function, `namespace` and `custom` tools are supported; hosted tools are dropped.
+  * Function, `namespace` and `custom` tools are supported; hosted tools are dropped; `additional_tools` items,
+    the tool declarations Codex replays from a session's history, are skipped.
+  * Foreign compaction items are skipped. Visible history before and after them is retained.
+    If no readable conversation remains, the request is refused.
   * Thinking returns as `reasoning_text` (no summaries) and, on request, as an opaque `encrypted_content` (base64,
     not encrypted); either form sent back is restored into the prompt.
   * Event order: response.created, response.in_progress, output_item.added, deltas, done events,
@@ -24,6 +31,7 @@ from serve.api.logprobs import MAX_TOP as MAX_TOP_LOGPROBS, REQUEST_KEY as LOGPR
 from serve.frontend import IMAGE_PARTS, VIDEO_PARTS, Event, _late_system_to_user, _parts_of, effort_kwargs, stable_tool_order
 
 ENCRYPTED_PREFIX = "basalt.r1:"                   # our own reasoning replay strings; others' are ignored
+COMPACTION_ITEMS = ("compaction", "context_compaction")
 HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
                 "code_interpreter", "image_generation", "local_shell", "mcp", "tool_search")
 
@@ -169,6 +177,7 @@ def input_messages(req: dict) -> list[dict]:
         raise ResponsesError("input must be a string or an array of input items", "input")
     thinking = []                                    # reasoning waiting for the assistant turn it belongs to
     open_turn = None                                 # the assistant message the next function_call joins
+    skipped_compaction = False
 
     def turn(content=""):
         nonlocal open_turn
@@ -230,9 +239,19 @@ def input_messages(req: dict) -> list[dict]:
         elif kind == "item_reference":
             raise ResponsesError("item references need stored responses, and this server keeps none: send the items "
                                  "themselves", param, "unsupported_parameter")
+        elif kind == "additional_tools":
+            continue                                # replayed tool declarations; the request's tools are the live set
+        elif kind in COMPACTION_ITEMS:
+            skipped_compaction = True
+            open_turn = None
+            thinking.clear()
         else:
             raise ResponsesError(f"input items of type {kind!r} are not supported", param + ".type",
                                  "unsupported_parameter")
+    if skipped_compaction and not any(m["role"] != "system" and (m["content"] or m.get("tool_calls"))
+                                      for m in messages):
+        raise ResponsesError("no conversation remains after skipping unreadable compaction history; "
+                             "resend readable history or send a new message", "input", "unsupported_parameter")
     _order_tool_results(messages)
     # leading system/developer messages merge into one system message; later ones become user messages
     lead = 0
@@ -334,6 +353,36 @@ def request_tools(req: dict):
     if choice == "none":
         return None, names, skipped
     return (stable_tool_order(tools, lambda t: t["name"]) if tools else None), names, skipped
+
+
+def allowed_tool_choice(choice, tools, names):
+    """Resolve a Responses allowlist against the tools this server can offer."""
+    if not isinstance(choice, dict) or choice.get("type") != "allowed_tools":
+        return tools, choice
+    mode = choice.get("mode")
+    if mode not in ("auto", "required"):
+        raise ResponsesError("allowed_tools mode must be auto or required", "tool_choice.mode")
+    entries = choice.get("tools")
+    if not isinstance(entries, list) or not entries:
+        raise ResponsesError("allowed_tools needs a non-empty list of tools", "tool_choice.tools")
+    selected = set()
+    for i, entry in enumerate(entries):
+        param = f"tool_choice.tools[{i}]"
+        if not isinstance(entry, dict):
+            raise ResponsesError("expected a tool object", param)
+        kind, name, namespace = entry.get("type"), entry.get("name"), entry.get("namespace")
+        if kind not in ("function", "custom") or not isinstance(name, str) or not name:
+            raise ResponsesError("expected a named function or custom tool", param)
+        if namespace is not None and (not isinstance(namespace, str) or not namespace):
+            raise ResponsesError("namespace must be a non-empty string", param + ".namespace")
+        flat = f"{namespace}.{name}" if namespace else name
+        if names.get(flat) != (namespace, name, kind):
+            raise ResponsesError("the allowed tool must match a tool declared in this request", param)
+        selected.add(flat)
+    filtered = [tool for tool in tools or [] if tool["name"] in selected]
+    if len(filtered) != len(selected):
+        raise ResponsesError("allowed tool names must be unambiguous", "tool_choice.tools")
+    return filtered, mode
 
 
 def text_format(req: dict):
@@ -590,7 +639,7 @@ class Assembler:
         return item
 
     def finish(self, done: dict) -> list[dict]:
-        """Close open items, then response.completed (or .incomplete on length)."""
+        """Close open items, then complete the response or mark a cut-off reply incomplete."""
         length = done.get("finish") == "length"
         # an open call was cut off: incomplete whatever the finish
         unfinished = self.item is not None and self.item["type"] in ("function_call", "custom_tool_call")
@@ -616,9 +665,10 @@ class Assembler:
             "input_tokens": prompt, "input_tokens_details": {"cached_tokens": min(done.get("reused") or 0, prompt)},
             "output_tokens": n, "output_tokens_details": {"reasoning_tokens": done.get("reasoning_tokens", 0)},
             "total_tokens": prompt + n}
-        if length:
+        if length or unfinished:
             self.response["status"] = "incomplete"
-            self.response["incomplete_details"] = {"reason": "max_output_tokens"}
+            if length:
+                self.response["incomplete_details"] = {"reason": "max_output_tokens"}
             return out + [self.event("response.incomplete", response=self.snapshot())]
         self.response["status"] = "completed"
         self.response["completed_at"] = int(time.time())

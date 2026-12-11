@@ -11,7 +11,13 @@ from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate, anthropic_to_messages, openai_to_messages
 from serve.handler import serve
 from serve.models.deepseek41 import DeepSeek41, DeepseekTemplate
+from serve.models.ernie55 import Ernie55
+from serve.models.gemma4 import Gemma4
+from serve.models.glm5next import Glm5Next
+from serve.models.hy4flash import Hy4Flash
+from serve.models.inkling2 import Inkling2
 from serve.models.qwen import Qwen
+from serve.models.qwen4 import Qwen4
 from serve.router import Router
 from serve.service import Service
 from serve.util.text import ByteTokenizer
@@ -99,6 +105,33 @@ class Caps(unittest.TestCase):
             httpd.server_close()
 
 
+class EffortTiers(unittest.TestCase):
+    """The effort tiers each dialect's template takes, as /v1/models lists them in reasoning.supported_efforts:
+    the frontend tiers the template maps a level to, highest first as OpenRouter's /models lists them, then `none`
+    (the thinking switch) last. `minimal` is listed only where the template has that level; elsewhere it is
+    thinking off, which `none` already is."""
+
+    TIERS = ("max", "xhigh", "high", "medium", "low")
+
+    def test_every_dialect_lists_the_tiers_its_template_takes(self):
+        for dialect in (Qwen(), Qwen4(), DeepSeek41(), Ernie55(), Glm5Next(), Hy4Flash()):
+            self.assertEqual(dialect.supported_efforts(), [*self.TIERS, "none"], dialect.name)
+
+    def test_inkling2_has_a_minimal_level_of_its_own(self):
+        self.assertEqual(Inkling2().supported_efforts(), [*self.TIERS, "minimal", "none"])
+
+    def test_gemma4_takes_no_levels_only_the_switch(self):
+        self.assertFalse(Gemma4.caps["supports_reasoning_effort"])
+        self.assertEqual(Gemma4().supported_efforts(), ["none"])
+
+    def test_an_aliased_tier_is_listed_as_the_client_spells_it(self):
+        # Qwen4's encoder knows xhigh, high and low: `medium` runs as its `high`, `max` and `xhigh` as its `xhigh`,
+        # and the listing says the tiers a client may name, not the template's own names
+        self.assertEqual(Qwen4().effort_level("medium"), "high")
+        self.assertEqual(Qwen4().effort_level("max"), "xhigh")
+        self.assertIn("medium", Qwen4().supported_efforts())
+
+
 class Budget(unittest.TestCase):
     def kw(self, **req):
         return openai_to_messages({"messages": [{"role": "user", "content": "hi"}], **req})[2]
@@ -128,25 +161,29 @@ class Budget(unittest.TestCase):
     def test_answer_room_auto_table(self):
         svc = qwen_service()
         self.assertEqual(svc.answer_room, "auto")
-        # (cap, configured budget, thinking limit): the formula from 1,024 up as ever, half the cap below it
-        for cap, budget, want in ((700, 8192, 350), (700, None, 350), (400, None, 200), (200, None, 100),
-                                  (1023, None, 512), (1024, None, 512), (1024, 8192, 512), (4096, None, 3072),
-                                  (16384, None, 12288), (131072, None, 98304), (700, 100, 100), (32, None, 16),
-                                  (31, None, None), (31, 8192, 8192), (1, None, None)):
+        w = svc.wrap_up_cost()          # the wrap-up written at the limit is the thinking's
+        # (cap, configured budget, thinking limit): the formula from 1,024 up as ever, half the cap below it; a cap too
+        # small to hold the wrap-up past the answer's reserve keeps the whole rest for thinking (it closes plainly)
+        for cap, budget, want in ((700, 8192, 350 - w), (700, None, 350 - w), (400, None, 200 - w), (200, None, 100 - w),
+                                  (1023, None, 512 - w), (1024, None, 512 - w), (1024, 8192, 512 - w),
+                                  (4096, None, 3072 - w), (16384, None, 12288 - w), (131072, None, 98304 - w),
+                                  (700, 100, 100), (32, None, 16), (31, None, None), (31, 8192, 8192), (1, None, None)):
             with self.subTest(cap=cap, budget=budget):
                 self.assertEqual(svc.answer_budget({}, cap, budget), want)
 
     def test_answer_room_fixed_reserve(self):
         svc = qwen_service()
+        w = svc.wrap_up_cost()
         # (setting, cap, thinking limit): not clamped to auto's value; 0 reserves nothing; N of the cap or more leaves one token
-        for room, cap, want in ((1024, 4096, 3072), (4096, 131072, 126976), (100, 131072, 130972), (8192, 16384, 8192),
+        for room, cap, want in ((1024, 4096, 3072 - w), (4096, 131072, 126976 - w), (100, 131072, 130972 - w),
+                                (8192, 16384, 8192 - w),
                                 (1024, 700, 1), (700, 700, 1), (0, 4096, None), (0, 700, None), (1, 2, 1)):
             with self.subTest(room=room, cap=cap):
                 svc.answer_room = room
                 self.assertEqual(svc.answer_budget({}, cap, None), want)
         svc.answer_room = 1024
         self.assertEqual(svc.answer_budget({}, 4096, 500), 500)         # a smaller budget stays
-        self.assertEqual(svc.answer_budget({}, 4096, 9000), 3072)
+        self.assertEqual(svc.answer_budget({}, 4096, 9000), 3072 - w)
 
     def test_answer_room_explicit_request_opt_out(self):
         svc = qwen_service()

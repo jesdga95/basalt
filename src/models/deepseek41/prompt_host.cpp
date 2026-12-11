@@ -2,6 +2,7 @@
 #include "models/deepseek41/prompt_host.hpp"
 
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
@@ -19,15 +20,20 @@ namespace basalt::models::deepseek41 {
 
 uint64_t staged_stride(const ExpertLayer& e) {
     uint64_t unit = 1;
-    for (int t : {e.gu_type, e.d_type}) {
-        const uint64_t bs = ggml_type_size((ggml_type) t);
-        unit = unit / std::gcd(unit, bs) * bs;
-    }
+    auto take = [&](int t) {
+        // EXL3 / STQ-Trellis types are outside ggml's type table (ggml_type_size == 0): align to 256 bytes.
+        const uint64_t bs = (kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t))
+                                ? 256ull
+                                : (uint64_t) ggml_type_size((ggml_type) t);
+        if (bs > 1) unit = unit / std::gcd(unit, bs) * bs;
+    };
+    take(e.gu_type);
+    take(e.d_type);
     return (e.blob_bytes + unit - 1) / unit * unit;
 }
 
 PromptHost::~PromptHost() {
-    for (void* p : {(void*) ring, (void*) stage[0], (void*) stage[1], (void*) hx, (void*) hrows})
+    for (void* p : {(void*) ring, (void*) stage[0], (void*) stage[1], (void*) hx, (void*) hrows, (void*) engram_rows})
         if (p) cudaFreeHost(p);
     platform::free_aligned(act);
 }
@@ -35,7 +41,13 @@ PromptHost::~PromptHost() {
 bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std::string& err) {
     const Geometry& g = m.geo();
     const size_t n = (size_t) g.n_embd;
-    for (const ExpertLayer& e : m.pack().experts) slot = std::max<size_t>(slot, (size_t) staged_stride(e));
+    bool all_stq = !m.pack().experts.empty();
+    for (const ExpertLayer& e : m.pack().experts) {
+        slot = std::max<size_t>(slot, (size_t) staged_stride(e));
+        const bool is_stq = kernels::cpu::exl3_supported(e.gu_type) || kernels::cpu::stq_pair_supported(e.gu_type);
+        all_stq = all_stq && is_stq;
+    }
+    const size_t stage_cap = all_stq ? 1 : (size_t) prefillp::kStageExperts;
     share_rows = (int) ((prefillp::kAheadPairs + g.n_used - 1) / g.n_used);   // a read past this stages its groups ahead
     auto pin = [&](auto*& p, size_t bytes, unsigned flags) {
         if (bytes == 0) return true;
@@ -48,8 +60,8 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
     constexpr unsigned kPortable = cudaHostAllocPortable, kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
     ring_pieces = pieces;
     bool ok = pin(ring, (size_t) pieces * slot, kPortable) &&
-              pin(stage[0], (size_t) prefillp::kStageExperts * slot, kPortable) &&
-              pin(stage[1], (size_t) prefillp::kStageExperts * slot, kPortable) &&
+              pin(stage[0], stage_cap * slot, kPortable) &&
+              pin(stage[1], stage_cap * slot, kPortable) &&
               pin(hx, (size_t) share_rows * n * 4, kPortable) && pin(hrows, (size_t) prefillp::kShareRows * n * 4, kMapped);
     act = ok ? (uint8_t*) platform::alloc_aligned(kernels::cpu::kNativeActBytes * (size_t) share_rows, 64) : nullptr;
     if (!ok || !act) {
@@ -67,7 +79,13 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
     const EngramInfo& en = m.pack().engram;
     if (!en.layers.empty()) {
         const size_t cols = (size_t) en.hash.n_cols();
-        take(engram_rows, (size_t) prefillp::kEngramRows * cols * en.row_values);
+        // pinned: the staging pieces' H2D copies must be able to run under the layers beside them
+        const size_t rows_bytes = (size_t) prefillp::kEngramRows * cols * en.row_values * sizeof(float);
+        if (!pin(engram_rows, rows_bytes, kPortable)) {
+            err = "deepseek41: out of host memory for the Engram staging pieces";
+            return false;
+        }
+        bytes_ += rows_bytes;
         engram_layer = (size_t) prefillp::kMaxChunk * cols * en.row_bytes;
         for (std::vector<uint8_t>& r : engram_raw) take(r, engram_layer * en.layers.size());
     }

@@ -11,6 +11,8 @@
 #include "basalt/prefill/chunk_plan.hpp"
 
 #include "../load/engine_local.hpp"   // biggest_chunk
+#include "../load/pin_plan.hpp"       // lend_slots_most
+#include "../load/split_budget.hpp"   // explicit_loan_floor
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -57,16 +59,21 @@ int64_t plan_lend(int64_t& chunk, const basalt::core::ExpertCache& xc, const bas
         // The scan bisects on the 256-token grid `request_chunk` rounds to: `bytes_needed` is a sum of (T x positive
         // constant) terms plus a max of such sums, so it rises monotonically with T and so does every test below.
 
-        const int64_t c = basalt::models::qwen4exp::engine_local::biggest_chunk(auto_ceiling, [&](int64_t t) -> bool {
+        // The ceiling rounds up to the grid the scan works on: a chunk is read in whole grid steps, so a ceiling a few
+        // tokens under a prompt's length would split that prompt in two, and the tail chunk streams every expert of
+        // every layer again for a few dozen tokens.
+        const int64_t ceiling = (auto_ceiling + 255) / 256 * 256;
+        const int64_t c = basalt::models::qwen4exp::engine_local::biggest_chunk(ceiling, [&](int64_t t) -> bool {
             const int64_t k = slots_for(t);
-            return k + 128 <= xc.slots() && k * 100 <= auto_lend_pct * xc.slots();
+            return k <= generate::lend_slots_most(xc.slots(), auto_lend_pct);
         });
         if (c > 0) { chunk = c; return slots_for(c); }
         return 0;
     }
-    for (int64_t c = chunk; c >= 256; c /= 2) {
+    const int64_t floor_c = generate::explicit_loan_floor(chunk);
+    for (int64_t c = chunk; c >= floor_c; c /= 2) {
         const int64_t k = slots_for(c);
-        if (k + 128 <= xc.slots()) { chunk = c; return k; }
+        if (k <= generate::lend_slots_most(xc.slots(), 100)) { chunk = c; return k; }
     }
     return 0;
 }

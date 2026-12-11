@@ -1,16 +1,15 @@
-"""First-come admission to the batch slots, with bounded overtaking."""
+"""First-come admission to the batch slots among eligible requests."""
 from __future__ import annotations
 
 import itertools
-
-OVERTAKE_MAX = 4        # times a waiting request may be passed by later ones before it must go next
-
+from collections.abc import Set
 
 class Waiter:
-    __slots__ = ("ticket", "skipped")
+    __slots__ = ("ticket", "pinned_session")
 
-    def __init__(self, ticket: int):
-        self.ticket, self.skipped = ticket, 0
+    def __init__(self, ticket: int, pinned_session: str | None):
+        self.ticket = ticket
+        self.pinned_session = pinned_session
 
 
 class RoomWaiter:
@@ -22,16 +21,14 @@ class RoomWaiter:
 
 
 class AdmissionQueue:
-    """Requests waiting for a free slot, oldest first. The oldest takes the next free slot; a later one may go
-    first only when `hit` says its prompt resumes a slot's held prefix, and not past the oldest's overtake budget.
-    All calls are made under the caller's lock."""
+    """The oldest eligible request takes the next free slot. All calls are made under the caller's lock."""
 
-    def __init__(self, overtake_max: int = OVERTAKE_MAX):
-        self.overtake_max, self.waiters, self._tickets = overtake_max, [], itertools.count()
+    def __init__(self):
+        self.waiters, self._tickets = [], itertools.count()
         self.room, self._arrivals = [], itertools.count()
 
-    def join(self) -> Waiter:
-        w = Waiter(next(self._tickets))
+    def join(self, pinned_session: str | None = None) -> Waiter:
+        w = Waiter(next(self._tickets), pinned_session)
         self.waiters.append(w)
         return w
 
@@ -39,15 +36,12 @@ class AdmissionQueue:
         if w in self.waiters:
             self.waiters.remove(w)
 
-    def may_go(self, w: Waiter, hit: bool = False) -> bool:
-        """Whether `w` may take a free slot now; a granted overtake is charged to the oldest waiter."""
-        head = self.waiters[0] if self.waiters else w
-        if w is head:
+    def may_go(self, w: Waiter, busy_sessions: Set[str] = frozenset()) -> bool:
+        """Waiters pinned to a busy session keep their place without blocking free slots."""
+        if not self.waiters:
             return True
-        if hit and head.skipped < self.overtake_max:
-            head.skipped += 1
-            return True
-        return False
+        first = next((waiter for waiter in self.waiters if waiter.pinned_session not in busy_sessions), None)
+        return first is w
 
     def arrive(self) -> RoomWaiter:
         """A request's place for KV room, fixed for its life: older requests are served first."""

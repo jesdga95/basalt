@@ -108,6 +108,68 @@ inline const char* ggml_type_name(uint32_t t) {
         return "NVFP4_PLANES";
     case 46:
         return "MXFP8";
+    // EXL3 mul1 experts (kernels/cpu/exl3_cpu.hpp): 160 + 2 K
+    case 162:
+        return "EXL3_1";
+    case 163:
+        return "EXL3_1_5";
+    case 164:
+        return "EXL3_2";
+    case 165:
+        return "EXL3_2_5";
+    case 166:
+        return "EXL3_3";
+    case 167:
+        return "EXL3_3_5";
+    case 168:
+        return "EXL3_4";
+    case 170:
+        return "EXL3_5";
+    case 172:
+        return "EXL3_6";
+    case 174:
+        return "EXL3_7";
+    case 176:
+        return "EXL3_8";
+    // EXL3 n-gram rows (kernels/ngram.hpp): 180 + K
+    case 181:
+        return "EXL3R_1";
+    case 182:
+        return "EXL3R_2";
+    case 183:
+        return "EXL3R_3";
+    case 184:
+        return "EXL3R_4";
+    case 185:
+        return "EXL3R_5";
+    case 186:
+        return "EXL3R_6";
+    case 187:
+        return "EXL3R_7";
+    case 188:
+        return "EXL3R_8";
+    // STQ-Trellis PAIR1 experts (kernels/cpu/exl3_cpu.hpp): 192 + (n - 24) / 2
+    case 192: return "STQ_P1_N24";
+    case 193: return "STQ_P1_N26";
+    case 194: return "STQ_P1_N28";
+    case 195: return "STQ_P1_N30";
+    case 196: return "STQ_P1_N32";
+    case 197: return "STQ_P1_N34";
+    case 198: return "STQ_P1_N36";
+    case 199: return "STQ_P1_N38";
+    case 200: return "STQ_P1_N40";
+    case 201: return "STQ_P1_N42";
+    case 202: return "STQ_P1_N44";
+    case 203: return "STQ_P1_N46";
+    case 204: return "STQ_P1_N48";
+    case 205: return "STQ_P1_N50";
+    case 206: return "STQ_P1_N52";
+    case 207: return "STQ_P1_N54";
+    case 208: return "STQ_P1_N56";
+    case 209: return "STQ_P1_N58";
+    case 210: return "STQ_P1_N60";
+    case 211: return "STQ_P1_N62";
+    case 212: return "STQ_P1_N64";
     default:
         return "?";
     }
@@ -236,6 +298,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
     case 46:   // MXFP8: 128 values in four 32-value sub-blocks (4 UE8M0 scales + 128 E4M3 codes)
         elems = 128;
         bytes = 132;
+        return true;
+    case 181: case 182: case 183: case 184: case 185: case 186: case 187: case 188:   // EXL3 n-gram row: fp16 scale + 160 steps of K bits
+        elems = 160;
+        bytes = 2 + 20 * (int) (t - 180);
         return true;
     default:
         return false;

@@ -8,6 +8,11 @@
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32)
+#include "basalt/platform/win.hpp"
+#include <future>
+#endif
+
 namespace {
 int failures = 0;
 void check(bool ok, const std::string& what) {
@@ -28,6 +33,33 @@ int main() {
               "an unknown Arm part is named by its ids");
         check(arm_cpu_name("processor\t: 0\nmodel name\t: AMD Ryzen 9 9950X\n").empty(), "an x86 cpuinfo gives no Arm name");
     }
+    {   // one owner per physical core, from fixtures rather than this machine's sysfs: a (package, core) pair can
+        // repeat across cores, so a core is what the OS says its sibling CPUs are, and the pair only stands in alone
+        const auto id = [](int cpu, long pkg, long core, std::vector<int> sibs) {
+            detail::CpuIdentity i;
+            i.cpu = cpu;
+            i.pkg = pkg;
+            i.core = core;
+            i.siblings = std::move(sibs);
+            return i;
+        };
+        check(detail::core_owners({id(0, 0, 0, {0, 4}), id(1, 0, 1, {1, 5}), id(4, 0, 0, {0, 4}), id(5, 0, 1, {1, 5})}) ==
+                  std::vector<int>({0, 1}),
+              "SMT siblings give one owner and one worker each");
+        check(detail::core_owners({id(0, 0, 0, {0, 1}), id(1, 0, 0, {0, 1}), id(2, 0, 0, {2, 3}), id(3, 0, 0, {2, 3})}) ==
+                  std::vector<int>({0, 2}),
+              "cores numbered with one pair per cluster are still counted apart");
+        check(detail::core_owners({id(0, 0, 0, {0}), id(1, 0, 0, {1}), id(2, 0, 0, {2}), id(3, 0, 0, {3})}) ==
+                  std::vector<int>({0, 1, 2, 3}),
+              "a pair shared by cores that each name only themselves keeps all four");
+        check(detail::core_owners({id(0, 0, 0, {}), id(1, 0, 1, {}), id(4, 0, 0, {})}) == std::vector<int>({0, 1}),
+              "with no sibling list anywhere the pair still groups a core");
+        check(detail::core_owners({id(2, 0, 0, {2, 3}), id(3, 0, 0, {2, 3}), id(4, 0, 2, {}), id(5, 0, 2, {})}) ==
+                  std::vector<int>({2, 4}),
+              "a pair-matched core is not taken by a sibling group of the same number");
+        check(detail::core_owners({id(6, 0, 6, {}), id(7, 0, 6, {6, 7})}) == std::vector<int>({6}),
+              "a CPU whose own list is missing joins the sibling group that names it");
+    }
     const CpuTopology all = detect_cpu_topology(false, CpuAffinity::All);
     check(!all.worker_cores.empty(), "at least one worker core is found");
     check(all.host_core == -1, "without skip_first no core is reserved");
@@ -47,6 +79,29 @@ int main() {
         check(!t.worker_cores.empty(), "a hybrid-aware ordering still finds cores");
     }
 
+#if defined(_WIN32)
+    PROCESSOR_NUMBER target{};
+    GetCurrentProcessorNumberEx(&target);
+    const int cpu = target.Group * 64 + target.Number;
+    std::promise<void> start;
+    auto ready = start.get_future();
+    int observed = -1;
+    std::thread worker([&] {
+        ready.wait();
+        observed = current_cpu();
+    });
+    check(!pin_thread_to_cpus(worker, {}), "Windows rejects an empty processor set");
+    check(!pin_thread_to_cpus(worker, {cpu, cpu + 64}), "Windows rejects a set spanning processor groups");
+    check(pin_thread_to_cpus(worker, {cpu}), "Windows pins a worker to the requested logical processor");
+    GROUP_AFFINITY actual{};
+    check(GetThreadGroupAffinity(worker.native_handle(), &actual) &&
+              actual.Group == target.Group && actual.Mask == (KAFFINITY(1) << target.Number),
+          "Windows reports the requested worker affinity");
+    start.set_value();
+    worker.join();
+    check(observed == cpu, "the pinned worker runs on the requested logical processor");
+#endif
+
 #if defined(__linux__)
     if (all.is_hybrid) {
         check(all.p_cores > 0 && all.e_cores > 0, "a hybrid processor has cores of both classes");
@@ -57,8 +112,8 @@ int main() {
         check(es.worker_cores == e.worker_cores && es.host_core != -1,
               "and reserves a performance core for the host without dropping an efficient one");
     }
-    // An x86 kernel names a hybrid processor's classes in its two hybrid PMUs' CPU lists (it has no cpu_capacity):
-    // where this process may run on CPUs of both lists, the topology must say hybrid.
+    // An x86 kernel names a hybrid processor's classes in its two hybrid PMUs' CPU lists, whatever cpu_capacity it
+    // publishes: where this process may run on CPUs of both lists, the topology must say hybrid.
     {
         const auto listed = [](const char* path, const std::vector<int>& cpus) {
             std::FILE* f = std::fopen(path, "r");

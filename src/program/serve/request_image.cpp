@@ -22,6 +22,8 @@ Flow Request::begin_quality_gate(const std::string& base, const std::string& out
         max_new = (decltype(max_new)) (ppl->end() - ppl->first());
     }
     req_temperature = 0.0f;
+    req_think_temperature = -1.0f;
+    req_think_close = -1;
     req_ppl_t = std::clamp(req_ppl_t, 1, most_rows);
     return Flow::proceed;
 }

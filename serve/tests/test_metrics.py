@@ -76,7 +76,7 @@ class Http(unittest.TestCase):
         code, m = self.call("/metrics")
         self.assertEqual(code, 200)
         self.assertEqual(set(m), {"engine", "live", "requests", "best", "totals", "conversation", "experts_map", "hardware", "hardware_static",
-                                 "history", "models", "swap"})
+                                 "history", "gaps", "models", "swap"})
         self.assertEqual(m["best"], {})
         self.assertEqual((m["engine"]["model"], m["engine"]["max_context"]), (self.svc.model, 16384))
         self.assertEqual((m["engine"]["version"], m["engine"]["kv"], m["engine"]["expert_slots"]), ("1.2.3", "fp8", 100))
@@ -106,18 +106,31 @@ class Http(unittest.TestCase):
         e = self.call("/metrics")[1]["engine"]
         self.assertEqual((e["host_weight_bytes"], e["host_embedding_bytes"], e["expert_total"], e["spill"]), (0, 2576980378, 0, None))
         js = (TEMPLATE.parent / "web/app.js").read_text(encoding="utf-8")
+        en = (TEMPLATE.parent / "web/i18n-en.js").read_text(encoding="utf-8")   # English wording lives in the dictionary
         self.assertIn("num(eng.host_weight_bytes)", js)          # the page tells a dense model by the field only it reports
         self.assertIn("function drawWeights", js)
         self.assertEqual(self.call("/metrics")[1]["engine"]["host_vision_bytes"], 900000000)
         self.assertEqual(self.call("/metrics")[1]["engine"]["gpu_weight_bytes"], 19756849562)
         self.assertIn("eng.gpu_weight_bytes", js)                # the VRAM segment of the Weights bar
-        self.assertIn('"On the GPU"', js)
+        self.assertIn('"On the GPU"', en)
         self.assertNotIn("Vision encoder in RAM", js)
 
     def test_the_experts_card_reads_the_engine_when_there_is_no_ledger(self):
         js = (TEMPLATE.parent / "web/app.js").read_text(encoding="utf-8")
+        en = (TEMPLATE.parent / "web/i18n-en.js").read_text(encoding="utf-8")   # English wording lives in the dictionary
         self.assertIn("eng.expert_slots >= eng.expert_total", js)
-        self.assertIn("All in VRAM", js)
+        self.assertIn("All in VRAM", en)
+
+    def test_prefill_tok_s_mean_drops_to_zero_when_live_req_starts_decoding(self):
+        self.engine.prefill_tok_s_mean = 8544.7
+        self.svc.status.update(busy=True, first_token=None)
+        self.svc.live_reqs[1] = ({"busy": True, "first_token": None}, None)
+        self.assertEqual(self.svc._prefill_tok_s_mean(), 8544.7)
+        # Streaming/parallel path sets first_token on live_reqs[rid], leaving outer status.first_token None
+        self.svc.live_reqs[1] = ({"busy": True, "first_token": 123.4}, None)
+        self.assertEqual(self.svc._prefill_tok_s_mean(), 0.0)
+        self.svc.live_reqs.clear()
+        self.svc.status.update(busy=False, first_token=None)
 
     def test_the_context_stays_through_a_restart(self):
         self.engine.max_context, self.engine.known_ctx = 0, 16384    # a start under way: no READY yet
@@ -198,6 +211,18 @@ class Http(unittest.TestCase):
     def test_the_removed_endpoints_are_gone(self):
         for path in ("/api/requests", "/settings", "/config", "/mcp"):
             self.assertEqual(self.call(path)[0], 404, path)
+
+    def test_both_urls_serve_the_one_shell(self):
+        pages = {}
+        for path in ("/", "/?x=1", "/api-monitor", "/api-monitor/", "/api-monitor?id=1", "/#tab=logs"):
+            with urllib.request.urlopen(self.base + path, timeout=10) as r:
+                self.assertEqual(r.status, 200, path)
+                self.assertTrue(r.headers["Content-Type"].startswith("text/html"), path)
+                pages[path] = r.read()
+        self.assertEqual(len(set(pages.values())), 1)        # one document, whichever URL
+        body = pages["/"]
+        for part in (b"web/app.js", b"web/monitor.js", b"web/shell.js", b'id="view-console"', b'id="view-requests"'):
+            self.assertIn(part, body)
 
     def test_api_monitor_shell_and_empty_trace(self):
         with urllib.request.urlopen(self.base + "/api-monitor", timeout=10) as r:
@@ -536,6 +561,60 @@ class PerGpu(unittest.TestCase):
                 self.assertGreaterEqual(calls["handle"], 4)
         finally:
             telemetry._nvml_lib, telemetry._nvml_ready = saved
+
+    def test_nvml_prefers_memory_info_v2_and_falls_back_to_v1(self):
+        expected_ver = ctypes.sizeof(telemetry._Nvml.MemV2) | (2 << 24)
+        self.assertEqual(ctypes.sizeof(telemetry._Nvml.MemV2), 40)
+
+        # 1) v2 exported and succeeds -> uses m2.used (excluding driver-reserved) and does not call v1.
+        seen = {}
+
+        class LibV2:
+            def nvmlDeviceGetMemoryInfo_v2(self, dev, ref):
+                seen["version"] = ref._obj.version
+                ref._obj.total = 32 << 30
+                ref._obj.reserved = 550 << 20
+                ref._obj.used = 20 << 30
+                ref._obj.free = ref._obj.total - ref._obj.reserved - ref._obj.used
+                return 0
+
+            def nvmlDeviceGetMemoryInfo(self, dev, ref):
+                seen["v1_called"] = True
+                return 0
+
+        nv = telemetry._Nvml.__new__(telemetry._Nvml)
+        nv.lib, nv.dev = LibV2(), ctypes.c_void_p(1)
+        r = nv.read()
+        self.assertEqual(seen.get("version"), expected_ver)
+        self.assertNotIn("v1_called", seen)
+        self.assertEqual((r["mem_used"], r["mem_total"]), (20 << 30, 32 << 30))
+
+        # 2) v2 returns error -> falls back to v1 cleanly.
+        class LibV2Fail:
+            def nvmlDeviceGetMemoryInfo_v2(self, dev, ref):
+                return 3
+
+            def nvmlDeviceGetMemoryInfo(self, dev, ref):
+                ref._obj.total = 24 << 30
+                ref._obj.used = 12 << 30
+                ref._obj.free = 12 << 30
+                return 0
+
+        nv.lib = LibV2Fail()
+        r = nv.read()
+        self.assertEqual((r["mem_used"], r["mem_total"]), (12 << 30, 24 << 30))
+
+        # 3) v2 missing -> falls back to v1 cleanly.
+        class LibV1Only:
+            def nvmlDeviceGetMemoryInfo(self, dev, ref):
+                ref._obj.total = 16 << 30
+                ref._obj.used = 8 << 30
+                ref._obj.free = 8 << 30
+                return 0
+
+        nv.lib = LibV1Only()
+        r = nv.read()
+        self.assertEqual((r["mem_used"], r["mem_total"]), (8 << 30, 16 << 30))
 
     def test_disk_uses_monotonic_clock_and_clamps_counter_wrap(self):
         from types import SimpleNamespace
