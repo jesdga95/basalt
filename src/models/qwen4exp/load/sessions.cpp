@@ -44,8 +44,7 @@ int64_t elastic_kv_floor(Context& context) {
     const bool split_same = *context.split_same;
     const int64_t kv_base = o.batch > 0 ? basalt::core::kElasticKvBaseBatch : basalt::core::kElasticKvBase;
     // (a dense model has no expert cache to give the unbacked cells' VRAM to: its K/V is backed whole)
-    return o.serve && !split_same && !g.dense() && o.kv_resident == 0 && !o.vram_elastic &&
-           o.max_context > kv_base ? kv_base : 0;
+    return o.serve && !split_same && !g.dense() && o.kv_resident == 0 && o.max_context > kv_base ? kv_base : 0;
 }
 
 int sessions(Context& context) {
@@ -241,7 +240,8 @@ int sessions(Context& context) {
     // ---- THE ELASTIC KV.  A server on one GPU backs only the first core::kElasticKvBase cells of each session's K/V pools at
     // start; the rest of their VRAM goes to the expert cache as its tail, and a request that needs more cells takes
     // them back from that tail (kv_fit below), so a short request decodes with the larger cache.  Not with KV
-    // streaming (its pools are a fixed set of VRAM pages) nor with --vram-elastic (that resizes the same tail).
+    // streaming (its pools are a fixed set of VRAM pages).  With --vram-elastic the VRAM command lends what the KV's
+    // growth leaves (VramArbiter).
     // With slots a session's base is smaller: the slots' sessions are many, and an idle or short one would hold its
     // whole base out of the expert cache.
     const int64_t kv_floor = elastic_kv_floor(context);

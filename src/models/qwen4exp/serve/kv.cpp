@@ -74,7 +74,12 @@ int64_t Engine::read_kv_vram_room(int side, int64_t reserve) const {
         (void) cudaGetLastError();
         free_b = 0;
     }
-    return kv_vram_room(side, (int64_t) free_b, reserve);
+    // `reserve` is --vram-reserve-mib's bytes plus a headroom: on the main card the arbiter's reserve (a VRAM command's)
+    // stands for the first part, and VRAM lent to other programs is never room
+    const int64_t extra = reserve - ((int64_t) o.vram_reserve_mib << 20);
+    if (side == 0 && arbiter.lent_mib() > 0) return arbiter.room((int64_t) free_b, vram_usage()) - extra;
+    const int64_t kept = side == 0 && arbiter.reserve_mib() > 0 ? arbiter.reserve_bytes() : ((int64_t) o.vram_reserve_mib << 20);
+    return kv_vram_room(side, (int64_t) free_b, kept + extra);
 }
 
 // the smallest chunk a prompt loan is planned for: 256 tokens, or an explicit --prefill below that
@@ -132,6 +137,27 @@ Engine::KvSide Engine::kv_side(int k) {
     return KvSide{&st.cache, st.dev, st.lb, st.le, &stage_evicted[(size_t) (k - 1)], k};
 }
 
+// The KV's growth a lend leaves room for: the largest conversation backed to its maximum cells (the slots share one
+// pool, sized for one conversation of the whole context).
+int64_t Engine::kv_growth_bytes() {
+    if (kv_floor <= 0) return 0;
+    int64_t most = (int64_t) basalt::core::session_kv_grow_bytes(ss, ss.max_cells);
+    for (size_t b = 0; !bslot_ss.empty() && b < bslot_ss[0].size(); ++b) {
+        const basalt::core::SessionState* u = bslot_ss[0][b].get();
+        if (u != &ss) most = std::max(most, (int64_t) basalt::core::session_kv_grow_bytes(*u, u->max_cells));
+    }
+    return most;
+}
+
+// the engine's own use of the main card that moves while serving: the cache's backed bytes and the elastic KV's
+int64_t Engine::vram_usage() const {
+    int64_t b = xcache.mapped_bytes() + (int64_t) basalt::core::session_kv_mapped_bytes(ss);
+    if (!bslot_ss.empty())
+        for (const auto& u : bslot_ss[0])
+            if (u.get() != &ss) b += (int64_t) basalt::core::session_kv_mapped_bytes(*u);
+    return b;
+}
+
 // The elastic KV's ceiling: the cells all sessions can back together before the expert cache would go below its
 // floor - what they back now, plus what the free VRAM above the reserve and the window graphs' headroom and the
 // cache's tail down to the floor pay for (kv_fit's test; past it a request is refused) - and the VRAM backing them
@@ -141,7 +167,7 @@ basalt::program::KvCeiling Engine::kv_ceiling_side(const KvSide& sd, int64_t cap
     if (kv_floor <= 0) return {-1, 0};
     const basalt::core::OnDevice on(sd.dev);
     // signed, as kv_fit reads it: VRAM short of the reserve and the headroom comes back out of the cache's tail before
-    // the tail pays for any cell
+    // the tail pays for any cell; never into VRAM lent out
     int64_t spare = read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom());
     if (sd.cache->segmented()) {
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
@@ -343,7 +369,7 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
     }
     const int64_t cushion = basalt::platform::gpu_memory_pages() ? (64LL << 20) : 0;   // absorb paged-driver jitter without thrashing
     const int64_t room = read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom() + cushion);
-    if (room <= 0) return true;
+    if (room <= 0) return true;   // never into the reserve, nor into VRAM lent out
     if (!pipe_land(e)) return false;
     std::string gerr;
     if (!xc.grow(xc.mapped_bytes() + room, gerr) && repro_budget(sd.idx)) {
@@ -543,6 +569,10 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
     int64_t reserve_b = ((int64_t) o.vram_reserve_mib << 20) + headroom;
     // Signed: the shrink frees any shortfall below the reserve and headroom as well as the grow.
     int64_t room = read_kv_vram_room(sd.idx, reserve_b);
+    auto lent_note = [&]() -> std::string {
+        return sd.idx == 0 && arbiter.lent_mib() > 0 ? "; " + std::to_string(arbiter.lent_mib()) + " MiB of VRAM is lent to other "
+                                                       "programs, VRAM gives it back" : std::string();
+    };
     if (!shrink && add > room) { e.clear(); return false; }
     // Slots running together prefer to keep every expert resident: one expert out of VRAM puts the
     // zero-doorbell windows back on host-planned rows. A grow past the free room first takes the
@@ -634,6 +664,7 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
         }
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
         auto keep_for = [&](int64_t a) {
+            if (sd.idx == 0) return arbiter.kv_keep(xc.mapped_bytes(), a - room, gran);
             return std::max<int64_t>(0, (xc.mapped_bytes() - (a - room)) / gran * gran);
         };
         const int64_t floor = admission_floor_slots(cache_floor_slots_side(sd), split_floor, read_new, kReadCells, peers);
@@ -660,7 +691,7 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
                     " MiB) would take the expert cache below the " + std::to_string(floor) +
                     (floor > cache_floor_slots_side(sd) ? " slots a read needs beside the other slots to keep the layer split ("
                                                         : " slots the next prompt chunk needs (") + std::to_string(xc.slots()) + " now, " +
-                    std::to_string(room >> 20) + " MiB free above the reserve)";
+                    std::to_string(room >> 20) + " MiB free above the reserve" + lent_note() + ")";
                 return false;
             }
             cells = best;

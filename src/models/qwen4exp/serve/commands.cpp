@@ -234,6 +234,7 @@ std::string Engine::info_words() {
 // here, and the shared server takes over (it says READY once the sessions are prepared).
 int Engine::init() {
     (void) home_dev();   // capture CUDA0 here, on the engine's own thread, before a stage's OnDevice can make the first call
+    init_arbiter();
     if (const int code = init_prompt()) return code;
     if (const int code = init_verify()) return code;
     if (const int code = init_tiers()) return code;
