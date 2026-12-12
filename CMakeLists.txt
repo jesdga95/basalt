@@ -1281,13 +1281,14 @@ target_link_libraries(grammar PRIVATE warnings)
 # the C++ byte-level BPE tokenizer the engine runs on request text (CPU only)
 add_library(tokenizer STATIC src/program/tokenizer/bpe.cpp
             src/program/tokenizer/unicode_flags.cpp src/program/tokenizer/pretok_qwen35.cpp
-            src/program/tokenizer/pretok_glm4.cpp)
+            src/program/tokenizer/pretok_glm4.cpp src/program/tokenizer/pretok_llama.cpp)
 target_include_directories(tokenizer PUBLIC include PRIVATE src/program/tokenizer)
 target_link_libraries(tokenizer PRIVATE warnings)
 if(BUILD_TESTING)
   # built from the tokenizer sources with the standard library range checks on, so an out-of-range index aborts the test
   add_executable(tokenizer_test tests/program/tokenizer_test.cpp src/program/tokenizer/bpe.cpp
                  src/program/tokenizer/pretok_qwen35.cpp src/program/tokenizer/pretok_glm4.cpp
+                 src/program/tokenizer/pretok_llama.cpp
                  src/program/tokenizer/unicode_flags.cpp)
   if(BASALT_MODEL_DEEPSEEK41)
     target_sources(tokenizer_test PRIVATE src/models/deepseek41/tokenizer/pretok_joyai.cpp)

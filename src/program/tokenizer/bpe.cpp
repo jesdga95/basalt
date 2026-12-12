@@ -71,6 +71,8 @@ inline size_t pair_slot(uint64_t key, uint64_t mask) { return (size_t) (((key * 
 bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, std::string_view types_json,
                      std::string& err) {
     raw_.clear();
+    detok_.clear();
+    char_keys_.clear();
     special_.clear();
     whole_.clear();
     chars_.clear();
@@ -118,6 +120,8 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
     std::vector<uint8_t> have((size_t) max_id + 1, 0);   // 1: an entry outside the byte alphabet, 2: a pure one
     std::unordered_map<std::string_view, int32_t> by_bytes;   // raw bytes -> id, load only
     by_bytes.reserve(entries.size() * 2);
+    std::unordered_map<std::string_view, int32_t> by_text;   // with metaspace: an entry's own text -> id, load only
+    if (metaspace_) by_text.reserve(entries.size() * 2);
     std::vector<Literal> literals_all;
     std::string bytes;
     for (auto& [key, id] : entries) {
@@ -130,6 +134,7 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
         }
         raw_[(size_t) id] = bytes;
         have[(size_t) id] = pure ? 2 : 1;
+        if (metaspace_) by_text.emplace(key, (int32_t) id);
     }
     // a pure token wins a bytes collision with an impure one; sentencepiece's byte-fallback tokens stand apart (a byte's
     // token in the tables is the character's)
@@ -150,15 +155,57 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
         auto [it, fresh] = by_bytes.try_emplace(std::string_view(raw_[id]), (int32_t) id);
         if (!fresh && have[id] == 2 && have[(size_t) it->second] != 2) it->second = (int32_t) id;
     }
+    if (metaspace_) {   // a token's U+2581 is the space the text holds: token_bytes() hands back the space. The bytes
+                        // are the entry's own text -- the token "Ā" stands for the character "Ā", not for the byte
+                        // 0x00 the GPT-2 alphabet would spell it as -- except the byte fallbacks (<0xNN>), which are
+                        // the byte itself
+        detok_.assign(raw_.size(), std::string());
+        for (const auto& [key, id] : entries) {
+            const size_t i = (size_t) id;
+            if (i >= detok_.size()) continue;
+            const int ty = (size_t) id < types.size() ? types[(size_t) id] : -1;
+            if (ty == 6) {
+                detok_[i] = raw_[i];   // the byte itself
+                continue;
+            }
+            std::string& d = detok_[i];
+            d.reserve(key.size());
+            for (size_t j = 0; j < key.size();) {
+                if (j + 2 < key.size() && (uint8_t) key[j] == 0xE2 && (uint8_t) key[j + 1] == 0x96 &&
+                    (uint8_t) key[j + 2] == 0x81) {
+                    d += ' ';
+                    j += 3;
+                } else {
+                    d += key[j++];
+                }
+            }
+        }
+    }
     if (spm_) {
         for (int b = 0; b < 256; ++b)
             if (byte_id_[b] < 0) { err = "sentencepiece vocabulary without a byte-fallback token for every byte"; return false; }
-        for (const auto& [bytes_of, id] : by_bytes) {   // the one-character entries a piece starts from
-            const int ty = type_of((size_t) id);
-            size_t i = 0;
-            if (ty == 3 || ty == 4 || bytes_of.empty()) continue;
-            (void) json::next_cp(bytes_of, i);
-            if (i == bytes_of.size()) chars_.emplace(bytes_of, id);
+        if (metaspace_) {
+            // the raw-Unicode vocabulary: a piece's character is looked up by its own text -- the token "Ā" stands
+            // for byte 0x00 in the GPT-2 alphabet, but the text "Ā" is not the text "\x00", and only the text
+            // decides which entry a character is. The texts are kept in char_keys_ (stable storage: the map holds
+            // views, and `entries` dies with this function)
+            for (const auto& [key, id] : entries) {
+                const int ty = (size_t) id < types.size() ? types[(size_t) id] : -1;
+                if (ty == 3 || ty == 4 || key.empty()) continue;
+                size_t i = 0;
+                (void) json::next_cp(key, i);
+                if (i != key.size()) continue;
+                char_keys_.push_back(key);
+                chars_.emplace(std::string_view(char_keys_.back()), id);
+            }
+        } else {
+            for (const auto& [bytes_of, id] : by_bytes) {   // the one-character entries a piece starts from
+                const int ty = type_of((size_t) id);
+                size_t i = 0;
+                if (ty == 3 || ty == 4 || bytes_of.empty()) continue;
+                (void) json::next_cp(bytes_of, i);
+                if (i == bytes_of.size()) chars_.emplace(bytes_of, id);
+            }
         }
     } else {
         for (int b = 0; b < 256; ++b) {
@@ -178,6 +225,16 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
     size_t n_merges = 0;
     for (char c : merges_txt) n_merges += c == '\n';
     n_merges += merges_txt.empty() ? 0 : 1;
+    // a merges.txt saved with CRLF line ends reads like the LF one -- but a line whose right token is a carriage
+    // return ("▁ \r" in a plain-llama vocabulary's) is not a CRLF end: a file is CRLF when every "\n" is preceded
+    // by "\r", and an LF file's carriage returns are tokens
+    size_t n_lf = 0, n_crlf = 0;
+    for (size_t i = 0; i < merges_txt.size(); ++i)
+        if (merges_txt[i] == '\n') {
+            ++n_lf;
+            if (i > 0 && merges_txt[i - 1] == '\r') ++n_crlf;
+        }
+    const bool crlf_file = n_lf > 0 && n_crlf == n_lf;
     size_t cap = 1024;
     while (cap < n_merges * 2) cap <<= 1;
     merges_.assign(cap, Merge());
@@ -188,22 +245,31 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
         size_t nl = merges_txt.find('\n', pos);
         if (nl == std::string_view::npos) nl = merges_txt.size();
         std::string_view line = merges_txt.substr(pos, nl - pos);
-        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);     // a merges.txt saved with CRLF line ends
+        if (crlf_file && !line.empty() && line.back() == '\r') line.remove_suffix(1);   // a CRLF file's line ends
         pos = nl + 1;
         const size_t sp = line.find(' ');
         if (sp == std::string_view::npos || line.find(' ', sp + 1) != std::string_view::npos) {
             err = "merges.txt: line " + std::to_string(rank) + " is not a pair";
             return false;
         }
-        unspell(line.substr(0, sp), l);
-        unspell(line.substr(sp + 1), r);
-        auto li = by_bytes.find(l), ri = by_bytes.find(r);
-        if (li == by_bytes.end() || ri == by_bytes.end()) {
+        // with metaspace the tables are keyed by an entry's own text: the line's sides are looked up as they stand
+        // (the token "Ā" is the text "Ā", not the byte 0x00 the GPT-2 alphabet would spell it as); otherwise the
+        // sides are spelled in the byte alphabet back to the bytes the tables are keyed by
+        if (metaspace_) {
+            l.assign(line.substr(0, sp));
+            r.assign(line.substr(sp + 1));
+        } else {
+            unspell(line.substr(0, sp), l);
+            unspell(line.substr(sp + 1), r);
+        }
+        auto& table = metaspace_ ? by_text : by_bytes;
+        auto li = table.find(l), ri = table.find(r);
+        if (li == table.end() || ri == table.end()) {
             err = "merges.txt: merge " + std::to_string(rank) + " names a token outside the vocabulary";
             return false;
         }
         l += r;
-        auto mi = by_bytes.find(l);
+        auto mi = table.find(l);
         if (mi == by_bytes.end()) {
             err = "merges.txt: merge " + std::to_string(rank) + " makes a token outside the vocabulary";
             return false;
@@ -255,14 +321,18 @@ bool Tokenizer::merge_piece(const uint8_t* p, size_t n, std::vector<int32_t>& ou
         const auto it = whole_.find(std::string_view((const char*) p, n));
         if (it != whole_.end()) { out.push_back(it->second); return true; }
     }
-    if (spm_) {   // each character's entry, or its bytes' fallback tokens; U+2581 is a space
+    if (spm_) {   // each character's entry, or its bytes' fallback tokens
         sym_.clear();
         for (size_t i = 0; i < n;) {
             const uint8_t b = p[i];
             size_t len = b < 0x80 ? 1 : (b >> 5) == 6 ? 2 : (b >> 4) == 14 ? 3 : (b >> 3) == 30 ? 4 : 1;
             if (i + len > n) len = 1;
             std::string_view ch((const char*) p + i, len);
-            if (ch == "\xE2\x96\x81") ch = " ";
+            if (metaspace_) {
+                if (ch == " ") ch = "\xE2\x96\x81";   // a space is the delimiter: U+2581's entry; U+2581 stays
+            } else if (ch == "\xE2\x96\x81") {
+                ch = " ";   // U+2581 in the text is a space; the tables spell the space mark as a space
+            }
             const auto it = chars_.find(ch);
             if (it != chars_.end()) sym_.push_back(it->second);
             else
@@ -390,17 +460,31 @@ bool Tokenizer::encode_plain(std::string_view text, std::vector<int32_t>& out, s
         const char* p = text.data() + begin;
         const size_t n = end - begin;
         begin = end;
-        const bool memoable = n <= kMemoMaxPiece;
+        // the Metaspace prepend rule: the piece that opens the sequence (its run starts at the text's offset 0) gets
+        // a U+2581 in front when it is neither empty nor already open. The rewritten piece is what the memo
+        // remembers and the merger merges, so a piece with and without the mark are different memos.
+        std::string opened;
+        const char* q = p;
+        size_t m = n;
+        if (metaspace_ && ms_opens_ && n > 0 && p[0] != ' ' &&
+            !(n >= 3 && (uint8_t) p[0] == 0xE2 && (uint8_t) p[1] == 0x96 && (uint8_t) p[2] == 0x81)) {
+            opened.reserve(n + 3);
+            opened += "\xE2\x96\x81";
+            opened.append(p, n);
+            q = opened.data();
+            m = n + 3;
+        }
+        const bool memoable = m <= kMemoMaxPiece;
         uint64_t h = 0;
         size_t slot = 0;
         if (memoable) {
             if (memo_.empty()) memo_grow();
-            h = hash_bytes(p, n);
+            h = hash_bytes(q, m);
             slot = (size_t) h & (memo_.size() - 1);
             bool hit = false;
             while (memo_[slot].key_len != 0) {
                 const MemoEntry& e = memo_[slot];
-                if (e.hash == h && e.key_len == n && std::memcmp(memo_keys_.data() + e.key_off, p, n) == 0) {
+                if (e.hash == h && e.key_len == m && std::memcmp(memo_keys_.data() + e.key_off, q, m) == 0) {
                     out.insert(out.end(), memo_ids_.begin() + e.ids_off, memo_ids_.begin() + e.ids_off + e.ids_len);
                     hit = true;
                     break;
@@ -410,15 +494,16 @@ bool Tokenizer::encode_plain(std::string_view text, std::vector<int32_t>& out, s
             if (hit) continue;
         }
         const size_t before = out.size();
-        if (!merge_piece((const uint8_t*) p, n, out, err)) return false;
+        if (!merge_piece((const uint8_t*) q, m, out, err)) return false;
         if (memoable && memo_used_ < kMemoMaxEntries) {
             if ((memo_used_ + 1) * 2 > memo_.size()) {
                 memo_grow();
                 slot = (size_t) h & (memo_.size() - 1);
                 while (memo_[slot].key_len != 0) slot = (slot + 1) & (memo_.size() - 1);
             }
-            memo_[slot] = {h, (uint32_t) memo_keys_.size(), (uint32_t) n, (uint32_t) memo_ids_.size(), (uint32_t) (out.size() - before)};
-            memo_keys_.append(p, n);
+            memo_[slot] = {h, (uint32_t) memo_keys_.size(), (uint32_t) m, (uint32_t) memo_ids_.size(),
+                           (uint32_t) (out.size() - before)};
+            memo_keys_.append(q, m);
             memo_ids_.insert(memo_ids_.end(), out.begin() + (std::ptrdiff_t) before, out.end());
             ++memo_used_;
         }
@@ -440,9 +525,11 @@ bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vec
     auto encode_run = [&](size_t a, size_t b) -> bool {
         while (next_cut < cuts.size() && cuts[next_cut] <= a) ++next_cut;
         for (; next_cut < cuts.size() && cuts[next_cut] < b; ++next_cut) {
+            ms_opens_ = a == 0;   // the Metaspace prepend rule: only the piece opening the sequence (offset 0)
             if (!encode_plain(text.substr(a, cuts[next_cut] - a), out, err)) return false;
             a = cuts[next_cut];
         }
+        ms_opens_ = a == 0;
         return encode_plain(text.substr(a, b - a), out, err);
     };
     while (scan < n && !set.lits.empty()) {

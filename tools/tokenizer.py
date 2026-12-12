@@ -85,8 +85,20 @@ IGNORE_MERGES = {"inkling2", "glm4", "glm5", "qwen4"}   # qwen4: the qwen35 spli
 # SentencePiece-style BPE (its normalizer turns a space into U+2581, with byte fallback), as the engine's tokenizer runs it
 # for these models: a span between special tokens is one piece; a piece starts from its characters, each a one-character
 # entry or else its bytes' fallback tokens (<0xNN>, GGUF type 6), U+2581 read as a space; then the merges by rank
-SENTENCEPIECE = {"gemma4"}
+SENTENCEPIECE = {"gemma4", "llama"}
 PRE_PATTERNS["gemma4"] = [r"(?s).+"]
+# `llama` (Nanbeige4.3-33B and the plain-llama family): SentencePiece-style BPE over the characters themselves
+# (the vocabulary is written with U+2581 inside its entries, so a character is never byte-mapped), plus the
+# Metaspace rewrite the checkpoint's tokenizer.json carries as its pre-tokenizer: every space becomes U+2581 and
+# the piece that opens the sequence — when it is neither empty nor already open — gets one in front
+# (tokenizers' Metaspace, prepend_scheme "first"; verified against HF 64/64, tmp/test_nano_tokenizer3.py)
+METASPACE = {"llama"}
+PRE_PATTERNS["llama"] = [r"(?s).+"]
+# `llama3` (Llama-3.1-8B and its finetunes): the checkpoint's tokenizer.json chains the Split regex to ByteLevel, and
+# the regex is the one GLM4_PATTERNS holds (llama.cpp spells both models the same expression), so the pieces come from
+# there and the vocabulary's byte-level alphabet maps them (no SentencePiece, no Metaspace, no ignore_merges).
+PRE_PATTERNS["llama3"] = GLM4_PATTERNS
+PRE_SOURCES["llama3"] = "CHATGLM4"
 TYPE_BYTE = 6
 
 
@@ -123,6 +135,8 @@ class Tokenizer:
         self._res = [regex.compile(p) for p in PRE_PATTERNS.get(pre, [QWEN35_PATTERN])]
         self.ignore_merges = pre in IGNORE_MERGES
         self.sentencepiece = pre in SENTENCEPIECE
+        self.metaspace = pre in METASPACE
+        self._ms_opens = False        # whether the piece _encode_plain is about to see opens the sequence
         if self.sentencepiece:
             types = token_types or []
             self.byte_tokens = {}    # byte -> its fallback token
@@ -259,6 +273,10 @@ class Tokenizer:
         # instead of merged again. Same ids as running _bpe each time. Idea from Strata f346dc6 (MIT).
         cache = self.__dict__.setdefault("_piece_ids", {})
         for piece in self._split(text):
+            if self.metaspace:
+                piece = self._metaspace(piece)
+                if not piece:
+                    continue
             got = cache.get(piece)
             if got is None and self.sentencepiece:
                 got = [self.ids[t] for t in self._bpe(self._spm_symbols(piece))]
@@ -280,8 +298,25 @@ class Tokenizer:
             out.extend(got)
         return out
 
+    def _metaspace(self, piece: str) -> str:
+        """The Metaspace rewrite: the delimiter opens the sequence's first piece when that piece is neither empty
+        nor already open, and every space becomes one delimiter (tokenizers' Metaspace, prepend_scheme first).
+        """
+        if self._ms_opens and piece and not piece.startswith((" ", "\u2581")):
+            piece = "\u2581" + piece
+        return "\u2581".join(piece.split(" "))
+
     def _spm_symbols(self, piece: str) -> list[str]:
         out = []
+        if self.metaspace:
+            # the `llama` vocabulary is written with U+2581 inside its entries: a character is its one-character
+            # entry or else its bytes' fallback tokens — never byte-mapped through the GPT-2 alphabet
+            for ch in piece:
+                if ch in self.ids:
+                    out.append(ch)
+                else:
+                    out.extend(self.byte_tokens[b] for b in ch.encode("utf-8"))
+            return out
         for ch in piece:
             raw = (" " if ch == "\u2581" else ch).encode("utf-8")
             spelled = "".join(BYTE_TO_UNICODE[b] for b in raw)
@@ -295,8 +330,10 @@ class Tokenizer:
         """`text[a:b]` BPE-d, pre-tokenized afresh at each of the sorted `cuts` inside it."""
         out: list[int] = []
         for c in cuts[bisect.bisect_right(cuts, a):bisect.bisect_left(cuts, b)]:
+            self._ms_opens = a == 0
             out.extend(self._encode_plain(text[a:c]))
             a = c
+        self._ms_opens = a == 0
         out.extend(self._encode_plain(text[a:b]))
         return out
 
@@ -349,6 +386,10 @@ class Tokenizer:
                 raise IndexError("token id %d is outside the vocabulary (%d)" % (i, len(self.tokens)))
             if self.sentencepiece and self.token_types[i] == TYPE_BYTE:   # <0xNN>: that byte
                 b = cache[i] = bytes([int(self.tokens[i][3:5], 16)])
+                return b
+            if self.metaspace:
+                # the `llama` vocabulary is raw Unicode: U+2581 is a space and every other character is itself
+                b = cache[i] = self.tokens[i].replace("\u2581", " ").encode("utf-8")
                 return b
             raw = bytearray()
             for ch in self.tokens[i]:

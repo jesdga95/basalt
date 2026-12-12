@@ -24,7 +24,13 @@ def load_reference(tdir: pathlib.Path):
     tokens = [None] * len(vocab)
     for k, i in vocab.items():
         tokens[i] = k
-    merges = (tdir / "merges.txt").read_text(encoding="utf-8").split("\n")
+    merges = (tdir / "merges.txt").read_bytes().decode("utf-8").split("\n")
+    # a file is CRLF when every "\n" is preceded by "\r"; a line whose right token is a carriage return
+    # ("▁ \r" in a plain-llama vocabulary's) is not a CRLF end (the same rule the engine and the server read by;
+    # the bytes are read raw so the \r survives)
+    text = "\n".join(merges)
+    if "\n" in text and text.count("\r\n") == text.count("\n"):
+        merges = [ln[:-1] if ln.endswith("\r") else ln for ln in merges]
     types = json.loads((tdir / "token_type.json").read_text())
     pre = json.loads((tdir / "tokenizer.json").read_text(encoding="utf-8")).get("pre", "qwen35")
     return ST.Tokenizer(tokens, merges, types, pre=pre)

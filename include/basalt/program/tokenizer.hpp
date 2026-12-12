@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -34,6 +35,12 @@ public:
     /// characters, a character that is no vocabulary entry as its bytes' byte-fallback tokens (type 6), and U+2581 in the
     /// text is a space. The tables then spell the space mark as a space. Set before load().
     void set_sentencepiece(bool on) { spm_ = on; }
+    /// The Metaspace rewrite over the text (tokenizers' Metaspace, prepend_scheme "first"): every space becomes U+2581
+    /// and the piece that opens the sequence gets one in front when it is neither empty nor already open. With
+    /// `sentencepiece`, for the raw-Unicode vocabularies that spell the space mark as U+2581 (the plain-llama family:
+    /// Nanbeige4.3-33B): the symbol loop looks a space up as U+2581 and leaves U+2581 alone, and token_bytes() hands
+    /// back the space the delimiter stands for. Set before load().
+    void set_metaspace(bool on) { metaspace_ = on; }
 
     bool load(std::string_view vocab_json, std::string_view merges_txt, std::string_view types_json, std::string& err);
     bool loaded() const { return !raw_.empty(); }
@@ -46,8 +53,9 @@ public:
     bool encode(std::string_view text, bool parse_special, const std::vector<Span>& plain,
                 const std::vector<size_t>& cuts, std::vector<int32_t>& out, std::string& err);
 
-    /// The raw bytes one token stands for (empty for an id without a token).
-    const std::string& token_bytes(int32_t id) const { return raw_[(size_t) id]; }
+    /// The raw bytes one token stands for (empty for an id without a token). With `metaspace` a token's U+2581 is the
+    /// space the text holds, so the bytes come back with the space mark replaced by a space.
+    const std::string& token_bytes(int32_t id) const { return metaspace_ ? detok_[(size_t) id] : raw_[(size_t) id]; }
     /// Whether `id` is a special/control token (token_type 3 or 4).
     bool is_special(int32_t id) const { return id >= 0 && (size_t) id < special_.size() && special_[(size_t) id] != 0; }
 
@@ -88,6 +96,7 @@ private:
     static void build_literals(LiteralSet& set, const std::vector<Literal>& all);
 
     std::vector<std::string> raw_;          // token id -> bytes
+    std::vector<std::string> detok_;        // with metaspace: token id -> the bytes with U+2581 a space for
     std::vector<uint8_t> special_;          // 1 for control/user-defined special tokens (type 3 or 4)
     int32_t byte_id_[256];                  // byte -> its single-byte token, or -1
     std::vector<Merge> merges_;             // open addressing, power-of-two size
@@ -102,7 +111,10 @@ private:
     PreTokenize pretokenize_ = nullptr;
     bool ignore_merges_ = false;
     bool spm_ = false;
+    bool metaspace_ = false;
+    bool ms_opens_ = false;                 // the piece being encoded opens the sequence (its run starts at offset 0)
     std::unordered_map<std::string_view, int32_t> chars_;   // sentencepiece: a one-character entry's bytes (in raw_) -> its id
+    std::deque<std::string> char_keys_;   // with metaspace: a one-character entry's own text (chars_ is keyed by it)
     std::unordered_map<std::string_view, int32_t> whole_;   // with ignore_merges: a plain entry's bytes (in raw_) -> its id
     // scratch for the pre-tokenizer and the merger, kept between calls
     std::vector<size_t> ends_;

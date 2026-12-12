@@ -17,7 +17,10 @@
 #ifdef BASALT_MODEL_DEEPSEEK41
 #include "models/deepseek41/adapter.hpp"
 #endif
-namespace basalt::program::tokenizer { void pretok_qwen35(const char* text, size_t size, std::vector<size_t>& ends); }
+namespace basalt::program::tokenizer {
+void pretok_qwen35(const char* text, size_t size, std::vector<size_t>& ends);
+void pretok_llama(const char* text, size_t size, std::vector<size_t>& ends);
+}
 
 using basalt::program::Tokenizer;
 
@@ -30,6 +33,7 @@ constexpr PreTok kJoyai = nullptr;
 #endif
 constexpr PreTok kQwen35 = basalt::program::tokenizer::pretok_qwen35;
 constexpr PreTok kGlm4 = basalt::program::tokenizer::pretok_glm4;
+constexpr PreTok kLlama = basalt::program::tokenizer::pretok_llama;
 }  // namespace
 
 namespace {
@@ -232,10 +236,13 @@ int parity(const std::string& dir, const std::string& golden) {
     const auto t0 = std::chrono::steady_clock::now();
     // the rule the pack names
     const std::string cfg = read_all(dir + "/tokenizer.json");
+    const bool metaspace = cfg.find("\"pre\": \"llama\"") != std::string::npos;   // the plain-llama family
     const PreTok pre = cfg.find("\"pre\": \"joyai-llm\"") != std::string::npos   ? kJoyai
                        : cfg.find("\"pre\": \"hy_v4\"") != std::string::npos      ? kJoyai
                        : cfg.find("\"pre\": \"glm4\"") != std::string::npos       ? kGlm4
                        : cfg.find("\"pre\": \"glm5\"") != std::string::npos       ? kGlm4
+                       : cfg.find("\"pre\": \"llama3\"") != std::string::npos     ? kGlm4
+                       : metaspace ? kLlama
                        : kQwen35;
     if (pre == nullptr) {
         std::fprintf(stderr, "the pre-tokenizer of this pack belongs to a model this build left out\n");
@@ -243,6 +250,8 @@ int parity(const std::string& dir, const std::string& golden) {
     }
     t.set_pretokenize(pre);
     t.set_ignore_merges(cfg.find("\"pre\": \"qwen4\"") != std::string::npos);   // the qwen35 split, tiktoken-encoded
+    t.set_sentencepiece(metaspace);
+    t.set_metaspace(metaspace);
     if (!t.load(read_all(dir + "/vocab.json"), read_all(dir + "/merges.txt"), read_all(dir + "/token_type.json"), err)) {
         std::fprintf(stderr, "load: %s\n", err.c_str());
         return 1;
@@ -305,17 +314,93 @@ int parity(const std::string& dir, const std::string& golden) {
         const bool ok = t.encode(text, special != 0, plain, cuts, got, err);
         std::string back;
         for (int32_t id : got) back += t.token_bytes(id);
-        if (!ok || got != want || back != text) {
+        // the Metaspace prepend scheme puts one U+2581 in front of the sequence's first piece when the text does not
+        // open with one, and decoding hands that mark back as a space: the round trip may differ by one leading space
+        bool rt = back == text;
+        if (!rt && metaspace && back.size() == text.size() + 1 && back[0] == ' ')
+            rt = std::equal(back.begin() + 1, back.end(), text.begin());
+        if (!ok || got != want || !rt) {
             ++bad;
             size_t d = 0;
             while (d < got.size() && d < want.size() && got[d] == want[d]) ++d;
             std::fprintf(stderr, "MISMATCH %s: got %zu ids, want %zu, first difference at %zu%s%s\n", name, got.size(),
                          want.size(), d, ok ? "" : ", error: ", ok ? "" : err.c_str());
-            if (back != text) std::fprintf(stderr, "  round trip differs\n");
+            if (!rt) std::fprintf(stderr, "  round trip differs\n");
+            std::fprintf(stderr, "  got: ");
+            for (size_t z = 0; z < got.size() && z < 14; ++z) std::fprintf(stderr, "%d ", got[z]);
+            std::fprintf(stderr, "\n  want: ");
+            for (size_t z = 0; z < want.size() && z < 14; ++z) std::fprintf(stderr, "%d ", want[z]);
+            std::fprintf(stderr, "\n  text: ");
+            for (size_t z = 0; z < text.size() && z < 48; ++z) std::fprintf(stderr, "%02X ", (uint8_t) text[z]);
+            std::fprintf(stderr, "\n");
         }
     }
     std::fprintf(stderr, "%zu cases, %zu mismatches\n", cases, bad);
     return bad == 0 ? 0 : 1;
+}
+
+void metaspace_synthetic() {
+    // a raw-Unicode vocabulary the plain-llama family's: <0xNN> byte fallbacks for every byte (type 6), the U+2581
+    // delimiter, single characters and two merges; the Metaspace rewrite is the tokenizer's, the split one piece
+    std::string vocab = "{", merges, types = "[";
+    std::vector<std::string> toks;
+    for (int b = 0; b < 256; ++b) {
+        char buf[16];
+        std::snprintf(buf, sizeof buf, "<0x%02X>", b);
+        toks.push_back(buf);
+    }
+    const char* extra[] = {"\xe2\x96\x81", "a", "b", "ab", "\xe2\x96\x81" "a"};   // U+2581, a, b, ab, U+2581a
+    for (const char* e : extra) toks.push_back(e);
+    toks.push_back("<ctl>");
+    for (size_t i = 0; i < toks.size(); ++i) {
+        std::string key;
+        for (char c : toks[i]) {
+            if (c == '"' || c == '\\') key += '\\';
+            key += c;
+        }
+        vocab += (i ? "," : "") + std::string("\"") + key + "\":" + std::to_string(i);
+        types += (i ? "," : "") + std::to_string(i == 261 ? 4 : i < 256 ? 6 : 1);
+    }
+    vocab += "}";
+    types += "]";
+    merges = "\xe2\x96\x81 a\na b";   // ranks: U+2581+a is 0, a+b is 1
+    Tokenizer t;
+    std::string err;
+    t.set_pretokenize(kLlama);
+    t.set_sentencepiece(true);
+    t.set_metaspace(true);
+    const bool lok = t.load(vocab, merges, types, err);
+    if (!lok) std::fprintf(stderr, "metaspace load: %s\n", err.c_str());
+    CHECK(lok);
+    std::vector<int32_t> ids;
+    auto round_trip = [&] {
+        std::string back;
+        for (int32_t id : ids) back += t.token_bytes(id);
+        return back;
+    };
+    // the text opens the sequence and does not open with the delimiter: the U+2581 goes in front, and the merges
+    // take it from there (U+2581+a at rank 0 beats a+b at rank 1)
+    CHECK(t.encode("ab", false, {}, {}, ids, err));
+    CHECK((ids == std::vector<int32_t>{260, 258}));
+    CHECK(round_trip() == " ab");
+    // a run after a literal does not open the sequence: no mark in front, and the leading 'x' is not an entry, so
+    // its byte-fallback token (<0x78>); a+b then merges (259)
+    CHECK(t.encode("x<ctl>ab", true, {}, {}, ids, err));
+    CHECK((ids == std::vector<int32_t>{256, 120, 261, 259}));
+    CHECK(round_trip() == " x<ctl>ab");
+    // the same text after the literal is a different memo (the prepend is part of the memo's key)
+    CHECK(t.encode("ab", false, {}, {}, ids, err));
+    CHECK((ids == std::vector<int32_t>{260, 258}));
+    // a piece that already opens with the delimiter (a leading space becomes one): no second mark in front
+    CHECK(t.encode(" ab", false, {}, {}, ids, err));
+    CHECK((ids == std::vector<int32_t>{260, 258}));
+    CHECK(round_trip() == " ab");
+    // a character the vocabulary has none of: its bytes' fallback tokens (<0xNN>), behind the opening mark
+    CHECK(t.encode("\xf0\x9f\x98\x80", false, {}, {}, ids, err));
+    CHECK((ids == std::vector<int32_t>{256, 240, 159, 152, 128}));
+    CHECK(round_trip() == " \xf0\x9f\x98\x80");
+    // the empty text is no piece at all
+    CHECK(t.encode("", false, {}, {}, ids, err) && ids.empty());
 }
 
 }  // namespace
@@ -323,6 +408,7 @@ int parity(const std::string& dir, const std::string& golden) {
 int main(int argc, char** argv) {
     synthetic();
     glm4_pieces();
+    metaspace_synthetic();
     if (failures) return 1;
     if (argc >= 3) return parity(argv[1], argv[2]);
     std::printf("tokenizer_test: synthetic checks passed\n");

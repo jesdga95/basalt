@@ -4146,6 +4146,13 @@ class MergeLines(unittest.TestCase):
         self.assertEqual(merge_lines(b"a b\r\nc d"), ["a b", "c d"])
         self.assertEqual(merge_lines(b"a b\nc d"), ["a b", "c d"])
 
+    def test_a_carriage_return_token_survives(self):
+        from serve.server import merge_lines
+        # a plain-llama vocabulary's merges carry a "\r" token: "▁ \r" is a merge, not a CRLF line end -- an LF file
+        # keeps it, and a CRLF file loses only the line end's one
+        self.assertEqual(merge_lines("▁ \r\na b\n".encode()), ["▁ \r", "a b", ""])
+        self.assertEqual(merge_lines("▁ \r\r\na b\r\n".encode()), ["▁ \r", "a b", ""])
+
     def test_the_tokenizer_accepts_a_crlf_merges_file(self):
         import tokenizer as ST
         from serve.server import merge_lines

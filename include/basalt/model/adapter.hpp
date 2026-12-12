@@ -613,6 +613,11 @@ public:
         bool ignore_merges = false;
         /// SentencePiece's BPE with byte fallback (program::Tokenizer::set_sentencepiece).
         bool sentencepiece = false;
+        /// The Metaspace rewrite over the text (tokenizers' Metaspace, prepend_scheme "first"): every space becomes
+        /// U+2581 and the piece that opens the sequence gets one in front when it is neither empty nor already open.
+        /// With `sentencepiece` for raw-Unicode vocabularies that spell the space mark as U+2581 (the plain-llama
+        /// family: Nanbeige4.3-33B); the symbol loop maps a space to U+2581 and leaves U+2581 itself alone.
+        bool metaspace = false;
     };
     virtual PreTokenizer pretokenizer() const = 0;
     /// Every pre-tokenizer the model's packs may name (the pack's tokenizer.json says which); the first one is `pretokenizer()`.

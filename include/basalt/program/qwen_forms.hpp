@@ -11,6 +11,10 @@
 namespace basalt::program::tokenizer {
 /// The qwen35 pre-tokenizer: `ends` gets where each piece of the text ends.
 void pretok_qwen35(const char* text, size_t size, std::vector<size_t>& ends);
+/// The plain-llama pre-tokenizer (the Metaspace family: Nanbeige4.3-33B): the Metaspace rewrite over the text
+/// (every space becomes U+2581 and the piece that opens the sequence gets one in front when it is neither empty nor
+/// already open), then `ends` gets where each piece of the text ends. Implemented in pretok_llama.cpp.
+void pretok_llama(const char* text, size_t size, std::vector<size_t>& ends);
 }  // namespace basalt::program::tokenizer
 
 namespace basalt::program {
