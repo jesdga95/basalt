@@ -1,11 +1,12 @@
 """data/flags.toml: the table is valid, what is written from it is on disk, and a broken entry is named."""
+import re
 import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from serve.flag_table import load  # noqa: E402
+from serve.flag_table import facts, load  # noqa: E402
 from tools.flags import docs_out, gen  # noqa: E402
 from tools.flags.help_text import block_lines  # noqa: E402
 from tools.flags.table import built_in_models, problems  # noqa: E402
@@ -16,6 +17,14 @@ class FlagTable(unittest.TestCase):
         table = load()
         self.assertEqual(problems(table, built_in_models()), [])
         self.assertEqual(gen.stale(table, ROOT), [])
+
+    def test_the_launchers_words_are_the_tables(self):
+        # `basalt serve` reads three words itself before the server gets the rest (cli/serve.cpp)
+        launcher = load()["launcher"]
+        source = (ROOT / "src/program/cli/serve.cpp").read_text(encoding="utf-8").split("int serve_subcommand(")[0]
+        self.assertEqual(set(re.findall(r'a == "--([a-z-]+)"', source)), set(launcher))
+        self.assertEqual(set(re.findall(r'joined\("--([a-z-]+)"\)', source)),
+                         {key for key, entry in launcher.items() if facts(entry).get("eq")})
 
     def test_a_broken_entry_is_named(self):
         models = ["one", "two"]
