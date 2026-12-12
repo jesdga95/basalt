@@ -28,26 +28,26 @@ namespace {
 
 using basalt::program::CommonOptions;
 
-void put(const char* name, bool v) { std::printf("%s=%s\n", name, v ? "true" : "false"); }
-void put(const char* name, int v) { std::printf("%s=%d\n", name, v); }
-void put(const char* name, int64_t v) { std::printf("%s=%" PRId64 "\n", name, v); }
-void put(const char* name, uint64_t v) { std::printf("%s=%" PRIu64 "\n", name, v); }
-void put(const char* name, float v) { std::printf("%s=%.9g\n", name, (double) v); }
-void put(const char* name, double v) { std::printf("%s=%.17g\n", name, v); }
-void put(const char* name, const std::string& v) { std::printf("%s=\"%s\"\n", name, v.c_str()); }
-void put(const char* name, basalt::kernels::cpu::PoolAffinity v) { put(name, (int) v); }
-void put(const char* name, CommonOptions::ScriptFilter v) { put(name, (int) v); }
-void put(const char* name, CommonOptions::ConversationEviction v) { put(name, (int) v); }
-void put(const char* name, const std::pair<std::string, float>& v) {
+[[maybe_unused]] void put(const char* name, bool v) { std::printf("%s=%s\n", name, v ? "true" : "false"); }
+[[maybe_unused]] void put(const char* name, int v) { std::printf("%s=%d\n", name, v); }
+[[maybe_unused]] void put(const char* name, int64_t v) { std::printf("%s=%" PRId64 "\n", name, v); }
+[[maybe_unused]] void put(const char* name, uint64_t v) { std::printf("%s=%" PRIu64 "\n", name, v); }
+[[maybe_unused]] void put(const char* name, float v) { std::printf("%s=%.9g\n", name, (double) v); }
+[[maybe_unused]] void put(const char* name, double v) { std::printf("%s=%.17g\n", name, v); }
+[[maybe_unused]] void put(const char* name, const std::string& v) { std::printf("%s=\"%s\"\n", name, v.c_str()); }
+[[maybe_unused]] void put(const char* name, basalt::kernels::cpu::PoolAffinity v) { put(name, (int) v); }
+[[maybe_unused]] void put(const char* name, CommonOptions::ScriptFilter v) { put(name, (int) v); }
+[[maybe_unused]] void put(const char* name, CommonOptions::ConversationEviction v) { put(name, (int) v); }
+[[maybe_unused]] void put(const char* name, const std::pair<std::string, float>& v) {
     put((std::string(name) + ".file").c_str(), v.first);
     put((std::string(name) + ".scale").c_str(), v.second);
 }
 template <class T>
-void put(const char* name, const std::vector<T>& v) {
+[[maybe_unused]] void put(const char* name, const std::vector<T>& v) {
     std::printf("%s=[%zu]\n", name, v.size());
     for (size_t i = 0; i < v.size(); ++i) put((std::string(name) + "." + std::to_string(i)).c_str(), v[i]);
 }
-void put(const char* name, const std::map<std::string, double>& v) {
+[[maybe_unused]] void put(const char* name, const std::map<std::string, double>& v) {
     std::printf("%s=[%zu]\n", name, v.size());
     for (const auto& [key, value] : v) put((std::string(name) + "." + key).c_str(), value);
 }
