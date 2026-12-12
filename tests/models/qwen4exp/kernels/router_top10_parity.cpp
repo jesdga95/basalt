@@ -172,7 +172,7 @@ int main(int argc, char** argv) {
 
     // ---- Watch Your Norms Eq. 4 per-token norm calibration (256 experts, k_train = 8)
     std::vector<float> e256((size_t) NT * 256);
-    for (float& x : e256) x = norm(rng);
+    for (float& x : e256) x = gauss(rng);
     bad += run_case("eq4 k=16/8 router_top10", e256, NT, 256, 16, 1e-5, 8, false);
     bad += run_case("eq4 k=16/8 native_router", e256, NT, 256, 16, 1e-5, 8, true);
     bad += run_case("eq4 k=4/8  router_top10", e256, NT, 256, 4, 1e-5, 8, false);
