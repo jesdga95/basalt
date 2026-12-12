@@ -208,7 +208,10 @@ int Engine::init_prompt() {
     }
     if (tp.active && !tp.sync_ready) {
         const int dec_max_elems = std::max(basalt::models::qwen4exp::window_rows(o), 64) * (int) g.n_embd;
-        const int pf_max_elems = 4096 * (int) g.n_embd;
+        // Sliced prefill uses all receive slots together. One chunk of room suffices.
+        constexpr int slots = basalt::kernels::TpSync::kSlots;
+        const int rows_per_slot = (int) std::min<int64_t>(4096, (o.prefill_chunk - 1) / slots + 1);
+        const int pf_max_elems = rows_per_slot * (int) g.n_embd;
         if (!basalt::kernels::tp_sync_alloc(tp.dec_sync, 0, tp.dev, dec_max_elems, 0, err) ||
             !basalt::kernels::tp_sync_alloc(tp.pf_sync, 0, tp.dev, 0, pf_max_elems, err)) {
             basalt::log::error("basalt serve", "TP=2 sync init failed: %s", err.c_str());
