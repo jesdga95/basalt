@@ -1,7 +1,7 @@
 name: ci
 
 # Pull requests run the same jobs as main, and ci-ok, the main ruleset's required check, sums them up. A pull
-# request that changes no native code (only the Python server, Python tools, requirements or Markdown) runs lint alone: the builds need a
+# request that changes no native code (only the Python server, Python tools, pyproject.toml and uv.lock or Markdown) runs lint alone: the builds need a
 # C++/CUDA/CMake file, a test, a tool a CPU test runs, or the CI files themselves. Fork pull requests get a read-only token and no secrets (none are used).
 # No GPU is available: the engine is compiled for the runner's own architecture (sm_120 on x64, sm_121 on Arm64) and only the
 # `cpu`-labelled tests run.
@@ -66,7 +66,7 @@ jobs:
             case "$f" in
               tools/tokenizer.py|tools/check_benchmarks.py|tools/iq_fixture.py)
                 native=true; shared_native=true; continue ;;   # CPU tests run these
-              serve/*|tools/*.py|tools/convert/*|tools/migrations/*|tools/quality_suite/*|requirements*.txt|*.md|docs/*) continue ;;
+              serve/*|tools/*.py|tools/convert/*|tools/migrations/*|tools/quality_suite/*|pyproject.toml|uv.lock|*.md|docs/*) continue ;;
               .github/workflows/review.yml|.github/workflows/community*.yml|.github/workflows/pr-labels.yml|.github/workflows/ui-screenshot.yml|.github/workflows/close-inactive.yml) continue ;;
             esac
             native=true
@@ -104,10 +104,11 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: requirements-test.txt
+      # uv.lock's packages and its test group, into the interpreter the steps below run (--inexact keeps pip itself)
       - name: Install Python dependencies
-        run: python -m pip install -r requirements-test.txt pytest pytest-xdist
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ env.pythonLocation }}
+        run: python -m pip install uv==0.12.19 && uv sync --locked --inexact --group test
       - name: Server tests
         run: python -m pytest serve/tests -n auto --dist worksteal -q
       - name: Web UI tests
@@ -149,11 +150,13 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: requirements.txt
 
+      # uv.lock's packages into the interpreter the configure names for the tests (--inexact keeps pip itself); uv on
+      # PATH is also what the build's python_env target runs
       - name: Install Python dependencies
-        run: python -m pip install -r requirements.txt
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ env.pythonLocation }}
+        run: python -m pip install uv==0.12.19 && uv sync --locked --inexact
 
       - name: Configure
         env:
