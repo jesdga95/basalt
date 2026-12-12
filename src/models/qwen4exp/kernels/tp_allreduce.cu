@@ -9,6 +9,7 @@
 #include <cub/block/block_merge_sort.cuh>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
@@ -378,7 +379,21 @@ tp_allreduce_bf16_multi_kernel(const uint16_t* __restrict__ in_local, uint16_t* 
 
 struct TpDmaBarrier {
     std::atomic<uint64_t> ready[2] = {0, 0};
+    // the sliced all-reduce's two rendezvous per epoch: `sent` (each rank recorded its sl_used_ev of the epoch before)
+    // and `posted` (each rank recorded this epoch's sl_sent_ev)
+    std::atomic<uint64_t> sent[2] = {0, 0};
+    std::atomic<uint64_t> posted[2] = {0, 0};
 };
+
+// both ranks' host threads at epoch `ep` of `flag`; false when the sync was aborted
+bool rendezvous(std::atomic<uint64_t>* flag, int rank, uint64_t ep, const uint32_t* h_abort) {
+    flag[rank].store(ep, std::memory_order_release);
+    while (flag[1 - rank].load(std::memory_order_acquire) < ep) {
+        if (h_abort != nullptr && *reinterpret_cast<const volatile uint32_t*>(h_abort) != 0u) return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
 
 // HBM-speed BF16 add kernel for DMA cudaMemcpyPeerAsync prefill All-Reduce.
 template <int kThreads>
@@ -938,6 +953,18 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int ma
                 ok = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess;
                 s.dma_ev[sl] = ev;
             }
+            // the sliced all-reduce: its copy stream and events
+            const auto event = [&](void*& slot_ev) {
+                cudaEvent_t ev = nullptr;
+                ok = ok && cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess;
+                slot_ev = ev;
+            };
+            cudaStream_t cs = nullptr;
+            ok = ok && cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking) == cudaSuccess;
+            s.sl_copy = cs;
+            event(s.sl_in_ev);
+            event(s.sl_used_ev);
+            for (int sl = 0; sl < TpSync::kMaxSlices; ++sl) event(s.sl_sent_ev[sl]);
         }
         if (ok && r == 0 && max_f32_elems >= 65536) {
             const size_t topk_bytes = (size_t) TpSync::kSlots * TpSync::kHeadMaxT * TpSync::kHeadSub * TpSync::kHeadMaxK * sizeof(uint64_t);
@@ -965,6 +992,8 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int ma
         pair[r].peer_recv_bf16 = pair[1 - r].my_recv_bf16;
         pair[r].dma_bar = bar;
         for (int sl = 0; sl < TpSync::kSlots; ++sl) pair[r].peer_dma_ev[sl] = pair[1 - r].dma_ev[sl];
+        for (int sl = 0; sl < TpSync::kMaxSlices; ++sl) pair[r].peer_sl_sent_ev[sl] = pair[1 - r].sl_sent_ev[sl];
+        pair[r].peer_sl_used_ev = pair[1 - r].sl_used_ev;
         pair[r].peer_head_sig = pair[1 - r].head_sig;
         pair[r].peer_head_topk = pair[1 - r].my_head_topk;
     }
@@ -982,6 +1011,14 @@ void tp_sync_free(TpSync pair[2]) {
             const basalt::core::OnDevice on(pair[r].dev);
             for (int sl = 0; sl < TpSync::kSlots; ++sl)
                 if (pair[r].dma_ev[sl]) cudaEventDestroy(static_cast<cudaEvent_t>(pair[r].dma_ev[sl]));
+            if (pair[r].sl_copy) {
+                cudaStreamSynchronize(static_cast<cudaStream_t>(pair[r].sl_copy));
+                cudaStreamDestroy(static_cast<cudaStream_t>(pair[r].sl_copy));
+            }
+            for (void* ev : {pair[r].sl_in_ev, pair[r].sl_used_ev})
+                if (ev) cudaEventDestroy(static_cast<cudaEvent_t>(ev));
+            for (int sl = 0; sl < TpSync::kMaxSlices; ++sl)
+                if (pair[r].sl_sent_ev[sl]) cudaEventDestroy(static_cast<cudaEvent_t>(pair[r].sl_sent_ev[sl]));
             if (pair[r].my_epoch) cudaFree(pair[r].my_epoch);
             if (pair[r].my_sig) cudaFree(pair[r].my_sig);
             if (pair[r].arrive_cnt) cudaFree(pair[r].arrive_cnt);
@@ -1079,6 +1116,85 @@ void tp_allreduce_bf16(const uint16_t* in_local, uint16_t* out, int n_elems, con
                 sync.arrive_cnt, sync.local_ready, sync.d_abort, sync.d_timeout);
         }
     }
+}
+
+// ---- the sliced prompt all-reduce (tp_allreduce.hpp).  Per epoch, on each rank's host thread:
+//   begin: record `in` complete; rendezvous `sent` (the peer recorded sl_used_ev of the epoch before, so its receive
+//          area is free once that event completes); the copy stream waits for both, then pushes each slice into the
+//          peer's area and records sl_sent_ev[s]; rendezvous `posted` (the peer recorded this epoch's sl_sent_ev)
+//   slice: the caller's stream waits for the peer's sl_sent_ev[s] and adds the slice in place in the receive area
+//   end:   record sl_used_ev after the caller's reads; the caller's stream waits for this rank's last send
+// An event is re-recorded only past a rendezvous the other rank reaches after enqueueing its wait on it, so every
+// wait sees the record of its own epoch.
+bool tp_sliced_fits(const TpSync& sync, int rows, int row_elems) {
+    return sync.sl_copy != nullptr && sync.dma_bar != nullptr && sync.my_recv_bf16 != nullptr &&
+           sync.peer_recv_bf16 != nullptr && sync.peer_dev >= 0 && rows > 0 && row_elems > 0 && (row_elems & 7) == 0 &&
+           (int64_t) rows * row_elems <= (int64_t) TpSync::kSlots * sync.max_bf16_elems;
+}
+
+int tp_sliced_count(int rows) {
+    // slices of 2048 rows or more: the hc down product (fp8_gemm.cu) takes the same schedule at every slice length
+    // from 2048 up, so its rows come out as an unsliced call's
+    static const int forced = (int) basalt::core::exp_flag("tp_ar_slices", 0.0);
+    const int n = forced > 0 ? forced : rows / 2048;
+    return std::max(1, std::min({n, 4, TpSync::kMaxSlices, rows}));
+}
+
+void tp_sliced_rows(const TpSliced& p, int s, int& r0, int& nr) {
+    r0 = (int) ((int64_t) p.rows * s / p.slices);
+    nr = (int) ((int64_t) p.rows * (s + 1) / p.slices) - r0;
+}
+
+TpSliced tp_sliced_begin(const uint16_t* in_local, int rows, int row_elems, const TpSync& sync, void* stream) {
+    TpSliced p;
+    p.in = in_local;
+    p.rows = rows;
+    p.row_elems = row_elems;
+    p.slices = tp_sliced_count(rows);
+    if (!tp_sliced_fits(sync, rows, row_elems)) {
+        basalt::log::error("basalt tp", "tp_sliced_begin: %d rows of %d do not fit the receive area", rows, row_elems);
+        std::exit(1);
+    }
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    cudaStream_t cp = static_cast<cudaStream_t>(sync.sl_copy);
+    auto* bar = static_cast<TpDmaBarrier*>(sync.dma_bar);
+    const uint64_t ep = ++sync.sl_epoch;
+    cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_in_ev), cs);
+    if (!rendezvous(bar->sent, sync.rank, ep, sync.h_abort)) return p;
+    cudaStreamWaitEvent(cp, static_cast<cudaEvent_t>(sync.sl_in_ev), 0);
+    cudaStreamWaitEvent(cp, static_cast<cudaEvent_t>(sync.peer_sl_used_ev), 0);
+    for (int s = 0; s < p.slices; ++s) {
+        int r0 = 0, nr = 0;
+        tp_sliced_rows(p, s, r0, nr);
+        const size_t off = (size_t) r0 * (size_t) row_elems;
+        cudaMemcpyPeerAsync(sync.peer_recv_bf16 + off, sync.peer_dev, in_local + off, sync.dev,
+                            (size_t) nr * (size_t) row_elems * sizeof(uint16_t), cp);
+        cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_sent_ev[s]), cp);
+    }
+    if (!rendezvous(bar->posted, sync.rank, ep, sync.h_abort)) return p;
+    p.live = true;
+    return p;
+}
+
+const uint16_t* tp_sliced_slice(const TpSliced& p, int s, const TpSync& sync, void* stream) {
+    int r0 = 0, nr = 0;
+    tp_sliced_rows(p, s, r0, nr);
+    const size_t off = (size_t) r0 * (size_t) p.row_elems;
+    if (!p.live) return p.in + off;   // aborted: the run fails at its finish, nothing waits on the link
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    cudaStreamWaitEvent(cs, static_cast<cudaEvent_t>(sync.peer_sl_sent_ev[s]), 0);
+    uint16_t* sum = sync.my_recv_bf16 + off;
+    const int n = nr * p.row_elems;
+    const int blocks = std::min(256, ((n >> 3) + 255) / 256);
+    tp_allreduce_bf16_add_kernel<256><<<blocks, 256, 0, cs>>>(p.in + off, sum, sum, n, sync.rank);
+    return sum;
+}
+
+void tp_sliced_end(const TpSliced& p, const TpSync& sync, void* stream) {
+    if (!p.live) return;
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_used_ev), cs);
+    cudaStreamWaitEvent(cs, static_cast<cudaEvent_t>(sync.sl_sent_ev[p.slices - 1]), 0);
 }
 
 void tp_push_logits_f32(const float* local_y, float* peer_logits_dst, int T, int r1, int ld_dst,

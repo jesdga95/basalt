@@ -178,6 +178,7 @@ struct Prefill::Run::Chunk {
                             ? (m.ring - STAGE) / 2 : 0;
     int64_t guess_for = -1;   // the layer whose routing this layer's half guessed
     bool normed = false;   // the previous half's write already normed R for this half (grs, xn16)
+    bool mixed_ready = false;   // TP=2: the sliced all-reduce also ran this half's hc down product and up-mix
 };
 
 }  // namespace basalt::prefill
