@@ -116,7 +116,7 @@ SOFTWARE.
 
 ================================================================================
 ExLlamaV3 (https://github.com/turboderp-org/exllamav3), commit bd1f519172406a9560bd5c90e61000691bb69a07: the EXL3 weight format (trellis layout, mul1
-codebook, tile order) read by tools/convert/exl3.py, src/kernels/cpu/exl3_*.cpp and src/kernels/cuda/exl3_kernels.cu
+codebook, tile order) read by tools/convert/exl3.py, src/kernels/cpu/exl3_*.cpp and src/kernels/cuda/exl3_kernels.cu and its exl3_*.cuh parts
 ================================================================================
 
 MIT License
@@ -145,7 +145,7 @@ SOFTWARE.
 sushi (https://github.com/beamivalice/sushi), commit 1334bb2d5f65d4ee8344d8259c5d97b402fb4a01: the STQ PAIR1 weight
 format, PAIR1_ROWS / w15Pairs / w16Pairs hash-codebook constants, pair-major tile permutation (tensorCorePerm /
 tileMajorInverse) from src/exl3/expert_exl3.zig, and parity fixture checksums (exl3_pair1_tiles.safetensors) used by
-src/kernels/cuda/exl3_kernels.cu, src/kernels/cpu/stq_pair_*.cpp, tools/convert/stq*.py, and
+src/kernels/cuda/exl3_kernels.cu and its exl3_*.cuh parts, src/kernels/cpu/stq_pair_*.cpp, tools/convert/stq*.py, and
 tests/kernels/stq_pair1_parity.cpp
 ================================================================================
 
