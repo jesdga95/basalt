@@ -16,8 +16,6 @@
 "                       VRAM; default fp16\n"
 "  --kv nvfp4           4-bit K/V: E2M1 codes + an E4M3 scale per 16 values, K after a Hadamard\n"
 "                       rotation; about half of int8's memory, one card\n"
-"  --kv q4_0           4-bit K/V after a Hadamard rotation: half of int8's memory,\n"
-"                       slightly lower precision\n"
 "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
 "                       (vs int8's 1,056); not with --kv-resident\n"
 "  --kv k8v5            hybrid: rotated Q8_0 K + rotated Q5_1 V, 45.3% of fp16;\n"

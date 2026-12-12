@@ -58,7 +58,7 @@ __host__ __device__ Runs runs_k8v5(const QsaAttnPools& slots, const KvHostPools&
     return r;
 }
 
-// The Q4_0 and NVFP4 pools' runs: packed K blocks, then packed V blocks (host and device callers).
+// NVFP4 pool runs: packed K blocks, then packed V blocks (host and device callers).
 __host__ __device__ Runs runs_q4(const QsaAttnPools& slots, const KvHostPools& host, const QsaShapes& s) {
     // (kv_q4_bytes_per_head is host-only; the same size from the block layout)
     const int bytes = (int) (s.n_head_kv * s.page_size) * (int) (s.head_dim / QK4_0) * (int) sizeof(block_q4_0);

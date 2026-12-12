@@ -9,7 +9,7 @@
 //   3. no call overflowed, and the hit/miss counters add up;
 //   4. a ring (the MTP drafter's layout) restored from the host copy reads the same values as the resident pool;
 //   5. that ring saved back (kv_ring_save) over a second host copy gives the first's bytes.
-// INT8, FP16 and Q4_0 pools. Then the batch windows' form, kv_stream_resolve_seg (run_segments).
+// INT8, FP16 and NVFP4 pools. Then the batch windows' form, kv_stream_resolve_seg (run_segments).
 //
 //     build/kv_stream_parity [--bench]
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
@@ -75,13 +75,14 @@ struct Pools {   // one K/V pool set of `pages` pages
         k::QsaAttnPools a;
         a.k_pool = p.k_pool; a.v_pool = p.v_pool; a.k_q = p.k_q; a.v_q = p.v_q; a.k_scale = p.k_scale;
         a.v_scale = p.v_scale; a.k_q4 = p.k_q4; a.v_q4 = p.v_q4; a.page_table = table;
+        a.kv_fp4 = p.k_q4 != nullptr;   // the packed pool holds NVFP4 blocks
         return a;
     }
 };
 
 void append(const Pools& pl, const int32_t* table, const int32_t* step, const float* kc, const float* vc,
             const k::QsaShapes& s, int fmt, const k::KvHostPools* host) {
-    if (fmt == k::kKvQ4) k::kv_append_q4_step(pl.p.k_q4, pl.p.v_q4, table, step, kc, vc, s, nullptr, host);
+    if (fmt == k::kKvQ4) k::kv_append_q4_step(pl.p.k_q4, pl.p.v_q4, table, step, kc, vc, s, nullptr, host, true);
     else if (fmt == k::kKvInt8) k::kv_append_q8_step(pl.p.k_q, pl.p.v_q, pl.p.k_scale, pl.p.v_scale, table, step, kc, vc, s, nullptr, host);
     else k::kv_append_step(pl.p.k_pool, pl.p.v_pool, table, step, kc, vc, s, nullptr, host);
 }
@@ -132,7 +133,7 @@ std::vector<HostArray> host_arrays(const Pools& x, const Pools& y, int fmt, cons
 }
 
 bool run(int fmt) {
-    const char* name = fmt == k::kKvQ4 ? "q4_0" : fmt == k::kKvInt8 ? "int8" : "fp16";
+    const char* name = fmt == k::kKvQ4 ? "nvfp4" : fmt == k::kKvInt8 ? "int8" : "fp16";
     k::QsaShapes s = k::qsa_real_shapes();
     const int64_t N = 40000, n_blocks = (N + 3) / 4, n_slots = 8 * 516 + 700;   // must evict: slots < blocks
     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s), NQ = 8;
@@ -285,8 +286,8 @@ bool run(int fmt) {
 // --bench: the segment resolve against one solo resolve per slot, in steady state and cold (every block missing).
 bool run_segments(bool bench, int fmt) {
     const int NS = 4, RESIDENT = NS - 1;
-    const char* fname = fmt == k::kKvQ4 ? "q4_0" : "int8";
-    const int mode = fmt == k::kKvQ4 ? 5 : 1;   // the segment attention's K/V mode code
+    const char* fname = fmt == k::kKvQ4 ? "nvfp4" : "int8";
+    const int mode = fmt == k::kKvQ4 ? 6 : 1;   // the segment attention's K/V mode code
     k::QsaShapes s = k::qsa_real_shapes();
     const int64_t N = 24000, n_blocks = (N + 3) / 4, n_slots = 8 * 516 + 700;
     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s), MAXR = k::kQsaSegMaxRows;
@@ -321,7 +322,7 @@ bool run_segments(bool bench, int fmt) {
     auto seg_slot = [](const Pools& p, int32_t* table) {
         k::QsaSegSlot e;
         e.k_q = p.p.k_q; e.v_q = p.p.v_q; e.k_scale = p.p.k_scale; e.v_scale = p.p.v_scale; e.page_table = table;
-        e.k_q4 = p.p.k_q4; e.v_q4 = p.p.v_q4;
+        e.k_q4 = p.p.k_q4; e.v_q4 = p.p.v_q4; e.kv_fp4 = p.p.k_q4 != nullptr;
         return e;
     };
     std::vector<Pools> ref(NS), pool(NS), twin(NS), host(NS);

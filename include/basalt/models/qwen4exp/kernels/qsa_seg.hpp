@@ -49,8 +49,8 @@ struct QsaSegSlot {
     int32_t* block_pos = nullptr;
     int32_t max_cells = 0;
     int32_t pooled_stride = 0;                        ///< floats from a pooled row to the next
-    uint8_t *k_q4 = nullptr, *v_q4 = nullptr;   ///< NVFP4/Q4_0 pools; the host 4-bit copies travel in `host`
-    bool kv_fp4 = false;                        ///< the pools hold NVFP4 (E2M1 + E4M3/16), not Q4_0
+    uint8_t *k_q4 = nullptr, *v_q4 = nullptr;   ///< NVFP4 pools; the host copies travel in `host`
+    bool kv_fp4 = false;                        ///< the pools hold NVFP4 (E2M1 + E4M3/16)
 
     QSA_SEG_HD QsaAttnPools pools() const {
         QsaAttnPools p;
@@ -101,8 +101,8 @@ void qsa_block_scores_seg_wide(const QsaSegTable& t, const float* q_idx, const i
 void kv_stream_resolve_seg(const QsaSegTable& t, const int32_t* ids, const int32_t* steps, int64_t cap,
                            const QsaShapes& s, void* stream);
 
-/// qsa_dec_attn over rows of different sequences: `mode` is kv_mode_of's (0 FP16, 1 INT8, 5 Q4_0, 6 NVFP4);
-/// rotate_out un-turns each head's output before the gate for the rotated modes (5/6), so the merge can gate and
+/// qsa_dec_attn over rows of different sequences: `mode` is kv_mode_of's (0 FP16, 1 INT8, 6 NVFP4);
+/// rotate_out un-turns each head's output before the gate for the rotated mode 6, so the merge can gate and
 /// write the q8_1 rows there too. Same outputs and scratch.
 void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int mode, const int32_t* ids, const int32_t* steps,
                       int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
