@@ -35,8 +35,9 @@ environment to you (`uv sync` by hand, as for a release archive). `uv sync --gro
 
 The CUDA runtime is linked into every program. cuBLAS and cuBLASLt are loaded on first use, through one table of the
 functions Basalt calls (`cmake/cublas.cmake`, `src/platform/cublas_library.cpp`): Linux asks the system loader for
-`libcublas.so.13` (its cache, then `LD_LIBRARY_PATH`), Windows looks beside `basalt.exe` and in each `PATH` directory for
-`cublas64_13.dll`. A program therefore starts without them; `basalt doctor` reports whether they load, and a run that
+`libcublas.so.13` (`LD_LIBRARY_PATH`, then the toolkit's library folder, which a source build writes into each program
+as its RUNPATH, then the loader's cache), Windows looks beside `basalt.exe` and in each `PATH` directory for
+`cublas64_13.dll`. `-DBASALT_CUDA_RUNPATH=OFF` leaves the RUNPATH out, as the release archives do. A program therefore starts without them; `basalt doctor` reports whether they load, and a run that
 needs them without them stops with one line saying how to install them. A call to a cuBLAS function the table does not
 hold fails to link: add it to the list in `src/platform/cublas_library.cpp`.
 
