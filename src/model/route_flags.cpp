@@ -2,6 +2,7 @@
 #include "basalt/model/route_flags.hpp"
 
 #include "basalt/log.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/program/options.hpp"
 
@@ -13,8 +14,8 @@ namespace {
 constexpr int kRouteTailSkipMaxK = 16;   // the most routed experts per token of any model's router
 }  // namespace
 
-bool parse_route_flag(const std::string& a, FlagArgs& args, RouteFlags& r, int& code) {
-    if (a == "--route-tail-skip") {   // the value is optional: an integer when one follows
+void read_route_flag(Flag flag, FlagArgs& args, RouteFlags& r, int& code) {
+    if (flag == Flag::route_tail_skip) {   // the value is optional: an integer when one follows
         r.tail_skip = RouteFlags::kTailSkipBare;
         if (args.peek() != nullptr) {
             char* e = nullptr;
@@ -24,12 +25,12 @@ bool parse_route_flag(const std::string& a, FlagArgs& args, RouteFlags& r, int& 
                 if (v < 1 || v >= kRouteTailSkipMaxK) {
                     basalt::log::error("basalt", "--route-tail-skip: R must be 1..k-1 (k: the model's routed experts per token)");
                     code = 2;
-                    return true;
+                    return;
                 }
                 r.tail_skip = (int) v;
             }
         }
-    } else if (a == "--route-prior") {   // the value is optional: a number in (0, 16] when one follows
+    } else if (flag == Flag::route_prior) {   // the value is optional: a number in (0, 16] when one follows
         r.prior = RouteFlags::kPriorBare;
         if (args.peek() != nullptr) {
             char* e = nullptr;
@@ -39,15 +40,12 @@ bool parse_route_flag(const std::string& a, FlagArgs& args, RouteFlags& r, int& 
                 if (!(v > 0.0f && v <= 16.0f)) {
                     basalt::log::error("basalt", "--route-prior: LAMBDA must be in (0, 16]");
                     code = 2;
-                    return true;
+                    return;
                 }
                 r.prior = v;
             }
         }
-    } else {
-        return false;
     }
-    return true;
 }
 
 std::optional<int> finish_route_flags(program::CommonOptions& o, int top_k, float prior_bare, const char* area) {

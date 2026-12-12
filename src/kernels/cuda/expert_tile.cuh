@@ -312,20 +312,21 @@ __device__ __forceinline__ float chains(const float (&a)[4][4], int i) {
     return __fadd_rn(__fadd_rn(a[0][i], a[1][i]), __fadd_rn(a[2][i], a[3][i]));
 }
 
-/// Gate/up with the SwiGLU: work item blockIdx.x = tile * (2 n_ff / ROWS) + row block; writes h [entry][n_ff] in the
-/// down's activation layout (f16 for an NVFP4 down, bf16 for MXFP8). X: the rows of the entries' tokens [row][n_embd].
-template<int TY, int K, class C>
-__global__ void __launch_bounds__(C::NT, 2) gate_up_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ X,
-                                                           uint16_t* __restrict__ H) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    extern __shared__ __align__(128) uint8_t smem[];
+/// One work item of gate/up with the SwiGLU: tile `tile`, weight row block `rblk` (a grid of tiles x 2 n_ff / ROWS items,
+/// or a persistent grid's loop over them); writes h [entry][n_ff] in the down's activation layout (f16 for an NVFP4
+/// down, bf16 for MXFP8). X: the rows of the entries' tokens [row][n_embd]. `smem`: C::SMEM bytes. Every thread of the
+/// block calls it; PDL: the plan comes from a programmatic dependency. A caller that runs items in a loop puts a
+/// __syncthreads() between them.
+template<int TY, int K, class C, bool PDL>
+__device__ __forceinline__ void gate_up_item(const Plan& P, const NativeExpertLayout& L, const uint16_t* __restrict__ X,
+                                             uint16_t* __restrict__ H, uint8_t* smem, int tile, int rblk) {
     __shared__ int s_t[3];
     __shared__ int s_arow[C::TT];
     __shared__ const uint8_t* s_rowp[C::ROWS];
-    const int nblk = 2 * (int) L.n_ff / C::ROWS;
-    const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
-    pdl_wait();   // the plan
-    pdl_launch_dependents();
+    if constexpr (PDL) {
+        pdl_wait();   // the plan
+        pdl_launch_dependents();
+    }
     if (threadIdx.x < 32) find_tile<C::TT>(P, tile, s_t);
     __syncthreads();
     const int gi = s_t[0];
@@ -366,6 +367,17 @@ __global__ void __launch_bounds__(C::NT, 2) gate_up_kernel(Plan P, NativeExpertL
         case 3: if constexpr (C::TT >= 24) run(std::integral_constant<int, 3>{}); break;
         default: if constexpr (C::TT >= 32) run(std::integral_constant<int, 4>{}); break;
     }
+}
+
+/// Gate/up with the SwiGLU: work item blockIdx.x = tile * (2 n_ff / ROWS) + row block.
+template<int TY, int K, class C>
+__global__ void __launch_bounds__(C::NT, 2) gate_up_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ X,
+                                                           uint16_t* __restrict__ H) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    extern __shared__ __align__(128) uint8_t smem[];
+    const int nblk = 2 * (int) L.n_ff / C::ROWS;
+    const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
+    gate_up_item<TY, K, C, true>(P, L, X, H, smem, tile, rblk);
 #else
     (void) P; (void) L; (void) X; (void) H;
     __trap();
@@ -386,14 +398,14 @@ __device__ __forceinline__ void run_finishes(const F& f, const int* s_fin, int n
     for (int i = 0; i < nfin; ++i) f.finish(s_fin[i] >> 8, (s_fin[i] & 255) * kTicketCh, tid, nt);
 }
 
-/// Down: work item blockIdx.x = tile * (n_embd / ROWS) + row block writes rows dst[e] [n_embd] (fp32) of its entries;
-/// with `fin`, then counts them on its segments' tickets and runs the finishes it completes. A programmatic dependent of
-/// gate/up: the plan and the first weights before its wait.
-template<int TY, int K, class C, class F>
-__global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ H,
-                                                        float* __restrict__ out, F f, bool fin) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    extern __shared__ __align__(128) uint8_t smem[];
+/// One work item of down: tile `tile`, output row block `rblk` (a grid of tiles x n_embd / ROWS items, or a persistent
+/// grid's loop over them) writes rows dst[e] [n_embd] (fp32) of its entries; with `fin`, then counts them on its
+/// segments' tickets and runs the finishes it completes. With PDL a programmatic dependent of gate/up: the plan and the
+/// first weights before its wait; without it the caller has waited for gate/up's h. Every thread of the block calls it;
+/// a caller that runs items in a loop puts a __syncthreads() between them.
+template<int TY, int K, class C, class F, bool PDL>
+__device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayout& L, const uint16_t* __restrict__ H,
+                                          float* __restrict__ out, const F& f, bool fin, uint8_t* smem, int tile, int rblk) {
     __shared__ int s_t[3];
     __shared__ int s_arow[C::TT];
     __shared__ const uint8_t* s_rowp[C::ROWS];
@@ -401,8 +413,6 @@ __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayo
     __shared__ int s_nfin;
     const int ncb = (int) L.n_embd / kTicketCh;
     const int tid = threadIdx.x;
-    const int nblk = (int) L.n_embd / C::ROWS;
-    const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
     if (tid < 32) find_tile<C::TT>(P, tile, s_t);   // the plan came before gate/up
     __syncthreads();
     const int gi = s_t[0];
@@ -423,8 +433,10 @@ __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayo
             cp_async8(ws + r * C::WSZ + 8 * p, a8 + 8 * p, pol);
         }
     }
-    pdl_wait();   // gate/up's h
-    pdl_launch_dependents();
+    if constexpr (PDL) {
+        pdl_wait();   // gate/up's h
+        pdl_launch_dependents();
+    }
     const float sd = expert_scale<TY>(blob, L, 2);
     const int lane = tid & 31, w = tid >> 5, g = lane >> 2, c = lane & 3;
     const int ch = n0 + 16 * w + 2 * g;
@@ -480,6 +492,17 @@ __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayo
     __syncthreads();
     const int nf = s_nfin;
     if (nf) run_finishes(f, s_fin, nf, tid, C::NT);
+}
+
+/// Down: work item blockIdx.x = tile * (n_embd / ROWS) + row block.
+template<int TY, int K, class C, class F>
+__global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ H,
+                                                        float* __restrict__ out, F f, bool fin) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    extern __shared__ __align__(128) uint8_t smem[];
+    const int nblk = (int) L.n_embd / C::ROWS;
+    const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
+    down_item<TY, K, C, F, true>(P, L, H, out, f, fin, smem, tile, rblk);
 #else
     (void) P; (void) L; (void) H; (void) out; (void) f; (void) fin;
     __trap();

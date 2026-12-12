@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/runtime_figures.hpp - the persistent driver over startup's loaded engine.
 #pragma once
 
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/stage_tuner.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -29,6 +30,8 @@ namespace serve {
 
 /// The device memory the pool keeps free for batch window graphs beyond the reserve (a few row counts' graphs and commits).
 inline constexpr uint64_t kGraphHeadroom = 4ull * (28ull << 20);
+/// The reserve (MiB) that the pipelined batch's second chain takes beyond the model's spare, on the first card.
+inline constexpr int kPipeReserveMib = 280;
 /// The device memory a slot's set of solo window graphs is charged (every window width's graph and the commit's).
 inline constexpr uint64_t kSoloGraphBytes = 48ull << 20;
 /// The device memory the draft layer's graphs take (MtpDrafter::prewarm: each draft-head tier's, every window width).
@@ -51,7 +54,7 @@ struct Context {
     std::vector<int>& split_devs;
     bool& split_same;
     bool& multi_gpu;
-    const bool& pipe_want;
+    const bool& pipe_batch_want;
     const bool& no_spec;
     std::string& err;
     double& main_link_gbps;
@@ -75,6 +78,8 @@ struct Context {
     std::function<int(int64_t)> stage_of;
     std::vector<std::pair<int32_t, int32_t>>& profile_all;
     const int64_t& kv_floor;
+    /// the KV floor's pool on each card (--kv-pool full|N; 0: CUDA0, k: stage k - 1), empty without one
+    std::vector<std::unique_ptr<basalt::core::SharedKvPool>>& kv_pools;
     std::vector<std::vector<engine_local::SlotSession>>& bslot_ss;
     std::vector<int64_t>& slot_cap;
     bool& slot0_is_solo;

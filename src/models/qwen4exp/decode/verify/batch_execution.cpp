@@ -3,6 +3,7 @@
 #include "diagnostics.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -156,8 +157,8 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     return true;
 }
 
-bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int32_t* tokens, const int64_t* pos,
-                             PoolMultiFn pool, void* user, int32_t* out, std::string& err) {
+bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const int32_t* tokens, const int64_t* pos,
+                                 PoolMultiFn pool, void* user, int32_t* out, std::string& err) {
     using namespace basalt::kernels;
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
@@ -170,6 +171,7 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     order_after_commit();
     set_head_keep(0);   // the slots sample with their own parameters: every row exact
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+    const Clock::time_point run0 = Clock::now();
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(last_cap_)], cs_);
     if (le != cudaSuccess) {
         if (dm) { release_gpu_waits(5000); (void) peer_released(); }
@@ -252,6 +254,7 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     if (tail_sample && !sample_rows(R, err, false)) return false;
     progress_at("verify batch: waiting for the GPU to finish the window", R);
     const cudaError_t se = cudaStreamSynchronize(cs_);
+    ms_stage_run += ms_since(run0);
     const bool dm_ok = !dm || dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;
     if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
@@ -262,12 +265,19 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     if (!ar_plan_intact(err)) return false;
     if (prof_on_) collect_profile();
     ++windows;
-    if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_segs(rows, lens, S, tokens, pos, pool, next_user_, out, err);
-    for (int t = 0; t < R; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
-    if (phase_.enabled) phase_.observe(reinterpret_cast<const int32_t*>(out), R);
-    progress_at("decode");
-    progress_beat();
+    if (le_ >= g.n_layers) {
+        for (int t = 0; t < R; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+        if (phase_.enabled) phase_.observe(reinterpret_cast<const int32_t*>(out), R);
+        progress_at("decode");
+        progress_beat();
+    }
     return true;
+}
+
+bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int32_t* tokens, const int64_t* pos,
+                             PoolMultiFn pool, void* user, int32_t* out, std::string& err) {
+    if (!run_slot_segs_one(rows, lens, S, tokens, pos, pool, user, out, err)) return false;
+    return le_ >= g_->n_layers || next_ == nullptr || next_->run_slot_segs(rows, lens, S, tokens, pos, pool, next_user_, out, err);
 }
 
 bool Verifier::commit_slots(const int* n_keep, std::string& err) {
@@ -345,19 +355,7 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync) {
     for (int t = 0; t < S; ++t) {
         basalt::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
 
-        const int j = h_segb_[t].j;
-        if (sp.n_drawn > 0 && j < sp.n_drawn) {
-            sp.n_drawn = 1;
-            sp.drafts = sp.drafts + j;
-            sp.q_ids = sp.q_ids + (size_t) j * (size_t) sp.q_n;
-            sp.q_p = sp.q_p + (size_t) j * (size_t) sp.q_n;
-        } else {
-            sp.n_drawn = 0;
-            sp.drafts = nullptr;
-            sp.q_ids = nullptr;
-            sp.q_p = nullptr;
-            sp.q_n = 0;
-        }
+        bind_batch_drawn_row(sp, t, h_segb_[t].j, h_segb_[t].n, tok_);
         if (phase_.active()) { sp.temperature = phase_.think_temperature; sp.greedy = false; }
 
         const bool pen = bh_d_ != nullptr && sp.penalty_last_n > 0;

@@ -71,7 +71,7 @@ bool Engine::home_given_up(int64_t live, std::string& e) {
     std::vector<uint8_t*> dst;
     if (!src.homes_take(give, e, dst)) return false;
     for (size_t k = 0; k < give.size(); ++k) {
-        const size_t bytes = (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(give[k].first);
+        const size_t bytes = (size_t) basalt::kernels::cpu::expert_layout().blob_size(give[k].first, give[k].second);
         if (cudaMemcpyAsync(dst[k], xcache.device_slot(slots[k]), bytes, cudaMemcpyDeviceToHost, 0) != cudaSuccess) {
             e = std::string("copying an expert to RAM failed: ") + cudaGetErrorString(cudaGetLastError());
             (void) cudaDeviceSynchronize();   // queued copies stop writing before their regions are freed
@@ -160,6 +160,13 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
         std::string gerr;
         if (!xcache.grow(mapped + ((int64_t) free_b - want_free), gerr)) note = " (" + gerr + ")";
         const int64_t live = xcache.slots();
+        const auto& lay = basalt::kernels::cpu::expert_layout();
+        const uint64_t* soff = xcache.slot_offsets();
+        auto fits_slot = [&](int32_t sl, int64_t l, int64_t ex) {
+            if (soff == nullptr) return true;
+            const uint64_t end = sl + 1 < xcache.full_slots() ? soff[sl + 1] : (uint64_t) xcache.full_bytes();
+            return lay.blob_size(l, ex) <= end - soff[sl];
+        };
         std::string ferr;
         std::vector<std::pair<int32_t, int32_t>> keep_out;
         struct Fill { int32_t slot; const uint8_t* b; int64_t bytes; };
@@ -167,13 +174,13 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
         for (const auto& [i, slot] : vram_evicted) {
             if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
             const int64_t layer = i / g.n_expert;
-            int64_t pick = i;
-            if (host_res[(size_t) i] >= 0) {   // back already (the adaptive tier): the layer's most-routed miss
-                pick = -1;
+            int64_t pick = (host_res[(size_t) i] < 0 && fits_slot(slot, layer, i % g.n_expert)) ? i : -1;
+            if (pick < 0) {   // back already (the adaptive tier): the layer's most-routed miss that fits the slot
                 float best = -1.0f;
                 for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                     const size_t j = (size_t) (layer * g.n_expert + ex);
-                    if (host_res[j] >= 0 || (src.complement_ready() && !src.has_resident(layer, ex))) continue;
+                    if (host_res[j] >= 0 || (src.complement_ready() && !src.has_resident(layer, ex)) ||
+                        !fits_slot(slot, layer, ex)) continue;
                     const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
                     if (u > best) { best = u; pick = (int64_t) j; }
                 }
@@ -184,7 +191,7 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
                 e = "VRAM: refilling the cache failed: an expert has no RAM copy";
                 return false;
             }
-            fills.push_back({slot, b, (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer)});
+            fills.push_back({slot, b, (int64_t) lay.blob_size(layer, pick % g.n_expert)});
             host_res[(size_t) pick] = slot;
         }
         // after a SLEEP the RAM copy is registered again in address order (WAKE): the copies follow it

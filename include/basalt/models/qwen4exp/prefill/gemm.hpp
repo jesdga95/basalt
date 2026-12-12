@@ -32,11 +32,12 @@ public:
     /// figure the cache is sized from.
     static bool prepare_handle(std::string& err);
 
-    /// The PLE block's two BF16 products at `rows` tokens (the key's and the value's shapes), run once on a thread of their
-    /// own over zeroed memory when the device has headroom for the temporary buffers and no other warm-up is in flight:
-    /// cuBLAS loads the kernel it picks for a new row count on its first launch (ten-odd milliseconds), which a chunk's
-    /// last, shorter sub-batch would otherwise pay with the GPU idle.  When VRAM is tight, the prompt path loads the
-    /// kernel in its own buffers instead of oversubscribing device memory.  The call returns at once.
+    /// The PLE block's two BF16 products at `rows` tokens (the key's and the value's shapes), run once over zeroed memory
+    /// on the calling thread when the device has headroom for the temporary buffers: cuBLAS loads the kernel it picks
+    /// for a new row count on its first launch (ten-odd milliseconds), which a chunk's last, shorter sub-batch would
+    /// otherwise pay with the GPU idle.  When VRAM is tight, the prompt path loads the kernel in its own buffers
+    /// instead of oversubscribing device memory.  The call blocks until the warm-up is done; each row count warms once
+    /// per engine lifetime.
     static void warm_ple_products(int64_t rows);
 
     /// `scratch_elems`: BF16 elements of the dequantization scratch (the largest weight dequantized at once).

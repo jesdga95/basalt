@@ -25,6 +25,7 @@ public:
     int prefill_mixed_chunk_rows() const override { return (int) std::max<int64_t>(e_.o.prefill_chunk, 0); }
     basalt::model::Result prepare() override;
     int batch_rows() const override;
+    int batch_capacity() const override;
     int round_rows(int slots) const override;
     int window_rows_class(int rows) const override;
     bool timed_windows() const override { return false; }
@@ -50,12 +51,14 @@ public:
     void set_control_vector(bool on) override { basalt::kernels::cvec_set_enabled(on); }
     bool window_parts(basalt::core::WindowParts& p) const override { return e_.window_parts(p); }
     bool slot_logit_bias() const override { return e_.turns; }
+    bool split_pipeline_overlap_check() const override;
 
     // the cells and the running state
     basalt::model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
-    int64_t kv_bytes() const override;
+    std::vector<CardKv> kv_by_card() const override;
+    std::vector<CardKv> kv_unmapped_by_card() const override;
     uint64_t kv_room_wanted(int64_t positions) override;
     uint64_t prompt_room_wanted(int64_t tokens) override;
     void kv_room_take() override;
@@ -94,8 +97,6 @@ public:
     basalt::model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid) override;
 
     // the engine's facts
-    basalt::model::Result probe_env(basalt::program::ProbeEnv& env) override;
-    basalt::model::Result probe_command(const std::string& line) override { return e_.probe_command(line); }
     basalt::model::Result set_low_memory(bool low, int64_t& expert_slots) override;
     basalt::model::Result set_vram_reserve(int64_t mib, int64_t& expert_slots) override;
     ExpertCounts expert_counts() const override;
@@ -119,6 +120,14 @@ protected:
     bool batch_captured() const override { return false; }
     void batch_take(const basalt::model::BatchView& v, int i) override;
     const int32_t* batch_draw(const basalt::model::BatchView& v, int i, std::string& err) override;
+    // the 2-card split-pipeline hooks: the batch check's staged passes, and serve's two-group pipeline (chain B on, pipe_batch_on)
+    bool batch_stage0_capable() const override;
+    cudaStream_t batch_stream_stage0() const override;
+    cudaStream_t batch_stream_stage1() const override;
+    bool batch_reserve_stage0(const basalt::model::DecodeRequest& r, std::string& err) override;
+    bool batch_reserve_stage1(const basalt::model::DecodeRequest& r, std::string& err) override;
+    bool batch_forward_stage0(const basalt::model::BatchView& v, std::string& err) override;
+    bool batch_forward_stage1(const basalt::model::BatchView& v, std::string& err) override;
 
 private:
     friend class Engine;
@@ -129,6 +138,7 @@ private:
     int64_t pos0_ = 0;
     bool own_ = false;
     bool reading_win_ = false;   ///< the last batch window was a forced prompt-fold read (not speculative drafts)
+    int chain_ = 0;   ///< the window chain (Engine::chain) its last batch window ran on: every hook after the window reads this one
     // the drafter's side: the draft-length rule, the share of drafts accepted and the windows since it last drafted (who
     // takes a draft chain when not every slot can), the drafts it made and their probabilities
     basalt::core::DraftCumAdapt cum_{e_.draft_table()};
@@ -141,7 +151,16 @@ private:
     basalt::kernels::SamplerParams last_sp_{};
     int64_t drawn_pos_ = -1;
     int32_t drawn_anchor_ = -1;
-    int drawn_idx_ = -1;
+    uint64_t take_gen_ = 0;
+    bool drawn_pending_ = false, drawn_valid_ = false;
+    int drawn_n_ = 0;
+    void clear_drawn() {
+        take_i_ = -1;
+        take_gen_ = 0;
+        drawn_pending_ = drawn_valid_ = false;
+        drawn_pos_ = drawn_anchor_ = -1;
+        drawn_n_ = 0;
+    }
     bool solo_now() const { return e_.solo() || solo_win_; }
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)

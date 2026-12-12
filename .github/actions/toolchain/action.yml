@@ -134,7 +134,8 @@ runs:
       if: runner.os == 'Windows'
       uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
       with:
-        # an Arm64 runner builds for its own architecture; the x64 runner crosses with its x64 tools
+        # each runner builds for its own architecture: an Arm64 runner takes the Arm64 tools and an x64
+        # runner the x64 ones, so no Windows leg of ci or release cross-compiles the other's binary
         arch: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
 
     - name: Install ccache without Git Bash unzip (Windows)

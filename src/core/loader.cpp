@@ -302,6 +302,8 @@ struct Loader::Impl {
     std::map<std::string, FileHandle> files;   // by path, or "fd:<n>"
     std::vector<std::unique_ptr<Worker>> workers;
     bool pinned = false;
+    bool pinned_unavailable = false;
+    bool fail_pinned = false;
     uint64_t cap = 0, out_cap = 0;   // the largest piece a slot reads, and what a conversion makes of one
     bool all_direct = true;                  // every file opened unbuffered
     std::atomic<uint64_t> buffered_bytes{0};   // bytes that were read the ordinary way after all
@@ -365,7 +367,7 @@ struct Loader::Impl {
 
     bool alloc(uint8_t*& alloc, uint8_t*& aligned, uint64_t bytes) {
         if (pinned) {
-            if (cudaHostAlloc((void**) &alloc, (size_t) (bytes + kAlign), cudaHostAllocPortable) != cudaSuccess) {
+            if (fail_pinned || cudaHostAlloc((void**) &alloc, (size_t) (bytes + kAlign), cudaHostAllocPortable) != cudaSuccess) {
                 (void) cudaGetLastError();
                 alloc = nullptr;
                 return false;
@@ -382,29 +384,44 @@ struct Loader::Impl {
     // `n` workers' slots for pieces of up to `piece` bytes: sized to the plan, so a small phase takes small buffers
     bool staging(int n, uint64_t piece, uint64_t out_piece, bool want_pinned, std::string& err) {
         if (n <= 0) return true;
-        want_pinned = want_pinned || pinned;   // pinned memory serves host reads too
-        if ((int) workers.size() >= n && pinned == want_pinned && piece <= cap && out_piece <= out_cap) return true;
-        if (pinned != want_pinned || piece > cap || out_piece > out_cap) free_staging();
-        pinned = want_pinned;
-        cap = std::max(cap, piece);
-        out_cap = std::max(out_cap, out_piece);
-        while ((int) workers.size() < n) workers.push_back(std::make_unique<Worker>());
-        for (auto& w : workers)
-            for (Slot& s : w->slot) {
-                if (s.raw == nullptr && !alloc(s.raw_alloc, s.raw, cap + 2 * kAlign)) {
-                    err = std::string("no ") + (pinned ? "pinned " : "") + "memory for the file read staging (" +
-                          std::to_string(workers.size() * 2 * (cap + 2 * kAlign) >> 20) +
-                          " MiB): free memory or load again" + platform::commit_headroom_note();
-                    free_staging();
-                    return false;
+        const bool try_pinned = (want_pinned && !pinned_unavailable) || pinned;   // pinned memory serves host reads too
+        if ((int) workers.size() >= n && pinned == try_pinned && piece <= cap && out_piece <= out_cap) return true;
+        if (pinned != try_pinned || piece > cap || out_piece > out_cap) free_staging();
+        const uint64_t want_cap = std::max(cap, piece);
+        const uint64_t want_out = std::max(out_cap, out_piece);
+        const size_t want_workers = std::max(workers.size(), (size_t) n);
+        auto populate = [&](bool use_pinned) -> bool {
+            pinned = use_pinned;
+            cap = want_cap;
+            out_cap = want_out;
+            while (workers.size() < want_workers) workers.push_back(std::make_unique<Worker>());
+            for (auto& w : workers)
+                for (Slot& s : w->slot) {
+                    if (s.raw == nullptr && !alloc(s.raw_alloc, s.raw, cap + 2 * kAlign)) {
+                        free_staging();
+                        return false;
+                    }
+                    if (out_cap > 0 && s.out == nullptr && !alloc(s.out_alloc, s.out, out_cap)) {
+                        free_staging();
+                        return false;
+                    }
                 }
-                if (out_cap > 0 && s.out == nullptr && !alloc(s.out_alloc, s.out, out_cap)) {
-                    err = "no memory for the file read staging" + platform::commit_headroom_note();
-                    free_staging();
-                    return false;
-                }
-            }
-        return true;
+            return true;
+        };
+        if (populate(try_pinned)) return true;
+        const uint64_t mib = (((uint64_t) want_workers * 2 * (want_cap + 2 * kAlign + want_out)) + (1ull << 20) - 1) >> 20;
+        if (try_pinned) {
+            // Under WSL2's ~1 GiB per-process pinned-memory ceiling, prior host allocations (embeddings, checkpoints)
+            // can leave too little pinned headroom for staging; fall back to aligned pageable staging instead of failing.
+            basalt::log::warn("basalt loader",
+                              "cannot pin %llu MiB for file read staging, falling back to pageable staging",
+                              (unsigned long long) mib);
+            pinned_unavailable = true;
+            if (populate(false)) return true;
+        }
+        err = "no memory for the file read staging (" + std::to_string(mib) +
+              " MiB): free memory or load again" + platform::commit_headroom_note();
+        return false;
     }
 
     bool open(const LoadPlan::File& file, FileHandle*& out, std::string& err) {
@@ -448,8 +465,13 @@ bool Loader::prepare(const std::vector<int>& devices, std::string& err) {
     return true;
 }
 Loader::~Loader() = default;
-void Loader::release_staging() { impl_->free_staging(); }
+void Loader::release_staging() {
+    impl_->free_staging();
+    impl_->pinned_unavailable = false;
+}
 bool Loader::unbuffered() const { return impl_->all_direct && impl_->buffered_bytes.load() == 0; }
+bool Loader::staging_pinned() const { return !impl_->workers.empty() && impl_->pinned; }
+void Loader::set_fail_pinned_staging(bool fail) { impl_->fail_pinned = fail; }
 
 namespace {
 
