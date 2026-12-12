@@ -609,9 +609,10 @@ add_library(model_glm5next STATIC src/models/glm5next/adapter.cpp src/models/glm
                                   src/models/glm5next/kernels/idx_select.cu src/models/glm5next/kernels/mla_sparse.cu
                                   src/models/glm5next/kernels/cell_expand.cu
                                   src/models/glm5next/kernels/head_transpose.cu
-                                  src/models/glm5next/kernels/expert_sum.cu)
-target_include_directories(model_glm5next PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
-target_link_libraries(model_glm5next PUBLIC model tokenizer core kernels expert_tier ${_gpu_runtime_target} warnings)
+                                  src/models/glm5next/kernels/expert_sum.cu
+                                  src/models/glm5next/vision.cu)
+target_include_directories(model_glm5next PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
+target_link_libraries(model_glm5next PUBLIC model tokenizer core kernels expert_tier vision_core ${_gpu_runtime_target} ${_gpu_blas_target} warnings)
 if(BUILD_TESTING)
   # the recurrent KDA step against a CPU oracle at the model's head geometry (GPU)
   add_executable(kda_parity tests/models/glm5next/kernels/kda_parity.cpp)
@@ -663,6 +664,12 @@ if(BUILD_TESTING)
   target_include_directories(expert_sum_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(expert_sum_parity PRIVATE model_glm5next ${_gpu_runtime_target})
   basalt_gpu_test(NAME expert_sum_parity COMMAND expert_sum_parity)
+  # the CUDA vision encoder against a double CPU reference on random weights: rectangular grids and the
+  # 512-row attention chunk boundary, at the encoder's own geometry (GPU)
+  add_executable(glm5next_vision_parity tests/models/glm5next/vision_parity.cpp)
+  target_include_directories(glm5next_vision_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(glm5next_vision_parity PRIVATE model_glm5next model_file ${_gpu_runtime_target})
+  basalt_gpu_test(NAME glm5next_vision_parity COMMAND glm5next_vision_parity)
   # the kernels' own cost at the model's geometry: us per call and GB/s over the bytes each moves (GPU)
   if(BASALT_BUILD_BENCH)
     add_executable(glm5next_kernel_bench tests/models/glm5next/kernels/bench.cpp)

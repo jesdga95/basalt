@@ -5,6 +5,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/kernels/iq_kernels.hpp"   // NativeExpertLayout, the packed expert rows the card computes
 #include "models/glm5next/pack.hpp"
+#include "models/glm5next/vision.hpp"
 
 #include <cstdint>
 #include <map>
@@ -97,6 +98,9 @@ public:
     bool wide_windows_asked() const { return req_.spec >= 2; }
     /// Whether the engine means to draft with the block's own experts: only then is it worth loading GiB of them.
     bool drafting_asked() const { return req_.draft; }
+    /// Opens the pack's vision projector (glm5v or glm5next).
+    bool open_mmproj(vision::Mmproj& mp, std::string& err) const;
+    VisionBlas& vision_blas() const { return vision_blas_; }
 
 private:
     /// Opens the pack and allocates every dense tensor, their reads queued in `reads`.
@@ -130,6 +134,7 @@ private:
     float* h_act_ = nullptr;   ///< pinned, portable: one expert block's activations, as a second card reads them
     std::vector<kernels::NativeExpertLayout> elayouts_;   ///< per routed layer, in pack_.experts' order
     kernels::NativeExpertLayout draft_elayout_{};         ///< the drafter block's own, empty when it cannot be used
+    mutable VisionBlas vision_blas_;
 };
 
 }  // namespace basalt::models::glm5next

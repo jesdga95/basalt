@@ -319,6 +319,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         if (!read_expert_layout(p.file, "mtp/experts.layout", g.n_layers, g.n_expert, p.mtp_experts, err)) return false;
         if (!read_pool_index(p.file, "mtp/dense.index", "mtp/dense", p.mtp_tensors, err)) return false;
     }
+    p.vision = p.file.range("vision/mmproj");
     return true;
 }
 
