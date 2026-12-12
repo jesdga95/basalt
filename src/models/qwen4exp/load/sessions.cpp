@@ -232,6 +232,7 @@ int sessions(Context& context) {
                 basalt::log::warn("basalt generate", "split: a slot of the whole context does not fit beside one "
                                      "conversation on CUDA%d (%lld > %lld MiB): serving one conversation, no batch slots",
                              dev, (long long) ((solo_b + slot_b) >> 20), (long long) (fb >> 20));
+                o.batch_slots_info = slot_limit_info("whole_context_slot_does_not_fit", dev, solo_b + slot_b, fb);
                 o.batch = 0;
             }
         }
@@ -465,6 +466,7 @@ int sessions(Context& context) {
                                                  "and minimum expert cache); %d slot%s",
                                               o.batch, b, dev, (double) bytes / 1073741824.0, (double) fb / 1073741824.0,
                                               (double) keep_b / 1073741824.0, b, b == 1 ? "" : "s");
+                            o.batch_slots_info = slot_limit_info("slot_budget", dev, bytes, fb, keep_b);
                             fit = b;
                             break;
                         }
@@ -481,10 +483,12 @@ int sessions(Context& context) {
                     if (lazy != nullptr) delete lazy;
                     else if (buf != nullptr) cudaFree(buf);
                     size_t fb = 0, tb = 0;
-                    basalt::core::gpu_mem_info(&fb, &tb);
+                    const bool measured = basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess;
                     basalt::log::warn("basalt generate", "%d slots: slot %d's session does not fit on CUDA%d "
                                          "(%.2f GiB, %.2f GiB free); %d slot%s", o.batch, b, dev,
                                  (double) bytes / 1073741824.0, (double) fb / 1073741824.0, b, b == 1 ? "" : "s");
+                    o.batch_slots_info = slot_limit_info("slot_allocation_failed", dev, bytes,
+                                                         measured ? std::optional<uint64_t>(fb) : std::nullopt);
                     fit = b;
                     break;
                 }

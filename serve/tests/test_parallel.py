@@ -456,6 +456,31 @@ class ParallelService(unittest.TestCase):
         self.start(4, fit=2)
         self.assertEqual(self.engine.batch, 2)
         self.assertEqual(self.get("/v1/status")["concurrency"]["serving"], 2)
+        info = self.get("/metrics")["engine"]
+        self.assertEqual((info["batch_slots_asked"], info["batch_slots_granted"]), (4, 2))
+        self.assertNotIn("batch_slots_reason", info)   # an engine that gives only the count
+
+    def test_metrics_replace_the_slot_decision_on_restart(self):
+        self.start(4)
+        script = Path(self.tmp.name) / "fake_engine.py"
+        real = subprocess.Popen
+        with mock.patch.object(subprocess, "Popen", lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
+            script.write_text('import sys\nsys.argv.extend(["--fit", "0"])\n'
+                              'print("INFO batch_slots_reason=whole_context_slot_does_not_fit batch_slots_cuda=1 '
+                              'batch_slots_needed_mib=16919 batch_slots_free_mib=14621")\n' + FAKE_BATCH, encoding="utf-8")
+            self.engine.restart()
+            m = self.get("/metrics")
+            self.assertEqual(m["live"]["slots"]["total"], 1)
+            self.assertEqual({k: v for k, v in m["engine"].items() if k.startswith("batch_slots")},
+                             {"batch_slots_asked": 4, "batch_slots_granted": 1,
+                              "batch_slots_reason": "whole_context_slot_does_not_fit", "batch_slots_cuda": 1,
+                              "batch_slots_needed_mib": 16919, "batch_slots_free_mib": 14621})
+            script.write_text(FAKE_BATCH, encoding="utf-8")
+            self.engine.restart()
+            m = self.get("/metrics")
+            self.assertEqual(m["live"]["slots"]["total"], 4)
+            self.assertEqual({k: v for k, v in m["engine"].items() if k.startswith("batch_slots")},
+                             {"batch_slots_asked": 4, "batch_slots_granted": 4, "batch_slots": 4})
 
     def test_engine_turns_batching_off(self):
         self.start(4, fit=0)

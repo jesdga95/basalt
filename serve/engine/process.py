@@ -538,7 +538,10 @@ class ProcessEngine:
         # the engine reports the slots it actually runs (INFO batch_slots=N), possibly fewer than asked
         asked = int(flag_value(args, "--max-running") or 0)
         self.batch = int(self.info.get("batch_slots") or 0)
-        if asked and self.batch != asked:
+        # A solo engine has no batch_slots word but can still serve one request.
+        if asked:
+            self.info.update(batch_slots_asked=asked, batch_slots_granted=self.batch or 1)
+        if asked and (self.batch or 1) != asked:
             print(f"[server] warning: {asked} running requests asked, the engine runs {self.batch or 'one'}", flush=True)
         self.slot_order = list(range(self.batch))
         self.slot_q = [queue.Queue() for _ in range(self.batch)]
@@ -809,7 +812,8 @@ class ProcessEngine:
 
     def restart(self, tries: int = 3):
         """Start the engine again after it died; a start that exits before READY is retried."""
-        info = dict(self.info)
+        # A solo start omits batch_slots and a full grant omits the reason for a reduction.
+        info = {k: v for k, v in self.info.copy().items() if not k.startswith("batch_slots")}
         with self.slot_cv:
             self.starting = True                 # prepare() answers 503 meanwhile
         self.loading, self.load_status = True, {}
