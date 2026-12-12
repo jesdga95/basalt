@@ -73,3 +73,11 @@ class WakeBlocked(RuntimeError):
 
 class GpuBusy(RuntimeError):
     """The model is unloaded and free VRAM is below min_free_vram_mib, so the engine is not started."""
+
+
+class QueueFull(RuntimeError):
+    """The router's queue holds `max-queue` waiting requests already, so this one is refused (a 429 with Retry-After)."""
+
+
+class QueueTimeout(RuntimeError):
+    """The request waited `queue-timeout` for its model's turn and is answered instead (a 503 with Retry-After)."""

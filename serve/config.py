@@ -743,6 +743,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="the most models loaded at once (default 1): a request for a loaded model runs at once, one for "
                          "another loads it, first ending the models on its cards and, with the count full, the least "
                          "recently used idle one; two models never share a card")
+    ap.add_argument("--max-queue", type=int, default=0, metavar="N",
+                    help="the most requests waiting for their model's turn; one more gets a 429 with Retry-After "
+                         "(0 = no limit, the default)")
+    ap.add_argument("--queue-timeout", type=float, default=0, metavar="SECONDS",
+                    help="the longest a request waits for its model's turn; then it gets a 503 with Retry-After "
+                         "(0 = no limit, the default)")
     ap.add_argument("--idle-sleep", type=float, default=None, metavar="SECONDS",
                     help="put the model to sleep after this many seconds without requests: its VRAM is freed, its RAM "
                          "copy, conversations and learned expert placement stay, and the next request wakes it in a few "

@@ -13,6 +13,8 @@ mixed traffic cannot starve or thrash:
 With one model loaded at a time, every waiting request for another model needs the loaded one gone, so a request waits
 whenever another does.
 
+`max_queue` caps the requests waiting (QueueFull, a 429) and `queue_timeout` how long one waits (QueueTimeout, a 503).
+
 With a model cache (`model-cache-mib`) a model swapped away from is not ended but put to sleep, its state kept in RAM
 (`park`), and waking it for its next turn takes the place of a load. The cache's budget, the least recently used going
 first, and the RAM floor decide what stays parked; whatever cannot stay is ended and the console says so.
@@ -24,11 +26,13 @@ import hashlib
 import threading
 import time
 
-from serve.engine.errors import EngineDied, EngineStartError, EngineStuck, GpuBusy, ModelUnavailable, ServerStarting
+from serve.engine.errors import (EngineDied, EngineStartError, EngineStuck, GpuBusy, ModelUnavailable, QueueFull,
+                                 QueueTimeout, ServerStarting)
 from serve.live import LiveRequests
 from serve.parking import ModelCache
 from serve.service import Outcome, available_ram_mib
 from serve.startup import FAILED, READY, REGISTER_WAIT_S, STARTING
+from serve.util.console import tagged
 
 WAITING, GRANTED, FAILED, LEFT = "waiting", "granted", "failed", "left"
 PARK_BUSY_WAIT_S = 3.0      # a model's last request may still be closing its books when its turn ends
@@ -80,12 +84,14 @@ def load_failure(name: str, e: Exception) -> Exception:
 
 class Router:
     def __init__(self, services: list, cache_mib: int = 0, ram_floor_mib: int = 0, shared=None, registry=None, *, pools=None,
-                 max_loaded: int = 1):
+                 max_loaded: int = 1, max_queue: int = 0, queue_timeout: float = 0):
         """`cache_mib` is the model cache's budget (0: off); `ram_floor_mib` the available RAM under which the least
         recently used parked model is ended. With a `registry` the services come later, one `add_service` each, while
         `shared` (the settings every model shares) is all the router has; without one the first service holds them.
-        `max_loaded` is the most models loaded at once."""
-        self.max_loaded = max_loaded
+        `max_loaded` is the most models loaded at once; `max_queue` the most requests waiting and `queue_timeout`
+        the longest one waits (0: no limit)."""
+        self.max_loaded, self.max_queue, self.queue_timeout = max_loaded, max_queue, queue_timeout
+        self.refused = {"full": 0, "timeout": 0}        # requests the queue limits answered, since start
         self.active: collections.OrderedDict = collections.OrderedDict()   # the loaded models, least recently used first
         self.busy = collections.Counter()               # each model's granted requests that have not left
         self.slept: list = []                           # the models externally parked; no automatic turns until wake
@@ -281,10 +287,14 @@ class Router:
 
     def extra_fields(self) -> dict:
         """What the status routes add for the settings that change the router: the loaded models, least recently used
-        first, with several allowed at once."""
+        first, with several allowed at once; the queue limits and the requests they answered, with a limit set."""
         out = {}
         if self.max_loaded > 1:
             out["loaded_models"] = [s.model for s in self.loaded_models()]
+        if self.max_queue or self.queue_timeout:
+            with self.cv:
+                out["queue_limits"] = {"max": self.max_queue or None, "timeout_s": self.queue_timeout or None,
+                                       "waiting": sum(t.holds for t in self.queue), "refused": dict(self.refused)}
         return out
 
     def _slot_offsets(self, svc):
@@ -379,6 +389,11 @@ class Router:
                 turn.state, turn.error = FAILED, GpuBusy("GPU control is held; POST /wake before using the model")
             elif not self._held_back(svc) and not any(t.svc is svc for t in self.queue):
                 self._grant(turn)
+            elif self.max_queue and sum(t.holds for t in self.queue) >= self.max_queue:
+                self.refused["full"] += 1
+                turn.state, turn.error = FAILED, QueueFull(
+                    f"{self.max_queue} requests are waiting already (max-queue); try again shortly")
+                print(tagged("queue", f"full: {svc.model} refused, {self.max_queue} waiting (max-queue)"), flush=True)
             else:
                 self.queue.append(turn)
                 self._start_worker()
@@ -401,6 +416,28 @@ class Router:
             if turn.state == FAILED:
                 raise turn.error
             return turn.state == GRANTED
+
+    def poll_s(self, turn: Turn, poll_s: float) -> float:
+        """How long a waiting request sleeps before it looks again: `poll_s`, or less when its queue time ends sooner."""
+        if not self.queue_timeout:
+            return poll_s
+        return max(0.0, min(poll_s, turn.at + self.queue_timeout - time.time()))
+
+    def check_timeout(self, turn: Turn) -> None:
+        """QueueTimeout once `turn` has waited `queue_timeout`; it leaves the queue then. A turn granted meanwhile goes on."""
+        if not self.queue_timeout or time.time() - turn.at < self.queue_timeout:
+            return
+        with self.cv:
+            if turn.state != WAITING:
+                return
+            self.queue.remove(turn)
+            turn.state = LEFT
+            self.refused["timeout"] += 1
+            self.cv.notify_all()
+        print(tagged("queue", f"timeout: {turn.svc.model} waited {self.queue_timeout:g} s (queue-timeout), answered 503"),
+              flush=True)
+        raise QueueTimeout(f"the request waited {self.queue_timeout:g} s for {turn.svc.model} (queue-timeout); "
+                           "try again shortly")
 
     def leave(self, turn: Turn) -> None:
         """The request ended, or left while queued."""

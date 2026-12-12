@@ -14,6 +14,7 @@ from __future__ import annotations
 import copy
 import faulthandler
 import json
+import math
 import os
 import signal
 import sys
@@ -515,6 +516,10 @@ def check_router_limits(a) -> None:
     """The router's own settings, before the server listens; fail() for one out of range."""
     if a.max_loaded_models < 1:
         fail(f"--max-loaded-models {a.max_loaded_models} must be at least 1")
+    if a.max_queue < 0:
+        fail(f"--max-queue {a.max_queue} must be 0 (no limit) or more")
+    if not (a.queue_timeout >= 0 and math.isfinite(a.queue_timeout)):
+        fail(f"--queue-timeout {a.queue_timeout} must be 0 (no limit) or more seconds")
 
 
 def co_resident_refusal(max_loaded: int, cards: dict[str, frozenset]) -> str | None:
@@ -648,7 +653,8 @@ def main() -> int:
                           Path(m.model).name if m.model else "basalt",
                           int(flag_value(cli_engine, "--max-context") or flag_value(file_engine, "--max-context") or 0))
                          for m, _, file_engine, cli_engine in settings])
-    router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models)
+    router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
+                    queue_timeout=a.queue_timeout)
     httpd = serve(router, host=a.host, port=a.port)
     here = url_host(a.host)
     # the one place the addresses and the APIs are printed: the server listens before the models are checked

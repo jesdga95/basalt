@@ -17,7 +17,7 @@ from serve.api.responses import error_body as responses_error_body
 from serve import ROOT
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
-                                 ModelUnavailable, ServerStarting)
+                                 ModelUnavailable, QueueFull, QueueTimeout, ServerStarting)
 from serve.security import host_allowed, host_names_for, key_matches, origin_allowed, peer_of, remote_reason
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
@@ -213,9 +213,10 @@ def make_handler(target: Service | Router):
                                     prefix=prefix)
             if not router.wait(self.turn, 0):
                 cancel, beat = self._client_cancel(), time.monotonic()
-                while not router.wait(self.turn, TURN_POLL_S):
+                while not router.wait(self.turn, router.poll_s(self.turn, TURN_POLL_S)):
                     if cancel.is_set():
                         raise ClientGone
+                    router.check_timeout(self.turn)
                     if stream and time.monotonic() - beat >= QUEUE_BEAT_S:
                         beat = time.monotonic()
                         try:
@@ -267,6 +268,18 @@ def make_handler(target: Service | Router):
             else:
                 data = b"data: " + json.dumps({"error": err}, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n"
             self.wfile.write(data)
+
+        def _queue_refused(self, e) -> None:
+            """A queue limit's answer, in the shape of the API called: 429 for a full queue, 503 for a wait that ran
+            out; a stream that already sent its keep-alives gets it as its error event."""
+            full = isinstance(e, QueueFull)
+            if request_path(self.path) == "/v1/messages":
+                body = {"type": "error", "error": {"type": "rate_limit_error" if full else "overloaded_error",
+                                                   "message": str(e)}}
+            else:
+                body = responses_error_body(str(e), "rate_limit_error" if full else "server_error",
+                                            code="rate_limit_exceeded" if full else "queue_timeout")
+            self._json(429 if full else 503, body, {"Retry-After": str(RETRY_AFTER_S)})
 
         def _starting(self, e) -> None:
             self._json(503, {"error": {"type": "server_error", "message": str(e)}}, {"Retry-After": str(RETRY_AFTER_S)})
@@ -502,6 +515,8 @@ def make_handler(target: Service | Router):
                     self._json(200, {"status": "loaded"})
                 except (GpuBusy, EngineStuck, EngineDied) as e:
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                except (QueueFull, QueueTimeout) as e:
+                    self._queue_refused(e)
                 except ClientGone:
                     pass
                 finally:
@@ -700,6 +715,8 @@ def make_handler(target: Service | Router):
                 self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
             except ServerStarting as e:
                 self._starting(e)
+            except (QueueFull, QueueTimeout) as e:
+                self._queue_refused(e)
             except (GpuBusy, EngineStarting, ModelUnavailable) as e:
                 self._json(503, {"error": {"type": "server_error", "message": str(e)}})
             except EngineDied as e:                          # before the answer started

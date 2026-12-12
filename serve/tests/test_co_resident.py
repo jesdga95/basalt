@@ -1,6 +1,7 @@
-"""Several models loaded at once (max-loaded-models)."""
+"""Several models loaded at once (max-loaded-models) and the queue limits (max-queue, queue-timeout)."""
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import time
@@ -13,7 +14,7 @@ from serve.frontend import ChatTemplate
 from serve.router import Router
 from serve.service import Service
 from serve.tests.test_parking import ParkEngine
-from serve.tests.test_router import TEMPLATE, Base
+from serve.tests.test_router import ROUTES, TEMPLATE, Base
 from serve.util.text import ByteTokenizer
 
 
@@ -248,10 +249,107 @@ class OneAtATime(Base):
         for path in ("/health", "/v1/status", "/metrics"):
             body = self.get(path)[1]
             self.assertNotIn("loaded_models", body)
+            self.assertNotIn("queue_limits", body)
 
     def test_the_defaults_of_the_settings(self):
         a = build_parser().parse_args([])
-        self.assertEqual(a.max_loaded_models, 1)
+        self.assertEqual((a.max_loaded_models, a.max_queue, a.queue_timeout), (1, 0, 0))
+
+
+class QueueLimits(Base):
+    MAX_QUEUE, TIMEOUT = 0, 0
+
+    def make_router(self):
+        return Router(list(self.svcs.values()), max_queue=self.MAX_QUEUE, queue_timeout=self.TIMEOUT)
+
+    def setUp(self):
+        self.out = io.StringIO()
+        self.printing = mock.patch("builtins.print", lambda *a, **k: self.out.write(" ".join(map(str, a)) + "\n"))
+        self.printing.start()
+        super().setUp()
+
+    def tearDown(self):
+        super().tearDown()
+        self.printing.stop()
+
+    def hold_a(self):
+        """A is loaded and busy, so a request for B waits."""
+        self.chat("A")
+        self.engines["A"].release.clear()
+        replies = {}
+        thread = self.chat_later("A", replies)
+        self.wait_until(lambda: self.engines["A"].generating == 1)
+        return thread, replies
+
+    def raw(self, path, body):
+        c = self.conn()
+        try:
+            c.request("POST", path, body=json.dumps(body).encode(),
+                      headers={"Content-Type": "application/json", "anthropic-version": "2023-06-01"})
+            r = c.getresponse()
+            return r.status, r.read().decode(), dict(r.getheaders())
+        finally:
+            c.close()
+
+
+class QueueFullTests(QueueLimits):
+    MAX_QUEUE = 1
+
+    def test_a_full_queue_answers_429_with_retry_after_in_each_api_s_shape(self):
+        running, replies = self.hold_a()
+        waiting = self.chat_later("B", replies)
+        self.wait_until(lambda: self.queued() == ["B"])
+        status, text, headers = self.raw("/v1/chat/completions", {**ROUTES["/v1/chat/completions"], "model": "B"})
+        self.assertEqual((status, headers.get("Retry-After")), (429, "5"))
+        self.assertEqual(json.loads(text)["error"]["code"], "rate_limit_exceeded")
+        status, text, headers = self.raw("/v1/messages", {**ROUTES["/v1/messages"], "model": "B"})
+        body = json.loads(text)
+        self.assertEqual((status, body["type"], body["error"]["type"]), (429, "error", "rate_limit_error"))
+        self.assertEqual(self.chat("A")[0], 429)              # A waits too: B's request is ahead
+        self.assertEqual(self.router.refused, {"full": 3, "timeout": 0})
+        self.assertIn("[server] queue    full: B refused, 1 waiting (max-queue)", self.out.getvalue())
+        self.engines["A"].release.set()
+        for t in (running, waiting):
+            t.join(10)
+        self.assertEqual((replies["A"][0], replies["B"][0]), (200, 200))
+        self.assertEqual(self.get("/v1/status")[1]["queue_limits"],
+                         {"max": 1, "timeout_s": None, "waiting": 0, "refused": {"full": 3, "timeout": 0}})
+        c = self.conn()
+        c.request("GET", "/metrics?format=prometheus")
+        text = c.getresponse().read().decode()
+        c.close()
+        self.assertIn('basalt_queue_refused_total{reason="full"} 3', text)
+
+
+class QueueTimeoutTests(QueueLimits):
+    TIMEOUT = 0.4
+
+    def test_a_wait_past_the_timeout_answers_503_with_retry_after(self):
+        running, _ = self.hold_a()
+        status, text, headers = self.raw("/v1/chat/completions", {**ROUTES["/v1/chat/completions"], "model": "B"})
+        self.assertEqual((status, headers.get("Retry-After")), (503, "5"))
+        self.assertEqual(json.loads(text)["error"]["code"], "queue_timeout")
+        status, text, _ = self.raw("/v1/messages", {**ROUTES["/v1/messages"], "model": "B"})
+        self.assertEqual((status, json.loads(text)["error"]["type"]), (503, "overloaded_error"))
+        self.assertEqual(self.queued(), [])                   # the timed-out requests left the queue
+        self.assertEqual(self.router.refused["timeout"], 2)
+        self.assertIn("[server] queue    timeout: B waited 0.4 s (queue-timeout), answered 503", self.out.getvalue())
+        self.engines["A"].release.set()
+        running.join(10)
+        self.assertEqual(self.order(), [("start", "A")])       # no swap for requests that left
+
+    def test_a_stream_that_sent_keep_alives_ends_with_an_error_event(self):
+        running, _ = self.hold_a()
+        with mock.patch.object(handler, "QUEUE_BEAT_S", 0.05), mock.patch.object(handler, "TURN_POLL_S", 0.05):
+            for path, marker in (("/v1/chat/completions", 'data: {"error"'), ("/v1/messages", "event: error")):
+                status, text, _ = self.raw(path, {**ROUTES[path], "model": "B", "stream": True})
+                self.assertEqual(status, 200)
+                self.assertIn(": keep-alive", text)
+                self.assertIn(marker, text)
+                self.assertIn("queue-timeout", text)
+        self.assertIn('"overloaded_error"', text)
+        self.engines["A"].release.set()
+        running.join(10)
 
 
 class StartChecks(unittest.TestCase):
@@ -263,7 +361,8 @@ class StartChecks(unittest.TestCase):
         self.assertIsNotNone(server.co_resident_refusal(2, {"A": frozenset({0})}))
 
     def test_out_of_range_values_stop_the_start(self):
-        for argv in (["--max-loaded-models", "0"],):
+        for argv in (["--max-loaded-models", "0"], ["--max-queue", "-1"], ["--queue-timeout", "-2"],
+                     ["--queue-timeout", "nan"]):
             a = build_parser().parse_args(argv)
             with self.assertRaises(SystemExit), mock.patch("sys.stderr", io.StringIO()), \
                     mock.patch("builtins.print"):
