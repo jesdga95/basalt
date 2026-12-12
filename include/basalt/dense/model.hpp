@@ -51,7 +51,7 @@ struct Linear {
 
 struct Layer {
     Mixer kind = Mixer::Gdn;
-    const float* attn_norm = nullptr;   ///< the mixer's input norm, offset folded (1 + w)
+    const float* attn_norm = nullptr;   ///< the mixer's input norm: offset folded (1 + w) in the qwen35 family's packs, the weight as it is in a plain llama's
     const float* ffn_norm = nullptr;    ///< the FFN's
     // gated delta-net: value heads in the order where value head h meets key head h % k_heads
     Linear qkv, z, out;
@@ -59,7 +59,7 @@ struct Layer {
     const float *dt = nullptr, *ssm_a = nullptr, *conv = nullptr, *gamma = nullptr;
     // attention: q gives [query | gate] per head
     Linear q, k, v, o;
-    const float *q_norm = nullptr, *k_norm = nullptr;
+    const float *q_norm = nullptr, *k_norm = nullptr;   ///< null when the model has no q/k norm (plain llama): attn_qk_prepare skips the norm
     // FFN (for a routed-expert layer, Geometry::moe_experts > 0, the shared expert: n_ff wide)
     Linear gate, up, down;
     // routed experts: the router's rows then the shared expert's gate row (bf16 [moe_experts + 1][n_embd]), and the experts'
@@ -108,6 +108,10 @@ struct Geometry {
     kernels::GdnGate gdn_gate = kernels::GdnGate::Silu;
     float eps = 1e-6f;
     std::vector<Mixer> kinds;
+    /// Whether the attention layers carry a gate half per head: q projects [query | gate] (2 x n_head x head_dim rows)
+    /// and the output is gated before the o product (the Qwen3.5 family). Plain llama projects queries only
+    /// (n_head x head_dim rows) and no gate runs; its heads are 128 wide, gated ones 256.
+    bool attn_gated = true;
     int64_t context_length = 0;          ///< the longest context the model supports
     int gdn_layers() const;
     int attn_layers() const;

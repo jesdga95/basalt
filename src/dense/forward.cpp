@@ -235,17 +235,20 @@ void text_positions(std::vector<int32_t>& p3, int T, int64_t pos, int64_t delta)
 
 // ---- decode window layers: the residual rows are m.ws.x
 
-// the gated attention output's product: gate, ready and add into the residual rows (on the window gemm the attention
-// merge left the gated bf16 rows in m.ws.xq)
+// the attention output's product: a gated model's gate, ready and add into the residual rows (on the window gemm the
+// attention merge left the gated bf16 rows in m.ws.xq); an ungated model's attention output rows go straight to it
 void win_attn_out(Model& m, const Layer& L, int T, cudaStream_t s, bool k8v5 = false) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
+    const int64_t AQ = (int64_t) g.n_head * g.head_dim;
     const void* yq;
-    if (on_wg(L.o.type) && !k8v5) {   // K8V5's merge cannot gate (the rows are rotated): the gate runs below
+    if (!g.attn_gated) {
+        yq = wact(m, b.ao, L.o.type, AQ, T, s);
+    } else if (on_wg(L.o.type) && !k8v5) {   // K8V5's merge cannot gate (the rows are rotated): the gate runs below
         yq = b.xq;
     } else {
         kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s);
-        yq = wact(m, b.ag, L.o.type, (int64_t) g.n_head * g.head_dim, T, s);
+        yq = wact(m, b.ag, L.o.type, AQ, T, s);
     }
     prod_add(m, L.o, yq, b.x, T, s);
 }
@@ -298,13 +301,13 @@ void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64
     const void* xq = wnorm(m, b.x, L.attn_norm, all_wg ? nullptr : b.xn, L.q.type, H, T, g.eps, s);
     prod_group(m, all_wg ? nullptr : b.xn, xq, L.q.type, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, T, s);
     kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.rope, b.pos, T, g.n_head, g.n_kv, b.qo, kc, vc,
-                             pos, s, 256, true, 0, b.pos0, q8, far_kv);
+                             pos, s, g.head_dim, g.attn_gated, 0, b.pos0, q8, far_kv);
     // K8V5 stores V rotated: the merge cannot gate, so the output is rotated back here and the gate runs in the epilogue.
     // The MTP drafter's own cache is fp16 and takes no part in this.
     const bool k5 = q8.k8v5;
-    const bool gated = on_wg(L.o.type) && !k5;
+    const bool gated = g.attn_gated && on_wg(L.o.type) && !k5;
     kernels::gqa_decode_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.attn, m.o.max_context, gated ? nullptr : b.ao, s, b.pos0, q8,
-                             gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr, far_kv, tree_mask);
+                             gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr, far_kv, tree_mask, g.head_dim);
     if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
     win_attn_out(m, L, T, s, k5);
 }
@@ -546,7 +549,7 @@ void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int
                 product(L.v, b.v);
             }
             kernels::attn_qk_prepare_bf16(nullptr, bf(b.k), bf(b.v), nullptr, L.k_norm, g.eps, g.rope, b.pos, T, 0, g.n_kv, nullptr,
-                                          pos, s, q8, kc, vc, far_kv);
+                                          pos, s, q8, kc, vc, far_kv, g.head_dim, g.attn_gated);
             return;
         }
         if (f8) {
@@ -558,26 +561,46 @@ void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int
             product(L.v, b.v);
         }
         kernels::attn_qk_prepare_bf16(bf(b.qfull), bf(b.k), bf(b.v), L.q_norm, L.k_norm, g.eps, g.rope, b.pos, T, g.n_head, g.n_kv,
-                                      bf(b.qo), pos, s, q8, kc, vc, far_kv);
+                                      bf(b.qo), pos, s, q8, kc, vc, far_kv, g.head_dim, g.attn_gated);
         const kernels::KvFar read = stage_far(m, far_kv, pos, T, s);
-        const size_t split = kernels::gqa_prompt_split_floats(m.chunk, g.n_head, kAttnSplits);
+        const size_t split = kernels::gqa_prompt_split_floats(m.chunk, g.n_head, kAttnSplits, g.head_dim);
         uint8_t* e4 = (uint8_t*) b.xq;
         float* e4s = prefill::fp8::act_scales(b.xq, T, AQ);
         if (q8.k) {   // BF16 queries and output rows
             const kernels::KvInt8 r8 = prompt_cells(m, q8, pos + T, s);
-            kernels::gqa_prompt_attn_bf16(bf(b.qo), g.n_head, g.n_kv, pos, T, bf(b.ao), s, r8, b.attn_split, split, read);
+            kernels::gqa_prompt_attn_bf16(bf(b.qo), g.n_head, g.n_kv, pos, T, bf(b.ao), s, r8, b.attn_split, split, read,
+                                          g.head_dim);
             if (q8.k8v5) kernels::kv8_rotate_rows(bf(b.ao), (int64_t) T * g.n_head, s);
-            if (f8) kernels::attn_gate_e4m3(bf(b.ao), bf(b.qfull), T, g.n_head, e4, e4s, s);
-            else kernels::attn_gate_bf16(bf(b.ao), bf(b.qfull), T, g.n_head, bf(b.ag), b.hmax, s);
+            if (!g.attn_gated) {
+                // no gate: the BF16 attention output rows go back to FP32 for the o product (or straight to E4M3)
+                kernels::to_f32(bf(b.ao), b.ag, (int64_t) T * AQ, s);
+                if (f8) prefill::fp8::quantize(b.ag, T, AQ, AQ, b.xq, s);
+            } else {
+                if (f8) kernels::attn_gate_e4m3(bf(b.ao), bf(b.qfull), T, g.n_head, e4, e4s, s);
+                else kernels::attn_gate_bf16(bf(b.ao), bf(b.qfull), T, g.n_head, bf(b.ag), b.hmax, s);
+            }
         } else {      // an fp16 cache's prompt kernel reads FP32 queries (the gate's BF16 rows reuse their buffer)
             kernels::to_f32(bf(b.qo), b.ag, (int64_t) T * AQ, s);
-            kernels::gqa_prompt_attn(b.ag, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, q8, b.attn_split, split, read);
+            kernels::gqa_prompt_attn(b.ag, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, q8, b.attn_split, split, read,
+                                     g.head_dim);
             if (q8.k8v5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
-            if (f8) kernels::attn_gate_e4m3(b.ao, bf(b.qfull), T, g.n_head, e4, e4s, s);
-            else kernels::attn_gate_bf16(b.ao, bf(b.qfull), T, g.n_head, bf(b.ag), b.hmax, s);
+            if (!g.attn_gated) {
+                if (f8) prefill::fp8::quantize(b.ao, T, AQ, AQ, b.xq, s);
+            } else {
+                if (f8) kernels::attn_gate_e4m3(b.ao, bf(b.qfull), T, g.n_head, e4, e4s, s);
+                else kernels::attn_gate_bf16(b.ao, bf(b.qfull), T, g.n_head, bf(b.ag), b.hmax, s);
+            }
         }
-        if (f8) chunk_residual_f8(m, L.o, T, s);
-        else chunk_residual_fp4(m, L.o, bf(b.ag), b.hmax, AQ, T, s);
+        if (!g.attn_gated) {
+            // no gate: the attention output rows (FP32 — the int8 cache's branch rounded them to BF16 above and is
+            // back in FP32 in b.ag) go straight to the o product
+            const float* rows = q8.k ? b.ag : b.ao;
+            if (f8) chunk_residual_f8(m, L.o, T, s);
+            else chunk_residual(m, L.o, rows, AQ, T, s);
+        } else {
+            if (f8) chunk_residual_f8(m, L.o, T, s);
+            else chunk_residual_fp4(m, L.o, bf(b.ag), b.hmax, AQ, T, s);
+        }
         return;
     }
     kernels::rms_norm_rows(residual(b), L.attn_norm, b.xn, T, H, g.eps, s);
@@ -587,7 +610,7 @@ void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int
         if (L.v.type != L.k.type) chunk_act(m, b.xn, L.v.type, H, T, s);
         gemm(m, L.v, b.v, T, s);
         kernels::attn_qk_prepare(nullptr, b.k, b.v, nullptr, L.k_norm, g.eps, g.rope, b.pos, T, 0, g.n_kv, nullptr, kc, vc, pos, s,
-                                 256, true, 0, nullptr, q8, far_kv);
+                                 g.head_dim, g.attn_gated, 0, nullptr, q8, far_kv);
         return;
     }
     chunk_act(m, b.xn, L.q.type, H, T, s);
@@ -597,12 +620,17 @@ void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int
     if (L.v.type != L.k.type) chunk_act(m, b.xn, L.v.type, H, T, s);
     gemm(m, L.v, b.v, T, s);
     kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.rope, b.pos, T, g.n_head, g.n_kv, b.qo, kc, vc,
-                             pos, s, 256, true, 0, nullptr, q8, far_kv);
+                             pos, s, g.head_dim, g.attn_gated, 0, nullptr, q8, far_kv);
     kernels::gqa_prompt_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, prompt_cells(m, q8, pos + T, s), b.attn_split,
-                             kernels::gqa_prompt_split_floats(m.chunk, g.n_head, kAttnSplits), stage_far(m, far_kv, pos, T, s));
+                             kernels::gqa_prompt_split_floats(m.chunk, g.n_head, kAttnSplits, g.head_dim),
+                             stage_far(m, far_kv, pos, T, s), g.head_dim);
     if (q8.k8v5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
-    kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s);
-    chunk_residual(m, L.o, b.ag, AQ, T, s);
+    if (g.attn_gated) {
+        kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s);
+        chunk_residual(m, L.o, b.ag, AQ, T, s);
+    } else {
+        chunk_residual(m, L.o, b.ao, AQ, T, s);
+    }
 }
 
 void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStream_t s) {
