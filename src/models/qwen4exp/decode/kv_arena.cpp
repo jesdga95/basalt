@@ -36,12 +36,41 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
             a.base = cudaMalloc(&p, (size_t) a.reserved) == cudaSuccess ? (uint8_t*) p : nullptr;
             if (a.base == nullptr) (void) cudaGetLastError();
         } else {
-            a.base = vmm::reserve(a.reserved);
+            a.base = vmm::reserve(a.reserved, gran_);   // on a granule, so a segment of it can be another arena's
         }
         if (a.base == nullptr) {
             err = flat_ ? std::string(kKvNoVram) + " (no virtual memory management: a KV pool is allocated whole, " +
                               std::to_string(a.reserved >> 20) + " MiB)"
                         : "KvArena: cannot reserve the address range of a KV pool";
+            close();
+            return false;
+        }
+        arrays_.push_back(a);
+    }
+    return true;
+}
+
+bool KvArena::open_at(const std::vector<uint8_t*>& bases, const std::vector<uint64_t>& page_bytes, int64_t pages,
+                      int64_t page_cells, std::string& err) {
+    close();
+    if (pages <= 0 || page_cells <= 0 || page_bytes.empty() || bases.size() != page_bytes.size() ||
+        std::find(page_bytes.begin(), page_bytes.end(), 0ull) != page_bytes.end()) {
+        err = "KvArena: empty layout";
+        return false;
+    }
+    flat_ = false;
+    gran_ = vmm::supported() ? vmm::granularity() : 0;
+    if (gran_ == 0) { err = "KvArena: a borrowed range needs virtual memory management"; return false; }
+    pages_ = pages;
+    page_cells_ = page_cells;
+    for (size_t i = 0; i < page_bytes.size(); ++i) {
+        Array a;
+        a.base = bases[i];
+        a.page_bytes = page_bytes[i];
+        a.reserved = (page_bytes[i] * (uint64_t) pages + gran_ - 1) / gran_ * gran_;
+        a.own = false;
+        if (a.base == nullptr || (uint64_t) (uintptr_t) a.base % gran_ != 0) {
+            err = "KvArena: a borrowed range does not start on a granule";
             close();
             return false;
         }
@@ -58,11 +87,11 @@ void KvArena::close() {
     if (!arrays_.empty()) cudaDeviceSynchronize();
     for (Array& a : arrays_) {
         if (flat_) {
-            cudaFree(a.base);
+            if (a.own) cudaFree(a.base);
             continue;
         }
         for (const Extent& x : a.extents) vmm::unmap(a.base + x.off, x.bytes, x.handle);
-        vmm::release_range(a.base, a.reserved);
+        if (a.own) vmm::release_range(a.base, a.reserved);
     }
     arrays_.clear();
     cells_ = 0;

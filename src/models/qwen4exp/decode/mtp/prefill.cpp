@@ -5,6 +5,7 @@ namespace basalt::core {
 using namespace mtp_detail;
 
 void MtpDrafter::kv_restore(int64_t upto) {
+    if (dead_) return;
     const OnDevice on_device(device_);
     if (st_.kv_mode != 2 || upto <= 0) return;
     // the ring's blocks below `upto`, from the host copy: a checkpoint resume may have left later cells in them
@@ -39,6 +40,7 @@ bool MtpDrafter::prefill_store(int id, const float* R_rows, const int32_t* next_
 }
 
 bool MtpDrafter::prefill_cur(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err) {
+    if (dead_) { err = kDeadMsg; return false; }
     const OnDevice on_device(device_);
     note_cells(cell0, cell0 + n);
     const Clock::time_point t0 = Clock::now();
