@@ -70,11 +70,18 @@ bool PrefillFfnImpl::init(std::string& err) {
     const size_t bnd_cap = 2 * (size_t) g_.n_expert + 16;
     // the largest q8 buffer either product reads; xq_tok_ holds the chunk's quantized inputs once per layer.
     // For STQ/EXL3 packs xq1_/xq2_ also double as the FP16 activation buffers for kStqChunkRows rows.
-    const size_t xq1_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_embd),
-                                              has_stq_ ? (size_t) kStqChunkRows * n * 2 : 0);
-    const size_t xq2_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_ff_exp),
-                                              has_stq_ ? (size_t) kStqChunkRows * ff * 2 : 0);
-    bool ok = dev(xq1_, xq1_bytes) && dev(xq2_, xq2_bytes) &&
+    namespace q8 = basalt::prefill::q8;
+    const int64_t nf_sh = (int64_t) g_.n_ff_exp * std::max(g_.n_shared, 1);
+    const size_t xq1_bytes = std::max<size_t>({mmq::q8_bytes((int64_t) R, g_.n_embd),
+                                               q8::act_bytes(kSharedRows, g_.n_embd),
+                                               has_stq_ ? (size_t) kStqChunkRows * n * 2 : 0});
+    const size_t xq2_bytes = std::max<size_t>({mmq::q8_bytes((int64_t) R, g_.n_ff_exp),
+                                               q8::act_bytes(kSharedRows, nf_sh),
+                                               has_stq_ ? (size_t) kStqChunkRows * ff * 2 : 0});
+    const size_t sc_gu_bytes =
+        ((q8::scale_plane_bytes(nf_sh, g_.n_embd) + 255u) & ~size_t(255)) + q8::scale_plane_bytes(nf_sh, g_.n_embd);
+    const size_t q8_sc_bytes = std::max(sc_gu_bytes, q8::scale_plane_bytes(g_.n_embd, nf_sh));
+    bool ok = dev(xq1_, xq1_bytes) && dev(xq2_, xq2_bytes) && dev(q8_sc_t_, q8_sc_bytes) &&
               (all_stq_ ? dev(x_f16_, (size_t) cap_ * n * sizeof(uint16_t))
                         : (dev(xq_tok_, mmq::q8_bytes((int64_t) cap_, g_.n_embd)) &&
                            (!has_stq_ || dev(x_f16_, (size_t) cap_ * n * sizeof(uint16_t)))));
@@ -150,7 +157,8 @@ bool PrefillFfnImpl::init(std::string& err) {
                                                      {"ffn_down_shexp.weight", g_.n_embd}, {"engram_kv.weight", 5 * g_.n_embd}};
     for (int il = 0; il < g_.n_layers; ++il)
         for (const auto& [name, rows] : shexp)
-            if (const DevTensor* t = m_.tensor(il, name); t && mmq::fits(t->type, rows)) add(all, t->type, rows);
+            if (const DevTensor* t = m_.tensor(il, name); t && !t->q8_planes && mmq::fits(t->type, rows))
+                add(all, t->type, rows);
     for (const auto& [t, rows] : all) mmq::load(t, rows);
     if (tier_->peer_share())   // every second card runs its block's prompt products
         for (const auto& p : tier_->peers()) {
@@ -436,23 +444,66 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
     }
     const int n = g_.n_embd, nf = g_.n_ff_exp * std::max(g_.n_shared, 1);
     namespace mmq = basalt::prefill::mmq;
-    if (!mmq::fits(gt->type, nf) || !mmq::fits(up->type, nf) || !mmq::fits(dn->type, n)) {
+    namespace q8 = basalt::prefill::q8;
+    if ((!gt->q8_planes && !mmq::fits(gt->type, nf)) || (!up->q8_planes && !mmq::fits(up->type, nf)) ||
+        (!dn->q8_planes && !mmq::fits(dn->type, n))) {
         err = "deepseek41: the prompt MMQ path does not cover a shared expert format of this pack";
         return false;
     }
+    auto q8_scales_of = [](const DevTensor* w, int rows, int cols) -> const uint16_t* {
+        return w->q8_planes_scales
+                   ? w->q8_planes_scales
+                   : reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(w->ptr) + (size_t) rows * (size_t) cols);
+    };
     float* sg = gu_;
     float* su = gu_ + (size_t) kSharedRows * nf;
+    const size_t sc_gt_bytes = (q8::scale_plane_bytes(nf, n) + 255u) & ~size_t(255);
     // the three dense products over sub-chunks of kSharedRows tokens
     for (int t0 = 0; t0 < T; t0 += kSharedRows) {
         const int nc = std::min(kSharedRows, T - t0);
-        const int32_t b[2] = {0, nc};
-        put_words(b, sbnd_, 2, stream);
-        mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, gt->type, n, n, nc, stream);
-        dense(gt, nf, n, xq1_, nc, sg, stream);
-        if (up->type != gt->type) mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, up->type, n, n, nc, stream);
-        dense(up, nf, n, xq1_, nc, su, stream);
-        mmq::swiglu_clamped_quantize(sg, su, xq2_, dn->type, nc, nf, g_.clamp_shexp[(size_t) il], stream);
-        dense(dn, n, nf, xq2_, nc, out + (size_t) t0 * n, stream);
+        if (!gt->q8_planes || !up->q8_planes || !dn->q8_planes) {
+            const int32_t b[2] = {0, nc};
+            put_words(b, sbnd_, 2, stream);
+        }
+        if (gt->q8_planes && up->q8_planes) {
+            q8::quantize(x + (size_t) t0 * n, nc, n, n, xq1_, stream);
+            uint16_t* sc_gt = q8_sc_t_;
+            uint16_t* sc_up = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(q8_sc_t_) + sc_gt_bytes);
+            q8::transpose_scales(q8_scales_of(gt, nf, n), nf, n, sc_gt, stream);
+            q8::transpose_scales(q8_scales_of(up, nf, n), nf, n, sc_up, stream);
+            const q8::Segment seg[2] = {
+                {static_cast<const int8_t*>(gt->ptr), nf, sc_gt, sg, nf},
+                {static_cast<const int8_t*>(up->ptr), nf, sc_up, su, nf},
+            };
+            q8::gemm_segmented(seg, 2, n, xq1_, nc, q8::Epilogue::Store, stream);
+        } else {
+            if (gt->q8_planes) {
+                q8::quantize(x + (size_t) t0 * n, nc, n, n, xq1_, stream);
+                q8::transpose_scales(q8_scales_of(gt, nf, n), nf, n, q8_sc_t_, stream);
+                q8::gemm(static_cast<const int8_t*>(gt->ptr), q8_sc_t_, nf, n, xq1_, nc, sg, nf, q8::Epilogue::Store, stream);
+            } else {
+                mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, gt->type, n, n, nc, stream);
+                dense(gt, nf, n, xq1_, nc, sg, stream);
+            }
+            if (up->q8_planes) {
+                q8::quantize(x + (size_t) t0 * n, nc, n, n, xq1_, stream);
+                q8::transpose_scales(q8_scales_of(up, nf, n), nf, n, q8_sc_t_, stream);
+                q8::gemm(static_cast<const int8_t*>(up->ptr), q8_sc_t_, nf, n, xq1_, nc, su, nf, q8::Epilogue::Store, stream);
+            } else {
+                if (gt->q8_planes || up->type != gt->type)
+                    mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, up->type, n, n, nc, stream);
+                dense(up, nf, n, xq1_, nc, su, stream);
+            }
+        }
+        if (dn->q8_planes) {
+            swiglu_clamped_q8_planes(sg, su, nc, nf, g_.clamp_shexp[(size_t) il], xq2_, stream);
+            q8::transpose_scales(q8_scales_of(dn, n, nf), n, nf, q8_sc_t_, stream);
+            q8::gemm(static_cast<const int8_t*>(dn->ptr), q8_sc_t_, n, nf, xq2_, nc, out + (size_t) t0 * n, n,
+                     q8::Epilogue::Store, stream);
+        } else {
+            mmq::swiglu_clamped_quantize(sg, su, xq2_, dn->type, nc, nf, g_.clamp_shexp[(size_t) il], stream);
+            dense(dn, n, nf, xq2_, nc, out + (size_t) t0 * n, stream);
+        }
     }
     return true;
 }

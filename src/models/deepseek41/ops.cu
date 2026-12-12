@@ -1,6 +1,8 @@
 // src/models/deepseek41/ops.cu - small device helpers for the DeepSeek layer loop.
 #include "models/deepseek41/ops.hpp"
 
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q8_1_fm.cuh"
 #include "basalt/models/deepseek41/kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -130,6 +132,21 @@ __global__ void k_argmax(const float* x, int n, int* out, ArgmaxWs* ws) {
     if (threadIdx.x == 0) *out = bi == 0x7fffffff ? 0 : bi;
 }
 
+// One warp per 32-element block (8 warps / 256 threads per CTA): clamped SwiGLU + q8_1_store_fm.
+__global__ void __launch_bounds__(256) k_swiglu_clamped_q8_1(const float* g, const float* u, float limit,
+                                                             kernels::Q81Fm* xq, int n_blocks) {
+    kernels::pdl_launch_dependents();
+    kernels::pdl_wait();
+    const int b = (int(blockIdx.x) * 256 + int(threadIdx.x)) >> 5;
+    if (b >= n_blocks) return;
+    const int lane = int(threadIdx.x) & 31;
+    const int idx = b * 32 + lane;
+    const float gv = fminf(g[idx], limit);
+    const float uv = fminf(fmaxf(u[idx], -limit), limit);
+    const float hv = gv / (1.0f + expf(-gv)) * uv;
+    kernels::q8_1_store_fm(hv, xq, (size_t) b, lane);
+}
+
 }  // namespace
 
 size_t argmax_workspace_bytes() { return sizeof(ArgmaxWs); }
@@ -189,6 +206,13 @@ void add_inplace(float* out, const float* a, int n, void* stream) { add(out, a, 
 
 void add(const float* a, const float* b, float* out, int n, void* stream) {
     k_add<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(a, b, out, n);
+}
+
+void swiglu_clamped_quantize_q8_1(const float* g, const float* u, float limit, void* xq, int n, void* stream) {
+    const int n_blocks = n / 32;
+    if (n_blocks <= 0) return;
+    kernels::launch_pdl(k_swiglu_clamped_q8_1, dim3(unsigned((n_blocks + 7) / 8)), dim3(256), 0, (cudaStream_t) stream,
+                        g, u, limit, static_cast<kernels::Q81Fm*>(xq), n_blocks);
 }
 
 }  // namespace basalt::models::deepseek41

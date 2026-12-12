@@ -61,12 +61,14 @@ void rope_rows(float* rows, int n_rows, int row_stride, int rows_per_pos, const 
 // ---- query path -------------------------------------------------------------------------------------------------
 
 struct QPathWeights {
-    const void* wq_a;                                  ///< GGUF blocks, [1280 rows][5120]
+    const void* wq_a;                                  ///< GGUF blocks or wgemm::q8_planes, [1280 rows][5120]
     int wq_a_type;                                     ///< ggml type id (Q6_K = 14, Q8_0 = 8, ...)
     const float* q_norm;                               ///< [1280]
     const void* wq_b;                                  ///< [32768 rows][1280]
     int wq_b_type;
     float rms_eps = 1e-20f;
+    bool wq_a_planes = false;                          ///< wq_a is wgemm::q8_planes
+    bool wq_b_planes = false;                          ///< wq_b is wgemm::q8_planes
 };
 
 /// Bytes of qr's q8_1 rows for n_tokens.
@@ -78,6 +80,8 @@ void q_path(const void* x_q8_1, const QPathWeights& w, int n_tokens, const int32
             void* qr_q8_1, float* qr, float* q, void* stream);
 /// The two halves of q_path: the normed latent qr and its q8_1 rows, then the heads q from them.
 void q_latent(const void* x_q8_1, const QPathWeights& w, int n_tokens, float* qr, void* qr_q8_1, void* stream);
+/// In-place RMSNorm + q8_1 quantization of pre-computed query latent qr [n_tokens][1280].
+void q_latent_norm(float* qr, const float* q_norm, float rms_eps, int n_tokens, void* qr_q8_1, void* stream);
 void q_heads(const QPathWeights& w, int n_tokens, const int32_t* pos, const RopeTable& rope, const void* qr_q8_1,
              float* q, void* stream);
 
@@ -158,6 +162,8 @@ struct AttnOutWeights {
     int wo_a_type;
     const void* wo_b;                                  ///< [5120 rows][8192]
     int wo_b_type;
+    bool wo_a_planes = false;                          ///< each of the 8 groups is wgemm::q8_planes [1024][4096]
+    bool wo_b_planes = false;                          ///< wo_b is wgemm::q8_planes [5120][8192]
 };
 
 size_t attn_out_scratch_bytes(int n_tokens);

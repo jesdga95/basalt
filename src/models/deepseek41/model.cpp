@@ -25,6 +25,7 @@
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
+#include "models/deepseek41/q8_planes_pack.hpp"
 #include "models/deepseek41/session.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
 #include "models/deepseek41/vhead_policy.hpp"
@@ -117,9 +118,10 @@ DsModel::~DsModel() {
         if (vhead_ws_) cudaFree(vhead_ws_);
     }
     for (auto& [name, t] : dev_) {
-        if (!t.ptr) continue;
+        void* p = t.q8_planes_base ? (t.q8_planes_row0 == 0 ? t.q8_planes_base : nullptr) : t.ptr;
+        if (!p) continue;
         core::OnDevice here(t.device);
-        cudaFree(t.ptr);
+        cudaFree(p);
     }
     if (embd_fd_ >= 0) platform::close_fd(embd_fd_);
     if (experts_fd_ >= 0) platform::close_fd(experts_fd_);
@@ -832,6 +834,10 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
 
 model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
+    std::vector<int> card_devices;
+    card_devices.reserve((size_t) cards());
+    for (int c = 0; c < cards(); ++c) card_devices.push_back(card_device(c));
+    if (auto r = repack_q8_planes(pack_.geo, card_devices, dev_); !r.ok()) return r;
     for (size_t c = 0; c < shared_tier_.size(); ++c) {   // a tier reserves and backs its slots on the card that runs its layers
         if (!shared_tier_[c].tier) continue;
         core::OnDevice here(card_device((int) c));

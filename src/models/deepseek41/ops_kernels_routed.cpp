@@ -587,13 +587,38 @@ bool KernelOps::shared_impl(int il, int T, const float* x, float* out, void* str
     kernels::native_quantize_q8_1(x, sh_q1_, kAttnEmbd, T, stream);
     if (gt->type == 46 && up->type == 46) {
         kernels::native_mxfp8_mmvq_pair(gt->ptr, up->ptr, sh_q1_, sh_g_, sh_u_, kAttnEmbd, nf, T, stream);
+    } else if (gt->q8_planes && up->q8_planes && gt->q8_planes_base && gt->q8_planes_base == up->q8_planes_base) {
+        kernels::Q80Segments seg{};
+        seg.n = 2;
+        seg.row0[0] = gt->q8_planes_row0;
+        seg.n_out[0] = nf;
+        seg.x[0] = sh_q1_;
+        seg.y[0] = sh_g_;
+        seg.row0[1] = up->q8_planes_row0;
+        seg.n_out[1] = nf;
+        seg.x[1] = sh_q1_;
+        seg.y[1] = sh_u_;
+        kernels::native_q8_planes_mmvq_segments(gt->q8_planes_base, gt->q8_planes_total, seg, kAttnEmbd, T, stream);
     } else {
-        kernels::native_mmvq(gt->type, gt->ptr, sh_q1_, sh_g_, kAttnEmbd, nf, T, stream);
-        kernels::native_mmvq(up->type, up->ptr, sh_q1_, sh_u_, kAttnEmbd, nf, T, stream);
+        if (gt->q8_planes)
+            kernels::native_q8_planes_mmvq(gt->ptr, sh_q1_, sh_g_, kAttnEmbd, nf, T, stream);
+        else
+            kernels::native_mmvq(gt->type, gt->ptr, sh_q1_, sh_g_, kAttnEmbd, nf, T, stream);
+        if (up->q8_planes)
+            kernels::native_q8_planes_mmvq(up->ptr, sh_q1_, sh_u_, kAttnEmbd, nf, T, stream);
+        else
+            kernels::native_mmvq(up->type, up->ptr, sh_q1_, sh_u_, kAttnEmbd, nf, T, stream);
     }
-    kernels::swiglu_clamped(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_h_, 1, nf * T, nf * T, stream);
-    kernels::native_quantize_q8_1(sh_h_, sh_q2_, nf, T, stream);
-    kernels::native_mmvq(dn->type, dn->ptr, sh_q2_, out, nf, kAttnEmbd, T, stream);
+    if ((nf % 32) == 0) {
+        swiglu_clamped_quantize_q8_1(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_q2_, nf * T, stream);
+    } else {
+        kernels::swiglu_clamped(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_h_, 1, nf * T, nf * T, stream);
+        kernels::native_quantize_q8_1(sh_h_, sh_q2_, nf, T, stream);
+    }
+    if (dn->q8_planes)
+        kernels::native_q8_planes_mmvq(dn->ptr, sh_q2_, out, nf, kAttnEmbd, T, stream);
+    else
+        kernels::native_mmvq(dn->type, dn->ptr, sh_q2_, out, nf, kAttnEmbd, T, stream);
     return true;
 }
 

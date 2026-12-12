@@ -46,9 +46,17 @@ void attn_out(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq
     // the grouped kernel takes up to kAttnMaxTokens tokens: a wider call runs in tiles of them (a token's bits its own)
     bool grouped = true;
     const size_t tile_q8 = kernels::native_q8_1_bytes(kAttnHeads * kAttnHeadDim, 1);
-    for (int t0 = 0; grouped && t0 < n_tokens; t0 += kAttnMaxTokens)
-        grouped = wo_a_grouped(w.wo_a_type, w.wo_a, (const char*) xq_scratch + (size_t) t0 * tile_q8,
-                               oa_scratch + (size_t) t0 * kAttnOutWidth, std::min(kAttnMaxTokens, n_tokens - t0), stream);
+    if (w.wo_a_planes) {
+        for (int t0 = 0; t0 < n_tokens; t0 += kAttnMaxTokens)
+            wo_a_grouped_q8_planes(w.wo_a, (const char*) xq_scratch + (size_t) t0 * tile_q8,
+                                   oa_scratch + (size_t) t0 * kAttnOutWidth, std::min(kAttnMaxTokens, n_tokens - t0),
+                                   stream);
+    } else {
+        for (int t0 = 0; grouped && t0 < n_tokens; t0 += kAttnMaxTokens)
+            grouped = wo_a_grouped(w.wo_a_type, w.wo_a, (const char*) xq_scratch + (size_t) t0 * tile_q8,
+                                   oa_scratch + (size_t) t0 * kAttnOutWidth, std::min(kAttnMaxTokens, n_tokens - t0),
+                                   stream);
+    }
     if (!grouped) {
         const size_t col_q8 = kernels::native_q8_1_bytes(kAttnGroupIn, 1);
         const size_t group_w = kernels::native_mmvq_weight_bytes(w.wo_a_type, kAttnGroupIn, kAttnOutRank);
@@ -62,7 +70,10 @@ void attn_out(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq
         }
     }
     kernels::native_quantize_q8_1(oa_scratch, xq_scratch, kAttnOutWidth, n_tokens, stream);
-    kernels::native_mmvq(w.wo_b_type, w.wo_b, xq_scratch, out, kAttnOutWidth, kAttnEmbd, n_tokens, stream);
+    if (w.wo_b_planes)
+        kernels::native_q8_planes_mmvq(w.wo_b, xq_scratch, out, kAttnOutWidth, kAttnEmbd, n_tokens, stream);
+    else
+        kernels::native_mmvq(w.wo_b_type, w.wo_b, xq_scratch, out, kAttnOutWidth, kAttnEmbd, n_tokens, stream);
 }
 
 }  // namespace basalt::models::deepseek41

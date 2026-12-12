@@ -1,6 +1,8 @@
 // src/models/deepseek41/prefill_ffn.cu - the clamped SwiGLU between the routed experts' two MMQ products.
 #include "models/deepseek41/prefill_ffn.hpp"
 
+#include "basalt/prefill/q8_gemm.hpp"
+
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -104,6 +106,41 @@ __global__ void k_swiglu_interleaved_clamped_f16(const float* __restrict__ gu, u
     h[i] = __half_as_ushort(__float2half_rn(v));
 }
 
+__device__ __forceinline__ float clamped_swiglu_val(float gv, float uv, float limit) {
+    if (limit > 0.f) {
+        gv = fminf(gv, limit);
+        uv = fminf(fmaxf(uv, -limit), limit);
+    }
+    return (gv / (1.f + expf(-gv))) * uv;
+}
+
+// 4 blocks of 32 values per warp (8 lanes per block, 4 floats per lane) -> prefill::q8 activation planes.
+__global__ void k_swiglu_clamped_q8_planes(const float* __restrict__ g, const float* __restrict__ u, int64_t rows,
+                                           int64_t cols, float limit, int64_t sc_ld, int8_t* __restrict__ codes,
+                                           float* __restrict__ scales) {
+    const int64_t nb = cols >> 5;
+    const int64_t b0 = (((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5) * 4;
+    const int lane = (int) (threadIdx.x & 31);
+    const int sub = lane >> 3, idx = (lane & 7) * 4;
+    const int64_t b = b0 + sub;
+    if (b >= rows * nb) return;
+    const int64_t r = b / nb, k = b - r * nb;
+    const int64_t off = r * cols + (k << 5) + idx;
+    const float4 gv = *reinterpret_cast<const float4*>(g + off);
+    const float4 uv = *reinterpret_cast<const float4*>(u + off);
+    const float4 v = make_float4(clamped_swiglu_val(gv.x, uv.x, limit), clamped_swiglu_val(gv.y, uv.y, limit),
+                                 clamped_swiglu_val(gv.z, uv.z, limit), clamped_swiglu_val(gv.w, uv.w, limit));
+    const unsigned mask = 0xffu << (sub * 8);
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(mask, amax, o));
+    const float d = amax * (1.0f / 127.0f), id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    char4 q{(signed char) __float2int_rn(v.x * id), (signed char) __float2int_rn(v.y * id),
+            (signed char) __float2int_rn(v.z * id), (signed char) __float2int_rn(v.w * id)};
+    *reinterpret_cast<char4*>(codes + off) = q;
+    if ((lane & 7) == 0) scales[k * sc_ld + r] = d;
+}
+
 }  // namespace
 
 void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tokens, int n_rows, int n, float* out,
@@ -145,6 +182,16 @@ void swiglu_interleaved_clamped_f16(const float* gu, uint16_t* h, int64_t rows, 
     const int64_t n = rows * n_ff;
     if (n <= 0) return;
     k_swiglu_interleaved_clamped_f16<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(gu, h, n, limit);
+}
+
+void swiglu_clamped_q8_planes(const float* g, const float* u, int64_t rows, int64_t cols, float limit, void* act,
+                              void* stream) {
+    if (rows <= 0 || cols <= 0) return;
+    const int64_t nblocks = rows * (cols >> 5);
+    const unsigned grid = (unsigned) (((nblocks + 3) / 4 + 7) / 8);
+    k_swiglu_clamped_q8_planes<<<grid, 256, 0, (cudaStream_t) stream>>>(
+        g, u, rows, cols, limit, basalt::prefill::q8::act_scale_ld(rows), static_cast<int8_t*>(act),
+        basalt::prefill::q8::act_scales(act, rows, cols));
 }
 
 void swiglu_split_clamped(const float* gu, float* h, int64_t rows, int n_ff, float limit, void* stream,

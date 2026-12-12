@@ -378,6 +378,109 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
     }
 }
 
+// Narrow windows (2..8 columns): 16 rows x 8 columns per block with 4 warps (128 threads), one chain per warp
+// (warp wp owns chain kb = wp of each 4-block step, one ldmatrix.x4 + one mma.m16n8k32 per step). Fits up to 6
+// blocks/SM at NS = 4 (16 KiB smem) and saturates all 4 warp schedulers even on narrow matrices; uses NS = 8 when
+// the tile count is below the card's SM count. Final reduction sums ((c0 + c1) + (c2 + c3)) in chain order, bitwise
+// identical to native_q8p_chain_kernel and native_q8p_chain_gemv_kernel.
+template<int NS>
+constexpr int kQc16x8SmemBytes = NS * ((8 + 16) * kQcStride + 16 * 8) + 4 * 16 * 8 * 4;
+
+template<int NS>
+__global__ void __launch_bounds__(128) native_q8p_chain_16x8_4w_kernel(Q8Planes w, SegArgs a, int n_in, int ncols,
+                                                                       float softcap) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int ROWS = 16, COLS = 8, SB = (COLS + ROWS) * kQcStride + ROWS * 8;
+    extern __shared__ __align__(128) uint8_t qc_smem[];
+    const SegPick p = seg_pick(a, int(blockIdx.x));
+    const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int nb = n_in / 32, steps = nb / 4;
+    const int row0 = p.bx * ROWS;
+    const uint8_t* xb = reinterpret_cast<const uint8_t*>(p.x);
+    __shared__ const int8_t* s_wrow[ROWS];
+    if (tid < ROWS) s_wrow[tid] = w.codes + (size_t) (p.row0 + min(row0 + tid, p.n_out - 1)) * n_in;
+    __syncthreads();
+    const int ac = tid / 9, apart = tid - 9 * ac;
+    const int aoff = (tid < 9 * COLS && ac < ncols) ? ac * nb * 36 + apart * 16 : -1;
+    const int adst = ac * kQcStride + apart * 16;
+    const half* const ssrc =
+        w.scales + (w.row_scales != nullptr ? 0 : (size_t) (p.row0 + min(row0 + tid, p.n_out - 1)) * nb);
+    const auto req_w = [&](int st, int slot) {
+        uint8_t* sm = qc_smem + slot * SB;
+        qc_copy16(sm + COLS * kQcStride + (tid >> 3) * kQcStride + (tid & 7) * 16,
+                  s_wrow[tid >> 3] + 128 * st + (tid & 7) * 16);
+        if (tid < ROWS && w.row_scales == nullptr) qc_copy8(sm + (COLS + ROWS) * kQcStride + tid * 8, ssrc + 4 * st);
+    };
+    const auto req_a = [&](int st, int slot) {
+        if (aoff >= 0) qc_copy16(qc_smem + slot * SB + adst, xb + aoff + 144 * st);
+    };
+    for (int j = 0; j < NS && j < steps; ++j) req_w(j, j);
+    pdl_launch_dependents();
+    pdl_wait();
+    for (int j = 0; j < NS; ++j) {
+        if (j < steps) req_a(j, j);
+        qc_commit();
+    }
+    float acc[4] = {};
+    float* const dxf = reinterpret_cast<float*>(qc_smem + NS * SB);
+    float* const dwf = dxf + 4 * COLS;
+    for (int st = 0; st < steps; ++st) {
+        const uint8_t* sm = qc_smem + (st % NS) * SB;
+        qc_wait<NS - 1>();
+        __syncthreads();
+        const uint8_t* xs = sm;
+        const uint8_t* wsm = sm + COLS * kQcStride;
+        const half* scs = reinterpret_cast<const half*>(sm + (COLS + ROWS) * kQcStride);
+        if (tid < 4 * COLS)
+            dxf[(tid & 3) * COLS + (tid >> 2)] =
+                __low2float(*reinterpret_cast<const half2*>(xs + (tid >> 2) * kQcStride + (tid & 3) * 36));
+        if (tid < 4 * ROWS) dwf[tid] = w.row_scales != nullptr ? 1.0f : __half2float(scs[tid]);
+        __syncthreads();
+        const uint8_t* wl = wsm + ((lane & 7) + ((lane >> 3) & 1) * 8) * kQcStride + (lane >> 4) * 16;
+        uint32_t a0, a1, a2, a3;
+        qc_ldsm_x4(a0, a1, a2, a3, wl + wp * 32);
+        const float da = dwf[g * 4 + wp];
+        const float db = dwf[(g + 8) * 4 + wp];
+        const uint8_t* xg = xs + g * kQcStride + wp * 36 + 4 + 4 * t;
+        const uint32_t b0 = *reinterpret_cast<const uint32_t*>(xg), b1 = *reinterpret_cast<const uint32_t*>(xg + 16);
+        const float2 dx = *reinterpret_cast<const float2*>(dxf + wp * COLS + 2 * t);
+        int d[4];
+        qc_mma(d, a0, a1, a2, a3, b0, b1);
+        acc[0] = fmaf(__fmul_rn(da, dx.x), float(d[0]), acc[0]);
+        acc[1] = fmaf(__fmul_rn(da, dx.y), float(d[1]), acc[1]);
+        acc[2] = fmaf(__fmul_rn(db, dx.x), float(d[2]), acc[2]);
+        acc[3] = fmaf(__fmul_rn(db, dx.y), float(d[3]), acc[3]);
+        __syncthreads();
+        if (st + NS < steps) {
+            req_w(st + NS, st % NS);
+            req_a(st + NS, st % NS);
+        }
+        qc_commit();
+    }
+    float* const red = reinterpret_cast<float*>(qc_smem + NS * SB);
+    __syncthreads();
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int r = g + 8 * (q >> 1), c = 2 * t + (q & 1);
+        red[(wp * ROWS + r) * COLS + c] = acc[q];
+    }
+    __syncthreads();
+    const int r = tid / COLS, c = tid % COLS;
+    const int row = row0 + r;
+    if (row < p.n_out && c < ncols) {
+        const float c0 = red[(0 * ROWS + r) * COLS + c];
+        const float c1 = red[(1 * ROWS + r) * COLS + c];
+        const float c2 = red[(2 * ROWS + r) * COLS + c];
+        const float c3 = red[(3 * ROWS + r) * COLS + c];
+        const float v = __fadd_rn(__fadd_rn(c0, c1), __fadd_rn(c2, c3));
+        p.y[(size_t) c * p.n_out + row] =
+            w.row_scales != nullptr ? __fmul_rn(v, w.row_scales[p.row0 + row]) : qc_out(v, softcap);
+    }
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+}
+
 template<int CT, int CG, int RW, int MT>
 void launch_q8p_chain_as(Q8Planes w, const SegArgs& a, int tiles, int n_in, int ncols, cudaStream_t s, float softcap) {
     static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
@@ -423,7 +526,7 @@ void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Bl
             if (blocks * ((ncols + sc[c] - 1) / sc[c]) >= sm_count()) shape = c;
         }
     }
-    const int rows = ncols <= 3 ? 4 : ncols <= 16 ? 32 : shape == 0 ? 128 : shape == 3 ? 32 : 64;
+    const int rows = ncols == 1 ? 4 : ncols <= 8 ? 16 : ncols <= 16 ? 32 : shape == 0 ? 128 : shape == 3 ? 32 : 64;
     SegArgs a{};
     int end = 0;
     for (int i = 0; i < 3; ++i) {
@@ -436,14 +539,16 @@ void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Bl
         a.y[i] = y[k];
         if (((uintptr_t) x[k] & 15) != 0) throw std::invalid_argument("native MMVQ: Q8_1 columns must be 16-byte aligned");
     }
-    if (ncols <= 3) {
-        switch (ncols) {
-        case 1: launch_pdl(native_q8p_chain_gemv_kernel<1>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
-        case 2: launch_pdl(native_q8p_chain_gemv_kernel<2>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
-        default: launch_pdl(native_q8p_chain_gemv_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
-        }
+    if (ncols == 1) {
+        launch_pdl(native_q8p_chain_gemv_kernel<1>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap);
     } else if (ncols <= 8) {
-        launch_q8p_chain_as<1, 1, 2, 1>(w, a, end, n_in, ncols, s, softcap);
+        if (end < sm_count()) {
+            launch_pdl(native_q8p_chain_16x8_4w_kernel<8>, dim3(unsigned(end)), dim3(128), kQc16x8SmemBytes<8>, s, w, a,
+                       n_in, ncols, softcap);
+        } else {
+            launch_pdl(native_q8p_chain_16x8_4w_kernel<4>, dim3(unsigned(end)), dim3(128), kQc16x8SmemBytes<4>, s, w, a,
+                       n_in, ncols, softcap);
+        }
     } else if (ncols <= 16) launch_q8p_chain_as<2, 1, 2, 1>(w, a, end, n_in, ncols, s, softcap);
     else if (shape == 0) launch_q8p_chain_as<2, 4, 8, 2>(w, a, end, n_in, ncols, s, softcap);
     else if (shape == 1) launch_q8p_chain_as<2, 4, 4, 2>(w, a, end, n_in, ncols, s, softcap);

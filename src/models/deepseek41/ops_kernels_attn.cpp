@@ -90,18 +90,28 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
 
     // window latents, beside the query path: one product over every row, each segment's rows into its ring
     kernels::native_quantize_q8_1(x, xq_, kAttnEmbd, R, stream);
-    if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
-    kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
-    if (n_segs == 1) {
-        kv_window(kvraw_, (const float*) kvn->ptr, dpos(0), nr[0], g_.rms_eps, freq_[kind], nullptr,
-                  seg[0]->ring_[il], fmt_, br_[0]);
-    } else {
-        KvWindowBatch kb;
-        for (int i = 0; i < n_segs; ++i) {
-            kb.ring[i] = seg[i]->ring_[il];
-            for (int t = 0; t < nr[i]; ++t) kb.row_seg[row0[i] + t] = (uint8_t) i;
+    const bool qa_kv_paired = qa->q8_planes && wkv->q8_planes && qa->q8_planes_base &&
+                              qa->q8_planes_base == wkv->q8_planes_base;
+    const auto launch_kv_window = [&]() {
+        if (n_segs == 1) {
+            kv_window(kvraw_, (const float*) kvn->ptr, dpos(0), nr[0], g_.rms_eps, freq_[kind], nullptr,
+                      seg[0]->ring_[il], fmt_, br_[0]);
+        } else {
+            KvWindowBatch kb;
+            for (int i = 0; i < n_segs; ++i) {
+                kb.ring[i] = seg[i]->ring_[il];
+                for (int t = 0; t < nr[i]; ++t) kb.row_seg[row0[i] + t] = (uint8_t) i;
+            }
+            kv_window_batch(kvraw_, (const float*) kvn->ptr, qpos, R, g_.rms_eps, freq_[kind], kb, fmt_, br_[0]);
         }
-        kv_window_batch(kvraw_, (const float*) kvn->ptr, qpos, R, g_.rms_eps, freq_[kind], kb, fmt_, br_[0]);
+    };
+    if (!qa_kv_paired) {
+        if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
+        if (wkv->q8_planes)
+            kernels::native_q8_planes_mmvq(wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
+        else
+            kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
+        launch_kv_window();
     }
 
     // the compressor and the indexer's head weights read only x: beside the query path as well
@@ -150,8 +160,26 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     if (indexing) index_seg(0);
 
     // query path; its latent is also the indexer's input
-    QPathWeights qw{qa->ptr, qa->type, (const float*) qan->ptr, qb->ptr, qb->type, g_.rms_eps};
-    q_latent(xq_, qw, R, qr_, xq2_, stream);
+    QPathWeights qw{qa->ptr, qa->type, (const float*) qan->ptr, qb->ptr, qb->type, g_.rms_eps, qa->q8_planes,
+                    qb->q8_planes};
+    if (qa_kv_paired) {
+        kernels::Q80Segments segs{};
+        segs.n = 2;
+        segs.row0[0] = qa->q8_planes_row0;
+        segs.n_out[0] = kAttnQRank;
+        segs.x[0] = xq_;
+        segs.y[0] = qr_;
+        segs.row0[1] = wkv->q8_planes_row0;
+        segs.n_out[1] = kLatent;
+        segs.x[1] = xq_;
+        segs.y[1] = kvraw_;
+        kernels::native_q8_planes_mmvq_segments(qa->q8_planes_base, qa->q8_planes_total, segs, kAttnEmbd, R, stream);
+        if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
+        launch_kv_window();
+        q_latent_norm(qr_, (const float*) qan->ptr, g_.rms_eps, R, xq2_, stream);
+    } else {
+        q_latent(xq_, qw, R, qr_, xq2_, stream);
+    }
     if (indexing) {
         // the selection waits for the latent, the head weights and the layer's index keys; each later segment's
         // head weights follow the last selection on the same branch (one workspace)
@@ -215,7 +243,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         sparse_mqa_batch(ba, kMaxT, mws_, stream);
     }
 
-    AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
+    AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type, oa->q8_planes, ob->q8_planes};
     attn_out(attn_, ow, R, xq_, oa_, out, stream);
     return true;
 }

@@ -61,4 +61,9 @@ size_t argmax_workspace_bytes();
 /// out[i] = sum_k w[k] * rows[k][i] for k < n_rows.
 void weighted_sum_rows(const float* rows, const float* w, int n_rows, int n, float* out, void* stream);
 
+/// Fused clamped SwiGLU + q8_1 quantization over n elements (multiple of 32):
+/// h = silu(min(g, limit)) * clamp(u, -limit, limit), quantized per 32-element block into `xq`
+/// (bitwise identical to kernels::swiglu_clamped followed by kernels::native_quantize_q8_1).
+void swiglu_clamped_quantize_q8_1(const float* g, const float* u, float limit, void* xq, int n, void* stream);
+
 }  // namespace basalt::models::deepseek41

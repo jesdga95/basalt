@@ -43,6 +43,11 @@ struct DevTensor {
     uint64_t bytes = 0;
     int device = 0;
     std::vector<uint64_t> shape;
+    bool q8_planes = false;                     ///< Q8_0 repacked in-place to wgemm::q8_planes (0 extra VRAM)
+    void* q8_planes_base = nullptr;             ///< shared packed allocation when paired (owned by row0 == 0 slice)
+    const uint16_t* q8_planes_scales = nullptr; ///< slice's fp16 scale plane inside q8_planes_base (null when standalone)
+    int q8_planes_row0 = 0;                     ///< row offset inside q8_planes_base
+    int q8_planes_total = 0;                    ///< total rows in q8_planes_base (0 when standalone)
 };
 
 /// y[c][r] = W[r] . x[c] for `ncols` float columns, quantized through `scratch_q8_1`, whatever W's type.

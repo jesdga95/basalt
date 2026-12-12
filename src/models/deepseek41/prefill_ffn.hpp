@@ -50,6 +50,10 @@ void gather_f16(const uint16_t* x_f16, const int32_t* tok, uint16_t* dst, int64_
 /// (the layout exl3_dequant_gu_f16 produces). When limit <= 0, plain SwiGLU.
 void swiglu_interleaved_clamped_f16(const float* gu, uint16_t* h, int64_t rows, int n_ff, float limit, void* stream);
 
+/// Fused clamped SwiGLU + prefill::q8 activation quantization over contiguous gate/up [rows][cols] (cols a multiple of 32).
+void swiglu_clamped_q8_planes(const float* g, const float* u, int64_t rows, int64_t cols, float limit, void* act,
+                              void* stream);
+
 class PrefillFfn {
 public:
     virtual ~PrefillFfn() = default;

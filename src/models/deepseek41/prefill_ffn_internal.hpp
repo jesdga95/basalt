@@ -24,6 +24,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/peer_share.hpp"
+#include "basalt/prefill/q8_gemm.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/ops.hpp"
@@ -246,7 +247,7 @@ private:
     size_t slot_ = 0;
     std::vector<void*> dev_, pinned_;
     void *xq1_ = nullptr, *xq2_ = nullptr, *xq_tok_ = nullptr;
-    uint16_t* x_f16_ = nullptr;
+    uint16_t *x_f16_ = nullptr, *q8_sc_t_ = nullptr;
     int32_t *ident_ = nullptr, *sbnd_ = nullptr;
     float *gu_ = nullptr, *rows_ = nullptr;
     float *hx_ = nullptr, *hrows_ = nullptr;

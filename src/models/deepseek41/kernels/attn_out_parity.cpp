@@ -3,6 +3,7 @@
 // Also the token's independence of the call's width. Prints a microbench line.
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
 #include "attn_out_grouped.hpp"
 #include "test_util.hpp"
@@ -105,6 +106,31 @@ int run(int type, int T, bool bench, dstest::Verdict& v) {
         std::snprintf(name, sizeof name, "wo_a 8x native %s T=1", type_name(type));
         dstest::bench_line(name, us_old, bytes);
     }
+    if (type == 8) {
+        Dev<uint8_t> dpl(w.size());
+        for (int gi = 0; gi < kAttnGroups; ++gi)
+            K::wgemm::q8_planes((const char*) dw.p + (size_t) gi * group_w, kAttnOutRank, kAttnGroupIn,
+                                (char*) dpl.p + (size_t) gi * group_w, g_stream);
+        Dev<float> oa_pl((size_t) T * kAttnGroups * kAttnOutRank), oa_pl_ref((size_t) T * kAttnGroups * kAttnOutRank);
+        wo_a_grouped_q8_planes(dpl.p, xq.p, oa_pl.p, T, g_stream);
+        for (int t = 0; t < T; ++t)
+            for (int gi = 0; gi < kAttnGroups; ++gi)
+                K::native_q8_planes_mmvq((const char*) dpl.p + (size_t) gi * group_w,
+                                         (const char*) xq.p + (size_t) (t * kAttnGroups + gi) * col_q8,
+                                         oa_pl_ref.p + (size_t) t * kAttnGroups * kAttnOutRank + (size_t) gi * kAttnOutRank,
+                                         kAttnGroupIn, kAttnOutRank, 1, g_stream);
+        dstest::check(cudaStreamSynchronize(g_stream), "sync q8p");
+        const auto got_pl = oa_pl.down(), ref_pl = oa_pl_ref.down();
+        const bool same_pl = std::memcmp(got_pl.data(), ref_pl.data(), got_pl.size() * 4) == 0;
+        std::printf("type 8 q8_planes T=%d: bitwise vs native q8_planes mmvq %s\n", T, same_pl ? "yes" : "NO");
+        v.expect(same_pl, "wo_a_grouped_q8_planes equals native_q8_planes_mmvq bitwise");
+        if (bench) {
+            const double us_pl = dstest::bench_stream_us([&](void* s) { wo_a_grouped_q8_planes(dpl.p, xq.p, oa_pl.p, T, s); });
+            char name[64];
+            std::snprintf(name, sizeof name, "wo_a grouped q8_planes T=%d", T);
+            dstest::bench_line(name, us_pl, (double) w.size());
+        }
+    }
     return 0;
 }
 
@@ -114,7 +140,7 @@ int main() {
     dstest::check(cudaStreamCreate(&g_stream), "stream");
     dstest::Verdict v;
     for (int type : {14, 13, 8})
-        for (int T : {1, 2, 3, 4, 8}) run(type, T, true, v);
+        for (int T : {1, 2, 3, 4, 6, 8}) run(type, T, true, v);
     std::printf(v.failures ? "FAILED\n" : "PASS\n");
     return v.failures ? 1 : 0;
 }

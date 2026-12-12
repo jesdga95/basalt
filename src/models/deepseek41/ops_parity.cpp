@@ -2,8 +2,12 @@
 // rows to mapped host memory and back) and copy_words (their ids), against the source bytes, with nothing written past
 // the end, at the decode geometry (5120-wide rows, windows of 1 to 8 rows, 6 ids per row) and short counts. Prints
 // microbench lines.
+#include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/prefill/q8_gemm.hpp"
 #include "models/deepseek41/kernels/test_util.hpp"
 #include "models/deepseek41/ops.hpp"
+#include "models/deepseek41/prefill_ffn.hpp"
 
 #include <cuda_runtime.h>
 
@@ -88,6 +92,45 @@ int main() {
     Dev<int32_t> dw(kMaxWords);
     dstest::bench_line("copy_words 18 to host", dstest::bench_stream_us([&](void* s) { copy_words(dw.p, dwh, 18, s); }),
                        18.0 * 4);
+    // Fused swiglu_clamped_quantize_q8_1 vs swiglu_clamped + native_quantize_q8_1 (bitwise)
+    constexpr int kNf = 2304;
+    for (int T : {1, 3, 6}) {
+        const size_t n = (size_t) T * kNf;
+        const std::vector<float> hg = dstest::randn(n, 101 + T), hu = dstest::randn(n, 202 + T);
+        Dev<float> dg(hg), du(hu), dh(n);
+        const size_t qb = basalt::kernels::native_q8_1_bytes(kNf, T);
+        Dev<uint8_t> dq_ref(qb), dq_new(qb);
+        for (float lim : {10.0f, 3.0f}) {
+            basalt::kernels::swiglu_clamped(dg.p, du.p, lim, dh.p, 1, (int64_t) n, (int64_t) n, st);
+            basalt::kernels::native_quantize_q8_1(dh.p, dq_ref.p, kNf, T, st);
+            swiglu_clamped_quantize_q8_1(dg.p, du.p, lim, dq_new.p, (int) n, st);
+            check(cudaStreamSynchronize(st), "sync swiglu q8_1");
+            const auto r = dq_ref.down(), c = dq_new.down();
+            const bool same = std::memcmp(r.data(), c.data(), qb) == 0;
+            std::printf("swiglu_clamped_quantize_q8_1 T=%d lim=%.1f: bitwise %s\n", T, lim, same ? "yes" : "NO");
+            v.expect(same, "swiglu_clamped_quantize_q8_1 matches 2-step bitwise");
+        }
+    }
+
+    // Fused swiglu_clamped_q8_planes vs swiglu_clamped + prefill::q8::quantize (bitwise)
+    for (int rows : {17, 64}) {
+        const size_t n = (size_t) rows * kNf;
+        const std::vector<float> hg = dstest::randn(n, 303 + rows), hu = dstest::randn(n, 404 + rows);
+        Dev<float> dg(hg), du(hu), dh(n);
+        const size_t ab = basalt::prefill::q8::act_bytes(rows, kNf);
+        Dev<uint8_t> da_ref(ab), da_new(ab);
+        check(cudaMemsetAsync(da_ref.p, 0, ab, st), "memset ref");
+        check(cudaMemsetAsync(da_new.p, 0, ab, st), "memset new");
+        basalt::kernels::swiglu_clamped(dg.p, du.p, 5.0f, dh.p, rows, kNf, kNf, st);
+        basalt::prefill::q8::quantize(dh.p, rows, kNf, kNf, da_ref.p, st);
+        swiglu_clamped_q8_planes(dg.p, du.p, rows, kNf, 5.0f, da_new.p, st);
+        check(cudaStreamSynchronize(st), "sync swiglu q8_planes");
+        const auto r = da_ref.down(), c = da_new.down();
+        const bool same = std::memcmp(r.data(), c.data(), ab) == 0;
+        std::printf("swiglu_clamped_q8_planes rows=%d: bitwise %s\n", rows, same ? "yes" : "NO");
+        v.expect(same, "swiglu_clamped_q8_planes matches 2-step bitwise");
+    }
+
     cudaFreeHost(xh);
     cudaFreeHost(wh);
     cudaStreamDestroy(st);

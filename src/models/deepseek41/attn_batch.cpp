@@ -12,6 +12,7 @@
 #include "basalt/models/deepseek41/prefill_attn.hpp"
 #include "basalt/models/deepseek41/prefill_index.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/prefill/q8_gemm.hpp"
 #include "models/deepseek41/attn_dense.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
@@ -39,15 +40,21 @@ constexpr size_t kIndexBudget = 160u << 20;   // bytes of indexer workspace
 
 // Device bytes of the buffers that do not grow with the chunk, in the order init allocates them.
 struct Sizes {
-    size_t xq, kvraw, qr, q, attn, oa, ident, stage, mws, cws, iws, fixed;
+    size_t xq, q8_sc, kvraw, qr, q, attn, oa, ident, stage, mws, cws, iws, fixed;
 };
 Sizes sizes(CacheFormat f) {
     namespace mmq = basalt::prefill::mmq;
+    namespace q8 = basalt::prefill::q8;
     const size_t S = kSub;
     Sizes z;
     z.xq = std::max({mmq::q8_bytes((int64_t) S, kAttnEmbd), mmq::q8_bytes((int64_t) S, kAttnQRank),
                      mmq::q8_bytes((int64_t) S * kAttnGroups, kAttnGroupIn),
-                     mmq::q8_bytes((int64_t) S, kAttnGroups * kAttnOutRank), (size_t) 1 << 16});
+                     mmq::q8_bytes((int64_t) S, kAttnGroups * kAttnOutRank),
+                     q8::act_bytes((int64_t) S, kAttnGroups * kAttnOutRank), (size_t) 1 << 16});
+    const size_t sc_kv_qa =
+        ((q8::scale_plane_bytes(kLatent, kAttnEmbd) + 255u) & ~size_t(255)) + q8::scale_plane_bytes(kAttnQRank, kAttnEmbd);
+    z.q8_sc = std::max({q8::scale_plane_bytes(kAttnHeads * kAttnHeadDim, kAttnQRank),
+                        q8::scale_plane_bytes(kAttnEmbd, kAttnGroups * kAttnOutRank), sc_kv_qa});
     z.kvraw = S * kLatent * 4;
     z.qr = S * kAttnQRank * 4;
     z.q = z.attn = S * kAttnHeads * kAttnHeadDim * 4;
@@ -82,7 +89,7 @@ public:
         namespace mmq = basalt::prefill::mmq;
         const size_t C = (size_t) cap_, S = kSub;
         const Sizes z = sizes(c_.format);
-        bool ok = alloc(&xq_, z.xq) && alloc(&kvraw_, z.kvraw) && alloc(&qr_, z.qr) && alloc(&q_, z.q) &&
+        bool ok = alloc(&xq_, z.xq) && alloc(&q8_sc_t_, z.q8_sc) && alloc(&kvraw_, z.kvraw) && alloc(&qr_, z.qr) && alloc(&q_, z.q) &&
                   alloc(&attn_, z.attn) && alloc(&oa_, z.oa) && alloc(&ident_, z.ident) && alloc(&stage_, z.stage) &&
                   alloc(&mws_, z.mws) && alloc(&cws_, z.cws) && alloc(&iws_, z.iws) &&
                   alloc(&d_pos_buf_, 5 * C * 4) && alloc(&ids_, C * kTopK * 4) && alloc(&idn_, C * 4) &&
@@ -210,8 +217,15 @@ private:
         ctx_.run(p, stream);
     }
 
+    static const uint16_t* q8_scales_of(const DevTensor* w, int rows, int cols) {
+        return w->q8_planes_scales
+                   ? w->q8_planes_scales
+                   : reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(w->ptr) + (size_t) rows * (size_t) cols);
+    }
+
     bool dense_in(int il, int s0, int S, const float* x, void* stream, std::string& err) {
         namespace mmq = basalt::prefill::mmq;
+        namespace q8 = basalt::prefill::q8;
         auto Tn = [&](const char* n) { return m_.tensor(il, n); };
         const DevTensor *wkv = Tn("attn_kv.weight"), *qa = Tn("attn_q_a.weight"), *qan = Tn("attn_q_a_norm.weight"),
                         *qb = Tn("attn_q_b.weight");
@@ -219,13 +233,50 @@ private:
             err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
             return false;
         }
-        mmq::quantize(x, nullptr, xq_, wkv->type, kAttnEmbd, kAttnEmbd, S, stream);
-        gemm(wkv, kLatent, kAttnEmbd, xq_, S, kvraw_, stream);
-        if (qa->type != wkv->type) mmq::quantize(x, nullptr, xq_, qa->type, kAttnEmbd, kAttnEmbd, S, stream);
-        gemm(qa, kAttnQRank, kAttnEmbd, xq_, S, qr_, stream);
+        if (wkv->q8_planes && qa->q8_planes) {
+            q8::quantize(x, S, kAttnEmbd, kAttnEmbd, xq_, stream);
+            const size_t sc_kv_bytes = (q8::scale_plane_bytes(kLatent, kAttnEmbd) + 255u) & ~size_t(255);
+            uint16_t* sc_kv = q8_sc_t_;
+            uint16_t* sc_qa = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(q8_sc_t_) + sc_kv_bytes);
+            q8::transpose_scales(q8_scales_of(wkv, kLatent, kAttnEmbd), kLatent, kAttnEmbd, sc_kv, stream);
+            q8::transpose_scales(q8_scales_of(qa, kAttnQRank, kAttnEmbd), kAttnQRank, kAttnEmbd, sc_qa, stream);
+            const q8::Segment seg[2] = {
+                {static_cast<const int8_t*>(wkv->ptr), kLatent, sc_kv, kvraw_, kLatent},
+                {static_cast<const int8_t*>(qa->ptr), kAttnQRank, sc_qa, qr_, kAttnQRank},
+            };
+            q8::gemm_segmented(seg, 2, kAttnEmbd, xq_, S, q8::Epilogue::Store, stream);
+        } else {
+            if (wkv->q8_planes) {
+                q8::quantize(x, S, kAttnEmbd, kAttnEmbd, xq_, stream);
+                q8::transpose_scales(q8_scales_of(wkv, kLatent, kAttnEmbd), kLatent, kAttnEmbd, q8_sc_t_, stream);
+                q8::gemm(static_cast<const int8_t*>(wkv->ptr), q8_sc_t_, kLatent, kAttnEmbd, xq_, S, kvraw_, kLatent,
+                         q8::Epilogue::Store, stream);
+            } else {
+                mmq::quantize(x, nullptr, xq_, wkv->type, kAttnEmbd, kAttnEmbd, S, stream);
+                gemm(wkv, kLatent, kAttnEmbd, xq_, S, kvraw_, stream);
+            }
+            if (qa->q8_planes) {
+                q8::quantize(x, S, kAttnEmbd, kAttnEmbd, xq_, stream);
+                q8::transpose_scales(q8_scales_of(qa, kAttnQRank, kAttnEmbd), kAttnQRank, kAttnEmbd, q8_sc_t_, stream);
+                q8::gemm(static_cast<const int8_t*>(qa->ptr), q8_sc_t_, kAttnQRank, kAttnEmbd, xq_, S, qr_, kAttnQRank,
+                         q8::Epilogue::Store, stream);
+            } else {
+                if (wkv->q8_planes || qa->type != wkv->type)
+                    mmq::quantize(x, nullptr, xq_, qa->type, kAttnEmbd, kAttnEmbd, S, stream);
+                gemm(qa, kAttnQRank, kAttnEmbd, xq_, S, qr_, stream);
+            }
+        }
         rms_norm_rows(qr_, (const float*) qan->ptr, kAttnQRank, g_.rms_eps, S, stream);
-        mmq::quantize(qr_, nullptr, xq_, qb->type, kAttnQRank, kAttnQRank, S, stream);
-        gemm(qb, kAttnHeads * kAttnHeadDim, kAttnQRank, xq_, S, q_, stream);
+        if (qb->q8_planes) {
+            q8::quantize(qr_, S, kAttnQRank, kAttnQRank, xq_, stream);
+            q8::transpose_scales(q8_scales_of(qb, kAttnHeads * kAttnHeadDim, kAttnQRank), kAttnHeads * kAttnHeadDim,
+                                 kAttnQRank, q8_sc_t_, stream);
+            q8::gemm(static_cast<const int8_t*>(qb->ptr), q8_sc_t_, kAttnHeads * kAttnHeadDim, kAttnQRank, xq_, S, q_,
+                     kAttnHeads * kAttnHeadDim, q8::Epilogue::Store, stream);
+        } else {
+            mmq::quantize(qr_, nullptr, xq_, qb->type, kAttnQRank, kAttnQRank, S, stream);
+            gemm(qb, kAttnHeads * kAttnHeadDim, kAttnQRank, xq_, S, q_, stream);
+        }
         rope_rows(q_, S * kAttnHeads, kAttnHeadDim, kAttnHeads, d_pos_ + s0, c_.rope[g_.compress_ratio[(size_t) il] ? 1 : 0],
                   false, stream);
         return true;
@@ -233,30 +284,51 @@ private:
 
     bool dense_out(int il, int S, float* out, void* stream, std::string& err) {
         namespace mmq = basalt::prefill::mmq;
+        namespace q8 = basalt::prefill::q8;
         const DevTensor *oa = m_.tensor(il, "attn_output_a.weight"), *ob = m_.tensor(il, "attn_output_b.weight");
         if (!oa || !ob) {
             err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
             return false;
         }
-        // wo_a is block-diagonal: group g multiplies column g of every token's [8][4096] attention row
-        mmq::quantize(attn_, wo_ids_, xq_, oa->type, kAttnGroupIn, kAttnGroupIn, (int64_t) kAttnGroups * S, stream);
-        mmq::Product p;
-        p.w = oa->ptr;
-        p.type = oa->type;
-        p.w_rows = kAttnOutRank;
-        p.w_cols = kAttnGroupIn;
-        p.expert_bytes = mmq::matrix_bytes(oa->type, kAttnOutRank, kAttnGroupIn);
-        p.n = kAttnGroups;
-        p.xq = xq_;
-        p.bounds = bounds_ + 2;
-        p.ids = wo_ids_;
-        p.total_rows = (int64_t) kAttnGroups * S;
-        p.max_rows = S;
-        p.dst = oa_;
-        p.ld_dst = kAttnOutRank;
-        ctx_.run(p, stream);
-        mmq::quantize(oa_, nullptr, xq_, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, S, stream);
-        gemm(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out, stream);
+        if (oa->q8_planes) {
+            constexpr size_t gbytes = (size_t) kAttnOutRank * kAttnGroupIn + (size_t) kAttnOutRank * (kAttnGroupIn / 32) * 2;
+            for (int g = 0; g < kAttnGroups; ++g) {
+                const uint8_t* gp = static_cast<const uint8_t*>(oa->ptr) + (size_t) g * gbytes;
+                q8::transpose_scales(reinterpret_cast<const uint16_t*>(gp + (size_t) kAttnOutRank * kAttnGroupIn),
+                                     kAttnOutRank, kAttnGroupIn, q8_sc_t_, stream);
+                q8::quantize(attn_ + (size_t) g * kAttnGroupIn, S, kAttnGroupIn, kAttnGroups * kAttnGroupIn, xq_, stream);
+                q8::gemm(reinterpret_cast<const int8_t*>(gp), q8_sc_t_, kAttnOutRank, kAttnGroupIn, xq_, S,
+                         oa_ + (size_t) g * kAttnOutRank, kAttnGroups * kAttnOutRank, q8::Epilogue::Store, stream);
+            }
+        } else {
+            // wo_a is block-diagonal: group g multiplies column g of every token's [8][4096] attention row
+            mmq::quantize(attn_, wo_ids_, xq_, oa->type, kAttnGroupIn, kAttnGroupIn, (int64_t) kAttnGroups * S, stream);
+            mmq::Product p;
+            p.w = oa->ptr;
+            p.type = oa->type;
+            p.w_rows = kAttnOutRank;
+            p.w_cols = kAttnGroupIn;
+            p.expert_bytes = mmq::matrix_bytes(oa->type, kAttnOutRank, kAttnGroupIn);
+            p.n = kAttnGroups;
+            p.xq = xq_;
+            p.bounds = bounds_ + 2;
+            p.ids = wo_ids_;
+            p.total_rows = (int64_t) kAttnGroups * S;
+            p.max_rows = S;
+            p.dst = oa_;
+            p.ld_dst = kAttnOutRank;
+            ctx_.run(p, stream);
+        }
+        if (ob->q8_planes) {
+            q8::quantize(oa_, S, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, xq_, stream);
+            q8::transpose_scales(q8_scales_of(ob, kAttnEmbd, kAttnGroups * kAttnOutRank), kAttnEmbd,
+                                 kAttnGroups * kAttnOutRank, q8_sc_t_, stream);
+            q8::gemm(static_cast<const int8_t*>(ob->ptr), q8_sc_t_, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out,
+                     kAttnEmbd, q8::Epilogue::Store, stream);
+        } else {
+            mmq::quantize(oa_, nullptr, xq_, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, S, stream);
+            gemm(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out, stream);
+        }
         return true;
     }
 
@@ -395,6 +467,7 @@ private:
     void* stage_ = nullptr;
     std::vector<void*> allocs_;
     void *xq_ = nullptr, *cws_ = nullptr, *iws_ = nullptr;
+    uint16_t* q8_sc_t_ = nullptr;
     float *kvraw_ = nullptr, *qr_ = nullptr, *q_ = nullptr, *attn_ = nullptr, *oa_ = nullptr, *mws_ = nullptr;
     int32_t *d_pos_buf_ = nullptr, *h_pos_ = nullptr;
     cudaEvent_t pos_copied_ = nullptr;
@@ -408,7 +481,7 @@ private:
 
 uint64_t attn_batch_fixed_bytes(CacheFormat format) {
     const Sizes z = sizes(format);
-    return z.xq + z.kvraw + z.qr + z.q + z.attn + z.oa + z.ident + z.stage + z.mws + z.cws + z.iws + 2 * z.fixed;
+    return z.xq + z.q8_sc + z.kvraw + z.qr + z.q + z.attn + z.oa + z.ident + z.stage + z.mws + z.cws + z.iws + 2 * z.fixed;
 }
 
 uint64_t attn_batch_token_bytes() { return kTokenBytes; }

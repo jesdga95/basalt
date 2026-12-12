@@ -21,6 +21,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_fm.cuh"
 #include "basalt/models/deepseek41/attn.hpp"
 
@@ -35,6 +36,8 @@ namespace {
 // holds whole blocks).
 __global__ void __launch_bounds__(256) rms_norm_rows_kernel(float* x, const float* w, int n, float eps,
                                                             kernels::Q81Fm* xq) {
+    kernels::pdl_launch_dependents();
+    kernels::pdl_wait();
     float* row = x + (size_t) blockIdx.x * n;
     float ss = 0.f;
     for (int i = threadIdx.x; i < n; i += 256) ss = fmaf(row[i], row[i], ss);
@@ -58,17 +61,28 @@ __global__ void __launch_bounds__(256) rms_norm_rows_kernel(float* x, const floa
 
 size_t q_path_scratch_bytes(int n_tokens) { return kernels::native_q8_1_bytes(kAttnQRank, n_tokens); }
 
+void q_latent_norm(float* qr, const float* q_norm, float rms_eps, int n_tokens, void* qr_q8_1, void* stream) {
+    if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("q_latent_norm: n_tokens");
+    kernels::launch_pdl(rms_norm_rows_kernel, dim3(unsigned(n_tokens)), dim3(256), 0, (cudaStream_t) stream, qr, q_norm,
+                        kAttnQRank, rms_eps, static_cast<kernels::Q81Fm*>(qr_q8_1));
+}
+
 void q_latent(const void* x_q8_1, const QPathWeights& w, int n_tokens, float* qr, void* qr_q8_1, void* stream) {
     if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("q_latent: n_tokens");
-    kernels::native_mmvq(w.wq_a_type, w.wq_a, x_q8_1, qr, kAttnEmbd, kAttnQRank, n_tokens, stream);
-    rms_norm_rows_kernel<<<n_tokens, 256, 0, (cudaStream_t) stream>>>(qr, w.q_norm, kAttnQRank, w.rms_eps,
-                                                                       static_cast<kernels::Q81Fm*>(qr_q8_1));
+    if (w.wq_a_planes)
+        kernels::native_q8_planes_mmvq(w.wq_a, x_q8_1, qr, kAttnEmbd, kAttnQRank, n_tokens, stream);
+    else
+        kernels::native_mmvq(w.wq_a_type, w.wq_a, x_q8_1, qr, kAttnEmbd, kAttnQRank, n_tokens, stream);
+    q_latent_norm(qr, w.q_norm, w.rms_eps, n_tokens, qr_q8_1, stream);
 }
 
 void q_heads(const QPathWeights& w, int n_tokens, const int32_t* pos, const RopeTable& rope, const void* qr_q8_1,
              float* q, void* stream) {
     if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("q_heads: n_tokens");
-    kernels::native_mmvq(w.wq_b_type, w.wq_b, qr_q8_1, q, kAttnQRank, kAttnHeads * kAttnHeadDim, n_tokens, stream);
+    if (w.wq_b_planes)
+        kernels::native_q8_planes_mmvq(w.wq_b, qr_q8_1, q, kAttnQRank, kAttnHeads * kAttnHeadDim, n_tokens, stream);
+    else
+        kernels::native_mmvq(w.wq_b_type, w.wq_b, qr_q8_1, q, kAttnQRank, kAttnHeads * kAttnHeadDim, n_tokens, stream);
     rope_rows(q, n_tokens * kAttnHeads, kAttnHeadDim, kAttnHeads, pos, rope, false, stream);
 }
 
