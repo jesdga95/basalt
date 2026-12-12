@@ -317,6 +317,7 @@ bool Engine::slot_windows_s1(WinArgs& w, std::string& e) {
     if (loan_return_.state.active()) ++loan_return_.windows;
     const int R = w.R;
     const int n = w.n;
+    std::copy(w.tok, w.tok + R, ch.in);
     ch.rows = R;
     ch.segs = n;
     if (!w.piped) measure_link(w.chain);

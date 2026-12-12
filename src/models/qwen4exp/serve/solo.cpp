@@ -206,6 +206,7 @@ Result Engine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     if (loan_return_.state.active()) ++loan_return_.windows;
     if (!solo_early_err_.empty()) return {Status::Error, solo_early_err_};
     solo_T_ = r.n_tokens;
+    std::copy(r.tokens, r.tokens + r.n_tokens, solo_in);
     solo_pos_ = r.pos;
     solo_own_ = r.drawn_drafts;
     if (r.row_tokens != nullptr) std::copy(solo_out, solo_out + r.n_tokens, r.row_tokens);
@@ -243,6 +244,7 @@ Result Engine::solo_draft(int32_t anchor, int64_t pos, int n) {
     if (!mtp_on) return {Status::NotImplemented, "this model has no drafter"};
     const int a = solo_kept_ - 1;
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
+    for (int i = 0; i < a && i + 1 < solo_T_; ++i) solo_out[i] = solo_in[i + 1];
     solo_out[a] = anchor;
     mtp.set_cum_th(solo_cum_.th());
     mtp.set_host_th(solo_cum_.th());
@@ -334,6 +336,7 @@ Result Engine::solo_draft_dmtp(int32_t anchor, int64_t pos) {
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
     const int sess = solo_b_ >= 0 ? solo_b_ : 0;
     const int a = solo_kept_ - 1;
+    for (int i = 0; i < a && i + 1 < solo_T_; ++i) solo_out[i] = solo_in[i + 1];
     solo_out[a] = anchor;
     mtp.set_cum_th(0.0f);   // the first draft always runs; its chance joins the window's
     auto* state = solo_bound_ ? solo_bound_ : &ss;

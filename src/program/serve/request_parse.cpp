@@ -284,6 +284,11 @@ Flow Request::parse() {
     }
     script_guard.begin(req_script_filter, runtime_.script_vocab.get(), ids.data() + sg_start, ids.size() - sg_start,
                        sys_scripts);
+    const bool dg_eligible = req_temperature <= 0.0f && req_think_temperature <= 0.0f && !req_bias_present &&
+                             req_ppl < 0 && req_score < 0 && (gguard == nullptr || !gguard->on()) &&
+                             (req_penalty_last_n <= 0 ||
+                              (req_penalty_repeat == 1.0f && req_penalty_freq == 0.0f && req_penalty_present == 0.0f));
+    drift_guard.begin(runtime_.o.drift_guard, runtime_.drift_vocab.get(), dg_eligible);
 
     grammar_resamples = 0;
     grammar_dead = false;

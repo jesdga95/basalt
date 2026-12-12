@@ -11,6 +11,7 @@
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/program/drift_guard.hpp"
 #include "basalt/program/gpu_select.hpp"
 
 namespace basalt::program {
@@ -80,6 +81,9 @@ struct CommonOptions {
     /// scripts absent from the prompt with adaptive unlock; ban-cjk: hard -inf ban on CJK/Hangul.
     enum class ScriptFilter : uint8_t { off = 0, auto_mode = 1, ban_cjk = 2 };
     ScriptFilter script_filter = ScriptFilter::off;
+    /// --drift-guard [SPEC]: opt-in bounded-deficit greedy speculative verifier with bidirectional Red-Zone shield
+    /// (LuckySpec DriftGuard, default off = exact decoding).
+    DriftGuardConfig drift_guard{};
     /// --more-samplers on|off: --serve takes a request's tfs, typ, top_a, xtc, dyna and sm keys.  Off (the default)
     /// a request that sets one of them to more than off is refused, naming the flag.
     bool more_samplers = false;
