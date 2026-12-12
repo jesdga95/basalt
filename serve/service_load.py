@@ -85,7 +85,9 @@ class ServiceLoad:
             # A cold load can outlast the idle timeout. Refresh it before releasing the fifo.
             self.last_request_at = time.time()
         except (EngineDied, EngineStuck, GpuBusy) as e:
-            if self.booting:                            # the requests queued behind it get this, not a second try
+            # A transient resource shortage (the commit headroom) is not a failed configuration: the next request may
+            # start the engine.  Everything else keeps the start-up failure for the requests queued behind it.
+            if self.booting and not getattr(e, "transient", False):
                 self.boot_error = e if isinstance(e, EngineStartError) else EngineStartError(str(e))
             raise
         finally:

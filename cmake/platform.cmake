@@ -73,8 +73,8 @@ target_include_directories(platform PUBLIC ${BASALT_CMAKE_ROOT}/include)
 target_link_libraries(platform PUBLIC warnings ${CMAKE_DL_LIBS})
 
 if(WIN32)
-  target_link_libraries(platform PUBLIC advapi32 dxgi user32 dwmapi)   # processor name, adapter memory budgets, the
-  # battery usage window
+  target_link_libraries(platform PUBLIC advapi32 dxgi user32 dwmapi psapi)   # processor name, adapter memory budgets,
+  # the battery usage window, GetPerformanceInfo
 endif()
 
 # The GGUF reader and a split model's shards (host-only like `platform`).
