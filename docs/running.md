@@ -229,7 +229,8 @@ them already. A step that still finds no room is refused.
 
 After the given seconds without requests, the engine frees its VRAM (the driver moves the GPU state to host memory). The process and its
 RAM copy of the experts stay (a dense model has no cache to give back first: the driver moves all its GPU state, both cards' on two cards). The next request wakes it in seconds. Linux only. The server stays awake when the GPU state would not fit in
-free RAM with 8 GiB to spare. `--idle-unload` ends the process instead.
+free RAM with 8 GiB to spare. `--idle-unload` ends the process instead. With several models loaded at once, each sleeps or
+unloads after its own idle time.
 
 With several models, [`--model-cache-mib`](configuration/models.md#parking-models-in-ram) keeps a model the router switches away from asleep in RAM in the same way, so its next turn wakes it instead of loading it.
 
@@ -246,7 +247,8 @@ After explicit sleep, inference, automatic model swaps and `/load` return `503` 
 continues to wake on the next request. An external GPU owner must wait for sleep's `200` before taking the cards and
 release the cards before waking. `/wake` restores the model, its expert cache and its sidecar before replying
 `200 {"status": "awake"}`. It can reload if the process ended; a failed wake retains the external ownership hold.
-With several configured models the hold covers the router, and wake returns to the model that was explicitly slept.
+With several configured models the hold covers the router, and wake returns to the model that was explicitly slept. With
+[several models loaded](configuration/models.md#several-models-loaded-at-once), `/sleep` and `/wake` cover every loaded model.
 
 `409 {"status": "busy"}` means a request or transition is in progress; retry after it finishes. `501` means suspend
 is unsupported; `503` means insufficient RAM, an unloaded model, or an engine operation failure. Neither confirms
@@ -262,7 +264,8 @@ queued and answered `202 {"status": "pending"}`: it applies when the running req
 wait for it, so steady traffic cannot hold it off. A later POST replaces a queued one (`"replaced": true`). A malformed body is a
 `400`. While the model sleeps, the reserve is kept and applied at the wake (`200 {"status": "asleep"}`), as when it is not loaded.
 `GET /v1/status` shows `vram.pending` (the queued reserve, or `null`), `vram.applied` and `vram.error` (the engine refused
-the queued one).
+the queued one). With [several models loaded](configuration/models.md#several-models-loaded-at-once), every loaded model applies
+the reserve and the answer lists each one's in `models`.
 
 ## Flight recorder: `POST /v1/trace`
 
