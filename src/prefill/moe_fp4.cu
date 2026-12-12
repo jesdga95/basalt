@@ -1515,6 +1515,10 @@ template <bool GATE> void launch(const Args& a, int map_rows, size_t w_off, int6
     static thread_local Maps maps;
     const uint64_t row_bytes = (uint64_t) a.k / 64 * 36;
     for (int j = 0; j < a.n; ++j) {
+        if (a.blob[j] == nullptr) {
+            basalt::log::error("basalt", "prefill fp4: an expert blob is null");
+            core::end_engine(1);
+        }
         const uint8_t* base = a.blob[j] + w_off;
         if (((uintptr_t) base & 15u) != 0) {
             basalt::log::error("basalt", "prefill fp4: an expert matrix is not 16-byte aligned");
