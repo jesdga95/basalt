@@ -378,6 +378,16 @@ int child_wait(Child& c, int timeout_ms) {
 #endif
 }
 
+std::string child_exit_diagnostic(int status) {
+    if (status == -1) return {};
+#if defined(_WIN32)
+    // The loader can return STATUS_DLL_NOT_FOUND before the child writes any log.
+    if (static_cast<uint32_t>(status) == 0xC0000135u)
+        return "exit status 0xC0000135 (a required DLL was not found). Check the CUDA runtime libraries and PATH.";
+#endif
+    return "exit status " + std::to_string(status);
+}
+
 void child_terminate(Child& c) {
 #if defined(_WIN32)
     if (c.handle != nullptr) (void) TerminateProcess((HANDLE) c.handle, 1);

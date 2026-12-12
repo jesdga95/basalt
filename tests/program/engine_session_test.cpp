@@ -4,6 +4,8 @@
 // the community refusal of engine flags. CPU only.
 #include "basalt/program/engine_session.hpp"
 
+#include "basalt/platform/system.hpp"
+
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -24,6 +26,8 @@ void check(bool ok, const std::string& what, const std::string& got = "") {
 // The stand-in: `--serve ok` logs a warning and an error line, then serves; `--serve die` logs an error line and exits;
 // `--serve lossy` starts as an engine with --route-tail-skip 7 does.
 int stand_in(const std::string& mode) {
+    if (mode == "silent") return 42;
+    if (mode == "missing-dll") basalt::platform::hard_exit(static_cast<int>(0xC0000135u));
     if (mode == "lossy") {
         std::fprintf(stderr, "basalt: warning: lossy flags enabled, these flags will affect the accuracy of the served model\n");
         std::fprintf(stderr, "basalt: warning: --route-tail-skip 7 drops low-ranked missed experts\n");
@@ -81,6 +85,25 @@ int main(int argc, char** argv) {
         check(err.find("the engine exited before READY") == 0, "the reason says so", err);
         check(err.find("error: a swap failed (layer 3)") != std::string::npos, "the reason carries the error line", err);
         check(err.find("warning:") == std::string::npos, "the reason leaves the warning out", err);
+        std::filesystem::remove(log);
+    }
+    {
+        const std::string log = dir + "/engine_session_test_silent.log";
+        basalt::program::Engine e;
+        std::string err;
+        check(!e.start(self, {"silent"}, log, err), "a silent exit before READY fails the start");
+        check(read_all(log).empty(), "the silent exit leaves no engine log");
+        check(err.find("exit status 42") != std::string::npos, "the silent exit reports the child status", err);
+        std::filesystem::remove(log);
+    }
+    if (basalt::platform::host_os_name() == "Windows") {
+        const std::string log = dir + "/engine_session_test_missing_dll.log";
+        basalt::program::Engine e;
+        std::string err;
+        check(!e.start(self, {"missing-dll"}, log, err), "a missing DLL status before READY fails the start");
+        check(read_all(log).empty(), "the missing DLL status leaves no engine log");
+        check(err.find("0xC0000135") != std::string::npos, "the full loader status reaches the parent", err);
+        check(err.find("required DLL") != std::string::npos, "the reason points to the missing runtime dependency", err);
         std::filesystem::remove(log);
     }
     {
