@@ -130,6 +130,7 @@ public:
 
     int max_window() const override { return std::clamp(m_.tiers().spec, 1, kMaxWindow); }
     bool copy_drafts() const override { return max_window() > 1; }
+    bool owns_side_table() const override { return true; }   // the Engram table
     // the model's Engram table: its lookup fills its window's whole room
     // session_decode.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;

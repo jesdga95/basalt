@@ -19,6 +19,7 @@ namespace basalt::kernels {
 
 constexpr int kDecMaxT = 32;   // rows the general GDN window kernel supports
 constexpr int kRecBlockRows = 32;   // rows one recurrence block holds (rec_tree32_kernel); independent of the mixer split's shared rows
+constexpr int kGlueMaxT = 8;   // one fused glue tile's rows (hc_fused): the read's published counts are one tile
 constexpr int kSegMaxT = 16;   // the segmented and split kernels' rows: by_width dispatches at most this many
 constexpr int kDecBatchRows = 256;   // rows a batched GDN call (gates, segmented recurrence) takes in all
 

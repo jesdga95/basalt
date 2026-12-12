@@ -43,8 +43,8 @@ int main() {
 
     namespace q = basalt::kernels;
     model_rows("qwen4exp", [](int n) { return q::verify_window_rows(n, 0); }, q::kVerifySegMaxT, q::kVerifyMaxT);
-    check(q::verify_window_rows(1, 5) == q::kVerifySegMaxT && q::verify_window_rows(0, 5) == 5,
-      "qwen4exp: a solo verifier keeps --spec rows, a slot takes the shared window");
+    check(q::verify_window_rows(1, 5) == q::kSegMaxT && q::verify_window_rows(0, 5) == 5,
+      "qwen4exp: a batch slot takes the segmented kernels' rows, a solo verifier keeps --spec");
     namespace ds = basalt::models::deepseek41;
     model_rows("deepseek41", [](int n) { return ds::window_rows(n); }, ds::kMaxT, ds::kMaxRows);
     namespace hy = basalt::models::hy4flash;
