@@ -9,7 +9,7 @@ namespace basalt::models::qwen4exp::cli {
 // append. The other formats (K8V4, streamed FP16) have no segment kernels: their slots take turns on the verifier's
 // solo windows.
 inline bool kv_has_batch_kernels(const std::string& kv, int kv_resident) {
-    return kv == "int8" || kv == "k8v5" || kv == "q4_0" || kv == "nvfp4" || (kv == "fp16" && kv_resident == 0);
+    return kv == "int8" || kv == "k8v5" || kv == "nvfp4" || (kv == "fp16" && kv_resident == 0);
 }
 
 }  // namespace basalt::models::qwen4exp::cli
