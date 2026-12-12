@@ -13,6 +13,7 @@
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx2.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx512.hpp"
+#include "basalt/kernels/cpu/tq_cpu.hpp"
 #include "basalt/log.hpp"
 
 #include <cstdlib>
@@ -122,6 +123,15 @@ void stq_rows_avx512(int, const uint8_t*, int, const Exl3Act* const*, int, float
     absent("stq_rows_avx512");
 }
 }  // namespace exl3_detail
+
+namespace tq_detail {
+void tq_rows_avx2(int, const uint8_t*, size_t, int, const TqAct* const*, int, float* const*, int, int) {
+    absent("tq_rows_avx2");
+}
+void tq_rows_avx512(int, const uint8_t*, size_t, int, const TqAct* const*, int, float* const*, int, int) {
+    absent("tq_rows_avx512");
+}
+}  // namespace tq_detail
 
 void q2_0_gguf_rows_multi(const uint8_t*, size_t, int, const ActQ* const*, int, float* const*, int, int) {
     absent("q2_0_gguf_rows_multi");

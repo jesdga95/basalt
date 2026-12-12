@@ -2,6 +2,7 @@
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -11,6 +12,10 @@
 
 namespace basalt::prefill {
 using namespace detail;
+
+// A non-native pack's layer has no fold fields to read: the flags are false and its widths are the geometry's
+// (n_embd for x, n_ff for h), which is what the rotation below needs.
+static const basalt::kernels::cpu::NativeFmt kPlainFmt{};
 
 // The blob of the expert order[j] holds where the dequantizer can read it, or null when it must be streamed
 const uint8_t* Prefill::Run::Chunk::Experts::Group::resident_blob(size_t j) {
@@ -85,8 +90,20 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
     if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
     if (m.dq_live) cudaStreamWaitEvent(m.cs, m.dq_done[q], 0);   // this slot's fp16 weights are made
     const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
+    const basalt::kernels::cpu::NativeFmt& f = lay.native ? lay.fmt[(size_t) l] : kPlainFmt;
+    // APR: a folded layer stores W diag(s) H_block^T, so the activations that meet it must go through
+    // H_block (s * x) - gate/up input x of width N, down input h of width n_ff - exactly as the decode path does
+    // with hadamard_q8_1_rows.  These are this expert's own gathered rows, so the rotation goes in place, and
+    // mmq_plan() keeps the MMQ, fused and FP4 paths off a folded layer: this is the only prompt path that rotates.
+    // The device sign vectors are made on first use, which here is outside any graph capture.
+    if (lay.native && f.had_gu)
+        basalt::kernels::hadamard_rows_f16(m.Xs + o0 * N, ne, N, f.had_block,
+                                           basalt::kernels::native_expert_gu_signs(f), m.cs);
     m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * 2 * FF, ne, 2 * FF, N);
     swiglu_interleaved(m.GU + o0 * 2 * FF, m.Hh + o0 * FF, ne, m.cs);
+    if (lay.native && f.had_d)
+        basalt::kernels::hadamard_rows_f16(m.Hh + o0 * FF, ne, f.n_ff, f.had_block,
+                                           basalt::kernels::native_expert_layout(f).d_signs, m.cs);
     m.gemm.f16(m.Hh + o0 * FF, m.dq_d[q], m.Dm + o0 * N, ne, N, FF);
     if (m.dq_live) cudaEventRecord(m.dq_free[q], m.cs);   // both of this slot's weights are read
     return true;

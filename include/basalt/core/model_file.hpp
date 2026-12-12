@@ -114,7 +114,7 @@ private:
 
 /// Where each loader reads from: the sections of the .basalt.
 struct ModelSources {
-    FileRange dense, dense_index, experts, experts_layout, hc8;
+    FileRange dense, dense_index, experts, experts_layout, experts_hadamard, hc8;
     FileRange mtp_dense, mtp_dense_index, mtp_experts, mtp_draft_vocab;
     FileRange dflash2;   ///< a block drafter's safetensors, stored whole (meta.dflash2 maps it)
     FileRange dmtp;      ///< the DMTP block drafter's safetensors, stored whole (meta.dmtp maps it)

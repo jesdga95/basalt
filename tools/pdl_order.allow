@@ -46,7 +46,7 @@ basalt::kernels::dm_peer_kernel ?,sym,p+40,p+56,p+72,p+76,p+88                  
 
 # the expert chain's plan words (group pointers, starts, count; the layout's fields in the index): written by the gate/up kernel before its launch_dependents; read early on purpose to prefetch
 basalt::kernels::native_down_sub8_kernel p+0,p+16,p+56,p+80
-basalt::kernels::native_down_multi_kernel p+0,p+16,p+56,p+80,p+104,?
+basalt::kernels::native_down_multi_kernel sym,p+0,p+16,p+56,p+80,p+104,?           # the trellis codebook (tq_lut_i8), constant, staged into shared memory before the wait
 basalt::kernels::swiglu_q8_1_entries_pdl_kernel p+16,p+24
 
 # the hc read's int8-row weights: the row scales that follow the codes (i8_down, i8_up), read ahead of the wait; every

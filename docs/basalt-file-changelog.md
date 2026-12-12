@@ -9,7 +9,8 @@ The current version. The engine refuses version 1 files and names
 [tools/migrations/basalt_v1_to_v2.py](../tools/migrations/README.md), which writes a version 2 file from a version 1 file without a
 download or any re-quantizing.
 
-- **Contains:** `meta`, `tokenizer/*`, `dense`, `dense.index`, `experts`, `experts.layout`, `gguf`, `mtp/*`, `hc8`,
+- **Contains:** `meta`, `tokenizer/*`, `dense`, `dense.index`, `experts`, `experts.layout`,
+  `experts.hadamard` (optional, only when the routed experts are Hadamard-folded), `gguf`, `mtp/*`, `hc8`,
   `dspark/gguf`, `vision/*`.
 - **Added `hc8`, now required:** the int8 copies of the hyper-connection matrices the decode reads, so a
   start reads them as they are and skips reading and quantizing the BF16 matrices.
@@ -28,6 +29,10 @@ download or any re-quantizing.
   for even `n` in `24..64`, `1.50` to `4.00` bpw in `0.125`-bpw steps) over the same Hadamard-128 rotated 16 x 16 tile
   layout as EXL3, with a LUT-free bit-arithmetic codebook (`tools/convert/stq_pack.py`). An engine from before v8 / PAIR1
   refuses such a pack.
+- **`experts.layout` v9, no version change:** a pack whose experts are Hadamard-folded (the Gyro files: the APR trellis
+  formats, types 144-149, rotated into a block-Hadamard basis) writes the same columns under an `# experts v9` header and
+  ships `experts.hadamard`, the transform its activations go through; a pack with one and not the other is refused. The
+  converter writes v9 only for a folded model. An engine from before v9 refuses such a pack and asks for an update.
 - **EXL3 n-gram row types, no version change:** `per_layer_token_embd.weight` of type `180 + K` (K = 1 to 8, `2 + 20K`
   bytes per 160-value row) with `per_layer_token_embd.head_bias` (F16, 160 x 16) beside it
   ([model file](model-file/qwen38-flash-next.md#flash-next-exl3-pack)). An engine from before them refuses the table by type.
