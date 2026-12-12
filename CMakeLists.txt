@@ -118,7 +118,7 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/python_env.cmake)
 
 # BASALT_MODELS: which models this build contains (all by default).
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/models.cmake)
-include(${CMAKE_CURRENT_LIST_DIR}/cmake/engine_flags.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/flag_table.cmake)
 
 # The application manifest, for every program that names a file path in its command line. Windows decodes argv and
 # the CRT's narrow opens in the machine's ANSI code page unless the image says otherwise, so the same pack path
