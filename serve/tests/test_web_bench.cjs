@@ -57,4 +57,88 @@ assert.equal(E.est, true); assert.equal(E.n, 600); assert.equal(E.tps, 150); ass
 const P = benchTimings({ timings: { predicted_n: 100, predicted_per_second: null, prompt_n: 20, prompt_per_second: 50 }, usage: {} }, 2000);
 assert.equal(P.tps, 50); assert.equal(P.promptTps, 50); assert.equal(P.est, true);
 assert.equal(benchTimings({}, 1000), null);
-console.log("test_web_bench: ok");
+
+// Bug 5: BTBench uses BTLock.key() when sessionStorage is unavailable (private browsing) and falls back when BTLock is absent
+const vm = require("node:vm");
+(async () => {
+  const benchSrc = fs.readFileSync(path.join(__dirname, "../web/bench.js"), "utf8");
+  async function runBenchAuth({ btLock, sessionStorage }) {
+    const authHeaders = [];
+    const hostChildren = [];
+    const makeNode = (tag = "div") => {
+      const n = {
+        tagName: tag.toUpperCase(),
+        className: "",
+        id: "",
+        _innerHTML: "",
+        buttons: {},
+        set innerHTML(v) {
+          this._innerHTML = String(v);
+          this.buttons = {
+            "#bn-close": makeNode("button"),
+            "#bn-run": makeNode("button"),
+            "#bn-cancel": makeNode("button"),
+            ".bnp": makeNode("div"),
+          };
+        },
+        get innerHTML() { return this._innerHTML; },
+        addEventListener() {},
+        focus() {},
+        contains: () => false,
+        remove() {},
+        querySelector(sel) { return this.buttons[sel] || null; },
+      };
+      return n;
+    };
+    const ctx = {
+      console,
+      performance: { now: () => 10 },
+      setInterval: () => 1,
+      clearInterval() {},
+      AbortController,
+      sessionStorage,
+      BTI18N: { t: k => k, onChange() {}, apply() {} },
+      BTShare: { open() {} },
+      document: {
+        activeElement: null,
+        body: { append(x) { hostChildren.push(x); } },
+        createElement: makeNode,
+        addEventListener() {},
+        removeEventListener() {},
+        contains: () => false,
+      },
+      fetch: async (_url, opts) => {
+        authHeaders.push(opts.headers.Authorization || null);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ timings: { predicted_n: 10, predicted_per_second: 50, prompt_n: 10, prompt_per_second: 200 } }),
+        };
+      },
+    };
+    if (btLock !== undefined) ctx.BTLock = btLock;
+    vm.runInNewContext(benchSrc + "\nglobalThis.BTBench = BTBench;", ctx);
+    ctx.BTBench.open(() => ({ ready: true, busy: false, model: "m", gpu: "g", cpu: "c", build: "b" }), true);
+    const host = hostChildren.at(-1);
+    host.querySelector("#bn-run").onclick();
+    for (let i = 0; i < 40; i++) await Promise.resolve();
+    return authHeaders;
+  }
+
+  const throwingStorage = {
+    getItem() { throw new Error("SecurityError"); },
+    setItem() { throw new Error("SecurityError"); },
+  };
+  const hPrivate = await runBenchAuth({ btLock: { key: () => "mem-bench-key" }, sessionStorage: throwingStorage });
+  assert.equal(hPrivate.length, 4, "all 4 benchmark fixtures ran in private mode");
+  assert.ok(hPrivate.every(h => h === "Bearer mem-bench-key"), `expected BTLock.key() auth header, got ${JSON.stringify(hPrivate)}`);
+
+  const hFallback = await runBenchAuth({
+    btLock: undefined,
+    sessionStorage: { getItem: k => (k === "basalt.key" ? "stored-bench-key" : null), setItem() {} },
+  });
+  assert.equal(hFallback.length, 4);
+  assert.ok(hFallback.every(h => h === "Bearer stored-bench-key"), `expected fallback sessionStorage key, got ${JSON.stringify(hFallback)}`);
+
+  console.log("test_web_bench: ok");
+})().catch(e => { console.error(e); process.exit(1); });

@@ -55,6 +55,8 @@ cmake -S . -B build -DBASALT_MODELS=ernie55                   # ERNIE-5.5-Flash 
 cmake -S . -B build "-DBASALT_MODELS=qwen4exp;deepseek41"     # a list; quote the semicolon
 ```
 
+For single-configuration generators, Basalt defaults to `Release` when no build type is set. Pass `-DCMAKE_BUILD_TYPE=Debug` to build with debug settings.
+
 An unknown id, an empty value or no value stops the configure and names the valid ids. A pack of a model the build left out fails at load with
 `architecture is 'deepseek41', a Basalt model this build left out (built with BASALT_MODELS=qwen4exp); rebuild with cmake
 -DBASALT_MODELS="qwen4exp;deepseek41;qwen35" to load it`. The value is kept in the build folder's cache: to change it, pass the option again (`-DBASALT_MODELS=all` goes back to every

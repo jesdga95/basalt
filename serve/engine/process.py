@@ -412,6 +412,7 @@ class ProcessEngine:
             return
         self.unloaded = False            # `ended` stays True until READY
         if log:
+            Path(log).parent.mkdir(parents=True, exist_ok=True)   # open() creates the file, not its folder: a deleted cache dir must not wedge the start
             self._rotate_log(log)
         self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
         loading = threading.Event()                     # set once READY: stops the narrator
@@ -943,6 +944,8 @@ class ProcessEngine:
             except queue.Empty:
                 self._retire(f"the {what} command timed out")
                 raise EngineDied(f"the engine did not answer the {what} command") from None
+            if line is _WAKE:
+                continue
             if line is None:
                 raise EngineDied("the engine ended")
             line = line.strip()
@@ -1045,6 +1048,8 @@ class ProcessEngine:
                 except queue.Empty:
                     self._retire(f"the {what} command timed out")
                     raise EngineDied(f"the engine did not answer the {what} command") from None
+                if line is _WAKE:
+                    continue
                 if line is None:
                     raise EngineDied("the engine ended")
                 line = line.strip()

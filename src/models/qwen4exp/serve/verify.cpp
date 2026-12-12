@@ -112,6 +112,9 @@ int Engine::init_verify() {
                 vs.n_slots = gs.cache.slots();
                 if (!fixed_experts(vs, gs.dev)) return 1;
                 ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, basalt::models::qwen4exp::window_rows(o), err);
+                if (ok_s && gs.window_arena_planned != 0 && gs.ver.arena_held() != gs.window_arena_planned)
+                    basalt::log::warn("basalt serve", "layer split, CUDA%d verify window arena %.1f MiB, the expert cache was sized for %.1f MiB",
+                                      gs.dev, (double) gs.ver.arena_held() / 1048576.0, (double) gs.window_arena_planned / 1048576.0);
                 split_drive.cache_base[st] = gs.cache.device_slot(0);
                 split_drive.cache_slot_off[st] = gs.cache.slot_offsets();
                 split_drive.pcie_num[st] = pcie_num_of(gs.pcie_frac);

@@ -26,6 +26,7 @@
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
+#include "models/deepseek41/stq_peer_prefill.hpp"
 #include "basalt/core/expert_tier.hpp"
 
 #include <cublas_v2.h>
@@ -99,6 +100,8 @@ public:
         : m_(m), g_(m.geo()), ops_(ops), cap_(cap), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)) {}
     ~Impl() override {
         core::OnDevice here(device_);
+        for (auto& p : stq_peers_)
+            if (p) p->close();
         stop_prefetch();
         if (copy_) cudaStreamSynchronize(copy_);
         if (dq_st_) cudaStreamSynchronize(dq_st_);
@@ -245,6 +248,37 @@ public:
                 const core::OnDevice od(p->device());
                 for (const auto& [t, rows] : routed) mmq::load(t, rows);
             }
+        // --gpu-mode peer: every second card computes the STQ/EXL3 experts of the layers it holds beside the main
+        // card. In --gpu-mode split the tier has no peer card, so this stays empty and the single-card path is
+        // untouched; a card whose buffers do not fit falls back to the main card staging its experts.
+        if (has_stq_ && tier_ && tier_->peer()) {
+            uint64_t max_blob = 0;
+            for (const ExpertLayer& e : m_.pack().experts) {
+                if (!layer_is_exl3(e)) continue;
+                for (int i = 0; i < g_.n_expert; ++i) max_blob = std::max<uint64_t>(max_blob, e.blob_size(i));
+            }
+            stq_peers_.resize(tier_->peers().size());
+            for (size_t c = 0; c < tier_->peers().size(); ++c) {
+                StqPeerPrefill::Dims dims;
+                dims.main_device = device_;
+                dims.peer_device = tier_->peers()[c]->device();
+                dims.n_embd = g_.n_embd;
+                dims.n_ff = g_.n_ff_exp;
+                dims.max_tokens = cap_;
+                dims.max_rows = (int64_t) cap_ * g_.n_used;
+                dims.max_blob_bytes = max_blob;
+                dims.peer_reserve_bytes = tier_->peer_reserve_bytes();
+                auto sp = std::make_unique<StqPeerPrefill>();
+                std::string pe;
+                if (!sp->open(dims, pe)) {
+                    basalt::log::warn("basalt deepseek41",
+                                      "peer STQ prefill unavailable on card %d (%s): the main card stages those experts",
+                                      dims.peer_device, pe.c_str());
+                    continue;
+                }
+                stq_peers_[c] = std::move(sp);
+            }
+        }
         return true;
     }
 
@@ -547,6 +581,9 @@ private:
         const int K = g_.n_used, NE = g_.n_expert, n = g_.n_embd, ff = g_.n_ff_exp;
         const ExpertLayer& el = m_.pack().experts[(size_t) il];
         const int tl = il - tier_lo_;
+        // --gpu-mode peer: a long chunk hands the second card its own experts and a priced share of the RAM ones;
+        // under ~64 tokens the per-layer x-copy and row returns cost more than the parallel products save
+        StqPeerPrefill* const sp = T >= 64 ? stq_peer_for(tl) : nullptr;
         if (ids_staged_layer_ == il && ids_staged_tokens_ == T) {
             cudaEventSynchronize(ids_ev_out_);
             ids_staged_layer_ = -1;
@@ -574,7 +611,9 @@ private:
             kernels::NativeExpertLayout L{};
             core::ExpertTier::Source src{};
         };
-        std::vector<ActiveExp> res_small, other;
+        std::vector<ActiveExp> res_small, other, peer_list, ram_list;
+        int64_t main_rows = 0, peer_rows = 0;
+        double main_bytes = 0, ram_bytes = 0;
         for (int e = 0; e < NE; ++e) {
             if (by[(size_t) e].empty()) continue;
             ActiveExp ae;
@@ -588,6 +627,25 @@ private:
                 return false;
             }
             if (tier_) ae.src = tier_->locate(tl, e);
+            if (sp) {
+                if (ae.src.peer) {   // the second card's own experts
+                    peer_list.push_back(ae);
+                    peer_rows += ae.ne;
+                    continue;
+                }
+                if (ae.src.pinned) {   // RAM experts: the second card takes a priced share of them
+                    ram_list.push_back(ae);
+                    ram_bytes += (double) ae.ebytes;
+                    continue;
+                }
+                main_rows += ae.ne;
+                if (!ae.src.dev) main_bytes += (double) ae.ebytes;   // the main card's link reads them from the file
+                if (ae.src.dev && ae.ne <= kStqFusedRows && stq_v8_max_rows_ >= kStqFusedRows)
+                    res_small.push_back(ae);
+                else
+                    other.push_back(ae);
+                continue;
+            }
             if (ae.src.dev && ae.ne <= kStqFusedRows && stq_v8_max_rows_ >= kStqFusedRows)
                 res_small.push_back(ae);
             else
@@ -603,8 +661,27 @@ private:
                 }
             }
         };
+        int64_t peer_pos = 0;
+        if (sp && !ram_list.empty()) {
+            // the main card walks ids upward; the second card takes from the top, where that prices lower
+            std::reverse(ram_list.begin(), ram_list.end());
+            int take = 0;
+            if (const prefill::ShareRates* rates = tier_->share_rates_for(tl)) {
+                std::vector<int64_t> ram_rows;
+                for (const ActiveExp& ae : ram_list) ram_rows.push_back(ae.ne);
+                const double avg_blob = ram_bytes / (double) ram_list.size();
+                take = prefill::peer_take(*rates, ram_rows, main_rows, main_bytes, peer_rows, avg_blob, 0.0,
+                                          4.0 * (double) n, 0.0);
+            }
+            peer_list.insert(peer_list.end(), ram_list.begin(), ram_list.begin() + take);
+            other.insert(other.end(), ram_list.begin() + take, ram_list.end());
+        }
         assign_rows(res_small);
         assign_rows(other);
+        if (sp) {
+            peer_pos = tok_n;
+            assign_rows(peer_list);
+        }
         if (tok_n > 0) {
             cudaMemcpyAsync(tok_all_, tok_h, (size_t) tok_n * 4, cudaMemcpyHostToDevice, st);
             cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st);
@@ -617,6 +694,29 @@ private:
         const float limit = g_.clamp_exp[(size_t) il];
         auto* const x_f16 = (uint16_t*) xq1_;
         auto* const h_f16 = (uint16_t*) xq2_;
+
+        // The second card starts on its experts before the main card's phases queue, so its copies and products run
+        // beside them; the guard orders the main stream behind its rows if a phase below returns early.
+        StqPeerGuard pj;
+        if (sp && !peer_list.empty()) {
+            std::vector<StqPeerPrefill::Expert> peer_ex;
+            peer_ex.reserve(peer_list.size());
+            for (const ActiveExp& ae : peer_list) {
+                StqPeerPrefill::Expert pe;
+                pe.blob = ae.src.peer ? ae.src.peer : ae.src.pinned;
+                pe.on_peer = ae.src.peer != nullptr;
+                pe.L = ae.L;
+                pe.ebytes = ae.ebytes;
+                pe.tok = tok_h + ae.pos;
+                pe.n = (int) ae.ne;
+                pe.out_off = ae.pos - peer_pos;
+                peer_ex.push_back(pe);
+            }
+            if (!sp->run(x, T, limit, peer_ex, rows_ + (size_t) peer_pos * (size_t) n, st, err)) return false;
+            pj.sp = sp;
+            pj.stream = st;
+            pj.armed = true;
+        }
 
         // Phase 1: batch all VRAM-resident small experts (ne <= kStqFusedRows) into chunked exl3_expert_grouped_v8
         // launches using `gu_` as zero-extra-VRAM scratch (strictly ordered on `st` before Phase 2 touches `gu_`).
@@ -729,6 +829,15 @@ private:
                 cudaStreamWaitEvent(copy_, B.done, 0);
                 if (src.pinned) {
                     cudaMemcpyAsync(B.blobs, src.pinned, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
+                } else if (src.peer && tier_ && tier_->peer_for(tl)) {
+                    int main_dev = 0;
+                    cudaGetDevice(&main_dev);
+                    const cudaError_t pe =
+                        cudaMemcpyPeerAsync(B.blobs, main_dev, src.peer, tier_->peer_for(tl)->device(), (size_t) ebytes, copy_);
+                    if (pe != cudaSuccess) {
+                        err = std::string("deepseek41: peer copy of an STQ expert blob failed: ") + cudaGetErrorString(pe);
+                        return false;
+                    }
                 } else {
                     cudaEventSynchronize(B.copied);
                     const uint64_t off = m_.pack().experts_range.offset + el.blob_offset(e);
@@ -787,6 +896,11 @@ private:
             }
             cudaEventRecord(dq_free_[d], st);
         }
+        if (pj.armed) {
+            // the peer's rows must land before the weighted sum reads them
+            if (!sp->join(st, err)) return false;
+            pj.disarm();
+        }
         cudaEventRecord(h_done_[buf], st);
         if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1) {
             cudaStreamSynchronize(copy_);
@@ -818,6 +932,30 @@ private:
             }
         }
     };
+
+    // Orders the main stream behind the peer card's row copies when routed_stq leaves through an early return: the
+    // weighted sum must not read rows the second card has not delivered yet. Analogous to Share::~Share().
+    struct StqPeerGuard {
+        StqPeerPrefill* sp = nullptr;
+        void* stream = nullptr;
+        bool armed = false;
+        ~StqPeerGuard() {
+            if (!armed) return;
+            armed = false;
+            std::string ignored;
+            (void) sp->join(stream, ignored);
+        }
+        void disarm() { armed = false; }
+    };
+
+    // The second card that computes layer `tl`'s peer experts in --gpu-mode peer, or null without one.
+    StqPeerPrefill* stq_peer_for(int tl) const {
+        if (stq_peers_.empty() || !tier_) return nullptr;
+        if (tl < 0 || (size_t) tl >= (size_t) g_.n_layers) return nullptr;
+        const int idx = tier_->peer_card_index(tl);
+        if (idx < 0 || (size_t) idx >= stq_peers_.size()) return nullptr;
+        return stq_peers_[(size_t) idx].get();
+    }
 
     prefill::PeerShare* active_share(int tl) const {
         if (tier_)
@@ -1528,6 +1666,7 @@ private:
     size_t stq_v8_plan_words_ = 0;
     int64_t stq_v8_max_rows_ = 0;
     uint64_t stq_stage_seq_ = 0, stq_dq_seq_ = 0;
+    std::vector<std::unique_ptr<StqPeerPrefill>> stq_peers_;   // one per second card (--gpu-mode peer); null where open failed
 };
 
 }  // namespace

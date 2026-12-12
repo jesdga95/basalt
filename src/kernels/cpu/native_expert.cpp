@@ -14,13 +14,11 @@
 #include "basalt/kernels/cpu/mxfp4_avx2.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
-#include "basalt/log.hpp"
 #include "basalt/platform/compiler.hpp"
 
 #include "basalt/ggml/ggml.h"
 
 #include <cmath>
-#include <cstdlib>
 #include <algorithm>
 #include <cstring>
 #include <vector>
@@ -406,11 +404,6 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         return;
     }
     if (exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type)) {
-        // no loader sets a softcap or limit on an EXL3 layer; the kernels have none, so this guards a caller bug
-        if (f.gate_softcap > 0.f || f.up_softcap > 0.f || f.swiglu_limit > 0.f || f.gelu) {
-            basalt::log::error("basalt", "native_gu_rows: the EXL3 types take no GELU gate, SwiGLU softcap or limit");
-            std::abort();
-        }
         if (stq_pair_supported(f.gu_type)) stq_gu_rows(exl3_isa(), f, blob, (const float* const*) act, nt, ff, r0, r1);
         else exl3_gu_rows(exl3_isa(), f, blob, (const float* const*) act, nt, ff, r0, r1);
         return;
