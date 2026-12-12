@@ -456,7 +456,11 @@ add_library(model_inkling2 STATIC src/models/inkling2/adapter.cpp src/models/ink
 target_include_directories(model_inkling2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_inkling2 PUBLIC model tokenizer engine_session inkling2_kernels tiers kernels kernels_cpu window_gemm mmq prefill_fp4 prefill_mxfp8 prefill_q8 core vision_cuda ${_gpu_runtime_target})
 if(BUILD_TESTING)
-  add_executable(inkling2_kernels_parity src/models/inkling2/kernels/kernels_parity.cpp)
+  add_executable(inkling2_kernels_parity src/models/inkling2/kernels/kernels_parity.cpp
+                 src/models/inkling2/kernels/kernels_parity_batch.cpp
+                 src/models/inkling2/kernels/kernels_parity_cpu_abort.cpp
+                 src/models/inkling2/kernels/kernels_parity_cpu_ring.cpp
+                 src/models/inkling2/kernels/kernels_parity_decode.cpp)
   target_include_directories(inkling2_kernels_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(inkling2_kernels_parity PRIVATE inkling2_kernels kernels ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME inkling2_kernels_parity COMMAND inkling2_kernels_parity)
