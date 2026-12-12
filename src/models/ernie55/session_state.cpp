@@ -224,8 +224,11 @@ double ErnieSession::card_dsa_cell_bytes(int c) const {
 double ErnieSession::card_spare_bytes(int c) const {
     const core::ExpertTier* tier = m_.shared_tier(c).tier.get();
     if (!tier) return 0.0;
+    const auto cs = tier->slots_by_card();
+    const uint64_t tier_bytes =
+        !cs.empty() ? cs.front().bytes : (uint64_t) tier->slots() * (uint64_t) stride_;
     return (double) free_on_device(m_.card_device(c)) - (double) tier->free_floor() +
-           (double) tier->slots() * (double) stride_ - (double) prompt_floor_bytes();
+           (double) tier_bytes - (double) prompt_floor_bytes();
 }
 
 int64_t ErnieSession::kv_ceiling() {

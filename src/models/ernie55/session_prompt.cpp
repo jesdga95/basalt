@@ -163,8 +163,10 @@ bool ErnieSession::make_prompt_bufs(PromptBufs& b, int R, std::string& err, uint
     b.h_launch_bounds = pin_i(b.h_launch_bounds_cap);
     b.gu = alloc_f((size_t) kLaunchRows * 2 * F);
     b.h = alloc_f((size_t) kLaunchRows * F);
-    b.xq1 = alloc_bytes(mmq::q8_bytes(std::max(kLaunchRows, R), std::max(L, H)));
-    b.xq2 = alloc_bytes(mmq::q8_bytes(std::max(kLaunchRows, R), std::max(F, L)));
+    const size_t stq_x_b = m_.has_stq_layers() ? (size_t) kStqChunkRows * (size_t) L * sizeof(uint16_t) : 0;
+    const size_t stq_h_b = m_.has_stq_layers() ? (size_t) kStqChunkRows * (size_t) F * sizeof(uint16_t) : 0;
+    b.xq1 = alloc_bytes(std::max(mmq::q8_bytes(std::max(kLaunchRows, R), std::max(L, H)), stq_x_b));
+    b.xq2 = alloc_bytes(std::max(mmq::q8_bytes(std::max(kLaunchRows, R), std::max(F, L)), stq_h_b));
     b.xq_lat = alloc_bytes(mmq::q8_bytes(R, L));
 
     b.kvb_f16 = (uint16_t*) alloc_bytes((size_t) g_.mla_heads * (size_t) (g_.mla_qk_nope + g_.mla_v_dim) *
@@ -181,10 +183,34 @@ bool ErnieSession::make_prompt_bufs(PromptBufs& b, int R, std::string& err, uint
     b.oa_ids = alloc_i((size_t) g_.hca_o_groups * (size_t) kAttRows);
     b.oa_cached_A = -1;
 
+    const size_t stage_cap = m_.has_stq_layers() ? 1u : (size_t) kStageExperts;
     for (int i = 0; i < 2; ++i) {
-        b.stage[i].blobs = (uint8_t*) alloc_bytes((size_t) kStageExperts * stride_);
+        b.stage[i].blobs = (uint8_t*) alloc_bytes(stage_cap * stride_);
         b.stage[i].tok = alloc_i(kLaunchRows);
         b.stage[i].bounds = alloc_i(kStageExperts + 1);
+    }
+
+    if (m_.has_stq_layers()) {
+        auto pin_bytes = [&](size_t bytes) -> void* {
+            if (count_only) return (void*) 1;
+            if (!ok) return nullptr;
+            void* p = nullptr;
+            if (cudaMallocHost(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) { ok = false; return nullptr; }
+            b.host_owned.push_back(p);
+            return p;
+        };
+        b.stq_x_f16 = (uint16_t*) alloc_bytes((size_t) R * (size_t) L * sizeof(uint16_t));
+        const size_t dq_gu_b = (size_t) 2 * (size_t) F * (size_t) L * sizeof(uint16_t);
+        const size_t dq_dn_b = (size_t) L * (size_t) F * sizeof(uint16_t);
+        for (int i = 0; i < 2; ++i) {
+            b.stq_dq_gu[i] = (uint16_t*) alloc_bytes(dq_gu_b);
+            b.stq_dq_dn[i] = (uint16_t*) alloc_bytes(dq_dn_b);
+            b.stq_stage_host[i] = (uint8_t*) pin_bytes(stride_);
+        }
+        b.stq_fused_scr = alloc_bytes(kernels::exl3_expert_scratch_bytes(kStqFusedRows, L, F));
+        const size_t fplan_b = (size_t) 2 * (size_t) g_.n_expert * sizeof(StqFusedPlan);
+        b.stq_fused_plan = (StqFusedPlan*) alloc_bytes(fplan_b);
+        b.h_stq_fused_plan = (StqFusedPlan*) pin_bytes(fplan_b);
     }
 
     if (count_only) {
@@ -200,7 +226,21 @@ bool ErnieSession::make_prompt_bufs(PromptBufs& b, int R, std::string& err, uint
                 ok = false;
                 break;
             }
+            cudaEventRecord(b.stage[i].copied, copy_stream_);
             cudaEventRecord(b.stage[i].done, stream_);
+        }
+        if (ok && m_.has_stq_layers()) {
+            if (cudaStreamCreateWithFlags(&b.stq_dq_stream, cudaStreamNonBlocking) != cudaSuccess) ok = false;
+            for (int i = 0; ok && i < 2; ++i) {
+                if (cudaEventCreateWithFlags(&b.stq_dq_done[i], cudaEventDisableTiming) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&b.stq_dq_free[i], cudaEventDisableTiming) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&b.stq_h_done[i], cudaEventDisableTiming) != cudaSuccess) {
+                    ok = false;
+                    break;
+                }
+                cudaEventRecord(b.stq_dq_free[i], stream_);
+                cudaEventRecord(b.stq_h_done[i], stream_);
+            }
         }
         if (ok && (cudaEventCreateWithFlags(&b.ev_route, cudaEventDisableTiming) != cudaSuccess ||
                    cudaEventCreateWithFlags(&b.ev_ids, cudaEventDisableTiming) != cudaSuccess ||
@@ -252,7 +292,7 @@ int ErnieSession::share_peer_take(int moe_l, core::ExpertTier* tier, const std::
 }
 
 void ErnieSession::open_split_shares(int total) {
-    if (!split_ || same_dev_ || total < kMinSplitShareTokens) return;
+    if (m_.has_stq_layers() || !split_ || same_dev_ || total < kMinSplitShareTokens) return;
     const double macs = 3.0 * (double) g_.n_latent * (double) g_.n_ff_exp;
     const core::DeviceRates r[2] = {core::device_rates(m_.card_device(0)), core::device_rates(m_.card_device(1))};
     for (int c = 0; c < 2; ++c) {
@@ -324,9 +364,11 @@ bool ErnieSession::open_prompt_card(int total, std::string& err) {
     cudaStreamSynchronize(stream_);
     core::ExpertTier* tier = m_.shared_tier(card_).tier.get();
 
-    // Pre-load MMQ MXFP4 & Q8_0 modules before any async copy stream starts
-    if (loaded_mmq_.insert({kTypeMXFP4, 2 * g_.n_ff_exp}).second) prefill::mmq::load(kTypeMXFP4, 2 * g_.n_ff_exp);
-    if (loaded_mmq_.insert({kTypeMXFP4, g_.n_latent}).second) prefill::mmq::load(kTypeMXFP4, g_.n_latent);
+    // Pre-load MMQ MXFP4 (when used) & Q8_0 modules before any async copy stream starts
+    if (!m_.has_stq_layers()) {
+        if (loaded_mmq_.insert({kTypeMXFP4, 2 * g_.n_ff_exp}).second) prefill::mmq::load(kTypeMXFP4, 2 * g_.n_ff_exp);
+        if (loaded_mmq_.insert({kTypeMXFP4, g_.n_latent}).second) prefill::mmq::load(kTypeMXFP4, g_.n_latent);
+    }
     if (loaded_mmq_.insert({kTypeQ8_0, g_.n_ff_exp}).second) prefill::mmq::load(kTypeQ8_0, g_.n_ff_exp);
     if (loaded_mmq_.insert({kTypeQ8_0, g_.n_latent}).second) prefill::mmq::load(kTypeQ8_0, g_.n_latent);
     if (loaded_mmq_.insert({kTypeQ8_0, g_.n_embd}).second) prefill::mmq::load(kTypeQ8_0, g_.n_embd);
@@ -386,16 +428,17 @@ bool ErnieSession::open_prompt_card(int total, std::string& err) {
             uint64_t share;   ///< optional split PeerShare headroom beside the chunk
         };
         std::vector<Try> tries;
+        const bool use_ring = !m_.has_stq_layers() && !split_ && total >= kRingRows && want >= kRingRows;
         uint64_t want_need = 0;
-        if (!split_ && total >= kRingRows && want >= kRingRows) {
+        if (use_ring) {
             PromptBufs probe;
             std::string pe;
             make_prompt_bufs(probe, want, pe, &want_need);
         }
-        const int rcap =
-            (!split_ && total >= kRingRows && want >= kRingRows) ? ring_target_cap(want_need + kMmqHeadroom) : 0;
+        const int rcap = use_ring ? ring_target_cap(want_need + kMmqHeadroom) : 0;
         const uint64_t ring_need = rcap > 0 ? expert_ring_bytes(rcap) : 0;
-        const uint64_t share_room = (split_ && !same_dev_ && total >= kMinSplitShareTokens) ? kSplitShareRoom : 0;
+        const uint64_t share_room =
+            (!m_.has_stq_layers() && split_ && !same_dev_ && total >= kMinSplitShareTokens) ? kSplitShareRoom : 0;
         if (share_room > 0) {
             // Prefer full `want` with PeerShare, then full `want` without PeerShare before ever halving `want`.
             tries.push_back({want, 0, share_room});
@@ -465,7 +508,8 @@ bool ErnieSession::open_prompt_card(int total, std::string& err) {
 // The packed prefill expert ring beside the chunk's own buffers (long chunks only). Non-fatal: with no room for
 // it every layer's experts keep staging through stage_[2] as before.
 void ErnieSession::open_prompt_ring(int total, int R) {
-    if (split_ || ring_ || total < kRingRows || R < kRingRows || !m_.shared_tier(card_).tier) return;
+    if (m_.has_stq_layers() || split_ || ring_ || total < kRingRows || R < kRingRows || !m_.shared_tier(card_).tier)
+        return;
     const int cap = ring_target_cap();
     if (cap <= 0) return;
     if (!ring_open(cap, /*allow_shrink=*/true)) cudaGetLastError();

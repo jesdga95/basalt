@@ -1,7 +1,9 @@
 // src/models/ernie55/pack_test.cpp - unit test for ERNIE-5.5 context policy, cache layout, BF16 check, and pack/meta validation (CPU-only).
 #include "basalt/core/model_format.hpp"
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/models/ernie55/cache_layout.hpp"
+#include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "models/ernie55/context_policy.hpp"
 #include "models/ernie55/pack.hpp"
@@ -299,6 +301,68 @@ int main(int argc, char** argv) {
             Pack pk;
             std::string err;
             expect_err_has(open_pack(tf.path, pk, err), err, bd.needle, "mismatched kernel dim");
+        }
+    }
+
+    // 5. v8 per-expert STQ PAIR1 layout parsing (valid mixed rates + error cases)
+    {
+        Geometry g;
+        g.n_layers = 2;
+        g.n_dense = 1;
+        g.n_expert = 4;
+        // PAIR1 types: kStqPairTypeBase (192) + (n - 24)/2 -> 192 (n=24), 196 (n=32), 200 (n=40)
+        const std::string v8_ok =
+            "# experts v8\n"
+            "1 196 200 0 4096 196\n"
+            "e 1 0 196 200 196 4096\n"
+            "e 1 1 192 196 192 3072\n"
+            "e 1 2 196 200 196 4096\n"
+            "e 1 3 192 196 192 3072\n";
+        std::vector<ExpertLayer> out;
+        std::string err;
+        expect(parse_experts_layout(v8_ok, g, 14336, out, err), "valid v8 STQ PAIR1 layout parses");
+        expect(out[1].present && out[1].has_per_expert(), "v8 per-expert populated");
+        expect(out[1].gu_type_of(1) == 192 && out[1].d_type_of(1) == 196, "v8 expert 1 types");
+        expect(out[1].blob_offset(0) == 0 && out[1].blob_offset(1) == 4096 && out[1].blob_offset(2) == 7168 &&
+                   out[1].blob_offset(3) == 11264,
+               "v8 running offsets exact");
+        expect(out[1].total_bytes(4) == 14336, "v8 total bytes exact");
+        // Overflow section_bytes rejected
+        expect(!parse_experts_layout(v8_ok, g, 14335, out, err), "v8 section overflow rejected");
+        // Mixed MXFP4 + STQ rejected
+        const std::string v8_mix =
+            "# experts v8\n"
+            "1 196 200 0 4096 196\n"
+            "e 1 0 39 39 39 4096\n"
+            "e 1 1 192 196 192 3072\n"
+            "e 1 2 196 200 196 4096\n"
+            "e 1 3 192 196 192 3072\n";
+        expect(!parse_experts_layout(v8_mix, g, 20000, out, err), "v8 mixed MXFP4+STQ rejected");
+        // Mixed EXL3 mul1 + PAIR1 within expert or layer rejected
+        const std::string v8_mix_codebook =
+            "# experts v8\n"
+            "1 196 200 0 4096 196\n"
+            "e 1 0 131 131 131 4096\n"
+            "e 1 1 192 196 192 3072\n"
+            "e 1 2 196 200 196 4096\n"
+            "e 1 3 192 196 192 3072\n";
+        expect(!parse_experts_layout(v8_mix_codebook, g, 20000, out, err), "v8 mixed EXL3+PAIR1 layer rejected");
+        const std::string v8_mix_expert =
+            "# experts v8\n"
+            "1 196 200 0 4096 196\n"
+            "e 1 0 196 131 196 4096\n"
+            "e 1 1 192 196 192 3072\n"
+            "e 1 2 196 200 196 4096\n"
+            "e 1 3 192 196 192 3072\n";
+        expect(!parse_experts_layout(v8_mix_expert, g, 20000, out, err), "v8 mixed PAIR1+EXL3 expert rejected");
+        if constexpr (basalt::platform::kX86) {
+            // ERNIE-5.5 2048x2048 PAIR1 native_fmt layout check (x86-64 only; Arm64 has no NEON EXL3/PAIR1 kernels)
+            basalt::kernels::cpu::NativeFmt nf;
+            std::string nerr;
+            expect(basalt::kernels::cpu::native_fmt(200, 200, 2048, 2048, nf, nerr),
+                   "ERNIE 2048x2048 PAIR1 n=40 native_fmt succeeds");
+            // 3 matrices * (128x128 tiles) * 80 B/tile + 6 * 2048 * 2 B vectors = 3,932,160 + 24,576 = 3,956,736 B
+            expect(nf.bytes == 3956736u, "ERNIE 2048x2048 PAIR1 n=40 exact blob size");
         }
     }
 

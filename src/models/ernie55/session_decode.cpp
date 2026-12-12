@@ -199,9 +199,10 @@ model::Result ErnieSession::prefill_chunk(const model::PrefillRequest& r) {
     }
 
     const int total = r.total_tokens > 0 ? r.total_tokens : r.n_tokens;
-    const bool want_mmq = total > kMaxDecodeWindow && prefill::mmq::built() &&
-                          prefill::mmq::fits(kTypeMXFP4, 2 * g_.n_ff_exp) &&
-                          prefill::mmq::fits(kTypeMXFP4, g_.n_latent);
+    const bool want_mmq = total > kMaxDecodeWindow &&
+                          (m_.has_stq_layers() ||
+                           (prefill::mmq::built() && prefill::mmq::fits(kTypeMXFP4, 2 * g_.n_ff_exp) &&
+                            prefill::mmq::fits(kTypeMXFP4, g_.n_latent)));
     if (want_mmq && prompt_rows_ == 0) {
         if (!open_prompt(total, err)) {
             basalt::log::warn("basalt ernie55", "prompt MMQ staging unavailable (%s); falling back to decode path",
