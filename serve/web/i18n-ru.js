@@ -4,6 +4,8 @@ window.BASALT_LOCALES.ru = {
   strings: {
   "totals.pricingAndTotals": "Цены и итоги",
   "hero.decode": "Декод",
+  "hero.decodeRecent": "недавняя",
+  "hero.decodeRecentTitle": "Сумма скоростей активных запросов. Для каждого запроса берутся данные за последние 2 с, а если их недостаточно, средняя скорость с момента первого токена. В журнале сервера всегда используется это среднее.",
   "hero.decodeLastRequest": "последний запрос",
   "hero.allSlots": "все слоты",
   "hero.oneSlotBusy": "1 слот · занят",

@@ -85,7 +85,12 @@ const el = () => new Proxy(function () {}, {
   get: (t, k) => k === "classList" ? { toggle() {}, add() {}, remove() {} } : ["style", "dataset"].includes(k) ? {}
     : k === "querySelectorAll" ? () => [] : k === "querySelector" ? () => null : typeof k === "symbol" ? undefined : el(),
   set: () => true, apply: () => el() });
-const ctx = { document: { querySelector: () => el(), addEventListener() {}, createElement: () => el(), hidden: false },
+const hero = new Map();
+const querySelector = k => {
+  if (!hero.has(k)) hero.set(k, {style: {}, classList: {toggle() {}}, querySelector: () => null, addEventListener() {}});
+  return hero.get(k);
+};
+const ctx = { document: { querySelector: k => /^#(?:dec|pre)-/.test(k) ? querySelector(k) : el(), addEventListener() {}, createElement: () => el(), hidden: false },
   sessionStorage: { getItem: () => null, setItem() {} }, location: { hash: "", host: "" }, fetch: () => new Promise(() => {}),
   ResizeObserver: class { observe() {} }, matchMedia: () => ({ matches: false }), requestAnimationFrame() {}, setTimeout() {},
   clearTimeout() {}, performance: { now: () => 0 }, devicePixelRatio: 1, window: { addEventListener() {} }, console,
@@ -121,6 +126,17 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
     lone: mine([{ id: "a", slot: null }, { id: "b", slot: 1 }], { id: 0 }).map(r => r.id),
     reads: [{ id: "c", prompt_tokens: 25797, reused: 25761, prompt_ms: 31 }, { id: "d", prompt_tokens: 24950, reused: 0, prompt_ms: 2166 }],
   };
+  M = {};
+  const rates = {tok_s: [], prefill_tok_s_mean: []};
+  function decodeLabel(live, reqs, slots) {
+    drawHero(live, rates, reqs, {}, [], slots);
+    const label = $("#dec-k");
+    return [label.innerHTML, label.title, $("#dec-v").innerHTML];
+  }
+  out.decodeLive = decodeLabel({state: "generating", tok_s: 353}, [], 2);
+  out.decodeSingle = decodeLabel({state: "generating", tok_s: 0}, [], 1);
+  out.decodeLast = decodeLabel({state: "idle"}, [{decode_tok_s: 115}], 2);
+  out.decodeEmpty = decodeLabel({state: "idle"}, [], 1);
   out.headline = out.reads.find(realRead).id;
   out.best = bestRead({}, out.reads).id;
   out.serverBest = bestRead({ prefill: { id: "s", tok_s: 1 } }, out.reads).id;`, Object.assign(ctx, { input }));
@@ -157,6 +173,21 @@ class MissingFieldsHide(unittest.TestCase):
         self.assertIn("Traffic in", out["gpu"])
         for gone in ("SM clock", "Memory clock", "Host → GPU", "Experts held", "Throttling"):
             self.assertNotIn(gone, out["gpu"])
+
+    def test_decode_distinguishes_the_live_rate_from_the_last_request(self):
+        out = self.draw(self.slot, self.gpu)
+        label, tip, rate = out["decodeLive"]
+        self.assertIn("recent", label)
+        self.assertIn("all slots", label)
+        self.assertIn("2 s", tip)
+        self.assertIn("since the first token", tip)
+        self.assertIn("353.0", rate)
+        label, _, rate = out["decodeSingle"]
+        self.assertIn("recent", label)
+        self.assertNotIn("all slots", label)
+        self.assertIn("0.0", rate)
+        self.assertEqual(out["decodeLast"], ['Decode<span>last request</span>', '', '115.0<small>tok/s</small>'])
+        self.assertEqual(out["decodeEmpty"], ['Decode', '', '-'])
 
     def test_each_lights_up_when_its_field_arrives(self):
         slot = {**self.slot, "started": 1, "path": "/v1/messages", "prompt_ms": 310.0, "accept_pos": [0.9, 0.5],
