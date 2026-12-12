@@ -147,24 +147,14 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
 
 model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     ToCard hc(*this, head_);   // the logits and draws live with the head card
-    const cudaStream_t st = stream_;
     std::string e;
-    if (allow_mask && !device_mask(d_mask_, allow_mask, e)) return {model::Status::Error, e};
-    if (bias && !device_bias(d_resample_bias_, bias, e)) return {model::Status::Error, e};
     kernels::SamplerParams sp = sampling_;
-    sp.logit_bias = bias ? d_resample_bias_ : (bias_on_ ? d_bias_ : nullptr);
-    sp.allow_mask = allow_mask ? d_mask_ : nullptr;
-    sp.counter += (uint64_t) row;
     sp.n_drawn = 0;
     sp.drafts = nullptr;
     sp.q_ids = nullptr;
     sp.q_p = nullptr;
     sp.q_n = 0;
-    kernels::sample_tokens(logits_ + (size_t) row * g_.n_vocab, 1, g_.n_vocab, history_len_ > 0 ? d_hist_ + (size_t) row * history_len_ : nullptr,
-                           history_len_, sp, am_dev_, st);
-    if (cudaMemcpyAsync(h_next_, am_dev_, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-        cudaStreamSynchronize(st) != cudaSuccess)
-        return {model::Status::Error, "the masked draw failed"};
+    if (!draws_.redraw(head_rows(), row, sp, allow_mask, bias, false, am_dev_, h_next_, e)) return {model::Status::Error, e};
     token = *h_next_;
     return {};
 }
@@ -172,15 +162,13 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
 model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
     if (n <= 0 || row0 < 0 || row0 + n > kMaxWindow) return {model::Status::Error, "row_logprobs: rows out of range"};
     ToCard hc(*this, head_);   // the head rows stand with the head card
-    const cudaStream_t st = stream_;
     float* d_out = lp_buf_ + kernels::row_logprobs_scratch_floats(kMaxWindow, (int) g_.n_vocab);
     int32_t* d_picks = reinterpret_cast<int32_t*>(d_out + (size_t) kMaxWindow * kernels::kLogprobStride);
-    if (cudaMemcpyAsync(d_picks, picks, (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess)
-        return {model::Status::Error, "row_logprobs: the picks copy failed"};
-    kernels::row_logprobs(logits_ + (size_t) row0 * g_.n_vocab, n, (int) g_.n_vocab, d_picks, top, d_out, lp_buf_, st);
-    if (cudaMemcpyAsync(out, d_out, (size_t) n * kernels::kLogprobStride * sizeof(float), cudaMemcpyDeviceToHost,
-                        st) != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess)
-        return {model::Status::Error, "row_logprobs: the kernel failed"};
+    switch (draws_.logprobs(head_rows(), row0, n, picks, top, lp_buf_, d_out, d_picks, out)) {
+        case core::HeadDraws::Logprobs::picks: return {model::Status::Error, "row_logprobs: the picks copy failed"};
+        case core::HeadDraws::Logprobs::rows: return {model::Status::Error, "row_logprobs: the kernel failed"};
+        case core::HeadDraws::Logprobs::ok: break;
+    }
     return {};
 }
 
@@ -191,33 +179,6 @@ model::Result Session::copy_logits(int row, float* out) {
     if (basalt::core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
         return {model::Status::Error, "the head logits copy failed"};
     return {};
-}
-
-bool Session::device_bias(float*& dev, const float* host, std::string& err) {
-    ToCard hc(*this, head_);   // the bias rides the head card's stream into its draw
-    const size_t bytes = (size_t) g_.n_vocab * sizeof(float);
-    if (dev == nullptr) {
-        void* v = nullptr;
-        if (cudaMalloc(&v, bytes) != cudaSuccess) { err = "out of device memory for a logit bias"; return false; }
-        allocs_.push_back(v);
-        dev = (float*) v;
-    }
-    // on the sampling stream, so the draw that reads it is ordered after the upload
-    if (cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess) { err = "the logit bias upload failed"; return false; }
-    return true;
-}
-
-bool Session::device_mask(uint32_t*& dev, const uint32_t* host, std::string& err) {
-    ToCard hc(*this, head_);   // the mask rides the head card's stream into its draw
-    const size_t bytes = (((size_t) g_.n_vocab + 31u) / 32u) * sizeof(uint32_t);
-    if (dev == nullptr) {
-        void* v = nullptr;
-        if (cudaMalloc(&v, bytes) != cudaSuccess) { err = "out of device memory for a grammar mask"; return false; }
-        allocs_.push_back(v);
-        dev = (uint32_t*) v;
-    }
-    if (cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess) { err = "the grammar mask upload failed"; return false; }
-    return true;
 }
 
 // How the next pick is drawn: the shared sampler when the request samples, biases or penalizes, else the argmax.
@@ -236,10 +197,10 @@ bool Session::prepare_draw(const model::DecodeRequest& r, std::string& err) {
     sampling_.q_ids = nullptr;
     sampling_.q_p = nullptr;
     sampling_.q_n = 0;
-    sampling_.logit_bias = bias_on_ ? d_bias_ : nullptr;
+    sampling_.logit_bias = draws_.bias();
     const int src_len = r.history != nullptr && r.history_len > 0 ? r.history_len : 0;
     history_len_ = std::min(src_len, kHistoryCap);
-    draw_kernel_ = !sampling_.greedy || bias_on_ || history_len_ > 0;
+    draw_kernel_ = !sampling_.greedy || draws_.bias_on() || history_len_ > 0;
     ToCard hc(*this, head_);   // the sampler, its wide workspace and the penalties stand with the head card
     const bool narrow = kernels::sampler_list_len(sampling_.top_k, g_.n_vocab) <= kernels::kSamplerNarrowMax;
     if (!sampling_.greedy && !narrow && !kernels::sampler_wide_reserve(g_.n_vocab, stream_)) {

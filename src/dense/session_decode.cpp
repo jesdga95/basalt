@@ -357,22 +357,10 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
 
 Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     if (row < 0 || row >= kWindow) return fail("resample_row: row out of range");
-    const int orig_row = row;
-    row = output_row_[row];
     std::string e;
-    if (allow_mask && !device_mask(d_mask_, allow_mask, e)) return fail(e);
-    if (bias && !device_bias(d_resample_bias_, bias, e)) return fail(e);
     kernels::SamplerParams sp = sampling_;
-    sp.logit_bias = bias ? d_resample_bias_ : (bias_on_ ? d_bias_ : nullptr);
-    sp.allow_mask = allow_mask ? d_mask_ : nullptr;
-    sp.counter += (uint64_t) orig_row;
     sp.n_drawn = 0;   // the row is drawn again under the mask, whatever its draft was
-    kernels::sample_tokens(st_.logits + (size_t) row * g_.n_vocab, 1, g_.n_vocab,
-                           history_len_ > 0 ? d_hist_ + (size_t) row * history_len_ : nullptr, history_len_, sp,
-                           st_.picks, st_.stream);
-    if (cudaMemcpyAsync(h_picks_, st_.picks, sizeof(int32_t), cudaMemcpyDeviceToHost, st_.stream) != cudaSuccess ||
-        cudaStreamSynchronize(st_.stream) != cudaSuccess)
-        return fail("the masked draw failed");
+    if (!draws_.redraw(head_rows(), row, sp, allow_mask, bias, false, st_.picks, h_picks_, e)) return fail(e);
     token = h_picks_[0];
     return {};
 }
@@ -383,20 +371,11 @@ Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, flo
     if (!lp_buffers(e)) return fail(e);
     float* d_out = lp_buf_ + kernels::row_logprobs_scratch_floats(kWindow, g_.n_vocab);
     int32_t* d_picks = reinterpret_cast<int32_t*>(d_out + (size_t) kWindow * kernels::kLogprobStride);
-    if (cudaMemcpyAsync(d_picks, picks, (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice, st_.stream) != cudaSuccess)
-        return fail("row_logprobs: the picks copy failed");
-    bool contiguous = true;
-    for (int i = 1; i < n; ++i) contiguous = contiguous && output_row_[row0 + i] == output_row_[row0] + i;
-    if (contiguous) {
-        kernels::row_logprobs(st_.logits + (size_t) output_row_[row0] * g_.n_vocab, n, g_.n_vocab, d_picks, top, d_out, lp_buf_, st_.stream);
-    } else {
-        for (int i = 0; i < n; ++i)
-            kernels::row_logprobs(st_.logits + (size_t) output_row_[row0 + i] * g_.n_vocab, 1, g_.n_vocab,
-                                  d_picks + i, top, d_out + (size_t) i * kernels::kLogprobStride, lp_buf_, st_.stream);
+    switch (draws_.logprobs(head_rows(), row0, n, picks, top, lp_buf_, d_out, d_picks, out)) {
+        case core::HeadDraws::Logprobs::picks: return fail("row_logprobs: the picks copy failed");
+        case core::HeadDraws::Logprobs::rows: return fail("row_logprobs: the kernel failed");
+        case core::HeadDraws::Logprobs::ok: break;
     }
-    if (cudaMemcpyAsync(out, d_out, (size_t) n * kernels::kLogprobStride * sizeof(float), cudaMemcpyDeviceToHost,
-                        st_.stream) != cudaSuccess || cudaStreamSynchronize(st_.stream) != cudaSuccess)
-        return fail("row_logprobs: the kernel failed");
     return {};
 }
 
@@ -546,31 +525,6 @@ Result Session::settle(int64_t pos, bool defer) {
     return {};
 }
 
-bool Session::device_bias(float*& dev, const float* host, std::string& err) {
-    const size_t bytes = (size_t) g_.n_vocab * sizeof(float);
-    if (dev == nullptr) {
-        void* v = nullptr;
-        if (cudaMalloc(&v, bytes) != cudaSuccess) { err = "out of device memory for a logit bias"; return false; }
-        owned_.emplace_back(v);
-        dev = (float*) v;
-    }
-    // on the sampling stream itself: a plain cudaMemcpy does not order against it, so a draw could read the previous bias
-    if (cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, st_.stream) != cudaSuccess) { err = "the logit bias upload failed"; return false; }
-    return true;
-}
-
-bool Session::device_mask(uint32_t*& dev, const uint32_t* host, std::string& err) {
-    const size_t bytes = (((size_t) g_.n_vocab + 31u) / 32u) * sizeof(uint32_t);
-    if (dev == nullptr) {
-        void* v = nullptr;
-        if (cudaMalloc(&v, bytes) != cudaSuccess) { err = "out of device memory for a grammar mask"; return false; }
-        owned_.emplace_back(v);
-        dev = (uint32_t*) v;
-    }
-    if (cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, st_.stream) != cudaSuccess) { err = "the grammar mask upload failed"; return false; }
-    return true;
-}
-
 bool Session::lp_buffers(std::string& err) {
     if (lp_buf_) return true;
     const size_t f = kernels::row_logprobs_scratch_floats(kWindow, g_.n_vocab) + (size_t) kWindow * (kernels::kLogprobStride + 1);
@@ -588,7 +542,7 @@ bool Session::prepare_draw(const model::DecodeRequest& r, std::string& err) {
     sampling_ = kernels::SamplerParams{};
     sampling_.greedy = true;
     if (r.sampling != nullptr) sampling_ = *r.sampling;
-    sampling_.logit_bias = bias_on_ ? d_bias_ : nullptr;
+    sampling_.logit_bias = draws_.bias();
     history_len_ = r.history != nullptr ? r.history_len : 0;
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     const bool narrow = kernels::sampler_list_len(sampling_.top_k, g_.n_vocab) <= kernels::kSamplerNarrowMax;

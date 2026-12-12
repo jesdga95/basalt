@@ -1,17 +1,25 @@
 // src/program/serve/session_write.cpp - the session server's writes of a conversation: its capture, the streamed write
 // and the one beside the slots' windows, parking, the slots' copies and the checkpoints.
+#include "card_kv.hpp"
 #include "session_runtime.hpp"
+
+#include <cstdint>
+#include <vector>
 
 namespace basalt::program::serve {
 
 std::vector<SessionRuntime::CardFacts> SessionRuntime::card_facts() {
     std::vector<CardFacts> out;
-    for (const basalt::model::ModelSession::CardExperts& c : sessions_[0]->experts_by_card())
-        out.push_back({c.device, c.slots, 0.0, c.bytes, out.empty() ? -1 : 0});
-    // every session's KV is on the main card; a second card holds experts only
-    int64_t kv = 0;
-    for (const auto& s : sessions_) kv = kv < 0 || s->kv_bytes() < 0 ? -1 : kv + s->kv_bytes();
-    if (!out.empty()) out[0].kv_bytes = kv;
+    std::vector<int> devices;
+    for (const basalt::model::ModelSession::CardExperts& c : sessions_[0]->experts_by_card()) {
+        out.push_back({c.device, c.slots, 0.0, c.bytes, 0});
+        devices.push_back(c.device);
+    }
+    // every KV byte a card holds: its sessions' pages and a KV floor's that none maps
+    std::vector<std::vector<basalt::model::ModelSession::CardKv>> mapped;
+    for (const auto& s : sessions_) mapped.push_back(s->kv_by_card());
+    const std::vector<int64_t> kv = card_kv_bytes(devices, mapped, sessions_[0]->kv_unmapped_by_card());
+    for (size_t i = 0; i < out.size(); ++i) out[i].kv_bytes = kv[i];
     return out;
 }
 

@@ -28,6 +28,9 @@ const wall = r => r.wallclock_s ?? Date.now() / 1000 - r.started_at;
 const set = (el, html) => { if (el._h !== html) { el.innerHTML = html; el._h = html; } };
 const headers = () => apiKey() ? { Authorization: `Bearer ${apiKey()}` } : {};
 const phone = () => matchMedia("(max-width: 760px)").matches;
+// several models loaded (the state stream then carries each one's run): each row names its model
+const several = () => { const M = typeof BTBar !== "undefined" && BTBar ? BTBar.snapshot() : null; return !!(M && M.live && M.live.models); };
+let many = false;                      // the list as last drawn names each row's model
 
 /* token counts under either API's names */
 function counts(r) {
@@ -59,6 +62,7 @@ function shown() {
 }
 
 function drawList() {
+  many = several();
   $("#n-all").textContent = records.length || "";
   $("#n-active").textContent = records.filter(live).length || "";
   $("#n-error").textContent = records.filter(r => r.state === "error").length || "";
@@ -71,7 +75,7 @@ function drawList() {
     const c = counts(r), right = r.state === "completed" ? esc(sec(wall(r))) : `<span class="state" data-s="${esc(r.state)}">${r.state === "error" ? esc(BTI18N.t('monitor.index.errorStatus', { status: r.http_status ?? "" })) : esc(BTI18N.stateLabel(r.state))}</span>`;
     return `<button type="button" class="mon-row" role="option" data-id="${r.id}" aria-selected="${r.id === selected}">
       <span class="ep">${esc(r.path)}</span><span class="r">${right}</span>
-      <span class="meta">${[clock(r.started_at), r.state === "error" ? `HTTP ${r.http_status ?? "–"}` : c.rate ? `${Math.round(c.rate)} tok/s` : ""].filter(Boolean).join(" · ")}</span></button>`;
+      <span class="meta">${[clock(r.started_at), many ? esc(r.model) : "", r.state === "error" ? `HTTP ${r.http_status ?? "–"}` : c.rate ? `${Math.round(c.rate)} tok/s` : ""].filter(Boolean).join(" · ")}</span></button>`;
   }).join(""));
 }
 
@@ -339,5 +343,7 @@ function stop() {
   clearTimeout(timer);
 }
 function unlocked() { refresh(); }
-return { start, stop, unlocked };
+// a state from the stream: the list redraws when the model names come or go
+function state() { if (several() !== many) drawList(); }
+return { start, stop, unlocked, state };
 })();

@@ -186,7 +186,7 @@ bool ErnieSession::hold_kv_floor(std::string& err) {
         ToCard here{*this, c};
         if (bytes_at(floor) == 0) continue;
         if (!core::hold_kv_floor(m_.kv_hold(c), m_.flags().kv_floor, {1, m_.context(), bytes_at}, UINT64_MAX,
-                                 std::string("ernie55") + (nc_ > 1 ? " card " + std::to_string(c) : ""), err))
+                                 nc_ > 1 ? "CUDA" + std::to_string(m_.card_device(c)) : std::string(), err))
             return false;
     }
     return true;
@@ -359,79 +359,44 @@ int64_t ErnieSession::trim_kv(int64_t keep) {
 }
 
 // Every card of a split keeps its tier's counts of its own part of the layers: the totals answer for the run.
-ErnieSession::ExpertCounts ErnieSession::expert_counts() const {
-    ExpertCounts n;
-    for (int c = 0; c < nc_; ++c) {
-        const auto& t = m_.shared_tier(c).tier;
-        if (!t) continue;
-        n.hits += t->hits();
-        n.lookups += t->lookups();
-        n.offloaded += t->offloaded();
-        n.files += t->file_lookups();
-    }
-    return n;
-}
+ErnieSession::ExpertCounts ErnieSession::expert_counts() const { return core::tier_counts(tiers()); }
 
-std::vector<ErnieSession::CardExperts> ErnieSession::experts_by_card() const {
-    std::vector<CardExperts> out;
-    for (int c = 0; c < nc_; ++c) {
-        const auto& t = m_.shared_tier(c).tier;
-        if (!t) continue;
-        for (const auto& s : t->slots_by_card()) out.push_back({s.device, s.slots, s.bytes});
+std::vector<ErnieSession::CardExperts> ErnieSession::experts_by_card() const { return core::tier_cards(tiers()); }
+
+// each layer's KV on the card that runs it: the HCA caches and compressor state whole, the DSA caches as backed
+std::vector<ErnieSession::CardKv> ErnieSession::kv_by_card() const {
+    std::vector<CardKv> out;
+    for (int c = 0; c < nc_; ++c) out.push_back({m_.card_device(c), 0});
+    for (int l = 0; l < g_.n_layers; ++l) {
+        uint64_t& n = out[(size_t) std::min(m_.card_of(l), nc_ - 1)].bytes;
+        if (!g_.is_dsa(l)) {
+            const auto& s = hca_[(size_t) l];
+            n += s.win_bytes + s.comp_bytes + 2 * s.state_bytes;
+            continue;
+        }
+        const auto& s = dsa_[(size_t) l];
+        if (s.kv_ea) n += s.kv_ea->backed();
+        if (s.idx_ea) n += s.idx_ea->backed();
     }
     return out;
 }
 
-int64_t ErnieSession::kv_bytes() const {
-    int64_t tot = kv_bytes_;
-    for (int l = 0; l < g_.n_layers; ++l) {
-        if (!g_.is_dsa(l)) continue;
-        const auto& s = dsa_[(size_t) l];
-        if (s.kv_ea) tot += (int64_t) s.kv_ea->backed();
-        if (s.idx_ea) tot += (int64_t) s.idx_ea->backed();
-    }
-    return tot;
+std::vector<ErnieSession::CardKv> ErnieSession::kv_unmapped_by_card() const {
+    std::vector<CardKv> out;
+    for (int c = 0; c < m_.cards(); ++c)
+        if (const uint64_t held = m_.kv_hold(c).reservoir.free_bytes(); held > 0) out.push_back({m_.card_device(c), held});
+    return out;
 }
 
 // The two cards' tiers cover the MoE layers in one contiguous range each, so their maps join in order.
 bool ErnieSession::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
-    bool any = false;
-    std::vector<uint8_t> pair_home;
-    std::vector<uint32_t> lookups;
-    for (int c = 0; c < nc_; ++c) {
-        const auto& t = m_.shared_tier(c).tier;
-        if (!t) continue;
-        std::vector<uint8_t> c_home;
-        std::vector<uint32_t> c_look;
-        t->expert_pairs(c_home, c_look);
-        pair_home.insert(pair_home.end(), c_home.begin(), c_home.end());
-        lookups.insert(lookups.end(), c_look.begin(), c_look.end());
-        any = true;
-    }
-    total = (int64_t) pair_home.size();
-    core::expert_map_build(pair_home, lookups, homes, routed);   // one map over the tiers' pairs in layer order
-    return any;
+    return core::tier_map(tiers(), total, homes, routed);
 }
 
 std::string ErnieSession::info_words() const {
     const std::string kv = m_.cache_fp8() ? "kv=fp8" : "kv=fp16";
-    int64_t slots = 0, primary = 0, ram_mib = 0;
-    program::ExpertSpill spill{};
-    bool any = false;
-    for (int c = 0; c < nc_; ++c) {
-        const auto& t = m_.shared_tier(c).tier;
-        if (!t) continue;
-        slots += (int64_t) t->gpu_slots();
-        primary += (int64_t) t->slots();
-        ram_mib += t->ram_bytes() >> 20;
-        spill.experts += t->spill().experts;
-        spill.total += t->spill().total;
-        spill.bytes += t->spill().bytes;
-        any = true;
-    }
-    return any ? "expert_slots=" + std::to_string(slots) + " expert_slots_primary=" + std::to_string(primary) +
-                     " ram_experts_mib=" + std::to_string(ram_mib) + " " + kv + " " + program::spill_words(spill)
-               : kv + " " + program::spill_words({});
+    const std::string words = core::tier_info_words(tiers(), kv);
+    return words.empty() ? kv + " " + program::spill_words({}) : words;
 }
 
 model::Result ErnieSession::set_low_memory(bool low, int64_t& expert_slots) {

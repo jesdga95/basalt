@@ -3,8 +3,8 @@
 
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
-#include "basalt/model/rope_flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 
@@ -21,51 +21,51 @@ constexpr int kTopK = 10;                // the routed experts per token
 constexpr float kRoutePriorBare = 0.5f;  // --route-prior alone: on the log probability
 }  // namespace
 
-bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& code) {
-    if (model::parse_rope_flag(a, args, o.rope)) {}
-    else if (model::parse_route_flag(a, args, o.route, code)) {}
-    else if (a == "--prompt-cache-every") o.prompt_cache_every = std::max(0LL, std::atoll(args.next("--prompt-cache-every")));
-    else if (a == "--dump-residual") o.dump_residual = args.next("--dump-residual");
-    else if (a == "--dump-mixed") o.dump_mixed = args.next("--dump-mixed");
-    else if (a == "--dump-routing") o.dump_routing = args.next("--dump-routing");
-    else if (a == "--ple-io") o.ple_io = args.next("--ple-io");
-    else if (a == "--ple-row-cache") o.ple_row_cache = std::atoll(args.next("--ple-row-cache"));
-    else if (a == "--ple-inflight") o.ple_inflight = std::atoi(args.next("--ple-inflight"));
-    else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(args.next("--ple-delay-us"));
-    else if (a == "--kv") o.kv = args.next("--kv");
-    else if (a == "--kv-resident") o.kv_resident = std::atoll(args.next("--kv-resident"));
-    else if (a == "--no-capture") o.no_capture = true;
-    else if (a == "--no-pool") o.no_pool = true;
-    else if (a == "--diag-main-card-bits") basalt::core::diagnostics().main_card_bits = true;
-    else if (a == "--diag-fixed-experts") o.diag_fixed_experts = true;
-    else if (a == "--stage-timing") o.stage_timing = true;
-    else if (a == "--graph-only") { o.graph_only = true; o.generates = false; }
-    else if (a == "--gpu-only-full") o.gpu_only_full = true;
-    else if (a == "--prefill") {
-        const std::string v = args.next("--prefill");
+bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs& args, Options& o, int& code) {
+    using model::Flag;
+    basalt::core::Diag& diag = basalt::core::diagnostics();
+    const std::string text = value.text != nullptr ? value.text : "";
+    switch (row.id) {
+    case Flag::prompt_cache_every: o.prompt_cache_every = value.number; break;
+    case Flag::dump_residual: o.dump_residual = text; break;
+    case Flag::dump_mixed: o.dump_mixed = text; break;
+    case Flag::dump_routing: o.dump_routing = text; break;
+    case Flag::ple_row_cache: o.ple_row_cache = value.number; break;
+    case Flag::ple_inflight: o.ple_inflight = (int) value.number; break;
+    case Flag::ple_delay_us: o.ple_delay_us = value.real; break;
+    case Flag::no_capture: o.no_capture = true; break;
+    case Flag::no_pool: o.no_pool = true; break;
+    case Flag::diag_main_card_bits: diag.main_card_bits = true; break;
+    case Flag::diag_fixed_experts: o.diag_fixed_experts = true; break;
+    case Flag::stage_timing: o.stage_timing = true; break;
+    case Flag::graph_only: o.graph_only = true; o.generates = false; break;
+    case Flag::gpu_only_full: o.gpu_only_full = true; break;
+    case Flag::prefill: {
+        const std::string v = args.next(row.name);
         o.prefill_given = true;
         o.prefill_auto = v == "auto" || v.rfind("auto:", 0) == 0;
+        model::FlagValue n;   // auto:N or N: an integer
+        if (v != "auto" && !model::read_number(row.name, v.c_str() + (o.prefill_auto ? 5 : 0), model::FlagKind::I64, n, code)) return true;
         // auto:N (N = 16384, 32768, or 65536) lets auto take chunks above 8192
-        const long long want_max = v.rfind("auto:", 0) == 0 ? std::atoll(v.c_str() + 5) : 8192;
+        const long long want_max = v.rfind("auto:", 0) == 0 ? n.number : 8192;
         o.prefill_auto_fit = v == "auto";
         o.prefill_auto_max = o.prefill_auto_fit || want_max >= 65536 ? 65536
                              : want_max >= 32768                     ? 32768
                              : want_max >= 16384                     ? 16384
                                                                      : 8192;
-        o.prefill_chunk = o.prefill_auto ? o.prefill_auto_max : std::atoll(v.c_str());
+        o.prefill_chunk = o.prefill_auto ? o.prefill_auto_max : n.number;
+        break;
     }
-    else if (a == "--vram-elastic") o.vram_elastic = true;
-    else if (a == "--vram-segment-mib") o.vram_segment_mib = std::atoll(args.next("--vram-segment-mib"));
-    else if (a == "--prefill-until") o.prefill_until = std::atoll(args.next("--prefill-until"));
-    else if (a == "--dump-final-r") o.dump_final_r = args.next("--dump-final-r");
-    else if (a == "--spec") { o.spec = std::atoi(args.next("--spec")); o.spec_given = true; }
-    else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
-    else if (a == "--spec-corrupt") o.spec_corrupt = std::atoi(args.next("--spec-corrupt"));
-    else if (a == "--mtp-window") o.mtp_window = std::atoll(args.next("--mtp-window"));
-    else if (a == "--adapt-every") { o.adapt_every = std::atoi(args.next("--adapt-every")); o.adapt_every_given = true; }
-    else if (a == "--adapt-decay") { o.adapt_decay = (float) std::atof(args.next("--adapt-decay")); o.adapt_decay_set = true; }
-    else if (a == "--prefill-cpu-share") o.prefill_cpu_share = std::atof(args.next("--prefill-cpu-share"));
-    else if (a == "--relaxed-drafting") {   // the value is optional: a number in (0, 1] when one follows
+    case Flag::vram_elastic: o.vram_elastic = true; break;
+    case Flag::vram_segment_mib: o.vram_segment_mib = value.number; break;
+    case Flag::prefill_until: o.prefill_until = value.number; break;
+    case Flag::dump_final_r: o.dump_final_r = text; break;
+    case Flag::spec_corrupt: o.spec_corrupt = (int) value.number; break;
+    case Flag::mtp_window: o.mtp_window = value.number; break;
+    case Flag::adapt_every: o.adapt_every = (int) value.number; o.adapt_every_given = true; break;
+    case Flag::adapt_decay: o.adapt_decay = (float) value.real; o.adapt_decay_set = true; break;
+    case Flag::prefill_cpu_share: o.prefill_cpu_share = value.real; break;
+    case Flag::relaxed_drafting:   // the value is optional: a number in (0, 1] when one follows
         o.relaxed_drafting = kRelaxedDraftingDefault;
         if (args.peek() != nullptr) {
             char* e = nullptr;
@@ -76,27 +76,15 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
                 o.relaxed_drafting = v;
             }
         }
-    }
-    else if (a == "--short-read") o.short_read = std::max(0LL, std::atoll(args.next("--short-read")));
-    else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
-    else if (a == "--drafter") {
-        o.drafter = args.next("--drafter");
-        if (o.drafter != "mtp" && o.drafter != "dflash2" && o.drafter != "dmtp") {
-            basalt::log::error("basalt", "--drafter: mtp, dflash2 or dmtp"); { code = 2; return true; }
-        }
-    }
-    else if (a == "--dmtp-weights") {
-        o.dmtp_weights = args.next("--dmtp-weights");
-        if (o.dmtp_weights != "bf16" && o.dmtp_weights != "nvfp4") {
-            basalt::log::error("basalt", "--dmtp-weights: bf16 or nvfp4");
-            { code = 2; return true; }
-        }
-    }
-    else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(args.next("--mtp-max-t")));
-    else if (a == "--control-vector") o.cvec_files.push_back({args.next("--control-vector"), 1.0f});
-    else if (a == "--control-vector-scaled") {
+        break;
+    case Flag::short_read: o.short_read = value.number; break;
+    case Flag::drafter: o.drafter = text; break;
+    case Flag::dmtp_weights: o.dmtp_weights = text; break;
+    case Flag::mtp_max_t: o.mtp_max_t = (int) value.number; break;
+    case Flag::control_vector: o.cvec_files.push_back({text, 1.0f}); break;
+    case Flag::control_vector_scaled: {
         // FILE:SCALE, comma-separated; the LAST colon splits
-        std::stringstream list(args.next("--control-vector-scaled"));
+        std::stringstream list(args.next(row.name));
         std::string item;
         while (std::getline(list, item, ',')) {
             const size_t colon = item.rfind(':');
@@ -108,45 +96,48 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
             }
             o.cvec_files.push_back({item.substr(0, colon), sc});
         }
+        break;
     }
-    else if (a == "--control-vector-layer-range") {
-        o.cvec_first = std::atoi(args.next("--control-vector-layer-range"));
-        o.cvec_last = std::atoi(args.next("--control-vector-layer-range"));
+    case Flag::control_vector_layer_range: {
+        model::FlagValue first, last;
+        if (!model::read_number(row.name, args.next(row.name), model::FlagKind::Int, first, code)) return true;
+        if (!model::read_number(row.name, args.next(row.name), model::FlagKind::Int, last, code)) return true;
+        o.cvec_first = (int) first.number;
+        o.cvec_last = (int) last.number;
+        break;
     }
-    else if (a == "--cvec-mode") {
-        const std::string m = args.next("--cvec-mode");
-        if (m == "project") o.cvec_mode = 0;
-        else if (m == "add") o.cvec_mode = 1;
-        else { basalt::log::error("basalt", "--cvec-mode: add or project, got '%s'", m.c_str()); { code = 2; return true; } }
-    }
-    else if (a == "--cvec-dir") {
-        const std::string d = args.next("--cvec-dir");
+    case Flag::cvec_mode: o.cvec_mode = text == "project" ? 0 : 1; break;   // add
+    case Flag::cvec_dir: {
+        const std::string d = args.next(row.name);
         if (d == "per-layer") o.cvec_single = -1;
-        else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
+        else if (d.rfind("single:", 0) == 0) {
+            model::FlagValue layer;
+            if (!model::read_number(row.name, d.c_str() + 7, model::FlagKind::Int, layer, code)) return true;
+            o.cvec_single = (int) layer.number;
+        }
         else { basalt::log::error("basalt", "--cvec-dir: per-layer or single:L, got '%s'", d.c_str()); { code = 2; return true; } }
+        break;
     }
-    else if (a == "--adapt-swaps") { o.adapt_swaps = std::atoi(args.next("--adapt-swaps")); o.adapt_swaps_given = true; }
-    else if (a == "--peer-exclusive") { o.peer_exclusive = true; o.peer_exclusive_given = true; }
-    else if (a == "--peer-adapt-swaps") o.peer_adapt_swaps = std::atoi(args.next("--peer-adapt-swaps"));
-    else if (a == "--expert-profile-save") o.expert_profile_save = args.next("--expert-profile-save");
-    else if (a == "--expert-profile-save-every")
-        o.expert_profile_save_min = std::atof(args.next("--expert-profile-save-every"));
-    else if (a == "--gpu-stages") o.gpu_stages = true;
-    else if (a == "--mmap-experts") o.mmap_experts = true;
-    else if (a == "--shared-expert-arena") o.shared_expert_arena = args.next("--shared-expert-arena");
-    else if (a == "--resident-cpu-experts") o.resident_cpu_experts = o.resident_cpu_explicit = true;
-    else if (a == "--resident-experts") {
+    case Flag::adapt_swaps: o.adapt_swaps = (int) value.number; o.adapt_swaps_given = true; break;
+    case Flag::peer_exclusive: o.peer_exclusive = true; o.peer_exclusive_given = true; break;
+    case Flag::peer_adapt_swaps: o.peer_adapt_swaps = (int) value.number; break;
+    case Flag::expert_profile_save: o.expert_profile_save = text; break;
+    case Flag::expert_profile_save_every: o.expert_profile_save_min = value.real; break;
+    case Flag::gpu_stages: o.gpu_stages = true; break;
+    case Flag::mmap_experts: o.mmap_experts = true; break;
+    case Flag::shared_expert_arena: o.shared_expert_arena = text; break;
+    case Flag::resident_cpu_experts: o.resident_cpu_experts = o.resident_cpu_explicit = true; break;
+    case Flag::resident_experts:
         o.mmap_experts = o.resident_cpu_experts = o.resident_pin = o.resident_soft = true;
         o.resident_headroom = 0;
-    }
-    else if (a == "--stats") o.stats = true;
-    else if (a == "--profile") basalt::core::diagnostics().profile = true;
-    else if (a == "--wait-stats") basalt::core::diagnostics().wait_stats = true;
-    else if (a == "--force-zero-doorbell") basalt::core::diagnostics().zero_doorbell = true;
-    else if (a == "--decode-timing") basalt::core::diagnostics().decode_timing = true;
-    else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
-    else if (a == "--exp") {
-        const std::string list = args.next("--exp");   // NAME=VALUE[,NAME=VALUE...]
+        break;
+    case Flag::stats: o.stats = true; break;
+    case Flag::profile: diag.profile = true; break;
+    case Flag::wait_stats: diag.wait_stats = true; break;
+    case Flag::force_zero_doorbell: diag.zero_doorbell = true; break;
+    case Flag::decode_timing: diag.decode_timing = true; break;
+    case Flag::exp: {
+        const std::string list = args.next(row.name);   // NAME=VALUE[,NAME=VALUE...]
         for (size_t at = 0; at < list.size();) {
             size_t end = list.find(',', at);
             if (end == std::string::npos) end = list.size();
@@ -154,19 +145,17 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
             at = end + 1;
             const size_t eq = kv.find('=');
             if (eq == std::string::npos || eq == 0) { basalt::log::error("basalt generate", "--exp needs NAME=VALUE"); { code = 2; return true; } }
-            if (kv.substr(0, eq) == "dmtp_case") basalt::core::diagnostics().exp_case = kv.substr(eq + 1);   // a path, not a number
-            else basalt::core::diagnostics().exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
+            if (kv.substr(0, eq) == "dmtp_case") diag.exp_case = kv.substr(eq + 1);   // a path, not a number
+            else diag.exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
         }
+        break;
     }
-    else return false;
+    default: return false;
+    }
     return true;
 }
 
 std::optional<int> finish_flags(Options& o) {
-    if (o.kv_floor != 0) {
-        basalt::log::error("basalt qwen4exp", "--kv-pool full|N|off: not yet supported on Qwen4 (only --kv-pool on)");
-        return 2;
-    }
     if (o.diag_gpu_check) {
         basalt::log::error("basalt generate", "--diag-gpu-check does not run in Qwen3.8-Flash-Next's serving engine; tools/gpu_identity.py compares its greedy tokens");
         return 2;

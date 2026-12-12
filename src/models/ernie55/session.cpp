@@ -41,7 +41,6 @@ bool ErnieSession::init(std::string& err) {
     hca_.resize((size_t) g_.n_layers);
     dsa_.resize((size_t) g_.n_layers);
     win_cap_ = std::max(g_.window, kHcaWinCap);
-    kv_bytes_ = 0;
     const int maxT = kAttRows;
     h_emb_.resize((size_t) maxT * g_.n_embd);
     h_pos_.resize(maxT);
@@ -116,7 +115,6 @@ bool ErnieSession::init_card(int card, std::string& err) {
             cudaMemsetAsync(s.comp_cache, 0, s.comp_bytes, stream_);
             cudaMemsetAsync(s.state_kv, 0, s.state_bytes, stream_);
             cudaMemsetAsync(s.state_score, 0, s.state_bytes, stream_);
-            kv_bytes_ += (int64_t) (s.win_bytes + s.comp_bytes + 2 * s.state_bytes);
         } else {
             auto& s = dsa_[(size_t) l];
             s.kv_bytes = (size_t) ctx * dsa_row;

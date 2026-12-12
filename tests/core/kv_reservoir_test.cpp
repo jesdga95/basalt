@@ -1,6 +1,7 @@
 // core::KvReservoir with a counting page source (CPU only): the floor is created at hold and kept, take and give move pages
 // between the free list and the users, growth above the floor creates pages that give releases again, the floor never
-// shrinks, a reservoir holding nothing is inactive; and the --kv-pool value parse (kv_floor.hpp).
+// shrinks, a reservoir holding nothing is inactive, one opened before its floor counts the pages already out toward it;
+// and the --kv-pool value parse (kv_floor.hpp).
 #include "basalt/core/kv_floor.hpp"
 #include "basalt/core/kv_reservoir.hpp"
 
@@ -88,6 +89,48 @@ int main() {
         check(!r.hold(5 * G, G, f.source(), err) && !err.empty(), "a floor past the card is refused");
         check(!r.active() && f.alive == 0, "nothing stays held after a refusal");
     }
+    {   // opened before the floor: pages are created and released on demand, and the reservoir is the page source
+        Fake f;
+        KvReservoir r;
+        check(r.open(G, f.source()) && r.active() && r.granule() == G && r.floor_pages() == 0, "an opened reservoir is active without a floor");
+        check(!r.open(G, f.source()), "a reservoir opens once");
+        std::vector<unsigned long long> got;
+        for (int i = 0; i < 3; ++i) got.push_back(r.take());
+        check(f.created == 3 && r.owned_pages() == 3 && r.free_pages() == 0 && r.owned_bytes() == 3 * G, "without a floor a take creates");
+        r.give(got.back());
+        got.pop_back();
+        check(f.released == 1 && r.owned_pages() == 2 && r.free_pages() == 0, "without a floor a give releases");
+        // the floor then counts the pages out: only what it lacks is created
+        check(!r.hold(5 * G, 2 * G, f.source(), err), "the floor's granule is the open one");
+        check(r.hold(5 * G, G, f.source(), err), "hold after open");
+        check(f.created == 6 && r.owned_pages() == 5 && r.free_pages() == 3 && r.floor_pages() == 5 && r.free_bytes() == 3 * G,
+              "the pages already out count toward the floor");
+        for (const unsigned long long h : got) r.give(h);
+        check(f.released == 1 && r.free_pages() == 5 && f.alive == 5, "they stay held once given back");
+    }
+    {   // more pages out than the floor: nothing is created, and the gives release down to it
+        Fake f;
+        KvReservoir r;
+        r.open(G, f.source());
+        std::vector<unsigned long long> got;
+        for (int i = 0; i < 8; ++i) got.push_back(r.take());
+        check(r.hold(5 * G, G, f.source(), err) && f.created == 8 && r.free_pages() == 0 && r.floor_pages() == 5, "a floor below the pages out creates none");
+        for (const unsigned long long h : got) r.give(h);
+        check(f.released == 3 && f.alive == 5 && r.free_pages() == 5, "the gives release down to the floor");
+    }
+    {   // a floor the card cannot give after open: the pages out stay their users', no floor is held
+        Fake f;
+        f.limit = 4;
+        KvReservoir r;
+        r.open(G, f.source());
+        const unsigned long long a = r.take(), b = r.take();
+        check(!r.hold(6 * G, G, f.source(), err) && !err.empty(), "a floor past the card is refused after open too");
+        check(r.active() && r.floor_pages() == 0 && r.owned_pages() == 2 && r.free_pages() == 0 && f.alive == 2, "the refusal keeps only the pages out");
+        check(r.hold(4 * G, G, f.source(), err) && r.free_pages() == 2, "a floor that fits is held after it");
+        r.give(a);
+        r.give(b);
+        check(f.alive == 4 && r.free_pages() == 4, "and keeps its pages");
+    }
     {   // the destructor releases the free pages
         Fake f;
         {
@@ -99,18 +142,18 @@ int main() {
     }
     {   // the flag value
         int64_t v = 7;
-        bool off = false;
         std::string e;
         using namespace basalt::core;
-        check(parse_kv_floor("on", v, off, e) && v == 0 && !off, "on");
-        check(parse_kv_floor("full", v, off, e) && v == kKvFloorFull && !off, "full");
-        check(parse_kv_floor("off", v, off, e) && v == kKvFloorFull && off, "off is full, said so");
-        check(parse_kv_floor("300000", v, off, e) && v == 300000, "a plain count");
-        check(parse_kv_floor("300k", v, off, e) && v == 300000, "k is x1000");
-        check(parse_kv_floor("1M", v, off, e) && v == 1000000, "M is x1000000");
-        check(!parse_kv_floor("0", v, off, e) && !parse_kv_floor("", v, off, e) && !parse_kv_floor("-5", v, off, e) &&
-                  !parse_kv_floor("12x", v, off, e) && !parse_kv_floor("k", v, off, e) && !parse_kv_floor("fulll", v, off, e),
+        check(parse_kv_floor("on", v, e) && v == 0, "on");
+        check(parse_kv_floor("full", v, e) && v == kKvFloorFull, "full");
+        check(parse_kv_floor("300000", v, e) && v == 300000, "a plain count");
+        check(parse_kv_floor("300k", v, e) && v == 300000, "k is x1000");
+        check(parse_kv_floor("1M", v, e) && v == 1000000, "M is x1000000");
+        check(!parse_kv_floor("0", v, e) && !parse_kv_floor("", v, e) && !parse_kv_floor("-5", v, e) &&
+                  !parse_kv_floor("12x", v, e) && !parse_kv_floor("k", v, e) && !parse_kv_floor("fulll", v, e) &&
+                  !parse_kv_floor("off", v, e),
               "anything else is refused");
+        check(e == "on, full or a count of tokens (300000, 300k, 1M: k is x1000, M is x1000000)", "the refusal names the values");
     }
     if (fails == 0) std::printf("kv_reservoir_test: ok\n");
     return fails == 0 ? 0 : 1;
