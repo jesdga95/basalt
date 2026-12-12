@@ -282,6 +282,7 @@ private:
     basalt::core::PoolMultiFn win_pool_fn{};
     void* win_pool_user{};
     std::vector<basalt::core::SessionState> rviews{};
+    std::vector<basalt::core::SessionState> tp_rviews{};
     std::vector<std::vector<basalt::core::SessionState>> sviews{};   ///< a layer split's later stages' views of a slot's state, per stage and slot
     basalt::core::SessionState* rsp{};
     // A layer split's mid-prompt checkpoints: when the last stage reports a chunk, the earlier ones already read
@@ -389,6 +390,7 @@ private:
     bool vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e);
     basalt::model::Result slot_embeddings(int b, const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid);
     int64_t vis_attached_tokens = 0;
+    void* vis_tp_buf = nullptr;   // TP=2 dynamic vision: on-demand cudaMalloc arena on CUDA0, freed on vis_detach()
     std::vector<std::pair<int32_t, int32_t>> vram_evicted{};   // (residency index, slot) the shrinks took
     // the stage sides' counterpart of vram_evicted, one per stage (stages[k - 1]); sized in init_verify (kv_side() guards it)
     std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_evicted{};
@@ -552,6 +554,9 @@ private:
     bool xq_drain();
     void save_profile(const char* why);
     void make_view(basalt::core::SessionState& v, int b, size_t stage = 0);
+    basalt::core::SessionState& tp_slot_state(int b);
+    void make_tp_view(basalt::core::SessionState& v, int b);
+    bool tp_regions(int b, std::vector<basalt::core::DeviceRegion>& out, std::string& e);
     int32_t loan_plan(const PfPart& p, int64_t live, int64_t& chunk);
     void relend();
     bool home_given_up(int64_t live, std::string& e);
@@ -596,6 +601,10 @@ private:
     /// Slot b's drafter ring set, on its first use (its admission, else a read or a window): room for it out of the expert
     /// cache's budget first, at the bytes the allocation takes on the device.
     bool df_rings(int b, std::string& e);
+    /// The stream on the block drafter's device (the last stage's verifier stream in a layer split, else CUDA0's).
+    cudaStream_t df_stream() const { return (last_st != nullptr ? last_st->ver : ver).stream(); }
+    /// Land any open pipelined stage-1 work and wait for commits on all verifier chains.
+    bool wait_all_commits(std::string& e);
     /// The batch windows' bucketed graphs captured at the start (Verifier::batch_graph_bucket: 1..32, step 8 to 64,
     /// step 16 past 64), while the VRAM left stays above the reserve.
     bool batch_graphs_warm = false;
@@ -653,6 +662,7 @@ private:
     bool solo_enter(int b, int64_t pos);
     void solo_leave(std::string& e);
     basalt::core::SessionState* solo_bound_ = nullptr;
+    basalt::core::SessionState* tp_solo_bound_ = nullptr;
     int solo_b_ = -1;
     std::atomic<bool> read_others_{false};   ///< the prompt read now is a slot's while other slots decode: its windows are batch windows
     bool solo_off_ = false;
@@ -675,6 +685,8 @@ private:
     int solo_n_ = 0, solo_chain_ = 0, solo_kept_ = 1;
     bool solo_early_ = false;   // the block drafter committed the window's rows from its taps (Dflash2Drafter::commit_after)
     std::string solo_early_err_;
+    bool batch_early_ = false;  // same early commit on a 1-slot batch window (layer split or TP=2)
+    std::string batch_early_err_;
     bool solo_own_ = false;
     basalt::kernels::SamplerParams solo_sp_{};
     int64_t solo_drawn_pos_ = -1;

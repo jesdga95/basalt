@@ -1958,7 +1958,7 @@ def main():
                          "tensors' bytes and every other section is copied byte for byte")
     ap.add_argument("--dense-i8-scale", choices=("fp32", "fp16"), default="fp32",
                     help="with --dense-i8: the scales' type (default fp32); the codes are rounded against the stored scale")
-    ap.add_argument("--ple-q", choices=("iq4_nl", "q8_0"),
+    ap.add_argument("--ple-q", choices=("iq4_nl", "q8_0", "bf16"),
                     help="the PLE n-gram table's rows: iq4_nl (90 B/row, what the engine calls the model's own format "
                          "and 24 GiB smaller) or q8_0 (170 B/row, the default; the FP8 source is re-rounded either way); "
                          "with --splice PACK, --checkpoint DIR and --out: PACK with its table rounded again from DIR")

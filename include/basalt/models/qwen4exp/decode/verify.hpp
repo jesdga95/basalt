@@ -26,6 +26,7 @@
 #include <cstdio>
 
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/phase_sampler.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
@@ -45,7 +46,7 @@
 #include <vector>
 
 namespace basalt::kernels::cpu { class ExpertPool; }
-namespace basalt::kernels { struct DmMixLayer; }
+namespace basalt::kernels { struct DmMixLayer; struct TpSync; }
 
 namespace basalt::core {
 class LoadPlan;
@@ -229,9 +230,7 @@ public:
     /// A slot's QSA K/V is streamed from RAM (batch windows resolve it before they attend).
     bool batch_streamed() const { return batch_stream_; }
     /// The batch window's and its commit's graphs for R rows captured now (a start's warm-up), as its first window would.
-    bool capture_batch_rows(int R, std::string& err) {
-        return refresh_ar(err) && capture_batch(R, err) && capture_commit_batch(R, err);
-    }
+    bool capture_batch_rows(int R, std::string& err);
     /// The stream its windows and commits run on.
     cudaStream_t stream() const { return cs_; }
 
@@ -313,6 +312,26 @@ public:
     /// The next stage: `run` and `commit` continue into it (its pool calls get `next_user`); sampling settings
     /// and `final_R` are the last stage's.
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
+    /// 2-GPU Tensor Parallelism: configure Rank 0 (paired with Rank 1's Verifier) or Rank 1 before init().
+    void set_tp_rank0(Verifier* peer, const basalt::kernels::TpSync* sync, int r0, int r1, bool moe_tp = false) {
+        tp_peer_ = peer;
+        tp_sync_ = sync;
+        tp_rank_ = 0;
+        tp_r0_ = r0;
+        tp_r1_ = r1;
+        tp_moe_tp_ = moe_tp;
+    }
+    void set_tp_rank1(const basalt::kernels::TpSync* sync, const void* head_w, float* head_logits, int r0, int r1, bool moe_tp = false) {
+        tp_sync_ = sync;
+        tp_rank_ = 1;
+        tp_head_w_ = head_w;
+        tp_head_logits_ = head_logits;
+        tp_r0_ = r0;
+        tp_r1_ = r1;
+        tp_moe_tp_ = moe_tp;
+    }
+    void set_tp_peer_logits(float* peer_logits) { tp_peer_logits_ = peer_logits; }
+    float* head_logits_ptr() const { return head_logits_; }
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
     /// The 8-bit copies of every layer's hyper-connection matrices (and the head's) on the current device, from the
@@ -340,6 +359,7 @@ public:
 
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.  `parts`: 1 launches
     /// the commit graph, 2 advances `ss.ple_prev` (3: both, in that order).
+    bool commit_self(int n_keep, std::string& err, int parts);
     bool commit(int n_keep, std::string& err, int parts = 3);
     /// The commit with its graph launched later: `ss.ple_prev` advances now, the graph at commit_flush (the drafter's
     /// launch hook, so the draft's kernels go first), or before anything that needs it (a window, wait_commit, a commit)
@@ -420,11 +440,13 @@ public:
             slot_rope_off_[(size_t) slot] = offset;
         }
         if (next_) next_->set_slot_rope_offset(slot, offset);
+        if (tp_peer_) tp_peer_->set_slot_rope_offset(slot, offset);
     }
     /// The solo windows' offset into the same table (the bound slot's): their rows rotate by table rows `offset + cell`.
     void set_solo_rope_offset(int32_t offset) {
         solo_rope_off_ = offset;
         if (next_) next_->set_solo_rope_offset(offset);
+        if (tp_peer_) tp_peer_->set_solo_rope_offset(offset);
     }
     void set_slot_sampling(int slot, const basalt::kernels::SamplerParams& sp) {
         if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
@@ -473,18 +495,21 @@ public:
     /// The block drafter's taps: once the attention read of layer l + 1 has completed layer l (one of `layers`, slot k),
     /// the mean of each window row's streams goes to taps + r * ld + k * n_embd.  Set before the windows are captured.
     /// The last layer of `layers` (the model's last) reads the final norm's mix instead (the head's read).
-    void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers) {
+    /// `host_dest`: `taps` is pinned host memory (an earlier stage of a layer split relaying its taps to the drafter's GPU).
+    void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers, bool host_dest = false) {
+        const OnDevice on(device_);
         df_taps_ = taps;
         df_ld_ = ld;
         df_layers_ = std::move(layers);
+        df_taps_host_ = host_dest;
         if (df_taps_ev_ == nullptr) (void) cudaEventCreateWithFlags(&df_taps_ev_, cudaEventDisableTiming);
     }
-    /// A solo window's graph records this once its layers (so its taps) are done (a one-card chain of one stage, its
-    /// windows without the device-planned MoE tail), else null: the block drafter's commit of the window's rows may
-    /// start there, beside the window's head.
-    cudaEvent_t df_taps_event() const { return lb_ == 0 && next_ == nullptr && !tail_on() ? df_taps_ev_ : nullptr; }
-    /// `f` runs on the calling thread of the next solo `run`, right after its graph is launched (once), when that graph
-    /// records the taps event: a window that leaves the zero-doorbell graph drops it, and nothing ran early.
+    /// The window's graph on the last stage records this once its layers (so its taps) are done (without the
+    /// device-planned MoE tail), else null: the block drafter's commit of the window's rows may start there, beside
+    /// the window's head.
+    cudaEvent_t df_taps_event() const { return next_ == nullptr && !tail_on() ? df_taps_ev_ : nullptr; }
+    /// `f` runs on the calling thread of the next solo `run` or batch window, right after its graph is launched (once),
+    /// when that graph records the taps event: a window that leaves the zero-doorbell graph drops it, and nothing ran early.
     void set_taps_hook(std::function<void()> f) { taps_hook_ = std::move(f); }
     /// The DMTP drafter's taps: the same rows for its target layers, in place of the dflash2 drafter's.
     void set_dmtp_taps(float* taps, int64_t ld, std::vector<int> layers) { set_dflash2_taps(taps, ld, std::move(layers)); }
@@ -553,6 +578,8 @@ private:
     /// a sampled request (64 at most), 1 for a greedy pick; 0 (every row exact) for a request whose sampling reads more
     /// than that list: a longer list, a logit bias, non-neutral penalties.
     int head_keep() const;
+    /// Batch-window analogue of head_keep() for TP=2 distributed LM head push/finish (0 = full logits).
+    int batch_head_keep(int S) const;
     /// The list length for the next launched window (stream-ordered, written only when it changes).
     void set_head_keep(int keep);
     /// After a two-stage window: the head again over its columns, every row exact (the plain kernel's bits).
@@ -576,6 +603,7 @@ private:
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
     int64_t df_ld_ = 0;
     std::vector<int> df_layers_;
+    bool df_taps_host_ = false;
     cudaEvent_t wait_ev_ = nullptr;
     cudaEvent_t ev_opt_ = nullptr;         ///< recorded behind an optimistic commit
     bool pdl_rec_ = false;   // record_window may use programmatic dependent launch
@@ -776,6 +804,8 @@ private:
     bool landed_glue_ = true;             // every device-planned layer captured so far ran dec_moe_glue
     cudaEvent_t commit_done_ = nullptr;   // recorded after an async commit (set_commit_async); see wait_commit
     bool commit_pending_ = false;
+    bool commit_slots_pending_ = false;
+    bool wait_commit_slots_self(std::string& err);
     int commit_deferred_ = 0;   ///< commit_defer's kept rows, its graph not launched yet
     bool go_recorded_ = false;  ///< ev_commit_go_ already marks the window the deferred commit follows
     bool early_ = false;        ///< commit_early launched the last window's commit graph
@@ -928,6 +958,15 @@ private:
     float *ple_key_ = nullptr, *ple_val_ = nullptr;   // the PLE key / value projections: T * HC * N, T * N
     void* ple_q8_ = nullptr;     // a native PLE key's q8_1 rows: native_q8_1_bytes(N, T)
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
+    // 2-GPU Tensor Parallelism state
+    Verifier* tp_peer_ = nullptr;
+    const basalt::kernels::TpSync* tp_sync_ = nullptr;
+    int tp_rank_ = -1;
+    const void* tp_head_w_ = nullptr;
+    float* tp_head_logits_ = nullptr;
+    float* tp_peer_logits_ = nullptr;
+    int tp_r0_ = 0, tp_r1_ = 0;
+    bool tp_moe_tp_ = false;
 };
 
 static_assert(Verifier::batch_graph_bucket(1, 256) == 1 && Verifier::batch_graph_bucket(32, 256) == 32);

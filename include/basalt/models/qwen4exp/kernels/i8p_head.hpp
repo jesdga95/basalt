@@ -24,6 +24,9 @@ bool i8p_supported(int n_in);
 void i8p_pack(void* plane, int n_in, int64_t n, void* stream);
 /// Every row exact: y[t * n_out + r] = row r . column t of the activations w8a8_quantize rounded for `x_key`.
 void i8p_head(const void* planes, int n_in, int n_out, const void* x_key, int ncols, float* y, void* stream);
+/// Exact head over the first `n_rows` rows of an `n_out`-row plane (`y[t * ld_y + r]`).
+void i8p_head_slice(const void* planes, int n_in, int n_out, int n_rows, const void* x_key, int ncols, float* y,
+                    int ld_y, void* stream);
 /// The rows ids[0, n_rows) of the head (a negative id reads row 0): y[t * n_rows + i] = row ids[i] . column t, the
 /// same bits, at most 8 columns.
 void i8p_head_rows(const void* planes, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_key, int ncols,

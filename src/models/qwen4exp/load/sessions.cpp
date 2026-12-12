@@ -7,6 +7,9 @@
 #include "context.hpp"
 #include "split_budget.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -43,8 +46,9 @@ int64_t elastic_kv_floor(Context& context) {
     auto& g = *context.g;
     const bool split_same = *context.split_same;
     const int64_t kv_base = o.batch > 0 ? basalt::core::kElasticKvBaseBatch : basalt::core::kElasticKvBase;
-    // (a dense model has no expert cache to give the unbacked cells' VRAM to: its K/V is backed whole)
-    return o.serve && !split_same && !g.dense() && o.kv_resident == 0 && !o.vram_elastic &&
+    // (a dense model or TP=2 has no elastic KV tail: its K/V is backed whole)
+    const bool tp_on = context.tp != nullptr && context.tp->active;
+    return o.serve && !split_same && !tp_on && !g.dense() && o.kv_resident == 0 && !o.vram_elastic &&
            o.max_context > kv_base ? kv_base : 0;
 }
 
@@ -244,6 +248,7 @@ int sessions(Context& context) {
     // streaming (its pools are a fixed set of VRAM pages) nor with --vram-elastic (that resizes the same tail).
     // With slots a session's base is smaller: the slots' sessions are many, and an idle or short one would hold its
     // whole base out of the expert cache.
+    const bool tp_on = context.tp != nullptr && context.tp->active;
     const int64_t kv_floor = elastic_kv_floor(context);
     basalt::core::qsa_set_kv_elastic(kv_floor);
     struct KvElasticGuard {
@@ -290,6 +295,28 @@ int sessions(Context& context) {
                          (unsigned long long) ple_table.rows(), o.model.c_str());
         }
     }
+    if (tp_on) {
+        auto& tp = *context.tp;
+        const basalt::core::OnDevice on1(tp.dev);
+        const uint64_t tp_sbytes = basalt::core::session_bytes(g, o.max_context, K, 0, -1);
+        if (cudaMalloc(&tp.sbuf, tp_sbytes) != cudaSuccess ||
+            basalt::core::session_init(g, o.max_context, K, tp.sbuf, tp.ss, 0, -1) == 0) {
+            basalt::log::error("basalt generate", "TP=2 rank 1: session state allocation failed");
+            return 1;
+        }
+        tp.ss.ple.hist = tp.ss.ple_hist;
+        basalt::core::session_zero(tp.ss, g, nullptr, tp.stream);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            basalt::log::error("basalt generate", "TP=2 rank 1: zeroing session state failed");
+            return 1;
+        }
+        if (tp.wt.find("blk.1.ple_key.weight") != nullptr && !tp.ss.ple.ready()) {
+            basalt::log::error("basalt generate", "TP=2 rank 1: PLE run is not ready");
+            return 1;
+        }
+        basalt::log::info("basalt generate", "TP=2: sharded session state %.2f GiB/GPU (%lld tokens)",
+                          (double) tp_sbytes / 1073741824.0, (long long) o.max_context);
+    }
     for (size_t i = 0; i < stages.size(); ++i) {
         GpuStage& st = *stages[i];
         const basalt::core::OnDevice on(st.dev);
@@ -300,8 +327,9 @@ int sessions(Context& context) {
             basalt::log::error("basalt generate", "layer split, CUDA%d: the session state failed", st.dev);
             return 1;
         }
-        basalt::core::LoadProgress::kv(basalt::core::LoadProgress::cuda(st.dev),
-                                       basalt::core::session_bytes(g, o.max_context, K, st.lb, st.le), o.max_context);
+        if (o.batch <= 0 || !o.serve || split_same)
+            basalt::core::LoadProgress::kv(basalt::core::LoadProgress::cuda(st.dev),
+                                           basalt::core::session_bytes(g, o.max_context, K, st.lb, st.le), o.max_context);
         const bool last = i + 1 == stages.size();
         const basalt::core::WeightRef* wo_s = st.wt.find("output.weight");
         if (wo_s == nullptr ||
@@ -343,7 +371,7 @@ int sessions(Context& context) {
     if (o.batch > 0) {
         bslot_ss.resize(1 + stages.size());
         slot_cap.assign((size_t) o.batch, o.max_context);
-        slot0_is_solo = stages.empty();   // one GPU: the solo session's state is slot 0's
+        slot0_is_solo = true;   // slot 0 on every stage is that stage's solo session (no duplicate KV state)
         const basalt::core::WeightRef* wo0 = wt.find("output.weight");
         const int64_t n_vocab0 = wo0 != nullptr ? wo0->ne1 : 0;
         const bool slot_windows = cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
@@ -434,11 +462,11 @@ int sessions(Context& context) {
             uint64_t total = 0;
             for (int b = 0; b < fit; ++b) {
                 // a slot past the first keeps only the state a sequence has (the scratch a window runs on is the verifier's)
-                const uint64_t bytes = k == 0 && b == 0 && slot0_is_solo
+                const uint64_t bytes = b == 0 && slot0_is_solo
                                            ? basalt::core::session_bytes(g, slot_cap[(size_t) b], K, lo, hi)
                                            : basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], lo, hi);
-                if (k == 0 && b == 0 && slot0_is_solo) {
-                    bslot_ss[0].push_back(SlotSession(&ss, SlotDelete{false}));
+                if (b == 0 && slot0_is_solo) {
+                    bslot_ss[k].push_back(SlotSession(k == 0 ? &ss : &stages[k - 1]->ss, SlotDelete{false}));
                     basalt::log::info("basalt generate", "slots: slot 0 on CUDA%d is the solo session (%.2f GiB)", dev,
                                  (double) bytes / 1073741824.0);
                     continue;
@@ -543,6 +571,30 @@ int sessions(Context& context) {
                                  "the expert cache would otherwise hold", o.batch, (double) per_slot / 1073741824.0,
                          (long long) slot_cap[0], (double) (per_slot * (uint64_t) o.batch) / 1073741824.0,
                          (double) kept / 1073741824.0);
+            if (tp_on) {
+                auto& tp = *context.tp;
+                const basalt::core::OnDevice on1(tp.dev);
+                tp.bslot_ss.clear();
+                for (int b = 0; b < o.batch; ++b) {
+                    if (b == 0 && slot0_is_solo) {
+                        tp.bslot_ss.push_back(SlotSession(&tp.ss, SlotDelete{false}));
+                        continue;
+                    }
+                    const uint64_t sb = basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], 0, -1);
+                    SlotSession u(new basalt::core::SessionState(), SlotDelete{true, tp.dev, nullptr});
+                    void* buf = nullptr;
+                    if (cudaMalloc(&buf, sb) != cudaSuccess ||
+                        basalt::core::slot_state_init(g, slot_cap[(size_t) b], K, buf, *u, tp.ss, 0, -1) == 0) {
+                        if (buf != nullptr) cudaFree(buf);
+                        basalt::log::error("basalt generate", "TP=2 rank 1: slot %d session allocation failed", b);
+                        return 1;
+                    }
+                    u.get_deleter().buf = buf;
+                    basalt::core::slot_state_zero(*u, g, nullptr);
+                    tp.bslot_ss.push_back(std::move(u));
+                }
+                cudaDeviceSynchronize();
+            }
         }
     }
 
@@ -592,13 +644,20 @@ int sessions(Context& context) {
             }
         }
     }
-    // the block drafter (the pack's dflash2 section) in place of the MTP: one ring set per slot
+    // the block drafter (the pack's dflash2 section) in place of the MTP: one ring set per slot;
+    // with a layer split it sits on the last stage beside the output head (no second head copy)
     basalt::core::Dflash2Drafter dflash2;
-    if (!o.dflash2.empty() && o.spec >= 2 &&
-        !dflash2.load(srcs.dflash2, srcs.mtp_draft_vocab, model_file.meta(), g, std::max(o.batch, 1),
-                      basalt::models::qwen4exp::window_rows(o), err)) {
-        basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
-        return 1;
+    if (!o.dflash2.empty() && o.spec >= 2) {
+        const basalt::core::OnDevice on_df(last_st ? last_st->dev : -1);
+        const basalt::core::ModelGeometry& df_g = tp_on ? context.tp->g_full : g;
+        const int df_tp_dev = (tp_on && basalt::core::exp_flag("tp_dflash2", 1.0) != 0.0) ? context.tp->dev : -1;
+        if (!dflash2.load(srcs.dflash2, srcs.mtp_draft_vocab, model_file.meta(), df_g, std::max(o.batch, 1),
+                          basalt::models::qwen4exp::window_rows(o), err, df_tp_dev)) {
+            basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
+            return 1;
+        }
+        if (last_st != nullptr)
+            basalt::log::info("basalt generate", "layer split: DFlash 2 drafter on CUDA%d beside the head", last_st->dev);
     }
     const bool df_on = dflash2.on();
     // the DMTP drafter (the pack's dmtp section): the MTP's T1 plus a block for T2..T7; one ring set per slot
@@ -663,6 +722,54 @@ int sessions(Context& context) {
                      native_head.i8p() != nullptr ? "int8 rows (bit planes)" : basalt::ggml_type_name((uint32_t) native_head.type()),
                      (unsigned long long) native_head.weight_bytes(),
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - head_t0).count());
+        if (tp_on) {
+            auto& tp = *context.tp;
+            const basalt::core::Json* rec = model_file.meta().get("head_i8");
+            const basalt::core::FileRange hr = model_file.range("head_i8");
+            if (native_head.i8p() == nullptr || rec == nullptr || hr.empty() || rec->get("scales_offset") == nullptr) {
+                basalt::log::error("basalt generate", "TP=2 requires an int8 LM head (head_i8)");
+                return 1;
+            }
+            // Split vocab on a 128-row boundary (default 54/46 so Rank 1's P2P logit push overlaps Rank 0's tail):
+            // Rank 0 keeps full head_i8 (for DFlash 2) and computes [0, r0), Rank 1 loads [r0, n_vocab).
+            const int pct = std::clamp((int) basalt::core::exp_flag("tp_head_pct", 50.0), 30, 70);
+            tp.head_r0 = (int) ((((n_vocab * pct) / 100) / 128) * 128);
+            tp.head_r1 = (int) n_vocab - tp.head_r0;
+            const uint64_t slice_bytes = basalt::kernels::w8a8_plane_bytes(tp.head_r1, (int) g.n_embd);
+            const int max_t = std::max(basalt::kernels::verify_window_rows(o.batch, o.spec), 64);
+            const basalt::core::OnDevice on1(tp.dev);
+            if (cudaMalloc(&tp.head_w, slice_bytes) != cudaSuccess ||
+                cudaMalloc((void**) &tp.head_logits, (size_t) max_t * (size_t) tp.head_r1 * sizeof(float)) != cudaSuccess) {
+                basalt::log::error("basalt generate", "TP=2 rank 1: no room for head_i8 slice (%.1f MiB)",
+                                   (double) slice_bytes / 1048576.0);
+                return 1;
+            }
+            const int file = context.reads->file(hr.path);
+            const uint64_t codes_bytes = (uint64_t) tp.head_r1 * (uint64_t) g.n_embd;
+            basalt::core::LoadItem c;
+            c.file = file;
+            c.off = hr.offset + (uint64_t) tp.head_r0 * (uint64_t) g.n_embd;
+            c.bytes = codes_bytes;
+            c.dev = tp.head_w;
+            c.device = tp.dev;
+            context.reads->add(c);
+            basalt::core::LoadItem sc = c;
+            sc.off = hr.offset + rec->get("scales_offset")->u64() + (uint64_t) tp.head_r0 * 4;
+            sc.bytes = (uint64_t) tp.head_r1 * 4;
+            sc.dev = static_cast<uint8_t*>(tp.head_w) + ((codes_bytes + 15) & ~15ull);
+            context.reads->add(sc);
+            context.after->push_back([&tp, n_embd = (int) g.n_embd](std::string& e) {
+                const basalt::core::OnDevice on(tp.dev);
+                basalt::kernels::i8p_pack(tp.head_w, n_embd, tp.head_r1, nullptr);
+                if (cudaDeviceSynchronize() != cudaSuccess) {
+                    e = "TP=2 rank 1: the int8 head's bit planes failed";
+                    return false;
+                }
+                return true;
+            });
+            basalt::log::info("basalt generate", "TP=2 LM head split: rank 0 [0, %d), rank 1 [%d, %lld) (%.1f MiB on CUDA%d)",
+                              tp.head_r0, tp.head_r0, (long long) n_vocab, (double) slice_bytes / 1048576.0, tp.dev);
+        }
     }
     std::vector<float> logits((size_t) n_vocab);
     float* d_logits = nullptr;

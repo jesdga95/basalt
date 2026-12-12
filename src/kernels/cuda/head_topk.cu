@@ -13,6 +13,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <climits>
 #include <cstdint>
 
@@ -593,10 +594,13 @@ template <int TileColumns, int kBlockK>
 void launch_mma(const uint16_t* x, Map map, int columns, const uint8_t* codes, const float* scales, const int32_t* ids,
                 int rows, uint64_t* partial, int producers, cudaStream_t s) {
     constexpr int smem = (int) sizeof(Storage<TileColumns, kBlockK>);
-    static bool attr = false;
-    if (!attr) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const int d = (dev >= 0 && dev < 64) ? dev : 0;
+    static std::atomic<bool> attr[64]{};
+    if (!attr[d].load(std::memory_order_relaxed)) {
         cudaFuncSetAttribute(topk_mma_kernel<TileColumns, kBlockK>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-        attr = true;
+        attr[d].store(true, std::memory_order_relaxed);
     }
     const dim3 grid((unsigned) producers, (unsigned) ((columns + TileColumns - 1) / TileColumns));
     topk_mma_kernel<TileColumns, kBlockK><<<grid, Schedule<TileColumns, kBlockK>::kThreads, smem, s>>>(

@@ -51,6 +51,23 @@ __global__ void combine(const float* __restrict__ parts, const float* __restrict
     if (shared) sum += shared[col];
     output[col] = sum;
 }
+__global__ void combine_partial(const float* __restrict__ parts, const float* __restrict__ weights,
+                                const int32_t* __restrict__ ids, const int32_t* __restrict__ res,
+                                const float* __restrict__ shared, float* __restrict__ output,
+                                int64_t n_embd, int k) {
+    const int64_t tk = blockIdx.y;
+    parts += tk * k * n_embd; weights += tk * k; ids += tk * k;
+    if (shared) shared += tk * n_embd; output += tk * n_embd;
+    const int64_t col = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (col >= n_embd) return;
+    float sum = 0.0f;
+    for (int expert = 0; expert < k; ++expert) {
+        const int32_t eid = ids[expert];
+        if (res[eid] >= 0) sum += parts[int64_t(expert) * n_embd + col] * weights[expert];
+    }
+    if (shared) sum += shared[col];
+    output[col] = sum;
+}
 bool valid_span(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
     return p && address % alignof(float) == 0 && bytes <= UINTPTR_MAX - address;
@@ -78,11 +95,17 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
-                              int64_t n_embd, int64_t k, int n_tok, void* stream) {
+                              int64_t n_embd, int64_t k, int n_tok, void* stream,
+                              const int32_t* ids, const int32_t* res) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
         throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..15 experts, tokens");
-    launch_pdl(combine, dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), dim3(256), 0,
-               static_cast<cudaStream_t>(stream), parts, weights, shared, output, n_embd, int(k));
+    if (ids != nullptr && res != nullptr) {
+        combine_partial<<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+            parts, weights, ids, res, shared, output, n_embd, int(k));
+    } else {
+        launch_pdl(combine, dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), dim3(256), 0,
+                   static_cast<cudaStream_t>(stream), parts, weights, shared, output, n_embd, int(k));
+    }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

@@ -116,6 +116,7 @@ void Verifier::order_after_commit(bool solo) {
 // The commit on its own stream: the epoch's counters, the indexer and PLE commits, then the GDN items from `kCommitBlocks`
 // blocks that claim them one at a time (the next window's finisher claims what is left).
 bool Verifier::capture_commit(std::string& err) {
+    const OnDevice on_device(device_);
     cudaGraphExec_t& exec_c = commit_exec_[lazy_on() ? 1 : 0];
     bool& stale_c = stale_commit_[lazy_on() ? 1 : 0];
     if (exec_c != nullptr && !stale_c) return true;
@@ -213,34 +214,46 @@ void Verifier::stage_commit(int n_keep) {
 }
 
 bool Verifier::commit_defer(int n_keep, std::string& err) {
-    if (!commit_flush(err) || !commit(n_keep, err, 2)) return false;
+    if (!commit_flush(err) || !commit_self(n_keep, err, 2)) return false;
     commit_deferred_ = n_keep;
     // the commit follows the window, not the drafts queued behind it on cs_: its graph runs beside them
-    if (cudaEventRecord(ev_commit_go_, cs_) != cudaSuccess) { err = "verify: commit event failed"; return false; }
+    {
+        const OnDevice on_device(device_);
+        if (cudaEventRecord(ev_commit_go_, cs_) != cudaSuccess) { err = "verify: commit event failed"; return false; }
+    }
     go_recorded_ = true;
+    if (tp_peer_ != nullptr && !tp_peer_->commit_defer(n_keep, err)) return false;
     return true;
 }
 
 bool Verifier::commit_flush(std::string& err) {
-    if (commit_deferred_ == 0) return true;
-    const int n_keep = commit_deferred_;
-    commit_deferred_ = 0;
-    return commit(n_keep, err, 1);
+    if (commit_deferred_ != 0) {
+        const int n_keep = commit_deferred_;
+        commit_deferred_ = 0;
+        if (!commit_self(n_keep, err, 1)) return false;
+    }
+    return tp_peer_ == nullptr || tp_peer_->commit_flush(err);
 }
 
 bool Verifier::commit_early(std::string& err) {
     static const bool on = basalt::core::exp_flag("commit_early", 0) != 0;
     // the previous epoch's graph has read h_commit_ once its begin kernel ran (h_pend_)
-    if (!on || early_ || last_batch_ || last_t_ != 1 || next_ != nullptr || !g_commit_async || gs_split_ ||
+    if (!on || early_ || last_batch_ || last_t_ != 1 || next_ != nullptr || tp_peer_ != nullptr || !g_commit_async || gs_split_ ||
         commit_deferred_ != 0 || commit_exec_[lazy_on() ? 1 : 0] == nullptr || !commit_begun())
         return true;
-    if (!commit(1, err, 1)) return false;
+    if (!commit_self(1, err, 1)) return false;
     early_ = true;
     return true;
 }
 
 bool Verifier::commit(int n_keep, std::string& err, int parts) {
     if (!commit_flush(err)) return false;
+    if (!commit_self(n_keep, err, parts)) return false;
+    if (tp_peer_ != nullptr && !tp_peer_->commit(n_keep, err, parts)) return false;
+    return next_ == nullptr || next_->commit(n_keep, err, parts);
+}
+
+bool Verifier::commit_self(int n_keep, std::string& err, int parts) {
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
     const bool go_recorded = go_recorded_ && (parts & 1);
@@ -322,11 +335,12 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
             ss_->ple_prev[1] = last_tokens_[t];
         }
     ms_commit += ms_since(t0);
-    return next_ == nullptr || next_->commit(n_keep, err, parts);
+    return true;
 }
 
 bool Verifier::wait_commit(std::string& err) {
     if (!commit_flush(err)) return false;
+    if (!wait_commit_slots_self(err)) return false;
     if (commit_pending_ || lz_pending_) {
         const OnDevice on_device(device_);
         apply_lazy();
@@ -341,6 +355,7 @@ bool Verifier::wait_commit(std::string& err) {
         if (pe != cudaSuccess) { err = std::string("verify: peer commit: ") + cudaGetErrorString(pe); return false; }
     }
     if (gs_live_ && !gs_move(false, err)) return false;
+    if (tp_peer_ != nullptr && !tp_peer_->wait_commit(err)) return false;
     return next_ == nullptr || next_->wait_commit(err);
 }
 

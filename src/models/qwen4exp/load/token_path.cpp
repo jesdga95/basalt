@@ -281,6 +281,32 @@ int token_path(Context& context) {
                 return 1;
             }
         }
+        if (context.tp != nullptr && context.tp->active) {
+            auto& tp = *context.tp;
+            tp.host_res.assign((size_t) (g.n_layers * g.n_expert), basalt::core::kNotResident);
+            int64_t res1 = 0;
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                for (int64_t e = 0; e < g.n_expert; ++e) {
+                    const int32_t slot = tp.cache.slot_of(l, e);
+                    tp.host_res[(size_t) (l * g.n_expert + e)] = slot;
+                    if (slot != basalt::core::kNotResident) ++res1;
+                }
+            const basalt::core::OnDevice on1(tp.dev);
+            if (cudaMalloc((void**) &tp.d_res, tp.host_res.size() * sizeof(int32_t)) != cudaSuccess ||
+                basalt::core::device_copy(tp.d_res, tp.host_res.data(), tp.host_res.size() * sizeof(int32_t),
+                                          cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaStreamSynchronize(cudaStreamLegacy) != cudaSuccess) {
+                basalt::log::error("basalt generate", "TP=2 rank 1 residency table failed");
+                return 1;
+            }
+            if (tp.moe_tp)
+                basalt::log::info("basalt generate", "TP=2 MoE residency: rank 0 %lld + rank 1 %lld half-experts (100%% resident on both GPUs, 0 misses)",
+                                  (long long) resident, (long long) res1);
+            else
+                basalt::log::info("basalt generate", "TP=2 EP=2 residency: rank 0 %lld + rank 1 %lld = %lld / %lld experts (0 misses)",
+                                  (long long) resident, (long long) res1, (long long) (resident + res1),
+                                  (long long) (g.n_layers * g.n_expert));
+        }
         thits.cache_base = drive.d.cache_base;
         thits.blob = drive.d.cache_blob;
         thits.d_slot = drive.d.d_slot;

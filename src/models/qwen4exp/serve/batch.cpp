@@ -290,10 +290,27 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
         drive.d.failed = false;
     }
     if (!finish_loan_return(!ver.loan_cpu_misses(R), e)) return false;
+    // a 1-slot window on the last stage starts DFlash 2's tap commit beside the output head
+    batch_early_ = false;
+    batch_early_err_.clear();
+    basalt::core::Verifier* last_v = ch.v0;
+    while (last_v->continues()) last_v = last_v->next_stage();
+    if (df_on && !df_early_off && n == 1 && !w.piped && last_v->df_taps_event() != nullptr) {
+        const int sess = slots[0];
+        const int64_t p0 = pos[0];
+        const cudaEvent_t ev = last_v->df_taps_event();
+        const cudaEvent_t tp_ev = (tp.active && dflash2.tp_on()) ? tp.ver.df_taps_event() : nullptr;
+        const int ver_slot = w.chain;
+        last_v->set_taps_hook([this, ev, tp_ev, sess, R, p0, ver_slot] {
+            batch_early_ = dflash2.commit_after(ev, sess, R, p0, df_stream(), batch_early_err_, ver_slot, tp_ev);
+            if (!batch_early_ && batch_early_err_.empty()) batch_early_err_ = "dflash2: the early commit failed";
+        });
+    }
     w.n = n;
     w.R = R;
     w.w0 = Clock::now();
     if (!ch.v0->run_slot_segs_one(slots, lens, n, tok, pos, win_pool_fn, w.chain != 0 ? (void*) &split_drive_b : win_pool_user, ch.out, e)) {
+        last_v->set_taps_hook(nullptr);
         if ((!w.piped || !ch.v0->zero_doorbell()) && drive.d.failed && drive.d.fail) e = drive.d.fail;
         return false;
     }
@@ -304,14 +321,22 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
 bool Engine::slot_windows_s1(WinArgs& w, std::string& e) {
     bool ok = true;
     Chain& ch = chain(w.chain);
+    basalt::core::Verifier* last_v = ch.v0;
     for (basalt::core::Verifier* v = ch.v0; ok && v->continues();) {
         basalt::core::Verifier* nx = v->next_stage();
         ok = nx->run_slot_segs_one(w.slots, w.lens, w.n, w.tok, w.pos, win_pool_fn, v->next_user(), ch.out, e);
         v = nx;
+        last_v = nx;
     }
+    while (last_v->continues()) last_v = last_v->next_stage();
+    last_v->set_taps_hook(nullptr);
     const bool rang = !w.piped || !(ch.v0->zero_doorbell() && ch.v1->zero_doorbell());   // a piped window that rang the host
     if (!ok || (rang && drive.d.failed)) {
         if (rang && drive.d.failed && drive.d.fail) e = drive.d.fail;
+        return false;
+    }
+    if (!batch_early_err_.empty()) {
+        e = batch_early_err_;
         return false;
     }
     if (loan_return_.state.active()) ++loan_return_.windows;
@@ -350,6 +375,10 @@ void Engine::measure_link(int c) {
 // The last window's commit, when it ran beside the drafts, lands (once).
 bool Engine::commit_settle(std::string& e) {
     return commit_settle(0, e) && commit_settle(1, e);
+}
+
+bool Engine::wait_all_commits(std::string& e) {
+    return pipe_land(e) && commit_settle(e) && ver.wait_commit(e) && (!pipe_batch_on || ver_b.wait_commit(e));
 }
 
 bool Engine::commit_settle(int c, std::string& e) {

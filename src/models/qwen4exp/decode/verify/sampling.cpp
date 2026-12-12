@@ -12,6 +12,8 @@
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include <exception>
@@ -58,10 +60,14 @@ int Verifier::head_keep() const {
 }
 
 void Verifier::set_head_keep(int keep) {
+    static const bool tp_topk_on = basalt::core::exp_flag("tp_head_topk", 1.0) != 0.0;
+    const bool tp_head = tp_sync_ != nullptr && tp_topk_on && le_ >= g_->n_layers;
     // the window records the two-stage head only where it ends the model, without the head split
-    const bool on = head_keep_d_ != nullptr && le_ >= g_->n_layers && (hs_rows_ == 0 || hs_two_);
+    const bool on = head_keep_d_ != nullptr && le_ >= g_->n_layers && (hs_rows_ == 0 || hs_two_ || tp_head);
     head_screened_ = on && keep > 0;
+    if (tp_peer_ != nullptr) tp_peer_->set_head_keep(keep);
     if (!on || keep == head_keep_set_) return;
+    const OnDevice on_device(device_);
     cudaMemsetAsync(head_keep_d_, keep, 1, cs_);   // the low byte: the value is 0..64, the rest of the word is 0
     head_keep_set_ = keep;
 }
@@ -69,6 +75,17 @@ void Verifier::set_head_keep(int keep) {
 // on cs_, behind the window: whatever follows on the stream reads exact logits
 bool Verifier::head_exact_again() const {
     if (!head_screened_) return true;
+    if (tp_peer_ != nullptr) {
+        {
+            const OnDevice on1(tp_peer_->device_);
+            basalt::kernels::tp_push_logits_f32(tp_peer_->tp_head_logits_, head_logits_ + tp_r0_,
+                                                last_t_, tp_r1_, (int) n_vocab_, *tp_peer_->tp_sync_, tp_peer_->cs_);
+        }
+        const OnDevice on0(device_);
+        basalt::kernels::tp_wait_logits(*tp_sync_, cs_);
+        head_screened_ = false;
+        return cudaPeekAtLastError() == cudaSuccess;
+    }
     const OnDevice on_device(device_);
     if (head_->i8p() != nullptr) {
         // a replayed window leaves the plane's host record at the last capture's: round it again from the head input
@@ -170,7 +187,7 @@ bool Verifier::row_logprobs(int t0, int n, const int32_t* picks, int top, float*
     if (next_ != nullptr) return next_->row_logprobs(t0, n, picks, top, host, bounded);   // a layer split: the head is on the last stage
     if (head_logits_ == nullptr || host == nullptr || picks == nullptr || t0 < 0 || n <= 0 || n_vocab_ <= 0) return false;
     const OnDevice on_device(device_);
-    if (head_screened_ && !bounded && !head_exact_again()) return false;
+    if (head_screened_ && (!bounded || tp_peer_ != nullptr) && !head_exact_again()) return false;
     if (lp_cap_ < (size_t) n) {
         if (lp_buf_ != nullptr) cudaFree(lp_buf_);
         lp_buf_ = nullptr;
