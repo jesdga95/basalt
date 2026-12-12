@@ -716,6 +716,15 @@ function cacheList(conv, live) {
   let rows = kv(esc(BTI18N.t('requests.ramTier')), esc(BTI18N.t('requests.chatCachedLine', { n: ram, gib: gib(conv.bytes) })));
   if (hasDisk)
     rows += kv(esc(BTI18N.t('requests.diskTier')), esc(BTI18N.t('requests.diskTierLine', { n: diskN, gib: gib(conv.disk_bytes), budget: gib(conv.disk_budget) })));
+  if (hasDisk) {
+    // the tier's own counters: what moved, what was lost, and what admission turned away
+    const io = (num(conv.disk_read_bytes) || 0) + (num(conv.disk_written_bytes) || 0) + (num(conv.disk_streamed_bytes) || 0);
+    if (io) rows += kv(esc(BTI18N.t('requests.diskIo')), esc(BTI18N.t('requests.diskIoLine', { read: gib(conv.disk_read_bytes), written: gib(conv.disk_written_bytes), streamed: gib(conv.disk_streamed_bytes) })));
+    const lost = (num(conv.disk_evicted) || 0) + (num(conv.disk_dropped) || 0);
+    if (lost) rows += kv(esc(BTI18N.t('requests.diskLost')), esc(BTI18N.t('requests.diskLostLine', { evicted: fmt(conv.disk_evicted), dropped: fmt(conv.disk_dropped) })));
+    const declined = (num(conv.disk_refused_budget) || 0) + (num(conv.disk_refused_queue) || 0) + (num(conv.disk_refused_volume) || 0);
+    if (declined) rows += kv(esc(BTI18N.t('requests.diskRefused')), esc(BTI18N.t('requests.diskRefusedLine', { budget: fmt(conv.disk_refused_budget), queue: fmt(conv.disk_refused_queue), volume: fmt(conv.disk_refused_volume) })));
+  }
   if (evicted) rows += kv(esc(BTI18N.t('requests.evictedToMakeRoom')), fmt(evicted));
   if (refused) rows += `<div title="${esc(BTI18N.t('requests.ramDeclinedTip'))}"><dt>${esc(BTI18N.t('requests.ramDeclined'))}</dt><dd>${fmt(refused)}</dd></div>`;
   if (num(conv.restored)) rows += kv(esc(BTI18N.t('requests.lastRestore')), num(conv.restored_ms) ? esc(BTI18N.t('requests.restoredTimed', { tokens: fmt(conv.restored), ms: Math.round(conv.restored_ms) })) : esc(BTI18N.t('requests.restoredPlain', { tokens: fmt(conv.restored) })));
