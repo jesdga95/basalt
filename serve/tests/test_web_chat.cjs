@@ -495,6 +495,41 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     assert.equal(h.html().length, 1);
     assert.ok(h.html()[0].includes('class="nil"'), "newChat renders empty state");
   }
+
+  // the header names the model the chat sends to, kept current by the state stream; a reply under way stays with its model
+  {
+    const enc = new TextEncoder();
+    let finish, target = "Alpha";
+    const bodies = [];
+    const h = bootChat({
+      btLock: { key: () => "" },
+      onFetch: async (url, opts) => {
+        if (url.startsWith("api/docs/search")) return { ok: true, status: 200, json: async () => ({ results: [] }) };
+        bodies.push(JSON.parse(opts.body));
+        let n = 0;
+        return { ok: true, status: 200, body: { getReader: () => ({
+          read: () => n++ === 0 ? Promise.resolve({ value: enc.encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'), done: false })
+            : new Promise(res => { finish = () => res({ value: undefined, done: true }); }) }) } };
+      },
+    });
+    h.ctx.BTBar.model = () => target;
+    const name = () => h.aside.querySelector(".mdl").textContent;
+    h.ctx.BTChat.toggle();
+    assert.equal(name(), "Alpha");
+    target = "Beta";
+    h.ctx.BTChat.sync();                                       // a state frame: the first loaded and awake changed
+    assert.equal(name(), "Beta");
+    h.ta.value = "hello";
+    h.click(["data-send"]);
+    for (let i = 0; i < 5 && !finish; i++) await new Promise(r => setImmediate(r));
+    assert.equal(bodies[0].model, "Beta", "the request names the model explicitly");
+    target = "Alpha";
+    h.ctx.BTChat.sync();
+    assert.equal(name(), "Beta", "while the reply streams, the header keeps the model it goes to");
+    finish();
+    for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r));
+    assert.equal(name(), "Alpha", "the next message goes to the model now first");
+  }
 }
 
 console.log("ok");

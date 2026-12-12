@@ -33,12 +33,12 @@ class PageContract(unittest.TestCase):
         return set(re.findall(rf"\b{var}\.([a-z_]+)", text))
 
     def test_the_top_level_fields(self):
-        top = self.reads("M") - {"slots", "models", "swap", "startup"}          # /slots, and the router's
+        top = self.reads("M") - {"slots", "models", "swap", "startup", "loaded_requests"}   # /slots, and the router's
         self.assertTrue({"live", "engine", "history", "requests", "best", "hardware", "totals", "conversation"} <= top)
         self.assertEqual(top - set(self.m), set())
 
     def test_the_live_fields(self):
-        live = self.reads("live")
+        live = self.reads("live") - {"models"}                         # the router's, with several models loaded
         self.assertTrue({"state", "slots"} <= live)
         self.assertEqual(live - set(self.m["live"]), set())
 
@@ -119,6 +119,7 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
       prompt_tokens: 0, reused: null, ttft_s: null, draft_len: null, ctx_used: 18173, drafts_offered: 154, drafts_accepted: 108 }, [],
       [{ id: "r_0007", slot: 0, prompt_tokens: 18005, reused: 18000, output_tokens: 169, decode_tok_s: 209.7, duration_s: 0.9,
          prompt_ms: 30, ttft_s: 0.04, draft_len: 2.5 }], "quarter")).join(""),
+    table: input.table ? requestsPane(input.table.live, input.table.reqs, false) : "",
     lone: mine([{ id: "a", slot: null }, { id: "b", slot: 1 }], { id: 0 }).map(r => r.id),
     reads: [{ id: "c", prompt_tokens: 25797, reused: 25761, prompt_ms: 31 }, { id: "d", prompt_tokens: 24950, reused: 0, prompt_ms: 2166 }],
   };
@@ -196,6 +197,51 @@ class MissingFieldsHide(unittest.TestCase):
         self.assertEqual(out["headline"], "d")                           # a follow-up that read 36 tokens has no read rate
         self.assertEqual(out["best"], "d")                               # no best from the server: the fastest real read listed
         self.assertEqual(out["serverBest"], "s")
+
+@unittest.skipUnless(NODE, "needs node")
+class RequestsByModel(unittest.TestCase):
+    """The Requests table names each row's model, and runs one Running row per generating model, only with two or more
+    models loaded; with one it is the single model's table."""
+
+    REQS = [{"id": "r_0002", "model": "Beta", "time": 1700000010, "path": "/v1/chat/completions", "output_tokens": 40,
+             "decode_tok_s": 61.5, "duration_s": 1.2, "finish": "stop", "slot": 0},
+            {"id": "r_0001", "model": "Alpha", "time": 1700000000, "path": "/v1/messages", "output_tokens": 30,
+             "decode_tok_s": 88.0, "duration_s": 0.8, "finish": "stop", "slot": 0}]
+
+    def table(self, live, reqs):
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
+            f.write(HARNESS)
+        self.addCleanup(os.unlink, f.name)
+        slot = {"id": 0, "n_ctx": 4096, "is_processing": False, "state": "idle", "tok_s": 0, "generated": 0, "prompt_tokens": 0}
+        r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "app.js")],
+                           input=json.dumps({"slot": slot, "gpu": {"index": 0}, "reqs": [], "table": {"live": live, "reqs": reqs}}),
+                           capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        html = json.loads(r.stdout)["table"]
+        head = re.findall(r"<th[^>]*>([^<]*)</th>", html.split("</thead>")[0])
+        rows = [re.findall(r"<td[^>]*>(.*?)</td>", row) for row in re.findall(r"<tr[^>]*>(.*?)</tr>", html.split("<tbody>")[1])]
+        return head, rows
+
+    def test_two_models_each_run_its_own_running_row_and_every_row_names_its_model(self):
+        live = {"state": "generating", "tok_s": 150.0, "generated": 70, "elapsed_s": 2.0,
+                "models": [{"model": "Alpha", "state": "generating", "tok_s": 90.0, "generated": 50, "elapsed_s": 2.0},
+                           {"model": "Beta", "state": "generating", "tok_s": 60.0, "generated": 20, "elapsed_s": 1.0},
+                           {"model": "Gamma", "state": "idle", "tok_s": None, "generated": None, "elapsed_s": None}]}
+        head, rows = self.table(live, self.REQS)
+        self.assertEqual(head[:3], ["Time", "ID", "Model"])
+        running = [r for r in rows if r[1] == "Running"]
+        self.assertEqual([(r[2], r[-1]) for r in running], [("Alpha", "90.0"), ("Beta", "60.0")])   # each its own rate
+        self.assertEqual([r[-2] for r in running], ["50", "20"])                                     # and token count
+        self.assertNotIn("150.0", json.dumps(rows))                                                  # never the combined rate
+        self.assertEqual([(r[1], r[2]) for r in rows if r[1] != "Running"], [("r_0002", "Beta"), ("r_0001", "Alpha")])
+
+    def test_one_model_has_no_model_column_and_one_running_row(self):
+        live = {"state": "generating", "tok_s": 90.0, "generated": 50, "elapsed_s": 2.0}
+        head, rows = self.table(live, [{k: v for k, v in r.items() if k != "model"} for r in self.REQS])
+        self.assertNotIn("Model", head)
+        self.assertEqual([(r[1], r[-1]) for r in rows], [("Running", "90.0"), ("r_0002", "61.5"), ("r_0001", "88.0")])
+        self.assertTrue(all(len(r) == len(head) for r in rows))
+
 
 # app.js in node over the stub DOM, with fetch answering each post as `answer` says: the load and unload controls step by step
 CONTROLS = HARNESS.split("const input =")[0] + r"""

@@ -420,6 +420,7 @@ window.BASALT_LOCALES.ru = {
   "requests.thDuration": "Длит.",
   "requests.thEndpoint": "Эндпоинт",
   "requests.thId": "ID",
+  "requests.thModel": "Модель",
   "requests.thOutput": "Вывод",
   "requests.thPromptTok": "Промпт, ток",
   "requests.thRate": "Скор.",

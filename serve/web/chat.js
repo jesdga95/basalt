@@ -256,6 +256,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   S.open = false;                                 // a load or refresh never opens the drawer
   const save = () => put(KEY, JSON.stringify(S));
   let root, log, ta, ctl = null, streaming = false, streamingSalty = false;
+  let sending = "";       // the model a reply under way goes to: every round of it names this one, whatever loads meanwhile
 
   const num = (v, d) => BTI18N.num(v, d);
   function statLine(s) {
@@ -520,14 +521,18 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     const line = root.querySelector(".cx");
     line.hidden = !on();
     line.textContent = on() ? t("chat.ctxLine", { n: `~${saltyTokens >= 1000 ? `${(saltyTokens / 1000).toFixed(1)}k` : saltyTokens}` }) : "";
-    const model = BTBar.model();
-    root.querySelector(".mdl").textContent = model || t("chat.noModel");
+    header();
     usage();
+  }
+  // the model the chat sends to (with several loaded, the first loaded and awake in /v1/models), kept current by the state stream
+  function header() {
+    const model = streaming ? sending : BTBar.model();
+    root.querySelector(".mdl").textContent = model || t("chat.noModel");
   }
 
   // one streamed response into `m`: text, reasoning and tool_calls by index; resolves to how it ended
   async function streamOnce(m, messages, signal, tools) {
-    const body = { model: BTBar.model(), stream: true, stream_options: { include_usage: true }, messages,
+    const body = { model: sending, stream: true, stream_options: { include_usage: true }, messages,
       chat_template_kwargs: { enable_thinking: !!S.think } };
     if (tools) body.tools = tools;
     if (!S.think) body.reasoning_effort = "none";
@@ -580,6 +585,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     const model = BTBar.model(), text = ta.value.trim();
     if (!text) return;
     if (!model) return;
+    sending = model;
     S.msgs.push({ role: "user", content: text });
     ta.value = ""; S.draft = ""; resize();
     streaming = true; ctl = new AbortController();
@@ -649,5 +655,5 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   // an interrupted stream in a stored copy is a stopped reply
   S.msgs.forEach(m => { if (m.role === "assistant" && !m.stats && !m.error && !m.stopped && !m.content && !m.reasoning) m.stopped = true; });
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", build); else build();
-  return { toggle: () => setOpen(!S.open), isOpen: () => !!S.open, state: () => S };
+  return { toggle: () => setOpen(!S.open), isOpen: () => !!S.open, state: () => S, sync: () => { if (root) header(); } };
 })();

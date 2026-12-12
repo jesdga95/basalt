@@ -423,6 +423,7 @@ window.BASALT_LOCALES.tr = {
   "requests.thDuration": "Süre",
   "requests.thEndpoint": "Uç nokta",
   "requests.thId": "Kimlik",
+  "requests.thModel": "Model",
   "requests.thOutput": "Çıktı",
   "requests.thPromptTok": "Prompt tok",
   "requests.thRate": "Hız",

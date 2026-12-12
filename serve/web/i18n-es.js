@@ -423,6 +423,7 @@ window.BASALT_LOCALES.es = {
   "requests.thDuration": "Duración",
   "requests.thEndpoint": "Endpoint",
   "requests.thId": "ID",
+  "requests.thModel": "Modelo",
   "requests.thOutput": "Salida",
   "requests.thPromptTok": "Tok prompt",
   "requests.thRate": "Velocidad",

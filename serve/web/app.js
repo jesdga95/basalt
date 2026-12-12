@@ -568,6 +568,7 @@ function draw() {
   const live = M.live || {}, eng = M.engine || {}, hist = M.history || {}, reqs = M.requests || [];
   const total = (live.slots || {}).total || 1, slots = M.slots || [];
   const models = M.models || [];
+  const listed = live.models ? M.loaded_requests : reqs;     // the Requests tab: with several models loaded, all of theirs
   const none = models.length > 0 && !models.some(m => (m.status.value === "loaded" && m.parked_mib == null) || m.status.value === "loading");
   drawTotals(M.totals);
   // no model: the screen saver takes the hero, with one line on how to load one
@@ -577,9 +578,9 @@ function draw() {
   saver(none);
   drawHero(live, hist, reqs, M.best || {}, slots, total);
   if (!none) drawExperts(eng, reqs[0], Math.max(0, ((M.hardware || {}).gpus || []).length - 1));
-  drawTabs(live, reqs, slots, total, (M.hardware || {}).gpus || []);
+  drawTabs(live, listed, slots, total, (M.hardware || {}).gpus || []);
   // only the open pane is drawn; the others are drawn when opened
-  if (tab === "req") drawReq(live, reqs, total);
+  if (tab === "req") drawReq(live, listed, total);
   else if (tab === "stats") drawStats(live, reqs);
   else if (tab === "slots") drawSlots(slots, slots.map(s => tail((hist.slot_tok_s || [])[s.id])), reqs, total);
   else if (tab === "hw") drawHw(M.hardware || {}, M.hardware_static || {}, hist, eng);

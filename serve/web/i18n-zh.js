@@ -423,6 +423,7 @@ window.BASALT_LOCALES.zh = {
   "requests.thDuration": "时长",
   "requests.thEndpoint": "端点",
   "requests.thId": "ID",
+  "requests.thModel": "模型",
   "requests.thOutput": "输出",
   "requests.thPromptTok": "提示词 tok",
   "requests.thRate": "速率",

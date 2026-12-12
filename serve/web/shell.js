@@ -45,7 +45,11 @@ const BTShell = (function () {
   function init() {
     BTBar.init(document.getElementById("top"), viewOf(location.pathname));
     BTLock.init(() => { connect(); if (BTViews[current].unlocked) BTViews[current].unlocked(); });
-    connect = BTBar.follow(data => { const v = BTViews[current]; if (v && v.state) v.state(data); });
+    connect = BTBar.follow(data => {
+      const v = BTViews[current];
+      if (v && v.state) v.state(data);
+      if (typeof BTChat !== "undefined" && BTChat) BTChat.sync();     // the drawer names the model it sends to
+    });
     document.addEventListener("click", onClick);
     window.addEventListener("popstate", () => show(viewOf(location.pathname), true));
     show(viewOf(location.pathname), false);
