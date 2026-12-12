@@ -237,6 +237,14 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
         if engine.get("expert_total") is not None:
             b.add("basalt_experts", "gauge", "Total number of routed experts.",
                   ml, int(engine["expert_total"]))
+        resident_mib = engine.get("ram_experts_mib")
+        if isinstance(resident_mib, int) and resident_mib >= 0:
+            b.add("basalt_ram_experts_bytes", "gauge", "Bytes of expert data the model holds in RAM, rounded down to MiB.",
+                  ml, resident_mib << 20)
+        requested = engine.get("resident_budget_requested_bytes")
+        if isinstance(requested, int) and requested >= 0:
+            b.add("basalt_resident_budget_requested_bytes", "gauge", "Explicit expert RAM budget requested at engine startup, in bytes.",
+                  ml, requested)
 
         lookups = p.get("expert_lookups")
         if isinstance(lookups, dict):
