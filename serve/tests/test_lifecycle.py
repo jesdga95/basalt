@@ -433,6 +433,18 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(code, 503)
         self.assertIn("the next request restarts it", body["error"]["message"])
 
+    def test_slow_load_does_not_consume_idle_timeout(self):
+        restart = self.engine.restart
+        with mock.patch.object(time, "time", return_value=100.0) as clock:
+            def slow_restart():
+                restart()
+                clock.return_value = 120.0
+            self.engine.restart = slow_restart
+            self.svc.load()
+            self.assertEqual(self.svc.unload(idle_for=8), "busy")
+            clock.return_value = 129.0
+            self.assertEqual(self.svc.unload(idle_for=8), "unloaded")
+
     def test_explicit_load_and_model_matching(self):
         self.assertEqual(self.request("/v1/load", {"model": "other-model"})[0], 404)
         self.assertEqual(self.engine.starts, 0)
