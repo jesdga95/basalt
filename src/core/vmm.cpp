@@ -266,12 +266,15 @@ bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle) {
     return true;
 }
 
-unsigned long long create(uint64_t bytes) {
+unsigned long long create(uint64_t bytes, bool* out_of_memory) {
+    if (out_of_memory) *out_of_memory = false;
     const Fns& v = fns();
     if (!v.ok) return 0;
     const CUmemAllocationProp prop = device_prop(current_device());
     CUmemGenericAllocationHandle h = 0;
-    return v.create(&h, (size_t) bytes, &prop, 0) == CUDA_SUCCESS ? (unsigned long long) h : 0;
+    const CUresult r = v.create(&h, (size_t) bytes, &prop, 0);
+    if (out_of_memory) *out_of_memory = r == CUDA_ERROR_OUT_OF_MEMORY;
+    return r == CUDA_SUCCESS ? (unsigned long long) h : 0;
 }
 
 bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle) {

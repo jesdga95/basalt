@@ -7,8 +7,11 @@
 
 #include "basalt/core/elastic_array.hpp"
 #include "basalt/core/kv_pool.hpp"
+#include "basalt/core/kv_floor.hpp"
+#include "basalt/core/kv_reservoir.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -21,7 +24,31 @@ namespace basalt::core {
 struct SharedKvPool {
     KvPool pool;
     std::mutex mu;
+    /// The pages the sessions' growth takes from (kv_reservoir.hpp): empty unless a floor is held.
+    KvReservoir reservoir;
+    /// Holds `bytes` of the current device as the floor (--kv-pool full|N), before any session backs a position. False
+    /// with `err` when the driver has no virtual memory management or the card cannot give them.
+    bool hold_floor(uint64_t bytes, std::string& err);
 };
+
+/// What a floor holds: `slots` conversations of at most `context` positions, `conv(p)` the pages one of p positions maps
+/// (its fixed regions included).
+struct KvFloorPlan {
+    int slots = 1;
+    int64_t context = 0;
+    std::function<uint64_t(int64_t)> conv;
+    uint64_t bytes(int64_t floor) const { return kv_floor_size(floor, slots, context, conv); }
+};
+
+/// Holds a model's KV floor on the current device (--kv-pool full|N; core/kv_floor.hpp) out of the pool's `budget`. A floor past
+/// the budget or the card is refused with the numbers and the largest count of tokens that fits (the floor is never cut to
+/// what fits). `label` names the model and card in the message.
+bool hold_kv_floor(SharedKvPool& shared, int64_t floor, const KvFloorPlan& plan, uint64_t budget, const std::string& label,
+                   std::string& err);
+
+/// After a model's pool budget is final: the floor held on this card must fit in it, with `unmapped` more bytes the sessions
+/// count beside their pages. A budget below it (the slots' own buffers took the room) is refused with the numbers.
+bool check_kv_floor_fits(const SharedKvPool& shared, uint64_t unmapped, const std::string& label, std::string& err);
 
 /// Bytes [at, at + n) of a cache's cells laid end to end (`row` bytes a cell) between host memory and the card, where cell c
 /// lives at dev + c * cs (cs 0: end to end there too). Synchronous.
@@ -65,6 +92,9 @@ public:
     uint64_t least_backing() const;
     /// The device bytes back(positions) would map beyond what is mapped now (allocation rounding included).
     uint64_t growth(int64_t positions) const;
+    /// The device bytes of pages a session maps to back `positions` positions from nothing, allocation rounding included: its
+    /// caches' cells and fixed regions, without the unmapped bytes (set_unmapped) that are not pages. The size of a KV floor.
+    uint64_t pages_growth(int64_t positions) const;
     /// False once a cache's map, clear or release could not be confirmed (ElasticArray::usable).
     bool usable() const;
     /// The last back() failed only because the device lacked the memory (nothing was mapped by the failing cache).
