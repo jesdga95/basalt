@@ -499,6 +499,12 @@ private:
     bool any_per_expert() const;
     /// Maximum average base slots per layer (<= cap) fitting into `free_b - room_reserve - floor_b` under multi-class sizing.
     int64_t fit_tiered_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap) const;
+    /// Plans a multi-class slot split for `N` ext_ slots of a v8 mixed-rate layer (over the experts beyond homes_.main).
+    void plan_ext_classes(int layer, int64_t N, std::vector<SlotClass>& out) const;
+    /// Total 256B-aligned VRAM bytes of a multi-class ext_ arena with `ext_per_layer` slots per layer (plus kReadPast).
+    uint64_t tiered_ext_bytes(int64_t ext_per_layer) const;
+    /// Maximum ext_ slots per layer fitting into `free_b - room_reserve - floor_b` under multi-class sizing.
+    int64_t fit_tiered_ext_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap) const;
     /// Moves (layer, e) into the second card when the expert it replaces there was last used core::policy::kPeerMoveAge
     /// lookups before the main card's oldest.
     bool move_to_peer(int layer, int e, const uint8_t* src);
@@ -528,6 +534,8 @@ private:
     void keep_hottest(const std::vector<int64_t>& keep);
     core::ExpertCache ext_;                 ///< slots beside the base arena, open only while no prompt workspace is
     int64_t ext_per_layer_ = 0;             ///< slots each layer owns in `ext_`
+    /// [ext slot] byte capacity of each ext_ slot when multi-class mixed-rate sizing is active (empty = uniform max_blob).
+    std::vector<uint64_t> ext_cap_;
     bool ram_queued_ = false;               ///< the RAM tier's reads are in the start's pass
     std::chrono::steady_clock::time_point ram_t0_{};
     int64_t ext_n_ = 0;                     ///< the slots per layer `grow` opens in `ext_`: planned at the start (and by replan)
@@ -552,6 +560,10 @@ private:
     /// [bus_regime] the bus's share of the misses (core::policy::kBusShare*): where the PCIe bus(es) and the CPU experts
     /// split a window, learned without a sync from finish_cpu's non-blocking query of fetch_ev_ (and peer fetch_ev_)
     std::atomic<float> bus_share_[core::policy::kBusRegimes] = {{core::policy::kBusShareInit}, {core::policy::kBusShareInit}};
+    /// [bus_regime] paired CPU+bus observations the share has learned from (the fast ramp's first kBusShareFastObs).
+    std::atomic<uint32_t> bus_obs_[core::policy::kBusRegimes]{};
+    /// Multi-miss layers that sent every miss over the bus, counted to re-probe the split every 32nd one.
+    std::atomic<uint32_t> bus_probe_tick_{0};
     std::atomic<bool> fetch_active_{false}; ///< the last fetch started bus copies; finish_cpu observes their events once
     bool fetch_main_ = false;               ///< the last active fetch recorded fetch_ev_ on the main card
     core::PeerExperts* fetch_peer_ = nullptr; ///< the last active fetch started copies on this peer card (or null)

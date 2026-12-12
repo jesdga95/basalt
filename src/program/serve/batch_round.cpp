@@ -45,6 +45,8 @@ struct SlotWin {
     std::string line;
     const char* fin = nullptr;
     int want = 0;
+    int sfx_skip = 0;        // the lookup match that skipped this round's drafter launch (0: not skipped)
+    int sfx_skip_k = 0;      // and the proposals it held
     bool drafting = false;
     bool solo = true;
     bool reading = false;    // the rows are prompt tokens the slot reads (BSlot::pend)
@@ -337,11 +339,19 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     w.fin = fin;
     w.want = fin == nullptr && s.max_window() > 1 ? drafts_ahead(T, s.max_window()) : 0;
     // a lone slot as the solo loop: no drafter pass when prompt lookup already holds a long, reliable match at the new tail
+    // (the token test is the window's own room, not LONG_ORDER: a lookup proposal never holds more than max_window() - 1
+    // tokens, so a fixed LONG_ORDER test could only pass from a window of 9 up, never in a window of 8)
     if (w.want > 0 && sl.sfx && lone_round) {
         const int k = sl.sfx->propose(s.max_window() - 1, sl.sbuf);
         const int m = sl.sfx->last_match();
-        if (m >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && k >= basalt::spec::SuffixDrafter::LONG_ORDER && bpolicy->lookup_rate(m) >= 0.90)
+        // a request whose grammar is on never skips: refine_drafts may prune every lookup proposal, and the launch is
+        // what leaves the neural drafts behind them
+        const bool grammar_window = sl.guard != nullptr && sl.guard->on();
+        if (basalt::spec::SuffixDrafter::replaces_launch(m, k, s.max_window(), bpolicy->lookup_rate(m) >= 0.90, grammar_window)) {
             w.want = 0;
+            w.sfx_skip = m;
+            w.sfx_skip_k = k;
+        }
     }
     w.drafting = false;
     return true;
@@ -437,7 +447,14 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
                 }
             }
         }
-        if (w.solo) {
+    } else {
+        sl.n_dr = 0;   // drafts are the next window's only: a round that drafted nothing leaves none behind
+    }
+    // The policy's lesson for this window, as the solo loop's observe_policy takes it. A window whose launch the lookup
+    // skipped is a lookup window too and must reach the rate, or the rate freezes at the value that started the skipping
+    // and a bad decision can never be unlearned. (w.sfx_skip is the NEXT window's match, never this one's.)
+    if (fin == nullptr) {
+        if (w.solo || !w.drafting) {
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
             if (!w.from_grammar) {
                 if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
@@ -450,8 +467,6 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             if (!w.from_grammar) bpolicy->observe_chances(w.chance, T, a);
             else if (w.n_neural > 0) bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural));
         }
-    } else {
-        sl.n_dr = 0;   // drafts are the next window's only: a round that drafted nothing leaves none behind
     }
     if (!basalt::core::diagnostics().draft_log.empty()) {
         static FILE* const f = basalt::platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a");
@@ -465,6 +480,8 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
                          msd(tw1, Clock::now()));
             for (int i = 0; i < T - 1; ++i) std::fprintf(f, " %.4f", (double) w.chance[i]);
             std::fputc('\n', f);
+            // one line per skipped drafter launch (the K counter)
+            if (w.sfx_skip > 0) std::fprintf(f, "K %d %d %d\n", w.sfx_skip, w.sfx_skip_k, s.max_window());
             if (fin != nullptr) std::fflush(f);
         }
     }

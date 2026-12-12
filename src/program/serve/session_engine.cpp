@@ -54,6 +54,12 @@ public:
         : Runtime(options, file, error, started.model->desc().n_vocab, vocab_), model_(*started.model),
           sessions_(std::move(started.sessions)) {}
 
+    /// Joins the split-pipeline worker before any member is destroyed. Its stage 1 runs against the raw
+    /// ModelSession* of sessions_ (make_job captures slot_session's pointers at launch), and every exit
+    /// from execute() — run_requests' error return, an unwinding exception — destroys the members before
+    /// ~Runtime's own stop_split_pipeline would join it: a use-after-free window on the error path.
+    ~SessionRuntime() override { stop_split_pipeline(); }
+
     int init_before_input() override {
         if (sessions_.size() != (size_t) std::max(o.batch, 1)) {   // the start makes one per slot
             basalt::log::error("basalt serve", "the model has %zu sessions for %d slots", sessions_.size(), std::max(o.batch, 1));
@@ -1505,16 +1511,21 @@ public:
     void count_round() {}
     // The next window's drafts start before this window's tokens go out, which run in their shadow.
     template <class After>
-    bool draft_next(int T, int a, int e0, int, bool, bool, bool will_draft, After& after_launch) {
+    bool draft_next(int T, int a, int e0, int, bool, bool, bool grammar_window, bool will_draft, After& after_launch) {
         n_draft_ = 0;
         hybrid_drafts_ = false;
         if (!will_draft || max_window() < 2 || ppl != nullptr) return true;
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
+        // (the token test is the window's own room, not LONG_ORDER: a lookup proposal never holds more than max_window() - 1
+        // tokens, so a fixed LONG_ORDER test could only pass from a window of 9 up, never in a window of 8)
         if (rt_.sfx && ppl == nullptr && a >= e0) {
             int pre_match = 0;
             const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data(), &pre_match);
-            if (pre_match >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && pre_k >= basalt::spec::SuffixDrafter::LONG_ORDER &&
-                rt_.policy->lookup_rate(pre_match) >= 0.90) {
+            if (basalt::spec::SuffixDrafter::replaces_launch(pre_match, pre_k, max_window(),
+                                                            rt_.policy->lookup_rate(pre_match) >= 0.90, grammar_window)) {
+                if (draft_log_ != nullptr) {   // --draft-log: one line per skipped drafter launch (the K counter)
+                    std::fprintf(draft_log_, "K %d %d %d\n", pre_match, pre_k, max_window());
+                }
                 after_launch();
                 return true;
             }
@@ -1592,7 +1603,9 @@ public:
     }
     void shed_low() { rt_.shed_if_low(); }
     void stamp_loop_end() {}
-    void decode_end() {}
+    void decode_end() {
+        if (draft_log_ != nullptr) std::fflush(draft_log_);   // the lines of this request reach the file when it ends
+    }
 
 private:
     Flow prepare_image() override;
@@ -2045,6 +2058,7 @@ Flow SessionRequest::read_to(int64_t to) {
         return prompt_yield_queue(runtime_.in_lines, yield_slot);
     };
     const auto park_prompt = [&](int64_t chunk_rows) {
+        rt_.ckd_finish();   // a turn checkpoint's state may still be on its way to the host; the copy below reads it
         BSlot& sl = rt_.bs[(size_t) yield_slot];
         sl.ids.assign(ids32.begin(), ids32.begin() + at);
         sl.cached = true;

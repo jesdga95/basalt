@@ -314,6 +314,10 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_dflash2_checks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_dflash2_checks_test PRIVATE model_file artifact warnings)
   basalt_cpu_test(NAME qwen4exp_dflash2_checks_test COMMAND qwen4exp_dflash2_checks_test)
+  add_executable(qwen4exp_dflash2_proposal_test tests/models/qwen4exp/dflash2_proposal_test.cpp)
+  target_include_directories(qwen4exp_dflash2_proposal_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+  target_link_libraries(qwen4exp_dflash2_proposal_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_dflash2_proposal_test COMMAND qwen4exp_dflash2_proposal_test)
   # the host bytes a server locks after the expert cache is sized: the experts' RAM copy and the checkpoint pool (host only)
   add_executable(qwen4exp_pin_plan_test tests/models/qwen4exp/pin_plan_test.cpp)
   target_include_directories(qwen4exp_pin_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -1022,6 +1026,12 @@ if(BUILD_TESTING)
   target_link_libraries(qsa_prompt_attn_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_prefill CUDA::cudart)
   basalt_gpu_test(NAME qsa_prompt_attn_parity COMMAND qsa_prompt_attn_parity 32768 2048 1)
   set_tests_properties(qsa_prompt_attn_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # the block-union prompt attention's union and split-D tiles vs FP64 (GPU, synthetic); --dump --bench: the microbench
+  add_executable(qsa_prompt_union_parity tests/models/qwen4exp/kernels/qsa_prompt_union_parity.cpp)
+  target_include_directories(qsa_prompt_union_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+  target_link_libraries(qsa_prompt_union_parity PRIVATE model_qwen4exp_kernels CUDA::cudart)
+  basalt_gpu_test(NAME qsa_prompt_union_parity COMMAND qsa_prompt_union_parity)
+  set_tests_properties(qsa_prompt_union_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 # the top-k's active-block bound against
 # the capacity rule, selected ids bitwise
@@ -2458,6 +2468,24 @@ basalt_embed_manifest(ple_reader_concurrency_test)
 basalt_cpu_test(NAME ple_reader_concurrency_test COMMAND ple_reader_concurrency_test)
 # The test runs four callers itself; keep other CPU tests from competing with them, especially the close latency check.
 set_tests_properties(ple_reader_concurrency_test PROPERTIES TIMEOUT 120 PROCESSORS 4)
+
+# A stdlib mirror of the serving core's split-pipeline teardown ordering: the real pipe is TU-local and
+# SessionRuntime needs a loaded model plus two cards, so the test re-creates the ownership graph itself.
+# No engine link, no GPU.
+add_executable(split_pipe_teardown_order_test tests/concurrency/split_pipe_teardown_order_test.cpp)
+target_link_libraries(split_pipe_teardown_order_test PRIVATE warnings Threads::Threads)
+basalt_embed_manifest(split_pipe_teardown_order_test)
+basalt_cpu_test(NAME split_pipe_teardown_order_test COMMAND split_pipe_teardown_order_test)
+set_tests_properties(split_pipe_teardown_order_test PROPERTIES TIMEOUT 120 PROCESSORS 4)
+
+# A stdlib mirror of the serving core's parked-prompt drain ordering: the deferral's stream is a GPU
+# stream and the checkpoint bytes are page-locked pool memory, so the test re-creates the ownership graph
+# itself. No engine link, no GPU.
+add_executable(park_prompt_drain_order_test tests/concurrency/park_prompt_drain_order_test.cpp)
+target_link_libraries(park_prompt_drain_order_test PRIVATE warnings Threads::Threads)
+basalt_embed_manifest(park_prompt_drain_order_test)
+basalt_cpu_test(NAME park_prompt_drain_order_test COMMAND park_prompt_drain_order_test)
+set_tests_properties(park_prompt_drain_order_test PROPERTIES TIMEOUT 120 PROCESSORS 4)
 
 if(BASALT_MODEL_QWEN4EXP)
 # the n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.

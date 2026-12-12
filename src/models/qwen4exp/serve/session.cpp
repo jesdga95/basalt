@@ -29,10 +29,7 @@ void Session::reset() {
     acc_ = 0.6;
     since_draft_ = 0;
     n_dr_ = 0;
-    take_i_ = -1;
-    drawn_pos_ = -1;
-    drawn_anchor_ = -1;
-    drawn_idx_ = -1;
+    clear_drawn();
 }
 
 // a start without slots (a KV format whose windows cannot batch) runs the verifier's solo windows: no batch rows
@@ -87,6 +84,7 @@ cudaStream_t Session::batch_stream() const { return e_.ver.stream(); }
 
 // the last window's commit lands before this window's rows are staged
 bool Session::batch_reserve(const basalt::model::DecodeRequest& r, std::string& err) {
+    if (r.pos == 0) clear_drawn();
     if (!e_.commit_settle(err)) return false;
     return r.pos > 0 || e_.zero_slot(b_, err);
 }
@@ -180,6 +178,7 @@ Result Session::decode_window(const basalt::model::DecodeRequest& r) {
     std::string err;
     // a lone running slot takes the verifier's solo windows (captured graphs, no segment tables): faster than a batch window of one
     solo_win_ = e_.solo() || e_.solo_enter(b_, r.pos);
+    if (solo_win_ || r.pos == 0) clear_drawn();
     if (solo_win_) return e_.solo_window(b_, r);
     if (e_.turns) return {Status::Error, "qwen4exp: the slot's solo windows could not start (no room for their graphs?)"};
     if (r.pos == 0 && !e_.commit_settle(err)) return {Status::Error, err};
@@ -260,12 +259,15 @@ Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
 Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int*, int count) {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
     Engine& rt = e_;
-    if (count == 1 && static_cast<Session*>(peers[0])->solo_now()) return rt.solo_draft(anchors[0], pos[0], 1);
-    if (!rt.batch_spec) return {Status::NotImplemented, "qwen4exp: the slots draft nothing"};
     if (count < 1 || count > MR) return {Status::Error, "qwen4exp: drafts for more slots than a window holds"};
     Session* ss[MR] = {};
     for (int i = 0; i < count; ++i) {
         ss[i] = static_cast<Session*>(peers[i]);
+        ss[i]->clear_drawn();
+    }
+    if (count == 1 && ss[0]->solo_now()) return rt.solo_draft(anchors[0], pos[0], 1);
+    if (!rt.batch_spec) return {Status::NotImplemented, "qwen4exp: the slots draft nothing"};
+    for (int i = 0; i < count; ++i) {
         if (pos[i] != ss[i]->pos0_ + ss[i]->kept_)
             return {Status::Error, "qwen4exp: drafts after a window the slot did not keep (slot " + std::to_string(ss[i]->b_) + ", asked " + std::to_string((long long) pos[i]) + ", window " + std::to_string((long long) ss[i]->pos0_) + "+" + std::to_string(ss[i]->kept_) + ", " + std::to_string(i) + " of " + std::to_string(count) + ")"};
     }
@@ -323,11 +325,12 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         int32_t an[MR];
         int64_t ps[MR];
         int nd = 0;
-        bool deferred = false;
+        static const bool check = basalt::core::exp_flag("dflash2_batch_check", 0) != 0;
+        basalt::kernels::CandidateDraw dr_cfg[MR];
+        int checked_n = 0;
         for (int ci = 0; ci < count; ++ci) {
             Session& s = *ss[ord[ci]];
             s.n_dr_ = 0;
-            s.take_i_ = -1;
             if (ci < nfull) {
                 sb[nd] = s.b_;
                 an[nd] = anchors != nullptr ? anchors[ord[ci]] : ch.out[s.r0_ + s.kept_ - 1];
@@ -340,48 +343,45 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         }
         if (nd > 0) {
             const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
-            basalt::kernels::CandidateDraw dr_cfg[MR];
             bool any_draw = false;
             for (int ci = 0; ci < nd; ++ci) {
                 Session& s = *ss[ord[ci]];
-                s.drawn_pos_ = -1;
-                s.drawn_anchor_ = -1;
-                s.drawn_idx_ = -1;
-                dr_cfg[ci] = {};
                 if (draw_scale > 0.0f && s.last_sp_.draw_drafts && !s.last_sp_.greedy && s.last_sp_.temperature > 0.0f) {
                     dr_cfg[ci].temperature = s.last_sp_.temperature * draw_scale;
                     dr_cfg[ci].seed = s.last_sp_.seed;
                     dr_cfg[ci].pos0 = ps[ci];
                     s.drawn_pos_ = ps[ci];
                     s.drawn_anchor_ = an[ci];
-                    s.drawn_idx_ = ci;
                     any_draw = true;
                 }
             }
             if (!rt.dflash2.draft_batch(sb, an, ps, nd, st, err, any_draw ? dr_cfg : nullptr)) return {Status::Error, err};
-            // --exp dflash2_batch_check: each slot drafted again alone; the drafts that differ from the batch's, logged
-            static const bool check = basalt::core::exp_flag("dflash2_batch_check", 0) != 0;
+            const uint64_t gen = rt.dflash2.launch_gen();
             // the drafts stay in the pinned buffer for draft_end to read (the first read waits for the GPU), so the
             // host's per-slot work between the windows runs while the drafter does
             for (int ci = 0; ci < nd; ++ci) {
                 Session& s = *ss[ord[ci]];
-                if (check) s.n_dr_ = rt.dflash2.take_batch(ci, st, s.dr_, s.dp_, MR);
-                else s.take_i_ = ci;
+                if (check) {
+                    if (!rt.dflash2.take_batch(gen, ci, st, s.dr_, s.dp_, MR, checked_n, err)) return {Status::Error, err};
+                } else {
+                    s.take_i_ = ci;
+                    s.take_gen_ = gen;
+                    s.drawn_pending_ = dr_cfg[ci].temperature > 0.0f;
+                }
             }
-            deferred = !check;
             if (check && nd > 1) {
                 static int64_t seen = 0, differ = 0, slots = 0, slots_differ = 0;
                 for (int ci = 0; ci < nd; ++ci) {
                     Session& s = *ss[ord[ci]];
-                    s.drawn_idx_ = -1;   // solo check reuses device draft buffers
                     int32_t ids[MR];
                     float conf[MR];
                     const basalt::kernels::CandidateDraw* solo_dr =
                         (any_draw && dr_cfg[ci].temperature > 0.0f) ? &dr_cfg[ci] : nullptr;
                     if (!rt.dflash2.draft(sb[ci], an[ci], ps[ci], st, err, solo_dr)) return {Status::Error, err};
-                    const int n = rt.dflash2.take(st, ids, conf, MR);
+                    int n = 0;
+                    if (!rt.dflash2.take(st, ids, conf, MR, n, err)) return {Status::Error, err};
                     int d = 0;
-                    for (int k = 0; k < std::min(n, s.n_dr_); ++k) d += ids[k] != s.dr_[k];
+                    for (int k = 0; k < std::min(n, checked_n); ++k) d += ids[k] != s.dr_[k];
                     seen += n;
                     differ += d;
                     ++slots;
@@ -394,7 +394,17 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
             }
         }
         rt.bt_draft += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
-        if (!deferred && !rt.commit_settle(dc, err)) return {Status::Error, err};   // (deferred: the first draft_end settles it)
+        if ((check || nd == 0) && !rt.commit_settle(dc, err)) return {Status::Error, err};
+        if (check) {
+            for (int ci = 0; ci < nd; ++ci) {
+                Session& s = *ss[ord[ci]];
+                s.n_dr_ = checked_n;
+                if (dr_cfg[ci].temperature > 0.0f) {
+                    s.drawn_valid_ = true;
+                    s.drawn_n_ = s.n_dr_;
+                }
+            }
+        }
         return {};
     }
     const float* Rw = rt.mtp.keep_rows(ch.v0->final_R_all(), ch.rows, err);
@@ -431,10 +441,22 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
 Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
     if (solo_now()) return e_.solo_draft_end(ids, conf, max_n, n);
     if (take_i_ >= 0) {   // the block drafter's pass: the first read waits for the GPU, then the last window's commit lands
-        n_dr_ = e_.dflash2.take_batch(take_i_, e_.chain(chain_).v0->stream(), dr_, dp_, basalt::kernels::kVerifyMaxT);
-        take_i_ = -1;
+        const int idx = std::exchange(take_i_, -1);
+        const uint64_t gen = std::exchange(take_gen_, 0);
+        const bool pending = std::exchange(drawn_pending_, false);
         std::string err;
-        if (!e_.commit_settle(err)) return {Status::Error, err};
+        if (gen == e_.df_settle_failed_gen_ ||
+            !e_.dflash2.take_batch(gen, idx, e_.chain(chain_).v0->stream(), dr_, dp_, basalt::kernels::kVerifyMaxT, n_dr_, err) ||
+            !e_.commit_settle(err)) {
+            clear_drawn();
+            n = n_dr_ = 0;
+            if (err.empty()) err = "qwen4exp: the draft batch's commit failed";
+            return {Status::Error, err};
+        }
+        if (pending) {
+            drawn_valid_ = true;
+            drawn_n_ = n_dr_;
+        }
     }
     n = std::min(n_dr_, max_n);
     std::copy(dr_, dr_ + n, ids);
@@ -495,7 +517,13 @@ Result Session::set_logit_bias(const float* bias) {
 
 Result Session::kv_back(int64_t positions) { return e_.slot_kv_back(b_, positions); }
 
-void Session::kv_trim(int64_t positions) { e_.slot_kv_trim(b_, positions); }
+void Session::kv_trim(int64_t positions) {
+    if (positions == 0) {
+        clear_drawn();
+        if (e_.solo_b_ == b_ || (b_ == 0 && e_.solo_b_ < 0)) e_.clear_solo_proposal();
+    }
+    e_.slot_kv_trim(b_, positions);
+}
 
 std::string Session::kv_pool_line() const { return e_.kv_line(b_); }
 
@@ -513,12 +541,14 @@ std::string Session::take_vram_line() { return std::exchange(e_.vram_line_, std:
 size_t Session::running_bytes() const { return e_.running_bytes(b_); }
 
 Result Session::running_state(int64_t pos, bool save, basalt::core::RunningState& s) {
+    if (!save) clear_drawn();
     std::string err;
     if (!e_.slot_running_state(b_, pos, save, s, err)) return {Status::Error, err};
     return {};
 }
 
 Result Session::running_restored(int64_t pos, const uint8_t* head) {
+    clear_drawn();
     std::string err;
     if (!e_.slot_running_restored(b_, pos, head, err)) return {Status::Error, err};
     return {};
@@ -578,6 +608,7 @@ Result Session::save_reusing_cells(std::vector<basalt::core::ConversationKv>& kv
 }
 
 Result Session::restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) {
+    clear_drawn();
     std::string err;
     if (!e_.slot_restore_cells(b_, kv, positions, err)) return {Status::Error, err};
     return {};
@@ -594,6 +625,7 @@ bool Session::can_copy_cells_from(const basalt::model::ModelSession& from, int64
 }
 
 Result Session::copy_cells_from(basalt::model::ModelSession& from, int64_t positions) {
+    clear_drawn();
     const Session* f = dynamic_cast<const Session*>(&from);
     if (f == nullptr || &f->e_ != &e_) return {Status::Error, "cells copy only from another slot of this engine"};
     std::string err;
@@ -613,6 +645,7 @@ Result Session::cells_source(std::vector<basalt::core::ConversationKvSource>& kv
 
 Result Session::restore_cells_read(const std::vector<basalt::core::ConversationKv>& shapes,
                                       basalt::core::ConversationKvRead& kv, int64_t positions) {
+    clear_drawn();
     std::string err;
     if (!streams_cells()) return {Status::NotImplemented, "a layer split's cells are copied"};
     if (!e_.slot_restore_cells_read(b_, shapes, kv, positions, err)) return {Status::Error, err};
@@ -620,6 +653,7 @@ Result Session::restore_cells_read(const std::vector<basalt::core::ConversationK
 }
 
 Result Session::set_history(const int32_t* tokens, int64_t n) {
+    clear_drawn();
     e_.slot_set_history(b_, tokens, n);
     return {};
 }
@@ -638,6 +672,7 @@ int Session::prefill_window_rows() const {
 // Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are
 // lent from the expert cache for the part and stay lent until end_prompt, while the read goes on in more parts.
 Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
+    clear_drawn();
     std::string err;
     // any read that is not beside a round settles the last window's commit first: on a layer split the later stages commit at
     // the settle, and a commit that lands after a read writes the old window into the slot's state (at position 0 it zeroes it)

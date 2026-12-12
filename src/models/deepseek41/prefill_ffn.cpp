@@ -169,7 +169,9 @@ public:
         const size_t xq2_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_ff_exp),
                                                   has_stq_ ? (size_t) kStqChunkRows * ff * 2 : 0);
         bool ok = dev(xq1_, xq1_bytes) && dev(xq2_, xq2_bytes) &&
-                  dev(xq_tok_, mmq::q8_bytes((int64_t) cap_, g_.n_embd));
+                  (all_stq_ ? dev(x_f16_, (size_t) cap_ * n * sizeof(uint16_t))
+                            : (dev(xq_tok_, mmq::q8_bytes((int64_t) cap_, g_.n_embd)) &&
+                               (!has_stq_ || dev(x_f16_, (size_t) cap_ * n * sizeof(uint16_t)))));
         const size_t gu_bytes = R * 2 * ff * 4;
         ok = ok && dev(gu_, gu_bytes);
         ok = ok && dev(ident_, E * 4) && dev(rows_, E * n * 4) && dev(map_, E * 4) && dev(sbnd_, 8 * 4) &&
@@ -612,8 +614,7 @@ private:
             core::ExpertTier::Source src{};
         };
         std::vector<ActiveExp> res_small, other, peer_list, ram_list;
-        int64_t main_rows = 0, peer_rows = 0;
-        double main_bytes = 0, ram_bytes = 0;
+        double main_bytes = 0;
         for (int e = 0; e < NE; ++e) {
             if (by[(size_t) e].empty()) continue;
             ActiveExp ae;
@@ -630,15 +631,12 @@ private:
             if (sp) {
                 if (ae.src.peer) {   // the second card's own experts
                     peer_list.push_back(ae);
-                    peer_rows += ae.ne;
                     continue;
                 }
-                if (!ae.src.dev && ae.src.pinned) {   // RAM-only experts: the second card takes a priced share of them
+                if (!ae.src.dev && ae.src.pinned) {   // RAM-only experts: the second card may take a priced share
                     ram_list.push_back(ae);
-                    ram_bytes += (double) ae.ebytes;
                     continue;
                 }
-                main_rows += ae.ne;
                 if (!ae.src.dev) main_bytes += (double) ae.ebytes;   // the main card's link reads them from the file
                 if (ae.src.dev && ae.ne <= kStqFusedRows && stq_v8_max_rows_ >= kStqFusedRows)
                     res_small.push_back(ae);
@@ -662,19 +660,74 @@ private:
             }
         };
         int64_t peer_pos = 0;
-        if (sp && !ram_list.empty()) {
-            // the main card walks ids upward; the second card takes from the top, where that prices lower
-            std::reverse(ram_list.begin(), ram_list.end());
-            int take = 0;
-            if (const prefill::ShareRates* rates = tier_->share_rates_for(tl)) {
-                std::vector<int64_t> ram_rows;
-                for (const ActiveExp& ae : ram_list) ram_rows.push_back(ae.ne);
-                const double avg_blob = ram_bytes / (double) ram_list.size();
-                take = prefill::peer_take(*rates, ram_rows, main_rows, main_bytes, peer_rows, avg_blob, 0.0,
-                                          4.0 * (double) n, 0.0);
+        if (sp && (!ram_list.empty() || !peer_list.empty())) {
+            // Pull tiny fused experts (ne <= kStqFusedRows) out of peer_list to unlock half-size FP16 x_copy
+            // only when the FP16 x_copy byte savings strictly outweigh the extra peer blob copies.
+            bool peer_f16_ok = false;
+            if (x_f16_ != nullptr) {
+                uint64_t fused_peer_bytes = 0;
+                for (const ActiveExp& ae : peer_list)
+                    if (ae.ne <= kStqFusedRows) fused_peer_bytes += ae.ebytes;
+                const uint64_t x_f16_bytes = (uint64_t) T * (uint64_t) n * sizeof(uint16_t);
+                if (fused_peer_bytes == 0) {
+                    peer_f16_ok = true;
+                } else if (fused_peer_bytes * 2 < x_f16_bytes) {
+                    size_t w = 0;
+                    for (size_t i = 0; i < peer_list.size(); ++i) {
+                        if (peer_list[i].ne <= kStqFusedRows) {
+                            main_bytes += (double) peer_list[i].ebytes;
+                            other.push_back(peer_list[i]);
+                        } else {
+                            peer_list[w++] = peer_list[i];
+                        }
+                    }
+                    peer_list.resize(w);
+                    peer_f16_ok = true;
+                }
             }
-            peer_list.insert(peer_list.end(), ram_list.begin(), ram_list.begin() + take);
-            other.insert(other.end(), ram_list.begin() + take, ram_list.end());
+            if (const prefill::ShareRates* rates = tier_->share_rates_for(tl)) {
+                std::vector<ActiveExp> ram_elig;
+                ram_elig.reserve(ram_list.size());
+                for (const ActiveExp& ae : ram_list) {
+                    if (peer_f16_ok && ae.ne <= kStqFusedRows) {
+                        main_bytes += (double) ae.ebytes;
+                        other.push_back(ae);
+                    } else {
+                        ram_elig.push_back(ae);
+                    }
+                }
+                std::sort(peer_list.begin(), peer_list.end(),
+                          [](const ActiveExp& a, const ActiveExp& b) { return a.ne > b.ne; });
+                std::sort(ram_elig.begin(), ram_elig.end(),
+                          [](const ActiveExp& a, const ActiveExp& b) { return a.ne < b.ne; });
+
+                auto exp_work = [](int64_t ne) -> double {
+                    return ne > kStqFusedRows ? (320.0 + 0.70 * (double) ne) : (40.0 + (double) ne);
+                };
+                double main_work = 0.0;
+                for (const ActiveExp& ae : res_small) main_work += exp_work(ae.ne);
+                for (const ActiveExp& ae : other) main_work += exp_work(ae.ne);
+
+                std::vector<prefillp::StqPeerItem> p_items, r_items;
+                p_items.reserve(peer_list.size());
+                r_items.reserve(ram_elig.size());
+                for (const ActiveExp& ae : peer_list) p_items.push_back({ae.ne, ae.ebytes});
+                for (const ActiveExp& ae : ram_elig) r_items.push_back({ae.ne, ae.ebytes});
+
+                const prefillp::StqPeerSplit split = prefillp::plan_stq_peer_split(
+                    rates->link0, rates->link1, rates->rows0, rates->rows1, T, n, kStqFusedRows, peer_f16_ok,
+                    main_work, main_bytes, p_items, r_items);
+                if (split.pull_from_peer > 0) {
+                    other.insert(other.end(), peer_list.begin(),
+                                 peer_list.begin() + (ptrdiff_t) split.pull_from_peer);
+                    peer_list.erase(peer_list.begin(), peer_list.begin() + (ptrdiff_t) split.pull_from_peer);
+                }
+                peer_list.insert(peer_list.end(), ram_elig.begin(),
+                                 ram_elig.begin() + (ptrdiff_t) split.give_from_ram);
+                other.insert(other.end(), ram_elig.begin() + (ptrdiff_t) split.give_from_ram, ram_elig.end());
+            } else {
+                other.insert(other.end(), ram_list.begin(), ram_list.end());
+            }
         }
         assign_rows(res_small);
         assign_rows(other);
@@ -694,6 +747,8 @@ private:
         const float limit = g_.clamp_exp[(size_t) il];
         auto* const x_f16 = (uint16_t*) xq1_;
         auto* const h_f16 = (uint16_t*) xq2_;
+        if (x_f16_ && (!other.empty() || !peer_list.empty()))
+            cast_f32_to_f16(x, x_f16_, (int64_t) T * (int64_t) n, st);
 
         // The second card starts on its experts before the main card's phases queue, so its copies and products run
         // beside them; the guard orders the main stream behind its rows if a phase below returns early.
@@ -712,7 +767,7 @@ private:
                 pe.out_off = ae.pos - peer_pos;
                 peer_ex.push_back(pe);
             }
-            if (!sp->run(x, T, limit, peer_ex, rows_ + (size_t) peer_pos * (size_t) n, st, err)) return false;
+            if (!sp->run(x, T, limit, peer_ex, rows_ + (size_t) peer_pos * (size_t) n, st, err, x_f16_)) return false;
             pj.sp = sp;
             pj.stream = st;
             pj.armed = true;
@@ -879,7 +934,10 @@ private:
             const int64_t chunk_rows = std::min<int64_t>(kStqChunkRows, max_rows_);
             for (int64_t r0 = 0; r0 < ne; r0 += chunk_rows) {
                 const int nc = (int) std::min<int64_t>(chunk_rows, ne - r0);
-                gather_f32_to_f16(x, tok_all_ + pos + r0, x_f16, nc, n, st);
+                if (x_f16_)
+                    gather_f16(x_f16_, tok_all_ + pos + r0, x_f16, nc, n, st);
+                else
+                    gather_f32_to_f16(x, tok_all_ + pos + r0, x_f16, nc, n, st);
                 if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, 2 * ff, nc, n, &one, dq_gu_[d], CUDA_R_16F, n,
                                  x_f16, CUDA_R_16F, n, &zero, gu_, CUDA_R_32F, 2 * ff, CUBLAS_COMPUTE_32F,
                                  CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
@@ -1647,6 +1705,7 @@ private:
     size_t slot_ = 0;
     std::vector<void*> dev_, pinned_;
     void *xq1_ = nullptr, *xq2_ = nullptr, *xq_tok_ = nullptr;
+    uint16_t* x_f16_ = nullptr;
     int32_t *ident_ = nullptr, *sbnd_ = nullptr;
     float *gu_ = nullptr, *rows_ = nullptr;
     float *hx_ = nullptr, *hrows_ = nullptr;
