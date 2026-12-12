@@ -271,6 +271,38 @@ class TestBatchIdentity(unittest.TestCase):
         engine.read.side_effect = ["BADM 0 2", "T 3", "BT 0 4", "BDONE 0 1 stop 1.0", "DONE 1 1 0 0 stop", "BADM 1 0"]
         self.assertEqual(bi.run_slots(engine, [(0, "1"), (1, "2")], 2)[0], {0: [4], 1: [3]})
 
+    def test_logprob_rows_follow_their_slot_and_pick(self):
+        engine = mock.Mock()
+        engine.read.side_effect = ["P 1 -0.4", "T 1", "BADM 0 1", "BADM 1 2", "BP 1 2 -0.1", "BP 1 3 -0.2",
+                                   "BT 1 2 3", "BP 0 4 -0.6", "BT 0 4", "BDONE 0 2 length 1", "BDONE 1 2 stop 1"]
+        scores = {}
+        bi.run_slots(engine, [(0, "1"), (1, "2")], 2, logprobs=scores)
+        self.assertEqual(scores, {0: [-0.4, -0.6], 1: [-0.1, -0.2]})
+        self.assertEqual(engine.send.call_args_list[0], mock.call("BGEN 0 2 logprobs=0 1"))
+
+    def test_missing_or_invalid_logprobs_are_not_identity(self):
+        for row in ("", "BP 0 2 -0.1", "BP 0 1 nan", "BP 0 1 -inf", "BP 0 1 -9999.000000", "BP 0 1"):
+            with self.subTest(row=row):
+                engine = mock.Mock()
+                engine.read.side_effect = ["BADM 0 2", row, "BT 0 1", "BDONE 0 1 stop 1.0"]
+                with self.assertRaisesRegex(RuntimeError, "logprob"):
+                    bi.run_slots(engine, [(0, "1")], 1, logprobs={})
+
+    def test_same_ids_different_logprobs(self):
+        for scored in (False, True):
+            with self.subTest(scored=scored):
+                engine = mock.Mock()
+                reply = ["BADM 0 2", "BP 0 1 -0.1", "BT 0 1", "BDONE 0 1 stop 1.0"]
+                engine.read.side_effect = reply * 5 + ["BADM 0 2", "BADM 1 2", "BP 0 1 -0.1", "BT 0 1",
+                    "BP 1 1 -0.2", "BT 1 1", "BDONE 0 1 stop 1.0", "BDONE 1 1 stop 1.0"]
+                argv = ["batch_identity", "engine", "--model", "model", "--slots", "2"]
+                if scored:
+                    argv.append("--check-logprobs")
+                with mock.patch.object(sys, "argv", argv), mock.patch.object(bi, "Engine", return_value=engine), \
+                        mock.patch.object(bi, "ram_experts", return_value=0), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(bi.main(), 1 if scored else 0)
+                self.assertEqual("logprobs=0" in engine.send.call_args.args[0], scored)
+
 
 class TestGreedyIdentity(unittest.TestCase):
     def _make_pack(self, path: Path, arch: str) -> None:

@@ -1,7 +1,7 @@
 """Do requests decoded together give the tokens they give alone, and how fast are they together?
 
     python3 tools/batch_identity.py ENGINE --model FILE.basalt [--slots 2,4,8] [--tokens N] [--fixtures DIR]
-                                    [--out FILE.json] [-- ENGINE ARGS...]
+                                    [--check-logprobs] [--out FILE.json] [-- ENGINE ARGS...]
 
 The serve-level batch check of any model (docs/architecture/batching.md). First each prompt (the bench fixtures conv, struct,
 prose) runs in an engine of one slot: the reference. Then for each slot count N the engine runs N slots (`--max-running N`): each of N prompts (the fixtures in turn) runs alone in slot 0, then
@@ -10,12 +10,14 @@ all N run together, one per slot, at temperature 0. Every slot's tokens, alone a
 Prints per slot count the aggregate tokens per second of the together run (every slot's tokens over the wall time from the
 first request to the last one's end), the experts the engine put in RAM, and IDENTICAL or DIFFERS per slot; `--out` keeps
 every token, so two builds' runs can be compared. Exit 1 when any slot differs, 2 when the engine fails or a
-slot reports an unsuccessful finish, no tokens or an inconsistent token count.
+slot reports an unsuccessful finish, no tokens or an inconsistent token count. --check-logprobs also compares the
+chosen tokens' log probabilities at the precision printed by the engine. The extra readback affects the timing.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import subprocess
 import sys
@@ -76,13 +78,15 @@ class SlotEngine(Protocol):
     def read(self) -> str: ...
 
 
-def run_slots(eng: SlotEngine, jobs: list[tuple[int, str]], max_new: int) -> tuple[dict[int, list[int]], float]:
+def run_slots(eng: SlotEngine, jobs: list[tuple[int, str]], max_new: int, *,
+              logprobs: dict[int, list[float]] | None = None) -> tuple[dict[int, list[int]], float]:
     """Starts every (slot, ids) request, one BGEN after the other as each is admitted, and reads until all are done: each
     slot's tokens and the wall time. A request the KV pool has no room for (BWAIT) asks again after the next BDONE, as the
     server does."""
     toks: dict[int, list[int]] = {b: [] for b, _ in jobs}
     if not jobs or len(toks) != len(jobs) or max_new < 1:
         raise RuntimeError("expected distinct slots and a positive token limit")
+    scores: dict[int, list[tuple[int, float]]] = {b: [] for b in toks}
     live: set[int] = set()
     waiting: list[tuple[int, str]] = []
     t0 = time.monotonic()
@@ -91,7 +95,18 @@ def run_slots(eng: SlotEngine, jobs: list[tuple[int, str]], max_new: int) -> tup
         f = line.split()
         if not f:
             return None
-        if f[0] == "T":
+        if logprobs is not None and f[0] in ("P", "BP"):
+            # All BP rows of a speculative window arrive before its one BT line.
+            i = 1 if f[0] == "P" else 2
+            try:
+                b = admitting if i == 1 else int(f[1])
+                token, lp = int(f[i]), float(f[i + 1])
+            except (IndexError, ValueError):
+                raise RuntimeError(f"invalid logprob: {line}") from None
+            if b not in toks or (i == 2 and b not in live) or not math.isfinite(lp) or lp == -9999:
+                raise RuntimeError(f"unexpected or unavailable logprob: {line}")
+            scores[b].append((token, lp))
+        elif f[0] == "T":
             if admitting < 0 or len(f) != 2 or not f[1].isdecimal():
                 raise RuntimeError(f"unexpected admission token: {line}")
             toks[admitting].append(int(f[1]))
@@ -129,7 +144,8 @@ def run_slots(eng: SlotEngine, jobs: list[tuple[int, str]], max_new: int) -> tup
 
     def admit(b: int, ids: str) -> int:
         """BGEN, then lines until its answer; the BDONE lines read meanwhile."""
-        eng.send(f"BGEN {b} {max_new} {ids}")
+        key = " logprobs=0" if logprobs is not None else ""
+        eng.send(f"BGEN {b} {max_new}{key} {ids}")
         ends = 0
         while True:
             r = handle(eng.read(), b)
@@ -150,7 +166,13 @@ def run_slots(eng: SlotEngine, jobs: list[tuple[int, str]], max_new: int) -> tup
         while ends and waiting:
             ends -= 1
             ends += admit(*waiting.pop(0))
-    return toks, time.monotonic() - t0
+    wall = time.monotonic() - t0
+    if logprobs is not None:
+        for b, rows in scores.items():
+            if [token for token, _ in rows] != toks[b]:
+                raise RuntimeError(f"slot {b}: logprob rows do not match emitted tokens")
+            logprobs[b] = [lp for _, lp in rows]
+    return toks, wall
 
 
 def main() -> int:
@@ -162,6 +184,7 @@ def main() -> int:
     ap.add_argument("--fixtures", default="")
     ap.add_argument("--prompt-tokens", type=int, default=0,
                     help="each fixture's first N tokens only (0: all of it): a short prompt takes the windowed read")
+    ap.add_argument("--check-logprobs", action="store_true", help="require identical chosen-token logprobs as well as IDs")
     ap.add_argument("--out", default="")
     ap.add_argument("--log-dir", default=".")
     argv = sys.argv[1:]
@@ -175,6 +198,11 @@ def main() -> int:
     def prompt_ids(name: str) -> str:
         ids = fixture_ids(fixtures, name)
         return ",".join(ids.split(",")[:a.prompt_tokens]) if a.prompt_tokens > 0 else ids
+    def one(eng, ids):
+        scores = {} if a.check_logprobs else None
+        tokens, _ = run_slots(eng, [(0, ids)], a.tokens, logprobs=scores)
+        return tokens[0], scores[0] if scores is not None else None
+
     flag = "--max-running"
     report: dict = {"slots": {}}
     differs = False
@@ -183,13 +211,15 @@ def main() -> int:
     try:
         eng = Engine([a.engine, "--model", a.model, "--serve", flag, "1", "--prompt-cache", "0"] + extra, log)
         try:
-            ref = {name: run_slots(eng, [(0, prompt_ids(name))], a.tokens)[0][0] for name in PROMPTS}
+            ref = {name: one(eng, prompt_ids(name)) for name in PROMPTS}
         finally:
             eng.stop()
     except RuntimeError as e:
         print(f"one slot: {e} (see {log})")
         return 2
-    report["reference"] = ref
+    report["reference"] = {name: row[0] for name, row in ref.items()}
+    if a.check_logprobs:
+        report["reference_logprobs"] = {name: row[1] for name, row in ref.items()}
     for n in [int(s) for s in a.slots.split(",")]:
         ids = [prompt_ids(PROMPTS[j % len(PROMPTS)]) for j in range(n)]
         log = Path(a.log_dir) / f"batch_identity.{n}.log"
@@ -200,25 +230,27 @@ def main() -> int:
             print(e)
             return 2
         try:
-            alone = [run_slots(eng, [(0, ids[j])], a.tokens)[0][0] for j in range(n)]
-            if n == 1:
-                together, wall = run_slots(eng, [(0, ids[0])], a.tokens)
-            else:
-                together, wall = run_slots(eng, list(enumerate(ids)), a.tokens)
+            alone = [one(eng, prompt) for prompt in ids]
+            scores = {} if a.check_logprobs else None
+            together, wall = run_slots(eng, list(enumerate(ids)), a.tokens, logprobs=scores)
         except RuntimeError as e:
             print(f"{n} slots: {e} (see {log})")
             return 2
         finally:
             eng.stop()
         total = sum(len(t) for t in together.values())
-        same = [together[b] == alone[b] == ref[PROMPTS[b % len(PROMPTS)]] for b in range(n)]
+        same = [(together[b], scores[b] if scores is not None else None) == alone[b] == ref[PROMPTS[b % len(PROMPTS)]]
+                for b in range(n)]
         differs |= not all(same)
         rate = total / wall if wall > 0 else 0.0
         ram = ram_experts(log)
         print(f"{n} slots: {total} tokens in {wall:.2f} s = {rate:.1f} tok/s together, {ram} experts in RAM; " +
               ", ".join(f"slot {b} {PROMPTS[b % len(PROMPTS)]} {'IDENTICAL' if s else 'DIFFERS'}" for b, s in enumerate(same)))
         report["slots"][str(n)] = {"tok_s": rate, "tokens": total, "wall_s": wall, "ram_experts": ram,
-                                   "alone": alone, "together": [together[b] for b in range(n)]}
+                                   "alone": [row[0] for row in alone], "together": [together[b] for b in range(n)]}
+        if scores is not None:
+            report["slots"][str(n)].update(alone_logprobs=[row[1] for row in alone],
+                                           together_logprobs=[scores[b] for b in range(n)])
     if a.out:
         Path(a.out).write_text(json.dumps(report))
     print("BATCH IDENTICAL" if not differs else "BATCH DIFFERS")
