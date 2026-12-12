@@ -1,5 +1,6 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "context.hpp"
 #include "pin_plan.hpp"
@@ -111,11 +112,12 @@ int resident_plan(Context& context) {
             if (basalt::kernels::cpu::stq_pair_supported(lf.gu_type)) { stq_dequant = true; break; }
     }
     const bool experts_in_vram = cache_fill_bytes >= expert_total_bytes;
-    const int64_t kMaxAutoChunk = o.gpus.cards.size() <= 1 && experts_in_vram
-                                      ? (stq_dequant ? 32768 : 16384)
-                                      : ex_lay.max_blob > (3u << 19) ? 65536 : (stq_dequant ? 32768 : 16384);
+    const int64_t kMaxAutoChunk = max_auto_prefill_chunk(o.gpus.cards.size(), experts_in_vram, stq_dequant, ex_lay.max_blob);
+    const bool integrated = basalt::core::current_device_integrated();
+    const bool skip_uma_resident = integrated && experts_in_vram && stages.empty() && !o.resident_budget_given;
     int64_t auto_ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
     if (o.prefill_auto_fit && !o.resident_cpu_experts) auto_ceiling = 8192;
+    if (integrated && o.prefill_auto_fit && auto_ceiling > kMaxAutoChunk) auto_ceiling = kMaxAutoChunk;
     // The peer tiers' fill (gpu-mode peer, the shared driver over TierPeers): 0, or the start's exit code.  With
     // --peer-exclusive it is done before the RAM complement, which then leaves the peers' experts out, so they are read
     // from the file here and held only on the peers.
@@ -252,9 +254,10 @@ int resident_plan(Context& context) {
         const uint64_t spares_full = adapt_fast_on ? (uint64_t) o.adapt_swaps * kSatBoost * blob : 0;
         const uint64_t spares_excl =
             adapt_fast_on ? (uint64_t) (o.adapt_swaps * kSatBoost + std::max(o.peer_adapt_swaps, o.adapt_swaps)) * blob : 0;
-        // the lent slots' copies and the spares are kept as far as RAM allows: they do not decide whether the complement fits
-        in.extra_full = lent_bytes + spares_full;
-        in.extra_peer_excl = lent_bytes + spares_excl;
+        // the lent slots' copies and the spares are kept as far as RAM allows: they do not decide whether the complement fits;
+        // on an integrated GPU that already holds every expert in VRAM, duplicate copies and swap spares are omitted
+        in.extra_full = skip_uma_resident ? 0 : lent_bytes + spares_full;
+        in.extra_peer_excl = skip_uma_resident ? 0 : lent_bytes + spares_excl;
         in.floor_bytes = in.ram_available - basalt::core::ram_tier_room(
             in.ram_available,
             std::max(o.resident_headroom, basalt::core::plan_reserve(basalt::platform::ram_reserve())) +
@@ -265,9 +268,9 @@ int resident_plan(Context& context) {
             gv.peer_exclusive = true;
             gv.peer_exclusive_value = o.peer_exclusive;
         }
-        if (!o.resident_cpu_experts || o.resident_budget_given) {
+        if (!o.resident_cpu_experts || skip_uma_resident || o.resident_budget_given) {
             gv.resident = true;
-            gv.resident_gb = (double) o.resident_budget / 1073741824.0;
+            gv.resident_gb = skip_uma_resident ? 0.0 : (double) o.resident_budget / 1073741824.0;
         }
         if (o.pool_affinity_given) {
             gv.pool_affinity = true;

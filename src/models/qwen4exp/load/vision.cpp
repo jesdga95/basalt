@@ -1,6 +1,8 @@
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/vision_geometry.hpp"
 #include "context.hpp"
+#include "pin_plan.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -39,6 +41,25 @@ int vision(Context& context) {
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
     if (has_ple) {
+        if (!o.ple_io_given && basalt::core::current_device_integrated()) {
+            const uint64_t table_b = basalt::kernels::PleTable::table_bytes(o.model);
+            size_t own_free = 0, own_total = 0;
+            if (!basalt::core::nvml_device_memory(own_free, own_total)) own_free = 0;
+            AutoPleInputs ap;
+            ap.integrated = true;
+            ap.ple_io_given = o.ple_io_given;
+            ap.table_bytes = table_b;
+            ap.expert_bytes = context.expert_total_bytes != nullptr ? *context.expert_total_bytes : 0;
+            ap.carveout_free = own_free;
+            ap.ram_available = basalt::platform::available_memory();
+            ap.commit_available = basalt::platform::available_commit();
+            ap.ram_reserve = basalt::platform::ram_reserve();
+            if (auto_ple_in_ram(ap)) {
+                o.ple_io = "ram";
+                basalt::log::info("basalt generate", "n-gram table: auto-selected --ple-io ram on integrated GPU (%.2f GiB)",
+                                  (double) table_b / 1073741824.0);
+            }
+        }
         basalt::kernels::PleIoOptions pio;
         pio.mode = o.ple_io == "ram" ? basalt::kernels::PleIo::Mmap : basalt::kernels::PleIo::Direct;
         pio.lock = o.ple_io == "ram";

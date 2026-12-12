@@ -81,6 +81,14 @@ carve-out and leaves out what the virtual memory API maps (the elastic KV, a seg
 figure as at most NVML's, which counts the carve-out alone. The GPU has no DXGI non-local budget: host registrations take what the
 driver grants, as on Linux.
 
+When an integrated GPU holds every routed expert in device memory and no explicit `--resident-budget-gib` is set, the
+planner skips duplicating lendable expert slots and adaptive swap spares in host RAM (charging only the locked
+checkpoint pool ahead of cache sizing rather than probing `cudaHostAlloc` against unified memory). Evicted or lent slots
+refill directly from the mapped expert file instead of copying back into host RAM homes. When `--ple-io` is omitted on
+an integrated GPU, Basalt selects `--ple-io ram` automatically only when the n-gram table, routed experts (net of any
+dedicated carve-out for physical RAM), `--ram-reserve-mib`, and a 6 GiB safety margin fit within both available physical
+RAM and remaining OS commit charge; passing `--ple-io direct` or `--ple-io ram` always takes precedence.
+
 ## Benchmarks
 
 NVML reads little of an integrated GPU: on Linux its name only, no memory size, power limit or PCIe link.

@@ -1,5 +1,6 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/program/image_loan.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
@@ -215,7 +216,9 @@ int cache_size(Context& context) {
         // page-locked host memory takes device memory per GiB mapped: a 1 GiB probe gives the rate, applied to what a
         // server locks after this (pin_plan.hpp): the RAM copy of the experts and the checkpoint pool
         if (o.serve) {
+            const bool integrated = basalt::core::current_device_integrated();
             PinFacts pf;
+            pf.integrated = integrated;
             pf.experts_in_ram = o.resident_cpu_experts;
             pf.pin = o.resident_pin;
             pf.expert_bytes = expert_total_bytes;
@@ -225,6 +228,21 @@ int cache_size(Context& context) {
                 pf.profile_blobs.push_back((int64_t) basalt::kernels::cpu::expert_layout().blob_size(pr.first, pr.second));
             pf.prompt_lends = o.prefill_chunk > 0 && pf_borrow;
             pf.lend_auto = o.prefill_auto;
+            if (integrated && pf.prompt_lends && pf.lend_auto && cache_slot_bytes > 0) {
+                const auto& ex_lay = basalt::kernels::cpu::expert_layout();
+                bool stq_dequant = false;
+                if (ex_lay.native) {
+                    for (const auto& lf : ex_lay.fmt)
+                        if (basalt::kernels::cpu::stq_pair_supported(lf.gu_type)) { stq_dequant = true; break; }
+                }
+                const size_t fit = ranked_fill(pf.profile_blobs, 0, pf.cache_room);
+                const bool experts_fit = !pf.profile_blobs.empty() && blob_sum(pf.profile_blobs, 0, fit) >= expert_total_bytes;
+                const int64_t max_chunk = max_auto_prefill_chunk(o.gpus.cards.size(), experts_fit, stq_dequant, ex_lay.max_blob);
+                const int64_t ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
+                const int64_t cap_chunk = std::min<int64_t>(ceiling, max_chunk);
+                const uint64_t need = basalt::prefill::Prefill::bytes_needed(g, ss, cap_chunk);
+                pf.loan_slot_cap = (int64_t) ((need + cache_slot_bytes - 1) / cache_slot_bytes);
+            }
             pf.kv_tail_bytes = kv_unbacked;
             pf.peer_exclusive = o.peer_exclusive;
             pf.peer_room = (uint64_t) peer_room_bytes;
@@ -247,8 +265,11 @@ int cache_size(Context& context) {
                                                            basalt::core::kRunningHeadBytes,
                                                        limit, o.prompt_cache, o.batch);
             }
-            const uint64_t pinned = pinned_after_cache(pf).total();
-            if (pinned > 0) {
+            const PinBytes pb_plan = pinned_after_cache(pf);
+            const uint64_t pinned = pb_plan.total();
+            if (integrated) {
+                late_b += (int64_t) late_pin_charge(pf, pb_plan, 0, 0);
+            } else if (pinned > 0) {
                 uint64_t probed_map = 0;
                 void* probe = nullptr;
                 const size_t pb = (size_t) 1 << 30;
@@ -258,8 +279,8 @@ int cache_size(Context& context) {
                 if (cudaHostAlloc(&probe, pb, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
                     basalt::core::gpu_mem_info(&f1, &t0);
                     cudaFreeHost(probe);
-                    const double per_gib = f0 > f1 ? (double) (f0 - f1) : 0.0;
-                    probed_map = (uint64_t) (per_gib * (double) pinned / (double) pb);
+                    const uint64_t drop = f0 > f1 ? (uint64_t) (f0 - f1) : 0;
+                    probed_map = late_pin_charge(pf, pb_plan, drop, (uint64_t) pb);
                     late_b += (int64_t) probed_map;
                 }
                 cudaGetLastError();

@@ -361,9 +361,10 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
         const uint64_t end = sl + 1 < xc.full_slots() ? soff[sl + 1] : (uint64_t) xc.full_bytes();
         return lay.blob_size(l, ex) <= end - soff[sl];
     };
+    const bool allow_file = !src.complement_ready() || (basalt::core::current_device_integrated() && srcp == &src);
     auto usable = [&](int64_t j) {
         const int64_t l = j / g.n_expert, ex = j % g.n_expert;
-        return host_res[(size_t) j] < 0 && (!src.complement_ready() || src.has_resident(l, ex));
+        return host_res[(size_t) j] < 0 && (allow_file || src.has_resident(l, ex));
     };
     // what a slot of the main card gains from an expert: its routing, less where a peer already serves it
     auto gain = [&](int64_t j) {
