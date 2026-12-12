@@ -447,7 +447,12 @@ int sessions(Context& context) {
                 // with the elastic KV a slot past the first costs nothing until it holds a position: its state and its
                 // first cells are ranges the first kv_back maps (and the last kv_trim gives back)
                 basalt::core::KvArena* lazy = nullptr;
-                if (kv_floor > 0) {
+                // Not for a streamed state (--kv-resident): its page table and slot map live in the state and
+                // qsa_state_init's kv_stream_reset writes them at once - into an unbacked range that is an illegal
+                // address, after which every CUDA call of the start fails ("0.00 GiB free"). Such a slot's state is
+                // small (the resident cells), so it is allocated whole.
+                const bool streamed = g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1;
+                if (kv_floor > 0 && !streamed) {
                     lazy = new basalt::core::KvArena();
                     std::string ae;
                     if (!lazy->open({bytes}, 1, slot_cap[(size_t) b], ae)) { delete lazy; lazy = nullptr; }
