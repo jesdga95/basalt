@@ -44,6 +44,8 @@ class EngineBatch:
     def _generate_batched(self, ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
                           pin_session=False):
         keys = self.sampling_keys(sampling or {})
+        if isinstance(ids, PromptText) and ids.clip:
+            keys += " clip=1"
         out: list[int] = []
         pending: list[int] = []
         left = int(max_new)

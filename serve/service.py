@@ -14,7 +14,7 @@ from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.frontend import Event, OutputParser, ends_in_a_quote, forced_call
 from serve.util import vram
-from serve.prompt import CTX_SLACK, REPLY_KEY, PromptText, overflow_error
+from serve.prompt import CLIP_KEY, CTX_SLACK, REPLY_KEY, PromptText, overflow_error
 from serve.markup import TOOL_RETRY_MIN_ROOM, ToolMarkupHold, dead_markup_tail, markup_names, tool_retry_note
 from serve.util.text import IM_END, Detokenizer, StopMatcher, stop_strings
 from serve.engine.image_source import ImageRefused
@@ -457,6 +457,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                         elif sampling and ("thinking_temperature" in sampling or "think_close" in sampling):
                             pass_sampling = {k: v for k, v in sampling.items()
                                              if k not in ("thinking_temperature", "think_close", "think_close_seq")}
+                        if isinstance(ids, PromptText) and ids.clip and not isinstance(prompt, PromptText):
+                            pass_sampling = {**(pass_sampling or {}), CLIP_KEY: True}
                         gen = self.engine.generate(prompt, cap, pass_sampling, cancel, embeddings=emb,
 
                                                    session=session, **more) if emb \

@@ -11,7 +11,7 @@
 using basalt::program::serve::HeldMeet;
 using basalt::program::serve::meet_held;
 using basalt::program::serve::respell_before_media;
-using basalt::program::serve::respell_fits;
+using basalt::program::serve::respell_cap;
 using basalt::program::serve::shared_start;
 using basalt::program::serve::slot_cover;
 using basalt::program::serve::splice_held;
@@ -136,10 +136,16 @@ int run_prefix_anchor_test() {
         check(cover({3, 4, 5}, {1, 2}) == 0, "another conversation covers nothing");
         check(cover({10, 11, 1, 6, 5, 4}, {10, 11, 1, 2}, false) == 0, "without a tokenizer table only a whole prefix continues");
     }
-    check(respell_fits(7, 6, 16, 8 + 7 + 16), "a longer prompt that leaves max_new room is taken");
-    check(!respell_fits(7, 6, 16, 8 + 6 + 16), "a longer prompt that leaves no max_new room is not");
-    check(respell_fits(6, 6, 16, 8 + 6 + 16 - 100), "a prompt that does not grow always fits");
-    check(!respell_fits(7, 6, LLONG_MAX, 1024), "respell_fits does not overflow on LLONG_MAX want");
-    check(!respell_fits(7, 6, 1, 4), "respell_fits refuses contexts smaller than the 8-token guard");
+    constexpr int64_t ctx = 8 + 6 + 16;
+    check(respell_cap(7, 6, 16, ctx + 1, false) == 16, "a longer prompt that leaves max_new room is taken");
+    check(respell_cap(7, 6, 16, ctx, false) == 0, "a fixed answer that filled the context keeps the original prompt");
+    check(respell_cap(7, 6, 16, ctx, true) == 15, "a wrap-up pass asking for the rest follows the new room");
+    check(respell_cap(10, 6, 15, ctx, true) == 0, "a pass capped below the room keeps its whole budget");
+    check(respell_cap(21, 6, 16, ctx, true) == 1, "one token of answer still fits");
+    check(respell_cap(22, 6, 16, ctx, true) == 0, "a respell cannot take the last answer token");
+    check(respell_cap(5, 6, 16, ctx, true) == 16, "a shorter spelling never raises a cap");
+    check(respell_cap(6, 6, 16, ctx, false) == 16, "the same length keeps the admitted cap");
+    check(respell_cap(7, 6, LLONG_MAX, 1024, true) == 0, "a large cap does not overflow the fit check");
+    check(respell_cap(7, 6, 1, 4, true) == 0, "the eight free context positions stay free");
     return failures == 0 ? 0 : 1;
 }
