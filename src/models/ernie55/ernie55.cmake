@@ -18,6 +18,13 @@ add_library(model_ernie55 STATIC
     src/models/ernie55/dspark_draft.cpp
     src/models/ernie55/model.cpp
     src/models/ernie55/session.cpp
+    src/models/ernie55/session_decode.cpp
+    src/models/ernie55/session_forward.cpp
+    src/models/ernie55/session_moe.cpp
+    src/models/ernie55/session_moe_prompt.cpp
+    src/models/ernie55/session_prompt.cpp
+    src/models/ernie55/session_ring.cpp
+    src/models/ernie55/session_state.cpp
     src/models/ernie55/tokenizer/pretok_ernie55.cpp
 )
 target_include_directories(model_ernie55
