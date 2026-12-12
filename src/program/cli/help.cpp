@@ -230,6 +230,8 @@ void usage() {
                  "                       peer-held experts between the GPUs and RAM through host memory.  Auto when not set\n"
                  "                       (on only when it keeps every expert off the SSD).\n"
                  "  --peer-reserve-mib N  VRAM the peer tier leaves free on its card (default 600)\n"
+                 "  --no-prompt-split    peer mode: the peer takes no prompt layers; long prompts are read\n"
+                 "                       entirely on the main card.  The peer still computes its experts' rows.\n"
                  "  --adapt-every N      adaptive expert tier: a round every N decode windows (default 1 for a\n"
                  "                       server, with or without the peer tier; 4 with the layers split over GPUs\n"
                  "                       and outside --serve; 0 = the VRAM experts stay as loaded)\n"

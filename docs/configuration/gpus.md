@@ -125,7 +125,9 @@ main card that holds every expert a peer holds copies only.
   M of them copies`). Copies come from the RAM copy, so there are none with `peer-exclusive`. A peer shared with another service
   needs a larger `peer-reserve-mib`, since the start fills the card to it.
 - **Tuning:** `peer-reserve-mib` (default 600) is the VRAM a peer keeps free beside its experts and prompt buffers; `peer-exclusive`
-  keeps the peer's experts out of RAM when RAM is short; `gpu 0` keeps everything on the main card.
+  keeps the peer's experts out of RAM when RAM is short; `no-prompt-split` gives the peer no prompt layers at all — long prompts
+  read entirely on the main card while the peer still computes its experts' rows, for a rig where the stage costs more than the
+  layers it takes; `gpu 0` keeps everything on the main card.
 
 What a peer does and does not change:
 
