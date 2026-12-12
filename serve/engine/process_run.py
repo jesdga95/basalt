@@ -17,7 +17,7 @@ FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed ou
 class EngineRun:
     """The reader holds only this run, even if a new child starts before the old pipe closes."""
 
-    def __init__(self, *, ended: bool):
+    def __init__(self, *, ended: bool, conversation: dict | None = None):
         self.proc = self.log = self.pump = self.err_pump = None
         self.wlock = threading.Lock()
         self._cleanup = threading.Lock()
@@ -27,7 +27,7 @@ class EngineRun:
         self.silent_note = self.last_err = None
         self.info = {}
         self.load_status = {}
-        self.conversation = {}
+        self.conversation = dict(conversation or {})   # seeded with the tiers the engine was started with, then the CONV lines
         self.conversation_totals = None
         self.console = ConsoleLines()
         self.preempts = PreemptClock()
