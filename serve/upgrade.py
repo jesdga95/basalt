@@ -2,7 +2,7 @@
 machine, and the archive that replaces this install's files.
 
 GitHub's latest-release API gives the tag and its four archives (basalt-<tag>-<platform>.tar.gz or .zip). The console's
-"..." menu shows the update once the tag is newer than what "basalt --version" says; the page then downloads this
+top bar shows the update once the tag is newer than what "basalt --version" says; the page then downloads this
 platform's archive into .upgrade/, unpacks it beside and swaps this tree's entries for the release's, moving each old
 entry into .upgrade/backup-<old>-<stamp>/ first, so a swap that fails part way puts them back. The server restarts
 itself afterwards with the same interpreter and the same arguments. A tree with a .git directory is a source tree and
@@ -330,7 +330,7 @@ class Manager:
                 self._retry_at = 0.0
                 self.state = "idle"
             if available and reason is None:
-                print(tagged("update", f"{current} -> {tag} is available (the console's menu)"), flush=True)
+                print(tagged("update", f"{current} -> {tag} is available (the console's top bar)"), flush=True)
         except UpgradeError as e:
             with self.lock:
                 self._retry_at = time.monotonic() + RETRY_AFTER_S

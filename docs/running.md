@@ -375,7 +375,7 @@ already read.
 
 A release is a folder of files: `bin/`, `serve/`, `data/`, `docs/`, the README and the licenses. A server started from an
 installed release (not from a git checkout) can replace those files with a newer release's, from the page or its routes: the
-`…` menu shows **Update to vX.Y.Z** when GitHub's newest release is newer than what `bin/basalt --version` says. The check
+top bar shows **Update to vX.Y.Z** when GitHub's newest release is newer than what `bin/basalt --version` says. The check
 runs a little more than once per six hours (a failed one is retried in five minutes) against
 `https://api.github.com/repos/jesdga95/basalt/releases/latest`; a token in `BASALT_GITHUB_TOKEN` (or `GITHUB_TOKEN`) raises
 the hourly limit GitHub gives an unauthenticated client.
