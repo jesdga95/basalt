@@ -27,7 +27,7 @@ def statements(text, verb):
             yield words[0], words[1:]
 
 
-files = [ROOT / "CMakeLists.txt"] + sorted(ROOT.glob("src/models/*/**/*.cmake")) + sorted(ROOT.glob("src/models/*/*.cmake"))
+files = [ROOT / "CMakeLists.txt"] + sorted(ROOT.glob("cmake/*.cmake")) + sorted(ROOT.glob("src/models/*/**/*.cmake")) + sorted(ROOT.glob("src/models/*/*.cmake"))
 text = "\n".join(f.read_text(encoding="utf-8") for f in dict.fromkeys(files))
 
 
