@@ -427,7 +427,13 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.wfile.write(body)
                 return
             if path in ("", "/api-monitor"):                # one shell serves both views; it is inert without the data, so it needs no key
+                if path == "/api-monitor" and not shared.web_monitor:
+                    return self._json(404, {"error": {"message": "not found"}})
                 body = (ROOT / "serve" / "web" / "index.html").read_bytes()
+                if not shared.web_monitor:                  # the page hides the Requests link before its scripts run
+                    body = body.replace(b'<script src="web/i18n-en.js"></script>',
+                                        b'<script>window.BT_WEB_MONITOR = false;</script>\n'
+                                        b'<script src="web/i18n-en.js"></script>', 1)
                 if api_script:                              # split ports: before any script, where the client APIs are
                     body = body.replace(b"<script", api_script + b"<script", 1)
                 self.send_response(200)
@@ -437,6 +443,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.wfile.write(body)
                 return
             if path == "/api/monitor":
+                if not shared.web_monitor:
+                    return self._json(404, {"error": {"message": "not found"}})
                 if not self._authorized():
                     return
                 q = parse_qs(urlsplit(self.path).query)
@@ -567,7 +575,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
         @starting_guard
         def do_POST(self):
             path = request_path(self.path)   # clients post /v1/messages?beta=true
-            if not _serves(path, surface):
+            if not _serves(path, surface) or (path == "/api/monitor/clear" and not shared.web_monitor):
                 self._drain_body()
                 return self._json(404, {"error": {"message": "not found"}})
             if not self._authorized():

@@ -513,6 +513,9 @@ tokenizer.doc = {type = "directory", default = "`pack/full/tokenizer`", text = "
 open.flag = {action = "switch"}
 open.help = "open the local page in the browser once the model is ready"
 open.doc = {type = "switch", default = "off", text = "Open the web page when ready."}
+web-monitor.flag = {choices = ["on", "off"], default = "on"}
+web-monitor.help = "off hides the Requests page (the API monitor) from the web UI: its top bar link, /api-monitor and /api/monitor stop answering, so request payloads never leave the server"
+web-monitor.doc = {type = "`on`, `off`", default = "on", text = "`off` hides the Requests page (the API monitor) from the web UI: its top bar link, `/api-monitor` and `/api/monitor` stop answering, so request payloads never leave the server."}
 fit-max-tokens.flag = {action = "switch", scope = "entry"}
 fit-max-tokens.help = "clamp max_tokens to the remaining context instead of rejecting the request with 400"
 fit-max-tokens.doc = {type = "switch", default = "off", text = "Clamp `max_tokens` to the remaining context instead of a 400."}
