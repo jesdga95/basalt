@@ -81,5 +81,16 @@ int main() {
         check(e.admitted() == 3 && e.admitted() == 0, "the episode ends with its refusal count, once");
         check(e.refused() && e.total() == 4, "a new episode opens; the total counts all");
     }
+    {   // a synthetic verdict counts against the check that decided it; an admitted verdict counts nothing
+        ParkFigures pf;
+        Admission a;
+        a.check = AdmitCheck::NoTelemetry; pf.note(a);
+        a.check = AdmitCheck::BelowGuard; pf.note(a);
+        a.check = AdmitCheck::Short; pf.note(a); pf.note(a);
+        pf.note(Admission{});
+        check(pf.refused_no_telemetry == 1 && pf.refused_guard == 1 && pf.refused_short == 2,
+              "each verdict counts once against its own check");
+        check(pf.not_stored == 0 && pf.yield_short == 0, "the paths that never asked admission stay at zero");
+    }
     std::printf("conversation_memory_test: %d checks passed\n", checks);
 }

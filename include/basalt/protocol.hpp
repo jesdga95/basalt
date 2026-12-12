@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <string>
 
+#include "basalt/core/conversation_memory.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/format_check.hpp"
 
@@ -66,12 +67,6 @@ struct DiskFigures {
     uint64_t refused_budget = 0, refused_volume = 0, refused_queue = 0;
 };
 
-/// The park path's own decisions, under their own names: refused= stays the total of RAM-admission refusals and
-/// these say which gate decided each one, plus the two paths that never asked admission at all.
-struct ParkFigures {
-    uint64_t refused_no_telemetry = 0, refused_guard = 0, refused_short = 0;
-    uint64_t not_stored = 0, yield_short = 0;
-};
 
 /// `CONV parked=N bytes=N evictions=N refused=N[ restored=N restored_ms=X][ disk_*]`: the conversation cache's RAM tier and
 /// the parkings RAM admission refused since startup, after a park, a refusal or (with `restored` >= 0, the tokens a request
@@ -83,7 +78,7 @@ struct ParkFigures {
 inline std::string conversation_line(size_t parked, size_t bytes, size_t evictions, uint64_t refused,
                                      long long restored = -1, double restored_ms = 0,
                                      const DiskFigures* disk = nullptr, long long locked_mib = -1,
-                                     long long lock_skipped_mib = -1, const ParkFigures* park = nullptr) {
+                                     long long lock_skipped_mib = -1, const core::ParkFigures* park = nullptr) {
     std::string l = "CONV parked=" + std::to_string(parked) + " bytes=" + std::to_string(bytes) +
                     " evictions=" + std::to_string(evictions) + " refused=" + std::to_string(refused);
     if (locked_mib >= 0) l += " locked_mib=" + std::to_string(locked_mib);

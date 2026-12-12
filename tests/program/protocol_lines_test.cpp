@@ -27,7 +27,7 @@ int main() {
     EXPECT(conversation_line(6, 13314398618ull, 3, 0, -1, 0.0, nullptr, 1178, 78),
            "CONV parked=6 bytes=13314398618 evictions=3 refused=0 locked_mib=1178 lock_skipped_mib=78\n");
     // the park path's decisions under their own names, refused= staying the total
-    ParkFigures park;
+    basalt::core::ParkFigures park;
     park.refused_short = 2;
     park.not_stored = 1;
     EXPECT(conversation_line(1, 2, 3, 3, -1, 0.0, nullptr, 10, 3, &park),

@@ -38,6 +38,22 @@ Admission conversation_admission(bool guard_ok, uint64_t guard_floor, std::optio
 /// 4096 MiB + floor 4096 MiB)".
 std::string conversation_refusal(const Admission& a);
 
+/// The park path's decisions under their own names: refused= stays the total of RAM-admission refusals and
+/// these say which gate decided each one, plus the two paths that never asked admission at all.
+struct ParkFigures {
+    uint64_t refused_no_telemetry = 0, refused_guard = 0, refused_short = 0;
+    uint64_t not_stored = 0, yield_short = 0;
+    /// Count one admission verdict against the check that decided it; an admitted verdict counts nothing.
+    void note(const Admission& a) {
+        switch (a.check) {
+        case AdmitCheck::NoTelemetry: ++refused_no_telemetry; break;
+        case AdmitCheck::BelowGuard: ++refused_guard; break;
+        case AdmitCheck::Short: ++refused_short; break;
+        case AdmitCheck::Admitted: break;
+        }
+    }
+};
+
 /// Counts the refusals of RAM admission and groups them into episodes: one that opens when admission closes and
 /// ends when a capture is admitted again, so a log says each change once.
 class RefusalEpisodes {
