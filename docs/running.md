@@ -236,7 +236,7 @@ With several models, [`--model-cache-mib`](configuration/models.md#parking-model
 
 ### External GPU ownership: `POST /sleep` and `POST /wake`
 
-Send an empty JSON object (`{}`), with `Content-Type: application/json` and the configured API key. These controls use
+Send an empty JSON object (`{}`) to hold every loaded model (a model name sleeps one instead, below), with `Content-Type: application/json` and the configured API key. These controls use
 same-origin/trusted-origin checks as `/load`. `/sleep` checkpoints the current model through the same Linux driver
 suspend path as idle sleep and stops its vision sidecar. `200 {"status": "asleep"}` confirms that both have released
 their VRAM. Its process, RAM and conversations remain. Repeated sleep/wake calls are idempotent.
@@ -249,6 +249,17 @@ release the cards before waking. `/wake` restores the model, its expert cache an
 `200 {"status": "awake"}`. It can reload if the process ended; a failed wake retains the external ownership hold.
 With several configured models the hold covers the router, and wake returns to the model that was explicitly slept. With
 [several models loaded](configuration/models.md#several-models-loaded-at-once), `/sleep` and `/wake` cover every loaded model.
+
+### One model: `POST /sleep` and `POST /wake` with `{"model": NAME}`
+
+Naming a model sleeps or wakes that model alone, as `--idle-sleep` does it: its VRAM is freed, its process, RAM and
+conversations stay, and its next request wakes it. There is no hold: the other models keep serving, and inference,
+swaps and `/load` go on as usual. Every replica of a pooled model sleeps or wakes. The router runs it between that
+model's requests, never during a swap, an unload, a load or another sleep. The answers are those above: `200` with
+`asleep` or `awake`, `409 busy` while the model has a request running or queued (or another model is swapping or
+unloading), `501 unsupported` when its engine cannot sleep, `503 not loaded` for a model that is not loaded (a wake does
+not load it; a model parked in RAM wakes through `/v1/load` or its next request), and `404` for a name no model answers
+to. The Console's model menu sends these.
 
 `409 {"status": "busy"}` means a request or transition is in progress; retry after it finishes. `501` means suspend
 is unsupported; `503` means insufficient RAM, an unloaded model, or an engine operation failure. Neither confirms

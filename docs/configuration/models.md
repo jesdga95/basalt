@@ -93,9 +93,15 @@ Clients wait through a swap; they do not get a 503 for it. A streamed response s
   each load.
 - One model loads at a time; the others serve meanwhile. The console prints `[server] swap A -> C (1 waiting)` for a load that ends
   `A`, and `[server] loading C` for one that ends nothing.
-- `/v1/models` shows each model's own `status`. `/health`, `/v1/status` and `/metrics` add `loaded_models`, the loaded models from
+- `/v1/models` shows each model's own `status`, `running` (its requests granted, running or waiting for a slot) and `queued`
+  (its requests waiting for a swap). `/health`, `/v1/status` and `/metrics` add `loaded_models`, the loaded models from
   the least recently used to the most; the rest of `/health` describes the model used last.
-- `POST /sleep` and `POST /wake` take and return every loaded model's cards at once. `POST /v1/vram` applies the reserve to every
+- `/metrics` describes the model used last, with `live.tok_s` the generation rate of every loaded model together (as a pool's
+  is its replicas'); `/metrics?model=NAME` is that model's alone. The Console's decode figure is the combined one. The
+  Prometheus series stay one per model.
+- `POST /sleep` and `POST /wake` with `{}` take and return every loaded model's cards at once. With `{"model": NAME}` they
+  sleep or wake that model alone, as `idle-sleep` does: its next request wakes it and the others keep serving (see
+  [running](../running.md#one-model-post-sleep-and-post-wake-with-model-name)). `POST /v1/vram` applies the reserve to every
   loaded model; its answer is the model used last's, with each loaded model's in `models`.
 - `idle-sleep` and `idle-unload` apply to each model on its own. `POST /v1/unload` ends the model it names and keeps the others.
 
