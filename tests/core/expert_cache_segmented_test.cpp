@@ -69,6 +69,9 @@ int main() {
         if (!c.segmented() || c.slots() != kSlots || c.mapped_bytes() < kSlots * kBlob) return fail("open sizes");
         uint8_t* const first = c.device_slot(0);
         if (!fill(c, 0, kSlots, kBlob)) return fail("fill");
+        // admission follows the mapped prefix too: slots 32..39 sit in the tail the shrink below takes
+        for (int64_t e = 0; e < 40; ++e)
+            if (c.admit(0, e) != (int32_t) e) return fail("admit before the shrink");
         const size_t before = free_vram();
         // keep 30 MiB: rounded up to whole 8 MiB segments = 32 MiB = 32 slots
         if (!c.shrink(30ll << 20, err)) return fail("shrink", err);
@@ -84,6 +87,11 @@ int main() {
         // the live bound: the shrunk tail's slots reject instead of handing an unmapped address to the caller
         if (c.device_slot(31) == nullptr || c.device_slot(32) != nullptr || c.device_slot(95) != nullptr)
             return fail("live bound after the shrink");
+        // the residency table follows it: a tail slot is a miss, and no new expert is admitted there
+        if (c.slot_of(0, 31) != 31 || c.slot_of(0, 32) != basalt::core::kNotResident ||
+            c.slot_of(0, 39) != basalt::core::kNotResident)
+            return fail("residency after the shrink");
+        if (c.admit(0, 40) != basalt::core::kNotResident) return fail("admission into the shrunk tail");
         // grow to 70 MiB: whole segments only, 64 MiB = 64 slots
         if (!c.grow(70ll << 20, err) || c.slots() != 64) return fail("grow part", err);
         if (!c.grow(1ll << 40, err) || c.slots() != kSlots || c.mapped_bytes() < kSlots * kBlob)
@@ -114,6 +122,20 @@ int main() {
         if (c.device_slot((int32_t) c.slots()) != nullptr) return fail("live bound after the tail shrink");
         if (!c.grow(c.full_bytes(), err) || c.slots() != kSlots || c.device_slot(0) != first) return fail("tail grow", err);
         if (!check(c, keep / kBlob, kBlob)) return fail("tail head after grow");
+    }
+    // admission stops at the live count, not the full count: after a shrink the tail is a miss until a grow
+    {
+        basalt::core::ExpertCache c;
+        std::string err;
+        c.set_segment_bytes(kSeg);
+        if (!c.open(16, 1, 16, kBlob, err)) return fail("admit open", err);
+        for (int64_t e = 0; e < 8; ++e)
+            if (c.admit(0, e) != (int32_t) e) return fail("admit before the tail shrink");
+        if (!c.shrink(8ll << 20, err) || c.slots() != 8) return fail("admit shrink", err);
+        if (c.admit(0, 8) != basalt::core::kNotResident) return fail("admit at the live count");
+        if (!c.grow(c.full_bytes(), err) || c.slots() != 16) return fail("admit grow", err);
+        if (c.admit(0, 8) != 8) return fail("admit after the grow");
+        c.close();
     }
     // the default (no segment size): one allocation, shrink refused
     basalt::core::ExpertCache d;

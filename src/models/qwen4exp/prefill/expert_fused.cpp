@@ -35,7 +35,16 @@ bool Prefill::Run::Chunk::Experts::fused() {
                 b.blob[e - b.e0] = m.stage_dev[k % (size_t) m.ring];
                 ++k;
             } else {                  // not streamed: resident (the walk streams all others)
-                b.blob[e - b.e0] = m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]);
+                const int32_t rs = m.host_res ? m.host_res[(size_t) l * m.g->n_expert + e] : -1;
+                if (rs < 0) {
+                    err = "prefill: an expert is neither resident nor streamed";
+                    return false;
+                }
+                b.blob[e - b.e0] = m.cache->device_slot(rs);
+                if (b.blob[e - b.e0] == nullptr) {
+                    err = "prefill: a resident expert's slot is past the expert cache's live end";
+                    return false;
+                }
                 // counted whether routed or not (the routing stays on the GPU): at a streamed
                 // chunk's size (>= 1024 tokens x 10 of 512) nearly every expert is routed
                 ++owner.stats_.experts_resident;

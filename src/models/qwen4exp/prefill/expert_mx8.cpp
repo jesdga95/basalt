@@ -90,6 +90,10 @@ bool Prefill::Run::Chunk::Experts::mx8_flat() {
                     return false;
                 }
                 t.blob[e - e0] = m.cache->device_slot(rs);
+                if (t.blob[e - e0] == nullptr) {
+                    err = "prefill: a resident expert's slot is past the expert cache's live end";
+                    return false;
+                }
                 ++owner.stats_.experts_resident;
             }
         }
