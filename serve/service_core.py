@@ -338,6 +338,7 @@ class ServiceCore:
         self.before_load = None
         self.vram_reserve = None                         # last POST /v1/vram reserve (None: the start's)
         self.reasoning_budget_tokens = 0                 # default thinking budget (0: none)
+        self.reasoning_wrap_up_mode = "model"
         self.answer_room: str | int = "auto"             # answer reserve when thinking: "auto" or a fixed token count (0: none)
         self.reasoning_effort: str | None = None         # effort for a request that names none (None: the template's)
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
@@ -446,10 +447,13 @@ class ServiceCore:
             return min(self.answer_room, max_new - 1)          # thinking keeps at least one token
         return 0
 
+    def wrap_up_text(self) -> str:
+        return "" if self.reasoning_wrap_up_mode == "bare" else self.dialect.reasoning_wrap_up
+
     def wrap_up_cost(self) -> int:
         """The tokens of the wrap-up the server writes when thinking reaches its budget."""
-        return len(self.tok.encode(self.dialect.reasoning_wrap_up + self.dialect.answer_lead, parse_special=True)) \
-            if self.dialect.reasoning_wrap_up else 0
+        wrap_up = self.wrap_up_text()
+        return len(self.tok.encode(wrap_up + self.dialect.answer_lead, parse_special=True)) if wrap_up else 0
 
     def wrap_up_fits(self, max_new: int) -> bool:
         """Whether a cap `max_new` holds the wrap-up past its answer's reserve; a smaller cap closes the thinking with

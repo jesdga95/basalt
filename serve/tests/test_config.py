@@ -496,6 +496,18 @@ class ThinkingBudget(unittest.TestCase):
             with self.subTest(value=bad), self.assertRaises(SystemExit):
                 parse(["--reasoning-budget-tokens", bad])
 
+    def test_reasoning_wrap_up_defaults_to_model_and_command_line_wins(self):
+        self.assertEqual(parse([])[0].reasoning_wrap_up, "model")
+        path = conf({"version": CONFIG_VERSION, "engine": {"reasoning-wrap-up": "bare"}, "models": [
+            {"model": "a.basalt"}, {"model": "b.basalt", "reasoning-wrap-up": "model"},
+        ]})
+        cli = ["--config", path]
+        self.assertEqual([a.reasoning_wrap_up for a, *_ in model_settings(build_parser(), cli)], ["bare", "model"])
+        self.assertEqual([a.reasoning_wrap_up for a, *_ in model_settings(build_parser(), cli + ["--reasoning-wrap-up", "model"])],
+                         ["model", "model"])
+        with self.assertRaises(SystemExit):
+            parse(["--reasoning-wrap-up", "unknown"])
+
 
 class SlotContext(unittest.TestCase):
     """Every slot reaches the whole --max-context."""

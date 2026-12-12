@@ -712,7 +712,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                         elif wrap:
                             budget = None
                             close = self.dialect.reasoning_close if looped or asked else \
-                                (self.dialect.reasoning_wrap_up or self.dialect.reasoning_close)
+                                (self.wrap_up_text() or self.dialect.reasoning_close)
                             def closing(text):
                                 if self.dialect.thinks_in_blocks and force:
                                     ids = self.tok.encode(text, parse_special=True)

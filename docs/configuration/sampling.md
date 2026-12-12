@@ -83,6 +83,9 @@ them, and decode speed stays within a few percent.
     `--answer-room 100`. A negative number, `true`, `false` or any other text is refused at start.
   Examples: `"answer-room": "auto"`, `"answer-room": 2048` (think longer at large caps), `"answer-room": 0` (no reserve).
   - A request's explicit budget of 0 or less opts out in every mode.
+- **Budget close:** `--reasoning-wrap-up bare` closes thinking with the model's closing marker when a budget is reached.
+  The default, `model`, uses the model's wrap-up sentence when it defines one and there is room for it. In a config file use
+  `"reasoning-wrap-up": "bare"` under `engine` or in a model entry.
 
 ## Answer now
 
