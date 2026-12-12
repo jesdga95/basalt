@@ -386,6 +386,7 @@ private:
     std::vector<VisImg> vis_head_imgs(int b, int64_t pos) const;
     bool vis_attach(int64_t tokens, std::string& e);
     void vis_detach();
+    bool vis_fold_back(std::string& e);   // --exp gdn_fold: the parked fold comes back once no picture is worked on
     bool vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e);
     basalt::model::Result slot_embeddings(int b, const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid);
     int64_t vis_attached_tokens = 0;
@@ -443,6 +444,7 @@ private:
         int32_t out[basalt::kernels::kVerifyMaxT] = {};
         int rows{};
         int segs{};
+        uint64_t ticket{};   ///< the GDN fold's ticket of the last window (Verifier::fold_ticket)
         bool commit_open{};
         bool unkept{};   ///< a staged window of this chain is not kept yet (decode_kept): its verifiers and picks are still read
     };
@@ -651,6 +653,7 @@ private:
     /// A lone running slot's window on the solo path: binds the slot's view, its draft K/V; false: take a batch window
     const std::function<void()>* solo_hook_ = nullptr;   ///< run once the lone slot's draft kernels are launched
     bool solo_enter(int b, int64_t pos);
+    std::string solo_err_{};   ///< why solo_enter refused with an error (a settle failed) rather than a routing decision
     void solo_leave(std::string& e);
     basalt::core::SessionState* solo_bound_ = nullptr;
     int solo_b_ = -1;
@@ -701,6 +704,11 @@ private:
     bool stage_regions(size_t k, int b, std::vector<basalt::core::DeviceRegion>& out, std::string& e);
     bool cards_idle(const char* what, std::string& e);
     bool zero_slot(int b, std::string& e);
+    /// The slot's GDN state current before another path reads (`writes` false) or writes it (--exp gdn_fold): its pending
+    /// rows replayed; refused while the state is indeterminate or being restored.
+    bool gdn_current(int b, const char* why, bool writes, std::string& e);
+    bool slot_restore_begin(int b, std::string& e);
+    int fold_selftest(const std::vector<Session*>& ss);   ///< --exp gdn_fold_selftest (fold_selftest.cpp)
     basalt::model::Result slot_kv_back(int b, int64_t positions);
     void slot_kv_trim(int b, int64_t positions);
     void room_take();

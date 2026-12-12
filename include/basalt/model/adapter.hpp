@@ -374,6 +374,9 @@ public:
     /// The regions of running_state() hold a checkpoint's bytes again, `head` (its size as running_state gave it) the host
     /// part saved with them: the session's own record of them follows.
     virtual Result running_restored(int64_t pos, const uint8_t* head) { (void) pos; (void) head; return {}; }
+    /// A restore is about to write the regions of running_state(pos, false): called before that call and before the first
+    /// copy.  Sizing alone (running_state without this) writes nothing.  Until running_restored the state is the restore's.
+    virtual Result running_restore_begin(int64_t pos) { (void) pos; return {}; }
     /// The positional state below `positions`, one entry per layer that holds any, in the store's K/V form: a layer's
     /// `page_size` is the positions behind one of its rows, `cells` its rows times that.  What a conversation parked
     /// out of VRAM takes along; a store cuts it at any position, so restore takes what a cut left.

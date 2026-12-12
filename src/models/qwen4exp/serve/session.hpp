@@ -66,6 +66,7 @@ public:
     size_t running_bytes() const override;
     basalt::model::Result running_state(int64_t pos, bool save, basalt::core::RunningState& s) override;
     basalt::model::Result running_restored(int64_t pos, const uint8_t* head) override;
+    basalt::model::Result running_restore_begin(int64_t pos) override;
     size_t cells_bytes(int64_t positions) const override;
     bool reuses_restored_cells() const override { return true; }
     size_t cells_capture_bytes(int64_t positions, const basalt::core::ConversationKvReuse* reuse) const override;
@@ -132,6 +133,10 @@ private:
     friend class Engine;
     Engine& e_;
     const int b_;
+    // the GDN fold's generation of the slot's state when this session took it (a zero at position 0 or a restore): a keep
+    // names it, and the verifier refuses one whose slot changed hands since
+    uint32_t gen_ = 0;
+    void bind_gen();
     // its segment of the last window: first row, rows, position, whether the drafts were its drafter's, the rows kept
     int r0_ = 0, rows_ = 0, kept_ = 0;
     int64_t pos0_ = 0;
