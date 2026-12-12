@@ -520,7 +520,7 @@ The int8 W8A8 prompt GEMM in src/prefill/i8_gemm.cu adapts ninfer's row-scaled A
 Licensed under the Apache License, Version 2.0, reproduced above.
 
 The Qwen4 prompt path's hyper-connection passes (hc_read_kernel and gr_up_mix_q_kernel in
-src/models/qwen4exp/prefill/kernels_body.inc) follow ninfer's fused prefill mix (src/ops/gated_residual/mix/fp8/rtx5090/
+src/models/qwen4exp/prefill/kernels_body_hc.inc) follow ninfer's fused prefill mix (src/ops/gated_residual/mix/fp8/rtx5090/
 fused_prefill.cuh, shapes/fused_h2048.cu): the BF16 four-stream residual, one block per token that combines, norms,
 takes the four injection dots and encodes the down product's 8-bit rows, and the up product with the stream mix in its
 epilogue. Licensed under the Apache License, Version 2.0, reproduced above.
