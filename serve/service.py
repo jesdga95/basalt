@@ -16,7 +16,8 @@ from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
-from serve.frontend import (LITERAL_TAGS, ChatTemplate, Event, effort_kwargs, ends_in_a_quote, forced_call,
+from serve.frontend import (LITERAL_TAGS, ChatTemplate, Event, explicit_breakpoints,
+                            effort_kwargs, ends_in_a_quote, forced_call,
                             images_of, mark_think_literals, media_of, unmark_think_literals)
 from serve.util import vram
 from serve.util.logbuf import LogBuffer
@@ -1346,20 +1347,50 @@ class Service:
         tail = "" if off else self.dialect.effort_turn.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
         return history + tail + full[len(mine):]
 
-    def render_text(self, messages, tools, kwargs) -> tuple[str, list, list]:
-        """(prompt, plain, cuts): the rendered prompt, the character spans in it where special-token text stays plain
-        text, and the offsets where tokenizing starts afresh. A template of segments (a model's own encoder) says both:
-        its data segments are text, and each segment is tokenized on its own as the model's tokenizer does. Otherwise
-        think tags and control-token text inside messages are text, only the template's own are special, and the
-        prompt is tokenized whole."""
+    def render_text(self, messages, tools, kwargs) -> tuple[str, list, list, list]:
+        """(prompt, plain, cuts, bps): the rendered prompt, the character spans in it where special-token text stays
+        plain text, the offsets where tokenizing starts afresh (a template of segments - a model's own encoder -
+        tokenizes each of its own), and the cache breakpoints: the token count of each stable prefix the client marked
+        with prompt_cache_breakpoint (empty: none).  A marker on the last message leaves nothing after it to exclude,
+        so it takes none."""
         segmented = getattr(self.template, "render_spans", None)
         if segmented is not None:
-            return segmented(messages, tools=tools, **self.template_args(kwargs))
+            prompt, plain, cuts = segmented(messages, tools=tools, **self.template_args(kwargs))
+            # one checkpoint per marked breakpoint: the engine pins each as it lands, so the deepest takes the
+            # chain's head - a rewritten tail still matches it, and a fold rewriting the middle still matches the root
+            bps = self._marked_bps(messages, prompt,
+                                   lambda m: segmented(m, tools=tools,
+                                                       **{**self.template_args(kwargs), "add_generation_prompt": False}))
+            return prompt, plain, cuts, bps
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         prompt = self.render_prompt(marked, marked_tools, kwargs)
+        bps = self._marked_bps(marked, prompt,
+                               lambda m: (self.render_prompt(m, marked_tools,
+                                                             {**kwargs, "add_generation_prompt": False}), [], []),
+                               changed=changed)
         if not changed:
-            return prompt, [], []
-        return *unmark_think_literals(prompt, self.literals), []
+            return prompt, [], [], bps
+        text, plain = unmark_think_literals(prompt, self.literals)
+        return text, plain, [], bps
+
+    def _marked_bps(self, messages, prompt, render_head, changed: bool = False) -> list[int]:
+        """Each marked message but the last: the token count of its stable prefix, counted the way the engine counts
+        it - a segmented head per its cuts, a rewritten think literal counted unmarked.  Ascending order: the engine
+        lands them as checkpoints and pins the deepest at the chain's head."""
+        bps: list[int] = []
+        for idx in explicit_breakpoints(messages):
+            if not (0 <= idx < len(messages) - 1):
+                continue
+            head, hplain, hcuts = render_head(messages[:idx + 1])
+            if head and prompt.startswith(head):
+                if hplain or hcuts:
+                    t = len(self.tok.encode(head, parse_special=True, plain=hplain, cuts=hcuts))
+                else:
+                    t = len(self.tok.encode(unmark_think_literals(head, self.literals)[0] if changed else head,
+                                            parse_special=True))
+                if t > 0 and t not in bps:
+                    bps.append(t)
+        return bps
 
     def thinking_on(self, kwargs: dict) -> bool:
         """Whether the reply may open a thinking block. A request's thinking off bans it, except on a template with
@@ -1388,7 +1419,7 @@ class Service:
         put in place of the template's marker before the prompt is tokenized, so its timestamps are tokenized with the
         text around them as the reference processor's are."""
         kwargs = self.thinking_kwargs(kwargs)
-        prompt, plain, cuts = self.render_text(messages, tools, kwargs)
+        prompt, plain, cuts, _ = self.render_text(messages, tools, kwargs)
         if videos is not None:
             prompt, plain, cuts = self._splice_videos(prompt, plain, cuts, videos)
         if not plain and not cuts:
@@ -1468,7 +1499,7 @@ class Service:
     def _prepare_text(self, messages, tools, kwargs, max_new, force):
         """The text path: the engine tokenizes, so the server sends the rendered prompt as it is and settles the
         answer cap with the engine (clip: cut to the room the context leaves)."""
-        text, plain, cuts = self.render_text(messages, tools, kwargs)
+        text, plain, cuts, bps = self.render_text(messages, tools, kwargs)
         tail = self.dialect.nothink_lead + force if force and kwargs.get("enable_thinking", True) is False else ""
         ctx = self.engine.max_context
         if ctx <= 0:
@@ -1481,6 +1512,7 @@ class Service:
         if unset:
             max_new = ctx - CTX_SLACK
         prompt = PromptText(self.tok, text + tail, plain, tail, clip=unset or self.fit_max_tokens, cuts=cuts)
+        prompt.cache_bp = bps
         prompt.max_new = max_new
         return prompt, self.thinking_on(kwargs), max_new
 

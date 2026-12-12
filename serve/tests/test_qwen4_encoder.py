@@ -65,7 +65,7 @@ class PromptTest(unittest.TestCase):
                 kwargs = svc.thinking_kwargs(kwargs)
                 if not case["generation_prompt"]:
                     kwargs = dict(kwargs, add_generation_prompt=False)
-                prompt, plain, cuts = svc.render_text(messages, tools, kwargs)
+                prompt, plain, cuts = svc.render_text(messages, tools, kwargs)[:3]
                 self.assertEqual(prompt, want)
                 ids = PromptText(svc.tok, prompt, plain, cuts=cuts).ids()     # as the engine tokenizes the text
                 self.assertEqual(ids, reference_ids(svc.tok, case["segments"]))

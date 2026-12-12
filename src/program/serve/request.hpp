@@ -3,6 +3,9 @@
 
 #include "state.hpp"
 
+#include <algorithm>
+#include <vector>
+
 namespace basalt::program::serve {
 
 class Request {
@@ -60,6 +63,8 @@ protected:
     long long req_score{};
     int req_score_top{};
     int req_clip{};
+    std::vector<int64_t> req_bps{};   ///< cache_bp=a,b,c (GENT): the client's explicit cache breakpoints, token positions;
+                              ///< each gets a pinned checkpoint there - one checkpoint per breakpoint - however the next request re-renders the rest
     int req_logprobs{};   // logprobs=K: a P line ahead of every sent pick, with the K likeliest tokens (-1: off)
     std::vector<float> req_bias{};
     std::string emb_path{};
@@ -147,9 +152,14 @@ protected:
     int64_t turn_at{};
     int64_t root_at{};
     int64_t media_at{};
+    std::vector<int64_t> bp_at{};   ///< the cache_bp token positions, ascending: the read stops at each with a pinned (kBreakpoint) checkpoint
     int64_t media_prefix_at{};
-    /// Whether the read stops at `to` with a conversation checkpoint: the root, either edge of the last picture, the turn.
-    bool part_checkpoint(int64_t to) const { return to == turn_at || to == root_at || to == media_at || to == media_prefix_at; }
+    /// Whether the read stops at `to` with a conversation checkpoint: the root, either edge of the last picture, the turn,
+    /// or a client's explicit breakpoint (cache_bp).
+    bool part_checkpoint(int64_t to) const {
+        return to == turn_at || to == root_at || to == media_at || to == media_prefix_at ||
+               std::find(bp_at.begin(), bp_at.end(), to) != bp_at.end();
+    }
     int64_t at{};
     int64_t fold_p0{};
     /// A batch admission's short prompt part that its slot reads in the batch windows (BSlot::pend): its first position,

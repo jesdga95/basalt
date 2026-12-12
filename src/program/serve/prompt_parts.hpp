@@ -124,11 +124,19 @@ void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<
         if (((int64_t) checks[i].ids.size() == media_a || (int64_t) checks[i].ids.size() == media_b) &&
             std::find(keep.begin(), keep.end(), i) == keep.end())
             keep.push_back(i);
-    std::sort(keep.begin(), keep.end(), [&](size_t a, size_t b) { return checks[a].ids.size() < checks[b].ids.size(); });
-    for (const size_t i : keep) out.push_back(std::move(checks[i]));
+    // plus every explicit breakpoint (cache_bp) a chat client marked: the ones its next request matches, so they
+    // must travel along with the admission
+    for (size_t i = 0; i < checks.size(); ++i)
+        if (checks[i].source == Checkpoint::kBreakpoint) {
+            bool have = false;
+            for (const size_t k : keep) have = have || k == i;
+            if (!have) keep.push_back(i);
+        }
+    std::stable_sort(keep.begin(), keep.end(),
+                     [&](size_t a, size_t b) { return checks[a].ids.size() < checks[b].ids.size(); });
+    for (const size_t i : keep) out.push_back(std::move(checks[i]));   // shortest first, as a chain holds them
     std::sort(keep.begin(), keep.end());
-    for (auto i = keep.rbegin(); i != keep.rend(); ++i)   // the later ones first: the earlier stay put
-        checks.erase(checks.begin() + (std::ptrdiff_t) *i);
+    for (size_t k = keep.size(); k-- > 0;) checks.erase(checks.begin() + (std::ptrdiff_t) keep[k]);
 }
 
 /// Another slot's start of a prompt: `slot` -1 for none; `at` the slot's checkpoint, null for its whole conversation;

@@ -1,4 +1,7 @@
 // src/program/serve/request_prefill.cpp - request read_prompt operations.
+#include <algorithm>
+#include <vector>
+
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
@@ -87,6 +90,17 @@ Flow Request::read_prompt() {
         // at a picture's edge
         if (end > std::max(resume, root_at) && end < last) media_at = end;
     }
+    // cache_bp=N (GENT): the client declares where its stable prefix ends - a pinned checkpoint there is what
+    // its next request matches, however that one re-renders the tokens past it (a chat client's tail: the last
+    // turn's thinking, a running environment block).  Read from token 0 only: a resumed prompt's head is in
+    // the chain already, and a position at or past the last token leaves nothing to read after it.
+    bp_at.clear();
+    if (runtime_.o.prompt_cache > 0)
+        for (const int64_t b : req_bps)
+            if (b > resume && b < turn_end - 1 && b < n - 1 &&
+                std::find(bp_at.begin(), bp_at.end(), b) == bp_at.end())
+                bp_at.push_back(b);
+    std::sort(bp_at.begin(), bp_at.end());   // ascending: keep_check lands them in this order and keeps the shallowest at the chain's head
     limit_parts();
     at = read_from;
     // the last window of the last windowed part carries the last prompt token too: the first generated
@@ -94,7 +108,10 @@ Flow Request::read_prompt() {
     fold_p0 = n - 1;
     defer_read = -1;
     prompt_parts_begin();
-    for (const int64_t to : {root_at, media_prefix_at, media_at, turn_at, n - 1}) {
+    std::vector<int64_t> cuts{root_at, media_prefix_at, media_at, turn_at, n - 1};
+    for (const int64_t b : bp_at) cuts.push_back(b);
+    std::sort(cuts.begin(), cuts.end());
+    for (const int64_t to : cuts) {
         if (to <= at) continue;
         const Flow flow = read_to(to);
         if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled

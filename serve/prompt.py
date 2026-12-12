@@ -44,6 +44,7 @@ class PromptText:
         self.cuts = list(cuts)      # character offsets of `body` where tokenizing starts afresh (an encoder's segments)
         self.clip = clip            # max_new is a cap: cut to the room the context leaves
         self.n: int | None = None   # prompt tokens, from the engine's PT line
+        self.cache_bp = 0           # the client's stable prefix in tokens (cache_bp=N; 0: none)
         self.max_new: int | None = None   # the answer cap the engine settled on
         self._ids: list[int] | None = None
 
