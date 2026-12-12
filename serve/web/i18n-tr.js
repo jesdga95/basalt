@@ -246,6 +246,7 @@ window.BASALT_LOCALES.tr = {
   "chat.toolsCap": "Salty çok fazla araç çağrısının ardından durduruldu",
   "chat.ctxNoDocs": "Salty'nin dokümanlara ihtiyacı var: {reason}",
   "chat.noModel": "Yüklenen model yok",
+  "chat.pickModel": "Sohbet edilecek model",
   "chat.copyCode": "Kodu kopyala",
   "chat.stopped": "Durduruldu",
   "chat.failed": "İstek başarısız: {error}",

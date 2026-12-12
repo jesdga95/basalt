@@ -246,6 +246,7 @@ window.BASALT_LOCALES.en = {
   "chat.toolsCap": "Salty stopped after too many tool calls",
   "chat.ctxNoDocs": "Salty needs the docs: {reason}",
   "chat.noModel": "No model loaded",
+  "chat.pickModel": "Model to chat with",
   "chat.copyCode": "Copy code",
   "chat.stopped": "Stopped",
   "chat.failed": "Request failed: {error}",

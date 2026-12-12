@@ -246,6 +246,7 @@ window.BASALT_LOCALES.es = {
   "chat.toolsCap": "Salty se detuvo tras demasiadas llamadas a herramientas",
   "chat.ctxNoDocs": "Salty necesita la documentación: {reason}",
   "chat.noModel": "Ningún modelo cargado",
+  "chat.pickModel": "Modelo con el que chatear",
   "chat.copyCode": "Copiar código",
   "chat.stopped": "Detenido",
   "chat.failed": "La petición falló: {error}",

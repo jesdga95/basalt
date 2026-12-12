@@ -246,6 +246,7 @@ window.BASALT_LOCALES.ru = {
   "chat.toolsCap": "Salty остановился: слишком много вызовов инструментов",
   "chat.ctxNoDocs": "Salty нужна документация: {reason}",
   "chat.noModel": "Модель не загружена",
+  "chat.pickModel": "Модель для чата",
   "chat.copyCode": "Копировать код",
   "chat.stopped": "Остановлено",
   "chat.failed": "Запрос не удался: {error}",

@@ -795,6 +795,19 @@ a.tot { color: inherit; text-decoration: none; }
 #chat .mw { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 #chat .cx { font: 400 11px/1 var(--font-sans); color: var(--fg-3); opacity: .8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #chat .mdl { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 400 12px/1 var(--font-mono); color: var(--fg-3); }
+/* with several models loaded the name is a menu of them (the bar's .pp menu, its rows checked like the language list) */
+#chat .pk { position: relative; min-width: 0; }
+#chat .pkb { display: flex; align-items: center; gap: 8px; max-width: 100%; height: 24px; padding: 0 6px 0 0; border-radius: 4px; font: 400 12px/1 var(--font-mono); color: var(--fg-2); }
+#chat .pkb > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#chat .pkb:hover:not(:disabled), #chat .pkb[aria-expanded="true"] { color: var(--fg); background: var(--surface); }
+#chat .pkb:disabled { cursor: default; color: var(--fg-3); }
+#chat .pkb .chev { flex: none; width: 6px; height: 6px; border: solid var(--fg-3); border-width: 0 1.5px 1.5px 0; transform: translateY(-2px) rotate(45deg); }
+#chat .pkb[aria-expanded="true"] .chev { transform: translateY(1px) rotate(-135deg); }
+#chat .pk .pp { top: calc(100% + 6px); left: -12px; }
+#chat .pk .mi { min-height: 0; height: 32px; }   /* every row one height, an icon or not */
+#chat .pk .mi .ic { width: 14px; height: 14px; }  /* the check and the sleep mark, sized to the row's text */
+#chat .pk .mi[aria-checked="true"] { color: var(--fg); }
+#chat .pk .mi .ic.zz { color: var(--accent); }
 #chat .clog { flex: 1; min-height: 0; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
 /* Salty the ninja at the drawer's foot, with a speech bubble, in an empty chat; he fades out when the first message goes */
 #chat .buddy { position: absolute; right: 12px; bottom: 74px; z-index: 2; display: flex; align-items: flex-end; gap: 6px; transition: opacity .35s ease, transform .35s ease; }

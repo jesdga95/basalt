@@ -246,6 +246,7 @@ window.BASALT_LOCALES.zh = {
   "chat.toolsCap": "Salty 因工具调用过多而停止",
   "chat.ctxNoDocs": "Salty 需要文档：{reason}",
   "chat.noModel": "未加载模型",
+  "chat.pickModel": "聊天使用的模型",
   "chat.copyCode": "复制代码",
   "chat.stopped": "已停止",
   "chat.failed": "请求失败：{error}",
