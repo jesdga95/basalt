@@ -691,7 +691,12 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
         return {};
     }
     if (stopped == 2) return {Status::Refused, err};
-    if (r.stop && r.stop()) return {};   // the engine ends a cancelled read
+    if (r.stop && r.stop()) {   // the engine ends a cancelled read
+        // never drop the read's own message: it may be the first witness of a device error
+        basalt::log::warn("basalt serve", "a prompt read stopped (code %lld, pos %lld): %s", (long long) stopped,
+                          (long long) r.pos, err.empty() ? "no message" : err.c_str());
+        return {};
+    }
     return {Status::Error, err};
 }
 

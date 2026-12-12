@@ -643,6 +643,22 @@ void Engine::release_kept_own() {
 }
 
 bool PromptRead::finish(const std::vector<uint32_t>& hist, std::string& e, bool release_own) {
+    // A stopped or failed read returns without Run::finish()'s stream syncs, and the loan return overwrites its
+    // buffers from the legacy stream, which does not wait for non-blocking streams: drain first.  A completed
+    // single-card read has synchronised its streams, so it keeps the async return's overlap.
+    if (!rt_.loan_part_complete_ || !rt_.stages.empty() || rt_.pf_parts.size() > 1) {
+        for (PfPart& p : rt_.pf_parts) {
+            if (p.lent.empty()) continue;
+            // a -1 part is CUDA0, whose number startup captured: the thread may sit on a stage's device
+            const basalt::core::OnDevice on(p.dev >= 0 ? p.dev : rt_.home_dev());
+            basalt::log::info("basalt batch", "draining the device before a stopped or split read's loan goes back");
+            const cudaError_t s = cudaDeviceSynchronize();
+            if (s != cudaSuccess) {
+                e = std::string("the read's own work, before the loan return: ") + cudaGetErrorString(s);
+                return false;
+            }
+        }
+    }
     if (!(rt_.pf_parts.size() == 1 && rt_.begin_loan_return(rt_.pf_parts[0], hist)) && !refill(e)) return false;
     rt_.loan_part_complete_ = false;
     // a read's own memory goes back: the elastic KV prices its ceiling on the free VRAM, so between requests it must not hold any
