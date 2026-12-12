@@ -144,44 +144,12 @@ int vision(Context& context) {
         ss.ple.scratch = ple_scratch;
     }
 
-    // ---- --vision: the image encoder's weights staged in pinned host memory, its stream and product handle made,
-    // and one full-size encode run in a temporary region (the product library loads its kernels on first use), all
-    // before the expert cache is sized: afterwards the encoder holds no VRAM until an ENC borrows cache slots
-    basalt::vision::CudaEncoder vis_enc;
-    const int vis_max_tokens = vision_geometry().max_tokens;
     if (o.vision_in_engine && o.serve) {
-        const auto t0 = Clock::now();
-        std::string verr;
-        basalt::vision::Mmproj mp;
-        if (context.srcs->vision.empty()) verr = o.model + " has no vision/mmproj section";
-        if (!verr.empty() || !mp.open(context.srcs->vision, verr) || !vis_enc.stage(mp, true, verr) || !vis_enc.create(verr)) {
-            basalt::log::error("basalt generate", "the image encoder: %s", verr.c_str());
+        if (context.srcs->vision.empty()) {
+            basalt::log::error("basalt generate", "%s has no vision/mmproj section", o.model.c_str());
             return 1;
         }
-        mp.release();
-        void* tmp = nullptr;
-        const size_t tmp_bytes = vis_enc.arena_bytes(vis_max_tokens);
-        if (cudaMalloc(&tmp, tmp_bytes) != cudaSuccess || !vis_enc.attach(tmp, tmp_bytes, vis_max_tokens, verr)) {
-            basalt::log::error("basalt generate", "the image encoder warm-up: %s", verr.empty() ? "out of device memory" : verr.c_str());
-            return 1;
-        }
-        const basalt::vision::Image gray{2048, 2048, std::vector<uint8_t>((size_t) 2048 * 2048 * 3, 128)};
-        const basalt::vision::Geometry geo = vision_geometry();
-        const basalt::vision::Size sz = basalt::vision::fit_size(gray.w, gray.h, geo);
-        std::vector<float> planar, patches, out;
-        basalt::vision::normalize_planar(basalt::vision::to_canvas(gray, sz), planar);
-        basalt::vision::patchify(planar, sz, geo, patches);
-        const bool warm = vis_enc.encode(patches, sz, out);
-        vis_enc.detach();
-        cudaFree(tmp);
-        if (!warm) {
-            basalt::log::error("basalt generate", "the image encoder warm-up failed: %s", vis_enc.last_error().c_str());
-            return 1;
-        }
-        basalt::log::info("basalt serve", "image encoder staged: %.0f MiB of weights in pinned memory, an image borrows up "
-                             "to %.2f GiB of expert-cache slots while it is read (%.1f s)",
-                     (double) vis_enc.weights_bytes() / 1048576.0, (double) tmp_bytes / 1073741824.0,
-                     std::chrono::duration<double>(Clock::now() - t0).count());
+        basalt::log::info("basalt serve", "image encoder deferred until first image (60 s idle retention)");
     }
 
     float* d_parts = nullptr;
@@ -194,7 +162,6 @@ int vision(Context& context) {
     basalt::core::Verifier::set_commit_async(!multi_gpu);   // see Verifier::set_commit_async
 
     context.ple_table = &ple_table;
-    context.vis_enc = &vis_enc;
     context.d_parts = &d_parts;
     return sessions(context);
 }

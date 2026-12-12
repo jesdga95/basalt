@@ -31,7 +31,6 @@ int dispatch(Context& context) {
     auto& main_stream = *context.main_stream;
     auto& main_cs = *context.main_cs;
     auto& ple_table = *context.ple_table;
-    auto& vis_enc = *context.vis_enc;
     auto& stages = *context.stages;
     auto& last_st = *context.last_st;
     auto& stage_of = context.stage_of;
@@ -178,7 +177,6 @@ int dispatch(Context& context) {
             .main_stream = main_stream,
             .main_cs = main_cs,
             .ple_table = ple_table,
-            .vis_enc = vis_enc,
             .stages = stages,
             .last_st = last_st,
             .stage_of = stage_of,
