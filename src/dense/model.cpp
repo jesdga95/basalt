@@ -512,11 +512,11 @@ bool size_kv_pool(Model& m, uint64_t reserve, const model::ModelSession& first, 
     // would run with less than asked, so it is refused with the count that fits instead
     const int slots = std::max(m.o.kv_floor != 0 ? m.o.sessions : m.sessions_made, 1);
     const core::KvFloorPlan plan{slots, m.o.max_context, [&](int64_t p) { return pool_conv_bytes(first, p); }};
-    if (err = core::kv_pool_start_refusal(m.o.arch, m.o.kv_floor, plan, budget); !err.empty()) return false;
+    if (err = core::kv_pool_start_refusal("", m.o.kv_floor, plan, budget); !err.empty()) return false;
     m.kv_pool.pool.set_budget(budget);
     if (m.o.kv_floor != 0) {   // the floor holds the pages alone: the graphs are not pages
         const auto conv = [&](int64_t p) { return first.kv_floor_bytes(0, p); };
-        if (!core::hold_kv_floor(m.kv_pool, m.o.kv_floor, {slots, m.o.max_context, conv}, budget, m.o.arch, err))
+        if (!core::hold_kv_floor(m.kv_pool, m.o.kv_floor, {slots, m.o.max_context, conv}, budget, "", err))
             return false;
     }
     basalt::log::info("basalt dense", "KV pool: %.2f GiB for the running slots' own buffers (%.0f MiB each at least) and cells, %lld positions in all (%.1f KiB each)",

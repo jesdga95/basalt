@@ -59,8 +59,7 @@ bool Engine::hold_pool_floor(std::string& e) {
         plan.first = [first, cells, beside](int64_t p) { return beside + basalt::core::session_kv_bytes_for(*first, cells(*first, p)); };
         const CacheTail tail = tail_of(*sd.cache);
         const int dev = k == 0 ? home_dev() : sd.dev;
-        cards.push_back({stages.empty() ? std::string("qwen4exp") : "qwen4exp CUDA" + std::to_string(dev),
-                         "the KV pool has, with the expert cache down to the slots a prompt chunk needs,", std::move(plan),
+        cards.push_back({stages.empty() ? std::string() : "CUDA" + std::to_string(dev), std::move(plan),
                          pool_floor_room(out, free_room(sd), tail, lowest_cut(tail, cache_floor_slots_side(sd)))});
         have.push_back(out);
     }
@@ -77,15 +76,15 @@ bool Engine::hold_pool_floor(std::string& e) {
         const CacheTail tail = tail_of(*sd.cache);
         const int64_t cut = pool_floor_cut(tail, lack, room);
         if (cut < 0) {
-            e = card.label + ": the expert cache has no segment to give the KV floor";
+            e = basalt::core::card_prefix(card.label) + "the expert cache has no segment to give the KV floor";
             return false;
         }
         if (cut < tail.mapped &&
             !graph_room_side(sd, (uint64_t) (tail.mapped - cut) + (uint64_t) std::max<int64_t>(0, room), e, "the KV floor", nullptr, pool_headroom()))
             return false;
         if (sd.cache->slots() == slots)
-            basalt::log::info("basalt kv", "%s: the KV floor's %.0f MiB fit the room beside the expert cache: the placement is as "
-                                 "without it", card.label.c_str(), (double) bytes / 1048576.0);
+            basalt::log::info("basalt kv", "%sthe KV floor's %.0f MiB fit the room beside the expert cache: the placement is as "
+                                 "without it", basalt::core::card_prefix(card.label).c_str(), (double) bytes / 1048576.0);
         if (!basalt::core::hold_kv_floor(*kv_pools[(size_t) k], o.kv_floor, card.plan, card.room, card.label, e)) return false;
     }
     return true;

@@ -584,7 +584,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
         const auto bytes = [first, c](int64_t p) { return first->kv_floor_bytes(c, p); };
         std::string e;
         if (!core::hold_kv_floor(kv_pool_[(size_t) c], req.kv_floor, {std::max(req.sessions, 1), ctx_, bytes}, kv_pool_[(size_t) c].pool.budget(),
-                                 "hy4flash" + std::string(cards() > 1 ? " card " + std::to_string(c) : ""), e, first->kv_floor_after(c), true))
+                                 cards() > 1 ? "CUDA" + std::to_string(card_device(c)) : std::string(), e, first->kv_floor_after(c), true))
             r = {model::Status::Error, e};
     }
     if (r.ok()) r = sessions.front()->prepare();

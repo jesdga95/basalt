@@ -38,12 +38,12 @@ int main() {
     }
     const KvFloorPlan plan{4, 1048576, conv_of(4096, 3 * kMiB)};
     {   // a card that fits: no refusal, and a failed start keeps its own exit code (the server retries it)
-        const KvFloorCard card{"m", "the KV pool has", plan, plan.bytes(kKvFloorFull)};
+        const KvFloorCard card{"m", plan, plan.bytes(kKvFloorFull)};
         check(kv_floor_refusal(kKvFloorFull, {card}).empty(), "full fits a room of its own size");
-        check(kv_floor_refusal(0, {KvFloorCard{"m", "x", plan, 0}}).empty(), "no floor is never refused");
+        check(kv_floor_refusal(0, {KvFloorCard{"m", plan, 0}}).empty(), "no floor is never refused");
         check(!settings_refused().load() && start_exit_code(1) == 1, "a failure without a refusal keeps its exit code");
         // a refusal: the start's failure ends with the settings code (the server does not retry it); a clean exit stays 0
-        check(!kv_floor_refusal(kKvFloorFull, {KvFloorCard{"m", "x", plan, 0}}).empty(), "full in no room is refused");
+        check(!kv_floor_refusal(kKvFloorFull, {KvFloorCard{"m", plan, 0}}).empty(), "full in no room is refused");
         check(start_exit_code(1) == kExitSettingsRefused && start_exit_code(0) == 0, "a refused start exits with the settings code");
     }
     {   // the shape of the Hy4 refusal: budget 20083 MiB, a tier whose least is more than the budget's own keep. The count
@@ -52,14 +52,15 @@ int main() {
         const uint64_t free_b = budget + keep;
         const uint64_t room = kv_floor_room(budget, free_b, tier_least);
         check(room == free_b - tier_least, "the tier's least sets the room here");
-        const std::string e = kv_floor_refusal(kKvFloorFull, {{"hy4flash", "beside the tier the card has", plan, room}});
+        const std::string e = kv_floor_refusal(kKvFloorFull, {{"", plan, room}});
         const int64_t n = plan.fit(room);
-        check(has(e, "hy4flash: --kv-pool full (4 slots x 1048576 tokens) needs "), "the refusal says what was asked");
-        check(has(e, "the largest that fits is --kv-pool " + std::to_string((long long) n) + " (tokens)"), "the refusal names the count");
+        check(e.rfind("--kv-pool full (4x1048576) needs ", 0) == 0, "the refusal says what was asked, no model or card on one card");
+        check(has(e, " of KV, " + std::to_string((unsigned long long) (room >> 20)) + " MiB available; "), "and the room");
+        check(has(e, "; limit is --kv-pool " + std::to_string((long long) n)) && e.back() != ')', "the refusal names the count");
         check(n > 0 && plan.bytes(n) <= budget && free_b - plan.bytes(n) >= tier_least, "the count named leaves the tier its least");
         check(plan.bytes(n + 1) > room, "one token more does not fit");
-        check(kv_floor_refusal(n, {{"hy4flash", "x", plan, room}}).empty(), "the count named is not refused");
-        check(!kv_floor_refusal(n + 1, {{"hy4flash", "x", plan, room}}).empty(), "one more is refused");
+        check(kv_floor_refusal(n, {{"", plan, room}}).empty(), "the count named is not refused");
+        check(!kv_floor_refusal(n + 1, {{"", plan, room}}).empty(), "one more is refused");
         // without the tier counted (the room the budget alone gives) the count would leave the tier short
         const int64_t budget_only = plan.fit(budget);
         check(free_b - plan.bytes(budget_only) < tier_least, "the budget alone names a count the tier cannot open beside");
@@ -67,19 +68,19 @@ int main() {
     {   // two cards (a layer split): the refusal names the first card short and a count both cards hold
         const KvFloorPlan p0{4, 200000, conv_of(8192, 4 * kMiB)}, p1{4, 200000, conv_of(2048, 64 * kMiB)};
         const uint64_t r0 = p0.bytes(kKvFloorFull) / 2, r1 = p1.bytes(kKvFloorFull) / 8;
-        const std::vector<KvFloorCard> cards{{"m CUDA0", "has", p0, r0}, {"m CUDA1", "has", p1, r1}};
+        const std::vector<KvFloorCard> cards{{"CUDA0", p0, r0}, {"CUDA1", p1, r1}};
         const std::string e = kv_floor_refusal(kKvFloorFull, cards);
-        check(has(e, "m CUDA0: --kv-pool full"), "the first card short is named");
+        check(e.rfind("CUDA0: --kv-pool full (4x200000) needs ", 0) == 0, "the first card short is named");
         const int64_t n0 = p0.fit(r0), n1 = p1.fit(r1);
         const int64_t n = n0 < n1 ? n0 : n1;
-        check(n1 < n0 && has(e, "--kv-pool " + std::to_string((long long) n) + " (tokens)"), "the count is the one every card holds");
+        check(n1 < n0 && has(e, "limit is --kv-pool " + std::to_string((long long) n)), "the count is the one every card holds");
         check(kv_floor_refusal(n, cards).empty() && !kv_floor_refusal(n + 1, cards).empty(), "the count starts on both, one more does not");
         // a floor card 0 holds and card 1 does not: card 1 is named
         const int64_t mid = n0 > n1 + 1 ? n1 + 1 : n0;
-        check(has(kv_floor_refusal(mid, cards), "m CUDA1: --kv-pool " + std::to_string((long long) mid) + " tokens"), "the card short is named");
+        check(has(kv_floor_refusal(mid, cards), "CUDA1: --kv-pool " + std::to_string((long long) mid) + " needs "), "the card short is named");
     }
     {   // no floor fits
-        const std::string e = kv_floor_refusal(kKvFloorFull, {{"m", "has", plan, kMiB}});
+        const std::string e = kv_floor_refusal(kKvFloorFull, {{"m", plan, kMiB}});
         check(has(e, "no floor fits"), "a room below one page names no count");
     }
     {   // fewer slots never cut a floor silently: full and a count past the slots shrink with them, a smaller count does not
@@ -93,23 +94,23 @@ int main() {
         // of full names is the largest the budget holds: it starts, one more is refused with the same count, whatever was asked.
         const uint64_t graphs = 32 * kMiB, budget = 11399 * kMiB;
         const KvFloorPlan pool{16, 131072, [&](int64_t p) { return conv_of(32768, 378 * kMiB)(p) + graphs; }};
-        const std::string e = kv_pool_start_refusal("qwen35", kKvFloorFull, pool, budget);
+        const std::string e = kv_pool_start_refusal("", kKvFloorFull, pool, budget);
         const int64_t n = pool.fit(budget);
         check(n > pool.context && n < pool.slots * pool.context, "the budget holds more than one conversation and less than full");
-        check(has(e, "qwen35: --kv-pool full (16 slots x 131072 tokens) needs "), "the start's refusal says what was asked");
-        check(has(e, "the KV pool has 11399 MiB; the largest that fits is --kv-pool " + std::to_string((long long) n) + " (tokens)"),
+        check(e.rfind("--kv-pool full (16x131072) needs ", 0) == 0, "the start's refusal says what was asked");
+        check(has(e, " MiB of KV, 11399 MiB available; limit is --kv-pool " + std::to_string((long long) n)),
               "the start's refusal names the count the budget holds");
-        check(kv_pool_start_refusal("qwen35", n, pool, budget).empty(), "the count named starts");
-        const std::string e1 = kv_pool_start_refusal("qwen35", n + 1, pool, budget);
-        check(has(e1, "--kv-pool " + std::to_string((long long) (n + 1)) + " tokens needs ") &&
-                  has(e1, "the largest that fits is --kv-pool " + std::to_string((long long) n) + " (tokens)"),
+        check(kv_pool_start_refusal("", n, pool, budget).empty(), "the count named starts");
+        const std::string e1 = kv_pool_start_refusal("", n + 1, pool, budget);
+        check(has(e1, "--kv-pool " + std::to_string((long long) (n + 1)) + " needs ") &&
+                  has(e1, "limit is --kv-pool " + std::to_string((long long) n)),
               "one more is refused with the same count");
-        check(kv_pool_start_refusal("qwen35", 0, pool, budget).empty(), "no floor starts when one conversation fits");
+        check(kv_pool_start_refusal("", 0, pool, budget).empty(), "no floor starts when one conversation fits");
         // a budget below one conversation of the whole context refuses any start, floor or not, without a count
         const uint64_t short_budget = pool.bytes(pool.context) - 1;
         for (const int64_t f : {int64_t(0), int64_t(1000), kKvFloorFull}) {
-            const std::string s = kv_pool_start_refusal("qwen35", f, pool, short_budget);
-            check(has(s, "do not hold one conversation of the whole context") && !has(s, "largest"), "one conversation must fit first");
+            const std::string s = kv_pool_start_refusal("", f, pool, short_budget);
+            check(s.rfind("--max-context 131072 needs ", 0) == 0 && has(s, " MiB of KV, ") && !has(s, "limit"), "one conversation must fit first");
         }
     }
     {   // a first slot that maps differently (its state is its own, its cells start on a coarser step): the floor's first
@@ -125,9 +126,9 @@ int main() {
         const uint64_t room = p.bytes(kKvFloorFull) - 100 * kMiB;
         const int64_t n = p.fit(room);
         check(n > 32768 && n < 4 * 32768 && p.bytes(n) <= room && p.bytes(n + 1) > room, "the count that fits, and one more does not");
-        const std::string e = kv_floor_refusal(kKvFloorFull, {{"m", "the KV pool has", p, room}});
-        check(has(e, "the largest that fits is --kv-pool " + std::to_string((long long) n) + " (tokens)"), "the refusal names it");
-        check(kv_floor_refusal(n, {{"m", "x", p, room}}).empty() && !kv_floor_refusal(n + 1, {{"m", "x", p, room}}).empty(),
+        const std::string e = kv_floor_refusal(kKvFloorFull, {{"m", p, room}});
+        check(has(e, "m: --kv-pool full (4x32768) needs ") && has(e, "limit is --kv-pool " + std::to_string((long long) n)), "the refusal names it");
+        check(kv_floor_refusal(n, {{"m", p, room}}).empty() && !kv_floor_refusal(n + 1, {{"m", p, room}}).empty(),
               "the count named starts, one more is refused");
         check(p.fit(first(1) - 1) == 0 && p.fit(p.bytes(kKvFloorFull)) == 4 * 32768, "the ends: nothing fits, everything fits");
         check(kv_pool_start_refusal("m", 0, p, first(32768)).empty() && !kv_pool_start_refusal("m", 0, p, first(32768) - 1).empty(),

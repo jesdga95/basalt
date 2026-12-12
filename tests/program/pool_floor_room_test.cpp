@@ -115,7 +115,7 @@ int main() {
             check(cut >= 0 && c.slots_after(cut) >= cache_floor, "its cut leaves the cache its floor");
             const int64_t freed = cut < t.mapped ? c.shrink(cut) : 0;
             check(freed == t.mapped - cut && free_room + freed >= lack, "and frees its pages above the reserve");
-            const std::vector<basalt::core::KvFloorCard> card{{"m", "has", plan, room}};
+            const std::vector<basalt::core::KvFloorCard> card{{"m", plan, room}};
             check(basalt::core::kv_floor_refusal(n, card).empty() && !basalt::core::kv_floor_refusal(n + 1, card).empty(),
                   "the count starts, the next is refused");
         }

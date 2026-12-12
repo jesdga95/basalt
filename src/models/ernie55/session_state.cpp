@@ -186,7 +186,7 @@ bool ErnieSession::hold_kv_floor(std::string& err) {
         ToCard here{*this, c};
         if (bytes_at(floor) == 0) continue;
         if (!core::hold_kv_floor(m_.kv_hold(c), m_.flags().kv_floor, {1, m_.context(), bytes_at}, UINT64_MAX,
-                                 std::string("ernie55") + (nc_ > 1 ? " card " + std::to_string(c) : ""), err))
+                                 nc_ > 1 ? "CUDA" + std::to_string(m_.card_device(c)) : std::string(), err))
             return false;
     }
     return true;
