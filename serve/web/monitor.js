@@ -11,6 +11,13 @@ let picked = false;                    // the newest request opens once, on a wi
 let records = [], capacity = 0, inFlight = 0, selected = null, detail = null, view = "read", filter = "all";
 const unfolded = new Set();            // "id:turn" of folded turns the reader opened
 
+/* the transcript's role in the gutter: the client's own name for the speaker, in the reader's language */
+const ROLE_KEYS = {
+  user: 'roles.user', assistant: 'roles.assistant', system: 'roles.system', developer: 'roles.developer',
+  tool: 'roles.tool', prompt: 'roles.prompt', message: 'roles.message', messages: 'roles.messages',
+};
+const roleLabel = role => (ROLE_KEYS[role] ? BTI18N.t(ROLE_KEYS[role]) : role);
+
 const live = r => r.state === "queued" || r.state === "generating";
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const int = n => typeof n === "number" ? BTI18N.num(Math.round(n)) : null;
@@ -21,6 +28,9 @@ const wall = r => r.wallclock_s ?? Date.now() / 1000 - r.started_at;
 const set = (el, html) => { if (el._h !== html) { el.innerHTML = html; el._h = html; } };
 const headers = () => apiKey() ? { Authorization: `Bearer ${apiKey()}` } : {};
 const phone = () => matchMedia("(max-width: 760px)").matches;
+// several models loaded (the state stream then carries each one's run): each row names its model
+const several = () => { const M = typeof BTBar !== "undefined" && BTBar ? BTBar.snapshot() : null; return !!(M && M.live && M.live.models); };
+let many = false;                      // the list as last drawn names each row's model
 
 /* token counts under either API's names */
 function counts(r) {
@@ -52,6 +62,7 @@ function shown() {
 }
 
 function drawList() {
+  many = several();
   $("#n-all").textContent = records.length || "";
   $("#n-active").textContent = records.filter(live).length || "";
   $("#n-error").textContent = records.filter(r => r.state === "error").length || "";
@@ -64,7 +75,7 @@ function drawList() {
     const c = counts(r), right = r.state === "completed" ? esc(sec(wall(r))) : `<span class="state" data-s="${esc(r.state)}">${r.state === "error" ? esc(BTI18N.t('monitor.index.errorStatus', { status: r.http_status ?? "" })) : esc(BTI18N.stateLabel(r.state))}</span>`;
     return `<button type="button" class="mon-row" role="option" data-id="${r.id}" aria-selected="${r.id === selected}">
       <span class="ep">${esc(r.path)}</span><span class="r">${right}</span>
-      <span class="meta">${[clock(r.started_at), r.state === "error" ? `HTTP ${r.http_status ?? "–"}` : c.rate ? `${Math.round(c.rate)} tok/s` : ""].filter(Boolean).join(" · ")}</span></button>`;
+      <span class="meta">${[clock(r.started_at), many ? esc(r.model) : "", r.state === "error" ? `HTTP ${r.http_status ?? "–"}` : c.rate ? `${Math.round(c.rate)} tok/s` : ""].filter(Boolean).join(" · ")}</span></button>`;
   }).join(""));
 }
 
@@ -120,7 +131,7 @@ function turns(d) {
 
 function turn(role, text, key, opts = {}) {
   const fold = !opts.keep && text.length > FOLD && !unfolded.has(key);
-  return `<div class="mon-turn"><div class="role${opts.cls ? " " + opts.cls : ""}">${esc(role)}${opts.sub ? `<small>${esc(opts.sub)}</small>` : ""}</div>
+  return `<div class="mon-turn"><div class="role${opts.cls ? " " + opts.cls : ""}">${esc(roleLabel(role))}${opts.sub ? `<small>${esc(opts.sub)}</small>` : ""}</div>
     <div><div class="txt${fold ? " fold" : ""}">${esc(text)}${opts.caret ? '<span class="mon-caret"></span>' : ""}</div>
     ${fold ? `<button type="button" class="more" data-open="${key}">${esc(BTI18N.t('monitor.read.showAllChars', { n: int(text.length) }))}</button>` : ""}</div></div>`;
 }
@@ -332,5 +343,7 @@ function stop() {
   clearTimeout(timer);
 }
 function unlocked() { refresh(); }
-return { start, stop, unlocked };
+// a state from the stream: the list redraws when the model names come or go
+function state() { if (several() !== many) drawList(); }
+return { start, stop, unlocked, state };
 })();

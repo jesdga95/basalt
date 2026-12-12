@@ -60,36 +60,73 @@ function chatFrames(onData) {
   };
 }
 /* ---- Salty: a short system prompt and three read-only tools the model calls. live_state is built here from the console's
-   state object (the snapshot below plus the model's config entry from /api/salty/config); search_docs and read_doc ask
-   /api/docs/search and /api/docs/read. With Salty off a request carries no system message and no tools. ---- */
+   state object (the snapshot below, every configured model's status and rate) plus what the server was started with from
+   /api/salty/config (the --config file and the command line); search_docs and read_doc ask /api/docs/search and
+   /api/docs/read. With Salty off a request carries no system message and no tools. ---- */
 const chatOk = v => typeof v === "number" && Number.isFinite(v);
 const chatPos = v => chatOk(v) && v > 0;
 const chatTxt = v => typeof v === "string" && v.trim() !== "" && v !== "undefined" && v !== "null" ? v.trim() : "";
-// the figures of the console's state object (and the saved Bench result) that the snapshot may name; a field that is not there is left out
-function chatSnapshotInput(M, benchRaw, time) {
-  const v = { time: chatTxt(time) };
+// a configured model's status as one word or phrase: loading, loaded, asleep, parked in RAM, unloaded, starting, failed
+function chatStatus(m) {
+  const s = (m && m.status) || {}, val = chatTxt(s.value);
+  if (val !== "loading" && chatOk(m.parked_mib)) return `parked in RAM${chatPos(m.parked_mib) ? ` (${(m.parked_mib / 1024).toFixed(1)} GiB)` : ""}`;
+  if (val === "loaded" && m.asleep === true) return "asleep";
+  if (val === "failed") return `failed${chatTxt(s.error) ? ` (${chatClip(s.error, 160)})` : ""}`;
+  return val || "unknown";
+}
+// a finished request in short: tokens out and rate, prompt and cache hit
+function chatReq(r) {
+  const p = [chatPos(r.output_tokens) && `${r.output_tokens} tokens out${chatPos(r.decode_tok_s) ? ` at ${r.decode_tok_s.toFixed(1)} tok/s` : ""}`,
+    chatPos(r.prompt_tokens) && `prompt ${r.prompt_tokens} tokens${chatOk(r.reused) ? ` (${Math.round(r.reused / r.prompt_tokens * 100)}% cached)` : ""}`].filter(Boolean);
+  return p.join(", ");
+}
+// the figures of the console's state object (and the saved Bench result) that the snapshot may name; a field that is not
+// there is left out. `chat`: the model the chat talks to
+function chatSnapshotInput(M, benchRaw, time, chat) {
+  const v = { time: chatTxt(time), chat: chatTxt(chat) };
   if (!M || typeof M !== "object") return v;
   const eng = M.engine || {}, live = M.live || {}, best = M.best || {}, hw = M.hardware || {}, st = M.hardware_static || {};
   const reqs = Array.isArray(M.requests) ? M.requests : [], r = reqs[0];
   v.version = chatTxt(String(eng.version ?? "")); v.commit = eng.commit === "unknown" ? "" : chatTxt(String(eng.commit ?? ""));
   v.model = chatTxt(eng.model); v.quant = chatTxt(eng.quant);
   const names = (st.gpus || []).map(g => chatTxt(g && g.name).replace(/^NVIDIA\s+/i, "").replace(/^GeForce\s+/i, ""));
-  v.gpus = (hw.gpus || []).map((g, i) => ({ name: names[i] || "", usedMib: chatOk(g.mem_used) ? g.mem_used / 1048576 : null, totalMib: chatOk(g.mem_total) ? g.mem_total / 1048576 : null }));
+  const mib = b => chatOk(b) ? b / 1048576 : null;
+  v.gpus = (hw.gpus || []).map((g, i) => ({ name: names[i] || "", index: chatOk(g.index) ? g.index : null, usedMib: mib(g.mem_used), totalMib: mib(g.mem_total),
+    expertsMib: g.vram_parts ? mib(g.vram_parts.experts) : null, kvMib: g.vram_parts ? mib(g.vram_parts.kv) : null }));
   if (!v.gpus.length) v.gpus = names.filter(Boolean).map(name => ({ name }));
   v.cards = typeof eng.cards === "string" && eng.cards ? eng.cards.split(";").length : null;
   v.ctx = chatPos(eng.max_context) ? eng.max_context : null;
   const sl = live.slots || {};
   v.slotsTotal = chatPos(sl.total) ? sl.total : null;
   v.slotsBusy = Array.isArray(M.slots) ? M.slots.filter(x => x && x.is_processing).length : chatOk(sl.active) ? sl.active : null;
+  // several loaded: live.tok_s is the sum over them; each one's own run is in live.models, its requests in loaded_requests
+  const runs = Array.isArray(live.models) ? live.models.filter(x => x && chatTxt(x.model)) : null;
+  const own = runs && runs.find(x => x.model === v.model);
+  v.several = !!runs;
+  v.combined = runs && chatPos(live.tok_s) ? live.tok_s : null;
+  const shownRate = runs ? own && own.tok_s : live.tok_s;
   const real = x => x && x.prompt_ms > 0 && (x.prompt_tokens || 0) - (x.reused || 0) >= 512;
   const rate = x => ((x.prompt_tokens || 0) - (x.reused || 0)) / (x.prompt_ms / 1000);
-  v.decode = chatPos(live.tok_s) ? live.tok_s : r && chatPos(r.decode_tok_s) ? r.decode_tok_s : null;
+  v.decode = chatPos(shownRate) ? shownRate : r && chatPos(r.decode_tok_s) ? r.decode_tok_s : null;
   v.decodeBest = best.decode && chatPos(best.decode.tok_s) ? best.decode.tok_s : null;
   const rp = reqs.find(real);
-  v.prefill = chatPos(live.prefill_tok_s_mean) && live.state === "reading" ? live.prefill_tok_s_mean : rp ? rate(rp) : null;
+  v.prefill = chatPos(live.prefill_tok_s_mean) && (own || live).state === "reading" ? live.prefill_tok_s_mean : rp ? rate(rp) : null;
   const top = reqs.filter(real).sort((a, b) => rate(b) - rate(a))[0];
   v.prefillBest = best.prefill && chatPos(best.prefill.tok_s) ? best.prefill.tok_s : top ? rate(top) : null;
   if (r && chatPos(r.prompt_tokens)) v.lastPrompt = { tokens: r.prompt_tokens, cachedPct: chatOk(r.reused) ? Math.round(r.reused / r.prompt_tokens * 100) : null };
+  // every configured model: its status, cards, context, slots and its own rate
+  const recent = runs && Array.isArray(M.loaded_requests) ? M.loaded_requests : [];
+  v.models = (Array.isArray(M.models) ? M.models : []).filter(m => m && chatTxt(m.id)).map(m => {
+    const c = m.basalt || {}, run = runs && runs.find(x => x.model === m.id);
+    return { id: m.id, status: chatStatus(m), state: run && (run.state === "reading" || run.state === "generating") ? run.state : "",
+      gpuIds: Array.isArray(c.gpu_ids) ? c.gpu_ids.filter(chatOk) : [], ctx: chatPos(m.context_length) ? m.context_length : null,
+      slots: chatPos(c.slots) ? c.slots : null, running: chatOk(m.running) ? m.running : null, queued: chatOk(m.queued) ? m.queued : null,
+      rate: run && chatPos(run.tok_s) ? run.tok_s : null };
+  });
+  // several loaded: the newest requests of all of them, two at most of each model
+  const seen = {};
+  v.recent = recent.filter(x => x && chatTxt(x.model) && (seen[x.model] = (seen[x.model] || 0) + 1) <= 2)
+    .map(x => chatReq(x) && `${x.model}: ${chatReq(x)}`).filter(Boolean);
   // expert tiers of the last request, as the console's legend reckons them
   const resident = !eng.spill && chatPos(eng.expert_slots) && chatPos(eng.expert_total) && eng.expert_slots >= eng.expert_total;
   const peer = r && chatOk(r.pcie_share) ? r.pcie_share : null, hit = resident ? 1 : r && chatOk(r.hit_rate) ? r.hit_rate : null;
@@ -111,15 +148,31 @@ function chatSnapshot(v) {
   const L = [`Live server state${chatTxt(v.time) ? ` (as of ${chatTxt(v.time)})` : ""}`];
   const ver = [chatTxt(v.version) && (/^v/.test(v.version) ? v.version : `v${v.version}`), chatTxt(v.commit) && `commit ${v.commit}`].filter(Boolean).join(", ");
   if (ver) L.push(`Basalt: ${ver}`);
-  const mdl = chatTxt(v.model) && `${v.model}${chatTxt(v.quant) ? ` (${v.quant})` : ""}`;
-  if (mdl) L.push(`Loaded model: ${mdl}`);
-  const gp = (Array.isArray(v.gpus) ? v.gpus : []).map(g => {
-    const nm = chatTxt(g && g.name) || "GPU";
-    return chatPos(g && g.totalMib) && chatOk(g.usedMib) ? `${nm} (${gib(g.usedMib)} of ${gib(g.totalMib)} GiB VRAM used)` : chatTxt(g && g.name) ? nm : "";
+  const gpus = Array.isArray(v.gpus) ? v.gpus : [];
+  const gp = gpus.map(g => {
+    const nm = `${chatOk(g && g.index) ? `GPU ${g.index} ` : ""}${chatTxt(g && g.name) || "GPU"}`;
+    const split = [chatOk(g && g.expertsMib) && `experts ${gib(g.expertsMib)}`, chatOk(g && g.kvMib) && `KV cache ${gib(g.kvMib)}`].filter(Boolean).join(", ");
+    return chatPos(g && g.totalMib) && chatOk(g.usedMib) ? `${nm} (${gib(g.usedMib)} of ${gib(g.totalMib)} GiB VRAM used${split ? `, of which ${split} GiB` : ""})` : chatTxt(g && g.name) ? nm : "";
   }).filter(Boolean);
   if (gp.length) L.push(`GPUs (${gp.length}): ${gp.join("; ")}`);
   const peer = v.tiers && chatPos(v.tiers.peer);
   if (gp.length > 1) L.push(peer ? "More than one card: a peer card served expert lookups in the last request" : chatPos(v.cards) ? `More than one card visible, ${v.cards} in use by the engine` : "");
+  if (chatTxt(v.chat)) L.push(`The chat talks to: ${v.chat}`);
+  // one line per configured model; with one loaded, the loaded one is described below and the others listed here
+  const models = Array.isArray(v.models) ? v.models : [];
+  const line = m => {
+    const name = gpus.length > 1 ? id => { const g = gpus.find(x => x && x.index === id); return g && chatTxt(g.name) ? ` ${g.name}` : ""; } : () => "";
+    const p = [m.status, chatTxt(m.state), m.gpuIds && m.gpuIds.length ? `${m.gpuIds.length > 1 ? "GPUs" : "GPU"} ${m.gpuIds.map(id => `${id}${name(id)}`).join(" + ")}` : "",
+      chatPos(m.ctx) && `context ${m.ctx}`,
+      (chatPos(m.slots) || chatOk(m.running)) && [chatPos(m.slots) && `${m.slots} slot${m.slots === 1 ? "" : "s"}`, chatOk(m.running) && `${m.running} running, ${chatOk(m.queued) ? m.queued : 0} queued`].filter(Boolean).join(": "),
+      chatPos(m.rate) && `decode ${n(m.rate, 1)} tok/s`].filter(Boolean);
+    return `- ${m.id}: ${p.join(", ")}`;
+  };
+  const listed = v.several ? models : models.filter(m => m.id !== v.model);
+  if (listed.length) L.push(v.several ? `Models (${models.length} configured):` : "Other configured models:", ...listed.map(line));
+  if (v.several) L.push(chatPos(v.combined) ? `Combined decode of all loaded models: ${n(v.combined, 1)} tok/s` : "");
+  const mdl = chatTxt(v.model) && `${v.model}${chatTxt(v.quant) ? ` (${v.quant})` : ""}`;
+  if (mdl) L.push(v.several ? `Details of the model the console shows, ${mdl}:` : `Loaded model: ${mdl}`);
   const ctx = [chatPos(v.ctx) && `context ${v.ctx} tokens`, chatPos(v.slotsTotal) && `${v.slotsTotal} slot${v.slotsTotal === 1 ? "" : "s"}${chatOk(v.slotsBusy) ? ` (${v.slotsBusy} busy)` : ""}`].filter(Boolean);
   if (ctx.length) L.push(`Context and slots: ${ctx.join(", ")}`);
   const rates = (lab, now, best, d) => {
@@ -135,6 +188,7 @@ function chatSnapshot(v) {
     const p = [chatOk(t.vram) && `VRAM ${n(t.vram)}%`, chatOk(t.peer) && `peer card ${n(t.peer)}%`, chatOk(t.cpu) && `CPU/RAM ${n(t.cpu)}%`, chatPos(t.ssd) && `SSD ${n(t.ssd)}%`].filter(Boolean);
     if (p.length) L.push(`Expert lookups of the last request: ${p.join(", ")}`);
   }
+  if (v.several && Array.isArray(v.recent) && v.recent.length) L.push("Recent requests of the loaded models, newest first:", ...v.recent.map(x => `- ${x}`));
   const b = v.bench && v.bench.rows;
   if (b && typeof b === "object") {
     const nm = { conv: "conv", struct: "struct", prose: "prose", prefill: "prefill" };
@@ -147,12 +201,12 @@ const SALTY_PROMPT = [
   "You are Salty, the assistant built into Basalt's web console. Basalt is an LLM inference server.",
   "Be friendly and a little playful, without emoji.",
   "Use your tools. Call live_state before answering anything about this server, its model or its speed. Call search_docs and read_doc before explaining a feature or suggesting configuration, and do not answer those from memory.",
-  "Suggest config changes as a JSON snippet of the model entry, using only keys you saw in the docs or in the live config.",
+  "Suggest config changes as a JSON snippet of the model entry, using only keys you saw in the docs or in the server's config file and command line, which live_state shows.",
   "If the tools do not show it, say you do not know.",
   "You get at most 6 rounds of tool calls per question. Plan them: call several tools in one round when you can. When the budget runs out you will be told, and then you answer from what you have.",
   "Keep answers short."].join("\n\n");
 const SALTY_TOOLS = [
-  { type: "function", function: { name: "live_state", description: "The live state of this server: version, loaded model and quant, GPUs and VRAM, context, slots, recent and best decode and prefill speed, the last prompt and its cache hit, expert tier shares, the model's config entry and the last Benchmark.", parameters: { type: "object", properties: {} } } },
+  { type: "function", function: { name: "live_state", description: "The live state of this server: version, GPUs and VRAM, every configured model with its status, cards, slots, own decode speed and recent requests, the combined decode speed, the model the chat talks to, the shown model's context, slots, decode and prefill speed, last prompt and expert tier shares, the last Benchmark, and the whole config file and command line the server was started with.", parameters: { type: "object", properties: {} } } },
   { type: "function", function: { name: "search_docs", description: "Search Basalt's documentation. Returns the top sections as path#heading with a short snippet.", parameters: { type: "object", properties: { query: { type: "string", description: "Words to search for" } }, required: ["query"] } } },
   { type: "function", function: { name: "read_doc", description: "Read one documentation page, or only the section under a heading.", parameters: { type: "object", properties: { path: { type: "string", description: "Page path relative to docs/, for example configuration/gpus.md" }, section: { type: "string", description: "Heading text of one section" } }, required: ["path"] } } }];
 const SALTY_MAX_ROUNDS = 6;
@@ -233,9 +287,14 @@ async function chatRun({ msgs, on, stream, exec, max = SALTY_MAX_ROUNDS, capText
   }
 }
 // the tool results, as text for the model
+// `cfg`: /api/salty/config's answer (the config file as written and the command line, no secrets), or { error }
 function chatLiveState(snapshot, cfg) {
-  const c = cfg && cfg.entry ? `Config entry of the loaded model:\n${JSON.stringify(cfg.entry, null, 2)}` : `Config entry: not available (${chatTxt(cfg && cfg.error) || "unknown"})`;
-  return `${snapshot}\n\n${c}`;
+  cfg = cfg || {};
+  const word = w => /[\s"']/.test(w) ? JSON.stringify(w) : w;
+  const cli = Array.isArray(cfg.command_line) ? `Command line: ${cfg.command_line.length ? cfg.command_line.map(w => word(String(w))).join(" ") : "(no flags)"}` : "";
+  const c = cfg.config && typeof cfg.config === "object" ? `Config file${chatTxt(cfg.config_path) ? ` ${cfg.config_path}` : ""}, as written:\n${JSON.stringify(cfg.config)}`
+    : cli ? "Started without a config file." : `Server settings: not available (${chatTxt(cfg.error) || "unknown"})`;
+  return [snapshot, c, cli].filter(Boolean).join("\n\n");
 }
 const chatSearchText = r => (r && r.results && r.results.length) ? r.results.map(x => `${x.path}#${x.heading}\n${x.snippet}`).join("\n\n") : "No matching documentation sections.";
 const chatToolArgs = c => { try { const a = JSON.parse(c.function.arguments || "{}"); return a && typeof a === "object" ? a : {}; } catch (_) { return null; } };
@@ -256,6 +315,15 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   S.open = false;                                 // a load or refresh never opens the drawer
   const save = () => put(KEY, JSON.stringify(S));
   let root, log, ta, ctl = null, streaming = false, streamingSalty = false;
+  let sending = "";       // the model a reply under way goes to: every round of it names this one, whatever loads meanwhile
+  let picking = false;    // the header's model menu is open
+  // with several loaded, the models the chat can talk to: every loaded one, asleep included (a request wakes it), none parked in RAM
+  const choices = () => { const M = BTBar.snapshot(); return M ? (M.models || []).filter(m => m.status.value === "loaded" && m.parked_mib == null) : []; };
+  // the model the chat sends to: the one picked while it stays loaded, else the first loaded and awake
+  const target = () => (S.pick && choices().some(m => m.id === S.pick) ? S.pick : BTBar.model());
+  const CHECK = `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7"/></svg>`;
+  // the top bar's sleep icon, lit as on its model rows: an asleep model's mark (the row's label says it)
+  const ZZZ = `<svg class="ic zz" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8.5h4.5L2 14h4.5M8.5 5H12L8.5 9H12M13 2h2l-2 2.6h2"/></svg>`;
 
   const num = (v, d) => BTI18N.num(v, d);
   function statLine(s) {
@@ -475,7 +543,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     try {
       if (a === null) return "Error: the arguments were not valid JSON";
       if (c.function.name === "live_state") {
-        const cfg = await getJson("api/salty/config", signal).then(j => ({ entry: j.entry }), e => { if (e.name === "AbortError") throw e; return { error: e.message }; });
+        const cfg = await getJson("api/salty/config", signal).catch(e => { if (e.name === "AbortError") throw e; return { error: e.message }; });
         return chatLiveState(snapshot(), cfg);
       }
       if (c.function.name === "search_docs") return chatSearchText(await getJson(`api/docs/search?q=${encodeURIComponent(String(a.query ?? ""))}`, signal));
@@ -507,7 +575,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     el.textContent = max ? `~${kfmt(used)} / ${kfmt(max)}` : used ? `~${kfmt(used)}` : "";
   }
   const clock = () => { const d = new Date(), p = x => String(x).padStart(2, "0"); return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; };
-  const snapshot = () => chatSnapshot(chatSnapshotInput(BTBar.snapshot(), get("basalt.bench"), clock()));
+  const snapshot = () => chatSnapshot(chatSnapshotInput(BTBar.snapshot(), get("basalt.bench"), clock(), sending || target()));
   function chrome() {
     buddy();                                          // Salty switched on or off: the ninja comes and goes with it
     const th = root.querySelector("[data-think]"), tl = t(S.think ? "chat.thinkOn" : "chat.thinkOff");
@@ -520,14 +588,37 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     const line = root.querySelector(".cx");
     line.hidden = !on();
     line.textContent = on() ? t("chat.ctxLine", { n: `~${saltyTokens >= 1000 ? `${(saltyTokens / 1000).toFixed(1)}k` : saltyTokens}` }) : "";
-    const model = BTBar.model();
-    root.querySelector(".mdl").textContent = model || t("chat.noModel");
+    header();
     usage();
+  }
+  // the model the chat sends to, kept current by the state stream; with several loaded it is a menu of them, shut while a reply streams
+  function header() {
+    const opts = choices(), many = opts.length > 1, model = streaming ? sending : target();
+    const mdl = root.querySelector(".mdl"), pk = root.querySelector(".pk");
+    mdl.hidden = many; pk.hidden = !many;
+    if (!many || streaming) picking = false;
+    mdl.textContent = many ? "" : model || t("chat.noModel");
+    const label = chatEsc(t("chat.pickModel"));
+    const h = !many ? "" : `<button type="button" class="pkb" data-pick aria-haspopup="menu" aria-expanded="${picking}" aria-label="${label}" title="${label}"${streaming ? " disabled" : ""}>`
+      + `<span>${chatEsc(model)}</span><i class="chev" aria-hidden="true"></i></button>`
+      + (picking ? `<div class="pp sm" role="menu" aria-label="${label}">${opts.map(m => `<button type="button" class="mi" role="menuitemradio" aria-checked="${m.id === model}" data-pm="${chatEsc(m.id)}"${m.asleep ? ` aria-label="${chatEsc(`${m.id}, ${t("ui.asleep")}`)}"` : ""}>`
+        + `<span class="tx"><span>${chatEsc(m.id)}</span></span>${m.asleep ? ZZZ : ""}${m.id === model ? CHECK : ""}</button>`).join("")}</div>` : "");
+    if (pk._h !== h) { pk.innerHTML = h; pk._h = h; }     // a frame that changes nothing keeps the menu's focus
+  }
+  // a state frame: a picked model that is no longer loaded gives way to the default, and the header follows
+  function sync() {
+    if (S.pick && BTBar.snapshot() && !choices().some(m => m.id === S.pick)) { S.pick = ""; save(); }
+    if (root) header();
+  }
+  function pickMenu(open) {
+    picking = open; header();
+    const el = root.querySelector(open ? '.pk .mi[aria-checked="true"]' : ".pkb");
+    if (el) el.focus();
   }
 
   // one streamed response into `m`: text, reasoning and tool_calls by index; resolves to how it ended
   async function streamOnce(m, messages, signal, tools) {
-    const body = { model: BTBar.model(), stream: true, stream_options: { include_usage: true }, messages,
+    const body = { model: sending, stream: true, stream_options: { include_usage: true }, messages,
       chat_template_kwargs: { enable_thinking: !!S.think } };
     if (tools) body.tools = tools;
     if (!S.think) body.reasoning_effort = "none";
@@ -577,9 +668,10 @@ const BTChat = typeof document === "undefined" ? null : (function () {
 
   async function send() {
     if (streaming) { ctl?.abort(); return; }
-    const model = BTBar.model(), text = ta.value.trim();
+    const model = target(), text = ta.value.trim();
     if (!text) return;
     if (!model) return;
+    sending = model;
     S.msgs.push({ role: "user", content: text });
     ta.value = ""; S.draft = ""; resize();
     streaming = true; ctl = new AbortController();
@@ -596,7 +688,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
 
   function resize() { ta.style.height = "auto"; ta.style.height = `${Math.min(ta.scrollHeight, 160)}px`; ta.style.overflowY = ta.scrollHeight > 160 ? "auto" : "hidden"; }
   function setOpen(v) {
-    S.open = !!v; root.classList.toggle("open", S.open); root.inert = !S.open; save();
+    S.open = !!v; picking = false; root.classList.toggle("open", S.open); root.inert = !S.open; save();
     if (typeof BTBar !== "undefined") BTBar.refresh();
     if (S.open) { probeDocs(); chrome(); draw(); setTimeout(() => ta.focus(), 0); }
   }
@@ -605,7 +697,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   function build() {
     root = document.createElement("aside");
     root.id = "chat"; root.inert = true; root.setAttribute("data-i18n-aria-label", "chat.title");
-    root.innerHTML = `<div class="chd"><span class="mw"><span class="mdl"></span><span class="cx" hidden></span></span><span class="grow"></span>`
+    root.innerHTML = `<div class="chd"><span class="mw"><span class="mdl"></span><span class="pk" hidden></span><span class="cx" hidden></span></span><span class="grow"></span>`
       + `<button type="button" class="x nw" data-new data-i18n-aria-label="chat.newChat" data-i18n-title="chat.newChat"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg></button>`
       + `<button type="button" class="x" data-close data-i18n-aria-label="chat.close" data-i18n-title="chat.close"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>`
       + `</div><div class="clog" role="log" aria-live="off"></div>`
@@ -622,6 +714,8 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     root.addEventListener("click", e => {
       const b = e.target.closest("button");
       if (!b) return;
+      if (b.hasAttribute("data-pick")) { if (!streaming) pickMenu(!picking); return; }
+      if (b.dataset.pm != null) { if (!streaming) { S.pick = b.dataset.pm; save(); } pickMenu(false); return; }
       if (b.hasAttribute("data-send")) send();
       else if (b.hasAttribute("data-buddy")) nextTip();
       else if (b.hasAttribute("data-close")) setOpen(false);
@@ -637,9 +731,18 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       }
     });
     document.addEventListener("keydown", e => {
+      if (picking && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+        const items = [...root.querySelectorAll(".pk .mi")], i = items.indexOf(document.activeElement);
+        e.preventDefault();
+        items[(i + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length].focus();
+        return;
+      }
       if (e.key !== "Escape" || !S.open) return;
+      if (picking) { pickMenu(false); return; }          // Escape shuts the menu first, then the drawer
       setOpen(false);
     });
+    // a click anywhere but the menu shuts it (the path was taken at dispatch: the button the click redrew still counts as inside)
+    document.addEventListener("click", e => { if (picking && !e.composedPath().includes(root.querySelector(".pk"))) { picking = false; header(); } });
     resize();
     probeDocs();
   }
@@ -649,5 +752,5 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   // an interrupted stream in a stored copy is a stopped reply
   S.msgs.forEach(m => { if (m.role === "assistant" && !m.stats && !m.error && !m.stopped && !m.content && !m.reasoning) m.stopped = true; });
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", build); else build();
-  return { toggle: () => setOpen(!S.open), isOpen: () => !!S.open, state: () => S };
+  return { toggle: () => setOpen(!S.open), isOpen: () => !!S.open, state: () => S, sync };
 })();

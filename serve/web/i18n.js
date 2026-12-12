@@ -27,7 +27,7 @@
 'use strict';
 (function () {
   var locales = window.BASALT_LOCALES || {};
-  var tags = { en: 'en-US', es: 'es-ES', it: 'it-IT', ru: 'ru-RU', zh: 'zh-CN' };
+  var tags = { en: 'en-US', es: 'es-ES', it: 'it-IT', ru: 'ru-RU', tr: 'tr-TR', zh: 'zh-CN' };
   var stored = localStorage.getItem('basalt-lang');
   var browser = (navigator.language || '').toLowerCase().split('-')[0];
   var lang = locales[stored] ? stored : locales[browser] ? browser : 'en';

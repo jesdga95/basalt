@@ -1,7 +1,8 @@
 # Models and the router
 
-Several models share one server. A request's `model` field picks one, and one is loaded at a time. A swap ends one engine process
-and starts the next, or [parks](#parking-models-in-ram) it.
+Several models share one server. A request's `model` field picks one, and one is loaded at a time unless
+[`max-loaded-models`](#several-models-loaded-at-once) allows more. A swap ends one engine process and starts the next, or
+[parks](#parking-models-in-ram) it.
 
 ```json
 {
@@ -19,7 +20,8 @@ and starts the next, or [parks](#parking-models-in-ram) it.
 - `models`: each entry has a `model` (relative to the file) and an optional `alias`, the name the API reports.
 - `engine`: applies to every model that takes it. An entry's own value wins.
 - `server`: shared by the whole server: `host`, `port`, `allowed-host`, `cors-origin`, `image-url-host`, `image-dir`,
-  `image-remote-only`, `max-payload-mib`, `model-cache-mib`, `lazy`, `open`, `debug`, `request-lines`.
+  `image-remote-only`, `max-payload-mib`, `model-cache-mib`, `max-loaded-models`, `max-queue`, `queue-timeout`, `lazy`, `open`,
+  `debug`, `request-lines`.
 - An entry takes engine flags and these server options: `gpu`, `vision`, `max-running`, `kv-pool`, `idle-sleep`,
   `idle-unload`, `min-free-vram-mib`, `fit-max-tokens`, `grammar`, `video-max-tokens`, the reasoning settings and the sampling
   defaults.
@@ -60,8 +62,63 @@ Clients wait through a swap; they do not get a 503 for it. A streamed response s
 - A request for the loaded model runs at once while nothing waits. Once a request for another model waits, later arrivals queue behind it.
 - The head of the queue picks the next model; its swap starts when the running requests finish. The model takes every request queued
   for it at that moment, in one batch.
+- With [several models loaded at once](#several-models-loaded-at-once), a request waits only behind a request that needs its
+  model gone.
 - A failed load answers its batch with a 503 naming the model, and the queue goes on. A load tries twice. With one model, a failed start
   load ends the server.
+
+## Several models loaded at once
+
+`max-loaded-models` (server section or command line, default `1`) is the most models loaded at the same time.
+
+```json
+{
+  "version": 2,
+  "models": [
+    { "alias": "Qwen4", "model": "qwen4-35b-a3b.basalt", "gpu": "0" },
+    { "alias": "Gemma", "model": "gemma-4-31b.basalt", "gpu": "1" },
+    { "alias": "Qwen3.6", "model": "qwen3.6-35b-a3b.basalt", "gpu": "0" }
+  ],
+  "server": { "max-loaded-models": 2 }
+}
+```
+
+- A request for a loaded model runs at once, whatever the other models are doing, loads included.
+- A request for a model that is not loaded loads it. The models on any of its cards end first (or [park](#parking-models-in-ram)).
+  With the count still full, the least recently used idle model ends too. A busy model is never ended mid-request: when one has to
+  go, its running requests finish first, and its new requests wait behind the one that needs it gone.
+- Two loaded models never share a card, as no engine setting caps how much of a card's VRAM an engine takes: a second engine would
+  take the room the first needs for its requests. A model's cards are its `gpu` cards (every card of a `pool`) and a numbered
+  `vision` card. A setting above `1` with no two models on separate cards stops the start. `min-free-vram-mib` still applies to
+  each load.
+- One model loads at a time; the others serve meanwhile. The console prints `[server] swap A -> C (1 waiting)` for a load that ends
+  `A`, and `[server] loading C` for one that ends nothing.
+- `/v1/models` shows each model's own `status`, `running` (its requests granted, running or waiting for a slot) and `queued`
+  (its requests waiting for a swap). `/health`, `/v1/status` and `/metrics` add `loaded_models`, the loaded models from
+  the least recently used to the most; the rest of `/health` describes the model used last.
+- `/metrics` describes the model used last, with `live.tok_s` the generation rate of every loaded model together (as a pool's
+  is its replicas'); `/metrics?model=NAME` is that model's alone. The Console's decode figure is the combined one. The
+  Prometheus series stay one per model. With two or more loaded, `/metrics` adds `live.models` (each loaded model's
+  `state`, `tok_s`, `generated` and `elapsed_s`) and `loaded_requests` (their recent requests, newest first, each with
+  its `model`): the Console's Requests table shows one Running row per generating model and a Model column.
+- `POST /sleep` and `POST /wake` with `{}` take and return every loaded model's cards at once. With `{"model": NAME}` they
+  sleep or wake that model alone, as `idle-sleep` does: its next request wakes it and the others keep serving (see
+  [running](../running.md#one-model-post-sleep-and-post-wake-with-model-name)). `POST /v1/vram` applies the reserve to every
+  loaded model; its answer is the model used last's, with each loaded model's in `models`.
+- `idle-sleep` and `idle-unload` apply to each model on its own. `POST /v1/unload` ends the model it names and keeps the others.
+
+## Queue limits
+
+Requests that wait for their model's turn (a swap, or a model that must finish first) queue without a limit by default.
+
+- `max-queue` (server section or command line) is the most requests waiting. One more is answered at once with a `429` and
+  `Retry-After`.
+- `queue-timeout` is the most seconds a request waits. Then it leaves the queue and is answered with a `503` and `Retry-After`. A
+  streamed request that already got keep-alive comments ends with an error event instead.
+- The error is OpenAI's shape (`"code": "rate_limit_exceeded"` or `"queue_timeout"`), and Anthropic's on `/v1/messages`
+  (`rate_limit_error` or `overloaded_error`). The console prints `[server] queue    full: ...` or `[server] queue    timeout: ...`.
+- `/v1/status` and `/metrics` show `queue_limits` (the limits, the requests waiting, and the requests each limit answered), and the
+  Prometheus output `basalt_queue_refused_total{reason="full"|"timeout"}`.
 
 ## What a swap keeps
 

@@ -26,27 +26,11 @@ struct PrimaryCtxFns {
     bool ok = false;
 };
 
-template <class F> bool driver_entry(const char* name, F& f) {
-    void* p = nullptr;
-    cudaDriverEntryPointQueryResult q{};
-#if CUDART_VERSION >= 12050
-    const cudaError_t e = cudaGetDriverEntryPointByVersion(name, &p, 12000, cudaEnableDefault, &q);
-#else
-    const cudaError_t e = cudaGetDriverEntryPoint(name, &p, cudaEnableDefault, &q);
-#endif
-    if (e != cudaSuccess || q != cudaDriverEntryPointSuccess || p == nullptr) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    f = reinterpret_cast<F>(p);
-    return true;
-}
-
 [[maybe_unused]] const PrimaryCtxFns& primary_ctx_fns() {
     static const PrimaryCtxFns f = [] {
         PrimaryCtxFns x;
-        x.ok = driver_entry("cuDeviceGet", x.device_get) &&
-               driver_entry("cuDevicePrimaryCtxGetState", x.primary_ctx_state);
+        x.ok = vmm::driver_entry("cuDeviceGet", x.device_get) &&
+               vmm::driver_entry("cuDevicePrimaryCtxGetState", x.primary_ctx_state);
         return x;
     }();
     return f;

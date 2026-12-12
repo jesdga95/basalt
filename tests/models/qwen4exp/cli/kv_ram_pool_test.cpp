@@ -25,7 +25,7 @@ static void check(const char* what, bool accepted, const std::function<void(q4::
 
 int main() {
     check("a served start that streams int8 may share its RAM", true, [](q4::Options&) {});
-    for (const char* kv : {"fp16", "nvfp4", "q4_0"}) check(kv, true, [&](q4::Options& o) { o.kv = kv; });
+    for (const char* kv : {"fp16", "nvfp4"}) check(kv, true, [&](q4::Options& o) { o.kv = kv; });
     check("no pool leaves a one-shot run alone", true, [](q4::Options& o) { o.kv_ram_pool_mib = 0, o.serve = false; });
     check("a negative pool is refused", false, [](q4::Options& o) { o.kv_ram_pool_mib = -1; });
     check("a pool past what bytes count is refused", false, [](q4::Options& o) { o.kv_ram_pool_mib = int64_t{1} << 44; });

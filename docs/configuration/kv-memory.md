@@ -74,7 +74,7 @@ Leave RAM free for a copy of the conversations that may have to move: M near all
 
 ## Limits
 
-One GPU, `serve` only, `kv-resident` below `max-context`, and `kv` `int8`, `fp16`, `nvfp4` or `q4_0`. Streamed
+One GPU, `serve` only, `kv-resident` below `max-context`, and `kv` `int8`, `fp16` or `nvfp4`. Streamed
 `fp16` slots take turns; the other formats' slots run in shared windows. The driver has to map
 pinned host memory in pieces; a start on one that cannot is refused.
 

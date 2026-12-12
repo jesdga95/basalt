@@ -172,20 +172,23 @@ assert.equal(lp.msgs[1].error, "boom");
 // the tool results as text
 assert.equal(chatSearchText({ results: [{ path: "a.md", heading: "H", snippet: "s" }] }), "a.md#H\ns");
 assert.match(chatSearchText({ results: [] }), /No matching/);
-assert.match(chatLiveState("Live server state", { entry: { kv: "fp8" } }), /Live server state\n\nConfig entry of the loaded model:\n\{\n  "kv": "fp8"/);
-assert.match(chatLiveState("S", { error: "no model is loaded" }), /not available \(no model is loaded\)/);
+assert.match(chatLiveState("Live server state", { config_path: "/c/basalt.json", config: { version: 2, models: [{ model: "m", kv: "fp8" }] }, command_line: ["--config", "/c/basalt.json"] }),
+  /^Live server state\n\nConfig file \/c\/basalt.json, as written:\n\{"version":2,"models":\[\{"model":"m","kv":"fp8"\}\]\}\n\nCommand line: --config \/c\/basalt.json$/);
+assert.equal(chatLiveState("S", { command_line: ["--model", "/m/a b.gguf", "--kv", "int8"] }), 'S\n\nStarted without a config file.\n\nCommand line: --model "/m/a b.gguf" --kv int8');
+assert.match(chatLiveState("S", { error: "HTTP 401" }), /not available \(HTTP 401\)/);
 
 const BAD = /undefined|null|NaN|Infinity|\[object/;
 const state = { engine: { model: "qwen4", version: "0.7.2", commit: "abc1234", quant: "NVFP4", max_context: 8192, cards: "x/1/-/2/-;y/1/-/2/-" },
   live: { state: "idle", slots: { total: 2, active: 1 }, tok_s: null },
   slots: [{ is_processing: true }, { is_processing: false }],
-  hardware: { gpus: [{ mem_used: 10 * 1073741824, mem_total: 32 * 1073741824 }, { mem_used: 1073741824, mem_total: 16 * 1073741824 }] },
+  hardware: { gpus: [{ index: 0, mem_used: 10 * 1073741824, mem_total: 32 * 1073741824, vram_parts: { experts: 3 * 1073741824, kv: 2 * 1073741824, other: 0 } },
+    { index: 1, mem_used: 1073741824, mem_total: 16 * 1073741824 }] },
   hardware_static: { gpus: [{ name: "NVIDIA GeForce RTX 5090" }, { name: "NVIDIA GeForce RTX 5060 Ti" }] },
   requests: [{ prompt_tokens: 2000, reused: 500, prompt_ms: 1000, decode_tok_s: 143.2, hit_rate: 0.8, pcie_share: 0.25 }],
   best: { decode: { tok_s: 160.5 }, prefill: { tok_s: 4100 } } };
 const bench = JSON.stringify({ model: "qwen4", rows: { conv: { tps: 150.2 }, struct: { tps: 170.4 }, prose: { tps: 140 }, prefill: { tps: 4000 } }, at: 1 });
 const full = chatSnapshot(chatSnapshotInput(state, bench, "12:00:00"));
-for (const want of ["Live server state (as of 12:00:00)", "v0.7.2, commit abc1234", "qwen4 (NVFP4)", "RTX 5090 (10.0 of 32.0 GiB VRAM used)", "RTX 5060 Ti",
+for (const want of ["Live server state (as of 12:00:00)", "v0.7.2, commit abc1234", "Loaded model: qwen4 (NVFP4)", "GPU 0 RTX 5090 (10.0 of 32.0 GiB VRAM used, of which experts 3.0, KV cache 2.0 GiB)", "GPU 1 RTX 5060 Ti (1.0 of 16.0 GiB VRAM used)",
   "context 8192 tokens, 2 slots (1 busy)", "Decode: recent 143.2 tok/s, best 160.5 tok/s", "Prefill: recent 1500 tok/s, best 4100 tok/s",
   "Last prompt: 2000 tokens, 25% cached", "VRAM 60%, peer card 25%, CPU/RAM 15%", "Last Bench (thinking off, qwen4): conv 150.2 tok/s, struct 170.4 tok/s, prose 140.0 tok/s, prefill 4000 tok/s"])
   assert.ok(full.includes(want), `${want}\n---\n${full}`);
@@ -197,6 +200,31 @@ for (const empty of [null, undefined, {}, { engine: {} }, { engine: { model: "m"
 }
 assert.ok(!chatSnapshotInput(state, "{not json", "t").bench && !chatSnapshotInput(state, null, "t").bench);
 assert.equal(chatSnapshot({}), "Live server state");
+// one model loaded: today's lines plus the other configured models' status, and the model the chat talks to
+const one = { ...state, models: [{ id: "qwen4", status: { value: "loaded" }, context_length: 8192, basalt: { gpus: 1, gpu_ids: [0] } },
+  { id: "gemma", status: { value: "unloaded" } }, { id: "big", status: { value: "unloaded" }, parked_mib: 12288 }, { id: "bad", status: { value: "failed", error: "KV does not fit" } }] };
+const single = chatSnapshot(chatSnapshotInput(one, null, "12:00", "qwen4"));
+for (const want of ["The chat talks to: qwen4", "Other configured models:\n- gemma: unloaded\n- big: parked in RAM (12.0 GiB)\n- bad: failed (KV does not fit)\nLoaded model: qwen4 (NVFP4)",
+  "Decode: recent 143.2 tok/s, best 160.5 tok/s", "context 8192 tokens, 2 slots (1 busy)"])
+  assert.ok(single.includes(want), `${want}\n---\n${single}`);
+assert.ok(!/- qwen4|Combined|Recent requests/.test(single) && !BAD.test(single), single);
+// two loaded: every model listed with its own status, cards, slots and rate; the sum on its own line; the shown model's details
+const two = { ...state, live: { state: "generating", tok_s: 120.5, slots: { total: 2, active: 1 },
+    models: [{ model: "qwen4", state: "generating", tok_s: 80.2, generated: 50, elapsed_s: 1 }, { model: "gemma", state: "generating", tok_s: 40.3 }] },
+  models: [{ id: "qwen4", status: { value: "loaded" }, context_length: 8192, running: 1, queued: 0, basalt: { gpus: 1, gpu_ids: [0], slots: 2 } },
+    { id: "gemma", status: { value: "loaded" }, context_length: 4096, running: 1, queued: 2, basalt: { gpus: 2, gpu_ids: [1, 0] } },
+    { id: "nap", status: { value: "loaded" }, asleep: true, running: 0, queued: 0 }, { id: "off", status: { value: "unloaded" } }, { id: "up", status: { value: "loading" } }],
+  loaded_requests: [{ model: "gemma", output_tokens: 300, decode_tok_s: 41.04, prompt_tokens: 1000, reused: 250 }, { model: "qwen4", output_tokens: 20 },
+    { model: "gemma", output_tokens: 5 }, { model: "gemma", output_tokens: 6 }] };
+const multi = chatSnapshot(chatSnapshotInput(two, null, "12:00", "gemma"));
+for (const want of ["The chat talks to: gemma\nModels (5 configured):",
+  "- qwen4: loaded, generating, GPU 0 RTX 5090, context 8192, 2 slots: 1 running, 0 queued, decode 80.2 tok/s",
+  "- gemma: loaded, generating, GPUs 1 RTX 5060 Ti + 0 RTX 5090, context 4096, 1 running, 2 queued, decode 40.3 tok/s",
+  "- nap: asleep, 0 running, 0 queued\n- off: unloaded\n- up: loading\nCombined decode of all loaded models: 120.5 tok/s",
+  "Details of the model the console shows, qwen4 (NVFP4):\nContext and slots: context 8192 tokens, 2 slots (1 busy)\nDecode: recent 80.2 tok/s, best 160.5 tok/s",
+  "Recent requests of the loaded models, newest first:\n- gemma: 300 tokens out at 41.0 tok/s, prompt 1000 tokens (25% cached)\n- qwen4: 20 tokens out\n- gemma: 5 tokens out"])
+  assert.ok(multi.includes(want), `${want}\n---\n${multi}`);
+assert.ok(!multi.includes("6 tokens out") && !/Decode: recent 120/.test(multi) && !BAD.test(multi), multi);
 assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, usedMib: NaN }], tiers: { vram: NaN, peer: null }, lastPrompt: {}, bench: { rows: { conv: null } } })));
 
 /* ---- Bug 5 (BTLock.key() in private mode) & Perf 6 (completed-turn Markdown cache) ---- */
@@ -283,6 +311,7 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
             "[data-ctx]": makeNode("button"),
             ".cx": makeNode("span"),
             ".mdl": makeNode("span"),
+            ".pk": makeNode("span"),
             ".cu": makeNode("span"),
             ".buddy": makeNode("div"),
           };
@@ -494,6 +523,119 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     h.flushRaf();
     assert.equal(h.html().length, 1);
     assert.ok(h.html()[0].includes('class="nil"'), "newChat renders empty state");
+  }
+
+  // the header names the model the chat sends to, kept current by the state stream; a reply under way stays with its model
+  {
+    const enc = new TextEncoder();
+    let finish, target = "Alpha";
+    const bodies = [];
+    const h = bootChat({
+      btLock: { key: () => "" },
+      onFetch: async (url, opts) => {
+        if (url.startsWith("api/docs/search")) return { ok: true, status: 200, json: async () => ({ results: [] }) };
+        bodies.push(JSON.parse(opts.body));
+        let n = 0;
+        return { ok: true, status: 200, body: { getReader: () => ({
+          read: () => n++ === 0 ? Promise.resolve({ value: enc.encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'), done: false })
+            : new Promise(res => { finish = () => res({ value: undefined, done: true }); }) }) } };
+      },
+    });
+    h.ctx.BTBar.model = () => target;
+    const name = () => h.aside.querySelector(".mdl").textContent;
+    h.ctx.BTChat.toggle();
+    assert.equal(name(), "Alpha");
+    target = "Beta";
+    h.ctx.BTChat.sync();                                       // a state frame: the first loaded and awake changed
+    assert.equal(name(), "Beta");
+    h.ta.value = "hello";
+    h.click(["data-send"]);
+    for (let i = 0; i < 5 && !finish; i++) await new Promise(r => setImmediate(r));
+    assert.equal(bodies[0].model, "Beta", "the request names the model explicitly");
+    target = "Alpha";
+    h.ctx.BTChat.sync();
+    assert.equal(name(), "Beta", "while the reply streams, the header keeps the model it goes to");
+    finish();
+    for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r));
+    assert.equal(name(), "Alpha", "the next message goes to the model now first");
+  }
+
+  // with two or more loaded the header is a menu of the loaded models (asleep ones marked, parked and unloaded ones left out);
+  // the pick is kept, names the request, is shut while a reply streams and gives way to the default when its model unloads
+  {
+    const enc = new TextEncoder();
+    let finish = null;
+    const bodies = [];
+    const h = bootChat({
+      btLock: { key: () => "" },
+      onFetch: async (url, opts) => {
+        if (url.startsWith("api/docs/search")) return { ok: true, status: 200, json: async () => ({ results: [] }) };
+        bodies.push(JSON.parse(opts.body));
+        let n = 0;
+        return { ok: true, status: 200, body: { getReader: () => ({
+          read: () => n++ === 0 ? Promise.resolve({ value: enc.encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'), done: false })
+            : new Promise(res => { finish = () => res({ value: undefined, done: true }); }) }) } };
+      },
+    });
+    const row = (id, value, extra = {}) => ({ id, status: { value }, asleep: false, parked_mib: null, ...extra });
+    let models = [row("Alpha", "loaded"), row("Gamma", "loaded", { asleep: true, parked_mib: 900 }), row("Delta", "unloaded")];
+    h.ctx.BTBar.snapshot = () => ({ engine: { max_context: 8192 }, models });
+    h.ctx.BTBar.model = () => (models.find(m => m.status.value === "loaded" && !m.asleep) || {}).id || "";
+    const mdl = h.aside.querySelector(".mdl"), pk = h.aside.querySelector(".pk");
+    const stored = () => JSON.parse(h.ctx.sessionStorage.getItem("basalt.chat")).pick;
+    const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); };
+    h.ctx.BTChat.toggle();
+    assert.equal(pk.hidden, true, "one loaded (a parked one does not count): no menu");
+    assert.equal(pk.innerHTML, "");
+    assert.deepEqual([mdl.hidden, mdl.textContent], [false, "Alpha"], "the header stays the plain name");
+
+    models = [row("Alpha", "loaded"), row("Beta", "loaded", { asleep: true }), ...models.slice(1)];
+    h.ctx.BTChat.sync();
+    assert.equal(mdl.hidden, true);
+    assert.equal(pk.hidden, false, "two loaded: the menu");
+    assert.match(pk.innerHTML, /<button type="button" class="pkb" data-pick aria-haspopup="menu" aria-expanded="false" aria-label="Model to chat with"/);
+    assert.match(pk.innerHTML, /<span>Alpha<\/span>/, "the default: the first loaded and awake");
+    assert.doesNotMatch(pk.innerHTML, /role="menu"/, "shut until clicked");
+    h.click(["data-pick"]);
+    const items = [...pk.innerHTML.matchAll(/data-pm="([^"]*)"( aria-label="[^"]*")?><span class="tx"><span>[^<]*<\/span><\/span>(<svg class="ic zz")?/g)].map(m => [m[1], m[2] || "", !!m[3]]);
+    assert.deepEqual(items, [["Alpha", "", false], ["Beta", ' aria-label="Beta, Asleep"', true]],
+      "the loaded models, the asleep one marked by the sleep icon and named asleep; not parked or unloaded");
+    assert.doesNotMatch(pk.innerHTML, />Asleep</, "no asleep text under the name");
+    assert.match(pk.innerHTML, /aria-checked="true" data-pm="Alpha"/);
+    h.click([], { pm: "Beta" });
+    assert.equal(stored(), "Beta", "the pick is kept with the chat");
+    assert.doesNotMatch(pk.innerHTML, /role="menu"/, "a pick shuts the menu");
+    assert.match(pk.innerHTML, /<span>Beta<\/span>/);
+
+    h.ta.value = "hello";
+    h.click(["data-send"]);
+    for (let i = 0; i < 5 && !finish; i++) await new Promise(r => setImmediate(r));
+    assert.equal(bodies[0].model, "Beta", "the request names the pick (asleep: the request wakes it)");
+    assert.match(pk.innerHTML, /aria-label="Model to chat with" title="Model to chat with" disabled>/, "shut while a reply streams");
+    h.click(["data-pick"]);
+    assert.doesNotMatch(pk.innerHTML, /role="menu"/, "a click does not open it while streaming");
+    h.click([], { pm: "Alpha" });
+    assert.equal(stored(), "Beta", "nor does a pick change while streaming");
+    finish(); finish = null;
+    await settle();
+    assert.doesNotMatch(pk.innerHTML, /disabled>/, "open again once the reply ends");
+
+    h.click(["data-pick"]);
+    h.click([], { pm: "Alpha" });                          // switching between replies: the conversation goes on with Alpha
+    h.ta.value = "again";
+    h.click(["data-send"]);
+    for (let i = 0; i < 5 && !finish; i++) await new Promise(r => setImmediate(r));
+    assert.equal(bodies[1].model, "Alpha");
+    assert.equal(bodies[1].messages.filter(m => m.role === "user").length, 2, "the same conversation");
+    finish(); finish = null;
+    await settle();
+
+    h.click(["data-pick"]);
+    h.click([], { pm: "Beta" });
+    models = [row("Alpha", "loaded"), row("Epsilon", "loaded"), row("Beta", "unloaded")];
+    h.ctx.BTChat.sync();                                   // the picked model unloaded
+    assert.equal(stored(), "", "the pick gives way to the default");
+    assert.match(pk.innerHTML, /<span>Alpha<\/span>/, "and the header follows");
   }
 }
 
