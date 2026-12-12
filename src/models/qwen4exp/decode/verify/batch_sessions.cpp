@@ -205,7 +205,7 @@ bool Verifier::bind_session(SessionState* s, std::string& err, bool fresh) {
     std::copy(std::begin(nx.exec), std::end(nx.exec), std::begin(exec_));
     std::copy(std::begin(nx.exec_nr), std::end(nx.exec_nr), std::begin(exec_nr_));
     std::copy(std::begin(nx.commit), std::end(nx.commit), std::begin(commit_exec_));
-    for (int t = 0; t < 9; ++t) {
+    for (int t = 0; t < basalt::kernels::kVerifySegMaxT + 1; ++t) {
         stale_[t] = (other || nx.stale[t]) && exec_[t] != nullptr;
         stale_nr_[t] = (other || nx.stale_nr[t]) && exec_nr_[t] != nullptr;
     }
