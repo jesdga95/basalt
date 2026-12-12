@@ -38,6 +38,7 @@ import time
 import numpy as np
 
 import checkpoint as C
+import fp4q_cuda
 import model_sections as S
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -433,6 +434,13 @@ def fp4q_rows(x: np.ndarray, gs: np.float32, col_weight: np.ndarray | None = Non
     return (q[:, 0::2] | (q[:, 1::2] << 4)).astype(np.uint8), best_code.astype(np.uint8)
 
 
+def fp4q_bf16(u: np.ndarray, x: np.ndarray, gs: np.float32):
+    """`fp4q_rows` on BF16 bits `u` and their float32 values `x` [rows, K]: on the GPU when built, else on the CPU."""
+    rows, K = x.shape
+    done = fp4q_cuda.rows_bf16(u, rows, K, gs)
+    return done if done is not None else fp4q_rows(x, np.float32(gs))
+
+
 def fp4q_gptq(x: np.ndarray, gs: np.float32, hessian: np.ndarray, damp: float = 0.01, block: int = 128):
     """fp4q_rows with error feedback (GPTQ): columns are rounded in order and each one's error, through the inverse
     Cholesky factor of `hessian` [K, K] (the second moment of the inputs, damped by `damp` x its mean diagonal), moves
@@ -499,11 +507,11 @@ def _job(args):
         return e4m3_round(x.astype(np.float64) / sc.astype(np.float64)[:, None]).tobytes()
     if args[0] == "fp4q":   # BF16 rows rounded to NVFP4: (codes, scales)
         _, path, off, ne0, row0, rows, gs = args
-        mm = np.memmap(path, dtype="<u2", mode="r", offset=off + row0 * ne0 * 2, shape=(rows, ne0))
-        x = S._bf16_to_f32(np.ascontiguousarray(mm)).reshape(rows, ne0)
+        u = np.fromfile(path, dtype="<u2", count=rows * ne0, offset=off + row0 * ne0 * 2).reshape(rows, ne0)
+        x = S._bf16_to_f32(u).reshape(rows, ne0)
         if not np.isfinite(x).all():
             return "a non-finite value"
-        codes, sc = fp4q_rows(x, np.float32(gs))
+        codes, sc = fp4q_bf16(u, x, np.float32(gs))
         return codes.tobytes(), sc
     op, path, off, dt, scale, ne0, ne1, row0, rows, kind, first, vh = args
     if dt == "F8_E4M3":
