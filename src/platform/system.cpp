@@ -202,6 +202,7 @@ ProcessMemory process_memory() {
         m.faults = pmc.PageFaultCount;
         m.rss_mib = pmc.WorkingSetSize >> 20;
         m.commit_mib = pmc.PrivateUsage > pmc.WorkingSetSize ? (pmc.PrivateUsage - pmc.WorkingSetSize) >> 20 : 0;
+        m.footprint_mib = pmc.PrivateUsage >> 20;
     }
     return m;
 }
@@ -272,6 +273,7 @@ ProcessMemory process_memory() {
         return v;
     };
     m.rss_mib = kb("/proc/self/status", "VmRSS:") >> 10;
+    m.footprint_mib = m.rss_mib;
     m.commit_mib = kb("/proc/self/status", "VmSwap:") >> 10;
     m.avail_mib = kb("/proc/meminfo", "MemAvailable:") >> 10;
     return m;
