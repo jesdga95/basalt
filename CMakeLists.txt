@@ -2465,7 +2465,10 @@ add_executable(grammar_tests
   tests/program/grammar_llama_state_test.cpp
   tests/program/grammar_llama_accept_test.cpp
   tests/program/grammar_llama_accept_schema_test.cpp
-  tests/program/grammar_llama_schema_test.cpp)
+  tests/program/grammar_llama_schema_test.cpp
+  tests/program/grammar_llama_schema_cases_a.cpp
+  tests/program/grammar_llama_schema_cases_b.cpp
+  tests/program/grammar_llama_schema_cases_c.cpp)
 target_include_directories(grammar_tests PRIVATE src/program/grammar)
 target_link_libraries(grammar_tests PRIVATE grammar warnings)
 basalt_embed_manifest(grammar_tests)
