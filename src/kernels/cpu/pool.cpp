@@ -40,10 +40,10 @@ std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity) {
 int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, PoolAffinity affinity) {
     int n = worker_cores;
     if (hybrid && affinity != PoolAffinity::All) {
-        // The P-cores but the host's.  The auto affinity adds half the E-cores: they run the expert kernels slower, but a
+        // The P-cores but the host's.  The auto affinity adds every E-core: they run the expert kernels slower, but a
         // layer's CPU share is split into many small tasks, so each one still shortens it.
         n = std::max(1, p_cores - 1);
-        if (affinity == PoolAffinity::Auto) n += e_cores / 2;
+        if (affinity == PoolAffinity::Auto) n = std::min(n + e_cores, worker_cores);   // never past the free cores
     }
     // A CPU quota throttles the whole group once spent: the workers and the host thread together must fit it.
     if (cpu_quota > 0) {
@@ -53,13 +53,22 @@ int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, d
     return std::max(1, n);
 }
 
-int start_pool_workers(int given, bool affinity_given, PoolAffinity affinity) {
-    if (given > 0) return given;
+int auto_pool_low_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota) {
+    const int low = auto_pool_workers(worker_cores, p_cores, e_cores / 2, hybrid, cpu_quota, PoolAffinity::Auto);
+    return low < auto_pool_workers(worker_cores, p_cores, e_cores, hybrid, cpu_quota, PoolAffinity::Auto) ? low : 0;
+}
+
+PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affinity) {
+    if (given > 0) return {given};
     const CpuTopology topo = detect_cpu_topology(true);
     const PoolAffinity pick = !affinity_given || affinity == PoolAffinity::Auto ? PoolAffinity::Auto
                               : affinity == PoolAffinity::PCores               ? PoolAffinity::PCores
                                                                                : PoolAffinity::All;
-    return auto_pool_workers((int) topo.worker_cores.size(), topo.p_cores, topo.e_cores, topo.is_hybrid, cgroup_cpu_quota(), pick);
+    const int cores = (int) topo.worker_cores.size();
+    const double quota = cgroup_cpu_quota();
+    const int n = auto_pool_workers(cores, topo.p_cores, topo.e_cores, topo.is_hybrid, quota, pick);
+    if (affinity_given) return {n};
+    return {n, auto_pool_low_workers(cores, topo.p_cores, topo.e_cores, topo.is_hybrid, quota)};
 }
 
 namespace {
@@ -136,11 +145,18 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     }
 }
 
+ExpertPool::ExpertPool(PoolCount n, PoolAffinity affinity) : ExpertPool(n.workers, affinity) {
+    if (n.low >= 1 && n.low < n_) tune_low_ = n.low;
+}
+
 ExpertPool::~ExpertPool() {
     const ExpertPool* self = this;
     g_diag_pool.compare_exchange_strong(self, nullptr);
     idle_stop();
     stop_.store(true, std::memory_order_release);
+    // wake the workers above the active count (they wait for a change of it, not of the epoch)
+    active_.store(n_, std::memory_order_release);
+    active_.notify_all();
     // Bump the epoch so a PARKED worker notices the stop flag rather than sleeping through it.
     publish();
     for (auto& t : threads_) t.join();
@@ -203,8 +219,17 @@ void ExpertPool::worker(int id) {
         if (stop_.load(std::memory_order_acquire)) return;
         // acquire: the batch this epoch published (`head`, and the description before it) is visible from here
         seen = epoch_.load(std::memory_order_acquire);
-        // An inactive worker stays counted as parked and claims nothing; it just waits for the next epoch.
-        if (id >= active_.load(std::memory_order_acquire)) continue;
+        // An inactive worker stays counted as parked and claims nothing.  It blocks until the active count reaches it:
+        // spinning through every epoch would take power and cores from the active ones, and sleeping on `sleep_cv_`
+        // would have every publish notify it.  Back in the park it joins the batches from the next epoch on.
+        if (id >= active_.load(std::memory_order_acquire)) {
+            for (int a; id >= (a = active_.load(std::memory_order_acquire)) && !stop_.load(std::memory_order_acquire);)
+                active_.wait(a, std::memory_order_acquire);
+            // Back to the park for the NEXT published epoch: with `seen` left at the epoch this worker went inactive
+            // in, the park would pass at once and drain a batch already done while the host writes the next one.
+            seen = epoch_.load(std::memory_order_acquire);
+            continue;
+        }
         parked_.fetch_sub(1, std::memory_order_acq_rel);   // leaving the park
 
         // Drain: one claim per iteration, so a slow worker takes fewer experts and a fast one takes more, with no
@@ -381,7 +406,7 @@ void ExpertPool::warm_work(void* ctx, int, int, const std::atomic<bool>& stop) {
                 return;
             }
             const uint32_t end = (std::min)(n, o + 4096);
-            for (uint32_t q = o; q < end; q += 64) acc += *(const volatile uint64_t*) (p + q);
+            for (uint32_t q = o; q < end; q += 64) acc += *(const volatile uint8_t*) (p + q);
         }
     }
     pool.warm_sink_.fetch_add(acc, std::memory_order_relaxed);
@@ -531,7 +556,7 @@ void ExpertPool::prefetch_until_ready(int e, const uint8_t* p, size_t bytes) con
     // already over: a software prefetch is a hint the core drops when its miss queue is full (on Zen 5 most of these were)
     uint64_t acc = 0;
     for (size_t o = 0; o < bytes; o += 64) {
-        acc += *(const volatile uint64_t*) ((const char*) p + o);
+        acc += *(const volatile uint8_t*) (p + o);
         if ((o & 4095) == 4032 && fused_[(size_t) e].ready.load(std::memory_order_relaxed) != 0) break;
     }
     warm_sink_.fetch_add(acc, std::memory_order_relaxed);
@@ -552,7 +577,7 @@ void ExpertPool::native_gu_range(int e, int r0, int r1) {
         const int nbk = (int) (jf.n_embd / 64);
         q2_rows_any(j.blob, jf.gu_row, nbk, j.act, j.nt, gp, r0, r1);
         q2_rows_any(j.blob + jf.up_off, jf.gu_row, nbk, j.act, j.nt, up, r0, r1);
-        const SwiGlu glu{jf.swiglu_limit, jf.gate_softcap, jf.up_softcap};
+        const SwiGlu glu{jf.swiglu_limit, jf.gate_softcap, jf.up_softcap, jf.gelu};
         for (int t = 0; t < j.nt; ++t)
             for (int r = r0; r < r1; ++r)
                 sb.ff[t][r] = swiglu(glu, gbuf[t][r], ubuf[t][r]);
@@ -681,14 +706,49 @@ int ExpertPool::set_active_workers(int k) {
     // Between batches only: with a shared pool a batch may be in flight on the OTHER card's driver, and the workers
     // park at its end - the gate is the wait for that, so the count changes with everyone parked.
     batch_gate_.acquire();
-    idle_stop();
-    wait_parked("before changing the active workers");
-    active_.store(k, std::memory_order_release);
+    set_active_locked(k);
     batch_gate_.release();
     return k;
 }
 
-void ExpertPool::idle_start(IdleFn fn, void* ctx) {
+void ExpertPool::set_active_locked(int k) {
+    idle_stop();
+    wait_parked("before changing the active workers");
+    active_.store(k, std::memory_order_release);
+    active_.notify_all();
+}
+
+int ExpertPool::tune_count(int run, int low, int high) {
+    const int b = run / kTuneRuns - 1;   // -1: the warm-up block
+    if (b < 0) return high;
+    if (b >= kTuneBlocks) return 0;
+    return ((b + 1) >> 1) & 1 ? high : low;   // low, high, high, low, low, ...
+}
+
+int ExpertPool::tune_pick(int low, int high, double low_time, double high_time) {
+    return low_time <= high_time * (1.0 + kTuneMargin) ? low : high;
+}
+
+void ExpertPool::tune_step(double ms, double bytes) {
+    const int k = tune_count(tune_run_, tune_low_, n_);
+    if (tune_run_ >= kTuneRuns) {
+        tune_ms_[k == n_] += ms;
+        tune_bytes_[k == n_] += bytes;
+    }
+    const int next = tune_count(++tune_run_, tune_low_, n_);
+    if (next == 0) {
+        const double t_low = tune_ms_[0] / tune_bytes_[0], t_high = tune_ms_[1] / tune_bytes_[1];
+        const int pick = tune_pick(tune_low_, n_, t_low, t_high);
+        basalt::log::info("basalt", "expert pool: %d active workers (measured %d: %.3f ms/GB, %d: %.3f ms/GB)", pick,
+                          tune_low_, t_low * 1e9, n_, t_high * 1e9);
+        tune_low_ = 0;
+        if (pick != k) set_active_locked(pick);
+    } else if (next != k) {
+        set_active_locked(next);
+    }
+}
+
+void ExpertPool::idle_start(IdleFn fn, void* ctx, int jobs) {
     if (n_ == 1 || fn == nullptr) return;
     // The gate, because `mode_` is plain and a worker reads it after claiming: a native batch's producer holds the
     // gate until its last job is done, so with the gate taken here the `mode_ = 7` write below can never race a
@@ -701,9 +761,8 @@ void ExpertPool::idle_start(IdleFn fn, void* ctx) {
     idle_ctx_ = ctx;
     idle_halt_.store(false, std::memory_order_relaxed);
     mode_ = 7;
-    const int act = active_.load(std::memory_order_relaxed);
-    njobs_ = act;
-    begin_batch(act);   // the host does not drain it
+    njobs_ = jobs > 0 ? jobs : active_.load(std::memory_order_relaxed);
+    begin_batch(njobs_);   // the host does not drain it
     idle_live_ = true;
     batch_gate_.release();
 }
@@ -864,14 +923,19 @@ void ExpertPool::finish_split_multi_native() {
         multi_bytes += (int64_t) pend_n_ * (int64_t) nfmt_->bytes;
         mode_ = 0;
         pend_tasks_ = 0;
+        if (tune_low_ > 0) tune_step(ms, (double) pend_n_ * (double) nfmt_->bytes);
     }
     if (batch_held_.exchange(false, std::memory_order_acq_rel)) batch_gate_.release();
 }
 
-void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
+void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, bool decode) {
     core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
     batch_gate_.acquire();   // one batch at a time, whoever drives the pool
+    const auto t0 = std::chrono::steady_clock::now();
     run_split_multi_native_locked(f, jobs, n);
+    if (decode && tune_low_ > 0 && n > 0)
+        tune_step(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+                  (double) n * (double) f.bytes);
     batch_gate_.release();
 }
 

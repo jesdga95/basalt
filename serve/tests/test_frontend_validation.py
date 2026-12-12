@@ -45,6 +45,40 @@ class EnumDecodingParity(unittest.TestCase):
         self.assertEqual(_text_kinds({"type": "string", "enum": []}), (True, False))
         self.assertEqual(_text_kinds({"enum": []}), (False, False))
 
+    def test_string_choice_unions_round_trip_in_tool_calls(self):
+        from serve.models.qwen4_encoding import Qwen4ChatEncoder
+
+        for union in ("anyOf", "oneOf"):
+            schema = {"description": "Status", union: [
+                {"type": "string", "enum": ["pending", "completed", "null"]},
+                {"const": "deleted"},
+            ]}
+            tool = {"name": "set_status", "parameters": {"type": "object", "properties": {"status": schema}}}
+            self.assertEqual(_text_kinds(schema), (True, False))
+            for value in ("completed", "deleted", "null"):
+                body = f"<function=set_status>\n<parameter=status>\n{value}\n</parameter>\n</function>"
+                call = parse_tool_call(body, tool)
+                self.assertEqual(call.arguments, {"status": value})
+                segments = Qwen4ChatEncoder()._tool_call_segments(
+                    {"type": "function", "function": {"name": call.name, "arguments": call.arguments}},
+                    trainable=False,
+                )
+                self.assertEqual("".join(segment.text for segment in segments), f"<tool_call>\n{body}\n</tool_call>")
+                p = OutputParser(thinking=False, tools=[tool], stream_tools=True)
+                events = [e for ch in f"<tool_call>\n{body}\n</tool_call>" for e in p.feed(ch)] + p.finish()
+                self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), call.arguments)
+
+        mixed = {"anyOf": [{"enum": ["pending"]}, {"type": "null"}]}
+        self.assertEqual(_text_kinds(mixed), (False, False))
+        self.assertIsNone(_decode_param("null", mixed))
+        for unsupported in (
+            {"oneOf": [{"const": "same"}, {"enum": ["same", "other"]}]},
+            {"anyOf": [{"const": "x", "pattern": "^y"}, {"const": "z"}]},
+            {"anyOf": [{"const": 2}, {"const": "z"}]},
+            {"anyOf": [{"const": "a<b"}, {"const": "z"}]},
+        ):
+            self.assertEqual(_text_kinds(unsupported), (False, False))
+
     def test_parse_and_stream_tool_calls_with_enums(self):
         tool = {"name": "cfg", "parameters": {"type": "object", "properties": {
             "flag": {"enum": ["true", "false"]},

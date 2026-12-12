@@ -18,7 +18,6 @@
 #include "basalt/program/community_row.hpp"
 #include "basalt/program/model_registry.hpp"
 #include "basalt/program/conv_cache.hpp"
-#include "basalt/program/probe_rates.hpp"
 #include "basalt/protocol.hpp"
 #include "basalt/spec/draft_policy.hpp"
 #include "basalt/vision/ffmpeg_api.hpp"
@@ -198,36 +197,6 @@ public:
     int64_t preempted_total_ = 0;
     bool slot_ready(int b) override { return (size_t) b >= pool_ready_.size() || pool_ready_[(size_t) b]; }
     basalt::model::ModelSession& slot_session(int b) override { return *sessions_[(size_t) b]; }
-    void probe_command(const std::string& line, std::string& e) override {
-        basalt::program::ProbeEnv env;
-        if (const basalt::model::Result r = session().probe_env(env); !r.ok()) { e = "PROBE: " + r.message; return; }
-        if (line.rfind("PROBE set ", 0) == 0) {   // PROBE set workers=K: a live value for the next requests
-            std::istringstream kvs(line.substr(10));
-            for (std::string kv; kvs >> kv;) {
-                const int v = kv.rfind("workers=", 0) == 0 ? std::atoi(kv.c_str() + 8) : -1;
-                if (v >= 1) env.pool->set_active_workers(v);
-                else if (const basalt::model::Result r = session().probe_command("PROBE set " + kv); !r.ok()) e = r.message;
-            }
-            if (e.empty()) std::printf("PROBE end workers=%d\n", env.pool->active_workers());
-        } else if (line == "PROBE rates") {
-            basalt::program::probe_rates(env, stdout, e);
-        } else if (const basalt::model::Result r = session().probe_command(line); !r.ok()) {
-            e = r.message;
-        } else if (line == "PROBE adapt" || line.rfind("PROBE adapt ", 0) == 0) {
-            // the experts sit as at READY again: a request after this reads its whole prompt, as after a load (the
-            // slots are idle: the command is refused while any decodes)
-            shed_park_pool();
-            ckd_finish();
-            live.clear();
-            live_imgs.clear();
-            live_ok = false;
-            checks.clear();
-            for (BSlot& sl : bs)
-                if (!sl.active) sl.cached = false;
-            (void) conversations->take_reuse(&session());
-            while (conversations->size() > 0) (void) conversations->take(0);
-        }
-    }
     // VRAM <mib>: the session leaves that much free from now on; VRAM alone: the start's reserve.  One reply line.
     bool vram_command(const std::string& cmd, std::string& e, bool, std::string* reply) override {
         char* end = nullptr;
@@ -534,6 +503,9 @@ public:
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
         return sessions_[0]->expert_map(total, homes, routed);
     }
+    bool weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
+        return sessions_[0]->weight_map(total, homes, routed);
+    }
     std::vector<CardFacts> card_facts() override {
         std::vector<CardFacts> out;
         for (const basalt::model::ModelSession::CardExperts& c : sessions_[0]->experts_by_card())
@@ -820,7 +792,11 @@ public:
         if (!to_disk && disk_wants && !capture_admit(need, floor) && disk.fits(estimate, disk_queue_cap()) &&
             disk.takes(estimate, disk_queue_cap()) && capture_admit(need, guard))
             to_disk = true;
-        if (!admit_parking(need, to_disk ? guard : floor, "parking", live.size(), estimate)) return true;
+        // The outgoing conversation arrives at a full RAM tier: shed the parked conversations that fit least before
+        // refusing it. Without this the physical-RAM gate closes on every new park while every old one keeps its
+        // space, and the request re-reads its whole prompt on the next turn (#1129, whose shed the shared park path
+        // dropped). The disk tier, where it can take the image, was already preferred above.
+        if (!admit_parking(need, to_disk ? guard : floor, "parking", live.size(), estimate, /*shed=*/!to_disk)) return true;
         basalt::core::SavedConversation image;
         if (!capture(image, live, live_imgs, checks, cvec_cached, err, nullptr, true)) {
             if (!state_refused) return false;

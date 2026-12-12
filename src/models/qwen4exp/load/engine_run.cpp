@@ -13,6 +13,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/system.hpp"
 #include "context.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "dense_i8.hpp"
@@ -31,6 +32,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::ModelSources srcs;
     basalt::core::ModelFile model_file;
     bool dense_pack = false;   // no routed experts: none of the expert tiers, cache, pool or peers exist
+    bool a3b_pack = false;     // Qwen4-35B-A3B's shape: its own default VRAM reserve
     {
         std::string merr;
         if (!model_file.open(o.model, merr) || !model_file.load_meta(merr) || !model_file.register_gguf_view(merr)) {
@@ -50,6 +52,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 return fatal_start_error(o.model + ": " + e.what());
             }
             dense_pack = gm.dense();
+            a3b_pack = shape_of(gm) == kA3bShape;
             if (dense_pack) {   // nothing of the expert machinery exists: its options mean nothing
                 o.expert_cache = 0;
                 o.no_pool = true;
@@ -74,13 +77,15 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // the DMTP drafter: the MTP proposes T1 and the pack's dmtp section drafts T2..T7 behind it; it takes precedence
         // over the plain block drafter's auto-pick (the taps are read on the card that runs the whole stack, so no split)
         const bool has_dmtp = !srcs.dmtp.empty();
-        const bool one_card = o.gpus.mode == basalt::program::GpuMode::One;
+        // CUDA0 runs the whole stack on one card and beside a peer (the peer holds expert copies only), so the block
+        // drafters' taps are read there in both; a layer split puts the stack on several cards
+        const bool whole_stack = o.gpus.mode == basalt::program::GpuMode::One || o.gpus.mode == basalt::program::GpuMode::Peer;
         const bool dmtp_on = has_dmtp && has_mtp && o.gpus.mode != basalt::program::GpuMode::Split &&
-                             (o.drafter == "dmtp" || (o.drafter.empty() && one_card));
-        // the pack's plain block drafter on one card (its taps are read on the card that runs the whole stack), the MTP with
-        // several cards or when --drafter mtp asks for it; --drafter dflash2 also takes the block drafter beside a peer
+                             (o.drafter == "dmtp" || (o.drafter.empty() && whole_stack));
+        // the pack's plain block drafter where one card runs the whole stack (one card, or beside a peer), the MTP with a
+        // layer split or when --drafter mtp asks for it
         const bool block = !dmtp_on && !srcs.dflash2.empty() && o.gpus.mode != basalt::program::GpuMode::Split &&
-                           (o.drafter == "dflash2" || (o.drafter.empty() && (one_card || !has_mtp)));
+                           (o.drafter == "dflash2" || (o.drafter.empty() && (whole_stack || !has_mtp)));
         if (o.drafter == "dflash2" && !block)
             return fatal_start_error(o.model + (srcs.dflash2.empty() ? " has no dflash2 section" : ": --drafter dflash2 runs without a layer split"));
         if (o.drafter == "dmtp") {
@@ -233,9 +238,12 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     }
     bool multi_gpu = split_mode && !split_same;
     constexpr int kPairMib0 = serve::kPipeReserveMib, kPairMibLater = 160;
-    {   // the unset value is the model's default spare
-        const basalt::program::VramReserve reserve = basalt::program::resolve_vram_reserve(o.vram_reserve_given, o.vram_reserve_mib,
-                                                                                         basalt::models::kQwen4expReserve.mib, vram_floor_mib());
+    {   // the unset value is the model's default spare: Qwen4-35B-A3B's own where a full card fails an allocation (a
+        // driver that pages device memory stalls well above the floor, so it keeps qwen4exp's)
+        const bool a3b_default = a3b_pack && !basalt::platform::gpu_memory_pages();
+        const basalt::program::VramReserve reserve = basalt::program::resolve_vram_reserve(
+            o.vram_reserve_given, o.vram_reserve_mib,
+            a3b_default ? basalt::models::kQwen4A3bReserve.mib : basalt::models::kQwen4expReserve.mib, vram_floor_mib());
         basalt::program::log_vram_reserve("basalt generate", reserve);
         o.vram_reserve_mib = reserve.mib;
     }
@@ -324,11 +332,14 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // anything is allocated: an unsupported type would otherwise fail from inside the first verify window or leave
         // the prompt path's fp16 buffer unwritten.
         const auto& lay = basalt::kernels::cpu::expert_layout();
+        auto is_exl3_fam = [](int t) {
+            return basalt::kernels::cpu::exl3_supported(t) || basalt::kernels::cpu::stq_pair_supported(t);
+        };
         for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size(); ++l) {
             const auto& f = lay.fmt[(size_t) l];
-            // the EXL3 types are covered by exl3_expert_supported only: the other models' checks must not accept them
-            // (native_fmt: gate, up and down are all EXL3 or none)
-            const bool exl3 = basalt::kernels::cpu::exl3_supported(f.gu_type);
+            // the EXL3 / STQ-PAIR1 types are covered by exl3_expert_supported only: the other models' checks must not
+            // accept them (native_fmt: gate, up and down are all EXL3/STQ or none)
+            const bool exl3 = is_exl3_fam(f.gu_type);
             if (!(exl3 ? basalt::kernels::exl3_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff)
                        : basalt::kernels::native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type))) {
                 char msg[224];
@@ -340,18 +351,44 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                               basalt::ggml_type_name((uint32_t) f.d_type), f.gu_type, f.up_type, f.d_type);
                 return fatal_start_error(msg);
             }
+            if (lay.has_per_expert(l)) {
+                // v8: per-expert mixed rates in qwen4exp require all experts on that layer to be STQ-PAIR1
+                // (covered by exl3_expert_grouped_v8_dev) or uniform plain types matching the layer line.
+                for (int64_t e = 0; e < lay.n_expert; ++e) {
+                    const int gt = lay.gu_type(l, e), dt = lay.d_type(l, e), ut = lay.up_type(l, e);
+                    if (exl3) {
+                        if (!basalt::kernels::cpu::stq_pair_supported(gt) || !basalt::kernels::cpu::stq_pair_supported(dt) ||
+                            ut != gt || !basalt::kernels::exl3_expert_supported(gt, dt, f.n_embd, f.n_ff)) {
+                            char msg[224];
+                            std::snprintf(msg, sizeof msg,
+                                          "layer %lld expert %lld: v8 per-expert EXL3/STQ layers require STQ-PAIR1 rates "
+                                          "(got %s/%s, up %s)",
+                                          (long long) l, (long long) e, basalt::ggml_type_name((uint32_t) gt),
+                                          basalt::ggml_type_name((uint32_t) dt), basalt::ggml_type_name((uint32_t) ut));
+                            return fatal_start_error(msg);
+                        }
+                    } else if (gt != f.gu_type || dt != f.d_type || ut != f.up_type ||
+                               lay.blob_size(l, e) != lay.blob_bytes(l)) {
+                        char msg[224];
+                        std::snprintf(msg, sizeof msg,
+                                      "layer %lld expert %lld: non-STQ v8 per-expert types or blob sizes must match the layer line",
+                                      (long long) l, (long long) e);
+                        return fatal_start_error(msg);
+                    }
+                }
+            }
             if ((o.peer_device >= 1 || split_mode) && exl3) {   // peer or split
                 char msg[224];
-                std::snprintf(msg, sizeof msg, "layer %lld's experts are %s/%s: EXL3 experts run on one GPU only "
+                std::snprintf(msg, sizeof msg, "layer %lld's experts are %s/%s: EXL3/STQ experts run on one GPU only "
                                                "(not with peer or split)",
                               (long long) l, basalt::ggml_type_name((uint32_t) f.gu_type),
                               basalt::ggml_type_name((uint32_t) f.d_type));
                 return fatal_start_error(msg);
             }
-            if ((o.peer_device >= 1 || split_mode) && f.gu_type == 46) {   // the tiles and the prompt products are CUDA0's
+            if (split_mode && f.gu_type == 46) {   // peer mode covers decode; layer split still requires one GPU
                 char msg[224];
-                std::snprintf(msg, sizeof msg, "layer %lld's experts are MXFP8: they run on one GPU only (not with peer or "
-                                               "split)", (long long) l);
+                std::snprintf(msg, sizeof msg, "layer %lld's experts are MXFP8: layer split runs on one GPU only "
+                                               "(use --gpu-mode peer instead of split)", (long long) l);
                 return fatal_start_error(msg);
             }
             // Q6_K experts run on the fast kernels only (decode-once grouped / device-planned tail, MMQ prefill, CPU

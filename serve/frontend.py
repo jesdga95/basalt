@@ -866,6 +866,7 @@ FUNC_START = "<function="
 _QUOTED_OPEN = re.compile(r"<function=[^<>\s]+>\s*(?:<parameter=|</function>)")
 _DQUOTE = re.compile(r'(?<!\\)(?:\\\\)*"')        # a double quote behind an even run of backslashes
 _QUOTE_OPENERS = (" ", "\t", "(", "[", "{", ":")      # a quote right after one of these opens a quotation
+_APOSTROPHE = re.compile(r"(?<=\w)'(?=\w)")           # the apostrophe INSIDE a word ("it's", "don't")
 
 
 def _tail(text: str, tag: str) -> str:
@@ -1034,9 +1035,34 @@ def forced_call(tool_choice, tools: list[dict] | None, opening=None) -> tuple[li
     return tools, CALL_START + (f"\n<function={name}>\n" if name else "\n")
 
 
+def _is_string_choice_union(schema: dict) -> bool:
+    """Match schema.cpp's finite string choices that can be written as raw tool text."""
+    forms = schema.keys() & {"oneOf", "anyOf"}
+    if len(forms) != 1 or schema.keys() - {"oneOf", "anyOf", "title", "description"}:
+        return False
+    form = next(iter(forms))
+    branches = schema[form]
+    if not isinstance(branches, list) or not branches:
+        return False
+    seen = set()
+    for branch in branches:
+        if (not isinstance(branch, dict) or branch.keys() - {"type", "enum", "const", "title", "description"}
+                or branch.get("type", "string") != "string" or ("enum" in branch) == ("const" in branch)):
+            return False
+        values = branch["enum"] if "enum" in branch else [branch["const"]]
+        if not isinstance(values, list) or not values:
+            return False
+        for value in values:
+            if (not isinstance(value, str) or not value or any(ord(c) < 32 or c in "\x7f<" for c in value)
+                    or (form == "oneOf" and value in seen)):
+                return False
+            seen.add(value)
+    return True
+
+
 def _text_kinds(schema) -> tuple[bool, bool]:
     """(text, null) for a parameter schema: whether the grammar lets the model write it as raw text (an all-string
-    enum, type "string", a type list naming "string", or an anyOf/oneOf/one-branch allOf of plain strings and null),
+    enum, finite string choices, type "string", a type list naming "string", or a union of plain strings and null),
     and whether null is one of its types."""
     if not isinstance(schema, dict):
         return False, False
@@ -1050,6 +1076,8 @@ def _text_kinds(schema) -> tuple[bool, bool]:
         return "string" in t, "null" in t
     if t is not None or any(k in schema for k in ("enum", "const", "properties", "items")):
         return False, False
+    if _is_string_choice_union(schema):
+        return True, False
     union = [schema[k] for k in ("anyOf", "oneOf", "allOf") if isinstance(schema.get(k), list)]
     if len(union) != 1 or not union[0] or ("allOf" in schema and len(union[0]) != 1):
         return False, False
@@ -1447,7 +1475,8 @@ def ends_in_a_quote(parser) -> bool:
     `!` or `?`, or a double quote after other text or alone on its line that pairs the answer's unescaped double
     quotes. After a space, a tab, `(`, `[`, `{`, `:`, `=` or `,` the line's own count decides, whatever came before.
     From the parser's `line` and `dquotes` (a parser without a `line` never ends in a quote). A turn-end marker coming
-    inside the quote is the text the model writes about, not the end of its turn."""
+    inside the quote is the text the model writes about, not the end of its turn. An apostrophe inside a word is no
+    quote at all: `It's called 'strata'` ends after the pair of quotes, not inside a third one."""
     line = getattr(parser, "line", "")
     if not line or line[-1] not in ('"', "'", "`"):
         return False
@@ -1460,7 +1489,11 @@ def ends_in_a_quote(parser) -> bool:
     if (quote == '"' and before not in (*_QUOTE_OPENERS, "=", ",")
             and (getattr(parser, "dquotes", 0) + len(_DQUOTE.findall(line))) % 2 == 0):
         return False                                          # it closes a quote an earlier line opened
-    return line.count(quote) % 2 == 1
+    # an apostrophe inside a word is no quote: "it's called 'strata'" holds ONE pair of quotes and an apostrophe, so
+    # the line does not end inside a quote, and a turn-end marker there ends the turn.  Single quotes after a word
+    # ("print(f'", "James'") still open one, as the line's own count says.
+    counted = _APOSTROPHE.sub("", line) if quote == "'" else line
+    return counted.count(quote) % 2 == 1
 
 
 class OutputParser(CodeTracker):
