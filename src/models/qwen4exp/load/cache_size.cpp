@@ -1,3 +1,4 @@
+#include "basalt/core/kv_reservoir.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -102,7 +103,10 @@ int cache_size(Context& context) {
     basalt::core::ExpertCache xcache;
     // the sessions' unbacked KV, what their cells beyond the floor would take: the KV's part of the cache's elastic tail
     uint64_t kv_unbacked = 0;
-    if (kv_floor > 0) {
+    // --kv-pool-tokens: the pool already holds the K/V (sessions() created it before this, so free VRAM excludes it);
+    // the cache lends nothing to the K/V and has no elastic tail
+    basalt::core::KvReservoir* const kv_fixed = basalt::core::KvReservoir::active(0);
+    if (kv_floor > 0 && kv_fixed == nullptr) {
         auto add = [&](const basalt::core::SessionState& s) {
             kv_unbacked += basalt::core::session_kv_bytes_for(s, s.max_cells) - basalt::core::session_kv_bytes_for(s, kv_floor);
         };
@@ -408,7 +412,7 @@ int cache_size(Context& context) {
     }
     // the elastic KV: what the sessions' unbacked cells would take is the cache's tail, lent back to them on demand,
     // with the reserve and the window graphs' headroom a grow keeps free (what loads after the cache may take them)
-    if (kv_floor > 0) {
+    if (kv_floor > 0 && kv_fixed == nullptr) {
         const bool windows = !bslot_ss.empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
         xcache.set_elastic_tail(basalt::program::kv_tail_bytes(
             (int64_t) kv_unbacked, (int64_t) o.vram_reserve_mib << 20, windows ? (int64_t) serve::kGraphHeadroom : 0,
@@ -507,6 +511,25 @@ int cache_size(Context& context) {
         basalt::log::info("basalt generate", "elastic KV: %lld cells backed per session, the other %.2f GiB of KV are "
                              "the expert cache's last %lld slots until a request needs them",
                      (long long) kv_floor, (double) kv_unbacked / 1073741824.0, (long long) kv_tail_slots);
+    // a fixed pool that leaves the cache short of every expert: the start goes on, the rest stream from RAM; said
+    // with the numbers and the pool that would keep them all on the card
+    if (kv_fixed != nullptr) {
+        const int64_t on_gpu = xcache.valid() ? xcache.bytes() : 0;
+        const int64_t short_b = (int64_t) expert_total_bytes - on_gpu;
+        if (short_b > 0) {
+            const double per_tok = (double) kv_fixed->total_bytes() / (double) std::max<int64_t>(1, o.kv_pool_tokens);
+            const int64_t fit = std::max<int64_t>(0, o.kv_pool_tokens - (int64_t) ((double) short_b / per_tok) - 1);
+            basalt::log::warn("basalt generate",
+                              "fixed KV pool of %lld tokens (%.2f GiB) leaves %.2f of %.2f GiB of experts on the GPU: "
+                              "%.2f GiB stream from RAM.  About --kv-pool-tokens %lld keeps every expert on the card.",
+                              (long long) o.kv_pool_tokens, (double) kv_fixed->total_bytes() / 1073741824.0,
+                              (double) on_gpu / 1073741824.0, (double) expert_total_bytes / 1073741824.0,
+                              (double) short_b / 1073741824.0, (long long) fit);
+        } else {
+            basalt::log::info("basalt generate", "fixed KV pool of %lld tokens (%.2f GiB): every expert on the GPU",
+                              (long long) o.kv_pool_tokens, (double) kv_fixed->total_bytes() / 1073741824.0);
+        }
+    }
     if (o.expert_cache > 0) {
         basalt::log::info("basalt generate", "expert cache %lld slots, %.2f GiB of VRAM; policy is",
                      (long long) xcache.slots(), xcache.gib());

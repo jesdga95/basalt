@@ -121,6 +121,8 @@ void usage() {
                  "  --vram-elastic       --serve (opt-in): the expert cache in segments (--vram-segment-mib,\n"
                  "                       default 512), so the command `VRAM <reserve_mib>` (the server's POST /v1/vram) can\n"
                  "                       give VRAM back to other programs between requests and take it back later\n"
+                 "  --kv-pool-tokens N   --serve, Qwen4 MoE: a fixed KV pool of N tokens shared by every slot, created at\n"
+                 "                       start and held (VRAM constant while serving); the expert cache gets the rest\n"
                  "  --max-running N      --serve: the most requests that run at once (default 1; vLLM's max_num_seqs;\n"
                  "                       1 is the same as leaving it out).\n"
                  "                       The slots come from the model's KV pool, made beside one conversation of the\n"

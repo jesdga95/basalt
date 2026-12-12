@@ -273,6 +273,8 @@ and `504` when it did not answer in time. `basalt serve --debug` turns the recor
 says where the dumps go, and `--trace-gap-ms` lets a long decode gap dump it on its own
 ([diagnostics](configuration/diagnostics.md)).
 
+A fixed pool sized once at start, like vLLM's: [`--kv-pool-tokens`](configuration/kv-pool.md).
+
 ## Memory floors
 
 Basalt refuses settings that would leave the machine without memory, and never shrinks what you asked for:

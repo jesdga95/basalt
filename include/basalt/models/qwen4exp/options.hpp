@@ -67,6 +67,10 @@ struct Options : CommonOptions {
     /// Opt-in: the expert cache in physical segments (CUDA virtual memory management), so the serve loop's
     /// `VRAM <reserve_mib>` command can give part of it back to other programs and take it again.  Off: one cudaMalloc.
     bool vram_elastic = false;
+    /// --kv-pool-tokens N: a fixed KV pool, vLLM style.  The K/V of N tokens (shared by every slot) is created once at
+    /// start and held; a slot's cells map from it and go back to it, so the process's VRAM does not move while serving.
+    /// The expert cache takes what is left and never lends to the K/V.  A slot that finds the pool full waits.  0: off.
+    int64_t kv_pool_tokens = 0;
     int64_t vram_segment_mib = 512;
     /// Batched prompt processing in chunks of this many tokens (0 = the token path).
     int64_t prefill_chunk = 0;

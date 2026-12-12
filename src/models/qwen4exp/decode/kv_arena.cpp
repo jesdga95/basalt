@@ -3,6 +3,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/core/kv_reservoir.hpp"
 
 #include <cuda_runtime.h>
 
@@ -21,6 +22,7 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
         err = "KvArena: empty layout";
         return false;
     }
+    if (cudaGetDevice(&dev_) != cudaSuccess) { (void) cudaGetLastError(); dev_ = 0; }
     flat_ = !vmm::supported() || (gran_ = vmm::granularity()) == 0;
     if (flat_) gran_ = 2ull << 20;   // the same rounding as a typical VMM granularity
     pages_ = pages;
@@ -61,7 +63,10 @@ void KvArena::close() {
             cudaFree(a.base);
             continue;
         }
-        for (const Extent& x : a.extents) vmm::unmap(a.base + x.off, x.bytes, x.handle);
+        for (const Extent& x : a.extents) {
+            if (!x.pooled.empty()) (void) unmap_pooled(a.base + x.off, x);
+            else vmm::unmap(a.base + x.off, x.bytes, x.handle);
+        }
         vmm::release_range(a.base, a.reserved);
     }
     arrays_.clear();
@@ -112,8 +117,21 @@ bool KvArena::map(int64_t cells, std::string& err) {
             const int64_t step = extent_cells_ > 0 ? std::max(extent_cells_, page_cells_) : 0;
             for (int64_t c = step; c > 0 && c < max_cells(); c += step)
                 if (need(a, c) > at) { end = std::min(end, need(a, c)); break; }
-            const unsigned long long h = flat_ ? 1ull : vmm::map(a.base + at, end - at);
-            if (h == 0) {
+            // a fixed KV pool (--kv-pool-tokens): the backing comes from the reservoir's preallocated handles, never
+            // from the driver, so the process's VRAM does not move; short of handles is the same "no room" as no VRAM
+            KvReservoir* const pool = flat_ ? nullptr : KvReservoir::active(dev_);
+            std::vector<unsigned long long> pooled;
+            if (pool != nullptr) {
+                if (!map_pooled(*pool, a.base + at, end - at, pooled)) {
+                    recount();
+                    err = std::string(kKvNoVram) + " (fixed KV pool full: " + std::to_string(pool->taken_bytes() >> 20) +
+                          " of " + std::to_string(pool->total_bytes() >> 20) + " MiB taken, " +
+                          std::to_string((end - at) >> 20) + " MiB wanted)";
+                    return false;
+                }
+            }
+            const unsigned long long h = flat_ ? 1ull : pool != nullptr ? 0ull : vmm::map(a.base + at, end - at);
+            if (pool == nullptr && h == 0) {
                 (void) cudaGetLastError();
                 recount();
                 size_t fb = 0, tb = 0;
@@ -122,7 +140,7 @@ bool KvArena::map(int64_t cells, std::string& err) {
                       std::to_string((end - at) >> 20) + " MiB wanted)";
                 return false;
             }
-            a.extents.push_back({at, end - at, h});
+            a.extents.push_back({at, end - at, h, std::move(pooled)});
             const uint64_t have = at < a.contents.size() ? std::min<uint64_t>(end - at, a.contents.size() - at) : 0;
             if (cudaMemset(a.base + at, 0, (size_t) (end - at)) != cudaSuccess ||
                 (have > 0 && basalt::core::device_copy(a.base + at, a.contents.data() + at, (size_t) have, cudaMemcpyHostToDevice) != cudaSuccess)) {
@@ -155,8 +173,10 @@ bool KvArena::unmap(int64_t cells, std::string& err) {
                 }
                 synced = true;
             }
-            const Extent x = a.extents.back();
-            if (!flat_ && !vmm::unmap(a.base + x.off, x.bytes, x.handle)) {
+            const Extent& x = a.extents.back();
+            const bool ok = flat_ || (!x.pooled.empty() ? unmap_pooled(a.base + x.off, x)
+                                                         : vmm::unmap(a.base + x.off, x.bytes, x.handle));
+            if (!ok) {
                 recount();
                 err = "the driver refused to release a KV pool mapping";
                 return false;
@@ -166,6 +186,36 @@ bool KvArena::unmap(int64_t cells, std::string& err) {
     }
     recount();
     return true;
+}
+
+bool KvArena::map_pooled(KvReservoir& r, uint8_t* va, uint64_t bytes, std::vector<unsigned long long>& handles) {
+    const uint64_t g = r.granule();
+    // the arena rounds every mapping to its own granularity, which is the device's (the reservoir's) one
+    if (g == 0 || g != gran_ || bytes % g != 0) return false;
+    const int64_t n = (int64_t) (bytes / g);
+    if (!r.take(n, handles)) return false;
+    for (int64_t i = 0; i < n; ++i) {
+        if (!vmm::map_handle(va + (uint64_t) i * g, g, handles[(size_t) i])) {
+            // undo the granules already mapped, then hand every taken handle back
+            for (int64_t j = 0; j < i; ++j) (void) vmm::unmap_only(va + (uint64_t) j * g, g);
+            r.give(handles);
+            handles.clear();
+            return false;
+        }
+    }
+    return true;
+}
+
+bool KvArena::unmap_pooled(uint8_t* va, const Extent& x) {
+    KvReservoir* const r = KvReservoir::active(dev_);
+    const uint64_t g = x.bytes / (uint64_t) x.pooled.size();
+    bool ok = true;
+    for (size_t i = 0; i < x.pooled.size(); ++i) ok = vmm::unmap_only(va + (uint64_t) i * g, g) && ok;
+    // the reservoir outlives every arena (the engine closes its sessions first); without it the handles are released
+    if (r != nullptr) r->give(x.pooled);
+    else
+        for (const unsigned long long h : x.pooled) vmm::release(h);
+    return ok;
 }
 
 uint64_t KvArena::unmap_bytes(int64_t cells) const {

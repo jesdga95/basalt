@@ -1,4 +1,5 @@
 // src/models/qwen4exp/serve/kv.cpp - kv operations.
+#include "basalt/core/kv_reservoir.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -143,7 +144,10 @@ basalt::program::KvCeiling Engine::kv_ceiling_side(const KvSide& sd, int64_t cap
     // signed, as kv_fit reads it: VRAM short of the reserve and the headroom comes back out of the cache's tail before
     // the tail pays for any cell
     int64_t spare = read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom());
-    if (sd.cache->segmented()) {
+    // --kv-pool-tokens: the room is the pool's free handles, nothing else (constant while nothing is mapped)
+    basalt::core::KvReservoir* const pool = sd.idx == 0 ? basalt::core::KvReservoir::active(0) : nullptr;
+    if (pool != nullptr) spare = pool->free_bytes();
+    else if (sd.cache->segmented()) {
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
         spare += gran * basalt::program::kv_cache_spare_granules(
                             sd.cache->mapped_bytes(), gran, std::min<int64_t>(cache_floor_slots_side(sd), sd.cache->full_slots()),
@@ -332,6 +336,8 @@ bool Engine::pipe_give_back(std::string& e) {
 bool Engine::cache_regrow(std::string& e) { return cache_regrow_side(kv_side(0), e); }
 
 bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
+    // a fixed KV pool never took from the cache: nothing to grow back
+    if (basalt::core::KvReservoir::active(0) != nullptr) return true;
     basalt::core::ExpertCache& xc = *sd.cache;
     if (!xc.segmented() || xc.mapped_bytes() >= xc.full_bytes()) return true;
     std::optional<basalt::core::OnDevice> dev_on;   // the side's own card (side 0 is CUDA0, sd.dev < 0)
@@ -533,6 +539,39 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
     if (add <= 0) return true;
     std::optional<basalt::core::OnDevice> dev_on;   // the side's own card (side 0 is CUDA0, sd.dev < 0)
     if (sd.dev >= 0) dev_on.emplace(sd.dev);
+    // FIXED KV POOL (--kv-pool-tokens): a grow takes the pool's handles and nothing else - no free-VRAM read, no
+    // expert-cache shrink, no expert moves.  Short of the cells asked, the most on the 256-cell grid down to
+    // `min_cells`; short of those, kv_short: the request waits (or parks) for cells another slot gives back.
+    //
+    //   kv_fit ──► room = pool.free_bytes() ──► fits? ──► session_kv_map (KvArena takes handles) ──► ok
+    //                                             └ no ──► kv_short ─► wait / park
+    if (basalt::core::KvReservoir* const pool = sd.idx == 0 ? basalt::core::KvReservoir::active(0) : nullptr) {
+        const int64_t room = pool->free_bytes();
+        if (add > room && min_cells > 0 && min_cells < cells &&
+            (int64_t) basalt::core::session_kv_grow_bytes(s, min_cells) <= room) {
+            int64_t best = min_cells;
+            for (int64_t lo = min_cells / 256 + 1, hi = (cells - 1) / 256; lo <= hi;) {
+                const int64_t mid = lo + (hi - lo) / 2;
+                if ((int64_t) basalt::core::session_kv_grow_bytes(s, mid * 256) <= room) { best = mid * 256; lo = mid + 1; }
+                else hi = mid - 1;
+            }
+            cells = best;
+            add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
+        }
+        if (add > room) {
+            kv_short = true;
+            e = "fixed KV pool: +" + std::to_string(add >> 20) + " MiB of KV would pass the pool (" +
+                std::to_string(room >> 20) + " of " + std::to_string(pool->total_bytes() >> 20) + " MiB free)";
+            return false;
+        }
+        if (!basalt::core::session_kv_map(s, cells, e)) {
+            kv_short = e.rfind(basalt::core::kKvNoVram, 0) == 0;
+            e = "fixed KV pool: " + e;
+            return false;
+        }
+        kv_mapped_at = std::chrono::steady_clock::now();
+        return true;
+    }
     const auto t0 = Clock::now();
     const int64_t had = basalt::core::session_kv_cells(s);
     const int64_t before = xc.slots();

@@ -13,6 +13,8 @@
 
 namespace basalt::core {
 
+class KvReservoir;   // kv_reservoir.hpp: the fixed KV pool a map takes its memory from, when one is active
+
 /// What a failed map says first when the driver has no VRAM left (the engine then treats the request as short of room, not as an error).
 inline constexpr const char* kKvNoVram = "the driver has no VRAM for the KV pools";
 
@@ -66,8 +68,18 @@ public:
     /// The bytes `unmap(cells)` would release: whole mappings only, the same cut as `unmap`. 0: it changes nothing.
     uint64_t unmap_bytes(int64_t cells) const;
 
+    /// The device the ranges were reserved on (where a fixed KV pool, KvReservoir::active, is looked up).
+    int device() const { return dev_; }
+
 private:
-    struct Extent { uint64_t off, bytes; unsigned long long handle; };
+    // A mapping: either one physical allocation of its own (`handle`, from the driver: the elastic KV) or, with a
+    // fixed KV pool, one granule-sized handle per granule taken from the device's KvReservoir (`pooled`, handle 0),
+    // mapped back to back and given back to the reservoir instead of released.
+    struct Extent { uint64_t off, bytes; unsigned long long handle; std::vector<unsigned long long> pooled; };
+    // backs [va, va + bytes) from `r`: false with nothing mapped or taken when it is short or a map fails
+    bool map_pooled(KvReservoir& r, uint8_t* va, uint64_t bytes, std::vector<unsigned long long>& handles);
+    // unmaps a pooled extent granule by granule and gives its handles back to the reservoir it came from
+    bool unmap_pooled(uint8_t* va, const Extent& x);
     struct Array {
         uint8_t* base = nullptr;
         uint64_t page_bytes = 0;
@@ -88,6 +100,7 @@ private:
     int64_t margin_ = 0;
     uint64_t gran_ = 0;
     bool flat_ = false;   // no virtual memory management: every range is one cudaMalloc, backed from the start
+    int dev_ = 0;         // the device `open` ran on
 };
 
 }  // namespace basalt::core
