@@ -157,14 +157,16 @@ public:
     /// at the end of a phase, until the claim traffic and the short streams cost more than the tail they remove.
     static constexpr int kTasksPerThread = 12;
     static constexpr int kTasksPerThreadAvx2 = 8;   // the native multi-token path on AVX2
-    /// Work for the parked workers between batches (not the host thread): `fn(ctx, worker, workers, stop)` runs once
-    /// per worker index and must return soon after `stop` reads true.  Returns at once unless a driver holds the
-    /// batch gate (a batch in flight), which it waits for: the idle work must never overlap a batch, and the gate
-    /// is what keeps the `mode_` switch to idle from racing a batch's in-flight claims.  The next batch, `idle_stop`
+    /// Work for the parked workers between batches (not the host thread): `fn(ctx, job, workers, stop)` runs once per
+    /// job index, `jobs` of them (0: one per active worker), with `workers` the active count, and must return soon after
+    /// `stop` reads true.  A worker runs its jobs one after another, and a worker can miss the batch, so a job must not
+    /// wait for a job after it in index order.  Returns at once unless a driver holds the batch gate (a batch in
+    /// flight), which it waits for: the idle work must never overlap a batch, and the gate is what keeps the `mode_`
+    /// switch to idle from racing a batch's in-flight claims.  The next batch, `idle_stop`
     /// or the destructor raises `stop`, ends the claims and waits for every claimed job to return, so the work never
     /// overlaps a batch; it must not write anything a batch reads.
     using IdleFn = void (*)(void* ctx, int worker, int workers, const std::atomic<bool>& stop);
-    void idle_start(IdleFn fn, void* ctx);
+    void idle_start(IdleFn fn, void* ctx, int jobs = 0);
     void idle_stop();
     /// The native batches' time shared out by bytes, accumulated ms: gate/up rows, the intermediate quantization, down rows.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
