@@ -5,6 +5,7 @@
 #pragma once
 
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/platform/mapped_file.hpp"
@@ -98,6 +99,9 @@ public:
     SharedTier& shared_tier(int card = 0) const { return shared_tier_[(size_t) card]; }
 
     const model::LoadRequest& flags() const { return flags_; }
+    /// The pages of card `card`'s --kv-pool floor (core::KvReservoir): the elastic DSA caches' growth takes from it. Held by the
+    /// session, past the pool's usual role (ernie55 has no pool: its sessions' caches size by the tier's room).
+    core::SharedKvPool& kv_hold(int card) const { return kv_hold_[(size_t) card]; }
     int sessions() const { return std::max(flags_.sessions, 1); }
     const std::string& path() const { return path_; }
     int fd() const { return fd_; }
@@ -117,6 +121,7 @@ private:
     std::map<std::string, DevTensor> dev_;
     core::LoadPlan* planning_ = nullptr;
     mutable std::array<SharedTier, 2> shared_tier_;
+    mutable std::array<core::SharedKvPool, 2> kv_hold_;
     mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;   // gpu-mode split: one CPU pool both cards' tiers join
     std::unique_ptr<ErnieDsparkDrafter> dspark_;
     model::GpuCards gpus_;

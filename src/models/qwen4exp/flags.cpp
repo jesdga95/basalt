@@ -163,6 +163,10 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
 }
 
 std::optional<int> finish_flags(Options& o) {
+    if (o.kv_floor != 0) {
+        basalt::log::error("basalt qwen4exp", "--kv-pool full|N|off: not yet supported on Qwen4 (only --kv-pool on)");
+        return 2;
+    }
     if (o.diag_gpu_check) {
         basalt::log::error("basalt generate", "--diag-gpu-check does not run in Qwen3.8-Flash-Next's serving engine; tools/gpu_identity.py compares its greedy tokens");
         return 2;
