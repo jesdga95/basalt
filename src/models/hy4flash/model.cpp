@@ -161,6 +161,7 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.route_prior = flags_.route.prior;
     s.vram_reserve_mib = vram_reserve().mib;
     s.kv_floor_bytes = kv_pool_[(size_t) card].reservoir.floor_bytes();   // held before the tier opens (plan)
+    s.kv_floor_one_conv = kv_pool_[(size_t) card].floor_one_conv;
     s.peer_reserve_mib = flags_.peer_reserve_mib;
     s.expert_cache = flags_.expert_cache;
     s.resident_budget = flags_.resident_budget;

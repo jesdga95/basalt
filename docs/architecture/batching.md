@@ -126,10 +126,11 @@ floor, and gives pages back to the floor until it is whole and to the driver abo
 (`core::hold_kv_floor`) before the expert tier takes what the card has left, and refuses a floor that does not fit with the largest
 N that does. That N leaves the card what the start still places once the floor is held (`ModelSession::kv_floor_after`: the expert
 tier's least placement, `ExpertTier::least_free`, and the staging made before it) and the slots' own buffers; on a split it is the N
-both cards hold, and a floor is never cut to fewer slots than `--max-running`. The tier counts a held floor free up to the room it
-leaves beside its slots for prompt workspaces and caches (`ExpertTierSpec::kv_floor_bytes`), where those pages would map without a
-floor, so a floor that fits there leaves homes, copies and extension slots as without one; a larger one sizes the tier from the rest
-less, and the start log says which. Without a floor the reservoir holds nothing and every page is mapped and released as before. The cells and bits are
+both cards hold, and a floor is never cut to fewer slots than `--max-running`. The tier counts a held floor free up to one conversation of the
+whole context and the room it leaves beside its slots for prompt workspaces and caches (`ExpertTierSpec::kv_floor_bytes`,
+`kv_floor_one_conv`), where a conversation's pages map without a floor, so a floor that fits there leaves homes, copies and extension
+slots as without one; a larger one sizes the tier from the rest less and keeps the prompt workspaces' room, and the start log says
+which. Without a floor the reservoir holds nothing and every page is mapped and released as before. The cells and bits are
 those of the elastic pool, whatever the floor.
 
 ### Adding batching to a model

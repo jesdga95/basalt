@@ -71,11 +71,12 @@ struct ExpertTierSpec {
     int diag_tier_ram = -1, diag_tier_vram = -1;   ///< fixed experts per layer (-1: sized from free memory)
     bool diag_tier_frozen = false;
     int vram_reserve_mib = 0, peer_reserve_mib = 600;
-    /// The bytes of a KV floor (--kv-pool full|N) held on the main card before the tier is sized. Its pages hold caches that
-    /// would otherwise map into the room the tier leaves beside its slots for prompt workspaces and caches, so the tier
-    /// counts them free up to that room (never the kernel modules' room or the VRAM reserve): a floor that fits there leaves
-    /// the placement as without one, a larger one shrinks the tier by the rest.
-    uint64_t kv_floor_bytes = 0;
+    /// The bytes of a KV floor (--kv-pool full|N) held on the main card before the tier is sized, and of one conversation of
+    /// the whole context there. Without a floor a conversation's caches map into the room the tier leaves beside its slots for
+    /// prompt workspaces and caches, so the tier counts the floor free up to one conversation and that room (never the kernel
+    /// modules' room or the VRAM reserve): a floor that fits leaves the placement as without one, a larger one shrinks the
+    /// tier by the rest and keeps the prompt workspaces' room.
+    uint64_t kv_floor_bytes = 0, kv_floor_one_conv = 0;
     /// Optional extra peer VRAM held free beside `peer_reserve_mib` for model-specific peer prefill buffers (capped at
     /// 10% of each peer card's free VRAM so small cards never lose their decode tier). 0: none.
     uint64_t peer_prefill_reserve_bytes = 0;

@@ -29,6 +29,8 @@ struct SharedKvPool {
     /// The floor asked on this card (--kv-pool full|N; 0: none) and the room the start leaves it (hold_kv_floor).
     int64_t floor_asked = 0;
     KvFloorCard floor_card;
+    /// The pages of one conversation of the whole context on this card, set when a floor is held (ExpertTierSpec::kv_floor_one_conv).
+    uint64_t floor_one_conv = 0;
     /// Holds `bytes` of the current device as the floor (--kv-pool full|N), before any session backs a position. False
     /// with `err` when the driver has no virtual memory management or the card cannot give them.
     bool hold_floor(uint64_t bytes, std::string& err);

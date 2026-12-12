@@ -56,6 +56,7 @@ bool hold_kv_floor(SharedKvPool& shared, int64_t floor, const KvFloorPlan& plan,
         shared.floor_card.plan.conv = nullptr;
         return false;
     }
+    shared.floor_one_conv = plan.conv ? plan.conv(plan.context) : 0;
     if (!defer) shared.floor_card.plan.conv = nullptr;   // the plan reads the start's state: check_kv_floors alone uses it
     std::string why;
     if (!shared.hold_floor(floor_bytes, why)) {
