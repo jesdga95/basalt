@@ -294,7 +294,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, NH);
     }
     // the o-projection: from the plane the attention filled (rows_i8), else from its FP16 rows
-    if (!dense_proj(m.gemm, g.native_dense, v, rows_i8 ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, m.bo}}, err,
+    if (!(rows_i8 && defer_output(wo)) &&
+        !dense_proj(m.gemm, g.native_dense, v, rows_i8 ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, m.bo}}, err,
                     i8::Epilogue::StoreBF16))
         return false;
     ++qsa_index;

@@ -152,7 +152,7 @@ struct Want {
 // 128, the last token, random ones. Every segment boundary and every row tile is in each row. The route the product
 // took is printed and held to `want`.
 int cpu_parity(const char* name, int64_t T, int64_t K, const std::vector<int64_t>& rows, int64_t pad, int64_t base,
-               void* ws, size_t ws_bytes, const Want& want, std::mt19937& rng) {
+               void* ws, size_t ws_bytes, const Want& want, std::mt19937& rng, int64_t slice = 0) {
     std::vector<int64_t> toks;
     for (const int64_t t : {(int64_t) 0, (int64_t) 1, (int64_t) 31, (int64_t) 32, (int64_t) 127, (int64_t) 128, T / 2, T / 2 + 1})
         if (t < T) toks.push_back(t);
@@ -214,8 +214,22 @@ int cpu_parity(const char* name, int64_t T, int64_t K, const std::vector<int64_t
         const int want_wide = bf ? want.wide_bf16 : want.wide_fp32;
         const bool route_ok = (want.route == nullptr || route_name(rt) == want.route) && (want_wide < 0 || rt.wide == want_wide);
         i8::gemm_segmented(sg.data(), (int) sg.size(), K, act, T, epi, nullptr, ws, ws_bytes);
-        CK(cudaDeviceSynchronize());
         int64_t differ = 0;
+        if (slice > 0) {
+            // Compare every byte to the single product, then check the sliced output against the CPU below.
+            std::vector<uint8_t> full((size_t) T * ld * esz), sliced(full.size());
+            CK(cudaMemcpy(full.data(), out, full.size(), cudaMemcpyDeviceToHost));
+            CK(cudaMemset(out, 0xff, full.size()));
+            for (int64_t t = 0; t < T; t += slice) {
+                auto part = sg;
+                for (auto& s : part) s.dst = static_cast<char*>(s.dst) + t * ld * esz;
+                i8::gemm_segmented(part.data(), (int) part.size(), K, static_cast<int8_t*>(act) + t * K,
+                                   std::min(slice, T - t), epi, nullptr, ws, ws_bytes, i8::plane_scales(act, T, K) + t);
+            }
+            CK(cudaMemcpy(sliced.data(), out, sliced.size(), cudaMemcpyDeviceToHost));
+            differ += full != sliced;
+        }
+        CK(cudaDeviceSynchronize());
         std::vector<uint8_t> row((size_t) ld * esz);
         for (size_t ti = 0; ti < toks.size(); ++ti) {
             CK(cudaMemcpy(row.data(), out + toks[ti] * ld * (int64_t) esz, row.size(), cudaMemcpyDeviceToHost));
@@ -268,6 +282,12 @@ int64_t find_route(const char* name, int64_t lo, int64_t hi, int64_t step, int64
 int cpu_parity_all() {
     std::mt19937 rng(23);
     int bad = 0;
+    // Full tiles, uneven cuts and a final GEMV, all reading scales from the full plane.
+    bad += cpu_parity("sliced output", 8192, 2048, {2048}, 0, 0, nullptr, 0, {}, rng, 2048);
+    bad += cpu_parity("sliced tail", 6148, 2048, {2048}, 0, 0, nullptr, 0, {}, rng, 1535);
+    // the output projections the TP prompt path slices (GDN ssm_out, QSA attn_output), at the chunk's slice widths
+    bad += cpu_parity("sliced output projection", 8192, 4096, {2048}, 0, 0, nullptr, 0, {}, rng, 2048);
+    bad += cpu_parity("sliced output projection, 6144", 6144, 4096, {2048}, 0, 0, nullptr, 0, {}, rng, 1536);
     for (const Shape& sh : read_shapes()) bad += cpu_parity(sh.name, kT, sh.K, sh.rows, 0, 0, nullptr, 0, {}, rng);
     void* ws = nullptr;
     const size_t ws_bytes = 64ull << 20;

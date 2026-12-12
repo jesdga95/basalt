@@ -34,6 +34,21 @@ static bool qsa_reads_fp16_only(const core::LayerView& v) {
     return true;
 }
 
+static bool tp_sliced_enabled() {
+    static const bool on = basalt::core::exp_flag("tp_ar_sliced", 1.0) != 0.0;
+    return on;
+}
+
+// The norm or attention epilogue already wrote the int8 plane. Finish every output
+// slice before the next hc read reuses those bytes, so the whole chunk must fit.
+bool Prefill::Run::Chunk::defer_output(const core::WeightRef* wo) {
+    if (!m.tp_sync || !tp_sliced_enabled() || !wo->i8 || wo->ne1 != N || wo->ne0 != ZV ||
+        !basalt::kernels::tp_sliced_fits(*m.tp_sync, (int) T, (int) N) ||
+        basalt::kernels::tp_sliced_count((int) T) < 2) return false;
+    sliced_out = wo;
+    return true;
+}
+
 bool Prefill::Run::Chunk::layer(int64_t l) {
     core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
     if (owner.on_layer && LB == 0 && owner.next_ == nullptr) owner.on_layer(l, g.n_layers, T, p0);
@@ -151,8 +166,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         const int64_t nl = half == 0 ? l : l + 1;
         const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
                           !(half == 1 && basalt::kernels::cvec().covers(l));
-        static const bool tp_sliced_on = basalt::core::exp_flag("tp_ar_sliced", 1.0) != 0.0;
-        if (m.tp_sync != nullptr && !tp_sliced_on) {
+        if (m.tp_sync != nullptr && !tp_sliced_enabled()) {
             basalt::kernels::tp_allreduce_bf16(m.bo, m.bo, (int) (T * N), *m.tp_sync, m.cs);
         } else if (m.tp_sync != nullptr) {
             // TP=2: each card holds its half of this half's output.  The sum arrives in row slices, and the write (with
@@ -196,16 +210,22 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             const int64_t cap = (int64_t) basalt::kernels::TpSync::kSlots * ts.max_bf16_elems / N;   // rows per pass
             for (int64_t a = 0; a < T; a += cap) {
                 const int rows = (int) std::min<int64_t>(cap, T - a);
-                // a MoE half's rows are summed from its experts' outputs here, slice by slice (moe_combine16 is row by row)
+                // Each output slice can start its peer copy as the next slice is computed.
                 const HcCombine cb = m.comb;
                 const auto produce = [&](int r0, int nr) {
                     const int64_t r = a + r0;
+                    if (sliced_out) {
+                        const i8::Segment seg{sliced_out->i8, N, m.bo + r * N, N, (const float*) sliced_out->i8_scales};
+                        i8::gemm_segmented(&seg, 1, ZV, plane + r * ZV, nr, i8::Epilogue::StoreBF16, m.cs,
+                                           nullptr, 0, i8::plane_scales(plane, T, ZV) + r);
+                        return;
+                    }
                     moe_combine16(cb.Dm, cb.slot + r * cb.k, cb.w + r * cb.k, cb.shared + r * N, cb.sg + r, m.bo + r * N,
                                   nr, cb.k, m.cs);
                 };
                 const basalt::kernels::TpSliced p = basalt::kernels::tp_sliced_begin(
                     m.bo + a * N, rows, (int) N, ts, m.cs,
-                    cb.Dm != nullptr ? std::function<void(int, int)>(produce) : std::function<void(int, int)>());
+                    (sliced_out || cb.Dm) ? std::function<void(int, int)>(produce) : std::function<void(int, int)>());
                 for (int s = 0; s < p.slices; ++s) {
                     int r0 = 0, nr = 0;
                     basalt::kernels::tp_sliced_rows(p, s, r0, nr);
@@ -243,6 +263,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                 }
                 basalt::kernels::tp_sliced_end(p, ts, m.cs);
             }
+            sliced_out = nullptr;
             normed = fuse;
             mixed_ready = tail;
             m.comb = HcCombine{};
