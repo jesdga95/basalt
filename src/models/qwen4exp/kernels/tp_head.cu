@@ -209,6 +209,7 @@ tp_head_push_kernel(const float* __restrict__ local_y, float* __restrict__ peer_
 // Rank 0 distributed LM head finish/merge: grid = (TpSync::kHeadSub, T), block = 256.
 __global__ void __launch_bounds__(256)
 tp_head_finish_kernel(float* __restrict__ head_logits, int32_t* __restrict__ m_out,
+                      const float* __restrict__ r1_rows,
                       const uint64_t* __restrict__ my_topk_base, uint64_t* __restrict__ head_r0_arg,
                       uint32_t* __restrict__ head_row_arr, const int32_t* __restrict__ keep_d,
                       int r0, int n_vocab,
@@ -326,9 +327,14 @@ tp_head_finish_kernel(float* __restrict__ head_logits, int32_t* __restrict__ m_o
         __syncthreads();
         const int v1_lo = (int) (((int64_t) sub * r1_vec) / TpSync::kHeadSub);
         const int v1_hi = (int) (((int64_t) (sub + 1) * r1_vec) / TpSync::kHeadSub);
-        const float4* src1 = reinterpret_cast<const float4*>(row + r0);
+        // over P2P rank 1's slice is already in this row; over host memory it is in mapped rows [T][r1], copied
+        // into this row as it is scanned
+        float4* dst1 = reinterpret_cast<float4*>(row + r0);
+        const float4* src1 = r1_rows != nullptr ? reinterpret_cast<const float4*>(r1_rows + (size_t) t * (size_t) (n_vocab - r0))
+                                                : dst1;
         for (int i = v1_lo + tid; i < v1_hi; i += 256) {
             const float4 v = ld_cg_v4_f32(src1 + i);
+            if (r1_rows != nullptr) dst1[i] = v;
             const int base = r0 + (i << 2);
             const uint64_t k0 = tp_head_order_key(v.x, base);     if (k0 > best) best = k0;
             const uint64_t k1 = tp_head_order_key(v.y, base + 1); if (k1 > best) best = k1;
@@ -502,12 +508,12 @@ void tp_head_push(const float* local_y, float* peer_logits_dst, const int32_t* k
         sync.head_epoch, sync.peer_head_sig, sync.head_arrive);
 }
 
-void tp_head_finish(float* head_logits, int32_t* m_out, const int32_t* keep_d,
+void tp_head_finish(float* head_logits, int32_t* m_out, const float* r1_rows, const int32_t* keep_d,
                     int T, int r0, int n_vocab, const TpSync& sync, void* stream) {
     if (T <= 0 || n_vocab <= 0) return;
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     tp_head_finish_kernel<<<dim3(TpSync::kHeadSub, (unsigned) T), 256, 0, cs>>>(
-        head_logits, m_out, sync.my_head_topk, sync.head_r0_arg, sync.head_row_arr, keep_d,
+        head_logits, m_out, r1_rows, sync.my_head_topk, sync.head_r0_arg, sync.head_row_arr, keep_d,
         r0, n_vocab,
         sync.head_epoch, sync.head_sig, sync.head_arrive, sync.d_abort, sync.d_timeout);
 }

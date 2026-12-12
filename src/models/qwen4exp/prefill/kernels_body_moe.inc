@@ -80,7 +80,8 @@ __global__ void swiglu_il_kernel(const float* __restrict__ gu, uint16_t* __restr
 // (prefill/i8_rows.cuh), as i8::quantize of those FP16 rows would write it
 __global__ void __launch_bounds__(128) swiglu_pair_i8_kernel(const uint16_t* __restrict__ g, const uint16_t* __restrict__ u,
                                                              int8_t* __restrict__ codes, float* __restrict__ scales,
-                                                             int64_t width) {
+                                                             int64_t width, float* __restrict__ amax_out = nullptr,
+                                                             const float* __restrict__ amax_in = nullptr) {
     __shared__ float red[4];
     const int64_t r = blockIdx.x;
     const uint16_t* gr = g + r * width;
@@ -99,6 +100,11 @@ __global__ void __launch_bounds__(128) swiglu_pair_i8_kernel(const uint16_t* __r
         amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))));
     }
     amax = i8::block_amax<128>(amax, red);
+    if (amax_out != nullptr) {   // TP: this rank's half-row amax only
+        if (threadIdx.x == 0) amax_out[r] = amax;
+        return;
+    }
+    if (amax_in != nullptr) amax = fmaxf(amax_in[r], amax_in[gridDim.x + r]);   // the full row's (both ranks)
     const float inv = i8::row_inv(amax);
     for (int64_t c = threadIdx.x * 4; c < width; c += 128 * 4) {
         float v[4];
@@ -160,6 +166,49 @@ __global__ void moe_combine16_kernel(const uint16_t* __restrict__ Dm, const int3
         if (sl >= 0) s = fmaf(w[t * KT + k], __uint_as_float((uint32_t) Dm[(int64_t) sl * N + d] << 16), s);
     }
     bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
+}
+
+// TP: the int8 rows of FP16 values (the o-projection's plane, the attention epilogue's bits) with the full row's amax
+__global__ void __launch_bounds__(256) tp_quant_rows_f16_kernel(const uint16_t* __restrict__ x16, int64_t width,
+                                                                int8_t* __restrict__ codes, float* __restrict__ scales,
+                                                                float* __restrict__ amax_out,
+                                                                const float* __restrict__ amax_in) {
+    __shared__ float red[8];
+    const int64_t r = blockIdx.x;
+    const uint16_t* row = x16 + r * width;
+    float m = 0.0f;
+    for (int64_t c = threadIdx.x; c < width; c += 256) m = fmaxf(m, fabsf(__half2float(__ushort_as_half(row[c]))));
+    float amax = i8::block_amax<256>(m, red);
+    if (amax_out != nullptr) {
+        if (threadIdx.x == 0) amax_out[r] = amax;
+        return;
+    }
+    amax = fmaxf(amax_in[r], amax_in[gridDim.x + r]);
+    const float inv = i8::row_inv(amax);
+    for (int64_t c = threadIdx.x * 4; c < width; c += 256 * 4) {
+        float v[4];
+        for (int j = 0; j < 4; ++j) v[j] = __half2float(__ushort_as_half(row[c + j]));
+        i8::codes4(codes + r * width + c, v[0], v[1], v[2], v[3], inv);
+    }
+    if (threadIdx.x == 0) scales[r] = i8::row_scale(amax);
+}
+// TP: one rank's MoE half in FP32 (its experts' FP32 or BF16 slot rows in moe_combine's order, plus its shared
+// expert's FP32 rows), left unrounded for the all-reduce
+__global__ void tp_moe_combine32_kernel(const float* __restrict__ Dm, const uint16_t* __restrict__ Dm16,
+                                        const int32_t* __restrict__ slot, const float* __restrict__ w,
+                                        const float* __restrict__ shared, const float* __restrict__ sg,
+                                        float* __restrict__ out, int64_t T, int k) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * N) return;
+    const int64_t t = i / N, d = i % N;
+    float s = 0.0f;
+    for (int j = 0; j < k; ++j) {
+        const int32_t sl = slot[t * k + j];
+        if (sl < 0) continue;
+        const float v = Dm16 != nullptr ? bfv(Dm16[(int64_t) sl * N + d]) : Dm[(int64_t) sl * N + d];
+        s = fmaf(w[t * k + j], v, s);
+    }
+    out[i] = s + shared[i] * sigm(sg[t]);
 }
 
 }  // namespace

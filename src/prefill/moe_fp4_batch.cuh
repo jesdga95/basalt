@@ -175,7 +175,8 @@ __global__ __launch_bounds__(kThreads, 1) void batch_gemm_kernel(const BatchGemm
 template <int kCols>
 __global__ void quantize_bf16_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ bounds,
                                          const int32_t* __restrict__ tile_off, int n, uint8_t* __restrict__ a4,
-                                         float* __restrict__ gs) {
+                                         float* __restrict__ gs, float* __restrict__ amax_out = nullptr,
+                                         const float* __restrict__ amax_in = nullptr) {
     constexpr int kNb = kCols / 16, kNkt = kCols / kKTile, kNbl = (kNb + 31) / 32;
     const int64_t r0 = bounds[0], r1 = bounds[n];
     const int lane = threadIdx.x & 31;
@@ -216,6 +217,11 @@ __global__ void quantize_bf16_kernel(const uint16_t* __restrict__ x, const int32
         }
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        if (amax_out != nullptr) {   // TP (run_batches_tp): this rank's half-row amax only
+            if (lane == 0) amax_out[r] = amax;
+            continue;
+        }
+        if (amax_in != nullptr) amax = amax_in[r];   // the full row's, both ranks'
         const float g = amax * (1.0f / (6.0f * 448.0f));
         if (lane == 0) gs[pos] = g;
         const float inv_g = amax > 0.0f ? 1.0f / g : 0.0f;

@@ -330,7 +330,11 @@ public:
         tp_r1_ = r1;
         tp_moe_tp_ = moe_tp;
     }
-    void set_tp_peer_logits(float* peer_logits) { tp_peer_logits_ = peer_logits; }
+    /// Rank 1: where its logits rows land for rank 0, row t at peer_logits[t * ld] (rank 0's head_logits_ + r0 with
+    /// ld n_vocab over P2P; mapped host rows with ld r1 over host memory).  Rank 0: `r1_rows`, those host rows (null
+    /// over P2P, the rows are already in place).
+    void set_tp_peer_logits(float* peer_logits, int ld) { tp_peer_logits_ = peer_logits; tp_peer_ld_ = ld; }
+    void set_tp_r1_rows(const float* r1_rows) { tp_r1_rows_ = r1_rows; }
     float* head_logits_ptr() const { return head_logits_; }
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
@@ -963,6 +967,8 @@ private:
     const void* tp_head_w_ = nullptr;
     float* tp_head_logits_ = nullptr;
     float* tp_peer_logits_ = nullptr;
+    int tp_peer_ld_ = 0;
+    const float* tp_r1_rows_ = nullptr;
     int tp_r0_ = 0, tp_r1_ = 0;
     bool tp_moe_tp_ = false;
 };

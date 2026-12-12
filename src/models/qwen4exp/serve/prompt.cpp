@@ -208,18 +208,16 @@ int Engine::init_prompt() {
     }
     if (tp.active && !tp.sync_ready) {
         const int dec_max_elems = std::max(basalt::models::qwen4exp::window_rows(o), 64) * (int) g.n_embd;
-        // Sliced prefill uses all receive slots together. One chunk of room suffices.
-        constexpr int slots = basalt::kernels::TpSync::kSlots;
-        const int rows_per_slot = (int) std::min<int64_t>(4096, (o.prefill_chunk - 1) / slots + 1);
-        const int pf_max_elems = rows_per_slot * (int) g.n_embd;
-        if (!basalt::kernels::tp_sync_alloc(tp.dec_sync, 0, tp.dev, dec_max_elems, 0, err) ||
-            !basalt::kernels::tp_sync_alloc(tp.pf_sync, 0, tp.dev, 0, pf_max_elems, err)) {
+        // the sliced prompt all-reduce's receive area: one chunk's FP32 rows (at most 16384)
+        const int64_t pf_sliced_elems = std::min<int64_t>(16384, o.prefill_chunk) * (int64_t) g.n_embd;
+        if (!basalt::kernels::tp_sync_alloc(tp.dec_sync, 0, tp.dev, dec_max_elems, 0, tp.link, err) ||
+            !basalt::kernels::tp_sync_alloc(tp.pf_sync, 0, tp.dev, 1 << 20, pf_sliced_elems, tp.link, err)) {
             basalt::log::error("basalt serve", "TP=2 sync init failed: %s", err.c_str());
             return 1;
         }
         tp.sync_ready = true;
-        basalt::log::info("basalt serve", "TP=2 direct-P2P sync ready (decode %d f32 elems, prefill %d bf16 elems)",
-                          dec_max_elems, pf_max_elems);
+        basalt::log::info("basalt serve", "TP=2 sync over %s ready (decode %d f32 elems a slot, prompt %lld)",
+                          basalt::kernels::tp_link_name(tp.link), dec_max_elems, (long long) pf_sliced_elems);
     }
     any_loan = borrow != nullptr;
     for (size_t i = 1; i < pf_parts.size(); ++i) any_loan = any_loan || pf_parts[i].first >= 0;

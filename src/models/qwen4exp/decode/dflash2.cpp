@@ -86,6 +86,8 @@ void Dflash2Drafter::reset_tp_vocab_map() {
     tp_stage_pending_ = false;
     if (tp_stage_done_ != nullptr) { cudaEventDestroy(tp_stage_done_); tp_stage_done_ = nullptr; }
     if (tp_h_stage_ != nullptr) { cudaFreeHost(tp_h_stage_); tp_h_stage_ = nullptr; }
+    if (tp_r1_lp_ != nullptr && tp_link_ == kernels::TpLink::Host) cudaFreeHost(tp_r1_lp_);
+    tp_r1_lp_ = nullptr;
     tp_map_ = nullptr;
     tp_n_base0_ = 0;
     tp_n_rows_ = 0;
@@ -223,7 +225,13 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
                     err = "dflash2: the draft vocabulary's map did not reach the device";
                     return false;
                 }
-                tp_r1_lp_ = (float*) dev((size_t) rows_max_ * kernels::kLogprobStride * 4, ok);
+                if (tp_link_ == kernels::TpLink::P2P) {
+                    tp_r1_lp_ = (float*) dev((size_t) rows_max_ * kernels::kLogprobStride * 4, ok);
+                } else if (ok && cudaHostAlloc((void**) &tp_r1_lp_, (size_t) rows_max_ * kernels::kLogprobStride * 4,
+                                               cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+                    tp_r1_lp_ = nullptr;   // host link: rank 1's top-k pairs land in mapped host memory
+                    ok = false;
+                }
                 std::vector<int32_t> h_local((size_t) nb1_pad, -1);
                 for (int64_t i = 0; i < nb1; ++i) h_local[(size_t) i] = (int32_t) i;
                 bool ok1 = ok;
@@ -245,14 +253,25 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
                 }
                 if (ok1) {
                     const OnDevice on0(device_);
+                    // gathered on rank 0, then copied across (cudaMemcpyPeer needs no peer access)
                     int32_t* d_ids0 = nullptr;
+                    uint8_t* g_planes = nullptr;
+                    float* g_scales = nullptr;
                     if (cudaMalloc(&d_ids0, (size_t) nb1 * sizeof(int32_t)) == cudaSuccess &&
+                        cudaMalloc(&g_planes, (size_t) nb1 * (size_t) n_embd_) == cudaSuccess &&
+                        cudaMalloc(&g_scales, (size_t) nb1 * sizeof(float)) == cudaSuccess &&
                         cudaMemcpy(d_ids0, base.data() + nb0, (size_t) nb1 * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess) {
                         kernels::tp_gather_i8_rows(i8_planes_, i8_scales_, d_ids0, (int) nb1, (int) n_embd_,
-                                                   tp_.head_planes, tp_.head_scales, nullptr);
-                        if (cudaDeviceSynchronize() == cudaSuccess) tp_.n_base1 = nb1_pad;
+                                                   g_planes, g_scales, nullptr);
+                        if (cudaDeviceSynchronize() == cudaSuccess &&
+                            cudaMemcpyPeer(tp_.head_planes, tp_.dev, g_planes, device_, (size_t) nb1 * (size_t) n_embd_) == cudaSuccess &&
+                            cudaMemcpyPeer(tp_.head_scales, tp_.dev, g_scales, device_, (size_t) nb1 * sizeof(float)) == cudaSuccess)
+                            tp_.n_base1 = nb1_pad;
                     }
                     if (d_ids0) cudaFree(d_ids0);
+                    if (g_planes) cudaFree(g_planes);
+                    if (g_scales) cudaFree(g_scales);
+                    (void) cudaGetLastError();
                 }
                 if (tp_.n_base1 == 0) {
                     err = "dflash2 TP=2: failed to set up rank 1 draft head_topk slice";

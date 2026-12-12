@@ -205,6 +205,7 @@ struct TpPeer {
     // LM Head split: Rank 0 owns [0, head_r0), Rank 1 owns [head_r0, n_vocab)
     void* head_w = nullptr;                              ///< Rank 1 head_i8 slice [head_r1][n_embd] + scales
     float* head_logits = nullptr;                        ///< Rank 1 local logits [max_T * head_r1]
+    float* head_xfer = nullptr;                          ///< TpLink::Host: rank 1's logits rows for rank 0, mapped pinned [max_T * head_r1]
     int head_r0 = 0;                                     ///< Rank 0 rows (multiple of 128)
     int head_r1 = 0;                                     ///< Rank 1 rows (n_vocab - head_r0, multiple of 128)
     // PLE on Rank 1
@@ -212,7 +213,8 @@ struct TpPeer {
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
     int32_t* mrope = nullptr;
-    // Direct-P2P All-Reduce sync handles (rank 0 and rank 1)
+    // All-Reduce sync handles (rank 0 and rank 1) over `link`
+    basalt::kernels::TpLink link = basalt::kernels::TpLink::P2P;
     basalt::kernels::TpSync dec_sync[2];
     basalt::kernels::TpSync pf_sync[2];
     bool sync_ready = false;
@@ -227,6 +229,7 @@ struct TpPeer {
             basalt::kernels::tp_sync_free(pf_sync);
             sync_ready = false;
         }
+        if (head_xfer != nullptr) cudaFreeHost(head_xfer);
     }
 };
 /// One stage of a prompt-time layer split over the expert tier cards: for a long prompt the main card reads layers

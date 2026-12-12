@@ -210,6 +210,37 @@ void swiglu_pair_i8(const uint16_t* g, const uint16_t* u, void* plane, int64_t n
                                                                           i8::plane_scales(plane, n, w), w);
     check("swiglu_pair_i8");
 }
+void swiglu_pair_i8_tp(const uint16_t* g, const uint16_t* u, void* plane, int64_t n, void* stream, int64_t width,
+                       float* buf, int rank, void (*ex)(void*, float*, int64_t, void*), void* user) {
+    if (n <= 0) return;
+    const cudaStream_t s = (cudaStream_t) stream;
+    int8_t* codes = static_cast<int8_t*>(plane);
+    float* scales = i8::plane_scales(plane, n, width);
+    cudaMemsetAsync(buf, 0, (size_t) (2 * n + 4) * sizeof(float), s);
+    swiglu_pair_i8_kernel<<<(unsigned) n, 128, 0, s>>>(g, u, codes, scales, width, buf + (size_t) rank * n, nullptr);
+    ex(user, buf, 2 * n, stream);
+    swiglu_pair_i8_kernel<<<(unsigned) n, 128, 0, s>>>(g, u, codes, scales, width, nullptr, buf);
+    check("swiglu_pair_i8_tp");
+}
+void tp_quant_rows_f16(const uint16_t* x16, void* plane, int64_t n, int64_t width, float* buf, int rank,
+                       void (*ex)(void*, float*, int64_t, void*), void* user, void* stream) {
+    if (n <= 0) return;
+    const cudaStream_t s = (cudaStream_t) stream;
+    int8_t* codes = static_cast<int8_t*>(plane);
+    float* scales = i8::plane_scales(plane, n, width);
+    cudaMemsetAsync(buf, 0, (size_t) (2 * n + 4) * sizeof(float), s);
+    tp_quant_rows_f16_kernel<<<(unsigned) n, 256, 0, s>>>(x16, width, codes, scales, buf + (size_t) rank * n, nullptr);
+    ex(user, buf, 2 * n, stream);
+    tp_quant_rows_f16_kernel<<<(unsigned) n, 256, 0, s>>>(x16, width, codes, scales, nullptr, buf);
+    check("tp_quant_rows_f16");
+}
+void tp_moe_combine32(const float* Dm, const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared,
+                      const float* sg, float* out, int64_t T, int64_t k, void* stream) {
+    if (T <= 0) return;
+    tp_moe_combine32_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, Dm16, slot, w, shared, sg, out, T,
+                                                                                  (int) k);
+    check("tp_moe_combine32");
+}
 namespace {
 __global__ void copy_i32_kernel(int32_t* __restrict__ dst, const int32_t* __restrict__ src, int64_t n) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)

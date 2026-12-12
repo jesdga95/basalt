@@ -125,11 +125,4 @@ __device__ __forceinline__ void spin_wait_sig(const uint64_t* sig, uint64_t targ
     }
 }
 
-__device__ __forceinline__ uint32_t add_bf162_det(uint32_t ua, uint32_t ub, int rank) {
-    __nv_bfloat162 ba = *reinterpret_cast<__nv_bfloat162*>(&ua);
-    __nv_bfloat162 bb = *reinterpret_cast<__nv_bfloat162*>(&ub);
-    __nv_bfloat162 br = (rank == 0) ? __hadd2(ba, bb) : __hadd2(bb, ba);
-    return *reinterpret_cast<uint32_t*>(&br);
-}
-
 }  // namespace basalt::kernels::tp_detail

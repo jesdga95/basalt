@@ -88,7 +88,8 @@ public:
     /// `window_rows`: the most rows a verify window writes to lane 0's taps.
     /// `tp_dev >= 0`: enable 2-GPU tensor parallelism for DFlash 2 (splitting attention heads and MLP ff 50/50 with `tp_dev`).
     bool load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions,
-              int window_rows, std::string& err, int tp_dev = -1);
+              int window_rows, std::string& err, int tp_dev = -1,
+              kernels::TpLink tp_link = kernels::TpLink::P2P);
     /// One session's ring set, in bytes as it is allocated (one allocation).
     uint64_t ring_set_bytes() const;
     /// Session `sess` holds its ring set.
@@ -295,7 +296,8 @@ private:
     // tp_ctx_ tracks the full base list so Rank 1's listed tokens are not duplicated into Rank 0's context rows)
     int32_t* tp_map_ = nullptr;
     int64_t tp_n_base0_ = 0, tp_n_rows_ = 0;
-    float* tp_r1_lp_ = nullptr;             ///< Rank 0 destination for Rank 1's head_topk P2P push
+    float* tp_r1_lp_ = nullptr;             ///< Rank 0 destination for Rank 1's head_topk push (VRAM over P2P, mapped host memory over the host link)
+    kernels::TpLink tp_link_ = kernels::TpLink::P2P;
     Dflash2CtxRows tp_ctx_;                 ///< guarded by tp_ctx_mu_
     std::mutex tp_ctx_mu_;
     int32_t* tp_h_stage_ = nullptr;         ///< pinned, context-row upload staging when split head is active

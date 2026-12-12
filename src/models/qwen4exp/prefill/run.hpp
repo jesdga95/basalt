@@ -86,6 +86,9 @@ struct Prefill::Run::Chunk {
     bool layer(int64_t l);
     const core::WeightRef* sliced_out = nullptr;
     bool defer_output(const core::WeightRef* wo);
+    /// where a half's output product writes: under TP this rank's FP32 partial (tp_bo32), else the BF16 rows of bo
+    void* out_rows() const { return m.tp_sync != nullptr ? (void*) m.tp_bo32 : (void*) m.bo; }
+    i8::Epilogue out_epi() const { return m.tp_sync != nullptr ? i8::Epilogue::Store : i8::Epilogue::StoreBF16; }
     bool gdn(const core::LayerView& v);
     bool qsa(const core::LayerView& v);
     bool moe(int64_t l, const core::LayerView& v);

@@ -178,9 +178,11 @@ Qwen4-35B-A3B with `--gpu 0,1 --gpu-mode tensor` splits every layer between two 
 expert's rows and half the drafter on each, summed across the cards after each half layer. Every expert stays in VRAM, so two
 16 GB cards hold the whole NVFP4 pack, and a decode window reads half the bytes on each card.
 
-- **Needs:** two sm_120 cards with CUDA peer access both ways (`nvidia-smi topo -p2p r` shows `OK`), `basalt serve` or
-  `basalt-bench` (a one-shot `basalt` run is refused), and a pack with `dense_i8` and `hc_fp8` rows (the published NVFP4
-  pack). Peer access off is refused with the pair it checked.
+- **Needs:** two sm_120 cards, `basalt serve` or `basalt-bench` (a one-shot `basalt` run is refused), and a pack with
+  `dense_i8` and `hc_fp8` rows (the published NVFP4 pack).
+- **Link:** with CUDA peer access both ways (`nvidia-smi topo -p2p r` shows `OK`) each card writes its sums straight into
+  the other's memory; without it (most consumer boards) they go through pinned host memory. The start says which:
+  `gpu-mode tensor: GPU 0 and GPU 1 link over P2P` (or `host memory`). `--diag-tensor-link host|p2p` picks one.
 - **Room:** the first card must hold its half of every expert. When it cannot, the start is refused with the count it fits and
   the settings to lower (`vram-reserve-mib`, `max-context`, `max-running`).
 - **Drafting:** DFlash 2 drafts on both cards; `--drafter dmtp` is refused.

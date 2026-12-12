@@ -9,6 +9,7 @@
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
+#include <vector>
 
 namespace basalt::prefill {
 using namespace detail;
@@ -34,6 +35,10 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
     const size_t per = (size_t) std::min<int>(fp4::kMaxBatch, std::max(1, m.ring / 3));
     size_t k = seq_start[(size_t) l];
     const size_t kend = seq_start[(size_t) l + 1];
+    // TP=2: the layer's batches run together (run_batches_tp), their down input scaled by both ranks' amax; every
+    // expert is resident under TP
+    const bool tp = m.tp_sync != nullptr;
+    std::vector<fp4::Batch> tp_batches;
     for (int32_t e = 0; e < E;) {
         fp4::Batch b;
         const int32_t e0 = e;
@@ -81,6 +86,8 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
             cudaStreamWaitEvent(m.cs, m.copied[(k - 1) % (size_t) m.ring], 0);
         }
         core::progress_beat();
+        if (tp && k == k0) { tp_batches.push_back(b); continue; }
+        if (tp) { err = "prefill: a streamed expert under gpu-mode tensor"; return false; }
         fp4::run_batch(b, m.cs);
         if (k > k0) {
             const int rel = (int) ((k - 1) % (size_t) m.ring);
@@ -89,6 +96,15 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
             consumed = k;
             give_back(consumed);
         }
+    }
+    if (tp) {   // E > 0: never empty, so both ranks reach the exchange
+        fp4::TpAmax h;
+        h.buf = m.tp_amax;
+        h.rank = m.tp_sync->rank;
+        h.user = (void*) m.tp_sync;
+        h.slot = m.slot_dev;
+        h.exchange = tp_amax_exchange;
+        fp4::run_batches_tp(tp_batches.data(), (int) tp_batches.size(), h, m.cs);
     }
     return true;
 }

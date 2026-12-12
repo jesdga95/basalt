@@ -189,24 +189,23 @@ int weights(Context& context) {
         basalt::log::info("basalt generate", "dense_i8: %.0f MiB of int8 projections", (double) bytes / 1048576.0);
     }
 
-    // ---- 2-GPU Tensor Parallelism (gpu-mode tensor): enable direct P2P, load Rank 1 weights, shard dense_i8 and
+    // ---- 2-GPU Tensor Parallelism (gpu-mode tensor): pick the link (P2P or host memory), load Rank 1 weights, shard dense_i8 and
     // GDN arena weights across Rank 0 and Rank 1, and switch `g` to the per-rank sharded geometry.
     if (tp_on) {
         auto& tp = *context.tp;
         // Initialize Rank 1 context with spin scheduling + mapped host memory
         cudaInitDevice(tp.dev, cudaDeviceScheduleSpin | cudaDeviceMapHost, 0);
         cudaGetLastError();
-        int can01 = 0, can10 = 0;
-        cudaDeviceCanAccessPeer(&can01, 0, tp.dev);
-        cudaDeviceCanAccessPeer(&can10, tp.dev, 0);
-        if (!can01 || !can10) {
-            basalt::log::error("basalt generate", "gpu-mode tensor requires bidirectional CUDA P2P between GPU 0 and GPU %d (canAccessPeer: 0->%d=%d, %d->0=%d)",
-                               tp.dev, tp.dev, can01, tp.dev, can10);
+        if (!basalt::kernels::tp_link_choose(0, tp.dev, o.tensor_link, tp.link, err)) {
+            basalt::log::error("basalt generate", "%s", err.c_str());
             return 1;
         }
-        int tried = 0;
-        const int enabled = basalt::core::enable_peer_access(2, tried);
-        basalt::log::info("basalt generate", "TP=2: enabled direct P2P (%d/%d pairs, GPU 0 <-> GPU %d)", enabled, tried, tp.dev);
+        if (tp.link == basalt::kernels::TpLink::P2P) {
+            int tried = 0;
+            (void) basalt::core::enable_peer_access(2, tried);
+        }
+        basalt::log::info("basalt generate", "gpu-mode tensor: GPU 0 and GPU %d link over %s%s", tp.dev,
+                          basalt::kernels::tp_link_name(tp.link), o.tensor_link.empty() ? "" : " (--diag-tensor-link)");
         {
             const basalt::core::OnDevice on1(tp.dev);
             if (cudaMalloc(&tp.arena, pool_bytes) != cudaSuccess ||

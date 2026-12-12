@@ -417,6 +417,11 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.mixed_h = o.take<uint16_t>(T * N, ok);
     }
     m.bo = reinterpret_cast<uint16_t*>(o.take<uint8_t>(output_bytes(T, m.tp_sync != nullptr), ok));
+    if (m.tp_sync != nullptr) {   // TP: the FP32 partials and the amax exchange (state.hpp)
+        m.tp_bo32 = o.take<float>(T * N, ok);
+        m.tp_sh32 = o.take<float>(T * N, ok);
+        m.tp_amax = o.take<float>(3 * T * K + 4, ok);
+    }
     m.steps_dev = o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
     // the int8 image of a product's activations (prefill/i8_gemm.hpp), as wide as the widest product input
     m.act_i8 = o.take<uint8_t>(act_plane_bytes(T, m.g->native_dense), ok);
@@ -601,12 +606,13 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     o.take<uint8_t>(GEMM_WS, ok);
     auto f = [&](size_t n) { o.take<float>(n, ok); };
-    // `carve`'s order, buffer for buffer: R, inj, the row scales, mixed, mixed_bf, mixed_h, bo, steps, the int8
+    // `carve`'s order, buffer for buffer: R, inj, the row scales, mixed, mixed_bf, mixed_h, bo, TP's FP32 rows, steps, the int8
     // activations (the other hyper-connection rows live in the region).
     f(T * D);
     f(T * HC); f(T * HC);
     if (!tp) { f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); }
     o.take<uint8_t>(output_bytes(T, tp), ok);
+    if (tp) { f(T * N); f(T * N); f(3 * T * K + 4); }
     o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
     o.take<uint8_t>(act_plane_bytes(T, g.native_dense), ok);
     if (g.native_dense) f(native_floats());

@@ -93,11 +93,11 @@ bool Verifier::WindowRecorder::head() {
                 i8p_head_slice(v_.tp_head_w_, (int) N, v_.tp_r1_, v_.tp_r1_, v_.xq_, T,
                                v_.tp_head_logits_, v_.tp_r1_, cs);
                 if (tp_topk_on && v_.tp_sync_->peer_head_topk != nullptr) {
-                    tp_head_push(v_.tp_head_logits_, v_.tp_peer_logits_ + v_.tp_r0_, v_.head_keep_d_,
-                                 T, v_.tp_r0_, v_.tp_r1_, (int) v_.n_vocab_, *v_.tp_sync_, cs);
+                    tp_head_push(v_.tp_head_logits_, v_.tp_peer_logits_, v_.head_keep_d_,
+                                 T, v_.tp_r0_, v_.tp_r1_, v_.tp_peer_ld_, *v_.tp_sync_, cs);
                 } else {
-                    tp_push_logits_f32(v_.tp_head_logits_, v_.tp_peer_logits_ + v_.tp_r0_, T, v_.tp_r1_,
-                                       (int) v_.n_vocab_, *v_.tp_sync_, cs);
+                    tp_push_logits_f32(v_.tp_head_logits_, v_.tp_peer_logits_, T, v_.tp_r1_,
+                                       v_.tp_peer_ld_, *v_.tp_sync_, cs);
                 }
             } catch (const std::exception& e) {
                 err = std::string("verify head (tp2 rank 1): ") + e.what();
@@ -127,11 +127,15 @@ bool Verifier::WindowRecorder::head() {
                     i8p_head_slice(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.tp_r0_, v_.xq_, T,
                                    v_.head_logits_, (int) v_.n_vocab_, cs);
                     if (tp_topk_on && v_.tp_sync_->my_head_topk != nullptr) {
-                        tp_head_finish(v_.head_logits_, v_.m_out_, v_.head_keep_d_,
+                        tp_head_finish(v_.head_logits_, v_.m_out_, v_.tp_r1_rows_, v_.head_keep_d_,
                                        T, v_.tp_r0_, (int) v_.n_vocab_, *v_.tp_sync_, cs);
                         tp_sampled_here = true;
                     } else {
                         tp_wait_logits(*v_.tp_sync_, cs);
+                        if (v_.tp_r1_rows_ != nullptr)   // host link: bring rank 1's rows into the logits rows
+                            cudaMemcpy2DAsync(v_.head_logits_ + v_.tp_r0_, (size_t) v_.n_vocab_ * sizeof(float),
+                                              v_.tp_r1_rows_, (size_t) v_.tp_r1_ * sizeof(float),
+                                              (size_t) v_.tp_r1_ * sizeof(float), (size_t) T, cudaMemcpyDefault, cs);
                     }
                 } else if (v_.head_->i8p() != nullptr && !v_.hs_two_ && v_.hs_rows_ <= 0) {
                     w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);   // the int8 rows round once, from the floats

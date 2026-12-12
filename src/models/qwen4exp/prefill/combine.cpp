@@ -3,7 +3,6 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
-#include "basalt/core/diag.hpp"
 
 namespace basalt::prefill {
 using namespace detail;
@@ -27,16 +26,14 @@ bool Prefill::Run::Chunk::Experts::finish() {
     }
     if (peer_now && !ppc->share->join(m.cs, err)) return false;   // multi-GPU: the peer's rows are in Dm
     if (!(l == 0 && ple_on)) copy_ahead(l + 1);   // layer 1's upload of its PLE rows goes first
-    if (fp4_fused_l && fp4::tma_fits((int) N, (int) FF) && m.tp_sync == nullptr) {
+    const bool d16 = fp4_fused_l && fp4::tma_fits((int) N, (int) FF);   // the TMA down product's BF16 slot rows
+    if (m.tp_sync != nullptr) {
+        // TP=2: this rank's half in FP32, combined by the layer's all-reduce as it sends (slice by slice when it slices)
+        m.tp_comb.Dm = d16 ? nullptr : m.Dm;
+        m.tp_comb.Dm16 = d16 ? reinterpret_cast<const uint16_t*>(m.Dm) : nullptr;
+        m.tp_comb.k = (int) K;
+    } else if (d16) {
         m.comb = HcCombine{reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, (int) K};   // the layer's hc write sums it
-    } else if (fp4_fused_l && fp4::tma_fits((int) N, (int) FF)) {
-        // TP=2: the layer's sliced all-reduce sums the rows slice by slice, each slice's send starting as it lands
-        static const bool sliced = basalt::core::exp_flag("tp_ar_sliced", 1.0) != 0.0 &&
-                                   basalt::core::exp_flag("tp_ar_comb", 1.0) != 0.0;
-        if (sliced)
-            m.comb = HcCombine{reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, (int) K};
-        else
-            moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, K, m.cs);
     } else {
         moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, K, m.cs);
     }

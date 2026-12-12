@@ -166,13 +166,19 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         const int64_t nl = half == 0 ? l : l + 1;
         const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
                           !(half == 1 && basalt::kernels::cvec().covers(l));
+        // TP=2: each card holds its half of this half's output, an FP32 partial (tp_bo32, or the MoE half's combine
+        // still to run, tp_comb); the sum of the two is rounded to BF16 once, the one card's rounding of the product
+        const Impl::TpComb tcb = m.tp_comb;
+        m.tp_comb = Impl::TpComb{};
         if (m.tp_sync != nullptr && !tp_sliced_enabled()) {
-            basalt::kernels::tp_allreduce_bf16(m.bo, m.bo, (int) (T * N), *m.tp_sync, m.cs);
+            if (tcb.k > 0)
+                tp_moe_combine32(tcb.Dm, tcb.Dm16, m.slot_dev, m.w, m.tp_sh32, m.sg, m.tp_bo32, T, tcb.k, m.cs);
+            basalt::kernels::tp_allreduce_f32(m.tp_bo32, m.tp_bo32, (int) (T * N), *m.tp_sync, m.cs);
+            to_bf16(m.tp_bo32, m.bo, T * N, m.cs);
         } else if (m.tp_sync != nullptr) {
-            // TP=2: each card holds its half of this half's output.  The sum arrives in row slices, and the write (with
-            // the next half's read, and with FP8 hc matrices its down product and up-mix too) runs on each slice as it
-            // lands, under the copies of the slices after it.  All of it is row by row, so the bits are the unsliced
-            // path's.
+            // The sum arrives in row slices, and the write (with the next half's read, and with FP8 hc matrices its
+            // down product and up-mix too) runs on each slice as it lands, under the copies of the slices after it.
+            // All of it is row by row, so the bits are the unsliced path's.
             const basalt::kernels::TpSync& ts = *m.tp_sync;
             const core::WeightRef *wnn = nullptr, *wdn = nullptr, *win = nullptr, *wun = nullptr;
             bool tail = false;              // the next half's down product and up-mix per slice too
@@ -207,30 +213,29 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             uint8_t* const plane = (uint8_t*) m.gemm.i8_plane();
             float* const xs = i8::plane_scales(plane, T, D);
             float* const ls = i8::plane_scales(plane, T, LR);
-            const int64_t cap = (int64_t) basalt::kernels::TpSync::kSlots * ts.max_bf16_elems / N;   // rows per pass
+            const int64_t cap = ts.sl_elems / N;   // rows per pass
             for (int64_t a = 0; a < T; a += cap) {
                 const int rows = (int) std::min<int64_t>(cap, T - a);
                 // Each output slice can start its peer copy as the next slice is computed.
-                const HcCombine cb = m.comb;
                 const auto produce = [&](int r0, int nr) {
                     const int64_t r = a + r0;
                     if (sliced_out) {
-                        const i8::Segment seg{sliced_out->i8, N, m.bo + r * N, N, (const float*) sliced_out->i8_scales};
-                        i8::gemm_segmented(&seg, 1, ZV, plane + r * ZV, nr, i8::Epilogue::StoreBF16, m.cs,
+                        const i8::Segment seg{sliced_out->i8, N, m.tp_bo32 + r * N, N, (const float*) sliced_out->i8_scales};
+                        i8::gemm_segmented(&seg, 1, ZV, plane + r * ZV, nr, i8::Epilogue::Store, m.cs,
                                            nullptr, 0, i8::plane_scales(plane, T, ZV) + r);
                         return;
                     }
-                    moe_combine16(cb.Dm, cb.slot + r * cb.k, cb.w + r * cb.k, cb.shared + r * N, cb.sg + r, m.bo + r * N,
-                                  nr, cb.k, m.cs);
+                    tp_moe_combine32(tcb.Dm, tcb.Dm16, m.slot_dev + r * tcb.k, m.w + r * tcb.k, m.tp_sh32 + r * N, m.sg + r,
+                                     m.tp_bo32 + r * N, nr, tcb.k, m.cs);
                 };
                 const basalt::kernels::TpSliced p = basalt::kernels::tp_sliced_begin(
-                    m.bo + a * N, rows, (int) N, ts, m.cs,
-                    (sliced_out || cb.Dm) ? std::function<void(int, int)>(produce) : std::function<void(int, int)>());
+                    m.tp_bo32 + a * N, rows, (int) N, ts, m.cs,
+                    (sliced_out || tcb.k > 0) ? std::function<void(int, int)>(produce) : std::function<void(int, int)>());
                 for (int s = 0; s < p.slices; ++s) {
                     int r0 = 0, nr = 0;
                     basalt::kernels::tp_sliced_rows(p, s, r0, nr);
                     const int64_t r = a + r0;
-                    const uint16_t* sum = basalt::kernels::tp_sliced_slice(p, s, ts, m.cs);
+                    const uint16_t* sum = basalt::kernels::tp_sliced_slice(p, s, m.bo + a * N, ts, m.cs);
                     if (!fuse) {
                         gr_write(m.Rb + r * D, sum, m.inj + r * HC, nr, m.cs);
                         continue;

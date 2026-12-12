@@ -113,8 +113,9 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
   (the main card runs the whole stack); with a layer split the MTP drafts, as the block drafter does not run there. The server's
   `gpu-mode pool` runs one single-card engine per card, each needing room for the model and its KV cache, with `--max-running`
   per card ([GPUs](../configuration/gpus.md#request-pooling)).
-- **Tensor mode:** `gpu-mode tensor` on two cards with CUDA peer access splits every layer and every expert between them, so
-  both cards hold all the experts between them and compute every token ([GPUs](../configuration/gpus.md#tensor-mode)).
+- **Tensor mode:** `gpu-mode tensor` on two cards (over CUDA peer access, or pinned host memory without it) splits every
+  layer and every expert between them, so both cards hold all the experts between them and compute every token
+  ([GPUs](../configuration/gpus.md#tensor-mode)).
 
 On two 16 GiB RTX 5070 Ti cards at 250 W each, the stock NVFP4 pack on v0.7.2 read a 519,647-token cold prompt at
 13,389 tok/s when the worker logged `do not fit CUDA1's slots; read on CUDA0`. With more expert slots on the peer,

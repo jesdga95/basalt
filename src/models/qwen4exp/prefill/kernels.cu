@@ -268,6 +268,30 @@ void swiglu_pair_i8(const uint16_t* g, const uint16_t* u, void* plane, int64_t n
         default: prefill_flash::swiglu_pair_i8(g, u, plane, n, stream, width);
     }
 }
+void swiglu_pair_i8_tp(const uint16_t* g, const uint16_t* u, void* plane, int64_t n, void* stream, int64_t width,
+                       float* buf, int rank, void (*ex)(void*, float*, int64_t, void*), void* user) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::swiglu_pair_i8_tp(g, u, plane, n, stream, width, buf, rank, ex, user); break;
+        case kA3bShape: prefill_a3b::swiglu_pair_i8_tp(g, u, plane, n, stream, width, buf, rank, ex, user); break;
+        default: prefill_flash::swiglu_pair_i8_tp(g, u, plane, n, stream, width, buf, rank, ex, user);
+    }
+}
+void tp_quant_rows_f16(const uint16_t* x16, void* plane, int64_t n, int64_t width, float* buf, int rank,
+                       void (*ex)(void*, float*, int64_t, void*), void* user, void* stream) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::tp_quant_rows_f16(x16, plane, n, width, buf, rank, ex, user, stream); break;
+        case kA3bShape: prefill_a3b::tp_quant_rows_f16(x16, plane, n, width, buf, rank, ex, user, stream); break;
+        default: prefill_flash::tp_quant_rows_f16(x16, plane, n, width, buf, rank, ex, user, stream);
+    }
+}
+void tp_moe_combine32(const float* Dm, const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared,
+                      const float* sg, float* out, int64_t T, int64_t k, void* stream) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::tp_moe_combine32(Dm, Dm16, slot, w, shared, sg, out, T, k, stream); break;
+        case kA3bShape: prefill_a3b::tp_moe_combine32(Dm, Dm16, slot, w, shared, sg, out, T, k, stream); break;
+        default: prefill_flash::tp_moe_combine32(Dm, Dm16, slot, w, shared, sg, out, T, k, stream);
+    }
+}
 void copy_f32_wide(float* dst, const float* src, int64_t n, void* stream) {
     switch (shape_index()) {
         case kMoeShape: prefill_moe::copy_f32_wide(dst, src, n, stream); break;

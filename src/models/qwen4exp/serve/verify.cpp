@@ -196,7 +196,12 @@ int Engine::init_verify() {
         return 1;
     }
     if (tp.active) {
-        tp.ver.set_tp_peer_logits(ver.head_logits_ptr());
+        if (tp.link == basalt::kernels::TpLink::Host) {   // rank 1's rows go through mapped host rows
+            tp.ver.set_tp_peer_logits(tp.head_xfer, tp.head_r1);
+            ver.set_tp_r1_rows(tp.head_xfer);
+        } else {
+            tp.ver.set_tp_peer_logits(ver.head_logits_ptr() + tp.head_r0, (int) n_vocab);
+        }
         basalt::log::info("basalt serve", "TP=2 verifiers ready on CUDA0 + CUDA%d (zero-doorbell=%d/%d)",
                           tp.dev, (int) ver.zero_doorbell(), (int) tp.ver.zero_doorbell());
     }

@@ -121,6 +121,16 @@ void moe_combine(const float* D, const int32_t* slot, const float* w, const uint
 /// moe_combine over BF16 slot rows D16 (k 8 or 10)
 void moe_combine16(const uint16_t* D16, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo,
                    int64_t T, int64_t k, void* stream);
+/// TP=2, each rank holding half of a row's columns: an int8 plane as one card's (the full row's amax, buf 2n + 4
+/// floats, `ex` summing it across the ranks): swiglu_pair_i8's, and the FP16 rows' (the attention epilogue's bits)
+void swiglu_pair_i8_tp(const uint16_t* g, const uint16_t* u, void* plane, int64_t n, void* stream, int64_t width,
+                       float* buf, int rank, void (*ex)(void*, float*, int64_t, void*), void* user);
+void tp_quant_rows_f16(const uint16_t* x16, void* plane, int64_t n, int64_t width, float* buf, int rank,
+                       void (*ex)(void*, float*, int64_t, void*), void* user, void* stream);
+/// TP=2: one rank's MoE half in FP32, moe_combine's sum in its order (Dm16 non-null: BF16 slot rows) plus the shared
+/// expert's FP32 rows, left unrounded for the all-reduce
+void tp_moe_combine32(const float* Dm, const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared,
+                      const float* sg, float* out, int64_t T, int64_t k, void* stream);
 
 // ---- QSA helpers
 /// In place: x[r, :] = x[r, :] * rsqrt(mean x^2 + eps) * w  over rows of `cols` (row stride `ld`).

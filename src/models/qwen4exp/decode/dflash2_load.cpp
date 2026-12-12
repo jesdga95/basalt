@@ -244,7 +244,7 @@ void Dflash2Drafter::copy_remote_taps(int lane, int row0, int n, int relay_slot,
 }
 
 bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions,
-                          int window_rows, std::string& err, int tp_dev_id) {
+                          int window_rows, std::string& err, int tp_dev_id, kernels::TpLink tp_link) {
     if (cudaGetDevice(&device_) != cudaSuccess) device_ = 0;
     const OnDevice on_main(device_);
     if (!Dflash2Config::from_meta(meta, g, section.bytes, c_, err)) return false;
@@ -460,7 +460,8 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     } else {
         // TP=2 DFlash 2: shard all drafter layers' Q/K/V/O and gate/up/down 50/50 across device_ (Rank 0) and tp_dev_id (Rank 1).
         tp_.dev = tp_dev_id;
-        if (!kernels::tp_sync_alloc(tp_sync_, device_, tp_.dev, (int) ((int64_t) RB * N), 0, err)) {
+        tp_link_ = tp_link;
+        if (!kernels::tp_sync_alloc(tp_sync_, device_, tp_.dev, (int) ((int64_t) RB * N), 0, tp_link_, err)) {
             err = "dflash2 TP=2 sync: " + err;
             return false;
         }

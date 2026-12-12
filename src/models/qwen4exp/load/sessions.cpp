@@ -676,7 +676,8 @@ int sessions(Context& context) {
         const basalt::core::ModelGeometry& df_g = tp_on ? context.tp->g_full : g;
         const int df_tp_dev = (tp_on && basalt::core::exp_flag("tp_dflash2", 1.0) != 0.0) ? context.tp->dev : -1;
         if (!dflash2.load(srcs.dflash2, srcs.mtp_draft_vocab, model_file.meta(), df_g, std::max(o.batch, 1),
-                          basalt::models::qwen4exp::window_rows(o), err, df_tp_dev)) {
+                          basalt::models::qwen4exp::window_rows(o), err, df_tp_dev,
+                          tp_on ? context.tp->link : basalt::kernels::TpLink::P2P)) {
             basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
             return 1;
         }
@@ -763,7 +764,10 @@ int sessions(Context& context) {
             const int max_t = std::max(basalt::kernels::verify_window_rows(o.batch, o.spec), 64);
             const basalt::core::OnDevice on1(tp.dev);
             if (cudaMalloc(&tp.head_w, slice_bytes) != cudaSuccess ||
-                cudaMalloc((void**) &tp.head_logits, (size_t) max_t * (size_t) tp.head_r1 * sizeof(float)) != cudaSuccess) {
+                cudaMalloc((void**) &tp.head_logits, (size_t) max_t * (size_t) tp.head_r1 * sizeof(float)) != cudaSuccess ||
+                (tp.link == basalt::kernels::TpLink::Host &&
+                 cudaHostAlloc((void**) &tp.head_xfer, (size_t) max_t * (size_t) tp.head_r1 * sizeof(float),
+                               cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess)) {
                 basalt::log::error("basalt generate", "TP=2 rank 1: no room for head_i8 slice (%.1f MiB)",
                                    (double) slice_bytes / 1048576.0);
                 return 1;

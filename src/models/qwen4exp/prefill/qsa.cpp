@@ -261,7 +261,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // attention kernel's epilogue
     // 16 query heads (Qwen4-35B-A3B, Qwen4-MoE): the block-union kernel, its unions in m.attn (free on the gated path)
     // the union path's epilogue also writes the o-projection's int8 activations into the bound plane
-    void* plane = !g.native_dense ? m.gemm.i8_plane() : nullptr;
+    // under TP the plane is filled after the attention, each row scaled by the full row's amax (both ranks' heads)
+    const bool tp_rows = m.tp_sync != nullptr && !g.native_dense;
+    void* plane = !g.native_dense && !tp_rows ? m.gemm.i8_plane() : nullptr;
     if (m.qsa_bf16 && (!basalt::kernels::qsa_prompt_attn_union_bf16(
                                                m.qb, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qfb, m.attn_h, T, m.attn,
                                                tp_bytes, m.cs, (int8_t*) plane,
@@ -293,10 +295,14 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * NH, m.cs);
         gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, NH);
     }
-    // the o-projection: from the plane the attention filled (rows_i8), else from its FP16 rows
-    if (!(rows_i8 && defer_output(wo)) &&
-        !dense_proj(m.gemm, g.native_dense, v, rows_i8 ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, m.bo}}, err,
-                    i8::Epilogue::StoreBF16))
+    // the o-projection: from the plane the attention filled (rows_i8) or the TP rows filled, else from its FP16 rows
+    if (tp_rows)
+        tp_quant_rows_f16(m.attn_h, m.gemm.i8_plane(), T, ZV, m.tp_amax, m.tp_sync->rank, tp_amax_exchange,
+                          (void*) m.tp_sync, m.cs);
+    const bool from_plane = rows_i8 || tp_rows;
+    if (!(from_plane && defer_output(wo)) &&
+        !dense_proj(m.gemm, g.native_dense, v, from_plane ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, out_rows()}},
+                    err, out_epi()))
         return false;
     ++qsa_index;
     return true;

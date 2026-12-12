@@ -514,7 +514,9 @@ __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(con
                                                                             float* __restrict__ scales,
                                                                             __nv_bfloat16* __restrict__ yn16,
                                                                             float* __restrict__ rowmax, uint16_t* __restrict__ y16,
-                                                                            float* __restrict__ yn, GdnGate act) {
+                                                                            float* __restrict__ yn, GdnGate act,
+                                                                            float* __restrict__ amax_out = nullptr,
+                                                                            const float* __restrict__ amax_in = nullptr) {
     constexpr bool Keep = Out == NormOut::E4M3 || Out == NormOut::I8;   // the values kept for a rounding by the token amax
     __shared__ float red[kNormWarps];
     constexpr int kNormHeads = (HV + kNormWarps - 1) / kNormWarps;
@@ -564,6 +566,11 @@ __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(con
         float amax = 0.0f;
 #pragma unroll
         for (int i = 0; i < kNormWarps; ++i) amax = fmaxf(amax, red[i]);
+        if (amax_out != nullptr) {   // the TP pass: this rank's amax only
+            if (threadIdx.x == 0) amax_out[t] = amax;
+            return;
+        }
+        if (amax_in != nullptr) amax = fmaxf(amax_in[t], amax_in[gridDim.x + t]);   // both ranks' heads: the full row's
         if constexpr (Out == NormOut::I8) {
             if (threadIdx.x == 0) scales[t] = prefill::i8::row_scale(amax);
             const float q = prefill::i8::row_inv(amax);
@@ -690,6 +697,9 @@ uint64_t gdn_work_bytes(int64_t T, int v_heads) {
     return (uint64_t) chunks * (kh * sizeof(QkChunk) + (uint64_t) v_heads * sizeof(Control));
 }
 
+thread_local const GdnRowAmaxHook* g_amax_hook = nullptr;
+void gdn_row_amax_hook(const GdnRowAmaxHook* h) { g_amax_hook = h; }
+
 namespace {
 template <class In, int HK, int HV>
 void recurrence_impl(float* state, float* history, const In* qkv, const float* conv_w, const float* gate,
@@ -722,7 +732,17 @@ void recurrence_impl(float* state, float* history, const In* qkv, const float* c
         // the history after the chunk, once both kernels have read the one before it
         gdn_conv_hist_kernel<In, HK, HV><<<C / 128, 128, 0, s>>>(history, qkv, T);
         constexpr unsigned NT = kNormWarps * 32;
-        if (yq)
+        if (yq && g_amax_hook != nullptr) {
+            const GdnRowAmaxHook& h = *g_amax_hook;
+            cudaMemsetAsync(h.buf, 0, (size_t) 2 * T * sizeof(float), s);
+            gdn_out_norm_token_kernel<In, NormOut::I8, HV><<<(unsigned) T, NT, 0, s>>>(
+                z, gamma, eps, y, reinterpret_cast<uint8_t*>(yq), yq_scale, nullptr, nullptr, nullptr, nullptr, act,
+                h.buf + (size_t) h.rank * T, nullptr);
+            h.exchange(h.user, h.buf, 2 * T, s);
+            gdn_out_norm_token_kernel<In, NormOut::I8, HV><<<(unsigned) T, NT, 0, s>>>(
+                z, gamma, eps, y, reinterpret_cast<uint8_t*>(yq), yq_scale, nullptr, nullptr, nullptr, nullptr, act,
+                nullptr, h.buf);
+        } else if (yq)
             gdn_out_norm_token_kernel<In, NormOut::I8, HV><<<(unsigned) T, NT, 0, s>>>(
                 z, gamma, eps, y, reinterpret_cast<uint8_t*>(yq), yq_scale, nullptr, nullptr, nullptr, nullptr, act);
         else if (y8)

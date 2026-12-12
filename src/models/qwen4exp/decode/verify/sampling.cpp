@@ -78,11 +78,15 @@ bool Verifier::head_exact_again() const {
     if (tp_peer_ != nullptr) {
         {
             const OnDevice on1(tp_peer_->device_);
-            basalt::kernels::tp_push_logits_f32(tp_peer_->tp_head_logits_, head_logits_ + tp_r0_,
-                                                last_t_, tp_r1_, (int) n_vocab_, *tp_peer_->tp_sync_, tp_peer_->cs_);
+            basalt::kernels::tp_push_logits_f32(tp_peer_->tp_head_logits_, tp_peer_->tp_peer_logits_, last_t_, tp_r1_,
+                                                tp_peer_->tp_peer_ld_, *tp_peer_->tp_sync_, tp_peer_->cs_);
         }
         const OnDevice on0(device_);
         basalt::kernels::tp_wait_logits(*tp_sync_, cs_);
+        if (tp_r1_rows_ != nullptr)
+            cudaMemcpy2DAsync(head_logits_ + tp_r0_, (size_t) n_vocab_ * sizeof(float), tp_r1_rows_,
+                              (size_t) tp_r1_ * sizeof(float), (size_t) tp_r1_ * sizeof(float), (size_t) last_t_,
+                              cudaMemcpyDefault, cs_);
         head_screened_ = false;
         return cudaPeekAtLastError() == cudaSuccess;
     }
