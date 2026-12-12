@@ -3,6 +3,7 @@
 // accepted drafts, grammar, logprobs, tokens out and next drafts.
 #include "batch_plan.hpp"
 #include "logprobs.hpp"
+#include "prompt_parts.hpp"
 #include "state.hpp"
 
 #include "basalt/core/diag.hpp"
@@ -65,7 +66,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     basalt::model::ModelSession& s = slot_session(b);
     w.reading = !sl.pend.empty();
     if (w.reading) {   // forced rows as the solo request reads them (SessionRequest::read_windows): the anchor and the next ones
-        w.T = (int) std::min<int64_t>((int64_t) s.max_window(), (int64_t) sl.pend.size());
+        w.T = folded_prompt_rows(sl.p, (int64_t) sl.pend.size(), sl.pend_check, s.max_window());
         w.from_sfx = false;
         w.from_grammar = false;
         w.n_neural = 0;
@@ -377,9 +378,13 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     const int T = w.T, a = w.a;
     const char* fin = w.fin;
     if (w.reading) {   // the prompt read: its turn checkpoint, as the solo request takes it
-        if (sl.pend.empty() && sl.pend_check && !slot_turn_checkpoint(b)) {
-            std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
-            return false;
+        if (sl.p == sl.pend_check) {
+            if (!slot_turn_checkpoint(b)) {
+                std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
+                return false;
+            }
+            // The reply header can advance the same state on a different stream. Let the snapshot land first.
+            if (!sl.pend.empty()) ckd_finish();
         }
         sl.gap_armed = false;   // the first window after a read is not judged
         return true;
@@ -1141,8 +1146,14 @@ bool Runtime::batch_round() {
         }
     }
 
-    const std::vector<std::vector<size_t>> groups =
+    std::vector<std::vector<size_t>> groups =
         bandits ? gpolicy.groups(rows, batch_cap, basalt::kernels::kWindowSegsMax) : batch_groups(rows, batch_cap);
+    if (any_reading) {
+        // Forced rows ignore draft shares. Above the model's preferred width the expert plan can change.
+        const int prefix_cap = slot_session(act[0]).round_rows(1);
+        if (prefix_cap < batch_cap)
+            limit_turn_groups(groups, rows, prefix_cap, [&](size_t i) -> const BSlot& { return bs[(size_t) act[i]]; });
+    }
     // each group's rows down to a count whose graphs the model captured ahead: the longest decoding windows give up their
     // last draft rows first (a slot keeps its row; a slot reading its prompt is not trimmed)
     for (const std::vector<size_t>& group : groups) {

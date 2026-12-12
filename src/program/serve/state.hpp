@@ -458,9 +458,9 @@ public:
         double sum_ms = 0;
         int64_t sum_drafts_accepted = 0, sum_drafts_offered = 0, sum_hits = 0, sum_lookups = 0, sum_offloaded = 0;
         // a short prompt the slot reads in its windows (Request::defer_read): the prompt tokens after `x`, fed as forced
-        // rows, then the turn checkpoint at the prompt's last token when `pend_check`
+        // rows, and the position of the turn checkpoint in that read (-1: none)
         std::vector<int32_t> pend;
-        bool pend_check = false;
+        int64_t pend_check = -1;
         // the decode gap warnings (decode_gaps.hpp): the gap from this slot's previous emit.  Admission does
         // `sl = BSlot{}`, which resets these: the first window after admission is never judged
         bool gap_armed = false;

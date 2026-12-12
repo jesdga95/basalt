@@ -27,6 +27,61 @@ void turn(std::vector<int64_t>& ids, int64_t role, int len) {
 
 int run_prompt_parts_test() {
     {
+        using basalt::program::serve::fold_turn_prefix;
+        using basalt::program::serve::folded_prompt_rows;
+        std::vector<int64_t> ids;
+        turn(ids, kUser, 40);
+        turn(ids, kReply, 4);
+        const int64_t last = (int64_t) ids.size() - 1;
+        const int64_t cut = basalt::program::serve::turn_boundary(ids, last + 1, 0, kTurn, kReply, true);
+        check(cut == 42 && fold_turn_prefix(0, cut, cut, 42, 8, true), "fresh turn at the model's short-read limit folds");
+        check(!fold_turn_prefix(0, cut, cut, 64, 1, true) && !fold_turn_prefix(0, cut, cut, 64, 8, false),
+              "a single slot with a queue or a lone request with spare slots keeps its admission read");
+        check(!fold_turn_prefix(0, cut, cut, 41, 8, true) && !fold_turn_prefix(0, cut, cut, 0, 8, true),
+              "a prefill part or disabled prefix folding stays on the admission path");
+        check(!fold_turn_prefix(0, 10, cut, 64, 8, true) && !fold_turn_prefix(10, cut, cut, 64, 8, true),
+              "an earlier checkpoint or a restored prefix keeps the turn on the admission path");
+        const auto stops = [&](int64_t checkpoint) {
+            std::vector<int64_t> ends;
+            for (int64_t p = 0; p < last;) {
+                const int rows = folded_prompt_rows(p, last - p, checkpoint, 8);
+                if (rows <= 0) break;
+                p += rows;
+                ends.push_back(p);
+            }
+            return ends;
+        };
+        check(stops(cut) == std::vector<int64_t>{8, 16, 24, 32, 40, 42, 47},
+              "a forced window ends exactly before the reply header, then the slot reads the header");
+        const std::vector<int64_t> full = {8, 16, 24, 32, 40, 47};
+        check(stops(40) == full && stops(last) == full && stops(-1) == full,
+              "an aligned turn, a final checkpoint and an uncached read keep the full windows");
+    }
+    {
+        using Groups = std::vector<std::vector<size_t>>;
+        struct Slot { int64_t p, pend_check; std::vector<int> pend; };
+        std::vector<Slot> slots(8, Slot{8, 24, std::vector<int>(20)});
+        const auto limit = [&](Groups groups, int cap) {
+            basalt::program::serve::limit_turn_groups(groups, std::vector<int>(8, 8), cap,
+                                                      [&](size_t i) -> const Slot& { return slots[i]; });
+            return groups;
+        };
+        const Groups full = {{0, 1, 2, 3, 4, 5, 6, 7}};
+        check(limit(full, 32) == Groups{{0, 1, 2, 3}, {4, 5, 6, 7}} && limit(full, 64) == full,
+              "eight forced prefixes stay within the preferred rows or share a full resident window");
+        slots[0].pend_check = -1;
+        slots[1].pend_check = 28;
+        slots[2].pend_check = 8;
+        slots[3].pend_check = 4;
+        slots[4].pend.clear();
+        const Groups mixed = {{0, 1, 2, 3, 4}, {5, 6, 7}};
+        check(limit(mixed, 16) == Groups{{0, 1, 2, 3, 4}, {5, 6}, {7}} &&
+              limit(full, 16) == Groups{{0, 1, 2, 3, 4}, {5, 6}, {7}},
+              "headers, final checkpoints, uncached reads and decoders retain their group");
+        check(limit({{7, 2, 1, 5}}, 4) == Groups{{7}, {2, 1}, {5}},
+              "an oversized forced window runs alone without dropping or reordering slots");
+    }
+    {
         struct Image { int64_t start; uint64_t hash; };
         using basalt::program::serve::media_prefix_boundary;
         std::vector<Image> imgs{{10, 100}, {30, 200}};
