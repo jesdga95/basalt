@@ -154,6 +154,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     const uint64_t floor = std::max({(uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0,
                                      basalt::platform::ram_reserve()});
     const bool keep = o.conversation_cache_min_tokens <= 0 || tokens >= o.conversation_cache_min_tokens;
+    if (!keep) ++not_stored;   // below the token minimum: never stored, and until now silent
     const size_t warm_credit = park_warm_credit(tokens, active_slot());
     bool to_ram = keep && capture_admit(est - std::min(est, warm_credit) + park_prefault_inflight_bytes(), floor);
     if (keep && !to_ram) {
@@ -261,9 +262,11 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
     if (r.status != basalt::model::Status::Refused) return r;
     bool noted = false;
     for (const auto& idle : pool_idle(b, solo)) {
-        if (!noted)
+        if (!noted) {
             basalt::log::info("basalt serve", "KV pool short: slot %d needs %lld positions; idle conversations leave VRAM (%s)", b,
                               (long long) positions, s.kv_pool_line().c_str());
+            ++yield_short;
+        }
         noted = true;
         bool beside_failed = false;
         pool_park(idle.second, false, &beside_failed);

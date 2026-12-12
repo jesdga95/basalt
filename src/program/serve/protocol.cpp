@@ -129,11 +129,17 @@ void Runtime::report_conversations(long long restored, double restored_ms) {
         df.refused_queue = st.refused_queue;
         disk_figures = &df;
     }
+    basalt::protocol::ParkFigures pf;
+    pf.refused_no_telemetry = refused_no_telemetry;
+    pf.refused_guard = refused_guard;
+    pf.refused_short = refused_short;
+    pf.not_stored = not_stored;
+    pf.yield_short = yield_short;
     basalt::protocol::emit_text(basalt::protocol::conversation_line(conversations->size(), conversations->bytes(),
                                                                     conversations->evictions(), parking_refusals.total(),
                                                                     restored, restored_ms, disk_figures,
                                                                     (long long) (conversations->locked_bytes() >> 20),
-                                                                    (long long) (conversations->lock_skipped_bytes() >> 20)));
+                                                                    (long long) (conversations->lock_skipped_bytes() >> 20), &pf));
 }
 
 bool Runtime::capture_admit(uint64_t need, uint64_t floor, basalt::core::Admission* verdict) {
@@ -192,6 +198,12 @@ size_t Runtime::park_recycle_limit(std::optional<size_t> full_segments) {
 }
 
 void Runtime::refuse_parking(const basalt::core::Admission& why, const char* what, size_t tokens, uint64_t snapshot_bytes) {
+    switch (why.check) {
+    case basalt::core::AdmitCheck::NoTelemetry: ++refused_no_telemetry; break;
+    case basalt::core::AdmitCheck::BelowGuard: ++refused_guard; break;
+    case basalt::core::AdmitCheck::Short: ++refused_short; break;
+    case basalt::core::AdmitCheck::Admitted: break;
+    }
     if (parking_refusals.refused()) {
         const bool ram = conversations && conversations->enabled();
         basalt::log::warn("basalt serve", "conversation cache: %s refused for %zu tokens (snapshot %llu MiB): %s; %s closed "

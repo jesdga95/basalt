@@ -328,6 +328,10 @@ public:
     void wake_park_prefault();
     void run_park_prefault();
     basalt::core::RefusalEpisodes parking_refusals;
+    // park refusals grouped by the check that decided them, plus the two paths that never asked admission:
+    // refused= stays the total; these name which gate turned the capture away
+    uint64_t refused_no_telemetry = 0, refused_guard = 0, refused_short = 0;
+    uint64_t not_stored = 0, yield_short = 0;
     // the disk tier under it (--conversation-cache-dir): what leaves the session or the RAM cache is written there,
     // and a prompt that starts with a stored conversation reads it back, after a restart too
     basalt::core::ConversationStore disk{};
