@@ -30,6 +30,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+from batch_identity import run_slots  # noqa: E402
 from model_file import ModelFile  # noqa: E402
 
 PROMPTS = ("conv", "struct", "prose")
@@ -134,7 +135,7 @@ class Engine:
         self.proc = subprocess.Popen([engine_bin, "--serve", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=self.err, text=True, bufsize=1)
 
-    def line(self) -> str:
+    def read(self) -> str:
         line = self.proc.stdout.readline()
         if not line:
             raise EOFError("the engine ended")
@@ -143,7 +144,7 @@ class Engine:
         return line
 
     def ready(self) -> None:
-        while not self.line().startswith("READY"):
+        while not self.read().startswith("READY"):
             pass
 
     def send(self, text: str) -> None:
@@ -153,34 +154,15 @@ class Engine:
     def gen(self, ids: str, tokens: int) -> list[int]:
         self.send(f"GEN {tokens} temperature=0 {ids}")
         got: list[int] = []
-        while not (line := self.line()).startswith("DONE"):
+        while not (line := self.read()).startswith("DONE"):
             if line.startswith("T "):
                 got.append(int(line.split()[1]))
         return got
 
     def batch(self, placement: dict[int, str], tokens: int) -> dict[int, list[int]]:
         """The prompts of `placement` ({slot: ids}) admitted in that order and decoded together until each is done."""
-        got: dict[int, list[int]] = {b: [] for b in placement}
-        done: set[int] = set()
-
-        def take(line: str, admitting: int) -> None:
-            f = line.split()
-            if f[0] == "T":   # the admission's first token, when the slot's read samples it
-                got[admitting].append(int(f[1]))
-            elif f[0] == "BT":
-                got[int(f[1])] += [int(x) for x in f[2:]]
-            elif f[0] == "BDONE":
-                done.add(int(f[1]))
-
-        for b, ids in placement.items():
-            self.send(f"BGEN {b} {tokens} temperature=0 {ids}")
-            while not (line := self.line()).startswith("BADM"):
-                take(line, b)
-            if line.split()[2] == "0":   # finished in its read
-                done.add(b)
-        while done != set(placement):
-            take(self.line(), -1)
-        return got
+        jobs = [(b, f"temperature=0 {ids}") for b, ids in placement.items()]
+        return run_slots(self, jobs, tokens)[0]
 
     def close(self) -> None:
         try:
@@ -218,7 +200,7 @@ def slots_check(engine_bin: str, args: list[str], names: tuple[str, ...], prompt
             order = " ".join(f"{names[i]}@{b}" for b, i in place.items())
             for b, i in place.items():
                 runs.append((f"together ({order})", i, got[b]))
-    except (EOFError, BrokenPipeError, OSError) as x:
+    except (EOFError, BrokenPipeError, OSError, RuntimeError) as x:
         tail = (logs / "slots.err").read_text().strip().splitlines()[-5:]
         print(f"greedy_identity: the engine failed: {x} (logs: {logs})", *tail, sep="\n  ", file=sys.stderr)
         return 2

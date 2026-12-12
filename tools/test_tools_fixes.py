@@ -1,4 +1,4 @@
-"""Unit tests for community_calibrate, serve_soak, greedy_identity, ppl_gate, check_isa_isolation, and CMake invariants."""
+"""Unit tests for community_calibrate, serve_soak, batch_identity, greedy_identity, ppl_gate, check_isa_isolation, and CMake invariants."""
 import argparse
 import contextlib
 import io
@@ -19,6 +19,7 @@ TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 
+import batch_identity as bi  # noqa: E402
 import check_benchmarks as cb  # noqa: E402
 import check_isa_isolation as isa  # noqa: E402
 import community_calibrate as cal  # noqa: E402
@@ -223,6 +224,84 @@ class TestServeSoak(unittest.TestCase):
             soak._SERVED.pop(base_hang, None)
             srv_hang.shutdown()
             srv_hang.server_close()
+
+
+class TestBatchIdentity(unittest.TestCase):
+    def test_failed_slot_cannot_match_a_successful_reference(self):
+        # Both streams emit exactly the reference IDs. Only the final record distinguishes the failure.
+        for terminal in ("BDONE 1 2 room 1.0", "BDONE 1 2 cancel 1.0", "BDONE 1 2 error 1.0",
+                         "BDONE 1 1 length 1.0", "BDONE 1 3 stop 1.0", "BDONE 1 2", "BDONE 1 bad stop 1.0"):
+            with self.subTest(terminal=terminal):
+                engine = mock.Mock()
+                engine.read.side_effect = ["BADM 0 2", "BADM 1 2", "BT 1 8 9", "BT 0 8 9",
+                                           "BDONE 0 2 length 1.0", terminal]
+                with self.assertRaisesRegex(RuntimeError, "BDONE 1"):
+                    bi.run_slots(engine, [(0, "1"), (1, "2")], 2)
+
+    def test_cli_returns_engine_failure_and_closes_worker(self):
+        engine = mock.Mock()
+        engine.read.side_effect = ["BADM 0 2", "BT 0 7", "BDONE 0 1 room 1.0"]
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", ["batch_identity", "engine", "--model", "model"]), \
+                mock.patch.object(bi, "Engine", return_value=engine), contextlib.redirect_stdout(out):
+            self.assertEqual(bi.main(), 2)
+        engine.stop.assert_called_once()
+        self.assertIn("BDONE 0 1 room", out.getvalue())
+        self.assertNotIn("BATCH IDENTICAL", out.getvalue())
+
+    def test_empty_or_failed_admission(self):
+        for records in (["DONE 0 1 0 0 cancel", "BADM 0 0"], ["BADM 0 0"],
+                        ["T 9", "DONE 1 1 0 0 error", "BADM 0 0"], ["BADM 0 2", "BDONE 0 0 stop 1.0"]):
+            with self.subTest(records=records):
+                engine = mock.Mock()
+                engine.read.side_effect = records
+                with self.assertRaises(RuntimeError):
+                    bi.run_slots(engine, [(0, "1")], 2)
+
+    def test_interleaved_admissions_and_retry(self):
+        engine = mock.Mock()
+        engine.read.side_effect = ["T 7", "DONE 1 1 0 0 length", "BADM 0 1", "BWAIT 1",
+                                   "BT 0 8 9", "BDONE 0 3 length 1.0 1 2 2", "DONE 0 1 0 0 length", "BADM 1 2",
+                                   "BT 1 4 5", "BDONE 1 2 stop 1.0"]
+        self.assertEqual(bi.run_slots(engine, [(0, "1"), (1, "2")], 3)[0], {0: [7, 8, 9], 1: [4, 5]})
+        self.assertEqual(engine.send.call_count, 3)
+
+    def test_first_token_can_finish_during_admission(self):
+        engine = mock.Mock()
+        engine.read.side_effect = ["BADM 0 2", "T 3", "BT 0 4", "BDONE 0 1 stop 1.0", "DONE 1 1 0 0 stop", "BADM 1 0"]
+        self.assertEqual(bi.run_slots(engine, [(0, "1"), (1, "2")], 2)[0], {0: [4], 1: [3]})
+
+    def test_logprob_rows_follow_their_slot_and_pick(self):
+        engine = mock.Mock()
+        engine.read.side_effect = ["P 1 -0.4", "T 1", "BADM 0 1", "BADM 1 2", "BP 1 2 -0.1", "BP 1 3 -0.2",
+                                   "BT 1 2 3", "BP 0 4 -0.6", "BT 0 4", "BDONE 0 2 length 1", "BDONE 1 2 stop 1"]
+        scores = {}
+        bi.run_slots(engine, [(0, "1"), (1, "2")], 2, logprobs=scores)
+        self.assertEqual(scores, {0: [-0.4, -0.6], 1: [-0.1, -0.2]})
+        self.assertEqual(engine.send.call_args_list[0], mock.call("BGEN 0 2 logprobs=0 1"))
+
+    def test_missing_or_invalid_logprobs_are_not_identity(self):
+        for row in ("", "BP 0 2 -0.1", "BP 0 1 nan", "BP 0 1 -inf", "BP 0 1 -9999.000000", "BP 0 1"):
+            with self.subTest(row=row):
+                engine = mock.Mock()
+                engine.read.side_effect = ["BADM 0 2", row, "BT 0 1", "BDONE 0 1 stop 1.0"]
+                with self.assertRaisesRegex(RuntimeError, "logprob"):
+                    bi.run_slots(engine, [(0, "1")], 1, logprobs={})
+
+    def test_same_ids_different_logprobs(self):
+        for scored in (False, True):
+            with self.subTest(scored=scored):
+                engine = mock.Mock()
+                reply = ["BADM 0 2", "BP 0 1 -0.1", "BT 0 1", "BDONE 0 1 stop 1.0"]
+                engine.read.side_effect = reply * 5 + ["BADM 0 2", "BADM 1 2", "BP 0 1 -0.1", "BT 0 1",
+                    "BP 1 1 -0.2", "BT 1 1", "BDONE 0 1 stop 1.0", "BDONE 1 1 stop 1.0"]
+                argv = ["batch_identity", "engine", "--model", "model", "--slots", "2"]
+                if scored:
+                    argv.append("--check-logprobs")
+                with mock.patch.object(sys, "argv", argv), mock.patch.object(bi, "Engine", return_value=engine), \
+                        mock.patch.object(bi, "ram_experts", return_value=0), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(bi.main(), 1 if scored else 0)
+                self.assertEqual("logprobs=0" in engine.send.call_args.args[0], scored)
 
 
 class TestGreedyIdentity(unittest.TestCase):
