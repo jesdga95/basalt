@@ -8,6 +8,7 @@
 #pragma once
 
 #include "basalt/kernels/rope_scaling.hpp"
+#include "basalt/model/flag_defaults.hpp"
 
 #include <cstdint>
 #include <optional>
@@ -22,14 +23,14 @@ namespace basalt::model {
 
 struct RopeFlags {
     std::string type;          ///< --rope-scaling none|linear|yarn; empty = the flag is absent
-    double scale = 0;          ///< --rope-scale F: the extension factor; 0 = absent (the model file's, else 1 = off)
-    double freq_base = 0;      ///< --rope-freq-base N: 0 = the model's
-    double freq_scale = 0;     ///< --rope-freq-scale F: the raw ggml knob; 0 = 1/--rope-scale
-    double orig_ctx = 0;       ///< --yarn-orig-ctx N: 0 = the model's trained context
-    double ext_factor = -1.0;  ///< --yarn-ext-factor F: <0 = auto (1 for yarn, 0 otherwise)
-    double attn_factor = 1.0;  ///< --yarn-attn-factor F
-    double beta_fast = 32.0;   ///< --yarn-beta-fast F
-    double beta_slow = 1.0;    ///< --yarn-beta-slow F
+    double scale = flag_default::rope_scale;   ///< --rope-scale F: the extension factor; 0 = absent (the model file's, else 1 = off)
+    double freq_base = flag_default::rope_freq_base;   ///< --rope-freq-base N: 0 = the model's
+    double freq_scale = flag_default::rope_freq_scale;   ///< --rope-freq-scale F: the raw ggml knob; 0 = 1/--rope-scale
+    double orig_ctx = flag_default::yarn_orig_ctx;   ///< --yarn-orig-ctx N: 0 = the model's trained context
+    double ext_factor = flag_default::yarn_ext_factor;   ///< --yarn-ext-factor F: <0 = auto (1 for yarn, 0 otherwise)
+    double attn_factor = flag_default::yarn_attn_factor;   ///< --yarn-attn-factor F
+    double beta_fast = flag_default::yarn_beta_fast;   ///< --yarn-beta-fast F
+    double beta_slow = flag_default::yarn_beta_slow;   ///< --yarn-beta-slow F
 };
 
 /// The flags as words for an identity (a parked conversation's K is stored rotated): empty when none was given.

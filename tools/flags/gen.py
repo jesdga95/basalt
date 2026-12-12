@@ -27,6 +27,7 @@ def outputs(table: dict, root: Path) -> dict[str, str]:
     models = built_in_models(root)
     return {
         "include/basalt/model/flag_table.inc": cpp_out.flag_rows(table, models, table_stamp()),
+        "include/basalt/model/flag_defaults.hpp": cpp_out.flag_defaults(table),
         "src/program/cli/flag_help.inc": cpp_out.engine_help(table),
         **schema_out.outputs(table),
         **docs_out.outputs(table, root),

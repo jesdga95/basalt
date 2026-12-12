@@ -1,4 +1,4 @@
-"""The C++ files written from the flag table: the engine's flag rows and its --help text."""
+"""The C++ files written from the flag table: the engine's flag rows, its --help text and its defaults."""
 from __future__ import annotations
 
 import hashlib
@@ -64,4 +64,36 @@ def engine_help(table: dict) -> str:
     """src/program/cli/flag_help.inc: the option lines of `basalt --help`, one string literal a line."""
     out = ["// Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again."]
     out += [c_string(line + "\n") for line in option_lines(table["engine"], HELP_COLUMN)]
+    return "\n".join(out) + "\n"
+
+
+def default_type(flag: dict) -> str | None:
+    """The C++ type of a flag's default: a number's follows the flag's type; text only for a `string` flag (a choice
+    is stored as what it means, which tests/program/flag_table_test.py holds against the table)."""
+    value, kind = flag["default"], flag.get("type")
+    if isinstance(value, str):
+        return "const char*" if kind == "string" else None
+    if kind == "count":
+        return {"i32": "int", "mib": "int64_t"}[flag["limit"]]
+    return {"int": "int", "i64": "int64_t", "f64": "double"}.get(kind, "double" if isinstance(value, float) else "int")
+
+
+def flag_defaults(table: dict) -> str:
+    """include/basalt/model/flag_defaults.hpp: a constant per engine flag whose default the option structs hold."""
+    out = [
+        "// Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.",
+        "#pragma once",
+        "",
+        "#include <cstdint>",
+        "",
+        "/// The default of each engine flag that states one, under the flag's name: what an option struct starts from.",
+        "namespace basalt::model::flag_default {",
+    ]
+    for key, entry in table["engine"].items():
+        flag = facts(entry)
+        if "default" in flag and default_type(flag):
+            value = flag["default"]
+            text = c_string(value) if isinstance(value, str) else repr(float(value)) if default_type(flag) == "double" else str(value)
+            out.append(f"inline constexpr {default_type(flag)} {identifier(key)} = {text};")
+    out.append("}  // namespace basalt::model::flag_default")
     return "\n".join(out) + "\n"

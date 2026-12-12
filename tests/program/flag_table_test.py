@@ -9,6 +9,8 @@ refused parse ends with (code=none: accepted) and then every option.
 import os
 import subprocess
 import sys
+import tomllib
+from pathlib import Path
 
 # (model, words, exit code or None, a line of stdout or part of stderr that must be there)
 CASES = [
@@ -35,6 +37,30 @@ CASES = [
 ]
 
 
+# a default in words that the parse does not hold: --prefill's is set once the flags are read, --drafter's is the pack's
+AFTER_THE_PARSE = {"prefill", "drafter"}
+
+
+def word_defaults(dump: str, env: dict) -> list[str]:
+    """The flags whose default in words (a choice's) is not what the options start as: giving the default must change
+    nothing but the mark that the flag was given. A number's default is the table's by include (flag_defaults.hpp)."""
+    table = tomllib.loads((Path(__file__).resolve().parents[2] / "data" / "flags.toml").read_text(encoding="utf-8"))["engine"]
+    wrong = []
+    for key, entry in table.items():
+        flag = entry.get("flag", {})
+        if not isinstance(flag.get("default"), str) or flag.get("type") == "string" or key in AFTER_THE_PARSE:
+            continue
+        arch = flag.get("models", ["-"])[0]
+        runs = [subprocess.run([dump, arch, *words], capture_output=True, text=True, env=env, timeout=60)
+                for words in ([], ["--" + key, flag["default"]])]
+        if "this build has no model" in runs[0].stderr:
+            continue
+        start, given = ([line for line in r.stdout.splitlines() if "_given=" not in line] for r in runs)
+        if start != given or start[:1] != ["code=none"]:
+            wrong.append(f"--{key} {flag['default']}: " + "; ".join(sorted(set(start) ^ set(given)))[:300])
+    return wrong
+
+
 def main() -> int:
     env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
     failed = 0
@@ -49,7 +75,9 @@ def main() -> int:
             failed += 1
             print(f"FAIL {arch} {' '.join(words)}: code={got}, want {code} and {text!r}\n{r.stderr[-300:]}")
     print(f"{len(CASES) - failed}/{len(CASES)} cases")
-    return 1 if failed else 0
+    wrong = word_defaults(sys.argv[1], env)
+    print("\n".join(f"FAIL the table's default is not the options': {line}" for line in wrong), end="\n" if wrong else "")
+    return 1 if failed or wrong else 0
 
 
 if __name__ == "__main__":
