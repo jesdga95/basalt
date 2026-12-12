@@ -654,6 +654,7 @@ private:
     void solo_leave(std::string& e);
     basalt::core::SessionState* solo_bound_ = nullptr;
     int solo_b_ = -1;
+    int solo_last_b_ = -1;   ///< last slot that ran on the solo path, for resetting sequence survival across switches
     std::atomic<bool> read_others_{false};   ///< the prompt read now is a slot's while other slots decode: its windows are batch windows
     bool solo_off_ = false;
     bool solo_short_noted_ = false;   ///< the first solo graph set found no room, said once
@@ -662,6 +663,7 @@ private:
     basalt::model::Result solo_draft_block(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_dmtp(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_end(int32_t* ids, float* conf, int max_n, int& n);
+    void update_solo_rule(int64_t pos, bool skipped, double max_ms);
     basalt::model::Result solo_bias(const float* bias);
     basalt::model::Result slot_bias(int b, const float* bias);
     std::vector<std::vector<float>> slot_bias_;   ///< (turns) each slot's logit bias, empty: none
@@ -681,7 +683,7 @@ private:
     int32_t solo_drawn_anchor_ = -1;
     int solo_drawn_n_ = 0;
     basalt::core::DraftCumAdapt solo_cum_{draft_table()};
-    // --exp mtp_rule=1: the cost-aware draft rule (DraftRule) for the solo windows' chains and windows
+    // cost-aware draft rule (DraftRule) for solo windows: active for DFlash2 by default and for MTP via mtp_rule; off under --reproducible
     bool solo_rule_on_ = false;
     bool solo_skip_on_ = false;   // mtp_skip: a round makes no drafts when the rule expects none to pay
     bool solo_skipped_ = false;   // the last solo round made none (its rows wait in the drafter's store)

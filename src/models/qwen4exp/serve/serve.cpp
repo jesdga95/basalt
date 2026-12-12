@@ -54,9 +54,14 @@ int Engine::init_slots() {
     bt_dr_acc = 0;
     // concur9_logit_hash: a hash of the head logits of every accepted row, on stderr
     logit_hash = basalt::core::exp_flag("concur9_logit_hash", 0) != 0;
-    solo_rule_on_ = basalt::core::exp_flag("mtp_rule", 0) != 0;
-    solo_skip_on_ = solo_rule_on_ && basalt::core::exp_flag("mtp_skip", 0) != 0;
-    solo_rule_.use_top1 = solo_rule_on_ && basalt::core::exp_flag("mtp_top1", 0) != 0;
+    solo_rule_on_ = !o.reproducible && ((df_on && !dm_on) || basalt::core::exp_flag("mtp_rule", 0) != 0);
+    // DFlash2 commits every window to the drafter context, so draft skipping stays off for block drafters.
+    solo_skip_on_ = !df_on && !dm_on && solo_rule_on_ && basalt::core::exp_flag("mtp_skip", 0) != 0;
+    solo_rule_.use_top1 = !df_on && !dm_on && solo_rule_on_ && basalt::core::exp_flag("mtp_top1", 0) != 0;
+    solo_rule_.reset_sequence();
+    solo_rule_now_ = {};
+    solo_dpos_ = -1;
+    solo_last_b_ = -1;
     // adaptive tier rounds in the batch windows (routing counts from every row of every slot)
     batch_adapt = adapt_fast && !drive.d.usage.empty();
     ba_win = ba_swaps = ba_rounds = ba_swaps_l = ba_rounds_l = ba_h_l = ba_m_l = ba_noplace = ba_ahead = ba_ahead_l = 0;

@@ -9,6 +9,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
 
+#include <cmath>
 #include <utility>
 
 namespace basalt::models::qwen4exp::serve {
@@ -56,6 +57,12 @@ bool Engine::solo_enter(int b, int64_t pos) {
     }
     if (!ver.bind_session(view, e) || (mtp_on && batch_spec && !mtp.use_store(b, e))) return false;
     if (mtp_on) mtp.set_ple_session(view);
+    if (solo_last_b_ != b) {
+        solo_rule_.reset_sequence();
+        solo_rule_now_ = {};
+        solo_last_b_ = b;
+    }
+    solo_dpos_ = -1;
     solo_bound_ = view;
     solo_b_ = b;
     return true;
@@ -106,6 +113,7 @@ void Engine::solo_leave(std::string& e) {
     if (mtp_on) mtp.set_ple_session(&ss);
     solo_bound_ = nullptr;
     solo_b_ = -1;
+    solo_dpos_ = -1;
     solo_drawn_n_ = 0;
 }
 
@@ -220,8 +228,8 @@ Result Engine::solo_kept(int keep) {
     std::string e;
     solo_kept_ = keep;
     if (solo_T_ > 1 && solo_own_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
-    if (solo_rule_on_) solo_rule_.observe(solo_own_ ? solo_T_ - 1 : 0, solo_own_ ? keep - 1 : 0);
-    if (solo_rule_on_ && solo_rule_.use_top1 && solo_T_ == 1) {   // a window without drafts: the target's confidence
+    if (solo_rule_on_ && !dm_on) solo_rule_.observe(solo_own_ ? solo_T_ - 1 : 0, solo_own_ ? keep - 1 : 0);
+    if (solo_rule_on_ && !df_on && !dm_on && solo_rule_.use_top1 && solo_T_ == 1) {   // a window without drafts: the target's confidence
         float lp[basalt::kernels::kLogprobStride];
         if (ver.row_logprobs(0, 1, solo_out, 1, lp, true)) solo_rule_.top1 = expf(lp[3]);
     }
@@ -231,6 +239,19 @@ Result Engine::solo_kept(int keep) {
     if (dm_on && !solo_early_ && !dmtp.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
     if (!ver.commit_defer(keep, e)) return {Status::Error, e};
     return {};
+}
+
+// A round runs from one draft's start to the next's: its draft work and the window it drew, priced by that window's
+// row count (timing from window start to window start would charge a window's drafts to the preceding window).
+void Engine::update_solo_rule(int64_t pos, bool skipped, double max_ms) {
+    const auto now = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(now - solo_w0_).count();
+    if (solo_dpos_ >= 0 && solo_pos_ == solo_dpos_ && solo_T_ > 0 && std::isfinite(ms) && ms > 0.0 && ms < max_ms)
+        solo_rule_.observe_ms(skipped ? 0 : solo_T_, ms);
+    solo_w0_ = now;
+    solo_dpos_ = pos;
+    // Block drafting pays its draft pass once per window rather than once per token, so use a flatter initial slope.
+    solo_rule_.fill(solo_rule_now_, df_on ? 0.08 : 0.17);
 }
 
 // the draft layer takes the window's rows and drafts on from the last row kept
@@ -247,15 +268,7 @@ Result Engine::solo_draft(int32_t anchor, int64_t pos, int n) {
     mtp.set_cum_th(solo_cum_.th());
     mtp.set_host_th(solo_cum_.th());
     if (solo_rule_on_) {
-        // a round runs from one draft's start to the next's: its chain and the window it drew, priced by that
-        // window's rows (timed from window start to window start, a window's drafts would price the one before it)
-        const auto now = std::chrono::steady_clock::now();
-        const double ms = std::chrono::duration<double, std::milli>(now - solo_w0_).count();
-        if (solo_dpos_ >= 0 && solo_pos_ == solo_dpos_ && solo_T_ > 0 && ms < 50.0)
-            solo_rule_.observe_ms(solo_skipped_ ? 0 : solo_T_, ms);
-        solo_w0_ = now;
-        solo_dpos_ = pos;
-        solo_rule_.fill(solo_rule_now_);
+        update_solo_rule(pos, solo_skipped_, 50.0);
         if (solo_skip_on_ && mtp.can_defer() && basalt::core::DraftRuleAdapt::skip_drafts(solo_rule_now_, S_mtp)) {
             // no drafts: the kept rows wait in the main sequence's store for the next round that drafts (NInfer's
             // bypass), and the commit goes out now
@@ -299,6 +312,10 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
     const int sess = solo_b_ >= 0 ? solo_b_ : 0;
     const cudaStream_t s = ver.stream();
+    if (solo_rule_on_) {
+        solo_skipped_ = false;
+        update_solo_rule(pos, false, 100.0);
+    }
     solo_drawn_n_ = 0;
     const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
     basalt::kernels::CandidateDraw draw{};
