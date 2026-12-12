@@ -166,9 +166,9 @@ Flow Request::complete() {
             slot_init(sl);
             sl.x = x;
             sl.p = p;
-            if (defer_read >= 0) {   // the slot reads the rest of the prompt in its windows, then takes the turn checkpoint
+            if (defer_read >= 0) {   // the slot takes any turn checkpoint still ahead of the deferred read
                 sl.pend.assign(ids32.begin() + defer_read + 1, ids32.begin() + n);
-                sl.pend_check = part_checkpoint(n - 1);
+                if (turn_at > defer_read) sl.pend_check = turn_at;
             }
             sl.produced = batch_first ? 0 : 1;
             sl.drawn0 = reply_drawn();
