@@ -102,13 +102,17 @@ class EngineSlots:
         (optional trailing accepted, offered, windows; without them they are unknown, never an earlier run's)."""
         if len(f) < 5 or not isinstance(self.last, dict):
             return
-        prev = {k: v for k, v in self.last.items() if k not in ("drafts_accepted", "drafts_offered", "windows", "hits", "lookups", "offloaded")}
+        # An older BDONE omits file lookups. The admission's file reads cannot be divided by the slot's lookups.
+        prev = {k: v for k, v in self.last.items() if k not in (
+            "drafts_accepted", "drafts_offered", "windows", "hits", "lookups", "offloaded", "file_reads")}
         counts = {"drafts_accepted": int(f[5]), "drafts_offered": int(f[6])} \
             if len(f) >= 7 and f[5].isdigit() and f[6].isdigit() else {}
         if len(f) >= 8 and f[7].isdigit():
             counts["windows"] = int(f[7])
         if len(f) >= 11 and all(x.isdigit() for x in f[8:11]):   # the request's expert lookups (none counted: all zero)
             counts.update(hits=int(f[8]), lookups=int(f[9]), offloaded=int(f[10]))
+            if len(f) >= 12 and f[11].isdecimal():
+                counts["file_reads"] = int(f[11])
         self.last = {**prev, **counts, "finish": f[3], "decode_ms": float(f[4]),
                      "generated": int(f[2]) if f[2].isdigit() else self.last.get("generated")}
 
