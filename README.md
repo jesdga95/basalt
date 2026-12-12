@@ -45,6 +45,12 @@ git clone https://github.com/jesdga95/basalt && cd basalt
 cmake --workflow --preset release       # every model: bin/basalt, bin/basalt-bench, bin/basalt-vision, and .venv
 ```
 
+Optional, to build only some models:
+
+```sh
+cmake --preset release -DBASALT_MODELS=qwen4exp && cmake --build --preset release
+```
+
 The preset builds with Ninja on Linux and with Visual Studio on Windows, so no Developer prompt is needed. A build of
 some models only, the tests, or a generator of your own: [building](docs/building.md).
 
@@ -134,6 +140,7 @@ How a request names a video, and the limits: [video](docs/running.md#video).
 - **Quality:** [precision](docs/precision/index.md), [method](docs/precision/quality-suite.md).
 - **Build and develop:** [building](docs/building.md), [adding a model](docs/architecture/adding-a-model.md), [community runs](docs/community.md),
   [changelog](docs/changelog/index.md), [contributing](CONTRIBUTING.md).
+- **Coding agents:** In a Basalt checkout, ask your agent to read [AGENTS.md](AGENTS.md) and follow [CONTRIBUTING.md](CONTRIBUTING.md) before changing or benchmarking Basalt.
 
 ## Credits
 

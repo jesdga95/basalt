@@ -106,8 +106,10 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
     if (n == 0) return true;
     const OnDevice on_device(device_);
     const uint64_t want = backed_ + n;
-    const bool paged = reservoir != nullptr && reservoir->active() && reservoir->granule() == gran_;
-    if (paged) return ensure_paged(n, keep_free, err, stream, *reservoir);
+    // the first extent decides where the array's pages come from until it holds none again: its extents are all the
+    // reservoir's one-granule pages or all its own mappings
+    if (extents_.empty()) reservoir_ = reservoir != nullptr && reservoir->active() && reservoir->granule() == gran_ ? reservoir : nullptr;
+    if (reservoir_) return ensure_paged(n, keep_free, err, stream, *reservoir_);
     if (keep_free > 0) {
         uint64_t free_b = 0, total_b = 0;
         std::string why;
@@ -155,7 +157,6 @@ bool ElasticArray::ensure_paged(uint64_t n, uint64_t keep_free, std::string& err
             }
         }
     }
-    reservoir_ = &res;
     const uint64_t start = backed_;
     const size_t first = extents_.size();
     const auto undo = [&] {   // the pages mapped so far go back; the extents past `first` are this call's

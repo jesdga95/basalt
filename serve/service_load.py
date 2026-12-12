@@ -72,6 +72,8 @@ class ServiceLoad:
             self._ensure_loaded()
             if self.on_loaded is not None:
                 self.on_loaded()
+            # A cold load can outlast the idle timeout. Refresh it before releasing the fifo.
+            self.last_request_at = time.time()
         except (EngineDied, EngineStuck, GpuBusy) as e:
             if self.booting:                            # the requests queued behind it get this, not a second try
                 self.boot_error = e if isinstance(e, EngineStartError) else EngineStartError(str(e))
@@ -132,10 +134,11 @@ class ServiceLoad:
         try:
             tries = 1 if self.booting else self.start_tries   # the start-up load tries once
             self.engine.restart(tries=tries) if tries else self.engine.restart()
-        except EngineStartError as e:                   # a line, not a traceback
-            print(f"[server] error: {e}", flush=True)
+        except EngineStartError as e:                   # a line, not a traceback; the router does not print it again
+            print(f"[server] error: {self.model} did not load: {e}", flush=True)
             if e.log:
                 print(f"[server] engine log: {e.log}", flush=True)
+            e.shown = True
             raise
         if again:
             print("[server] engine running again", flush=True)
