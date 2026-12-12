@@ -80,7 +80,7 @@ inline bool slot_fits_vram(uint64_t free_bytes, uint64_t slot_bytes, uint64_t ke
 /// INFO words for the last card to lower the slot count. A failed free-memory reading gives no figure.
 inline std::string slot_limit_info(const char* reason, int dev, uint64_t needed, std::optional<uint64_t> free_bytes,
                                    uint64_t kept = 0) {
-    std::string words = std::string(" batch_slots_reason=") + reason + " batch_slots_cuda=" + std::to_string(dev) +
+    std::string words = std::string("batch_slots_reason=") + reason + " batch_slots_cuda=" + std::to_string(dev) +
                         " batch_slots_needed_mib=" + std::to_string(needed >> 20);
     if (free_bytes) words += " batch_slots_free_mib=" + std::to_string(*free_bytes >> 20);
     if (kept) words += " batch_slots_kept_mib=" + std::to_string(kept >> 20);
