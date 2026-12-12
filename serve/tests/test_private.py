@@ -158,6 +158,24 @@ class PrivateNotesTest(unittest.TestCase):
             self.assertEqual(TOOL in out.getvalue(), not private)
             self.assertIn("[server] error: engine", out.getvalue())
 
+    def test_a_markup_retry_is_logged_without_the_names(self):
+        # a call to a tool the request did not offer, inside a code fence the reply left open: no call, retried once
+        bad = f"x\n```\n<tool_call>\n<function={TOOL}>\n<parameter=entry>\nx\n</parameter>\n</function>\n</tool_call>"
+        good = "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>"
+        tools = [{"name": "bash", "parameters": {"properties": {"command": {"type": "string"}}}}]
+        for private in (False, True):
+            tok = ByteTokenizer()
+            svc = Service(MockEngine(tok, [bad, good], max_context=200000), tok,
+                          ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+            svc.private = private
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                done = [x for kind, x in svc.run(tok.encode("hi"), False, tools, 2000, {}, threading.Event())
+                        if kind == "done"][0]
+            self.assertEqual(done["tool_markup_retry"]["reason"], "rejected")
+            self.assertIn("tool-call markup that is no call (rejected", out.getvalue())
+            self.assertEqual(TOOL in out.getvalue(), not private)
+
     def test_a_document_name_stays_out_of_the_log(self):
         with sources(ImageSources()):
             self.assertEqual(_logged(ASKED), f' "{ASKED}"')

@@ -10,8 +10,8 @@ one sees the others' requests.
 - The request monitor records nothing. `/api-monitor`, `/api/monitor` and `POST /api/monitor/clear` answer 404.
 - `/status`, `/metrics`, `/api/state/stream` and the console carry figures only: no answer tail, no tool name.
 - The log (`/api/logs` and the console) carries no client text: a request the engine refuses is logged without the reason, a
-  document without its name, a failed request's stack trace without the exception's message. The client still gets the whole
-  error.
+  document without its name, a reply retried for stray tool-call markup without the names in it, a failed request's stack
+  trace without the exception's message. The client still gets the whole error.
 - `--debug` logs requests and the model's raw text, so `--private` with `--debug` stops the start.
 
 The prompt cache, the conversation cache and the KV cache work as before. They stay inside the engine (and in the model's cache
