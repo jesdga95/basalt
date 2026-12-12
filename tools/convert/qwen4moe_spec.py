@@ -14,8 +14,8 @@ from dataclasses import dataclass
 TEXT_TYPES = ("qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text")
 DENSE_TYPES = ("qwen4", "qwen4_text")   # the dense architecture: Qwen4-Exp's layers with a gated MLP in place of the routed experts and PLE
 LINEAR, QSA = "linear_attention", "indexed_attention"
-# the layer type of the QSA layers in a released config ("full_attention") and in transformers' ("indexed_attention")
-QSA_NAMES = ("full_attention", "indexed_attention")
+# the layer type of the QSA layers in a released config ("full_attention"), in transformers' ("indexed_attention") and in llm-compressor's export ("qwen_sparse_attention")
+QSA_NAMES = ("full_attention", "indexed_attention", "qwen_sparse_attention")
 
 # transformers' defaults for the fields a config may leave out (Qwen4MoeTextConfig)
 DEFAULTS = {

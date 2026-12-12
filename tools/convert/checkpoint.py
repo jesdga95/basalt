@@ -249,7 +249,9 @@ def _expert_job(args):
                 tail.append(s2)
                 parts.append(nvfp4_rows(w, sc))
                 continue
-            (wp, wo, wshape), sent, (tp, to) = ent
+            (wp, wo, wshape), sent, tsrc = ent
+            tp, to = tsrc[0], tsrc[1]
+            recip = len(tsrc) > 2 and tsrc[2]   # compressed-tensors' weight_global_scale holds the reciprocal
             w = np.fromfile(wp, dtype=np.uint8, count=wshape[0] * wshape[1], offset=wo).reshape(wshape)
             try:
                 sc = _scales(sent)
@@ -257,7 +259,12 @@ def _expert_job(args):
                 return f"{err} (the matrix at {wp.name}+{wo})"
             if (sc & 0x80).any() or (sc == 0x7F).any():
                 return f"a UE4M3 scale with the sign bit set or NaN at {wp.name}+{wo}"
-            tail.append(np.fromfile(tp, dtype="<f4", count=1, offset=to)[0])
+            tv = np.fromfile(tp, dtype="<f4", count=1, offset=to)[0]
+            if recip:
+                if not (np.isfinite(tv) and tv > 0):
+                    return f"a weight_global_scale that is not finite and positive: {tv}"
+                tv = np.float32(1.0) / tv
+            tail.append(tv)
             parts.append(nvfp4_rows(w, sc))
         t = np.array(tail + [0.0], dtype="<f4")
         if not (np.isfinite(t).all() and (t[:3] > 0).all()):
@@ -333,6 +340,7 @@ class CheckpointExperts:
         self.blob = 2 * ff * S.nvfp4_row_bytes(h) + h * S.nvfp4_row_bytes(ff) + S.NVFP4_TAIL
         self.gu_type = self.d_type = NVFP4
         known = {f"{r}.{k}" for r in self.ROLES for k in ("weight", "weight_scale", "weight_scale_2", "input_scale",
+                                                          "weight_packed", "weight_global_scale", "input_global_scale",
                                                           "weight_scale" + CSF_FIXED, "weight_scale" + CSF_EXC,
                                                           "weight_scale_inv")}
         for k in ck.t:
@@ -354,6 +362,13 @@ class CheckpointExperts:
                         continue
                     p = f"model.language_model.layers.{l}.mlp.experts.{e}.{r}."
                     rows, cols = shapes[r]
+                    if p + "weight_packed" in ck.t:   # compressed-tensors (llm-compressor): weight_packed holds the same E2M1 pairs, weight_global_scale is 1 / weight_scale_2
+                        ck.need(p + "weight_packed", "U8", (rows, cols // 2))
+                        sc = self._scales_at(p + "weight_scale", rows, cols)
+                        ck.need(p + "weight_global_scale", "F32", (1,))
+                        w, t = ck.t[p + "weight_packed"], ck.t[p + "weight_global_scale"]
+                        ex.append(((w[0], w[1], w[3]), sc, (t[0], t[1], True)))
+                        continue
                     ck.need(p + "weight", "U8", (rows, cols // 2))
                     sc = self._scales_at(p + "weight_scale", rows, cols)
                     ck.need(p + "weight_scale_2", "F32", ())
