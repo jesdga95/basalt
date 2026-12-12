@@ -2934,7 +2934,11 @@ if(BUILD_TESTING)
 endif()
 endif()
 if(BUILD_TESTING)
-  add_executable(native_expert_parity tests/kernels/native_expert_parity.cpp)
+  add_executable(native_expert_parity
+    tests/kernels/native_expert_parity.cpp
+    tests/kernels/native_expert_parity_cpu.cpp
+    tests/kernels/native_expert_parity_gpu_pair.cpp
+    tests/kernels/native_expert_parity_mxfp4.cpp)
   target_include_directories(native_expert_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(native_expert_parity PRIVATE kernels kernels_cpu artifact ${_gpu_runtime_target})
   if(BASALT_BUILD_BENCH)
