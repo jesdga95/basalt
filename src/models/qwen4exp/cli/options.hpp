@@ -1,6 +1,7 @@
 #pragma once
 
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/program/options.hpp"
 #include <optional>
 #include <string>
 #include <vector>
@@ -8,7 +9,6 @@
 namespace basalt::core { struct Json; }
 namespace basalt::models::qwen4exp { struct Options; }
 namespace basalt::kernels { struct RopeScaling; struct SamplerParams; }
-namespace basalt::program { struct CommonOptions; }
 
 namespace basalt::models::qwen4exp::cli {
 
