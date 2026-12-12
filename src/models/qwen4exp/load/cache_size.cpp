@@ -338,7 +338,7 @@ int cache_size(Context& context) {
             basalt::log::error("basalt generate", "no VRAM is left for the expert cache: it needs at least %lld slots "
                                  "(%lld MiB), about %lld MiB more than this card has free. To make room: a smaller "
                                  "--max-context (the session, mostly its KV cache, takes %lld MiB at %lld tokens), "
-                                 "--kv q4_0, a smaller draft vocabulary (the draft head takes "
+                                 "--kv nvfp4, a smaller draft vocabulary (the draft head takes "
                                  "%lld MiB now)%s, images on the CPU, or close other programs that use the GPU%s",
                          (long long) min_slots, (long long) ((min_slots * blob) >> 20), (long long) short_mib,
                          (long long) session_mib, (long long) o.max_context, (long long) (draft_bind >> 20),

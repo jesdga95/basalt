@@ -7,6 +7,7 @@
 #include "expert_tier_internal.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -202,14 +203,6 @@ void ExpertTier::expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint3
             pair_home.push_back((uint8_t) (s.dev ? ExpertHome::Vram : s.peer ? ExpertHome::Peer : s.pinned ? ExpertHome::Ram : ExpertHome::File));
         }
     map_.take(lookups);
-}
-
-void ExpertTier::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
-    std::vector<uint8_t> pair_home;
-    std::vector<uint32_t> lookups;
-    expert_pairs(pair_home, lookups);
-    total = (int64_t) pair_home.size();
-    core::expert_map_build(pair_home, lookups, homes, routed);
 }
 
 ExpertTier::Source ExpertTier::locate(int layer, int e) const {

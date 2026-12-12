@@ -78,8 +78,8 @@ fail("shared code names a model or its token ids", hits)
 # A model's widths in shared code: what a name check cannot see. Each allowed file says why.
 WIDTHS = re.compile(r"\b(2560|10240|1382400|1,382,400)\b|\bFF = 640\b|\b48 ?[x*] ?512\b")
 WIDTH_OK = {
-    "include/basalt/program/options.hpp": "2560 MiB, a RAM floor",
-    "src/program/cli/help.cpp": "2560 MiB, a RAM floor",
+    "include/basalt/model/flag_defaults.hpp": "2560 MiB, a RAM floor",
+    "src/program/cli/flag_help.inc": "2560 MiB, a RAM floor",
     "src/kernels/cuda/gu2.cuh": "a shared kernel's instance for this width; other widths take the other path",
     "include/basalt/kernels/q80p.cuh": "the Q8_0 head screen's instance for this row width; other widths are refused",
     "src/kernels/cuda/gdn_window.cu": "the block widths the GDN window kernel is instantiated for; others are refused",

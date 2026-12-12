@@ -8,15 +8,16 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/log.hpp"
+#include "basalt/model/pack_json.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <cstring>
 #include <iterator>
 #include <numeric>
 #include <string_view>
@@ -53,22 +54,6 @@ constexpr float kLayerSlotWeights[42] = {
 constexpr uint64_t kSplitPromptFloor = 1ull << 30;
 // the HCA window ring's capacity (session_internal.hpp's kHcaWinCap)
 constexpr int kSplitHcaWinCap = 256;
-
-inline float bf16_to_f32(uint16_t u) {
-    uint32_t bits = (uint32_t) u << 16;
-    float f = 0.0f;
-    std::memcpy(&f, &bits, 4);
-    return f;
-}
-
-/// The layer `name` belongs to ("blk.<l>.*"), -1 for a global tensor.
-int tensor_layer(const std::string& name) {
-    if (name.compare(0, 4, "blk.") != 0) return -1;
-    size_t i = 4;
-    int l = 0;
-    while (i < name.size() && name[i] >= '0' && name[i] <= '9') l = l * 10 + (name[i++] - '0');
-    return i < name.size() && name[i] == '.' && i > 4 ? l : -1;
-}
 
 /// The device bytes `name` takes as it loads (the tensor loop's own roundings: the Q8_0 head, the BF16 routers).
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
@@ -107,7 +92,7 @@ bool ErnieModel::embedding_row(int32_t token, float* out) const {
     const int64_t n = geo().n_embd;
     if (token < 0 || (int64_t) token >= geo().n_vocab) return false;
     const uint16_t* row = embd_ + (size_t) token * (size_t) n;
-    for (int64_t i = 0; i < n; ++i) out[i] = bf16_to_f32(row[i]);
+    for (int64_t i = 0; i < n; ++i) out[i] = kernels::f32_from_bf16(row[i]);
     return true;
 }
 
@@ -217,7 +202,7 @@ model::SplitSpec ErnieModel::split_spec(const model::GpuCards& c) const {
     for (int l = 0; l < g.n_layers; ++l) {
         uint64_t bytes = 0;
         for (const auto& [name, t] : pack_.tensors)
-            if (tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t);
+            if (model::pack_json::tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t);
         uint64_t cache_bytes = 0;
         if (g.is_dsa(l))   // elastic MLA-DSA caches: back dsa_base positions at start; more come from the expert tier on demand
             cache_bytes = (uint64_t) dsa_base * (dsa_row + idx_row);
@@ -230,7 +215,7 @@ model::SplitSpec ErnieModel::split_spec(const model::GpuCards& c) const {
     // buffers' floor on both
     uint64_t head_side = 0;
     for (const auto& [name, t] : pack_.tensors)
-        if (tensor_layer(name) < 0 && name != "token_embd.weight")   // the embeddings ride in host RAM
+        if (model::pack_json::tensor_layer(name) < 0 && name != "token_embd.weight")   // the embeddings ride in host RAM
             head_side += tensor_dev_bytes(name, t);
     if (req_ && req_->spec >= 2 && pack_.dspark.present)   // the drafter rides with the head: count it before plan_load
                                                           // (plan_load's own gate: --spec-oracle keeps draft off and loads it)
@@ -413,7 +398,7 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
             d.bytes = t.bytes / 2;
         }
         // the card of a split runs the tensor's layer (the global tensors and the head ride with the head card)
-        const int tl = tensor_layer(name);
+        const int tl = model::pack_json::tensor_layer(name);
         d.device = card_device(tl >= 0 ? card_of(tl) : head_card());
         core::OnDevice here(d.device);
         const uint64_t past =
