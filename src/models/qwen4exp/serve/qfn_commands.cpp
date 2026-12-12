@@ -97,6 +97,8 @@ bool QfnEngine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
     bool any_slept = false;
     if (down)
         for (size_t i = 0; i < all_peers.size(); ++i) any_slept = any_slept || peer_ok[i] != 0;
+    if (down && o.diag_sleep_refuse && verr.empty())
+        verr = "diag: the sleep is refused after the peer tiers slept";
     vram_command(down ? "VRAM " + std::to_string(1ll << 30) : std::string("VRAM"), verr, true, &reply);
     if (repin) {
         if (!src.repin_finish(uerr) && verr.empty()) verr = "WAKE: " + uerr;
