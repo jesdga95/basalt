@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -180,6 +181,39 @@ void ram_table(const TestFile& f) {
           "ram table: no bytes, no memory and nothing queued");
     check(!table.open(f.path, f.bytes.size() - 10, 11, RamTable::kNgramPart, none, err) && !err.empty(),
           "ram table: a range past the end of the file is refused");
+}
+
+// Two replicas sharing one RAM table via a share group: owner reads once, attacher skips the read and sees identical bytes.
+void ram_table_shared(const TestFile& f) {
+    const uint64_t off = 4096 * 2, bytes = ((uint64_t) 4 << 20) + 777;
+    const std::string group = "loader-test-share-" + std::to_string((unsigned long long) (uintptr_t) &f);
+    RamTable owner;
+    LoadPlan owner_plan;
+    std::string err;
+    check(owner.open_shared(f.path, off, bytes, RamTable::kNgramPart, owner_plan, group, err),
+          "ram table shared: owner open");
+    check(!owner.attached() && owner_plan.counted() == bytes,
+          "ram table shared: owner queues the file read");
+
+    RamTable attacher;
+    LoadPlan attach_plan;
+    std::string attach_err;
+    bool attach_ok = false;
+    std::thread t([&] {
+        attach_ok = attacher.open_shared(f.path, off, bytes, RamTable::kNgramPart, attach_plan, group, attach_err);
+    });
+
+    Loader loader;
+    check(loader.run(owner_plan, err), "ram table shared: owner load run");
+    t.join();
+    check(attach_ok, "ram table shared: attacher open");
+    check(attacher.attached() && attach_plan.empty() && attach_plan.counted() == 0,
+          "ram table shared: attacher queues no duplicate read");
+    check(attacher.data() != nullptr && attacher.bytes() == bytes &&
+              std::memcmp(attacher.data(), f.bytes.data() + off, (size_t) bytes) == 0,
+          "ram table shared: attacher reads the exact file bytes");
+    attacher.close();
+    owner.close();
 }
 
 void conversions(const TestFile& f) {
@@ -587,6 +621,7 @@ int main() {
     coalescing(f);
     shares_by_target();
     ram_table(f);
+    ram_table_shared(f);
     conversions(f);
     bf16_blocks(Conv::Bf16ToQ8_0);
     bf16_blocks(Conv::Bf16ToQ4_0);
