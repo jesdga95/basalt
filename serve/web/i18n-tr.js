@@ -292,6 +292,7 @@ window.BASALT_LOCALES.tr = {
   "topbar.factVision": "vision",
   "topbar.address": "Adres",
   "topbar.copyAddress": "Adresi kopyala",
+  "topbar.copyModelTitle": "Model adını kopyala",
   "topbar.language": "Dil",
   "topbar.sleepModel": "Uykuya al",
   "topbar.wakeModel": "Uyandır",
