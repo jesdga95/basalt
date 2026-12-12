@@ -128,6 +128,20 @@ bool host_pin_budget(uint64_t& limit, std::string& why) {
     return query_host_pin_budget(limit, why, /*current_only=*/false);
 }
 
+bool host_vmm_pin_budget(uint64_t& limit, std::string& why) {
+    const bool known = query_host_pin_budget(limit, why, /*current_only=*/true);
+    if constexpr (platform::kBoundHostRegistration) {
+        // WDDM caps shared system-memory commit at 50% of physical RAM even when DXGI Budget reports higher.
+        const uint64_t half_ram = platform::total_physical_memory() / 2;
+        if (half_ram > 0 && (!known || half_ram < limit)) {
+            limit = half_ram;
+            if (why.empty()) why = "WDDM 50% physical RAM shared-memory cap";
+        }
+        return known || half_ram > 0;
+    }
+    return known;
+}
+
 std::vector<uint64_t> ram_pin_slices(std::vector<uint64_t> starts, uint64_t end, uint64_t page, uint64_t target) {
     std::vector<uint64_t> cuts{0};
     if (!end) return cuts;
@@ -340,6 +354,13 @@ bool pin_reaches_cma(uint64_t bytes) {
     return pin_reaches_cma(bytes, m);
 }
 
+namespace {
+std::mutex g_host_vmm_mu;
+uint64_t g_host_vmm_pinned = 0;
+uint64_t g_host_vmm_initial_budget = 0;
+bool g_host_vmm_budget_known = false;
+}  // namespace
+
 RamAllocation::~RamAllocation() { reset(); }
 
 RamAllocation::RamAllocation(RamAllocation&& other) noexcept { *this = std::move(other); }
@@ -360,14 +381,32 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge) {
     if (bytes > SIZE_MAX - ((2ull << 20) - 1)) return false;
     if constexpr (platform::kPreferHostVmm) {
         if (pin) {
+            std::lock_guard<std::mutex> lk(g_host_vmm_mu);
             uint64_t budget = 0;
             std::string why;
-            // Skip host VMM upfront when the span exceeds the current adapter's non-local budget,
-            // falling straight through to ordinary memory and bounded registration.
-            if (!query_host_pin_budget(budget, why, /*current_only=*/true) || bytes <= budget)
+            const bool known = host_vmm_pin_budget(budget, why);
+            constexpr uint64_t kWddmSafety = 3072ull << 20;   // 3 GiB headroom for runtime/display/graphs
+            const uint64_t cur_safe = known ? (budget > kWddmSafety ? budget - kWddmSafety : 0) : ~uint64_t(0);
+            if (g_host_vmm_pinned == 0) {
+                g_host_vmm_budget_known = known;
+                g_host_vmm_initial_budget = cur_safe;
+            }
+            uint64_t remaining = cur_safe;
+            if (g_host_vmm_budget_known) {
+                const uint64_t tracked =
+                    g_host_vmm_initial_budget > g_host_vmm_pinned ? g_host_vmm_initial_budget - g_host_vmm_pinned : 0;
+                remaining = std::min(remaining, tracked);
+            }
+            // Track cumulative host-VMM allocations against the WDDM cap so multi-layer loops cannot
+            // overshoot shared-memory commit when DXGI CurrentUsage lags allocation.
+            if (!known || bytes <= remaining) {
                 data_ = vmm::alloc_host(bytes, capacity_);
+                if (data_ != nullptr) {
+                    allocation_pinned_ = true;
+                    g_host_vmm_pinned += capacity_;
+                }
+            }
         }
-        allocation_pinned_ = data_ != nullptr;
     }
     if (!data_) {
         data_ = alloc_ram(bytes, huge);
@@ -379,8 +418,17 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge) {
 }
 
 void RamAllocation::reset() {
-    if (allocation_pinned_) vmm::free_host(data_, capacity_);
-    else platform::free_aligned(data_);
+    if (allocation_pinned_) {
+        vmm::free_host(data_, capacity_);
+        std::lock_guard<std::mutex> lk(g_host_vmm_mu);
+        g_host_vmm_pinned = g_host_vmm_pinned > capacity_ ? g_host_vmm_pinned - capacity_ : 0;
+        if (g_host_vmm_pinned == 0) {
+            g_host_vmm_budget_known = false;
+            g_host_vmm_initial_budget = 0;
+        }
+    } else {
+        platform::free_aligned(data_);
+    }
     data_ = nullptr;
     bytes_ = capacity_ = 0;
     allocation_pinned_ = false;
@@ -423,6 +471,14 @@ std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std:
     std::vector<RamPin> pins(spans.size());
     uint64_t pinned = 0;
     if constexpr (platform::kBoundHostRegistration) {
+        {
+            std::lock_guard<std::mutex> lk(g_host_vmm_mu);
+            if (g_host_vmm_budget_known) {
+                const uint64_t tracked =
+                    g_host_vmm_initial_budget > g_host_vmm_pinned ? g_host_vmm_initial_budget - g_host_vmm_pinned : 0;
+                if (known) budget = std::min(budget, tracked);
+            }
+        }
         for (size_t i = 0; i < n; ++i) {
             if (spans[i] == nullptr) continue;
             const uint64_t padded = ram_padded(bytes[i]);
