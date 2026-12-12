@@ -540,7 +540,10 @@ class Router:
     def _grant(self, turn: Turn) -> None:
         replicas = self.pools.get(turn.svc)
         if replicas and turn.generation:
-            least = min(replicas, key=self.in_flight.__getitem__)
+            # The least loaded replica by how full it is (requests over its slots), so a card with fewer slots
+            # ("max-running": "16,8") gets its share and not half; ties go to the one with more slots. With equal
+            # slots this orders exactly as the raw request count did.
+            least = min(replicas, key=lambda r: (self.in_flight[r] / self._replica_slots(r), -self._replica_slots(r)))
             preferred = None
             if turn.session:
                 sessions = self.pool_sessions[turn.svc]
