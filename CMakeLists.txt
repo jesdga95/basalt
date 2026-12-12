@@ -608,6 +608,9 @@ add_library(model_glm5next STATIC src/models/glm5next/adapter.cpp src/models/glm
                                   src/models/glm5next/session.cpp
                                   src/models/glm5next/prompt_moe.cpp
                                   src/models/glm5next/forward.cpp
+                                  src/models/glm5next/forward_attn.cpp
+                                  src/models/glm5next/forward_mlp.cpp
+                                  src/models/glm5next/forward_proj.cpp
                                   src/models/glm5next/kernels/kda.cu
                                   src/models/glm5next/kernels/kda_front.cu src/models/glm5next/kernels/kda_norm.cu
                                   src/models/glm5next/kernels/kpool.cu src/models/glm5next/kernels/idx_score.cu
