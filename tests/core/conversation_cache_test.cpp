@@ -1184,23 +1184,22 @@ int run_conversation_cache_test() {
         check(cache.size() == 1 && cache.best(std::vector<int32_t>{4, 5, 6, 7}, {}, true).tokens == 3,
               "tie: the older one left");
     }
-    {
-        // Hits lift an entry above a denser but never-reused one: 100 tokens in ~20 MiB taken twice outweighs
-        // 3 tokens in ~5 MiB never taken. An out-of-range note_hit is ignored.
-        const size_t one = 1u << 20;
-        ConversationCache cache(60 * one, 8, true);
-        SavedConversation a; a.live.ids.assign(100, 1); a.live.state_a.resize(20 * one, 7); a.cvec = true;
-        SavedConversation b; b.live.ids = std::vector<int32_t>{4, 5, 6}; b.live.state_a.resize(5 * one, 7); b.cvec = true;
-        check(cache.put(std::move(a)), "hits: park the repeated one");
-        check(cache.put(std::move(b)), "hits: park the dense one");
-        cache.note_hit(0);
-        cache.note_hit(0);
+    for (int hits = 0; hits <= 2; ++hits) {
+        // Equal token counts. A costs about 2.5 times as much RAM as B, so only the second hit puts A ahead.
+        ConversationCache cache(1u << 20, 2, true);
+        auto a = image({1, 2, 3}), b = image({4, 5, 6});
+        a.live.state_a.resize(5 * 1024);
+        b.live.state_a.resize(2 * 1024);
+        check(cache.put(std::move(a)), "hits: park A");
+        check(cache.put(std::move(b)), "hits: park B");
+        for (int i = 0; i < hits; ++i) cache.note_hit(0);
         cache.note_hit(99);
-        check(cache.make_room(38 * one), "hits: room made");
+        check(cache.make_room(0), "hits: make room for a third park");
         check(cache.evictions() == 1 && cache.size() == 1, "hits: exactly one park left");
-        std::vector<int32_t> repeated(101, 1); repeated[100] = 2;
-        check(cache.best(repeated, {}, true).tokens == 100, "hits: the repeated park survived");
-        check(cache.best(std::vector<int32_t>{4, 5, 6, 7}, {}, true).tokens == 0, "hits: the dense one left");
+        check(cache.best(std::vector<int32_t>{1, 2, 3, 7}, {}, true).tokens == (hits == 2 ? 3 : 0),
+              "hits: A survives only after two hits");
+        check(cache.best(std::vector<int32_t>{4, 5, 6, 7}, {}, true).tokens == (hits == 2 ? 0 : 3),
+              "hits: B survives until A has two hits");
     }
     {
         // The value policy picks among slot parks too: once max(keep, slots) is reached, the least valuable park
