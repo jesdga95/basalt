@@ -26,10 +26,10 @@ const phone = () => matchMedia("(max-width: 760px)").matches;
 function counts(r) {
   const u = r.usage || {}, t = r.timings || {};
   return {
-    prompt: u.prompt_tokens ?? u.input_tokens,
-    cached: t.cache_n || u.prompt_tokens_details?.cached_tokens || u.cache_read_input_tokens || 0,
-    out: u.completion_tokens ?? u.output_tokens,
-    thinking: u.completion_tokens_details?.reasoning_tokens,
+    prompt: u.prompt_tokens ?? u.input_tokens ?? u.promptTokenCount,
+    cached: t.cache_n || u.prompt_tokens_details?.cached_tokens || u.cache_read_input_tokens || u.cachedContentTokenCount || 0,
+    out: u.completion_tokens ?? u.output_tokens ?? u.candidatesTokenCount,
+    thinking: u.completion_tokens_details?.reasoning_tokens ?? u.thoughtsTokenCount,
     rate: t.predicted_per_second,
     read: typeof t.prompt_ms === "number" ? t.prompt_ms / 1000 : null,
   };

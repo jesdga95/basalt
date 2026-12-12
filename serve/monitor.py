@@ -307,6 +307,20 @@ class Monitor:
                                   it.get("arguments") or "", True))
                 elif kind in ("response.completed", "response.incomplete"):
                     usage = (item.get("response") or {}).get("usage")
+            elif api == "gemini" and isinstance(item, dict):
+                for cand in item.get("candidates") or []:
+                    for part in (cand.get("content") or {}).get("parts") or []:
+                        if isinstance(part, dict) and "text" in part:
+                            if part.get("thought"):
+                                reasoning += part["text"] or ""
+                            else:
+                                content += part["text"] or ""
+                        elif isinstance(part, dict) and "functionCall" in part:
+                            fc = part["functionCall"] or {}
+                            calls.append((0, None, fc.get("name"),
+                                          json.dumps(fc.get("args") or {}, ensure_ascii=False), True))
+                if item.get("usageMetadata"):
+                    usage = item["usageMetadata"]
         except (AttributeError, IndexError, TypeError, KeyError):
             return
         if not (content or reasoning or usage or timings or calls):
@@ -357,6 +371,8 @@ class Monitor:
                         self._call(record, n, call_id, name or "tool", arguments, whole=True)
                 if isinstance(obj.get("usage"), dict):
                     record["usage"] = dict(obj["usage"])
+                elif isinstance(obj.get("usageMetadata"), dict):        # Gemini's name in its reply body
+                    record["usage"] = dict(obj["usageMetadata"])
                 if isinstance(obj.get("timings"), dict):
                     record["timings"] = dict(obj["timings"])
 
@@ -374,6 +390,11 @@ class Monitor:
             for part in obj.get("output") or []:
                 if isinstance(part, dict) and part.get("type") == "function_call":
                     yield part.get("call_id") or part.get("id"), part.get("name"), _argument_text(part.get("arguments"))
+            for cand in obj.get("candidates") or []:
+                for part in (cand.get("content") or {}).get("parts") or []:
+                    if isinstance(part, dict) and isinstance(part.get("functionCall"), dict):
+                        fc = part["functionCall"]
+                        yield fc.get("id"), fc.get("name"), _argument_text(fc.get("args"))
         except (AttributeError, TypeError):
             return
 

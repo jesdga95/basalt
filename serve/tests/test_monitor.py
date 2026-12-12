@@ -81,6 +81,40 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(rec["usage"], {"output_tokens": 3})
         mon.finish()
 
+    def test_gemini_stream_records_thoughts_answer_calls_and_usage(self):
+        mon = _monitor()
+        rec = mon.begin("/v1beta/models/test-model:streamGenerateContent", {"model": "test-model", "stream": True})
+        chunks = [
+            {"candidates": [{"content": {"role": "model", "parts": []}, "index": 0}],
+             "usageMetadata": {"promptTokenCount": 12}},
+            {"candidates": [{"content": {"role": "model", "parts": [{"thought": True, "text": "think"}]}, "index": 0}]},
+            {"candidates": [{"content": {"role": "model", "parts": [{"text": "Hello"}]}, "index": 0}]},
+            {"candidates": [{"content": {"role": "model", "parts": [
+                {"functionCall": {"name": "weather", "args": {"city": "Paris"}}}]}, "index": 0,
+                "finishReason": "STOP"}],
+             "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 4, "totalTokenCount": 16}},
+        ]
+        self.assertEqual(list(mon.capture(iter(chunks), "gemini")), chunks)
+        self.assertEqual(rec["reasoning"], "think")
+        self.assertEqual(rec["output"], "Hello")
+        self.assertEqual(rec["usage"]["totalTokenCount"], 16)
+        self.assertEqual([c["name"] for c in rec["tool_calls"]], ["weather"])
+        self.assertEqual(rec["tool_calls"][0]["arguments"], '{"city": "Paris"}')
+        mon.finish()
+        self.assertEqual(rec["state"], "completed")
+
+    def test_a_gemini_json_reply_captures_usage_and_calls(self):
+        mon = _monitor()
+        rec = mon.begin("/v1beta/models/test-model:generateContent", {"model": "test-model"})
+        body = {"candidates": [{"content": {"role": "model", "parts": [
+            {"functionCall": {"name": "weather", "args": {"city": "Paris"}}}]}, "index": 0, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 12, "totalTokenCount": 16}}
+        mon.json(200, body)
+        self.assertEqual(rec["usage"]["totalTokenCount"], 16)
+        self.assertEqual([c["name"] for c in rec["tool_calls"]], ["weather"])
+        mon.finish()
+        self.assertEqual(rec["state"], "completed")
+
     def test_json_reply_captures_body_usage_and_errors(self):
         mon = _monitor()
         rec = mon.begin("/v1/chat/completions", {"model": "test-model", "messages": []})
