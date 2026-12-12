@@ -196,7 +196,16 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             const int64_t cap = (int64_t) basalt::kernels::TpSync::kSlots * ts.max_bf16_elems / N;   // rows per pass
             for (int64_t a = 0; a < T; a += cap) {
                 const int rows = (int) std::min<int64_t>(cap, T - a);
-                const basalt::kernels::TpSliced p = basalt::kernels::tp_sliced_begin(m.bo + a * N, rows, (int) N, ts, m.cs);
+                // a MoE half's rows are summed from its experts' outputs here, slice by slice (moe_combine16 is row by row)
+                const HcCombine cb = m.comb;
+                const auto produce = [&](int r0, int nr) {
+                    const int64_t r = a + r0;
+                    moe_combine16(cb.Dm, cb.slot + r * cb.k, cb.w + r * cb.k, cb.shared + r * N, cb.sg + r, m.bo + r * N,
+                                  nr, cb.k, m.cs);
+                };
+                const basalt::kernels::TpSliced p = basalt::kernels::tp_sliced_begin(
+                    m.bo + a * N, rows, (int) N, ts, m.cs,
+                    cb.Dm != nullptr ? std::function<void(int, int)>(produce) : std::function<void(int, int)>());
                 for (int s = 0; s < p.slices; ++s) {
                     int r0 = 0, nr = 0;
                     basalt::kernels::tp_sliced_rows(p, s, r0, nr);

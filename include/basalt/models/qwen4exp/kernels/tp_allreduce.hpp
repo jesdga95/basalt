@@ -5,6 +5,7 @@
 // release/acquire monotonic epoch flags stored in device memory, so captured CUDA graphs replay without host updates.
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 
 namespace basalt::kernels {
@@ -59,7 +60,7 @@ struct TpSync {
     static constexpr int kMaxSlices = 8;
     mutable uint64_t sl_epoch = 0;          ///< host epoch of the sliced all-reduces
     void* sl_copy = nullptr;                ///< local cudaStream_t of this rank's sends
-    void* sl_in_ev = nullptr;               ///< local: the partial rows are written (recorded on the caller's stream)
+    void* sl_in_ev[kMaxSlices] = {};        ///< local: slice s of the partial is written (recorded on the caller's stream)
     void* sl_sent_ev[kMaxSlices] = {};      ///< local: slice s of this rank's partial has landed in the peer's area
     void* peer_sl_sent_ev[kMaxSlices] = {}; ///< the peer's sl_sent_ev
     void* sl_used_ev = nullptr;             ///< local: this rank no longer reads its receive area
@@ -89,7 +90,9 @@ void tp_allreduce_bf16(const uint16_t* in_local, uint16_t* out, int n_elems, con
 /// The prompt path's BF16 all-reduce in row slices, so the caller's per-row work on the slices already summed runs
 /// while the later slices are still on the link (both ranks call the same sequence, from their own host threads):
 ///   tp_sliced_begin   the partial `in_local` [rows][row_elems] is complete on `stream`: its slices go to the peer
-///                     on this rank's copy stream
+///                     on this rank's copy stream.  With `produce`, the partial is written here instead: produce(r0,
+///                     nr) queues slice [r0, r0 + nr)'s rows on `stream`, slice by slice, and each slice's send starts
+///                     as its rows are written
 ///   tp_sliced_slice   `stream` waits for the peer's slice s, then the slice's sum lands in this rank's receive area;
 ///                     returns it ([rows of slice s][row_elems], valid until tp_sliced_end)
 ///   tp_sliced_end     after the caller's last read of the sums: the receive area is free for the peer's next send,
@@ -104,7 +107,8 @@ struct TpSliced {
 bool tp_sliced_fits(const TpSync& sync, int rows, int row_elems);
 int tp_sliced_count(int rows);
 void tp_sliced_rows(const TpSliced& p, int s, int& r0, int& nr);
-TpSliced tp_sliced_begin(const uint16_t* in_local, int rows, int row_elems, const TpSync& sync, void* stream);
+TpSliced tp_sliced_begin(const uint16_t* in_local, int rows, int row_elems, const TpSync& sync, void* stream,
+                         const std::function<void(int r0, int nr)>& produce = nullptr);
 const uint16_t* tp_sliced_slice(const TpSliced& p, int s, const TpSync& sync, void* stream);
 void tp_sliced_end(const TpSliced& p, const TpSync& sync, void* stream);
 

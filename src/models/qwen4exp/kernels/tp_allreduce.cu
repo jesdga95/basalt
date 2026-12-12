@@ -962,9 +962,11 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int ma
             cudaStream_t cs = nullptr;
             ok = ok && cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking) == cudaSuccess;
             s.sl_copy = cs;
-            event(s.sl_in_ev);
             event(s.sl_used_ev);
-            for (int sl = 0; sl < TpSync::kMaxSlices; ++sl) event(s.sl_sent_ev[sl]);
+            for (int sl = 0; sl < TpSync::kMaxSlices; ++sl) {
+                event(s.sl_in_ev[sl]);
+                event(s.sl_sent_ev[sl]);
+            }
         }
         if (ok && r == 0 && max_f32_elems >= 65536) {
             const size_t topk_bytes = (size_t) TpSync::kSlots * TpSync::kHeadMaxT * TpSync::kHeadSub * TpSync::kHeadMaxK * sizeof(uint64_t);
@@ -1015,10 +1017,10 @@ void tp_sync_free(TpSync pair[2]) {
                 cudaStreamSynchronize(static_cast<cudaStream_t>(pair[r].sl_copy));
                 cudaStreamDestroy(static_cast<cudaStream_t>(pair[r].sl_copy));
             }
-            for (void* ev : {pair[r].sl_in_ev, pair[r].sl_used_ev})
-                if (ev) cudaEventDestroy(static_cast<cudaEvent_t>(ev));
+            if (pair[r].sl_used_ev) cudaEventDestroy(static_cast<cudaEvent_t>(pair[r].sl_used_ev));
             for (int sl = 0; sl < TpSync::kMaxSlices; ++sl)
-                if (pair[r].sl_sent_ev[sl]) cudaEventDestroy(static_cast<cudaEvent_t>(pair[r].sl_sent_ev[sl]));
+                for (void* ev : {pair[r].sl_in_ev[sl], pair[r].sl_sent_ev[sl]})
+                    if (ev) cudaEventDestroy(static_cast<cudaEvent_t>(ev));
             if (pair[r].my_epoch) cudaFree(pair[r].my_epoch);
             if (pair[r].my_sig) cudaFree(pair[r].my_sig);
             if (pair[r].arrive_cnt) cudaFree(pair[r].arrive_cnt);
@@ -1133,11 +1135,13 @@ bool tp_sliced_fits(const TpSync& sync, int rows, int row_elems) {
 }
 
 int tp_sliced_count(int rows) {
-    // slices of 2048 rows or more: the hc down product (fp8_gemm.cu) takes the same schedule at every slice length
-    // from 2048 up, so its rows come out as an unsliced call's
+    // slices of more than 256 rows: the hc down product (fp8_a8_gemm_f32, fp8_gemm.cu) takes one schedule for every
+    // token count above 256, and the token tiling leaves each output's k reduction alone, so its rows come out as an
+    // unsliced call's
     static const int forced = (int) basalt::core::exp_flag("tp_ar_slices", 0.0);
+    // (2048-row slices by default, at most 4: 6 and 8 measured slower; tp_ar_slices sets the count, up to kMaxSlices)
     const int n = forced > 0 ? forced : rows / 2048;
-    return std::max(1, std::min({n, 4, TpSync::kMaxSlices, rows}));
+    return std::max(1, std::min({n, forced > 0 ? TpSync::kMaxSlices : 4, TpSync::kMaxSlices, rows / 257}));
 }
 
 void tp_sliced_rows(const TpSliced& p, int s, int& r0, int& nr) {
@@ -1145,7 +1149,8 @@ void tp_sliced_rows(const TpSliced& p, int s, int& r0, int& nr) {
     nr = (int) ((int64_t) p.rows * (s + 1) / p.slices) - r0;
 }
 
-TpSliced tp_sliced_begin(const uint16_t* in_local, int rows, int row_elems, const TpSync& sync, void* stream) {
+TpSliced tp_sliced_begin(const uint16_t* in_local, int rows, int row_elems, const TpSync& sync, void* stream,
+                         const std::function<void(int r0, int nr)>& produce) {
     TpSliced p;
     p.in = in_local;
     p.rows = rows;
@@ -1159,14 +1164,21 @@ TpSliced tp_sliced_begin(const uint16_t* in_local, int rows, int row_elems, cons
     cudaStream_t cp = static_cast<cudaStream_t>(sync.sl_copy);
     auto* bar = static_cast<TpDmaBarrier*>(sync.dma_bar);
     const uint64_t ep = ++sync.sl_epoch;
-    cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_in_ev), cs);
+    for (int s = 0; s < p.slices; ++s) {
+        if (produce) {
+            int r0 = 0, nr = 0;
+            tp_sliced_rows(p, s, r0, nr);
+            produce(r0, nr);
+        }
+        cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_in_ev[s]), cs);
+    }
     if (!rendezvous(bar->sent, sync.rank, ep, sync.h_abort)) return p;
-    cudaStreamWaitEvent(cp, static_cast<cudaEvent_t>(sync.sl_in_ev), 0);
     cudaStreamWaitEvent(cp, static_cast<cudaEvent_t>(sync.peer_sl_used_ev), 0);
     for (int s = 0; s < p.slices; ++s) {
         int r0 = 0, nr = 0;
         tp_sliced_rows(p, s, r0, nr);
         const size_t off = (size_t) r0 * (size_t) row_elems;
+        cudaStreamWaitEvent(cp, static_cast<cudaEvent_t>(sync.sl_in_ev[s]), 0);
         cudaMemcpyPeerAsync(sync.peer_recv_bf16 + off, sync.peer_dev, in_local + off, sync.dev,
                             (size_t) nr * (size_t) row_elems * sizeof(uint16_t), cp);
         cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_sent_ev[s]), cp);

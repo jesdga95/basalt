@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/core/diag.hpp"
 
 namespace basalt::prefill {
 using namespace detail;
@@ -29,7 +30,13 @@ bool Prefill::Run::Chunk::Experts::finish() {
     if (fp4_fused_l && fp4::tma_fits((int) N, (int) FF) && m.tp_sync == nullptr) {
         m.comb = HcCombine{reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, (int) K};   // the layer's hc write sums it
     } else if (fp4_fused_l && fp4::tma_fits((int) N, (int) FF)) {
-        moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, K, m.cs);
+        // TP=2: the layer's sliced all-reduce sums the rows slice by slice, each slice's send starting as it lands
+        static const bool sliced = basalt::core::exp_flag("tp_ar_sliced", 1.0) != 0.0 &&
+                                   basalt::core::exp_flag("tp_ar_comb", 1.0) != 0.0;
+        if (sliced)
+            m.comb = HcCombine{reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, (int) K};
+        else
+            moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, K, m.cs);
     } else {
         moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, K, m.cs);
     }
