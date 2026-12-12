@@ -1,8 +1,11 @@
 // tests/models/qwen4exp/kernels/mtp_rows_parity.cpp - the MTP draft layer's kernels that a batch draft runs over several
 // slots' rows at once give each row the bits it gets alone: native_mmvq (Q8_0, 1..8 columns, and the streamed one-column
 // read), the q8_1 quantization, both embedding gathers, the W8A8 head's subset rows, the grouped resident experts, the
-// head's greedy pick with its probability (and its fallback), and the input branches' sum over the hc streams.
+// head's greedy pick with its probability (and its fallback), and the input branches' sum over the hc streams.  The
+// chain's stop decision with the draft cap (mtp_chain_keep, read through the conditional handle its two kernels set)
+// against the host's rule and cap and against the same kernel at cap 0.
 // Synthetic weights at Qwen4-35B-A3B's MTP widths.  Exits 77 without a CUDA device.
+#include "basalt/core/draft_cum.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/quantize_act.hpp"
@@ -17,6 +20,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -425,6 +429,209 @@ void pick_rows(int nv, int T, cudaStream_t s, std::mt19937& rng) {
     cudaFree(dl); cudaFree(dmap); cudaFree(out); cudaFree(pr);
 }
 
+// The device buffers the chain-stop kernels read and write, as the drafter lays them out: th_bits is the threshold,
+// the DraftRule, then the draft cap; the step end writes its probability into the history it reads (out_p == hist).
+struct ChainBufs {
+    static constexpr int kRows = 64;   // the rows the pick indexes
+    int32_t *ids, *row, *th, *tok, *out, *flag, *ftok;
+    float *probs, *hist, *fp;
+};
+
+// A graph that runs the kernel under test (mtp_draft_cond, or mtp_step_end with one handle) at draft j, then an IF
+// node on its handle whose body is a step end without handles writing ids[row] to flag[0]: after a launch, flag[0] is
+// set exactly when the kernel kept the chain.  Null when the build has no conditional graph nodes.
+cudaGraphExec_t keep_graph(bool step_end, int j, const ChainBufs& b, cudaStream_t s) {
+    cudaGraph_t top = nullptr;
+    cudaGraphConditionalHandle h{};
+    ck(cudaGraphCreate(&top, 0), "graph");
+    ck(cudaGraphConditionalHandleCreate(&h, top, 0, cudaGraphCondAssignDefault), "handle");   // 0 at every launch
+    const unsigned long long hv = (unsigned long long) h;
+    ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "capture");
+    const bool rec = step_end ? k::mtp_step_end(b.ids, b.row, b.tok, b.out, j, b.probs, b.hist, &hv, 1, b.th, b.hist, s)
+                              : k::mtp_draft_cond(&hv, 1, b.probs, b.row, b.th, s, b.hist, j);
+    cudaGraph_t g0 = nullptr;
+    ck(cudaStreamEndCapture(s, &g0), "end capture");
+    if (!rec) {
+        if (g0) cudaGraphDestroy(g0);
+        cudaGraphDestroy(top);
+        return nullptr;
+    }
+    cudaGraphNode_t first = nullptr;
+    ck(cudaGraphAddChildGraphNode(&first, top, nullptr, 0, g0), "child");
+    cudaGraphDestroy(g0);
+    cudaGraphNodeParams np{};
+    np.type = cudaGraphNodeTypeConditional;
+    np.conditional.handle = h;
+    np.conditional.type = cudaGraphCondTypeIf;
+    np.conditional.size = 1;
+    cudaGraphNode_t node = nullptr;
+    ck(cudaGraphAddNode(&node, top, &first, nullptr, 1, &np), "conditional");
+    ck(cudaStreamBeginCaptureToGraph(s, np.conditional.phGraph_out[0], nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal),
+       "body capture");
+    (void) k::mtp_step_end(b.ids, b.row, b.ftok, b.flag, 0, b.probs, b.fp, nullptr, 0, b.th, b.hist, s);
+    cudaGraph_t body = nullptr;
+    ck(cudaStreamEndCapture(s, &body), "body end");
+    cudaGraphExec_t exec = nullptr;
+    ck(cudaGraphInstantiate(&exec, top, 0), "instantiate");
+    cudaGraphDestroy(top);
+    return exec;
+}
+
+// One launch with draft cap `cap`: the decision, and the step end's token, mapped output and probability at j.
+struct ChainRun { bool keep; int32_t tok, out; float p; };
+ChainRun chain_launch(cudaGraphExec_t g, const ChainBufs& b, int cap, int j, cudaStream_t s) {
+    ck(cudaMemcpyAsync(b.th + 1 + basalt::core::kDraftRuleWords, &cap, 4, cudaMemcpyHostToDevice, s), "cap");
+    ck(cudaMemsetAsync(b.flag, 0xFF, 4, s), "flag");
+    ck(cudaMemsetAsync(b.tok, 0xFF, 4, s), "tok");
+    ck(cudaMemsetAsync(b.out, 0xFF, (size_t) basalt::core::kDraftRuleMax * 4, s), "out");
+    ck(cudaGraphLaunch(g, s), "launch");
+    ChainRun r{};
+    int32_t flag = -1;
+    ck(cudaMemcpyAsync(&flag, b.flag, 4, cudaMemcpyDeviceToHost, s), "flag back");
+    ck(cudaMemcpyAsync(&r.tok, b.tok, 4, cudaMemcpyDeviceToHost, s), "tok back");
+    ck(cudaMemcpyAsync(&r.out, b.out + j, 4, cudaMemcpyDeviceToHost, s), "out back");
+    ck(cudaMemcpyAsync(&r.p, b.hist + j, 4, cudaMemcpyDeviceToHost, s), "p back");
+    ck(cudaStreamSynchronize(s), "chain sync");
+    r.keep = flag >= 0;
+    return r;
+}
+
+// The host's decision after draft j, as MtpDrafter::draft_rows bounds its wait loop: step j + 1 runs while it is
+// under the cap and the rule (DraftRule when on, else draft_keep on the MTP bins) keeps draft j.
+bool host_chain_keep(const float* pr, int j, float th, const basalt::core::DraftRule& r, int cap) {
+    namespace dc = basalt::core;
+    if (cap > 0 && j + 1 >= cap) return false;
+    return r.on > 0.5f ? dc::draft_rule_keep(pr, j, r) : dc::draft_keep(dc::DraftCumTable::Mtp, pr, j, th);
+}
+
+// A draft's probability: uniform, high (the top bins), a bin edge or the float beside one, or upper-middle.
+float draft_prob(std::mt19937& rng) {
+    static constexpr float kEdges[] = {0.30f, 0.50f, 0.70f, 0.80f, 0.90f, 0.95f, 0.99f};
+    std::uniform_real_distribution<float> u(0.0f, 1.0f);
+    switch (std::uniform_int_distribution<int>(0, 3)(rng)) {
+        case 0: return u(rng);
+        case 1: return 0.95f + 0.05f * u(rng);
+        case 2: {
+            const float e = kEdges[std::uniform_int_distribution<int>(0, 6)(rng)];
+            const int side = std::uniform_int_distribution<int>(-1, 1)(rng);
+            return side == 0 ? e : std::nextafter(e, side < 0 ? 0.0f : 1.0f);
+        }
+        default: return 0.6f + 0.4f * u(rng);
+    }
+}
+
+// mtp_chain_keep with the draft cap, through both kernels that set the chain's conditional handle, at every draft
+// j a chain can end at, over random probability histories with the cumulative rule (thresholds including the product
+// itself and the float above it) and with DraftRule (random survival and convex round costs).  Each history runs at
+// caps 0 (none), 1..kVerifySegMaxT and one above every j; each decision is compared with the host's and with the same
+// launch at cap 0 (the kernel's arithmetic without the cap), and the step end's token and probability with the pick.
+void chain_keep_cap(cudaStream_t s, std::mt19937& rng) {
+    namespace dc = basalt::core;
+    constexpr int kSteps = dc::kDraftRuleMax - 1;   // draft j of a chain ends at j < kSteps
+    constexpr int kHist = 128;                       // histories per rule, kernel and j
+    constexpr int kW = 2 + dc::kDraftRuleWords;      // threshold, rule, cap
+    ChainBufs b{};
+    b.ids = dev<int32_t>(ChainBufs::kRows); b.row = dev<int32_t>(1); b.th = dev<int32_t>(kW);
+    b.tok = dev<int32_t>(1); b.out = dev<int32_t>(dc::kDraftRuleMax); b.flag = dev<int32_t>(1); b.ftok = dev<int32_t>(1);
+    b.probs = dev<float>(ChainBufs::kRows); b.hist = dev<float>(dc::kDraftRuleMax); b.fp = dev<float>(1);
+    const auto free_bufs = [&] {
+        cudaFree(b.ids); cudaFree(b.row); cudaFree(b.th); cudaFree(b.tok); cudaFree(b.out); cudaFree(b.flag);
+        cudaFree(b.ftok); cudaFree(b.probs); cudaFree(b.hist); cudaFree(b.fp);
+    };
+    std::vector<int> caps;
+    for (int c = 0; c <= k::kVerifySegMaxT; ++c) caps.push_back(c);
+    caps.push_back(dc::kDraftRuleMax);
+    std::uniform_real_distribution<float> u(0.0f, 1.0f);
+    std::uniform_int_distribution<int32_t> tok_d(0, 248319), row_d(0, ChainBufs::kRows - 1);
+    for (int rule_on = 0; rule_on < 2; ++rule_on) {
+        for (int se = 0; se < 2; ++se) {
+            long n = 0, bad_cpu = 0, bad_prev = 0, kept = 0, kept_capped = 0, cut = 0, ties = 0, bad_tok = 0;
+            double p_abs = 0.0, p_rel = 0.0, p_abs_prev = 0.0, p_rel_prev = 0.0;
+            int first_j = -1, first_cap = -1;
+            for (int j = 0; j < kSteps; ++j) {
+                const cudaGraphExec_t g = keep_graph(se != 0, j, b, s);
+                if (!g) {
+                    std::printf("skip mtp_chain_keep with the draft cap: no conditional graph nodes in this build\n");
+                    free_bufs();
+                    return;
+                }
+                for (int hi = 0; hi < kHist; ++hi) {
+                    float pr[dc::kDraftRuleMax] = {};
+                    for (int i = 0; i <= j; ++i) pr[i] = draft_prob(rng);
+                    dc::DraftRule r{};
+                    r.on = rule_on ? 1.0f : 0.0f;   // off: its other fields are set and must be ignored
+                    const bool sure = u(rng) < 0.5f;   // high measured survival: longer chains
+                    for (int i = 0; i < dc::kDraftRuleMax; ++i) r.hist[i] = sure ? 0.7f + 0.28f * u(rng) : 0.05f + 0.9f * u(rng);
+                    const float a = 10.0f + 30.0f * u(rng), slope = 0.05f + 8.0f * u(rng), gamma = 0.8f + 0.8f * u(rng);
+                    r.cost[0] = 5.0f + 25.0f * u(rng);
+                    for (int t = 1; t < dc::kDraftRuleMax + 2; ++t) r.cost[t] = a + slope * std::pow((float) t, gamma);
+                    float c = 1.0f;   // draft_keep's product, in its order
+                    for (int i = 0; i <= j; ++i) c = c * dc::draft_cum_acc(dc::DraftCumTable::Mtp, pr[i]);
+                    float th;
+                    const int pick = std::uniform_int_distribution<int>(0, 7)(rng);
+                    const bool tie = !rule_on && pick >= 6;
+                    if (pick == 0) th = dc::kDraftCumBase0;
+                    else if (pick == 1) th = 0.25f;
+                    else if (pick == 2) th = 0.525f;
+                    else if (pick == 6) th = c;                        // kept: the product equals the threshold
+                    else if (pick == 7) th = std::nextafter(c, 2.0f);  // stopped: the threshold one float above
+                    else th = 0.005f + 0.9f * u(rng);
+                    ties += tie ? (long) caps.size() : 0;
+                    std::vector<int32_t> blk(kW, 0);
+                    std::memcpy(&blk[0], &th, 4);
+                    std::memcpy(&blk[1], &r, sizeof r);
+                    std::vector<float> hist(dc::kDraftRuleMax, 0.0f), probs(ChainBufs::kRows);
+                    for (int i = 0; i < j; ++i) hist[i] = pr[i];
+                    for (auto& v : probs) v = u(rng);
+                    std::vector<int32_t> ids(ChainBufs::kRows);
+                    for (auto& v : ids) v = tok_d(rng);
+                    const int32_t row = row_d(rng);
+                    probs[row] = pr[j];
+                    put(b.th, blk); put(b.hist, hist); put(b.probs, probs); put(b.ids, ids); put(b.row, std::vector<int32_t>{row});
+                    const ChainRun r0 = chain_launch(g, b, 0, j, s);
+                    for (const int cap : caps) {
+                        const ChainRun rc = cap == 0 ? r0 : chain_launch(g, b, cap, j, s);
+                        const bool cpu = host_chain_keep(pr, j, th, r, cap);
+                        const bool prev = r0.keep && (cap == 0 || j + 1 < cap);
+                        ++n;
+                        kept += rc.keep;
+                        kept_capped += rc.keep && cap > 0;
+                        cut += r0.keep && !rc.keep;
+                        if ((rc.keep != cpu || rc.keep != prev) && first_j < 0) { first_j = j; first_cap = cap; }
+                        bad_cpu += rc.keep != cpu;
+                        bad_prev += rc.keep != prev;
+                        if (se) {
+                            bad_tok += rc.tok != ids[row] || rc.out != ids[row] || rc.tok != r0.tok;
+                            const double ea = std::fabs((double) rc.p - (double) pr[j]);
+                            const double eb = std::fabs((double) rc.p - (double) r0.p);
+                            p_abs = std::max(p_abs, ea);
+                            p_rel = std::max(p_rel, ea / std::max(std::fabs((double) pr[j]), 1e-30));
+                            p_abs_prev = std::max(p_abs_prev, eb);
+                            p_rel_prev = std::max(p_rel_prev, eb / std::max(std::fabs((double) r0.p), 1e-30));
+                        }
+                    }
+                }
+                cudaGraphExecDestroy(g);
+            }
+            const bool ok = bad_cpu == 0 && bad_prev == 0 && bad_tok == 0 && p_abs == 0.0 && p_abs_prev == 0.0 &&
+                            kept_capped > 0 && kept < n && cut > 0;
+            char name[160], d[384];
+            std::snprintf(name, sizeof name, "mtp_chain_keep with the draft cap (%s, %s): == the host rule + cap, == cap 0 below the cap",
+                          rule_on ? "DraftRule" : "cumulative rule", se ? "mtp_step_end" : "mtp_draft_cond");
+            int o = std::snprintf(d, sizeof d, "%ld decisions (j 0..%d, caps 0..%d and %d), %ld differ from the host, %ld from cap 0; "
+                                  "%ld kept (%ld under a cap), %ld cut by the cap, %ld at the threshold",
+                                  n, kSteps - 1, k::kVerifySegMaxT, dc::kDraftRuleMax, bad_cpu, bad_prev, kept, kept_capped,
+                                  cut, ties);
+            if (se)
+                o += std::snprintf(d + o, sizeof d - (size_t) o, "; token %ld differ, probability max abs %g rel %g vs the pick, "
+                                   "abs %g rel %g vs cap 0", bad_tok, p_abs, p_rel, p_abs_prev, p_rel_prev);
+            if (first_j >= 0) std::snprintf(d + o, sizeof d - (size_t) o, "; first at j %d cap %d", first_j, first_cap);
+            verdict(name, ok, d);
+        }
+    }
+    free_bufs();
+}
+
 }  // namespace
 
 int main() {
@@ -464,6 +671,8 @@ int main() {
     // the head pick's fallback at both tier widths
     fallback_pick_rows(40794, 8, s, rng);
     fallback_pick_rows(106568, 8, s, rng);
+    // the draft chain's stop decision with the draft cap
+    chain_keep_cap(s, rng);
     ck(cudaStreamSynchronize(s), "sync");
     std::printf("%s: %d failed\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
