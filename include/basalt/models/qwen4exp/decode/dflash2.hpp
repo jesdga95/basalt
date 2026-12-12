@@ -171,6 +171,11 @@ private:
                     std::string& err, const kernels::CandidateDraw* draws = nullptr);
     void emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev, cudaStream_t s);
     void destroy_batch_graphs();
+    void pre_attn(int l, cudaStream_t s);    // layer l from its input up to q, k and v
+    void post_attn(int l, cudaStream_t s);   // layer l from its attention's output to its output
+    void head_pick(cudaStream_t s, const kernels::CandidateDraw* draw_in);   // the head's candidates and the path through them
+    void part(int k, cudaStream_t s, const kernels::CandidateDraw* draw_in = nullptr);
+    void run_part(int k, cudaStream_t s);
 
     Dflash2Config c_;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
@@ -250,6 +255,8 @@ private:
         bool tried = false;
     };
     std::vector<BatchGraph> batch_graphs_;
+    std::vector<cudaGraphExec_t> parts_;   // a draft's parts between its attention calls, as graphs
+    bool graphs_ = true;
 };
 
 }  // namespace basalt::core
