@@ -3,8 +3,10 @@
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/ggml/ggml.h"
+#include "basalt/platform/compiler.hpp"
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/system.hpp"
@@ -699,6 +701,176 @@ void test_host_memory_namespaced() {
     }
 }
 
+void test_arena_v8_mixed_layout() {
+    if constexpr (!basalt::platform::kX86) return;
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices <= 0) {
+        (void) cudaGetLastError();
+        return;
+    }
+    using namespace basalt::core;
+    using namespace basalt::kernels::cpu;
+    constexpr int64_t layers = 2;
+    constexpr int64_t experts = 3;
+    constexpr int64_t embedding = 2048;
+    constexpr int64_t feed_forward = 512;
+    TempDirectory dir;
+
+    const int t40 = kStqPairTypeBase + (40 - 24) / 2;
+    const int t32 = kStqPairTypeBase + (32 - 24) / 2;
+    const int t24 = kStqPairTypeBase + (24 - 24) / 2;
+    NativeFmt f40, f32_24, f24;
+    std::string err;
+    require(native_fmt(t40, t40, embedding, feed_forward, f40, err) &&
+                native_fmt(t32, t24, embedding, feed_forward, f32_24, err) &&
+                native_fmt(t24, t24, embedding, feed_forward, f24, err),
+            "PAIR1 native_fmt unavailable for ArenaExpertSource v8 test: " + err);
+    require(f40.bytes > f32_24.bytes && f32_24.bytes > f24.bytes, "PAIR1 mixed sizes not strictly ordered");
+
+    const uint64_t l0_bytes = (uint64_t) f40.bytes + f32_24.bytes + f24.bytes;
+    const uint64_t l1_bytes = (uint64_t) f24.bytes + f40.bytes + f24.bytes;
+    const uint64_t total = l0_bytes + l1_bytes;
+    std::ostringstream os;
+    os << "# experts v8: layer gu_type d_type offset max_blob_bytes up_type (n_expert " << experts
+       << ", total " << total << ")\n";
+    os << "0 " << t40 << ' ' << t40 << " 0 " << f40.bytes << ' ' << t40 << '\n';
+    os << "e 0 0 " << t40 << ' ' << t40 << ' ' << t40 << ' ' << f40.bytes << '\n';
+    os << "e 0 1 " << t32 << ' ' << t24 << ' ' << t32 << ' ' << f32_24.bytes << '\n';
+    os << "e 0 2 " << t24 << ' ' << t24 << ' ' << t24 << ' ' << f24.bytes << '\n';
+    os << "1 " << t40 << ' ' << t40 << ' ' << l0_bytes << ' ' << f40.bytes << ' ' << t40 << '\n';
+    os << "e 1 0 " << t24 << ' ' << t24 << ' ' << t24 << ' ' << f24.bytes << '\n';
+    os << "e 1 1 " << t40 << ' ' << t40 << ' ' << t40 << ' ' << f40.bytes << '\n';
+    os << "e 1 2 " << t24 << ' ' << t24 << ' ' << t24 << ' ' << f24.bytes << '\n';
+    require(expert_layout_load_text(os.str(), layers, experts, err, embedding, feed_forward),
+            "could not load synthetic v8 layout for ArenaExpertSource: " + err);
+    const ExpertLayout& lay = expert_layout();
+
+    std::vector<std::pair<uint64_t, char>> markers;
+    const char head_marks[6] = {'A', 'B', 'C', 'D', 'E', 'F'};
+    const char tail_marks[6] = {'a', 'b', 'c', 'd', 'e', 'f'};
+    for (int64_t l = 0; l < layers; ++l) {
+        for (int64_t e = 0; e < experts; ++e) {
+            const uint64_t off = lay.blob_offset(l, e);
+            const uint64_t sz = lay.blob_size(l, e);
+            markers.emplace_back(off, head_marks[l * experts + e]);
+            markers.emplace_back(off + sz - 1, tail_marks[l * experts + e]);
+        }
+    }
+    create_experts(dir.path, total, markers);
+
+    ExpertFiles files;
+    files.experts = FileRange((dir.path / "experts.bin").string());
+    ArenaExpertSource arena;
+    require(arena.open(files, layers, experts, 2, err), "ArenaExpertSource::open failed on v8 mixed layout: " + err);
+    require(arena.mapped() && arena.blobs() == layers * experts, "ArenaExpertSource v8 state mismatch");
+    for (int64_t l = 0; l < layers; ++l) {
+        for (int64_t e = 0; e < experts; ++e) {
+            const uint8_t* p = arena.blob(l, e);
+            const uint64_t sz = lay.blob_size(l, e);
+            require(p != nullptr && p == arena.resident_blob(l, e), "ArenaExpertSource v8 blob pointer mismatch");
+            require((char) p[0] == head_marks[l * experts + e] &&
+                        (char) p[sz - 1] == tail_marks[l * experts + e],
+                    "ArenaExpertSource v8 blob marker mismatch (layer overlap or truncation)");
+        }
+    }
+    arena.close();
+}
+
+void test_v8_spare_best_fit() {
+    if constexpr (!basalt::platform::kX86) return;
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices <= 0) {
+        (void) cudaGetLastError();
+        return;
+    }
+    using namespace basalt::core;
+    using namespace basalt::kernels::cpu;
+    constexpr int64_t layers = 1;
+    constexpr int64_t experts = 3;
+    constexpr int64_t embedding = 2048;
+    constexpr int64_t feed_forward = 512;
+    TempDirectory dir;
+
+    const int t40 = kStqPairTypeBase + (40 - 24) / 2;
+    const int t32 = kStqPairTypeBase + (32 - 24) / 2;
+    const int t24 = kStqPairTypeBase + (24 - 24) / 2;
+    NativeFmt f40, f32_24, f24;
+    std::string err;
+    require(native_fmt(t40, t40, embedding, feed_forward, f40, err) &&
+                native_fmt(t32, t24, embedding, feed_forward, f32_24, err) &&
+                native_fmt(t24, t24, embedding, feed_forward, f24, err),
+            "PAIR1 native_fmt unavailable for v8 spare test: " + err);
+    require(f40.bytes > f32_24.bytes && f32_24.bytes > f24.bytes, "PAIR1 sizes not ordered");
+
+    const uint64_t total = (uint64_t) f40.bytes + f32_24.bytes + f24.bytes;
+    std::ostringstream os;
+    os << "# experts v8: layer gu_type d_type offset max_blob_bytes up_type (n_expert " << experts
+       << ", total " << total << ")\n";
+    os << "0 " << t40 << ' ' << t40 << " 0 " << f40.bytes << ' ' << t40 << '\n';
+    os << "e 0 0 " << t40 << ' ' << t40 << ' ' << t40 << ' ' << f40.bytes << '\n';
+    os << "e 0 1 " << t32 << ' ' << t24 << ' ' << t32 << ' ' << f32_24.bytes << '\n';
+    os << "e 0 2 " << t24 << ' ' << t24 << ' ' << t24 << ' ' << f24.bytes << '\n';
+    require(expert_layout_load_text(os.str(), layers, experts, err, embedding, feed_forward),
+            "could not load synthetic v8 layout for spare test: " + err);
+
+    create_experts(dir.path, total, {{0, 'L'}, {f40.bytes, 'M'}, {f40.bytes + f32_24.bytes, 'S'}});
+
+    FileExpertSource src;
+    require(src.open(FileRange((dir.path / "experts.bin").string()), layers, experts, err),
+            "FileExpertSource::open failed: " + err);
+    ExpertCache cache;
+    require(cache.open(1, layers, experts, (int64_t) f40.bytes, err), "ExpertCache::open failed: " + err);
+    const int32_t sl = cache.admit(0, 0);
+    require(sl == 0 && cache.fill_slot(sl, src.blob(0, 0), nullptr, err, (int64_t) f40.bytes),
+            "ExpertCache::fill_slot failed: " + err);
+    src.set_spares(1);   // allocates at least 8 max-sized (f40) spare places
+    require(src.pin_cache_complement(cache, err, /*pin=*/false, /*additional_gpu_pairs=*/{},
+                                     /*lend_from_slot=*/-1, /*headroom_bytes=*/0),
+            "pin_cache_complement failed: " + err);
+    require(!src.has_resident(0, 0) && src.has_resident(0, 1) && src.has_resident(0, 2),
+            "unexpected initial v8 complement residency");
+    const int64_t init_spares = src.spares_free();
+    require(init_spares >= 1, "expected at least 1 initial spare place");
+
+    // Drain all initial large (f40) spares except one so the remaining pool has exactly one f40 place.
+    std::vector<uint64_t> drained;
+    while (src.spares_free() > 1) {
+        uint64_t off_d = 0;
+        require(src.spare_take(0, off_d, 0) != nullptr, "draining initial large spares failed");
+        drained.push_back(off_d);
+    }
+
+    // Releasing small expert 2 adds a small (f24) free place beside the single large (f40) spare.
+    require(src.spare_release(0, 2), "spare_release(0, 2) failed");
+    require(src.spares_free() == 2, "expected 2 free places after release");
+
+    // Taking for small expert 2 must pick the small f24 place (best-fit), leaving the large f40 place free.
+    uint64_t off_small = 0, off_large = 0;
+    uint8_t* p_small = src.spare_take(0, off_small, 2);
+    require(p_small != nullptr, "spare_take for small expert failed");
+    uint8_t* p_large = src.spare_take(0, off_large, 0);
+    require(p_large != nullptr && off_large != off_small,
+            "spare_take for large expert failed (small take consumed the large spare)");
+
+    // Return the small place, then land small expert 2 into the LARGE place and release it:
+    // its true f40 capacity must be preserved (never shrunk to f24).
+    src.spare_return(0, off_small);
+    require(src.spare_land(0, 2, off_large), "spare_land small into large failed");
+    require(src.spare_release(0, 2), "spare_release after landing small into large failed");
+
+    uint64_t off_large2 = 0;
+    require(src.spare_take(0, off_large2, 0) != nullptr && off_large2 == off_large,
+            "large spare capacity shrank after holding a smaller v8 expert");
+
+    // With only the small f24 place left, taking for large expert 0 must fail cleanly (no overflow).
+    uint64_t off_fail = 0;
+    require(src.spare_take(0, off_fail, 0) == nullptr, "oversized take accepted a smaller v8 place");
+    src.spare_return(0, off_large2);
+    for (uint64_t off_d : drained) src.spare_return(0, off_d);
+    src.close();
+    cache.close();
+}
+
 }  // namespace
 
 int main() {
@@ -716,6 +888,8 @@ int main() {
         test_host_memory_namespaced();
         test_native_variable_layout();
         test_v8_mixed_layout();
+        test_arena_v8_mixed_layout();
+        test_v8_spare_best_fit();
         std::cout << "file_expert_source_test: PASS\n";
         return 0;
     } catch (const std::exception& error) {

@@ -29,7 +29,7 @@ python3 tools/convert/convert.py --one-copy --splice HEAD.basalt --out Qwen4-35B
 Without `--expert-stats` the experts are rounded without calibration data (per 16 values the UE4M3 scale of least squared error);
 `--expert-device cpu` (the default) runs the same rule on the CPU workers, much slower with error feedback. The pack records the
 rule in `meta.checkpoint.experts.repack`.
-`--expert-device cuda` needs PyTorch with CUDA in the converter's environment; `requirements.txt` covers only the CPU path.
+`--expert-device cuda` needs PyTorch with CUDA in the converter's environment; `uv.lock` covers only the CPU path.
 
 `--splice PACK --ple-q iq4_nl --checkpoint Qwen4-35B-A3B --out NEW.basalt` rounds the n-gram table of a pack built from the same
 checkpoint again with the converter's current rule: the table keeps its place in `gguf`, `meta` records the new rule, and every
@@ -70,7 +70,7 @@ python3 tools/convert/convert.py --checkpoint Qwen4-35B-A3B --experts-mxfp8 0-39
 | Drafters | the MTP layer from the checkpoint's `mtp.*` tensors, DFlash 2 as `dflash2` (`--drafter`) |
 
 A checkpoint revision that changes only the MTP weights is built from a directory that links the base shards and holds the new
-ones. The pack runs on one GPU like every MXFP8 pack; its experts are 33.2 GB, and what the card cannot hold streams over PCIe.
+ones. The pack runs on one GPU or across peer GPUs (`--gpu-mode peer`); its experts are 33.2 GB, and what fits on peer GPUs or in RAM stays off the SSD while uncached experts stream over PCIe.
 
 ## Sections
 

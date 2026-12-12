@@ -103,6 +103,10 @@ public:
     /// nothing; the bytes sum to counted().
     std::vector<std::pair<std::string, uint64_t>> counted_by_target(int main_card) const;
 
+    /// The RAM the expert tiers of this start have planned into pinned memory: each tier adds its estimate when it
+    /// plans, the split's tiers one after another, so the sum is what the load will commit against one machine's RAM.
+    uint64_t planned_ram_bytes = 0;
+
 private:
     std::vector<File> files_;
     std::vector<LoadItem> items_;
@@ -130,6 +134,10 @@ public:
     /// Whether every byte read so far came around the file cache (a file that would not open that way, or a read that
     /// fell back, says no).
     bool unbuffered() const;
+    /// Whether the loader's live staging buffers are page-locked (false when unallocated or after falling back).
+    bool staging_pinned() const;
+    /// Fault injection for tests: fail pinned staging allocations (`cudaHostAlloc`) to exercise pageable fallback.
+    void set_fail_pinned_staging(bool fail);
 
 private:
     struct Impl;

@@ -4,8 +4,8 @@
 // THIRD_PARTY_LICENSES), which tools/tokenizer.py ships as one GLM4_PATTERNS expression. It is
 //   (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}
 //   | ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
-// and is done here by hand, without backtracking, exactly as pretok_qwen35.cpp does the qwen35 one: the code points are
-// decoded once with their flags and the pieces come back as byte offsets into the UTF-8 text.
+// and is done here by hand, without backtracking, scanning the UTF-8 bytes directly in a single pass and returning each
+// piece's end byte offset.
 //
 // Against qwen35 there are three differences, and each one changes real text. A word run is \p{L} alone, so a combining
 // mark starts a piece of its own ("e" + U+0301 is "e" then the mark); a number run takes at most three digits, so a long
@@ -16,62 +16,37 @@
 
 namespace basalt::program::tokenizer {
 
-namespace {
-
-constexpr uint32_t kOutOfRange = 0xFFFFFFFFu;
-
-}  // namespace
-
 void pretok_glm4(const char* text, size_t size, std::vector<size_t>& ends) {
     ends.clear();
+    if (size == 0) return;
+    if (ends.capacity() < size / 4 + 16) ends.reserve(size / 4 + 16);
     const uint8_t* s = (const uint8_t*) text;
     const uint16_t* table = cpt_flag_table();
-    std::vector<uint32_t> cps;
-    std::vector<uint16_t> fl;
-    std::vector<size_t> off;
-    cps.reserve(size);
-    fl.reserve(size);
-    off.reserve(size + 1);
-    for (size_t i = 0; i < size;) {
-        size_t len = 0;
-        const uint32_t c = decode_cp(s, size, i, len);
-        off.push_back(i);
-        cps.push_back(c);
-        fl.push_back(table[c]);
-        i += len;
-    }
-    off.push_back(size);
-    const size_t n = cps.size();
-
-    auto cpt_at = [&](size_t pos) -> uint32_t { return pos < n ? cps[pos] : kOutOfRange; };
-    auto flags_at = [&](size_t pos) -> uint16_t { return pos < n ? fl[pos] : (uint16_t) 0; };
-    auto lower = [](uint32_t c) -> uint32_t { return (c >= 'A' && c <= 'Z') ? c + 32 : c; };
     // The classes of the expression: a word run is letters only, and everything that is neither whitespace, letter nor
     // number (marks included) is punctuation.
-    const uint16_t kNotPunct = kWhitespace | kLetter | kNumber;
+    constexpr uint16_t kNotPunct = kWhitespace | kLetter | kNumber;
 
     size_t prev_end = 0;
     auto add = [&](size_t end) {
-        if (end > prev_end) ends.push_back(off[end]);
+        if (end > prev_end) ends.push_back(end);
         prev_end = end;
     };
 
-    for (size_t pos = 0; pos < n;) {
-        const uint32_t cpt = cps[pos];
-        const uint16_t flags = fl[pos];
+    for (size_t pos = 0; pos < size;) {
+        const DecodedCp cur = peek_cp(s, size, table, pos);
 
         // (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])
-        if (cpt == '\'' && pos + 1 < n) {
-            const uint32_t c1 = lower(cpt_at(pos + 1));
+        if (cur.cp == '\'' && cur.next < size) {
+            const uint32_t c1 = ascii_lower(s[cur.next]);
             if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
-                pos += 2;
+                pos = cur.next + 1;
                 add(pos);
                 continue;
             }
-            if (pos + 2 < n) {
-                const uint32_t c2 = lower(cpt_at(pos + 2));
+            if (cur.next + 1 < size) {
+                const uint32_t c2 = ascii_lower(s[cur.next + 1]);
                 if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
-                    pos += 3;
+                    pos = cur.next + 2;
                     add(pos);
                     continue;
                 }
@@ -79,39 +54,65 @@ void pretok_glm4(const char* text, size_t size, std::vector<size_t>& ends) {
         }
 
         // [^\r\n\p{L}\p{N}]?\p{L}+
-        if (!(cpt == '\r' || cpt == '\n' || (flags & kNumber))) {
-            if ((flags & kLetter) || (flags_at(pos + 1) & kLetter)) {
-                ++pos;
-                while (flags_at(pos) & kLetter) ++pos;
+        if (!(cur.cp == '\r' || cur.cp == '\n' || (cur.fl & kNumber))) {
+            size_t run = 0;
+            if (cur.fl & kLetter) {
+                run = cur.next;
+            } else {
+                size_t nxt_end = 0;
+                if (peek_flags(s, size, table, cur.next, nxt_end) & kLetter) run = nxt_end;
+            }
+            if (run != 0) {
+                pos = run;
+                while (pos < size) {
+                    size_t next = 0;
+                    if (!(peek_flags(s, size, table, pos, next) & kLetter)) break;
+                    pos = next;
+                }
                 add(pos);
                 continue;
             }
         }
 
         // \p{N}{1,3}
-        if (flags & kNumber) {
-            size_t run = 1;
-            while (pos + run < n && run < 3 && (flags_at(pos + run) & kNumber)) ++run;
-            pos += run;
+        if (cur.fl & kNumber) {
+            pos = cur.next;
+            for (int run = 1; run < 3 && pos < size; ++run) {
+                size_t next = 0;
+                if (!(peek_flags(s, size, table, pos, next) & kNumber)) break;
+                pos = next;
+            }
             add(pos);
             continue;
         }
 
         // ?[^\s\p{L}\p{N}]+[\r\n]*
-        uint16_t flags2 = (cpt == ' ' ? flags_at(pos + 1) : flags);
-        if (!(flags2 & kNotPunct) && flags) {
-            pos += (cpt == ' ');
-            while (!(flags2 & kNotPunct) && flags2) flags2 = flags_at(++pos);
-            uint32_t c2 = cpt_at(pos);
-            while (c2 == '\r' || c2 == '\n') c2 = cpt_at(++pos);
+        size_t probe_next = cur.next;
+        const uint16_t probe_fl = (cur.cp == ' ') ? peek_flags(s, size, table, cur.next, probe_next) : cur.fl;
+        if (!(probe_fl & kNotPunct)) {
+            pos = probe_next;
+            if (probe_fl) {
+                while (pos < size) {
+                    size_t next = 0;
+                    if (peek_flags(s, size, table, pos, next) & kNotPunct) break;
+                    pos = next;
+                }
+                while (pos < size && (s[pos] == '\r' || s[pos] == '\n')) ++pos;
+            }
             add(pos);
             continue;
         }
 
-        size_t num_ws = 0, last_end_rn = 0;
-        while (flags_at(pos + num_ws) & kWhitespace) {
-            const uint32_t c2 = cpt_at(pos + num_ws);
-            if (c2 == '\r' || c2 == '\n') last_end_rn = pos + num_ws + 1;
+        size_t ws_pos = pos;
+        size_t prev_ws_pos = pos;
+        size_t last_end_rn = 0;
+        size_t num_ws = 0;
+        while (ws_pos < size) {
+            const DecodedCp w = (ws_pos == pos) ? cur : peek_cp(s, size, table, ws_pos);
+            if (!(w.fl & kWhitespace)) break;
+            prev_ws_pos = ws_pos;
+            ws_pos = w.next;
+            if (w.cp == '\r' || w.cp == '\n') last_end_rn = ws_pos;
             ++num_ws;
         }
 
@@ -123,20 +124,21 @@ void pretok_glm4(const char* text, size_t size, std::vector<size_t>& ends) {
         }
 
         // \s+(?!\S)
-        if (num_ws > 1 && cpt_at(pos + num_ws) != kOutOfRange) {
-            pos += num_ws - 1;
+        if (num_ws > 1 && ws_pos < size) {
+            pos = prev_ws_pos;
             add(pos);
             continue;
         }
 
         // \s+
         if (num_ws > 0) {
-            pos += num_ws;
+            pos = ws_pos;
             add(pos);
             continue;
         }
 
-        add(++pos);
+        pos = cur.next;
+        add(pos);
     }
 }
 

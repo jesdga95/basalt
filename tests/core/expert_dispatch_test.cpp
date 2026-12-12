@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
 
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -76,6 +77,29 @@ int main() {
         if (!job_of_clean(d)) return fail("job_of after the second early return");
     }
 
-    std::puts("expert dispatch: job_of is empty after every exit, and a plan without a residency table is a miss");
+    // window 3: the widest window the verifier holds (every row of it, 10 routed experts a row) is inside the dispatch's tables:
+    // it gets as far as the first missing blob, and one row more is refused for the tables.
+    {
+        constexpr int64_t kRows = basalt::kernels::kVerifyMaxT, kK = 10;
+        const int64_t H = std::max<int64_t>(1, (int64_t) basalt::kernels::cpu::expert_layout().fmt[0].n_embd);
+        std::vector<float> xw((size_t) ((kRows + 1) * H), 0.5f);
+        std::vector<float> ow((size_t) ((kRows + 1) * kK * H), 0.0f);
+        std::vector<int32_t> ids((size_t) ((kRows + 1) * kK), 5);
+        ExpertDispatch d;
+        d.n_expert = kNE;
+        d.layers = 0;
+        d.src = &src;
+        basalt::core::expert_pool_dispatch_multi(d, xw.data(), ids.data(), kRows, kK, ow.data());
+        if (!d.failed || d.fail_expert != 5) return fail("the widest window reaches the dispatch");
+        if (!job_of_clean(d)) return fail("job_of after the widest window");
+        ExpertDispatch d2;
+        d2.n_expert = kNE;
+        d2.layers = 0;
+        d2.src = &src;
+        basalt::core::expert_pool_dispatch_multi(d2, xw.data(), ids.data(), kRows + 1, kK, ow.data());
+        if (!d2.failed || d2.fail_expert == 5) return fail("one row past the tables is refused");
+    }
+
+    std::puts("expert dispatch: job_of is empty after every exit, a plan without a residency table is a miss, and the tables hold the widest window");
     return 0;
 }

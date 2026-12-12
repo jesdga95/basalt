@@ -13,6 +13,8 @@
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/rope_scaling.hpp"
 
+#include "basalt/kernels/f16_bits.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <cuda_runtime.h>
@@ -21,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -201,6 +204,14 @@ int main(int argc, char** argv) {
             up(pos, hp);
             rnd(kcur0, (size_t) n * NKV * HD, 1.5f);
             rnd(vcur, (size_t) n * NKV * HD, (rep % 5 == 0) ? 1e-3f : 1.0f);
+            if (!q4 && rep == 3) {   // extreme V groups - one value past fp16's range, one group all-NaN: both
+                                     // writers must clamp them identically (the pools are compared below)
+                const float big = 1e8f;
+                ck(cudaMemcpy((char*) vcur + 5 * 4, &big, 4, cudaMemcpyHostToDevice), "inject big");
+                std::vector<float> nans(64, std::numeric_limits<float>::quiet_NaN());
+                ck(cudaMemcpy((char*) vcur + (size_t) HD * 4, nans.data(), nans.size() * 4, cudaMemcpyHostToDevice),
+                   "inject nans");
+            }
             rnd(raw, (size_t) n * ID, 2.0f);
             rnd(qfull, (size_t) n * NH * 2 * HD, 1.2f);
             rnd(qidx0, (size_t) n * IQ * ID, 1.2f);
@@ -267,6 +278,15 @@ int main(int argc, char** argv) {
             compare_pool("v scales", st[0].vs, st[1].vs, rows * HD / 64);
             compare_pool("host k scales", st[0].hks, st[1].hks, rows * HD / 64);
             compare_pool("host v scales", st[0].hvs, st[1].hvs, rows * HD / 64);
+            long bads = 0;   // no writer may store a non-finite scale, even on a window carrying extreme values
+            for (State& x : st) {
+                for (const uint16_t* pool : {x.ks, x.vs, x.hks, x.hvs}) {
+                    const std::vector<uint16_t> scb = down(pool, rows * HD / 64);
+                    for (uint16_t b : scb) bads += std::isfinite(k::f32_from_f16(b)) ? 0 : 1;
+                }
+            }
+            if (bads) std::printf("  %ld stored scale(s) are not finite\n", bads);
+            bad += (size_t) bads;   // identical non-finite scales pass the bitwise comparisons above
         }
         auto af = down(st[0].pooled, (size_t) (max_cells / 4 + 2) * ID), bf = down(st[1].pooled, (size_t) (max_cells / 4 + 2) * ID);
         cmp("pooled", ndiff(af.data(), bf.data(), af.size()));

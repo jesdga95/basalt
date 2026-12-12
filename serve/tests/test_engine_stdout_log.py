@@ -31,6 +31,22 @@ for raw in sys.stdin:
 '''
 
 
+class MissingLogDir(unittest.TestCase):
+    """A log folder that is gone (its cache dir was cleaned) must not wedge a start: open() creates the file, not the folder."""
+
+    def test_a_start_recreates_a_missing_log_directory(self):
+        with tempfile.TemporaryDirectory() as d:
+            script, log = Path(d) / "fake_engine.py", Path(d) / "gone" / "engine.log"
+            script.write_text(FAKE, encoding="utf-8")
+            real = subprocess.Popen
+            with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(
+                    subprocess, "Popen", lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
+                engine = ProcessEngine("basalt", [], log=str(log))
+                self.addCleanup(engine.close)
+            engine.close()
+            self.assertIn("trap before ready: boot", log.read_text(encoding="utf-8"))
+
+
 class UnparsedStdout(unittest.TestCase):
     def test_a_line_outside_the_protocol_goes_to_the_log_and_nowhere_else(self):
         with tempfile.TemporaryDirectory() as d:

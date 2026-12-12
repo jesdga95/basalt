@@ -1,0 +1,198 @@
+"""Reading a request's body (plain and chunked, with the size and time limits) and watching its client."""
+from __future__ import annotations
+
+import re
+import select
+import socket
+import threading
+
+from serve.engine.process import WakeEvent
+
+
+class BadBody(Exception):
+    """A request body that cannot be read (malformed or oversized): the status and the sentence."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+def _size_text(n: int) -> str:
+    return f"{n >> 20} MiB" if n >= 1 << 20 else f"{n >> 10} KiB"
+
+
+def _checked_max_tokens(req: dict, *keys: str) -> int:
+    """Validate max_completion_tokens / max_tokens (int, not bool; None/0/-1 = rest of context)."""
+    picked = 0
+    for key in keys:
+        v = req.get(key)
+        if v is None:
+            continue
+        if isinstance(v, bool) or not isinstance(v, int):
+            raise ValueError(f"{key}: expected an integer, not {v!r}")
+        if v < -1:
+            raise ValueError(f"{key}: expected an integer >= -1, not {v!r}")
+        if not picked and v:
+            picked = v
+    return picked
+
+
+def _clean_log_token(text: str, limit: int = 64) -> str:
+    """Strip ASCII control characters and bound length before printing an untrusted identifier."""
+    clean = re.sub(r"[\x00-\x1f\x7f]+", " ", text).strip()
+    return clean[:limit] + ("..." if len(clean) > limit else "")
+
+
+def body_reading(shared):
+    """The mixin over make_handler's shared."""
+    class BodyReading:
+        """The Handler methods that read the request body and notice the client leaving."""
+
+        def _chunked(self) -> bool:
+            """The body is sent as Transfer-Encoding: chunked (it wins over a Content-Length, RFC 9112)."""
+            te = self.headers.get("Transfer-Encoding", "") or ""
+            return te.split(",")[-1].strip().lower() == "chunked"
+
+        def _read(self, n: int) -> bytes:
+            """rfile.read with the stalled client named: the handler's timeout (HTTP_BODY_S) turns a connection that
+            stopped arriving into a 408 and gives the thread back, instead of holding it for the life of the server."""
+            try:
+                return self.rfile.read(n)
+            except (TimeoutError, OSError) as e:
+                self.close_connection = True
+                raise BadBody(408, "the request body stopped arriving") from e
+
+        def _readline(self, n: int) -> bytes:
+            """rfile.readline under the same deadline."""
+            try:
+                return self.rfile.readline(n)
+            except (TimeoutError, OSError) as e:
+                self.close_connection = True
+                raise BadBody(408, "the request body stopped arriving") from e
+
+        def _read_chunked(self, limit: int, keep: bool = True) -> bytes:
+            """Decode a chunked body: at most `limit` bytes (413 beyond it; the size is checked before a chunk is
+            read, so a huge announced chunk is never allocated), 400 for a malformed one. keep=False drops it."""
+            parts, total = [], 0
+            while True:
+                line = self._readline(1025)
+                if not line.endswith(b"\n"):
+                    raise BadBody(400, "malformed chunked request body")
+                try:
+                    size = int(line.split(b";", 1)[0].strip(), 16)
+                except ValueError:
+                    raise BadBody(400, "malformed chunk size in the request body") from None
+                if size < 0:
+                    raise BadBody(400, "malformed chunk size in the request body")
+                if size == 0:
+                    for i in range(65):                      # at most 64 trailer fields and the terminator
+                        trailer = self._readline(8193)
+                        if trailer == b"\r\n":
+                            return b"".join(parts)
+                        if i == 64 or len(trailer) > 8192 or not trailer.endswith(b"\r\n"):
+                            break
+                    raise BadBody(400, "incomplete or oversized chunk trailers")
+                total += size
+                if total > limit:
+                    self.close_connection = True
+                    raise BadBody(413, f"the request body is larger than {_size_text(limit)}")
+                left = size
+                while left > 0:
+                    piece = self._read(min(left, 1 << 20))
+                    if not piece:
+                        raise BadBody(400, "the chunked request body ended early")
+                    left -= len(piece)
+                    if keep:
+                        parts.append(piece)
+                if self._read(2) != b"\r\n":
+                    raise BadBody(400, "malformed chunked request body")
+
+        def _body(self, limit: int | None = None) -> bytes:
+            """The request body, chunked or by Content-Length, at most `limit` (default shared.max_payload) bytes."""
+            limit = shared.max_payload if limit is None else min(limit, shared.max_payload)
+            if self._chunked():
+                return self._read_chunked(limit)
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+            except ValueError:
+                raise BadBody(400, "invalid Content-Length") from None
+            if length < 0:
+                raise BadBody(400, "invalid Content-Length")
+            if length > limit:
+                self.close_connection = True
+                raise BadBody(413, f"the request body is larger than {_size_text(limit)}")
+            body = self._read(length)
+            if len(body) != length:
+                raise BadBody(400, "the request body ended before Content-Length bytes arrived")
+            return body
+
+        def _is_json_content_type(self) -> bool:
+            return (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower() == "application/json"
+
+        def _client_cancel(self) -> threading.Event:
+            """The event set when this request's client hangs up, watched from the first call."""
+            if self.cancel is None:
+                self.cancel = WakeEvent()
+                self._watch_client(self.cancel)
+            return self.cancel
+
+        def _watch_client(self, cancel: threading.Event) -> None:
+            """Cancel the request when its client hangs up: a readable socket with nothing to read is EOF (the
+            request is fully read, so data is not a hang-up). Uses a socketpair to wake on done/cancel without polling."""
+            done = self.watch_done = WakeEvent()
+            sock = self.connection
+
+            def watch():
+                wake_r = wake_w = None
+                detach_done = detach_cancel = None
+                try:
+                    wake_r, wake_w = socket.socketpair()
+                    def wake():
+                        try:
+                            wake_w.send(b"\x00")
+                        except OSError:
+                            pass
+                    done.add_callback(wake)
+                    detach_done = lambda: done.remove_callback(wake)
+                    if hasattr(cancel, "add_callback"):
+                        cancel.add_callback(wake)
+                        detach_cancel = lambda: cancel.remove_callback(wake)
+                    while not done.is_set() and not cancel.is_set():
+                        readable, _, _ = select.select([sock, wake_r], [], [])
+                        if wake_r in readable:
+                            return
+                        if sock in readable and sock.recv(1, socket.MSG_PEEK) == b"":
+                            cancel.set()
+                            return
+                except (ConnectionError, TimeoutError):
+                    cancel.set()
+                    return
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    if detach_done is not None:
+                        detach_done()
+                    if detach_cancel is not None:
+                        detach_cancel()
+                    for s in (wake_r, wake_w):
+                        if s is not None:
+                            try:
+                                s.close()
+                            except OSError:
+                                pass
+                # Fallback if socketpair/select is unavailable (e.g. a mock connection without a socket fd)
+                while not done.wait(0.5) and not cancel.is_set():
+                    try:
+                        readable, _, _ = select.select([sock], [], [], 0)
+                        gone = bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
+                    except (ConnectionError, TimeoutError):
+                        gone = True
+                    except (OSError, ValueError):
+                        return
+                    if gone:
+                        cancel.set()
+                        return
+
+            threading.Thread(target=watch, daemon=True, name="client-watch").start()
+
+    return BodyReading
