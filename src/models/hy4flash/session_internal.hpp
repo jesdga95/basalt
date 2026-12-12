@@ -16,6 +16,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/head_draws.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/progress.hpp"
@@ -532,8 +533,7 @@ private:
     // session_decode.cpp
     void diag_sync();
     void dump(const std::string& name, const float* d, int64_t n);
-    bool device_bias(float*& dev, const float* host, std::string& err);
-    bool device_mask(uint32_t*& dev, const uint32_t* host, std::string& err);
+    core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }   // on the head card
     bool pick(const model::DecodeRequest& r, int t0, int rows, std::string& err);
     bool draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err);
 
@@ -684,9 +684,6 @@ private:
         int32_t *pick = nullptr, *pick_h = nullptr;
         float *h_x = nullptr, *h_rows = nullptr, *d_x = nullptr, *d_rows = nullptr;   // the tier's staging, per card
         int* d_hist = nullptr;                       // the sampler's history, on the head card
-        float* d_bias = nullptr;
-        float* d_resample_bias = nullptr;
-        uint32_t* d_mask = nullptr;  // ... with its bias and mask
         size_t d_hist_len = 0;
         basalt::prefill::mmq::Context* mmq = nullptr;
         core::ExpertTier* lossy = nullptr;
@@ -732,10 +729,7 @@ private:
     std::array<core::PooledKv, 2> pk_;     // each card's caches and slot state, backed from the card's KV pool
     int64_t backed_ = 0;   // positions every card's memory is backed for
     std::vector<int32_t> hist_, picks_;
-    bool bias_on_ = false;
-    float* d_bias_ = nullptr;
-    float* d_resample_bias_ = nullptr;
-    uint32_t* d_mask_ = nullptr;
+    core::HeadDraws draws_;                // the request's bias and the requests on the head rows, on the head card
     int* d_hist_ = nullptr;
     size_t d_hist_len_ = 0;
     int history_len_ = 0;

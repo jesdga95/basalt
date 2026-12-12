@@ -234,6 +234,12 @@ Session::~Session() {
 bool Session::init(std::string& err) {
     drafter_ = m_.o.drafter == Drafter::Mtp;
     block_ = m_.o.drafter == Drafter::Block;
+    draws_.init((int) g_.n_vocab, [this](size_t bytes) -> void* {
+        void* v = nullptr;
+        if (cudaMalloc(&v, bytes) != cudaSuccess) return nullptr;
+        owned_.emplace_back(v);
+        return v;
+    });
     if (!init_state(m_, st_, err)) return false;
     if (m_.split && !split_session(m_, st_, err)) return false;
     if (cudaHostAlloc((void**) &h_picks_, kWindow * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess) {

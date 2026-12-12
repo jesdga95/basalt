@@ -12,6 +12,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_map.hpp"
 #include "basalt/core/graph.hpp"
+#include "basalt/core/head_draws.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/expert_plan.hpp"
@@ -195,8 +196,7 @@ private:
     void body(int rows, int head, int64_t full_keys, float* logits, float* tap);
     void dproduct(const Mat& m, const float* x, int64_t ld_x, float* y, bool row_scales = false);
     void draft_chain(int n);
-    bool device_bias(float*& dev, const float* host, std::string& err);
-    bool device_mask(uint32_t*& dev, const uint32_t* host, std::string& err);
+    core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st);
 
     Gemma4Model& m_;
@@ -222,10 +222,7 @@ private:
     uint64_t stage_n_ = 0;
     std::vector<int32_t> hist_;
     bool stale_ = false;
-    float* d_bias_ = nullptr;
-    float* d_resample_bias_ = nullptr;
-    uint32_t* d_mask_ = nullptr;
-    bool bias_on_ = false;
+    core::HeadDraws draws_;                  // the request's bias and the requests on the last window's head rows
     int32_t* d_hist_ = nullptr;
     size_t d_hist_len_ = 0;
     int history_len_ = 0;

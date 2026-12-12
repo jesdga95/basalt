@@ -73,6 +73,15 @@ bool Session::init(std::string& err) {
     }
     split_ = m_.cards() > 1;
     cut_ = m_.split_at();
+    draws_.init((int) g_.n_vocab, [this](size_t bytes) -> void* {
+        void* v = nullptr;
+        if (cudaMalloc(&v, bytes) != cudaSuccess) {
+            cudaGetLastError();
+            return nullptr;
+        }
+        bufs_.push_back(v);
+        return v;
+    });
     // One pass per card: the first builds card 0's state in the members, set_card keeps it while the second builds
     // card 1's, and the session is back on card 0 when they are done.
     for (int c = 0; c < (split_ ? 2 : 1); ++c) {
@@ -314,7 +323,7 @@ void Session::store_card(CardState& a) {
     a.ra_mark = ra_mark_; a.rope_dev = rope_dev_;
     a.fin = fin_; a.logits = logits_; a.lp = lp_; a.pick = pick_; a.pick_h = pick_h_;
     a.h_x = h_x_; a.h_rows = h_rows_; a.d_x = d_x_; a.d_rows = d_rows_;
-    a.d_hist = d_hist_; a.d_bias = d_bias_; a.d_resample_bias = d_resample_bias_; a.d_mask = d_mask_; a.d_hist_len = d_hist_len_;
+    a.d_hist = d_hist_; a.d_hist_len = d_hist_len_;
     a.mmq = mmq_; a.lossy = lossy_; a.lent = lent_; a.tier_lo = tier_lo_c_; a.tier_n = tier_n_c_;
     std::swap(a.sc, sc_); std::swap(a.tier, tier_); std::swap(a.away, away_); std::swap(a.big, big_);
     for (int i = 0; i < 2; ++i) {
@@ -335,7 +344,7 @@ void Session::load_card(CardState& b) {
     ra_mark_ = b.ra_mark; rope_dev_ = b.rope_dev;
     fin_ = b.fin; logits_ = b.logits; lp_ = b.lp; pick_ = b.pick; pick_h_ = b.pick_h;
     h_x_ = b.h_x; h_rows_ = b.h_rows; d_x_ = b.d_x; d_rows_ = b.d_rows;
-    d_hist_ = b.d_hist; d_bias_ = b.d_bias; d_resample_bias_ = b.d_resample_bias; d_mask_ = b.d_mask; d_hist_len_ = b.d_hist_len;
+    d_hist_ = b.d_hist; d_hist_len_ = b.d_hist_len;
     mmq_ = b.mmq; lossy_ = b.lossy; lent_ = b.lent; tier_lo_c_ = b.tier_lo; tier_n_c_ = b.tier_n;
     std::swap(b.sc, sc_); std::swap(b.tier, tier_); std::swap(b.away, away_); std::swap(b.big, big_);
     for (int i = 0; i < 2; ++i) {

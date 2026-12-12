@@ -7,6 +7,7 @@
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/expert_map.hpp"
+#include "basalt/core/head_draws.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -166,8 +167,7 @@ private:
     }
     bool join_commit();
     Result settle(int64_t pos, bool defer = false);
-    bool device_bias(float*& dev, const float* host, std::string& err);
-    bool device_mask(uint32_t*& dev, const uint32_t* host, std::string& err);
+    core::HeadRows head_rows() const { return {st_.logits, st_.stream, d_hist_, history_len_, output_row_}; }
     bool lp_buffers(std::string& err);
     bool prepare_draw(const model::DecodeRequest& r, std::string& err);
 
@@ -198,10 +198,9 @@ private:
     int64_t pend_pos_ = 0;
     int pend_T_ = 0;
     kernels::SamplerParams sampling_{};
-    bool bias_on_ = false;
+    core::HeadDraws draws_;        // the request's bias and the requests on the last window's head rows
     int history_len_ = 0;
-    float *d_bias_ = nullptr, *d_resample_bias_ = nullptr, *lp_buf_ = nullptr;
-    uint32_t* d_mask_ = nullptr;
+    float* lp_buf_ = nullptr;
     int32_t* d_hist_ = nullptr;
     size_t d_hist_cap_ = 0;
     std::vector<int> lp_scratch_;

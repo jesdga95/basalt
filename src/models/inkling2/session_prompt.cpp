@@ -151,10 +151,8 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
 }
 
 model::Result Session::set_logit_bias(const float* bias) {
-    bias_on_ = bias != nullptr;
-    if (!bias_on_) return {};
     std::string e;
-    if (!device_bias(d_bias_, bias, e)) return {model::Status::Error, "inkling2: " + e};
+    if (!draws_.set_bias(bias, stream_, e)) return {model::Status::Error, "inkling2: " + e};
     return {};
 }
 

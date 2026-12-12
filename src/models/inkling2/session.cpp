@@ -290,6 +290,12 @@ bool Session::init(std::string& err) {
     rec_blobs_ = (unsigned long long*) alloc((size_t) g_.visits.size() * kAheadExperts * 8, ok);
     rec_n_ = (int32_t*) alloc((size_t) g_.visits.size() * 4, ok);
     pick_ = (int32_t*) alloc(4 * 32, ok);
+    draws_.init((int) g_.n_vocab, [this](size_t bytes) {
+        bool took = true;
+        void* p = alloc(bytes, took);
+        if (!took) cudaGetLastError();
+        return p;
+    });
     if (ok && cudaMallocHost((void**) &pick_h_, 4 * 32) != cudaSuccess) ok = false;
     else if (ok) pinned_.push_back(pick_h_);
     pick_all_ = (int32_t*) alloc((size_t) kMaxRows * 4, ok);

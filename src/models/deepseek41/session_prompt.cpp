@@ -122,10 +122,13 @@ void Session::end_prompt() {
 }
 
 model::Result Session::set_logit_bias(const float* bias) {
-    bias_on_ = bias != nullptr;
-    if (!bias_on_) return {};
     std::string e;
-    if (!device_bias(d_bias_, bias, e)) return {model::Status::Error, e};
+    if (bias == nullptr) {   // no bias to upload, so no card to reach
+        draws_.set_bias(nullptr, nullptr, e);
+        return {};
+    }
+    ToCard hc(*this, head_);   // the bias rides the head card's stream into its draw
+    if (!draws_.set_bias(bias, stream_, e)) return {model::Status::Error, e};
     return {};
 }
 

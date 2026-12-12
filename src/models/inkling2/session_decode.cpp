@@ -173,7 +173,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
 bool Session::greedy_window(const model::BatchView& v) {
     for (int i = 0; i < v.n; ++i) {
         const model::DecodeRequest& r = v.reqs[i];
-        if (static_cast<const Session*>(v.ss[i])->bias_on_) return false;
+        if (static_cast<const Session*>(v.ss[i])->draws_.bias_on()) return false;
         if (!r.sampling) continue;
         if (!r.sampling->greedy && r.sampling->temperature > 0.f) return false;
         if (r.sampling->penalty_last_n > 0 && r.history != nullptr && r.history_len > 0) return false;
@@ -203,17 +203,9 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
 model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     std::string e;
     if (!logits_ || logits_gen_ != sh_->logits_gen || row < 0 || row >= head_rows_) return {model::Status::Error, "inkling2: the row is not in the last window"};
-    if (allow_mask && !device_mask(d_mask_, allow_mask, e)) return {model::Status::Error, "inkling2: " + e};
-    if (bias && !device_bias(d_resample_bias_, bias, e)) return {model::Status::Error, "inkling2: " + e};
-    bk::SamplerParams sp = sampling_;
-    sp.logit_bias = bias ? d_resample_bias_ : (bias_on_ ? d_bias_ : nullptr);
-    sp.allow_mask = allow_mask ? d_mask_ : nullptr;
-    sp.counter += (uint64_t) row;
-    bk::sample_tokens(logits_ + (size_t) row * g_.n_vocab, 1, g_.n_vocab,
-                      history_len_ > 0 ? d_hist_ + (size_t) row * history_len_ : nullptr, history_len_, sp, pick_ + 24, stream_);
     int32_t t = 0;
-    if (cudaMemcpyAsync(&t, pick_ + 24, 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess)
-        return {model::Status::Error, "inkling2: the masked draw failed"};
+    if (!draws_.redraw(head_rows(), row, sampling_, allow_mask, bias, false, pick_ + 24, &t, e))
+        return {model::Status::Error, "inkling2: " + e};
     token = t;
     return {};
 }
@@ -221,11 +213,7 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
 model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
     if (!logits_ || logits_gen_ != sh_->logits_gen || row0 < 0 || n < 1 || row0 + n > head_rows_) return {model::Status::Error, "inkling2: the session keeps the last window's logits only"};
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
-    int32_t* d_pick = pick_ + 16;
-    cudaMemcpyAsync(d_pick, picks, (size_t) n * 4, cudaMemcpyHostToDevice, stream_);
-    bk::row_logprobs(logits_ + (size_t) row0 * g_.n_vocab, n, g_.n_vocab, d_pick, top, d_out, lp_, stream_);
-    if (cudaMemcpyAsync(out, d_out, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
-        cudaStreamSynchronize(stream_) != cudaSuccess)
+    if (draws_.logprobs(head_rows(), row0, n, picks, top, lp_, d_out, pick_ + 16, out) != core::HeadDraws::Logprobs::ok)
         return {model::Status::Error, "inkling2: the log probabilities failed"};
     return {};
 }
@@ -326,42 +314,6 @@ size_t Session::visit_row_bytes(bool ring) const {
                                        m_.cache_nvfp4() && !ring);
 }
 
-bool Session::device_bias(float*& dev, const float* host, std::string& err) {
-    const size_t bytes = (size_t) g_.n_vocab * sizeof(float);
-    if (dev == nullptr) {
-        bool ok = true;
-        dev = (float*) alloc(bytes, ok);
-        if (!ok) {
-            cudaGetLastError();
-            err = "out of device memory for a logit bias";
-            return false;
-        }
-    }
-    if (cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
-        err = "the logit bias upload failed";
-        return false;
-    }
-    return true;
-}
-
-bool Session::device_mask(uint32_t*& dev, const uint32_t* host, std::string& err) {
-    const size_t bytes = (((size_t) g_.n_vocab + 31u) / 32u) * sizeof(uint32_t);
-    if (dev == nullptr) {
-        bool ok = true;
-        dev = (uint32_t*) alloc(bytes, ok);
-        if (!ok) {
-            cudaGetLastError();
-            err = "out of device memory for a grammar mask";
-            return false;
-        }
-    }
-    if (cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
-        err = "the grammar mask upload failed";
-        return false;
-    }
-    return true;
-}
-
 // The draws of the `rows` rows of logits_, synced, into picks_.
 bool Session::pick(const model::DecodeRequest& r, int t0, int rows, std::string& err) {
     const int32_t* p = draw(r, t0, rows, err, stream_);
@@ -393,7 +345,7 @@ bool Session::draw_setup(const model::DecodeRequest& r, int t0, int rows, std::s
     else sp.greedy = true;
     if (!r.sampling) sp.temperature = 0.f;
     sp.counter += (uint64_t) t0;
-    sp.logit_bias = bias_on_ ? d_bias_ : nullptr;
+    sp.logit_bias = draws_.bias();
     const int hist_len = r.history != nullptr ? r.history_len : 0;
     history_len_ = 0;
     if (hist_len > 0) {   // the penalties' history of each row of the window
