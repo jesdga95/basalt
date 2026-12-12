@@ -374,7 +374,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
             import tokenizer  # noqa: F401  # the same goes for a package the tokenizer imports
         except ModuleNotFoundError as e:
             raise ModelError(f"the tokenizer needs the Python package {e.name} "
-                             f"({sys.executable} -m pip install -r requirements.txt)") from None
+                             f"(`uv sync` in {ROOT})") from None
         tok = Lazy(lambda: tokenizer_of(files))
     else:
         tok = tokenizer_of(files)

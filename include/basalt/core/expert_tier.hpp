@@ -71,6 +71,12 @@ struct ExpertTierSpec {
     int diag_tier_ram = -1, diag_tier_vram = -1;   ///< fixed experts per layer (-1: sized from free memory)
     bool diag_tier_frozen = false;
     int vram_reserve_mib = 0, peer_reserve_mib = 600;
+    /// The bytes of a KV floor (--kv-pool full|N) held on the main card before the tier is sized, and of one conversation of
+    /// the whole context there. Without a floor a conversation's caches map into the room the tier leaves beside its slots for
+    /// prompt workspaces and caches, so the tier counts the floor free up to one conversation and that room (never the kernel
+    /// modules' room or the VRAM reserve): a floor that fits leaves the placement as without one, a larger one shrinks the
+    /// tier by the rest and keeps the prompt workspaces' room.
+    uint64_t kv_floor_bytes = 0, kv_floor_one_conv = 0;
     /// Optional extra peer VRAM held free beside `peer_reserve_mib` for model-specific peer prefill buffers (capped at
     /// 10% of each peer card's free VRAM so small cards never lose their decode tier). 0: none.
     uint64_t peer_prefill_reserve_bytes = 0;
@@ -203,6 +209,10 @@ public:
         uint64_t beside_homes = 0; ///< beside homes and the copies next to them, where a short prompt's workspaces fit
         uint64_t modules = 0;      ///< ... until a first token has loaded the kernel modules
     };
+    /// The free device memory open() needs on the main card for its least placement: a copy for each of a token's routed
+    /// experts in every layer beside `reserve.copies` and the VRAM reserve (more room never opens fewer). What a KV floor held
+    /// before the tier opens leaves it (core::kv_floor_room).
+    static uint64_t least_free(const ExpertTierSpec& spec, const Reserve& reserve);
     /// Sizes the tiers and queues their experts' reads in `reads` (the start's one pass places them). `h_rows`: the mapped
     /// rows a second card shares with the CPU pool.
     bool open(const Reserve& reserve, float* h_rows, core::LoadPlan& reads, std::string& err);
@@ -499,6 +509,12 @@ private:
     bool any_per_expert() const;
     /// Maximum average base slots per layer (<= cap) fitting into `free_b - room_reserve - floor_b` under multi-class sizing.
     int64_t fit_tiered_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap) const;
+    /// Plans a multi-class slot split for `N` ext_ slots of a v8 mixed-rate layer (over the experts beyond homes_.main).
+    void plan_ext_classes(int layer, int64_t N, std::vector<SlotClass>& out) const;
+    /// Total 256B-aligned VRAM bytes of a multi-class ext_ arena with `ext_per_layer` slots per layer (plus kReadPast).
+    uint64_t tiered_ext_bytes(int64_t ext_per_layer) const;
+    /// Maximum ext_ slots per layer fitting into `free_b - room_reserve - floor_b` under multi-class sizing.
+    int64_t fit_tiered_ext_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap) const;
     /// Moves (layer, e) into the second card when the expert it replaces there was last used core::policy::kPeerMoveAge
     /// lookups before the main card's oldest.
     bool move_to_peer(int layer, int e, const uint8_t* src);
@@ -528,6 +544,8 @@ private:
     void keep_hottest(const std::vector<int64_t>& keep);
     core::ExpertCache ext_;                 ///< slots beside the base arena, open only while no prompt workspace is
     int64_t ext_per_layer_ = 0;             ///< slots each layer owns in `ext_`
+    /// [ext slot] byte capacity of each ext_ slot when multi-class mixed-rate sizing is active (empty = uniform max_blob).
+    std::vector<uint64_t> ext_cap_;
     bool ram_queued_ = false;               ///< the RAM tier's reads are in the start's pass
     std::chrono::steady_clock::time_point ram_t0_{};
     int64_t ext_n_ = 0;                     ///< the slots per layer `grow` opens in `ext_`: planned at the start (and by replan)
@@ -552,6 +570,10 @@ private:
     /// [bus_regime] the bus's share of the misses (core::policy::kBusShare*): where the PCIe bus(es) and the CPU experts
     /// split a window, learned without a sync from finish_cpu's non-blocking query of fetch_ev_ (and peer fetch_ev_)
     std::atomic<float> bus_share_[core::policy::kBusRegimes] = {{core::policy::kBusShareInit}, {core::policy::kBusShareInit}};
+    /// [bus_regime] paired CPU+bus observations the share has learned from (the fast ramp's first kBusShareFastObs).
+    std::atomic<uint32_t> bus_obs_[core::policy::kBusRegimes]{};
+    /// Multi-miss layers that sent every miss over the bus, counted to re-probe the split every 32nd one.
+    std::atomic<uint32_t> bus_probe_tick_{0};
     std::atomic<bool> fetch_active_{false}; ///< the last fetch started bus copies; finish_cpu observes their events once
     bool fetch_main_ = false;               ///< the last active fetch recorded fetch_ev_ on the main card
     core::PeerExperts* fetch_peer_ = nullptr; ///< the last active fetch started copies on this peer card (or null)
@@ -572,6 +594,7 @@ private:
     uint64_t tick_ = 0;
     uint64_t one_each_ = 0, reserve_ = 0, modules_ = 0;
     uint64_t start_floor_ = 0, free_floor_ = 0;
+    uint64_t floor_credit_ = 0;   // the held KV floor's bytes plan_ext counts free (ExpertTierSpec::kv_floor_bytes)
     int64_t cap_per_layer_ = -1;            ///< --expert-cache or the diagnostic's slots per layer, -1 when neither
 
     std::vector<core::RamAllocation> ram_allocations_;

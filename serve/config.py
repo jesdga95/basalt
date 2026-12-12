@@ -139,6 +139,15 @@ def option_words(where: str, key, value, act, here: Path) -> list[str]:
         if not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in value):
             raise ValueError(f"{where}.{key}: a number, a list of numbers or a string")
         return [flag, ",".join(str(x) for x in value)]
+    if name == "kv-pool":                              # true/false as always, or "full", or a count of tokens (300000, "300k", "1M")
+        if isinstance(value, bool):
+            return [flag, "on" if value else "off"]
+        if isinstance(value, float) or not isinstance(value, (str, int)):
+            raise ValueError(f'{where}.{key}: true, false, "full" or a count of tokens (300000, "300k", "1M"), not {value!r}')
+        try:
+            return [flag, kv_pool_setting(str(value))]
+        except argparse.ArgumentTypeError as e:
+            raise ValueError(f"{where}.{key}: {e}") from None
     if act.nargs == 0:                                 # a switch
         if not isinstance(value, bool):
             raise ValueError(f"{where}.{key}: true or false")
@@ -312,8 +321,8 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
     # the engine takes it as its flag (a model of one slot has none and refuses it)
     if a.max_running:
         (cli_words if a_cli.max_running else file_words).extend(["--max-running", str(a.max_running)])
-    if not a.kv_pool:   # every slot's KV its own, fixed at start at the whole --max-context
-        (cli_words if a_cli.kv_pool is False else file_words).extend(["--kv-pool", "off"])
+    if a.kv_pool != "on":   # a floor of KV held from start (full: every slot's whole context; off: the old word for full)
+        (cli_words if a_cli.kv_pool != "on" else file_words).extend(["--kv-pool", a.kv_pool])
     return a, file_argv + cli, file_words, cli_words
 
 
@@ -369,9 +378,9 @@ def start_items(file_words: list[str], cli_words: list[str], grammar: tuple[bool
     return items
 
 
-def slots_text(slots: int, per_slot: int, pool: bool) -> str:
-    """The startup slot line: the slots and the context each one can reach (the KV pool) or holds (--no-kv-pool)."""
-    return f"slots {slots} \u00d7 {'up to ' if pool else ''}{per_slot} ctx"
+def slots_text(slots: int, per_slot: int, kv_pool: str) -> str:
+    """The startup slot line: the slots and the context each one can reach (the KV pool) or holds (--kv-pool full)."""
+    return f"slots {slots} \u00d7 {'' if kv_pool in ('full', 'off') else 'up to '}{per_slot} ctx"
 
 
 def with_spec(items: list[str], spec) -> list[str]:
@@ -561,6 +570,17 @@ def image_url_host(text: str) -> str:
     return text.strip()
 
 
+KV_POOL_TOKENS = re.compile(r"[1-9][0-9]{0,11}[kKM]?")
+
+
+def kv_pool_setting(text: str) -> str:
+    """argparse type: on, off (the old word for full), full, or a count of tokens: a whole number, with k (x1000) or M (x1000000)."""
+    t = text.strip()
+    if t in ("on", "off", "full") or KV_POOL_TOKENS.fullmatch(t):
+        return t
+    raise argparse.ArgumentTypeError(f"expected on, full or a count of tokens (300000, 300k, 1M; k is x1000, M is x1000000), not {text!r}")
+
+
 def running_count(text: str) -> int:
     """argparse type: a whole number of request slots, 1..RUNNING_MAX."""
     try:
@@ -630,12 +650,17 @@ def build_parser() -> argparse.ArgumentParser:
                     help="the most requests that run at once, "
                          f"1..{RUNNING_MAX} (default 1); the rest queue and are admitted as the pool has room, beside one "
                          "conversation of the whole --max-context that the pool always holds. The batch windows are sized "
-                         "for N at start, so more costs more memory. With --no-kv-pool: the slots, each with the whole "
-                         "context's cache. A model of one slot refuses it")
-    ap.add_argument("--kv-pool", action=argparse.BooleanOptionalAction, default=True,
-                    help="back every slot's KV cells from one pool as its conversation grows (on by default, for a model "
-                         "that has one); --no-kv-pool gives each slot its own KV for the whole --max-context, fixed at "
-                         "start: N slots cost N times the KV cache (needs --max-running 2 or more)")
+                         "for N at start, so more costs more memory. With --kv-pool full: the slots, each with the whole "
+                         "context's cache held from start. A model of one slot refuses it")
+    ap.add_argument("--kv-pool", type=kv_pool_setting, default="on", metavar="on|full|N",
+                    help="back every slot's KV cells from one pool (for a model that has one), each slot reaching the whole "
+                         "--max-context. on (default): the pool grows as conversations grow and shrinks as they end. N "
+                         "(a count of tokens: 300000, 300k or 1M; k is x1000, M is x1000000): the KV of N tokens is "
+                         "allocated at start and held, a floor; above it the pool grows and shrinks as with on, never "
+                         "below N. full: the floor is --max-running x --max-context, all allocated at start and never "
+                         "trimmed. A start whose floor does not fit is refused with the largest N that does. "
+                         "--no-kv-pool is the old word for full")
+    ap.add_argument("--no-kv-pool", dest="kv_pool", action="store_const", const="off", help=argparse.SUPPRESS)
     ap.add_argument("--config", metavar="FILE",
                     help="a JSON file {\"server\": {...}, \"engine\": {...}, \"models\": [{\"model\": FILE, ...}]}: settings "
                          "named without the dashes. \"server\" holds what the server shares, \"engine\" what applies to "

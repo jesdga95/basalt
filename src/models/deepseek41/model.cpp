@@ -39,10 +39,19 @@ namespace {
 constexpr int kClaimsPerRow = 128;
 // tokens after which the lookup counts that choose the main card's victims halve: the experts that recur over hundreds of
 // tokens keep their slots through runs of experts that come once (core::ExpertTierSpec::victim_half_life; a prompt clears
-// the counts, session.cpp)
+// the counts, session_prompt.cpp)
 constexpr int kVictimHalfLife = 256;
 // how many more lookups an admitted miss needs over its victim before promoting (core::ExpertTierSpec::admit_margin)
 constexpr int kAdmitMargin = 2;
+// The 40 MoE layers' decode routing demand: damped 0.5 + 0.5 * ratio and mean-normalized to 1.000. Early layers (0-2),
+// the midpoint layers (19, 23), and the final layers (37-39) receive more main-card copies than quiet valleys (6-10, 24-29).
+constexpr float kLayerSlotWeights[40] = {
+    1.259f, 1.213f, 1.133f, 1.030f, 1.083f, 1.019f, 0.905f, 0.902f,
+    0.927f, 0.878f, 0.889f, 0.946f, 0.992f, 1.065f, 0.921f, 1.098f,
+    0.911f, 0.966f, 0.964f, 1.248f, 0.962f, 0.986f, 0.958f, 1.186f,
+    0.885f, 0.868f, 0.892f, 1.036f, 0.874f, 0.899f, 0.962f, 0.949f,
+    0.956f, 0.980f, 1.012f, 0.989f, 1.017f, 1.070f, 1.076f, 1.096f,
+};
 
 // ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)
 
@@ -91,7 +100,7 @@ uint64_t layer_cache_bytes(const Geometry& g, int il, int64_t positions, CacheFo
 
 /// The device bytes the drafter's weights take on its card (its scratch is kDrafterScratch beside them): the dspark
 /// section's tensors at their payload sizes, each expert matrix scaled to the kept experts when a ranking profile trims
-/// it and padded as dspark.cpp allocates it.
+/// it and padded as dspark_load.cpp allocates it.
 bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string& profile_dir, uint64_t& bytes, std::string& err) {
     bytes = 0;
     if (pack.dspark.empty() || pack.dspark.bytes == 0) return true;   // the pack carries none
@@ -255,6 +264,8 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.route_tail_skip = tiers_.route.tail_skip;
     s.route_prior = tiers_.route.prior;
     s.vram_reserve_mib = tiers_.vram_reserve_mib;
+    s.kv_floor_bytes = kv_pool_[(size_t) card].reservoir.floor_bytes();   // held before the tier opens (plan)
+    s.kv_floor_one_conv = kv_pool_[(size_t) card].floor_one_conv;
     s.peer_reserve_mib = tiers_.peer_reserve_mib;
     s.expert_cache = tiers_.expert_cache;
     s.resident_budget = tiers_.resident_budget;
@@ -279,6 +290,9 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
+    s.lend_segment = 128ull << 20;
+    if (g.n_layers == 40 && s.n_expert == 384 && lo >= 0 && n > 0 && lo + n <= 40)
+        s.layer_weights.assign(kLayerSlotWeights + lo, kLayerSlotWeights + lo + n);
     // Non-evicting flat byte-packed PCIe fetch scratch (~80 MiB/bank, 2 double-buffered banks allocated in attach()
     // strictly from post-slot headroom so permanent VRAM slots per layer are never reduced).
     uint64_t max_layer_blob = 0;
@@ -485,7 +499,7 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
         uint64_t dsp = 0;
         std::string derr;
         if (dspark_weight_bytes(pack_, req_->draft_experts, req_->profile_dir, dsp, derr)) {
-            // on the head card the drafter reads its output matrix in place, on card 0 it carries a copy (dspark.cpp)
+            // on the head card the drafter reads its output matrix in place, on card 0 it carries a copy (dspark_load.cpp)
             split_dsp_head_ = dsp + kDrafterScratch;
             const TensorRef* ow = pack_.find("output.weight");
             split_dsp_card0_ = split_dsp_head_ + (ow ? ow->bytes : 0);
@@ -769,6 +783,17 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
                               prefillp::chunk_bytes(prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
         kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
     }
+    // --kv-pool full|N: each card's floor is held now, before the expert tier takes what the card has left
+    // (a floor that does not fit is refused once the slots are made, with the count of tokens every card fits)
+    for (int c = 0; r.ok() && c < cards() && req.kv_floor != 0; ++c) {
+        core::OnDevice here(card_device(c));
+        const model::ModelSession* first = sessions.front().get();
+        const auto bytes = [first, c](int64_t p) { return first->kv_floor_bytes(c, p); };
+        std::string e;
+        if (!core::hold_kv_floor(kv_pool_[(size_t) c], req.kv_floor, {std::max(req.sessions, 1), context(), bytes}, kv_pool_[(size_t) c].pool.budget(),
+                                 "deepseek41" + std::string(cards() > 1 ? " card " + std::to_string(c) : ""), e, first->kv_floor_after(c), true))
+            r = {model::Status::Error, e};
+    }
     if (r.ok()) r = sessions.front()->prepare();
     std::array<uint64_t, 2> before{};
     for (int c = 0; r.ok() && c < cards(); ++c) card_free(c, before[(size_t) c]);
@@ -783,6 +808,11 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         core::KvPool& p = kv_pool_[(size_t) c].pool;
         const uint64_t took = before[(size_t) c] > after ? before[(size_t) c] - after : 0;
         p.set_budget(p.budget() > took ? p.budget() - took : 0);
+    }
+    if (r.ok()) {
+        std::vector<core::KvFloorCheck> floors;
+        for (int c = 0; c < cards(); ++c) floors.push_back({&kv_pool_[(size_t) c], 0});
+        if (std::string e; !core::check_kv_floors(floors, e)) r = {model::Status::Error, e};
     }
     batch_.set_slots((int) sessions.size());
     planning_ = nullptr;

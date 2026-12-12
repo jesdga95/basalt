@@ -121,6 +121,29 @@ int main() {
         }
     }
 
+    // the adaptive controller rounds to the nearest miss above the even split, ramps fast for its first observations,
+    // and keeps the floor at or below the even split
+    CHECK(adaptive_bus_count(1, 0, 0.50f) == 0);
+    CHECK(adaptive_bus_count(1, 0, 0.60f) == 1);   // a single pinned miss goes over the bus once PCIe proved faster
+    CHECK(adaptive_bus_count(6, 0, 0.95f) == 6);   // fast PCIe + slow CPU: every miss on the bus
+    CHECK(adaptive_bus_count(4, 0, 0.95f) == 4);
+    CHECK(adaptive_bus_count(6, 0, 0.60f) == 4);   // nearest, not floor (3.6 rounds to 4)
+    CHECK(adaptive_bus_count(6, 0, 0.55f) == 3);   // at the even split the floor stays
+    CHECK(adaptive_bus_count(1, 3, 0.95f) == 1);   // the bus never takes more than pinned
+    CHECK(update_bus_share(kBusShareInit, false, 0) == kBusShareInit + kBusShareFastStep);
+    CHECK(update_bus_share(kBusShareInit, true, kBusShareFastObs - 1) == kBusShareInit - kBusShareFastStep);
+    CHECK(update_bus_share(kBusShareInit, false, kBusShareFastObs) == kBusShareInit + kBusShareStep);
+    CHECK(update_bus_share(kBusShareMin, true, 0) == kBusShareMin);
+    CHECK(update_bus_share(kBusShareMax, false, 0) == kBusShareMax);
+    {
+        float up = kBusShareInit;
+        for (uint32_t i = 0; i < kBusShareFastObs; ++i) up = update_bus_share(up, false, i);
+        CHECK(up == kBusShareMax);   // the fast ramp reaches the ceiling in kBusShareFastObs observations
+        float down = kBusShareInit;
+        for (uint32_t i = 0; i < kBusShareFastObs; ++i) down = update_bus_share(down, true, i);
+        CHECK(down == kBusShareMin);
+    }
+
     // the decode-window regimes: the small windows of at most kBusSmallMaxTokens, and the longer ones
     CHECK(bus_regime(1) == 0);
     CHECK(bus_regime(kBusSmallMaxTokens) == 0);

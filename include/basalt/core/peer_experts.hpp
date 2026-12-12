@@ -105,6 +105,8 @@ public:
     /// stream of its own; the slot, or null when none is free.  The armed share's next `raise` plans the expert's entries
     /// where kind is 3, and `run_fetched` queues them behind the copies.
     const uint8_t* fetch(int64_t expert, const uint8_t* src, uint64_t bytes);
+    /// Whether `bytes` still fit flat-packed into the scratch buffer (256B-aligned) with a free metadata slot.
+    bool scratch_fits(uint64_t bytes) const;
     /// Queues the entries the last `raise` planned in scratch slots behind their copies and the share: the grouped kernels
     /// over the share's activations, the scatter into open_plain's rows.  `finish` waits for them too.
     bool run_fetched(std::string& err);
@@ -288,9 +290,12 @@ private:
     bool launch_stq_v8(int64_t layer, void* h_meta, const void* meta_map, void* d_meta,
                        const std::vector<int32_t>& experts, int groups, int rows, cudaStream_t s, std::string& err,
                        float* out_override = nullptr);
-    uint8_t* scratch_base_ = nullptr;                 ///< open_scratch: the scratch slots, `scratch_bytes_` apart
-    uint64_t scratch_bytes_ = 0;
+    uint8_t* scratch_base_ = nullptr;                 ///< open_scratch: the scratch buffer, flat-packed in 256B-aligned bytes
+    uint64_t scratch_bytes_ = 0;                      ///< the largest blob the buffer was opened for (the old stride)
+    uint64_t scratch_total_bytes_ = 0;                ///< the whole buffer's bytes (stride * n)
+    uint64_t scratch_off_ = 0;                        ///< the next free byte in scratch_base_
     std::vector<int64_t> scratch_;                    ///< [scratch slot] the expert fetched into it, or -1
+    std::vector<const uint8_t*> scratch_ptr_;         ///< [scratch slot] the flat-packed destination of its copy
     int scratch_used_ = 0;
     cudaStream_t fetch_ = nullptr;                    ///< the scratch slots' copies
     cudaEvent_t fetch_ev_ = nullptr;                  ///< behind the last of them

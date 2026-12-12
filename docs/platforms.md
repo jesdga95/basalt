@@ -11,15 +11,19 @@ architecture is Blackwell-only.
 | | Linux | Windows | Linux Arm64 | Windows Arm64 |
 | --- | --- | --- | --- | --- |
 | OS | x86-64, AVX2 (AVX-512 used when present) | Windows 10 1903+ x64 | Armv8.2 with the dot product, an integrated sm_121 GPU | Windows 11 Arm64, the same integrated sm_121 GPU |
-| Compiler, build | GCC 13+, CMake 3.24+, Ninja | MSVC 19.44 (VS 2022), CMake 3.24+, Ninja | GCC 13+, CMake 3.24+, Ninja | MSVC 19.44+ (VS 2022 or newer), CMake 3.24+, Ninja |
+| Compiler, build | GCC 13+, CMake 3.30+, Ninja | MSVC 19.44+ (VS 2022 or newer), CMake 3.30+ | GCC 13+, CMake 3.30+, Ninja | MSVC 19.44+ (VS 2022 or newer), CMake 3.30+ |
 | CUDA, Python | 13, 3.12+ | 13, 3.12+ | 13, 3.12+ | 13.4+, 3.12+ |
+
+CMake 3.30 is what `CMakePresets.json` needs; a configure by hand takes 3.24. The configure checks the CUDA version, the
+compiler and the generator before anything compiles ([building](building.md#what-a-build-needs)). uv makes the Python
+environment and installs a Python 3.12+ where there is none.
 
 ## Release archives
 
 Each release carries `basalt-vX.Y.Z-linux-x64.tar.gz`, `basalt-vX.Y.Z-linux-arm64.tar.gz` (the DGX Spark's, built for 12.1),
 `basalt-vX.Y.Z-windows-x64.zip` and `basalt-vX.Y.Z-windows-arm64.zip` (the RTX Spark's, likewise built for 12.1):
 `bin/` (`basalt`, `basalt-bench`, `basalt-device`, `basalt-vision`), `serve/`, `tools/` (what the server imports), `data/`,
-`docs/`, `requirements.txt` and the licences.
+`docs/`, `pyproject.toml` and `uv.lock`, and the licences.
 They hold no CUDA libraries and no Python environment. Needs:
 
 - An NVIDIA driver of the R580 branch or newer. The x64 and Linux Arm64 archives are built with CUDA 13.0.2, whose Linux minimum is
@@ -28,23 +32,29 @@ They hold no CUDA libraries and no Python environment. Needs:
   CUDA support for RTX Spark devices.
   On Linux, 615 builds before 615.71.09 make every reply loop endlessly: if output loops or looks garbled,
   update the driver before anything else.
-- The CUDA 13 runtime libraries (cudart, cuBLAS) on the library path (`PATH` on Windows, where a Windows-on-Arm toolkit keeps
-  them in its `bin\arm64` and a CUDA 13.5 x64 toolkit in its `bin\x64`). Without them `basalt.exe` exits at once with no
-  message and exit code -1073741515 (0xC0000135, a DLL not found).
+- cuBLAS 13 (`libcublas.so.13` and `libcublasLt.so.13`; `cublas64_13.dll` and `cublasLt64_13.dll` on Windows), from the
+  CUDA 13 toolkit or its cuBLAS package, where the system finds it: the loader's path on Linux (`ldconfig` or
+  `LD_LIBRARY_PATH`; a source build also looks in the folder of the toolkit it was built with), a `PATH` directory on Windows (a Windows-on-Arm toolkit keeps it in its `bin\arm64`, a CUDA 13.5 x64
+  toolkit in its `bin\x64`). The CUDA runtime is linked into the programs. Without cuBLAS the programs still start;
+  `bin/basalt doctor` and `bin/basalt serve` say that it is missing and how to install it.
+  On a Windows-on-Arm machine the x64 archive cannot load the Arm64 cuBLAS (an x64 process cannot load Arm64 DLLs)
+  and refuses the sm_121 GPU: use `windows-arm64` there.
 - glibc 2.38 and a libstdc++ that provides `GLIBCXX_3.4.32` (GCC 13's), on the Linux archives. Both are built on
   Ubuntu 24.04, so they will not start on Ubuntu 22.04 (glibc 2.35) and fail with
   `version 'GLIBC_2.38' not found` and `version 'GLIBCXX_3.4.32' not found`. Build from source on such a host, or use a
   container image; there is no older-baseline archive. A source build on Ubuntu 22.04 needs GCC 13+ and CMake 3.24+,
   which that release does not ship (it has GCC 11.4 and CMake 3.22), so the toolchain has to be raised first.
-- Python 3.12+ with the requirements in a `.venv` at the archive's top directory, which `bin/basalt serve` uses when it is there:
+- The server's Python environment in a `.venv` at the archive's top directory, which `bin/basalt serve` uses when it is
+  there. [uv](https://docs.astral.sh/uv/getting-started/installation/) makes it with the versions `uv.lock` pins, and
+  installs a Python 3.12+ when the machine has none:
 
 ```sh
 cd basalt-vX.Y.Z-linux-x64                   # tar xzf the archive first; on Windows unzip it
-python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt
+uv sync
+bin/basalt doctor                            # the driver, the GPU, cuBLAS and the Python packages, one line per problem
 ```
 
-On Windows: `py -3.12 -m venv .venv` then `.venv\Scripts\pip install -r requirements.txt`. Then follow the README's quick start from the
-model download on: `bin/basalt serve --config basalt_config.json`. `bin/basalt-bench` starts the `basalt` beside it and
+Then follow the README's quick start from the model download on: `bin/basalt serve --config basalt_config.json`. `bin/basalt-bench` starts the `basalt` beside it and
 reads the archive's `data/bench`.
 
 ## Container image
@@ -128,11 +138,20 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
 
 ## Building on Windows
 
-From a Developer command prompt for the architecture being built (or after `vcvarsall.bat x64`, `vcvarsall.bat arm64` on an Arm64
-machine):
+From any shell, with Visual Studio 2022 or newer (its "Desktop development with C++" workload) and the CUDA toolkit
+installed after it:
 
 ```bat
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DBASALT_MODELS=all
+cmake --workflow --preset release
+```
+
+The preset uses the newest Visual Studio installed and the CUDA toolkit `CUDA_PATH` names (the toolset's `cuda=`), so it
+needs no Developer prompt; the configure stops with one line when the toolkit lacks its Visual Studio integration. A Ninja
+build runs from a Developer command prompt for the architecture being built (or after `vcvarsall.bat x64`,
+`vcvarsall.bat arm64` on an Arm64 machine):
+
+```bat
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
 cmake --build build
 ctest --test-dir build -L cpu -j 8 --output-on-failure
 ```
@@ -142,7 +161,7 @@ On Arm64 the CUDA architecture defaults to 121 and CUDA 13.4 or newer is needed,
 
 The executables land in `bin/` whatever the generator is (a Visual Studio generator would otherwise put them in `bin/Release`, away from `data/`).
 
-`-DBASALT_MODELS` is required here as everywhere: `all`, or the ids of the models you want ([building](building.md#building-only-some-models)).
+`-DBASALT_MODELS` builds some models only, as everywhere ([building](building.md#building-only-some-models)).
 
 If tests fail to create fixtures, point `TEMP` and `TMP` into the build tree. CUDA 13.2+ headers need `/Zc:preprocessor`; the CMakeLists
 passes it to nvcc's host compiler.

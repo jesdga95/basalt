@@ -60,7 +60,7 @@ for (const r of roleKeys) assert.ok(monitorSrc.includes(`roles.${r}`), `monitor.
 
 // Every key the code and pages reference must exist in the dictionary.
 const referenced = new Set();
-for (const f of ["app.js", "monitor.js", "shell.js", "topbar.js", "share.js", "bench.js"]) {
+for (const f of ["console-kit.js", "console-panes.js", "app.js", "monitor.js", "shell.js", "topbar.js", "share.js", "bench.js"]) {
   const src = fs.readFileSync(path.join(webDir, f), "utf8");
   for (const m of src.matchAll(/'([a-z][\w]*(?:\.[\w]+)+)'/g)) referenced.add(m[1]);
 }
