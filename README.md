@@ -45,6 +45,12 @@ git clone https://github.com/jesdga95/basalt && cd basalt
 cmake --workflow --preset release       # every model: bin/basalt, bin/basalt-bench, bin/basalt-vision, and .venv
 ```
 
+Optional, to build only some models:
+
+```sh
+cmake --preset release -DBASALT_MODELS=qwen4exp && cmake --build --preset release
+```
+
 The preset builds with Ninja on Linux and with Visual Studio on Windows, so no Developer prompt is needed. A build of
 some models only, the tests, or a generator of your own: [building](docs/building.md).
 
