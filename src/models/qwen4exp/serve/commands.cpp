@@ -126,6 +126,7 @@ bool Engine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
                           down ? "gave VRAM back" : "is back",
                           std::chrono::duration<double, std::milli>(Clock::now() - tp).count());
     }
+    if (verr.empty()) asleep_ = down;   // until WAKE the idle regrow leaves the VRAM SLEEP gave away
     vram_line_ = reply;
     slots_now = gpu_slots();
     return verr.empty();
@@ -234,6 +235,7 @@ std::string Engine::info_words() {
 // here, and the shared server takes over (it says READY once the sessions are prepared).
 int Engine::init() {
     (void) home_dev();   // capture CUDA0 here, on the engine's own thread, before a stage's OnDevice can make the first call
+    init_arbiter();
     if (const int code = init_prompt()) return code;
     if (const int code = init_verify()) return code;
     if (const int code = init_tiers()) return code;

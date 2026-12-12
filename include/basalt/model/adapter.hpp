@@ -478,6 +478,10 @@ public:
     /// The VRAM reply line of the last set_vram_reserve or set_low_memory when the model writes its own (with what it
     /// lent and could lend); empty: the shared server writes its short line.  Taken once.
     virtual std::string take_vram_line() { return {}; }
+    /// The expert cache is backed less than its arena and no VRAM is lent out: the idle loop keeps looking for room.
+    virtual bool regrow_pending() { return false; }
+    /// Between requests: maps the cache's unbacked tail into the VRAM free above the reserve.
+    virtual void regrow_idle() {}
     /// An encoded picture: `n_rows` embedding rows of the model's width (the encoder's whole block), and its grid of
     /// merged tokens when the model places rows by it (else {0, 0}). Rows with no vision support leave the default.
     virtual Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, ImageGrid& grid) {
