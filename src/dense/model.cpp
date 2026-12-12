@@ -510,7 +510,9 @@ bool size_kv_pool(Model& m, uint64_t reserve, const model::ModelSession& first, 
     if (!m.ensure_chunk(err)) return false;   // the prompt workspaces before the pool takes what is left
     const uint64_t budget = pool_room(m, reserve);
     const uint64_t pos_bytes = pool_position_bytes(m);
-    const int slots = std::max(m.sessions_made, 1);
+    // a floor is sized for the slots asked: when fewer were made (the pool's room ran out), a full floor of the slots made
+    // would run with less than asked, so it is refused with the count that fits instead
+    const int slots = std::max(m.o.kv_floor != 0 ? m.o.sessions : m.sessions_made, 1);
     const uint64_t full = std::max(m.last_fixed + pos_bytes * (uint64_t) m.o.max_context, pool_floor_bytes(m, slots));
     if (budget < full) {
         if (m.o.kv_floor != 0)
