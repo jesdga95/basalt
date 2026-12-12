@@ -6,6 +6,7 @@ import time
 
 from serve.engine.console import LINES as CONSOLE_LINES
 from serve.engine.errors import EngineError, split_err
+from serve.engine.flags import flag_value
 from serve.prompt import kv_room_error
 from serve.util.console import tagged
 from serve.util.loglevel import STAMP_FORMAT
@@ -24,6 +25,15 @@ def conversation_facts(line: str) -> dict:
         except ValueError:
             pass
     return facts
+
+
+def conversation_config(args: list[str]) -> dict:
+    """The tiers the engine was started with, as the page reads them: `cache_mib`/`cache_slots` for the RAM tier and
+    `disk_mib` for the disk tier, 0 meaning that tier is off.  An absent flag takes the engine's own default
+    (options.hpp: 0 mib, 4 slots, 0 disk mib), so a config that never mentions the cache reports it off."""
+    return {"cache_mib": int(flag_value(args, "--conversation-cache-mib") or 0),
+            "cache_slots": int(flag_value(args, "--conversation-cache-slots") or 4),
+            "disk_mib": int(flag_value(args, "--conversation-cache-disk-mib") or 0)}
 
 
 def engine_line(line: str) -> str:
