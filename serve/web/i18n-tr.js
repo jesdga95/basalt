@@ -477,6 +477,13 @@ window.BASALT_LOCALES.tr = {
   "ui.rateAgo": "{rate} tok/s · {ago} sn önce",
   "ui.rateNow": "{rate} tok/s · şimdi",
   "ui.seconds": "{n} sn",
+  "upgrade.update": "v{version} sürümüne güncelle",
+  "upgrade.tip": "{version} sürümünü bu bilgisayar için indir ve sunucuyu yeniden başlat",
+  "upgrade.updating": "Güncelleniyor {percent}%",
+  "upgrade.cancelTip": "İndirmeyi iptal et",
+  "upgrade.installing": "{version} yükleniyor",
+  "upgrade.restarting": "Sunucu yeniden başlatılıyor",
+  "upgrade.retry": "Güncelleme başarısız, yeniden dene",
 },
   states: {
   "idle": "Boşta",
