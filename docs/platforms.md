@@ -156,6 +156,10 @@ cmake --build build
 ctest --test-dir build -L cpu -j 8 --output-on-failure
 ```
 
+Run configure and build with the same console code page and compiler language. If a previous build printed
+`/showIncludes` lines and `ninja -C build -t deps` shows zero dependencies for C++ objects, reconfigure and run
+`cmake --build build --clean-first` once to replace those objects and their missing header records.
+
 On Arm64 the CUDA architecture defaults to 121 and CUDA 13.4 or newer is needed, the first with Windows-on-Arm support
 ([arm64](arm64.md)). An x64 prompt on an Arm64 machine builds an x86-64 binary, which then refuses that GPU at start.
 
