@@ -15,6 +15,7 @@ struct Options : CommonOptions {
     /// windows (kernels::verify_window_rows) when that leaves every expert resident, else the most rows that do; 0
     /// before the decision.
     int window_rows = 0;
+    std::string batch_slots_info;   ///< INFO words for the card that limited the slot count
     /// The VRAM the start's batch-window graphs may take (Engine::warm_batch_graphs), decided with window_rows from what
     /// is left once every expert and the slots' context are placed; 0: none captured at the start.
     int64_t window_graph_bytes = 0;

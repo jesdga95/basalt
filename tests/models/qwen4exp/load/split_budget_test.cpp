@@ -126,6 +126,17 @@ int main() {
               "14000 MiB reserve refuses batch slots cleanly without underflow");
         check(!slot_fits_vram(100 * MiB, 200 * MiB, 0),
               "slot_fits_vram handles free < slot without unsigned underflow");
+        check(slot_limit_info("whole_context_slot_does_not_fit", 1, 16919 * MiB + 100, 14621 * MiB + 200) ==
+                  " batch_slots_reason=whole_context_slot_does_not_fit batch_slots_cuda=1"
+                  " batch_slots_needed_mib=16919 batch_slots_free_mib=14621",
+              "a split reports the limiting device and the whole session and slot together in MiB");
+        check(slot_limit_info("slot_budget", 0, 3 * GiB, 4 * GiB, 2 * GiB) ==
+                  " batch_slots_reason=slot_budget batch_slots_cuda=0 batch_slots_needed_mib=3072"
+                  " batch_slots_free_mib=4096 batch_slots_kept_mib=2048",
+              "a slot budget reports the memory kept aside separately");
+        check(slot_limit_info("slot_allocation_failed", 2, MiB, std::nullopt) ==
+                  " batch_slots_reason=slot_allocation_failed batch_slots_cuda=2 batch_slots_needed_mib=1",
+              "an unavailable free-memory reading is omitted");
     }
 
     // 5. stage_cache_shrink_bytes: settle loop shrinks when post-touch free VRAM is short of reserve + post_cache
