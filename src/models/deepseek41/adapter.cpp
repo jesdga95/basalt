@@ -9,6 +9,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
@@ -81,19 +82,9 @@ public:
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer/split; peer_ada: prefill_ffn.cu builds for sm_89
 
 
-    bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
-        if (model::parse_route_flag(a, args, o.route, code)) {}
-        else if (a == "--no-prompt-skip") o.no_prompt_skip = true;
-        else if (a == "--spec") { o.spec = std::atoi(args.next("--spec")); o.spec_given = true; }
-        else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
-        else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
-        else if (a == "--kv") o.kv = args.next("--kv");
-        else if (a == "--ple-io") o.ple_io = args.next("--ple-io");
-        else if (a == "--draft-experts") o.draft_experts = std::atoi(args.next("--draft-experts"));
-        else if (a == "--diag-drafter-gpu") o.drafter_device = std::atoi(args.next("--diag-drafter-gpu"));
-        else if (a == "--diag-teacher") o.diag_teacher = true;
-        else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
-        else return false;
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
+        if (row.id != model::Flag::draft_experts) return false;
+        o.draft_experts = (int) value.number;
         return true;
     }
 

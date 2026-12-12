@@ -205,7 +205,7 @@ struct QsaState {
     int8_t* v_q = nullptr;
     uint16_t* k_scale = nullptr;
     uint16_t* v_scale = nullptr;
-    /// Q4_0 / NVFP4 KV with Walsh-Hadamard rotation (qsa_set_kv_q4 / qsa_set_kv_fp4, kv_q4.hpp): 144 B per cell and head
+    /// NVFP4 KV with Walsh-Hadamard rotation (qsa_set_kv_fp4, kv_q4.hpp): 144 B per cell and head
     bool kv_q4 = false;
     bool kv_fp4 = false;
     uint8_t* k_q4 = nullptr;
@@ -220,7 +220,7 @@ struct QsaState {
     uint8_t* k_q80 = nullptr;        ///< Q8_0 K blocks [page][kv_head][page_size][head_dim / 32 * 34]
     uint8_t* v_q51 = nullptr;        ///< Q5_1 V blocks [page][kv_head][page_size][head_dim / 32 * 24]
     /// K and V go through kv_q4.hpp's Walsh-Hadamard rotation before they are stored, the queries too, the output
-    /// back: for Q4_0, and for k8v5
+    /// back: for NVFP4, and for k8v5
     bool kv_rot = false;
     int32_t* page_table = nullptr;   ///< (n_pages,) logical page -> physical page (-1: not resident, streamed)
     /// The elastic KV (qsa_set_kv_elastic): the pool arrays above live in this arena's ranges, and only its first
@@ -276,10 +276,10 @@ struct QsaState {
 };
 
 /// The state's K/V format as the `kv_mode` codes of the attention kernels (`kernels/qsa_dec_attn_body_verify.inc`'s
-/// `kv_mode_of`): 0 FP16, 1 INT8, 5 Q4_0, 6 NVFP4, 7 K8V5. Q4_0 reports 5 so a caller can name it in a refusal.
+/// `kv_mode_of`): 0 FP16, 1 INT8, 6 NVFP4, 7 K8V5.
 inline int qsa_kv_mode_code(const QsaState& st) {
     if (st.kv_k8v5) return 7;
-    if (st.kv_q4) return st.kv_fp4 ? 6 : 5;
+    if (st.kv_q4) return 6;
     return st.kv_int8 ? 1 : 0;
 }
 
@@ -329,8 +329,6 @@ int64_t qsa_kv_elastic();
 /// Frees a state's elastic KV (no-op without one).
 void qsa_state_release(QsaState& st);
 bool qsa_kv_int8();
-/// Store K/V as Q4_0 after a Hadamard rotation (`--kv q4_0`): 576 B per cell, vs 1,056 in INT8.
-void qsa_set_kv_q4(bool enabled);
 /// Store K/V as NVFP4 (E2M1 + E4M3/16) after a Hadamard rotation (`--kv nvfp4`): 576 B per cell.
 void qsa_set_kv_fp4(bool enabled);
 /// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell. Not with --kv-resident.

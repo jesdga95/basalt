@@ -1,8 +1,6 @@
 """The server's own routes: /props, the control bodies, the console's pages, logs and events, model lookups."""
 from __future__ import annotations
 
-import os
-import re
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from serve.api.responses import error_body as responses_error_body
@@ -159,7 +157,8 @@ def page_routes(router, shared):
             self._json(200, row)
 
         def _salty(self, path: str) -> None:
-            """The read-only routes of the console chat's tools: the docs (search, read) and the loaded model's config entry."""
+            """The read-only routes of the console chat's tools: the docs (search, read) and what the server was started with
+            (the --config file and the command line, secrets dropped)."""
             q = parse_qs(urlsplit(self.path).query)
             one = lambda k: (q.get(k) or [None])[0]
             try:
@@ -169,17 +168,10 @@ def page_routes(router, shared):
                     return self._json(200, DOCS_INDEX.read(one("path") or "", one("section")))
             except DocsError as e:
                 return self._json(e.status, {"error": {"message": e.message}})
-            shown = router.shown()
-            if shown is None or not shown.loaded():
-                return self._json(409, {"error": {"message": "no model is loaded"}})
-            entries = getattr(shared, "config_entries", None)
-            if not entries:
-                return self._json(409, {"error": {"message": "this server was not started from a config file"}})
-            entry = next((e for e in entries if shown.model in (e.get("alias"), os.path.basename(str(e.get("model", ""))))), None)
-            if entry is None:
-                return self._json(409, {"error": {"message": f"no config entry for {shown.model}"}})
-            self._json(200, {"model": shown.model, "entry": {k: v for k, v in entry.items()
-                                                              if not re.search(r"key|token|secret|password", str(k), re.I)}})
+            view = getattr(shared, "settings_view", None)
+            if not view:
+                return self._json(409, {"error": {"message": "this server's settings are not known"}})
+            self._json(200, view)
 
         def _unsupported(self, family: str) -> None:
             """The 501 for an OpenAI family this server does not implement, naming what it does serve."""

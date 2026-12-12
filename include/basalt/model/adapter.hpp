@@ -432,8 +432,13 @@ public:
     virtual std::vector<CardExperts> experts_by_card() const { return {}; }
     /// Share of routed experts currently off all GPUs (0 when every expert is on a card).
     virtual double off_card_expert_share() const { return 0.0; }
-    /// The VRAM the session's KV cache takes on its card now; -1 when the session does not say.
-    virtual int64_t kv_bytes() const { return -1; }
+    /// The VRAM the session's KV cache maps now on each card it uses (CUDA ordinal, bytes); empty when the session does
+    /// not say.
+    struct CardKv { int device = 0; uint64_t bytes = 0; };
+    virtual std::vector<CardKv> kv_by_card() const { return {}; }
+    /// The KV pages each card holds that no session maps: a --kv-pool floor's free pages (core::KvReservoir::free_bytes).
+    /// The model's whole count, the same from any of its sessions; empty without a floor.
+    virtual std::vector<CardKv> kv_unmapped_by_card() const { return {}; }
     /// The server's expert map (core/expert_map.hpp): the 576 cells over `total` pairs (core/expert_map.hpp), each one's home (core::ExpertHome) and its
     /// decode lookups since the last call; the first call starts the counting. False without routed experts.
     virtual bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
@@ -552,6 +557,8 @@ struct TokenNames {
 };
 
 class FlagArgs;
+struct FlagRow;     // flag_table.hpp
+struct FlagValue;
 
 class ModelAdapter {
 public:
@@ -588,7 +595,7 @@ public:
     virtual int max_slots() const = 0;
     /// Whether a served start with these flags backs its slots from the model's KV pool (continuous.md): it then runs every
     /// request in a slot, --max-running of them (vLLM's max_num_seqs, 1 when unset). False: a start whose sessions hold
-    /// their own cells (--kv-pool off, --kv-resident, a layer split), which serves one request at a time in its solo
+    /// their own cells (--kv-resident, a layer split), which serves one request at a time in its solo
     /// session unless --max-running asks for more slots.
     virtual bool pooled_slots(const program::CommonOptions& o) const {
         (void) o;
@@ -633,9 +640,11 @@ public:
     virtual program::grammar::ReplyForm reply_form(const core::ModelFile& /*file*/) const { return reply_form(); }
     /// The options object of this model: the common flags and its own.
     virtual std::unique_ptr<program::CommonOptions> make_options() const;
-    /// Takes a flag outside the common set; false when this model has no such flag. `code`: an exit code for a bad value.
-    virtual bool parse_flag(const std::string& name, FlagArgs& args, program::CommonOptions& o, int& code) const {
-        (void) name; (void) args; (void) o; (void) code;
+    /// Stores a flag of this model's own (the flag table says which models take a flag; the program stores the ones the
+    /// common options hold). `value` is what the table read for it; a Custom flag reads its own from `args`. False
+    /// when the flag is not this model's to store. `code`: an exit code for a bad value.
+    virtual bool apply_flag(const FlagRow& row, const FlagValue& value, FlagArgs& args, program::CommonOptions& o, int& code) const {
+        (void) row; (void) value; (void) args; (void) o; (void) code;
         return false;
     }
     /// After the last flag: what the model's flags imply; an exit code when they conflict.
