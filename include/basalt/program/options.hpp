@@ -83,7 +83,7 @@ struct CommonOptions {
     /// --more-samplers on|off: --serve takes a request's tfs, typ, top_a, xtc, dyna and sm keys.  Off (the default)
     /// a request that sets one of them to more than off is refused, naming the flag.
     bool more_samplers = false;
-    bool kv_pool = true;               ///< --kv-pool on|off: a model with a KV pool backs every slot's cells from it (off: each slot's own, fixed)
+    int64_t kv_floor = 0;              ///< --kv-pool: 0 (on) the KV pool grows and shrinks with its conversations; N tokens (or core::kKvFloorFull) of it are held from start and never trimmed
     /// --serve runs up to this many sequences at once, one token each per batch window (0 = off).  A request
     /// sent as `BGEN <slot> <max_new> ...` reads its prompt and its first token through the usual path, then
     /// continues in slot <slot> of the batch windows (`BT <slot> <id> [<id> ...]` lines, then `BDONE <slot> ...`).

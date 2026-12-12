@@ -390,21 +390,14 @@ public:
             if (lane_[1].stream) need[1] += tally_b;
             // with the KV pool the window rings and convolution rings are a fixed region of the card's pool, mapped while the
             // session holds a conversation (an idle slot costs nothing); the counters stay allocated (cudaMalloc below)
-            const size_t rings[2] = {need[0] - (pooled_rings() ? tally_b + align256(4 * 32) + heat_b : 0),
-                                     need[1] - (pooled_rings() && lane_[1].stream ? tally_b : 0)};
+            const size_t rings[2] = {need[0] - (tally_b + align256(4 * 32) + heat_b), need[1] - (lane_[1].stream ? tally_b : 0)};
             for (int c = 0; c < 2; ++c) {
-                if (!need[c] || (pooled_rings() && !rings[c])) continue;
+                if (!need[c] || !rings[c]) continue;
                 const int dev = c == 0 ? m_.device() : lane_[1].device;
                 cudaSetDevice(dev);
-                void* slab = nullptr;
-                if (pooled_rings()) {
-                    if (!(slab = pooled_[c].add_fixed(rings[c], err))) { ok = false; break; }
-                    arena_rem_[c] = rings[c];
-                } else {
-                    if (cudaMalloc(&slab, need[c]) != cudaSuccess) { ok = false; break; }
-                    bufs_.emplace_back(dev, slab);
-                    arena_rem_[c] = need[c];
-                }
+                void* slab = pooled_[c].add_fixed(rings[c], err);
+                if (!slab) { ok = false; break; }
+                arena_rem_[c] = rings[c];
                 arena_dev_[c] = dev;
                 arena_ptr_[c] = static_cast<uint8_t*>(slab);
             }
@@ -434,7 +427,7 @@ public:
             c.a_ring = f((int64_t) kConvRing * E);
             c.m_ring = f((int64_t) kConvRing * E);
         }
-        if (pooled_rings()) arena_rem_[0] = arena_rem_[1] = 0;   // the counters below are allocated, not pooled
+        arena_rem_[0] = arena_rem_[1] = 0;   // the counters below are allocated, not pooled
         if (Lane& k = lane_[1]; k.stream) {   // the second card's running counts
             cudaSetDevice(k.device);
             k.ex_tally = (uint32_t*) alloc((size_t) expert_pairs() * 4, ok);
@@ -442,13 +435,6 @@ public:
             k.rec_n = (int32_t*) alloc((size_t) g_.visits.size() * 4, ok);
             if (ok) cudaMemset(k.ex_tally, 0, (size_t) expert_pairs() * 4);
             if (ok) cudaMemset(k.rec_n, 0, (size_t) g_.visits.size() * 4);
-            for (const VisitCache& c : vc_)
-                if (ok && !pooled_rings() && slot_card_[(size_t) (&c - vc_.data())] == 1) {
-                    cudaMemset(c.k_ring, 0, (size_t) kConvRing * kKvHeads * kHeadDim * 4);
-                    cudaMemset(c.v_ring, 0, (size_t) kConvRing * kKvHeads * kHeadDim * 4);
-                    cudaMemset(c.a_ring, 0, (size_t) kConvRing * E * 4);
-                    cudaMemset(c.m_ring, 0, (size_t) kConvRing * E * 4);
-                }
             cudaDeviceSynchronize();
         }
         cudaSetDevice(m_.device());
@@ -500,13 +486,7 @@ public:
         if (first) basalt::log::info("basalt inkling2", "projection fill: %d blocks", lane_[0].fl_blocks);
         lane_[0].guess_pf = guess_prefetch_fits(lane_[0].device);
         lane_[1].x = &sh_->x1;
-        for (const VisitCache& c : vc_) {   // (a pooled region's pages come zeroed when it is mapped)
-            if (pooled_rings() || slot_card_[(size_t) (&c - vc_.data())] != 0) continue;
-            cudaMemsetAsync(c.k_ring, 0, (size_t) kConvRing * kKvHeads * kHeadDim * 4, stream_);
-            cudaMemsetAsync(c.v_ring, 0, (size_t) kConvRing * kKvHeads * kHeadDim * 4, stream_);
-            cudaMemsetAsync(c.a_ring, 0, (size_t) kConvRing * E * 4, stream_);
-            cudaMemsetAsync(c.m_ring, 0, (size_t) kConvRing * E * 4, stream_);
-        }
+        // (the rings are a pooled region: its pages come zeroed when it is mapped)
         if (ok) cudaMemsetAsync(ex_tally_, 0, (size_t) expert_pairs() * 4, stream_);
         if (ok && heat_tally_) cudaMemsetAsync(heat_tally_, 0, (size_t) expert_pairs() * 4, stream_);
         if (ok) cudaMemsetAsync(rec_n_, 0, (size_t) g_.visits.size() * 4, stream_);
@@ -518,8 +498,6 @@ public:
                           m_.cache_int8(), err))
             return false;
         count_backed();
-        // without the pool the caches back the whole context at start, held; with it nothing until a conversation comes
-        if (!m_.flags().kv_pool && !ensure_positions(m_.context(), err)) return false;
         if (heat_tally_) sh_->heat_sessions.push_back(this);
         return true;
     }
@@ -1090,7 +1068,7 @@ public:
         const int64_t target = std::min<int64_t>(m_.context(), (positions + kv_step() - 1) / kv_step() * kv_step());
         // without --vram-reserve-mib a slot that takes a conversation beside another one counts its window graphs at their
         // cap (InklingModel::slots_holding): the keep counts one slot's
-        const bool takes = !holding_ && m_.flags().kv_pool;
+        const bool takes = !holding_;
         const uint64_t graph_room = takes && !m_.spare_given() && m_.slots_holding() > 0
                                         ? (uint64_t) kWindowGraphs * kWindowGraphMiB * kPlanMiB : 0;
         uint64_t grow = grow_bytes(target, positions) + graph_room;
@@ -1211,7 +1189,6 @@ public:
     }
     // The caches give their pools back what lies past `keep` positions.
     bool trim_to(int64_t keep) {
-        if (!m_.flags().kv_pool) return caches_usable();   // --kv-pool off: a slot keeps its whole context
         const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());
         const uint64_t base = backing_bytes(), d0 = dspark_.backing_bytes();
         const int64_t backed_keep = keep <= 0 ? 0 : std::max(keep, kv_floor());   // 0: the conversation left, the rings too
@@ -1466,11 +1443,7 @@ public:
     }
 
     int64_t kv_bytes() const override {
-        int64_t n = (int64_t) backing_bytes();   // with the pool the rings are in it
-        if (!pooled_rings())
-            for (const VisitCache& c : vc_)
-                if (c.ring) n += 2 * (int64_t) kv_bytes_of(c);
-        return n;
+        return (int64_t) backing_bytes();   // the rings are in the pool
     }
 
     // ---- the KV pool (model/adapter.hpp)
@@ -1494,7 +1467,6 @@ public:
 
     // The RAM experts want the card back (InklingModel::copy_room_wanted), this slot's caches grown to `positions` first.
     uint64_t kv_room_wanted(int64_t positions) override {
-        if (!m_.flags().kv_pool) return 0;   // the caches are held whole: an idle one frees nothing
         const int64_t target = std::min<int64_t>(m_.context(), (positions + kv_step() - 1) / kv_step() * kv_step());
         return m_.copy_room_wanted(m_.held_free(m_.elastic_keep()) + (target > backed_ ? grow_bytes(target, positions) : 0));
     }
@@ -1554,8 +1526,6 @@ public:
 
 private:
     int64_t expert_pairs() const { return (int64_t) g_.n_layers * g_.n_expert; }
-    // The rings are a fixed region of the KV pool (with --kv-pool), not the session's own allocation.
-    bool pooled_rings() const { return m_.flags().kv_pool; }
 
     // On the current device.
     void* alloc(size_t bytes, bool& ok) {

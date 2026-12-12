@@ -1064,6 +1064,9 @@ public:
             if (drafter_) drafter_->forget_from(dwin_, keep);
         }
     }
+    uint64_t kv_floor_bytes(int card, int64_t positions) const override {
+        return card >= 0 && card < nc_ ? op_[(size_t) card]->kv_floor_bytes(positions) : 0;
+    }
     std::string kv_pool_line() const override {
         char line[200];
         const core::KvPool& p = m_.kv_pool(0).pool;

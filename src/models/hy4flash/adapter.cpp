@@ -118,7 +118,7 @@ public:
 
     PreTokenizer pretokenizer() const override { return {"hy_v4", pretok_hy4}; }
     int max_slots() const override { return kBatchRows; }   // one row each of a batch window
-    // the latent caches and the slots' state back from each card's KV pool (--kv-pool off is refused at the flags)
+    // the latent caches and the slots' state back from each card's KV pool (--kv-pool full|N holds a floor of it)
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // a prompt reads alone: its chunks lend the expert tier and the CPU pool that the windows use
     bool reads_beside(const program::CommonOptions&) const override { return false; }
@@ -149,10 +149,6 @@ public:
         }
         if (o.ple_io != "direct" && o.ple_io != "ram") {
             basalt::log::error("basalt hy4flash", "--ple-io %s: direct (the default) or ram", o.ple_io.c_str());
-            return 2;
-        }
-        if (!o.kv_pool) {
-            basalt::log::error("basalt hy4flash", "--kv-pool off: Hy4-flash's caches always back from each card's KV pool");
             return 2;
         }
         dfly_finish_flags(o);

@@ -1195,6 +1195,7 @@ public:
         }
         st_.pooled.trim(positions, m_.kv_pool);
     }
+    uint64_t kv_floor_bytes(int, int64_t positions) const override { return st_.pooled.pages_growth(positions); }
     std::string kv_pool_line() const override {
         if (st_.pooled.empty()) return {};
         char line[200];

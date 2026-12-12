@@ -50,7 +50,6 @@ namespace wg = basalt::kernels::wgemm;
 
 constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
 // with the KV pool: the device memory a slot's own graphs take while it runs, counted in the pool's budget
-constexpr uint64_t kSessionGraphs = 48ull << 20;
 
 // The forward scratch every session of the model shares (one call at a time: each call syncs its stream before it
 // returns, and a batch window syncs every session's stream before it starts) for R rows, and the batch windows' graphs.
@@ -140,7 +139,7 @@ struct Shared {
         if (!prompt.init(m, err)) return false;
         owner = &m;
         m.set_prompt(&prompt);
-        if (m.pooled() && m.sessions() > 1) {   // a slot's short prompt chunk beside the batch windows
+        if (m.sessions() > 1) {   // a slot's short prompt chunk beside the batch windows
             side = std::make_unique<Shared>();
             if (!side->init(m, kRows, false, err)) return false;
         }
@@ -192,13 +191,12 @@ public:
         // range of the context, the window layers' rings side by side in one range of the ring (mapped as far as the
         // conversation reaches, like vLLM's sliding-window blocks); the logits are a fixed region, mapped while the session
         // holds a conversation
-        const bool pooled = m_.pooled();
         const size_t logit_bytes = (size_t) kRows * g_.n_vocab * 4, tap_bytes = m_.drafter() ? (size_t) kRows * g_.n_embd * 4 : 0;
         uint8_t* fixed = nullptr;
         std::vector<void*> full_at, ring_at;
         int64_t full_cs = 0, ring_cs = 0, ring_cap = 0;
         size_t full_next = 0, ring_next = 0;
-        if (pooled) {
+        {
             fixed = (uint8_t*) pooled_.add_fixed(logit_bytes + tap_bytes + 1024, err);
             if (!fixed) return false;
             std::vector<uint64_t> full, ring;
@@ -228,11 +226,7 @@ public:
             const LayerShape s = g_.shape(l);
             SegKv& c = caches_[(size_t) l];
             c.cap = s.window > 0 ? (int64_t) s.window + kChunk : m_.context();
-            const size_t cell = (size_t) s.n_kv * s.hd * eb, bytes = (size_t) c.cap * cell;
-            if (!pooled) {
-                c.k = alloc(bytes, ok);
-                if (!s.one) c.v = alloc(bytes, ok);
-            } else if (s.window > 0) {
+            if (s.window > 0) {
                 c.k = ring_at[ring_next++];
                 if (!s.one) c.v = ring_at[ring_next++];
                 c.cs = c.vcs = ring_cs;
@@ -242,13 +236,13 @@ public:
                 c.cs = c.vcs = full_cs;
             }
         }
-        logits_ = (float*) (pooled ? carve(logit_bytes) : alloc(logit_bytes, ok));
-        if (pooled) {   // what a running slot takes from the pool at least, its window graphs counted in it
+        logits_ = (float*) carve(logit_bytes);
+        {   // what a running slot takes from the pool at least, its window graphs counted in it
             pooled_.set_unmapped(kSessionGraphs);
             m_.set_least(pooled_.least_backing());
         }
         if (const DrafterWeights* dw = m_.drafter()) {
-            tap_ = (float*) (pooled ? carve(tap_bytes) : alloc(tap_bytes, ok));
+            tap_ = (float*) carve(tap_bytes);
             const int64_t E = g_.n_embd, DE = dw->n_embd, F = dw->n_ff_pad;
             int64_t qmax = 0;
             for (const DrafterLayer& l : dw->layers) qmax = std::max<int64_t>(qmax, (int64_t) l.sh.n_head * l.sh.hd);
@@ -760,6 +754,7 @@ public:
         }
         pooled_.trim(positions, m_.kv_pool());
     }
+    uint64_t kv_floor_bytes(int, int64_t positions) const override { return pooled_.pages_growth(positions); }
     std::string kv_pool_line() const override {
         if (pooled_.empty()) return {};
         char line[200];

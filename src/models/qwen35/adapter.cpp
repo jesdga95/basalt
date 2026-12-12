@@ -7,6 +7,7 @@
 
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/kv_floor.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/loader.hpp"
@@ -195,7 +196,7 @@ public:
             std::string err;
             // with the KV pool a slot costs nothing idle: slots past the first are made while the pool still holds one
             // conversation of the whole context (running slots are admitted by its pages)
-            if (i > 0 && !dense::room_for_session(*model_, reserve)) {
+            if (i > 0 && !dense::room_for_session(*model_, reserve, i + 1)) {
                 basalt::log::info("basalt qwen35", "%d slots of %d: the next would leave the KV pool short of one conversation "
                                   "of the whole context", i, req.sessions);
                 break;
@@ -204,7 +205,7 @@ public:
             if (!s) return {model::Status::Error, err};
             sessions.push_back(std::move(s));
         }
-        if (std::string err; !dense::size_kv_pool(*model_, reserve, err))
+        if (std::string err; !sessions.empty() && !dense::size_kv_pool(*model_, reserve, *sessions.front(), err))
             return {model::Status::Error, err};
         return {};
     }
@@ -245,8 +246,14 @@ private:
         dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident,
                                        req.diag_mtp_drafter);
         // with every cell on the main card (one card, or a peer that only reads prompts' last layers), the sessions' cells
-        // come from a pool (dense::Options::kv_pool); a layer split's later layers keep their cells on the cards that hold them
-        o.kv_pool = req.kv_pool && req.gpus.mode != program::GpuMode::Split && o.kv_resident == 0;
+        // come from a pool (dense::Options::kv_pool); a layer split's later layers keep their cells on the cards that hold them.
+        // There, and with --kv-resident, every slot holds its whole context from start: --kv-pool full|N is met already
+        o.kv_pool = req.gpus.mode != program::GpuMode::Split && o.kv_resident == 0;
+        o.kv_floor = o.kv_pool ? req.kv_floor : 0;
+        if (!o.kv_pool && req.kv_floor != 0)
+            basalt::log::info("basalt qwen35", "--kv-pool %s: with %s every slot's cells for the whole --max-context are allocated at start and "
+                              "held, so the floor is held already", core::kv_floor_text(req.kv_floor).c_str(),
+                              req.gpus.mode == program::GpuMode::Split ? "a layer split" : "--kv-resident");
         const bool want_block = o.drafter == dense::Drafter::Block, want_mtp = o.drafter == dense::Drafter::Mtp;
         if (moe_ && (req.gpus.cards.size() > 1 || want_block)) {
             err = "qwen35moe: one card and the pack's MTP drafter only";
@@ -409,8 +416,12 @@ private:
         // conversation of the whole context must fit
         const bool mtp = o.drafter == dense::Drafter::Mtp;
         const uint64_t full_s = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident, 0, split_at_);
+        // --kv-pool full|N: the floor's slots hold their share of cells and own buffers from start
+        const uint64_t floor_s = core::kv_floor_size(o.kv_floor, o.sessions, o.max_context, [&](int64_t p) {
+            return dense::session_bytes(g, p, mtp, o.kv_format(), o.kv_resident, 0, split_at_);
+        });
         const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
-                                (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s) +
+                                (o.kv_pool ? std::max(full_s, floor_s) : (uint64_t) o.sessions * full_s) +
                                 (req.gpus.cards.size() < 2 ? 0
                                  : split_at_ > 0           ? dense::stage_main_bytes(g, w.dflash)
                                                            : dense::prompt_split_main_bytes(g, w.dflash, o.max_context));
@@ -419,7 +430,20 @@ private:
                               "RAM per slot", (long long) dense::resident_cells(o.max_context, o.kv_resident), (long long) o.max_context,
                               (double) host_b / 1073741824.0);
         const uint64_t reserve = (uint64_t) vram_reserve(req).mib << 20;
-        if (need_b + reserve + (512ull << 20) > free_b) {
+        const uint64_t spare_b = reserve + (512ull << 20);
+        if (o.kv_pool && o.kv_floor != 0 && floor_s > full_s && need_b + spare_b > free_b) {   // the floor is what does not fit
+            const uint64_t rest = need_b - floor_s;   // everything beside the floor's sessions
+            const uint64_t room = free_b > rest + spare_b ? free_b - rest - spare_b : 0;
+            const int64_t fits = core::kv_floor_fit(o.sessions, o.max_context, room, [&](int64_t p) {
+                return dense::session_bytes(g, p, mtp, o.kv_format(), o.kv_resident, 0, split_at_);
+            });
+            err = "qwen35: --kv-pool " + core::kv_floor_text(o.kv_floor) + " with --max-context " + std::to_string((long long) o.max_context) + " and " +
+                  std::to_string((long long) o.sessions) + " slot(s) needs " + std::to_string((unsigned long long) ((need_b + spare_b) >> 20)) +
+                  " MiB, " + std::to_string((unsigned long long) (free_b >> 20)) + " MiB are free; the largest that fits is --kv-pool " +
+                  std::to_string((long long) fits) + " (tokens)";
+            return false;
+        }
+        if (need_b + spare_b > free_b) {
             err = "qwen35: " + std::to_string((long long) o.sessions) + " session(s) of " + std::to_string((long long) o.max_context) +
                   " cells need " + std::to_string((unsigned long long) (need_b >> 20)) + " MiB, " +
                   std::to_string((unsigned long long) (free_b >> 20)) + " MiB are free; lower --max-context or --max-running";
@@ -906,7 +930,7 @@ public:
     bool pooled_slots(const program::CommonOptions& o) const override {
         const size_t b = o.gpu_mode.find_first_not_of(" \t"), e = o.gpu_mode.find_last_not_of(" \t");
         const bool split = b != std::string::npos && o.gpu_mode.compare(b, e - b + 1, "split") == 0;   // (--gpu-mode, as given)
-        return o.kv_pool && o.kv_resident == 0 && !split;
+        return o.kv_resident == 0 && !split;
     }
     // with a second card (a peer's prompt split or a layer split) a prompt reads alone (dense prefill_window_rows)
     bool reads_beside(const program::CommonOptions& o) const override { return o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }

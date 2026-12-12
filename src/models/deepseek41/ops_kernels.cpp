@@ -577,6 +577,12 @@ public:
         return false;
     }
     bool kv_pool_short() const override { return pool_short_; }
+    uint64_t kv_floor_bytes(int64_t positions) const override {
+        uint64_t n = fixed_.pages_growth(1);
+        for (int il = 0; il < g_.n_layers; ++il)
+            if (!pk_[(size_t) il].empty()) n += pk_[(size_t) il].pages_growth(rows_of(il, positions));
+        return n;
+    }
 
     void trim_positions() override { trim_to(m_.keep_positions(backed_positions_, card_)); }
 

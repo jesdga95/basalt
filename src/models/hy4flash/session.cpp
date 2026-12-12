@@ -1503,6 +1503,9 @@ public:
         }
         backed_ = std::max<int64_t>(positions, 0);
     }
+    uint64_t kv_floor_bytes(int card, int64_t positions) const override {
+        return card >= 0 && card < 2 ? pk_[(size_t) card].pages_growth(positions) : 0;
+    }
     std::string kv_pool_line() const override {
         char line[200];
         const core::KvPool& p = m_.kv_pool(0).pool;

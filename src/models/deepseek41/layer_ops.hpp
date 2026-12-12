@@ -69,6 +69,8 @@ public:
     }
     /// The last ensure_positions failed because the model's KV pool had no room (nothing changed).
     virtual bool kv_pool_short() const { return false; }
+    /// The device bytes of KV pages backing `positions` positions of this session on this card (core::PooledKv::pages_growth).
+    virtual uint64_t kv_floor_bytes(int64_t positions) const { (void) positions; return 0; }
     /// A new sequence starts: gives back the cache memory a long earlier one left mapped (`ensure_positions` maps it
     /// again as positions arrive).
     virtual void trim_positions() {}

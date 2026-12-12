@@ -11,6 +11,8 @@
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/window_sync.hpp"
@@ -491,7 +493,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         const uint64_t gran = core::vmm::granularity();
         // DSPARK HOOK: a session's drafter beside its own buffers, its full layers' cells in the main card's pool
         // with the pool a session's rings are a fixed region of it (ring_on), mapped while it holds a conversation
-        const auto ring_on = [&](int c) { return req.kv_pool ? session_ring_bytes(g, want, fp8_, int8_, nvfp4_, cut_, c) : 0; };
+        const auto ring_on = [&](int c) { return session_ring_bytes(g, want, fp8_, int8_, nvfp4_, cut_, c); };
         const auto own_on = [&](int c) {
             return session_bytes(g, want, fp8_, int8_, nvfp4_, cut_, c) - ring_on(c) + (c == 0 && dspark_ ? dspark_session_bytes(pack_) : 0);
         };
@@ -501,11 +503,15 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         };
         // the least pool: one session at the whole context with its rings (the pool takes what is left after the experts, and
         // the card's idle room holds expert copies that give way as caches grow; a conversation beyond the pool waits for room
-        // or is refused); with --kv-pool off every session holds the whole context
-        const auto pool_at = [&](int c, int64_t positions) {
-            return req.kv_pool ? one_on(c, positions, gran) + ring_on(c) : (uint64_t) n_sess * one_on(c, positions, gran);
+        // or is refused)
+        const auto pool_at = [&](int c, int64_t positions) { return one_on(c, positions, gran) + ring_on(c); };
+        // --kv-pool full|N: the floor held from start (card c's pages), which the pool is at least
+        // (the drafter's rings stay elastic: they are not pages of the floor)
+        const auto floor_conv = [&](int c) {
+            return [&, c](int64_t positions) { return pool_bytes(g, positions, fp8_, int8_, nvfp4_, gran, cut_, c) + ring_on(c); };
         };
-        const auto pool_on = [&](int c) { return pool_at(c, want); };
+        const auto floor_on = [&](int c) { return core::kv_floor_size(req.kv_floor, n_sess, want, floor_conv(c)); };
+        const auto pool_on = [&](int c) { return std::max(pool_at(c, want), floor_on(c)); };
         // a position's bytes in card c's pool, granules aside
         const auto per_on = [&](int c) { return one_on(c, 2, 1) - one_on(c, 1, 1); };
         // what card c keeps beside its pool: the sessions' own buffers, what they share and the spare
@@ -528,6 +534,13 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                                                   (fp8_ || int8_ || nvfp4_ ? ")" : "; --kv fp8 halves a position's bytes)")};
             }
             kv_pool_[c].pool.set_budget(free_b - kept);
+            if (req.kv_floor != 0) {
+                core::OnDevice here(card_device(c));
+                std::string e;
+                if (!core::hold_kv_floor(kv_pool_[c], req.kv_floor, {n_sess, want, floor_conv(c)}, kv_pool_[c].pool.budget(),
+                                         "inkling2" + std::string(cards() > 1 ? " CUDA" + std::to_string(card_device(c)) : ""), e))
+                    return {model::Status::Error, e};
+            }
             return {};
         };
         if (cut_ > 0) {   // the layer split: each card holds its layers' experts (no spill), checked once they are placed
@@ -702,11 +715,6 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             return fail("out of device memory for the sampler's list (" + std::to_string(kernels::sampler_wide_bytes((int) g.n_vocab) >> 20) +
                         " MiB)");
         for (int c = 0; c < cards(); ++c)
-            if (!req.kv_pool)
-                basalt::log::info("basalt inkling2", "KV%s: each of the %d slot%s holds its own %lld positions (--kv-pool off)",
-                                  cards() > 1 ? (" on CUDA" + std::to_string(card_device(c))).c_str() : "", n_sess, n_sess == 1 ? "" : "s",
-                                  (long long) want);
-            else
             {
                 // the positions a slot backs when `slots` slots back as many and the rest one granule each, the caches'
                 // granules counted whole (each grow maps a granule of every cache, the drafter's rings too)
@@ -979,11 +987,11 @@ model::SplitSpec InklingModel::split_spec(const model::GpuCards& c) const {
                                prefill::q8::scale_plane_bytes((int64_t) g.n_embd, 3072) +
                                (pack_trunk_bf16() ? (uint64_t) kProj * (uint64_t) g.n_embd * 2 : 0);   // the trunk's BF16 copy
         // a sliding-window visit's rings in every slot; a full visit's cells in the card's KV pool, at least one slot at the
-        // whole context or every slot at one granule (with --kv-pool off, every slot at the whole context)
+        // whole context or every slot at one granule
         const uint64_t cells = (uint64_t) kKvHeads * kv_cache_row_bytes(fp8, int8, nvfp4) * (uint64_t) want;
         const uint64_t full = (cells + gran - 1) / gran * gran;
         const uint64_t kv = g.swa[(size_t) l] ? visit_cache_bytes(g, l, want, fp8, int8, nvfp4) * n_sess
-                                              : 2 * (req.kv_pool ? std::max(full, n_sess * gran) : n_sess * full);
+                                              : 2 * std::max(full, n_sess * gran);
         s.layer.push_back((uint64_t) g.n_expert * expert_stride(el.gu_type, el.d_type, el.blob_bytes) + dense + (uint64_t) visits[(size_t) l] * kv);
     }
     const uint64_t slot_rest = session_bytes(g, want, fp8, int8, nvfp4, g.n_layers, 1);   // a slot's own beyond its caches (no layer on card 1)

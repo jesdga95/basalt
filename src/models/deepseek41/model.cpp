@@ -781,6 +781,16 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
                               prefillp::chunk_bytes(prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
         kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
     }
+    // --kv-pool full|N: each card's floor is held now, before the expert tier takes what the card has left
+    for (int c = 0; r.ok() && c < cards() && req.kv_floor != 0; ++c) {
+        core::OnDevice here(card_device(c));
+        const int64_t ctx = context();
+        const auto bytes = [&](int64_t p) { return sessions.front()->kv_floor_bytes(c, p); };
+        std::string e;
+        if (!core::hold_kv_floor(kv_pool_[(size_t) c], req.kv_floor, {std::max(req.sessions, 1), ctx, bytes}, kv_pool_[(size_t) c].pool.budget(),
+                                 "deepseek41" + std::string(cards() > 1 ? " card " + std::to_string(c) : ""), e))
+            r = {model::Status::Error, e};
+    }
     if (r.ok()) r = sessions.front()->prepare();
     std::array<uint64_t, 2> before{};
     for (int c = 0; r.ok() && c < cards(); ++c) card_free(c, before[(size_t) c]);
@@ -795,6 +805,10 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         core::KvPool& p = kv_pool_[(size_t) c].pool;
         const uint64_t took = before[(size_t) c] > after ? before[(size_t) c] - after : 0;
         p.set_budget(p.budget() > took ? p.budget() - took : 0);
+    }
+    for (int c = 0; r.ok() && c < cards(); ++c) {
+        std::string e;
+        if (!core::check_kv_floor_fits(kv_pool_[(size_t) c], 0, "deepseek41", e)) r = {model::Status::Error, e};
     }
     batch_.set_slots((int) sessions.size());
     planning_ = nullptr;
