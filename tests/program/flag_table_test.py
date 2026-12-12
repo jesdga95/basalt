@@ -41,10 +41,30 @@ CASES = [
 AFTER_THE_PARSE = {"prefill", "drafter"}
 
 
+def engine_table() -> dict:
+    return tomllib.loads((Path(__file__).resolve().parents[2] / "data" / "flags.toml").read_text(encoding="utf-8"))["engine"]
+
+
+def unstored(dump: str, env: dict) -> list[str]:
+    """The flags of the table that no code stores, per model that takes them: such a flag is listed, shown in the help
+    and then refused as an unknown argument. A common flag is the parser's whatever the model, so it runs once."""
+    wrong = []
+    for key, entry in engine_table().items():
+        flag = entry.get("flag", {})
+        if flag.get("command") or key == "help":
+            continue
+        words = ["--" + key] + ([flag.get("choices", ["1"])[0]] if "value" in flag and flag.get("form") != "optional" else [])
+        for arch in flag.get("models", ["-"]):
+            r = subprocess.run([dump, arch, *words], capture_output=True, text=True, env=env, timeout=60)
+            if "unknown argument" in r.stderr and "this build has no model" not in r.stderr:
+                wrong.append(f"{arch} {' '.join(words)}")
+    return wrong
+
+
 def word_defaults(dump: str, env: dict) -> list[str]:
     """The flags whose default in words (a choice's) is not what the options start as: giving the default must change
     nothing but the mark that the flag was given. A number's default is the table's by include (flag_defaults.hpp)."""
-    table = tomllib.loads((Path(__file__).resolve().parents[2] / "data" / "flags.toml").read_text(encoding="utf-8"))["engine"]
+    table = engine_table()
     wrong = []
     for key, entry in table.items():
         flag = entry.get("flag", {})
@@ -75,8 +95,9 @@ def main() -> int:
             failed += 1
             print(f"FAIL {arch} {' '.join(words)}: code={got}, want {code} and {text!r}\n{r.stderr[-300:]}")
     print(f"{len(CASES) - failed}/{len(CASES)} cases")
-    wrong = word_defaults(sys.argv[1], env)
-    print("\n".join(f"FAIL the table's default is not the options': {line}" for line in wrong), end="\n" if wrong else "")
+    wrong = [f"the table's default is not the options': {line}" for line in word_defaults(sys.argv[1], env)]
+    wrong += [f"a flag of the table that nothing stores: {line}" for line in unstored(sys.argv[1], env)]
+    print("\n".join("FAIL " + line for line in wrong), end="\n" if wrong else "")
     return 1 if failed or wrong else 0
 
 
