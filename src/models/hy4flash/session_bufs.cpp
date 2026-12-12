@@ -1,0 +1,364 @@
+// src/models/hy4flash/session_bufs.cpp - Session scratch building and adoption, the row buffers and their use.
+#include "models/hy4flash/session_internal.hpp"
+
+namespace basalt::models::hy4flash {
+
+// The shared forward scratch, allocated once (alloc and pin put it in `sc`, which frees it with the last session).
+bool Session::build_scratch(Scratch& sc, std::string& err) {
+    const int64_t ctx = m_.context();
+    namespace mmq = basalt::prefill::mmq;
+    bool ok = true;
+    alloc_to_ = &sc.dev;
+    pin_to_ = &sc.pinned;
+    auto f = [&](int64_t n) { return (float*) alloc((size_t) n * 4, ok); };
+    const int64_t pools = ctx / g_.idx_pool + 1;
+    sc.iscore = f(pools * kIdxRows);
+    sc.iidx_meta = (int32_t*) alloc((size_t) kIdxRows * 3 * 4, ok);
+    sc.pos_d = (int32_t*) alloc(16, ok);
+    if (ok && cudaMallocHost((void**) &sc.pos_h, 16) == cudaSuccess) sc.pinned.push_back(sc.pos_h);
+    else ok = false;
+    size_t attw = 0;   // the chunked attention's workspace: the largest a layer needs; zero from the start
+    for (int l = 0; l < g_.n_layers; ++l) attw = std::max(attw, mla_attend_work_bytes(g_.heads[(size_t) l], max_cells(l), kMaxWindow));
+    sc.attw = alloc(attw, ok);
+    if (ok) cudaMemset(sc.attw, 0, attw);
+    sc.q8 = alloc(std::max<size_t>(bk::native_q8_1_bytes(16384, kMaxWindow), 1 << 16), ok);
+    const int rows = m_.batch_rows();
+    sc.xq_n = alloc(bk::native_q8_1_bytes(g_.n_embd, rows), ok);
+    sc.ex_xq = alloc(bk::native_q8_1_bytes(g_.n_latent, rows), ok);
+    sc.ex_scr = alloc(bk::native_expert_scratch_bytes(rows * kMaxUsed, g_.n_ff_exp), ok);
+    sc.ex_rows = f((int64_t) rows * kMaxUsed * g_.n_latent);
+    sc.ex_plan = alloc(sizeof(WidePut), ok);
+    sc.ex_plan2 = alloc(sizeof(WidePlan), ok);
+    // the doorbell: the router's ids reach the host through mapped memory behind a sequence word; the weighted sum waits
+    // for a word the host writes once the CPU's and the second card's rows landed
+    {
+        constexpr unsigned kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
+        if (cudaHostAlloc((void**) &sc.h_ids, (size_t) kLookupK * 4, kMapped) != cudaSuccess) ok = false;
+        else {
+            sc.pinned.push_back(sc.h_ids);
+            if (cudaHostGetDevicePointer((void**) &sc.d_ids, sc.h_ids, 0) != cudaSuccess) ok = false;
+        }
+        if (cudaHostAlloc((void**) &sc.h_words, 64, kMapped) != cudaSuccess) ok = false;
+        else {
+            sc.pinned.push_back(sc.h_words);
+            sc.h_words[0] = sc.h_words[1] = 0;
+            if (cudaHostGetDevicePointer((void**) &sc.d_words, sc.h_words, 0) != cudaSuccess) ok = false;
+        }
+        if (cudaHostAlloc((void**) &sc.stage_h, kStageInts * 4, kMapped) != cudaSuccess) ok = false;
+        else {
+            sc.pinned.push_back(sc.stage_h);
+            if (cudaHostGetDevicePointer((void**) &sc.stage_d, sc.stage_h, 0) != cudaSuccess) ok = false;
+        }
+    }
+    // the prompt path's experts: two staged launches (blobs, rows and bounds), the pairs' outputs, and the quantised rows
+    const size_t stride = m_.expert_stride();
+    for (Scratch::Staged& b : sc.stage) {
+        b.blobs = (uint8_t*) alloc(stride * kStageExperts + expert_past(), ok);
+        if (ok) cudaMemset(b.blobs + stride * kStageExperts, 0, expert_past());
+        b.tok = (int32_t*) alloc((size_t) kLaunchRows * 4, ok);
+        b.bounds = (int32_t*) alloc((kStageExperts + 1) * 4, ok);
+        b.w_gu = (const void**) alloc((size_t) kStageExperts * sizeof(void*), ok);
+        b.w_dn = (const void**) alloc((size_t) kStageExperts * sizeof(void*), ok);
+    }
+    sc.xq1 = alloc(mmq::q8_bytes(kLaunchRows, g_.n_latent), ok);
+    sc.xq2 = alloc(mmq::q8_bytes(kLaunchRows, g_.n_ff_exp), ok);
+    sc.heads_ids = (int32_t*) alloc(((size_t) max_heads_ * kAttRows + kMmqTile) * 4, ok);
+    sc.heads_bounds = (int32_t*) alloc((size_t) (max_heads_ + 1) * 4, ok);
+    sc.rowptr_d = (const float**) alloc(kLookupK * sizeof(void*), ok);
+    {
+        void* q = nullptr;
+        if (ok && cudaMallocHost(&q, kLookupK * 2 * 4) == cudaSuccess) { sc.pinned.push_back(q); sc.h_rowptr = (const float**) q; }
+        else ok = false;
+    }
+    // MMQ's row bounds {0, n} of a product of n rows, for every n of an attention step
+    sc.bounds_tab = (int32_t*) alloc((size_t) 2 * (kAttRows + 1) * 4, ok);
+    if (ok) {
+        std::vector<int32_t> tab((size_t) 2 * (kAttRows + 1));
+        for (int n = 0; n <= kAttRows; ++n) tab[(size_t) 2 * n + 1] = n;
+        basalt::core::device_copy(sc.bounds_tab, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
+    }
+    if (cudaHostAlloc(&sc.h_plan, sizeof(WindowPlan), cudaHostAllocPortable) != cudaSuccess) ok = false;
+    else sc.pinned.push_back(sc.h_plan);
+    alloc_to_ = &bufs_;
+    pin_to_ = &pinned_;
+    if (!ok) {
+        err = "out of device memory for the forward scratch";
+        return false;
+    }
+    return make_bufs(sc.dec, kMaxWindow, err);
+}
+
+// The session's pointers into the shared scratch.
+void Session::adopt(Scratch& sc) {
+    iscore_ = sc.iscore; iidx_meta_ = sc.iidx_meta; pos_d_ = sc.pos_d; pos_h_ = sc.pos_h; attw_ = sc.attw; q8_ = sc.q8;
+    xq_n_ = sc.xq_n; ex_xq_ = sc.ex_xq; ex_scr_ = sc.ex_scr; ex_rows_ = sc.ex_rows; ex_plan_ = sc.ex_plan; ex_plan2_ = sc.ex_plan2;
+    for (int i = 0; i < 2; ++i) {
+        stage_[i].blobs = sc.stage[i].blobs;
+        stage_[i].tok = sc.stage[i].tok;
+        stage_[i].bounds = sc.stage[i].bounds;
+        stage_[i].w_gu = sc.stage[i].w_gu;
+        stage_[i].w_dn = sc.stage[i].w_dn;
+    }
+    xq1_ = sc.xq1; xq2_ = sc.xq2; heads_ids_ = sc.heads_ids; heads_bounds_ = sc.heads_bounds; rowptr_d_ = sc.rowptr_d;
+    h_rowptr_ = sc.h_rowptr; bounds_tab_ = sc.bounds_tab; h_plan_ = (WindowPlan*) sc.h_plan;
+    h_ids_ = sc.h_ids; d_ids_ = sc.d_ids; h_words_ = sc.h_words; d_words_ = sc.d_words; stage_h_ = sc.stage_h; stage_d_ = sc.stage_d;
+}
+
+// The buffers for `R` rows; false (with nothing left allocated) when the card has no room. With `count` it allocates nothing and
+// adds up the device bytes they would take (each rounded up to the driver's 2 MiB pages, an upper bound).
+bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
+    const int64_t E = g_.n_embd;
+    bool ok = true;
+    static float counted[4];   // a stand-in address the count mode hands out (nothing reads it)
+    auto f = [&](int64_t n) {
+        void* p = nullptr;
+        if (count) {
+            *count += (std::max<uint64_t>((uint64_t) n * 4, 16) + (2ull << 20) - 1) / (2ull << 20) * (2ull << 20);
+            return counted;
+        }
+        if (!ok || cudaMalloc(&p, std::max<size_t>((size_t) n * 4, 16)) != cudaSuccess) {
+            ok = false;
+            return (float*) nullptr;
+        }
+        b.dev.push_back(p);
+        return (float*) p;
+    };
+    auto pin = [&](int64_t n) {
+        void* p = nullptr;
+        if (count) return counted;
+        if (!ok || cudaMallocHost(&p, (size_t) n * 4) != cudaSuccess) {
+            ok = false;
+            return (float*) nullptr;
+        }
+        b.host.push_back(p);
+        return (float*) p;
+    };
+    auto map_pin = [&](int64_t n, float*& dev_out) {
+        void* p = nullptr;
+        void* dp = nullptr;
+        if (count) {
+            dev_out = counted;
+            return counted;
+        }
+        constexpr unsigned kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
+        if (!ok || cudaHostAlloc(&p, std::max<size_t>((size_t) n * 4, 16), kMapped) != cudaSuccess) {
+            ok = false;
+            dev_out = nullptr;
+            return (float*) nullptr;
+        }
+        b.host.push_back(p);
+        if (cudaHostGetDevicePointer(&dp, p, 0) != cudaSuccess) {
+            ok = false;
+            dev_out = nullptr;
+            return (float*) nullptr;
+        }
+        dev_out = (float*) dp;
+        return (float*) p;
+    };
+    const int A = std::min(R, kAttRows);
+    b.rows = R;
+    b.arows = A;
+    b.X = f((int64_t) R * 4 * E); b.Xn = f((int64_t) R * 4 * E); b.coef = f((int64_t) R * bk::kHcCoef);
+    b.hcws = f((int64_t) bk::hc_plain_workspace_floats(R));
+    // Three [R, E] buffers cover all eight disjoint row-buffer lifetimes:
+    //   cur  <- e (init only), cur (hc_pre scratch), sh (shared expert out, after hc_pre_rms_norm)
+    //   xn   <- xn (normed attn/ffn in), moe_out (after xn is dead in moe_head), mlp2 (post-norm out)
+    //   attn <- attn (attn out), mlp (ffn out, strictly after attn hc_post)
+    b.cur = f((int64_t) R * E); b.xn = f((int64_t) R * E); b.attn = f((int64_t) R * E);
+    b.e = b.cur; b.mlp = b.attn; b.mlp2 = b.xn;
+    b.attn_raw = f((int64_t) A * E);
+    b.qa = f((int64_t) A * g_.q_lora); b.qan = f((int64_t) A * g_.q_lora); b.q = f((int64_t) A * max_heads_ * g_.qk_dim);
+    b.kvraw = f((int64_t) A * kRowWidth); b.qabs = f((int64_t) A * max_heads_ * g_.kv_lora);
+    b.qcur = f((int64_t) A * max_heads_ * kRowWidth); b.olat = f((int64_t) A * max_heads_ * g_.kv_lora);
+    b.vout = f((int64_t) A * max_heads_ * g_.v_dim); b.gate = f((int64_t) A * max_heads_ * g_.v_dim);
+    b.ik = f((int64_t) A * g_.idx_dim); b.ikn = f((int64_t) A * g_.idx_dim); b.ivt = f((int64_t) A * g_.idx_dim);
+    b.igt = f((int64_t) A * g_.idx_dim); b.iq = f((int64_t) A * g_.idx_heads * g_.idx_dim); b.iw = f((int64_t) A * g_.idx_heads);
+    b.icells = (int32_t*) f((int64_t) A * cells_stride_);
+    b.meta_d = (int32_t*) f(4 * (int64_t) A);
+    // a layer's steps each have their own: the copy of step 0's spans is still queued when the host writes step 1's
+    b.steps = (R + A - 1) / A;
+    b.meta_h = (int32_t*) pin((int64_t) g_.n_layers * b.steps * 4 * A);
+    // gate/up products of the dense layer (A rows of n_ff), of the shared expert (R rows of the expert width) and of a prompt
+    // launch (up to kLaunchRows, never more than R * n_used pairs in this chunk); the SwiGLU outputs likewise
+    const int64_t launch_rows = std::min<int64_t>(kLaunchRows, (int64_t) R * g_.n_used);
+    int64_t gu_n = std::max<int64_t>({2 * (int64_t) A * g_.n_ff, 2 * (int64_t) R * g_.n_ff_exp, 2 * launch_rows * g_.n_ff_exp});
+    const int64_t h_n = std::max<int64_t>({(int64_t) A * g_.n_ff, (int64_t) R * g_.n_ff_exp, launch_rows * g_.n_ff_exp});
+    const bool fp4_geom = R >= kFp4MinRows && g_.n_expert <= 512 &&
+                          (g_.n_latent == 1536 || g_.n_latent == 2048 || g_.n_latent == 2304 || g_.n_latent == 2816) &&
+                          (g_.n_ff_exp == 512 || g_.n_ff_exp == 1152 || g_.n_ff_exp == 1536) &&
+                          (g_.n_latent % 256) == 0 && ((2 * g_.n_ff_exp) % 256) == 0;
+    const size_t pair_rows_b = (size_t) R * g_.n_used * g_.n_latent * 4;
+    if (fp4_geom) {
+        const int64_t np = (int64_t) R * g_.n_used;
+        const size_t out_b = ((size_t) np * std::max(g_.n_ff_exp, g_.n_latent) * 2 + 255) & ~(size_t) 255;
+        const size_t a4h_b = (basalt::prefill::fp4::a4_bytes(np, 2 * g_.n_ff_exp, g_.n_expert) + 255) & ~(size_t) 255;
+        if (out_b + a4h_b > pair_rows_b) gu_n = std::max<int64_t>(gu_n, (int64_t) ((a4h_b + 3) / 4));
+    }
+    b.gu = f(gu_n); b.h = f(h_n);
+    b.gu_bytes = (size_t) gu_n * 4;
+    b.h_bytes = (size_t) h_n * 4;
+    b.pair_rows_bytes = pair_rows_b;
+    if (fp4_geom) {
+        const int64_t np = (int64_t) R * g_.n_used;
+        b.fp4_bounds = (int32_t*) f(g_.n_expert + 1);
+        b.fp4_tile_off = (int32_t*) f(g_.n_expert + 1);
+        b.fp4_blk_off = (int32_t*) f(g_.n_expert + 1);
+        b.fp4_tok = (int32_t*) f(np);
+        b.fp4_dst = (int32_t*) f(np);
+        b.fp4_exp = (int32_t*) f(np);
+        b.fp4_gsx = f(R);
+        b.fp4_gsh = f((int64_t) basalt::prefill::fp4::scale_count(np, g_.n_expert));
+        b.fp4_sort_scr = f((int64_t) ((bk::moe_sort_scratch((int) np, g_.n_expert) + 3) / 4));
+        for (int i = 0; i < 2; ++i) {
+            b.fp4_blobs[i] = (unsigned long long*) f((int64_t) g_.n_expert * (int64_t) (sizeof(unsigned long long) / 4));
+            b.h_fp4_blobs[i] = (unsigned long long*) pin((int64_t) g_.n_expert * (int64_t) (sizeof(unsigned long long) / 4));
+        }
+    }
+    b.rlog = f((int64_t) R * g_.n_expert); b.rw = f((int64_t) R * 16); b.ids = (int32_t*) f((int64_t) R * 16);
+    b.xlat = f((int64_t) R * g_.n_latent); b.lat_out = f((int64_t) R * g_.n_latent); b.moe_out = b.xn; b.sh = b.cur;
+    const int64_t eraw_row = m_.pack().engram.present ? (int64_t) m_.pack().engram.n_cols() * m_.pack().engram.row_values : 0;
+    b.erows = f((int64_t) A * g_.n_embd); b.ekv = f((int64_t) A * 5 * E); b.evalid = f(A);
+    b.eraw = eraw_row > 0 ? (uint8_t*) f(((int64_t) A * eraw_row + 3) / 4) : nullptr;
+    b.pair_rows = f((int64_t) R * g_.n_used * g_.n_latent);
+    b.pair_map = (int32_t*) f((int64_t) R * g_.n_used); // the identity maps are the ids of MMQ products: a tile reads the ids of its 128 columns, past the last row of the product
+    b.pair_ident = (int32_t*) f((int64_t) R * g_.n_used + kMmqTile);
+    b.mmq_ident = (int32_t*) f(A + kMmqTile);
+    if (eraw_row > 0) {
+        float* d_eraw_f = nullptr;
+        b.h_eraw = (uint8_t*) map_pin(((int64_t) R * eraw_row + 3) / 4, d_eraw_f);
+        b.d_eraw = (uint8_t*) d_eraw_f;
+    }
+    b.h_e = map_pin((int64_t) R * E, b.d_e);
+    b.h_evalid = map_pin(R, b.d_evalid);
+    // The pinned staging that reads the experts' VRAM pointers zero-copy only pays when every expert is on the main
+    // card; with a RAM or peer tier the ring already stages them, and the pinned path stalls the layer behind its
+    // router ids (measured: Hy4 16K prefill 4096 -> 2950 tok/s).
+    const bool prompt_mmq = R > kMaxWindow && basalt::prefill::mmq::built() && tier_ && tier_->all_on_main();
+    if (prompt_mmq) {
+        const int64_t n_pairs = (int64_t) R * g_.n_used;
+        const int64_t bnd_cap = (int64_t) 2 * g_.n_expert + 64;
+        b.hid_pin = (int32_t*) pin(n_pairs);
+        for (int i = 0; i < 2; ++i) {
+            b.h_tok[i] = (int32_t*) pin(n_pairs);
+            b.h_map[i] = (int32_t*) pin(n_pairs);
+            b.h_bnd[i] = (int32_t*) pin(bnd_cap);
+            b.h_w_gu[i] = (const void**) pin((int64_t) g_.n_expert * (int64_t) (sizeof(void*) / 4));
+            b.h_w_dn[i] = (const void**) pin((int64_t) g_.n_expert * (int64_t) (sizeof(void*) / 4));
+        }
+    }
+    const int64_t engram_in = m_.pack().engram.present
+                                  ? (int64_t) m_.pack().engram.n_cols() * m_.pack().engram.row_values : 0;
+    const int64_t max_q8_in = std::max<int64_t>(
+        {E, (int64_t) max_heads_ * g_.v_dim, g_.n_ff, g_.n_ff_exp, g_.n_latent, g_.q_lora, engram_in, 16384});
+    const size_t mmq_xq_b = std::max<size_t>({
+        basalt::prefill::mmq::q8_bytes(A, 16384),
+        basalt::prefill::mmq::q8_bytes((int64_t) A * max_heads_, std::max(g_.kv_lora, g_.qk_dim)),
+        R > kMaxWindow ? basalt::prefill::q8::act_bytes(A, max_q8_in) : (size_t) 0});
+    const size_t xq_xn_b = R > kMaxWindow
+                               ? std::max(basalt::prefill::mmq::q8_bytes(A, E), basalt::prefill::q8::act_bytes(A, E))
+                               : (size_t) 0;
+    auto sc_al = [](int64_t rows_m, int64_t cols_m) -> size_t {
+        return cols_m >= 64 && rows_m >= 2 ? ((basalt::prefill::q8::scale_plane_bytes(rows_m, cols_m) + 255u) & ~size_t(255)) : 0;
+    };
+    const size_t attn_sc_b = sc_al(g_.q_lora, E) + sc_al(kRowWidth, E) +
+                             sc_al((int64_t) max_heads_ * g_.qk_dim, g_.q_lora) +
+                             sc_al((int64_t) max_heads_ * g_.v_dim, E) +
+                             sc_al(E, (int64_t) max_heads_ * g_.v_dim) +
+                             sc_al(g_.idx_dim, E) + sc_al((int64_t) g_.idx_heads * g_.idx_dim, g_.q_lora);
+    const size_t ffn_sc_b = sc_al(g_.n_latent, E) + 2 * sc_al(g_.n_ff_exp, E) +
+                            sc_al(E, g_.n_ff_exp) + sc_al(E, g_.n_latent);
+    const size_t dense_sc_b = 2 * sc_al(g_.n_ff, E) + sc_al(E, g_.n_ff);
+    const size_t engram_sc_b = m_.pack().engram.present
+                                   ? sc_al(5 * E, (int64_t) m_.pack().engram.n_cols() * m_.pack().engram.row_values) : 0;
+    const size_t q8_sc_b = R > kMaxWindow ? std::max({attn_sc_b, ffn_sc_b, dense_sc_b, engram_sc_b}) : 0;
+    if (count) {
+        f((int64_t) ((mmq_xq_b + 3) / 4));
+        if (xq_xn_b > 0) f((int64_t) ((xq_xn_b + 3) / 4));
+        if (q8_sc_b > 0) f((int64_t) ((q8_sc_b + 3) / 4));
+        if (prompt_mmq) f((int64_t) ((basalt::prefill::mmq::q8_bytes(R, g_.n_latent) + 3) / 4));
+        b = Bufs();
+        return true;
+    }
+    if (ok) {
+        void* q = nullptr;
+        if (cudaMalloc(&q, mmq_xq_b) != cudaSuccess) ok = false;
+        else {
+            b.dev.push_back(q);
+            b.mmq_xq = q;
+            b.q8_act_bytes = mmq_xq_b;
+        }
+    }
+    if (ok && xq_xn_b > 0) {
+        void* qx = nullptr;
+        if (cudaMalloc(&qx, xq_xn_b) != cudaSuccess) ok = false;
+        else {
+            b.dev.push_back(qx);
+            b.xq_xn = qx;
+        }
+    }
+    if (ok && q8_sc_b > 0) {
+        void* qsc = nullptr;
+        if (cudaMalloc(&qsc, q8_sc_b) != cudaSuccess) ok = false;
+        else {
+            b.dev.push_back(qsc);
+            b.q8_sc_t = (uint16_t*) qsc;
+            b.q8_sc_cap = q8_sc_b;
+        }
+    }
+    if (ok && prompt_mmq) {
+        void* ql = nullptr;
+        if (cudaMalloc(&ql, basalt::prefill::mmq::q8_bytes(R, g_.n_latent)) != cudaSuccess) ok = false;
+        else {
+            b.dev.push_back(ql);
+            b.xq_lat = ql;
+        }
+    }
+    if (!ok) {
+        b.release();
+        cudaGetLastError();   // a smaller try must not find this failed allocation as the last error of its first launch
+        err = "out of device memory for " + std::to_string(R) + " rows";
+        return false;
+    }
+    if (basalt::prefill::mmq::built()) {
+        basalt::prefill::mmq::iota(b.mmq_ident, A + kMmqTile, nullptr);
+        basalt::prefill::mmq::iota(b.pair_ident, (int64_t) R * g_.n_used + kMmqTile, nullptr);
+    }
+    cudaDeviceSynchronize();
+    return true;
+}
+
+// The session's row buffers are `b`'s from here on.
+void Session::use(const Bufs& b) {
+    big_bufs_ = &b == &big_;
+    rows_ = b.rows;
+    arows_ = b.arows;
+    steps_ = b.steps;
+    X_ = b.X; Xn_ = b.Xn; coef_ = b.coef; hcws_ = b.hcws; e_ = b.e; cur_ = b.cur; xn_ = b.xn; attn_ = b.attn; attn_raw_ = b.attn_raw;
+    mlp_ = b.mlp; mlp2_ = b.mlp2; qa_ = b.qa; qan_ = b.qan; q_ = b.q; kvraw_ = b.kvraw; qabs_ = b.qabs; qcur_ = b.qcur;
+    olat_ = b.olat; vout_ = b.vout; gate_ = b.gate; ik_ = b.ik; ikn_ = b.ikn; ivt_ = b.ivt; igt_ = b.igt; iq_ = b.iq; iw_ = b.iw;
+    icells_ = b.icells; meta_d_ = b.meta_d; meta_h_ = b.meta_h; gu_ = b.gu; h_ = b.h; rlog_ = b.rlog; rw_ = b.rw; ids_ = b.ids;
+    xlat_ = b.xlat; lat_out_ = b.lat_out; moe_out_ = b.moe_out; sh_ = b.sh; erows_ = b.erows; ekv_ = b.ekv; evalid_ = b.evalid; eraw_ = b.eraw;
+    pair_rows_ = b.pair_rows; pair_map_ = b.pair_map; pair_ident_ = b.pair_ident; mmq_ident_ = b.mmq_ident; mmq_xq_ = b.mmq_xq;
+    xq_lat_ = b.xq_lat; xq_xn_ = b.xq_xn; hid_pin_ = b.hid_pin;
+    q8_sc_t_ = b.q8_sc_t; q8_sc_cap_ = b.q8_sc_cap; q8_act_bytes_ = b.q8_act_bytes;
+    q8_sc_reset();
+    prompt_pinned_ = b.h_tok[0] != nullptr;
+    for (int i = 0; i < 2; ++i) {
+        h_tok_[i] = b.h_tok[i]; h_bnd_[i] = b.h_bnd[i]; h_map_[i] = b.h_map[i];
+        h_w_gu_[i] = b.h_w_gu[i]; h_w_dn_[i] = b.h_w_dn[i];
+    }
+    gu_bytes_ = b.gu_bytes; h_bytes_ = b.h_bytes; pair_rows_bytes_ = b.pair_rows_bytes;
+    fp4_bounds_ = b.fp4_bounds; fp4_tile_off_ = b.fp4_tile_off; fp4_blk_off_ = b.fp4_blk_off;
+    fp4_tok_ = b.fp4_tok; fp4_dst_ = b.fp4_dst; fp4_exp_ = b.fp4_exp;
+    fp4_sort_scr_ = b.fp4_sort_scr; fp4_gsx_ = b.fp4_gsx; fp4_gsh_ = b.fp4_gsh;
+    for (int i = 0; i < 2; ++i) {
+        fp4_blobs_[i] = b.fp4_blobs[i];
+        h_fp4_blobs_[i] = b.h_fp4_blobs[i];
+    }
+    xq_n_type_ = -1;
+    xq_n_q8p_ = false;
+    h_eraw_ = b.h_eraw; h_e_ = b.h_e; h_evalid_ = b.h_evalid;
+    d_eraw_ = b.d_eraw; d_e_ = b.d_e; d_evalid_ = b.d_evalid;
+}
+
+}  // namespace basalt::models::hy4flash

@@ -1,6 +1,6 @@
 // tests/models/qwen4exp/kernels/kv_hybrid_parity.cpp - hybrid K8V4 KV against host references (GPU, no model).
 //
-// Exercises the EXACT composed calls the engine's hybrid path makes (layer.cpp / src/models/qwen4exp/prefill/qsa.cpp): the q8/q4
+// Exercises the EXACT composed calls the engine's hybrid path makes (layer_run.cpp / src/models/qwen4exp/prefill/qsa.cpp): the q8/q4
 // append and gather kernels invoked with the unused half's pointers folded onto the used pool, and the
 // fused decode attention's KV_MODE 3 (INT8 K, rotated Q4_0 V) followed by the output's inverse Hadamard.
 //   1. K: INT8 codes + FP16 scales bitwise vs the host reference (kv_q8.hpp's rules);

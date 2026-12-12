@@ -143,5 +143,74 @@ int main() {
         }
     std::printf("hc_fp8_mix_parity: %d window/token mismatches (must be 0), checksum %016llx\n", bad,
                 (unsigned long long) sum);
+    // Wide-window bitwise invariance (T = 81..256 vs T = 1): covers the wide down_small and grouped_up_wide paths.
+    {
+        constexpr int WM = 256;
+        const int widths[] = {81, 110, 128, 160, 161, 224, 256};
+        const std::vector<float> wRin = floats((size_t) WM * KT, 1.f), wbo = floats((size_t) WM * H, 1.f),
+                                 wparts = floats((size_t) WM * CK * H, 1.f), wcw = floats((size_t) WM * CK, 0.5f),
+                                 wsh = floats((size_t) WM * H, 1.f), winj = floats((size_t) WM * S, 1.f);
+        float *wR = upload(wRin), *wB = upload(wbo), *wP = upload(wparts), *wC = upload(wcw), *wS = upload(wsh),
+              *wI = upload(winj);
+        float *wRo = nullptr, *wMix = nullptr, *wIo = nullptr;
+        cudaMalloc(&wRo, (size_t) WM * KT * 4);
+        cudaMalloc(&wMix, (size_t) WM * H * 4);
+        cudaMalloc(&wIo, (size_t) WM * S * 4);
+        auto wargs = [&](int T, int off, int mode, bool inject) {
+            K::HcFusedArgs a;
+            a.T = T; a.n_embd = H;
+            a.R = wR + (size_t) off * KT; a.R_out = wRo + (size_t) off * KT;
+            a.apply = mode != 0;
+            a.bo_prev = mode == 1 ? wB + (size_t) off * H : nullptr;
+            a.c_parts = mode == 2 ? wP + (size_t) off * CK * H : nullptr;
+            a.c_w = mode == 2 ? wC + (size_t) off * CK : nullptr;
+            a.c_shared = mode == 2 ? wS + (size_t) off * H : nullptr;
+            a.c_k = mode == 2 ? CK : 0;
+            a.inj_prev = mode != 0 ? wI + (size_t) off * S : nullptr;
+            a.w_norm = d_gain; a.w_down = w_down; a.w_up = w_up;
+            a.w_inject = inject ? d_wi : nullptr; a.inject_out = inject ? wIo + (size_t) off * S : nullptr;
+            a.mixed = wMix + (size_t) off * H;
+            return a;
+        };
+        int wbad = 0;
+        for (int mode = 0; mode < 3; ++mode) {
+            for (int inject = 0; inject < 2; ++inject) {
+                cudaMemset(wRo, 0xaa, (size_t) WM * KT * 4);
+                cudaMemset(wMix, 0xaa, (size_t) WM * H * 4);
+                cudaMemset(wIo, 0xaa, (size_t) WM * S * 4);
+                for (int t = 0; t < WM; ++t) {
+                    if (!K::hc_fp8_mix_read(wargs(1, t, mode, inject != 0), nullptr)) {
+                        std::printf("hc_fp8_mix_parity: wide T=1 refused\n");
+                        std::exit(1);
+                    }
+                }
+                cudaDeviceSynchronize();
+                std::vector<float> rR((size_t) WM * KT), rM((size_t) WM * H), rI((size_t) WM * S);
+                cudaMemcpy(rR.data(), wRo, rR.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(rM.data(), wMix, rM.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(rI.data(), wIo, rI.size() * 4, cudaMemcpyDeviceToHost);
+                std::vector<float> tR(rR.size()), tM(rM.size()), tI(rI.size());
+                for (int W : widths) {
+                    cudaMemset(wRo, 0x55, (size_t) WM * KT * 4);
+                    cudaMemset(wMix, 0x55, (size_t) WM * H * 4);
+                    cudaMemset(wIo, 0x55, (size_t) WM * S * 4);
+                    if (!K::hc_fp8_mix_read(wargs(W, 0, mode, inject != 0), nullptr)) {
+                        std::printf("hc_fp8_mix_parity: wide T=%d refused\n", W);
+                        std::exit(1);
+                    }
+                    cudaDeviceSynchronize();
+                    cudaMemcpy(tR.data(), wRo, (size_t) W * KT * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(tM.data(), wMix, (size_t) W * H * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(tI.data(), wIo, (size_t) W * S * 4, cudaMemcpyDeviceToHost);
+                    wbad += std::memcmp(tR.data(), rR.data(), (size_t) W * KT * 4) != 0;
+                    wbad += std::memcmp(tM.data(), rM.data(), (size_t) W * H * 4) != 0;
+                    if (inject) wbad += std::memcmp(tI.data(), rI.data(), (size_t) W * S * 4) != 0;
+                }
+            }
+        }
+        std::printf("hc_fp8_mix_parity: wide T=81..256 vs T=1: %d mismatches (must be 0)\n", wbad);
+        bad += wbad;
+        for (float* p : {wR, wB, wP, wC, wS, wI, wRo, wMix, wIo}) cudaFree(p);
+    }
     return bad == 0 ? 0 : 1;
 }

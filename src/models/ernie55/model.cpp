@@ -51,7 +51,7 @@ constexpr float kLayerSlotWeights[42] = {
 // what a card holds for the forward's row buffers and state whatever its layers (the prompt path halves its chunk until
 // the buffers fit, so this is the floor a run needs, not what it spends)
 constexpr uint64_t kSplitPromptFloor = 1ull << 30;
-// the HCA window ring's capacity (session.cpp's kHcaWinCap)
+// the HCA window ring's capacity (session_internal.hpp's kHcaWinCap)
 constexpr int kSplitHcaWinCap = 256;
 
 inline float bf16_to_f32(uint16_t u) {
@@ -206,8 +206,7 @@ model::SplitSpec ErnieModel::split_spec(const model::GpuCards& c) const {
     const Geometry& g = pack_.geo;
     const int64_t want = req_->max_context > 0 ? req_->max_context : kDefaultContext;
     const uint64_t sessions = (uint64_t) std::max(req_->sessions, 1);   // every session runs its own caches
-    const int64_t dsa_base = std::min<int64_t>(
-        want, sessions > 1 ? core::kElasticKvBaseBatch : core::kElasticKvBase);
+    const int64_t dsa_base = ctxp::dsa_base_positions(want, (int) sessions, req_->kv_floor);
     const bool fp8 = cache_fp8();
     const uint64_t hca_row = layout::hca_row_bytes(fp8, g.hca_head_dim);
     const uint64_t dsa_row = layout::dsa_row_bytes(fp8, g.mla_kv_lora, g.mla_qk_rope);
@@ -448,8 +447,7 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
                    // there the main model's expert tier wants every byte)
             const int64_t est_ctx = req.max_context > 0 ? req.max_context : kDefaultContext;
             const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
-            const int64_t dsa_base = std::min<int64_t>(
-                est_ctx, n_sess > 1 ? core::kElasticKvBaseBatch : core::kElasticKvBase);
+            const int64_t dsa_base = ctxp::dsa_base_positions(est_ctx, (int) n_sess, req.kv_floor);
             const bool fp8 = cache_fp8();
             const uint64_t hca_row = layout::hca_row_bytes(fp8, g.hca_head_dim);
             const int win_cap = std::max(g.window, kSplitHcaWinCap);

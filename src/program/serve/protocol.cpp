@@ -143,13 +143,20 @@ bool Runtime::capture_admit(uint64_t need, uint64_t floor, basalt::core::Admissi
     return (bool) a;
 }
 
-bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor) {
+bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor, basalt::core::Admission* verdict) {
     basalt::core::Admission why;
     if (capture_admit(need, floor, &why)) return true;
-    if (!conversations) return false;
+    if (!conversations) {
+        if (verdict) *verdict = why;
+        return false;
+    }
     (void) shed_park_pool();
-    if (!(why.check == basalt::core::AdmitCheck::Short || why.check == basalt::core::AdmitCheck::BelowGuard))
-        return false;   // (no telemetry is not a shortage: it never sheds)
+    // Not a shortage: no telemetry, or the RAM guard alone is below its floor and no parked conversation changes that.
+    const bool short_ram = why.check == basalt::core::AdmitCheck::Short || why.check == basalt::core::AdmitCheck::BelowGuard;
+    if (!short_ram) {
+        if (verdict) *verdict = why;
+        return false;
+    }
     size_t handed = 0;
     const size_t shed = conversations->evict_until_fits(
         [&] {
@@ -167,7 +174,7 @@ bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor) {
     if (shed)
         basalt::log::info("basalt serve", "conversation cache: RAM admission short, shed %zu parked conversation%s (%zu handed to the disk tier) and retried (need %zu MiB plus %llu MiB floor)",
                           shed, shed == 1 ? "" : "s", handed, (size_t) (need >> 20), (unsigned long long) o.conversation_cache_min_free_mib);
-    return capture_admit(need, floor);
+    return capture_admit(need, floor, verdict);
 }
 
 uint64_t Runtime::untiered_park_floor() const {
@@ -200,9 +207,10 @@ void Runtime::parking_admitted() {
                           (unsigned long long) parking_refusals.total());
 }
 
-bool Runtime::admit_parking(uint64_t need, uint64_t floor, const char* what, size_t tokens, uint64_t snapshot_bytes) {
+bool Runtime::admit_parking(uint64_t need, uint64_t floor, const char* what, size_t tokens, uint64_t snapshot_bytes,
+                            bool shed) {
     basalt::core::Admission a;
-    if (capture_admit(need, floor, &a)) {
+    if ((shed ? capture_admit_shedding(need, floor, &a) : capture_admit(need, floor, &a))) {
         parking_admitted();
         return true;
     }

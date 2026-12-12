@@ -170,6 +170,7 @@ struct GpuStage {
     int32_t* d_res = nullptr;                            ///< the residency table on its device
     basalt::core::Verifier ver;
     basalt::core::Verifier ver_b;                        ///< the second chain's verifier (pipelined windows)
+    uint64_t window_arena_planned = 0;                   ///< verify device arena bytes this stage's cache was sized for
     basalt::prefill::Prefill sp;
     cudaStream_t adapt_stream = nullptr;
     cudaEvent_t adapt_ev = nullptr;
