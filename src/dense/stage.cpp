@@ -132,6 +132,7 @@ bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::s
             o.max_context = kChunk;   // its decode scratch is never used: the stage reads prompt chunks only
             o.sessions = 1;
             o.spec = 0;
+            o.kv8_cells = main.o.max_context;   // the int8 copy of its NVFP4 cells: the main card's positions, which it reads
         }
         o.draft = false;
         o.drafter = Drafter::None;

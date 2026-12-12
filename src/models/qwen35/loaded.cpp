@@ -173,8 +173,8 @@ bool run_rope(const GgufFile& gg, dense::Geometry& g, const model::RopeFlags& ro
 
 Loaded::~Loaded() {
     model_.reset();
-    for (auto& [dev, b] : blocks_) {
-        const core::OnDevice on(dev);
+    for (Block& b : blocks_) {
+        const core::OnDevice on(b.dev);
         cudaFree(b.base);
     }
     if (embd_) cudaFreeHost(embd_);
@@ -304,24 +304,29 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     stage_file_ = stage_plan_.file(path);
     // a layer split's later layers sit on the cards that hold them; two cards stay on the second card alone
     const bool many = bounds_.size() > 2;
+    std::vector<size_t> card_block(std::max<size_t>(req.gpus.cards.size(), 1), kNoBlock);   // per card, its weights' block
     {   // each card's weights in one block
         if (many) {
             const int nc = (int) bounds_.size() - 1;
             for (int c = 0; c < nc; ++c) {
                 const core::OnDevice on(req.gpus.cards[(size_t) c].device);
-                if (!reserve_block(gg, o, bounds_[(size_t) c], bounds_[(size_t) c + 1], err)) return false;
+                card_block[(size_t) c] = reserve_block(gg, o, bounds_[(size_t) c], bounds_[(size_t) c + 1], err);
+                if (card_block[(size_t) c] == kNoBlock) return false;
             }
         } else {
             const int end = split_at_ > 0 ? split_at_ : g.n_layers;
-            if (!reserve_block(gg, o, 0, end, err)) return false;
+            card_block[0] = reserve_block(gg, o, 0, end, err);
+            if (card_block[0] == kNoBlock) return false;
             if (split_at_ > 0) {
                 const core::OnDevice on(req.gpus.cards[1].device);
-                if (!reserve_block(gg, o, split_at_, g.n_layers, err)) return false;
+                card_block[1] = reserve_block(gg, o, split_at_, g.n_layers, err);
+                if (card_block[1] == kNoBlock) return false;
             }
         }
     }
     // the prompt split's copy of the last layers: its card's block reserved now, its weights read in the start's pass
     if (split_at_ == 0 && req.gpus.cards.size() > 1 && !plan_stage(gg, g, req.gpus, err)) return false;
+    cur_block_ = card_block[0];   // the head, the drafter and the main card's layers
     w.out_norm = floats(gg, "output_norm.weight", H, err);
     if (!w.out_norm || !linear(gg, "output", g.n_vocab, H, w.head, err)) return false;
     const int AQ = g.n_head * g.head_dim, KV = g.n_kv * g.head_dim;
@@ -338,17 +343,20 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
             owner = c;
             const uint64_t before = dev_bytes_;
             const core::OnDevice on(req.gpus.cards[(size_t) c].device);
+            cur_block_ = card_block[(size_t) c];
             if (!layer(gg, g, il, P, err)) return false;
             peer_bytes_ += dev_bytes_ - before;
             dev_bytes_ = before;
         } else if (split_at_ > 0 && il >= split_at_) {
             const uint64_t before = dev_bytes_;
             const core::OnDevice on(req.gpus.cards[1].device);
+            cur_block_ = card_block[1];
             if (!layer(gg, g, il, P, err)) return false;
             peer_bytes_ += dev_bytes_ - before;
             dev_bytes_ = before;
-        } else if (!layer(gg, g, il, L, err)) {
-            return false;
+        } else {
+            cur_block_ = card_block[0];
+            if (!layer(gg, g, il, L, err)) return false;
         }
         w.layers.push_back(L);
         peer_w.layers.push_back(P);
@@ -366,6 +374,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         const uint64_t before = dev_bytes_;
         const core::OnDevice on(stage_.device);
         queue_to_ = &stage_plan_;
+        cur_block_ = stage_block_;
         for (int il = 0; il < g.n_layers; ++il) {
             dense::Layer L;
             L.kind = g.kinds[(size_t) il];
@@ -373,6 +382,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
             stage_w.layers.push_back(L);
         }
         queue_to_ = &plan_;
+        cur_block_ = card_block[0];
         dev_bytes_ = before;
     }
     if (want_block && !block_drafter(gg, w.dflash, H, g.n_layers, err)) return false;
@@ -467,11 +477,9 @@ bool Loaded::plan_cards(const GgufFile& gg, const dense::Geometry& g, const dens
     opt_ = &o;
     bd_ = &bd;
     req_ = &req;
-    if (o.kv_fp4 || o.kv_k8v5) {   // neither the layer cut nor the stage copies quantized cells between the cards
-        err = std::string("gpu-mode ") + (req.gpus.mode == program::GpuMode::Split ? "split" : "peer") + ": --kv " +
-              (o.kv_fp4 ? "nvfp4" : "k8v5") +
-              " keeps every cell on the main card, and the stage and the layer cut move fp16 and int8 cells; "
-              "use one card (gpu 0) or --kv int8";
+    if (o.kv_k8v5) {   // the stage carries a chunk's cells of fp16, int8 and NVFP4 caches; k8v5's blocks are checked on one card
+        err = std::string("gpu-mode ") + (req.gpus.mode == program::GpuMode::Split ? "split" : "peer") +
+              ": --kv k8v5 is checked on one card only; use one card (gpu 0) or --kv nvfp4 or int8";
         return false;
     }
     if (req.gpus.mode == program::GpuMode::Split) return split_open(req.gpus, err);
@@ -569,7 +577,8 @@ bool Loaded::plan_stage(const GgufFile& gg, const dense::Geometry& g, const mode
     }
     {
         const core::OnDevice on(dev);
-        if (!reserve_block(gg, dense::Options{}, stage_lo_, g.n_layers, err)) {
+        stage_block_ = reserve_block(gg, dense::Options{}, stage_lo_, g.n_layers, err);
+        if (stage_block_ == kNoBlock) {
             err = "gpu-mode peer: " + gpus.cards[1].label + " has no room for the prompt layers: " + err;
             return false;
         }
@@ -763,37 +772,38 @@ const TensorInfo* Loaded::need(const GgufFile& gg, const std::string& name, int 
     return t;
 }
 
-// One allocation on the current device for the tensors the load places there (on_card's), carved by take().
-bool Loaded::reserve_block(const GgufFile& gg, const dense::Options& o, int lo, int hi, std::string& err) {
+// One allocation on the current device for the tensors the load places there (on_card's); take() carves the block the
+// caller then names; its index, or kNoBlock.
+size_t Loaded::reserve_block(const GgufFile& gg, const dense::Options& o, int lo, int hi, std::string& err) {
     uint64_t bytes = 0;
     for (const TensorInfo& t : gg.tensors())
         if (on_card(t.name, o, lo, hi)) bytes += weight_bytes(t);
     int dev = 0;
     cudaGetDevice(&dev);
-    Block& b = blocks_[dev];
+    Block b;
+    b.dev = dev;
     if (cudaMalloc((void**) &b.base, bytes) != cudaSuccess) {
         (void) cudaGetLastError();
-        blocks_.erase(dev);
         err = "qwen35: out of device memory for " + std::to_string((unsigned long long) (bytes >> 20)) + " MiB of weights on CUDA" +
               std::to_string(dev);
-        return false;
+        return kNoBlock;
     }
     b.size = bytes;
-    return true;
+    blocks_.push_back(b);
+    return blocks_.size() - 1;
 }
 
-// `bytes` of the current device's block (256-byte aligned)
+// `bytes` of the block in hand (256-byte aligned)
 void* Loaded::take(uint64_t bytes, const std::string& name, std::string& err) {
-    int dev = 0;
-    cudaGetDevice(&dev);
-    const auto it = blocks_.find(dev);
     const uint64_t need = (bytes + 255) & ~(uint64_t) 255;
-    if (it == blocks_.end() || it->second.used + need > it->second.size) {
-        err = "qwen35: " + name + " does not fit the weights' block on CUDA" + std::to_string(dev);
+    if (cur_block_ >= blocks_.size() || blocks_[cur_block_].used + need > blocks_[cur_block_].size) {
+        err = "qwen35: " + name + " does not fit the weights' block" +
+              (cur_block_ < blocks_.size() ? " on CUDA" + std::to_string(blocks_[cur_block_].dev) : std::string());
         return nullptr;
     }
-    void* d = it->second.base + it->second.used;
-    it->second.used += need;
+    Block& b = blocks_[cur_block_];
+    void* d = b.base + b.used;
+    b.used += need;
     ++n_tensors_;
     return d;
 }
