@@ -705,12 +705,21 @@ function lastList(reqs, best) {
     + (bp ? `<div title="${esc(BTI18N.t('requests.bestPrefillTitle', { id: bp.id, tokens: fmt(bp.read_tokens), time: clock(bp.time * 1000) }) + (bp.recent ? `, ${esc(BTI18N.t('requests.fastestRecent'))}` : ""))}"><dt>${esc(BTI18N.t('requests.prefill'))}</dt><dd>${fmt(bp.tok_s)} tok/s</dd></div>` : kv(BTI18N.t('requests.prefill'), "-")) + `</dl>`;
 }
 function cacheList(conv, live) {
-  const up = !["unloaded", "asleep", "loading"].includes(live.state) && conv, refused = up && num(conv.refused) && conv.refused > 0;
-  if (!cached(conv, live) && !refused) return "";
-  return `<h3>${esc(BTI18N.t('requests.conversationCache'))}</h3><dl class="kv">${cached(conv, live) ? kv(esc(BTI18N.t('requests.cached')), esc(BTI18N.t('requests.chatCachedLine', { n: conv.parked, gib: gib(conv.bytes) }))) : ""}`
-    + (num(conv.evictions) && cached(conv, live) ? kv(esc(BTI18N.t('requests.evictedToMakeRoom')), fmt(conv.evictions)) : "")
-    + (refused ? kv(esc(BTI18N.t('requests.parkingRefused')), fmt(conv.refused)) : "")
-    + (num(conv.restored) && cached(conv, live) ? kv(esc(BTI18N.t('requests.lastRestore')), num(conv.restored_ms) ? esc(BTI18N.t('requests.restoredTimed', { tokens: fmt(conv.restored), ms: Math.round(conv.restored_ms) })) : esc(BTI18N.t('requests.restoredPlain', { tokens: fmt(conv.restored) }))) : "") + `</dl>`;
+  const up = !["unloaded", "asleep", "loading"].includes(live.state) && conv;
+  if (!up) return "";
+  const ram = num(conv.parked) ? conv.parked : 0;
+  const hasDisk = num(conv.disk_files);            // the disk tier reports its own figures only when it is on
+  const diskN = hasDisk ? conv.disk_files : 0;
+  const refused = num(conv.refused) ? conv.refused : 0;
+  const evicted = num(conv.evictions) ? conv.evictions : 0;
+  if (!ram && !diskN && !refused && !evicted) return "";
+  let rows = kv(esc(BTI18N.t('requests.ramTier')), esc(BTI18N.t('requests.chatCachedLine', { n: ram, gib: gib(conv.bytes) })));
+  if (hasDisk)
+    rows += kv(esc(BTI18N.t('requests.diskTier')), esc(BTI18N.t('requests.diskTierLine', { n: diskN, gib: gib(conv.disk_bytes), budget: gib(conv.disk_budget) })));
+  if (evicted) rows += kv(esc(BTI18N.t('requests.evictedToMakeRoom')), fmt(evicted));
+  if (refused) rows += `<div title="${esc(BTI18N.t('requests.ramDeclinedTip'))}"><dt>${esc(BTI18N.t('requests.ramDeclined'))}</dt><dd>${fmt(refused)}</dd></div>`;
+  if (num(conv.restored)) rows += kv(esc(BTI18N.t('requests.lastRestore')), num(conv.restored_ms) ? esc(BTI18N.t('requests.restoredTimed', { tokens: fmt(conv.restored), ms: Math.round(conv.restored_ms) })) : esc(BTI18N.t('requests.restoredPlain', { tokens: fmt(conv.restored) })));
+  return `<h3>${esc(BTI18N.t('requests.conversationCache'))}</h3><dl class="kv">${rows}</dl>`;
 }
 function sessionList(t) {
   const n = t && num(t.requests) ? t : null;
