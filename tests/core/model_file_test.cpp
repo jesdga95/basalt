@@ -238,6 +238,38 @@ int main() {
         check(hm.open(hp, herr) && !hc8_read(hm.range("hc8"), out_hc8, herr),
               "hc8_read rejects rows*cols uint64 overflow: " + herr);
     }
+    {
+        const std::string fp8_sec(64, '\0');
+        const std::string ok_meta =
+            R"({"format":"basalt","gguf_kv":{},"tensors":{},"hc_fp8":{"tensors":{"w":{"rows":4,"cols":8,"codes":0,"scales":32}}}})";
+        const std::string ok_path = write_model(d.path / "ok_hcfp8.basalt", {{"meta", ok_meta}, {"hc_fp8", fp8_sec}});
+        ModelFile ok_mf;
+        std::string ferr;
+        check(ok_mf.open(ok_path, ferr) && ok_mf.load_meta(ferr) && hc_fp8_read(ok_mf, ferr),
+              "hc_fp8_read accepts valid entry: " + ferr);
+        const HcFp8Copy* found = hc_fp8_find("w", 4, 8);
+        check(found != nullptr && found->codes == ok_mf.range("hc_fp8").offset &&
+                  found->scales == ok_mf.range("hc_fp8").offset + 32,
+              "hc_fp8_find resolves section-relative offsets");
+
+        const std::vector<std::string> bad_fp8 = {
+            R"({"format":"basalt","gguf_kv":{},"tensors":{},"hc_fp8":{"tensors":{"w":{"rows":9223372036854775808,"cols":2,"codes":0,"scales":0}}}})",
+            R"({"format":"basalt","gguf_kv":{},"tensors":{},"hc_fp8":{"tensors":{"w":{"rows":4,"cols":4611686018427387905,"codes":0,"scales":8}}}})",
+            R"({"format":"basalt","gguf_kv":{},"tensors":{},"hc_fp8":{"tensors":{"w":{"rows":2,"cols":2,"codes":18446744073709551615,"scales":0}}}})",
+            R"({"format":"basalt","gguf_kv":{},"tensors":{},"hc_fp8":{"tensors":{"w":{"rows":2,"cols":2,"codes":0,"scales":18446744073709551615}}}})",
+            R"({"format":"basalt","gguf_kv":{},"tensors":{},"hc_fp8":{"tensors":{"w":{"rows":-1,"cols":4,"codes":0,"scales":0}}}})",
+            R"({"format":"basalt","gguf_kv":{},"tensors":{},"hc_fp8":{"tensors":{"w":{"rows":4,"cols":"8","codes":0,"scales":0}}}})",
+        };
+        for (size_t idx = 0; idx < bad_fp8.size(); ++idx) {
+            const std::string bp = write_model(d.path / ("bad_fp8_" + std::to_string(idx) + ".basalt"),
+                                               {{"meta", bad_fp8[idx]}, {"hc_fp8", fp8_sec}});
+            ModelFile bm;
+            std::string berr;
+            check(bm.open(bp, berr) && bm.load_meta(berr) && !hc_fp8_read(bm, berr),
+                  "hc_fp8_read rejects invalid/overflow entry #" + std::to_string(idx) + ": " + berr);
+        }
+        check(hc_fp8_find("w", 4, 8) == nullptr, "failed hc_fp8_read clears previous table entries");
+    }
     std::printf("%s\n", g_fail ? "FAILED" : "all passed");
     return g_fail ? 1 : 0;
 }

@@ -2,6 +2,7 @@
 #include "models/deepseek41/dspark_kernels.hpp"
 
 #include "basalt/kernels/mxfp4_scale.hpp"
+#include "basalt/kernels/q8_1_fm.cuh"
 #include "../../kernels/cuda/philox.cuh"
 
 #include <cuda_fp16.h>
@@ -14,7 +15,8 @@ namespace basalt::models::deepseek41 {
 namespace {
 
 constexpr int kRowsPerBlock = 8;        // one warp per output row
-constexpr int kRowGroups = 4;           // rows per warp in the expert kernels, which share one staged activation row
+constexpr int kRowGroups = 4;           // rows per warp in k_down (32 output rows per block)
+constexpr int kGateUpRowGroups = 8;     // rows per warp in k_gate_up (32 output rows = one q8_1 block per block)
 constexpr int kLatentW = 512;
 constexpr int kRopeW = 64;
 constexpr int kMarkovRank = 256;
@@ -108,22 +110,28 @@ __device__ __forceinline__ float row_dot(const uint32_t (&w)[ITERS][5], const XB
     return warp_sum(acc);
 }
 
-// Grid (n_ff / (4 * kRowGroups), pairs): the block's 8 warps are 4 rows x (gate, up), kRowGroups times over the
-// activation row it staged once; the next group's weights load while this one's dots run.
+// Grid (n_ff / 32, pairs): the block's 8 warps are 4 rows x (gate, up), kGateUpRowGroups (8) times over the activation
+// row it staged once; the next group's weights load while this one's dots run, and warp 0 quantizes the 32 outputs
+// directly into one q8_1 block.
 template <int ITERS>
 __global__ void __launch_bounds__(256) k_gate_up(const unsigned char* __restrict__ gw,
                                                  const unsigned char* __restrict__ uw, int n_in, int n_ff,
                                                  const Q81* __restrict__ x, const int32_t* __restrict__ ids, int k,
-                                                 float clamp, const int32_t* __restrict__ live, float* __restrict__ h) {
+                                                 float clamp, const int32_t* __restrict__ live, int live_stride,
+                                                 kernels::Q81Fm* __restrict__ h_q8) {
     extern __shared__ __align__(16) unsigned char smem[];
-    __shared__ float res[kRowGroups][8];
+    __shared__ float res[kGateUpRowGroups][8];
     const int nb = n_in / kMxfp4BlockElems;
     const size_t row_bytes = (size_t) nb * kMxfp4BlockBytes;
     XBlock* xs = reinterpret_cast<XBlock*>(smem);
     const int pair = blockIdx.y, t = pair / k, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    if (live && t >= *live) return;   // a row nothing reads
+    if (live) {
+        const int lim = live_stride > 0 ? live[t / live_stride] : *live;
+        const int loc = live_stride > 0 ? (t % live_stride) : t;
+        if (loc >= lim) return;   // a row nothing reads
+    }
     const int e = ids[pair];
-    const int r0 = blockIdx.x * kRowGroups * (kRowsPerBlock / 2);
+    const int r0 = blockIdx.x * kGateUpRowGroups * (kRowsPerBlock / 2);
     const unsigned char* w0 = ((warp & 1) ? uw : gw) + ((size_t) e * n_ff + r0 + (warp >> 1)) * row_bytes;
     const size_t step = (size_t) (kRowsPerBlock / 2) * row_bytes;   // the warp's row of the next group
     uint32_t w[2][ITERS][5];
@@ -131,17 +139,18 @@ __global__ void __launch_bounds__(256) k_gate_up(const unsigned char* __restrict
     stage_q8(x + (size_t) t * nb, nb, xs);
     __syncthreads();
 #pragma unroll
-    for (int q = 0; q < kRowGroups; ++q) {
-        if (q + 1 < kRowGroups) row_load<ITERS>(w0 + (q + 1) * step, nb, lane, w[(q + 1) & 1]);
+    for (int q = 0; q < kGateUpRowGroups; ++q) {
+        if (q + 1 < kGateUpRowGroups) row_load<ITERS>(w0 + (q + 1) * step, nb, lane, w[(q + 1) & 1]);
         const float v = row_dot<ITERS>(w[q & 1], xs, nb, lane);
         if (lane == 0) res[q][warp] = v;
     }
     __syncthreads();
-    if (threadIdx.x < kRowGroups * (kRowsPerBlock / 2)) {
+    if (threadIdx.x < kGateUpRowGroups * (kRowsPerBlock / 2)) {
         const int q = threadIdx.x / (kRowsPerBlock / 2), i = threadIdx.x % (kRowsPerBlock / 2);
         const float g = fminf(res[q][2 * i], clamp);
         const float u = fminf(fmaxf(res[q][2 * i + 1], -clamp), clamp);
-        h[(size_t) pair * n_ff + r0 + threadIdx.x] = g / (1.f + __expf(-g)) * u;
+        const float hi = g / (1.f + __expf(-g)) * u;
+        kernels::q8_1_store_fm(hi, h_q8, (size_t) pair * (size_t) (n_ff / 32) + (size_t) blockIdx.x, threadIdx.x);
     }
 }
 
@@ -149,17 +158,22 @@ __global__ void __launch_bounds__(256) k_gate_up(const unsigned char* __restrict
 template <int ITERS>
 __global__ void __launch_bounds__(256) k_down(const unsigned char* __restrict__ dw, int n_ff, int n_out,
                                               const Q81* __restrict__ h, const int32_t* __restrict__ ids, int k,
-                                              const int32_t* __restrict__ live, float* __restrict__ d) {
+                                              const int32_t* __restrict__ live, int live_stride, float* __restrict__ d) {
     extern __shared__ __align__(16) unsigned char smem[];
     const int nb = n_ff / kMxfp4BlockElems;
     const size_t row_bytes = (size_t) nb * kMxfp4BlockBytes;
     XBlock* xs = reinterpret_cast<XBlock*>(smem);
     const int pair = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r0 = blockIdx.x * kRowGroups * kRowsPerBlock + warp;
-    if (live && pair / k >= *live) {   // a row nothing reads: zeros, so the sums after it stay finite
-        if (lane == 0)
-            for (int q = 0; q < kRowGroups; ++q) d[(size_t) pair * n_out + r0 + q * kRowsPerBlock] = 0.f;
-        return;
+    if (live) {
+        const int t = pair / k;
+        const int lim = live_stride > 0 ? live[t / live_stride] : *live;
+        const int loc = live_stride > 0 ? (t % live_stride) : t;
+        if (loc >= lim) {   // a row nothing reads: zeros, so the sums after it stay finite
+            if (lane == 0)
+                for (int q = 0; q < kRowGroups; ++q) d[(size_t) pair * n_out + r0 + q * kRowsPerBlock] = 0.f;
+            return;
+        }
     }
     const int e = ids[pair];
     const unsigned char* w0 = dw + ((size_t) e * n_out + r0) * row_bytes;
@@ -234,6 +248,13 @@ __global__ void k_markov_gather(const uint16_t* __restrict__ w1, const int32_t* 
     out[threadIdx.x] = bf16f(w1[(size_t) tok[0] * kMarkovRank + threadIdx.x]);
 }
 
+__global__ void k_markov_gather_batch(const uint16_t* __restrict__ w1, const int32_t* __restrict__ dtok_batch,
+                                      int tok_stride, int step_i, float* __restrict__ out) {
+    const int s = blockIdx.x;
+    const int32_t tok = dtok_batch[(size_t) s * tok_stride + step_i];
+    out[(size_t) s * kMarkovRank + threadIdx.x] = bf16f(w1[(size_t) tok * kMarkovRank + threadIdx.x]);
+}
+
 // One warp per vocab row; a lane takes 8 consecutive ranks (one 16-byte load).
 __global__ void k_markov_bias(const uint16_t* __restrict__ w2, const float* __restrict__ w1p,
                               const float* __restrict__ logits, int n_vocab, float* __restrict__ col) {
@@ -254,6 +275,42 @@ __global__ void k_markov_bias(const uint16_t* __restrict__ w2, const float* __re
     if (lane == 0) col[warp] = logits[warp] + s;
 }
 
+// One warp per vocab row; shares a single load of `w2[warp]` across `n_slots <= kDsparkMaxBatchSlots` slots.
+__global__ void k_markov_bias_batch(const uint16_t* __restrict__ w2, const float* __restrict__ w1p_batch,
+                                    const float* __restrict__ logits, int n_vocab, int n_slots, int slot_logit_rows,
+                                    int step_i, float* __restrict__ col_batch) {
+    __shared__ float p[kDsparkMaxBatchSlots][kMarkovRank];
+    const int total = n_slots * kMarkovRank;
+    for (int i = threadIdx.x; i < total; i += blockDim.x) p[i / kMarkovRank][i % kMarkovRank] = w1p_batch[i];
+    __syncthreads();
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    if (warp >= n_vocab) return;
+    const uint4 q = *reinterpret_cast<const uint4*>(w2 + (size_t) warp * kMarkovRank + lane * 8);
+    const uint32_t words[4] = {q.x, q.y, q.z, q.w};
+    float wv[8];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        wv[2 * j] = __uint_as_float(words[j] << 16);
+        wv[2 * j + 1] = __uint_as_float(words[j] & 0xffff0000u);
+    }
+    const float* log_p = logits + ((size_t) step_i * n_vocab + warp);
+    const size_t log_stride = (size_t) slot_logit_rows * n_vocab;
+    float* col_p = col_batch + warp;
+#pragma unroll 1
+    for (int s = 0; s < n_slots; ++s) {
+        float acc = 0.f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            acc += wv[2 * j] * p[s][lane * 8 + 2 * j];
+            acc += wv[2 * j + 1] * p[s][lane * 8 + 2 * j + 1];
+        }
+        acc = warp_sum(acc);
+        if (lane == 0) *col_p = *log_p + acc;
+        log_p += log_stride;
+        col_p += (size_t) n_vocab;
+    }
+}
+
 __global__ void k_conf(const float* __restrict__ w, const float* __restrict__ h, const float* __restrict__ w1p,
                        int n_hidden, float* __restrict__ out) {
     __shared__ float red[32];
@@ -264,6 +321,87 @@ __global__ void k_conf(const float* __restrict__ w, const float* __restrict__ h,
     if (threadIdx.x == 0) *out = 1.f / (1.f + expf(-s));
 }
 
+__global__ void k_conf_batch(const float* __restrict__ w, const float* __restrict__ hcout, int h_rows_per_slot,
+                             int step_i, const float* __restrict__ w1p_batch, int n_hidden, int conf_stride,
+                             float* __restrict__ dconf_batch) {
+    __shared__ float red[32];
+    const int s = blockIdx.x;
+    const float* h = hcout + ((size_t) s * h_rows_per_slot + step_i) * n_hidden;
+    const float* w1p = w1p_batch + (size_t) s * kMarkovRank;
+    float sum = 0.f;
+    for (int i = threadIdx.x; i < n_hidden; i += blockDim.x) sum += w[i] * h[i];
+    for (int i = threadIdx.x; i < kMarkovRank; i += blockDim.x) sum += w[n_hidden + i] * w1p[i];
+    sum = block_sum(sum, red);
+    if (threadIdx.x == 0) dconf_batch[(size_t) s * conf_stride + step_i] = 1.f / (1.f + expf(-sum));
+}
+
+constexpr int kBatchArgmaxBlocks = 128;
+
+struct BatchArgmaxWs {
+    float val[kBatchArgmaxBlocks];
+    int32_t idx[kBatchArgmaxBlocks];
+    unsigned done;
+};
+
+__device__ __forceinline__ bool argmax_better(float v, int i, float bv, int bi) {
+    return v > bv || (v == bv && i < bi);
+}
+
+__global__ void k_argmax_batch(const float* __restrict__ col_batch, int n_vocab, int32_t* __restrict__ dtok_batch,
+                               int tok_stride, int dst_offset, BatchArgmaxWs* __restrict__ ws_all) {
+    __shared__ float sv[32];
+    __shared__ int32_t si[32];
+    __shared__ bool last;
+    const int s = blockIdx.y;
+    const float* x = col_batch + (size_t) s * n_vocab;
+    BatchArgmaxWs* ws = ws_all + s;
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n_vocab; i += gridDim.x * blockDim.x) {
+        const float v = x[i];
+        if (argmax_better(v, i, bv, bi)) bv = v, bi = i;
+    }
+    for (int o = 16; o; o >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_down_sync(0xffffffffu, bi, o);
+        if (argmax_better(ov, oi, bv, bi)) bv = ov, bi = oi;
+    }
+    if ((threadIdx.x & 31) == 0) sv[threadIdx.x >> 5] = bv, si[threadIdx.x >> 5] = bi;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        const int nw = (int) (blockDim.x >> 5);
+        bv = (int) threadIdx.x < nw ? sv[threadIdx.x] : -INFINITY;
+        bi = (int) threadIdx.x < nw ? si[threadIdx.x] : 0x7fffffff;
+        for (int o = 16; o; o >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_down_sync(0xffffffffu, bi, o);
+            if (argmax_better(ov, oi, bv, bi)) bv = ov, bi = oi;
+        }
+        if (threadIdx.x == 0) {
+            ws->val[blockIdx.x] = bv;
+            ws->idx[blockIdx.x] = bi;
+            __threadfence();
+            last = atomicInc(&ws->done, gridDim.x - 1) == gridDim.x - 1;
+        }
+    }
+    __syncthreads();
+    if (!last || threadIdx.x >= 32) return;
+    __threadfence();
+    bv = -INFINITY;
+    bi = 0x7fffffff;
+    for (int b = threadIdx.x; b < (int) gridDim.x; b += 32) {
+        const float v = *(volatile float*) &ws->val[b];
+        const int i = *(volatile int32_t*) &ws->idx[b];
+        if (argmax_better(v, i, bv, bi)) bv = v, bi = i;
+    }
+    for (int o = 16; o; o >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_down_sync(0xffffffffu, bi, o);
+        if (argmax_better(ov, oi, bv, bi)) bv = ov, bi = oi;
+    }
+    if (threadIdx.x == 0) dtok_batch[(size_t) s * tok_stride + dst_offset] = bi;
+}
+
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
@@ -272,26 +410,29 @@ void check(const char* what) {
 }  // namespace
 
 void dspark_moe_gate_up(const void* gate_w, const void* up_w, int n_in, int n_ff, const void* x_q8_1, const int32_t* ids,
-                        int n_tokens, int k, float clamp, const int32_t* live_rows, float* h, void* stream) {
+                        int n_tokens, int k, float clamp, const int32_t* live_rows, void* h_q8_1, void* stream,
+                        int live_stride) {
     const size_t smem = (size_t) (n_in / kMxfp4BlockElems) * sizeof(XBlock);
-    if (n_in % kMxfp4BlockElems || n_in > 6144 || n_ff % (kRowGroups * kRowsPerBlock / 2)) throw std::invalid_argument("dspark_moe_gate_up: shape");
-    const dim3 grid(n_ff / (kRowGroups * kRowsPerBlock / 2), n_tokens * k);
+    if (n_in % kMxfp4BlockElems || n_in > 6144 || n_ff % (kGateUpRowGroups * (kRowsPerBlock / 2)))
+        throw std::invalid_argument("dspark_moe_gate_up: shape");
+    const dim3 grid(n_ff / (kGateUpRowGroups * (kRowsPerBlock / 2)), n_tokens * k);
     const int iters = (n_in / kMxfp4BlockElems + 31) / 32;
     auto kern = iters <= 3 ? k_gate_up<3> : iters <= 5 ? k_gate_up<5> : k_gate_up<6>;
     kern<<<grid, 256, smem, (cudaStream_t) stream>>>((const unsigned char*) gate_w, (const unsigned char*) up_w, n_in,
-                                                    n_ff, (const Q81*) x_q8_1, ids, k, clamp, live_rows, h);
+                                                    n_ff, (const Q81*) x_q8_1, ids, k, clamp, live_rows, live_stride,
+                                                    static_cast<kernels::Q81Fm*>(h_q8_1));
     check("dspark_moe_gate_up");
 }
 
 void dspark_moe_down(const void* down_w, int n_ff, int n_out, const void* h_q8_1, const int32_t* ids, int n_tokens, int k,
-                     const int32_t* live_rows, float* d, void* stream) {
+                     const int32_t* live_rows, float* d, void* stream, int live_stride) {
     const size_t smem = (size_t) (n_ff / kMxfp4BlockElems) * sizeof(XBlock);
     if (n_ff % kMxfp4BlockElems || n_ff > 6144 || n_out % (kRowGroups * kRowsPerBlock)) throw std::invalid_argument("dspark_moe_down: shape");
     const dim3 grid(n_out / (kRowGroups * kRowsPerBlock), n_tokens * k);
     const int iters = (n_ff / kMxfp4BlockElems + 31) / 32;
     auto kern = iters <= 3 ? k_down<3> : iters <= 5 ? k_down<5> : k_down<6>;
     kern<<<grid, 256, smem, (cudaStream_t) stream>>>((const unsigned char*) down_w, n_ff, n_out, (const Q81*) h_q8_1, ids, k,
-                                                    live_rows, d);
+                                                    live_rows, live_stride, d);
     check("dspark_moe_down");
 }
 
@@ -326,6 +467,47 @@ __global__ void k_block_inputs(const int32_t* __restrict__ meta, int n_meta, con
     cur[(size_t) r * n4 + i] = v0;
 }
 
+__global__ void k_block_inputs_batch(const int32_t* __restrict__ meta, int meta_stride, const float4* __restrict__ emb,
+                                     const float4* __restrict__ mask, int n4, int rows_per_slot,
+                                     int32_t* __restrict__ dmeta, int32_t* __restrict__ dpos_flat,
+                                     int32_t* __restrict__ dsel_flat, int32_t* __restrict__ dlive_slot,
+                                     int32_t* __restrict__ dtok_batch, float4* __restrict__ x, float4* __restrict__ cur) {
+    const int r = blockIdx.y;
+    const int s = r / rows_per_slot;
+    const int t = r % rows_per_slot;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t == 0 && blockIdx.x == 0) {
+        const int32_t* sm = meta + (size_t) s * meta_stride;
+        int32_t* dm = dmeta + (size_t) s * meta_stride;
+        for (int j = threadIdx.x; j < meta_stride; j += blockDim.x) dm[j] = sm[j];
+        if ((int) threadIdx.x < rows_per_slot) dpos_flat[(size_t) s * rows_per_slot + threadIdx.x] = sm[threadIdx.x];
+        const int sel_count = rows_per_slot * rows_per_slot;
+        for (int j = threadIdx.x; j < sel_count; j += blockDim.x)
+            dsel_flat[(size_t) s * sel_count + j] = sm[4 * rows_per_slot + j];
+        if (threadIdx.x == 0) {
+            dlive_slot[s] = sm[4 * rows_per_slot + sel_count];
+            dtok_batch[(size_t) s * (rows_per_slot + 1)] = sm[4 * rows_per_slot + sel_count + 1];
+        }
+    }
+    if (i >= n4) return;
+    const float4* src = t == 0 ? emb + (size_t) s * n4 : mask + (size_t) (t - 1) * 4 * n4;
+    float4* xr = x + (size_t) r * 4 * n4;
+    const float4 v0 = src[i];
+    xr[i] = v0;
+    for (int st_i = 1; st_i < 4; ++st_i) xr[(size_t) st_i * n4 + i] = t == 0 ? v0 : src[(size_t) st_i * n4 + i];
+    cur[(size_t) r * n4 + i] = v0;
+}
+
+__global__ void k_compact_rows(const float4* __restrict__ src, int src_rows_per_slot, int dst_rows_per_slot, int n4,
+                               float4* __restrict__ dst) {
+    const int r = blockIdx.y;
+    const int s = r / dst_rows_per_slot;
+    const int t = r % dst_rows_per_slot;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    dst[(size_t) r * n4 + i] = src[((size_t) s * src_rows_per_slot + t) * n4 + i];
+}
+
 __global__ void k_fill_positions(int32_t* pos, int64_t pos0, int n) {
     if ((int) threadIdx.x < n) pos[threadIdx.x] = (int32_t) (pos0 + threadIdx.x);
 }
@@ -349,6 +531,27 @@ void dspark_block_inputs(const int32_t* meta, int n_meta, const float* emb, cons
         meta, n_meta, reinterpret_cast<const float4*>(emb), reinterpret_cast<const float4*>(mask), n4, dmeta,
         reinterpret_cast<float4*>(x), reinterpret_cast<float4*>(cur));
     check("dspark_block_inputs");
+}
+
+void dspark_block_inputs_batch(const int32_t* meta, int meta_stride, int n_slots, const float* emb, const float* mask,
+                               int n, int rows_per_slot, int32_t* dmeta, int32_t* dpos_flat, int32_t* dsel_flat,
+                               int32_t* dlive_slot, int32_t* dtok_batch, float* x, float* cur, void* stream) {
+    const int n4 = n / 4;
+    const int total_rows = n_slots * rows_per_slot;
+    k_block_inputs_batch<<<dim3((unsigned) ((n4 + 255) / 256), (unsigned) total_rows), 256, 0, (cudaStream_t) stream>>>(
+        meta, meta_stride, reinterpret_cast<const float4*>(emb), reinterpret_cast<const float4*>(mask), n4,
+        rows_per_slot, dmeta, dpos_flat, dsel_flat, dlive_slot, dtok_batch, reinterpret_cast<float4*>(x),
+        reinterpret_cast<float4*>(cur));
+    check("dspark_block_inputs_batch");
+}
+
+void dspark_compact_rows(const float* src, int n_slots, int src_rows_per_slot, int dst_rows_per_slot, int n,
+                         float* dst, void* stream) {
+    const int n4 = n / 4;
+    const int total_rows = n_slots * dst_rows_per_slot;
+    k_compact_rows<<<dim3((unsigned) ((n4 + 255) / 256), (unsigned) total_rows), 256, 0, (cudaStream_t) stream>>>(
+        reinterpret_cast<const float4*>(src), src_rows_per_slot, dst_rows_per_slot, n4, reinterpret_cast<float4*>(dst));
+    check("dspark_compact_rows");
 }
 
 void dspark_fill_positions(int32_t* pos, int64_t pos0, int n, void* stream) {
@@ -376,15 +579,54 @@ void dspark_markov_gather(const uint16_t* w1, const int32_t* tok, float* out, vo
     check("dspark_markov_gather");
 }
 
+void dspark_markov_gather_batch(const uint16_t* w1, const int32_t* dtok_batch, int tok_stride, int step_i, int n_slots,
+                                float* out, void* stream) {
+    if (n_slots <= 0) return;
+    k_markov_gather_batch<<<(unsigned) n_slots, kMarkovRank, 0, (cudaStream_t) stream>>>(w1, dtok_batch, tok_stride,
+                                                                                         step_i, out);
+    check("dspark_markov_gather_batch");
+}
+
 void dspark_markov_bias(const uint16_t* w2, const float* w1p, const float* logits, int n_vocab, float* col,
                         void* stream) {
     k_markov_bias<<<(n_vocab * 32 + 255) / 256, 256, 0, (cudaStream_t) stream>>>(w2, w1p, logits, n_vocab, col);
     check("dspark_markov_bias");
 }
 
+void dspark_markov_bias_batch(const uint16_t* w2, const float* w1p_batch, const float* logits, int n_vocab, int n_slots,
+                              int slot_logit_rows, int step_i, float* col_batch, void* stream) {
+    if (n_slots < 1 || n_slots > kDsparkMaxBatchSlots)
+        throw std::invalid_argument("dspark_markov_bias_batch: n_slots");
+    k_markov_bias_batch<<<(n_vocab * 32 + 255) / 256, 256, 0, (cudaStream_t) stream>>>(
+        w2, w1p_batch, logits, n_vocab, n_slots, slot_logit_rows, step_i, col_batch);
+    check("dspark_markov_bias_batch");
+}
+
 void dspark_conf(const float* w, const float* h, const float* w1p, int n_hidden, float* out, void* stream) {
     k_conf<<<1, 256, 0, (cudaStream_t) stream>>>(w, h, w1p, n_hidden, out);
     check("dspark_conf");
+}
+
+void dspark_conf_batch(const float* w, const float* hcout, int h_rows_per_slot, int step_i, const float* w1p_batch,
+                       int n_hidden, int n_slots, int conf_stride, float* dconf_batch, void* stream) {
+    if (n_slots <= 0) return;
+    k_conf_batch<<<(unsigned) n_slots, 256, 0, (cudaStream_t) stream>>>(w, hcout, h_rows_per_slot, step_i, w1p_batch,
+                                                                        n_hidden, conf_stride, dconf_batch);
+    check("dspark_conf_batch");
+}
+
+size_t dspark_argmax_batch_workspace_bytes(int max_slots) {
+    return (size_t) (max_slots > 0 ? max_slots : 1) * sizeof(BatchArgmaxWs);
+}
+
+void dspark_argmax_batch(const float* col_batch, int n_vocab, int n_slots, int32_t* dtok_batch, int tok_stride,
+                         int dst_offset, void* workspace, void* stream) {
+    if (n_slots <= 0 || n_vocab <= 0) throw std::invalid_argument("dspark_argmax_batch: shape");
+    int blocks = (n_vocab + 255) / 256;
+    if (blocks > kBatchArgmaxBlocks) blocks = kBatchArgmaxBlocks;
+    k_argmax_batch<<<dim3((unsigned) blocks, (unsigned) n_slots), 256, 0, (cudaStream_t) stream>>>(
+        col_batch, n_vocab, dtok_batch, tok_stride, dst_offset, static_cast<BatchArgmaxWs*>(workspace));
+    check("dspark_argmax_batch");
 }
 
 namespace {
@@ -458,14 +700,12 @@ __device__ __forceinline__ void ds_warp_merge_lists(const int2* lists, int nl, i
     }
 }
 
-// Stage 1: top-k of each 4,096-logit block in exact selection order (larger logit, smaller id).
-// Each block writes `k` candidates (sentinel-padded) into `cand[blockIdx.x * kDsparkQMax + 0..k-1]`.
-__global__ void __launch_bounds__(kSampleWarps * 32)
-k_dspark_sample_part(const float* __restrict__ logits, int n_vocab, const DsparkDrawMeta* __restrict__ meta,
-                     int2* __restrict__ cand) {
+__device__ __forceinline__ void dspark_sample_part_dev(const float* __restrict__ logits, int n_vocab,
+                                                       const DsparkDrawMeta* __restrict__ meta,
+                                                       int2* __restrict__ cand, int blk_x) {
     const int k = ds_sample_k(meta->top_k, n_vocab);
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
-    const int blo = (int) blockIdx.x * kSampleBlockSpan;
+    const int blo = blk_x * kSampleBlockSpan;
     const int lo = blo + warp * kSampleWarpSpan;
 
     float s[kSamplePerLane];
@@ -499,19 +739,18 @@ k_dspark_sample_part(const float* __restrict__ logits, int n_vocab, const Dspark
     for (int r = i + lane; r < k; r += 32) wl[warp][r] = make_int2(n_vocab, (int) 0xff800000u);
     __syncthreads();
     if (warp == 0) {
-        int2* dst = cand + (size_t) blockIdx.x * kDsparkQMax;
+        int2* dst = cand + (size_t) blk_x * kDsparkQMax;
         ds_warp_merge_lists(&wl[0][0], kSampleWarps, kDsparkQMax, k, n_vocab, [&](int r, float v, int id) {
             if (lane == 0) dst[r] = make_int2(id, __float_as_int(v));
         });
     }
 }
 
-// Stage 2: one warp merges the block lists, applies top_p -> min_p -> temperature -> FP64 softmax,
-// exports normalized (q_ids_out, q_p_out), and draws *pick_out via Philox(seed, pos + 1 + step_i, kPhiloxDraft).
-__global__ void __launch_bounds__(32)
-k_dspark_sample_merge(const int2* __restrict__ cand, int n_blocks, int n_vocab, const DsparkDrawMeta* __restrict__ meta,
-                      int step_i, int32_t* __restrict__ pick_out, int32_t* __restrict__ q_ids_out,
-                      float* __restrict__ q_p_out) {
+__device__ __forceinline__ void dspark_sample_merge_dev(const int2* __restrict__ cand, int n_blocks, int n_vocab,
+                                                        const DsparkDrawMeta* __restrict__ meta, int step_i,
+                                                        int32_t* __restrict__ pick_out,
+                                                        int32_t* __restrict__ q_ids_out,
+                                                        float* __restrict__ q_p_out) {
     const DsparkDrawMeta m = *meta;
     const int k = ds_sample_k(m.top_k, n_vocab);
     const int lane = (int) threadIdx.x;
@@ -620,6 +859,42 @@ k_dspark_sample_merge(const int2* __restrict__ cand, int n_blocks, int n_vocab, 
     }
 }
 
+// Stage 1: top-k of each 4,096-logit block in exact selection order (larger logit, smaller id).
+__global__ void __launch_bounds__(kSampleWarps * 32)
+k_dspark_sample_part(const float* __restrict__ logits, int n_vocab, const DsparkDrawMeta* __restrict__ meta,
+                     int2* __restrict__ cand) {
+    dspark_sample_part_dev(logits, n_vocab, meta, cand, (int) blockIdx.x);
+}
+
+__global__ void __launch_bounds__(kSampleWarps * 32)
+k_dspark_sample_part_batch(const float* __restrict__ col_batch, int n_vocab,
+                           const DsparkDrawMeta* __restrict__ meta_batch, int2* __restrict__ cand_all) {
+    const int s = (int) blockIdx.y;
+    dspark_sample_part_dev(col_batch + (size_t) s * n_vocab, n_vocab, meta_batch + s,
+                           cand_all + (size_t) s * kSampleMaxBlocks * kDsparkQMax, (int) blockIdx.x);
+}
+
+// Stage 2: one warp merges the block lists, applies top_p -> min_p -> temperature -> FP64 softmax,
+// exports normalized (q_ids_out, q_p_out), and draws *pick_out via Philox(seed, pos + 1 + step_i, kPhiloxDraft).
+__global__ void __launch_bounds__(32)
+k_dspark_sample_merge(const int2* __restrict__ cand, int n_blocks, int n_vocab, const DsparkDrawMeta* __restrict__ meta,
+                      int step_i, int32_t* __restrict__ pick_out, int32_t* __restrict__ q_ids_out,
+                      float* __restrict__ q_p_out) {
+    dspark_sample_merge_dev(cand, n_blocks, n_vocab, meta, step_i, pick_out, q_ids_out, q_p_out);
+}
+
+__global__ void __launch_bounds__(32)
+k_dspark_sample_merge_batch(const int2* __restrict__ cand_all, int n_blocks, int n_vocab,
+                            const DsparkDrawMeta* __restrict__ meta_batch, int step_i, int32_t* __restrict__ dtok_batch,
+                            int tok_stride, int q_rows_per_slot, int32_t* __restrict__ q_ids_batch,
+                            float* __restrict__ q_p_batch) {
+    const int s = (int) blockIdx.x;
+    const size_t q_off = ((size_t) s * q_rows_per_slot + step_i) * kDsparkQMax;
+    dspark_sample_merge_dev(cand_all + (size_t) s * kSampleMaxBlocks * kDsparkQMax, n_blocks, n_vocab, meta_batch + s,
+                            step_i, dtok_batch + (size_t) s * tok_stride + step_i + 1, q_ids_batch + q_off,
+                            q_p_batch + q_off);
+}
+
 }  // namespace
 
 size_t dspark_sample_workspace_bytes() {
@@ -637,6 +912,20 @@ void dspark_sample_row(const float* logits, int n_vocab, const DsparkDrawMeta* m
     k_dspark_sample_merge<<<1, 32, 0, (cudaStream_t) stream>>>(cand, n_blocks, n_vocab, meta, step_i, pick_out,
                                                                q_ids_out, q_p_out);
     check("dspark_sample_row");
+}
+
+void dspark_sample_batch(const float* col_batch, int n_vocab, const DsparkDrawMeta* meta_batch, int step_i, int n_slots,
+                         int32_t* dtok_batch, int tok_stride, int q_rows_per_slot, int32_t* q_ids_batch,
+                         float* q_p_batch, void* workspace, void* stream) {
+    if (n_vocab <= 0 || n_slots <= 0) throw std::invalid_argument("dspark_sample_batch: shape");
+    const int n_blocks = (n_vocab + kSampleBlockSpan - 1) / kSampleBlockSpan;
+    if (n_blocks > kSampleMaxBlocks) throw std::invalid_argument("dspark_sample_batch: vocab exceeds 262144");
+    auto* cand = static_cast<int2*>(workspace);
+    k_dspark_sample_part_batch<<<dim3((unsigned) n_blocks, (unsigned) n_slots), kSampleWarps * 32, 0,
+                                 (cudaStream_t) stream>>>(col_batch, n_vocab, meta_batch, cand);
+    k_dspark_sample_merge_batch<<<(unsigned) n_slots, 32, 0, (cudaStream_t) stream>>>(
+        cand, n_blocks, n_vocab, meta_batch, step_i, dtok_batch, tok_stride, q_rows_per_slot, q_ids_batch, q_p_batch);
+    check("dspark_sample_batch");
 }
 
 }  // namespace basalt::models::deepseek41

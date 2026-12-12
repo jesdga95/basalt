@@ -34,7 +34,19 @@ void transpose_scales(const uint16_t* row_major, int64_t rows, int64_t cols, uin
 /// Quantizes rows of x (`ld` floats apart) to Q8 planes: per 32-value block, d = amax / 127 (fp32), q = round(x / d).
 void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
 
-enum class Epilogue { Store, Add };
+/// `quantize` for 16-bit rows (`bf16` false: FP16 bits, true: BF16 bits): each value widened to fp32 exactly, then the
+/// same rule, so the planes are `quantize`'s of the widened rows bit for bit.
+void quantize_h(const uint16_t* x, bool bf16, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
+
+/// Rows [row0, row0 + rows) of a Q8_0 matrix (ggml's 34-byte blocks, `cols` values a row, a multiple of 32) as planes the
+/// gemm reads: the codes [rows][cols] at `codes` and the fp16 block scales transposed and zero-padded,
+/// [cols / 32][scale_plane_ld(rows)], at `scales_t`. The same codes and scales, moved.
+void from_q8_0(const void* blocks, int64_t row0, int64_t rows, int64_t cols, int8_t* codes, uint16_t* scales_t,
+               void* stream);
+
+/// Store: FP32 rows; Add: added to FP32 rows; StoreBF16: the FP32 sums rounded once to BF16, `dst` then holding BF16
+/// rows (`ld_dst` in BF16 elements) behind the float pointer.
+enum class Epilogue { Store, Add, StoreBF16 };
 
 /// One weight matrix of a segmented product: int8 codes `w` [rows][w_cols] and coalesced fp16 scales `w_scales_t`
 /// [w_cols / 32][scale_plane_ld(rows)] built by `transpose_scales`.

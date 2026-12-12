@@ -1503,6 +1503,50 @@ std::string SchemaConverter::add_rule(const std::string& name, const std::string
     return impl_->add_rule(name, rule);
 }
 
+std::string SchemaConverter::add_extra_parameter_name(const std::string& name, const JsonValue* properties) {
+    const std::string_view first = "ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz";
+    const std::string_view rest = "-.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz";
+    constexpr const char* tail = "[a-zA-Z0-9_.-]*";
+    std::vector<std::string> reserved;
+    if (properties && properties->is(JsonValue::Type::Object)) {
+        for (const auto& member : properties->members) {
+            const std::string& key = member.first;
+            if (!key.empty() && first.find(key[0]) != first.npos && key.find_first_not_of(rest) == key.npos)
+                reserved.push_back(key);
+        }
+    }
+    if (reserved.empty()) return add_rule(name, std::string("[a-zA-Z_]") + tail);
+
+    const Trie trie(reserved);
+    const auto class_char = [](char ch) { return ch == '-' ? std::string("\\-") : std::string(1, ch); };
+    // At a trie node, a different character leaves the reserved names behind. A shared prefix is valid as a name
+    // unless that prefix itself is declared. The root needs at least one character.
+    std::vector<std::string> states(trie.nodes.size());
+    for (size_t i = states.size(); i-- > 0;) {
+        const auto& node = trie.nodes[i];
+        const std::string_view alphabet = i == 0 ? first : rest;
+        std::string other;
+        for (size_t begin = 0; begin < alphabet.size();) {
+            if (node.children.count(alphabet[begin])) { ++begin; continue; }
+            size_t end = begin + 1;
+            while (end < alphabet.size() && alphabet[end] == alphabet[end - 1] + 1 &&
+                   !node.children.count(alphabet[end])) ++end;
+            other += class_char(alphabet[begin]);
+            if (end - begin > 1) other += "-" + class_char(alphabet[end - 1]);
+            begin = end;
+        }
+        std::string rule;
+        if (!other.empty()) rule = "[" + other + "] " + tail;
+        for (const auto& [ch, next] : node.children) {
+            if (!rule.empty()) rule += " | ";
+            rule += gbnf_format_literal(std::string(1, static_cast<char>(ch))) + " " + states[next];
+        }
+        if (i != 0 && node.pattern < 0) rule += " | \"\"";
+        states[i] = add_rule(i == 0 ? name : name + "-" + std::to_string(i), rule);
+    }
+    return states.front();
+}
+
 std::string SchemaConverter::add_schema(const std::string& name, const SchemaNode& schema) {
     struct ScopeClear {
         Impl& impl;

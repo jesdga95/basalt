@@ -475,30 +475,41 @@ int type_of(std::string name) {
 // quantized by ggml.  This ggml reads but never writes the i-quants ("the i-quant formats are read, never written"), so
 // ggml_quantize_chunk leaves an iq destination untouched; random code bytes with a finite block scale decode to ordinary
 // weights there, and the reference below dequantizes the very same bytes.  Random bytes would not do for the K formats:
-// their second fp16 (dmin, or d at the block's end) lands on a NaN or infinity in a few percent of the blocks.
+// their second fp16 (dmin, or d at the block's end) lands on a NaN or infinity in a few percent of the blocks.  IQ1_M's
+// scale is packed in with its codes, so nothing is stamped over its block.
 std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed) {
     std::vector<uint8_t> blob(f.bytes);
     std::mt19937 rng(seed);
     std::uniform_int_distribution<int> byte(0, 255);
     std::normal_distribution<float> nd(0.f, 1.f);
     const int64_t H = f.n_embd, FF = f.n_ff;
-    auto fill = [&](uint8_t* dst, size_t bytes, int type, int64_t rows, int64_t cols, uint16_t scale_bits) {
+    // The layout check_blob reads: gate rows at the head and up rows at up_off, FF of them H wide at gu_row, then
+    // H down rows of n_ffk columns at d_row (an MXFP8 down's rows run past n_ff).  Each row is quantized into its
+    // own stride, so a format whose rows are wider than the columns it holds still fills them.
+    auto fill = [&](uint8_t* dst, size_t bytes, int type, int64_t rows, int64_t cols, size_t row_bytes,
+                    uint16_t scale_bits) {
+        if ((size_t) rows * row_bytes != bytes) {   // writing it out anyway would walk off the blob
+            std::fprintf(stderr, "synthetic_blob: %lld rows of %zu bytes make %zu, the region is %zu\n",
+                         (long long) rows, row_bytes, (size_t) rows * row_bytes, bytes);
+            std::exit(2);
+        }
         if (ggml_get_type_traits((ggml_type) type)->from_float_ref != nullptr) {
-            std::vector<float> w((size_t) (rows * cols));
+            std::vector<float> w((size_t) cols);
             for (int64_t r = 0; r < rows; ++r) {
                 const float scale = 0.02f * (0.5f + (float) (r % 7) / 7.0f);
-                for (int64_t c = 0; c < cols; ++c) w[(size_t) (r * cols + c)] = scale * nd(rng);
+                for (auto& v : w) v = scale * nd(rng);
+                ggml_quantize_chunk((ggml_type) type, w.data(), dst + (size_t) r * row_bytes, 0, 1, cols);
             }
-            ggml_quantize_chunk((ggml_type) type, w.data(), dst, 0, rows, cols);
             return;
         }
         for (size_t o = 0; o < bytes; ++o) dst[o] = (uint8_t) byte(rng);
+        if (type == GGML_TYPE_IQ1_M) return;   // its scale is packed in with its codes, not an fp16 at the head
         const size_t bs = ggml_type_size((ggml_type) type);
-        for (size_t o = 0; o + 2 <= bytes; o += bs) std::memcpy(dst + o, &scale_bits, 2);   // the block's fp16 scale
+        for (size_t o = 0; o + bs <= bytes; o += bs) std::memcpy(dst + o, &scale_bits, 2);   // the block's fp16 scale
     };
-    fill(blob.data(), f.up_off, f.gu_type, FF, H, (uint16_t) 0x2C00);
-    fill(blob.data() + f.up_off, f.down_off - f.up_off, f.gu_type, FF, H, (uint16_t) 0x2A00);
-    fill(blob.data() + f.down_off, f.bytes - f.down_off, f.d_type, H, FF, (uint16_t) 0x2800);
+    fill(blob.data(), f.up_off, f.gu_type, FF, H, f.gu_row, (uint16_t) 0x2C00);
+    fill(blob.data() + f.up_off, f.down_off - f.up_off, f.gu_type, FF, H, f.gu_row, (uint16_t) 0x2A00);
+    fill(blob.data() + f.down_off, f.bytes - f.down_off, f.d_type, H, f.n_ffk, f.d_row, (uint16_t) 0x2800);
     return blob;
 }
 

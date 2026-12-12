@@ -21,7 +21,7 @@ import checkpoint_inkling2 as I  # noqa: E402
 import model_sections as S  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
 from model_file import ModelFile  # noqa: E402
-from test_checkpoint import basalt_values, modelopt_values, write_safetensors  # noqa: E402
+from test_checkpoint import basalt_values, modelopt_values, needs_regex, write_safetensors  # noqa: E402
 
 H, NH, NKV, HD, DREL, FF, NE = 128, 2, 1, 32, 16, 128, 4
 LAYERS, LOCAL, CORE = 3, [0, 2], (1, 2)
@@ -198,6 +198,7 @@ class Fixture:
             self.tens[p + w + "_weight_scale"] = ("U8", (NE, rows, cols // 32), scales.tobytes())
 
 
+@needs_regex
 class ConvertTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -355,6 +356,7 @@ class ConvertTest(unittest.TestCase):
         self.assertEqual(t["mm.2.weight"].shape, [128, H])   # [in, out] in ggml's order: the text width out
 
 
+@needs_regex
 class TrunkBf16ConvertTest(unittest.TestCase):
     """--trunk bf16: the fused projections are stored BF16 (the trunk is lossless in the pack), everything else as
     before, and the pack says so in meta.checkpoint.bf16_projections."""
@@ -403,6 +405,7 @@ class TrunkBf16ConvertTest(unittest.TestCase):
         self.assertIn("BF16", self.meta["checkpoint"]["bf16_projections"])
 
 
+@needs_regex
 class DFlash2ConvertTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

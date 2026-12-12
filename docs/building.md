@@ -4,7 +4,7 @@ The build commands are in the [README](../README.md). Windows: [platforms](platf
 
 ## What is in the repository
 
-- `src/`, `include/`: the engine (`basalt`, `basalt-bench`, `basalt-probe`, `basalt-vision`).
+- `src/`, `include/`: the engine (`basalt`, `basalt-bench`, `basalt-vision`).
 - `serve/`: the Python server with the OpenAI and Anthropic API and the stats page.
 - `tools/`: the converter (`tools/convert/convert.py`), the `.basalt` reader (`model_file.py`), the quality suite (`quality_suite/`), the wikitext KLD gate (`ppl_gate.py`), the
   greedy-identity check and the tokenizer.
@@ -54,6 +54,8 @@ cmake -S . -B build -DBASALT_MODELS=inkling2                  # Inkling 2 Mini o
 cmake -S . -B build -DBASALT_MODELS=ernie55                   # ERNIE-5.5-Flash only
 cmake -S . -B build "-DBASALT_MODELS=qwen4exp;deepseek41"     # a list; quote the semicolon
 ```
+
+For single-configuration generators, Basalt defaults to `Release` when no build type is set. Pass `-DCMAKE_BUILD_TYPE=Debug` to build with debug settings.
 
 An unknown id, an empty value or no value stops the configure and names the valid ids. A pack of a model the build left out fails at load with
 `architecture is 'deepseek41', a Basalt model this build left out (built with BASALT_MODELS=qwen4exp); rebuild with cmake

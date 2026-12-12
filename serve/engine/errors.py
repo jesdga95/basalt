@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 # The ERR codes the engine gives a machine-readable form: `ERR <code> key=N ...: <message>`
-ERR_CODES = ("context_overflow", "context_no_room")
+ERR_CODES = ("context_overflow", "context_no_room", "context_kv_room")
 
 
 def split_err(text: str) -> tuple[str | None, dict[str, int], str]:

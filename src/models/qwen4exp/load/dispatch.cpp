@@ -13,7 +13,7 @@ int dispatch(Context& context) {
     auto& split_devs = *context.split_devs;
     auto& split_same = *context.split_same;
     auto& multi_gpu = *context.multi_gpu;
-    auto& pipe_want = *context.pipe_want;
+    auto& pipe_batch_want = *context.pipe_batch_want;
     auto& no_spec = *context.no_spec;
     auto& err = *context.err;
     auto& main_link_gbps = *context.main_link_gbps;
@@ -44,6 +44,8 @@ int dispatch(Context& context) {
     auto& mtp_on = *context.mtp_on;
     auto& dflash2 = *context.dflash2;
     auto& df_on = *context.df_on;
+    auto& dmtp = *context.dmtp;
+    auto& dm_on = *context.dm_on;
     auto& mtp_kv = *context.mtp_kv;
     auto& n_vocab = *context.n_vocab;
     auto& grammar_vocab = *context.grammar_vocab;
@@ -86,8 +88,8 @@ int dispatch(Context& context) {
         // the arena holds every expert in RAM (opening it fails when it cannot), so nothing it serves is file-backed
         const bool arena_ok = srcp == &arena_src && arena_src.mapped();
         for (int64_t l = 0; l < g.n_layers; ++l) {
-            const uint64_t blob = basalt::kernels::cpu::expert_layout().blob_bytes(l);
             for (int64_t e = 0; e < g.n_expert; ++e) {
+                const uint64_t blob = basalt::kernels::cpu::expert_layout().blob_size(l, e);
                 const size_t i = (size_t) (l * g.n_expert + e);
                 bool on_gpu = (i < host_res.size() && host_res[i] >= 0);
                 for (const auto& st : stages) on_gpu = on_gpu || st->cache.slot_of(l, e) >= 0;
@@ -146,6 +148,8 @@ int dispatch(Context& context) {
     }
     if (!o.serve && !g.dense()) report_expert_tiers();
     if (o.serve) {
+        // read before the declaration below: inside its initializer `context` names the serve context itself
+        const uint64_t window_arena_planned = context.window_arena_planned;
         basalt::models::qwen4exp::serve::Context context{
             .o = o,
             .ppl_base = ppl_base,
@@ -155,7 +159,7 @@ int dispatch(Context& context) {
             .split_devs = split_devs,
             .split_same = split_same,
             .multi_gpu = multi_gpu,
-            .pipe_want = pipe_want,
+            .pipe_batch_want = pipe_batch_want,
             .no_spec = no_spec,
             .err = err,
             .main_link_gbps = main_link_gbps,
@@ -186,6 +190,9 @@ int dispatch(Context& context) {
             .mtp_on = mtp_on,
             .dflash2 = dflash2,
             .df_on = df_on,
+            .window_arena_planned = window_arena_planned,
+            .dmtp = dmtp,
+            .dm_on = dm_on,
             .mtp_kv = mtp_kv,
             .n_vocab = n_vocab,
             .grammar_vocab = grammar_vocab,

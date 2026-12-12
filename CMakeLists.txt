@@ -10,7 +10,13 @@ endif()
 if(WIN32 AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
   set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
 endif()
-project(basalt VERSION 0.7.1 LANGUAGES C CXX CUDA)
+# Set the default after reading the toolchain and before enabling the languages.
+list(APPEND CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
+project(basalt VERSION 0.7.3 LANGUAGES C CXX CUDA)
+list(REMOVE_ITEM CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
+if("${CMAKE_PROJECT_TOP_LEVEL_INCLUDES}" STREQUAL "")
+  unset(CMAKE_PROJECT_TOP_LEVEL_INCLUDES)
+endif()
 include(cmake/target_arch.cmake)
 # The version reaches the sources that print it as a header (on the include path of the targets that hold them), not
 # as a definition on every compile command: a new version recompiles those sources alone.
@@ -20,9 +26,6 @@ file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/generated/basalt_version.h
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
-  set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
-endif()
 
 option(BUILD_TESTING "Build the tests and parity programs" OFF)
 option(BASALT_BUILD_BENCH "Build microbenchmark executables when BUILD_TESTING is ON" OFF)
@@ -31,6 +34,7 @@ option(WERROR "Treat compiler warnings as errors" OFF)
 # Optional peer architectures: building the peer-tier kernels for sm_89 (Ada) in addition to sm_120
 # allows a non-Blackwell card to serve as the expert tier, but adds build time.
 option(PEER_ADA "Compile peer kernels for sm_89 (Ada) in addition to sm_120" OFF)
+option(PEER_AMPERE "Compile peer kernels for sm_86 and sm_80 (Ampere) in addition to sm_120" OFF)
 option(BASALT_NVTX "NVTX ranges and marks in domain basalt (header-only, no cost without a tool attached)" ON)
 # The define and the include stay global on purpose: trace.hpp's inline Scope/mark must compile the same in every
 # translation unit. A CUDA toolkit installed without its nvtx3 headers builds with NVTX off.
@@ -70,8 +74,8 @@ endfunction()
 # explicitly for the host-side programs that call the runtime themselves
 find_package(CUDAToolkit REQUIRED)
 # Main kernels (NVFP4 tensor cores, TMA, Blackwell instructions) compile for sm_120 only.
-# When PEER_ADA is enabled, peer kernels (Q8_1/Q2_0 expert rows, standard CUDA) additionally compile
-# for sm_89 (Ada) so a non-Blackwell card can serve as the expert tier.
+# When PEER_ADA or PEER_AMPERE is enabled, peer kernels (Q8_1/Q2_0 expert rows, standard CUDA) additionally
+# compile for sm_89 (Ada) or sm_86 / sm_80 (Ampere) so a non-Blackwell card can serve as the expert tier.
 # cmake/target_arch.cmake has checked CMAKE_CUDA_ARCHITECTURES: one capability, 12.0 or 12.1 (BASALT_CUDA_CC).
 if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.0)
   message(FATAL_ERROR "CUDA ${CMAKE_CUDA_COMPILER_VERSION}: basalt needs CUDA 13.0 or newer")
@@ -181,7 +185,6 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/load/peers.cpp
   src/models/qwen4exp/load/split.cpp
   src/models/qwen4exp/load/dense_i8.cpp
-  src/models/qwen4exp/serve/probe_peer.cpp
   src/models/qwen4exp/load/helpers.cpp
   src/models/qwen4exp/load/model.cpp
   src/models/qwen4exp/load/layer_plan.cpp
@@ -199,19 +202,19 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/load/prefill.cpp
   src/models/qwen4exp/load/decode.cpp
   src/models/qwen4exp/serve/batch.cpp
-  src/models/qwen4exp/serve/qfn_commands.cpp
+  src/models/qwen4exp/serve/commands.cpp
   src/models/qwen4exp/serve/kv.cpp
   src/models/qwen4exp/serve/loans.cpp
   src/models/qwen4exp/serve/loan_moves.cpp
   src/models/qwen4exp/serve/memory.cpp
   src/models/qwen4exp/serve/prompt.cpp
   src/models/qwen4exp/serve/prompt_split.cpp
-  src/models/qwen4exp/serve/qfn_session.cpp
-  src/models/qwen4exp/serve/qfn_slots.cpp
-  src/models/qwen4exp/serve/qfn_read.cpp
-  src/models/qwen4exp/serve/qfn_serve.cpp
-  src/models/qwen4exp/serve/qfn_solo.cpp
-  src/models/qwen4exp/serve/qfn_vision.cpp
+  src/models/qwen4exp/serve/session.cpp
+  src/models/qwen4exp/serve/slots.cpp
+  src/models/qwen4exp/serve/prompt_read.cpp
+  src/models/qwen4exp/serve/serve.cpp
+  src/models/qwen4exp/serve/solo.cpp
+  src/models/qwen4exp/serve/vision.cpp
   src/models/qwen4exp/serve/tier_profile.cpp
   src/models/qwen4exp/serve/tiers.cpp
   src/models/qwen4exp/serve/verify.cpp
@@ -220,25 +223,90 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/cli/options.cpp
   src/models/qwen4exp/cli/control_vectors.cpp
   src/models/qwen4exp/cli/report.cpp
-  src/models/qwen4exp/load/qfn_run.cpp)
+  src/models/qwen4exp/load/engine_run.cpp)
 target_include_directories(model_qwen4exp PRIVATE ${_gpu_include_directories} ${CMAKE_BINARY_DIR}/generated)
 target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_qwen4exp PUBLIC model tokenizer serve_shared model_qwen4exp_engine engine_session grammar model_qwen4exp_prefill spec ${_gpu_runtime_target})
+find_program(_qwen4exp_cuobjdump NAMES cuobjdump
+  HINTS "${CUDAToolkit_BIN_DIR}" NO_DEFAULT_PATH NO_CACHE)
+if(_qwen4exp_cuobjdump)
+  # qwen4exp and the shared CUDA archives it links into basalt. The linked-binary test checks coverage.
+  set(_qwen4exp_kernel_archives
+    core kernels kernels_tile window_gemm fp8_tma mmq
+    prefill_i8 prefill_q8 prefill_fp4 prefill_mxfp8 vision_cuda
+    model_qwen4exp_kernels model_qwen4exp_hc_fp8_mix model_qwen4exp_prefill model_qwen4exp_moe_fused)
+  set(_qwen4exp_stack_inputs)
+  foreach(_archive IN LISTS _qwen4exp_kernel_archives)
+    list(APPEND _qwen4exp_stack_inputs "$<TARGET_FILE:${_archive}>")
+  endforeach()
+  set(_qwen4exp_stack_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/qwen4exp/$<CONFIG>")
+  set(_qwen4exp_stack_header "${_qwen4exp_stack_dir}/qwen4exp_kernel_stack.hpp")
+  set(_qwen4exp_stack_script "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_kernel_stack.cmake")
+  add_custom_command(OUTPUT "${_qwen4exp_stack_header}"
+    COMMAND "${CMAKE_COMMAND}" "-DCUOBJDUMP=${_qwen4exp_cuobjdump}"
+      "-DINPUTS=${_qwen4exp_stack_inputs}" "-DOUTPUT=${_qwen4exp_stack_header}" -P "${_qwen4exp_stack_script}"
+    DEPENDS ${_qwen4exp_kernel_archives} "${_qwen4exp_stack_script}" "${_qwen4exp_cuobjdump}"
+    COMMENT "Measuring qwen4exp kernel stack sizes"
+    VERBATIM)
+  target_sources(model_qwen4exp PRIVATE "${_qwen4exp_stack_header}")
+  target_include_directories(model_qwen4exp PRIVATE "${_qwen4exp_stack_dir}")
+  target_compile_definitions(model_qwen4exp PRIVATE BASALT_QWEN4EXP_HAS_KERNEL_STACK)
+endif()
 if(BUILD_TESTING)
+  # a peer's deal: the experts the main card lacks, then copies of its coldest in the room left (CPU only)
+  add_executable(qwen4exp_peer_deal_test tests/models/qwen4exp/load/peer_deal_test.cpp src/model/multi_gpu.cpp
+                 src/model/peer_hooks.cpp src/model/split_hooks.cpp)
+  target_include_directories(qwen4exp_peer_deal_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_peer_deal_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_peer_deal_test COMMAND qwen4exp_peer_deal_test)
+  add_executable(qwen4exp_tier_rank_test tests/models/qwen4exp/serve/tier_rank_test.cpp)
+  target_include_directories(qwen4exp_tier_rank_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_tier_rank_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_tier_rank_test COMMAND qwen4exp_tier_rank_test)
+  add_executable(qwen4exp_verify_table_puts_test tests/models/qwen4exp/verify_table_puts_test.cpp)
+  target_include_directories(qwen4exp_verify_table_puts_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_verify_table_puts_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_verify_table_puts_test COMMAND qwen4exp_verify_table_puts_test)
   add_executable(qwen4exp_slot_read_test tests/models/qwen4exp/serve/slot_read_test.cpp)
   target_include_directories(qwen4exp_slot_read_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_slot_read_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_slot_read_test COMMAND qwen4exp_slot_read_test)
+  # the reading_ claim protocol: a read's claim gates the serving round's reclaim of the kept buffers (host only)
+  add_executable(qwen4exp_reading_claims_test tests/models/qwen4exp/serve/reading_claims_test.cpp)
+  target_include_directories(qwen4exp_reading_claims_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_reading_claims_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_reading_claims_test COMMAND qwen4exp_reading_claims_test)
+  # the drafter's last-layer tap is the model's end, not a prompt split's stage end (#2082; host only)
+  add_executable(qwen4exp_prefill_tap_slot_test tests/models/qwen4exp/prefill/prefill_tap_slot_test.cpp)
+  target_include_directories(qwen4exp_prefill_tap_slot_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_prefill_tap_slot_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_prefill_tap_slot_test COMMAND qwen4exp_prefill_tap_slot_test)
+  # the elastic KV line's text: the one-card line, then a part per later card (host only)
+  add_executable(qwen4exp_kv_line_test tests/models/qwen4exp/serve/kv_line_test.cpp)
+  target_include_directories(qwen4exp_kv_line_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_kv_line_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_kv_line_test COMMAND qwen4exp_kv_line_test)
   # which --kv formats run with batch slots, and the refusal for the rest (host only)
   add_executable(qwen4exp_kv_batch_test tests/models/qwen4exp/cli/kv_batch_test.cpp)
   target_include_directories(qwen4exp_kv_batch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_kv_batch_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_kv_batch_test COMMAND qwen4exp_kv_batch_test)
+  # auto-sized batch window row bounds (full-resident vs partial-resident cards, host only)
+  add_executable(qwen4exp_window_rows_test tests/models/qwen4exp/load/window_rows_test.cpp)
+  target_include_directories(qwen4exp_window_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_window_rows_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_window_rows_test COMMAND qwen4exp_window_rows_test)
+  # layer-split post-cache VRAM budget, slot clamping, min borrowable cache and prompt OOM advice (host only)
+  add_executable(qwen4exp_split_budget_test tests/models/qwen4exp/load/split_budget_test.cpp)
+  target_include_directories(qwen4exp_split_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_split_budget_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_split_budget_test COMMAND qwen4exp_split_budget_test)
   # the geometry a pack's metadata states: the two shapes, the refusals and the knobs (host only)
   add_executable(qwen4exp_meta_test tests/models/qwen4exp/meta_test.cpp)
   target_include_directories(qwen4exp_meta_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_meta_test PRIVATE artifact warnings)
   basalt_cpu_test(NAME qwen4exp_meta_test COMMAND qwen4exp_meta_test)
+
   # which card holds each int8 projection (meta.dense_i8) and where in its block (host only)
   add_executable(qwen4exp_dense_i8_test tests/models/qwen4exp/dense_i8_test.cpp)
   target_include_directories(qwen4exp_dense_i8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -249,11 +317,36 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_dflash2_checks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_dflash2_checks_test PRIVATE model_file artifact warnings)
   basalt_cpu_test(NAME qwen4exp_dflash2_checks_test COMMAND qwen4exp_dflash2_checks_test)
+  # the host bytes a server locks after the expert cache is sized: the experts' RAM copy and the checkpoint pool (host only)
+  add_executable(qwen4exp_pin_plan_test tests/models/qwen4exp/pin_plan_test.cpp)
+  target_include_directories(qwen4exp_pin_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_pin_plan_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_pin_plan_test COMMAND qwen4exp_pin_plan_test)
   # what the draft layer's load() allocates from VRAM: the dense section plus the routed experts' blobs (host only)
   add_executable(mtp_plan_bytes_test tests/models/qwen4exp/mtp_plan_bytes_test.cpp)
   target_include_directories(mtp_plan_bytes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(mtp_plan_bytes_test PRIVATE model_qwen4exp warnings)
   basalt_cpu_test(NAME mtp_plan_bytes_test COMMAND mtp_plan_bytes_test)
+  # the draft pages a slot copy takes from a sequence that ran on past its end (host only)
+  add_executable(mtp_store_span_test tests/models/qwen4exp/mtp_store_span_test.cpp)
+  target_include_directories(mtp_store_span_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(mtp_store_span_test PRIVATE model_qwen4exp warnings)
+  basalt_cpu_test(NAME mtp_store_span_test COMMAND mtp_store_span_test)
+  # the dmtp section's kernels: the tap layouts, the positions and the selector's mix (a GPU check)
+  add_executable(qwen4exp_dmtp_ops_test tests/models/qwen4exp/dmtp_ops_test.cpp src/models/qwen4exp/kernels/dmtp_ops.cu)
+  target_include_directories(qwen4exp_dmtp_ops_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_dmtp_ops_test PRIVATE CUDA::cudart ${_gpu_runtime_target})
+  basalt_gpu_test(NAME qwen4exp_dmtp_ops_test COMMAND qwen4exp_dmtp_ops_test)
+  add_executable(qwen4exp_dmtp_forward_test tests/models/qwen4exp/dmtp_forward_test.cpp src/models/qwen4exp/decode/dmtp.cpp
+    src/models/qwen4exp/decode/native_head.cpp)
+  target_include_directories(qwen4exp_dmtp_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_dmtp_forward_test PRIVATE model_qwen4exp_kernels window_gemm core model CUDA::cudart ${_gpu_runtime_target})
+# per-phase sampling (thinking temperature until the closing token), host only
+  add_executable(qwen4exp_phase_sampler_test tests/models/qwen4exp/phase_sampler_test.cpp)
+  target_include_directories(qwen4exp_phase_sampler_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_phase_sampler_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_phase_sampler_test COMMAND qwen4exp_phase_sampler_test)
+
 endif()
 endif()
 
@@ -261,12 +354,12 @@ if(BASALT_MODEL_HY4FLASH)
 add_library(hy4flash_kernels STATIC src/models/hy4flash/kernels/mla.cu src/models/hy4flash/kernels/ops.cu
   src/models/hy4flash/kernels/indexer.cu)
 target_include_directories(hy4flash_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(hy4flash_kernels PUBLIC ${_gpu_runtime_target})
+target_link_libraries(hy4flash_kernels PUBLIC prefill_q8 ${_gpu_runtime_target})
 add_library(model_hy4flash STATIC src/models/hy4flash/adapter.cpp src/models/hy4flash/pretok_hy4.cpp src/models/hy4flash/pack.cpp
   src/models/hy4flash/model.cpp src/models/hy4flash/session.cpp
   src/models/hy4flash/vision.cpp src/models/hy4flash/vision_encoder.cpp)
 target_include_directories(model_hy4flash PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(model_hy4flash PUBLIC model tokenizer hy4flash_kernels expert_tier tiers mmq peer_share kernels core vision_cuda ${_gpu_runtime_target})
+target_link_libraries(model_hy4flash PUBLIC model tokenizer hy4flash_kernels expert_tier tiers window_gemm mmq prefill_fp4 prefill_q8 peer_share kernels core vision_cuda ${_gpu_runtime_target})
 # the DFly2 drafter (src/models/hy4flash/dfly*)
 add_library(hy4flash_dfly_kernels STATIC src/models/hy4flash/dfly_kernels.cu)
 target_include_directories(hy4flash_dfly_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -289,7 +382,7 @@ endif()
 if(BUILD_TESTING)
   add_executable(hy4flash_kernels_parity src/models/hy4flash/kernels/kernels_parity.cpp)
   target_include_directories(hy4flash_kernels_parity PRIVATE ${_gpu_include_directories})
-  target_link_libraries(hy4flash_kernels_parity PRIVATE hy4flash_kernels mmq kernels ggml_quants ${_gpu_runtime_target})
+  target_link_libraries(hy4flash_kernels_parity PRIVATE hy4flash_kernels window_gemm mmq prefill_fp4 prefill_q8 kernels ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME hy4flash_kernels_parity COMMAND hy4flash_kernels_parity)
   add_executable(hy4flash_context_policy_test src/models/hy4flash/context_policy_test.cpp)
   target_include_directories(hy4flash_context_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -700,6 +793,12 @@ if(BUILD_TESTING)
   target_link_libraries(adapter_registry_test PRIVATE model)
   basalt_embed_manifest(adapter_registry_test)
   basalt_cpu_test(NAME adapter_registry_test COMMAND adapter_registry_test)
+  # the batch check on a fake session: sound, a late commit, and a late commit only the control pass sees (CPU)
+  add_executable(batch_check_test tests/model/batch_check_test.cpp)
+  target_include_directories(batch_check_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(batch_check_test PRIVATE model)
+  basalt_embed_manifest(batch_check_test)
+  basalt_cpu_test(NAME batch_check_test COMMAND batch_check_test)
   # several sessions' windows as one window of segments, and the composition graphs' eviction (header-only, CPU)
   add_executable(batch_window_test tests/model/batch_window_test.cpp)
   target_include_directories(batch_window_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
@@ -713,9 +812,9 @@ if(BUILD_TESTING)
   set_tests_properties(batch_graph_memory_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   # the real adapters, through the program's registration (needs the CUDA runtime, not a GPU's work)
   add_executable(adapter_builtin_test tests/model/adapter_builtin_test.cpp)
-  target_link_libraries(adapter_builtin_test PRIVATE models grammar)
+  target_link_libraries(adapter_builtin_test PRIVATE models grammar tiers platform)
   basalt_embed_manifest(adapter_builtin_test)
-  basalt_gpu_test(NAME adapter_builtin_test COMMAND adapter_builtin_test)
+  basalt_gpu_test(NAME adapter_builtin_test COMMAND adapter_builtin_test ${CMAKE_CURRENT_SOURCE_DIR}/data/profiles)
   if(BASALT_MODEL_DEEPSEEK41)
   # the RAM tier's file reads land every blob byte for byte (no GPU)
   # the DeepSeek context: the refusals, the warning and the cache sizes (no GPU)
@@ -803,8 +902,8 @@ endif()
 # Defined in cmake/platform.cmake, included above with `warnings`.
 
 # ---- core (GPU runtime) ---------------------------------------------
-add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/ram_load.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
-                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp)
+add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/ram_load.cpp src/core/ram_table.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
+                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/host_range_lock.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp)
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
 # cudaEventQuery: the .cu sources get cudart through the CUDA language rules, a .cpp does not, and the
@@ -813,6 +912,7 @@ target_link_libraries(core PUBLIC model_file artifact platform warnings ${_gpu_r
 
 add_executable(basalt-device src/models/qwen4exp/plan/device_main.cpp)
 target_link_libraries(basalt-device PRIVATE core)
+basalt_ship_to_bin(basalt-device)   # basalt-bench measures host-to-device speed through it; an unpacked release needs it beside the bench
 
 if(BASALT_MODEL_QWEN4EXP)
 add_executable(basalt-load src/models/qwen4exp/plan/load_main.cpp)
@@ -821,10 +921,20 @@ basalt_embed_manifest(basalt-load)
 endif()
 
 # Peer-tier compilation: the expert-window decode kernels, the peer prefill mmq/iota kernels and the
-# small utility kernels that run on the peer card additionally compile for sm_89 (Ada), so a non-Blackwell
-# card can serve as the expert tier. Must be set BEFORE the targets that compile these files are defined.
+# small utility kernels that run on the peer card additionally compile for sm_89 (Ada) or sm_86/sm_80 (Ampere),
+# so a non-Blackwell card can serve as the expert tier. Both options may be on at once. Must be set
+# BEFORE the targets that compile these files are defined.
+set(BASALT_PEER_ARCH_FLAGS "")
 if(PEER_ADA)
   add_compile_definitions(BASALT_PEER_ADA=1)
+  list(APPEND BASALT_PEER_ARCH_FLAGS "--generate-code=arch=compute_89,code=sm_89")
+endif()
+if(PEER_AMPERE)
+  add_compile_definitions(BASALT_PEER_AMPERE=1)
+  list(APPEND BASALT_PEER_ARCH_FLAGS "--generate-code=arch=compute_86,code=sm_86")
+  list(APPEND BASALT_PEER_ARCH_FLAGS "--generate-code=arch=compute_80,code=sm_80")
+endif()
+if(BASALT_PEER_ARCH_FLAGS)
   set_source_files_properties(
     src/models/qwen4exp/kernels/dec_moe.cu
     src/models/qwen4exp/kernels/dec_moe_peer_q0_m0.cu
@@ -864,7 +974,7 @@ if(PEER_ADA)
     src/kernels/cuda/elementwise.cu
     src/models/deepseek41/prefill_ffn.cu   # swiglu_split_clamped: the activation of DeepSeek's peer prompt share
     src/models/hy4flash/kernels/ops.cu     # swiglu_split_clamped: the activation of Hy4-flash's peer prompt share
-    PROPERTIES COMPILE_OPTIONS "--generate-code=arch=compute_89,code=sm_89")
+    PROPERTIES COMPILE_OPTIONS "${BASALT_PEER_ARCH_FLAGS}")
 endif()
 
 # ---- kernels ----
@@ -878,6 +988,9 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/elementwise.cu
                         src/kernels/cuda/bf16_gemv.cu
                         src/kernels/cuda/native_mmvq.cu
+                        src/kernels/cuda/native_mmvq_wide_q80.cu
+                        src/kernels/cuda/native_mmvq_wide_kquant.cu
+                        src/kernels/cuda/q6k_vhead.cu
                         src/kernels/cuda/q80_screen.cu
                         src/kernels/cuda/native_bf16.cu
                         src/kernels/cuda/dequant_bf16.cu
@@ -923,7 +1036,11 @@ if(BUILD_TESTING)
 endif()
 endif()
 # Match the pinned llama.cpp CUDA arithmetic contract for this adapter only.
-set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_bf16.cu
+set_source_files_properties(src/kernels/cuda/native_mmvq.cu
+    src/kernels/cuda/native_mmvq_wide_q80.cu
+    src/kernels/cuda/native_mmvq_wide_kquant.cu
+    src/kernels/cuda/native_bf16.cu
+    src/kernels/cuda/q6k_vhead.cu
     src/kernels/cuda/q80_screen.cu
     src/models/qwen4exp/kernels/native_gr_norm.cu
     src/models/qwen4exp/kernels/native_moe.cu
@@ -941,11 +1058,19 @@ set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/nat
     src/models/qwen4exp/kernels/q80_proxy.cu
     src/models/qwen4exp/kernels/q80_vhead.cu
     PROPERTIES COMPILE_OPTIONS "--use_fast_math")
-if(PEER_ADA)
-  # the two-stage head's share of the vocabulary (q80p_vhead) runs on the peer, behind its window; appended, since the
-  # line above sets this file's options
-  set_property(SOURCE src/models/qwen4exp/kernels/q80_vhead.cu APPEND PROPERTY COMPILE_OPTIONS
-               "--generate-code=arch=compute_89,code=sm_89")
+
+# The peer serves its share of the LM head: with two cards the head is split by vocabulary
+# (src/models/qwen4exp/decode/verify/head_split.cpp) whenever the peer bandwidth earns a share - in the
+# expert-tier mechanism too, not only a layer split - so these kernels need the peer architecture as
+# well.  APPEND, and after the block above: COMPILE_OPTIONS is a single property, and a second
+# set_source_files_properties on the same source replaces whatever the first one set.
+if(BASALT_PEER_ARCH_FLAGS)
+  set_property(SOURCE
+      src/models/qwen4exp/kernels/q5k_head.cu
+      src/models/qwen4exp/kernels/q80_vhead.cu
+      src/models/qwen4exp/kernels/cvec.cu
+      src/kernels/cuda/native_mmvq.cu
+      APPEND PROPERTY COMPILE_OPTIONS ${BASALT_PEER_ARCH_FLAGS})
 endif()
 
 # ---- engine -----------------------------------------------------
@@ -1007,12 +1132,12 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME expert_layout_test COMMAND expert_layout_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/native_experts)
   set_tests_properties(expert_layout_test PROPERTIES TIMEOUT 60)
   endif()
-  # header-only core sizing/retention tests (CPU, no GPU, no file)
+  # core sizing/retention tests (CPU, no GPU, no file)
   add_executable(core_header_tests
     tests/core/core_header_suite_main.cpp
     tests/core/conversation_cache_test.cpp
     tests/core/resident_pack_room_test.cpp)
-  target_include_directories(core_header_tests PRIVATE include)
+  target_link_libraries(core_header_tests PRIVATE platform)
   basalt_cpu_test(NAME core_header_tests COMMAND core_header_tests)
   # conversation_memory.cpp asks the platform layer for the free RAM, so the probe comes along; it needs the system
   # allocator and the OS memory query, and nothing from the GPU runtime.
@@ -1086,6 +1211,16 @@ if(BUILD_TESTING)
   target_link_libraries(expert_cache_segmented_test PRIVATE model_qwen4exp_engine)
   basalt_gpu_test(NAME expert_cache_segmented_test COMMAND expert_cache_segmented_test)
   set_tests_properties(expert_cache_segmented_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+  # the window dispatch's exit hygiene: job_of reset on every return, and a plan branch without a residency table
+  add_executable(expert_dispatch_test tests/core/expert_dispatch_test.cpp)
+  target_link_libraries(expert_dispatch_test PRIVATE model_qwen4exp_engine)
+  basalt_cpu_test(NAME expert_dispatch_test COMMAND expert_dispatch_test)
+  set_tests_properties(expert_dispatch_test PROPERTIES TIMEOUT 60)
+  # seg_start_below: the boundary kv_fit's retry shrinks to, pinned against shrink and slots_after_shrink
+  add_executable(expert_cache_seg_start_test tests/core/expert_cache_seg_start_test.cpp)
+  target_link_libraries(expert_cache_seg_start_test PRIVATE model_qwen4exp_engine)
+  basalt_gpu_test(NAME expert_cache_seg_start_test COMMAND expert_cache_seg_start_test)
+  set_tests_properties(expert_cache_seg_start_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   add_executable(file_expert_homes_test tests/core/file_expert_homes_test.cpp)
   target_link_libraries(file_expert_homes_test PRIVATE model_qwen4exp_engine)
   basalt_embed_manifest(file_expert_homes_test)
@@ -1109,7 +1244,6 @@ endif()
 
 add_library(serve_shared STATIC src/program/serve/commands.cpp
             src/program/serve/batch_round.cpp
-            src/program/probe_rates.cpp
             src/program/serve/protocol.cpp
             src/program/serve/runtime.cpp
             src/program/serve/request.cpp
@@ -1137,11 +1271,22 @@ basalt_ship_to_bin(basalt)
 # so it cannot start there; the Linux run covers the flag for every platform
 if(BUILD_TESTING AND NOT WIN32)
   string(REPLACE "." "\\." _version_regex "${PROJECT_VERSION}")
+  add_executable(flag_rules_test src/program/cli/flag_rules_test.cpp)
+  target_include_directories(flag_rules_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  basalt_cpu_test(NAME flag_rules_test COMMAND flag_rules_test)
+  add_executable(vram_reserve_test tests/models/vram_reserve_test.cpp)
+  target_include_directories(vram_reserve_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  basalt_cpu_test(NAME vram_reserve_test COMMAND vram_reserve_test ${CMAKE_CURRENT_SOURCE_DIR}/docs/configuration/index.md)
   basalt_cpu_test(NAME version_flag_test COMMAND basalt --version)
   set_tests_properties(version_flag_test PROPERTIES PASS_REGULAR_EXPRESSION "^v${_version_regex}\r?\n$")
   # the server asks the binary for its flags; the list is one flag a line, with its own name among them
   basalt_cpu_test(NAME list_flags_test COMMAND basalt --list-flags)
   set_tests_properties(list_flags_test PROPERTIES PASS_REGULAR_EXPRESSION "(^|\n)--list-flags\r?\n")
+  if(BASALT_MODELS STREQUAL "qwen4exp" AND _qwen4exp_cuobjdump)
+    basalt_cpu_test(NAME qwen4exp_kernel_stack COMMAND ${CMAKE_COMMAND}
+      "-DCUOBJDUMP=${_qwen4exp_cuobjdump}" "-DBINARY=$<TARGET_FILE:basalt>"
+      "-DHEADER=${_qwen4exp_stack_header}" -P "${_qwen4exp_stack_script}")
+  endif()
 endif()
 target_include_directories(basalt PRIVATE ${_gpu_include_directories} ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(basalt PRIVATE models serve_shared engine_session ${_gpu_runtime_target})
@@ -1158,8 +1303,8 @@ add_custom_target(git_stamp
   COMMENT "Refreshing the commit stamp")
 execute_process(COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -DOUT=${_git_stamp}
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/git_stamp.cmake)
-# the engine driven as a child process and the report logic, shared by basalt-bench and basalt-probe
-add_library(engine_session STATIC src/program/engine_session.cpp src/program/load_summary.cpp src/program/probe_report.cpp src/program/probe_derive.cpp src/program/auto_plan.cpp src/program/community_row.cpp src/program/model_registry.cpp src/program/host_rates.cpp
+# the engine driven as a child process and the report logic, used by basalt-bench
+add_library(engine_session STATIC src/program/engine_session.cpp src/program/load_summary.cpp src/program/auto_plan.cpp src/program/community_row.cpp src/program/model_registry.cpp src/program/host_rates.cpp
             src/program/gpu_select.cpp src/program/image_loan.cpp)
 target_include_directories(engine_session PUBLIC include)
 find_package(Threads REQUIRED)
@@ -1170,7 +1315,7 @@ target_include_directories(trace_recorder PUBLIC include)
 target_link_libraries(trace_recorder PRIVATE warnings platform Threads::Threads)
 # the GBNF grammar engine and the JSON-schema and tool-call grammar builders (CPU only, no engine dependency)
 add_library(grammar STATIC src/program/grammar/grammar.cpp src/program/grammar/schema.cpp src/program/grammar/json_schema.cpp
-            src/program/grammar/schema_convert.cpp src/program/grammar/guard.cpp)
+            src/program/grammar/schema_convert.cpp src/program/grammar/guard.cpp src/program/script_guard.cpp)
 target_include_directories(grammar PUBLIC include)
 target_link_libraries(grammar PRIVATE warnings)
 
@@ -1201,8 +1346,8 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME tokenizer_test COMMAND tokenizer_test)
   set_tests_properties(tokenizer_test PROPERTIES TIMEOUT 60)
 endif()
-# basalt-bench and basalt-probe start the engine, so each waits for it (add_dependencies below). Their sources are
-# object libraries, which do not wait: on a clean build they compile beside the engine's, not after its link.
+# basalt-bench starts the engine, so it waits for it (add_dependencies below). Its sources are
+# an object library, which does not wait: on a clean build they compile beside the engine's, not after its link.
 add_library(basalt_bench_objects OBJECT src/program/bench_main.cpp src/program/quality_suite.cpp)
 add_executable(basalt-bench)
 target_link_libraries(basalt-bench PRIVATE basalt_bench_objects)
@@ -1274,18 +1419,6 @@ target_compile_definitions(basalt_bench_objects PRIVATE
   BASALT_BENCH_BUILD_TYPE="$<CONFIG>"
   BASALT_BENCH_CUDA="${CMAKE_CUDA_COMPILER_VERSION}")
 
-# basalt-probe: starts the engine, measures its rates and cold decode speed, prints a report
-add_library(basalt_probe_objects OBJECT src/program/probe_main.cpp)
-add_executable(basalt-probe)
-target_link_libraries(basalt-probe PRIVATE basalt_probe_objects)
-basalt_ship_to_bin(basalt-probe)
-add_dependencies(basalt-probe basalt)
-target_link_libraries(basalt_probe_objects PUBLIC engine_session platform warnings ${CMAKE_DL_LIBS})
-basalt_embed_manifest(basalt-probe)
-target_compile_definitions(basalt_probe_objects PRIVATE
-  BASALT_BENCH_ENGINE="$<TARGET_FILE:basalt>"
-  BASALT_BENCH_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/data/bench")
-
 if(BUILD_TESTING)
 find_package(Python3 3.12 COMPONENTS Interpreter QUIET)
 
@@ -1297,6 +1430,16 @@ if(BASALT_STDIN_STOP_MODEL AND Python3_Interpreter_FOUND)
                           $<TARGET_FILE:basalt> ${BASALT_STDIN_STOP_MODEL} ${CMAKE_CURRENT_SOURCE_DIR}/data/bench/conv.ids
                           ${BASALT_STDIN_STOP_ARGS})
   set_tests_properties(stdin_stop_test PROPERTIES TIMEOUT 600)
+endif()
+
+# a conversation's next turn after a sleep gives the tokens it gave before it, its state held by the driver's process
+# checkpoint meanwhile (runs the real engine on a model pack: -DBASALT_SLEEP_WAKE_MODEL=<pack>, with python3; on a
+# card that holds only a part of the experts, -DBASALT_SLEEP_WAKE_ARGS="--expert-cache;N;--adapt-swaps;0")
+if(BASALT_SLEEP_WAKE_MODEL AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME sleep_wake_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/sleep_wake_test.py
+                          $<TARGET_FILE:basalt> ${BASALT_SLEEP_WAKE_MODEL} ${BASALT_SLEEP_WAKE_ARGS})
+  set_tests_properties(sleep_wake_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 endif()
 
 # the engine enforces a request grammar on what it samples (runs the real engine on a model pack:
@@ -1362,6 +1505,15 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(conversation_restore_test PROPERTIES TIMEOUT 600)
 endif()
 
+# images on a layer split: the in-engine encoder lends the main card's expert-cache slots and gives them back, and the
+# picture's rows go through the split prompt path (two cards; a pack with --vision dynamic, e.g. Qwen4-35B-A3B)
+if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME split_vision_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/split_vision_test.py
+                          $<TARGET_FILE:basalt> ${BASALT_BATCH_IDENTITY_MODEL} -- ${BASALT_BATCH_IDENTITY_ARGS})
+  set_tests_properties(split_vision_test PROPERTIES TIMEOUT 1200 SKIP_RETURN_CODE 77)
+endif()
+
 # a seeded reply continued in a new run (solo, batch slot, a pass after a thinking budget) draws what one run draws
 if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   basalt_gpu_test(NAME reply_seed_test
@@ -1396,6 +1548,14 @@ set_tests_properties(gdn_seg_split_parity PROPERTIES SKIP_RETURN_CODE 77)
 add_executable(moe_ffn_parity tests/kernels/moe_ffn_parity.cpp)
 target_link_libraries(moe_ffn_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME moe_ffn_parity COMMAND moe_ffn_parity)
+add_executable(moe_mxfp8_tile_parity tests/kernels/moe_mxfp8_tile_parity.cpp)
+target_link_libraries(moe_mxfp8_tile_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME moe_mxfp8_tile_parity COMMAND moe_mxfp8_tile_parity)
+set_tests_properties(moe_mxfp8_tile_parity PROPERTIES SKIP_RETURN_CODE 77)
+add_executable(peer_tile_parity tests/kernels/peer_tile_parity.cpp)
+target_link_libraries(peer_tile_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME peer_tile_parity COMMAND peer_tile_parity)
+set_tests_properties(peer_tile_parity PROPERTIES SKIP_RETURN_CODE 77)
 add_executable(q8_wide_window_test tests/kernels/q8_wide_window_test.cpp)
 target_link_libraries(q8_wide_window_test PRIVATE window_gemm kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME q8_wide_window_test COMMAND q8_wide_window_test)
@@ -1565,12 +1725,23 @@ add_executable(mmvq_multi_parity tests/kernels/mmvq_multi_parity.cpp)
 target_include_directories(mmvq_multi_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(mmvq_multi_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME mmvq_multi_parity COMMAND mmvq_multi_parity)
+# native_mmvq wide exact MMA path (ncols > 8) for Q8_0, Q6_K, Q5_K, Q4_K: bitwise vs T single-column calls,
+# position/width invariance, CUDA Graph capture, and L2-cold microbench (--bench)
+add_executable(mmvq_wide_parity tests/kernels/mmvq_wide_parity.cpp)
+target_include_directories(mmvq_wide_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(mmvq_wide_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME mmvq_wide_parity COMMAND mmvq_wide_parity)
 # the draft head screen (q80_screen) against native_mmvq's one-column logits and their argmax, and against a CPU reference
 # (synthetic at the real width, GPU, no model; --bench adds the microbench)
 add_executable(q80_screen_parity tests/kernels/q80_screen_parity.cpp)
 target_include_directories(q80_screen_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(q80_screen_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME q80_screen_parity COMMAND q80_screen_parity)
+add_executable(q6k_vhead_parity tests/kernels/q6k_vhead_parity.cpp)
+target_include_directories(q6k_vhead_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(q6k_vhead_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME q6k_vhead_parity COMMAND q6k_vhead_parity 65536 5 2560)
+basalt_gpu_test(NAME q6k_vhead_5120_parity COMMAND q6k_vhead_parity 65536 5 5120)
 if(BASALT_MODEL_QWEN4EXP)
 # the decode GDN block against the per-stage verify kernels, bitwise (synthetic, GPU, no model; --bench)
 add_executable(dec_gdn_parity tests/models/qwen4exp/kernels/dec_gdn_parity.cpp)
@@ -1615,7 +1786,7 @@ set_tests_properties(pair_snapshot_parity PROPERTIES SKIP_RETURN_CODE 77)
 # dense_tc (DEC_DTC) against native_mmvq: its columns' T contract bitwise, its error vs the dp4a kernels
 add_executable(dense_tc_parity tests/models/qwen4exp/kernels/dense_tc_parity.cpp)
 target_include_directories(dense_tc_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(dense_tc_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+target_link_libraries(dense_tc_parity PRIVATE model_qwen4exp_kernels ggml_quants ${_gpu_runtime_target})
 basalt_gpu_test(NAME dense_tc_parity COMMAND dense_tc_parity)
 set_tests_properties(dense_tc_parity PROPERTIES SKIP_RETURN_CODE 77)
 # the DEC_COMMIT launches against the commit graph's per-layer calls, bitwise (synthetic, GPU; --bench)
@@ -1682,6 +1853,14 @@ add_executable(hc_fp8_mix_parity tests/models/qwen4exp/kernels/hc_fp8_mix_parity
 target_include_directories(hc_fp8_mix_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(hc_fp8_mix_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME hc_fp8_mix_parity COMMAND hc_fp8_mix_parity)
+# the 2048-wide hc read (hc_fp8_mix.cu, its engine library) against a CPU reference, width invariance bitwise (GPU,
+# synthetic, no model; --bench adds timings)
+add_executable(hc_fp8_mix_ref_parity tests/models/qwen4exp/kernels/hc_fp8_mix_ref_parity.cu)
+set_target_properties(hc_fp8_mix_ref_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(hc_fp8_mix_ref_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(hc_fp8_mix_ref_parity PRIVATE model_qwen4exp_hc_fp8_mix $<LINK_ONLY:kernels> ${_gpu_runtime_target})
+basalt_gpu_test(NAME hc_fp8_mix_ref_parity COMMAND hc_fp8_mix_ref_parity)
+set_tests_properties(hc_fp8_mix_ref_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 add_executable(mid_chain_parity tests/models/qwen4exp/kernels/mid_chain_parity.cpp)
 target_include_directories(mid_chain_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(mid_chain_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
@@ -1855,7 +2034,7 @@ endif()
 # INT8 KV storage vs a host reference and vs the FP16 path (GPU, synthetic, no model).
 add_executable(kv_q8_parity tests/models/qwen4exp/kernels/kv_q8_parity.cpp)
 target_include_directories(kv_q8_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(kv_q8_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+target_link_libraries(kv_q8_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_prefill ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_q8_parity COMMAND kv_q8_parity)
 
 # Decode attention for a few queries vs qsa_decode_attn_batch + the gate, bitwise (GPU, synthetic, no model).
@@ -1903,6 +2082,14 @@ add_executable(q80_proxy_parity tests/models/qwen4exp/kernels/q80_proxy_parity.c
 target_include_directories(q80_proxy_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(q80_proxy_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME q80_proxy_parity COMMAND q80_proxy_parity 100000 200)
+add_executable(head_topk_parity tests/models/qwen4exp/kernels/head_topk_parity.cpp)
+target_include_directories(head_topk_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(head_topk_parity PRIVATE model_qwen4exp_kernels kernels_tile ${_gpu_runtime_target})
+basalt_gpu_test(NAME head_topk_parity COMMAND head_topk_parity)
+add_executable(i8p_head_parity tests/models/qwen4exp/kernels/i8p_head_parity.cpp)
+target_include_directories(i8p_head_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(i8p_head_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME i8p_head_parity COMMAND i8p_head_parity 20096 2)
 add_executable(q80_vhead_parity tests/models/qwen4exp/kernels/q80_vhead_parity.cpp)
 target_include_directories(q80_vhead_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(q80_vhead_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
@@ -1911,10 +2098,6 @@ add_executable(q6k_head_parity tests/models/qwen4exp/kernels/q6k_head_parity.cpp
 target_include_directories(q6k_head_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(q6k_head_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME q6k_head_parity COMMAND q6k_head_parity 20000 5)
-add_executable(q6k_vhead_parity tests/models/qwen4exp/kernels/q6k_vhead_parity.cpp)
-target_include_directories(q6k_vhead_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(q6k_vhead_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
-basalt_gpu_test(NAME q6k_vhead_parity COMMAND q6k_vhead_parity 65536 5)
 
 # KV streaming: streamed vs resident attention, bitwise (GPU, synthetic, no model).
 add_executable(kv_stream_parity tests/models/qwen4exp/kernels/kv_stream_parity.cpp)
@@ -1973,6 +2156,10 @@ add_executable(platform_memory_test tests/platform/memory_test.cpp)
 target_link_libraries(platform_memory_test PRIVATE core ${_gpu_runtime_target})
 basalt_embed_manifest(platform_memory_test)
 basalt_cpu_test(NAME platform_memory_test COMMAND platform_memory_test)
+# an integrated GPU's free memory from the host's available memory (CPU only).
+add_executable(gpu_mem_info_test tests/core/gpu_mem_info_test.cpp)
+target_link_libraries(gpu_mem_info_test PRIVATE core ${_gpu_runtime_target})
+basalt_cpu_test(NAME gpu_mem_info_test COMMAND gpu_mem_info_test)
 
 # A path carried as UTF-8 reaching the OS intact: the seam in both directions, and a path past 260 chars
 # (longPathAware). The program also runs itself as a child with a non-ASCII name as one argument, which is how a
@@ -2070,7 +2257,7 @@ set_tests_properties(trace_ring_test PROPERTIES TIMEOUT 120)
 # the last-look hook of core/progress.hpp: once per process, a null hook does nothing, racing exits (CPU only)
 add_executable(last_look_test tests/core/last_look_test.cpp)
 target_include_directories(last_look_test PRIVATE include)
-target_link_libraries(last_look_test PRIVATE warnings Threads::Threads)
+target_link_libraries(last_look_test PRIVATE platform warnings Threads::Threads)
 basalt_cpu_test(NAME last_look_test COMMAND last_look_test)
 set_tests_properties(last_look_test PROPERTIES TIMEOUT 60)
 # the shared window timers: owner vs side totals, Owner nesting, a Timer's span, the ms conversion (CPU only)
@@ -2092,13 +2279,18 @@ target_include_directories(trace_reply_test PRIVATE src/program/serve include)
 target_link_libraries(trace_reply_test PRIVATE warnings)
 basalt_cpu_test(NAME trace_reply_test COMMAND trace_reply_test)
 set_tests_properties(trace_reply_test PROPERTIES TIMEOUT 60)
-
-# basalt-probe's report: rates block and layout (CPU only)
-add_executable(probe_report_test tests/program/probe_report_test.cpp)
-target_link_libraries(probe_report_test PRIVATE engine_session warnings)
-basalt_embed_manifest(probe_report_test)
-basalt_cpu_test(NAME probe_report_test COMMAND probe_report_test)
-set_tests_properties(probe_report_test PROPERTIES TIMEOUT 60)
+# how far a request's KV may take the expert cache down: admission.hpp (CPU only)
+add_executable(admission_floor_test tests/program/admission_floor_test.cpp)
+target_include_directories(admission_floor_test PRIVATE src/models/qwen4exp/serve)
+target_link_libraries(admission_floor_test PRIVATE warnings)
+basalt_cpu_test(NAME admission_floor_test COMMAND admission_floor_test)
+set_tests_properties(admission_floor_test PROPERTIES TIMEOUT 60)
+# the order of a SLEEP's and a WAKE's steps: sleep_order.hpp over recording steps (CPU only)
+add_executable(sleep_order_test tests/program/sleep_order_test.cpp)
+target_include_directories(sleep_order_test PRIVATE src/program/serve include)
+target_link_libraries(sleep_order_test PRIVATE warnings)
+basalt_cpu_test(NAME sleep_order_test COMMAND sleep_order_test)
+set_tests_properties(sleep_order_test PROPERTIES TIMEOUT 60)
 
 # the gpu setting: parsing, the card choice and the roles, over fake card tables (CPU only)
 add_executable(gpu_select_test tests/program/gpu_select_test.cpp)
@@ -2156,13 +2348,6 @@ target_link_libraries(chunk_plan_test PRIVATE warnings)
 basalt_cpu_test(NAME chunk_plan_test COMMAND chunk_plan_test)
 set_tests_properties(chunk_plan_test PROPERTIES TIMEOUT 60)
 
-# basalt-probe's suggested values: the worker pick, the balance share and the suggestion lines (CPU only)
-add_executable(probe_derive_test tests/program/probe_derive_test.cpp)
-target_link_libraries(probe_derive_test PRIVATE engine_session warnings)
-basalt_embed_manifest(probe_derive_test)
-basalt_cpu_test(NAME probe_derive_test COMMAND probe_derive_test)
-set_tests_properties(probe_derive_test PROPERTIES TIMEOUT 60)
-
 # the start-up picks for settings left out: the rules and the printed line (CPU only)
 add_executable(image_loan_test tests/program/image_loan_test.cpp)
 target_link_libraries(image_loan_test PRIVATE engine_session warnings)
@@ -2177,6 +2362,13 @@ target_link_libraries(loan_moves_test PRIVATE warnings)
 basalt_embed_manifest(loan_moves_test)
 basalt_cpu_test(NAME loan_moves_test COMMAND loan_moves_test)
 set_tests_properties(loan_moves_test PROPERTIES TIMEOUT 60)
+# the gate between a staged batch window and the KV moves (CPU only, header only)
+add_executable(pipe_gate_test tests/program/pipe_gate_test.cpp)
+target_include_directories(pipe_gate_test PRIVATE src/models/qwen4exp/serve)
+target_link_libraries(pipe_gate_test PRIVATE warnings Threads::Threads)
+basalt_embed_manifest(pipe_gate_test)
+basalt_cpu_test(NAME pipe_gate_test COMMAND pipe_gate_test)
+set_tests_properties(pipe_gate_test PROPERTIES TIMEOUT 60)
 endif()
 # the rows a verify window keeps when it ends the reply or not (CPU only)
 add_executable(reply_rows_test tests/program/reply_rows_test.cpp)
@@ -2235,6 +2427,12 @@ basalt_embed_manifest(grammar_tests)
 basalt_cpu_test(NAME grammar_tests COMMAND grammar_tests)
 set_tests_properties(grammar_tests PROPERTIES TIMEOUT 300)
 
+add_executable(script_guard_test tests/program/script_guard_test.cpp)
+target_link_libraries(script_guard_test PRIVATE grammar warnings)
+basalt_embed_manifest(script_guard_test)
+basalt_cpu_test(NAME script_guard_test COMMAND script_guard_test)
+set_tests_properties(script_guard_test PROPERTIES TIMEOUT 60)
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(pinned_shared_test tests/core/pinned_shared_test.cpp)
   target_link_libraries(pinned_shared_test PRIVATE core ${_gpu_runtime_target})
@@ -2281,7 +2479,8 @@ target_link_libraries(ple_reader_concurrency_test PRIVATE platform warnings Thre
 target_include_directories(ple_reader_concurrency_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 basalt_embed_manifest(ple_reader_concurrency_test)
 basalt_cpu_test(NAME ple_reader_concurrency_test COMMAND ple_reader_concurrency_test)
-set_tests_properties(ple_reader_concurrency_test PROPERTIES TIMEOUT 120)
+# The test runs four callers itself; keep other CPU tests from competing with them, especially the close latency check.
+set_tests_properties(ple_reader_concurrency_test PROPERTIES TIMEOUT 120 PROCESSORS 4)
 
 if(BASALT_MODEL_QWEN4EXP)
 # the n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.
@@ -2328,7 +2527,8 @@ if(BUILD_TESTING)
     tests/program/conv_cache_test.cpp
     tests/program/prefix_anchor_test.cpp
     tests/program/prompt_parts_test.cpp
-    tests/program/batch_plan_test.cpp)
+    tests/program/batch_plan_test.cpp
+    tests/program/media_cache_test.cpp)
   target_include_directories(program_header_tests PRIVATE src include)
   target_link_libraries(program_header_tests PRIVATE warnings)
   basalt_cpu_test(NAME program_header_tests COMMAND program_header_tests)
@@ -2392,6 +2592,8 @@ target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels
                                          src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/ggml/ggml_cpu_dispatch.cpp
                                          src/kernels/cpu/exl3_cpu.cpp src/kernels/cpu/exl3_avx2.cpp
                                          src/kernels/cpu/exl3_avx512.cpp
+                                         src/kernels/cpu/stq_pair_cpu.cpp src/kernels/cpu/stq_pair_avx2.cpp
+                                         src/kernels/cpu/stq_pair_avx2_vnni.cpp src/kernels/cpu/stq_pair_avx512.cpp
                                          $<TARGET_OBJECTS:ggml_dots_avx2> $<TARGET_OBJECTS:ggml_dots_avx512>)
 # the i-quant rows also use BMI2 (pdep/pext for the sign masks; cpu_avx512_ok requires it). MSVC compiles the
 # intrinsics without a switch.
@@ -2422,11 +2624,14 @@ set_source_files_properties(src/kernels/cpu/kq_avx1.cpp PROPERTIES COMPILE_OPTIO
 # the EXL3 experts' AVX2 and AVX-512 rows (called behind cpu_avx2_ok / cpu_avx512_ok)
 set_source_files_properties(src/kernels/cpu/exl3_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 set_source_files_properties(src/kernels/cpu/exl3_avx512.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx512_flags}")
+set_source_files_properties(src/kernels/cpu/stq_pair_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
+set_source_files_properties(src/kernels/cpu/stq_pair_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
+set_source_files_properties(src/kernels/cpu/stq_pair_avx512.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx512_flags}")
 target_link_libraries(kernels_cpu PUBLIC ggml_quants)
 if(BASALT_ARM64)
   basalt_arm64_kernels_cpu()   # the NEON kernels in place of the x86 ones (cmake/arm64.cmake)
   # deferred to the end of this file, when every target and test exists: the x86 kernels' own tests are not built
-  cmake_language(DEFER CALL basalt_arm64_disable avx_bench exl3_cpu_parity exl3_gpu_parity iq_avx2_test iq1_avx2_test iq_avx512_test mxfp4_cpu_rows_test nvfp4_cpu_rows_test kq_cpu_rows_test router_dot_parity)
+  cmake_language(DEFER CALL basalt_arm64_disable avx_bench exl3_cpu_parity exl3_gpu_parity stq_pair1_parity iq_avx2_test iq1_avx2_test iq_avx512_test mxfp4_cpu_rows_test nvfp4_cpu_rows_test kq_cpu_rows_test router_dot_parity)
 endif()
 if(BUILD_TESTING)
   # the router lookahead's dot on each rung this CPU has (AVX2, the older CPUs' AVX1) against a double reference
@@ -2459,7 +2664,7 @@ add_library(peer_share STATIC src/prefill/peer_share.cpp)
 target_include_directories(peer_share PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(peer_share PUBLIC mmq kernels ${_gpu_runtime_target})
 if(BASALT_MODEL_QWEN4EXP)
-target_link_libraries(model_qwen4exp_prefill PUBLIC mmq peer_share prefill_i8)
+target_link_libraries(model_qwen4exp_prefill PUBLIC mmq peer_share prefill_i8 prefill_q8)
 # the FP4 block-scaled tensor-core products (need the a-variant of the architecture)
 # the fused prompt experts: on the MMQ device code, with its flags
 add_library(model_qwen4exp_moe_fused STATIC src/models/qwen4exp/prefill/moe_fused.cu src/models/qwen4exp/prefill/moe_fused_iq.cu)
@@ -2496,6 +2701,15 @@ add_library(fp8_tma STATIC src/kernels/cuda/fp8_gemm.cu)
 set_target_properties(fp8_tma PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(fp8_tma PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(fp8_tma PUBLIC ${_gpu_runtime_target})
+if(BUILD_TESTING)
+  # the plain product at the hyper-connection down shape against a CPU product, the same bits at every call length;
+  # --bench for us a call, --tiers for tile schedules through the same launcher
+  add_executable(fp8_a8_gemm_test tests/kernels/fp8_a8_gemm_test.cu)
+  set_target_properties(fp8_a8_gemm_test PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+  target_link_libraries(fp8_a8_gemm_test PRIVATE fp8_tma ${_gpu_runtime_target})
+  basalt_gpu_test(NAME fp8_a8_gemm_test COMMAND fp8_a8_gemm_test)
+  set_tests_properties(fp8_a8_gemm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
 # a decode window's products against FP8 and NVFP4 matrices (the NVFP4 codes convert with sm_120a instructions)
 add_library(window_gemm STATIC src/kernels/cuda/window_gemm.cu src/kernels/cuda/window_gemm_f8.cu
                                src/kernels/cuda/window_gemm_nvfp4.cu)
@@ -2515,6 +2729,10 @@ if(BUILD_TESTING)
   target_link_libraries(moe_mxfp8_test PRIVATE prefill_mxfp8 ${_gpu_runtime_target})
   basalt_gpu_test(NAME moe_mxfp8_test COMMAND moe_mxfp8_test)
   set_tests_properties(moe_mxfp8_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(qwen4_mx8_prefill_parity tests/kernels/qwen4_mx8_prefill_parity.cpp)
+  target_link_libraries(qwen4_mx8_prefill_parity PRIVATE prefill_mxfp8 ${_gpu_runtime_target})
+  basalt_gpu_test(NAME qwen4_mx8_prefill_parity COMMAND qwen4_mx8_prefill_parity)
+  set_tests_properties(qwen4_mx8_prefill_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 endif()
 # a prompt chunk's products against int8 planes (per-128 block scales) on the int8 tensor cores (W8A8)
 add_library(prefill_i8 STATIC src/prefill/i8_gemm.cu)
@@ -2564,15 +2782,24 @@ if(BUILD_TESTING)
   target_link_libraries(peer_share_parity PRIVATE peer_share core ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME peer_share_parity COMMAND peer_share_parity)
   set_tests_properties(peer_share_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
-  if(PEER_ADA)
-    # its SwiGLU runs on the second card, which may be the sm_89 peer
+  if(BASALT_PEER_ARCH_FLAGS)
+    # its SwiGLU runs on the second card, which may be an older peer
     set_property(SOURCE tests/prefill/peer_share_parity.cu APPEND PROPERTY COMPILE_OPTIONS
-                 "--generate-code=arch=compute_89,code=sm_89")
+                 ${BASALT_PEER_ARCH_FLAGS})
   endif()
   if(BASALT_MODEL_QWEN4EXP)
   add_executable(prefill_pinned_copy_test tests/models/qwen4exp/prefill/prefill_pinned_copy_test.cpp)
   target_include_directories(prefill_pinned_copy_test PRIVATE src)
   basalt_cpu_test(NAME prefill_pinned_copy_test COMMAND prefill_pinned_copy_test)
+  add_executable(prefill_ple_warm_test tests/models/qwen4exp/prefill/prefill_ple_warm_test.cpp)
+  target_include_directories(prefill_ple_warm_test PRIVATE src)
+  target_link_libraries(prefill_ple_warm_test PRIVATE warnings Threads::Threads)
+  basalt_cpu_test(NAME prefill_ple_warm_test COMMAND prefill_ple_warm_test)
+  # the warm-up blocks its caller and spawns no thread, and survives warm-ups beside driver traffic
+  add_executable(prefill_ple_warm_race_test tests/models/qwen4exp/prefill/prefill_ple_warm_race_test.cpp)
+  target_link_libraries(prefill_ple_warm_race_test PRIVATE model_qwen4exp_prefill platform ${_gpu_runtime_target})
+  basalt_gpu_test(NAME prefill_ple_warm_race_test COMMAND prefill_ple_warm_race_test)
+  set_tests_properties(prefill_ple_warm_race_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   # the prompt path's routed-entry histogram against a host count
   add_executable(prefill_route_count_test tests/models/qwen4exp/prefill/prefill_route_count_test.cpp)
   target_link_libraries(prefill_route_count_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
@@ -2639,6 +2866,11 @@ if(BUILD_TESTING)
   target_link_libraries(fp4_dense_tma_test PRIVATE prefill_fp4 kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME fp4_dense_tma_test COMMAND fp4_dense_tma_test)
   set_tests_properties(fp4_dense_tma_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # the NVFP4 expert batch on the TMA kernels at 2048 / 512 against CPU references, rows bitwise under another routing
+  add_executable(moe_fp4_tma_test tests/kernels/moe_fp4_tma_test.cpp)
+  target_link_libraries(moe_fp4_tma_test PRIVATE prefill_fp4 ggml_quants ${_gpu_runtime_target})
+  basalt_gpu_test(NAME moe_fp4_tma_test COMMAND moe_fp4_tma_test)
+  set_tests_properties(moe_fp4_tma_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # the SwiGLU epilogue's branch-free SiLU quotient against the plain expression on every float (built as the product is)
   add_executable(silu_parity tests/kernels/silu_parity.cu)
   set_target_properties(silu_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
@@ -2679,6 +2911,11 @@ if(BUILD_TESTING)
   add_executable(exl3_cpu_parity tests/kernels/exl3_cpu_parity.cpp)
   target_link_libraries(exl3_cpu_parity PRIVATE kernels_cpu)
   basalt_cpu_test(NAME exl3_cpu_parity COMMAND exl3_cpu_parity)
+  # the STQ-Trellis (PAIR1) codec and experts: the shipped fixture tiles, every ISA bit for bit, a double reference
+  add_executable(stq_pair1_parity tests/kernels/stq_pair1_parity.cpp)
+  target_link_libraries(stq_pair1_parity PRIVATE kernels_cpu)
+  basalt_cpu_test(NAME stq_pair1_parity COMMAND stq_pair1_parity)
+  set_tests_properties(stq_pair1_parity PROPERTIES TIMEOUT 300)
   # the EXL3 experts' GPU decode and the prompt path's dequantizer against the same reference (--bench: timings)
   add_executable(exl3_gpu_parity tests/kernels/exl3_gpu_parity.cpp)
   target_include_directories(exl3_gpu_parity PRIVATE ${_gpu_include_directories})
@@ -2691,9 +2928,16 @@ if(BUILD_TESTING)
   target_include_directories(dec_moe_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(dec_moe_parity PRIVATE model_qwen4exp_kernels artifact ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME dec_moe_parity_nvfp4 COMMAND dec_moe_parity --nvfp4)   # synthetic experts: no GGUF needed
-  basalt_gpu_test(NAME dec_moe_parity_a3b COMMAND dec_moe_parity --a3b)   # the same at Qwen4-35B-A3B's widths, CUDA0's tail
+  basalt_gpu_test(NAME dec_moe_parity_a3b COMMAND dec_moe_parity --a3b)   # the same at Qwen4-35B-A3B's widths, peer kernel included
+  basalt_gpu_test(NAME dec_moe_parity_a3b_mxfp8 COMMAND dec_moe_parity --a3b-mxfp8)   # MXFP8 experts at Qwen4-35B-A3B's widths, peer kernel included
   basalt_gpu_test(NAME dec_moe_parity_kq COMMAND dec_moe_parity --kq)   # synthetic K-quant and i-quant experts at the real geometry
   basalt_gpu_test(NAME dec_moe_parity_a3b_kq COMMAND dec_moe_parity --a3b-kq)   # the K-quant pairs of the Unsloth Qwen4-35B-A3B files, CUDA0's tail
+  # the peer window kernel's tensor-core experts (the f16 rows CUDA0 publishes) bitwise vs the main card's tile call
+  add_executable(dec_moe_peer_tile_parity tests/models/qwen4exp/kernels/dec_moe_peer_tile_parity.cpp)
+  target_include_directories(dec_moe_peer_tile_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(dec_moe_peer_tile_parity PRIVATE model_qwen4exp_kernels kernels kernels_cpu ${_gpu_runtime_target})
+  basalt_gpu_test(NAME dec_moe_peer_tile_parity COMMAND dec_moe_peer_tile_parity)
+  set_tests_properties(dec_moe_peer_tile_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
   # native expert pairs on synthetic ggml-quantized weights at 2560/640: GPU and CPU experts against the float
   # reference, GPU dequantizers against to_float.
@@ -2740,6 +2984,19 @@ if(BUILD_TESTING)
   target_link_libraries(ple_bf16_parity PRIVATE model_qwen4exp_kernels kernels core ${_gpu_runtime_target})
   basalt_embed_manifest(ple_bf16_parity)
   basalt_cpu_test(NAME ple_bf16_parity COMMAND ple_bf16_parity)
+  # the gather pool under concurrent load: eight threads through gather_rows (ram/locked, n >= 1024) against the
+  # single-row oracle, the capture-delay seam widening the cross-generation window (host, synthetic, no model).
+  # The test compiles ngram.cpp itself with the seam macro set, the way basalt-dequant compiles dequant.cpp with
+  # its own: the executable's objects satisfy the symbols, the library's copy is never pulled in, and the shipping
+  # build carries no seam state and no per-wake branch.
+  add_executable(ple_gather_pool_test tests/kernels/ple_gather_pool_test.cpp
+    src/models/qwen4exp/kernels/ngram.cpp)
+  target_compile_definitions(ple_gather_pool_test PRIVATE BASALT_PLE_CAPTURE_SEAM)
+  target_include_directories(ple_gather_pool_test PRIVATE ${_gpu_include_directories})
+  target_link_libraries(ple_gather_pool_test PRIVATE model_qwen4exp_kernels kernels core ${_gpu_runtime_target})
+  basalt_embed_manifest(ple_gather_pool_test)
+  basalt_cpu_test(NAME ple_gather_pool_test COMMAND ple_gather_pool_test)
+  set_tests_properties(ple_gather_pool_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
   # a synthetic Q5_1 PLE table through PleTable: single reads, the batched issue/collect path and the Direct
   # reader, every element against an independent decode of the logical codes on the d/m grid (host, synthetic)
   add_executable(ple_q5_1_parity tests/kernels/ple_q5_1_parity.cpp)

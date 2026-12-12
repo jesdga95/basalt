@@ -29,9 +29,11 @@ bool qsa_dec_attn_supported(const QsaAttnPools& pools, const QsaShapes& s);
 /// q_full / attn_gated non-null: also attn_gated = attn * sigmoid(gate half of q_full) per head.
 /// xq non-null (with the gated rows): the merge also writes the gated rows' q8_1 blocks (native_quantize_q8_1's).
 /// merge_after non-null: a cudaEvent_t the merge also waits for (the gate half of q_full written on another stream).
+/// rotate_out: the pools hold rotated K/V (q4_0, nvfp4), so the merge turns each head's output back by the
+/// normalized 256-point Hadamard before the gate (the gate is a function of the un-rotated value).
 void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                   const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
                   const float* q_full = nullptr, float* attn_gated = nullptr, void* xq = nullptr,
-                  void* merge_after = nullptr);
+                  void* merge_after = nullptr, bool rotate_out = false);
 
 }  // namespace basalt::kernels

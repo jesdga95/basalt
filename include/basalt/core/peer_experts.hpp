@@ -8,8 +8,9 @@
 // pool thread launches them on the peer right after publishing the primary's plan, the CPU computes the rest at
 // the same time, and the peer's rows are written into the same mapped rows before the pool returns.
 //
-// The peer computes with the SAME kernels as the primary's hit path (q8_1 activations + native_expert_grouped),
-// from the same activation values, so an expert gives bit-identical rows on either card.
+// The peer computes with the SAME kernels as the primary's hit path, from the same activation values, so an expert gives
+// bit-identical rows on either card: a layer of NVFP4 or MXFP8 experts at a width moe::tile_layout_ok names runs the
+// tensor-core tiles on 16-bit activations (moe_ffn.hpp), any other layer q8_1 activations + native_expert_grouped.
 //
 // The tier follows the conversation like the primary's: `adapt` swaps the most-routed experts that neither card
 // holds into the peer's least-used slots (per layer, so a slot keeps its layer's blob size).
@@ -249,7 +250,7 @@ private:
     float* h_x_ = nullptr;   float* d_x_ = nullptr;   // n_tok x n_embd
     float* h_out_ = nullptr; float* d_out_ = nullptr; // compact rows
     void* h_meta_ = nullptr; void* d_meta_ = nullptr; // groups: ptr | start | dst | tok | count
-    uint8_t* d_q8_ = nullptr;
+    uint8_t* d_q8_ = nullptr;                         ///< activation rows: q8_1 blocks, or the tiles' f16 / bf16 rows
     void* d_scratch_ = nullptr;
     std::vector<int32_t> row_of_;                     ///< compact row -> original entry
     int64_t launched_rows_ = 0;

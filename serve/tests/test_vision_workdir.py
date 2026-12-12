@@ -13,6 +13,19 @@ from serve.engine.vision import EngineVision, Vision  # noqa: E402
 
 
 class WorkDir(unittest.TestCase):
+    def test_encoder_modes(self):
+        for gpu in (False, True):
+            v = Vision({"vision_bin": "basalt-vision", "model": "m.basalt", "gpu": gpu}, start=False)
+            try:
+                self.assertEqual(v.mode, "gpu" if gpu else "cpu")
+            finally:
+                v.close()
+        v = EngineVision({})
+        try:
+            self.assertEqual(v.mode, "dynamic")
+        finally:
+            v.close()
+
     def test_shutdown_removes_the_folder_and_an_unload_keeps_it(self):
         v = Vision({"vision_bin": "basalt-vision", "model": "m.basalt"}, start=False)
         (v.dir / "k.sve").write_bytes(b"e")

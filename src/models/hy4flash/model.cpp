@@ -1,12 +1,16 @@
 // src/models/hy4flash/model.cpp - loads a Hy4-flash pack: the dense tensors to the main card, the embedding to host memory,
 // the routed experts to RAM.
+#include "basalt/models/vram_reserve.hpp"
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "models/hy4flash/model.hpp"
 
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/ggml/ggml.h"
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/kernels/window_gemm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -88,11 +92,13 @@ Hy4Model::~Hy4Model() {
             shared_tier_[(size_t) c].h_rows = nullptr;
         }
     }
-    for (auto& [name, t] : dev_)
-        if (t.ptr) {
+    for (auto& [name, t] : dev_) {
+        void* p = t.q8_planes_base ? (t.q8_planes_row0 == 0 ? t.q8_planes_base : nullptr) : t.ptr;
+        if (p) {
             const core::OnDevice dev(t.device >= 0 ? t.device : device_);
-            cudaFree(t.ptr);
+            cudaFree(p);
         }
+    }
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
@@ -153,10 +159,7 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.diag_tier_frozen = flags_.diag_tier_frozen;
     s.route_tail_skip = flags_.route.tail_skip;
     s.route_prior = flags_.route.prior;
-    // When --vram-reserve-mib is omitted, adapter.cpp passes 0 (not the 700 MiB global option default), leaving only
-    // kModuleRoom (512 MiB) free — too tight on a single card for 41-layer graph capture + mmq scratch (#1165).
-    // Honour explicit --vram-reserve-mib as requested, and avoid stacking 1536 MiB on every card of a layer split.
-    s.vram_reserve_mib = ctxp::tier_vram_reserve_mib(flags_.vram_reserve_mib, flags_.vram_reserve_given, cards());
+    s.vram_reserve_mib = vram_reserve().mib;
     s.peer_reserve_mib = flags_.peer_reserve_mib;
     s.expert_cache = flags_.expert_cache;
     s.resident_budget = flags_.resident_budget;
@@ -190,7 +193,6 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.share_stride = expert_stride();
     s.lend_segment = kExpertLendSegment;
     s.host.bytes = [this] { return engram_ ? engram_->ram_bytes() : 0; };
-    s.host_cache_keep = engram_ ? engram_->ram_bytes() : 0;
     return s;
 }
 
@@ -373,6 +375,10 @@ std::string Hy4Model::gpu_report(int card) const {
     return p ? p->peer_report((size_t) card) : std::string();
 }
 
+program::VramReserve Hy4Model::vram_reserve() const {
+    return program::resolve_vram_reserve(flags_.vram_reserve_given, flags_.vram_reserve_mib, models::default_vram_reserve_mib(models::kHy4flashReserve, cards()), 0);
+}
+
 model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
                              std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (req.paths.empty()) return {model::Status::Error, "hy4flash: no model path"};
@@ -499,6 +505,19 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
         basalt::log::info("basalt hy4flash", "image encoder staged: %.0f MiB of weights in pinned memory, an image borrows the "
                           "expert tier's slots while it is read", (double) vis_.weights_bytes() / 1048576.0);
     }
+    // the Engram table before the context and the tier are sized: under --ple-io ram its RAM is taken and held here,
+    // and its bytes are a part of the start's one pass
+    if (pack_.engram.present) {
+        engram_ = std::make_unique<ngram::PleReader>();
+        const EngramInfo& e = pack_.engram;
+        if (req.ple_io == "ram") {
+            if (!engram_ram_.open(path, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, reads, err) ||
+                !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
+                return {model::Status::Error, "hy4flash: " + err};
+        } else if (!engram_->open(path, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
+            return {model::Status::Error, "hy4flash: " + err};
+        }
+    }
     // the context: refused when its caches would take more than half of what the weights leave; with a split, per card, and
     // the run takes what both cards agree on (--diag-gpu-same puts both parts on one card, which sizes as a single card does)
     {
@@ -530,18 +549,6 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     }
     basalt::log::info("basalt hy4flash", "%zu dense tensors, %.2f GiB on the GPU", dev_.size(), (double) dense / (double) kGiB);
 
-    if (pack_.engram.present) {
-        engram_ = std::make_unique<ngram::PleReader>();
-        const EngramInfo& e = pack_.engram;
-        // Map now so tier_spec() reserves its RAM; lock/touch in attach() after the expert tier's reads finish so
-        // buffered expert reads cannot evict unlocked Engram pages from the OS page cache.
-        if (req.ple_io == "ram") {
-            if (!engram_->open_ram(path, e.file_offset, e.rows, err, e.row_bytes, /*lock=*/false))
-                return {model::Status::Error, "hy4flash: " + err};
-        } else if (!engram_->open(path, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
-            return {model::Status::Error, "hy4flash: " + err};
-        }
-    }
     // the sessions first, then the expert tier, sized from what they leave and opened by the first session; its reads are
     // queued in the start's plan
     flags_ = req;
@@ -567,10 +574,11 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
         free_b = f;
         return true;
     };
+    if (r.ok()) program::log_vram_reserve("basalt hy4flash", vram_reserve());
     for (int c = 0; r.ok() && c < cards(); ++c) {
         uint64_t free_b = 0;
         if (!card_free(c, free_b)) break;
-        const uint64_t keep = ((uint64_t) ctxp::tier_vram_reserve_mib(req.vram_reserve_mib, req.vram_reserve_given, cards()) << 20) +
+        const uint64_t keep = ((uint64_t) vram_reserve().mib << 20) +
                               kPoolModuleRoom + kPoolPromptRoom;
         kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
     }
@@ -591,6 +599,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
         const uint64_t took = before[(size_t) c] > after ? before[(size_t) c] - after : 0;
         p.set_budget(p.budget() > took ? p.budget() - took : 0);
     }
+    batch_.set_slots((int) sessions.size());
     planning_ = nullptr;
     return r;
 }
@@ -598,6 +607,107 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
 model::Result Hy4Model::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>&) {
     const core::OnDevice on(device_);
     std::string err;
+    {   // Repack eligible 2D Q8_0 dense projections in-place to wgemm::q8_planes (0 extra persistent VRAM) for
+        // native_q8_planes_mmvq in decode and prefill::q8 INT8 tensor-core GEMM in prompt chunks.
+        auto ends_with = [](const std::string& s, std::string_view suf) {
+            return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+        };
+        auto eligible = [&](const std::string& name, const DevTensor& d) -> bool {
+            if (d.q8_planes || d.type != kTypeQ8_0 || !d.ptr || d.shape.size() != 2) return false;
+            if (name == "output.weight" || ends_with(name, "attn_k_b.weight") || ends_with(name, "attn_v_b.weight"))
+                return false;
+            const uint64_t n_in = d.shape[0], n_out = d.shape[1];
+            return n_in >= 256 && (n_in % 256) == 0 && n_out >= 2 && (n_out % 2) == 0 &&
+                   d.bytes == n_out * (n_in / 32) * 34;
+        };
+        for (int c = 0; c < cards(); ++c) {
+            const int dev_id = card_device(c);
+            uint64_t max_b = 0;
+            for (const auto& [name, d] : dev_)
+                if (d.device == dev_id && eligible(name, d)) max_b = std::max(max_b, d.bytes);
+            if (max_b == 0) continue;
+            OnDevice here(dev_id);
+            void* tmp = nullptr;
+            if (cudaMalloc(&tmp, (size_t) max_b) != cudaSuccess) {
+                cudaGetLastError();
+                return {model::Status::Error, "hy4flash: out of device memory converting Q8_0 projections to planes"};
+            }
+            auto pack_pair = [&](const std::string& na, const std::string& nb) -> model::Result {
+                auto ia = dev_.find(na), ib = dev_.find(nb);
+                if (ia == dev_.end() || ib == dev_.end()) return {};
+                DevTensor& a = ia->second;
+                DevTensor& b = ib->second;
+                if (a.device != dev_id || b.device != dev_id || !eligible(na, a) || !eligible(nb, b) ||
+                    a.shape[0] != b.shape[0])
+                    return {};
+                const int64_t n_in = (int64_t) a.shape[0], n_a = (int64_t) a.shape[1], n_b = (int64_t) b.shape[1];
+                const int64_t total = n_a + n_b;
+                const size_t codes_a = (size_t) n_a * (size_t) n_in, codes_b = (size_t) n_b * (size_t) n_in;
+                const size_t sc_a = (size_t) n_a * (size_t) (n_in / 32) * 2, sc_b = (size_t) n_b * (size_t) (n_in / 32) * 2;
+                void* packed = nullptr;
+                if (cudaMalloc(&packed, (size_t) (a.bytes + b.bytes)) != cudaSuccess) {
+                    cudaGetLastError();
+                    return {};   // fall back to standalone in-place conversion on tight VRAM
+                }
+                auto* dst = static_cast<uint8_t*>(packed);
+                auto* src = static_cast<const uint8_t*>(tmp);
+                kernels::wgemm::q8_planes(a.ptr, n_a, n_in, tmp, nullptr);
+                bool ok = basalt::core::device_copy(dst, src, codes_a, cudaMemcpyDeviceToDevice) == cudaSuccess &&
+                          basalt::core::device_copy(dst + codes_a + codes_b, src + codes_a, sc_a, cudaMemcpyDeviceToDevice) == cudaSuccess;
+                if (ok) {
+                    kernels::wgemm::q8_planes(b.ptr, n_b, n_in, tmp, nullptr);
+                    ok = basalt::core::device_copy(dst + codes_a, src, codes_b, cudaMemcpyDeviceToDevice) == cudaSuccess &&
+                         basalt::core::device_copy(dst + codes_a + codes_b + sc_a, src + codes_b, sc_b, cudaMemcpyDeviceToDevice) == cudaSuccess;
+                }
+                if (!ok) {
+                    cudaFree(packed);
+                    return {model::Status::Error, "hy4flash: device copy failed packing " + na + " + " + nb};
+                }
+                cudaDeviceSynchronize();
+                cudaFree(a.ptr);
+                cudaFree(b.ptr);
+                a.ptr = dst;
+                a.q8_planes = true;
+                a.q8_planes_base = packed;
+                a.q8_planes_scales = reinterpret_cast<const uint16_t*>(dst + codes_a + codes_b);
+                a.q8_planes_row0 = 0;
+                a.q8_planes_total = (int) total;
+                b.ptr = dst + codes_a;
+                b.q8_planes = true;
+                b.q8_planes_base = packed;
+                b.q8_planes_scales = reinterpret_cast<const uint16_t*>(dst + codes_a + codes_b + sc_a);
+                b.q8_planes_row0 = (int) n_a;
+                b.q8_planes_total = (int) total;
+                return {};
+            };
+            for (int l = 0; l < pack_.geo.n_layers; ++l) {
+                const std::string p = "blk." + std::to_string(l) + ".";
+                if (auto r = pack_pair(p + "attn_q_a.weight", p + "attn_kv_a_mqa.weight"); !r.ok()) {
+                    cudaFree(tmp);
+                    return r;
+                }
+                const auto [ga, ub] = l < pack_.geo.n_dense
+                    ? std::pair<std::string, std::string>{p + "ffn_gate.weight", p + "ffn_up.weight"}
+                    : std::pair<std::string, std::string>{p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight"};
+                if (auto r = pack_pair(ga, ub); !r.ok()) {
+                    cudaFree(tmp);
+                    return r;
+                }
+            }
+            for (auto& [name, d] : dev_) {
+                if (d.device != dev_id || !eligible(name, d)) continue;
+                const int64_t n_in = (int64_t) d.shape[0], n_out = (int64_t) d.shape[1];
+                kernels::wgemm::q8_planes(d.ptr, n_out, n_in, tmp, nullptr);
+                if (basalt::core::device_copy(d.ptr, tmp, (size_t) d.bytes, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                    cudaFree(tmp);
+                    return {model::Status::Error, "hy4flash: device copy failed converting " + name + " to planes"};
+                }
+                d.q8_planes = true;
+            }
+            cudaDeviceSynchronize();
+            cudaFree(tmp);
+        }
+    }
     for (size_t c = 0; c < shared_tier_.size(); ++c) {   // a tier reserves and backs its slots on the card that runs its layers
         if (!shared_tier_[c].tier) continue;
         OnDevice here(card_device((int) c));
@@ -606,14 +716,6 @@ model::Result Hy4Model::attach(const model::LoadRequest&, std::vector<std::uniqu
     if (dfly_) {   // the drafts' head screen, made from the head the reads placed
         OnDevice here(card_device(head_card()));
         if (!dfly_->pack_screen(nullptr, err)) return {model::Status::Error, "hy4flash: " + err};
-    }
-    if (engram_ && engram_->ram_bytes() > 0) {
-        const auto t0 = std::chrono::steady_clock::now();
-        engram_->lock_ram();
-        basalt::log::info("basalt hy4flash", "Engram table %.2f GiB %s (--ple-io ram) in %.1f s",
-                          (double) engram_->ram_bytes() / (double) kGiB,
-                          engram_->locked() ? "locked in RAM" : "loaded (not locked)",
-                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
     return {};
 }

@@ -534,6 +534,7 @@ int main(int argc, char** argv) {
     }
 
     // ================= 2. indexer_key_append =================
+    const int64_t SEL_T = 2100;                      // section 6's cells: > 2051, so `width` really truncates
     const int64_t NT = 10;                           // 2 complete blocks + a 2-cell tail
     // The cells sit at POSITIONS 100..109, not at 0..9: `QsaCache.pos` is what the reference rotates by,
     // and a kernel that assumes position == cell index is wrong for any sequence that does not start at 0
@@ -557,8 +558,11 @@ int main(int argc, char** argv) {
     }
     std::vector<float> w_kn((size_t) IDXD);
     for (auto& x : w_kn) x = 1.0f + 0.1f * rnd(1.0);
-    std::vector<float> cos_tab((size_t) (2000 * S.n_rot / 2)), sin_tab(cos_tab.size());
-    basalt::kernels::build_rope_table((int) S.n_rot, THETA, 2000, cos_tab.data(), sin_tab.data());
+    // One row per position any section below appends: section 6 runs SEL_T cells from position 0, and its last
+    // blocks start past 2000, where a 2000-row table ended and the rotation read past it.
+    const int64_t ROPE_ROWS = std::max<int64_t>(SEL_T, POS_BASE + NT);
+    std::vector<float> cos_tab((size_t) (ROPE_ROWS * S.n_rot / 2)), sin_tab(cos_tab.size());
+    basalt::kernels::build_rope_table((int) S.n_rot, THETA, (int) ROPE_ROWS, cos_tab.data(), sin_tab.data());
     Dev<float> dw_kn, dcos, dsin;
     dw_kn.put(w_kn);
     dcos.put(cos_tab);
@@ -974,7 +978,7 @@ int main(int argc, char** argv) {
     // ================= 6. the whole layer at n_kv = 2100, so the selection is genuinely sparse =============
     int64_t width = 0;
     {
-        const int64_t T = 2100;                      // > 2051, so `width` really truncates
+        const int64_t T = SEL_T;
         width = basalt::kernels::qsa_selection_width(T, S);
         std::vector<float> pk((size_t) T * NKV * HD), pv((size_t) T * NKV * HD), praw((size_t) T * IDXD);
         std::vector<std::vector<double>> k16((size_t) T), v16((size_t) T);

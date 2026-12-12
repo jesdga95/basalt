@@ -6,10 +6,13 @@
 #include "models/gemma4/experts.hpp"
 #include "models/gemma4/prompt.hpp"
 
+#include "basalt/models/vram_reserve.hpp"
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/mapped_table.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/log.hpp"
@@ -36,7 +39,7 @@ constexpr int kTypeNvfp4Planes = 45;
 // what each session needs beside its caches (its graphs and staging), and what the card keeps free for the kernels'
 // modules and the driver
 constexpr uint64_t kSessionFixed = 96 * kMiB;
-constexpr uint64_t kCardSpare = 1024 * kMiB;
+constexpr uint64_t kCardSpare = (uint64_t) models::kGemma4Reserve.mib * kMiB;   // the default reserve
 // with the KV pool: what a session keeps beside the pool (the drafter's chain buffers, the sampling buffers)
 constexpr uint64_t kSessionOwn = 16 * kMiB;
 
@@ -267,18 +270,21 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "gemma4: " + e}; };
     const int64_t E = g.n_embd, V = g.n_vocab;
 
-    // the token embedding: BF16 rows in mapped host memory, gathered by the card
+    // the token embedding: BF16 rows in mapped host memory, gathered by the card (or in VRAM when host pinning fails,
+    // e.g. under WSL2's ~1 GiB pinned budget)
     {
         const TensorRef* t = pack_.find("token_embd.weight");
         if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) V * E * 2) return fail("token_embd.weight is not BF16 [n_embd][n_vocab]");
-        if (cudaHostAlloc((void**) &embd_host_, t->bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess)
-            return fail("cannot pin the token embedding's host memory");
-        if (cudaHostGetDevicePointer((void**) &embd_dev_, embd_host_, 0) != cudaSuccess) return fail("cannot map the token embedding");
         core::LoadItem it;
         it.file = file;
         it.off = t->offset;
         it.bytes = t->bytes;
-        it.host = reinterpret_cast<uint8_t*>(embd_host_);
+        core::MappedTable embd;
+        if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt gemma4", "the token embedding",
+                                        [&](uint64_t b) { return device_buf(b); }, embd, err))
+            return fail(err);
+        embd_host_ = static_cast<uint16_t*>(embd.host);
+        embd_dev_ = static_cast<uint16_t*>(embd.dev);
         reads.add(it);
     }
     if (!mat("output", V, E, reads, file, head_, err, true)) return fail(err);
@@ -315,11 +321,13 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     }
 
     layers_.assign((size_t) g.n_layers, LayerWeights{});
+    layer_bytes_.clear();
     for (int l = 0; l < g.n_layers; ++l) {
         LayerWeights& w = layers_[(size_t) l];
         const std::string b = "blk." + std::to_string(l) + ".";
         w.sh = g.shape(l);
         w.rope = w.sh.window > 0 ? rope_swa_ : rope_full_;
+        const uint64_t before = weight_bytes_;
         const int64_t qd = (int64_t) w.sh.n_head * w.sh.hd, kd = (int64_t) w.sh.n_kv * w.sh.hd;
         auto S = [&](const char* suffix, uint64_t floats) { return small(b + suffix, floats, reads, file, err); };
         if (!mat(b + "attn_q", qd, E, reads, file, w.q, err) || !mat(b + "attn_k", kd, E, reads, file, w.k, err) ||
@@ -329,6 +337,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
             !mat(b + "ffn_up", n_ff_pad_, E, reads, file, w.up, err, false, mlp_nvfp4_) ||
             !mat(b + "ffn_down", E, n_ff_pad_, reads, file, w.down, err, false, mlp_nvfp4_))
             return fail(err);
+        layer_bytes_.push_back(weight_bytes_ - before);
         if (!(w.attn_norm = S("attn_norm.weight", (uint64_t) E)) || !(w.q_norm = S("attn_q_norm.weight", (uint64_t) w.sh.hd)) ||
             !(w.k_norm = S("attn_k_norm.weight", (uint64_t) w.sh.hd)) || !(w.post_attn = S("post_attention_norm.weight", (uint64_t) E)) ||
             !(w.ffn_norm = S("ffn_norm.weight", (uint64_t) E)) || !(w.post_ffw = S("post_ffw_norm.weight", (uint64_t) E)) ||
@@ -418,7 +427,9 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
-    const uint64_t asked = req.vram_reserve_mib > 0 ? (uint64_t) req.vram_reserve_mib * kMiB : kCardSpare;
+    const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kGemma4Reserve.mib, 0);
+    program::log_vram_reserve("basalt gemma4", reserve);
+    const uint64_t asked = (uint64_t) reserve.mib * kMiB;
     card_spare_ = asked > vision_modules ? asked - vision_modules : 0;   // [vision]
     const uint64_t spare = card_spare_ + vision_room;
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
@@ -461,10 +472,10 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         std::snprintf(ex, sizeof ex, ", experts (%s) %.2f GiB on the card (%lld of %d a layer), %.2f GiB in RAM", fmt.c_str(),
                       (double) experts / (double) kGiB, (long long) (tier_->gpu_slots() / g.n_layers), g.n_expert,
                       (double) tier_->ram_bytes() / (double) kGiB);
-    basalt::log::info("basalt gemma4", "weights: projections and head %.2f GiB (%s)%s, embedding %.2f GiB in RAM; context "
+    basalt::log::info("basalt gemma4", "weights: projections and head %.2f GiB (%s)%s, embedding %.2f GiB in %s; context "
                       "%lld x %llu sessions, %s KV",
                       (double) weight_bytes_ / (double) kGiB, mlp_nvfp4_ ? "FP8, the MLP NVFP4" : "FP8", ex,
-                      (double) V * E * 2 / (double) kGiB,
+                      (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM",
                       (long long) ctx_, (unsigned long long) n_sess, kv_ == KvType::F8 ? "fp8" : "fp16");
     return {};
 }

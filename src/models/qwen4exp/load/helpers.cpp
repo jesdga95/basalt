@@ -16,6 +16,21 @@ int fatal_start_error(const std::string& text) {
     basalt::log::error("basalt", "%s", text.c_str());
     return 1;
 }
+void checkpoint_parts(const basalt::core::ModelGeometry& g, const basalt::core::SessionState& ss,
+                      const std::vector<std::unique_ptr<GpuStage>>& stages, uint64_t& bytes, std::vector<uint64_t>& parts) {
+    bytes = 0;
+    parts.clear();
+    auto add = [&](const basalt::core::SessionState& u) {
+        bytes += basalt::core::conversation_checkpoint_bytes(u, g);
+        basalt::core::ConversationStateSizes z;
+        std::string ze;
+        const bool known = basalt::core::conversation_session_sizes(g, u, z, ze);
+        parts.push_back(known && z.gdn >= basalt::core::CheckpointBytes::allocator_type::kMinBytes ? (uint64_t) z.gdn : 0);
+    };
+    add(ss);
+    for (const auto& st : stages) add(st->ss);
+}
+
 // " (N MiB of M MiB VRAM free on this GPU)" for an allocation's failure message (clears the error first)
 std::string vram_free_note() {
     (void) cudaGetLastError();
@@ -62,6 +77,26 @@ int argmax(const std::vector<float>& v) {
 // x16 share costs.  Continuous, so a reading near either edge does not move the share by a large part of its range.
 double pcie_frac_for_gbps(double gbps, double base) {
     return gbps <= 0.0 ? base : base * std::min(1.0, gbps / 20.0);
+}
+
+// The most experts one adaptive round swaps into the VRAM tier, for a link measured at `gbps`.  A round's copies run
+// over the link beside the next decode window and share it with the window's own host traffic, so their bytes must
+// stay a small part of what the link moves in a window: `base` from 50 GB/s up, below that in proportion to the
+// bandwidth, at least `floor`.
+int adapt_swaps_for_gbps(double gbps, int base, int floor) {
+    if (gbps <= 0.0 || gbps >= 50.0) return base;
+    return std::max(floor, (int) std::lround((double) base * gbps / 50.0));
+}
+
+// The chunk size from which one card streams every expert, for a link measured at `gbps`.  Streaming them all costs
+// one pass of the non-resident experts over the link and leaves the CPU pool idle; a routed chunk moves only the
+// share the pool does not take, and the pool's time grows with the chunk.  The crossover therefore moves up as the
+// link slows: `base` from 50 GB/s up, below that in inverse proportion to the bandwidth, in steps of 1024 tokens,
+// at most `cap`.
+int64_t stream_all_min_for_gbps(double gbps, int64_t base, int64_t cap) {
+    if (gbps <= 0.0 || gbps >= 50.0) return base;
+    const int64_t t = (int64_t) std::ceil((double) base * 50.0 / gbps / 1024.0) * 1024;
+    return std::clamp<int64_t>(t, base, cap);
 }
 
 // The current card's host-to-device rate the plans use: the startup probe's best burst, or under --reproducible the

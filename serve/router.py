@@ -22,7 +22,7 @@ import time
 from serve.engine.errors import EngineDied, EngineStartError, EngineStuck, GpuBusy, ModelUnavailable, ServerStarting
 from serve.live import LiveRequests
 from serve.parking import ModelCache
-from serve.service import available_ram_mib
+from serve.service import Outcome, available_ram_mib
 from serve.startup import FAILED, READY, REGISTER_WAIT_S, STARTING
 
 WAITING, GRANTED, FAILED, LEFT = "waiting", "granted", "failed", "left"
@@ -345,7 +345,7 @@ class Router:
         """An external owner takes or returns the GPU between turns; no swap or request may overlap."""
         with self.cv:
             if self.stopping or self.swap or self._unloading or self.running or self.queue:
-                return "busy"
+                return Outcome("busy", "another model is swapping, unloading or serving a request")
             if (self.multi or self.pools) and self.external_sleep is None and self.current is None:
                 return "not loaded"
             svc = self.external_sleep or self.current or self.front

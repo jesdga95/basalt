@@ -69,6 +69,11 @@ inline uint64_t vmm_margin(uint64_t mapped) {
     return std::min(kVmmMarginMaxMiB * kPlanMiB, scaled);
 }
 
+/// A rejected placement gives back its measured shortfall plus the existing mapping margin, net of shared staging.
+inline uint64_t retry_spill_need(uint64_t full, uint64_t device, uint64_t shortfall, uint64_t pool) {
+    return full - device + shortfall + vmm_margin(pool);
+}
+
 /// The largest context at most `want` on `step`'s grid whose pool and VMM margin fit in `room` (0: none does). `pool_at`
 /// is monotone in positions, as a pool's bytes are.
 template <class PoolAt>

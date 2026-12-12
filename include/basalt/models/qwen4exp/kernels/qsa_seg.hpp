@@ -16,7 +16,7 @@
 //   chunks and merge             qsa_dec_attn_seg
 //   commit (tail restore + appends)  native_qsa_indexer_commit_seg
 // A streamed slot (kv_mode 1, INT8) carries its residency map; a resident one a null map, which the resolve skips.
-// Rows are `steps`-indexed as in the single-sequence kernels (the row's own position and counts), INT8 or FP16 pools.
+// Rows are `steps`-indexed as in the single-sequence kernels (the row's own position and counts), INT8, FP16 or NVFP4 pools.
 #pragma once
 
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
@@ -49,11 +49,14 @@ struct QsaSegSlot {
     int32_t* block_pos = nullptr;
     int32_t max_cells = 0;
     int32_t pooled_stride = 0;                        ///< floats from a pooled row to the next
+    uint8_t *k_q4 = nullptr, *v_q4 = nullptr;   ///< NVFP4/Q4_0 pools; the host 4-bit copies travel in `host`
+    bool kv_fp4 = false;                        ///< the pools hold NVFP4 (E2M1 + E4M3/16), not Q4_0
 
     QSA_SEG_HD QsaAttnPools pools() const {
         QsaAttnPools p;
         p.k_pool = k_pool; p.v_pool = v_pool; p.k_q = k_q; p.v_q = v_q; p.k_scale = k_scale; p.v_scale = v_scale;
         p.k_q80 = k_q80; p.v_q51 = v_q51;
+        p.k_q4 = k_q4; p.v_q4 = v_q4; p.kv_fp4 = kv_fp4;
         p.page_table = page_table;
         return p;
     }
@@ -98,10 +101,13 @@ void qsa_block_scores_seg_wide(const QsaSegTable& t, const float* q_idx, const i
 void kv_stream_resolve_seg(const QsaSegTable& t, const int32_t* ids, const int32_t* steps, int64_t cap,
                            const QsaShapes& s, void* stream);
 
-/// qsa_dec_attn over rows of different sequences (INT8 pools when `int8`, else FP16). Same outputs and scratch.
-void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, bool int8, const int32_t* ids, const int32_t* steps,
+/// qsa_dec_attn over rows of different sequences: `mode` is kv_mode_of's (0 FP16, 1 INT8, 5 Q4_0, 6 NVFP4);
+/// rotate_out un-turns each head's output before the gate for the rotated modes (5/6), so the merge can gate and
+/// write the q8_1 rows there too. Same outputs and scratch.
+void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int mode, const int32_t* ids, const int32_t* steps,
                       int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
-                      const float* q_full = nullptr, float* attn_gated = nullptr, void* xq = nullptr);
+                      const float* q_full = nullptr, float* attn_gated = nullptr, void* xq = nullptr,
+                      bool rotate_out = false);
 
 /// qsa_decode_attn_batch over rows of different sequences for K8V5 pools (bit-identical to solo K8V5).
 void qsa_decode_attn_seg_k8v5(const float* q, const QsaSegTable& t, const int32_t* ids, const int32_t* steps,

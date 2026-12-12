@@ -19,7 +19,7 @@ import checkpoint as C  # noqa: E402
 import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q  # noqa: E402
 from model_file import ModelFile  # noqa: E402
-from test_checkpoint import bf16, write_safetensors  # noqa: E402
+from test_checkpoint import bf16, needs_regex, write_safetensors  # noqa: E402
 
 FIXTURE = json.loads((Path(__file__).resolve().parent / "testdata" / "qwen4moe_tiny.json").read_text())
 PREFIX = "model.language_model."
@@ -444,6 +444,7 @@ class CudaExpertsTest(unittest.TestCase):
         self.assertGreater(self.same("gptq"), 0.99)
 
 
+@needs_regex
 class StandalonePackTest(unittest.TestCase):
     """`convert.py --checkpoint DIR --out PACK` for a Qwen4-MoE checkpoint: no BASE pack, no drafter or vision sections,
     every width from the config."""
@@ -469,6 +470,148 @@ class StandalonePackTest(unittest.TestCase):
             ple = meta["tensors"]["per_layer_token_embd.weight"]
             self.assertEqual(ple["shape"], [spec.ple_head_dim, spec.ple_rows(0)])
             self.assertEqual(meta["tensors"]["blk.3.attn_q.weight"]["shape"], [spec.hidden, spec.q_rows])
+
+
+def mxfp8_values(blob: bytes, rows: int, cols: int) -> np.ndarray:
+    """Type-46 rows (per 128 values 4 UE8M0 scales, then 128 E4M3 codes) as float64."""
+    b = np.frombuffer(blob, np.uint8).reshape(rows, cols // 128, 132)
+    sc = np.ldexp(1.0, b[:, :, :4].astype(np.int64) - 127)
+    return (C.E4M3[b[:, :, 4:]].astype(np.float64).reshape(rows, cols // 128, 4, 32) * sc[:, :, :, None]).reshape(rows, cols)
+
+
+class ExpertsMxfp8Test(unittest.TestCase):
+    """--splice PACK --experts-mxfp8 LAYERS --checkpoint DIR: the layers' routed experts rounded once from DIR's BF16
+    weights to MXFP8, every other layer's experts and every other section PACK's bytes."""
+
+    def setUp(self):
+        import copy
+        cfg = copy.deepcopy(FIXTURE["base"])
+        cfg["config"].get("text_config", cfg["config"])["moe_intermediate_size"] = 128   # whole 128-value blocks
+        FIXTURE["mx8"] = cfg
+        self.addCleanup(FIXTURE.pop, "mx8")
+
+    def convert(self, *args, ok=True):
+        run = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "convert.py"), *map(str, args),
+                              "--workers", "2"], capture_output=True, text=True)
+        self.assertEqual(run.returncode == 0, ok, run.stderr + run.stdout)
+        return run.stderr
+
+    def test_rounding_rule(self):
+        rng = np.random.default_rng(3)
+        x = (rng.standard_t(4, size=(4, 256)) * 0.01).astype(np.float32)
+        x[1, :32] = 0.0                                    # an all-zero block
+        x[2, 32:64] *= 1e-6                                # a block far below the others
+        x[3, 64] = 448.0 * 4                               # a block whose largest magnitude is a power of two times 448
+        got = mxfp8_values(C.mxfp8_matrix(x), 4, 256)
+        b = np.frombuffer(C.mxfp8_matrix(x), np.uint8).reshape(4, 2, 132)
+        e = b[:, :, :4].astype(np.int64).reshape(4, 8) - 127
+        amax = np.abs(x.astype(np.float64)).reshape(4, 8, 32).max(axis=2)
+        live = amax > 0
+        self.assertTrue((np.ldexp(448.0, e)[live] >= amax[live]).all())          # within 448 after the scale
+        self.assertTrue((np.ldexp(448.0, e - 1)[live] < amax[live]).all())       # and the smallest such power of two
+        self.assertEqual(e[1, 0], -127)
+        self.assertEqual(e[3, 2], 2)
+        self.assertTrue((got[1, :32] == 0).all())
+        # each code is the nearest E4M3 value of x / 2^e (the table's finite values; ties to the even code)
+        fin = np.isfinite(C.E4M3)
+        vals = C.E4M3[fin].astype(np.float64)
+        for r in range(4):
+            for c in range(256):
+                s = np.ldexp(1.0, int(e[r, c // 32]))
+                d = np.abs(vals - x[r, c] / s)
+                self.assertLessEqual(abs(got[r, c] / s - x[r, c] / s), d.min() + 1e-12, (r, c))
+        rel = np.linalg.norm(got - x) / np.linalg.norm(x)
+        self.assertLess(rel, 0.04)
+
+    @needs_regex
+    def test_splice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "ck"
+            d.mkdir()
+            spec, vals = build(d, "mx8", experts="bf16")
+            tokenizer_files(d, spec.vocab)
+            base, out = Path(tmp) / "base.basalt", Path(tmp) / "mx8.basalt"
+            self.convert("--checkpoint", d, "--out", base)
+            self.convert("--splice", base, "--experts-mxfp8", "0,2-3", "--checkpoint", d, "--out", out)
+            b, m = ModelFile(str(base)), ModelFile(str(out))
+            self.assertEqual(m.names(), b.names())
+            for name in b.names():
+                if name not in ("experts", "experts.layout", "meta"):
+                    self.assertEqual(m.read(name), b.read(name), name)
+                self.assertTrue(m.verify(name), name)
+            h, ff, ne = spec.hidden, spec.moe_ff, spec.experts
+            blob = C.mxfp8_expert_bytes(h, ff)
+            self.assertEqual(blob, 2 * ff * (h // 128) * 132 + h * (ff // 128) * 132)
+            lines = [list(map(int, x.split())) for x in m.read("experts.layout").decode().splitlines()[1:] if x.strip()]
+            old = [list(map(int, x.split())) for x in b.read("experts.layout").decode().splitlines()[1:] if x.strip()]
+            self.assertTrue(m.read("experts.layout").decode().startswith("# experts v6:"))
+            off = 0
+            for (l, gt, dt, o, bb), (_, ogt, odt, oo, obb) in zip(lines, old):
+                self.assertEqual(o, off)
+                if l in (0, 2, 3):
+                    self.assertEqual((gt, dt, bb), (46, 46, blob))
+                else:
+                    self.assertEqual((gt, dt, bb), (ogt, odt, obb))
+                    self.assertEqual(m.read("experts")[o:o + bb * ne], b.read("experts")[oo:oo + obb * ne])
+                off += bb * ne
+            self.assertEqual(m.section("experts")[1], off)
+            ex = m.read("experts")
+            l, e = 2, 5
+            at = lines[l][3] + e * blob
+            p = PREFIX + f"layers.{l}.mlp.experts.{e}."
+            rows = [(vals[p + "gate_proj.weight"], ff, h), (vals[p + "up_proj.weight"], ff, h), (vals[p + "down_proj.weight"], h, ff)]
+            for w, r, c in rows:
+                n = r * (c // 128) * 132
+                self.assertEqual(ex[at:at + n], C.mxfp8_matrix(w))
+                self.assertTrue(np.array_equal(mxfp8_values(ex[at:at + n], r, c), mxfp8_values(C.mxfp8_matrix(w), r, c)))
+                at += n
+            rec = json.loads(m.read("meta"))["checkpoint"]["experts"]
+            self.assertEqual(rec["format"], "nvfp4 + mxfp8")
+            self.assertIn("layers 0, 2, 3", rec["repack"])
+            self.assertIn("other_layers", rec)
+            err = self.convert("--splice", base, "--experts-mxfp8", "4", "--checkpoint", d, "--out", Path(tmp) / "x.basalt", ok=False)
+            self.assertIn("do not exist", err)
+            err = self.convert("--splice", base, "--experts-mxfp8", "0", "--ple-q", "q8_0", "--checkpoint", d,
+                               "--out", Path(tmp) / "y.basalt", ok=False)
+            self.assertIn("--splice with --experts-mxfp8 takes --checkpoint and --out", err)
+
+    @needs_regex
+    def test_pack_from_the_checkpoint(self):
+        """--checkpoint DIR --experts-mxfp8 0-3 --dense-q8-0 --head-i8: the experts and head_i8 sections are the ones the
+        splices write, the projections are Q8_0 blocks, and the layers must all be named."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "ck"
+            d.mkdir()
+            spec, _ = build(d, "mx8", experts="bf16")
+            tokenizer_files(d, spec.vocab)
+            base, spl, whole = (Path(tmp) / f"{n}.basalt" for n in ("base", "spl", "whole"))
+            self.convert("--checkpoint", d, "--dense-q8-0", "--out", base)
+            self.convert("--splice", base, "--experts-mxfp8", "0-3", "--checkpoint", d, "--out", spl)
+            self.convert("--checkpoint", d, "--experts-mxfp8", "0-3", "--dense-q8-0", "--head-i8", "--out", whole)
+            s, w = ModelFile(str(spl)), ModelFile(str(whole))
+            self.assertEqual(set(w.names()) - set(s.names()), {"head_i8"})
+            for name in ("dense", "dense.index", "experts", "experts.layout", "gguf", "hc8"):
+                self.assertEqual(w.read(name), s.read(name), name)
+            self.assertTrue(w.verify("head_i8"))
+            meta = json.loads(w.read("meta"))
+            self.assertEqual(meta["checkpoint"]["experts"]["format"], "mxfp8")
+            self.assertEqual(meta["head_i8"]["section"], "head_i8")
+            self.assertEqual({t["type"] for n, t in meta["tensors"].items() if n.startswith("blk.0.ffn_") and "shexp" in n and "inp" not in n},
+                             {"Q8_0"})
+            err = self.convert("--checkpoint", d, "--experts-mxfp8", "0-2", "--out", Path(tmp) / "x.basalt", ok=False)
+            self.assertIn("names every layer", err)
+
+    @needs_regex
+    def test_nvfp4_checkpoint_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "ck"
+            d.mkdir()
+            spec, _ = build(d, "mx8")
+            tokenizer_files(d, spec.vocab)
+            base = Path(tmp) / "base.basalt"
+            self.convert("--checkpoint", d, "--out", base)
+            err = self.convert("--splice", base, "--experts-mxfp8", "0", "--checkpoint", d, "--out", Path(tmp) / "x.basalt", ok=False)
+            self.assertIn("not BF16", err)
 
 
 class DenseInt8Test(unittest.TestCase):
@@ -526,6 +669,7 @@ class DenseInt8Test(unittest.TestCase):
                               "--workers", "2"], capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
 
+    @needs_regex
     def test_beside_built_with_the_pack_and_added_to_one(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp) / "ck"
@@ -545,6 +689,7 @@ class DenseInt8Test(unittest.TestCase):
             self.convert(tmp, "--roll-back", "--into", two, "--undo-dir", undo)
             self.assertEqual(two.read_bytes(), before)
 
+    @needs_regex
     def test_fp16_scales(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp) / "ck"
@@ -556,6 +701,7 @@ class DenseInt8Test(unittest.TestCase):
             self.assertEqual(json.loads(ModelFile(str(one)).read("meta"))["dense_i8"]["scale"], "fp16")
             self.check(one, d)
 
+    @needs_regex
     def test_only_copy(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp) / "ck"
@@ -579,6 +725,7 @@ class DenseInt8Test(unittest.TestCase):
             self.assertLess(only.section("gguf")[1], both.section("gguf")[1])
             self.assertEqual(only.read("hc8"), both.read("hc8"))
 
+    @needs_regex
     def test_splice_into_a_built_pack(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp) / "ck"
@@ -612,6 +759,7 @@ class DenseInt8Test(unittest.TestCase):
             self.assertNotEqual(run.returncode, 0)
             self.assertIn("int8 dense copy already", run.stderr)
 
+    @needs_regex
     def test_splice_a_new_ple_table(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp) / "ck"
@@ -661,6 +809,101 @@ class DenseInt8Test(unittest.TestCase):
         self.assertEqual((sz.tolist(), int(np.abs(z).max())), ([0.0], 0))
 
 
+@needs_regex
+class SpliceDraftLayerTest(unittest.TestCase):
+    """--splice PACK --mtp --checkpoint DIR: a --one-copy pack takes the draft layer of a checkpoint whose mtp.* tensors
+    changed and is then, byte for byte, the pack the whole recipe builds from that checkpoint."""
+
+    def setUp(self):
+        import copy
+        cfg = copy.deepcopy(FIXTURE["base"])
+        cfg["config"].get("text_config", cfg["config"])["shared_expert_intermediate_size"] = 128   # whole int8 blocks
+        FIXTURE["i8"] = cfg
+        self.addCleanup(FIXTURE.pop, "i8")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def checkpoint(self, where: str, seed: int, wide: bool = False) -> Path:
+        """The tiny checkpoint as `where`/ck with a draft layer in a shard of its own; `seed` picks the layer's values."""
+        d = self.tmp / where / "ck"
+        d.mkdir(parents=True)
+        spec, _ = build(d, "i8")
+        (d / "model-00001-of-00001.safetensors").rename(d / "model-00001-of-00002.safetensors")
+        tokenizer_files(d, spec.vocab)
+        h, ff, ne, r, hd = spec.hidden, spec.moe_ff, spec.experts, spec.hc_lowrank, spec.hc_dim
+        shapes = {"mtp.fc_embedding.weight": (2 * h if wide else h, h),                 # Q8_0
+                  "mtp.hyper_connection_mixer.hc_norm.weight": (hd,),                   # F32, +1
+                  "mtp.layers.0.mlp.gate.weight": (ne, h),                              # BF16 as it is
+                  "mtp.layers.0.self_attn.q_proj.weight": (h, h),
+                  "mtp.layers.0.mlp.experts.gate_up_proj": (ne, 2 * ff, h),
+                  "mtp.layers.0.mlp.experts.down_proj": (ne, h, ff)}
+        for n in ("hyper_connection_mixer", "layers.0.attn_hyper_connection", "layers.0.mlp_hyper_connection"):
+            shapes[f"mtp.{n}.input_mix_weight_down.weight"] = (r, hd)                   # hc_fp8 alone after --one-copy
+            shapes[f"mtp.{n}.input_mix_weight_up.weight"] = (hd, r)
+        rng = np.random.default_rng(seed)
+        write_safetensors(d / "model-00002-of-00002.safetensors",
+                          {n: ("BF16", shp, bf16((rng.integers(-64, 64, size=shp) / 64).astype(np.float32)).tobytes())
+                           for n, shp in shapes.items()})
+        return d
+
+    def convert(self, *args, ok: bool = True) -> str:
+        run = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "convert.py"), *map(str, args),
+                              "--workers", "2"], capture_output=True, text=True)
+        self.assertEqual(run.returncode == 0, ok, run.stderr + run.stdout)
+        return run.stderr
+
+    def recipe(self, d: Path) -> dict:
+        """The published recipe's packs from `d`, by step."""
+        out = {k: d.parent / f"{k}.basalt" for k in ("base", "i8", "head", "one")}
+        self.convert("--checkpoint", d, "--out", out["base"])
+        self.convert("--checkpoint", d, "--dense-i8", "only", "--splice", out["base"], "--out", out["i8"])
+        self.convert("--checkpoint", d, "--splice", out["i8"], "--head-i8", "--hc-fp8", "--out", out["head"])
+        self.convert("--one-copy", "--splice", out["head"], "--out", out["one"])
+        return out
+
+    def test_the_spliced_pack_is_the_rebuilt_one(self):
+        old, new = self.recipe(self.checkpoint("a", 1)), self.recipe(self.checkpoint("b", 2))
+        a, b = ModelFile(str(old["one"])), ModelFile(str(new["one"]))
+        changed = {n for n in a.names() if a.sections[n] != b.sections[n]}
+        self.assertEqual(changed, {"mtp/dense", "mtp/experts", "hc_fp8", "meta"})
+        self.assertNotIn("input_mix_weight", a.read("mtp/dense.index").decode())       # the matrices are hc_fp8's alone
+        spliced = self.tmp / "spliced.basalt"
+        self.convert("--splice", old["one"], "--mtp", "--checkpoint", self.tmp / "b" / "ck", "--out", spliced)
+        self.assertEqual(spliced.read_bytes(), new["one"].read_bytes())
+        # the other tensors of hc_fp8 are the old pack's bytes
+        draft_at = min(e["codes"] for n, e in json.loads(a.read("meta"))["hc_fp8"]["tensors"].items() if n.startswith("mtp."))
+        self.assertGreater(draft_at, 0)
+        self.assertEqual(ModelFile(str(spliced)).read("hc_fp8")[:draft_at], a.read("hc_fp8")[:draft_at])
+        # the pack's own checkpoint gives the pack back
+        same = self.tmp / "same.basalt"
+        self.convert("--splice", old["one"], "--mtp", "--checkpoint", self.tmp / "a" / "ck", "--out", same)
+        self.assertEqual(same.read_bytes(), old["one"].read_bytes())
+        # the shard with the draft layer is all --mtp reads beside config.json
+        part = self.tmp / "part" / "ck"
+        part.mkdir(parents=True)
+        for f in ("config.json", "model-00002-of-00002.safetensors"):
+            shutil.copyfile(self.tmp / "b" / "ck" / f, part / f)
+        alone = self.tmp / "alone.basalt"
+        self.convert("--splice", old["one"], "--mtp", "--checkpoint", part, "--out", alone)
+        self.assertEqual(alone.read_bytes(), new["one"].read_bytes())
+
+    def test_refusals(self):
+        old = self.recipe(self.checkpoint("a", 1))
+        out = self.tmp / "out.basalt"
+        for step in ("base", "i8", "head"):          # the draft layer's matrices or rows are still in other sections
+            err = self.convert("--splice", old[step], "--mtp", "--checkpoint", self.tmp / "a" / "ck", "--out", out, ok=False)
+            self.assertIn("--one-copy pack", err, step)
+        err = self.convert("--splice", old["one"], "--mtp", "--checkpoint", self.checkpoint("w", 1, wide=True), "--out", out,
+                           ok=False)
+        self.assertIn("mtp/dense.index would change", err)
+        err = self.convert("--splice", old["one"], "--mtp", "--out", out, ok=False)
+        self.assertIn("--mtp takes --splice, --checkpoint and --out", err)
+        err = self.convert("--mtp", "--checkpoint", self.tmp / "a" / "ck", "--out", out, ok=False)
+        self.assertIn("--mtp takes --splice, --checkpoint and --out", err)
+        self.assertFalse(out.exists())
+
+
 class Qwen4TokenizerTest(unittest.TestCase):
     """Qwen4's tokenizer.json sets ignore_merges (tiktoken-encoded) and may sit in tokenizer-compat/: the pack names `qwen4`."""
 
@@ -689,6 +932,7 @@ class Qwen4TokenizerTest(unittest.TestCase):
         self.assertEqual(self.kv(False, False)["tokenizer.ggml.pre"], "qwen35")
 
 
+@needs_regex
 class NoPleTest(unittest.TestCase):
     """A Qwen4-MoE config without per-layer embeddings (ple_layer_ids empty, transformers' default): a pack without the n-gram
     table and without any ple key."""
@@ -709,6 +953,7 @@ class NoPleTest(unittest.TestCase):
             self.assertEqual(meta["conversions"]["tensors"], [])
 
 
+@needs_regex
 class SeveralPleLayersPackTest(unittest.TestCase):
     def test_pack_has_a_table_per_layer(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -729,6 +974,7 @@ class DensePackTest(unittest.TestCase):
     """transformers' dense `qwen4` (tiny config pinned to its checkpoint): a qwen4exp pack (as llama.cpp converts it) with a gated MLP in each layer
     and no experts, drafter, vision or n-gram sections."""
 
+    @needs_regex
     def test_pack_from_the_checkpoint_alone(self):
         with tempfile.TemporaryDirectory() as tmp:
             d, out = Path(tmp) / "ck", Path(tmp) / "pack.basalt"

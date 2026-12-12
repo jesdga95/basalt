@@ -23,8 +23,7 @@
 namespace basalt::kernels {
 
 bool dense_tc_supported(int ggml_type, int n_in) noexcept;
-/// The same for this call's shape and weights: IQ3_S only where each 16-row tile takes a block
-/// of its own (dense_tc.cu's one-tile path).
+/// The same for this call's shape and weights (non-null, 4-byte aligned weights, n_out >= 1).
 bool dense_tc_supported(int ggml_type, int n_in, int n_out, const void* weights) noexcept;
 
 void dense_tc(int ggml_type, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
@@ -38,7 +37,7 @@ enum class DenseTcLayout { none, one, tile, split2, split1 };
 DenseTcLayout dense_tc_layout(int ggml_type, int n_in, int n_out, const void* weights) noexcept;
 
 /// Two projections of one input in one launch (whole 16-row tiles, the first matrix's then the second's; types as
-/// above plus IQ3_S): each output is bitwise the same for every ncols and column.
+/// above): each output is bitwise the same for every ncols and column.
 bool dense_tc_pair_supported(int type0, int type1, int n_in) noexcept;
 void dense_tc_pair(int type0, const void* w0, float* y0, int n_out0, int type1, const void* w1, float* y1, int n_out1,
                    const void* x_q8_1, int n_in, int ncols, void* stream);
@@ -55,18 +54,22 @@ bool dense_sk_supported(int n_in, int ncols, int n_out0, int n_out1, const void*
 void dense_sk(const void* w0, float* y0, int n_out0, const void* w1, float* y1, int n_out1, const void* x_q8_1, int n_in, int ncols,
               void* stream);
 
-/// The W8A8 head: y[t * n_out + r] = row r . column t of the window's int8 plane (w8a8_quantize on `x_q8_1`) against the
-/// pack's row-scaled int8 head (codes, then FP32 row scales).
+/// Wide-window Q8_0 projections (dense_sk_q8.cu; past eight tokens on tensor cores): matches dense_tc's layout tree
+/// bit for bit.  w1 null: one matrix.
+bool dense_sk_q8_supported(int n_in, int ncols, int n_out0, int n_out1, const void* w0, const void* w1,
+                           const void* x) noexcept;
+void dense_sk_q8(DenseTcLayout layout, const void* w0, float* y0, int n_out0, const void* w1, float* y1, int n_out1,
+                 const void* x_q8_1, int n_in, int ncols, void* stream);
+
 /// The window's activation rows (n_in floats each) quantized once to a per-token int8 plane kept for `key` (the q8_1
-/// buffer the head names); w8a8_head reads that plane.
+/// buffer the W8A8 head names: i8p_head.hpp reads that plane).
 void w8a8_quantize(const float* x, const void* key, int n_in, int ncols, void* stream);
 /// The bytes of a row-scaled int8 plane of n_out rows of n_in.
 std::size_t w8a8_plane_bytes(long long n_out, int n_in);
-void w8a8_head(const void* plane, int n_in, int n_out, const void* x_q8_1, int ncols, float* y, void* stream);
-/// w8a8_head over the rows ids[0, n_rows) of the plane's n_out (y[t * n_rows + i] scores row ids[i]; a negative id scores
-/// row 0), read in place: the same kernel and bits as those rows of w8a8_head, at most 8 columns.
-void w8a8_head_rows(const void* plane, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_q8_1, int ncols,
-                    float* y, void* stream);
+/// The plane w8a8_quantize last rounded for `key` (codes [ncols][n_in], then the column scales); it must hold ncols
+/// columns of n_in.  The check reads the last host-side call, a graph capture's for a captured quantize: a reader
+/// outside that graph rounds the plane again first.
+const void* w8a8_act(const void* key, int n_in, int ncols);
 
 /// The 16-byte aligned `bytes` at w into L2 (bulk prefetches), as a kernel on the stream that lets the next kernel in
 /// at once and ends after the kernel before it.

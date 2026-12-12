@@ -22,6 +22,7 @@ sys.path.insert(0, str(HERE.parent))
 import checkpoint_ernie55 as E  # noqa: E402
 import model_sections as S  # noqa: E402
 from model_file import ModelFile  # noqa: E402
+from test_checkpoint import needs_regex  # noqa: E402
 
 
 def write_safetensors(path: pathlib.Path, tensors: dict[str, tuple[str, np.ndarray]]) -> None:
@@ -291,6 +292,7 @@ class TestCheckpointErnie55(unittest.TestCase):
         want = E.MXFP4_VALUES[nib] * sc
         np.testing.assert_array_equal(got, want)
 
+    @needs_regex
     def test_end_to_end_convert_and_verify(self):
         rng = np.random.default_rng(42)
         with tempfile.TemporaryDirectory() as td:

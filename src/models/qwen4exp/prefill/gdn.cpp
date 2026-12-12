@@ -20,7 +20,7 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
     // the BF16 product rows (qkv, z, out) take no LoRA here
     if (!no_lora(core::kLoopQkv) || !no_lora(core::kLoopZ) || !no_lora(core::kLoopOut)) return false;
-    // qkv and z leave the product as BF16 rows (the int8 tensor cores' or, for native GGUF blocks, the FP16 product's)
+    // qkv and z leave the product as BF16 rows (the int8 tensor cores' or, for native Q6_K blocks, the FP16 product's)
     if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_qkv.weight", wqkv, m.qkv}, {"attn_gate.weight", wg, m.z}},
                     err, i8::Epilogue::StoreBF16))
         return false;

@@ -64,7 +64,7 @@ std::string LoadSummary::feed(const std::string& raw, double now) {
         if (w.size() == 2 && number(w[1], a)) total_ = a;
         return "";
     }
-    // the weights line is the load; the n-gram table lock and the session state are outside it
+    // the weights line is the load, every byte the start places; the session state is outside it
     if (w[0] != "weights" || w.size() != 3 || !number(w[1], a) || !number(w[2], b)) return "";
 
     std::string out;

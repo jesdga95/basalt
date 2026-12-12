@@ -48,5 +48,24 @@ class Rope(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 D.rope_theta(cfg)
 
+class Staged(unittest.TestCase):
+    def test_read_by_name_then_removed(self):
+        """The section's bytes are read back by name while the context is open (which a NamedTemporaryFile open with
+        delete on close refuses on Windows), and the file is gone after it."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            with D.staged_file(Path(d), ".dflash2-") as f:
+                f.write(b"section bytes")
+                f.close()
+                with open(f.name, "rb") as r:
+                    self.assertEqual(r.read(), b"section bytes")
+                name = f.name
+            self.assertFalse(Path(name).exists())
+            with self.assertRaises(RuntimeError), D.staged_file(Path(d), ".dflash2-") as f:
+                name = f.name
+                raise RuntimeError
+            self.assertFalse(Path(name).exists())
+
+
 if __name__ == "__main__":
     unittest.main()

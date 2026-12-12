@@ -52,10 +52,11 @@ RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="${BASALT_MOD
 FROM nvidia/cuda:${CUDA_TAG}-runtime-ubuntu24.04
 
 # The base already carries the CUDA runtime and cuBLAS, the only CUDA libraries
-# the engine links. python3 is what the venv's python points at.
+# the engine links. python3 is what the venv's python points at; the FFmpeg
+# libraries are loaded at run time for video input.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates python3 \
+        ca-certificates libavcodec60 libavformat60 libavutil58 libswscale7 python3 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/basalt

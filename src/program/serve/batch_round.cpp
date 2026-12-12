@@ -211,7 +211,36 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     else while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
     const int64_t ctx = slot_context(b);
     int emit_a = a;   // last row whose pick is emitted (-1 if grammar hits a dead end on row 0)
+    if (sl.script_guard.on && script_vocab) {
+        const int max_emit = (int) std::min<int64_t>(std::max<int64_t>(0, sl.max_new - sl.produced),
+                                                     std::max<int64_t>(1, ctx - sl.p - 1));
+        std::string why;
+        if (!sl.script_guard.check_window(
+                script_vocab.get(), out_.data(), 0, emit_a, a, max_emit, o.eos_ids, sl.bias,
+                [&](int miss, const std::vector<float>& bias, int32_t& t) {
+                    const basalt::model::Result r = s.resample_row(miss, nullptr, bias.data(), t);
+                    if (!r.ok()) why = r.message;
+                    return r.ok();
+                }))
+            return failed(why.empty() ? "the script filter draw failed" : why);
+    }
     if (sl.guard != nullptr && sl.guard->on()) {
+        std::shared_ptr<const std::vector<float>> g_sb;
+        std::vector<float> g_comb;
+        const std::vector<float>* g_bias_ptr = &sl.bias;
+        const bool script_bias_on = sl.script_guard.on && script_vocab;
+        if (script_bias_on) {
+            if (sl.bias.empty()) {
+                g_sb = script_vocab->bias(sl.script_guard.banned_mask, sl.script_guard.hard_ban);
+                g_bias_ptr = g_sb.get();
+            } else {
+                script_vocab->combined_bias(sl.bias, sl.script_guard.banned_mask, sl.script_guard.hard_ban, g_comb);
+                g_bias_ptr = &g_comb;
+            }
+        }
+        const float* redraw_bias = (script_bias_on && g_bias_ptr->size() == (size_t) n_vocab)
+                                       ? g_bias_ptr->data()
+                                       : nullptr;
         const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
         const bool cont_ok = w.tree_acc < 0 && (!w.d.drawn_drafts || sp.greedy || sp.temperature <= 0.0f);
         int scan_from = 0;
@@ -233,9 +262,9 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             int32_t y = -1;
             std::string why;
             const basalt::program::grammar::Redraw verdict = sl.guard->redraw(
-                {},
-                [&](const std::vector<float>& bias, int32_t& t) {
-                    const basalt::model::Result r = s.resample_row(miss, bias.data(), t);
+                *g_bias_ptr,
+                [&](const uint32_t* allow_mask, size_t, int32_t& t) {
+                    const basalt::model::Result r = s.resample_row(miss, allow_mask, redraw_bias, t);
                     if (!r.ok()) why = r.message;
                     return r.ok();
                 },
@@ -320,7 +349,6 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
 
 // The tokens go out: the write itself is timed for the gap warning's emit.
 void Runtime::slot_window_emit(int b, SlotWin& w) {
-    (void) b;
     if (w.reading || w.emitted) return;
     w.emitted = true;
     double emit_ms_w = 0;
@@ -329,6 +357,7 @@ void Runtime::slot_window_emit(int b, SlotWin& w) {
         if (!w.line.empty()) basalt::protocol::emit_text(w.line + "\n");
     }
     gap_emit_ms += emit_ms_w;
+    if (auto& timing = bs[(size_t) b].decode_timing) timing->emit_ms += emit_ms_w;
 }
 
 // The tokens go out while the drafts run; then the drafts are read, and the slot ends or goes on.
@@ -346,6 +375,12 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         return true;
     }
     slot_window_emit(b, w);
+    if (auto& timing = sl.decode_timing) {
+        timing->rows += w.T;
+        timing->verify_ms += w.win_ms;
+        timing->launch_ms += w.parts.launch_ms;
+        timing->host_ms += w.parts.host_ms;
+    }
     {   // the decode gap warnings: judge this window's gap since the slot's previous emit, and keep its baselines
         const Clock::time_point now = Clock::now();
         WindowRecord rec;
@@ -449,6 +484,20 @@ void Runtime::end_slot(int b, const char* fin) {
     std::printf("BDONE %d %lld %s %.1f %lld %lld %lld %lld %lld %lld\n", b, (long long) sl.produced, fin, ms,
                 (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows,
                 (long long) lc.hits, (long long) lc.lookups, (long long) lc.offloaded);
+    if (sl.decode_timing && sl.windows > 0) {
+        const auto& timing = *sl.decode_timing;
+        const auto adapt = slot_session(b).decode_adapt_stats();
+        const double w = (double) sl.windows;
+        basalt::log::info("basalt decode timing", "%lld windows, slot %d, avg T %.2f, %.2f tokens/window, "
+                          "%.2f ms/window: shared verify %.2f", (long long) sl.windows, b, timing.rows / w,
+                          (sl.produced - timing.first_tokens) / w, ms / w, timing.verify_ms / w);
+        basalt::log::info("basalt decode host", "ms/window: shared graph launch %.3f, shared verify host %.3f, "
+                          "emit %.3f; shared adapt thread %.3f; shared swaps copied %.1f MiB in, %.1f MiB out",
+                          timing.launch_ms / w, timing.host_ms / w, timing.emit_ms / w,
+                          (double) (adapt.worker_ns - timing.adapt0.worker_ns) / (w * 1e6),
+                          (double) (adapt.in_bytes - timing.adapt0.in_bytes) / 1048576.0,
+                          (double) (adapt.out_bytes - timing.adapt0.out_bytes) / 1048576.0);
+    }
     if (!sl.sum_prompt.empty()) {   // the request's summary, as a solo request prints it
         const double all_ms = sl.sum_ms + ms;
         basalt::log::info("basalt serve", "%s, %lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld, %zu checkpoints%s",
@@ -467,6 +516,7 @@ void Runtime::end_slot(int b, const char* fin) {
     if (!sl.cached) drop_slot(b);
     sl.idle_busy = busy_now();
     sl.guard.reset();
+    sl.decode_timing.reset();
 }
 
 void Runtime::drop_slot(int b) {
@@ -499,6 +549,7 @@ struct SplitPipeJob {
     int spec_cap = 0;
     int per_slot_cap = 0;
     int n_act = 0;
+    int share = 0;   // the slots that share the job's rows (pipeline_share_slots): its drafts' cap, not n_act
     bool confident = false;
     basalt::model::Result res{};
 };
@@ -639,7 +690,7 @@ bool Runtime::drain_split_pipeline() {
         if (job->confident && job->wins[k].want > 0) job->wins[k].want = kSpecMax;
         else
             job->wins[k].want =
-                std::min(job->wins[k].want, std::min(job->per_slot_cap - 1, std::max(0, (job->spec_cap + job->n_act - 1) / job->n_act - 1)));
+                std::min(job->wins[k].want, std::min(job->per_slot_cap - 1, std::max(0, (job->spec_cap + job->share - 1) / job->share - 1)));
         if (job->wins[k].want > 0) {
             const BSlot& sl = bs[(size_t) b];
             dp.ds.push_back(&slot_session(b));
@@ -674,6 +725,13 @@ bool Runtime::drain_split_pipeline() {
 // slot then finishes as above.  On a 2-card split model that supports stage0/stage1 pipelining, >= 2 active decoding slots
 // split into two balanced microbatches so card 0 (stage 0 + drafting) overlaps card 1 (stage 1) continuously across rounds.
 bool Runtime::batch_round() {
+    if (o.conversation_cache_prefault_mib > 0) {
+        int largest = -1;
+        for (int b = 0; b < (int) bs.size(); ++b)
+            if (bs[(size_t) b].active && !bs[(size_t) b].swapped &&
+                (largest < 0 || bs[(size_t) b].p > bs[(size_t) largest].p)) largest = b;
+        if (largest >= 0) set_park_prefault_target(bs[(size_t) largest].p, false, largest);
+    }
     // the command thread's work between two rounds (decode_gaps.hpp): the span from the last round's end to here;
     // counted here rather than in dispatch(), so the prompt reads' next_batch_window rounds are counted too
     if (round_end_.time_since_epoch().count() != 0)
@@ -686,8 +744,13 @@ bool Runtime::batch_round() {
         std::printf("ERR %s\n", m.c_str());
         return false;
     };
+    const auto use_draft_cost = [&](const basalt::model::ModelSession& s) {
+        if (o.reproducible || s.max_window() <= 1 || s.split_pipeline_capable()) return false;
+        if (s.full_draft_windows()) return draft_cost_on();
+        return s.measured_rounds() && s.routed_experts().first > 0;
+    };
     const auto plan_windows = [&](const std::vector<int>& slots_in, int total_act, int cap, std::vector<SlotWin>& wins,
-                                  std::vector<int>& rows, int& spec_cap, int& per_slot_cap, bool& confident) {
+                                  std::vector<int>& rows, int& spec_cap, int& per_slot_cap, bool& confident, int share_slots) {
         constexpr int kShortSpecCap = 16;
         constexpr int kLongSpecCap = 96;
         const int n_local = (int) slots_in.size();
@@ -698,7 +761,7 @@ bool Runtime::batch_round() {
         rows.resize(slots_in.size());
         confident = false;
         const BSlot& s0 = bs[(size_t) slots_in[0]];
-        if (slot_session(slots_in[0]).full_draft_windows() && draft_cost_on() && total_act > 1) {
+        if (use_draft_cost(slot_session(slots_in[0])) && total_act > 1) {
             // the draft rows the windows' cost model prices best, taken in order of their chance
             const int most = std::max(1, slot_session(slots_in[0]).max_window());
             std::vector<std::vector<double>> joint(slots_in.size());
@@ -707,7 +770,7 @@ bool Runtime::batch_round() {
                 double all = 1.0;
                 for (int k = 0; k < std::min(sl.n_dr, most - 1); ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
             }
-            const std::vector<int> share = dcost.shares(joint, most, cap * n_local / std::max(1, total_act));
+            const std::vector<int> share = dcost.shares(joint, most, cap);
             per_slot_cap = most;
             for (int i = 0; i < n_local; ++i) {
                 wins[(size_t) i].confident = true;
@@ -715,11 +778,17 @@ bool Runtime::batch_round() {
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
         } else if (slot_session(slots_in[0]).full_draft_windows()) {   // every slot its whole window, within the round's rows
-            per_slot_cap = std::max(1, cap / std::max(1, total_act));
+            per_slot_cap = full_window_rows(cap, share_slots);
             for (int i = 0; i < n_local; ++i) {
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], per_slot_cap);
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
+            const std::vector<int> share = batch_fair_shares(rows, std::max(n_local, cap * n_local / std::max(1, total_act)));
+            for (int i = 0; i < n_local; ++i)
+                if (share[(size_t) i] < rows[(size_t) i]) {
+                    slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], share[(size_t) i]);
+                    rows[(size_t) i] = wins[(size_t) i].T;
+                }
         } else if (slot_session(slots_in[0]).own_window(s0.dprob, s0.n_dr) > 0) {
             int64_t max_pos = 0;
             for (int i = 0; i < n_local; ++i) max_pos = std::max(max_pos, bs[(size_t) slots_in[(size_t) i]].p);
@@ -762,6 +831,7 @@ bool Runtime::batch_round() {
         job->spec_cap = spec_cap;
         job->per_slot_cap = per_slot_cap;
         job->n_act = n_act;
+        job->share = n_act;
         job->confident = confident;
         job->slots.reserve(group.size());
         job->wins.reserve(group.size());
@@ -792,7 +862,7 @@ bool Runtime::batch_round() {
             if (job.confident && job.wins[k].want > 0) job.wins[k].want = kSpecMax;
             else
                 job.wins[k].want =
-                    std::min(job.wins[k].want, std::min(job.per_slot_cap - 1, std::max(0, (job.spec_cap + job.n_act - 1) / job.n_act - 1)));
+                    std::min(job.wins[k].want, std::min(job.per_slot_cap - 1, std::max(0, (job.spec_cap + job.share - 1) / job.share - 1)));
             if (job.wins[k].want > 0) {
                 const BSlot& sl = bs[(size_t) b];
                 dp.ds.push_back(&slot_session(b));
@@ -876,11 +946,14 @@ bool Runtime::batch_round() {
             std::vector<int> rows;
             int spec_cap = 0, per_slot_cap = 0;
             bool confident = false;
-            const int micro_cap = std::max((int) avail.size(), (cap * (int) avail.size() + total_act - 1) / total_act);
-            plan_windows(avail, total_act, micro_cap, wins, rows, spec_cap, per_slot_cap, confident);
+            const bool full = slot_session(avail[0]).full_draft_windows();
+            const int micro_cap = pipeline_job_cap(cap, (int) avail.size(), total_act, full);
+            const int share = pipeline_share_slots((int) avail.size(), total_act, full);
+            plan_windows(avail, total_act, micro_cap, wins, rows, spec_cap, per_slot_cap, confident, share);
             const std::vector<std::vector<size_t>> groups = batch_groups(rows, cap);
             if (groups.size() == 1) {
                 auto next_job = make_job(avail, wins, groups[0], spec_cap, per_slot_cap, total_act, confident);
+                next_job->share = share;
                 // Run stage 0 of `avail` on card 0 concurrently with the in-flight stage 1 on card 1.
                 const basalt::model::Result r0 =
                     next_job->ss[0]->decode_batch_stage0(next_job->ss.data(), next_job->rq.data(), (int) next_job->ss.size());
@@ -1004,17 +1077,21 @@ bool Runtime::batch_round() {
     // the rounds measured more without drafts; the groups take up to batch_cap rows, so a slot reading its prompt's forced
     // rows is not held to a draft share
     const bool measured = slot_session(act[0]).measured_rounds() && !o.reproducible;   // --reproducible: the fixed rules
-    if (draft_cost_on()) {
+    const bool dcost_on = use_draft_cost(slot_session(act[0]));
+    if (dcost_on) {
         const std::pair<int, int> ex = slot_session(act[0]).routed_experts();
         dcost.set_experts(ex.first, ex.second);
     }
-    const bool spec = !measured || slot_session(act[0]).full_draft_windows() || spolicy.draft(n_act);
+    // DraftCost prices each draft row against a single-window t(R) = a + b R + c U(R) model (pruning down to 1 row/slot
+    // whenever drafts do not pay), so it supersedes both the coarse SpecPolicy on/off switch and GroupPolicy splitting.
+    const bool bandits = measured && !dcost_on;
+    const bool spec = !bandits || slot_session(act[0]).full_draft_windows() || spolicy.draft(n_act);
     const int cap = spec ? slot_session(act[0]).round_rows(n_act) : std::min(batch_cap, n_act);
     std::vector<SlotWin> wins;
     std::vector<int> rows;
     int spec_cap = 0, per_slot_cap = 0;
     bool confident = false;
-    plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident);
+    plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act);
 
     // Prime the 2-card split pipeline when >= 2 decoding slots can split into two balanced microbatches.
     if (n_act >= 2 && !any_reading && all_act_pipe_ok()) {
@@ -1048,7 +1125,7 @@ bool Runtime::batch_round() {
     }
 
     const std::vector<std::vector<size_t>> groups =
-        measured ? gpolicy.groups(rows, batch_cap, basalt::kernels::kWindowSegsMax) : batch_groups(rows, batch_cap);
+        bandits ? gpolicy.groups(rows, batch_cap, basalt::kernels::kWindowSegsMax) : batch_groups(rows, batch_cap);
     // each group's rows down to a count whose graphs the model captured ahead: the longest decoding windows give up their
     // last draft rows first (a slot keeps its row; a slot reading its prompt is not trimmed)
     for (const std::vector<size_t>& group : groups) {
@@ -1072,10 +1149,11 @@ bool Runtime::batch_round() {
     }
     last_round_rows = 0;
     for (const int r : rows) last_round_rows += r;
-    if (measured && n_act > 1 && ++gp_rounds_ % 256 == 0)
+    if (bandits && n_act > 1 && ++gp_rounds_ % 256 == 0)
         basalt::log::info("basalt batch", "round groups: %s; tokens a ms by slot class with drafts and without:%s",
                           gpolicy.describe().c_str(), spolicy.describe().c_str());
-    if (draft_cost_on() && ++dc_rounds_ % 256 == 0) basalt::log::info("basalt batch", "draft cost: %s", dcost.describe().c_str());
+    if (dcost_on && n_act > 1 && ++dc_rounds_ % 256 == 0)
+        basalt::log::info("basalt batch", "draft cost: %s", dcost.describe().c_str());
     int round_tokens = 0;
     double round_win_ms = 0.0, round_draft_ms = 0.0;
     int round_win_rows = 0;
@@ -1127,7 +1205,10 @@ bool Runtime::batch_round() {
         if (have_parts) gap_offload_ms += std::min(win_ms, std::max(0.0, gp.cpu_offload_ms));
         round_win_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         round_win_rows += group_rows;
-        if (draft_cost_on() && !group_busy_reading(group)) dcost.observe(group_rows, win_ms);
+        if (dcost_on && n_act > 1 && group.size() > 1 && !group_busy_reading(group) && !ss[0]->window_cold()) {
+            const double obs_ms = win_ms - ss[0]->window_capture_ms();
+            if (obs_ms > 0.0) dcost.observe(group_rows, obs_ms);
+        }
         // every slot's tokens and the rows each keeps, then the group's drafts as one pass, then each slot's tokens out
         // and drafts read
         std::vector<int> kept;
@@ -1182,10 +1263,10 @@ bool Runtime::batch_round() {
         basalt::model::beside_yield().store(false, std::memory_order_release);
     }
     // (a round that reads prompt rows is not the steady state the group means follow: they stay out of them)
-    if (measured && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
+    if (bandits && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
-    if (measured) spolicy.observe(round_tokens, round_ms);
-    if (draft_cost_on() && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);
+    if (bandits) spolicy.observe(round_tokens, round_ms);
+    if (dcost_on && n_act > 1 && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);
     return true;
 }
 

@@ -25,6 +25,19 @@ class DsModel;
 
 constexpr int kDsparkBlock = 5;     ///< rows of a block: the anchor and four mask tokens
 constexpr int kDsparkWindow = 128;  ///< positions before the block a stage attends
+constexpr int kDsparkStages = 3;    ///< DeepSeek-V4.1 stages the drafter runs
+constexpr int kDsparkExperts = 128; ///< routed experts of each stage
+
+/// The file in data/profiles that ranks each stage's experts, most routed first. It ranks the drafter's own experts, so
+/// every pack reads the same file whatever its own expert count, a pack with experts removed included.
+inline std::string dspark_ranking_file() {
+    return "deepseek41-dspark-" + std::to_string(kDsparkStages) + "x" + std::to_string(kDsparkExperts) + ".prof";
+}
+
+/// That file under `profile_dir`; empty when there is no folder.
+inline std::string dspark_ranking_path(const std::string& profile_dir) {
+    return profile_dir.empty() ? std::string() : profile_dir + "/" + dspark_ranking_file();
+}
 
 struct DsparkDraft {
     int n = 0;                                   ///< the drafts the block made
@@ -35,6 +48,14 @@ struct DsparkDraft {
     float conf[kDsparkBlock];                    ///< the confidence head's estimate that token[i] is accepted
     int32_t q_ids[kDsparkBlock][kDsparkQMax];    ///< proposal support token ids per draft (-1 padded)
     float q_p[kDsparkBlock][kDsparkQMax];        ///< normalized proposal probabilities per draft (0.0f padded)
+};
+
+struct DsparkBatchItem {
+    int window = -1;
+    int32_t anchor = -1;
+    int64_t pos = 0;
+    int n_out = kDsparkBlock;
+    const DsparkDrawMeta* draw = nullptr;        ///< null or temperature <= 0: greedy
 };
 
 /// The experts each of `stages` stages keeps: its first `keep` in the ranked (stage, expert) pairs, topped up in index order
@@ -66,6 +87,9 @@ public:
 
     /// Window `w`'s latents of positions pos0.. from `n_rows` rows of target features (host, feature_floats() each).
     bool inject(int w, int64_t pos0, int n_rows, const float* features, std::string& err);
+    /// Window `w`'s latents from `n_rows` target feature rows already on `device()`, ordered after `ready_stream`.
+    bool inject_device(int w, int64_t pos0, int n_rows, const float* dev_features, void* ready_stream,
+                       std::string& err);
     /// The latents of a verify window's `n_rows` rows (at most 8, positions pos0..) made from their target features
     /// `features` (device, on the drafter's card, feature_floats() a row) once `ready` (an event of the stream that
     /// writes them) has passed, at low priority beside the window; `commit` then moves the accepted ones into window
@@ -82,6 +106,9 @@ public:
                      const DsparkDrawMeta* draw = nullptr);
     /// Waits for the block.
     bool draft_end(DsparkDraft& out, std::string& err);
+    /// Runs `count` blocks in batched GPU passes (chunked internally), producing outputs bitwise identical to calling
+    /// `draft_begin` + `draft_end` for each item in turn.
+    bool draft_batch(const DsparkBatchItem* items, int count, DsparkDraft* out, std::string& err);
     /// Forgets window `w`'s rows at or above `pos`: another conversation's rows are not to be read.
     void forget_from(int w, int64_t pos);
     /// Forgets the whole of window `w`.

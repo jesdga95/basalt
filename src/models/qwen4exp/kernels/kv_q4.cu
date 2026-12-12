@@ -4,6 +4,7 @@
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
+#include "fwht256.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -22,8 +23,9 @@ void check(const char* what) {
     }
 }
 
-// Fast Walsh-Hadamard Transform for N = 256: one warp per row, 8 values per lane in registers.
-// Orthonormal (scale 1/sqrt(256) = 1/16), so it is its own inverse.
+// Fast Walsh-Hadamard Transform for N = 256: one warp per row, 8 values per lane in registers. Orthonormal (scale
+// 1/sqrt(256) = 1/16), so it is its own inverse. The butterflies are fwht256_regs, which the prompt attention
+// calls too when it rotates q and its output itself.
 __global__ void fwht256_kernel(const float* __restrict__ src, float* __restrict__ dst, int64_t n_rows, float scale) {
     constexpr int warp_size = 32;
     constexpr int N = 256;
@@ -39,33 +41,8 @@ __global__ void fwht256_kernel(const float* __restrict__ src, float* __restrict_
     const int lane = threadIdx.x;
 
 #pragma unroll
-    for (int i = 0; i < el_w; ++i) reg[i] = row_src[i * warp_size + lane] * scale;
-
-    // the low 5 index bits live across lanes
-#pragma unroll
-    for (int h = 1; h < warp_size; h *= 2) {
-#pragma unroll
-        for (int j = 0; j < el_w; ++j) {
-            const float val = reg[j];
-            const float val2 = __shfl_xor_sync(0xffffffffu, val, h, warp_size);
-            reg[j] = (lane & h) == 0 ? val + val2 : val2 - val;
-        }
-    }
-    // the high 3 bits across each lane's registers
-#pragma unroll
-    for (int h = warp_size; h < N; h *= 2) {
-        const int step = h / warp_size;
-#pragma unroll
-        for (int j = 0; j < el_w; j += 2 * step) {
-#pragma unroll
-            for (int k = 0; k < step; ++k) {
-                const float x = reg[j + k];
-                const float y = reg[j + k + step];
-                reg[j + k] = x + y;
-                reg[j + k + step] = x - y;
-            }
-        }
-    }
+    for (int i = 0; i < el_w; ++i) reg[i] = row_src[i * warp_size + lane];
+    fwht256_regs(reg, lane, scale);
 #pragma unroll
     for (int i = 0; i < el_w; ++i) row_dst[i * warp_size + lane] = reg[i];
 }

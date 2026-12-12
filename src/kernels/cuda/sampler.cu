@@ -70,6 +70,15 @@ __device__ __forceinline__ float apply_penalties(float logit, int count, const S
     return logit;
 }
 
+__device__ __forceinline__ bool token_allowed(const SamplerParams& p, int v) {
+    return !p.allow_mask || ((p.allow_mask[v >> 5] >> (v & 31)) & 1u) != 0u;
+}
+
+__device__ __forceinline__ float masked_logit(const float* l, int v, const SamplerParams& p) {
+    if (!token_allowed(p, v)) return __int_as_float(0xff800000);
+    return p.logit_bias ? l[v] + p.logit_bias[v] : l[v];
+}
+
 /// /// **THE GREEDY ARGMAX, ONE BLOCK PER TOKEN, COVERING THE VOCABULARY.**
 /// ///
 /// /// **WHY THIS IS A SEPARATE KERNEL AND NOT A BRANCH.**  The decode path has `n_tokens == 1`, so a grid over TOKENS
@@ -123,6 +132,7 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
     float bv = __int_as_float(0xff800000);   // -inf
     int best = n_vocab;
     for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
+        if (!token_allowed(p, v)) continue;
         const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
         if (s > bv) { bv = s; best = v; }
     }
@@ -683,6 +693,7 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
         float bv = __int_as_float(0xff800000);   // -inf
         int best = n_vocab;
         for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
+            if (!token_allowed(p, v)) continue;
             const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
             if ((s < prev_v || (s == prev_v && v > prev_i)) && s > bv) { bv = s; best = v; }
         }
@@ -811,13 +822,13 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
 #pragma unroll
     for (int j = 0; j < kSplitPerLane; ++j) {
         const int v = lo + 32 * j + lane;
-        s[j] = v < n_vocab ? (p.logit_bias ? l[v] + p.logit_bias[v] : l[v]) : __int_as_float(0xff800000);
+        s[j] = v < n_vocab ? masked_logit(l, v, p) : __int_as_float(0xff800000);
     }
     if (use_bits) {
 #pragma unroll
         for (int j = 0; j < kSplitPerLane; ++j) {
             const int v = lo + 32 * j + lane, b = v - blo;
-            if (v < n_vocab && (bits[b >> 5] & (1u << (b & 31))))
+            if (v < n_vocab && (bits[b >> 5] & (1u << (b & 31))) && token_allowed(p, v))
                 s[j] = apply_penalties(s[j], history_count(hrow, hlen, v), p);
         }
     }
@@ -919,13 +930,13 @@ sampler_fused_kernel(const float* __restrict__ logits, int n_vocab, const int* _
 #pragma unroll
     for (int j = 0; j < kPer; ++j) {
         const int v = lo + 32 * j + lane;
-        s[j] = v < n_vocab ? (p.logit_bias ? l[v] + p.logit_bias[v] : l[v]) : __int_as_float(0xff800000);
+        s[j] = v < n_vocab ? masked_logit(l, v, p) : __int_as_float(0xff800000);
     }
     if (use_bits) {
 #pragma unroll
         for (int j = 0; j < kPer; ++j) {
             const int v = lo + 32 * j + lane, b = v - blo;
-            if (v < n_vocab && (bits[b >> 5] & (1u << (b & 31))))
+            if (v < n_vocab && (bits[b >> 5] & (1u << (b & 31))) && token_allowed(p, v))
                 s[j] = apply_penalties(s[j], history_count(hrow, hlen, v), p);
         }
     }
@@ -1053,8 +1064,14 @@ __device__ __forceinline__ Cand warp_merge_tree(Cand (&c)[n]) {
 }
 
 // The two warps of `sampled_tail_pair`, and the 64 threads of its named barrier.
+//
+// `barrier.sync`, NOT `bar.sync`: PTX defines `bar.sync` as `barrier.sync.aligned`, which requires every thread of a
+// warp to execute the same barrier instruction together.  The lanes reach this barrier straight from per-lane work
+// (the `top_ids` loop, lane 0's `ordered_scan`), and nothing reconverges them first; compute-sanitizer's synccheck
+// reports lanes of warp 0 arriving apart.  The non-aligned form is defined for divergent lanes and orders memory
+// the same way.
 constexpr int kTailBarrier = 1;
-__device__ __forceinline__ void tail_pair_sync() { asm volatile("bar.sync %0, 64;" ::"n"(kTailBarrier) : "memory"); }
+__device__ __forceinline__ void tail_pair_sync() { asm volatile("barrier.sync %0, 64;" ::"n"(kTailBarrier) : "memory"); }
 
 struct TailShared {
     double e1[kSortSpan];                    // top_p's terms, then its quotients
@@ -1289,10 +1306,10 @@ sampler_sort_kernel(const float* __restrict__ logits, int n_vocab, const int* __
 #pragma unroll
     for (int j = 0; j < kSortPer; ++j) {
         const int v = lo + 32 * j + lane;
-        float s = v < n_vocab ? (p.logit_bias ? l[v] + p.logit_bias[v] : l[v]) : __int_as_float(0xff800000);
+        float s = v < n_vocab ? masked_logit(l, v, p) : __int_as_float(0xff800000);
         if (use_bits) {
             const int b = v - blo;
-            if (v < n_vocab && (bits[b >> 5] & (1u << (b & 31)))) s = apply_penalties(s, history_count(hrow, hlen, v), p);
+            if (v < n_vocab && (bits[b >> 5] & (1u << (b & 31))) && token_allowed(p, v)) s = apply_penalties(s, history_count(hrow, hlen, v), p);
         }
         c[j] = s > __int_as_float(0xff800000) ? Cand{s, v} : Cand{__int_as_float(0xff800000), n_vocab};
     }
@@ -1442,10 +1459,13 @@ constexpr int kWideTermThreads = 256;
 constexpr int kWideRows = 8;           // rows of one pass (their buffers); more rows take several passes
 
 // a row's scan state between the wide path's launches
+constexpr int kWideMaxQ = 64;
 struct WideRow {
     double total1, total2;   // top_p's sum over the list, the temperature pass's over the kept prefix
     int cut, below;          // the first entry meeting top_p, the first under min_p's threshold (k: none)
     int n_keep, pick, qpos;  // the kept prefix, the first entry the draw meets, the query's place (INT_MAX: none)
+    int dpos;                // the drafted token's place in the kept prefix (INT_MAX: none)
+    int qpos_arr[kWideMaxQ]; // each proposal token's place in the kept prefix (-1: absent)
 };
 
 __device__ __forceinline__ unsigned wide_key(float x) {
@@ -1470,7 +1490,17 @@ sampler_wide_keys_kernel(const float* __restrict__ logits, int n_vocab, const in
     const int t = blockIdx.y;
     const float* l = logits + (size_t) t * n_vocab;
     const int blo = (int) blockIdx.x * kWideBlockSpan;
-    if (blockIdx.x == 0 && threadIdx.x == 0) st[t] = WideRow{0.0, 0.0, k, k, k, INT_MAX, INT_MAX};
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        st[t].total1 = 0.0;
+        st[t].total2 = 0.0;
+        st[t].cut = k;
+        st[t].below = k;
+        st[t].n_keep = k;
+        st[t].pick = INT_MAX;
+        st[t].qpos = INT_MAX;
+        st[t].dpos = INT_MAX;
+    }
+    if (blockIdx.x == 0 && threadIdx.x < kWideMaxQ) st[t].qpos_arr[threadIdx.x] = -1;
     const int* hrow = history ? history + (size_t) t * history_len : nullptr;
     int hlen = 0;
     if (hrow) {
@@ -1494,8 +1524,8 @@ sampler_wide_keys_kernel(const float* __restrict__ logits, int n_vocab, const in
     int* ir = ids + (size_t) t * n_vocab;
     for (int b = threadIdx.x; b < kWideBlockSpan && blo + b < n_vocab; b += blockDim.x) {
         const int v = blo + b;
-        float s = p.logit_bias ? l[v] + p.logit_bias[v] : l[v];
-        if (use_bits && (bits[b >> 5] & (1u << (b & 31)))) s = apply_penalties(s, history_count(hrow, hlen, v), p);
+        float s = masked_logit(l, v, p);
+        if (use_bits && (bits[b >> 5] & (1u << (b & 31))) && token_allowed(p, v)) s = apply_penalties(s, history_count(hrow, hlen, v), p);
         kr[v] = wide_key(s);
         ir[v] = v;
     }
@@ -1613,11 +1643,24 @@ sampler_wide_search_kernel(const unsigned* __restrict__ keys, const int* __restr
         for (int i = lo; i < hi; ++i)
             if (irow[i] == q) { r.qpos = i; break; }
     }
+    if (t < p.n_drawn && p.drafts != nullptr && p.q_ids != nullptr && p.q_n > 0) {
+        const int d = p.drafts[t];
+        const int* qi = p.q_ids + (size_t) t * p.q_n;
+        const int qn = p.q_n < kWideMaxQ ? p.q_n : kWideMaxQ;
+        const int* irow = ids + (size_t) t * n_vocab;
+        for (int i = lo; i < hi; ++i) {
+            const int v = irow[i];
+            if (v == d) r.dpos = i;
+            for (int j = 0; j < qn; ++j)
+                if (qi[j] == v) { r.qpos_arr[j] = i; break; }
+        }
+    }
 }
 
 /// The picks and the query probabilities: one thread per row.
 __global__ void sampler_wide_out_kernel(const unsigned* __restrict__ keys, const int* __restrict__ ids, int n_vocab,
-                                        int n_rows, const double* __restrict__ e, const WideRow* __restrict__ st,
+                                        int n_rows, const double* __restrict__ e, const double* __restrict__ pre,
+                                        const WideRow* __restrict__ st, const SamplerParams p,
                                         int t0, int* __restrict__ out, int nq, float* __restrict__ qprob) {
     const int t = (int) (blockIdx.x * blockDim.x + threadIdx.x);
     if (t >= n_rows) return;
@@ -1626,7 +1669,66 @@ __global__ void sampler_wide_out_kernel(const unsigned* __restrict__ keys, const
     const WideRow& r = st[t];
     const bool live = wide_value(kr[0]) > ninf;   // else no selectable logit: the sentinel, id 0
     const int pi = r.pick < r.n_keep ? r.pick : (r.n_keep > 0 ? r.n_keep - 1 : 0);
-    out[t0 + t] = live && wide_value(kr[pi]) > ninf ? ids[(size_t) t * n_vocab + pi] : 0;
+    int pick_id = live && wide_value(kr[pi]) > ninf ? ids[(size_t) t * n_vocab + pi] : 0;
+    if (live && t < p.n_drawn && r.n_keep > 0 && r.total2 > 0.0 &&
+        p.drafts != nullptr && p.q_ids != nullptr && p.q_p != nullptr) {
+        const int d = p.drafts[t];
+        const int qn = p.q_n < kWideMaxQ ? p.q_n : kWideMaxQ;
+        const int* qi = p.q_ids + (size_t) t * p.q_n;
+        const float* qp = p.q_p + (size_t) t * p.q_n;
+        const double* er = e + (size_t) t * n_vocab;
+        const int* irow = ids + (size_t) t * n_vocab;
+        double qd = 0.0;
+        for (int j = 0; j < qn; ++j)
+            if (qi[j] == d) { qd = (double) qp[j]; break; }
+        const double pd = (r.dpos < r.n_keep) ? (er[r.dpos] / r.total2) : 0.0;
+        const float keep = philox_uniform(p.seed, row_counter(p, t), kPhiloxKeep);
+        if (qd > 0.0 && r.dpos < r.n_keep && (pd >= qd || (double) keep * qd < pd)) {
+            pick_id = irow[r.dpos];
+        } else {
+            double overlap = 0.0;
+            for (int j = 0; j < qn; ++j) {
+                const int pos = r.qpos_arr[j];
+                if (pos >= 0 && pos < r.n_keep) overlap += fmin(er[pos] / r.total2, (double) qp[j]);
+            }
+            const double mass = 1.0 - overlap;
+            if (mass > 0.0) {
+                const double thr = (double) philox_uniform(p.seed, row_counter(p, t)) * mass;
+                const int C = (r.n_keep + kWideChunks - 1) / kWideChunks;
+                auto cum_before_chunk = [&](int c) {
+                    const int clo = min(r.n_keep, c * C);
+                    double ov = 0.0;
+                    for (int j = 0; j < qn; ++j) {
+                        const int pos = r.qpos_arr[j];
+                        if (pos >= 0 && pos < clo) ov += fmin(er[pos] / r.total2, (double) qp[j]);
+                    }
+                    return pre[(size_t) t * kWideChunks + c] / r.total2 - ov;
+                };
+                int lo_c = 0, hi_c = kWideChunks - 1;
+                while (lo_c < hi_c) {
+                    const int mid = (lo_c + hi_c + 1) >> 1;
+                    if (mid * C < r.n_keep && cum_before_chunk(mid) <= thr) lo_c = mid;
+                    else hi_c = mid - 1;
+                }
+                double cum = cum_before_chunk(lo_c);
+                const int ilo = min(r.n_keep, lo_c * C), ihi = min(r.n_keep, ilo + C);
+                int last_i = -1;
+                for (int i = ilo; i < ihi; ++i) {
+                    const double pi_v = er[i] / r.total2;
+                    double qi_v = 0.0;
+                    for (int j = 0; j < qn; ++j)
+                        if (r.qpos_arr[j] == i) { qi_v = (double) qp[j]; break; }
+                    const double rv = fmax(pi_v - qi_v, 0.0);
+                    if (rv <= 0.0) continue;
+                    cum += rv;
+                    last_i = i;
+                    if (thr < cum) { pick_id = irow[i]; last_i = -2; break; }
+                }
+                if (last_i >= 0) pick_id = irow[last_i];
+            }
+        }
+    }
+    out[t0 + t] = pick_id;
     if (qprob != nullptr && t0 + t < nq)
         qprob[t0 + t] = live && r.qpos < r.n_keep ? (float) (e[(size_t) t * n_vocab + r.qpos] / r.total2) : 0.0f;
 }
@@ -1769,6 +1871,12 @@ void sample_wide(const float* logits, int n_tokens, int n_vocab, const int* hist
         SamplerParams pr = p;
         if (p.row_offsets) pr.row_offsets = p.row_offsets + t0;
         else pr.counter = p.counter + (uint64_t) t0;   // row t0 + t draws Philox(seed, counter + t0 + t)
+        pr.n_drawn = p.n_drawn > t0 ? (p.n_drawn - t0) : 0;
+        if (pr.n_drawn > 0) {
+            pr.drafts = p.drafts + t0;
+            pr.q_ids = p.q_ids + (size_t) t0 * p.q_n;
+            pr.q_p = p.q_p + (size_t) t0 * p.q_n;
+        }
         sampler_wide_keys_kernel<<<dim3((unsigned) nb, (unsigned) R), kWideKeyThreads, 0, cs>>>(
             logits + (size_t) t0 * n_vocab, n_vocab, hist ? history + (size_t) t0 * history_len : nullptr, history_len,
             pr, k, w.keys_in, w.ids_in, w.rows);
@@ -1810,7 +1918,7 @@ void sample_wide(const float* logits, int n_tokens, int n_vocab, const int* hist
         const int nq = n_query - t0 > 0 ? n_query - t0 : 0;
         sampler_wide_search_kernel<<<grid, 32, 0, cs>>>(w.keys, w.ids, n_vocab, k, pr, 2, w.terms, w.pre,
                                                         query != nullptr && nq > 0 ? query + t0 : nullptr, nq, w.rows);
-        sampler_wide_out_kernel<<<1, 32, 0, cs>>>(w.keys, w.ids, n_vocab, R, w.terms, w.rows, t0, out,
+        sampler_wide_out_kernel<<<1, 32, 0, cs>>>(w.keys, w.ids, n_vocab, R, w.terms, w.pre, w.rows, pr, t0, out,
                                                   qprob != nullptr ? n_query : 0, qprob);
     }
     if (cudaEventRecordWithFlags(w.done, cs, stream_capturing(stream) ? cudaEventRecordExternal : 0) != cudaSuccess) {
@@ -1966,7 +2074,7 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
         // `sampler_greedy_cluster_kernel`.
         // One block per token, 1,024 threads over the vocabulary.  See `sampler_greedy_kernel`.
         const int gthreads = 1024;
-        if (!(shmem == 0 && p.logit_bias == nullptr && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream))) {
+        if (!(shmem == 0 && p.logit_bias == nullptr && p.allow_mask == nullptr && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream))) {
             ensure_dynamic_smem((const void*) sampler_greedy_kernel, 0, shmem);
             sampler_greedy_kernel<<<(unsigned) n_tokens, gthreads, shmem, cs>>>(
                 logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);
@@ -1984,10 +2092,6 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
             // sized for 16 rows and 64 entries at least, so a verify window or a wider top_k does not regrow it
             scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax, &done);
         const dim3 grid((unsigned) n_blocks, (unsigned) n_tokens);
-        if ((k > kSelMax || split == 3) && p.n_drawn > 0) {
-            basalt::log::error("basalt", "sample_tokens: drawn drafts on the wide path (a list of %d)", k);
-            std::exit(1);
-        }
         if (k > kSelMax || split == 3) {
             sample_wide(logits, n_tokens, n_vocab, history, history_len, p, k, out, query, n_query, qprob, stream);
         } else if (scratch == nullptr) {
@@ -2023,7 +2127,7 @@ bool sample_rows_supported(const SamplerParams* host, int n_rows, int n_vocab, v
     for (int t = 0; t < n_rows; ++t) {
         const SamplerParams& p = host[t];
         if (p.greedy || p.temperature <= 0.0f) continue;
-        if (sampled_k(p.top_k, n_vocab) > kSortSpan || p.n_drawn > 0) return false;
+        if (sampled_k(p.top_k, n_vocab) > kSortSpan || p.n_drawn > 1) return false;
     }
     return true;
 }

@@ -63,6 +63,8 @@ public:
     /// Gives back the backing past the first `cells` cells, as far as whole mappings allow (a mapping that also holds
     /// cells below `cells` stays).  Waits for the device first.
     bool unmap(int64_t cells, std::string& err);
+    /// The bytes `unmap(cells)` would release: whole mappings only, the same cut as `unmap`. 0: it changes nothing.
+    uint64_t unmap_bytes(int64_t cells) const;
 
 private:
     struct Extent { uint64_t off, bytes; unsigned long long handle; };

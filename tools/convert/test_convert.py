@@ -22,7 +22,7 @@ import ggufq  # noqa: E402
 import hc8 as H  # noqa: E402
 import model_sections as S  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
-from model_file import ModelFile, ModelWriter  # noqa: E402
+from model_file import ModelFile, ModelWriter, append_section  # noqa: E402
 
 N_EXPERT, N_LAYERS = 4, 2
 TOKENS = ["a", "b", "c", "d", "e", "f"]
@@ -68,6 +68,7 @@ class ConvertTest(unittest.TestCase):
         g.add_f32("blk.1.hc_attn_down.weight", self.hc_down)
         g.add_f32("output_hc_up.weight", self.hc_up)
         g.add_q2_0("blk.0.attn_gate.weight", self.q2, [64, 2])
+        self.writer = g                     # the same tiny model, for a test that rewrites it with one more key or tensor
         self.gguf = g.write(t / "m-00001-of-00001.gguf")
         self.tok = {"tokenizer.json": b"{}", "vocab.json": b'{"a":0}', "merges.txt": b"a b\n",
                     "token_type.json": b"[1]", "chat_template.jinja": b"{{ x }}"}
@@ -274,6 +275,22 @@ class ConvertTest(unittest.TestCase):
         self.assertFalse((self.t / "out.basalt").exists())
         self.assertFalse((self.t / "out.basalt.partial").exists())
 
+    # Non-standard GGUFs carrying unrecognized metadata namespaces or expert sidecar tensors (e.g. rotated-basis
+    # formats like MACaQ) are refused rather than silently converted into a pack that serves wrong results (#333).
+    def assert_unsupported_refused(self, path, expected_fragment):
+        with self.assertRaises(SystemExit) as cm:
+            convert.convert(self.args(gguf=[str(path)]))
+        self.assertIn(expected_fragment, str(cm.exception))
+        self.assertFalse((self.t / "out.basalt").exists())
+
+    def test_unsupported_metadata_namespace_is_refused(self):
+        self.writer.add("macaq.hadamard_block", 64, "u32")
+        self.assert_unsupported_refused(self.writer.write(self.t / "macaq-00001-of-00001.gguf"), "unsupported GGUF metadata")
+
+    def test_unsupported_expert_tensor_is_refused(self):
+        self.writer.add_f32("blk.0.ffn_gate_exps.pre_scale", np.ones((N_EXPERT, 8), dtype=np.float32))
+        self.assert_unsupported_refused(self.writer.write(self.t / "macaq-00001-of-00001.gguf"), "unsupported expert tensor")
+
     def test_draft_vocab_needs_the_drafter(self):
         (self.t / "dv.bin").write_bytes(np.array([0, 1], dtype="<i4").tobytes())
         with self.assertRaises(SystemExit):
@@ -366,6 +383,34 @@ class ConvertTest(unittest.TestCase):
         self.assertEqual(m.read("vision/text_vocab"), pack_vision.vocab_only_gguf(str(path)))
         self.assertEqual(meta["vision"], json.loads(base.read("meta"))["vision"])
         self.assertEqual(m.read("experts.layout").decode().splitlines()[1].split()[:3], ["0", "14", "8"])
+
+    def test_sections_from_copies_dflash2_and_leaves_out_an_mtp_layer_whose_matrices_only_hc_fp8_holds(self):
+        # BASE as --one-copy leaves it: the MTP layer's hyper-connection matrices only in hc_fp8 (not copied), a DFlash 2
+        # drafter beside it
+        import pack_vision
+        self.vision = pack_vision.vision_sections
+        base = self.t / "base.basalt"
+        convert.convert(self.args(out=str(base)))
+        meta = json.loads(ModelFile(str(base)).read("meta"))
+        meta.update(mtp={"draft_vocab": True}, dflash2={"section": "dflash2", "bytes": 64},
+                    hc_fp8={"tensors": {"mtp.attn_hyper_connection.input_mix_weight_down.weight": {}}})
+        sections = {"mtp/dense": b"\0" * 64, "mtp/dense.index": b"attn_hyper_connection.hc_norm.weight f32 1 8 0 32\n",
+                    "mtp/experts": b"\0" * 64, "mtp/experts.layout": b"# experts\n", "mtp/draft_vocab": b"\1" * 16,
+                    "dflash2": bytes(range(64))}
+        for i, (name, data) in enumerate(sections.items()):
+            (self.t / "section.bin").write_bytes(data)
+            append_section(str(base), name, str(self.t / "section.bin"), json.dumps(meta).encode(), str(self.t / f"undo{i}"))
+        path, _ = self.mixed_gguf(["Q6_K", "Q5_K"])
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            convert.convert(self.args(gguf=[str(path)], out=str(self.t / "new.basalt"), sections_from=str(base), mmproj=None,
+                                      name="Mixed"))
+        self.assertIn("MTP layer keeps its hyper-connection matrices only in hc_fp8", log.getvalue())
+        m = ModelFile(str(self.t / "new.basalt"))
+        new = json.loads(m.read("meta"))
+        self.assertEqual(set(new["sections_from"]["copied"]), {"vision/mmproj", "mtp/draft_vocab", "dflash2"})
+        self.assertTrue(set(convert.MTP_LAYER_SECTIONS).isdisjoint(m.names()))
+        self.assertEqual((m.read("dflash2"), m.read("mtp/draft_vocab")), (bytes(range(64)), b"\1" * 16))
+        self.assertEqual((new["dflash2"], new["mtp"]), (meta["dflash2"], None))
 
     def test_sections_from_dry_run_matches_real_build(self):
         import pack_vision

@@ -6,6 +6,7 @@
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/program/options.hpp"
 
 #include <algorithm>
@@ -121,6 +122,13 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             if (v != "on" && v != "off") { basalt::log::error("basalt", "--grammar: on or off"); return 2; }
             o.grammar = v == "on";
         }
+        else if (a == "--script-filter") {
+            const std::string v = next("--script-filter");
+            if (v == "auto") o.script_filter = basalt::program::CommonOptions::ScriptFilter::auto_mode;
+            else if (v == "ban-cjk") o.script_filter = basalt::program::CommonOptions::ScriptFilter::ban_cjk;
+            else if (v == "off") o.script_filter = basalt::program::CommonOptions::ScriptFilter::off;
+            else { basalt::log::error("basalt", "--script-filter: auto, ban-cjk or off"); return 2; }
+        }
         else if (a == "--more-samplers") {
             const std::string v = next("--more-samplers");
             if (v != "on" && v != "off") { basalt::log::error("basalt", "--more-samplers: on or off"); return 2; }
@@ -194,22 +202,28 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--vision-external") o.vision = true;
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
         else if (a == "--conversation-cache-dir") o.conversation_cache_dir = next("--conversation-cache-dir");
-        else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
+        else if (a == "--conversation-cache-prefault-mib" || a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
                  a == "--conversation-cache-min-free-mib" || a == "--conversation-cache-disk-mib" ||
-                 a == "--conversation-cache-min-tokens" || a == "--ram-reserve-mib" || a == "--checkpoint-pool-mib") {
+                 a == "--conversation-cache-min-tokens" || a == "--conversation-cache-disk-min-tokens" ||
+                 a == "--conversation-cache-disk-queue-mib" || a == "--ram-reserve-mib" ||
+                 a == "--checkpoint-pool-mib") {
             const std::string value = next(a.c_str());
             int64_t number = 0;
             const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
-            const int64_t limit = a == "--conversation-cache-slots" || a == "--conversation-cache-min-tokens"
+            const int64_t limit = a == "--conversation-cache-slots" || a == "--conversation-cache-min-tokens" ||
+                                  a == "--conversation-cache-disk-min-tokens"
                                   ? INT32_MAX : INT64_MAX / (1024 * 1024);
             if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || number < 0 || number > limit) {
                 basalt::log::error("basalt", "%s needs a nonnegative integer within range", a.c_str());
                 return 2;
             }
-            if (a == "--conversation-cache-mib") o.conversation_cache_mib = number;
+            if (a == "--conversation-cache-prefault-mib") o.conversation_cache_prefault_mib = number;
+            else if (a == "--conversation-cache-mib") o.conversation_cache_mib = number;
             else if (a == "--conversation-cache-min-free-mib") o.conversation_cache_min_free_mib = number;
             else if (a == "--conversation-cache-disk-mib") o.conversation_cache_disk_mib = number;
+            else if (a == "--conversation-cache-disk-queue-mib") o.conversation_cache_disk_queue_mib = number;
             else if (a == "--conversation-cache-min-tokens") o.conversation_cache_min_tokens = (int) number;
+            else if (a == "--conversation-cache-disk-min-tokens") o.conversation_cache_disk_min_tokens = (int) number;
             else if (a == "--ram-reserve-mib") o.ram_reserve_mib = number;
             else if (a == "--checkpoint-pool-mib") o.checkpoint_pool_mib = number;
             else o.conversation_cache_slots = (int) number;
@@ -263,10 +277,10 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
     basalt::platform::set_ram_reserve((uint64_t) o.ram_reserve_mib << 20);
     if (o.serve && o.ram_reserve_mib == 0 && !o.gpu_plan)
         basalt::log::warn("basalt", "RAM guard off (--ram-reserve-mib 0): low RAM can stop the engine or the machine");
-    // a served start runs --max-running slots, 1 when unset: a pooled start runs it as a slot over the KV pool, any other
-    // in its solo session; a model of one slot has no slot flags
+    // a served start runs --max-running slots; 1 given is the same as unset (flag_rules.hpp): a pooled start runs one slot
+    // over the KV pool, any other its solo session; a model of one slot has no slot flags
     if (adapter != nullptr && adapter->max_slots() > 1)
-        o.batch = o.max_running > 0 ? o.max_running : o.serve && adapter->pooled_slots(o) ? 1 : 0;
+        o.batch = resolve_batch_slots(o.max_running, o.serve, adapter->pooled_slots(o));
     if (adapter != nullptr)
         if (const std::optional<int> code = adapter->finish_flags(o)) return code;
     if (adapter != nullptr && o.batch > adapter->max_slots()) {

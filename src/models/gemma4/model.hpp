@@ -88,7 +88,7 @@ public:
     const Geometry& geo() const { return pack_.geo; }
     bool mxfp8_experts() const { return mxfp8_experts_; }   ///< some layer's experts are MXFP8
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
-    const uint16_t* embedding() const { return embd_dev_; }   ///< BF16 [n_vocab][n_embd], mapped host memory
+    const uint16_t* embedding() const { return embd_dev_; }   ///< BF16 [n_vocab][n_embd], mapped host memory or VRAM fallback
     const Mat& head() const { return head_; }               ///< rows n_vocab, a scale per row
     const float* output_norm() const { return output_norm_; }
     const float* ones() const { return ones_; }               ///< [n_embd] of 1: the router input's unweighted norm
@@ -117,6 +117,11 @@ public:
     /// A pack served on one card backs every session from a KV pool (model/adapter.hpp kv_back): its full layers' cells as
     /// its conversation grows, its rings and logits while it holds one.
     bool pooled() const { return pooled_; }
+    /// Each layer's projection bytes on the card (the server's weight map of a dense pack).
+    const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
+    uint64_t weight_bytes() const { return weight_bytes_; }   ///< the card's projection and head bytes (the load log's figure)
+    uint64_t embedding_bytes() const { return (uint64_t) pack_.geo.n_vocab * pack_.geo.n_embd * 2; }   ///< the BF16 token embedding
+    bool embedding_in_ram() const { return embd_host_ != nullptr; }
     /// Some routed expert is off the card: a window's pairs then fit the host hand-off (kMoePairs) and a prompt stages the
     /// experts through the tier, so windows stay at kRows rows and prompt chunks read between windows.
     bool experts_off() const;
@@ -172,6 +177,7 @@ private:
     int64_t n_ff_pad_ = 0;
     bool mlp_nvfp4_ = false;
     uint64_t weight_bytes_ = 0;              ///< the card's projection and head bytes
+    std::vector<uint64_t> layer_bytes_;      ///< each layer's projection bytes (the server's weight map)
     KvType kv_ = KvType::F16;
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;

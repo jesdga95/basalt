@@ -2,7 +2,7 @@
   score.py ref.safetensors test.bin [--role assistant|other|all] [--test2 other.bin | --basalt2 FILES] [--boot 2000]
 test.bin: llama_project output (per scored row: float lp[k] at the reference ids, float leftover, int32 top1), in
 reference order. Everything is computed over scored rows; error bars bootstrap whole conversations."""
-import argparse, json, sys
+import argparse, json, re, sys
 from pathlib import Path
 import numpy as np
 from safetensors import safe_open
@@ -24,8 +24,30 @@ def load(ref, test, sel=None):
     conv = np.searchsorted(t["conv_off"], rows, side="right") - 1
     return dict(t=t, rows=rows, k=k, starts=starts, tlp=tlp, tleft=tleft, ttop1=ttop1, conv=conv, role=roles[rows + 1])
 
+def by_name(files, sel, n_convs):
+    """Files named conv_N.txt (as basalt_score.py writes them) score conversation N: without a selection they select the
+    conversations they name (basalt_score.py skips those longer than its --max-context), with one they must name exactly
+    those. Returns the files in conversation order and the selection; other names are taken in order, as given."""
+    ids = [int(m.group(1)) if (m := re.fullmatch(r"conv_(\d+)\.txt", Path(fn).name)) else None for fn in files]
+    if not files or None in ids:
+        return files, sel
+    if len(set(ids)) != len(ids):
+        raise ValueError(f"conversation {next(c for c in ids if ids.count(c) > 1)} has more than one file")
+    if max(ids) >= n_convs:
+        raise ValueError(f"{files[ids.index(max(ids))]}: the reference has {n_convs} conversations")
+    if sel is not None and set(ids) != set(sel):
+        some = lambda what, cs: f"{what} {cs[:10]}{' ...' if len(cs) > 10 else ''}" if cs else None
+        parts = some("missing", sorted(set(sel) - set(ids))), some("not selected", sorted(set(ids) - set(sel)))
+        raise ValueError("the files do not cover the selected conversations: " + ", ".join(x for x in parts if x))
+    if sel is None and len(ids) < n_convs:
+        print(f"note: scoring the {len(ids)} of {n_convs} conversations the files name", file=sys.stderr)
+    sel = sorted(ids)
+    return [dict(zip(ids, files))[c] for c in sel], sel
+
+
 def load_basalt(ref, files, binary=0, sel=None, position=None):
-    """Test input from Basalt `--ppl-out` files (one file per conversation, in reference conversation order).
+    """Test input from Basalt `--ppl-out` files (one file per conversation, in reference conversation order, or named
+    conv_N.txt for conversation N: see by_name).
     Text rows (score_top=K>=1): `pos target lp_target lse id:lp id:lp ...`; binary rows (score_top=0, pass
     --basalt-vocab N): int64 pos, int32 target, N float32 log-probs. `pos` is matched either as the source
     position (target == tokens[pos+1]) or as the target index (target == tokens[pos]). Every scored target
@@ -33,6 +55,7 @@ def load_basalt(ref, files, binary=0, sel=None, position=None):
     Reference ids missing from a text row's top-K get that row's smallest listed log-prob (an upper
     bound) and are counted; use K large enough to cover the reference ids."""
     t = load_file(ref); ro = t["row_off"]; conv_off = t["conv_off"]; tok = t["tokens"]
+    files, sel = by_name(files, sel, len(conv_off) - 1)
     rl = np.diff(ro); rows = np.nonzero(rl > 0)[0]
     convs = list(range(len(conv_off) - 1)) if sel is None else list(sel)
     if sel is not None: rows = rows[np.isin(np.searchsorted(conv_off, rows, side="right") - 1, sel)]
@@ -190,7 +213,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("ref"); ap.add_argument("test", nargs="?"); ap.add_argument("--test2")
     ap.add_argument("--basalt2", nargs="+", help="Basalt --ppl-out files of the second build, read like --basalt, instead of --test2")
     ap.add_argument("--role", default="assistant", choices=["assistant", "other", "all"]); ap.add_argument("--boot", type=int, default=2000)
-    ap.add_argument("--smoke", action="store_true", help="only the fixed smoke slice of conversations (common.smoke_convs); test files must cover exactly those"); ap.add_argument("--json"); ap.add_argument("--basalt", nargs="+", help="Basalt --ppl-out files, one per conversation, instead of test.bin"); ap.add_argument("--basalt-vocab", type=int, default=0, help="n_vocab for binary (score_top=0) files")
+    ap.add_argument("--smoke", action="store_true", help="only the fixed smoke slice of conversations (common.smoke_convs); test files must cover exactly those"); ap.add_argument("--json"); ap.add_argument("--basalt", nargs="+", help="Basalt --ppl-out files, one per conversation, instead of test.bin; files named conv_N.txt select the conversations they name"); ap.add_argument("--basalt-vocab", type=int, default=0, help="n_vocab for binary (score_top=0) files")
     ap.add_argument("--basalt-position", choices=("source", "target"), help="position convention for ambiguous --basalt rows")
     a = ap.parse_args()
     from common import smoke_convs
@@ -220,8 +243,10 @@ if __name__ == "__main__":
             d2 = load_basalt(a.ref, a.basalt2, a.basalt_vocab, sel, a.basalt_position) if a.basalt2 else load(a.ref, a.test2, sel)
         except ValueError as e:
             ap.error(str(e))
+        if len(d2["rows"]) != len(d["rows"]) or (d2["rows"] != d["rows"]).any():
+            ap.error(f"A and B cover different conversations ({len(np.unique(d['conv']))} and {len(np.unique(d2['conv']))}): "
+                     "pair runs of the same conversations")
         pr2 = per_row(d2)
-        assert (d2["rows"] == d["rows"]).all()
         pp = paired(d, pr, d2, pr2, mask, a.boot); res["paired"] = pp
         print("====== Paired A (test) vs B (test2), same positions ======")
         for k, v in pp.items():
