@@ -73,86 +73,30 @@ model::Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
     return {};
 }
 
-Session::ExpertCounts Session::expert_counts() const {
-    std::string e;
-    ExpertCounts n;
-    for (int c = 0; c < nc_; ++c) {
-        const core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
-        if (t == nullptr) continue;
-        n.hits += t->hits();
-        n.lookups += t->lookups();
-        n.offloaded += t->offloaded();
-        n.files += t->file_lookups();
-    }
-    return n;
-}
+Session::ExpertCounts Session::expert_counts() const { return core::tier_counts(tiers()); }
 
-std::vector<Session::CardExperts> Session::experts_by_card() const {
-    std::string e;
-    std::vector<CardExperts> out;
-    for (int c = 0; c < nc_; ++c) {
-        const core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
-        if (t == nullptr) continue;
-        for (const core::ExpertTier::CardSlots& s : t->slots_by_card()) out.push_back({s.device, s.slots, s.bytes});
-    }
-    return out;
-}
+std::vector<Session::CardExperts> Session::experts_by_card() const { return core::tier_cards(tiers()); }
 
 double Session::off_card_expert_share() const {
     const int64_t total = (int64_t) g_.n_layers * (int64_t) g_.n_expert;
     if (total <= 0) return 0.0;
-    std::string e;
     int64_t on_card = 0;
-    for (int c = 0; c < nc_; ++c) {
-        const core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
+    for (const core::ExpertTier* t : tiers())
         if (t != nullptr) on_card += t->gpu_slots();
-    }
     return std::clamp((double) (total - on_card) / (double) total, 0.0, 1.0);
 }
 
 bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
-    std::string e;
-    bool any = false;
-    std::vector<uint8_t> pair_home;
-    std::vector<uint32_t> lookups;
-    for (int c = 0; c < nc_; ++c) {
-        core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
-        if (t == nullptr) continue;
-        std::vector<uint8_t> c_home;
-        std::vector<uint32_t> c_look;
-        t->expert_pairs(c_home, c_look);
-        pair_home.insert(pair_home.end(), c_home.begin(), c_home.end());
-        lookups.insert(lookups.end(), c_look.begin(), c_look.end());
-        any = true;
-    }
-    total = (int64_t) pair_home.size();
-    core::expert_map_build(pair_home, lookups, homes, routed);   // one map over the tiers' pairs in layer order
-    return any;
+    return core::tier_map(tiers(), total, homes, routed);
 }
 
 std::string Session::info_words() const {
-    std::string e;
     const std::string kv = m_.cache_format() == CacheFormat::Fp8 ? "kv=fp8+fp4" : "kv=fp16";
-    int64_t slots = 0, primary = 0, ram_mib = 0;
-    program::ExpertSpill spill{};
-    bool any = false;
-    for (int c = 0; c < nc_; ++c) {
-        core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
-        if (t == nullptr) continue;
-        slots += (int64_t) t->gpu_slots();
-        primary += (int64_t) t->slots();
-        ram_mib += t->ram_bytes() >> 20;
-        spill.experts += t->spill().experts;
-        spill.total += t->spill().total;
-        spill.bytes += t->spill().bytes;
-        any = true;
-    }
+    const std::string words = core::tier_info_words(tiers(), kv);
     // the caches grow with the conversation: a whole context's bytes beyond what the load reported
     const std::string room = m_.context_room() > 0
         ? " " + core::kv_room_word(core::LoadProgress::cuda(0), m_.context_room(), m_.context()) : std::string();
-    return (any ? "expert_slots=" + std::to_string(slots) + " expert_slots_primary=" + std::to_string(primary) +
-                      " ram_experts_mib=" + std::to_string(ram_mib) + " " + kv + " " + program::spill_words(spill)
-                : kv) + room;
+    return (words.empty() ? kv : words) + room;
 }
 
 size_t Session::cells_bytes(int64_t positions) const {
@@ -223,8 +167,10 @@ void Session::kv_trim(int64_t positions) {
 std::string Session::kv_pool_line() const {
     char line[200];
     const core::KvPool& p = m_.kv_pool(0).pool;
+    uint64_t backed = 0;
+    for (const CardKv& c : kv_by_card()) backed += c.bytes;
     std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
-                  (double) p.budget() / 1048576.0, (double) kv_bytes() / 1048576.0);
+                  (double) p.budget() / 1048576.0, (double) backed / 1048576.0);
     return line;
 }
 
@@ -255,11 +201,18 @@ void Session::kv_room_take() {
     }
 }
 
-int64_t Session::kv_bytes() const {
-    uint64_t n = 0;
+std::vector<Session::CardKv> Session::kv_by_card() const {
+    std::vector<CardKv> out;
     for (int c = 0; c < nc_; ++c)
-        if (op_[(size_t) c]) n += op_[(size_t) c]->kv_backing();
-    return (int64_t) n;
+        if (op_[(size_t) c]) out.push_back({m_.card_device(c), op_[(size_t) c]->kv_backing()});
+    return out;
+}
+
+std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
+    std::vector<CardKv> out;
+    for (int c = 0; c < m_.cards(); ++c)
+        if (const uint64_t held = m_.kv_pool(c).reservoir.free_bytes(); held > 0) out.push_back({m_.card_device(c), held});
+    return out;
 }
 
 }  // namespace basalt::models::deepseek41
