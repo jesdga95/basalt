@@ -71,6 +71,11 @@ struct ExpertTierSpec {
     int diag_tier_ram = -1, diag_tier_vram = -1;   ///< fixed experts per layer (-1: sized from free memory)
     bool diag_tier_frozen = false;
     int vram_reserve_mib = 0, peer_reserve_mib = 600;
+    /// The bytes of a KV floor (--kv-pool full|N) held on the main card before the tier is sized. Its pages hold caches that
+    /// would otherwise map into the room the tier leaves beside its slots for prompt workspaces and caches, so the tier
+    /// counts them free up to that room (never the kernel modules' room or the VRAM reserve): a floor that fits there leaves
+    /// the placement as without one, a larger one shrinks the tier by the rest.
+    uint64_t kv_floor_bytes = 0;
     /// Optional extra peer VRAM held free beside `peer_reserve_mib` for model-specific peer prefill buffers (capped at
     /// 10% of each peer card's free VRAM so small cards never lose their decode tier). 0: none.
     uint64_t peer_prefill_reserve_bytes = 0;
@@ -584,6 +589,7 @@ private:
     uint64_t tick_ = 0;
     uint64_t one_each_ = 0, reserve_ = 0, modules_ = 0;
     uint64_t start_floor_ = 0, free_floor_ = 0;
+    uint64_t floor_credit_ = 0;   // the held KV floor's bytes plan_ext counts free (ExpertTierSpec::kv_floor_bytes)
     int64_t cap_per_layer_ = -1;            ///< --expert-cache or the diagnostic's slots per layer, -1 when neither
 
     std::vector<core::RamAllocation> ram_allocations_;

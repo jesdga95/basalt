@@ -116,8 +116,12 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     auto main_homes_in = [&](uint64_t room) {
         return slots_in(room, reserve.homes + vram_floor);
     };
-    int copies = copies_in(free_b);
-    int main_homes = main_homes_in(free_b);
+    // a held KV floor counts free up to the room each arrangement leaves for prompt workspaces and caches (kv_floor_bytes)
+    const auto floor_credit = [&](uint64_t beside) {
+        return std::min<uint64_t>(s_.kv_floor_bytes, beside > reserve.modules ? beside - reserve.modules : 0);
+    };
+    int copies = copies_in(free_b + floor_credit(reserve.copies));
+    int main_homes = main_homes_in(free_b + floor_credit(reserve.homes));
     start_floor_ = free_floor_ = vram_floor;
     if (s_.expert_cache > 0) {
         cap_per_layer_ = s_.expert_cache / n_layers_;
@@ -338,6 +342,17 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // the base arena (homes, or copies a long prompt borrows) leaves its reserve free; plan_ext() sizes what fills it
     // beside a short prompt
     reserve_ = reserve.beside_homes;
+    floor_credit_ = std::min<uint64_t>(s_.kv_floor_bytes, reserve_);   // plan_ext: the floor counts free beside the homes too
+    if (s_.kv_floor_bytes > 0) {
+        const uint64_t room = std::min(floor_credit_, homes_.main > 0 ? floor_credit(reserve.homes) : floor_credit(reserve.copies));
+        if (s_.kv_floor_bytes > room)
+            basalt::log::info(s_.area.c_str(), "the KV floor's %.0f MiB: %.0f MiB in the room beside the expert slots, the tier is sized from "
+                              "%.0f MiB less for the rest", (double) s_.kv_floor_bytes / 1048576.0, (double) room / 1048576.0,
+                              (double) (s_.kv_floor_bytes - room) / 1048576.0);
+        else
+            basalt::log::info(s_.area.c_str(), "the KV floor's %.0f MiB fit the room beside the expert slots: the placement is as without it",
+                              (double) s_.kv_floor_bytes / 1048576.0);
+    }
     modules_ = reserve.modules;
     per_layer_ = homes_.main > 0 ? homes_.main : copies;
     if (homes_.main == 0 && per_layer_ < s_.top_k) {

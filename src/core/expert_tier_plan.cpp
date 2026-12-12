@@ -521,11 +521,11 @@ bool ExpertTier::plan_ext(std::string& err) {
     if (per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source) {
         ext_n_ = 0;
     } else {
-        const int64_t uniform_ext = core::policy::grow_slots(free_b, reserve_ + modules_, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
+        const int64_t uniform_ext = core::policy::grow_slots(free_b + floor_credit_, reserve_ + modules_, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
         const int64_t limit = cap_per_layer_ >= 0 && cap_per_layer_ < n_expert_ ? cap_per_layer_ : n_expert_;
         const int64_t max_ext = std::max<int64_t>(0, limit - per_layer_);
         ext_n_ = any_per_expert()
-            ? std::max(uniform_ext, fit_tiered_ext_slots(free_b, reserve_ + modules_, free_floor_, max_ext))
+            ? std::max(uniform_ext, fit_tiered_ext_slots(free_b + floor_credit_, reserve_ + modules_, free_floor_, max_ext))
             : uniform_ext;
     }
     if (!core::policy::holds_exact(exact_per_layer_, per_layer_, ext_n_)) {
