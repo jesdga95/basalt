@@ -19,7 +19,7 @@ import hashlib
 import threading
 import time
 
-from serve.engine.errors import EngineDied, EngineStartError, EngineStuck, GpuBusy, ModelUnavailable, ServerStarting
+from serve.engine.errors import EngineDied, EngineStartError, EngineStuck, GpuBusy, ModelUnavailable, NotLoaded, ServerStarting
 from serve.live import LiveRequests
 from serve.parking import ModelCache
 from serve.service import Outcome, available_ram_mib
@@ -28,6 +28,7 @@ from serve.startup import FAILED, READY, REGISTER_WAIT_S, STARTING
 WAITING, GRANTED, FAILED, LEFT = "waiting", "granted", "failed", "left"
 PARK_BUSY_WAIT_S = 3.0      # a model's last request may still be closing its books when its turn ends
 GUARD_BEAT_S = 2.0          # how often the RAM floor is checked while models are parked
+LOADED = "loaded"           # the model name that asks for the model already loaded
 
 
 POOL_SESSION_LIMIT = 1024
@@ -296,8 +297,24 @@ class Router:
             }
         return snap
 
-    def join(self, svc, *, generation: bool = False, session: str | None = None, prefix: str = "") -> Turn:
-        """Take a turn for a model. Select the generation replica when the turn is granted."""
+    def means_loaded(self, name) -> bool:
+        """Whether `name` asks for the model already loaded: `loaded`, unless a configured model is called that."""
+        return (name == LOADED and self.service_for(name) is None
+                and (self.registry is None or self.registry.slot_for(name) is None))
+
+    def loaded_now(self):
+        """The current model when every replica answers without a load, a wake or a swap; None otherwise."""
+        with self.cv:
+            svc = self.current
+            if (svc is None or self.stopping or self.swap or self._unloading or self.queue
+                    or self.external_sleep is not None or self._sleep_control):
+                return None
+            return svc if all(r.ready() for r in self.replicas_for(svc)) else None
+
+    def join(self, svc, *, generation: bool = False, session: str | None = None, prefix: str = "",
+             loaded_only: bool = False) -> Turn:
+        """Take a turn for a model. Select the generation replica when the turn is granted. A `loaded_only` turn is
+        granted at once or refused: it never waits for a load or a swap."""
         key = hashlib.blake2b(session.encode("utf-8", "surrogatepass"), digest_size=16).digest() if (
             session and svc in self.pools) else None
         turn = Turn(svc, generation=generation, session=key, prefix=prefix)
@@ -306,6 +323,8 @@ class Router:
                 turn.state, turn.error = FAILED, EngineDied("the server is stopping")
             elif self.external_sleep is not None or self._sleep_control:
                 turn.state, turn.error = FAILED, GpuBusy("GPU control is held; POST /wake before using the model")
+            elif loaded_only and self.loaded_now() is not svc:
+                turn.state, turn.error = FAILED, NotLoaded()
             elif self.current is svc and not self.swap and not self._unloading and not self.queue:
                 self._grant(turn)
             else:

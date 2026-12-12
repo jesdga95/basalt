@@ -63,6 +63,11 @@ Clients wait through a swap; they do not get a 503 for it. A streamed response s
 - A failed load answers its batch with a 503 naming the model, and the queue goes on. A load tries twice. With one model, a failed start
   load ends the server.
 
+`"model": "loaded"` on `/v1/chat/completions`, `/v1/completions`, `/v1/responses` and `/v1/messages` asks for the model already
+loaded, whichever it is, and the reply names it. Such a request never loads, wakes or swaps a model: when none is loaded and awake,
+or a load, a swap or a queued request for another model is under way, it is a 503 at once, so a client can send the work elsewhere.
+A configured model named `loaded` keeps its name.
+
 ## What a swap keeps
 
 | | Across a swap |

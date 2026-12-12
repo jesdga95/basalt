@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Iterator
 
-from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy, WakeBlocked
+from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy, NotLoaded, WakeBlocked
 from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
@@ -312,6 +312,11 @@ class Service:
     def loaded(self) -> bool:
         return not hasattr(self.engine, "alive") or self.engine.alive()
 
+    def ready(self) -> bool:
+        """Running and awake: a request is served without a load or a wake."""
+        return (self.loaded() and not self.loading and not self.booting and self.boot_error is None
+                and not self.external_sleep and getattr(self.engine, "asleep", False) is not True)
+
     _totals_broken = False   # disk errors: print once then stop trying
 
     def load_totals(self, pricing_cli: set[str] | None = None) -> None:
@@ -492,6 +497,9 @@ class Service:
             raise EngineStartError(str(self.boot_error), self.boot_error.log)
         if self.loaded() and not self._vision_down() and getattr(self.engine, "asleep", False) is not True:
             return
+        if getattr(getattr(self, "request_ctx", None), "loaded_only", False) and (
+                not self.loaded() or getattr(self.engine, "asleep", False) is True):
+            raise NotLoaded()                           # a `loaded` request whose model went away meanwhile
         self.load_kind = "wake" if getattr(self.engine, "asleep", False) is True else "weights"
         self.loading = True
         try:

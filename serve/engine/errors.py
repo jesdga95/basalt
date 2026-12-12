@@ -46,6 +46,13 @@ class ModelUnavailable(RuntimeError):
     """The model's start-up checks failed, so the server never registered it; the message says why (a 503)."""
 
 
+class NotLoaded(ModelUnavailable):
+    """A request for the model `loaded` found none that answers without a load, a wake or a swap (a 503)."""
+
+    def __init__(self, message: str = 'model "loaded": no model is loaded and awake, and this request never loads one'):
+        super().__init__(message)
+
+
 class ModelBusy(RuntimeError):
     """A model control was refused because requests are active or queued."""
 
