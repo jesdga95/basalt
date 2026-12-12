@@ -60,7 +60,8 @@ newest-first preemption with preempted requests resuming before new ones) with t
   and their memory gives way to a request the pool cannot otherwise hold (preemption), never the reverse.
 - **Skip-ahead.** A long prompt read gives way at its next chunk boundary to a much shorter waiting request (`BYIELD`), so a
   client's next short turn does not wait for another client's whole read; vLLM's running partial prefill takes the whole
-  leftover budget. The server and the shared engine do it for every model alike.
+  leftover budget. Only requests under half its length pass a read that gave way; longer ones wait until it ends, so long
+  reads run one after another. The server and the shared engine do it for every model alike.
 
 Swap preemption stands in for vLLM's recompute: the tokens are the same and nothing is read again.
 
