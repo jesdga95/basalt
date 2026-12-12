@@ -239,6 +239,7 @@ int cache_size(Context& context) {
         }
         // the batch windows' rows: every slot's whole draft window when every expert still fits beside them, else the
         // most rows that leave them all resident, else up to the device-planned MoE tail's cap on partial-resident cards
+        int64_t graph_floor = 0;   // the graph room the slots' first use needs whatever the start captures
         {
             const uint64_t card0_experts = tp_on ? (context.tp->moe_tp ? expert_total_bytes : (expert_total_bytes + 1) / 2) : expert_total_bytes;
             const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
@@ -260,6 +261,7 @@ int cache_size(Context& context) {
             // counts the start did not capture, and the other slots' drafter rings
             if (o.serve && o.batch >= 2 && kv_floor <= 0) {
                 const int64_t reserve = counts * kBatchGraphReservePerCount;
+                if (slot_windows) graph_floor = reserve;
                 if (slot_windows && reserve > o.window_graph_bytes) first_b += reserve - o.window_graph_bytes;
                 if (batch_windows && *context.df_on) {
                     const uint64_t gran = std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
@@ -342,6 +344,17 @@ int cache_size(Context& context) {
         if (multi_gpu && *context.pipe_batch_want && slots < (int64_t) (*context.split_at)[0] * g.n_expert) {
             chain_b_off(context, 0);
             reserve -= (int64_t) *context.kPairMib0 << 20;
+            slots = ((int64_t) free_b - reserve) / blob;
+        }
+        // tensor mode holds every expert: the batch windows' graphs took what was left beside them before the first
+        // requests' rings and the page-locked mapping were counted, so they give back what the experts are short, down
+        // to the room the slots' first use needs anyway
+        if (tp_on && !profile.empty() && slots < (int64_t) profile.size() && o.window_graph_bytes > graph_floor) {
+            const int64_t short_b = (int64_t) profile.size() * blob - ((int64_t) free_b - reserve);
+            const int64_t give = std::min<int64_t>(short_b, o.window_graph_bytes - graph_floor);
+            o.window_graph_bytes -= give;
+            late_b -= give;
+            reserve -= give;
             slots = ((int64_t) free_b - reserve) / blob;
         }
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
