@@ -2,6 +2,13 @@ window.BASALT_LOCALES = window.BASALT_LOCALES || {};
 window.BASALT_LOCALES.es = {
   name: "Español",
   strings: {
+  "upgrade.update": "Actualizar a {version}",
+  "upgrade.tip": "Descargar {version} para este equipo y reiniciar el servidor",
+  "upgrade.updating": "Actualizando {percent}%",
+  "upgrade.cancelTip": "Cancelar la descarga",
+  "upgrade.installing": "Instalando {version}",
+  "upgrade.restarting": "Reiniciando el servidor",
+  "upgrade.retry": "La actualización falló, reintentar",
   "totals.pricingAndTotals": "Precios y totales",
   "hero.decode": "Decode",
   "hero.decodeLastRequest": "última petición",

@@ -2,6 +2,13 @@ window.BASALT_LOCALES = window.BASALT_LOCALES || {};
 window.BASALT_LOCALES.zh = {
   name: "中文",
   strings: {
+  "upgrade.update": "更新到 {version}",
+  "upgrade.tip": "下载 {version}（本机版本）并重启服务",
+  "upgrade.updating": "正在更新 {percent}%",
+  "upgrade.cancelTip": "取消下载",
+  "upgrade.installing": "正在安装 {version}",
+  "upgrade.restarting": "正在重启服务",
+  "upgrade.retry": "更新失败，重试",
   "totals.pricingAndTotals": "定价与总计",
   "hero.decode": "解码",
   "hero.decodeLastRequest": "上次请求",

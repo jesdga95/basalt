@@ -2,6 +2,13 @@ window.BASALT_LOCALES = window.BASALT_LOCALES || {};
 window.BASALT_LOCALES.ru = {
   name: "Русский",
   strings: {
+  "upgrade.update": "Обновить до {version}",
+  "upgrade.tip": "Скачать {version} для этого компьютера и перезапустить сервер",
+  "upgrade.updating": "Обновление {percent}%",
+  "upgrade.cancelTip": "Отменить загрузку",
+  "upgrade.installing": "Установка {version}",
+  "upgrade.restarting": "Перезапуск сервера",
+  "upgrade.retry": "Обновление не удалось, повторить",
   "totals.pricingAndTotals": "Цены и итоги",
   "hero.decode": "Декод",
   "hero.decodeLastRequest": "последний запрос",
