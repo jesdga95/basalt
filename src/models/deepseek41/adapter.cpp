@@ -74,7 +74,7 @@ public:
 
     /// Peer: the second cards hold experts, each a contiguous block of layers. Split: the layers divide between two cards.
     int max_slots() const override { return kMaxRows; }   // one row each of a batch window
-    // the compressed caches always back from each card's pool (--kv-pool off is refused at the flags)
+    // the compressed caches always back from each card's pool (--kv-pool full|N holds a floor of it)
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // a prompt reads on the serving thread with the windows between its chunks (Session::prefill_beside_rows)
     bool reads_beside(const program::CommonOptions&) const override { return false; }
@@ -108,10 +108,6 @@ public:
         }
         if (o.ple_io != "direct" && o.ple_io != "ram") {
             basalt::log::error("basalt deepseek41", "--ple-io %s: direct (the default) or ram", o.ple_io.c_str());
-            return 2;
-        }
-        if (!o.kv_pool) {
-            basalt::log::error("basalt deepseek41", "--kv-pool off: DeepSeek's caches always back from each card's KV pool");
             return 2;
         }
         if (o.draft_experts < 0 || o.draft_experts > 128 || o.draft_experts % 32 != 0) {

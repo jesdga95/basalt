@@ -7,6 +7,7 @@
 #include "unicode_flags.hpp"
 
 #include <mutex>
+#include <string_view>
 #include <utility>
 
 namespace basalt::program::tokenizer {
@@ -14,6 +15,15 @@ namespace basalt::program::tokenizer {
 namespace {
 
 constexpr uint32_t kCodePoints = 0x110000;
+
+constexpr uint16_t kPunctuation = 0x0020, kSymbol = 0x0040;
+
+bool ascii_punct(uint32_t c) {
+    return c < 0x80 && c != 0 &&
+           std::string_view("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~").find((char) c) != std::string_view::npos;
+}
+
+bool ascii_letter(uint32_t c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
 
 const std::pair<uint32_t, uint8_t> kRanges[] = {
     {0x000000, 0x80}, {0x000020, 0x08}, {0x000021, 0x20}, {0x000024, 0x40}, {0x000025, 0x20}, {0x00002B, 0x40},
@@ -417,6 +427,47 @@ std::vector<uint16_t> build_table() {
 const uint16_t* cpt_flag_table() {
     static const std::vector<uint16_t> table = build_table();
     return table.data();
+}
+
+size_t match_words(const std::vector<uint32_t>& cps, const std::vector<uint16_t>& fl, size_t p, size_t end) {
+    const auto word = [&](size_t i) { return i < end && (fl[i] & (kLetter | kMark)) != 0; };
+    const auto mark = [&](size_t i) { return i < end && (fl[i] & (kPunctuation | kSymbol)) != 0; };
+    const auto space = [&](size_t i) { return i < end && (fl[i] & kWhitespace) != 0; };
+    const auto newline = [&](size_t i) { return i < end && (cps[i] == '\r' || cps[i] == '\n'); };
+    const uint32_t c0 = cps[p];
+    if (ascii_punct(c0) && p + 1 < end && ascii_letter(cps[p + 1])) {
+        size_t q = p + 1;
+        while (q < end && ascii_letter(cps[q])) ++q;
+        return q;
+    }
+    const bool lead = c0 != '\r' && c0 != '\n' && (fl[p] & (kLetter | kPunctuation | kSymbol)) == 0;
+    if (lead && word(p + 1)) {
+        size_t q = p + 1;
+        while (word(q)) ++q;
+        return q;
+    }
+    if (word(p)) {
+        size_t q = p;
+        while (word(q)) ++q;
+        return q;
+    }
+    const size_t m = c0 == ' ' && mark(p + 1) ? p + 1 : p;
+    if (mark(m)) {
+        size_t q = m;
+        while (mark(q)) ++q;
+        while (newline(q)) ++q;
+        return q;
+    }
+    if (!space(p)) return p;
+    size_t run = p;
+    size_t last_newline = end;
+    while (space(run)) {
+        if (newline(run)) last_newline = run;
+        ++run;
+    }
+    if (last_newline != end) return last_newline + 1;
+    if (run == end) return run;
+    return run - p >= 2 ? run - 1 : run;
 }
 
 }  // namespace basalt::program::tokenizer

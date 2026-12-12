@@ -70,7 +70,7 @@ public:
     program::GpuModes gpu_modes() const override { return {0, 0, 0}; }
     // the slots back their caches from the KV pool and pack into batch windows of kBatchRows rows
     int max_slots() const override { return kMaxSlots; }
-    bool pooled_slots(const program::CommonOptions& o) const override { return o.kv_pool; }
+    bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // one architecture for every size: the pack's experts and layer count name it
     // --kv: attention caches as fp16 (default) or fp8; --spec, --suffix-draft, --draft-log: the drafter's windows
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
@@ -98,9 +98,6 @@ public:
         std::string err;
         const core::Json* kv = !o.model.empty() && file.open(o.model, err) && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
         const core::Json* n = kv ? kv->get("gemma4.assistant.draft_tokens") : nullptr;
-        const bool moe = kv != nullptr && kv->get("gemma4.expert_count") != nullptr;
-        // without the pool a pack with experts keeps at most kRows slots, each with caches of the whole context
-        if (moe && !o.kv_pool) o.batch = std::min(o.batch, kRows);
         if (!o.spec_given) o.spec = n ? std::min(kRows, (int) n->num() + 1) : 0;
         if (o.spec >= 2 && !n) {
             basalt::log::warn("basalt gemma4", "--spec %d off: the pack has no drafter", o.spec);

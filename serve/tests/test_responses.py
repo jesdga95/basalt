@@ -8,12 +8,13 @@ import io
 import json
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.api.responses import (ENCRYPTED_PREFIX, ResponsesError, input_messages, request_tools,  # noqa: E402
-                             template_kwargs, text_format)
+                             allowed_tool_choice, template_kwargs, text_format)
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.handler import serve  # noqa: E402
 from serve.service import Service  # noqa: E402
@@ -146,6 +147,17 @@ class Parsing(unittest.TestCase):
         self.assertEqual(names["apply_patch"], (None, "apply_patch", "custom"))
         self.assertEqual(skipped, ["web_search"])
         self.assertIsNone(request_tools({"tools": TOOLS, "tool_choice": "none"})[0])
+
+    def test_allowed_tools_distinguishes_local_tool_types_and_namespaces(self):
+        tools, names, _ = request_tools({"tools": [
+            {"type": "function", "name": "summarize"},
+            {"type": "namespace", "name": "notes", "tools": [{"type": "custom", "name": "summarize"}]},
+        ]})
+        filtered, mode = allowed_tool_choice({"type": "allowed_tools", "mode": "auto", "tools": [
+            {"type": "custom", "namespace": "notes", "name": "summarize"},
+        ]}, tools, names)
+        self.assertEqual([tool["name"] for tool in filtered], ["notes.summarize"])
+        self.assertEqual(mode, "auto")
 
     def test_a_function_schema_that_is_not_an_object_is_refused(self):
         for bad in ("x", ["a"], 5, True):
@@ -474,6 +486,42 @@ class OverHttp(Server):
         self.assertEqual(code, 200)
         self.assertEqual(r["status"], "completed")
 
+    def test_allowed_tools_filters_the_prompt_and_the_grammar(self):
+        tools = [
+            {"type": "function", "name": "read_forecast", "description": "Read the forecast."},
+            {"type": "custom", "name": "describe_sky", "description": "Describe the sky."},
+        ]
+        for mode in ("auto", "required"):
+            with self.subTest(mode=mode), mock.patch.object(
+                self.svc, "grammar_for", wraps=self.svc.grammar_for
+            ) as grammar:
+                code, reply = self.post({"input": "What is the forecast?", "tools": tools, "tool_choice": {
+                    "type": "allowed_tools", "mode": mode, "tools": [{"type": "function", "name": "read_forecast"}],
+                }})
+                self.assertEqual(code, 200, reply)
+                self.assertEqual(reply["tool_choice"]["type"], "allowed_tools")
+                offered, choice, *_ = grammar.call_args.args
+                self.assertEqual([tool["name"] for tool in offered], ["read_forecast"])
+                self.assertEqual(choice, mode)
+                prompt = self.tok.decode(self.engine.last_prompt)
+                self.assertIn("read_forecast", prompt)
+                self.assertNotIn("describe_sky", prompt)
+
+    def test_allowed_tools_rejects_invalid_choices_before_generation(self):
+        for mode, entries, param in (
+            ("invalid", [], "tool_choice.mode"),
+            ("required", [], "tool_choice.tools"),
+            ("auto", [{"type": "function", "name": "not_declared"}], "tool_choice.tools[0]"),
+            ("auto", [{"type": "custom", "name": "read_forecast"}], "tool_choice.tools[0]"),
+        ):
+            with self.subTest(mode=mode, entries=entries):
+                code, reply = self.post({"input": "Weather?", "tools": [
+                    {"type": "function", "name": "read_forecast"},
+                ], "tool_choice": {"type": "allowed_tools", "mode": mode, "tools": entries}})
+                self.assertEqual(code, 400, reply)
+                self.assertEqual(reply["error"]["param"], param)
+        self.assertFalse(self.engine.last_prompt)
+
 
 class ToolRoundTrip(Server):
     script = [CALL, ANSWER]
@@ -536,6 +584,29 @@ class ToolRoundTrip(Server):
                                           "output": "2"}]})
         self.assertEqual([c["function"]["name"] for c in msgs[1]["tool_calls"]],
                          ["multi_agent_v1.spawn_agent", "apply_patch"])
+
+
+class InterruptedToolCall(Server):
+    script = ("</think>\n\n<tool_call>\n<function=read_forecast>\n"
+              "<parameter=city>\nMon")
+
+    def test_eos_mid_tool_call_is_an_incomplete_response(self):
+        tools = [{"type": "function", "name": "read_forecast", "parameters": {
+            "type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"],
+        }}]
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                code, result = self.post({"input": "Get the forecast.", "tools": tools, "stream": stream})
+                self.assertEqual(code, 200, result)
+                if stream:
+                    self.assertEqual(result[-1]["type"], "response.incomplete")
+                    self.assertNotIn("response.completed", [event["type"] for event in result])
+                    result = result[-1]["response"]
+                self.assertEqual(result["status"], "incomplete")
+                self.assertIsNone(result["incomplete_details"])
+                call = next(item for item in result["output"] if item["type"] == "function_call")
+                self.assertEqual(call["status"], "incomplete")
+                self.assertEqual(call["name"], "read_forecast")
 
 
 if __name__ == "__main__":

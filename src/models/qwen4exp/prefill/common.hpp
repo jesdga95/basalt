@@ -2,6 +2,8 @@
 
 #include <initializer_list>
 
+#include "tap.hpp"
+
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"

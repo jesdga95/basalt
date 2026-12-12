@@ -176,9 +176,10 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     }
     // the block drafter's tap of the last layer: the chunk's final hc read over its last rows (the mix entering the
     // final norm), what the drafter's context rows hold at their positions
-    if (l + 1 == LE && owner.df_taps_ != nullptr)
+    // (the model's last layer, not this stage's: a prompt split's first stage ends at LE < n_layers, #2082)
+    if (owner.df_taps_ != nullptr)
         for (size_t k = 0; k < owner.df_layers_.size(); ++k)
-            if (owner.df_layers_[k] + 1 == LE) {
+            if ((int) k == last_layer_tap_slot(l, g.n_layers, owner.df_layers_)) {
                 const int64_t nt = owner.dflash2_tap_rows(T);
                 const core::WeightRef *hn = m.wt->find("output_hc_norm.weight"), *hd = m.wt->find("output_hc_down.weight"),
                                       *hu = m.wt->find("output_hc_up.weight");
@@ -187,6 +188,11 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                     uint16_t* rb = m.Rb + off;
                     const bool f8 = hd->fp8_scales != nullptr;
                     const bool bf = !f8 && hd->i8 == nullptr;
+                    // a pack with int8 or FP8 layer hc but BF16 output_hc has no bf16 scratch (g.hc_bf16 is false)
+                    if (bf && !output_hc_bf16_scratch(m.xn16, m.lo16, m.gated)) {
+                        err = "prefill: the drafter's last-layer tap needs the BF16 hc scratch, which a pack with int8 or FP8 hc matrices and BF16 output_hc does not have";
+                        return false;
+                    }
                     // output_hc has no inject matrix; pass m.mixed_bf as a valid device dummy for w_inj (m.inj is dead)
                     if (f8)
                         hc_read_f8(rb, nullptr, m.inj, (const float*) hn->data, m.mixed_bf, EPS, m.grs,

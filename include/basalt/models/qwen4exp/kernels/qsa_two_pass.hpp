@@ -67,7 +67,7 @@ BASALT_TP_HD inline void coefficients(double a, double c, double& P, double& Q) 
     Q = ((1.0 + kG3) * c + (kG1 + kG3) * a) * kSlack;
 }
 
-/// qsa_select.cu's order_key: the float's order as an unsigned key (NaN lowest, -0 as +0).
+/// qsa_select_common.cuh's order_key: the float's order as an unsigned key (NaN lowest, -0 as +0).
 BASALT_TP_HD inline uint32_t order_key_host(float s) {
     const float v = s + 0.0f;
     if (!(v == v)) return 0u;
