@@ -48,6 +48,10 @@ Built from the BF16 checkpoint with GPU-quantized NVFP4 routed experts: [Qwen3.6
 
 Sections, the calibrated experts and the int8 dense copy: [Qwen4-35B-A3B pack](model-file/qwen4-35b-a3b.md). The published pack: [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt); how to run it: [guide](models/qwen4-35b-a3b.md).
 
+## Ornith-1.5 pack
+
+Built from Ornith's NVFP4 checkpoint, its routed experts as stored: [Ornith-1.5 pack](model-file/ornith-1.5.md).
+
 ## Hy4-flash NVFP4 pack
 
 The NVFP4 pack: [Hy4-flash packs](model-file/hy4-flash.md#hy4-flash-nvfp4-pack). The test pack from a Q4_K_M GGUF is on the same page.

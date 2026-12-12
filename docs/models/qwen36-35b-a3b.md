@@ -8,6 +8,7 @@ One `.basalt` file (21.1 GiB) converted from the official BF16 checkpoint ([Qwen
 
 - Download: [Hugging Face](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt) (`hf download jesdga/Qwen3.6-35B-A3B-Basalt Qwen3.6-35B-A3B-NVFP4.basalt --local-dir models`).
 - Build from a BF16 checkpoint: [model file](../model-file/qwen36-35b-a3b.md).
+- Ornith-1.5-35B-A3B has this model's geometry and runs as it, from a pack of its own: [Ornith-1.5-35B-A3B](ornith-1.5-35b-a3b.md).
 
 ## Architecture
 
