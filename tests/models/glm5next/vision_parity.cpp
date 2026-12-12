@@ -1,7 +1,8 @@
 // tests/models/glm5next/vision_parity.cpp - the glm5next CUDA vision encoder against a double-precision CPU
 // reference, on random weights (no model file).
 //
-//   glm5next_vision_parity
+//   glm5next_vision_parity [--bench]
+// --bench times whole encodes at 48 x 24 and reports GB/s over the weight bytes one encode reads.
 //
 // Writes a projector GGUF of the glm5next layout (two layers, E = 1024, F = 4096, 16 heads of 64, patch 14,
 // merge 2, projection = context = 1024: the encoder's hard-wired geometry) and compares the embeddings it
@@ -370,9 +371,65 @@ void check_grid(VisionEncoder& enc, int gx, int gy) {
     verdict("encoder vs double reference" + tag, rel_l2(got.data(), ref), 1e-2);
 }
 
+
+// Weight bytes one encode reads (bf16 matrices 2 B/elem, f32 patches/norms/biases 4 B/elem).
+size_t weight_bytes() {
+    const size_t f32 = 4, bf16 = 2;
+    size_t w = 2 * (size_t) E * PV * f32;   // patch.weight + patch.weight2
+    const size_t layer = 4 * (size_t) E * f32 + (size_t) QKV * E * bf16 + (size_t) QKV * f32 + 2 * (size_t) D * f32 +
+                         (size_t) E * E * bf16 + (size_t) E * f32 +
+                         2 * ((size_t) F * E * bf16 + (size_t) F * f32) + (size_t) E * F * bf16 + (size_t) E * f32;
+    w += LAYERS * layer + (size_t) E * f32;   // norms + post_ln.weight
+    w += 4 * (size_t) E * PROJ * f32 + (size_t) PROJ * f32;   // patch merger + bias
+    w += (size_t) PROJ * PROJ * bf16 + 2 * (size_t) PROJ * f32;   // mm fc + post_norm
+    w += 2 * (size_t) PROJ * E * bf16 + (size_t) E * PROJ * bf16;   // mm gate/up/down
+    return w;
+}
+
+// Whole-encode timing at the largest parity grid: warm-ups, then the mean of timed encodes.
+bool bench_grid(VisionEncoder& enc, int gx, int gy) {
+    VisionPlan pl;
+    pl.width = gx * 14;
+    pl.height = gy * 14;
+    pl.gx = gx;
+    pl.gy = gy;
+    pl.lw = gx / 2;
+    pl.lh = gy / 2;
+    const int n = pl.n_patches(), ng = pl.n_tokens();
+    const std::vector<float> rows = randn((size_t) n * PV, 0.7f);
+    std::string err;
+    std::vector<float> out;
+    for (int i = 0; i < 3; ++i)
+        if (!enc.encode(rows, pl, out, err)) {
+            std::printf("bench encode failed: %s\n", err.c_str());
+            return false;
+        }
+    constexpr int REPS = 20;
+    cudaEvent_t a, b;
+    cudaEventCreate(&a);
+    cudaEventCreate(&b);
+    cudaEventRecord(a);
+    for (int i = 0; i < REPS; ++i)
+        if (!enc.encode(rows, pl, out, err)) {
+            std::printf("bench encode failed: %s\n", err.c_str());
+            return false;
+        }
+    cudaEventRecord(b);
+    cudaEventSynchronize(b);
+    float ms = 0;
+    cudaEventElapsedTime(&ms, a, b);
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+    const double per = ms / REPS;
+    const double wb = (double) weight_bytes();
+    std::printf("encode %d x %d (%d rows -> %d tokens): %.2f ms/encode, %.1f encodes/s, %.1f ms per 1000 tokens, "
+                "%.1f GB/s over %.1f MiB weight bytes\n",
+                gx, gy, n, ng, per, 1000.0 / per, 1000.0 * per / ng, wb / per / 1e6, wb / 1048576.0);
+    return true;
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (cudaFree(nullptr) != cudaSuccess) { std::printf("no CUDA device\n"); return 77; }
     const std::string path = "glm5next_vision_parity.gguf";
     write_gguf(path.c_str());
@@ -384,6 +441,12 @@ int main() {
     basalt::models::glm5next::VisionBlas blas;
     VisionEncoder enc;
     if (!enc.init(mp, blas, err)) { std::printf("init: %s\n", err.c_str()); return 1; }
+    if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
+        const bool ok = bench_grid(enc, 48, 24);
+        std::remove(path.c_str());
+        std::printf("%s\n", ok ? "GLM5NEXT VISION BENCH: ok" : "GLM5NEXT VISION BENCH: FAILED");
+        return ok ? 0 : 1;
+    }
     check_grid(enc, 24, 16);   // rectangular, one partial chunk
     check_grid(enc, 32, 16);   // exactly the 512-row chunk boundary
     check_grid(enc, 48, 24);   // three chunks: 512 + 512 + 128
