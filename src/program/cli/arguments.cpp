@@ -126,8 +126,9 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             const std::string v = next("--script-filter");
             if (v == "auto") o.script_filter = basalt::program::CommonOptions::ScriptFilter::auto_mode;
             else if (v == "ban-cjk") o.script_filter = basalt::program::CommonOptions::ScriptFilter::ban_cjk;
+            else if (v == "ban-latin") o.script_filter = basalt::program::CommonOptions::ScriptFilter::ban_latin;
             else if (v == "off") o.script_filter = basalt::program::CommonOptions::ScriptFilter::off;
-            else { basalt::log::error("basalt", "--script-filter: auto, ban-cjk or off"); return 2; }
+            else { basalt::log::error("basalt", "--script-filter: auto, ban-cjk, ban-latin or off"); return 2; }
         }
         else if (a == "--more-samplers") {
             const std::string v = next("--more-samplers");

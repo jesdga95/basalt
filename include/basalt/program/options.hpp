@@ -77,8 +77,10 @@ struct CommonOptions {
     bool grammar = false;
     /// --script-filter off|auto|ban-cjk: suppress cross-lingual script leakage (CJK, Hangul, Kana, Cyrillic, Thai,
     /// Arabic) in replies without touching the hot path. off (default, exact): disabled; auto: -10.0 logit penalty on
-    /// scripts absent from the prompt with adaptive unlock; ban-cjk: hard -inf ban on CJK/Hangul.
-    enum class ScriptFilter : uint8_t { off = 0, auto_mode = 1, ban_cjk = 2 };
+    /// scripts absent from the prompt with adaptive unlock; ban-cjk: hard -inf ban on CJK/Hangul;
+    /// ban-latin: -10.0 penalty on Latin letters when the last user turn has none, with Latin allowed
+    /// inside inline code and fenced code.
+    enum class ScriptFilter : uint8_t { off = 0, auto_mode = 1, ban_cjk = 2, ban_latin = 3 };
     ScriptFilter script_filter = ScriptFilter::off;
     /// --more-samplers on|off: --serve takes a request's tfs, typ, top_a, xtc, dyna and sm keys.  Off (the default)
     /// a request that sets one of them to more than off is refused, naming the flag.

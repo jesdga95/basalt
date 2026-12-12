@@ -759,7 +759,7 @@ class Startup(unittest.TestCase):
     def test_script_filter(self):
         from serve.config import checked_sampling
         from serve.engine.process import ProcessEngine
-        for mode in ("off", "auto", "ban-cjk"):
+        for mode in ("off", "auto", "ban-cjk", "ban-latin"):
             checked_sampling({"script_filter": mode})
             self.assertIn(f"script_filter={mode}", ProcessEngine.sampling_keys({"script_filter": mode}))
         checked_sampling({"script_filter": None})
