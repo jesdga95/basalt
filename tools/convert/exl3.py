@@ -54,6 +54,11 @@ def _perm() -> np.ndarray:
 
 
 PERM = _perm()
+_INV_PERM = np.empty(256, np.intp)
+_INV_PERM[PERM] = np.arange(256, dtype=np.intp)
+_INV_PERM.setflags(write=False)
+# Process tiles in cache-sized chunks so working arrays and the codebook stay cache-resident.
+_TILE_CHUNK = 256
 
 
 def k2_of_words(words: int) -> int:
@@ -91,17 +96,48 @@ def mul1_table() -> np.ndarray:
     return ((1024.0 + s) * K_INV + K_BIAS).astype(np.float16)   # exact in float64: the cast is the fma's one rounding
 
 
+@functools.lru_cache(maxsize=None)
+def _tile_plan(k2: int, permuted: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Per-bitrate uint32 shift plan (hi, sh, two, lo2, sh2) for unpacking a tile's 256 states."""
+    e = step_ends(k2)
+    if permuted:
+        e = e[_INV_PERM]
+    nw = 4 * k2
+    hi = ((e - 1) // 32).astype(np.intp)
+    sh = ((hi + 1) * 32 - e).astype(np.uint32)
+    two = np.flatnonzero(sh > 16)
+    lo2 = (hi[two] - 1) % nw
+    sh2 = (np.uint32(32) - sh[two]).astype(np.uint32)
+    for a in (hi, sh, two, lo2, sh2):
+        a.setflags(write=False)
+    return hi, sh, two, lo2, sh2
+
+
+def _unpack_states_u32(
+    wc: np.ndarray,
+    plan: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+) -> np.ndarray:
+    """Unpack uint32 [C, nw] tile words into low-16-bit states held in uint32 [C, 256]."""
+    hi, sh, two, lo2, sh2 = plan
+    v = wc[:, hi]
+    v >>= sh
+    if two.size:
+        u = wc[:, lo2]
+        u <<= sh2
+        v[:, two] |= u
+    return v
+
+
 def tile_states(tiles: np.ndarray) -> np.ndarray:
     """uint16 [T, words] tiles -> the 16-bit state of every step, uint16 [T, 256]."""
     tiles = np.ascontiguousarray(tiles).view("<u2")
     k2 = k2_of_words(tiles.shape[-1])
-    w = tiles.reshape(-1, tiles.shape[-1]).view("<u4").astype(np.uint64)
-    nw = w.shape[1]
-    out = np.empty((w.shape[0], 256), np.uint16)
-    for t, e in enumerate(step_ends(k2)):
-        hi = (int(e) - 1) // 32
-        lo = (hi - 1) % nw
-        out[:, t] = (((w[:, lo] << np.uint64(32)) | w[:, hi]) >> np.uint64((hi + 1) * 32 - int(e))) & np.uint64(0xFFFF)
+    w = tiles.reshape(-1, tiles.shape[-1]).view("<u4").astype(np.uint32, copy=False)
+    n = w.shape[0]
+    out = np.empty((n, 256), np.uint16)
+    plan = _tile_plan(k2, False)
+    for i in range(0, n, _TILE_CHUNK):
+        out[i:i + _TILE_CHUNK] = _unpack_states_u32(w[i:i + _TILE_CHUNK], plan)
     return out
 
 
@@ -110,12 +146,29 @@ def reconstruct(trellis: np.ndarray) -> np.ndarray:
     if trellis.ndim != 3:
         raise Exl3Error(f"a trellis of shape {trellis.shape}")
     kt, nt, words = trellis.shape
-    v = mul1_table()[tile_states(trellis.reshape(-1, words))]
-    tile = np.empty_like(v)
-    tile[:, PERM] = v
-    return tile.reshape(kt, nt, 16, 16).transpose(0, 2, 1, 3).reshape(kt * 16, nt * 16)
+    k2 = k2_of_words(words)
+    out = np.empty((kt, 16, nt, 16), np.float16)
+    if kt == 0 or nt == 0:
+        return out.reshape(kt * 16, nt * 16)
+    w = np.ascontiguousarray(trellis).view("<u2").view("<u4").astype(np.uint32, copy=False)
+    table = mul1_table()
+    plan = _tile_plan(k2, True)
+    if nt <= _TILE_CHUNK:
+        rk = max(1, _TILE_CHUNK // nt)
+        for tk0 in range(0, kt, rk):
+            tk1 = min(tk0 + rk, kt)
+            st = _unpack_states_u32(w[tk0:tk1].reshape((tk1 - tk0) * nt, -1), plan).astype(np.uint16)
+            out[tk0:tk1] = table[st].reshape(tk1 - tk0, nt, 16, 16).transpose(0, 2, 1, 3)
+    else:
+        for tk in range(kt):
+            for tn0 in range(0, nt, _TILE_CHUNK):
+                tn1 = min(tn0 + _TILE_CHUNK, nt)
+                st = _unpack_states_u32(w[tk, tn0:tn1], plan).astype(np.uint16)
+                out[tk, :, tn0:tn1, :] = table[st].reshape(tn1 - tn0, 16, 16).transpose(1, 0, 2)
+    return out.reshape(kt * 16, nt * 16)
 
 
+@functools.lru_cache(maxsize=4)
 def hadamard(n: int = HAD) -> np.ndarray:
     """The normalized Sylvester-Hadamard matrix, float64 [n, n]."""
     h = np.ones((1, 1))
@@ -123,7 +176,9 @@ def hadamard(n: int = HAD) -> np.ndarray:
         h = np.block([[h, h], [h, -h]])
     if h.shape[0] != n:
         raise Exl3Error(f"a Hadamard block of {n}")
-    return h / np.sqrt(n)
+    h = h / np.sqrt(n)
+    h.setflags(write=False)
+    return h
 
 
 def weight(trellis: np.ndarray, suh: np.ndarray, svh: np.ndarray) -> np.ndarray:
