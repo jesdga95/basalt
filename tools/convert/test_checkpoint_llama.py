@@ -288,7 +288,8 @@ class LlamaCheckpointTest(unittest.TestCase):
         self.assertEqual(self.ran.returncode, 0, self.ran.stderr[-800:])
         self.assertIsNotNone(self.pack, "no output pack")
         self.assertEqual(self.meta["arch"], "llama")
-        self.assertEqual(self.meta["name"], "Nanbeige NVFP4")
+        # the tiny fixture checkpoint has no README, so the pack is named after its folder ("checkpoint")
+        self.assertEqual(self.meta["name"], "checkpoint NVFP4")
 
     def test_the_metadata(self):
         kv = self.meta["gguf_kv"]

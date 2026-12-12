@@ -497,8 +497,14 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
                 "a llama pack takes its drafter from the dflash phase (not wired yet)"
             )
         bm = C.front_matter(ck.dir / "README.md").get("base_model")
-        base = (bm if isinstance(bm, str) else bm[0]) if bm else "Nanbeige"
-        name = a.name or base.split("/")[-1] + " NVFP4"
+        if bm:
+            stem = (bm if isinstance(bm, str) else bm[0]).split("/")[-1]
+        else:
+            stem = ck.dir.name.removesuffix(
+                "-ct"
+            )  # a checkpoint with no README: name it after the folder
+        quant = "NVFP4" if any(t[2] == "U8" for t in ck.t.values()) else "Q8_0"
+        name = a.name or f"{stem} {quant}"
         kv = plan.make_kv(name)
     except S.ConvertError as e:
         die(str(e))
