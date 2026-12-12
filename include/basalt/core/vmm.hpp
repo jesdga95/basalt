@@ -5,10 +5,30 @@
 // it: captured graphs and kernel arguments hold addresses into these ranges, so only the backing moves.
 #pragma once
 
+#include <cuda_runtime.h>
+
 #include <cstddef>
 #include <cstdint>
 
 namespace basalt::core::vmm {
+
+/// The driver function `name` through the runtime's entry-point query (no link against the driver library), stored in
+/// `f`; false when the driver does not offer it.
+template <class F> bool driver_entry(const char* name, F& f) {
+    void* p = nullptr;
+    cudaDriverEntryPointQueryResult q{};
+#if CUDART_VERSION >= 12050
+    const cudaError_t e = cudaGetDriverEntryPointByVersion(name, &p, 12000, cudaEnableDefault, &q);
+#else
+    const cudaError_t e = cudaGetDriverEntryPoint(name, &p, cudaEnableDefault, &q);
+#endif
+    if (e != cudaSuccess || q != cudaDriverEntryPointSuccess || p == nullptr) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    f = reinterpret_cast<F>(p);
+    return true;
+}
 
 /// Whether the current device supports virtual memory management (and the driver entry points were found).
 bool supported();

@@ -26,31 +26,16 @@ struct Fns {
     bool ok = false;
 };
 
-template <class F> bool entry(const char* name, F& f) {
-    void* p = nullptr;
-    cudaDriverEntryPointQueryResult q{};
-#if CUDART_VERSION >= 12050
-    const cudaError_t e = cudaGetDriverEntryPointByVersion(name, &p, 12000, cudaEnableDefault, &q);
-#else
-    const cudaError_t e = cudaGetDriverEntryPoint(name, &p, cudaEnableDefault, &q);
-#endif
-    if (e != cudaSuccess || q != cudaDriverEntryPointSuccess || p == nullptr) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    f = reinterpret_cast<F>(p);
-    return true;
-}
-
 const Fns& fns() {
     static const Fns v = [] {
         Fns x;
-        x.ok = entry("cuDeviceGet", x.device_get) && entry("cuDeviceGetAttribute", x.attribute) &&
-               entry("cuMemGetAllocationGranularity", x.granularity) && entry("cuMemAddressReserve", x.reserve) &&
-               entry("cuMemAddressFree", x.address_free) && entry("cuMemCreate", x.create) &&
-               entry("cuMemRelease", x.release) && entry("cuMemMap", x.map) && entry("cuMemUnmap", x.unmap) &&
-               entry("cuMemSetAccess", x.set_access);
-        (void) entry("cuGetErrorName", x.error_name);
+        x.ok = driver_entry("cuDeviceGet", x.device_get) && driver_entry("cuDeviceGetAttribute", x.attribute) &&
+               driver_entry("cuMemGetAllocationGranularity", x.granularity) &&
+               driver_entry("cuMemAddressReserve", x.reserve) && driver_entry("cuMemAddressFree", x.address_free) &&
+               driver_entry("cuMemCreate", x.create) && driver_entry("cuMemRelease", x.release) &&
+               driver_entry("cuMemMap", x.map) && driver_entry("cuMemUnmap", x.unmap) &&
+               driver_entry("cuMemSetAccess", x.set_access);
+        (void) driver_entry("cuGetErrorName", x.error_name);
         return x;
     }();
     return v;
