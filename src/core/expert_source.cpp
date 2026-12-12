@@ -155,6 +155,14 @@ uint64_t budget_lend_room(uint64_t budget_bytes, uint64_t complement_bytes) {
     return budget_bytes > 0 && budget_bytes >= complement_bytes ? budget_bytes : 0;
 }
 
+bool derived_pin_budget_allowed(bool pin, uint64_t budget_bytes, bool bounded_registration) {
+    return pin && budget_bytes == 0 && bounded_registration;
+}
+
+bool budget_drops_lend(bool what_fits, bool derived_pin_budget, bool pin, uint64_t budget_bytes) {
+    return what_fits || derived_pin_budget || (pin && budget_bytes == 0);
+}
+
 bool exchange_cache_complement(std::vector<uint64_t>& offsets, size_t in, size_t out) {
     if (in == out || in >= offsets.size() || out >= offsets.size() || offsets[in] == kNoCacheComplement ||
         offsets[out] != kNoCacheComplement) return false;
@@ -555,6 +563,7 @@ bool FileExpertSource::plan_cache_complement(
     err.clear();
     headroom_bytes = std::max(headroom_bytes, platform::ram_reserve());   // never lock into the reserve
     bool budgeted = budget_bytes > 0;   // (a budget clamped to a room of 0 still ranks: it keeps none)
+    bool derived_pin_budget = false;
     const auto pin_t0 = std::chrono::steady_clock::now();
     if (base_ == nullptr) { err = "FileExpertSource: open the mapped experts before pinning a complement"; return false; }
     if (complement_ready_) { err = "FileExpertSource: the cache complement is already pinned"; return false; }
@@ -613,7 +622,7 @@ bool FileExpertSource::plan_cache_complement(
     uint64_t budget_physical = 0;   // the RAM reading a budget was sized from (0: no budget)
     uint64_t budget_room = 0;       // the room a forced budget was sized to reach (total RAM capped by a container)
     bool forced_budget = false;
-    if (budget_bytes == 0 && pin) {
+    if (detail::derived_pin_budget_allowed(pin, budget_bytes, basalt::platform::kBoundHostRegistration)) {
         // A page-locked complement is bounded by what the machine will really pin, budget or not.  Free RAM times the
         // driver's tracking is not that bound: on a 126 GiB Windows box a 64.37 GiB pin was accepted and then left the
         // allocations that follow (a peer card's streams) to fail.  Half the machine is the ceiling pinned memory is
@@ -624,6 +633,7 @@ bool FileExpertSource::plan_cache_complement(
             const uint64_t total = basalt::platform::total_physical_memory();
             if (total > 0) room = std::min(room, total * 45 / 100);
             budget_bytes = room;
+            derived_pin_budget = true;
             budgeted = true;   // ranks and packs to that room, as a --resident-budget-gib start does
         }
     }
@@ -689,7 +699,9 @@ bool FileExpertSource::plan_cache_complement(
     // A page-locked complement carries no lend region: the pin is one arena the system must lock whole, and a lend
     // region sized from the budget folds the prompt path's spare into it (a 42 GiB expert set became a 62-64 GiB pin
     // here and left a peer card's streams to fail).  The mapped files serve that path instead.
-    const uint64_t lend_room = (what_fits || pin) ? 0 : detail::budget_lend_room(budget_bytes, bytes + spare_bytes);
+    const uint64_t lend_room = detail::budget_drops_lend(what_fits, derived_pin_budget, pin, budget_bytes)
+                                   ? 0
+                                   : detail::budget_lend_room(budget_bytes, bytes + spare_bytes);
     if (lend_room > 0) {
         // the budget holds every expert of the complement and the free places for the adaptive swaps: none is left to
         // the files, and the prompt path's lend region is kept in what the budget has left (a budget that holds the

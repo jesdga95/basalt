@@ -287,6 +287,15 @@ void test_resident_lend_region() {
     require(budget_lend_room(experts + places - 1, experts + places) == 0, "a budget one short of the places kept it");
     require(budget_lend_room(experts + places, experts + places) == experts + places, "a budget holding both must keep it");
     require(budget_lend_room(3900, experts + places) == 3900, "a budget above both must give the lend region its rest");
+
+    require(basalt::core::detail::derived_pin_budget_allowed(true, 0, true), "bounded pinned auto mode derives a safe budget");
+    require(!basalt::core::detail::derived_pin_budget_allowed(true, 1, true), "an explicit pinned budget is preserved");
+    require(!basalt::core::detail::derived_pin_budget_allowed(true, 0, false), "unbounded platforms keep the existing auto plan");
+    require(!basalt::core::detail::derived_pin_budget_allowed(false, 0, true), "unpinned auto mode does not derive a pin budget");
+    require(basalt::core::detail::budget_drops_lend(false, true, true, 32), "derived pinned budget omits the lend arena");
+    require(!basalt::core::detail::budget_drops_lend(false, false, true, 32), "explicit pinned budget keeps its lend region");
+    require(!basalt::core::detail::budget_drops_lend(false, false, false, 32), "unpinned explicit budget keeps its lend region");
+    require(basalt::core::detail::budget_drops_lend(false, false, true, 0), "unbudgeted pinned path has no lend region");
 }
 
 // A 62 GiB machine with swap, one card, a third of the experts left in the file: the tier leaves the OS
