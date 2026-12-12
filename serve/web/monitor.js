@@ -290,8 +290,9 @@ $("#clear").addEventListener("click", async () => {
   drawList(); drawDetail(); refresh();                 // requests still running come straight back
 });
 $("#back").addEventListener("click", () => $("#read").classList.remove("open"));
+// the list's keys are for the page itself: a key typed in a field (the search, the chat's message) or inside a dialog is left alone
 const onKey = e => {
-  if (e.target.matches("input")) { if (e.key === "Escape") e.target.blur(); return; }
+  if (e.target.closest("input, textarea, select, [contenteditable], dialog, .scrim")) { if (e.key === "Escape" && e.target.matches("input")) e.target.blur(); return; }
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === "j" || e.key === "ArrowDown") { e.preventDefault(); move(1); }
   else if (e.key === "k" || e.key === "ArrowUp") { e.preventDefault(); move(-1); }
