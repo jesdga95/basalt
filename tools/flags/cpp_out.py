@@ -1,4 +1,4 @@
-"""The C++ files written from the flag table: the engine's flag rows, its --help text and its defaults."""
+"""The C++ files written from the flag table: the engine's flag rows, its defaults and the programs' --help text."""
 from __future__ import annotations
 
 import hashlib
@@ -8,6 +8,7 @@ from serve.flag_table import facts
 from tools.flags.help_text import option_lines
 
 HELP_COLUMN = 23   # where the text of `basalt --help` starts
+BENCH_HELP_COLUMN = 21   # and of `basalt-bench --help`
 KINDS = {None: "Switch", "string": "String", "int": "Int", "i64": "I64", "f64": "F64", "choice": "Choice",
          "custom": "Custom"}
 
@@ -96,4 +97,16 @@ def flag_defaults(table: dict) -> str:
             text = c_string(value) if isinstance(value, str) else repr(float(value)) if default_type(flag) == "double" else str(value)
             out.append(f"inline constexpr {default_type(flag)} {identifier(key)} = {text};")
     out.append("}  // namespace basalt::model::flag_default")
+    return "\n".join(out) + "\n"
+
+
+def bench_help(table: dict) -> str:
+    """src/program/bench_help.inc: the option lines of each part of `basalt-bench --help` as one string literal, which
+    bench_options.cpp sets under the part's heading."""
+    out = ["// Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again."]
+    bench = table["bench"]
+    for part in dict.fromkeys(facts(entry)["section"] for entry in bench.values()):
+        lines = option_lines(bench, BENCH_HELP_COLUMN, lambda key, entry: facts(entry)["section"] == part)
+        out.append(f"#define BASALT_BENCH_HELP_{part.upper()} \\")
+        out += [f"    {c_string(line + chr(10))}{' ' + chr(92) if n + 1 < len(lines) else ''}" for n, line in enumerate(lines)]
     return "\n".join(out) + "\n"

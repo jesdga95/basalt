@@ -700,7 +700,7 @@ submitter.doc_in = "community"
 community-dir.flag = {value = "DIR", type = "string", section = "community"}
 community-dir.help = "the community folder the run file is written under, DIR/runs/MODEL/ID.json (default: docs/community\nof the checkout this build came from); when it cannot be written the row is printed instead"
 community-dir.doc_in = "community"
-hardware.flag = {section = "community"}
+hardware.flag = {section = "hardware"}
 hardware.help = "measure and print this machine's CPU, RAM read speed and, per GPU, PCIe link and\nhost-to-device copy speed (the figures --community records), then exit; no model, no engine"
 hardware.doc = {default = "", text = "Measure CPU, RAM and each GPU's link, then exit."}
 model.flag = {value = "FILE", type = "string", section = "engine"}

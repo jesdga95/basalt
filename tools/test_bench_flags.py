@@ -14,8 +14,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 ENGINE = Path(os.environ.get("BASALT_BIN", ROOT / "bin" / "basalt"))
 BENCH = Path(os.environ.get("BASALT_BENCH_BIN", ROOT / "bin" / "basalt-bench"))
+TABLE = tomllib.loads((ROOT / "data/flags.toml").read_text(encoding="utf-8"))
 # bench's own options that share an engine flag's name
-BENCH_OWNED = {"--help", "--model", "--engine", "--spec", "--set", "--seed", "--gpu", "--gpu-mode", "--gpu-share"}
+BENCH_OWNED = {"--" + key for key in TABLE["bench"] if key in TABLE["engine"]}
 
 
 def engine_flags() -> list[str]:
@@ -46,11 +47,23 @@ class BenchFlags(unittest.TestCase):
         # Every flag the help lists is one the engine's table declares (data/flags.toml: the parser reads its rows);
         # an empty or cut-short list would make the per-flag test vacuous.
         flags = engine_flags()
-        parsed = {"--" + key for key in tomllib.loads((ROOT / "data/flags.toml").read_text(encoding="utf-8"))["engine"]}
+        parsed = {"--" + key for key in TABLE["engine"]}
         self.assertTrue(parsed)
         self.assertEqual(sorted(set(flags) - parsed), [])
         for known in ("--spec", "--kv", "--max-context", "--gpu", "--gpu-mode", "--gpu-share"):
             self.assertIn(known, flags)
+
+    def test_the_benchs_own_options_are_the_tables(self):
+        # the words bench_options.cpp compares an argument with are the [bench] entries, and each has its line of help
+        source = (ROOT / "src/program/bench_options.cpp").read_text(encoding="utf-8")
+        words = set(re.findall(r'\ba == "(-[^"]+)"', source.split("bool parse_args(")[1])) - {"--"}
+        table = {key if key.startswith("-") else "--" + key for key in TABLE["bench"]} | {"-h"}
+        self.assertEqual(sorted(words ^ table), [])
+        self.assertEqual(BENCH_OWNED, {"--help", "--model", "--spec", "--seed", "--gpu", "--gpu-mode", "--gpu-share"})
+        help_text = subprocess.run([str(BENCH), "--help"], capture_output=True, text=True).stdout
+        for key, entry in TABLE["bench"].items():
+            if "help" in entry:
+                self.assertRegex(help_text, rf"(?m)^  {re.escape(key if key.startswith('-') else '--' + key)}\b", key)
 
     def test_every_engine_flag_reaches_the_engine(self):
         for flag in engine_flags():
