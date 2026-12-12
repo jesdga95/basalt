@@ -998,6 +998,40 @@ static void test_open_parameters() {
     CHECK(declared && !pre(declared, head + par("mode", "x") + par("extra", "1")));
 }
 
+// An open tool takes its optional parameters and the ones it does not declare in any order. Before, an optional
+// parameter could not follow an undeclared one, and the undeclared name excludes the declared names, so the model was
+// refused the ">" after the name it wanted and went on writing it with its value: <parameter=confirmedtrue>.
+static void test_optional_after_undeclared() {
+    std::string err;
+    auto tool = [&](const std::string& params) {
+        return Grammar::parse(tool_call_gbnf(R"([{"name":"rec","parameters":)" + params + "}]", ToolGrammarOptions{}, err), err);
+    };
+    const std::string head = "<tool_call>\n<function=rec>\n";
+    const std::string tail = "</function>\n</tool_call>";
+    auto par = [](const std::string& k, const std::string& v) {
+        return "<parameter=" + k + ">\n" + v + "\n</parameter>\n";
+    };
+    auto g = tool(R"({"type":"object","properties":{"name":{"type":"string"},"city":{"type":"string"},
+        "confirmed":{"type":["boolean","string"]},"notify":{"type":"boolean"}},"required":["name"],
+        "additionalProperties":true})");
+    CHECK(g);
+    if (!g) return;
+    const std::string n = par("name", "Ada");
+    CHECK(call_ok(g, head + n + par("street", "Main St 4") + par("confirmed", "true") + tail));
+    CHECK(call_ok(g, head + n + par("city", "Bern") + par("street", "Main St 4") + par("city", "Basel") + tail));
+    CHECK(call_ok(g, head + n + par("street", "Main St 4") + par("notify", "false") + par("zip", "3000") + tail));
+    CHECK(pre(g, head + n + par("street", "Main St 4") + "<parameter=confirmed>"));
+    // a declared parameter keeps its type after an undeclared one
+    CHECK(!pre(g, head + n + par("street", "Main St 4") + "<parameter=notify>\nTrue"));
+    // undeclared parameters still come after the required ones
+    CHECK(!pre(g, head + par("street", "Main St 4")));
+    // closed, it still takes no undeclared parameter
+    auto closed = tool(R"({"type":"object","properties":{"name":{"type":"string"},"city":{"type":"string"}},
+        "required":["name"],"additionalProperties":false})");
+    CHECK(closed && call_ok(closed, head + n + par("city", "Bern") + tail));
+    CHECK(closed && !pre(closed, head + n + par("street", "Main St 4")));
+}
+
 // Tool-call JSON objects accept keys in any order when not sorted by a top-level sorted_args form:
 // declared keys keep their types/enums, additionalProperties still rejects declared names in additional-k,
 // required keys are still enforced, and standalone json_schema_to_gbnf stays unchanged.
@@ -1301,6 +1335,7 @@ int run_grammar_schema_test() {
     test_text_unions();
     test_union_parameters();
     test_open_parameters();
+    test_optional_after_undeclared();
     test_control_escapes();
     test_multibyte_text_end();
     test_boolean_schemas();
