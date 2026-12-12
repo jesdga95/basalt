@@ -33,5 +33,5 @@
   "draft_len_struct": 6.8,
   "draft_len_prose": 1.8,
   "engine_args": "--gpu 0 --max-context 66661 --kv int8",
-  "notes": "Modifications: GPU Undervolt (3082MHz@1000mV) with LACT (Linux GPU Control Application)"
+  "notes": "Modifications: GPU Undervolt (3082MHz at 1000mV) with LACT (Linux GPU Configuration And Monitoring Tool)"
 }
