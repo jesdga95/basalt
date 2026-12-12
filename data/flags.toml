@@ -437,8 +437,8 @@ engine-bin.flag = {scope = "command-line", hidden = true}
 alias.flag = {scope = "model-entry"}
 alias.help = "the model name the API reports (default: the name stored in the model file)"
 alias.doc = {type = "string", default = "name in the file", text = "The model name the API reports."}
-max-running.flag = {value = "N", type = "running-count", scope = "entry"}
-max-running.help = "the most requests that run at once, 1..64 (default 1); the rest queue and are admitted as the pool has room, beside one conversation of the whole --max-context that the pool always holds. The batch windows are sized for N at start, so more costs more memory. With --kv-pool full: the slots, each with the whole context's cache held from start. A model of one slot refuses it"
+max-running.flag = {value = "N", type = "running-count", max = 64, scope = "entry"}
+max-running.help = "the most requests that run at once, 1..{max} (default 1); the rest queue and are admitted as the pool has room, beside one conversation of the whole --max-context that the pool always holds. The batch windows are sized for N at start, so more costs more memory. With --kv-pool full: the slots, each with the whole context's cache held from start. A model of one slot refuses it"
 max-running.doc = {type = "1..64", default = "1", text = "The most requests that run at once, vLLM's `max_num_seqs` (running.md). 1 given is the same as leaving it out, on every model. The batch windows and the slots' shared buffers are sized for it at start, so more slots reserve more memory. Slots come from the model's KV pool, made beside one conversation of the whole `max-context`, on one card or several: a card that cannot hold them all beside it gets fewer (the start log says how many), never a smaller context. GLM and ERNIE run one slot and refuse it."}
 kv-pool.flag = {value = "on|full|N", type = "kv-pool", default = "on", scope = "entry"}
 kv-pool.help = "back every slot's KV cells from one pool (for a model that has one), each slot reaching the whole --max-context. on (default): the pool grows as conversations grow and shrinks as they end. N (a count of tokens: 300000, 300k or 1M; k is x1000, M is x1000000): the KV of N tokens is allocated at start and held, a floor; above it the pool grows and shrinks as with on, never below N. full: the floor is --max-running x --max-context, all allocated at start and never trimmed. A start whose floor does not fit is refused with the largest N that does. --no-kv-pool is the old word for full"
@@ -533,6 +533,15 @@ idle-unload.doc = {type = "seconds", default = "off", text = "Unload after this 
 model-cache-mib.flag = {value = "MIB", type = "int", default = 0}
 model-cache-mib.help = "park a model the router switches away from in RAM, up to this many MiB across all parked models (least recently used out first), so switching back is a RAM copy and not a load from the SSD; 0 = off (Linux; the driver suspends the engine's GPU state)"
 model-cache-mib.doc = {type = "MiB", default = "off", text = "Park a model the router switches away from in RAM, up to this many MiB over all parked models (least recently used out first), so switching back is a RAM copy and not an SSD load. Several models and Linux only. [models](models.md#parking-models-in-ram)"}
+max-loaded-models.flag = {value = "N", type = "int", default = 1}
+max-loaded-models.help = "the most models loaded at once (default 1): a request for a loaded model runs at once, one for another loads it, first ending the models on its cards and, with the count full, the least recently used idle one; two models never share a card"
+max-loaded-models.doc = {type = "integer, at least 1", default = "`1`", text = "The most models loaded at once. A request for a loaded model runs at once; one for another model loads it, first ending the models on its cards and, with the count full, the least recently used idle one. Two loaded models never share a card. [models](models.md#several-models-loaded-at-once)"}
+max-queue.flag = {value = "N", type = "int", default = 0}
+max-queue.help = "the most requests waiting for their model's turn; one more gets a 429 with Retry-After (0 = no limit, the default)"
+max-queue.doc = {type = "integer", default = "off", text = "The most requests waiting for their model's turn; one more gets a 429 with `Retry-After`. [models](models.md#queue-limits)"}
+queue-timeout.flag = {value = "SECONDS", type = "float", default = 0}
+queue-timeout.help = "the longest a request waits for its model's turn; then it gets a 503 with Retry-After (0 = no limit, the default)"
+queue-timeout.doc = {type = "seconds", default = "off", text = "The longest a request waits for its model's turn; then it gets a 503 with `Retry-After`. [models](models.md#queue-limits)"}
 idle-sleep.flag = {value = "SECONDS", type = "float", scope = "entry"}
 idle-sleep.help = "put the model to sleep after this many seconds without requests: its VRAM is freed, its RAM copy, conversations and learned expert placement stay, and the next request wakes it in a few seconds (Linux; the driver suspends the engine's GPU state)"
 idle-sleep.doc = {type = "seconds", default = "off", text = "Sleep after this long idle: VRAM freed, RAM kept, wake in seconds. Linux only. [running](../running.md#sleep---idle-sleep)"}

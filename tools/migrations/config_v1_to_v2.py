@@ -14,17 +14,19 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from serve import flag_table  # noqa: E402
 from serve.util.config_json import load_config_json  # noqa: E402
 
 VERSION = 2
+# the server options that are a model's (data/flags.toml: the scope of each), and so leave "server"
+PER_MODEL = {key for key, entry in flag_table.load()["server"].items()
+             if flag_table.facts(entry).get("scope") in ("entry", "model-entry")}
+SHARED = {"idle-sleep", "idle-unload", "min-free-vram-mib"}    # of those, what applies to every model added later
+WITH_MODEL = {"max-context", "kv", "slot-full-context"}        # the engine flags that stay with the model
 # stays with the model: its identity, what it costs and how it answers
-ENTRY_KEYS = {"model", "alias", "gpu", "gpu-mode", "gpu-share", "vision", "vision-exe", "media-cache", "max-running", "kv-pool", "slot-full-context",
-              "max-context", "kv", "temperature", "top-p", "top-k", "min-p", "presence-penalty",
-              "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "reasoning-effort",
-              "reasoning-budget-tokens", "thinking-loop-tokens", "thinking-max-codeblocks", "answer-room", "grammar", "fit-max-tokens",
-              "video-max-tokens"}
+ENTRY_KEYS = (PER_MODEL - SHARED) | WITH_MODEL
 # server options that apply per model and leave "server"
-MODEL_OPTIONS = ENTRY_KEYS | {"idle-sleep", "idle-unload", "min-free-vram-mib"}
+MODEL_OPTIONS = ENTRY_KEYS | PER_MODEL
 
 
 def name_of(key) -> str:
