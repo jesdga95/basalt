@@ -69,7 +69,7 @@ def _preflight(port, origin, host=None):
 class ParserAndConfig(unittest.TestCase):
     def test_the_defaults_keep_one_socket(self):
         a = build_parser().parse_args([])
-        self.assertEqual(a.web_host, "127.0.0.1")
+        self.assertIsNone(a.web_host)
         self.assertIsNone(a.web_port)
 
     def test_a_config_file_can_set_them(self):
@@ -82,7 +82,37 @@ class ParserAndConfig(unittest.TestCase):
             self.assertEqual(cfg.server_argv[cfg.server_argv.index("--web-port") + 1], "9001")
 
 
+def _start_refused(*argv):
+    """A mock-engine start with `argv`: its exit status and stderr."""
+    r = subprocess.run([sys.executable, "-m", "serve.server", "--mock-engine", *argv], cwd=ROOT, capture_output=True,
+                       text=True, timeout=60)
+    return r.returncode, r.stderr
+
+
 class Start(unittest.TestCase):
+    def test_a_web_port_equal_to_the_port_is_refused(self):
+        port = _free_port()
+        code, err = _start_refused("--port", str(port), "--web-port", str(port))
+        self.assertEqual(code, 2, err)
+        self.assertIn("--web-port must differ from --port", err)
+
+    def test_a_web_host_without_a_web_port_is_refused(self):
+        code, err = _start_refused("--port", str(_free_port()), "--web-host", "127.0.0.1")
+        self.assertEqual(code, 2, err)
+        self.assertIn("--web-host needs --web-port N", err)
+
+    def test_the_config_file_form_is_refused_the_same_way(self):
+        port = _free_port()
+        with tempfile.TemporaryDirectory() as d:
+            for server, why in (({"port": port, "web-port": port}, "--web-port must differ from --port"),
+                                ({"port": port, "web-host": "127.0.0.1"}, "--web-host needs --web-port N")):
+                path = Path(d) / "basalt.json"
+                path.write_text(json.dumps({"version": 2, "server": server, "models": [{"model": "m.basalt"}]}),
+                                encoding="utf-8")
+                code, err = _start_refused("--config", str(path))
+                self.assertEqual(code, 2, err)
+                self.assertIn(why, err)
+
     def test_a_web_port_in_use_stops_the_start_and_names_the_flag(self):
         api_port = _free_port()
         with socket.socket() as taken:
@@ -115,6 +145,7 @@ class SplitListeners(unittest.TestCase):
         self.assertEqual(_request(self.api_port, "/api-monitor", "k3y")[0], 404)
         self.assertEqual(_request(self.api_port, "/api/monitor", "k3y")[0], 404)   # the key does not bring them back
         self.assertEqual(_request(self.api_port, "/api/state/stream", "k3y")[0], 404)
+        self.assertEqual(_request(self.api_port, "/status", "k3y")[0], 404)         # it shows the live answer's tail
         self.assertEqual(_request(self.api_port, "/v1/chat/completions", "k3y", "POST",
                                   {"messages": [{"role": "user", "content": "hi"}]})[0], 200)
         self.assertEqual(_request(self.api_port, "/metrics", "k3y")[0], 200)
@@ -124,6 +155,8 @@ class SplitListeners(unittest.TestCase):
         status, body = _request(self.web_port, "/")
         self.assertEqual(status, 200)
         self.assertEqual(_request(self.web_port, "/api/monitor", "k3y")[0], 200)
+        self.assertEqual(_request(self.web_port, "/status")[0], 401)
+        self.assertEqual(_request(self.web_port, "/status", "k3y")[0], 200)
         self.assertEqual(_request(self.web_port, "/v1/chat/completions", "k3y", "POST",
                                   {"messages": [{"role": "user", "content": "hi"}]})[0], 404)
         self.assertEqual(_request(self.web_port, "/metrics", "k3y")[0], 404)
@@ -185,14 +218,14 @@ class SplitListeners(unittest.TestCase):
         self.assertNotEqual(code, 404)
         self.assertEqual(_request(self.api_port, "/api/totals-reset", "k3y", "POST", {}, origin)[0], 404)
 
-    def test_one_socket_serves_both_when_the_ports_are_not_split(self):
-        self.httpd = serve(_service("k3y"), host="127.0.0.1", port=self.api_port,
-                           web_host="127.0.0.1", web_port=self.api_port)           # equal: one socket
+    def test_one_socket_serves_both_without_a_web_port(self):
+        self.httpd = serve(_service("k3y"), host="127.0.0.1", port=self.api_port)
         self.addCleanup(self._stop)
         self.assertIsNone(self.httpd.web)
         port = self.api_port
         self.assertEqual(_request(port, "/")[0], 200)
         self.assertEqual(_request(port, "/api-monitor")[0], 200)
+        self.assertEqual(_request(port, "/status", "k3y")[0], 200)
         self.assertEqual(_request(port, "/v1/chat/completions", "k3y", "POST",
                                   {"messages": [{"role": "user", "content": "hi"}]})[0], 200)
 

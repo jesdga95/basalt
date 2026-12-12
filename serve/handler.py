@@ -87,7 +87,7 @@ V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_token
 # page: they stay on the web listener, and the page reaches the client APIs on the API origin it is given. The health
 # checks answer on both: a proxy in front of the API reads them as much as a watcher of the page does.
 WEB_PATHS = frozenset({
-    "", "/api-monitor",
+    "", "/api-monitor", "/status",
     "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
     "/load", "/unload", "/sleep", "/wake", "/models/load", "/models/unload",
@@ -843,10 +843,10 @@ class Server(ThreadingHTTPServer):
 def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0.0.1", web_port=None) -> ThreadingHTTPServer:
     """The listening server. With `web_port` apart from `port`, two listeners: the page and its data on
     `web_host`/`web_port`, the client APIs on `host`/`port`; the API-side server is returned, its `.web` holding the
-    page-side one, and both end with it. Omitted or equal: one socket."""
+    page-side one, and both end with it. Without `web_port`: one socket."""
     router = target if isinstance(target, Router) else Router([target])
     shared = router.shared
-    split = web_port is not None and web_port != port
+    split = web_port is not None
     names = host_names_for(host, shared.allowed_hosts, shared.trusted_origins)
     if split:
         names |= host_names_for(web_host, shared.allowed_hosts, shared.trusted_origins)

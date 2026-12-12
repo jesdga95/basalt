@@ -629,10 +629,15 @@ def main() -> int:
         Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
     except OSError:
         fail(f"port {a.port} is in use (--port N)")
-    split = a.web_port is not None and a.web_port != a.port
+    if a.web_host is not None and a.web_port is None:
+        fail("--web-host needs --web-port N")
+    if a.web_port == a.port:
+        fail("--web-port must differ from --port")
+    split = a.web_port is not None
+    web_host = a.web_host or "127.0.0.1"                # the page stays on this PC unless --web-host says otherwise
     if split:
         try:                                             # fail fast if the web port is taken
-            Server((a.web_host, a.web_port), BaseHTTPRequestHandler).server_close()
+            Server((web_host, a.web_port), BaseHTTPRequestHandler).server_close()
         except OSError:
             fail(f"port {a.web_port} is in use (--web-port N)")
     if shared.allowed_hosts:
@@ -652,14 +657,14 @@ def main() -> int:
                          for m, _, file_engine, cli_engine in settings])
     router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
                     queue_timeout=a.queue_timeout)
-    httpd = serve(router, host=a.host, port=a.port, web_host=a.web_host, web_port=a.web_port)
-    page_host, page_port = (a.web_host, a.web_port) if split else (a.host, a.port)
+    httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port)
+    page_host, page_port = (web_host, a.web_port) if split else (a.host, a.port)
     here, page = url_host(a.host), f"http://{url_host(page_host)}:{page_port}/"
     # the one place the addresses and the APIs are printed: the server listens before the models are checked
     print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  stats {page}"
                  + (" api-key=on" if shared.api_key else "")), flush=True)
     # reachable from other devices: print the addresses
-    listeners = [(a.host, a.port, "/v1")] + ([(a.web_host, a.web_port, "/")] if split else [])
+    listeners = [(a.host, a.port, "/v1")] + ([(web_host, a.web_port, "/")] if split else [])
     for host, port, path in [x for x in listeners if x[0] not in LOOPBACK_NAMES]:
         ips = lan_addresses()
         for ip in ips:
