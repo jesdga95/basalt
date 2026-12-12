@@ -1,4 +1,4 @@
-// src/kernels/tq_expert_parity.cpp - the APR trellis experts (TQ2_T .. TQP7) and their Hadamard fold, every path.
+// tests/kernels/tq_expert_parity.cpp - the APR trellis experts (TQ2_T .. TQP7) and their Hadamard fold, every path.
 //
 //     build/tq_expert_parity            random trellis blobs at the model's geometry, plain and Hadamard-folded
 //     build/tq_expert_parity --bench    the grouped decode kernels: us per call and weight GB/s
@@ -39,6 +39,15 @@ double rel(const std::vector<float>& a, const std::vector<float>& b) {
     double n = 0, d = 0;
     for (size_t i = 0; i < a.size(); ++i) { n += std::fabs((double) a[i] - b[i]); d += std::fabs((double) b[i]); }
     return n / (d + 1e-30);
+}
+
+double maxabs(const std::vector<float>& a, const std::vector<float>& b) {
+    double m = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double d = std::fabs((double) a[i] - b[i]);
+        if (d > m) m = d;
+    }
+    return m;
 }
 
 const char* type_name(int t) {
@@ -167,7 +176,8 @@ int check_pair(int gu, int dn, bool had, const Gpu& g, cudaStream_t s) {
         for (int t = 0; t < NT; ++t) { cpu::native_quant_h(f, fp[t], hq[(size_t) t].data()); hp[t] = hq[(size_t) t].data(); }
         cpu::native_down_rows(f, blob.data(), hp, NT, op, 0, (int) H);
         const double rc = rel(out, ref);
-        std::printf("  cpu (%s) vs float reference: rel %.2e\n", cpu::tq_isa_name(cpu::tq_isa()), rc);
+        std::printf("  cpu (%s) vs float reference: rel %.2e, max abs %.3e\n", cpu::tq_isa_name(cpu::tq_isa()), rc,
+                    maxabs(out, ref));
         if (!(rc < 3e-2)) ++failures;
         std::vector<float> want((size_t) NT * H), got((size_t) NT * H);
         float* wp[NT];
@@ -199,7 +209,7 @@ int check_pair(int gu, int dn, bool had, const Gpu& g, cudaStream_t s) {
         std::vector<float> got, old_k, one;
         gpu_expert(g, f, x.data(), NT, got, s);
         const double rg = rel(got, ref);
-        std::printf("  gpu vs float reference: rel %.2e\n", rg);
+        std::printf("  gpu vs float reference: rel %.2e, max abs %.3e\n", rg, maxabs(got, ref));
         if (!(rg < 3e-2)) ++failures;
         k::iq_set_old_kernels(true);
         gpu_expert(g, f, x.data(), NT, old_k, s);
@@ -224,8 +234,8 @@ int check_pair(int gu, int dn, bool had, const Gpu& g, cudaStream_t s) {
         CK(cudaMemcpyAsync(gx.data(), g.out, gx.size() * 4, cudaMemcpyDeviceToHost, s));
         CK(cudaStreamSynchronize(s));
         const bool same = std::memcmp(gx.data(), xr.data(), gx.size() * 4) == 0;
-        std::printf("  gpu hadamard_rows vs cpu hadamard_rotate: %s (rel %.2e)\n", same ? "bitwise equal" : "differ",
-                    rel(gx, xr));
+        std::printf("  gpu hadamard_rows vs cpu hadamard_rotate: %s (rel %.2e, max abs %.3e)\n", same ? "bitwise equal" : "differ",
+                    rel(gx, xr), maxabs(gx, xr));
         if (!(rel(gx, xr) < 1e-6)) ++failures;
         // the fused rotation + q8_1 against the two kernels
         const size_t qb = (size_t) NT * (H / 32) * 36;
@@ -247,7 +257,8 @@ int check_pair(int gu, int dn, bool had, const Gpu& g, cudaStream_t s) {
         CK(cudaStreamSynchronize(s));
         std::vector<float> xf(x.size());
         for (size_t i = 0; i < xf.size(); ++i) { __half_raw r; r.x = xo[i]; xf[i] = __half2float(__half(r)); }
-        std::printf("  gpu hadamard_rows_f16 vs cpu float rotation: rel %.2e\n", rel(xf, xr));
+        std::printf("  gpu hadamard_rows_f16 vs cpu float rotation: rel %.2e, max abs %.3e\n", rel(xf, xr),
+                    maxabs(xf, xr));
         if (!(rel(xf, xr) < 2e-3)) ++failures;
     }
     {
@@ -423,7 +434,8 @@ int main(int argc, char** argv) {
         cudaFree(d);
         std::vector<float> xf(x.size());
         for (size_t i = 0; i < xf.size(); ++i) { __half_raw r; r.x = xo[i]; xf[i] = __half2float(__half(r)); }
-        std::printf("hadamard_rows_f16 over %lld rows vs cpu float rotation: rel %.2e\n", (long long) rows, rel(xf, xr));
+        std::printf("hadamard_rows_f16 over %lld rows vs cpu float rotation: rel %.2e, max abs %.3e\n",
+                    (long long) rows, rel(xf, xr), maxabs(xf, xr));
         if (!(rel(xf, xr) < 2e-3)) ++failures;
     }
     std::printf("%s (%d failed check%s)\n", failures ? "FAIL" : "PASS", failures, failures == 1 ? "" : "s");
