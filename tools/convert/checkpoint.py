@@ -92,11 +92,13 @@ class Checkpoint:
         return np.fromfile(p, dtype=np.uint8, count=n, offset=off)
 
     def values(self, name) -> np.ndarray:
-        """A BF16, F32 or I64 tensor as float32 (int64 for I64), shaped."""
+        """A BF16, F16, F32 or I64 tensor as float32 (int64 for I64), shaped."""
         p, off, dt, shape, n = self.t[name]
         raw = self.raw(name)
         if dt == "BF16":
             return S._bf16_to_f32(raw.view("<u2")).reshape(shape)
+        if dt == "F16":
+            return raw.view("<f2").astype(np.float32).reshape(shape)
         if dt == "F32":
             return raw.view("<f4").reshape(shape)
         if dt == "I64":
@@ -1261,7 +1263,11 @@ def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_H
     """The tokenizer as GGUF metadata (llama.cpp's gpt2 conversion): ids without a token become `[PADn]` (unused),
     added tokens are control tokens when marked special or written `<|...|>`, other added tokens user-defined.
     `pre_name` is the pre-tokenizer the engine runs, `split` the one regex the checkpoint's tokenizer.json must carry
-    for it; `n_vocab` the ids kept (default the config's vocab_size)."""
+    for it; `n_vocab` the ids kept (default the config's vocab_size). With `pre_name` `llama` the checkpoint must
+    carry the Metaspace (replacement ▁, prepend_scheme first, split false) pre-tokenizer instead, and its `<0xNN>`
+    byte-fallback vocabulary entries are marked type 6 (the engine's byte tokens). With `llama3` (Llama-3.1-8B and its
+    finetunes) it must carry the `split` regex as a Split step; ByteLevel beside it is checked by the caller's own
+    guard, since the engine's byte-level path needs it."""
     d = ck.dir
     n_vocab = int(ck.text["vocab_size"]) if n_vocab is None else int(n_vocab)
     if (d / "tokenizer.json").is_file() or not (d / "tiktoken.model").is_file():
@@ -1279,9 +1285,16 @@ def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_H
     if model.get("type") != "BPE":
         raise S.ConvertError(f"tokenizer.json: a {model.get('type')} model; only byte-level BPE is converted")
     pre = tj.get("pre_tokenizer") or {}
-    splits = [p.get("pattern", {}).get("Regex") for p in pre.get("pretokenizers", []) if p.get("type") == "Split"]
-    if splits != [split]:
-        raise S.ConvertError(f"tokenizer.json: the pre-tokenizer is not the {pre_name} split")
+    if pre_name == "llama":
+        # the `llama` pre mode runs the Metaspace rewrite (▁) itself, over the text between added tokens
+        if not (pre.get("type") == "Metaspace" and pre.get("replacement") == "\u2581"
+                and pre.get("prepend_scheme") == "first" and pre.get("split") is False):
+            raise S.ConvertError("tokenizer.json: the `llama` pre mode runs the Metaspace (replacement ▁, "
+                                 "prepend_scheme first, split false) pre-tokenizer; this checkpoint's is not that one")
+    else:
+        splits = [p.get("pattern", {}).get("Regex") for p in pre.get("pretokenizers", []) if p.get("type") == "Split"]
+        if splits != [split]:
+            raise S.ConvertError(f"tokenizer.json: the pre-tokenizer is not the {pre_name} split")
     rev = {int(i): t for t, i in model["vocab"].items()}
     added = {int(a["id"]): a for a in tj.get("added_tokens", [])}
     for i, a in added.items():
@@ -1301,7 +1314,18 @@ def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_H
             types.append(CONTROL if special else USER_DEFINED)
         else:
             types.append(NORMAL)
+    if pre_name == "llama":
+        # the `llama` pre mode reads SentencePiece-style BPE: <0xNN> tokens are its byte fallbacks (type 6)
+        for i, t in enumerate(tokens):
+            if types[i] == NORMAL and re.fullmatch(r"<0x[0-9A-Fa-f]{2}>", t):
+                types[i] = 6
     merges = [m if isinstance(m, str) else " ".join(m) for m in model["merges"]]
+    for m in merges:
+        if "\n" in m:
+            raise S.ConvertError(
+                "tokenizer.json: a merge names a token carrying a line feed; the one-pair-per-line "
+                "merges.txt cannot carry one"
+            )
     ids = {t: i for i, t in enumerate(tokens)}
 
     def token_id(key):

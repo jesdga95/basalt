@@ -18,6 +18,7 @@
     python3 tools/convert/convert.py --checkpoint QWEN35_DIR --out MODEL.basalt [--drafter DFLASH2_DIR] [--head nvfp4] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint INKLING2_DIR --out MODEL.basalt [--dflash2 DFLASH2_DIR] [--trunk bf16] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint ERNIE55_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
+    python3 tools/convert/convert.py --checkpoint LLAMA_DIR --out MODEL.basalt [--head nvfp4] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --sections-from BASE.basalt --exl3 DIR --out MODEL.basalt [--dense-q8-0] [--ngram-from-base] \\
         [--name NAME] [--workers N] [--force]
 
@@ -100,6 +101,15 @@ From an ERNIE-5.5-Flash checkpoint (no --sections-from; tools/convert/checkpoint
                      kept bit for bit, 128x128 FP8 dense projections rounded once to Q8_0, embeddings and head BF16,
                      norms / mHC / sinks / routers F32. Attach the bundled DSpark drafter (`model.mtp.*`) afterwards
                      with tools/convert/dspark_ernie55_attach.py --checkpoint DIR --into MODEL.basalt.
+
+From a plain-llama NVFP4 checkpoint (no --sections-from; tools/convert/checkpoint_llama.py)
+  --checkpoint DIR   a dense LlamaForCausalLM checkpoint (the Nanbeige4.3-33B family): compressed-tensors' NVFP4
+                     (weight_packed, weight_scale, weight_global_scale) or Model Optimizer's (weight, weight_scale,
+                     weight_scale_2), or a BF16 checkpoint (its projections become Q8_0). The NVFP4 projections keep
+                     their codes and scales; a BF16 head becomes FP8 E4M3 rows; the embedding stays BF16; a Metaspace
+                     pre-tokenizer becomes the `llama` pre mode and its <0xNN> byte fallbacks are marked type 6.
+                     Tokenizer and metadata from the checkpoint's files. Everything comes from DIR.
+  --head nvfp4       the BF16 head rounded once to NVFP4 instead of FP8 rows
 
 From an EXL3 checkpoint (--sections-from with --exl3)
   --exl3 DIR         an ExLlamaV3 EXL3 checkpoint of the model (config.json and the model-NNNNN-of-NNNNN shards). The
@@ -2158,6 +2168,10 @@ def main():
                 ap.error("--drafter and --head go with a qwen35 checkpoint")
             import checkpoint_ernie55 as E
             E.build(a, Job, fingerprint, die)
+            return
+        if checkpoint_model_type(Path(a.checkpoint)) == "llama":
+            import checkpoint_llama as L
+            L.build(a, Job, fingerprint, die)
             return
         if qwen4:
             if a.head:
