@@ -10,8 +10,9 @@ const BTShell = (function () {
   const parts = name => [document.getElementById("view-" + name), document.getElementById("foot-" + name)];
   let current = null, connect = null;
 
-  // the view a URL path names: "/api-monitor" with or without a trailing slash, anything else is the Console
-  function viewOf(pathname) { return /(^|\/)api-monitor\/?$/.test(pathname) ? "requests" : "console"; }
+  // the view a URL path names: "/api-monitor" with or without a trailing slash, anything else is the Console;
+  // with --web-monitor off the server hides the Requests page, and its path falls back to the Console
+  function viewOf(pathname) { return /(^|\/)api-monitor\/?$/.test(pathname) && window.BT_WEB_MONITOR !== false ? "requests" : "console"; }
 
   function show(name, focus) {
     if (name === current) return;

@@ -252,6 +252,21 @@ for (const f of ["index.html"]) {
   assert.equal(ctx.reloads, 0);
 }
 
+// with the server hiding the Requests page (--web-monitor off), the bar drops that link and keeps the Console one
+{
+  const ctx = loadLoader({ language: "en-US" });
+  ctx.BT_WEB_MONITOR = false;
+  const bar = { innerHTML: "", addEventListener() {}, contains: () => false };
+  ctx.document.addEventListener = () => {};
+  ctx.document.activeElement = null;
+  ctx.CSS = { escape: x => x };
+  ctx.BTLock = { key: () => "" };
+  vm.runInNewContext(fs.readFileSync(path.join(webDir, "topbar.js"), "utf8") + "\nglobalThis.BTBar = BTBar;", ctx);
+  ctx.BTBar.init(bar, "console");
+  ctx.BTBar.update({ live: { state: "idle", slots: {} }, engine: {}, models: [] });
+  assert.ok(bar.innerHTML.includes(">Console<") && !bar.innerHTML.includes(">Requests<"), bar.innerHTML);
+}
+
 // Lock screen: submitting the key works initially and after an in-place language switch (no keep-parameter shadowing).
 {
   const ctx = loadLoader({ language: "en-US" });
