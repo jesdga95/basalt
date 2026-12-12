@@ -9,7 +9,9 @@ for `tools/convert/convert.py --sections-from BASE.basalt --checkpoint DIR --out
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import multiprocessing
 import os
 import pathlib
@@ -36,6 +38,14 @@ def _nvfp4_row_bytes(cols: int) -> int:
     return (cols // 64) * 36  # 4 UE4M3 scales + 32 packed E2M1 bytes per 64 values
 
 
+_DTYPE_BYTES = {
+    "BOOL": 1, "U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1,
+    "I16": 2, "U16": 2, "F16": 2, "BF16": 2,
+    "I32": 4, "U32": 4, "F32": 4,
+    "I64": 8, "U64": 8, "F64": 8,
+}
+
+
 def _index_safetensors(ck_dir: pathlib.Path, needed_shards: set[str]) -> dict[str, tuple[pathlib.Path, int, str, tuple[int, ...]]]:
     """Read only the JSON header of each needed safetensors shard -> {name: (path, abs_data_offset, dtype, shape)}."""
     out: dict[str, tuple[pathlib.Path, int, str, tuple[int, ...]]] = {}
@@ -43,15 +53,29 @@ def _index_safetensors(ck_dir: pathlib.Path, needed_shards: set[str]) -> dict[st
         p = ck_dir / fname
         if not p.is_file():
             raise S.ConvertError(f"missing checkpoint shard: {p}")
+        file_size = p.stat().st_size
+        if file_size < 8:
+            raise S.ConvertError(f"truncated safetensors shard: {p}")
         with open(p, "rb") as f:
             hdr_len = struct.unpack("<Q", f.read(8))[0]
+            if hdr_len > file_size - 8:
+                raise S.ConvertError(f"safetensors header exceeds file size: {p}")
             hdr = json.loads(f.read(hdr_len))
         data_base = 8 + hdr_len
         for name, info in hdr.items():
             if name == "__metadata__":
                 continue
-            off0, _ = info["data_offsets"]
-            out[name] = (p, data_base + off0, info["dtype"], tuple(info["shape"]))
+            off0, off1 = info["data_offsets"]
+            dtype = info["dtype"]
+            shape = tuple(info["shape"])
+            if off0 < 0 or off1 < off0 or data_base + off1 > file_size:
+                raise S.ConvertError(f"{name}: data_offsets [{off0}, {off1}] out of bounds for {p.name} ({file_size} B)")
+            esz = _DTYPE_BYTES.get(dtype)
+            if esz is not None:
+                want = math.prod(shape) * esz
+                if off1 - off0 != want:
+                    raise S.ConvertError(f"{name}: extent {off1 - off0} B != expected {want} B for {dtype} {shape}")
+            out[name] = (p, data_base + off0, dtype, shape)
     return out
 
 
@@ -290,16 +314,24 @@ def build_exl3(a, Job, source_record) -> None:
             for s in range(0, n_expert, EXPERTS_PER_JOB):
                 yield entries_l[s:s + EXPERTS_PER_JOB]
 
+    template = pathlib.Path(a.chat_template).read_text(encoding="utf-8") if getattr(a, "chat_template", None) else None
     workers = a.workers or min(os.cpu_count() or 4, 16)
     partial, w = S.stage_pack(out)
     job = Job(w)
     ok = False
     try:
         print(f"writing sections ({workers} workers, EXL3 experts {total_bytes / (1 << 30):.3f} GiB):", flush=True)
+        wrote_tpl = False
         for name in base.names():
             if name in ("experts", "experts.layout", "meta"):
                 continue
+            if name == "tokenizer/chat_template.jinja" and template is not None:
+                job.bytes(name, template.encode("utf-8"))
+                wrote_tpl = True
+                continue
             job.file(name, str(src), *base.section(name))
+        if template is not None and not wrote_tpl:
+            job.bytes("tokenizer/chat_template.jinja", template.encode("utf-8"))
 
         with multiprocessing.Pool(workers) as pool:
             def expert_chunks():
@@ -324,6 +356,14 @@ def build_exl3(a, Job, source_record) -> None:
         meta["name"] = a.name or f"GLM-5.3-Flash EXL3"
         meta["sources"] = list(base_meta.get("sources", [])) + [source_record(ck_dir / n) for n in sorted(needed_shards)]
         meta["exl3_experts"] = {"dir": ck_dir.name, "bits_per_weight_gate_up/down": bitrates}
+        if template is not None:
+            kv = dict(base_meta.get("gguf_kv", {}))
+            kv["tokenizer.chat_template"] = template
+            meta["gguf_kv"] = kv
+            meta["chat_template"] = {
+                "from": pathlib.Path(a.chat_template).name,
+                "sha256": hashlib.sha256(template.encode("utf-8")).hexdigest(),
+            }
         job.bytes("meta", json.dumps(meta, indent=2).encode() + b"\n")
         w.close()
         ok = True

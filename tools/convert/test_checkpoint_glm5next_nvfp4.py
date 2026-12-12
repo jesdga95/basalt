@@ -255,6 +255,76 @@ class Glm5NextNvfp4CheckpointTest(unittest.TestCase):
             np.testing.assert_allclose(tail[:3], [1.0 / 100.0, 1.0 / 200.0, 1.0 / 400.0], rtol=1e-6)
             self.assertEqual(tail[3], 0.0)
 
+    def test_index_safetensors_refuses_truncated_extent_or_out_of_bounds(self):
+        with tempfile.TemporaryDirectory(prefix="basalt-glm5next-badst-") as td:
+            ck = Path(td)
+            # Case 1: F16[128] with only 2 bytes of extent
+            s1 = ck / "short_extent.safetensors"
+            hdr = json.dumps({"suh": {"dtype": "F16", "shape": [128], "data_offsets": [0, 2]}}).encode()
+            s1.write_bytes(struct.pack("<Q", len(hdr)) + hdr + b"\x00" * 256)
+            with self.assertRaises(ConvertError) as got:
+                G._index_safetensors(ck, {s1.name})
+            self.assertIn("extent 2 B != expected 256 B", str(got.exception))
+            # Case 2: data_offsets past EOF
+            s2 = ck / "past_eof.safetensors"
+            hdr2 = json.dumps({"suh": {"dtype": "F16", "shape": [128], "data_offsets": [0, 256]}}).encode()
+            s2.write_bytes(struct.pack("<Q", len(hdr2)) + hdr2 + b"\x00" * 16)
+            with self.assertRaises(ConvertError) as got:
+                G._index_safetensors(ck, {s2.name})
+            self.assertIn("out of bounds", str(got.exception))
+
+    def test_exl3_chat_template_override(self):
+        import exl3 as X
+        with tempfile.TemporaryDirectory(prefix="basalt-glm5next-exl3-tpl-") as td:
+            td_p = Path(td)
+            ck = td_p / "exl3"
+            ck.mkdir()
+            shard = ck / "model-00001-of-00001.safetensors"
+            tensors, blobs, off = {}, [], 0
+
+            def add(name: str, arr: np.ndarray, dtype: str) -> None:
+                nonlocal off
+                raw = arr.tobytes()
+                blobs.append(raw)
+                tensors[name] = {"dtype": dtype, "shape": list(arr.shape), "data_offsets": [off, off + len(raw)]}
+                off += len(raw)
+
+            dims = {"gate_proj": (self.n_embd, self.n_ff), "up_proj": (self.n_embd, self.n_ff),
+                    "down_proj": (self.n_ff, self.n_embd)}
+            k_bits = 2
+            for layer in self.layers:
+                for e in range(self.n_exp):
+                    for role, (k, n) in dims.items():
+                        p = f"model.language_model.layers.{layer}.mlp.experts.{e}.{role}."
+                        add(p + "trellis", np.zeros((k // 16, n // 16, 16 * k_bits), dtype="<i2"), "I16")
+                        add(p + "suh", np.ones((k,), dtype="<f2"), "F16")
+                        add(p + "svh", np.ones((n,), dtype="<f2"), "F16")
+                        add(p + "mul1", np.array(X.MUL1_MULT, dtype="<u4"), "I32")
+            hdr = json.dumps(tensors).encode()
+            pad = (-len(hdr)) % 8
+            with shard.open("wb") as f:
+                f.write(struct.pack("<Q", len(hdr) + pad))
+                f.write(hdr + b" " * pad)
+                for raw in blobs:
+                    f.write(raw)
+            (ck / "model.safetensors.index.json").write_text(
+                json.dumps({"metadata": {"total_size": off}, "weight_map": {k: shard.name for k in tensors}}))
+            tpl_path = td_p / "custom.jinja"
+            tpl_text = "{{ 'custom-glm5next-template' }}\n"
+            tpl_path.write_text(tpl_text, encoding="utf-8")
+            out = td_p / "exl3.basalt"
+            ran = subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "convert" / "convert.py"),
+                 "--sections-from", str(self.base), "--exl3", str(ck),
+                 "--chat-template", str(tpl_path), "--out", str(out)],
+                cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(ran.returncode, 0, ran.stderr[-800:])
+            mf = ModelFile(str(out))
+            self.assertEqual(mf.read("tokenizer/chat_template.jinja").decode("utf-8"), tpl_text)
+            meta = json.loads(mf.read("meta"))
+            self.assertEqual(meta["gguf_kv"]["tokenizer.chat_template"], tpl_text)
+            self.assertEqual(meta["chat_template"]["from"], "custom.jinja")
+
 
 if __name__ == "__main__":
     unittest.main()
