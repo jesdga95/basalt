@@ -1,0 +1,30 @@
+{
+  "submitter": "SelimKesgin",
+  "date": "2026-12-12",
+  "commit": "0b76449e1f",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Llama-3.1-8B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 600,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 48.9
+    }
+  ],
+  "ram_gib": 63,
+  "cpu": "Intel Core i7-14700K, 20 cores",
+  "ram_gbps": 87.8,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 30595.2,
+  "prefill_64k_tps": 12124.3,
+  "decode_tps": 269.4,
+  "decode_conv_tps": 278.5,
+  "decode_struct_tps": 267.0,
+  "decode_prose_tps": 285.9,
+  "engine_args": "--gpu 0 --max-context 76403 --kv int8"
+}

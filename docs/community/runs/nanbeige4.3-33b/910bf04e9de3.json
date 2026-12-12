@@ -1,0 +1,30 @@
+{
+  "submitter": "SelimKesgin",
+  "date": "2026-12-12",
+  "commit": "0b76449e1f",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Nanbeige4.3-33B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 600,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 48.2
+    }
+  ],
+  "ram_gib": 63,
+  "cpu": "Intel Core i7-14700K, 20 cores",
+  "ram_gbps": 86.4,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 9002.8,
+  "prefill_64k_tps": 4261.8,
+  "decode_tps": 72.1,
+  "decode_conv_tps": 74.7,
+  "decode_struct_tps": 71.3,
+  "decode_prose_tps": 74.7,
+  "engine_args": "--gpu 0 --max-context 76403 --kv int8"
+}
