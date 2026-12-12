@@ -97,9 +97,11 @@ bool QfnEngine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
     bool any_slept = false;
     if (down)
         for (size_t i = 0; i < all_peers.size(); ++i) any_slept = any_slept || peer_ok[i] != 0;
+    vram_command(down ? "VRAM " + std::to_string(1ll << 30) : std::string("VRAM"), verr, true, &reply);
+    // after vram_command: its shrink step clears the error string on a path it does not fail on, so a
+    // refusal said before it would be wiped before the gates below see it
     if (down && o.diag_sleep_refuse && verr.empty())
         verr = "diag: the sleep is refused after the peer tiers slept";
-    vram_command(down ? "VRAM " + std::to_string(1ll << 30) : std::string("VRAM"), verr, true, &reply);
     if (repin) {
         if (!src.repin_finish(uerr) && verr.empty()) verr = "WAKE: " + uerr;
         basalt::log::info("basalt serve", "WAKE: the RAM copy registered again beside the caches' refill "
