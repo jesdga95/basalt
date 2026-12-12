@@ -367,6 +367,31 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     assert.ok(seenAuth.some(([u, a]) => u === "v1/chat/completions" && a === "Bearer private-chat-key"), "chat completion sends BTLock key");
   }
 
+  // split ports: when the server gives the page an API origin (--web-port), the chat call goes there, not to this port
+  {
+    const seenUrls = [];
+    const enc = new TextEncoder();
+    const h = bootChat({
+      btLock: { key: () => "k" },
+      onFetch: async (url) => {
+        seenUrls.push(url);
+        if (url.startsWith("api/docs/search")) return { ok: true, status: 200, json: async () => ({ results: [] }) };
+        let sent = false;
+        return { ok: true, status: 200, body: { getReader: () => ({ async read() {
+          if (sent) return { value: undefined, done: true };
+          sent = true;
+          return { value: enc.encode('data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'), done: false };
+        } }) } };
+      },
+    });
+    h.ctx.window = { BT_API_ORIGIN: "http://127.0.0.1:9080/" };
+    h.ctx.BTChat.toggle();
+    h.ta.value = "hello";
+    h.click(["data-send"]);
+    await new Promise(r => setImmediate(r));
+    assert.ok(seenUrls.some(u => u === "http://127.0.0.1:9080/v1/chat/completions"), seenUrls.join(","));
+  }
+
   // Bug 5b: minimal harness without BTLock falls back to sessionStorage.getItem("basalt.key")
   {
     const seenAuth = [];

@@ -34,7 +34,7 @@ from serve.frontend import anthropic_to_messages, forced_call, openai_to_message
 from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, finish_reason, openai_chunks, openai_collect
 from serve.api.responses import ResponsesError
 from serve.prompt import CTX_SLACK, PromptText, primed
-from serve.security import host_allowed, host_names_for, key_matches, origin_allowed, peer_of, remote_reason
+from serve.security import host_allowed, host_names_for, key_matches, origin_allowed, peer_of, remote_reason, url_host
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
 from serve.router import POOL_PREFIX_CHARS, Router
@@ -98,6 +98,27 @@ HTTP_BODY_S = 60.0
 # Anthropic clients add /v1/messages to their base URL themselves, so a base URL that already ends in /v1 makes them
 # post /v1/v1/messages. These two paths mean the same as the real ones; nothing else is aliased.
 V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_tokens": "/v1/messages/count_tokens"}
+# The page and its own data: with --web-port split from --port, these routes live on the web listener and the API
+# listener answers 404 for them (a client with the key through a tunnel must not open the monitor), while the web
+# listener answers 404 for the client APIs. The model controls (/load, /v1/load, /sleep, /wake, ...) belong to the
+# page: they stay on the web listener, and the page reaches the client APIs on the API origin it is given.
+WEB_PATHS = frozenset({
+    "", "/api-monitor", "/health", "/api/health",
+    "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
+    "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
+    "/load", "/unload", "/sleep", "/wake", "/models/load", "/models/unload",
+    "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace",
+})
+WEB_PREFIXES = ("/web/", "/fonts/")
+
+
+def _serves(path: str, surface) -> bool:
+    """Whether this listener answers `path`: one socket (surface None) answers everything; split, the page's own
+    routes answer on the web listener and the client APIs on the API listener, each 404ing the other's."""
+    if surface is None:
+        return True
+    web = path in WEB_PATHS or path.startswith(WEB_PREFIXES)
+    return web if surface == "web" else not web
 
 
 class BadBody(Exception):
@@ -150,7 +171,7 @@ def starting_guard(method):
     return guarded
 
 
-def make_handler(target: Service | Router):
+def make_handler(target: Service | Router, surface=None, api_origin=None):
     router = target if isinstance(target, Router) else Router([target])
     shared = router.shared                                  # the settings every model shares
 
@@ -449,6 +470,8 @@ def make_handler(target: Service | Router):
 
         def do_OPTIONS(self):
             # preflights carry no credentials, so no API key check
+            if not _serves(request_path(self.path), surface):
+                return self._json(404, {"error": {"message": "not found"}})
             self.send_response(204)
             self._cors()
             self.send_header("Content-Length", "0")
@@ -502,6 +525,8 @@ def make_handler(target: Service | Router):
         @starting_guard
         def do_GET(self):
             path = request_path(self.path)
+            if not _serves(path, surface):
+                return self._json(404, {"error": {"message": "not found"}})
             if path.startswith("/fonts/"):
                 name = path[len("/fonts/"):]
                 f = ROOT / "serve" / "web" / "fonts" / name
@@ -535,6 +560,10 @@ def make_handler(target: Service | Router):
                 return
             if path in ("", "/api-monitor"):                # one shell serves both views; it is inert without the data, so it needs no key
                 body = (ROOT / "serve" / "web" / "index.html").read_bytes()
+                if api_origin:                              # split ports: the page calls /v1 on the API origin
+                    body = body.replace(b'<script src="web/i18n-en.js"></script>',
+                                        b'<script>window.BT_API_ORIGIN = ' + json.dumps(api_origin).encode() + b';</script>\n'
+                                        b'<script src="web/i18n-en.js"></script>', 1)
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
@@ -670,9 +699,11 @@ def make_handler(target: Service | Router):
 
         @starting_guard
         def do_POST(self):
+            path = request_path(self.path)   # clients post /v1/messages?beta=true
+            if not _serves(path, surface):
+                return self._json(404, {"error": {"message": "not found"}})
             if not self._authorized():
                 return
-            path = request_path(self.path)   # clients post /v1/messages?beta=true
             if (path.startswith("/v1/") or path in ("/tokenize", "/detokenize")) and self._foreign_page():
                 return
             # own page and JSON only before reading any body: a form POST from any site must not control the server
@@ -1665,12 +1696,18 @@ class Server(ThreadingHTTPServer):
 
     def shutdown(self):
         self.log_stop.set()
+        web = getattr(self, "web", None)                    # the split pair ends together
+        if web is not None:
+            web.shutdown()
         if getattr(self, "ui_state", None) is not None:
             self.ui_state.close()
         super().shutdown()
 
     def server_close(self):
         self.log_stop.set()
+        web = getattr(self, "web", None)
+        if web is not None:
+            web.server_close()
         if getattr(self, "ui_state", None) is not None:
             self.ui_state.close()
         super().server_close()
@@ -1682,14 +1719,30 @@ class Server(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
-def serve(target: Service | Router, host="127.0.0.1", port=8080) -> ThreadingHTTPServer:
+def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host=None, web_port=None) -> ThreadingHTTPServer:
+    """The listening server. With `web_port` apart from `port`, two listeners: the page and its data on
+    `web_host`/`web_port`, the client APIs on `host`/`port` (#2347); the API-side server is returned, its `.web`
+    holding the page-side one. Omitted or equal: one socket, as before."""
     router = target if isinstance(target, Router) else Router([target])
     shared = router.shared
-    shared.host_names = host_names_for(host, shared.allowed_hosts, shared.trusted_origins)
+    split = web_port is not None and web_port != port
+    names = host_names_for(host, shared.allowed_hosts, shared.trusted_origins)
+    if split:
+        names |= host_names_for(web_host, shared.allowed_hosts, shared.trusted_origins)
+    shared.host_names = names
     if router.services:                                 # with models still to register, they start it
         router.start_telemetry()
-    httpd = Server((host, port), make_handler(router))
+    if split:
+        httpd = Server((host, port), make_handler(router, surface="api"))
+        web = Server((web_host, web_port),
+                     make_handler(router, surface="web", api_origin=f"http://{url_host(host)}:{port}/"))
+        web.ui_state = UIState(router)
+        httpd.web = web
+        threading.Thread(target=web.serve_forever, daemon=True).start()
+    else:
+        httpd = Server((host, port), make_handler(router))
     httpd.router = router
-    httpd.ui_state = UIState(router)
+    if not split:
+        httpd.ui_state = UIState(router)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd
