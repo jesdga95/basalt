@@ -309,8 +309,8 @@ private:
     /// The round and `steps - 1` chain steps in one graph, step j an IF node on draft j-1's
     /// probability passing the cumulative rule; false (with the per-step path from then on) where it cannot be built
     bool capture_cond(int T, int steps);
-    cudaGraphExec_t cond_exec_[2][9] = {};   ///< [tier_]
-    int cond_steps_[2][9] = {};
+    cudaGraphExec_t cond_exec_[2][basalt::kernels::kVerifySegMaxT + 1] = {};   ///< [tier_]
+    int cond_steps_[2][basalt::kernels::kVerifySegMaxT + 1] = {};
     bool cond_off_ = false;
     int chain_j_ = 0;   ///< record_forward: the chain step being recorded (the diagnostic logits' slot)
     const float* f32(const char* name) const;
@@ -358,11 +358,11 @@ private:
     /// q8_1 row in xqr_); joined before the draft row's attention
     bool kv_defer_ = false, kv_open_ = false;
     uint8_t* xqr_ = nullptr;
-    cudaGraphExec_t prefill_exec_[9] = {};
-    cudaGraphExec_t prefill_dev_exec_[9] = {};
+    cudaGraphExec_t prefill_exec_[basalt::kernels::kVerifySegMaxT + 1] = {};
+    cudaGraphExec_t prefill_dev_exec_[basalt::kernels::kVerifySegMaxT + 1] = {};
     int32_t* pf_dev_ = nullptr;   ///< a prompt's rows' token / step / position records, uploaded at once
     int64_t pf_cap_ = 0;          ///< its capacity in ints
-    cudaGraphExec_t round_exec_[2][9] = {};   ///< [tier_]
+    cudaGraphExec_t round_exec_[2][basalt::kernels::kVerifySegMaxT + 1] = {};   ///< [tier_]
 
     struct Tensor {
         std::string name, kind;

@@ -7,7 +7,7 @@ namespace {
 // The peer's shared memory: the expert rings' or the mixer recurrence's (never both at once in a block).
 union DmPeerShared {
     DmShared d;
-    RecSmem<10> r;
+    RecSmem<10, kDmMixMaxT, true> r;   // the mixer split writes kDmMixMaxT rows
 };
 
 // The peer window.  Per ring: block 0 waits for CUDA0's doorbell and copies the ring's header and q8_1 rows to the
@@ -20,7 +20,7 @@ union DmPeerShared {
 // TILE: the experts run on the tensor-core tiles (dm_tile_experts) over f16 rows from CUDA0 instead of q8_1 rows (a build
 // of its own for the a-variant architecture: every layer the window serves is NVFP4, 2048 wide with 512 rows)
 template<bool Q2, bool MIX, bool TILE>
-__global__ void __launch_bounds__(kDmThreads, TILE ? 2 : 4) dm_peer_kernel(DmPeerArgs a) {
+__global__ void __launch_bounds__(kDmThreads, TILE ? 1 : 2) dm_peer_kernel(DmPeerArgs a) {
     __shared__ DmPeerShared su;
     extern __shared__ __align__(128) uint8_t tsmem[];   // TILE: one item's stages
     DmShared& sm = su.d;

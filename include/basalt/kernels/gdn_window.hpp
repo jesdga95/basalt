@@ -17,7 +17,8 @@
 
 namespace basalt::kernels {
 
-constexpr int kDecMaxT = 16;   // rows supported by the general and segmented GDN window kernels
+constexpr int kDecMaxT = 32;
+constexpr int kRecBlockRows = 32;   // rows one recurrence block holds (rec_tree32_kernel); independent of the mixer split's shared rows   // rows supported by the general and segmented GDN window kernels
 constexpr int kDecBatchRows = 256;   // rows a batched GDN call (gates, segmented recurrence) takes in all
 
 /// The activation on z in the closing gated RMS norm: y = rms_norm(o) * gamma * act(z).

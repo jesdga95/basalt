@@ -667,7 +667,7 @@ private:
     std::vector<std::vector<float>> slot_bias_;   ///< (turns) each slot's logit bias, empty: none
     int bias_bound_ = -1;                         ///< the slot whose bias the verifier holds, -1: none set
     bool bias_any_ = false;                       ///< some slot has had a bias
-    int32_t solo_out[basalt::kernels::kVerifySegMaxT] = {};
+    int32_t solo_out[basalt::kernels::kVerifySegMaxT + 1] = {};
     int solo_rows_ = 0, solo_T_ = 0;
     int64_t solo_pos_ = 0;
     int32_t solo_draft_[basalt::core::kMtpChainMax + 16] = {};

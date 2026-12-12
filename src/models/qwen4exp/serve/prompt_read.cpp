@@ -517,7 +517,7 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
         // the rest go over in blocks through one pinned buffer, cut at the same group boundaries as one call would use.
         bool bounced = false;
         if (rt_.multi_gpu && rt_.mtp_on && !rt_.stages.empty()) {
-            static constexpr int64_t kBounceRows = 2048;   // a multiple of the prefill group (kVerifySegMaxT at most)
+            static constexpr int64_t kBounceRows = 1536;   // a multiple of the prefill group (kVerifySegMaxT at most)
             static_assert(kBounceRows % basalt::kernels::kVerifySegMaxT == 0, "a block holds whole prefill groups");
             // the bounced prefill runs the drafter's prefill graphs too: the base table, as below
             const bool ok = drafter_prefill_at_base(rt_.vis_sel_off_,

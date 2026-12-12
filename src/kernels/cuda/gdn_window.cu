@@ -852,7 +852,7 @@ template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_k
 template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kernel<MAXT, NJ>; };
 
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
-    const bool wide_dense = a.n_embd == 5120 && n_tok <= 32;
+    const bool wide_dense = (a.n_embd == 5120 || a.n_embd == 2048 || a.n_embd == 2560) && n_tok <= kRecBlockRows;
     if (n_tok < 1 || (n_tok > kDecMaxT && !wide_dense) || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 ||
         mapped_heads(a) < 1) {
         basalt::log::error("basalt", "dec_gdn_rec: invalid arguments");
@@ -860,7 +860,17 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     }
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
-    if (n_tok > 16 && a.n_embd == 5120) {
+    if (n_tok > 16 && a.n_embd == 2048) {
+        constexpr size_t smem8 = sizeof(RecSmem<8, 32>);
+        static bool a8 = false;
+        if (!a8) { cudaFuncSetAttribute(rec_tree32_kernel<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem8); a8 = true; }
+        launch_pdl(rec_tree32_kernel<8>, grid, block, smem8, s, a, n_tok);
+    } else if (n_tok > 16 && a.n_embd == 2560) {
+        constexpr size_t smem10 = sizeof(RecSmem<10, 32>);
+        static bool a10 = false;
+        if (!a10) { cudaFuncSetAttribute(rec_tree32_kernel<10>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem10); a10 = true; }
+        launch_pdl(rec_tree32_kernel<10>, grid, block, smem10, s, a, n_tok);
+    } else if (n_tok > 16 && a.n_embd == 5120) {
         constexpr size_t smem = sizeof(RecSmem<20, 32>);
         static bool attr_set = false;
         if (!attr_set) {
