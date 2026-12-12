@@ -1996,7 +1996,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                                ? true
                                : (single_miss_scratch ? (lk.again[i] && earns_slot(i))
                                                       : (!protect_lru || earns_slot(i)));
-        if (far > 0) {
+        if (far > 0 && pc->scratch_fits(e_bytes)) {
             if (admit) {
                 const int32_t slot = claim(layer, lk.experts[i], lk.host[i], copy_stream_, false, false, /*later=*/true);
                 if (slot < 0 && !use_scratch) continue;
