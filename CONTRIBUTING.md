@@ -55,6 +55,7 @@ Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below e
 - Before opening a PR, search open PRs and issues for the same change. If one already covers it, contribute there or coordinate before opening another.
 - No notes, scratch files or generated reports in the repo.
 - Docs: no file over 300 lines; split a longer topic into a folder of files; keep docs short, stateless and free of duplication. Web UI text uses proper casing ("Basalt") and no em dashes.
+- **An agent-written PR uses the template, in full.** An AI agent that writes a PR description reads `.github/PULL_REQUEST_TEMPLATE.md` and fills every section in order. Write "n/a" and the reason in a section the change does not touch; do not delete it and do not replace the template with a summary of your own.
 - A PR description lists: what changed, the parity results, the microbench and `basalt-bench` before/after (with the power limit), and the quality-check result. Link or attach the underlying evidence; summary claims alone are not sufficient.
 - Performance evidence includes the candidate and baseline revisions, command and configuration, the ABBA measurements in run order, power limit and expert placement, plus raw output or a durable artifact link.
 - For changed numerics, include the full quality-suite results (not only `--smoke`): exact command, candidate and baseline revisions, reference name and checksum, mean KLD, top-1 agreement and PPL ratio with error bars, and raw output or a durable artifact link. The [Basalt quality dataset](https://huggingface.co/datasets/jesdga/basalt-quality-v2/tree/main) and [KLD bases dataset](https://huggingface.co/datasets/jesdga/basalt-kld-bases) hold the published quality data and reference bases.
@@ -66,7 +67,7 @@ Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below e
   2. Review the file. After a hand edit, format and check it with `python3 tools/check_benchmarks.py --fix docs/community`.
   3. Commit the new or changed file.
   4. Open a pull request; the `community` workflow runs the same check.
-  5. Once merged, the row appears on the [runs page](https://basalt.jgulfo.com/community/).
+  5. Once merged, the row appears on the [runs page](https://basaltllm.com/community/).
 - Any Blackwell (sm_120) machine with spare hours helps; bigger setups help most: 96 GB+ VRAM (single large cards or multi-GPU), quad- or octa-channel DDR5.
 - A few hours of remote access to a machine speeds up development.
 - Or sponsor the project through GitHub Sponsors (the repository's Sponsor button): it pays for tokens for agentic development and for time on different hardware to test on.

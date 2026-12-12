@@ -16,6 +16,10 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
   pack's E4M3 `hc_fp8` rows through the drafter's own FP8 read, which gives each token the same bits at any window
   width; a pack with BF16 hc matrices takes its BF16 read. Only the drafts depend on these cells: the target verifies
   every draft, so the output is unchanged.
+- **Prompt attention:** eight adjacent queries walk the union of their selected blocks once (FP16 MMAs, FP32
+  accumulation) when that union holds at most 2,048 blocks and the tile's last query reads at most 32,768 cells; any
+  other tile takes split-D per query, which sums in another order. A query's bits depend on its tile alone;
+  `qsa_prompt_union_parity` bounds both kernels against FP64.
 - **Batching:** every slot's tokens are bitwise its tokens alone (`tools/batch_identity.py` at 2, 8, 16 and 64 slots).
 
 ## Where each stage rounds
@@ -24,6 +28,7 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 | --- | --- |
 | Routed experts | NVFP4 (E2M1 codes, UE4M3 scales per 16 values, an FP32 scale per matrix): from BF16, rounded against statistics of each expert's inputs (`--expert-stats`: weighted scales and GPTQ error feedback, the published pack), else per 16 values the scale of least squared error; or the checkpoint's own codes and scales for an NVFP4 checkpoint |
 | Routed experts, MXFP8 pack (`--experts-mxfp8`) | MXFP8 (E4M3 codes, a UE8M0 scale per 32 values), rounded once from BF16, the scale bringing each block's largest magnitude within 448: 2.66% relative RMS against BF16 per matrix (Q8_0 0.56%, the published NVFP4 9.2%); a least-squared-error scale search gives the same codes. Decode reads them with bf16 activations, the prompt path with MXFP8 activations |
+| Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles (types 192..212, 1.50 to 4.00 bpw): fp32 activations with fp16x2 codebook decode and fp32 accumulation on GPU (`exl3_expert_grouped_v8_dev`), Hadamard-128 rotated integer activations on CPU, fp16 dequant and fp16 GEMM on prompt |
 | Dense projections (attention, GDN, QSA, shared expert), indexer q and k | int8 rows, one FP32 scale per row (amax / 127), the only copy of the layers' attention, GDN and shared-expert projections (`--dense-i8 only`); a pack built without it holds Q6_K or Q8_0. The prompt path runs Q8_0 on the int8 tensor cores, its 16-bit activations rounded per 32 values (amax / 127), and Q6_K as FP16 products |
 | Router, GDN alpha/beta, indexer, PLE key/value | BF16 as stored |
 | Hyper-connection down and up matrices | E4M3 rows with one BF16 scale each (`hc_fp8`), rounded once from BF16, their only copy; the prompt path rounds its activations to E4M3 per token (amax / 448) |
@@ -125,6 +130,35 @@ at 200 W, all experts in VRAM:
 Paired on the same rows, nvfp4 costs KLD +0.0063 ± 0.0005 and top-1 -0.23 ± 0.04 points against int8: the price of its
 half-size cache. nvfp4 is opt-in for that reason. On quality suite v2 with the published pack the price against int8 is about +0.004 to +0.008 KLD (int8 is nearly free there); its speed is in the [guide](../models/qwen4-35b-a3b.md#kv-cache-formats).
 
+### Published pack: INT8, NVFP4 and K8V5
+
+The published `Qwen4-35B-A3B-NVFP4.basalt` pack, scored against the `Qwen/Qwen4-35B-A3B` BF16 assistant reference
+`ref_qwen4_35b_assistant.safetensors` (SHA-256 `6ad492ae43420865c5fa0fb73b1fab16a71a2c285f7ed9028a2293cf3dee3957`):
+410 conversations, 201,448 assistant rows, and a 5,120-token context on an RTX 5090 at 475 W. Seven conversations longer
+than the context limit were skipped. All experts fit in VRAM. This is the release build at `403d679576`; scoring used the
+decode path with prompt-path reads, assistant rows only, 2,000 conversation-bootstrap resamples, and `--spec 0`.
+
+| `--kv` | KLD mean | KLD median | KLD p99 | Top-1 | PPL ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| int8 | 0.07141 ± 0.00381 | 0.000409 | 1.188 | 93.66 ± 0.26% | 1.0468 ± 0.0027 |
+| nvfp4 | 0.07862 ± 0.00408 | 0.000466 | 1.286 | 93.38 ± 0.26% | 1.0544 ± 0.0030 |
+| k8v5 | 0.07165 ± 0.00378 | 0.000416 | 1.194 | 93.62 ± 0.25% | 1.0475 ± 0.0028 |
+
+INT8 and K8V5 have nearly identical point scores here; NVFP4's mean is 0.00720 higher than INT8's. The per-mode error bars
+are marginal conversation-bootstrap errors, not a paired interval for the difference. The engine scores the
+reference's top 256 ids plus a leftover bucket; ids missing from a test row's top 256 use that row's lowest listed log-probability
+as a bound (3,673,475 missing ids for INT8, 3,834,857 for NVFP4, and 3,682,961 for K8V5).
+
+The three exact commands were:
+
+```sh
+bin/basalt-bench --model models/Qwen4-35B-A3B-NVFP4.basalt --quality /mnt/storage/kld/qwen4-35b/qwen4-35b-a3b/ref_qwen4_35b_assistant.safetensors --quality-role assistant --quality-max-context 5120 --quality-boot 2000 --logs /mnt/storage/kld/qwen4-kv-20261209/int8-rerun -o json -- --kv int8 --spec 0 --max-context 5120
+bin/basalt-bench --model models/Qwen4-35B-A3B-NVFP4.basalt --quality /mnt/storage/kld/qwen4-35b/qwen4-35b-a3b/ref_qwen4_35b_assistant.safetensors --quality-role assistant --quality-max-context 5120 --quality-boot 2000 --logs /mnt/storage/kld/qwen4-kv-20261209/nvfp4 -o json -- --kv nvfp4 --spec 0 --max-context 5120
+bin/basalt-bench --model models/Qwen4-35B-A3B-NVFP4.basalt --quality /mnt/storage/kld/qwen4-35b/qwen4-35b-a3b/ref_qwen4_35b_assistant.safetensors --quality-role assistant --quality-max-context 5120 --quality-boot 2000 --logs /mnt/storage/kld/qwen4-kv-20261209/k8v5 -o json -- --kv k8v5 --spec 0 --max-context 5120
+```
+
+The pack SHA-256 is `82d6bdee6ec49ecf56ba38c55265d698d0954070ca8089c368820c14bfdd9371`; the raw logs and per-row output remain under `/mnt/storage/kld/qwen4-kv-20261209/` on the measurement machine.
+
 ### Written conversations in transformers
 
 Teacher-forced over 28 written conversations (chat, code and reasoning turns, thinking off, rendered with Qwen's encoder), the
@@ -162,3 +196,14 @@ Paired over the same chunks, the IQ4_NL table adds 0.0040 ± 0.0013 KLD with dra
 often (70% against 66%): 252 against 242 tok/s from a short prompt; after 126K tokens the two are 205-209 tok/s, within
 run-to-run noise. Decode is 800 tokens at temperature 0, two
 runs of each pack in ABBA order on one build, with the same expert placement.
+
+### STQ packs
+
+STQ packs are opt-in and cost KLD and top-1 accuracy against the published NVFP4 pack in exchange for a smaller routed-expert VRAM footprint. Community [STQ-Trellis `v8` packs](https://huggingface.co/florian862-art/Qwen4-35B-A3B-STQ-Basalt) keep the published pack's non-expert weights (`dense_i8`, `head_i8`, `hc_fp8`, `IQ4_NL` PLE, DFlash 2, MTP) and quantize routed experts per expert directly from BF16 in the PAIR1 format (1.50 to 4.00 bpw) on a single GPU. Measured over the whole [quality suite](quality-suite.md) (`417` conversations, `205,459` assistant rows, same BF16 reference in [jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2), `--quality-max-context 36864`, `--kv int8`, `--ple-io ram`, single RTX 5070 Ti 16 GB at 300 W):
+
+| Pack | Avg bpw | Experts | KLD mean | KLD median | KLD p99 | Top-1 | PPL ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Published `NVFP4` pack (above) | ~4.5 | 16.88 GiB | 0.0721 ± 0.0037 | — | — | 93.71 ± 0.25% | 1.0473 |
+| `Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt` | 2.999 | 11.39 GiB | 0.1330 ± 0.0065 | 0.0009 | 2.120 | 91.22 ± 0.33% | 1.1190 ± 0.0064 |
+| `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` | 2.750 | 10.46 GiB | 0.1707 ± 0.0084 | 0.0014 | 2.668 | 90.00 ± 0.38% | 1.1656 ± 0.0088 |
+| `Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt` | 2.500 | 9.52 GiB | 0.2118 ± 0.0103 | 0.0018 | 3.202 | 88.78 ± 0.42% | 1.2210 ± 0.0119 |

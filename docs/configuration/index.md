@@ -7,7 +7,6 @@ Every setting: server options, engine flags, and the sampling fields. Effects on
 - [Context and KV](#context-and-kv-cache) · [Expert cache](#expert-cache-and-memory) · [Prompt](#prompt-processing) · [Drafting](#drafting)
 - [Slots](#slots) · [Conversation cache](#conversation-cache) · [Vision](#vision) · [Control vectors](#control-vectors)
 - Pages: [models and the router](models.md), [sampling](sampling.md), [adaptive tier](adaptive.md), [examples](examples.md), [diagnostics](diagnostics.md) (diagnostic and measurement flags, `basalt-bench`, `basalt-plan`, environment variables)
-- `basalt-probe`: [probe](../probe.md)
 
 ## How settings are given
 
@@ -20,7 +19,8 @@ bin/basalt serve MODEL.basalt [--python PY] [options]
 - **Engine flags** (`bin/basalt --help`): context, KV, expert cache, prefill, speculation. Given like any flag; the server passes them
   on in order and asks the engine which it accepts.
 
-A config file is one JSON object. `models` lists the models; `engine` applies to every model that takes it; `server` is shared:
+A config file is one JSON object. Outside a quoted string, `//` starts a comment that runs to the end of the line.
+`models` lists the models; `engine` applies to every model that takes it; `server` is shared:
 
 ```json
 { "version": 2, "models": [{ "model": "model.basalt", "kv": "int8" }],
@@ -48,7 +48,15 @@ always wins. It prints one `[server] auto` line, where `ram-experts` is the `res
 | `peer-exclusive` | Flash-Next only. On only with a peer card, when the full expert set does not fit in free RAM but the set without the peer's share does |
 | `resident` | Flash-Next only. Free RAM above the safety floor, capped at the experts the GPUs do not hold |
 | `pool-affinity` | `auto` |
-| `pool-workers` | physical cores minus the host thread; on hybrid CPUs, P-cores minus one plus half the E-cores |
+| `pool-workers` | physical cores minus the host thread; on hybrid CPUs, P-cores minus one plus the E-cores, and the first decode windows measure that count against the one with half the E-cores and keep the faster of the two (one info line names it; Inkling 2 Mini runs the half-E-core count unmeasured) |
+
+On a hybrid CPU with neither `pool-workers` nor `pool-affinity` given, the pool times two counts on the first decode
+windows: P-cores minus one plus half the E-cores, and P-cores minus one plus every E-core. It keeps the faster of the
+two; a result within 2% keeps the smaller count. A given `pool-workers` skips the measurement and runs that count. The
+measurement compares only those two counts and does not try a count between them. On some hybrid CPUs a count between
+the two is faster than both, so the automatic pick need not land on the fastest count for a given CPU, model and
+quantization;
+there it can pay to try a few values of `--pool-workers` with `basalt-bench`.
 
 ## Server
 
@@ -97,13 +105,19 @@ Command line `--name`; the Where column says which config block takes it.
 | `script` | server | string, repeatable | a short greeting | The mock engine's answers, in turn; the last one repeats. |
 | `tokenizer` | server | directory | `pack/full/tokenizer` | The mock engine's tokenizer (a byte tokenizer if absent). |
 
+### Allowed tools in Responses requests
+
+`/v1/responses` accepts `tool_choice` with `type: "allowed_tools"` and `mode: "auto"` or `"required"`.
+List names and types of function or custom tools declared in the same request. For a tool in a
+namespace, supply its `namespace` alongside its `name`. The server offers only these tools to the model.
+
 ## Model and GPUs
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `gpu` | entry, `basalt`, `basalt-bench`, `basalt-probe` | `"0"`, `"0,1"`, `"all"` | GPU 0 alone | Cards, numbered as `nvidia-smi`. The first is the main card; `all` is every visible card in order. Unset with more cards visible: one warning at start. [GPUs](gpus.md) |
-| `gpu-mode` | entry, `basalt`, `basalt-bench`, `basalt-probe` | `"peer"`, `"split"`, `"tensor"`, `"pool"` (server only) | none | What the cards do together. Required when `gpu` names two or more cards, an error with one. [GPUs](gpus.md#modes) |
-| `gpu-share` | entry, `basalt`, `basalt-bench`, `basalt-probe` | `"3,1"` | by the mode | Relative shares, one positive number per card in the order of `gpu`. [GPUs](gpus.md#shares) |
+| `gpu` | entry, `basalt`, `basalt-bench` | `"0"`, `"0,1"`, `"all"` | GPU 0 alone | Cards, numbered as `nvidia-smi`. The first is the main card; `all` is every visible card in order. Unset with more cards visible: one warning at start. [GPUs](gpus.md) |
+| `gpu-mode` | entry, `basalt`, `basalt-bench` | `"peer"`, `"split"`, `"pool"` (server only); `"tensor"` parses but every model refuses it | none | What the cards do together. Required when `gpu` names two or more cards, an error with one. [GPUs](gpus.md#modes) |
+| `gpu-share` | entry, `basalt`, `basalt-bench` | `"3,1"` | by the mode | Relative shares, one positive number per card in the order of `gpu`. [GPUs](gpus.md#shares) |
 | `peer-reserve-mib` | engine | MiB | 600 | VRAM the second card keeps free after its experts and prompt buffers. Raise it when the start says the peer's buffers do not fit. [GPUs](gpus.md#two-16-gb-cards) |
 
 ## Context and KV cache
@@ -122,7 +136,7 @@ Command line `--name`; the Where column says which config block takes it.
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `vram-reserve-mib` | engine | MiB | unset: each model's own spare (700 on Flash-Next, which lowers it to 300 on a card with too few slots; 1 GiB on Gemma 4 and Inkling-2-Mini; 1536 on Hy4-flash with one card, 512 a card on a split) | VRAM kept free on the main card for graphs, scratch and the head. Flash-Next and Qwen4-35B-A3B count what they load after the expert cache (the windows' buffers and graphs, what the first requests allocate) beside it, so that much is free once the engine is ready and between requests, and only a request's scratch comes out of it. A value given means the same on every model and is kept, 0 included. The one exception is a floor the model needs (128 MiB on Linux, 256 on Windows and WSL2, which a driver pages below; GLM's late-loading room can set it higher): a smaller value is raised to it, and the start log's `VRAM reserve` line says so. Inkling-2-Mini sizes its spill and sessions against the asked reserve and refuses a load that cannot meet it. |
+| `vram-reserve-mib` | engine | MiB | unset: each model's own spare (700 on Flash-Next, which lowers it to 300 on a card with too few slots; 544 on Qwen4-35B-A3B (700 on Windows and WSL2, which page device memory), also lowered to 300 on a card with too few slots; 1 GiB on Gemma 4 and Inkling-2-Mini; 1536 on Hy4-flash with one card, 512 a card on a split) | VRAM kept free on the main card for graphs, scratch and the head. Flash-Next and Qwen4-35B-A3B count what they load after the expert cache (the windows' buffers and graphs, what the first requests allocate) beside it, so that much is free once the engine is ready and between requests, and only a request's scratch comes out of it. A value given means the same on every model and is kept, 0 included. The one exception is a floor the model needs (128 MiB on Linux, 256 on Windows and WSL2, which a driver pages below; GLM's late-loading room can set it higher): a smaller value is raised to it, and the start log's `VRAM reserve` line says so. Inkling-2-Mini sizes its spill and sessions against the asked reserve and refuses a load that cannot meet it. |
 | `resident-experts` | engine | switch | on with a profile | Flash-Next only. Keep experts the GPU does not hold in page-locked RAM. Falls back to a file mapping when RAM is short. |
 | `resident-budget-gib` | engine | GiB | auto | At most N GiB of experts in RAM, hottest first. |
 | `mmap-experts` | engine | switch | off | Flash-Next only. Use a file mapping instead of the RAM copy. The first rounds after a restart run slower while pages fault in, so drop them from benchmarks. |
@@ -174,7 +188,7 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `max-running` | entry | 1..64 | 1 | The most requests that run at once, vLLM's `max_num_seqs` (running.md). 1 given is the same as leaving it out, on every model. The batch windows and the slots' shared buffers are sized for it at start, so more slots reserve more memory. Slots come from the model's KV pool, made beside one conversation of the whole `max-context`, on one card or several: a card that cannot hold them all beside it gets fewer (the start log says how many), never a smaller context. GLM and ERNIE run one slot and refuse it. |
-| `kv-pool` | entry | switch | on | A model with a KV pool backs every slot's cells from one pool as its conversation grows; off (`--no-kv-pool`): each of `max-running` slots holds its own KV for the whole `max-context`, fixed at start (the engine's `--kv-pool off`). Off takes `max-running` 2 or more (one slot's pool already grows with its conversation); DeepSeek refuses it. |
+| `kv-pool` | entry | true, false, `"full"` or a token count | true | A model with a KV pool backs every slot's cells from one pool, each slot reaching the whole `max-context`. `true`: it grows and shrinks with the conversations. A count (`300000`, `"300k"`, `"1M"`): that many tokens of KV held from start, a floor; above it the pool grows and shrinks as with `true`. `"full"`: each of `max-running` slots holds its whole `max-context`, all allocated at start and never trimmed (`max-running` 1 holds one). A floor that does not fit is refused with the largest count that does. `false` (`--no-kv-pool`) is the old word for `"full"`. Qwen4 takes only `true` for now (running.md). |
 
 ## Stalled requests
 

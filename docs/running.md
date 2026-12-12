@@ -17,8 +17,15 @@ reserve less than 64 and one slot reserves least (the start log's expert cache o
 lone request reaches the whole context as a single slot does; the start log's `KV pool` line states the pool's size and the positions
 it holds. When the pool runs short, idle conversations move to the conversation cache first (the longest idle first), then a new request
 waits for a running one to end, and a running slot that cannot grow is preempted (its cells go to RAM and come back as they were).
-`--no-kv-pool` (config `"kv-pool": false`) gives each of `--max-running` slots (2 or more) its own KV for the whole `--max-context`,
-fixed at start: no slot waits for room or parks, at N times the KV.
+`--kv-pool` (config `"kv-pool"`) sets how much of the pool is held from start. `on` (the default) grows and shrinks the pool with its
+conversations. `--kv-pool N` (a count of tokens: `300000`, `300k` or `1M`; k is x1000, M is x1000000) allocates the KV of N tokens at start
+and holds it until exit, a floor: above N the pool grows and shrinks as with `on`, never below N. `--kv-pool full` holds everything the
+pool could need, `--max-running` x `--max-context`, all allocated at start and never trimmed: no slot waits for room or parks, at N times the
+KV, and the process's VRAM stays flat. `--max-context` still caps every conversation, whatever N is. A start whose floor does not fit is
+refused with the numbers and the largest N that does (with that N the start runs). A floor held from start is VRAM the expert tier does not get:
+a small one fits the room the tier leaves for prompts and caches and changes nothing else, a larger one makes the tier smaller (the
+start log says by how much). `--no-kv-pool` (config `"kv-pool": false`) is the old word for `full`. Qwen4 does
+not take `full` or N yet.
 
 A request's tokens are the same alone and batched (greedy) when every routed expert is computed on one side: all on the GPU
 (Qwen4-35B-A3B resident) or all on the CPU. With experts split between VRAM and RAM (an expert cache, the CPU pool, the PCIe
@@ -34,6 +41,10 @@ from the turn before it. With one slot and no conversation cache (`--conversatio
 prefix moves the conversation it displaces to RAM, one at a time, if free RAM stays above the larger of
 `--conversation-cache-min-free-mib` (default 2560) and `--ram-reserve-mib`. The conversation's
 next turn resumes from it.
+
+A park the RAM tier has no room for sheds parked conversations first, the ones the eviction policy picks, until its own physical-RAM
+check passes; it is refused only when even an empty tier leaves too little free. The same shed serves an idle slot's conversation
+leaving VRAM. A conversation written to the disk tier is preferred over shedding a park in RAM.
 
 With neither conversation tier enabled, Qwen4 can feed full host K/V allocations from the old park into its replacement
 and prepare missing allocations during decode or idle time. The spare storage is bounded by the live image's
@@ -284,7 +295,9 @@ Basalt refuses settings that would leave the machine without memory, and never s
 - While serving, the RAM guard holds the reserve: below it, it parks conversations to disk or drops them. A request waits up to 30 s
   for RAM to return; when it stays low through a whole wait, the next requests start without waiting until it is back above
   the reserve. A running request stops with an error only when RAM is critical (under 1 GiB free, or half the reserve when smaller,
-  or below the reserve under memory pressure). `--ram-reserve-mib 0` turns the guard off.
+  or below the reserve under memory pressure: on Linux, tasks stalling on memory per `/proc/pressure/memory`; on Windows,
+  which keeps no such reading, below the reserve for 10 s straight). The stop names what grew since the engine was ready:
+  other programs, or the engine's own RAM (then lower `--resident-budget-gib`). `--ram-reserve-mib 0` turns the guard off.
 - Experts on the SSD give one warning, the same for every model: `N experts on SSD (X GiB) · free X GiB RAM`. The console
   repeats it and the stats page adds an SSD tier and turns its Experts heading amber.
 - The disk tier keeps its floor a GiB above the reserve.
@@ -295,7 +308,7 @@ Basalt refuses settings that would leave the machine without memory, and never s
 
 ## Vision: `--vision`
 
-`--vision off | dynamic | cpu | <GPU number>` (config: `"vision"` in `server`). The encoder is Basalt's own, and all modes give bitwise
+`--vision off | dynamic | cpu | <GPU number>` (config: `"vision"` in a model entry or in the top-level `engine`; not in `server`). The encoder is Basalt's own, and all modes give bitwise
 identical embeddings. All of them read the projector in place from the model file's `vision/mmproj` section. The text can still
 differ between modes: the sidecar's VRAM cost shrinks the expert cache, and which experts run on the GPU or the CPU shifts the
 last bits of the logits, so a greedy answer can fork after some tokens (`dynamic` does the same with a different cache size).

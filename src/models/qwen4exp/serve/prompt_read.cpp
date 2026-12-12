@@ -74,7 +74,7 @@ bool PromptRead::refill_issue(PfPart& p, std::string& e, bool assign) {
     const basalt::core::OnDevice on(p.dev);
     for (const auto& [i, slot] : p.lent) {   // queued, one wait
         const uint8_t* b = rt_.srcp->blob(i / rt_.g.n_expert, i % rt_.g.n_expert);
-        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(i / rt_.g.n_expert);
+        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_size(i / rt_.g.n_expert, i % rt_.g.n_expert);
         if (b == nullptr || !(p.cache->fill_slot_queued(slot, b, e, nb)))
             return false;
         if (assign) rt_.host_res[(size_t) i] = slot;
@@ -120,9 +120,9 @@ void PromptRead::free_own(PfPart& p) {
 // with several stages every stage's copies go out first (each card on its own link), then each is waited
 // for - the same copies into the same slots, so the same cache; one stage: refill_one exactly.
 bool PromptRead::refill(std::string& e) {
-    int64_t n_lent = 0, n_parts = 0;
+    int64_t n_parts = 0;
     for (PfPart& p : rt_.pf_parts)
-        if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
+        if (!p.lent.empty()) ++n_parts;
     if (n_parts > 1) {
         for (PfPart& p : rt_.pf_parts)
             if (!p.lent.empty() && !refill_issue(p, e)) return false;
@@ -209,7 +209,7 @@ void Engine::copy_loan_batches(const std::vector<const uint8_t*>& blobs) {
         for (size_t i = first; i < last; ++i) {
             const auto& [expert, slot] = job.state.entries[i];
             if (!xcache.fill_slot(slot, blobs[i], job.stream, job.copy_error,
-                                  (int64_t) layout.blob_bytes(expert / g.n_expert)))
+                                  (int64_t) layout.blob_size(expert / g.n_expert, expert % g.n_expert)))
                 break;
         }
         if (!job.copy_error.empty()) break;

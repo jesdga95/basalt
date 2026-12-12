@@ -17,7 +17,7 @@ from serve.util.text import ByteTokenizer
 
 ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE = ROOT / "serve" / "chat_template.jinja"
-APP_JS = (ROOT / "serve" / "web" / "app.js").read_text(encoding="utf-8")
+APP_JS = "\n".join((ROOT / "serve" / "web" / f).read_text(encoding="utf-8") for f in ("console-kit.js", "console-panes.js", "app.js"))
 APP_CSS = (ROOT / "serve" / "web" / "app.css").read_text(encoding="utf-8")
 
 
@@ -80,6 +80,8 @@ NODE = shutil.which("node")
 # app.js run in node over a stub DOM, returning what its pane builders draw for the inputs on stdin
 HARNESS = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder } = require("util");
+const unwrap = src => src.replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
+const unwrapApp = app => ["console-kit.js", "console-panes.js", "app.js"].map(f => unwrap(fs.readFileSync(app.replace(/app\.js$/, f), "utf8"))).join("\n");   // the three files, as one scope
 const el = () => new Proxy(function () {}, {
   get: (t, k) => k === "classList" ? { toggle() {}, add() {}, remove() {} } : ["style", "dataset"].includes(k) ? {}
     : k === "querySelectorAll" ? () => [] : k === "querySelector" ? () => null : typeof k === "symbol" ? undefined : el(),
@@ -102,10 +104,10 @@ ctx.BTI18N = {
   stateLabel: s => en.states[s] || ((s || "idle").charAt(0).toUpperCase() + (s || "idle").slice(1)),
   num: (v, d) => v.toLocaleString("en-US", { minimumFractionDigits: d || 0, maximumFractionDigits: d || 0 }),
   date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
-  tag: "en-US", lang: "en",
+  tag: "en-US", lang: "en", onChange() {}, apply() {},
 };
 const input = JSON.parse(fs.readFileSync(0, "utf8"));
-vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + `
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + unwrapApp(process.argv[2]) + `
   globalThis.out = {
     slot: Object.values(slotSections(input.slot, [], input.reqs, "full")).join(""),
     card: slotCard(input.slot, [], input.reqs, 100, "full", { draft: true, hit: true, cols: "1fr" }),
@@ -203,7 +205,7 @@ ctx.fetch = (path, opts) => {           // the page's polls never answer; each p
   if (!opts || opts.method !== "POST") return new Promise(() => {});
   posts.push(path); return new Promise(res => { answer = res; });
 };
-vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + `
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + unwrapApp(process.argv[2]) + `
   const models = (a, b) => [{ id: "A", status: { value: a } }, { id: "B", status: { value: b } }];
   const idle = { state: "idle", queued: 0 };
   const settleAll = async () => { for (let i = 0; i < 20; i++) await null; };     // let the post's answer run through
@@ -253,6 +255,8 @@ class LoadControls(unittest.TestCase):
     def test_asleep_and_parked_models(self):
         script = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder } = require("util");
+const unwrap = src => src.replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
+const unwrapApp = app => ["console-kit.js", "console-panes.js", "app.js"].map(f => unwrap(fs.readFileSync(app.replace(/app\.js$/, f), "utf8"))).join("\n");   // the three files, as one scope
 function makeEl(tag = "div") {
   const classes = new Set(), attrs = {};
   const node = {
@@ -334,9 +338,10 @@ ctx.BTI18N = {
   stateLabel: s => en.states[s] || ((s || "idle").charAt(0).toUpperCase() + (s || "idle").slice(1)),
   num: (v, d) => v.toLocaleString("en-US", { minimumFractionDigits: d || 0, maximumFractionDigits: d || 0 }),
   date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
-  tag: "en-US", lang: "en",
+  tag: "en-US", lang: "en", onChange() {}, apply() {},
 };
-vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + unwrapApp(process.argv[3]) + `
+  start();                                                   // shown: draws, and the log stream opens
   const idle = { state: "idle", queued: 0 }, loading = { state: "loading", queued: 0 }, asleep = { state: "asleep", queued: 0 };
   const parkedAndActive = [
     { id: "A", status: { value: "loaded" }, asleep: true, parked_mib: 3000 },
@@ -347,7 +352,7 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
   out.unloadDuringSwap = BTBar.unloadView(parkedAndActive, loading);
   const handlers = {}, hdr = { innerHTML: "", addEventListener(k, f) { handlers[k] = f; }, contains: () => false, querySelector: () => null, querySelectorAll: () => [] };
   const click = dataset => handlers.click({ target: { closest: () => ({ dataset, getAttribute: () => null, disabled: false }), }, });
-  const rowsOf = h => [...h.matchAll(/<button type="button" class="[^"]*" role="menuitemradio" aria-checked="(\\w+)" data-k="[^"]*" data-model="(\\w+)"( disabled)?[^>]*><span class="tx"><span>\\w+<\\/span><small>([^<]*)<\\/small>/g)]
+  const rowsOf = h => [...h.matchAll(/<button type="button" class="[^"]*" data-s="\\w+" role="menuitemradio" aria-checked="(\\w+)" data-k="[^"]*" data-model="(\\w+)"( disabled)? title="[^"]*" aria-label="\\w+, ([^"]*)">/g)]
     .map(m => ({ id: m[2], checked: m[1], disabled: !!m[3], word: m[4] }));
   BTBar.init(hdr, "console");
   BTBar.update({ live: idle, engine: { model: "B" }, models: parkedAndActive });
@@ -375,7 +380,7 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
   ];
   out.unloadOnlyParked = BTBar.unloadView(onlyParked, idle);
   M = { live: { state: "asleep", queued: 0, slots: { total: 1, active: 0 } }, engine: { model: "A" }, models: onlyParked };
-  draw();
+  BTBar.update(M); draw();                                    // the shell hands each state to the bar, then to the view
   out.onlyParkedHeroEmpty = $(".hero").classList.contains("empty");
   out.onlyParkedState = hdr.innerHTML;
   const idleAsleep = [
@@ -431,6 +436,8 @@ class LogStreamAndLevels(unittest.TestCase):
     def test_empty_log_frames_and_err_level_handling(self):
         script = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder, TextEncoder } = require("util");
+const unwrap = src => src.replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
+const unwrapApp = app => ["console-kit.js", "console-panes.js", "app.js"].map(f => unwrap(fs.readFileSync(app.replace(/app\.js$/, f), "utf8"))).join("\n");   // the three files, as one scope
 function makeEl(tag = "div") {
   const classes = new Set();
   const node = {
@@ -521,9 +528,10 @@ ctx.BTI18N = {
   stateLabel: s => en.states[s] || ((s || "idle").charAt(0).toUpperCase() + (s || "idle").slice(1)),
   num: (v, d) => v.toLocaleString("en-US", { minimumFractionDigits: d || 0, maximumFractionDigits: d || 0 }),
   date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
-  tag: "en-US", lang: "en",
+  tag: "en-US", lang: "en", onChange() {}, apply() {},
 };
-vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + unwrapApp(process.argv[3]) + `
+  start();                                                   // shown: the log stream opens
   const flush = async () => { for (let i = 0; i < 20; i++) await null; };
   globalThis.run = async () => {
     const out = {};
@@ -606,6 +614,8 @@ ctx.run().then(o => process.stdout.write(JSON.stringify(o)));
             self.skipTest("needs node")
         script = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder } = require("util");
+const unwrap = src => src.replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
+const unwrapApp = app => ["console-kit.js", "console-panes.js", "app.js"].map(f => unwrap(fs.readFileSync(app.replace(/app\.js$/, f), "utf8"))).join("\n");   // the three files, as one scope
 const els = new Map();
 const makeEl = () => {
   const n = {
@@ -646,15 +656,14 @@ ctx.BTI18N = {
   stateLabel: s => en.states[s] || ((s || "idle").charAt(0).toUpperCase() + (s || "idle").slice(1)),
   num: (v, d) => v.toLocaleString("en-US", { minimumFractionDigits: d || 0, maximumFractionDigits: d || 0 }),
   date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
-  tag: "en-US", lang: "en",
+  tag: "en-US", lang: "en", onChange() {}, apply() {},
 };
-vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + "const BTLock = { key: () => \"k1\", show() {}, hide() {} };" + "\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + unwrapApp(process.argv[3]) + `
   setTab("hw");
-  $("#auth").onsubmit({ preventDefault() {} });
   const GiB = 1024 ** 3;
   drawHw({ gpus: [], cpu: 25, cpu_ccd: [42.4, null, 0], ram_used: 60 * GiB, ram_total: 64 * GiB,
     ram_parts: { experts: 20 * GiB, other: 40 * GiB, page_cache: 16 * GiB } }, { gpus: [], cpu_name: "Test" }, { gpus: [] }, {});
-  globalThis.out = { tab, apiKey, hwHtml: $("#p-hw").innerHTML };`, ctx);
+  globalThis.out = { tab, apiKey: apiKey(), hwHtml: $("#p-hw").innerHTML };`, ctx);
 process.stdout.write(JSON.stringify(ctx.out));
 """
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
@@ -674,3 +683,69 @@ process.stdout.write(JSON.stringify(ctx.out));
         self.assertEqual(re.findall(r'title="([^"]+ [\d.]+ GiB)"', o["hwHtml"]),
                          ["Experts 20.0 GiB", "Other 40.0 GiB", "Available 4.0 GiB"])
         self.assertIn("<dt>Page cache</dt><dd>16.0", o["hwHtml"])
+
+    def test_pricing_dialog_save_button_submits_form(self):
+        if not NODE:
+            self.skipTest("needs node")
+        script = HARNESS.split("const input =")[0] + r"""
+const created = [];
+const posts = [];
+const dlgState = { shown: 0, closed: 0 };
+const inputs = { "#p-in": { value: "2.5", focus() {}, placeholder: "" }, "#p-out": { value: "10", placeholder: "" },
+  "#p-cw": { value: "", placeholder: "" }, "#p-ch": { value: "0.5", placeholder: "" } };
+const form = { onsubmit: null };
+const msgEl = { textContent: "", className: "" };
+const resetBtn = { textContent: "", setAttribute() {}, classList: { contains: () => false, add() {}, remove() {} } };
+const dlg = {
+  id: "", className: "", innerHTML: "",
+  addEventListener() {}, showModal() { dlgState.shown++; }, close() { dlgState.closed++; },
+};
+ctx.document.body = { append(x) { created.push(x); } };
+ctx.document.createElement = tag => tag === "dialog" ? dlg : el();
+ctx.document.querySelector = sel => {
+  if (sel === "#pricing-dlg") return created.includes(dlg) ? dlg : null;
+  if (sel === "#p-form") return form;
+  if (sel === "#p-msg") return msgEl;
+  if (sel === "#p-reset") return resetBtn;
+  if (inputs[sel]) return inputs[sel];
+  return el();
+};
+ctx.fetch = async (path, opts) => {
+  posts.push({ path, method: opts && opts.method, body: opts && opts.body ? JSON.parse(opts.body) : null });
+  return { ok: true, status: 200, json: async () => ({}) };
+};
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + unwrapApp(process.argv[2]) + `
+  globalThis.run = async () => {
+    openPricing();
+    let prevented = false;
+    inputs["#p-in"].value = "3.25";
+    inputs["#p-out"].value = "12.5";
+    inputs["#p-cw"].value = "";
+    inputs["#p-ch"].value = "0.75";
+    form.onsubmit({ preventDefault() { prevented = true; } });
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    return { html: dlg.innerHTML, shown: dlgState.shown, closed: dlgState.closed, prevented, posts };
+  };`, Object.assign(ctx, { inputs, form, dlg, posts, dlgState }));
+ctx.run().then(o => process.stdout.write(JSON.stringify(o)));
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
+            f.write(script)
+        self.addCleanup(os.unlink, f.name)
+        r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "app.js")],
+                           capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        o = json.loads(r.stdout)
+        self.assertIn('<button type="submit" class="price-save"', o["html"])
+        self.assertNotIn('<button type="button" class="price-save"', o["html"])
+        self.assertTrue(o["prevented"])
+        self.assertEqual((o["shown"], o["closed"]), (1, 1))
+        self.assertEqual(o["posts"], [{
+            "path": "api/pricing",
+            "method": "POST",
+            "body": {
+                "cost_input_per_million": 3.25,
+                "cost_output_per_million": 12.5,
+                "cost_cache_write_per_million": None,
+                "cost_cache_hit_per_million": 0.75,
+            },
+        }])

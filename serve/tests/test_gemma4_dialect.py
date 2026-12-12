@@ -13,6 +13,7 @@ from serve.models import dialect_for
 from serve.models.gemma4 import (BOS, CALL, CALL_END, CHANNEL, CLOSE, END_TURN, EOS, HEAD, IMAGE, IMAGE_END, IMAGE_PAD,
                                  OWN_TOKENS, QUOTE, RESPONSE, Gemma4, Gemma4Parser)
 from serve.service import Service
+from serve.tests.support import merged
 from serve.util.text import ByteTokenizer
 
 OFFICIAL = (Path(__file__).resolve().parent / "fixtures" / "gemma4_chat_template.jinja").read_text(encoding="utf-8")
@@ -63,25 +64,6 @@ def parse(text, chunk=None, tools=TOOLS, thinking=False, stream_tools=True):
         for i in range(0, len(text), chunk):
             events += p.feed(text[i:i + chunk])
     return events + p.finish()
-
-
-def merged(events):
-    """Adjacent reasoning and content events joined, tool calls as (name, arguments), streamed argument text joined."""
-    out = []
-    for e in events:
-        if e.kind in ("reasoning", "content"):
-            if out and out[-1][0] == e.kind:
-                out[-1] = (e.kind, out[-1][1] + e.text)
-            else:
-                out.append((e.kind, e.text))
-        elif e.kind == "tool_call":
-            out.append(("call", e.call.name, e.call.arguments))
-        elif e.kind == "tool_args":
-            if out and out[-1][0] == "args":
-                out[-1] = ("args", out[-1][1] + e.text)
-            else:
-                out.append(("args", e.text))
-    return out
 
 
 def splits(reply):

@@ -58,8 +58,6 @@
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "basalt/program/conv_cache.hpp"
 #include "basalt/program/ppl_gate.hpp"
-#include "basalt/program/probe_rates.hpp"
-namespace basalt::models::qwen4exp { std::shared_ptr<basalt::program::ProbePeerPath> make_probe_peer_path(); }
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/spec/draft_policy.hpp"
 #include "basalt/spec/suffix_drafter.hpp"
@@ -171,6 +169,7 @@ public:
     void at_exit();
     basalt::program::serve::LookupCounts lookup_counts();
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed);
+    std::vector<uint32_t> tally_now_, tally_prev_;   ///< expert_map: the zero-doorbell windows' routed counts, now and at the last map
     int serve();
     int init();
     int init_slots();
@@ -250,7 +249,7 @@ private:
     // whole part.
     static constexpr int64_t kBesideChunkFloor = 4096;
     bool any_loan{};
-    static constexpr int64_t kStepChunks[] = {6144, 4096, 3072, 2048, 1536, 1024, 512};
+    static constexpr int64_t kStepChunks[] = {6144, 4096, 3072, 2048, 1536, 1024, 512, 256};
     int64_t split_chunk_max{};
     bool split_ready{};
     std::vector<uint32_t> split_hist{};   // the routed entries the stages counted in the last split read
@@ -343,9 +342,6 @@ private:
     bool xq_word_failed{};
     int S{};
     int S_mtp{};
-    std::vector<int32_t> res_at_start{};
-    std::vector<int32_t> peer_at_start{};
-    std::vector<int32_t> prof_rank_start{};
     int64_t rounds{};
     std::optional<basalt::spec::SuffixDrafter> sfx;
     std::optional<basalt::spec::DraftPolicy> policy;
@@ -560,6 +556,7 @@ private:
     void relend();
     bool home_given_up(int64_t live, std::string& e);
     bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr);
+    int64_t min_loan_chunk() const;   // the smallest chunk a prompt loan is planned for
     int64_t cache_floor_slots();
     int64_t lend_floor_slots(const PfPart& p, int64_t chunk, const basalt::core::ExpertCache& cache);
     int64_t split_floor_slots();
@@ -682,7 +679,13 @@ private:
     basalt::kernels::SamplerParams solo_sp_{};
     int64_t solo_drawn_pos_ = -1;
     int32_t solo_drawn_anchor_ = -1;
-    int solo_drawn_n_ = 0;
+    int solo_drawn_n_ = 0, solo_drawn_slot_ = -1;
+    uint64_t df_settle_failed_gen_ = 0;
+    void clear_solo_proposal() {
+        solo_n_ = solo_drawn_n_ = 0;
+        solo_drawn_slot_ = solo_drawn_anchor_ = -1;
+        solo_drawn_pos_ = -1;
+    }
     basalt::core::DraftCumAdapt solo_cum_{draft_table()};
     // --exp mtp_rule=1: the cost-aware draft rule (DraftRule) for the solo windows' chains and windows
     bool solo_rule_on_ = false;
@@ -729,9 +732,6 @@ private:
     bool round_begin(int running, std::string& e);
     /// The running totals behind a window's time (core/window_parts.hpp), over both verifier chains.
     bool window_parts(basalt::core::WindowParts& p) const;
-    basalt::model::Result probe_env(basalt::program::ProbeEnv& env);
-    basalt::model::Result probe_command(const std::string& line);
-    bool probe_adapt(const std::string& cmd, std::string& e);
     bool sleep_cache(bool down, int64_t& slots, std::string& e);
     bool vram_reserve(int64_t mib, int64_t& slots, std::string& e);
     basalt::program::serve::LookupCounts lookup_counts_now() { return lookup_counts(); }

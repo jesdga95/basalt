@@ -6,6 +6,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/model/pack_json.hpp"
 
 #include <cstdlib>
 
@@ -20,13 +21,7 @@ uint64_t DflySpec::elems() const {
 namespace {
 
 using core::Json;
-
-std::vector<int> ints(const Json* j) {
-    std::vector<int> v;
-    if (j && j->is_array())
-        for (const Json& x : j->items) v.push_back((int) x.num());
-    return v;
-}
+using namespace basalt::model::pack_json;
 
 }  // namespace
 

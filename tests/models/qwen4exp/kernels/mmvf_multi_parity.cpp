@@ -65,24 +65,28 @@ int main(int argc, char** argv) {
                 got.resize(want.size());
                 const size_t d = ndiff(got, want);
                 if (d) { std::printf("multi n_in %d n_out %d n_tok %d: %zu outputs differ\n", n_in, n_out, n_tok, d); ++bad; }
-                if (n_out >= 2) {   // the same weight as two halves of a pair
-                    const int n0 = n_out / 2, n1 = n_out - n0;
-                    float *y0 = dalloc<float>((size_t) max_tok * n0), *y1 = dalloc<float>((size_t) max_tok * n1);
-                    k::bf16_gemv_fp32_mmvf_pair(dx, n_in, dw, y0, n0, n0, dw + (size_t) n0 * n_in, y1, n1, n1, n_in, n_tok, nullptr);
-                    const std::vector<float> g0 = down(y0, (size_t) n_tok * n0), g1 = down(y1, (size_t) n_tok * n1);
-                    size_t dp = 0;
-                    for (int t = 0; t < n_tok; ++t) {
-                        dp += std::memcmp(&g0[(size_t) t * n0], &ref[(size_t) t * n_out], (size_t) n0 * 4) != 0;
-                        dp += std::memcmp(&g1[(size_t) t * n1], &ref[(size_t) t * n_out + n0], (size_t) n1 * 4) != 0;
+                if (n_out >= 2) {   // the same weight as two halves of a pair (plus 256+1 and unaligned 127+130 on 257)
+                    std::vector<int> splits = {n_out / 2};
+                    if (n_out == 257) { splits.push_back(256); splits.push_back(127); }
+                    for (const int n0 : splits) {
+                        const int n1 = n_out - n0;
+                        float *y0 = dalloc<float>((size_t) max_tok * n0), *y1 = dalloc<float>((size_t) max_tok * n1);
+                        k::bf16_gemv_fp32_mmvf_pair(dx, n_in, dw, y0, n0, n0, dw + (size_t) n0 * n_in, y1, n1, n1, n_in, n_tok, nullptr);
+                        const std::vector<float> g0 = down(y0, (size_t) n_tok * n0), g1 = down(y1, (size_t) n_tok * n1);
+                        size_t dp = 0;
+                        for (int t = 0; t < n_tok; ++t) {
+                            dp += std::memcmp(&g0[(size_t) t * n0], &ref[(size_t) t * n_out], (size_t) n0 * 4) != 0;
+                            dp += std::memcmp(&g1[(size_t) t * n1], &ref[(size_t) t * n_out + n0], (size_t) n1 * 4) != 0;
+                        }
+                        if (dp) { std::printf("pair n_in %d n0 %d n1 %d n_tok %d: %zu rows differ\n", n_in, n0, n1, n_tok, dp); ++bad; }
+                        cudaFree(y0); cudaFree(y1);
                     }
-                    if (dp) { std::printf("pair n_in %d n_out %d n_tok %d: %zu rows differ\n", n_in, n_out, n_tok, dp); ++bad; }
-                    cudaFree(y0); cudaFree(y1);
                 }
             }
-            if (n_in == 2048 && (n_out == 128 || n_out == 512)) {
+            if (n_in == 2048 && (n_out == 128 || n_out == 257 || n_out == 512)) {
                 cudaEvent_t a, b;
                 cudaEventCreate(&a); cudaEventCreate(&b);
-                for (const int n_tok : {64, 240}) {
+                for (const int n_tok : {64, 110, 240}) {
                     cudaEventRecord(a);
                     for (int i = 0; i < iters; ++i) k::bf16_gemv_fp32_mmvf_multi(dx, n_in, dw, dy, n_out, n_in, n_out, n_tok, nullptr);
                     cudaEventRecord(b);
@@ -90,6 +94,18 @@ int main(int argc, char** argv) {
                     float ms = 0;
                     cudaEventElapsedTime(&ms, a, b);
                     std::printf("multi n_in %d n_out %d n_tok %d: %.1f us\n", n_in, n_out, n_tok, 1000.0 * ms / iters);
+                    if (n_out == 257) {
+                        const int n0 = 256, n1 = 1;
+                        float *y0 = dalloc<float>((size_t) max_tok * n0), *y1 = dalloc<float>((size_t) max_tok * n1);
+                        cudaEventRecord(a);
+                        for (int i = 0; i < iters; ++i)
+                            k::bf16_gemv_fp32_mmvf_pair(dx, n_in, dw, y0, n0, n0, dw + (size_t) n0 * n_in, y1, n1, n1, n_in, n_tok, nullptr);
+                        cudaEventRecord(b);
+                        cudaEventSynchronize(b);
+                        cudaEventElapsedTime(&ms, a, b);
+                        std::printf("pair  n_in %d n0 256 n1 1 n_tok %d: %.1f us\n", n_in, n_tok, 1000.0 * ms / iters);
+                        cudaFree(y0); cudaFree(y1);
+                    }
                 }
             }
             cudaFree(dw); cudaFree(dx); cudaFree(dy); cudaFree(dref);

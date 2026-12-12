@@ -9,7 +9,13 @@
    The locale is the one stored in localStorage under basalt-lang, else
    the browser's language when a dictionary exists for it, else English.
    The top bar's "..." menu (topbar.js) lists one language per dictionary,
-   named by its name field; BTI18N.setLang stores the choice and reloads.
+   named by its name field; BTI18N.setLang stores the choice and switches in place, with no reload: every dictionary is already
+   loaded, so it swaps the active one, sets <html lang>, re-applies the data-i18n markup and then tells each subscriber.
+
+   The one "language changed" signal is BTI18N.onChange(fn): fn(code) runs after every switch, and returns an unsubscribe function.
+   A module that builds markup from its own state subscribes once and redraws from that state (and its strings, read through t() at
+   draw time, so nothing keeps a translated string across a switch). Static markup carries data-i18n instead; BTI18N.apply(root)
+   fills a subtree, and runs over the whole page on every switch.
 
    Static labels opt in with data-i18n (text) or data-i18n-title /
    data-i18n-placeholder / data-i18n-aria-label (attributes). Dynamic
@@ -21,11 +27,12 @@
 'use strict';
 (function () {
   var locales = window.BASALT_LOCALES || {};
-  var tags = { en: 'en-US', es: 'es-ES', ru: 'ru-RU', zh: 'zh-CN' };
+  var tags = { en: 'en-US', es: 'es-ES', it: 'it-IT', ru: 'ru-RU', tr: 'tr-TR', zh: 'zh-CN' };
   var stored = localStorage.getItem('basalt-lang');
   var browser = (navigator.language || '').toLowerCase().split('-')[0];
   var lang = locales[stored] ? stored : locales[browser] ? browser : 'en';
   var dict = locales[lang];
+  var listeners = [];
 
   window.BTI18N = {
     lang: lang,
@@ -47,27 +54,39 @@
     date: function (ts, opts) { return new Date(ts).toLocaleDateString(this.tag, opts); },
     // the language list of the top bar's menu: one entry per loaded dictionary, named by the dictionary itself
     names: Object.keys(tags).filter(function (c) { return locales[c]; }).reduce(function (o, c) { o[c] = locales[c].name; return o; }, {}),
+    onChange: function (fn) {
+      listeners.push(fn);
+      return function () { var i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1); };
+    },
+    apply: function (root) { apply(root || document); },
     setLang: function (code) {
-      if (!locales[code]) return;
+      if (!locales[code] || code === lang) return;
       localStorage.setItem('basalt-lang', code);
-      location.reload();
+      lang = code; dict = locales[code];
+      window.BTI18N.lang = code; window.BTI18N.tag = tags[code];
+      document.documentElement.lang = code;
+      apply(document);
+      listeners.slice().forEach(function (fn) {
+        try { fn(code); } catch (e) { console.error(e); }
+      });
     }
   };
 
-  function applyStatic() {
-    document.querySelectorAll('[data-i18n]').forEach(function (el) {
-      if (el.childNodes.length === 1 && el.firstChild.nodeType === 3) {
-        el.textContent = window.BTI18N.t(el.getAttribute('data-i18n'));
-      }
-    });
-    ['title', 'placeholder', 'aria-label'].forEach(function (attr) {
-      document.querySelectorAll('[data-i18n-' + attr + ']').forEach(function (el) {
-        el.setAttribute(attr, window.BTI18N.t(el.getAttribute('data-i18n-' + attr)));
-      });
+  // text and attributes of one element and of everything under it; the text of an element holding only text (or nothing) is replaced
+  function apply(root) {
+    var one = function (el, attr) {
+      var key = el.getAttribute(attr);
+      if (attr === 'data-i18n') {
+        if (el.childNodes.length === 0 || (el.childNodes.length === 1 && el.firstChild.nodeType === 3)) el.textContent = window.BTI18N.t(key);
+      } else el.setAttribute(attr.slice(10), window.BTI18N.t(key));
+    };
+    ['data-i18n', 'data-i18n-title', 'data-i18n-placeholder', 'data-i18n-aria-label'].forEach(function (attr) {
+      if (root.nodeType === 1 && root.hasAttribute(attr)) one(root, attr);
+      root.querySelectorAll('[' + attr + ']').forEach(function (el) { one(el, attr); });
     });
   }
 
   document.documentElement.lang = lang;
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', applyStatic);
-  else applyStatic();
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', function () { apply(document); });
+  else apply(document);
 })();
