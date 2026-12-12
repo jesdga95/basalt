@@ -19,7 +19,7 @@ void usage() {
                  "    problem is one error line with its fix; the exit code is 1 when there is one, else 0\n"
                  "basalt --version\n"
                  "    prints the engine version\n"
-                 "basalt generate --model FILE.basalt --tokens \"1,2,3\" [options]\n"
+                 "basalt --model FILE.basalt --tokens \"1,2,3\" [options]\n"
                  "\n"
 #include "flag_help.inc"
     );
