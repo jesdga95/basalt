@@ -311,7 +311,7 @@ public:
         lb_ = layer_begin; le_ = layer_end; hand_in_ = handoff_in; hand_out_ = handoff_out;
     }
     /// The next stage: `run` and `commit` continue into it (its pool calls get `next_user`); sampling settings
-    /// and `final_R_all` are the last stage's.
+    /// and `final_R` are the last stage's.
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
@@ -494,6 +494,8 @@ public:
     bool continues() const { return next_ != nullptr && le_ < g_->n_layers; }
     /// The user pointer next_stage()'s pool calls get.
     void* next_user() const { return next_user_; }
+    /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
+    const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
 
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
@@ -730,12 +732,12 @@ private:
     cudaStream_t ple_s2_ = nullptr;  // the value projection's, beside the key's
     cudaEvent_t ev_ple_fork_ = nullptr, ev_ple_join_ = nullptr, ev_ple_val_ = nullptr;
     bool ple_side_[2] = {};          // the window's graph computes them there (the host raises h_flag_[8] with the rows), per graph variant (exec_, exec_nr_)
-    cudaGraphExec_t exec_[9] = {};
-    cudaGraphExec_t exec_nr_[9] = {};   // the doorbell variant of a stage that is all-resident otherwise
+    cudaGraphExec_t exec_[basalt::kernels::kVerifySegMaxT + 1] = {};
+    cudaGraphExec_t exec_nr_[basalt::kernels::kVerifySegMaxT + 1] = {};   // the doorbell variant of a stage that is all-resident otherwise
     cudaGraphExec_t commit_exec_[2] = {};   // the commit by its form: every GDN layer, or the first with the later ones lazy (lazy_on)
     struct SoloGraphs {
-        cudaGraphExec_t exec[9] = {}, exec_nr[9] = {}, commit[2] = {};
-        bool stale[9] = {}, stale_nr[9] = {}, stale_commit[2] = {};   // still pointed at an earlier session
+        cudaGraphExec_t exec[basalt::kernels::kVerifySegMaxT + 1] = {}, exec_nr[basalt::kernels::kVerifySegMaxT + 1] = {}, commit[2] = {};
+        bool stale[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_nr[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_commit[2] = {};   // still pointed at an earlier session
         uint64_t bound = 0;   // when its session was last bound (bind_tick_)
     };
     uint64_t bind_tick_ = 0;
@@ -744,7 +746,7 @@ private:
     // captured); a session bound without one and not given a new one takes the least recently bound slot's set, and each
     // graph is pointed at it on its next capture (cudaGraphExecUpdate of the same work, no new memory).
     SessionState* home_ss_ = nullptr;
-    bool stale_[9] = {}, stale_nr_[9] = {}, stale_commit_[2] = {};
+    bool stale_[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_nr_[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_commit_[2] = {};
     /// `graph` into `ex`: an update of a graph that points at another session's state, else a new instance.
     bool place_graph(cudaGraphExec_t& ex, bool& stale, cudaGraph_t graph, unsigned long long flags);
 
@@ -934,6 +936,8 @@ static_assert(Verifier::batch_graph_bucket(65, 256) == 80 && Verifier::batch_gra
 static_assert(Verifier::batch_graph_bucket(65, 70) == 70 && Verifier::batch_graph_count(16) == 16);
 static_assert(Verifier::batch_graph_count(64) == 36 && Verifier::batch_graph_count(128) == 40 && Verifier::batch_graph_count(256) == 48);
 
+/// The loaded hc8 table (model_file.hpp) has a copy of `name` of this shape.
+bool hc8_table_has(const std::string& name, int rows, int cols);
 /// Registers the table's copy of `name` on the current device, keyed by the bf16 matrix `w` or, with w == nullptr, by
 /// the copy itself (the key is returned); its bytes are copied from the table in `reads`' pass.  nullptr: no such
 /// copy, or no VRAM.

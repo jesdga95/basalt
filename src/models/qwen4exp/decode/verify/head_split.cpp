@@ -48,7 +48,8 @@ static int hs_plan_two(int V, int dev0, int dev1) {
 }
 
 bool Verifier::hs_two_stage(int type, int64_t n_vocab, int64_t n_embd, int max_t, int dev0, int dev1) {
-    return dev1 >= 0 && dev1 != dev0 && type == 8 && basalt::kernels::q80p_supported((int) n_embd, std::min(max_t, 8)) &&
+    // the two-stage head's kernels take at most 8 columns; a wider verify window keeps the whole head
+    return max_t <= 8 && dev1 >= 0 && dev1 != dev0 && type == 8 && basalt::kernels::q80p_supported((int) n_embd, max_t) &&
            hs_plan_two((int) n_vocab, dev0, dev1) > 0;
 }
 

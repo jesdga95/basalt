@@ -258,8 +258,8 @@ void unit_tests() {
     }
     {   // the shortcut's token test is the window's own room: a window of 8 needs 7 proposals, which it can carry
         check(SuffixDrafter::fill_tokens(8) == 7, "a window of 8 asks for 7 proposals");
-        check(SuffixDrafter::fill_tokens(9) == 8 && SuffixDrafter::fill_tokens(16) == SuffixDrafter::LONG_ORDER,
-              "a wider window asks for at most LONG_ORDER");
+        check(SuffixDrafter::fill_tokens(9) == 8 && SuffixDrafter::fill_tokens(16) == 15,
+              "a window asks for its own room, however wide");
         check(SuffixDrafter::fill_tokens(4) == 3 && SuffixDrafter::fill_tokens(2) == 1, "a narrow window asks for its own room");
         std::vector<int32_t> doc;   // a 16-token stretch quoted once more: a 16-token match behind the tail
         for (int i = 0; i < 32; ++i) doc.push_back(7000 + i);
@@ -278,8 +278,8 @@ void unit_tests() {
         check(S::replaces_launch(16, 7, 8, true, false), "a window of 8 with 7 proposals skips the launch");
         check(S::replaces_launch(16, 8, 9, true, false), "a window of 9 with 8 proposals also skips: the old fixed test passed here");
         check(!S::replaces_launch(16, 6, 8, true, false), "one proposal short of the window's fill does not skip");
-        check(!S::replaces_launch(16, 7, 16, true, false), "a wider window asks for LONG_ORDER proposals, not its own room");
-        check(S::replaces_launch(16, 8, 16, true, false), "a wider window with LONG_ORDER proposals skips");
+        check(!S::replaces_launch(16, 7, 16, true, false), "a wider window asks for 15 proposals, not 7");
+        check(S::replaces_launch(16, 15, 16, true, false), "a window of 16 with 15 proposals skips");
         check(!S::replaces_launch(15, 7, 8, true, false), "a match under twice LONG_ORDER does not skip");
         check(!S::replaces_launch(16, 7, 8, false, false), "a policy that distrusts the lookup does not skip");
         check(!S::replaces_launch(16, 7, 8, true, true), "a grammar request never skips: its prune needs the neural drafts");
