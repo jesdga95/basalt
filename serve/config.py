@@ -661,6 +661,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="treat requests from this machine as remote too, so they get only data: URLs and what "
                          "--image-url-host and --image-dir allow. For a server behind anything on this machine that "
                          "forwards other people's requests")
+    ap.add_argument("--image-fetch", choices=("local", "off"), default="off",
+                    help="URL fetching for requests: off (default), no request names an http(s) URL at all - data: "
+                         "URLs and files only, whatever --image-url-host says; local, this machine's requests may "
+                         "fetch any http(s) URL and other machines' those named with --image-url-host")
     ap.add_argument("--host", default="127.0.0.1",
                     help="the address to listen on: 127.0.0.1 = this PC only (the default), 0.0.0.0 = also other "
                          "devices on your network (give --api-key)")

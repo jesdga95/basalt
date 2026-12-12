@@ -569,7 +569,7 @@ def main() -> int:
     if (a.image_url_host or a.image_dir) and not a.mock_engine and all(m[0].vision == "off" for m in settings):
         fail("--image-url-host and --image-dir need --vision (image input is off)")
     try:
-        image_sources = image_sources_of(a.image_url_host, a.image_dir, a.image_remote_only)
+        image_sources = image_sources_of(a.image_url_host, a.image_dir, a.image_remote_only, a.image_fetch == "off")
     except ValueError as e:
         fail(str(e))
     shared = Shared(logs)
@@ -617,7 +617,10 @@ def main() -> int:
         print(tagged("cors", ",".join(shared.cors_origins)), flush=True)
         if "*" in shared.cors_origins and not shared.api_key:
             print(tagged("warning", "any web page can use the model (--api-key KEY)"), flush=True)
-    if image_sources.url_hosts or image_sources.dirs or image_sources.remote_only:
+    if image_sources.fetch_off:
+        print(tagged("images", "fetch off (default): no request names a URL; data: URLs and files only "
+                               "(--image-fetch local to fetch)"), flush=True)
+    elif image_sources.url_hosts or image_sources.dirs or image_sources.remote_only:
         print(tagged("images", f"from other machines{' and this one' if image_sources.remote_only else ''}: "
                                f"url-hosts={','.join(a.image_url_host) or '-'} "
                                f"dirs={','.join(image_sources.dirs) or '-'}"), flush=True)

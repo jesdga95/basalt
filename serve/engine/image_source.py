@@ -33,6 +33,7 @@ IMAGE_READ_S = 60.0                             # one source's whole read, name 
 USER_AGENT = "local-server"
 USAGE = "an image must be a data: URL, an http(s) URL or a local file path"
 POLICY = "image source refused by server policy"
+FETCH_OFF = "fetch is off (--image-fetch off)"
 DATA_WORKS = "A data: URL always works."
 WHY_REMOTE = {"peer": "this client is not on the server's machine",
               "no-peer": "the client's address is unknown",
@@ -76,9 +77,11 @@ VIDEO = Kind("video", "VIDEO_MAX_BYTES", "a video must be a data: URL, an http(s
 @dataclass(frozen=True)
 class ImageSources:
     """What one request may name. `url_hosts`: (host, port or None for the scheme's default). `dirs`: real paths.
-    `remote_only`: no request counts as local. `local`, `why` and `peer` come from the request's connection."""
+    "`remote_only`: no request counts as local. `fetch_off`: no request names a URL at all. `local`, `why` and `peer"
+    "come from the request's connection."""
     url_hosts: tuple[tuple[str, int | None], ...] = ()
     dirs: tuple[str, ...] = ()
+    fetch_off: bool = False
     remote_only: bool = False
     local: bool = False
     why: str = "no-peer"
@@ -113,8 +116,9 @@ def parse_url_host(text: str) -> tuple[str, int | None]:
     return _canonical_host(host), port
 
 
-def image_sources_of(hosts=(), dirs=(), remote_only: bool = False) -> ImageSources:
-    """The operator's settings: --image-url-host, --image-dir, --image-remote-only. ValueError on a bad entry."""
+def image_sources_of(hosts=(), dirs=(), remote_only: bool = False, fetch_off: bool = False) -> ImageSources:
+    """The operator's settings: --image-url-host, --image-dir, --image-remote-only, --image-fetch. ValueError on a bad
+    entry. `fetch_off` drops the URLs from what even a local request may name."""
     out = []
     for d in dirs:
         real = os.path.realpath(os.path.expanduser(d))
@@ -122,7 +126,7 @@ def image_sources_of(hosts=(), dirs=(), remote_only: bool = False) -> ImageSourc
             raise ValueError(f"--image-dir {d}: not a directory")
         out.append(real)
     return ImageSources(url_hosts=tuple(dict.fromkeys(parse_url_host(h) for h in hosts)), dirs=tuple(dict.fromkeys(out)),
-                        remote_only=remote_only)
+                        remote_only=remote_only, fetch_off=fetch_off)
 
 
 def _canonical_host(host: str) -> str:
@@ -499,6 +503,10 @@ def _read_allowed_url(source: str, allowed: ImageSources, watch: _Watch, kind: K
         host, port = _canonical_host((parts.hostname or "").lower()), parts.port
     except ValueError:
         raise refused from None
+    if "[" in (parts.netloc or "") and not is_ip(parts.hostname or ""):
+        # a bracketed host is an IPv6 literal, never a name: older Pythons strip the
+        # brackets of anything else and would read [images.example] as that name
+        raise refused from None
     if parts.username is not None or parts.password is not None or not host:
         raise refused
     default = 443 if parts.scheme == "https" else 80
@@ -580,6 +588,9 @@ def load_image(source, allowed: ImageSources | None = None, kind: Kind = IMAGE) 
     if low.startswith("data:"):
         return _read_data(source, kind)
     if low.startswith(("http://", "https://")):
+        if allowed.fetch_off:
+            raise ImageRefused(f"{POLICY}: {FETCH_OFF}. {DATA_WORKS}",
+                               f"{POLICY}: fetch-off peer={shown(allowed.peer)}")
         fetch = _read_local_url if allowed.local else _read_allowed_url
         return _bounded(lambda watch: fetch(source, allowed, watch, kind=kind), allowed, source, kind)
     if _SCHEME.match(low) and not low.startswith("file://"):

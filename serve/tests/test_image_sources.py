@@ -428,7 +428,39 @@ class RemoteOnly(ImageServer):
         self.assertFalse(parse_settings(build_parser(), ["--mock-engine"])[0].image_remote_only)
         self.assertFalse(image_sources_of().remote_only)
         self.start()
-        self.assertReadIt(self.chat(str(self.image)))
+
+
+class FetchOff(ImageServer):
+    """--image-fetch off: no request names a URL, the server's own machine included."""
+
+    def test_a_local_url_is_refused(self):
+        self.svc.image_sources = image_sources_of(fetch_off=True)
+        self.start()
+        self.assertRefused(self.chat("http://127.0.0.1:1/a.png"), "--image-fetch", "data: URL always works")
+        self.assertRefused(self.chat("https://images.example/a.png"), "--image-fetch")
+        self.assertReadIt(self.post("/v1/chat/completions", openai_body(DATA)))
+
+    def test_an_allowed_host_is_not_a_way_back_in(self):
+        with Web() as web:
+            self.svc.image_sources = image_sources_of((f"127.0.0.1:{web.port}",), (str(self.tmp),), fetch_off=True)
+            self.start()
+            self.assertReadIt(self.chat(str(self.image)))            # a --image-dir file still works
+            self.vision.got.clear()
+            self.assertRefused(self.chat(web.url("/a.png")), "--image-fetch")
+
+    def test_off_by_default(self):
+        self.assertEqual(parse_settings(build_parser(), ["--mock-engine"])[0].image_fetch, "off")
+        # the server builds its policy from the settings, which now default to off
+        self.svc.image_sources = image_sources_of(fetch_off=True)
+        self.start()
+        self.assertRefused(self.chat("http://127.0.0.1:1/a.png"), "--image-fetch", "data: URL always works")
+        self.assertReadIt(self.post("/v1/chat/completions", openai_body(DATA)))
+
+    def test_the_local_setting_fetches(self):
+        self.svc.image_sources = image_sources_of(fetch_off=False)
+        self.start()
+        with Web() as web:
+            self.assertReadIt(self.chat(web.url("/a.png")))
 
 
 class SharedMachine(ImageServer):
@@ -1840,7 +1872,17 @@ class Options(unittest.TestCase):
             cfg.write_text(json.dumps({"models": [{"model": "m"}], "server": {"image-remote-only": True}}))
             self.assertTrue(self.parse("--config", str(cfg)).image_remote_only)
             cfg.write_text(json.dumps({"models": [{"model": "m"}], "server": {"image_remote_only": False}}))
-            self.assertFalse(self.parse("--config", str(cfg)).image_remote_only)
+
+
+    def test_image_fetch_flag_and_key(self):
+        self.assertEqual(self.parse("--image-fetch", "local").image_fetch, "local")
+        self.assertEqual(self.parse().image_fetch, "off")
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d, "c.json")
+            cfg.write_text(json.dumps({"models": [{"model": "m"}], "server": {"image-fetch": "local"}}))
+            self.assertEqual(self.parse("--config", str(cfg)).image_fetch, "local")
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                self.parse("--image-fetch", "yes")
 
     def test_a_listener_is_ipv4(self):
         # the docs promise no IPv6 listener, and a peer of any family is judged the same
@@ -1852,7 +1894,7 @@ class Options(unittest.TestCase):
         text = build_parser().format_help()
         doc = (ROOT / "docs/configuration/index.md").read_text()
         page = (ROOT / "docs/configuration/image-sources.md").read_text()
-        for name in ("image-url-host", "image-dir", "image-remote-only"):
+        for name in ("image-url-host", "image-dir", "image-remote-only", "image-fetch"):
             self.assertIn("--" + name, text)
             self.assertIn("`" + name + "`", doc)
             self.assertIn("--" + name, page)

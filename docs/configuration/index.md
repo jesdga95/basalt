@@ -228,6 +228,7 @@ Each idle batch slot keeps its own conversation in RAM outside the `conversation
 | `image-url-host` | server | `HOST` or `HOST:PORT`, repeatable | none | Allow `http(s)` image URLs on this host from other machines. [image sources](image-sources.md) |
 | `image-dir` | server | directory, repeatable | none | Allow image files under this directory from other machines. [image sources](image-sources.md) |
 | `image-remote-only` | server | switch | off | Treat this machine's requests as remote too. [image sources](image-sources.md) |
+| `image-fetch` | server | `local`, `off` | `off` | URL fetching for requests. `off` (default): no request names a URL at all. `local`: this machine's requests may fetch any http(s) URL. [image sources](image-sources.md) |
 | `video-max-tokens` | entry | 64 to 262144 | the model's own video budget, else 8192 | The most image tokens one video takes over all its frames. Video needs `vision` and FFmpeg 6, 7, 8 or 9 on the machine. [running](../running.md#video) |
 
 Diagnostic flags: [diagnostics](diagnostics.md).
