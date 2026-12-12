@@ -80,8 +80,7 @@ const BTBar = (function () {
   };
 
   let top = null, page = "console", M = null, locked = false, seen = false, lastName = "", last = "";
-  let open = null, copied = false, confirmTimer = 0, copyTimer = 0;
-  let confirmRow = null;   // the model whose Unload shows its check in place of the power icon
+  let open = null, copied = false, copyTimer = 0;
   // a load or unload in flight: one post per click, the control says so until the models list shows it took (the model loading
   // or loaded, or no longer loaded); a failed post restores the controls and the bar says so
   let pending = null, failed = null;
@@ -208,10 +207,7 @@ const BTBar = (function () {
         c.gpus ? f(String(c.gpus), t(c.gpus > 1 ? "topbar.factGpus" : "topbar.factGpu")) : "",
         ins.includes("image") || ins.includes("video") ? `<span class="mo">${ins.includes("image") ? `<i title="${esc(t("topbar.factVision"))}">${ICO.eye}</i>` : ""}${ins.includes("video") ? `<i title="${esc(t("topbar.factVideo"))}">${ICO.film}</i>` : ""}</span>` : ""].filter(Boolean).join("");
       const more = [c.kv ? `${t("topbar.factKv")} ${c.kv}` : "", c.slots ? `${c.slots} ${t("topbar.factSlots")}` : ""].filter(Boolean).join(" · ");
-      // Unload asks first: the check takes the power icon's place, the same size
-      const power = confirmRow === m.id && !r.power.off
-        ? `<button type="button" class="ckb" data-k="ur:${esc(m.id)}" data-act="unrow-ok" data-id="${esc(m.id)}" aria-label="${esc(t("topbar.unloadConfirm"))}" title="${esc(t("topbar.unloadConfirm"))}">${ICO.check}</button>`
-        : ib(m.id, r.power, ICO.power);
+      const power = ib(m.id, r.power, ICO.power);
       return `<div class="mi md" role="group" title="${esc([m.id, tip, more].filter(Boolean).join("\n"))}" aria-label="${esc(`${m.id}, ${tip}`)}"><span class="tx"><span class="nm">${esc(m.id)}</span>`
         + `${facts ? `<span class="fx">${facts}</span>` : ""}</span>${power}${ib(m.id, r.sleep, ICO.sleep)}</div>`;
     }).join("");
@@ -259,7 +255,7 @@ const BTBar = (function () {
     top.innerHTML = h;
     if (was) { const el = top.querySelector(`[data-k="${CSS.escape(was)}"]`); if (el && !el.disabled) el.focus(); }
   }
-  function closeAll() { if (open || confirmRow) { open = null; confirmRow = null; clearTimeout(confirmTimer); render(); } }
+  function closeAll() { if (open) { open = null; render(); } }
 
   function copyText(text) {
     return (async () => {
@@ -276,16 +272,15 @@ const BTBar = (function () {
     const el = e.target.closest("[data-dd],[data-lang],[data-act]");
     if (!el) { if (!e.target.closest(".pp")) closeAll(); return; }
     if (el.getAttribute("aria-disabled") === "true" || el.disabled) return;
-    if (el.dataset.dd) { open = open === el.dataset.dd ? null : el.dataset.dd; confirmRow = null; clearTimeout(confirmTimer); render(); if (open) { const f = top.querySelector(".pp [aria-checked=true]:not(:disabled), .pp button.mi:not(:disabled), .pp .ib:not([aria-disabled])"); if (f) f.focus(); } return; }
+    if (el.dataset.dd) { open = open === el.dataset.dd ? null : el.dataset.dd; render(); if (open) { const f = top.querySelector(".pp [aria-checked=true]:not(:disabled), .pp button.mi:not(:disabled), .pp .ib:not([aria-disabled])"); if (f) f.focus(); } return; }
     // a language pick closes the menu like any other pick; the switch then redraws the console in place
     if (el.dataset.lang) { open = null; BTI18N.setLang(el.dataset.lang); render(); return; }
     const a = el.dataset.act, id = el.dataset.id;
-    // a row's icon: the menu closes and the post goes, except Unload, which first shows its check for 3 s
-    if (a === "unrow") { confirmRow = id; clearTimeout(confirmTimer); confirmTimer = setTimeout(() => { confirmRow = null; render(); }, 3000); render(); const f = top.querySelector(`[data-k="ur:${CSS.escape(id)}"]`); if (f) f.focus(); }
-    else if (a === "unrow-ok" || a === "rload" || a === "rsleep" || a === "rwake") {
+    // a row's icon: the menu closes and the post goes (an unload is undone by loading again, so it does not ask)
+    if (a === "unrow" || a === "rload" || a === "rsleep" || a === "rwake") {
       const m = M && (M.models || []).find(x => x.id === id);
-      confirmRow = null; clearTimeout(confirmTimer); open = null; render();
-      if (m) control(a === "unrow-ok" ? "v1/unload" : a === "rload" || m.parked_mib != null ? "v1/load" : a === "rsleep" ? "sleep" : "wake", id);
+      open = null; render();
+      if (m) control(a === "unrow" ? "v1/unload" : a === "rload" || m.parked_mib != null ? "v1/load" : a === "rsleep" ? "sleep" : "wake", id);
     }
     else if (a === "copy") {
       copyText(location.host).then(ok => { if (!ok) return; copied = true; render(); clearTimeout(copyTimer); copyTimer = setTimeout(() => { copied = false; render(); }, 1500); });
@@ -295,10 +290,10 @@ const BTBar = (function () {
     else if (a === "bench") { open = null; render(); BTBench.open(rig); }
   }
   function onKey(e) {
-    if (e.key === "Escape") { if (open || confirmRow) { const k = open; closeAll(); const b = top.querySelector(`[data-dd="${k}"]`); if (b) b.focus(); } return; }
+    if (e.key === "Escape") { if (open) { const k = open; closeAll(); const b = top.querySelector(`[data-dd="${k}"]`); if (b) b.focus(); } return; }
     if ((e.key === "ArrowDown" || e.key === "ArrowUp") && open) {
       // the menu's items and the model rows' icons, in order; an icon that can't act keeps its place so its reason is read
-      const items = [...top.querySelectorAll(".pp button.mi:not(:disabled), .pp .ib, .pp .ckb")], i = items.indexOf(document.activeElement);
+      const items = [...top.querySelectorAll(".pp button.mi:not(:disabled), .pp .ib")], i = items.indexOf(document.activeElement);
       if (!items.length) return;
       e.preventDefault();
       items[(i + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length].focus();

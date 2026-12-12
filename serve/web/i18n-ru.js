@@ -298,7 +298,6 @@ window.BASALT_LOCALES.ru = {
   "ui.goingToSleep": "Засыпает…",
   "ui.sleepFailed": "Не удалось усыпить",
   "ui.wakeFailed": "Не удалось разбудить",
-  "topbar.unloadConfirm": "Да, выгрузить",
   "topbar.modelsLoaded": "Загружено моделей: {n}",
   "topbar.unload": "Выгрузить",
   "topbar.copyImage": "Копировать",

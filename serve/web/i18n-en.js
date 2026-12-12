@@ -298,7 +298,6 @@ window.BASALT_LOCALES.en = {
   "ui.goingToSleep": "Going to sleep…",
   "ui.sleepFailed": "Sleep failed",
   "ui.wakeFailed": "Wake up failed",
-  "topbar.unloadConfirm": "Confirm unload",
   "topbar.modelsLoaded": "{n} models loaded",
   "topbar.unload": "Unload",
   "topbar.copyImage": "Copy image",

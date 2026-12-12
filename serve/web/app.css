@@ -138,9 +138,6 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .pp .mi.md .fx .mo { display: inline-flex; gap: 6px; align-items: center; }
 .pp .mi.md .fx .mo i { display: inline-flex; font-style: normal; }
 .pp .mi.md .fx .mo svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
-.pp .ckb { display: grid; place-items: center; flex: none; width: 26px; height: 26px; border: 1px solid var(--accent-line); border-radius: 4px; color: var(--accent); }
-.pp .ckb .ic { color: var(--accent); }
-.pp .ckb:hover { filter: brightness(1.15); }
 
 /* ---------- the locked screen (lock.js): the page body is one centred panel over the Share card's terrain ---------- */
 body.locked > main, body.locked > .tail { display: none; }

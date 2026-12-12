@@ -298,7 +298,6 @@ window.BASALT_LOCALES.tr = {
   "ui.goingToSleep": "Uykuya geçiliyor…",
   "ui.sleepFailed": "Uykuya alınamadı",
   "ui.wakeFailed": "Uyandırılamadı",
-  "topbar.unloadConfirm": "Kaldırmayı onayla",
   "topbar.modelsLoaded": "{n} model yüklü",
   "topbar.unload": "Kaldır",
   "topbar.copyImage": "Görüntüyü kopyala",

@@ -298,7 +298,6 @@ window.BASALT_LOCALES.it = {
   "ui.goingToSleep": "Sospensione…",
   "ui.sleepFailed": "Sospensione fallita",
   "ui.wakeFailed": "Riattivazione fallita",
-  "topbar.unloadConfirm": "Conferma scaricamento",
   "topbar.modelsLoaded": "{n} modelli caricati",
   "topbar.unload": "Scarica",
   "topbar.copyImage": "Copia immagine",

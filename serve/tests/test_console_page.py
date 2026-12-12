@@ -401,7 +401,7 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
   const rowsOf = h => h.split('<div class="mi md"').slice(1).map(r => ({
     label: (r.match(/aria-label="([^"]*)"/) || [])[1],
     icons: [...r.matchAll(/<button type="button" class="([^"]*)" data-k="[^"]*" data-act="([\\w-]+)" data-id="[^"]*"( aria-disabled="true")?/g)]
-      .map(m => [m[2], m[1].split(" ").includes("on") ? "on" : m[1] === "ckb" ? "check" : "", m[3] ? "off" : "go"].filter(Boolean).join(" ")),
+      .map(m => [m[2], m[1].split(" ").includes("on") ? "on" : "", m[3] ? "off" : "go"].filter(Boolean).join(" ")),
   }));
   const barName = () => (hdr.innerHTML.match(/<span class="mn[^"]*">([^<]*)</) || [])[1];
   BTBar.init(hdr, "console");
@@ -427,9 +427,9 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
   click({ act: "rsleep", id: "B" });                           // B is loaded and awake in the last state: sleep names it
   BTBar.settle([{ id: "B", status: { value: "loaded" }, asleep: true }]);
   click({ dd: "model" });
-  click({ act: "unrow", id: "B" });                            // Unload asks first: the check takes the power icon's place
-  out.confirmRows = rowsOf(hdr.innerHTML);
-  click({ act: "unrow-ok", id: "B" });
+  const before = posts.length;
+  click({ act: "unrow", id: "B" });                            // Unload goes at once: loading again undoes it
+  out.unloadPosts = posts.slice(before);
   BTBar.settle([{ id: "B", status: { value: "unloaded" } }]);
   // two loaded, A serving: only A's Unload and Sleep are off, with the reason, and the bar counts the models
   BTBar.update({ live: idle, engine: { model: "B" }, models: [
@@ -477,7 +477,7 @@ process.stdout.write(JSON.stringify(ctx.out));
         self.assertTrue(o["pendingWhileAsleep"])
         self.assertTrue(o["clearedOnLoading"])
         self.assertTrue(o["clearedOnWake"])
-        self.assertEqual(o["confirmRows"][1]["icons"], ["unrow-ok check go", "rsleep go"])
+        self.assertEqual(o["unloadPosts"], [{"path": "v1/unload", "body": {"model": "B"}}])
         self.assertEqual(o["busyRows"], [
             {"label": "A, Loaded", "icons": ["unrow on off", "rsleep off"]},
             {"label": "B, Loaded", "icons": ["unrow on go", "rsleep go"]},

@@ -298,7 +298,6 @@ window.BASALT_LOCALES.zh = {
   "ui.goingToSleep": "正在休眠…",
   "ui.sleepFailed": "休眠失败",
   "ui.wakeFailed": "唤醒失败",
-  "topbar.unloadConfirm": "确认卸载",
   "topbar.modelsLoaded": "已加载 {n} 个模型",
   "topbar.unload": "卸载",
   "topbar.copyImage": "复制图片",

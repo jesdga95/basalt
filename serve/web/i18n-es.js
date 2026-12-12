@@ -298,7 +298,6 @@ window.BASALT_LOCALES.es = {
   "ui.goingToSleep": "Durmiendo…",
   "ui.sleepFailed": "No se pudo dormir",
   "ui.wakeFailed": "No se pudo despertar",
-  "topbar.unloadConfirm": "Confirmar descarga",
   "topbar.modelsLoaded": "{n} modelos cargados",
   "topbar.unload": "Descargar",
   "topbar.copyImage": "Copiar imagen",
