@@ -154,20 +154,159 @@ def mxfp8_rows(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
     return np.concatenate([scales.reshape(rows, cols // 128, 4), codes.reshape(rows, cols // 128, 128)], axis=2).reshape(-1)
 
 
+_E4M3_CHUNK = 65536
+_FP8_ROW_CHUNK = 131072
+
+
+def _e4m3_f32_into(flat: np.ndarray, out: np.ndarray, mag_buf: np.ndarray, tmp_buf: np.ndarray,
+                   lsb_buf: np.ndarray, sub_buf: np.ndarray, keep_neg_zero: bool = False) -> None:
+    """Native contiguous float32 1D `flat` -> E4M3FN codes in `out` via IEEE-754 RNE bit rounding."""
+    n = flat.size
+    step = mag_buf.size
+    abs_mask = np.uint32(0x7FFFFFFF)
+    max_u = np.uint32(0x43E00000)      # 448.0
+    min_norm = np.uint32(0x3C800000)   # 2^-6: smallest normal E4M3 value
+    bias_rne = np.uint32(0x3BF80001)   # (120 << 23) - ((1 << 19) - 1): exponent rebias plus RNE half-ULP - 1
+    sh = np.uint32(20)
+    sh_s = np.uint32(24)
+    one = np.uint32(1)
+    sign_u = np.uint32(0x80)
+    scale_sub = np.float32(512.0)
+    for i in range(0, n, step):
+        j = min(i + step, n)
+        k = j - i
+        u = flat[i:j].view(np.uint32)
+        m = mag_buf[:k]
+        t = tmp_buf[:k]
+        l = lsb_buf[:k]
+        b = sub_buf[:k]
+        o = out[i:j]
+        np.bitwise_and(u, abs_mask, out=m)
+        np.minimum(m, max_u, out=t)
+        np.right_shift(t, sh, out=l)
+        l &= one
+        t -= bias_rne
+        t += l
+        t >>= sh
+        np.right_shift(u, sh_s, out=l)
+        l &= sign_u
+        t |= l
+        np.copyto(o, t, casting="unsafe")
+        np.less(m, min_norm, out=b)
+        if b.any():
+            sc = np.rint(m[b].view(np.float32) * scale_sub).astype(np.uint8)
+            sb = ((u[b] >> sh_s) & sign_u).astype(np.uint8)
+            o[b] = sc | sb if keep_neg_zero else sc | np.where(sc != 0, sb, np.uint8(0))
+
+
+def _e4m3_f64_into(flat: np.ndarray, out: np.ndarray, mag_buf: np.ndarray, tmp_buf: np.ndarray,
+                   lsb_buf: np.ndarray, sub_buf: np.ndarray, keep_neg_zero: bool = False) -> None:
+    """Native contiguous float64 1D `flat` -> E4M3FN codes in `out` via IEEE-754 RNE bit rounding."""
+    n = flat.size
+    step = mag_buf.size
+    abs_mask = np.uint64(0x7FFFFFFFFFFFFFFF)
+    max_u = np.uint64(0x407C000000000000)      # 448.0
+    min_norm = np.uint64(0x3F90000000000000)   # 2^-6: smallest normal E4M3 value
+    bias_rne = np.uint64(0x3F7F000000000001)   # (1016 << 52) - ((1 << 48) - 1): exponent rebias plus RNE half-ULP - 1
+    sh = np.uint64(49)
+    sh_s = np.uint64(56)
+    one = np.uint64(1)
+    sign_u = np.uint64(0x80)
+    for i in range(0, n, step):
+        j = min(i + step, n)
+        k = j - i
+        u = flat[i:j].view(np.uint64)
+        m = mag_buf[:k]
+        t = tmp_buf[:k]
+        l = lsb_buf[:k]
+        b = sub_buf[:k]
+        o = out[i:j]
+        np.bitwise_and(u, abs_mask, out=m)
+        np.minimum(m, max_u, out=t)
+        np.right_shift(t, sh, out=l)
+        l &= one
+        t -= bias_rne
+        t += l
+        t >>= sh
+        np.right_shift(u, sh_s, out=l)
+        l &= sign_u
+        t |= l
+        np.copyto(o, t, casting="unsafe")
+        np.less(m, min_norm, out=b)
+        if b.any():
+            sc = np.rint(m[b].view(np.float64) * 512.0).astype(np.uint8)
+            sb = ((u[b] >> sh_s) & sign_u).astype(np.uint8)
+            o[b] = sc | sb if keep_neg_zero else sc | np.where(sc != 0, sb, np.uint8(0))
+
+
 def mxfp8_matrix(x: np.ndarray) -> bytes:
     """[rows][K] values (K a multiple of 128) as MXFP8 (type 46): per 32 values the UE8M0 scale, the smallest power of
     two that brings the largest magnitude within E4M3's 448, then the codes to nearest (ties to even). E4M3's error is
     relative, so another power of two rounds a block no better short of its subnormal codes."""
-    import checkpoint_qwen35 as Q35      # it imports this module
     rows, K = x.shape
-    b = x.reshape(rows, K // 32, 32).astype(np.float64)
-    amax = np.abs(b).max(axis=2)
-    e = np.frexp(amax / 448.0)[1].astype(np.int64)   # within one of the answer: settled by exact comparisons
-    e = np.where(amax <= np.ldexp(448.0, e - 1), e - 1, e)
-    e = np.where(amax > np.ldexp(448.0, e), e + 1, e)
-    e = np.clip(np.where(amax > 0, e, -127), -127, 127)
-    codes = Q35.e4m3_round(np.ldexp(b, -e[:, :, None])).reshape(rows, K)
-    return mxfp8_rows(codes, (e + 127).astype(np.uint8)).tobytes()
+    nb = K // 128
+    if rows == 0 or K == 0:
+        return b""
+    out = np.empty((rows, nb, 132), dtype=np.uint8)
+    chunk_rows = max(1, min(rows, _FP8_ROW_CHUNK // K))
+    e4m3_step = min(_E4M3_CHUNK, chunk_rows * K)
+    if x.dtype == np.float32:
+        mag_buf = np.empty(e4m3_step, dtype=np.uint32)
+        tmp_buf = np.empty(e4m3_step, dtype=np.uint32)
+        lsb_buf = np.empty(e4m3_step, dtype=np.uint32)
+        sub_buf = np.empty(e4m3_step, dtype=np.bool_)
+        work_buf = np.empty((chunk_rows, K // 32, 32), dtype=np.float32)
+        codes_buf = np.empty(chunk_rows * K, dtype=np.uint8)
+        for r0 in range(0, rows, chunk_rows):
+            r1 = min(r0 + chunk_rows, rows)
+            nr = r1 - r0
+            xc = np.ascontiguousarray(x[r0:r1], dtype=np.float32)
+            b = xc.reshape(nr, K // 32, 32)
+            work = work_buf[:nr]
+            np.abs(b, out=work)
+            amax = work.max(axis=2)
+            au = amax.view(np.uint32)
+            exp = (au >> np.uint32(23)).astype(np.int32)
+            mant = au & np.uint32(0x7FFFFF)
+            # Smallest e with amax <= 448 * 2^e = 1.75 * 2^(e + 8): 0.75 in 23-bit mantissa is 0x600000.
+            e = np.where(exp > 0, exp - 135 + (mant > np.uint32(0x600000)), -127)
+            e = np.clip(e, -127, 127)
+            if (e == 127).any():
+                np.ldexp(b, -e[:, :, None], out=work)
+            else:
+                inv = ((127 - e).astype(np.uint32) << np.uint32(23)).view(np.float32)
+                np.multiply(b, inv[:, :, None], out=work)
+            codes = codes_buf[:nr * K]
+            _e4m3_f32_into(work.reshape(-1), codes, mag_buf, tmp_buf, lsb_buf, sub_buf, keep_neg_zero=False)
+            out[r0:r1, :, :4] = (e + 127).astype(np.uint8).reshape(nr, nb, 4)
+            out[r0:r1, :, 4:] = codes.reshape(nr, nb, 128)
+        return out.tobytes()
+    mag_buf = np.empty(e4m3_step, dtype=np.uint64)
+    tmp_buf = np.empty(e4m3_step, dtype=np.uint64)
+    lsb_buf = np.empty(e4m3_step, dtype=np.uint64)
+    sub_buf = np.empty(e4m3_step, dtype=np.bool_)
+    work_buf = np.empty((chunk_rows, K // 32, 32), dtype=np.float64)
+    codes_buf = np.empty(chunk_rows * K, dtype=np.uint8)
+    for r0 in range(0, rows, chunk_rows):
+        r1 = min(r0 + chunk_rows, rows)
+        nr = r1 - r0
+        xc = np.ascontiguousarray(x[r0:r1], dtype=np.float64)
+        b = xc.reshape(nr, K // 32, 32)
+        work = work_buf[:nr]
+        np.abs(b, out=work)
+        amax = work.max(axis=2)
+        au = amax.view(np.uint64)
+        exp = (au >> np.uint64(52)).astype(np.int64)
+        mant = au & np.uint64(0xFFFFFFFFFFFFF)
+        e = np.where(exp > 0, exp - 1031 + (mant > np.uint64(0xC000000000000)), -127)
+        e = np.clip(e, -127, 127)
+        inv = ((1023 - e).astype(np.uint64) << np.uint64(52)).view(np.float64)
+        np.multiply(b, inv[:, :, None], out=work)
+        codes = codes_buf[:nr * K]
+        _e4m3_f64_into(work.reshape(-1), codes, mag_buf, tmp_buf, lsb_buf, sub_buf, keep_neg_zero=False)
+        out[r0:r1, :, :4] = (e + 127).astype(np.uint8).reshape(nr, nb, 4)
+        out[r0:r1, :, 4:] = codes.reshape(nr, nb, 128)
+    return out.tobytes()
 
 
 def csf_decode(fixed: np.ndarray, exceptions: np.ndarray) -> np.ndarray:
@@ -1083,34 +1222,57 @@ class HeadInt8:
                 "from": "the checkpoint's BF16 lm_head.weight, rounded once"}
 
 
-_E4M3_POS = E4M3[:0x7F].astype(np.float32)   # the finite non-negative E4M3FN values, ascending by code
-
-
 def fp8_row_quantize(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """NInfer's row-scaled FP8 rounding (tools/convert/quantization/fp8_row.py, Apache-2.0): per row the BF16 scale
     RNE(amax / 448) (the smallest subnormal when that underflows), each value times the scale's FP32 reciprocal, clamped
     to +-448 and rounded to the nearest E4M3FN code, ties to even; an all-zero row is zero codes and a zero scale.
     x float32 [rows, cols] -> (codes uint8 [rows, cols], scales as BF16 words uint16 [rows])."""
-    amax = np.max(np.abs(x), axis=1)
-    zero = amax == np.float32(0.0)
-    raw = (amax.astype(np.float64) / 448.0).astype(np.float32)
-    bits = raw.view(np.uint32).astype(np.uint64)
-    words = ((bits + np.uint64(0x7FFF) + ((bits >> np.uint64(16)) & np.uint64(1))) >> np.uint64(16)).astype(np.uint16)
-    words[(words == 0) & ~zero] = 1
-    scale = (words.astype(np.uint32) << 16).view(np.float32)
-    recip = np.zeros(scale.shape, dtype=np.float32)
-    recip[~zero] = (1.0 / scale[~zero].astype(np.float64)).astype(np.float32)
-    v = np.clip((x.astype(np.float64) * recip[:, None].astype(np.float64)).astype(np.float32), -448.0, 448.0)
-    mag = np.abs(v)
-    upper = np.minimum(np.searchsorted(_E4M3_POS, mag, side="left").astype(np.int16), 0x7E)
-    lower = np.maximum(upper - 1, 0)
-    dl = mag - _E4M3_POS[lower]
-    du = _E4M3_POS[upper] - mag
-    up = (du < dl) | ((du == dl) & ((upper & 1) == 0))
-    codes = np.where(up, upper, lower).astype(np.uint8)
-    codes |= np.where(np.signbit(v), 0x80, 0).astype(np.uint8)
-    codes[zero] = 0
-    words[zero] = 0
+    rows, cols = x.shape
+    codes = np.empty((rows, cols), dtype=np.uint8)
+    words = np.empty((rows,), dtype=np.uint16)
+    if rows == 0 or cols == 0:
+        words.fill(0)
+        return codes, words
+    chunk_rows = max(1, min(rows, _FP8_ROW_CHUNK // cols))
+    e4m3_step = min(_E4M3_CHUNK, chunk_rows * cols)
+    mag_buf = np.empty(e4m3_step, dtype=np.uint32)
+    tmp_buf = np.empty(e4m3_step, dtype=np.uint32)
+    lsb_buf = np.empty(e4m3_step, dtype=np.uint32)
+    sub_buf = np.empty(e4m3_step, dtype=np.bool_)
+    v_buf = np.empty((chunk_rows, cols), dtype=np.float32)
+    is_f32 = x.dtype == np.float32
+    for r0 in range(0, rows, chunk_rows):
+        r1 = min(r0 + chunk_rows, rows)
+        nr = r1 - r0
+        xr = np.ascontiguousarray(x[r0:r1], dtype=np.float32) if is_f32 else x[r0:r1]
+        v = v_buf[:nr]
+        if is_f32:
+            np.abs(xr, out=v)
+            amax = v.max(axis=1)
+        else:
+            amax = np.max(np.abs(xr), axis=1)
+        zero = amax == np.float32(0.0)
+        raw = (amax.astype(np.float64) / 448.0).astype(np.float32)
+        bits = raw.view(np.uint32).astype(np.uint64)
+        w = ((bits + np.uint64(0x7FFF) + ((bits >> np.uint64(16)) & np.uint64(1))) >> np.uint64(16)).astype(np.uint16)
+        w[(w == 0) & ~zero] = 1
+        scale = (w.astype(np.uint32) << np.uint32(16)).view(np.float32)
+        recip = np.zeros(scale.shape, dtype=np.float32)
+        recip[~zero] = (1.0 / scale[~zero].astype(np.float64)).astype(np.float32)
+        if is_f32:
+            np.multiply(xr, recip[:, None], out=v)
+        else:
+            np.copyto(v, (xr.astype(np.float64) * recip[:, None].astype(np.float64)).astype(np.float32))
+        c_slice = codes[r0:r1]
+        _e4m3_f32_into(v.reshape(-1), c_slice.reshape(-1), mag_buf, tmp_buf, lsb_buf, sub_buf, keep_neg_zero=True)
+        if not np.isfinite(recip).all():
+            nan = np.isnan(v)
+            if nan.any():
+                c_slice[nan] = np.uint8(0x7D) | np.where(np.signbit(v[nan]), np.uint8(0x80), np.uint8(0))
+        if zero.any():
+            c_slice[zero] = 0
+            w[zero] = 0
+        words[r0:r1] = w
     return codes, words
 
 
