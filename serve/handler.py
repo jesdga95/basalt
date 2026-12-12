@@ -68,6 +68,11 @@ OWN_PAGE_ROUTES = {
     "/api/totals-reset": "totals can be reset",
     "/v1/vram": "the VRAM reserve can be changed",
     "/v1/trace": "a trace dump can be written",
+    "/api/model-catalog/download": "a pack can be downloaded",
+    "/api/model-catalog/download/pause": "a download can be paused",
+    "/api/model-catalog/download/resume": "a paused download can be resumed",
+    "/api/model-catalog/download/cancel": "a download can be cancelled",
+    "/api/model-catalog/dir": "the model folder can be changed",
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 TURN_POLL_S = 0.5                           # how soon a request waiting for its turn notices its client left
@@ -347,7 +352,7 @@ def make_handler(target: Service | Router):
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            if path in ("", "/api-monitor"):                # one shell serves both views; it is inert without the data, so it needs no key
+            if path in ("", "/api-monitor", "/model-catalog"):                # one shell serves both views; it is inert without the data, so it needs no key
                 body = (ROOT / "serve" / "web" / "index.html").read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -393,6 +398,12 @@ def make_handler(target: Service | Router):
                         self._json(404, {"error": {"message": "model not found"}})
                     else:
                         self._json(200, router.metrics(shown, combined=name is None))
+            elif path == "/api/model-catalog/downloads":
+                if self._authorized():
+                    self._downloads()
+            elif path == "/api/model-catalog":
+                if self._authorized():
+                    self._catalog()
             elif path in ("/api/docs/search", "/api/docs/read", "/api/salty/config"):
                 if self._authorized():
                     self._salty(path)
@@ -581,6 +592,16 @@ def make_handler(target: Service | Router):
                         result = "loaded"
                     self._json(200, {"status": result, **target.v1_status()})
                     return
+                if path == "/api/model-catalog/download":
+                    return self._catalog_download(req)
+                if path == "/api/model-catalog/dir":
+                    return self._catalog_dir(req)
+                if path == "/api/model-catalog/download/cancel":
+                    return self._catalog_cancel(req)
+                if path == "/api/model-catalog/download/pause":
+                    return self._catalog_pause(req)
+                if path == "/api/model-catalog/download/resume":
+                    return self._catalog_resume(req)
                 if path == "/api/pricing":
                     shown = router.shown()
                     updates: dict[str, float | None] = {}
