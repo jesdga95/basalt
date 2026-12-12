@@ -73,6 +73,7 @@ bool SuffixDrafter::sync_and_append(const int32_t* tokens, size_t n, int32_t pic
     // Keep an ordinary extension cheap. Below capacity, equal histories retain the same positions regardless of table size.
     if ((!extend || hist_.empty()) && prepared != nullptr && n < max_cap_ / 2 &&
         min_match_ == prepared->min_match_ && max_match_ == prepared->max_match_ && max_cap_ == prepared->max_cap_ &&
+        fill_cap_ == prepared->fill_cap_ &&
         !prepared->hist_.empty() && prepared->hist_.size() - 1 == n && prepared->hist_.back() == pick &&
         (n == 0 || std::memcmp(prepared->hist_.data(), tokens, n * sizeof(int32_t)) == 0)) {
         *this = *prepared;
