@@ -629,7 +629,7 @@ def main() -> int:
     httpd = serve(router, host=a.host, port=a.port)
     here = url_host(a.host)
     # the one place the addresses and the APIs are printed: the server listens before the models are checked
-    print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  stats http://{here}:{a.port}/"
+    print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  /v1beta  gemini  stats http://{here}:{a.port}/"
                  + (" api-key=on" if shared.api_key else "")), flush=True)
     if a.host not in LOOPBACK_NAMES:
         # reachable from other devices: print the addresses

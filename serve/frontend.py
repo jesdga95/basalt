@@ -1,14 +1,16 @@
 """Text-only layer between API clients and the engine (no model, no GPU).
 
-  * Normalizes OpenAI and Anthropic requests into the chat template's message form.
+  * Normalizes OpenAI, Anthropic and Gemini requests into the chat template's message form.
   * Renders the model's Jinja chat template as Hugging Face does.
   * Parses streamed output into reasoning, content and `<tool_call><function=NAME><parameter=P>...` tool calls,
     never emitting a partial tag.
 """
 from __future__ import annotations
 
+import base64
 import functools
 import json
+import mimetypes
 import re
 import threading
 import uuid
@@ -22,6 +24,7 @@ from jinja2.ext import Extension
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from serve.api.documents import expand_documents, has_document
+from serve.api.gemini_schema import is_gemini_schema, json_schema
 
 
 # ------------------------------------------------------------------------------------------------ template
@@ -167,9 +170,12 @@ def _has_image(content) -> bool:
 
 
 def _image_source(part: dict) -> str:
-    """An image part's source as a data: URL, http(s) URL or local path (OpenAI, Responses and Anthropic shapes)."""
+    """An image part's source as a data: URL, http(s) URL or local path (OpenAI, Responses, Anthropic and Gemini shapes)."""
     if part.get("type") == "image":
-        src = part.get("source") if isinstance(part.get("source"), dict) else {}
+        src = part.get("source")
+        if isinstance(src, str):
+            return src
+        src = src if isinstance(src, dict) else {}
         if src.get("type") == "base64":
             return f"data:{src.get('media_type', 'image/png')};base64,{src.get('data', '')}"
         return src.get("url") or src.get("path") or ""
@@ -835,6 +841,212 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         kwargs["enable_thinking"] = False
     _order_chat_tool_results(messages)
     return _late_system_to_user(messages), tools, kwargs
+
+
+GEMINI_HOSTED_TOOLS = ("googleSearch", "googleSearchRetrieval", "enterpriseWebSearch", "urlContext", "codeExecution",
+                        "retrieval", "computerUse", "googleMaps", "fileSearch", "mcpServers", "parallelAiSearch",
+                        "exaAiSearch")                   # the tools Google's servers run themselves
+
+
+def _gfield(obj: dict, camel: str, snake: str | None = None):
+    """A Gemini object's value under its camelCase or snake_case name (the SDK sends both)."""
+    for key in (camel, snake or camel):
+        if obj.get(key) is not None:
+            return obj[key]
+    return None
+
+
+def _gemini_parts(value, name: str) -> list:
+    if not isinstance(value, list) or not all(isinstance(p, dict) for p in value):
+        raise ValueError(f"{name} must be a list of part objects")
+    return value
+
+
+def _mime_of(uri: str) -> str:
+    """A file's mime type from its name, when the part names none."""
+    return mimetypes.guess_type(uri.split("?")[0])[0] or "application/octet-stream"
+
+
+def _gemini_media(mime: str, source: str, part: dict, label: str) -> dict:
+    """An inlineData or fileData part as the engine's image or video item, or a document part, by its mime type."""
+    if mime.startswith("image/"):
+        return {"type": "image", "source": source}
+    if mime.startswith("video/"):
+        item = {"type": "video", "source": source}
+        meta = _gfield(part, "videoMetadata", "video_metadata")
+        fps = meta.get("fps") if isinstance(meta, dict) else None
+        if fps is not None:
+            if isinstance(fps, bool) or not isinstance(fps, (int, float)) or not 0 < fps <= 60:
+                raise ValueError(f"{label}.videoMetadata.fps: a number above 0, at most 60")
+            item["fps"] = fps
+        return item
+    if mime.startswith("audio/"):
+        raise ValueError(f"{label}: this model reads images, video and documents, not {mime}")
+    spec = {"filename": label, "file_data" if source.startswith("data:") else "file_url": source}
+    return {"type": "file", "file": spec}
+
+
+def gemini_to_messages(req: dict, files=None) -> tuple[list[dict], list[dict] | None, dict]:
+    """Google Gemini generateContent -> (template messages, template tools, template kwargs).
+
+    Gemini names the assistant role "model" and pairs a functionResponse with the functionCall that produced it by id,
+    or by function name when the call carries none. A functionResponse's value is the function's raw result, serialised
+    to text for the tool message. An inlineData or fileData part is an image, a video (the engine samples its frames) or
+    a document by its mime type; a fileData naming an uploaded file is read from `files`, the server's upload store."""
+    messages = []
+    system = req.get("systemInstruction", req.get("system_instruction"))
+    if isinstance(system, str):
+        system = {"parts": [{"text": system}]}
+    if system is not None:
+        if not isinstance(system, dict):
+            raise ValueError("systemInstruction must be a Content object")
+        text = "".join(p.get("text") or "" for p in _gemini_parts(system.get("parts") or [], "systemInstruction.parts"))
+        if text:
+            messages.append({"role": "system", "content": text})
+    for i, m in enumerate(_object_list(req.get("contents"), "contents")):
+        role = m.get("role", "user")
+        role = {"model": "assistant", "function": "tool"}.get(role, role)
+        if role not in ("user", "assistant", "tool", "system"):
+            raise ValueError(f"contents[{i}].role: user or model, not {m.get('role')!r}")
+        content, calls, results = [], [], []
+        parts = m.get("parts") or []
+        if isinstance(parts, str):
+            parts = [{"text": parts}]
+        for j, part in enumerate(_gemini_parts(parts, f"contents[{i}].parts")):
+            label = f"contents[{i}].parts[{j}]"
+            if part.get("thoughtSignature") is not None and len(part) == 1:
+                continue                                   # the model's signed thinking goes back as it came
+            if "text" in part or "thought" in part:
+                text = part.get("text")
+                if text is not None and not isinstance(text, str):
+                    raise ValueError(f"{label}: text must be a string")
+                if text and not part.get("thought"):       # a thought's text is not prompt text
+                    content.append({"type": "text", "text": text})
+            elif _gfield(part, "inlineData", "inline_data") is not None:
+                data = _gfield(part, "inlineData", "inline_data")
+                mime, payload = _gfield(data, "mimeType", "mime_type"), data.get("data")
+                if not isinstance(mime, str) or not isinstance(payload, str):
+                    raise ValueError(f"{label}.inlineData needs a mimeType and base64 data")
+                content.append(_gemini_media(mime.lower(), f"data:{mime};base64,{payload}", part, label))
+            elif _gfield(part, "fileData", "file_data") is not None:
+                fd = _gfield(part, "fileData", "file_data")
+                uri, mime = _gfield(fd, "fileUri", "file_uri"), _gfield(fd, "mimeType", "mime_type")
+                name = _gfield(fd, "displayName", "display_name") or (uri or "").rstrip("/").rsplit("/", 1)[-1]
+                if not isinstance(uri, str) or not uri:
+                    raise ValueError(f"{label}.fileData needs a fileUri")
+                fid, row = files.get(uri) if files is not None else (None, None)
+                if row is not None:                        # an uploaded file: its bytes as a data URL
+                    source = f"data:{mime or row['mimeType']};base64," + base64.b64encode(files.bytes(fid)).decode()
+                    mime = mime or row["mimeType"]
+                elif "/files/" in uri:                     # a file this server no longer holds (expired, or a restart)
+                    raise ValueError(f"{label}.fileData: {uri} is not an uploaded file of this server: uploads are "
+                                     "kept in memory and expire; send the bytes as inlineData, or a URL or a path")
+                else:
+                    source = uri                             # an http(s) URL, a data: URL or a path
+                content.append(_gemini_media((mime or _mime_of(uri)).lower(), source, part, label))
+            elif _gfield(part, "functionCall", "function_call") is not None:
+                fc = _gfield(part, "functionCall", "function_call")
+                name, args = fc.get("name"), fc.get("args")
+                if not isinstance(name, str) or not name:
+                    raise ValueError(f"{label}.functionCall must have a string name")
+                if args is not None and not isinstance(args, dict):
+                    raise ValueError(f"{label}.functionCall.args must be an object")
+                calls.append({"function": {"name": name, "arguments": args or {}}, "_call_id": fc.get("id") or name})
+            elif _gfield(part, "functionResponse", "function_response") is not None:
+                fr = _gfield(part, "functionResponse", "function_response")
+                name, rid = fr.get("name"), fr.get("id")
+                if not name and not rid:
+                    raise ValueError(f"{label}.functionResponse needs a name")
+                if name is not None and not isinstance(name, str):
+                    raise ValueError(f"{label}.functionResponse.name must be a string")
+                response, pieces = fr.get("response"), fr.get("parts")
+                text = response if isinstance(response, str) else json.dumps(response, ensure_ascii=False) \
+                    if response is not None else ""
+                if pieces:
+                    if not isinstance(pieces, list):
+                        raise ValueError(f"{label}.functionResponse.parts must be a list")
+                    joined = "".join((p if isinstance(p, str) else p.get("text") or "")
+                                     for p in pieces if isinstance(p, (str, dict)))
+                    text = f"{text}\n{joined}" if text else joined
+                if not text:
+                    raise ValueError(f"{label}.functionResponse needs a response")
+                results.append({"role": "tool", "_call_id": rid or name, "content": text})
+            elif _gfield(part, "executableCode", "executable_code") is not None:
+                code = _gfield(part, "executableCode", "executable_code")
+                content.append({"type": "text", "text": f"Executed code:\n```{str(code.get('language') or '').lower()}\n"
+                                                        f"{code.get('code') or ''}\n```"})
+            elif _gfield(part, "codeExecutionResult", "code_execution_result") is not None:
+                res = _gfield(part, "codeExecutionResult", "code_execution_result")
+                content.append({"type": "text", "text": f"Code execution output ({res.get('outcome') or 'OUTCOME_OK'}):\n"
+                                                        f"{res.get('output') or ''}"})
+            else:
+                raise ValueError(f"{label} is not a Gemini part: text, inlineData, fileData, functionCall or functionResponse")
+        if role == "tool" and content and not results:       # a legacy "function" turn holding plain text
+            results = [{"role": "tool", "_call_id": None, "content": _parts_of(content)}]
+            content = []
+        if content or (calls and role != "tool"):
+            out = {"role": role, "content": _parts_of(content)}
+            if calls:
+                out["tool_calls"] = [_checked_tool_call(c, "functionCall part") for c in calls]
+            messages.append(out)
+        messages.extend(results)
+    tools = gemini_tools(req.get("tools"))
+    tools = stable_tool_order(tools, lambda t: t["name"]) if tools else None
+    _order_chat_tool_results(messages)
+    return _late_system_to_user(messages), tools, gemini_thinking(req)
+
+
+def gemini_tools(value) -> list[dict]:
+    """A Gemini request's function declarations as the engine's tools. Google's hosted tools (search, code execution,
+    retrieval, ...) are not the model's to call and are left out."""
+    tools = []
+    for i, t in enumerate(_object_list(value, "tools")):
+        decls = _gfield(t, "functionDeclarations", "function_declarations")
+        if decls is None:
+            if not any(t.get(k) is not None for k in GEMINI_HOSTED_TOOLS):
+                raise ValueError(f"tools[{i}]: this server runs functionDeclarations only; its other tools are Google's")
+            continue
+        for j, decl in enumerate(_gemini_parts(decls, f"tools[{i}].functionDeclarations")):
+            if not isinstance(decl.get("name"), str) or not decl["name"]:
+                raise ValueError(f"tools[{i}].functionDeclarations[{j}] must have a string name")
+            where = f"tools[{i}].functionDeclarations[{j}]"
+            schema = _gfield(decl, "parametersJsonSchema", "parameters_json_schema")
+            if schema is None:
+                schema = decl.get("parameters")
+            if schema is not None and not isinstance(schema, dict):
+                raise ValueError(f"{where}.parameters must be a schema object")
+            if isinstance(schema, dict) and is_gemini_schema(schema):
+                schema = json_schema(schema, where + ".parameters")
+            tools.append({"name": decl["name"], "description": decl.get("description") or "", "parameters": schema or {}})
+    return tools
+
+
+def gemini_thinking(req: dict) -> dict:
+    """generationConfig.thinkingConfig as template kwargs, and the request's reasoning budget: a thinkingBudget of 0
+    turns thinking off, one above it caps it, a thinkingLevel (LOW, MEDIUM, HIGH) names the effort, -1 is the dynamic
+    default."""
+    gc = req.get("generationConfig", req.get("generation_config"))
+    tc = _gfield(gc, "thinkingConfig", "thinking_config") if isinstance(gc, dict) else None
+    if tc is None:
+        return {}
+    if not isinstance(tc, dict):
+        raise ValueError("generationConfig.thinkingConfig must be an object")
+    where = "generationConfig.thinkingConfig"
+    budget, level = _gfield(tc, "thinkingBudget", "thinking_budget"), _gfield(tc, "thinkingLevel", "thinking_level")
+    if isinstance(budget, float) and budget.is_integer():
+        budget = int(budget)
+    if budget is not None and (isinstance(budget, bool) or not isinstance(budget, int) or budget < -1):
+        raise ValueError(f"{where}.thinkingBudget: a whole number (-1 = dynamic, 0 = off), not {budget!r}")
+    if level is not None and (not isinstance(level, str) or level.lower() not in ("low", "medium", "high")):
+        raise ValueError(f"{where}.thinkingLevel: LOW, MEDIUM or HIGH, not {level!r}")
+    if budget is not None and level is not None:
+        raise ValueError(f"{where}: thinkingBudget and thinkingLevel are set one at a time")
+    if budget == 0:
+        return {"enable_thinking": False}
+    if budget is not None and budget > 0:
+        req["reasoning_budget_tokens"] = budget
+        return budget_effort(budget)
+    return effort_kwargs(level.lower()) if level is not None else {}
 
 
 # ------------------------------------------------------------------------------------------------ output parser
