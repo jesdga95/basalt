@@ -370,3 +370,28 @@ refuses decodes on the CPU, with the same pixels. Qwen3.8-27B's frames always de
 reply is running; beside a running reply the video decodes on the CPU, and the reply keeps going
 until the frames are encoded. Another question about the same video, in the same chat or a new one, starts from the video
 already read.
+
+## Updating from a release
+
+A release is a folder of files: `bin/`, `serve/`, `data/`, `docs/`, the README and the licenses. A server started from an
+installed release (not from a git checkout) can replace those files with a newer release's, from the page or its routes: the
+top bar shows **Update to vX.Y.Z** when GitHub's newest release is newer than what `bin/basalt --version` says. The check
+runs a little more than once per six hours (a failed one is retried in five minutes) against
+`https://api.github.com/repos/jesdga95/basalt/releases/latest`; a token in `BASALT_GITHUB_TOKEN` (or `GITHUB_TOKEN`) raises
+the hourly limit GitHub gives an unauthenticated client.
+
+The click downloads this machine's archive (`basalt-<tag>-<platform>.tar.gz`, `.zip` on Windows) into `<install>/.upgrade/`
+as a `.part` file and shows its progress; a second click cancels, and the bytes already here stay, so the next attempt resumes
+with a `Range` request. The release is unpacked beside the tree and its `bin/basalt` must say the tag before anything is
+touched. The old entries then move into `.upgrade/backup-<old>-<stamp>/` and the release's take their place; a swap that
+fails part way puts them back, and the two newest backups stay for a manual rollback. The swap leaves the running engines
+alone (a replaced file keeps its inode); the reload then ends them from the server's loop, which checks once a second, and
+re-runs the same command with the same interpreter and arguments. A reply streaming when that tick comes is cut short; the
+page reloads once `/health` answers and the new build serves.
+
+A tree with a `.git` directory is a source tree: git owns its files, so the page shows no update and the download route
+answers 409 (`update it with git`); a platform with no release asset is refused the same way, with its reason. The routes
+are `GET /api/upgrade` (the snapshot the page polls), `POST /api/upgrade/download` and `POST /api/upgrade/cancel`; they need
+the API key when one is set and are refused from another page's origin, like the rest of the control routes. An upgrade does
+not touch the model files or a config file, and only this install's own files move: a running request finishes or is cut off
+by the reload, never by the swap.

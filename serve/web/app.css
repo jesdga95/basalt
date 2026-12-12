@@ -765,6 +765,12 @@ a.tot { color: inherit; text-decoration: none; }
 .mon-tb { display: flex; align-items: baseline; gap: 12px; }
 
 /* ---- the chat drawer (chat.js): a right sidebar under the top bar, over the page ---- */
+/* the top bar's upgrade control (upgrade.js): a pill the bar draws only while a release is newer, and the same pill, dim, while
+   the download or the install runs */
+.top .up { display: inline-flex; align-items: center; height: 30px; padding: 0 12px; border: 1px solid var(--accent-line); border-radius: 999px; font: 500 12.5px/1 var(--font-sans); color: var(--accent); white-space: nowrap; flex: none; }
+.top .up:hover { filter: brightness(1.12); }
+.top .up.busy { border-color: var(--line); color: var(--fg-2); cursor: default; }
+.top .up.bad { border-color: rgba(217, 58, 91, .55); color: var(--err); }
 .top .nav .chatnav { font: 500 14px/1 var(--font-sans); color: var(--fg-3); padding: 8px 0; }
 .top .nav .chatnav:hover, .top .nav .chatnav[aria-expanded="true"] { color: var(--fg); }
 #chat { position: fixed; z-index: 15; top: 60px; right: 0; bottom: var(--foot); width: 420px; max-width: calc(100 * var(--vw)); display: flex; flex-direction: column; background: var(--bg); border-left: 1px solid var(--line); box-shadow: -18px 0 36px -14px rgba(0, 0, 0, .85); }

@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 from serve.api.logs import stream_logs
 from serve.api.responses import error_body as responses_error_body
-from serve import ROOT
+from serve import ROOT, upgrade
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
                                  ModelUnavailable, QueueFull, QueueTimeout, ServerStarting)
@@ -68,6 +68,8 @@ OWN_PAGE_ROUTES = {
     "/api/totals-reset": "totals can be reset",
     "/v1/vram": "the VRAM reserve can be changed",
     "/v1/trace": "a trace dump can be written",
+    "/api/upgrade/download": "the server can be updated from a release",
+    "/api/upgrade/cancel": "a release download can be cancelled",
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 TURN_POLL_S = 0.5                           # how soon a request waiting for its turn notices its client left
@@ -364,6 +366,8 @@ def make_handler(target: Service | Router):
                 if rid is not None and data is None:
                     return self._json(404, {"error": {"message": "request not found"}})
                 return self._json(200, data)
+            if path == "/api/upgrade":
+                return self._upgrade()
             if path == "/metrics":
                 if self._authorized():
                     qs = parse_qs(urlsplit(self.path).query)
@@ -495,8 +499,20 @@ def make_handler(target: Service | Router):
             own_what = OWN_PAGE_ROUTES.get(path)
             if own_what is not None and not self._own_page(own_what):
                 return
-            if path in ("/unload", "/load", "/api/monitor/clear") and not self._control_body():
+            if path in ("/unload", "/load", "/api/monitor/clear", "/api/upgrade/download",
+                        "/api/upgrade/cancel") and not self._control_body():
                 return
+            if path in ("/api/upgrade/download", "/api/upgrade/cancel"):
+                manager = getattr(shared, "upgrade", None)
+                if manager is None:
+                    return self._json(409, {"error": {"message": "upgrades are unavailable"}})
+                if path == "/api/upgrade/cancel":
+                    cancelled = manager.cancel()
+                    return self._json(200 if cancelled else 409, {"cancelled": cancelled, **manager.snapshot()})
+                try:
+                    return self._json(200, manager.start())
+                except upgrade.UpgradeError as e:
+                    return self._json(e.status, {"error": {"message": str(e)}})
             if path == "/api/monitor/clear":
                 return self._json(200, clear_monitor(router.services))
             if path == "/unload":                            # unload between requests

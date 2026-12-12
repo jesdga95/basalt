@@ -60,7 +60,7 @@ for (const r of roleKeys) assert.ok(monitorSrc.includes(`roles.${r}`), `monitor.
 
 // Every key the code and pages reference must exist in the dictionary.
 const referenced = new Set();
-for (const f of ["console-kit.js", "console-panes.js", "app.js", "monitor.js", "shell.js", "topbar.js", "share.js", "bench.js"]) {
+for (const f of ["console-kit.js", "console-panes.js", "app.js", "monitor.js", "shell.js", "topbar.js", "share.js", "bench.js", "upgrade.js"]) {
   const src = fs.readFileSync(path.join(webDir, f), "utf8");
   for (const m of src.matchAll(/'([a-z][\w]*(?:\.[\w]+)+)'/g)) referenced.add(m[1]);
 }
@@ -317,8 +317,9 @@ for (const f of ["index.html"]) {
   assert.equal(sess["basalt.key"], "secret-2");
 }
 
-// No module reloads the page to change language, and every module that draws strings subscribes.
-for (const f of fs.readdirSync(webDir).filter(f => f.endsWith(".js") && f !== "marked.js")) {
+// No module reloads the page to change language, and every module that draws strings subscribes. upgrade.js is the one module
+// that reloads at all: it does so after the server has swapped its files and restarted itself, never for a language switch.
+for (const f of fs.readdirSync(webDir).filter(f => f.endsWith(".js") && f !== "marked.js" && f !== "upgrade.js")) {
   const src = fs.readFileSync(path.join(webDir, f), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
   assert.ok(!/location\.reload/.test(src), `${f} reloads the page`);
 }
