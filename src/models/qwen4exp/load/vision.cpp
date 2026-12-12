@@ -1,6 +1,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/vision_geometry.hpp"
 #include "context.hpp"
+#include "basalt/core/diag.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -55,7 +56,14 @@ int vision(Context& context) {
             pio.keepalive_window_s = 60.0;
             if (pio.mode != basalt::kernels::PleIo::Direct) pio.keepalive_ms = 0;
         }
-        if (!ple_table.open(o.model, err, pio)) {
+        std::string ple_path = o.model;
+        if (const std::string& pf = basalt::core::diagnostics().exp_ple_file; !pf.empty()) {
+            // --exp ple_file: the table from the BF16 safetensors file of the checkpoint's own shards, not the pack
+            const std::string why = basalt::kernels::register_safetensors_ple(pf);
+            if (!why.empty()) return fatal_start_error(why);
+            ple_path = pf;
+        }
+        if (!ple_table.open(ple_path, err, pio)) {
             return fatal_start_error(err);
         }
         // a token's sixteen rows are one hidden-wide vector: the table's row width is the model's (n_embd / 16)

@@ -119,6 +119,7 @@ other slots' work and must not be summed across slots.
 - `concur9_logit_hash=1`: print a hash of each accepted row's head logits on stderr.
 - `spec_log=1`: with `--draft-log`, also write each row's target distribution.
 - `host_ev=1`: print GPU time per window's verify, commit and draft, and the idle gap.
+- `ple_file=PATH` (Qwen4-35B-A3B): read the n-gram table from a safetensors file holding the checkpoint's own BF16 shards (`...ngram_embedding.shard_K.weight`, [rows, width], contiguous in shard order) instead of the pack's embedded table; a pack built without a table (`convert.py --ple-q none`) then needs this flag to load. One file per machine serves every pack of the model.
 
 ## `basalt-plan`
 

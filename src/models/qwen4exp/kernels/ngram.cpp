@@ -1,6 +1,10 @@
 // src/models/qwen4exp/kernels/ngram.cpp - the PLE n-gram hash and the IQ4_NL table read.
 //
 // See include/basalt/models/qwen4exp/kernels/ngram.hpp for the semantics, the rival readings, and the note on MADV_RANDOM.
+#include <cstdio>
+#include <map>
+#include <memory>
+#include <regex>
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/artifact/dequant.hpp"
@@ -244,6 +248,68 @@ struct PleTable::Impl {
 
 PleTable::PleTable() : impl_(new Impl) {}
 PleTable::~PleTable() { close(); delete impl_; }
+
+std::string register_safetensors_ple(const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) return path + ": cannot open";
+    uint64_t n = 0;
+    std::string head;
+    const bool ok = std::fread(&n, 8, 1, f) == 1 && n > 2 && n < (64u << 20);
+    if (ok) {
+        head.resize(n);
+        if (std::fread(head.data(), 1, n, f) != n) head.clear();
+    }
+    std::fseek(f, 0, SEEK_END);
+    const uint64_t size = (uint64_t) std::ftell(f);
+    std::fclose(f);
+    if (head.empty()) return path + ": not a safetensors file";
+    // entries: "NAME":{"dtype":"BF16","shape":[R,W],"data_offsets":[B,E]}
+    struct Shard { uint64_t rows, width, begin, end; };
+    std::map<int, Shard> shards;
+    const std::regex re(R"re("[^"]*ngram_embedding\.shard_(\d+)\.weight"\s*:\s*\{([^}]*)\})re");
+    const std::regex dt(R"re("dtype"\s*:\s*"([A-Z0-9]+)")re");
+    const std::regex sh(R"re("shape"\s*:\s*\[\s*(\d+)\s*,\s*(\d+)\s*\])re");
+    const std::regex of(R"re("data_offsets"\s*:\s*\[\s*(\d+)\s*,\s*(\d+)\s*\])re");
+    for (std::sregex_iterator it(head.begin(), head.end(), re), end; it != end; ++it) {
+        const std::string body = (*it)[2];
+        std::smatch m1, m2, m3;
+        if (!std::regex_search(body, m1, dt) || !std::regex_search(body, m2, sh) || !std::regex_search(body, m3, of))
+            return path + ": shard " + (*it)[1].str() + " lacks dtype, shape or data_offsets";
+        if (m1[1] != "BF16") return path + ": shard " + (*it)[1].str() + " is " + m1[1].str() + ", not BF16";
+        shards[std::stoi((*it)[1])] = {std::stoull(m2[1]), std::stoull(m2[2]), std::stoull(m3[1]), std::stoull(m3[2])};
+    }
+    if (shards.empty()) return path + ": no ngram_embedding.shard_K.weight tensors";
+    uint64_t at = shards.begin()->second.begin, rows = 0;
+    const uint64_t width = shards.begin()->second.width;
+    int want = 0;
+    for (const auto& [k, s] : shards) {
+        if (k != want++) return path + ": the shards are not numbered 0..N-1";
+        if (s.width != width || s.begin != at || s.end - s.begin != s.rows * s.width * 2)
+            return path + ": shard " + std::to_string(k) + " is not contiguous with the one before or has another width";
+        at = s.end;
+        rows += s.rows;
+    }
+    const uint64_t data_start = 8 + n;
+    if (data_start + at > size) return path + ": the table runs past the end of the file";
+    auto view = std::make_shared<VirtualGguf>();
+    TensorInfo t;
+    t.name = "per_layer_token_embd.weight";
+    t.shape = {width, rows};
+    t.type = 30;   // BF16
+    t.offset = data_start + shards.begin()->second.begin;
+    view->tensors.push_back(t);
+    // the header as a second tensor: the table does not fill the file alone, so open() checks it fits from its offset
+    TensorInfo h;
+    h.name = "safetensors.header";
+    h.shape = {data_start};
+    h.type = 24;   // I8
+    h.offset = 0;
+    view->tensors.push_back(h);
+    gguf_register_virtual(path, std::move(view));
+    basalt::log::info("ple", "n-gram table from %s: %llu rows x %llu BF16 (%zu shards)", path.c_str(),
+                      (unsigned long long) rows, (unsigned long long) width, shards.size());
+    return {};
+}
 
 bool PleTable::open(const std::string& gguf_path, std::string& err) {
     return open(gguf_path, err, PleIoOptions{});
