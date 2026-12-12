@@ -668,6 +668,13 @@ def build_parser() -> argparse.ArgumentParser:
                     help="the mock engine's answer (default: a short greeting); given more than once, requests get "
                          "them in turn and the last one repeats")
     ap.add_argument("--port", type=int, default=8080, help="the TCP port to listen on (default 8080)")
+    ap.add_argument("--web-host", default="127.0.0.1",
+                    help="the address the web page listens on when --web-port differs from --port: the page stays on "
+                         "this PC while --host/--port serves the API")
+    ap.add_argument("--web-port", type=int, default=None,
+                    help="when this differs from --port, the page and the API listen on two ports: the page on "
+                         "--web-host/--web-port, the client APIs (/v1, Anthropic, Kobold) on --host/--port. Omitted "
+                         "or equal to --port: one socket as today")
     ap.add_argument("--gpu", help="the GPUs to use, as nvidia-smi numbers them: a number (0), a list whose first is the main "
                                   "card (0,1), or all (default: GPU 0 alone)")
     ap.add_argument("--gpu-mode", help="what the GPUs do together, required with two or more: peer (the main card runs every "

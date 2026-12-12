@@ -74,6 +74,8 @@ Command line `--name`; the Where column says which config block takes it.
 | `cors-origin` | server | string, repeatable | none | Let web pages from this origin call `/v1/*`. |
 | `fit-max-tokens` | entry | switch | off | Clamp `max_tokens` to the remaining context instead of a 400. |
 | `open` | server | switch | off | Open the web page when ready. |
+| `web-host` | server | address | `127.0.0.1` | The address the page listens on when `web-port` differs from `port`. |
+| `web-port` | server | integer | `port`'s value | When this differs from `port`, the page and the API listen on two ports: the page on `web-host`/`web-port`, the client APIs (`/v1/*`, Anthropic, Kobold) on `host`/`port`. The page is given the API origin, and both listeners require `api-key`. Omitted or equal to `port`: one socket as today. |
 | `lazy` | server | switch | off | Start unloaded; load on the first request. Drops a sidecar encoder. |
 | `idle-unload` | entry | seconds | off | Unload after this long idle. Frees VRAM for other programs. |
 | `idle-sleep` | entry | seconds | off | Sleep after this long idle: VRAM freed, RAM kept, wake in seconds. Linux only. [running](../running.md#sleep---idle-sleep) |

@@ -48,7 +48,7 @@ from serve.engine.vision import (EngineVision, Vision, check_gpu, child_env, eng
 from serve.models import dialect_for  # noqa: E402
 from serve.handler import Server, serve  # noqa: E402
 from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_from_file, api_key_of,  # noqa: E402
-                            exposed_without_key, lan_addresses, origins_of)
+                            exposed_without_key, lan_addresses, origins_of, url_host)
 from serve.router import Router  # noqa: E402
 from serve.startup import Registry, Shared  # noqa: E402
 from serve.service import Service, meminfo_mib  # noqa: E402
@@ -93,14 +93,6 @@ def grammar_entry(on: bool, cli: list[str], used: list[str]) -> tuple[bool, str]
     names = ("--grammar", "--no-grammar")
     origin = "cli" if any(w in names for w in cli) else "config" if any(w in names for w in used) else ""
     return (on, origin) if origin else None
-
-
-def url_host(host: str) -> str:
-    """Format a bind host for an http:// URL: map wildcard addresses to loopback and bracket IPv6 literals."""
-    here = "127.0.0.1" if host in ("0.0.0.0", "", "::") else host
-    if ":" in here and not (here.startswith("[") and here.endswith("]")):
-        return f"[{here}]"
-    return here
 
 
 def open_when_ready(svc, url, now=False, opener=None):
@@ -610,6 +602,15 @@ def main() -> int:
         Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
     except OSError:
         fail(f"port {a.port} is in use (--port N)")
+    split = a.web_port is not None and a.web_port != a.port
+    if split:
+        try:                                             # fail fast if the web port is taken
+            Server((a.web_host, a.web_port), BaseHTTPRequestHandler).server_close()
+        except OSError:
+            fail(f"port {a.web_port} is in use (--web-port N)")
+        page_origin = f"http://{url_host(a.web_host)}:{a.web_port}"
+        if "*" not in shared.cors_origins and page_origin not in shared.cors_origins:
+            shared.cors_origins.append(page_origin)      # the page calls /v1 on the API port from another port
     if shared.allowed_hosts:
         print(tagged("warning", "Host check off, any name is accepted (--allowed-host *)") if "*" in shared.allowed_hosts
               else tagged("hosts", ",".join(shared.allowed_hosts)), flush=True)
@@ -626,11 +627,15 @@ def main() -> int:
                           int(flag_value(cli_engine, "--max-context") or flag_value(file_engine, "--max-context") or 0))
                          for m, _, file_engine, cli_engine in settings])
     router = Router([], shared=shared, registry=registry)
-    httpd = serve(router, host=a.host, port=a.port)
+    httpd = serve(router, host=a.host, port=a.port,
+                  web_host=a.web_host if split else None, web_port=a.web_port if split else None)
     here = url_host(a.host)
     # the one place the addresses and the APIs are printed: the server listens before the models are checked
     print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  stats http://{here}:{a.port}/"
                  + (" api-key=on" if shared.api_key else "")), flush=True)
+    if split:
+        print(tagged("web", f"http://{url_host(a.web_host)}:{a.web_port}/  page only"
+                            f" (api at http://{here}:{a.port}/v1)"), flush=True)
     if a.host not in LOOPBACK_NAMES:
         # reachable from other devices: print the addresses
         ips = lan_addresses()
@@ -760,7 +765,8 @@ def main() -> int:
             else:
                 first.start_load()                      # the page and the API are up; requests wait for the load
         if a.open:
-            open_when_ready(router.front, f"http://{here}:{a.port}/", now=bool(a.mock_engine or a.lazy))
+            page = f"http://{url_host(a.web_host)}:{a.web_port}/" if split else f"http://{here}:{a.port}/"
+            open_when_ready(router.front, page, now=bool(a.mock_engine or a.lazy))
 
     def refuse(index: int, why: str) -> None:
         name = registry.slots[index].name

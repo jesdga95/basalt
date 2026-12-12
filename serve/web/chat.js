@@ -534,7 +534,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     const t0 = performance.now(), acc = [];
     let first = 0, chunks = 0, usage = null, timings = null, end = 0, finish = null;
     try {
-      const r = await fetch("v1/chat/completions", { method: "POST", signal,
+      const r = await fetch((typeof window !== "undefined" && window.BT_API_ORIGIN || "") + "v1/chat/completions", { method: "POST", signal,
         headers: { "Content-Type": "application/json", ...auth() }, body: JSON.stringify(body) });
       if (!r.ok || !r.body) {
         const msg = await r.json().then(j => (j.error || {}).message, () => null);

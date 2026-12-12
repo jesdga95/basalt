@@ -101,6 +101,14 @@ def is_ip(name: str) -> bool:
         return False
 
 
+def url_host(host: str) -> str:
+    """Format a bind host for an http:// URL: map wildcard addresses to loopback and bracket IPv6 literals."""
+    here = "127.0.0.1" if host in ("0.0.0.0", "", "::") else host
+    if ":" in here and not (here.startswith("[") and here.endswith("]")):
+        return f"[{here}]"
+    return here
+
+
 def _name_in(name: str, names) -> bool:
     """`name` is one of `names`, or below an entry that starts with a dot (".example.com")."""
     return name in names or any(n.startswith(".") and (name.endswith(n) or name == n[1:]) for n in names)
