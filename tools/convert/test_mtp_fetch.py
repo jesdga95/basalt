@@ -1,5 +1,5 @@
 """Tests for mtp_fetch.py against a fake checkpoint behind a mocked urlopen: range checks, sha256 verification and refetch,
-inventory revisions.
+inventory revisions, --repo and --revision, the draft layer's geometry.
 
     python -m unittest discover -s tools/convert -p test_mtp_fetch.py"""
 from __future__ import annotations
@@ -13,6 +13,7 @@ import struct
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -23,10 +24,11 @@ import mtp_fetch as M  # noqa: E402
 
 
 def shard(tensors):
-    """A safetensors file: [u64 header length][JSON header][data]."""
+    """A safetensors file: [u64 header length][JSON header][data]. A tensor is (name, bytes) or (name, bytes, shape)."""
     header, data = {}, b""
-    for name, blob in tensors:
-        header[name] = {"dtype": "BF16", "shape": [len(blob) // 2], "data_offsets": [len(data), len(data) + len(blob)]}
+    for name, blob, *shape in tensors:
+        header[name] = {"dtype": "BF16", "shape": shape[0] if shape else [len(blob) // 2],
+                        "data_offsets": [len(data), len(data) + len(blob)]}
         data += blob
     h = json.dumps(header).encode()
     return struct.pack("<Q", len(h)) + h + data
@@ -86,7 +88,8 @@ class FetchCase(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.out = Path(self.tmp.name)
         self.patches = [mock.patch.object(M, "SHA256", HASHES), mock.patch.object(M.time, "sleep", lambda s: None),
-                        mock.patch.object(M, "REPO", M.PINNED)]
+                        mock.patch.object(M, "REPO", M.PINNED), mock.patch.object(M, "REVISION", M.PINNED_REVISION),
+                        mock.patch.object(M, "ASKED", False)]
         for p in self.patches:
             p.start()
 
@@ -183,6 +186,96 @@ class Ranges(FetchCase):
             M.fetch(str(self.out), "mtp.a")
         manifest2 = json.loads((self.out / "mtp-manifest.json").read_text(encoding="utf-8"))
         self.assertEqual({r["name"]: r["sha256"] for r in manifest2}, HASHES)
+
+
+class Gone:
+    """urlopen for a repository or revision that does not exist."""
+
+    def __call__(self, req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+
+
+class Recording(Mirror):
+    def __init__(self):
+        super().__init__()
+        self.urls = []
+
+    def __call__(self, req, timeout=None):
+        self.urls.append(req.full_url)
+        return super().__call__(req, timeout)
+
+
+class Repository(FetchCase):
+    def run_main(self, urlopen, *argv):
+        with mock.patch.object(M.urllib.request, "urlopen", urlopen), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            M.main(list(argv) + ["--out", str(self.out)])
+
+    def test_repo_and_revision_name_the_files_read(self):
+        for argv, base in ((["--repo", "Org/Other", "--revision", "abc"], "/Org/Other/resolve/abc/"),
+                           (["--repo", "Org/Other"], "/Org/Other/resolve/main/"),
+                           (["--revision", "abc"], "/%s/resolve/abc/" % M.DEFAULT_REPO),
+                           ([], "/%s/resolve/%s/" % (M.DEFAULT_REPO, M.PINNED_REVISION))):
+            with self.subTest(argv=argv), mock.patch.multiple(M, REPO=M.PINNED, REVISION=M.PINNED_REVISION, ASKED=False):
+                mirror = Recording()
+                self.run_main(mirror, "inventory", *argv)
+                self.assertTrue(mirror.urls)
+                for url in mirror.urls:
+                    self.assertTrue(url.startswith(M.HF_ENDPOINT + base), url)
+                self.assertEqual(M.pinned(), not argv)             # the hashes are the default repository's
+
+    def test_a_missing_asked_repo_or_revision_is_an_error(self):
+        for argv, base in ((["--revision", "abc"], "/%s/resolve/abc/" % M.DEFAULT_REPO),
+                           (["--repo", "Org/Other"], "/Org/Other/resolve/main/"),
+                           (["--repo", "Org/Other", "--revision", "abc"], "/Org/Other/resolve/abc/")):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit) as cm:
+                self.run_main(Gone(), "fetch", *argv)
+            self.assertIn(base, str(cm.exception))                 # the files asked for, not a fallback
+            self.assertIn("HTTP 404", str(cm.exception))
+            self.assertFalse((self.out / "tensors").exists())
+
+    def test_a_missing_pinned_revision_still_reads_main(self):
+        with mock.patch.object(M.urllib.request, "urlopen", Gone()), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(M.resolve_repo(), M.HF_ENDPOINT + "/%s/resolve/main/" % M.DEFAULT_REPO)
+        self.assertIn("is gone", err.getvalue())
+
+
+class Geometry(FetchCase):
+    GU, DN = "mtp.layers.0.mlp.experts.gate_up_proj", "mtp.layers.0.mlp.experts.down_proj"
+
+    def rows(self, gate_up, down):
+        return [dict(name=self.GU, shape=gate_up), dict(name=self.DN, shape=down)]
+
+    def test_geometry_is_read_from_the_expert_shapes(self):
+        self.assertEqual(M.geometry(self.rows([512, 1280, 2560], [512, 2560, 640])), (512, 640, 2560))
+        self.assertEqual(M.geometry(self.rows([256, 1024, 2048], [256, 2048, 512])), (256, 512, 2048))
+        for rows in (self.rows([256, 1024, 2048], [512, 2560, 640]), self.rows([256, 1024], [256, 2048, 512]), []):
+            self.assertIsNone(M.geometry(rows))
+
+    def test_another_hidden_size_is_refused(self):
+        rows = self.rows([512, 1280, 2560], [512, 2560, 640])
+        M.check_hidden(rows, None)
+        M.check_hidden(rows, 2560)
+        with self.assertRaisesRegex(SystemExit, "hidden 2560, not hidden 2048"):
+            M.check_hidden(rows, 2048)
+        with self.assertRaisesRegex(SystemExit, "no draft layer expert tensors"):
+            M.check_hidden([], 2048)
+
+    def test_fetch_stops_before_reading_a_tensor(self):
+        gu, dn = bytes(2 * 4 * 64 * 2), bytes(2 * 64 * 2 * 2)
+        files = {"model-1.safetensors": shard([(self.GU, gu, [2, 4, 64]), (self.DN, dn, [2, 64, 2])])}
+        index = json.dumps({"weight_map": {self.GU: "model-1.safetensors", self.DN: "model-1.safetensors"}}).encode()
+        mirror = Mirror()
+        with mock.patch.dict(FILES, files, clear=True), mock.patch(__name__ + ".INDEX", index), \
+                mock.patch.object(M.urllib.request, "urlopen", mirror), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(SystemExit, "hidden 64, not hidden 128"):
+                M.fetch(str(self.out), None, 128)
+            self.assertFalse((self.out / "tensors").exists())
+            self.assertFalse([r for r in mirror.ranges if r[2] - r[1] + 1 in (len(gu), len(dn))])
+            M.fetch(str(self.out), None, 64)
+        manifest = json.loads((self.out / "mtp-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual({r["name"]: r["shape"] for r in manifest}, {self.GU: [2, 4, 64], self.DN: [2, 64, 2]})
 
 
 class Pinned(unittest.TestCase):
