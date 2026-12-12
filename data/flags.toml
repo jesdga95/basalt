@@ -11,9 +11,10 @@
 #
 #   flag     the facts. No `value`: a switch.
 #            value    the word(s) after the flag as the help shows them: "N", "on|off", "[P]"
-#            type     how the value is read. engine and bench: string, int, i64, f64 (the number as C reads it, so
-#                     "12x" is 12), count (digits only, `limit` i32 or mib), choice (one of `choices`, else `error`),
-#                     custom (the program's own code reads it). server: the name of its converter.
+#            type     how the value is read. engine and bench: string, int, i64, f64, count (digits only, `limit` i32
+#                     or mib), choice (one of `choices`, else `error`), custom (the program's own code reads it); the
+#                     engine reads int and i64 as decimal digits with an optional '-' and f64 as a finite number, the
+#                     whole word ("12x" is refused), basalt-bench reads its numbers as C does. server: its converter.
 #            form     "optional": the value may be left out; "two": two values (`parts`). eq: `--flag=VALUE` is read too.
 #            default  what the program uses when the flag is not given; min: a smaller value is raised to it
 #                     (min_models: on these models only)

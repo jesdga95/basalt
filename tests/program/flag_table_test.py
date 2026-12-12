@@ -14,7 +14,22 @@ from pathlib import Path
 
 # (model, words, exit code or None, a line of stdout or part of stderr that must be there)
 CASES = [
-    ("-", ["--max-new", "12x"], None, "max_new=12"),                                  # a number as C reads it
+    ("-", ["--max-new", "12"], None, "max_new=12"),                                   # an integer: the whole word
+    ("-", ["--max-new", "12x"], 2, "--max-new needs an integer within range"),
+    ("-", ["--max-new", "abc"], 2, "--max-new needs an integer within range"),
+    ("-", ["--max-new", ""], 2, "--max-new needs an integer within range"),
+    ("-", ["--max-context", "1.5"], 2, "--max-context needs an integer within range"),
+    ("-", ["--max-running", "99999999999"], 2, "--max-running needs an integer within range"),  # an int's range
+    ("-", ["--turn-token", "-1"], None, "turn_token=-1"),                             # negative is a number
+    ("qwen4exp", ["--rope-scale", "2.5"], None, "rope.scale=2.5"),                    # a finite number
+    ("qwen4exp", ["--rope-scale", "2.5x"], 2, "--rope-scale needs a finite number"),
+    ("qwen4exp", ["--rope-scale", "nan"], 2, "--rope-scale needs a finite number"),
+    ("-", ["--expert-cache", "auto"], None, "expert_cache=-1"),                       # a custom flag's number
+    ("-", ["--expert-cache", "12x"], 2, "--expert-cache needs an integer within range"),
+    ("qwen4exp", ["--prefill", "auto:16384x"], 2, "--prefill needs an integer within range"),
+    ("qwen4exp", ["--prefill", "4096"], None, "qwen4exp.prefill_chunk=4096"),
+    ("qwen4exp", ["--control-vector-layer-range", "4", "x"], 2, "--control-vector-layer-range needs an integer within range"),
+    ("qwen4exp", ["--cvec-dir", "single:x"], 2, "--cvec-dir needs an integer within range"),
     ("-", ["--prompt-cache", "-4"], None, "prompt_cache=0"),                          # raised to the flag's minimum
     ("qwen4exp", ["--suffix-draft", "-3"], None, "suffix_draft=0"),                   # a minimum some models have
     ("gemma4", ["--suffix-draft", "-3"], None, "suffix_draft=-3"),

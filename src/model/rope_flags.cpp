@@ -29,7 +29,7 @@ std::optional<int> check_rope_flags(const RopeFlags& r, const char* area) {
         basalt::log::error(area, "--rope-scaling must be none, linear or yarn (got '%s')", r.type.c_str());
         return 2;
     }
-    // every knob FINITE first: `atof("nan")` is NaN, and a NaN passes every range comparison below
+    // every knob FINITE first: a NaN passes every range comparison below
     for (const double v : {r.scale, r.freq_base, r.freq_scale, r.orig_ctx, r.ext_factor, r.attn_factor, r.beta_fast, r.beta_slow})
         if (!std::isfinite(v)) {
             basalt::log::error(area, "a rope scaling knob is not a finite number (%g)", v);

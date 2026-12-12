@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
@@ -102,6 +103,38 @@ const FlagRow* find_flag(const std::string& word, const char* arch) {
     return nullptr;
 }
 
+bool read_number(const char* name, const char* text, FlagKind kind, FlagValue& value, int& code) {
+    const char* end = text + std::strlen(text);
+    if (kind == FlagKind::F64) {   // as --top-p reads its number: the whole word, finite
+        char* stop = nullptr;
+        const double real = std::strtod(text, &stop);
+        if (stop != text && stop == end && std::isfinite(real)) {
+            value.real = real;
+            return true;
+        }
+        basalt::log::error("basalt", "%s needs a finite number", name);
+        code = 2;
+        return false;
+    }
+    // as --seed and the counts read theirs: decimal digits with an optional '-', the whole word, within the type
+    bool ok = false;
+    if (kind == FlagKind::Int) {
+        int number = 0;
+        const auto result = std::from_chars(text, end, number);
+        ok = result.ec == std::errc{} && result.ptr == end;
+        value.number = number;
+    } else {
+        long long number = 0;
+        const auto result = std::from_chars(text, end, number);
+        ok = result.ec == std::errc{} && result.ptr == end;
+        value.number = number;
+    }
+    if (ok) return true;
+    basalt::log::error("basalt", "%s needs an integer within range", name);
+    code = 2;
+    return false;
+}
+
 bool read_flag(const FlagRow& row, const char* arch, FlagArgs& args, FlagValue& value, int& code) {
     switch (row.kind) {
     case FlagKind::Switch:
@@ -113,15 +146,14 @@ bool read_flag(const FlagRow& row, const char* arch, FlagArgs& args, FlagValue& 
     case FlagKind::Int:
     case FlagKind::I64: {
         value.text = args.next(row.name);
-        value.number = row.kind == FlagKind::Int ? std::atoi(value.text) : std::atoll(value.text);
+        if (!read_number(row.name, value.text, row.kind, value, code)) return false;
         const bool raised = arch == nullptr ? row.min_models != 0 : (row.min_models & model_bit(arch, std::strlen(arch))) != 0;
         if (raised) value.number = std::max(value.number, row.min);
         return true;
     }
     case FlagKind::F64:
         value.text = args.next(row.name);
-        value.real = std::atof(value.text);
-        return true;
+        return read_number(row.name, value.text, row.kind, value, code);
     case FlagKind::CountI32:
     case FlagKind::CountMib: {
         value.text = args.next(row.name);

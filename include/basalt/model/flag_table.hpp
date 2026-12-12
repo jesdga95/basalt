@@ -25,9 +25,10 @@ enum class Flag : int {
 #undef BASALT_FLAG_COMMAND
 };
 
-/// How a flag's value is read. Int, I64 and F64 read a number as C does (atoi, atoll, atof: "12x" is 12, "x" is 0);
-/// a Count is digits only, at most INT32_MAX or the most MiB an int64 of bytes holds; a Choice is one of the row's
-/// words; a Custom flag's owner reads its own.
+/// How a flag's value is read. Int and I64 are decimal digits with an optional '-', within an int or an int64; F64 is
+/// a finite number as strtod reads it; the whole word in each ("12x" is refused). A Count is digits only, at most
+/// INT32_MAX or the most MiB an int64 of bytes holds; a Choice is one of the row's words; a Custom flag's owner reads
+/// its own.
 enum class FlagKind { Switch, String, Int, I64, F64, CountI32, CountMib, Choice, Custom };
 
 struct FlagRow {
@@ -56,6 +57,11 @@ const char* flag_name(Flag id);
 /// The row of the argument `word` ("--name", its short form, or "--name=VALUE" where the flag reads that) when the
 /// model `arch` takes the flag, else null. A null `arch` is a start with no model open: the flags every model takes.
 const FlagRow* find_flag(const std::string& word, const char* arch);
+
+/// Reads `text`, the value of flag `name`, as a number of `kind` (Int, I64 or F64) into `value`. False when it is not
+/// one: the table's error line is logged ("--x needs an integer within range", "--x needs a finite number") and
+/// `code` is 2. A Custom flag that reads a number reads it here.
+bool read_number(const char* name, const char* text, FlagKind kind, FlagValue& value, int& code);
 
 /// Reads the value the row's kind asks for (a flag without its value ends the program, FlagArgs::next). False when
 /// the value is refused: the error is logged and `code` is the exit code.

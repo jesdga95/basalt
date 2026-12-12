@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <sstream>
 
 namespace basalt::program::cli {
@@ -107,8 +108,12 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
                                           : basalt::kernels::cpu::PoolAffinity::PCores;   // p-cores, pcores
         break;
     case Flag::expert_cache: {
-        const std::string value = args.next(row.name);
-        o.expert_cache = (value == "auto") ? -1 : std::atoi(value.c_str());
+        const char* value = args.next(row.name);
+        if (std::strcmp(value, "auto") == 0) { o.expert_cache = -1; break; }
+        model::FlagValue n;
+        int code = 0;
+        if (!model::read_number(row.name, value, model::FlagKind::Int, n, code)) return code;
+        o.expert_cache = (int) n.number;
         break;
     }
     case Flag::gpu: o.gpu = text; break;

@@ -44,14 +44,16 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
         const std::string v = args.next(row.name);
         o.prefill_given = true;
         o.prefill_auto = v == "auto" || v.rfind("auto:", 0) == 0;
+        model::FlagValue n;   // auto:N or N: an integer
+        if (v != "auto" && !model::read_number(row.name, v.c_str() + (o.prefill_auto ? 5 : 0), model::FlagKind::I64, n, code)) return true;
         // auto:N (N = 16384, 32768, or 65536) lets auto take chunks above 8192
-        const long long want_max = v.rfind("auto:", 0) == 0 ? std::atoll(v.c_str() + 5) : 8192;
+        const long long want_max = v.rfind("auto:", 0) == 0 ? n.number : 8192;
         o.prefill_auto_fit = v == "auto";
         o.prefill_auto_max = o.prefill_auto_fit || want_max >= 65536 ? 65536
                              : want_max >= 32768                     ? 32768
                              : want_max >= 16384                     ? 16384
                                                                      : 8192;
-        o.prefill_chunk = o.prefill_auto ? o.prefill_auto_max : std::atoll(v.c_str());
+        o.prefill_chunk = o.prefill_auto ? o.prefill_auto_max : n.number;
         break;
     }
     case Flag::vram_elastic: o.vram_elastic = true; break;
@@ -96,15 +98,23 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
         }
         break;
     }
-    case Flag::control_vector_layer_range:
-        o.cvec_first = std::atoi(args.next(row.name));
-        o.cvec_last = std::atoi(args.next(row.name));
+    case Flag::control_vector_layer_range: {
+        model::FlagValue first, last;
+        if (!model::read_number(row.name, args.next(row.name), model::FlagKind::Int, first, code)) return true;
+        if (!model::read_number(row.name, args.next(row.name), model::FlagKind::Int, last, code)) return true;
+        o.cvec_first = (int) first.number;
+        o.cvec_last = (int) last.number;
         break;
+    }
     case Flag::cvec_mode: o.cvec_mode = text == "project" ? 0 : 1; break;   // add
     case Flag::cvec_dir: {
         const std::string d = args.next(row.name);
         if (d == "per-layer") o.cvec_single = -1;
-        else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
+        else if (d.rfind("single:", 0) == 0) {
+            model::FlagValue layer;
+            if (!model::read_number(row.name, d.c_str() + 7, model::FlagKind::Int, layer, code)) return true;
+            o.cvec_single = (int) layer.number;
+        }
         else { basalt::log::error("basalt", "--cvec-dir: per-layer or single:L, got '%s'", d.c_str()); { code = 2; return true; } }
         break;
     }
