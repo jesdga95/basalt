@@ -125,7 +125,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
               basalt::kernels::rope_scaling(), m.cs);
     // the indexer appends, token by token; then scores + selection for many queries at once:
     // a query reads completed blocks (final once completed) and `dead` for its own tail block
-    const basalt::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_pooled_stride, st.idx_block_pos};
+    const basalt::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_pooled_stride,
+                                                st.idx_block_pos, st.idx_pooled_fp8};
     // the chunk's appends in three launches instead of one per token (the same end state:
     // the queries below read it only after the whole chunk is appended).
     try {
@@ -179,29 +180,38 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         // the scores in BF16 MMA (NInfer's indexer scorer); a card without tensor cores keeps the FP32 scorers
         const bool bf_call = basalt::kernels::qsa_block_scores_bf16(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
                                                                     steps0, nb, sel_stride, s, m.sel_scores, m.cs,
-                                                                    active);
+                                                                    active, st.idx_pooled_fp8);
         if (!bf_call && !tp_tried) {
             tp_tried = true;
             tp_ok = !tp_off && IDXD == 128 && tp_nbid + 1 >= tp::kMinBlocks &&
                     basalt::kernels::qsa_two_pass_keys(st.idx_pooled, st.idx_pooled_stride, tp_nbid, m.sel_batch, sel_stride, m.attn,
-                                                       tp_bytes, m.cs);
+                                                       tp_bytes, m.cs, st.idx_pooled_fp8);
         }
         const bool tp_call = !bf_call && tp_ok && active >= tp::kMinBlocks &&
                              basalt::kernels::qsa_block_scores_two_pass(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
                                                                         steps0, nb, m.sel_batch, sel_stride, s,
-                                                                        m.sel_scores, m.attn, tp_bytes, m.cs, active);
+                                                                        m.sel_scores, m.attn, tp_bytes, m.cs, active,
+                                                                        st.idx_pooled_fp8);
         // the scores on tensor cores (3xTF32: FP32-level, not bitwise)
         if (!bf_call && !tp_call && !basalt::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
                                                                          steps0, nb, sel_stride, s, m.sel_scores,
-                                                                         m.cs, active))
+                                                                         m.cs, active, st.idx_pooled_fp8))
             basalt::kernels::qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ, steps0, nb,
-                                              sel_stride, s, m.sel_scores, m.cs, active);
+                                              sel_stride, s, m.sel_scores, m.cs, active, false, st.idx_pooled_fp8);
         // the partitioned radix select (NInfer's) where m.attn is free (not the two-pass scores' scratch), at every
         // depth (the layout gives m.attn the room of its candidates); the same ids
         if (!(bf_call && basalt::kernels::qsa_block_topk_part(m.sel_scores, steps0, nb, sel_stride, m.cap, s,
                                                               m.sel_ids + t0 * m.cap, m.attn, tp_bytes, m.cs, active)))
             basalt::kernels::qsa_block_topk(m.sel_scores, steps0, nb, sel_stride, m.cap, s,
                                             m.sel_ids + t0 * m.cap, m.cs, active);
+        // the selection watch (qsa_select.hpp): the chunk's LAST row only - the batch's rows rise with the
+        // position, so the prompt's final row is the last row of the last call, and its forward is what the
+        // first generated token reads.  It takes slot kQsaWatchPrefillSlot, away from the decode rows.
+        if ((t0 + nb >= T) && basalt::kernels::qsa_watch_on())
+            basalt::kernels::qsa_block_watch(v.layer(), basalt::kernels::kQsaWatchPrefillSlot,
+                                             m.sel_scores + (nb - 1) * sel_stride,
+                                             m.steps_dev + (t0 + nb - 1) * basalt::kernels::kStepCount,
+                                             m.sel_ids + (t0 + nb - 1) * m.cap, 1, sel_stride, m.cap, m.cs);
         if (tp_call && tp_check) {
             // this stage's own buffers, on its own card (a layer split runs one Prefill per card), freed with m.owned
             if (m.tp_ref_sc == nullptr) {
@@ -222,7 +232,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             float* const ref_sc = m.tp_ref_sc;
             int32_t* const ref_ids = m.tp_ref_ids;
             if (!basalt::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ, steps0, nb,
-                                                      m.max_blocks, s, ref_sc, m.cs, active)) {
+                                                      m.max_blocks, s, ref_sc, m.cs, active, st.idx_pooled_fp8)) {
                 err = "qsa_two_pass_check: the tensor-core scorer did not run";
                 return false;
             }

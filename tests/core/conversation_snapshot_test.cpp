@@ -606,6 +606,34 @@ int main() {
                 check(!conversation_kv_restore(rotated,f.state,f.g,upto,index,err),"rotated image into an unrotated state rejected");
                 check(conversation_kv_restore(a,f.state,f.g,upto,index,err),"unrotated image still restores");
             }
+            {
+                // the FP8 indexer (--indexer-fp8, the format's +64) is one-byte E4M3 codes where the default
+                // holds FP32 rows: an image of the other storage is refused in either direction, like a
+                // rotated KV's, and its own payload roundtrips byte for byte.  The fp8 pool gets its own
+                // quarter-sized allocation (the fp32 one unplugged), so a stride bug lands outside the rows
+                // instead of hiding in the fp32 buffer's slack.
+                f.state.idx_fp8 = true;
+                uint8_t* fp8_pool = nullptr;
+                const size_t fp8_bytes = (size_t) f.state.idx_pooled_rows * f.g.idx_key_dim;
+                cuda_check(cudaMalloc((void**) &fp8_pool, fp8_bytes));
+                cuda_check(cudaMemset(fp8_pool, 0, fp8_bytes));
+                float* fp32_pool = f.state.idx_pooled;
+                f.state.idx_pooled_fp8 = fp8_pool;
+                f.state.idx_pooled = nullptr;
+                ConversationKv coded;
+                check(conversation_kv_save(coded,f.state,f.g,upto,index,err),"save an fp8-indexer image");
+                check(!conversation_kv_restore(a,f.state,f.g,upto,index,err),"an fp32 image into an fp8-indexer state rejected");
+                check(conversation_kv_restore(coded,f.state,f.g,upto,index,err),"the fp8-indexer state restores its own image");
+                ConversationKv read_back;
+                check(conversation_kv_save(read_back,f.state,f.g,upto,index,err),"read back the fp8-indexer restore");
+                check(equal(coded,read_back),"fp8-indexer A/B/A byte-exact");
+                f.state.idx_fp8 = false;
+                f.state.idx_pooled_fp8 = nullptr;
+                f.state.idx_pooled = fp32_pool;
+                cuda_check(cudaFree(fp8_pool));
+                check(!conversation_kv_restore(coded,f.state,f.g,upto,index,err),"an fp8-indexer image into an fp32 state rejected");
+            }
+
             if (!a.k.empty()) {
                 bad=a; bad.k.pop_back();
                 check(!conversation_kv_restore(bad,f.state,f.g,upto,index,err),"reject malformed payload");

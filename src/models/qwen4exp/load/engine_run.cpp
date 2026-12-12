@@ -270,6 +270,11 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::qsa_set_kv_fp4(o.kv == "nvfp4");
     basalt::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
     basalt::core::qsa_set_kv_k8v5(o.kv == "k8v5");     // K8V5: rotated Q8_0 K + rotated Q5_1 V, 928 B/cell
+    // the indexer's pooled keys as plain E4M3 codes, one byte per value and no scale (vLLM's
+    // --attention-config.indexer_kv_dtype fp8, SGLang's --qsa-indexer-dtype fp8_e4m3): a quarter of the FP32
+    // rows' bytes.  The raw tail and spare key stay FP32, as the official engines' own (bf16) ring does.
+    // With the KV formats above: before any session or drafter state is sized or created.
+    basalt::core::qsa_set_indexer_fp8(o.indexer_fp8);
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
     basalt::core::qsa_set_kv_resident(o.kv_resident);
     const bool no_spec = cli::normalize_speculation_options(o);

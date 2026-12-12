@@ -251,6 +251,13 @@ struct QsaState {
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
     float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2) rows of idx_dim, `idx_pooled_stride` floats apart
     int64_t idx_pooled_stride = 0;   ///< idx_dim: the state's own rows; layers x idx_dim: a session's layers interleaved
+    /// The pooled keys as plain E4M3 codes, one byte per value and no scale (`--indexer-fp8`, the official
+    /// engines' indexer cache: vLLM's indexer_kv_dtype fp8, SGLang's fp8_e4m3).  Exactly one of this and
+    /// `idx_pooled` is set - a branch on `idx_fp8`, never a reinterpret of one buffer as the other.  The raw
+    /// tail and the spare key above stay FP32 either way (the official ring is bf16 and ~18 KiB a layer).
+    /// `idx_pooled_fp8` rows sit `idx_pooled_stride` bytes apart, the same numbers as the float stride.
+    bool idx_fp8 = false;
+    uint8_t* idx_pooled_fp8 = nullptr;  ///< (max_cells/idx_block + 2, idx_dim) E4M3 codes (idx_fp8 true)
     int32_t* idx_block_pos = nullptr;
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
@@ -295,8 +302,9 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully
 /// resident state).
 void qsa_set_kv_resident(int64_t cells);
-/// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
-/// in whole blocks) must fit at once, with room to spare.
+/// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x the
+/// selection width in whole blocks) must fit at once, with room to spare.  The width follows the budget,
+/// so --indexer-fp8 doubles this floor.
 int64_t qsa_kv_resident_min();
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
@@ -342,6 +350,23 @@ bool qsa_kv_hybrid();
 /// K8V5 (`--kv k8v5`): K in rotated Q8_0 blocks, V in rotated Q5_1 blocks - 928 B per cell.
 void qsa_set_kv_k8v5(bool enabled);
 bool qsa_kv_k8v5();
+/// Store the QSA indexer's POOLED keys as plain E4M3 codes, one byte per value and no scale (`--indexer-fp8`;
+/// vLLM's `--attention-config.indexer_kv_dtype fp8`, SGLang's `--qsa-indexer-dtype fp8_e4m3`): the pooled key
+/// is a post-RMSNorm, post-RoPE value, so there is no scale to store - the format's dynamic range holds it as
+/// it is.  A quarter of the FP32 rows' bytes.  The raw tail, the spare key and the block position stay FP32 /
+/// int32; the scores decode the codes and run the FP32 arithmetic unchanged.  Set before sizing and
+/// initializing the session (and the drafter), like the KV-format globals; default off, and the off path is
+/// bit for bit what ran before.
+void qsa_set_indexer_fp8(bool enabled);
+bool qsa_indexer_fp8();
+/// The decode/verify selection budget: the pack's `attention.indexer.top_k`, doubled under
+/// `--indexer-fp8`.  The codes' E4M3 rounding moves marginal deep-context block selections (a few percent
+/// of score noise against a ~512-block cut), so the budget - not the storage, which stays the official
+/// unscaled E4M3 - is what compensates; the fp32 path keeps the pack's own value bit for bit.  The
+/// decode-side shapes fills take this (qsa_shapes, the verify and drafter helpers, stage_token); the
+/// geometry's raw field and the prompt path keep the pack's own 2,048 - the prompt's fast partitioned
+/// select takes exactly that (qsa_topk_part.cu) and declines a wider budget onto the generic top-k.
+int64_t qsa_idx_top_k_budget(int64_t pack_top_k);
 /// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvK8V5).
 inline int qsa_kv_format(const QsaState& st) {
     // A hybrid K8V4 state is mode 0 only and never reaches the block movers; refuse rather than let it
