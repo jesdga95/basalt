@@ -4,6 +4,7 @@
 #include "models/inkling2/draft_vocab.hpp"
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/device_take.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -74,13 +75,8 @@ Dflash2Weights::~Dflash2Weights() {
 }
 
 void* Dflash2Weights::dev(size_t bytes, bool& ok) {
-    void* p = nullptr;
-    if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
-        ok = false;
-        return nullptr;
-    }
-    allocs_.push_back(p);
-    bytes_ += bytes;
+    void* const p = core::device_take(allocs_, bytes, ok);
+    if (p) bytes_ += bytes;
     return p;
 }
 

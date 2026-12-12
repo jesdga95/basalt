@@ -2,17 +2,11 @@
 // body, the drafter's chain and the draw.
 #include "models/gemma4/session_internal.hpp"
 
+#include "basalt/core/device_take.hpp"
+
 namespace basalt::models::gemma4 {
 
-void* Session::alloc(size_t bytes, bool& ok) {
-    void* p = nullptr;
-    if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
-        ok = false;
-        return nullptr;
-    }
-    bufs_.push_back(p);
-    return p;
-}
+void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, bytes, ok); }
 
 // The full layers' launch bound: a power of two at least the keys of the call's last position.
 int64_t Session::full_keys_of(int64_t last) {
@@ -291,50 +285,13 @@ void Session::draft_chain(int n) {
     }
 }
 
-bool Session::device_bias(float*& dev, const float* host, std::string& err) {
-    const size_t bytes = (size_t) g_.n_vocab * sizeof(float);
-    if (dev == nullptr) {
-        bool ok = true;
-        dev = (float*) alloc(bytes, ok);
-        if (!ok) {
-            cudaGetLastError();
-            err = "out of device memory for a logit bias";
-            return false;
-        }
-    }
-    if (cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
-        err = "the logit bias upload failed";
-        return false;
-    }
-    return true;
-}
-
-bool Session::device_mask(uint32_t*& dev, const uint32_t* host, std::string& err) {
-    const size_t bytes = (((size_t) g_.n_vocab + 31u) / 32u) * sizeof(uint32_t);
-    if (dev == nullptr) {
-        bool ok = true;
-        dev = (uint32_t*) alloc(bytes, ok);
-        if (!ok) {
-            cudaGetLastError();
-            err = "out of device memory for a grammar mask";
-            return false;
-        }
-    }
-    if (cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
-        err = "the grammar mask upload failed";
-        return false;
-    }
-    return true;
-}
-
-// The draws of the `rows` rows of logits_, queued on `st`; the host array they land in, read once `st` has run.
 const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st) {
     bk::SamplerParams sp;
     if (r.sampling) sp = *r.sampling;
     else sp.greedy = true;
     if (!r.sampling) sp.temperature = 0.f;
     sp.counter += (uint64_t) t0;
-    sp.logit_bias = bias_on_ ? d_bias_ : nullptr;
+    sp.logit_bias = draws_.bias();
     history_len_ = r.history != nullptr ? r.history_len : 0;
     if (history_len_ > 0) {
         const size_t n = (size_t) kRows * history_len_;

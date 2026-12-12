@@ -73,21 +73,6 @@ public:
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // one architecture for every size: the pack's experts and layer count name it
     // --kv: attention caches as fp16 (default) or fp8; --spec, --suffix-draft, --draft-log: the drafter's windows
-    bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
-        if (a == "--kv") {
-            o.kv = args.next("--kv");
-        } else if (a == "--spec") {
-            o.spec = std::atoi(args.next("--spec"));
-            o.spec_given = true;
-        } else if (a == "--suffix-draft") {
-            o.suffix_draft = std::atoi(args.next("--suffix-draft"));
-        } else if (a == "--draft-log") {
-            core::diagnostics().draft_log = args.next("--draft-log");
-        } else {
-            return false;
-        }
-        return true;
-    }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (!o.kv.empty() && o.kv != "fp16" && o.kv != "fp8") {
             basalt::log::error("basalt gemma4", "--kv %s: the attention caches are fp16 (the default) or fp8", o.kv.c_str());

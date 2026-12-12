@@ -24,7 +24,6 @@
 #include <array>
 #include <chrono>
 #include <cmath>
-#include <cstring>
 #include <map>
 #include <string_view>
 #include <vector>
@@ -49,13 +48,6 @@ constexpr int kTypeBF16 = 30;
 constexpr int kTypeF32 = 0;
 constexpr int kTypeMXFP4 = 39;
 constexpr int kMaxInjectBatch = 8;
-
-inline float bf16_to_f32(uint16_t u) {
-    uint32_t bits = (uint32_t) u << 16;
-    float f = 0.0f;
-    std::memcpy(&f, &bits, 4);
-    return f;
-}
 
 inline bool ck(cudaError_t e, const char* what, std::string& err) {
     if (e == cudaSuccess) return true;

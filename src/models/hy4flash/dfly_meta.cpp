@@ -158,18 +158,6 @@ bool dfly_draft_loop(int n, int32_t anchor, const std::function<bool(int, int32_
     return true;
 }
 
-bool dfly_parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o) {
-    if (a == "--spec") {
-        o.spec = std::atoi(args.next("--spec"));
-        o.spec_given = true;
-    } else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
-    else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
-    else if (a == "--diag-teacher") o.diag_teacher = true;
-    else if (a == "--draft-log") core::diagnostics().draft_log = args.next("--draft-log");
-    else return false;
-    return true;
-}
-
 void dfly_finish_flags(program::CommonOptions& o) {
     core::ModelFile file;
     std::string err;
