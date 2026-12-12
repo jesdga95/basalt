@@ -69,8 +69,7 @@ bool Engine::zero_slot(int b, std::string& e) {
 
 // ---- the elastic KV
 
-// The cells slot state `u` needs for `positions`: the positions and the next window.
-static int64_t cells_needed(const basalt::core::SessionState& u, int64_t positions) {
+int64_t Engine::cells_needed(const basalt::core::SessionState& u, int64_t positions) {
     constexpr int MR = basalt::kernels::kVerifySegMaxT;   // a slot's window
     return std::min<int64_t>(positions + 2 * MR + 64, u.max_cells);
 }
@@ -182,7 +181,7 @@ uint64_t Engine::slot_room_wanted(int b, int64_t positions) {
         basalt::core::SessionState& u = stage_state((size_t) k, b);
         if (o.batch > 0 && cells_needed(u, positions) <= basalt::core::session_kv_cells(u)) continue;   // no grow is due (slot_kv_back)
         const int64_t cells = o.batch > 0 ? slot_cells(u, positions) : std::min<int64_t>(std::max<int64_t>(positions + kKvGrowCells, kv_floor), u.max_cells);
-        const int64_t add = std::max<int64_t>(0, (int64_t) basalt::core::session_kv_grow_bytes(u, cells));
+        const int64_t add = kv_fresh_bytes(sd, u, cells);   // (a held floor's free pages need no room)
         if (add <= 0) continue;
         const basalt::core::OnDevice on(sd.dev);
         const int64_t room = room_above_reserve(k);

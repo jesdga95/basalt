@@ -6,6 +6,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/model/pack_json.hpp"
 
 #include <cstdlib>
 
@@ -20,13 +21,7 @@ uint64_t DflySpec::elems() const {
 namespace {
 
 using core::Json;
-
-std::vector<int> ints(const Json* j) {
-    std::vector<int> v;
-    if (j && j->is_array())
-        for (const Json& x : j->items) v.push_back((int) x.num());
-    return v;
-}
+using namespace basalt::model::pack_json;
 
 }  // namespace
 
@@ -160,18 +155,6 @@ bool dfly_draft_loop(int n, int32_t anchor, const std::function<bool(int, int32_
         if (!go) break;
         prev = ids[made];
     }
-    return true;
-}
-
-bool dfly_parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o) {
-    if (a == "--spec") {
-        o.spec = std::atoi(args.next("--spec"));
-        o.spec_given = true;
-    } else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
-    else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
-    else if (a == "--diag-teacher") o.diag_teacher = true;
-    else if (a == "--draft-log") core::diagnostics().draft_log = args.next("--draft-log");
-    else return false;
     return true;
 }
 

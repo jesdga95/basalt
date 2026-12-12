@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/runtime_figures.hpp - the persistent driver over startup's loaded engine.
 #pragma once
 
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/stage_tuner.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -77,6 +78,8 @@ struct Context {
     std::function<int(int64_t)> stage_of;
     std::vector<std::pair<int32_t, int32_t>>& profile_all;
     const int64_t& kv_floor;
+    /// the KV floor's pool on each card (--kv-pool full|N; 0: CUDA0, k: stage k - 1), empty without one
+    std::vector<std::unique_ptr<basalt::core::SharedKvPool>>& kv_pools;
     std::vector<std::vector<engine_local::SlotSession>>& bslot_ss;
     std::vector<int64_t>& slot_cap;
     bool& slot0_is_solo;

@@ -174,7 +174,8 @@ class SleepControl(unittest.TestCase):
             self.assertEqual(self.post(path, **{"Content-Type": "text/plain"})[0], 415)
             self.assertEqual(self.post(path, b"[]")[0], 400)
             self.assertEqual(self.post(path, b"{bad")[0], 400)
-            self.assertEqual(self.post(path, b'{"model":"other"}')[0], 400)
+            self.assertEqual(self.post(path, b'{"model":"other","x":1}')[0], 400)
+            self.assertEqual(self.post(path, b'{"model":"other"}')[0], 404)    # one model, by name
             self.assertEqual(self.post(path, b" " * (65536 + 1))[0], 413)
         self.svc.api_key = "test-key"
         for path in ("/sleep", "/wake"):

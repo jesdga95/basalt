@@ -108,28 +108,28 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .pp .lab { display: flex; align-items: center; gap: 10px; height: 22px; padding: 0 14px; font: 500 11px/1 var(--font-mono); letter-spacing: .1em; text-transform: uppercase; color: var(--fg-3); }
 .pp .fld { display: flex; align-items: center; height: 36px; margin: 6px 14px 2px; padding: 0 6px 0 12px; background: #06080A; border: 1px solid var(--line); border-radius: 4px; font: 400 13px/1 var(--font-mono); color: var(--fg); }
 .pp .fld span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: all; }
-.pp .fld button { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 3px; color: var(--fg-3); }
-.pp .fld button:hover { color: var(--fg); background: var(--basalt-800); }
+.pp .fld button, .pp .mi.md .ib { display: grid; place-items: center; flex: none; width: 26px; height: 26px; border-radius: 3px; color: var(--fg-3); }
+.pp .fld button:hover, .pp .mi.md .ib:hover:not([aria-disabled]), .pp .mi.md .ib:focus-visible { color: var(--fg); background: var(--basalt-800); outline: none; }
+/* a model row's power and sleep icons: orange while loaded / asleep (hover keeps it), dimmed like any disabled control when they can't act */
+.pp .mi.md .ib.on, .pp .mi.md .ib.on:hover:not([aria-disabled]), .pp .mi.md .ib.on:focus-visible { color: var(--accent); }
+.pp .mi.md .ib[aria-disabled] { opacity: .5; cursor: default; }
+.pp .mi.md .ib .ic { color: inherit; }
 .pp .fld button.ok { color: var(--ok); }
 .pp .mi { display: flex; align-items: center; gap: 10px; width: calc(100% - 12px); min-height: 34px; margin: 0 6px; padding: 0 8px; border-radius: 4px; font: 400 13.5px/1.2 var(--font-sans); color: var(--fg-2); text-align: left; }
 .pp button.mi:hover:not(:disabled), .pp button.mi:focus-visible { background: var(--basalt-800); color: var(--fg); outline: none; }
 .pp .mi:disabled { cursor: default; opacity: .5; }
-.pp .mi.ld:disabled { opacity: 1; }
 .pp .mi .ic { color: var(--fg-3); }
 .pp .mi .tx { flex: 1; min-width: 0; display: grid; gap: 3px; }
 .pp .mi .tx > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pp .mi.ld { color: var(--fg); }
-.pp .mi.ld .ic, .pp .mi.lng .ic { color: var(--fg); }
+.pp .mi.lng .ic { color: var(--fg); }
 .pp .mi.lng { min-height: 32px; padding-left: 34px; }
 .pp .mi.lng[aria-checked="true"] { color: var(--fg); }
-.pp .mi.un { min-height: 36px; }
 /* the model menu: a model a row, the rows divided; the name over its facts (context | cards | size | inputs, divided by
-   short rules) and the state icon centred at the right; an unloaded model's power icon lights on hover */
+   short rules), then the row's power and sleep icons at the right */
 .pp.mdl { width: 290px; padding: 4px 0; max-height: min(460px, calc(100 * var(--vh) - 90px)); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--basalt-700) transparent; }   /* past about 8 models the list scrolls */
 .pp .mi.md { min-height: 50px; padding-top: 8px; padding-bottom: 8px; align-items: center; gap: 10px; color: var(--fg-2); }
 .pp .mi.md + .mi.md { position: relative; }
 .pp .mi.md + .mi.md::before { content: ""; position: absolute; left: 8px; right: 8px; top: -1px; height: 1px; background: var(--line-soft); }
-.pp .mi.md:hover::before, .pp .mi.md:hover + .mi.md::before, .pp .mi.md:focus-visible::before, .pp .mi.md:focus-visible + .mi.md::before { opacity: 0; }
 .pp .mi.md .tx { gap: 5px; }
 .pp .mi.md .nm { font-size: var(--fs-body); color: var(--fg); }
 .pp .mi.md .fx { display: flex; flex-wrap: nowrap; align-items: center; font: 400 var(--fs-label)/1 var(--font-mono); color: var(--fg-3); white-space: nowrap; }
@@ -138,21 +138,6 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .pp .mi.md .fx .mo { display: inline-flex; gap: 6px; align-items: center; }
 .pp .mi.md .fx .mo i { display: inline-flex; font-style: normal; }
 .pp .mi.md .fx .mo svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
-.pp .mi.md .si { flex: none; width: 26px; height: 26px; display: inline-flex; align-items: center; justify-content: center; border-radius: 8px; color: var(--fg-3); }
-.pp .mi.md .si .ic { color: inherit; }
-.pp .mi.md .si svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
-.pp .mi.md[data-s="off"] .si { opacity: .6; }
-.pp button.mi.md[data-s="off"]:hover:not(:disabled) .si, .pp button.mi.md[data-s="off"]:focus-visible .si { opacity: 1; color: var(--accent); }
-.pp button.mi.md[data-s="zzz"]:hover:not(:disabled) .si { color: var(--accent); }
-.pp .mi.md[data-s="on"] .si { color: var(--ok); }
-.pp .mi.md[data-s="err"] .si { color: var(--garnet); }
-.pp .mi.md .dots3 { font: 400 15px/1 var(--font-mono); }
-.pp button.mi.un:hover:not(:disabled), .pp button.mi.un:focus-visible { color: #E58A58; }
-.pp button.mi.un:hover:not(:disabled) .ic, .pp button.mi.un:focus-visible .ic { color: #E58A58; }
-.pp .mi.cf1, .pp .mi.cf1 .ic { color: #E58A58; }
-.pp .ckb { display: grid; place-items: center; width: 26px; height: 26px; margin-right: -2px; border: 1px solid var(--accent-line); border-radius: 4px; color: var(--accent); }
-.pp .ckb .ic { color: var(--accent); }
-.pp .ckb:hover { filter: brightness(1.15); }
 
 /* ---------- the locked screen (lock.js): the page body is one centred panel over the Share card's terrain ---------- */
 body.locked > main, body.locked > .tail { display: none; }
@@ -807,6 +792,19 @@ a.tot { color: inherit; text-decoration: none; }
 #chat .mw { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 #chat .cx { font: 400 11px/1 var(--font-sans); color: var(--fg-3); opacity: .8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #chat .mdl { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 400 12px/1 var(--font-mono); color: var(--fg-3); }
+/* with several models loaded the name is a menu of them (the bar's .pp menu, its rows checked like the language list) */
+#chat .pk { position: relative; min-width: 0; }
+#chat .pkb { display: flex; align-items: center; gap: 8px; max-width: 100%; height: 24px; padding: 0 6px 0 0; border-radius: 4px; font: 400 12px/1 var(--font-mono); color: var(--fg-2); }
+#chat .pkb > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#chat .pkb:hover:not(:disabled), #chat .pkb[aria-expanded="true"] { color: var(--fg); background: var(--surface); }
+#chat .pkb:disabled { cursor: default; color: var(--fg-3); }
+#chat .pkb .chev { flex: none; width: 6px; height: 6px; border: solid var(--fg-3); border-width: 0 1.5px 1.5px 0; transform: translateY(-2px) rotate(45deg); }
+#chat .pkb[aria-expanded="true"] .chev { transform: translateY(1px) rotate(-135deg); }
+#chat .pk .pp { top: calc(100% + 6px); left: -12px; }
+#chat .pk .mi { min-height: 0; height: 32px; }   /* every row one height, an icon or not */
+#chat .pk .mi .ic { width: 14px; height: 14px; }  /* the check and the sleep mark, sized to the row's text */
+#chat .pk .mi[aria-checked="true"] { color: var(--fg); }
+#chat .pk .mi .ic.zz { color: var(--accent); }
 #chat .clog { flex: 1; min-height: 0; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
 /* Salty the ninja at the drawer's foot, with a speech bubble, in an empty chat; he fades out when the first message goes */
 #chat .buddy { position: absolute; right: 12px; bottom: 74px; z-index: 2; display: flex; align-items: flex-end; gap: 6px; transition: opacity .35s ease, transform .35s ease; }

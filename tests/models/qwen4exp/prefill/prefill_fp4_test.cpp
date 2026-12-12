@@ -104,7 +104,7 @@ void q8_round(const float* x, float* y, int n) {
 }
 float f16(float v) { return ggml_fp16_to_fp32(ggml_fp32_to_fp16(v)); }
 
-// the FP4 activation rounding (quantize_kernel in moe_fp4.cu): token scale g = amax / (6 * 448), per 16 values a UE4M3
+// the FP4 activation rounding (quantize_kernel in moe_fp4_quant.cuh): token scale g = amax / (6 * 448), per 16 values a UE4M3
 // scale of block amax / (6 g), codes rounded to nearest even on x / (scale * g)
 float e4m3_round(float v) {
     static const std::array<float, 127> tab = [] {

@@ -116,7 +116,7 @@ SOFTWARE.
 
 ================================================================================
 ExLlamaV3 (https://github.com/turboderp-org/exllamav3), commit bd1f519172406a9560bd5c90e61000691bb69a07: the EXL3 weight format (trellis layout, mul1
-codebook, tile order) read by tools/convert/exl3.py, src/kernels/cpu/exl3_*.cpp and src/kernels/cuda/exl3_kernels.cu
+codebook, tile order) read by tools/convert/exl3.py, src/kernels/cpu/exl3_*.cpp and src/kernels/cuda/exl3_kernels.cu and its exl3_*.cuh parts
 ================================================================================
 
 MIT License
@@ -145,7 +145,7 @@ SOFTWARE.
 sushi (https://github.com/beamivalice/sushi), commit 1334bb2d5f65d4ee8344d8259c5d97b402fb4a01: the STQ PAIR1 weight
 format, PAIR1_ROWS / w15Pairs / w16Pairs hash-codebook constants, pair-major tile permutation (tensorCorePerm /
 tileMajorInverse) from src/exl3/expert_exl3.zig, and parity fixture checksums (exl3_pair1_tiles.safetensors) used by
-src/kernels/cuda/exl3_kernels.cu, src/kernels/cpu/stq_pair_*.cpp, tools/convert/stq*.py, and
+src/kernels/cuda/exl3_kernels.cu and its exl3_*.cuh parts, src/kernels/cpu/stq_pair_*.cpp, tools/convert/stq*.py, and
 tests/kernels/stq_pair1_parity.cpp
 ================================================================================
 
@@ -204,7 +204,7 @@ Infernix (https://github.com/Wallawalla47/Infernix), Apache License 2.0
 By Ian Ranson and the Infernix contributors.
 ================================================================================
 
-The grouped NVFP4 expert GEMM in src/prefill/moe_fp4.cu adapts code from Infernix.
+The grouped NVFP4 expert GEMM in src/prefill/moe_fp4_gemm.cuh adapts code from Infernix.
 The dense W4A4 product in src/prefill/fp4_dense.cu adapts Infernix's TMA NVFP4 GEMM (src/ops/linear/nvfp4/nvfp4_a4_tma.cuh,
 nvfp4_schedule.cuh; src/ops/common/mbarrier.cuh, mma.cuh): the mbarrier full/empty tensor-load pipeline, the producer warpgroup
 beside eight consumer warps, the 128 x 256 x 128 block-scaled MMA tile and the tiled activation-scale layout.
@@ -217,10 +217,10 @@ block-scaled mma used as the full-rate e4m3 product, and the segmented outputs.
 The int8 prompt-attention kernel adapts ideas and code from Infernix (src/ops/qsa/qsa_prompt.cu): the
 per-warp 16-cell tiles with one merge, the k-step query ordering, and the exact int8 widening to FP16.
 The chunked gated delta rule in src/kernels/cuda/gdn_prompt.cu adapts the Infernix chunked formulation.
-The GDN a/b projection with fused gating in src/kernels/cuda/dense_ops.cu (gdn_gating_proj) adapts Infernix's
+The GDN a/b projection with fused gating in src/kernels/cuda/dense_ops_rows.cuh (gdn_gating_proj) adapts Infernix's
 bf16_gdn_gating_proj_gemm_mma (src/ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_gemm_mma.cuh, bf16_gdn_gating_proj_kernels.cu):
 the a and b rows of one head held together so the gates apply in the epilogue, BF16 mma with a split K reduced before the gates.
-The int8-cache prompt attention in src/kernels/cuda/gqa_attn.cu adapts Infernix's fast int8 prompt kernel
+The int8-cache prompt attention in src/kernels/cuda/gqa_prompt_i8.cuh adapts Infernix's fast int8 prompt kernel
 (src/ops/softmax_attention/dense/causal_cache/int8/fast_tiled_mma.cuh, fast_tiled_plan.h, ../fast_prompt_common.cuh):
 warps owning 16 query rows of one head for the whole sweep, raw int8 K/V tiles with V decoded in registers, the FP16
 partial guard, longest-first issue, and the block-shape and key-split plan with its merge.
@@ -472,7 +472,7 @@ The shared FP8 W8A8 GEMM (include/basalt/kernels/fp8_gemm.hpp, include/basalt/ke
 src/kernels/cuda/fp8_gemm.cu) and its device helpers (include/basalt/kernels/fp8_tma/common.cuh) are ported from ninfer's
 src/ops/linear/kernels/fp8/ (fp8_schedule.cuh, fp8_a8_mma_common.cuh, fp8_a8_tma_mma.cuh, fp8_a8_mma.cuh, fp8_a8.cu)
 and src/common/ (memory.cuh, mma.cuh, pipeline.cuh, reduce.cuh, math.cuh, convert.cuh, core/pdl.cuh). The Qwen4
-2048-wide hyper-connection read (src/models/qwen4exp/kernels/hc_fp8_mix.cu) is ported from ninfer's FP8 gated-residual mix
+2048-wide hyper-connection read (src/models/qwen4exp/kernels/hc_fp8_mix.cu and its hc_fp8_mix_*.cuh parts) is ported from ninfer's FP8 gated-residual mix
 (src/ops/gated_residual/mix/fp8/rtx5090/: fused_prefill.cuh, small.cuh, small_mix.cuh, tma_up.cuh, folded_up.cuh,
 shapes/fused_h2048.cu; mix/fp8/kernel/output.cuh), and the converter's hc_fp8 rounding (fp8_row_quantize in
 tools/convert/checkpoint.py) from tools/convert/quantization/fp8_row.py (commit 85ccbb83). Licensed under the Apache
@@ -485,14 +485,14 @@ probability, and the window chosen by expected tokens per measured millisecond. 
 draft layer (src/models/qwen4exp/decode/mtp/head.cpp) follows ninfer's optimized proposal head. Licensed under the
 Apache License, Version 2.0, reproduced above.
 
-The Qwen4 prompt path's block-union QSA attention (src/models/qwen4exp/kernels/qsa_prompt_union.cu) is adapted from
+The Qwen4 prompt path's block-union QSA attention (src/models/qwen4exp/kernels/qsa_prompt_union.cu and its qsa_prompt_union_*.cuh parts) is adapted from
 ninfer's src/ops/softmax_attention/qsa/sparse_gqa/rtx5090/block_union.cu with its split-D fallback (sparse_gqa/rtx5090/split_d.cuh) and
 its staging and softmax helpers (sparse_gqa/tile.cuh, cache.cuh, compact.cuh), and its BF16 indexer block scorer (block_scores_bf16_kernel in
-src/models/qwen4exp/kernels/qsa_select.cu) from ninfer's src/ops/softmax_attention/qsa/indexer/score.cuh, and its partitioned radix top-k
+src/models/qwen4exp/kernels/qsa_select.cu and its qsa_select_*.cuh parts) from ninfer's src/ops/softmax_attention/qsa/indexer/score.cuh, and its partitioned radix top-k
 (src/models/qwen4exp/kernels/qsa_topk_part.cu) from ninfer's src/ops/softmax_attention/qsa/indexer/select.cuh,
 indexer/rtx5090/radix.cuh and src/ops/softmax_attention/kernels/topk_512.cuh. Licensed under the Apache License, Version 2.0, reproduced above.
 
-The TMA expert kernels in src/prefill/moe_fp4.cu (namespace tma) adapt ninfer's NVFP4 h2048_i512_e256_k8 expert
+The TMA expert kernels in src/prefill/moe_fp4_tma.cuh (namespace tma) adapt ninfer's NVFP4 h2048_i512_e256_k8 expert
 kernel (src/ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/tma.cuh, h2048_tma.cu): the producer warp and mbarrier
 full/empty stages with the weights by TMA, the persistent task walk, the gate/up and down tile shapes and the down
 product's staged per-warp stores. Licensed under the Apache License, Version 2.0, reproduced above.
@@ -520,7 +520,7 @@ The int8 W8A8 prompt GEMM in src/prefill/i8_gemm.cu adapts ninfer's row-scaled A
 Licensed under the Apache License, Version 2.0, reproduced above.
 
 The Qwen4 prompt path's hyper-connection passes (hc_read_kernel and gr_up_mix_q_kernel in
-src/models/qwen4exp/prefill/kernels_body.inc) follow ninfer's fused prefill mix (src/ops/gated_residual/mix/fp8/rtx5090/
+src/models/qwen4exp/prefill/kernels_body_hc.inc) follow ninfer's fused prefill mix (src/ops/gated_residual/mix/fp8/rtx5090/
 fused_prefill.cuh, shapes/fused_h2048.cu): the BF16 four-stream residual, one block per token that combines, norms,
 takes the four injection dots and encodes the down product's 8-bit rows, and the up product with the stream mix in its
 epilogue. Licensed under the Apache License, Version 2.0, reproduced above.
@@ -531,7 +531,7 @@ route to, fitted non-negative on relative error, and draft rows kept while they 
 Licensed under the Apache License, Version 2.0, reproduced above.
 
 The Qwen4 verify and batch QSA attention over INT8 pools (verify_attn in
-src/models/qwen4exp/kernels/qsa_dec_attn_body.inc) is adapted from ninfer's sparse_gqa compact kernel
+src/models/qwen4exp/kernels/qsa_dec_attn_body_verify.inc) is adapted from ninfer's sparse_gqa compact kernel
 (src/ops/softmax_attention/qsa/sparse_gqa/compact.cuh, cache.cuh, kernel.cuh): the query heads as the MMA's
 columns, K . Q^T and V^T . P in fp16, the probabilities' fragment exchange, the INT8-to-fp16 expansion, and a
 whole-prefix packet of one sequence's queries sharing the staged tile. Licensed under the Apache License, Version 2.0,

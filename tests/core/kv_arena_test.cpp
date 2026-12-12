@@ -1,11 +1,15 @@
 // The elastic KV pools (kv_arena.hpp).  Mapping backs whole pages of every array, zeroed; unmapping gives the VRAM
-// back and keeps the cells below the cut exactly as they were; the addresses never move.  Needs a CUDA device with
-// virtual memory management (exits 77 without one: the arena then allocates whole and gives nothing back).
+// back and keeps the cells below the cut exactly as they were; the addresses never move.  With the card's reservoir
+// (a KV floor, --kv-pool full|N) the cells, bytes and cuts are the same and the floor's pages never leave the process.
+// Needs a CUDA device with virtual memory management (exits 77 without one: the arena then allocates whole and gives
+// nothing back).
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vmm.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -148,7 +152,63 @@ int main() {
         }
         if (e.unmap_bytes(2 * kGrid + 1) != 0) return fail("unmap_bytes after the cuts");
     }
+    // with the card's reservoir the arena takes its pages from it: the same cells, bytes and cuts as an arena without
+    // one; the cells backed before the floor is held count toward it; inside the floor no device memory moves and a page
+    // that comes back is zero when it is taken again; above it the pages go back to the driver
+    {
+        constexpr int64_t kGrid = 128 * kPage;
+        const uint64_t gran = basalt::core::vmm::granularity();
+        basalt::core::KvReservoir res;
+        if (!res.open(gran, basalt::core::vmm_page_source())) return fail("open the reservoir");
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return fail("the current device");
+        basalt::core::KvArena r, plain;   // `r` is opened with the card's reservoir set, `plain` without one
+        basalt::core::KvArena::set_card_reservoir(dev, &res);
+        const bool opened = r.open(page_bytes, kPages, kPage, err);
+        basalt::core::KvArena::set_card_reservoir(dev, nullptr);
+        if (!opened || !plain.open(page_bytes, kPages, kPage, err)) return fail("open with a reservoir", err);
+        r.set_extent_cells(kGrid);
+        plain.set_extent_cells(kGrid);
+        const auto same = [&] {
+            return r.cells() == plain.cells() && r.mapped_bytes() == plain.mapped_bytes() && r.grow_bytes(8 * kGrid) == plain.grow_bytes(8 * kGrid);
+        };
+        const auto near = [](size_t x, size_t y) { return (x > y ? x - y : y - x) <= (4u << 20); };
+        const auto free_beside = [&] { return free_vram() + (size_t) plain.mapped_bytes(); };   // the free VRAM without `plain`'s cells
+        if (!r.map(kGrid, err) || !plain.map(kGrid, err) || !same()) return fail("map before the floor", err);
+        if (res.owned_bytes() != r.mapped_bytes() || res.free_bytes() != 0) return fail("the arena's pages are the reservoir's");
+        const uint64_t floor = r.bytes_for(4 * kGrid);
+        if (!res.hold(floor, gran, basalt::core::vmm_page_source(), err)) return fail("hold the floor", err);
+        if (res.owned_bytes() != floor || res.free_bytes() != floor - r.mapped_bytes()) return fail("the cells backed before count toward the floor");
+        // inside the floor
+        const size_t held = free_beside();
+        const uint64_t b1 = (uint64_t) kGrid / kPage * page_bytes[0];
+        if (cudaMemset(r.array(0), 0x77, (size_t) b1) != cudaSuccess) return fail("fill under the floor");
+        if (!r.map(4 * kGrid, err) || res.free_bytes() != 0 || !near(free_beside(), held)) return fail("a grow inside the floor takes no device memory", err);
+        if (!all(r.array(0), b1, 0x77) || !all(r.array(0) + b1, 3 * b1, 0)) return fail("old cells kept, new ones zero under the floor");
+        if (cudaMemset(r.array(0), 0x33, (size_t) (4 * b1)) != cudaSuccess) return fail("fill the floor");
+        if (!plain.map(4 * kGrid, err) || !same()) return fail("the same cells as without a reservoir", err);
+        // above the floor: device memory, as without one
+        const size_t before = free_vram();
+        const uint64_t add = r.grow_bytes(8 * kGrid);
+        if (add == 0 || !r.map(8 * kGrid, err) || res.owned_bytes() != r.mapped_bytes() || before - free_vram() + (4u << 20) < add)
+            return fail("a grow above the floor takes device memory", err);
+        if (!plain.map(8 * kGrid, err) || !same()) return fail("the same cells above the floor", err);
+        // the same cuts, and the floor is never undercut: its pages come back to it, the rest go to the driver
+        for (const int64_t cut : {5 * kGrid + 1, 3 * kGrid, kGrid + 1, (int64_t) 0}) {
+            if (r.unmap_bytes(cut) != plain.unmap_bytes(cut)) return fail("the same unmap_bytes with a reservoir");
+            const size_t f0 = free_beside();
+            const uint64_t gone = r.unmap_bytes(cut), above = r.mapped_bytes() > floor ? std::min(gone, r.mapped_bytes() - floor) : 0;
+            if (!r.unmap(cut, err)) return fail("unmap with a reservoir", err);
+            if (!near(free_beside(), f0 + above)) return fail("only the pages above the floor go back to the driver");
+            if (!plain.unmap(cut, err) || !same()) return fail("the same cut with a reservoir", err);
+            if (res.owned_bytes() != std::max(floor, r.mapped_bytes()) || res.free_bytes() != res.owned_bytes() - r.mapped_bytes())
+                return fail("the floor is whole after a cut");
+        }
+        if (res.free_bytes() != floor || !near(free_beside(), held)) return fail("the floor stays held with nothing backed");
+        // the floor's pages again: they held 0x33, and read zero
+        if (!r.map(4 * kGrid, err) || !all(r.array(0), 4 * b1, 0) || !near(free_beside(), held)) return fail("a page taken again is zero", err);
+    }
     std::puts("kv arena: whole pages backed and zeroed on demand, given back past the cut, addresses fixed, mappings "
-              "on a grid");
+              "on a grid, a floor's pages kept");
     return 0;
 }

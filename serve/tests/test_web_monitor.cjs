@@ -40,7 +40,7 @@ function makeEl(id = "") {
   };
 }
 
-function bootMonitor({ fetchImpl, i18nOverride } = {}) {
+function bootMonitor({ fetchImpl, i18nOverride, bar } = {}) {
   const els = new Map();
   const getEl = sel => {
     if (!els.has(sel)) els.set(sel, makeEl(sel.startsWith("#") ? sel.slice(1) : ""));
@@ -74,6 +74,7 @@ function bootMonitor({ fetchImpl, i18nOverride } = {}) {
     clearTimeout() {},
     fetch: fetchImpl || (() => new Promise(() => {})),
     BTLock: { key: () => "k", show() {}, hide() {} },
+    ...(bar ? { BTBar: bar } : {}),
     BTI18N: i18nOverride ? { ...baseI18n, ...i18nOverride } : baseI18n,
     document: {
       body: { append() {} },
@@ -308,6 +309,28 @@ const reqRecord = (id, extra = {}) => ({
     assert.ok(html.includes("<span>string · req &amp; &lt;1&gt;</span>"), `expected single-escaped required label, got: ${html}`);
     assert.ok(html.includes("<span>int · opt &amp; &quot;2&quot;</span>"), `expected single-escaped optional label, got: ${html}`);
     assert.ok(!html.includes("&amp;amp;") && !html.includes("&amp;lt;") && !html.includes("&amp;quot;"), `double-escaped entity found: ${html}`);
+    m.view.stop();
+  }
+
+  /* ---- 4. the list names each request's model only while two or more models are loaded ---- */
+  {
+    let snap = { live: { state: "idle" } };
+    const m = bootMonitor({
+      fetchImpl: async url => okJson(url === "api/monitor" ? { requests: [reqRecord("a1"), reqRecord("b1", { model: "Other<b>" })], capacity: 10, in_flight: 0 } : reqRecord("a1")),
+      bar: { snapshot: () => snap },
+    });
+    m.view.start();
+    await flush();
+    const meta = () => [...m.getEl("#rows").innerHTML.matchAll(/<span class="meta">([^<]*(?:<(?!\/span>)[^<]*)*)<\/span>/g)].map(x => x[1]);
+    assert.equal(meta().length, 2);
+    assert.ok(meta().every(x => !x.includes("model-a1") && !x.includes("Other")), `one model: no model names, got ${meta()}`);
+    snap = { live: { state: "generating", models: [{ model: "model-a1", state: "generating" }, { model: "Other<b>", state: "idle" }] } };
+    m.view.state(snap);                                       // the stream's next state redraws the list
+    assert.ok(meta()[0].includes(" · model-a1 · "), `two models: the row names its model, got ${meta()[0]}`);
+    assert.ok(meta()[1].includes(" · Other&lt;b&gt; · "), `the model name is escaped, got ${meta()[1]}`);
+    snap = { live: { state: "idle" } };
+    m.view.state(snap);
+    assert.ok(meta().every(x => !x.includes("model-a1")), "back to one model: the names go");
     m.view.stop();
   }
 

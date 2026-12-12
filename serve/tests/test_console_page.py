@@ -17,7 +17,7 @@ from serve.util.text import ByteTokenizer
 
 ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE = ROOT / "serve" / "chat_template.jinja"
-APP_JS = (ROOT / "serve" / "web" / "app.js").read_text(encoding="utf-8")
+APP_JS = "\n".join((ROOT / "serve" / "web" / f).read_text(encoding="utf-8") for f in ("console-kit.js", "console-panes.js", "app.js"))
 APP_CSS = (ROOT / "serve" / "web" / "app.css").read_text(encoding="utf-8")
 
 
@@ -33,12 +33,12 @@ class PageContract(unittest.TestCase):
         return set(re.findall(rf"\b{var}\.([a-z_]+)", text))
 
     def test_the_top_level_fields(self):
-        top = self.reads("M") - {"slots", "models", "swap", "startup"}          # /slots, and the router's
+        top = self.reads("M") - {"slots", "models", "swap", "startup", "loaded_requests"}   # /slots, and the router's
         self.assertTrue({"live", "engine", "history", "requests", "best", "hardware", "totals", "conversation"} <= top)
         self.assertEqual(top - set(self.m), set())
 
     def test_the_live_fields(self):
-        live = self.reads("live")
+        live = self.reads("live") - {"models"}                         # the router's, with several models loaded
         self.assertTrue({"state", "slots"} <= live)
         self.assertEqual(live - set(self.m["live"]), set())
 
@@ -80,7 +80,8 @@ NODE = shutil.which("node")
 # app.js run in node over a stub DOM, returning what its pane builders draw for the inputs on stdin
 HARNESS = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder } = require("util");
-const unwrap = src => src.replace(/^\(globalThis\.BTViews[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n");   // the view's code at the top level, as the page contract reads it
+const unwrap = src => src.replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
+const unwrapApp = app => ["console-kit.js", "console-panes.js", "app.js"].map(f => unwrap(fs.readFileSync(app.replace(/app\.js$/, f), "utf8"))).join("\n");   // the three files, as one scope
 const el = () => new Proxy(function () {}, {
   get: (t, k) => k === "classList" ? { toggle() {}, add() {}, remove() {} } : ["style", "dataset"].includes(k) ? {}
     : k === "querySelectorAll" ? () => [] : k === "querySelector" ? () => null : typeof k === "symbol" ? undefined : el(),
@@ -106,7 +107,7 @@ ctx.BTI18N = {
   tag: "en-US", lang: "en", onChange() {}, apply() {},
 };
 const input = JSON.parse(fs.readFileSync(0, "utf8"));
-vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + unwrap(fs.readFileSync(process.argv[2], "utf8")) + `
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + unwrapApp(process.argv[2]) + `
   globalThis.out = {
     slot: Object.values(slotSections(input.slot, [], input.reqs, "full")).join(""),
     card: slotCard(input.slot, [], input.reqs, 100, "full", { draft: true, hit: true, cols: "1fr" }),
@@ -118,6 +119,7 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
       prompt_tokens: 0, reused: null, ttft_s: null, draft_len: null, ctx_used: 18173, drafts_offered: 154, drafts_accepted: 108 }, [],
       [{ id: "r_0007", slot: 0, prompt_tokens: 18005, reused: 18000, output_tokens: 169, decode_tok_s: 209.7, duration_s: 0.9,
          prompt_ms: 30, ttft_s: 0.04, draft_len: 2.5 }], "quarter")).join(""),
+    table: input.table ? requestsPane(input.table.live, input.table.reqs, false) : "",
     lone: mine([{ id: "a", slot: null }, { id: "b", slot: 1 }], { id: 0 }).map(r => r.id),
     reads: [{ id: "c", prompt_tokens: 25797, reused: 25761, prompt_ms: 31 }, { id: "d", prompt_tokens: 24950, reused: 0, prompt_ms: 2166 }],
   };
@@ -196,6 +198,51 @@ class MissingFieldsHide(unittest.TestCase):
         self.assertEqual(out["best"], "d")                               # no best from the server: the fastest real read listed
         self.assertEqual(out["serverBest"], "s")
 
+@unittest.skipUnless(NODE, "needs node")
+class RequestsByModel(unittest.TestCase):
+    """The Requests table names each row's model, and runs one Running row per generating model, only with two or more
+    models loaded; with one it is the single model's table."""
+
+    REQS = [{"id": "r_0002", "model": "Beta", "time": 1700000010, "path": "/v1/chat/completions", "output_tokens": 40,
+             "decode_tok_s": 61.5, "duration_s": 1.2, "finish": "stop", "slot": 0},
+            {"id": "r_0001", "model": "Alpha", "time": 1700000000, "path": "/v1/messages", "output_tokens": 30,
+             "decode_tok_s": 88.0, "duration_s": 0.8, "finish": "stop", "slot": 0}]
+
+    def table(self, live, reqs):
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
+            f.write(HARNESS)
+        self.addCleanup(os.unlink, f.name)
+        slot = {"id": 0, "n_ctx": 4096, "is_processing": False, "state": "idle", "tok_s": 0, "generated": 0, "prompt_tokens": 0}
+        r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "app.js")],
+                           input=json.dumps({"slot": slot, "gpu": {"index": 0}, "reqs": [], "table": {"live": live, "reqs": reqs}}),
+                           capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        html = json.loads(r.stdout)["table"]
+        head = re.findall(r"<th[^>]*>([^<]*)</th>", html.split("</thead>")[0])
+        rows = [re.findall(r"<td[^>]*>(.*?)</td>", row) for row in re.findall(r"<tr[^>]*>(.*?)</tr>", html.split("<tbody>")[1])]
+        return head, rows
+
+    def test_two_models_each_run_its_own_running_row_and_every_row_names_its_model(self):
+        live = {"state": "generating", "tok_s": 150.0, "generated": 70, "elapsed_s": 2.0,
+                "models": [{"model": "Alpha", "state": "generating", "tok_s": 90.0, "generated": 50, "elapsed_s": 2.0},
+                           {"model": "Beta", "state": "generating", "tok_s": 60.0, "generated": 20, "elapsed_s": 1.0},
+                           {"model": "Gamma", "state": "idle", "tok_s": None, "generated": None, "elapsed_s": None}]}
+        head, rows = self.table(live, self.REQS)
+        self.assertEqual(head[:3], ["Time", "ID", "Model"])
+        running = [r for r in rows if r[1] == "Running"]
+        self.assertEqual([(r[2], r[-1]) for r in running], [("Alpha", "90.0"), ("Beta", "60.0")])   # each its own rate
+        self.assertEqual([r[-2] for r in running], ["50", "20"])                                     # and token count
+        self.assertNotIn("150.0", json.dumps(rows))                                                  # never the combined rate
+        self.assertEqual([(r[1], r[2]) for r in rows if r[1] != "Running"], [("r_0002", "Beta"), ("r_0001", "Alpha")])
+
+    def test_one_model_has_no_model_column_and_one_running_row(self):
+        live = {"state": "generating", "tok_s": 90.0, "generated": 50, "elapsed_s": 2.0}
+        head, rows = self.table(live, [{k: v for k, v in r.items() if k != "model"} for r in self.REQS])
+        self.assertNotIn("Model", head)
+        self.assertEqual([(r[1], r[-1]) for r in rows], [("Running", "90.0"), ("r_0002", "61.5"), ("r_0001", "88.0")])
+        self.assertTrue(all(len(r) == len(head) for r in rows))
+
+
 # app.js in node over the stub DOM, with fetch answering each post as `answer` says: the load and unload controls step by step
 CONTROLS = HARNESS.split("const input =")[0] + r"""
 const posts = [];
@@ -204,21 +251,22 @@ ctx.fetch = (path, opts) => {           // the page's polls never answer; each p
   if (!opts || opts.method !== "POST") return new Promise(() => {});
   posts.push(path); return new Promise(res => { answer = res; });
 };
-vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + unwrap(fs.readFileSync(process.argv[2], "utf8")) + `
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + unwrapApp(process.argv[2]) + `
   const models = (a, b) => [{ id: "A", status: { value: a } }, { id: "B", status: { value: b } }];
   const idle = { state: "idle", queued: 0 };
   const settleAll = async () => { for (let i = 0; i < 20; i++) await null; };     // let the post's answer run through
   globalThis.run = async (answer, posts) => {
-    const out = {}, { control, settle, unloadView, state } = BTBar;
+    const out = {}, { control, settle, rowView, state } = BTBar;
+    const power = ms => rowView(ms[0], { live: idle, busy: !!state().pending }).power;   // A's power icon, as the menu draws it
     control("v1/unload", "A"); control("v1/unload", "A"); control("v1/load", "B");
     out.unloadPosts = posts.length;
-    out.during = unloadView(models("loaded", "unloaded"), idle);
+    out.during = power(models("loaded", "unloaded"));
     settle(models("loaded", "unloaded")); out.stillPending = !!state().pending;     // no answer yet: still in flight
     answer()({ ok: true, json: async () => ({}) }); await settleAll();
-    settle(models("unloaded", "unloaded")); out.after = unloadView(models("unloaded", "unloaded"), idle); out.cleared = !state().pending;
+    settle(models("unloaded", "unloaded")); out.after = power(models("unloaded", "unloaded")); out.cleared = !state().pending;
     control("v1/unload", "A"); answer()({ ok: false, status: 409, json: async () => ({ error: { message: "a request is running" } }) });
     await settleAll();
-    out.failedPending = !!state().pending; out.failed = state().failed && state().failed.text; out.restored = unloadView(models("loaded", "unloaded"), idle);
+    out.failedPending = !!state().pending; out.failed = state().failed && state().failed.text; out.restored = power(models("loaded", "unloaded"));
     control("v1/load", "B"); out.loadPending = state().pending && state().pending.path;
     settle(models("unloaded", "loading")); out.loadCleared = !state().pending;
     out.posts = posts.slice();
@@ -240,13 +288,13 @@ class LoadControls(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         o = json.loads(r.stdout)
         self.assertEqual(o["unloadPosts"], 1)                            # repeated clicks and a load meanwhile post nothing
-        self.assertEqual((o["during"]["disabled"], o["during"]["label"]), (True, "Unloading…"))
+        self.assertEqual((o["during"]["off"], o["during"]["title"]), (True, "Unloading…"))
         self.assertTrue(o["stillPending"])
-        self.assertTrue(o["after"]["hidden"])                            # unloaded: the button goes, as with nothing loaded
+        self.assertEqual((o["after"]["act"], o["after"]["on"], o["after"]["off"]), ("rload", False, False))   # unloaded: Load
         self.assertTrue(o["cleared"])
-        self.assertFalse(o["failedPending"])                             # refused: the button is back, the error in the header
+        self.assertFalse(o["failedPending"])                             # refused: the icon is back, the error in the header
         self.assertEqual(o["failed"], "Unload failed: a request is running")
-        self.assertEqual((o["restored"]["disabled"], o["restored"]["label"]), (False, "Unload model"))
+        self.assertEqual((o["restored"]["act"], o["restored"]["off"], o["restored"]["title"]), ("unrow", False, "Unload"))
         self.assertEqual(o["loadPending"], "v1/load")
         self.assertTrue(o["loadCleared"])                                # loading: the load bar takes over
         self.assertEqual(o["posts"], ["v1/unload", "v1/unload", "v1/load"])
@@ -254,7 +302,8 @@ class LoadControls(unittest.TestCase):
     def test_asleep_and_parked_models(self):
         script = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder } = require("util");
-const unwrap = src => src.replace(/^\(globalThis\.BTViews[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n");   // the view's code at the top level, as the page contract reads it
+const unwrap = src => src.replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
+const unwrapApp = app => ["console-kit.js", "console-panes.js", "app.js"].map(f => unwrap(fs.readFileSync(app.replace(/app\.js$/, f), "utf8"))).join("\n");   // the three files, as one scope
 function makeEl(tag = "div") {
   const classes = new Set(), attrs = {};
   const node = {
@@ -321,7 +370,7 @@ const ctx = {
   setTimeout() { return 1; }, clearTimeout() {}, performance: { now: () => 0 }, devicePixelRatio: 1,
   window: { addEventListener() {} }, console,
   AbortController: class { constructor() { this.signal = { aborted: false }; } abort() { this.signal.aborted = true; } },
-  TextDecoder,
+  TextDecoder, CSS: { escape: v => v },
 };
 // app.js resolves UI strings through BTI18N; give the vm the English dictionary, as test_web_logs.cjs does
 const enCtx = { window: {} };
@@ -338,7 +387,7 @@ ctx.BTI18N = {
   date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
   tag: "en-US", lang: "en", onChange() {}, apply() {},
 };
-vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + unwrap(fs.readFileSync(process.argv[3], "utf8")) + `
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + unwrapApp(process.argv[3]) + `
   start();                                                   // shown: draws, and the log stream opens
   const idle = { state: "idle", queued: 0 }, loading = { state: "loading", queued: 0 }, asleep = { state: "asleep", queued: 0 };
   const parkedAndActive = [
@@ -346,18 +395,21 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
     { id: "B", status: { value: "loaded" }, asleep: false, parked_mib: null },
   ];
   const out = {};
-  out.unloadActive = BTBar.unloadView(parkedAndActive, idle);
-  out.unloadDuringSwap = BTBar.unloadView(parkedAndActive, loading);
   const handlers = {}, hdr = { innerHTML: "", addEventListener(k, f) { handlers[k] = f; }, contains: () => false, querySelector: () => null, querySelectorAll: () => [] };
   const click = dataset => handlers.click({ target: { closest: () => ({ dataset, getAttribute: () => null, disabled: false }), }, });
-  const rowsOf = h => [...h.matchAll(/<button type="button" class="[^"]*" data-s="\\w+" role="menuitemradio" aria-checked="(\\w+)" data-k="[^"]*" data-model="(\\w+)"( disabled)? title="[^"]*" aria-label="\\w+, ([^"]*)">/g)]
-    .map(m => ({ id: m[2], checked: m[1], disabled: !!m[3], word: m[4] }));
+  // the open model menu: each row's label (name, status word) and its icons as "action [on|check] go|off"
+  const rowsOf = h => h.split('<div class="mi md"').slice(1).map(r => ({
+    label: (r.match(/aria-label="([^"]*)"/) || [])[1],
+    icons: [...r.matchAll(/<button type="button" class="([^"]*)" data-k="[^"]*" data-act="([\\w-]+)" data-id="[^"]*"( aria-disabled="true")?/g)]
+      .map(m => [m[2], m[1].split(" ").includes("on") ? "on" : "", m[3] ? "off" : "go"].filter(Boolean).join(" ")),
+  }));
+  const barName = () => (hdr.innerHTML.match(/<span class="mn[^"]*">([^<]*)</) || [])[1];
   BTBar.init(hdr, "console");
   BTBar.update({ live: idle, engine: { model: "B" }, models: parkedAndActive });
   click({ dd: "model" });
   out.rows = rowsOf(hdr.innerHTML);
-  out.postsAfterActiveClick = posts.length;                    // active B is a disabled row: nothing to click
-  click({ model: "A" });                                       // parked A: wakes via v1/load
+  out.parkedBar = barName();                                   // a parked model is not counted as loaded
+  click({ act: "rwake", id: "A" });                            // parked A: wakes via v1/load, which swaps it in
   out.postsAfterParkedClick = posts.slice();
   BTBar.settle(parkedAndActive);                               // still asleep: stays pending
   out.pendingWhileAsleep = !!BTBar.state().pending;
@@ -372,11 +424,27 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
     { id: "B", status: { value: "loaded" }, asleep: true, parked_mib: 3000 },
   ], true);
   out.clearedOnWake = !BTBar.state().pending;
+  click({ act: "rsleep", id: "B" });                           // B is loaded and awake in the last state: sleep names it
+  BTBar.settle([{ id: "B", status: { value: "loaded" }, asleep: true }]);
+  click({ dd: "model" });
+  const before = posts.length;
+  click({ act: "unrow", id: "B" });                            // Unload goes at once: loading again undoes it
+  out.unloadPosts = posts.slice(before);
+  BTBar.settle([{ id: "B", status: { value: "unloaded" } }]);
+  // two loaded, A serving: only A's Unload and Sleep are off, with the reason, and the bar counts the models
+  BTBar.update({ live: idle, engine: { model: "B" }, models: [
+    { id: "A", status: { value: "loaded" }, asleep: false, running: 1, queued: 0 },
+    { id: "B", status: { value: "loaded" }, asleep: false, running: 0, queued: 0 },
+    { id: "C", status: { value: "unloaded" }, asleep: false, running: 0, queued: 0 }] });
+  click({ dd: "model" });
+  out.busyRows = rowsOf(hdr.innerHTML);
+  out.busyTitles = (hdr.innerHTML.match(/aria-disabled="true" title="A request is running or queued"/g) || []).length;
+  out.twoBar = barName();
+  click({ dd: "model" });
   const onlyParked = [
     { id: "A", status: { value: "loaded" }, asleep: true, parked_mib: 3000 },
     { id: "B", status: { value: "unloaded" }, asleep: false, parked_mib: null },
   ];
-  out.unloadOnlyParked = BTBar.unloadView(onlyParked, idle);
   M = { live: { state: "asleep", queued: 0, slots: { total: 1, active: 0 } }, engine: { model: "A" }, models: onlyParked };
   BTBar.update(M); draw();                                    // the shell hands each state to the bar, then to the view
   out.onlyParkedHeroEmpty = $(".hero").classList.contains("empty");
@@ -385,10 +453,11 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
     { id: "A", status: { value: "loaded" }, asleep: true },
     { id: "B", status: { value: "unloaded" }, asleep: false },
   ];
-  out.unloadIdleAsleep = BTBar.unloadView(idleAsleep, asleep);
   BTBar.update({ live: asleep, engine: { model: "A" }, models: idleAsleep });
   click({ dd: "model" });
   out.idleAsleepRows = rowsOf(hdr.innerHTML);
+  click({ act: "rwake", id: "A" });                            // asleep in its own process: wake names it
+  out.posts = posts.slice();
   globalThis.out = out;`, Object.assign(ctx, { posts }));
 process.stdout.write(JSON.stringify(ctx.out));
 """
@@ -399,23 +468,32 @@ process.stdout.write(JSON.stringify(ctx.out));
                            capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         o = json.loads(r.stdout)
-        self.assertEqual((o["unloadActive"]["hidden"], o["unloadActive"]["id"], o["unloadActive"]["disabled"]), (False, "B", False))
-        self.assertTrue(o["unloadDuringSwap"]["hidden"])
         self.assertEqual(o["rows"], [
-            {"id": "A", "checked": "false", "disabled": False, "word": "Asleep"},
-            {"id": "B", "checked": "true", "disabled": True, "word": "Loaded"},
+            {"label": "A, Asleep", "icons": ["unrow on go", "rwake on go"]},
+            {"label": "B, Loaded", "icons": ["unrow on go", "rsleep go"]},
         ])
-        self.assertEqual(o["postsAfterActiveClick"], 0)
+        self.assertEqual(o["parkedBar"], "B")
         self.assertEqual(o["postsAfterParkedClick"], [{"path": "v1/load", "body": {"model": "A"}}])
         self.assertTrue(o["pendingWhileAsleep"])
         self.assertTrue(o["clearedOnLoading"])
         self.assertTrue(o["clearedOnWake"])
-        self.assertTrue(o["unloadOnlyParked"]["hidden"])
+        self.assertEqual(o["unloadPosts"], [{"path": "v1/unload", "body": {"model": "B"}}])
+        self.assertEqual(o["busyRows"], [
+            {"label": "A, Loaded", "icons": ["unrow on off", "rsleep off"]},
+            {"label": "B, Loaded", "icons": ["unrow on go", "rsleep go"]},
+            {"label": "C, Load", "icons": ["rload go", "rsleep off"]},
+        ])
+        self.assertEqual(o["busyTitles"], 2)
+        self.assertEqual(o["twoBar"], "2 models loaded")
         self.assertTrue(o["onlyParkedHeroEmpty"])
         self.assertIn("Select a model", o["onlyParkedState"])
-        self.assertEqual((o["unloadIdleAsleep"]["hidden"], o["unloadIdleAsleep"]["id"], o["unloadIdleAsleep"]["disabled"]),
-                         (False, "A", False))
-        self.assertEqual(o["idleAsleepRows"][0], {"id": "A", "checked": "false", "disabled": False, "word": "Asleep"})
+        self.assertEqual(o["idleAsleepRows"], [
+            {"label": "A, Asleep", "icons": ["unrow on go", "rwake on go"]},
+            {"label": "B, Load", "icons": ["rload go", "rsleep off"]},
+        ])
+        self.assertEqual(o["posts"], [{"path": "v1/load", "body": {"model": "A"}}, {"path": "v1/load", "body": {"model": "A"}},
+                                      {"path": "sleep", "body": {"model": "B"}},
+                                      {"path": "v1/unload", "body": {"model": "B"}}, {"path": "wake", "body": {"model": "A"}}])
 
 
 class LogStreamAndLevels(unittest.TestCase):
@@ -434,7 +512,8 @@ class LogStreamAndLevels(unittest.TestCase):
     def test_empty_log_frames_and_err_level_handling(self):
         script = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder, TextEncoder } = require("util");
-const unwrap = src => src.replace(/^\(globalThis\.BTViews[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n");   // the view's code at the top level, as the page contract reads it
+const unwrap = src => src.replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
+const unwrapApp = app => ["console-kit.js", "console-panes.js", "app.js"].map(f => unwrap(fs.readFileSync(app.replace(/app\.js$/, f), "utf8"))).join("\n");   // the three files, as one scope
 function makeEl(tag = "div") {
   const classes = new Set();
   const node = {
@@ -527,7 +606,7 @@ ctx.BTI18N = {
   date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
   tag: "en-US", lang: "en", onChange() {}, apply() {},
 };
-vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + unwrap(fs.readFileSync(process.argv[3], "utf8")) + `
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + unwrapApp(process.argv[3]) + `
   start();                                                   // shown: the log stream opens
   const flush = async () => { for (let i = 0; i < 20; i++) await null; };
   globalThis.run = async () => {
@@ -611,7 +690,8 @@ ctx.run().then(o => process.stdout.write(JSON.stringify(o)));
             self.skipTest("needs node")
         script = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder } = require("util");
-const unwrap = src => src.replace(/^\(globalThis\.BTViews[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n");   // the view's code at the top level, as the page contract reads it
+const unwrap = src => src.replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
+const unwrapApp = app => ["console-kit.js", "console-panes.js", "app.js"].map(f => unwrap(fs.readFileSync(app.replace(/app\.js$/, f), "utf8"))).join("\n");   // the three files, as one scope
 const els = new Map();
 const makeEl = () => {
   const n = {
@@ -654,7 +734,7 @@ ctx.BTI18N = {
   date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
   tag: "en-US", lang: "en", onChange() {}, apply() {},
 };
-vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + "const BTLock = { key: () => \"k1\", show() {}, hide() {} };" + "\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + unwrap(fs.readFileSync(process.argv[3], "utf8")) + `
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + "const BTLock = { key: () => \"k1\", show() {}, hide() {} };" + "\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + unwrapApp(process.argv[3]) + `
   setTab("hw");
   const GiB = 1024 ** 3;
   drawHw({ gpus: [], cpu: 25, cpu_ccd: [42.4, null, 0], ram_used: 60 * GiB, ram_total: 64 * GiB,
@@ -710,7 +790,7 @@ ctx.fetch = async (path, opts) => {
   posts.push({ path, method: opts && opts.method, body: opts && opts.body ? JSON.parse(opts.body) : null });
   return { ok: true, status: 200, json: async () => ({}) };
 };
-vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + unwrap(fs.readFileSync(process.argv[2], "utf8")) + `
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + unwrapApp(process.argv[2]) + `
   globalThis.run = async () => {
     openPricing();
     let prevented = false;

@@ -283,6 +283,7 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
             "[data-ctx]": makeNode("button"),
             ".cx": makeNode("span"),
             ".mdl": makeNode("span"),
+            ".pk": makeNode("span"),
             ".cu": makeNode("span"),
             ".buddy": makeNode("div"),
           };
@@ -494,6 +495,119 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     h.flushRaf();
     assert.equal(h.html().length, 1);
     assert.ok(h.html()[0].includes('class="nil"'), "newChat renders empty state");
+  }
+
+  // the header names the model the chat sends to, kept current by the state stream; a reply under way stays with its model
+  {
+    const enc = new TextEncoder();
+    let finish, target = "Alpha";
+    const bodies = [];
+    const h = bootChat({
+      btLock: { key: () => "" },
+      onFetch: async (url, opts) => {
+        if (url.startsWith("api/docs/search")) return { ok: true, status: 200, json: async () => ({ results: [] }) };
+        bodies.push(JSON.parse(opts.body));
+        let n = 0;
+        return { ok: true, status: 200, body: { getReader: () => ({
+          read: () => n++ === 0 ? Promise.resolve({ value: enc.encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'), done: false })
+            : new Promise(res => { finish = () => res({ value: undefined, done: true }); }) }) } };
+      },
+    });
+    h.ctx.BTBar.model = () => target;
+    const name = () => h.aside.querySelector(".mdl").textContent;
+    h.ctx.BTChat.toggle();
+    assert.equal(name(), "Alpha");
+    target = "Beta";
+    h.ctx.BTChat.sync();                                       // a state frame: the first loaded and awake changed
+    assert.equal(name(), "Beta");
+    h.ta.value = "hello";
+    h.click(["data-send"]);
+    for (let i = 0; i < 5 && !finish; i++) await new Promise(r => setImmediate(r));
+    assert.equal(bodies[0].model, "Beta", "the request names the model explicitly");
+    target = "Alpha";
+    h.ctx.BTChat.sync();
+    assert.equal(name(), "Beta", "while the reply streams, the header keeps the model it goes to");
+    finish();
+    for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r));
+    assert.equal(name(), "Alpha", "the next message goes to the model now first");
+  }
+
+  // with two or more loaded the header is a menu of the loaded models (asleep ones marked, parked and unloaded ones left out);
+  // the pick is kept, names the request, is shut while a reply streams and gives way to the default when its model unloads
+  {
+    const enc = new TextEncoder();
+    let finish = null;
+    const bodies = [];
+    const h = bootChat({
+      btLock: { key: () => "" },
+      onFetch: async (url, opts) => {
+        if (url.startsWith("api/docs/search")) return { ok: true, status: 200, json: async () => ({ results: [] }) };
+        bodies.push(JSON.parse(opts.body));
+        let n = 0;
+        return { ok: true, status: 200, body: { getReader: () => ({
+          read: () => n++ === 0 ? Promise.resolve({ value: enc.encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'), done: false })
+            : new Promise(res => { finish = () => res({ value: undefined, done: true }); }) }) } };
+      },
+    });
+    const row = (id, value, extra = {}) => ({ id, status: { value }, asleep: false, parked_mib: null, ...extra });
+    let models = [row("Alpha", "loaded"), row("Gamma", "loaded", { asleep: true, parked_mib: 900 }), row("Delta", "unloaded")];
+    h.ctx.BTBar.snapshot = () => ({ engine: { max_context: 8192 }, models });
+    h.ctx.BTBar.model = () => (models.find(m => m.status.value === "loaded" && !m.asleep) || {}).id || "";
+    const mdl = h.aside.querySelector(".mdl"), pk = h.aside.querySelector(".pk");
+    const stored = () => JSON.parse(h.ctx.sessionStorage.getItem("basalt.chat")).pick;
+    const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); };
+    h.ctx.BTChat.toggle();
+    assert.equal(pk.hidden, true, "one loaded (a parked one does not count): no menu");
+    assert.equal(pk.innerHTML, "");
+    assert.deepEqual([mdl.hidden, mdl.textContent], [false, "Alpha"], "the header stays the plain name");
+
+    models = [row("Alpha", "loaded"), row("Beta", "loaded", { asleep: true }), ...models.slice(1)];
+    h.ctx.BTChat.sync();
+    assert.equal(mdl.hidden, true);
+    assert.equal(pk.hidden, false, "two loaded: the menu");
+    assert.match(pk.innerHTML, /<button type="button" class="pkb" data-pick aria-haspopup="menu" aria-expanded="false" aria-label="Model to chat with"/);
+    assert.match(pk.innerHTML, /<span>Alpha<\/span>/, "the default: the first loaded and awake");
+    assert.doesNotMatch(pk.innerHTML, /role="menu"/, "shut until clicked");
+    h.click(["data-pick"]);
+    const items = [...pk.innerHTML.matchAll(/data-pm="([^"]*)"( aria-label="[^"]*")?><span class="tx"><span>[^<]*<\/span><\/span>(<svg class="ic zz")?/g)].map(m => [m[1], m[2] || "", !!m[3]]);
+    assert.deepEqual(items, [["Alpha", "", false], ["Beta", ' aria-label="Beta, Asleep"', true]],
+      "the loaded models, the asleep one marked by the sleep icon and named asleep; not parked or unloaded");
+    assert.doesNotMatch(pk.innerHTML, />Asleep</, "no asleep text under the name");
+    assert.match(pk.innerHTML, /aria-checked="true" data-pm="Alpha"/);
+    h.click([], { pm: "Beta" });
+    assert.equal(stored(), "Beta", "the pick is kept with the chat");
+    assert.doesNotMatch(pk.innerHTML, /role="menu"/, "a pick shuts the menu");
+    assert.match(pk.innerHTML, /<span>Beta<\/span>/);
+
+    h.ta.value = "hello";
+    h.click(["data-send"]);
+    for (let i = 0; i < 5 && !finish; i++) await new Promise(r => setImmediate(r));
+    assert.equal(bodies[0].model, "Beta", "the request names the pick (asleep: the request wakes it)");
+    assert.match(pk.innerHTML, /aria-label="Model to chat with" title="Model to chat with" disabled>/, "shut while a reply streams");
+    h.click(["data-pick"]);
+    assert.doesNotMatch(pk.innerHTML, /role="menu"/, "a click does not open it while streaming");
+    h.click([], { pm: "Alpha" });
+    assert.equal(stored(), "Beta", "nor does a pick change while streaming");
+    finish(); finish = null;
+    await settle();
+    assert.doesNotMatch(pk.innerHTML, /disabled>/, "open again once the reply ends");
+
+    h.click(["data-pick"]);
+    h.click([], { pm: "Alpha" });                          // switching between replies: the conversation goes on with Alpha
+    h.ta.value = "again";
+    h.click(["data-send"]);
+    for (let i = 0; i < 5 && !finish; i++) await new Promise(r => setImmediate(r));
+    assert.equal(bodies[1].model, "Alpha");
+    assert.equal(bodies[1].messages.filter(m => m.role === "user").length, 2, "the same conversation");
+    finish(); finish = null;
+    await settle();
+
+    h.click(["data-pick"]);
+    h.click([], { pm: "Beta" });
+    models = [row("Alpha", "loaded"), row("Epsilon", "loaded"), row("Beta", "unloaded")];
+    h.ctx.BTChat.sync();                                   // the picked model unloaded
+    assert.equal(stored(), "", "the pick gives way to the default");
+    assert.match(pk.innerHTML, /<span>Alpha<\/span>/, "and the header follows");
   }
 }
 

@@ -18,6 +18,8 @@
 #include "models/glm5next/adapter.hpp"
 
 #include "basalt/core/diag.hpp"
+#include "basalt/core/kv_floor.hpp"
+#include "basalt/log.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/program/glm_forms.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
@@ -27,6 +29,7 @@
 
 #include <cstdlib>
 #include <memory>
+#include <optional>
 
 namespace basalt::models::glm5next {
 namespace {
@@ -50,13 +53,14 @@ public:
 
     // The window's rows are the start's call: --spec 0 or 1 decodes one row at a time, --spec 2 asks the pack's next-n
     // block for a draft beside the token the model already picked (the block holds one, so more than 2 is that).
-    bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
-        if (a == "--spec") { o.spec = std::atoi(args.next("--spec")); o.spec_given = true; }
-        else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
-        else if (a == "--diag-teacher") o.diag_teacher = true;
-        else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
-        else return false;
-        return true;
+
+    // The caches of the whole --max-context are allocated at start and held (they never grow or shrink), so any --kv-pool floor
+    // is met already.
+    std::optional<int> finish_flags(program::CommonOptions& o) const override {
+        if (o.kv_floor != 0)
+            basalt::log::info("basalt glm5next", "--kv-pool %s: the KV of the whole --max-context is allocated at start and held, so the floor is held already",
+                              core::kv_floor_text(o.kv_floor).c_str());
+        return std::nullopt;
     }
 
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "glm5next"}; }

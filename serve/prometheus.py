@@ -409,4 +409,10 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
                 b.add("basalt_ram_part_bytes", "gauge",
                       "Host RAM breakdown in bytes by part.", [("part", part)], int(ram_parts[part]))
 
+    # the router's queue limits (max-queue, queue-timeout), server-wide: in every entry alike, emitted once
+    limits = next((m["queue_limits"] for m, _ in entries if isinstance(m.get("queue_limits"), dict)), None)
+    if limits is not None:
+        for reason in ("full", "timeout"):
+            b.add("basalt_queue_refused_total", "counter", "Requests the queue limits answered: full (429) or "
+                  "timeout (503).", [("reason", reason)], int(limits["refused"][reason]))
     return b.render()

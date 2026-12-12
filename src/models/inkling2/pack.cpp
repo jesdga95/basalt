@@ -1,30 +1,13 @@
 // src/models/inkling2/pack.cpp - reads the Inkling 2 pack's meta section.
 #include "models/inkling2/pack.hpp"
 
+#include "basalt/model/pack_json.hpp"
+
 #include <sstream>
 
 namespace basalt::models::inkling2 {
-namespace {
-
 using core::Json;
-
-double num_or(const Json* j, double d) { return j && j->is_number() ? j->num() : d; }
-
-std::vector<bool> bools(const Json* j) {
-    std::vector<bool> v;
-    if (j && j->is_array())
-        for (const Json& x : j->items) v.push_back(x.is_number() ? x.num() != 0 : x.b);
-    return v;
-}
-
-std::vector<int> ints(const Json* j) {
-    std::vector<int> v;
-    if (j && j->is_array())
-        for (const Json& x : j->items) v.push_back((int) x.num());
-    return v;
-}
-
-}  // namespace
+using namespace basalt::model::pack_json;
 
 std::vector<Visit> loop_visits(int layers, int start, int end, int passes) {
     std::vector<Visit> v;

@@ -4,7 +4,7 @@ Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/basalt
 
 ## Start-up
 
-The page is up at once and the model loads behind it. The top bar reads the model name and its state in one line (`· Ready`, `· 42%` while it loads, `· Offline`); choosing a model in the picker loads it, and Unload (tap, then the check) is in the `…` menu beside the address and the language; a refused load or unload shows its error in the bar. `/health` and `/metrics`
+The page is up at once and the model loads behind it. The top bar reads the model name and its state in one line (`· Ready`, `· 42%` while it loads, `· Offline`); choosing a model in the picker loads it, and each model's row there has a power icon to load or unload it and a sleep icon to sleep or wake it; a refused load or unload shows its error in the bar. `/health` and `/metrics`
 show the load: `load.percent` and `load.gib`, the GiB placed so far in one figure over every byte the model loads (a card, a second card, RAM, an n-gram table kept in RAM with `ple-io ram`). With [`--health-loading 503`](configuration/index.md), `/health` answers 503 with `progress`, `message` and `Retry-After` while a load runs, for a proxy in front that takes any 200 as ready. A failed start-up load ends the server. Requests wait during a load and get a 503 if it fails.
 
 ## Concurrent requests
@@ -17,8 +17,17 @@ reserve less than 64 and one slot reserves least (the start log's expert cache o
 lone request reaches the whole context as a single slot does; the start log's `KV pool` line states the pool's size and the positions
 it holds. When the pool runs short, idle conversations move to the conversation cache first (the longest idle first), then a new request
 waits for a running one to end, and a running slot that cannot grow is preempted (its cells go to RAM and come back as they were).
-`--no-kv-pool` (config `"kv-pool": false`) gives each of `--max-running` slots (2 or more) its own KV for the whole `--max-context`,
-fixed at start: no slot waits for room or parks, at N times the KV.
+`--kv-pool` (config `"kv-pool"`) sets how much of the pool is held from start. `on` (the default) grows and shrinks the pool with its
+conversations. `--kv-pool N` (a count of tokens: `300000`, `300k` or `1M`; k is x1000, M is x1000000) allocates the KV of N tokens at start
+and holds it until exit, a floor: above N the pool grows and shrinks as with `on`, never below N. `--kv-pool full` holds everything the
+pool could need, `--max-running` x `--max-context`, all allocated at start and never trimmed: no slot waits for room or parks, at N times the
+KV, and the process's VRAM stays flat. `--max-context` still caps every conversation, whatever N is. A start whose floor does not fit is
+refused with the numbers and the largest N that does (with that N the start runs). A floor held from start is VRAM the expert tier does not get:
+a small one fits the room the tier leaves for prompts and caches and changes nothing else, a larger one makes the tier smaller (the
+start log says by how much). `--no-kv-pool` (config `"kv-pool": false`) is the old word for `full`. Qwen4 and
+Qwen3.8-Flash-Next hold the floor at the end of the start, once the expert cache is placed: a floor that fits the VRAM left free
+beside the cache changes nothing else, a larger one takes the cache's last slots, as the conversations it stands for would (the
+start log says how many), and one that does not fit is refused there.
 
 A request's tokens are the same alone and batched (greedy) when every routed expert is computed on one side: all on the GPU
 (Qwen4-35B-A3B resident) or all on the CPU. With experts split between VRAM and RAM (an expert cache, the CPU pool, the PCIe
@@ -222,13 +231,14 @@ them already. A step that still finds no room is refused.
 
 After the given seconds without requests, the engine frees its VRAM (the driver moves the GPU state to host memory). The process and its
 RAM copy of the experts stay (a dense model has no cache to give back first: the driver moves all its GPU state, both cards' on two cards). The next request wakes it in seconds. Linux only. The server stays awake when the GPU state would not fit in
-free RAM with 8 GiB to spare. `--idle-unload` ends the process instead.
+free RAM with 8 GiB to spare. `--idle-unload` ends the process instead. With several models loaded at once, each sleeps or
+unloads after its own idle time.
 
 With several models, [`--model-cache-mib`](configuration/models.md#parking-models-in-ram) keeps a model the router switches away from asleep in RAM in the same way, so its next turn wakes it instead of loading it.
 
 ### External GPU ownership: `POST /sleep` and `POST /wake`
 
-Send an empty JSON object (`{}`), with `Content-Type: application/json` and the configured API key. These controls use
+Send an empty JSON object (`{}`) to hold every loaded model (a model name sleeps one instead, below), with `Content-Type: application/json` and the configured API key. These controls use
 same-origin/trusted-origin checks as `/load`. `/sleep` checkpoints the current model through the same Linux driver
 suspend path as idle sleep and stops its vision sidecar. `200 {"status": "asleep"}` confirms that both have released
 their VRAM. Its process, RAM and conversations remain. Repeated sleep/wake calls are idempotent.
@@ -239,7 +249,19 @@ After explicit sleep, inference, automatic model swaps and `/load` return `503` 
 continues to wake on the next request. An external GPU owner must wait for sleep's `200` before taking the cards and
 release the cards before waking. `/wake` restores the model, its expert cache and its sidecar before replying
 `200 {"status": "awake"}`. It can reload if the process ended; a failed wake retains the external ownership hold.
-With several configured models the hold covers the router, and wake returns to the model that was explicitly slept.
+With several configured models the hold covers the router, and wake returns to the model that was explicitly slept. With
+[several models loaded](configuration/models.md#several-models-loaded-at-once), `/sleep` and `/wake` cover every loaded model.
+
+### One model: `POST /sleep` and `POST /wake` with `{"model": NAME}`
+
+Naming a model sleeps or wakes that model alone, as `--idle-sleep` does it: its VRAM is freed, its process, RAM and
+conversations stay, and its next request wakes it. There is no hold: the other models keep serving, and inference,
+swaps and `/load` go on as usual. Every replica of a pooled model sleeps or wakes. The router runs it between that
+model's requests, never during a swap, an unload, a load or another sleep. The answers are those above: `200` with
+`asleep` or `awake`, `409 busy` while the model has a request running or queued (or another model is swapping or
+unloading), `501 unsupported` when its engine cannot sleep, `503 not loaded` for a model that is not loaded (a wake does
+not load it; a model parked in RAM wakes through `/v1/load` or its next request), and `404` for a name no model answers
+to. The Console's model menu sends these.
 
 `409 {"status": "busy"}` means a request or transition is in progress; retry after it finishes. `501` means suspend
 is unsupported; `503` means insufficient RAM, an unloaded model, or an engine operation failure. Neither confirms
@@ -255,7 +277,8 @@ queued and answered `202 {"status": "pending"}`: it applies when the running req
 wait for it, so steady traffic cannot hold it off. A later POST replaces a queued one (`"replaced": true`). A malformed body is a
 `400`. While the model sleeps, the reserve is kept and applied at the wake (`200 {"status": "asleep"}`), as when it is not loaded.
 `GET /v1/status` shows `vram.pending` (the queued reserve, or `null`), `vram.applied` and `vram.error` (the engine refused
-the queued one).
+the queued one). With [several models loaded](configuration/models.md#several-models-loaded-at-once), every loaded model applies
+the reserve and the answer lists each one's in `models`.
 
 ## Flight recorder: `POST /v1/trace`
 

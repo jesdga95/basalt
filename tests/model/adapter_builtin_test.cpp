@@ -4,6 +4,7 @@
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/models/builtin.hpp"
 #include "basalt/platform/file.hpp"
@@ -118,17 +119,25 @@ int main(int argc, char** argv) {
                   "deepseek41: the drafter's ranking reads at its 3 stages x 128 experts");
         }
     }
-    // the flags as the command line gives them, through the model's own parser and finish_flags
-    const auto lossy_of = [](const model::ModelAdapter& a, std::vector<std::string> words) {
+    // one flag as the command line gives it: the flag table reads it, then the routing reader or the model's own store takes it
+    const auto take_flag = [](const model::ModelAdapter& a, std::vector<char*>& argv, int& i, program::CommonOptions& o) {
+        int code = 0;
+        model::FlagArgs args((int) argv.size(), argv.data(), i);
+        const model::FlagRow* row = model::find_flag(argv[i], a.arch());
+        model::FlagValue value;
+        if (row == nullptr || !model::read_flag(*row, a.arch(), args, value, code)) return false;
+        if (row->id == model::Flag::route_tail_skip || row->id == model::Flag::route_prior) model::read_route_flag(row->id, args, o.route, code);
+        else if (!a.apply_flag(*row, value, args, o, code)) return false;
+        return code == 0;
+    };
+    // the flags as the command line gives them, then the model's finish_flags
+    const auto lossy_of = [&](const model::ModelAdapter& a, std::vector<std::string> words) {
         const auto o = a.make_options();
         words.insert(words.begin(), "basalt");
         std::vector<char*> argv;
         for (auto& w : words) argv.push_back(w.data());
-        for (int i = 1; i < (int) argv.size(); ++i) {
-            int code = 0;
-            model::FlagArgs args((int) argv.size(), argv.data(), i);
-            if (!a.parse_flag(argv[i], args, *o, code) || code != 0) return std::vector<program::CommonOptions::LossyFlag>{{"?", argv[i]}};
-        }
+        for (int i = 1; i < (int) argv.size(); ++i)
+            if (!take_flag(a, argv, i, *o)) return std::vector<program::CommonOptions::LossyFlag>{{"?", argv[i]}};
         (void) a.finish_flags(*o);
         return o->lossy;
     };
@@ -154,20 +163,12 @@ int main(int argc, char** argv) {
         std::vector<std::string> words = {"basalt", "--route-tail-skip", "3"};
         std::vector<char*> argv;
         for (auto& w : words) argv.push_back(w.data());
-        int i = 1, code = 0;
-        model::FlagArgs args((int) argv.size(), argv.data(), i);
-        check(m->parse_flag(argv[1], args, *o, code) && code == 0 && o->route.tail_skip == 3, "--route-tail-skip 3 is taken");
+        int i = 1;
+        check(take_flag(*m, argv, i, *o) && o->route.tail_skip == 3, "--route-tail-skip 3 is taken");
         check(m->finish_flags(*o).value_or(0) == 2, "--route-tail-skip without the pack's experts per token is refused");
     }
-    if (const model::ModelAdapter* d = model::find_adapter("qwen35")) {
-        const auto o = d->make_options();
-        std::vector<std::string> words = {"basalt", "--route-prior"};
-        std::vector<char*> argv;
-        for (auto& w : words) argv.push_back(w.data());
-        int i = 1, code = 0;
-        model::FlagArgs args((int) argv.size(), argv.data(), i);
-        check(!d->parse_flag(argv[1], args, *o, code), "a dense model does not take the routing flags");
-    }
+    check(model::find_flag("--route-prior", "qwen35") == nullptr && model::find_flag("--route-prior", "hy4flash") != nullptr,
+          "a dense model does not take the routing flags");
     if (const model::ModelAdapter* e = model::find_adapter("ernie55")) {
         const auto tf = e->tool_form();
         check(tf.call_open == "<ernie:tool_call>\n" && tf.call_close == "\n</ernie:tool_call>" &&

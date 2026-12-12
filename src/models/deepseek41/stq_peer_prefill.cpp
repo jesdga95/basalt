@@ -103,6 +103,8 @@ struct StqPeerPrefill::Impl {
 
     struct Job {
         const float* x_main = nullptr;
+        const uint16_t* x_f16_main = nullptr;
+        bool use_f16_x = false;
         float* dst_main = nullptr;
         void* main_stream = nullptr;
         int n_tokens = 0;
@@ -437,7 +439,10 @@ struct StqPeerPrefill::Impl {
             const int nc = (int) std::min<int64_t>(chunk_rows_, e.n - r0);
             const int ob = (int) (out_seq_++ & 1);
             if (!ck(cudaStreamWaitEvent(comp_st_, out_free_ev_[ob], 0), "wait out_free")) return false;
-            gather_f32_to_f16(d_x_, d_tok_ + tok_off + r0, d_xq1_, nc, n, comp_st_);
+            if (job.use_f16_x)
+                gather_f16((const uint16_t*) d_x_, d_tok_ + tok_off + r0, d_xq1_, nc, n, comp_st_);
+            else
+                gather_f32_to_f16(d_x_, d_tok_ + tok_off + r0, d_xq1_, nc, n, comp_st_);
             if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, 2 * ff, nc, n, &one, dq_gu_[dq], CUDA_R_16F, n, d_xq1_,
                              CUDA_R_16F, n, &zero, d_gu_, CUDA_R_32F, 2 * ff, CUBLAS_COMPUTE_32F,
                              CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
@@ -468,10 +473,17 @@ struct StqPeerPrefill::Impl {
         const int n = d.n_embd;
         if (!ck(cudaStreamWaitEvent(copy_st_, x_ready_ev_, 0), "wait x_ready")) return;
         if (!ck(cudaStreamWaitEvent(copy_st_, x_free_ev_, 0), "wait x_free")) return;
-        if (!ck(cudaMemcpyPeerAsync(d_x_, peer_device, job.x_main, main_device,
-                                    (size_t) job.n_tokens * (size_t) n * sizeof(float), copy_st_),
-                "copy x to peer"))
-            return;
+        if (job.use_f16_x) {
+            if (!ck(cudaMemcpyPeerAsync(d_x_, peer_device, job.x_f16_main, main_device,
+                                        (size_t) job.n_tokens * (size_t) n * sizeof(uint16_t), copy_st_),
+                    "copy x_f16 to peer"))
+                return;
+        } else {
+            if (!ck(cudaMemcpyPeerAsync(d_x_, peer_device, job.x_main, main_device,
+                                        (size_t) job.n_tokens * (size_t) n * sizeof(float), copy_st_),
+                    "copy x to peer"))
+                return;
+        }
         if (!ck(cudaMemcpyAsync(d_tok_, h_tok_[job.tok_slot], (size_t) job.tok_rows * 4, cudaMemcpyHostToDevice,
                                 copy_st_),
                 "upload tok"))
@@ -512,7 +524,7 @@ bool StqPeerPrefill::open(const Dims& d, std::string& err) { return m_->open(d, 
 void StqPeerPrefill::close() { m_->close(); }
 
 bool StqPeerPrefill::run(const float* x_main, int n_tokens, float clamp_limit, const std::vector<Expert>& experts,
-                         float* dst_main, void* main_stream, std::string& err) {
+                         float* dst_main, void* main_stream, std::string& err, const uint16_t* x_f16_main) {
     Impl* const m = m_;
     if (!m->open_) {
         err = "deepseek41: stq peer prefill: not open";
@@ -572,7 +584,16 @@ bool StqPeerPrefill::run(const float* x_main, int n_tokens, float clamp_limit, c
         }
         off += e.n;
     }
+    bool any_fused = false;
+    for (const Expert& e : experts) {
+        if (e.n <= kFusedRows) {
+            any_fused = true;
+            break;
+        }
+    }
     m->job_.x_main = x_main;
+    m->job_.x_f16_main = x_f16_main;
+    m->job_.use_f16_x = (x_f16_main != nullptr && !any_fused);
     m->job_.dst_main = dst_main;
     m->job_.main_stream = main_stream;
     m->job_.n_tokens = n_tokens;

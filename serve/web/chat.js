@@ -256,6 +256,15 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   S.open = false;                                 // a load or refresh never opens the drawer
   const save = () => put(KEY, JSON.stringify(S));
   let root, log, ta, ctl = null, streaming = false, streamingSalty = false;
+  let sending = "";       // the model a reply under way goes to: every round of it names this one, whatever loads meanwhile
+  let picking = false;    // the header's model menu is open
+  // with several loaded, the models the chat can talk to: every loaded one, asleep included (a request wakes it), none parked in RAM
+  const choices = () => { const M = BTBar.snapshot(); return M ? (M.models || []).filter(m => m.status.value === "loaded" && m.parked_mib == null) : []; };
+  // the model the chat sends to: the one picked while it stays loaded, else the first loaded and awake
+  const target = () => (S.pick && choices().some(m => m.id === S.pick) ? S.pick : BTBar.model());
+  const CHECK = `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7"/></svg>`;
+  // the top bar's sleep icon, lit as on its model rows: an asleep model's mark (the row's label says it)
+  const ZZZ = `<svg class="ic zz" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8.5h4.5L2 14h4.5M8.5 5H12L8.5 9H12M13 2h2l-2 2.6h2"/></svg>`;
 
   const num = (v, d) => BTI18N.num(v, d);
   function statLine(s) {
@@ -520,14 +529,37 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     const line = root.querySelector(".cx");
     line.hidden = !on();
     line.textContent = on() ? t("chat.ctxLine", { n: `~${saltyTokens >= 1000 ? `${(saltyTokens / 1000).toFixed(1)}k` : saltyTokens}` }) : "";
-    const model = BTBar.model();
-    root.querySelector(".mdl").textContent = model || t("chat.noModel");
+    header();
     usage();
+  }
+  // the model the chat sends to, kept current by the state stream; with several loaded it is a menu of them, shut while a reply streams
+  function header() {
+    const opts = choices(), many = opts.length > 1, model = streaming ? sending : target();
+    const mdl = root.querySelector(".mdl"), pk = root.querySelector(".pk");
+    mdl.hidden = many; pk.hidden = !many;
+    if (!many || streaming) picking = false;
+    mdl.textContent = many ? "" : model || t("chat.noModel");
+    const label = chatEsc(t("chat.pickModel"));
+    const h = !many ? "" : `<button type="button" class="pkb" data-pick aria-haspopup="menu" aria-expanded="${picking}" aria-label="${label}" title="${label}"${streaming ? " disabled" : ""}>`
+      + `<span>${chatEsc(model)}</span><i class="chev" aria-hidden="true"></i></button>`
+      + (picking ? `<div class="pp sm" role="menu" aria-label="${label}">${opts.map(m => `<button type="button" class="mi" role="menuitemradio" aria-checked="${m.id === model}" data-pm="${chatEsc(m.id)}"${m.asleep ? ` aria-label="${chatEsc(`${m.id}, ${t("ui.asleep")}`)}"` : ""}>`
+        + `<span class="tx"><span>${chatEsc(m.id)}</span></span>${m.asleep ? ZZZ : ""}${m.id === model ? CHECK : ""}</button>`).join("")}</div>` : "");
+    if (pk._h !== h) { pk.innerHTML = h; pk._h = h; }     // a frame that changes nothing keeps the menu's focus
+  }
+  // a state frame: a picked model that is no longer loaded gives way to the default, and the header follows
+  function sync() {
+    if (S.pick && BTBar.snapshot() && !choices().some(m => m.id === S.pick)) { S.pick = ""; save(); }
+    if (root) header();
+  }
+  function pickMenu(open) {
+    picking = open; header();
+    const el = root.querySelector(open ? '.pk .mi[aria-checked="true"]' : ".pkb");
+    if (el) el.focus();
   }
 
   // one streamed response into `m`: text, reasoning and tool_calls by index; resolves to how it ended
   async function streamOnce(m, messages, signal, tools) {
-    const body = { model: BTBar.model(), stream: true, stream_options: { include_usage: true }, messages,
+    const body = { model: sending, stream: true, stream_options: { include_usage: true }, messages,
       chat_template_kwargs: { enable_thinking: !!S.think } };
     if (tools) body.tools = tools;
     if (!S.think) body.reasoning_effort = "none";
@@ -577,9 +609,10 @@ const BTChat = typeof document === "undefined" ? null : (function () {
 
   async function send() {
     if (streaming) { ctl?.abort(); return; }
-    const model = BTBar.model(), text = ta.value.trim();
+    const model = target(), text = ta.value.trim();
     if (!text) return;
     if (!model) return;
+    sending = model;
     S.msgs.push({ role: "user", content: text });
     ta.value = ""; S.draft = ""; resize();
     streaming = true; ctl = new AbortController();
@@ -596,7 +629,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
 
   function resize() { ta.style.height = "auto"; ta.style.height = `${Math.min(ta.scrollHeight, 160)}px`; ta.style.overflowY = ta.scrollHeight > 160 ? "auto" : "hidden"; }
   function setOpen(v) {
-    S.open = !!v; root.classList.toggle("open", S.open); root.inert = !S.open; save();
+    S.open = !!v; picking = false; root.classList.toggle("open", S.open); root.inert = !S.open; save();
     if (typeof BTBar !== "undefined") BTBar.refresh();
     if (S.open) { probeDocs(); chrome(); draw(); setTimeout(() => ta.focus(), 0); }
   }
@@ -605,7 +638,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   function build() {
     root = document.createElement("aside");
     root.id = "chat"; root.inert = true; root.setAttribute("data-i18n-aria-label", "chat.title");
-    root.innerHTML = `<div class="chd"><span class="mw"><span class="mdl"></span><span class="cx" hidden></span></span><span class="grow"></span>`
+    root.innerHTML = `<div class="chd"><span class="mw"><span class="mdl"></span><span class="pk" hidden></span><span class="cx" hidden></span></span><span class="grow"></span>`
       + `<button type="button" class="x nw" data-new data-i18n-aria-label="chat.newChat" data-i18n-title="chat.newChat"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg></button>`
       + `<button type="button" class="x" data-close data-i18n-aria-label="chat.close" data-i18n-title="chat.close"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>`
       + `</div><div class="clog" role="log" aria-live="off"></div>`
@@ -622,6 +655,8 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     root.addEventListener("click", e => {
       const b = e.target.closest("button");
       if (!b) return;
+      if (b.hasAttribute("data-pick")) { if (!streaming) pickMenu(!picking); return; }
+      if (b.dataset.pm != null) { if (!streaming) { S.pick = b.dataset.pm; save(); } pickMenu(false); return; }
       if (b.hasAttribute("data-send")) send();
       else if (b.hasAttribute("data-buddy")) nextTip();
       else if (b.hasAttribute("data-close")) setOpen(false);
@@ -637,9 +672,18 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       }
     });
     document.addEventListener("keydown", e => {
+      if (picking && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+        const items = [...root.querySelectorAll(".pk .mi")], i = items.indexOf(document.activeElement);
+        e.preventDefault();
+        items[(i + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length].focus();
+        return;
+      }
       if (e.key !== "Escape" || !S.open) return;
+      if (picking) { pickMenu(false); return; }          // Escape shuts the menu first, then the drawer
       setOpen(false);
     });
+    // a click anywhere but the menu shuts it (the path was taken at dispatch: the button the click redrew still counts as inside)
+    document.addEventListener("click", e => { if (picking && !e.composedPath().includes(root.querySelector(".pk"))) { picking = false; header(); } });
     resize();
     probeDocs();
   }
@@ -649,5 +693,5 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   // an interrupted stream in a stored copy is a stopped reply
   S.msgs.forEach(m => { if (m.role === "assistant" && !m.stats && !m.error && !m.stopped && !m.content && !m.reasoning) m.stopped = true; });
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", build); else build();
-  return { toggle: () => setOpen(!S.open), isOpen: () => !!S.open, state: () => S };
+  return { toggle: () => setOpen(!S.open), isOpen: () => !!S.open, state: () => S, sync };
 })();

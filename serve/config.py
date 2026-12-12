@@ -10,7 +10,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from serve import ROOT
+from serve import ROOT, flag_table
 from serve.engine.image_source import parse_url_host
 from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE, vision_mode
 from serve.util.config_json import load_config_json
@@ -19,15 +19,16 @@ from serve.util.parallel import parallel_map
 
 
 CONFIG_VERSION = 2                          # the config file's "version"; a file without one is this format's first
-RUNNING_MAX = 64                            # the most slots; each engine refuses a start above its own
-CONFIG_PATHS = ("model", "tokenizer", "image-dir")       # relative to the config file
+# the options and the engine's flags as data/flags.toml declares them
+SERVER_FLAGS = flag_table.load()["server"]
+ENGINE_FLAGS = flag_table.load()["engine"]
+RUNNING_MAX = flag_table.facts(SERVER_FLAGS["max-running"])["max"]     # the most slots; each engine refuses a start above its own
+CONFIG_PATHS = tuple(k for k, e in SERVER_FLAGS.items() if flag_table.facts(e).get("path"))    # relative to the config file
 # a model entry's own, and what it may also inherit from the top-level "engine"; other server options are the server's
-ENTRY_OPTIONS = frozenset({"model", "alias"})
-MODEL_OPTIONS = frozenset({
-    "gpu", "gpu-mode", "gpu-share", "vision", "vision-exe", "media-cache", "max-running", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
-    "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "thinking-max-codeblocks", "answer-room", "temperature", "top-p", "top-k", "min-p",
-    "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens"})
-GRAMMAR_DEFAULT = True                      # the `grammar` option when neither the file nor the command line sets it
+ENTRY_OPTIONS = frozenset(k for k, e in SERVER_FLAGS.items() if flag_table.facts(e).get("scope") == "model-entry")
+MODEL_OPTIONS = frozenset(k for k, e in SERVER_FLAGS.items() if flag_table.facts(e).get("scope") == "entry")
+# the `grammar` option when neither the file nor the command line sets it
+GRAMMAR_DEFAULT = flag_table.facts(SERVER_FLAGS["grammar"])["default"]
 
 
 def engine_flags_of(engine_bin: str) -> set[str] | None:
@@ -74,7 +75,8 @@ def split_engine_extras(extras: list[str]) -> list[str]:
 
 
 # engine flags that take several values, with their form; every other engine flag takes one
-ENGINE_VALUE_FORMS = {"control-vector-layer-range": ["start", "end"]}
+# the engine flags of several values, with the names of their values
+ENGINE_VALUE_FORMS = {k: flag_table.facts(e)["parts"] for k, e in ENGINE_FLAGS.items() if flag_table.facts(e).get("form") == "two"}
 
 
 def engine_words(key: str, value) -> list[str]:
@@ -139,6 +141,15 @@ def option_words(where: str, key, value, act, here: Path) -> list[str]:
         if not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in value):
             raise ValueError(f"{where}.{key}: a number, a list of numbers or a string")
         return [flag, ",".join(str(x) for x in value)]
+    if name == "kv-pool":                              # true/false as always, or "full", or a count of tokens (300000, "300k", "1M")
+        if isinstance(value, bool):
+            return [flag, "on" if value else "off"]
+        if isinstance(value, float) or not isinstance(value, (str, int)):
+            raise ValueError(f'{where}.{key}: true, false, "full" or a count of tokens (300000, "300k", "1M"), not {value!r}')
+        try:
+            return [flag, kv_pool_setting(str(value))]
+        except argparse.ArgumentTypeError as e:
+            raise ValueError(f"{where}.{key}: {e}") from None
     if act.nargs == 0:                                 # a switch
         if not isinstance(value, bool):
             raise ValueError(f"{where}.{key}: true or false")
@@ -312,8 +323,8 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
     # the engine takes it as its flag (a model of one slot has none and refuses it)
     if a.max_running:
         (cli_words if a_cli.max_running else file_words).extend(["--max-running", str(a.max_running)])
-    if not a.kv_pool:   # every slot's KV its own, fixed at start at the whole --max-context
-        (cli_words if a_cli.kv_pool is False else file_words).extend(["--kv-pool", "off"])
+    if a.kv_pool != "on":   # a floor of KV held from start (full: every slot's whole context; off: the old word for full)
+        (cli_words if a_cli.kv_pool != "on" else file_words).extend(["--kv-pool", a.kv_pool])
     return a, file_argv + cli, file_words, cli_words
 
 
@@ -339,8 +350,8 @@ def engine_groups(words: list[str]) -> list[list[str]]:
 
 
 # flag -> the console's name; a -mib or -gib flag's unit follows its value
-ENGINE_NAMES = {"max-context": "ctx", "pool-workers": "pool", "conversation-cache-disk-mib": "disk-cache",
-                "conversation-cache-mib": "ram-cache", "vram-reserve-mib": "reserve"}
+# the names the start line shows some engine flags under
+ENGINE_NAMES = {k: flag_table.facts(e)["label"] for k, e in ENGINE_FLAGS.items() if "label" in flag_table.facts(e)}
 UNIT_SUFFIXES = {"-mib": "MiB", "-gib": "GiB"}
 
 
@@ -369,9 +380,9 @@ def start_items(file_words: list[str], cli_words: list[str], grammar: tuple[bool
     return items
 
 
-def slots_text(slots: int, per_slot: int, pool: bool) -> str:
-    """The startup slot line: the slots and the context each one can reach (the KV pool) or holds (--no-kv-pool)."""
-    return f"slots {slots} \u00d7 {'up to ' if pool else ''}{per_slot} ctx"
+def slots_text(slots: int, per_slot: int, kv_pool: str) -> str:
+    """The startup slot line: the slots and the context each one can reach (the KV pool) or holds (--kv-pool full)."""
+    return f"slots {slots} \u00d7 {'' if kv_pool in ('full', 'off') else 'up to '}{per_slot} ctx"
 
 
 def with_spec(items: list[str], spec) -> list[str]:
@@ -415,7 +426,7 @@ SAMPLING_KEYS = {
     "temperature": (float, lambda v: _num(v) and v >= 0, "a number >= 0 (0 = greedy)"),
     "top_p": (float, lambda v: _num(v) and 0 < v <= 1, "0 < top_p <= 1"),
     "min_p": (float, lambda v: _num(v) and 0 <= v <= 1, "0 <= min_p <= 1"),
-    "top_k": (int, lambda v: _whole(v) and v >= -1, "an integer >= 0 (0 or -1 = off: every token)"),
+    "top_k": (int, lambda v: _whole(v) and v >= -1, "an integer >= -1 (0 or -1 = off: every token)"),
     "presence_penalty": (float, _num, "a number"),
     "frequency_penalty": (float, _num, "a number"),
     "repetition_penalty": (float, lambda v: _num(v) and v > 0, "a number > 0 (1 = off)"),
@@ -561,6 +572,17 @@ def image_url_host(text: str) -> str:
     return text.strip()
 
 
+KV_POOL_TOKENS = re.compile(r"[1-9][0-9]{0,11}[kKM]?")
+
+
+def kv_pool_setting(text: str) -> str:
+    """argparse type: on, off (the old word for full), full, or a count of tokens: a whole number, with k (x1000) or M (x1000000)."""
+    t = text.strip()
+    if t in ("on", "off", "full") or KV_POOL_TOKENS.fullmatch(t):
+        return t
+    raise argparse.ArgumentTypeError(f"expected on, full or a count of tokens (300000, 300k, 1M; k is x1000, M is x1000000), not {text!r}")
+
+
 def running_count(text: str) -> int:
     """argparse type: a whole number of request slots, 1..RUNNING_MAX."""
     try:
@@ -618,173 +640,44 @@ def video_tokens(text: str) -> int:
     return n
 
 
+# the converters a server option's `type` names in the flag table
+CONVERTERS = {"int": int, "float": float, "lower": str.lower, "running-count": running_count, "kv-pool": kv_pool_setting,
+              "vision": vision_setting, "image-url-host": image_url_host, "budget": budget_count, "answer-room": answer_room,
+              "cost": cost_rate, "video-tokens": video_tokens}
+ACTIONS = {"switch": "store_true", "append": "append", "const": "store_const", "on-off": argparse.BooleanOptionalAction}
+
+
+def parser_arguments(key: str, entry: dict) -> dict:
+    """The add_argument keywords of one option of the flag table's [server] section."""
+    flag = flag_table.facts(entry)
+    kw = {"help": argparse.SUPPRESS if flag.get("hidden") else entry["help"].replace("{max}", str(flag.get("max")))}
+    action = flag.get("action")
+    if action == "optional":                    # the value may be left out: `const` is the option alone
+        kw["nargs"] = "?"
+    elif action is not None:
+        kw["action"] = ACTIONS[action]
+    if "const" in flag:
+        kw["const"] = flag["const"]
+    if "type" in flag:
+        kw["type"] = sampling_option(key.replace("-", "_")) if flag["type"] == "sampling" else CONVERTERS[flag["type"]]
+    if "value" in flag:
+        kw["metavar"] = flag["value"]
+    if "choices" in flag:
+        kw["choices"] = tuple(flag["choices"])
+    if "dest" in flag:
+        kw["dest"] = flag["dest"]
+    if "default" in flag:
+        default = flag["default"]
+        kw["default"] = str(ROOT / default[len("{root}/"):]) if isinstance(default, str) and default.startswith("{root}/") else default
+    elif action == "append" and not flag.get("default_none"):
+        kw["default"] = []
+    return kw
+
+
 def build_parser() -> argparse.ArgumentParser:
+    """The server's options: the [server] section of data/flags.toml, in its order."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                  allow_abbrev=False)
-    ap.add_argument("--mock-engine", action="store_true",
-                    help="run a scripted engine instead of the model, for clients and tests (no --model needed)")
-    ap.add_argument("--model", help="the .basalt model file: the engine, tokenizer, sampling and vision come from it")
-    ap.add_argument("--engine-bin", help=argparse.SUPPRESS)      # set by `basalt serve`
-    ap.add_argument("--alias", help="the model name the API reports (default: the name stored in the model file)")
-    ap.add_argument("--max-running", type=running_count, metavar="N",
-                    help="the most requests that run at once, "
-                         f"1..{RUNNING_MAX} (default 1); the rest queue and are admitted as the pool has room, beside one "
-                         "conversation of the whole --max-context that the pool always holds. The batch windows are sized "
-                         "for N at start, so more costs more memory. With --no-kv-pool: the slots, each with the whole "
-                         "context's cache. A model of one slot refuses it")
-    ap.add_argument("--kv-pool", action=argparse.BooleanOptionalAction, default=True,
-                    help="back every slot's KV cells from one pool as its conversation grows (on by default, for a model "
-                         "that has one); --no-kv-pool gives each slot its own KV for the whole --max-context, fixed at "
-                         "start: N slots cost N times the KV cache (needs --max-running 2 or more)")
-    ap.add_argument("--config", metavar="FILE",
-                    help="a JSON file {\"server\": {...}, \"engine\": {...}, \"models\": [{\"model\": FILE, ...}]}: settings "
-                         "named without the dashes. \"server\" holds what the server shares, \"engine\" what applies to "
-                         "every model that takes it, a model entry that model's own; a list gives a flag several "
-                         "values; the command line wins over it, for every model")
-    ap.add_argument("--vision", nargs="?", const="", default="off", type=vision_setting, metavar="MODE|GPU",
-                    help="image input: off (default), dynamic (inside the engine: it borrows expert-cache slots "
-                         "on the main GPU while it reads an image, no standing VRAM), cpu (no VRAM, slow) or a "
-                         "GPU number, as nvidia-smi numbers them: the encoder sidecar, always on that card")
-    ap.add_argument("--vision-exe", metavar="PATH",
-                    help="custom path to the basalt-vision executable for a sidecar --vision (cpu or a GPU number); "
-                         "default: basalt-vision beside the engine binary")
-    ap.add_argument("--media-cache", action="store_true", default=False,
-                    help="reuse in-memory image embeddings with --vision dynamic when the engine supports it")
-    ap.add_argument("--image-url-host", action="append", default=[], metavar="HOST[:PORT]", type=image_url_host,
-                    help="let requests from other machines name http(s) image URLs on exactly this host (repeatable; "
-                         "without a port, 80 and 443). A name must resolve to public addresses; an IP address is "
-                         "taken as written. Requests from this machine need no flag")
-    ap.add_argument("--image-dir", action="append", default=[], metavar="DIR",
-                    help="let requests from other machines name image files under this directory (repeatable). "
-                         "Requests from this machine need no flag")
-    ap.add_argument("--image-remote-only", action="store_true",
-                    help="treat requests from this machine as remote too, so they get only data: URLs and what "
-                         "--image-url-host and --image-dir allow. For a server behind anything on this machine that "
-                         "forwards other people's requests")
-    ap.add_argument("--host", default="127.0.0.1",
-                    help="the address to listen on: 127.0.0.1 = this PC only (the default), 0.0.0.0 = also other "
-                         "devices on your network (give --api-key)")
-    ap.add_argument("--script", action="append",
-                    help="the mock engine's answer (default: a short greeting); given more than once, requests get "
-                         "them in turn and the last one repeats")
-    ap.add_argument("--port", type=int, default=8080, help="the TCP port to listen on (default 8080)")
-    ap.add_argument("--gpu", help="the GPUs to use, as nvidia-smi numbers them: a number (0), a list whose first is the main "
-                                  "card (0,1), or all (default: GPU 0 alone)")
-    ap.add_argument("--gpu-mode", help="what the GPUs do together, required with two or more: peer (the main card runs every "
-                                       "layer, the others help), split (the layers are divided), tensor or pool (one replica per GPU)")
-    ap.add_argument("--gpu-share", help="the cards' relative shares, one positive number per card in the order of --gpu "
-                                        "(3,1); default: by the mode")
-    ap.add_argument("--tokenizer", default=str(ROOT / "pack/full/tokenizer"),
-                    help="tokenizer directory for the mock engine (a byte tokenizer if absent)")
-    ap.add_argument("--open", action="store_true", help="open the local page in the browser once the model is ready")
-    ap.add_argument("--fit-max-tokens", action="store_true",
-                    help="clamp max_tokens to the remaining context instead of rejecting the request with 400")
-    ap.add_argument("--grammar", action=argparse.BooleanOptionalAction, default=GRAMMAR_DEFAULT,
-                    help="hold every tool call and JSON response format to a grammar in the engine (on by default; a request "
-                         "with strict: true gets it either way); --no-grammar turns it off")
-    ap.add_argument("--more-samplers", choices=("on", "off"), default=None,
-                    help="on: a request may set tfs, typical, top_a, xtc, dynatemp and smoothing (they need top_k 1..64); "
-                         "off (the default) such a request gets a 400. Command line only")
-    ap.add_argument("--gbnf-grammar", choices=("on", "off"), default=None,
-                    help="on: a request on any generation API may hold its text to its own `grammar` (GBNF text) or "
-                         "`grammar_schema` (a JSON schema); off (the default) such a request gets a 400. The chat APIs' "
-                         "grammar for tools and response formats is --grammar's either way. Command line only")
-    ap.add_argument("--api-key", default="",
-                    help="require this key on /v1/* (Authorization: Bearer ... or x-api-key); command line only, "
-                         "not allowed in a --config file")
-    ap.add_argument("--api-key-file", default="", metavar="FILE",
-                    help="read that key from the first line of FILE, which keeps it out of the process list; command "
-                         "line only")
-    ap.add_argument("--allowed-host", action="append", default=[], metavar="NAME",
-                    help="also answer to this Host name (repeatable; \"*\" turns the check off)")
-    ap.add_argument("--cors-origin", action="append", default=[], metavar="ORIGIN",
-                    help="let web pages from this origin use /v1/* (repeatable)")
-    ap.add_argument("--session-headers", default="", metavar="NAMES",
-                    help="comma-separated HTTP header names prepended to the session-id lookup order")
-    ap.add_argument("--max-payload-mib", type=int, default=256, metavar="MIB",
-                    help="the largest request body the server reads, in MiB; a bigger one gets a 413 (default 256)")
-    ap.add_argument("--debug", action="store_true",
-                    help="log one line per request and the raw model text after each reply, and the engine's decode-gap warnings (--gap-warnings)")
-    ap.add_argument("--request-lines", action="store_true",
-                    help="echo the engine's per-request summary on stdout, for a supervisor that only sees this output")
-    ap.add_argument("--lazy", action="store_true", help="start the API unloaded; load on first request; a sidecar image encoder is dropped, --vision dynamic stays")
-    ap.add_argument("--idle-unload", type=float, default=None, metavar="SECONDS",
-                    help="unload the model after this many seconds without requests; the next request loads it again")
-    ap.add_argument("--model-cache-mib", type=int, default=0, metavar="MIB",
-                    help="park a model the router switches away from in RAM, up to this many MiB across all parked "
-                         "models (least recently used out first), so switching back is a RAM copy and not a load from the "
-                         "SSD; 0 = off (Linux; the driver suspends the engine's GPU state)")
-    ap.add_argument("--idle-sleep", type=float, default=None, metavar="SECONDS",
-                    help="put the model to sleep after this many seconds without requests: its VRAM is freed, its RAM "
-                         "copy, conversations and learned expert placement stay, and the next request wakes it in a few "
-                         "seconds (Linux; the driver suspends the engine's GPU state)")
-    for key, text in (
-            ("temperature", "0 = greedy; higher is more random"),
-            ("top-p", "nucleus cutoff, 0 < value <= 1 (1 = off)"),
-            ("top-k", "keep the K likeliest tokens (0 = off: every token)"),
-            ("min-p", "drop tokens less likely than this times the likeliest, 0..1 (0 = off)"),
-            ("presence-penalty", "flat penalty on a token seen in the window"),
-            ("frequency-penalty", "penalty growing with how often a token was seen"),
-            ("repetition-penalty", "multiplicative penalty on seen tokens, > 0 (1 = off)"),
-            ("penalty-last-n", "the window the penalties look back over, in tokens (at most 4096)"),
-            ("seed", "fix the random draw, an integer"),
-            ("tfs", "tail-free cutoff 0..1 (0 or 1 = off)"),
-            ("typical", "locally typical cutoff 0..1 (0 or 1 = off)"),
-            ("top-a", "keep p >= top_a * p_max^2, 0..1 (0 = off)"),
-            ("xtc-threshold", "xtc's drop threshold 0..0.5"),
-            ("xtc-probability", "xtc's drop chance 0..1 (0 = off)"),
-            ("dynatemp-min", "dynamic temperature floor >= 0 (off when = dynatemp-max)"),
-            ("dynatemp-max", "dynamic temperature ceiling >= 0"),
-            ("dynatemp-exponent", "dynamic temperature entropy exponent >= 0"),
-            ("smoothing-factor", "koboldcpp smoothing strength >= 0 (0 = off)"),
-            ("smoothing-curve", "koboldcpp smoothing curve (a number)"),
-            ("thinking-temperature", "the thinking block's temperature; temperature applies after </think>")):
-        ap.add_argument(f"--{key}", type=sampling_option(key.replace("-", "_")), metavar="N", default=None,
-                        help=f"default {key.replace('-', '_')} for requests that leave it out, over the model file's: {text}")
-    ap.add_argument("--min-free-vram-mib", type=int, default=None,
-                    help="load an unloaded model only when this much VRAM is free, else answer 503")
-    ap.add_argument("--reasoning-effort", type=str.lower, choices=("none", "low", "medium", "high", "xhigh", "max"),
-                    default=None, help="default reasoning effort for requests that name none (no effort, thinking "
-                                       "switch or budget); unset, the model's template decides")
-    ap.add_argument("--reasoning-budget-tokens", type=budget_count, default=None, metavar="N",
-                    help="default thinking budget for requests that leave reasoning_budget_tokens out (0 = none): at "
-                         "the budget the thinking is closed and the answer starts, so set it below the request's "
-                         "max_tokens")
-    ap.add_argument("--thinking-loop-tokens", type=budget_count, default=256, metavar="N",
-                    help="end the thinking and let the model answer when it repeats one token this many times in a "
-                         "row inside the thinking (0 = never)")
-    ap.add_argument("--thinking-max-codeblocks", type=budget_count, default=0, metavar="N",
-                    help="end the thinking and let the model answer once it completes N fenced code blocks inside the "
-                         "thinking (0 = off; e.g. 6-8 stops runaway draft-rewrite loops)")
-    ap.add_argument("--force-call-on-reopen", action="store_true", default=False,
-                    help="for models that think in blocks: when tools are offered and the model opens a second thinking "
-                         "block before saying anything or calling a tool, close it and force a call, as tool_choice "
-                         "required would (default: the model decides)")
-    ap.add_argument("--video-max-tokens", type=video_tokens, default=None, metavar="N",
-                    help=f"the most image tokens one video may take over all its frames (default: the model's own "
-                         f"budget, else {VIDEO_MAX_TOKENS}): "
-                         "frames are sampled at 2 a second (4 to 768; a request's video part may ask fps and "
-                         "max_frames) and scaled down together to fit")
-    ap.add_argument("--answer-room", type=answer_room, default="auto", metavar="auto|N",
-                    help="output tokens kept for closing the thinking and the answer: auto (a quarter of the cap, at "
-                         "least 512, at most half) or a whole number of tokens (0 = none); an explicit request budget "
-                         "of 0 opts out")
-    ap.add_argument("--totals-file", default="", metavar="PATH",
-                    help="file for persistent token counts (default: <config>.totals.json next to the config, and with several "
-                         "models <config>.totals.<model>.json, the name lowercased with spaces dropped; "
-                         "'none' disables)")
-    ap.add_argument("--health-loading", choices=("200", "503"), default="200",
-                    help="GET /health while a model loads (the start-up load, a swap, a wake): 200 (the default) answers 200 with "
-                         "\"loaded\": false and the load's percent, as the web page reads; 503 answers 503 with the same fields "
-                         "plus \"progress\" (0..1), \"message\" and a Retry-After, for a proxy in front that takes any 200 as ready")
-    ap.add_argument("--totals-reset", action="store_true",
-                    help="reset the persistent counters: move the current file to .prev.json and start fresh")
-    ap.add_argument("--cost-in", type=cost_rate, default=0, metavar="USD",
-                    help="price per million input tokens in US dollars (default 0)")
-    ap.add_argument("--cost-out", type=cost_rate, default=0, metavar="USD",
-                    help="price per million output tokens in US dollars (default 0)")
-    ap.add_argument("--cost-cache-write", type=cost_rate, default=None, metavar="USD",
-                    help="price per million new (cache-write) input tokens (default: same as --cost-in)")
-    ap.add_argument("--cost-cache-hit", type=cost_rate, default=None, metavar="USD",
-                    help="price per million reused (cache-hit) input tokens (default: same as --cost-in)")
+    for key, entry in SERVER_FLAGS.items():
+        ap.add_argument(f"--{key}", **parser_arguments(key, entry))
     return ap

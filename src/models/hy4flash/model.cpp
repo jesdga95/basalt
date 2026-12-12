@@ -12,6 +12,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/log.hpp"
+#include "basalt/model/pack_json.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/platform/file.hpp"
@@ -160,6 +161,8 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.route_tail_skip = flags_.route.tail_skip;
     s.route_prior = flags_.route.prior;
     s.vram_reserve_mib = vram_reserve().mib;
+    s.kv_floor_bytes = kv_pool_[(size_t) card].reservoir.floor_bytes();   // held before the tier opens (plan)
+    s.kv_floor_one_conv = kv_pool_[(size_t) card].floor_one_conv;
     s.peer_reserve_mib = flags_.peer_reserve_mib;
     s.expert_cache = flags_.expert_cache;
     s.resident_budget = flags_.resident_budget;
@@ -200,22 +203,13 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
 
 namespace {
 
-// The session's row constants (session.cpp): the rows of one attention step inside a chunk, and the indexer's raw ring.
+// The session's row constants (session_bufs.hpp): the rows of one attention step inside a chunk, and the indexer's raw ring.
 constexpr int kSplitAttRows = 2048;
 constexpr int kSplitRawRing = kSplitAttRows + 16;
-constexpr int kSplitSwaStep = 256;   // a window layer's ring beside its window (session.cpp kSwaStep)
+constexpr int kSplitSwaStep = 256;   // a window layer's ring beside its window (session_bufs.hpp kSwaStep)
 // what a card holds for the forward's row buffers and state whatever its layers (the prompt path halves its chunk until
 // the buffers fit, so this is the floor a run needs, not what it spends)
 constexpr uint64_t kSplitPromptFloor = 1ull << 30;
-
-/// The layer `name` belongs to ("blk.<l>.*"), -1 for a global tensor.
-int tensor_layer(const std::string& name) {
-    if (name.compare(0, 4, "blk.") != 0) return -1;
-    size_t i = 4;
-    int l = 0;
-    while (i < name.size() && name[i] >= '0' && name[i] <= '9') l = l * 10 + (name[i++] - '0');
-    return i < name.size() && name[i] == '.' && i > 4 ? l : -1;
-}
 
 /// The device bytes `name` takes as it loads (the tensor loop's own roundings: the Q8_0 head, the BF16 routers).
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
@@ -253,7 +247,7 @@ model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
     for (int l = 0; l < g.n_layers; ++l) {
         uint64_t bytes = 0;
         for (const auto& [name, t] : pack_.tensors)
-            if (tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t);
+            if (model::pack_json::tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t);
         if (g.swa[(size_t) l])
             bytes += (uint64_t) (g.window + kSplitSwaStep) * ctxp::kRowWidth * (f32_ ? 4 : 2);   // the window layer's ring
         else
@@ -264,7 +258,7 @@ model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
     // buffers' floor on both
     uint64_t head_side = 0;
     for (const auto& [name, t] : pack_.tensors)
-        if (tensor_layer(name) < 0 && name != "token_embd.weight" && name != "per_layer_token_embd.weight")
+        if (model::pack_json::tensor_layer(name) < 0 && name != "token_embd.weight" && name != "per_layer_token_embd.weight")
             head_side += tensor_dev_bytes(name, t);
     if (req_ && req_->draft) {   // the drafter rides with the head: count it before dfly_plan allocates it
         uint64_t dfly_b = 0;
@@ -467,7 +461,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
             d.bytes = t.bytes / 2;
         }
         // the card of a split runs the tensor's layer (the global tensors and the head ride with the head card)
-        const int tl = tensor_layer(name);
+        const int tl = model::pack_json::tensor_layer(name);
         d.device = card_device(tl >= 0 ? card_of(tl) : head_card());
         OnDevice here(d.device);
         // the prompt products (MMQ) read the last row of a matrix whose rows are not a multiple of 256 values on to the next
@@ -582,6 +576,17 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
                               kPoolModuleRoom + kPoolPromptRoom;
         kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
     }
+    // --kv-pool full|N: each card's floor is held now, before the expert tier takes what the card has left
+    // (a floor that does not fit is refused once the slots are made, with the count of tokens every card fits)
+    for (int c = 0; r.ok() && c < cards() && req.kv_floor != 0; ++c) {
+        OnDevice here(card_device(c));
+        const model::ModelSession* first = sessions.front().get();
+        const auto bytes = [first, c](int64_t p) { return first->kv_floor_bytes(c, p); };
+        std::string e;
+        if (!core::hold_kv_floor(kv_pool_[(size_t) c], req.kv_floor, {std::max(req.sessions, 1), ctx_, bytes}, kv_pool_[(size_t) c].pool.budget(),
+                                 cards() > 1 ? "CUDA" + std::to_string(card_device(c)) : std::string(), e, first->kv_floor_after(c), true))
+            r = {model::Status::Error, e};
+    }
     if (r.ok()) r = sessions.front()->prepare();
     // the slots beside the first, once the tier is placed: the start's placement is the one-slot placement, and what they
     // take now comes out of the pools' budget
@@ -598,6 +603,11 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
         core::KvPool& p = kv_pool_[(size_t) c].pool;
         const uint64_t took = before[(size_t) c] > after ? before[(size_t) c] - after : 0;
         p.set_budget(p.budget() > took ? p.budget() - took : 0);
+    }
+    if (r.ok()) {
+        std::vector<core::KvFloorCheck> floors;
+        for (int c = 0; c < cards(); ++c) floors.push_back({&kv_pool_[(size_t) c], 0});
+        if (std::string e; !core::check_kv_floors(floors, e)) r = {model::Status::Error, e};
     }
     batch_.set_slots((int) sessions.size());
     planning_ = nullptr;

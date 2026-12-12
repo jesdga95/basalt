@@ -305,8 +305,9 @@ void Engine::init_repro_kv_budget() {
 
 basalt::model::Result Session::prepare() {
     // Take the shared snapshot once, after the server has reserved its checkpoint buffers; the ceiling is stated then too,
-    // with nothing left to allocate.
+    // with nothing left to allocate. A KV floor (--kv-pool full|N) is held first: it is part of what both then count.
     if (b_ == 0) {
+        if (std::string e; !e_.hold_pool_floor(e)) return {basalt::model::Status::Error, e};
         e_.init_repro_kv_budget();
         e_.state_kv_ceiling();
     }
