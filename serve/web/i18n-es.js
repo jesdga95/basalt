@@ -81,6 +81,7 @@ window.BASALT_LOCALES.es = {
   "requests.lastRestore": "Última restauración",
   "requests.ramTier": "Nivel de RAM",
   "requests.diskTier": "Nivel de disco",
+  "requests.tierOff": "desactivado",
   "requests.diskTierLine": "{n} chat · {gib} GiB / {budget} GiB",
   "requests.diskIo": "E/S de disco",
   "requests.diskIoLine": "lectura {read} GiB · escritura {written} GiB · transmitido {streamed} GiB",

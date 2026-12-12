@@ -26,6 +26,7 @@ class PageContract(unittest.TestCase):
         tok = ByteTokenizer()
         self.engine = MockEngine(tok, "Hi.")
         self.engine.conversation = {"parked": 2, "bytes": 5, "evictions": 1, "refused": 3, "restored": 9, "restored_ms": 1.5,
+                                    "cache_mib": 6144, "cache_slots": 4, "disk_mib": 131072,
                                     "disk_files": 0, "disk_bytes": 0, "disk_budget": 0, "disk_read_bytes": 0,
                                     "disk_written_bytes": 0, "disk_streamed_bytes": 0, "disk_evicted": 0,
                                     "disk_dropped": 0, "disk_refused_budget": 0, "disk_refused_queue": 0,

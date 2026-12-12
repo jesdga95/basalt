@@ -41,7 +41,7 @@ function slotRows(rows, series, all = rows) {
 }
 const seg = parts => `<div class="sbar">${parts.map(p => `<i style="width:${(clamp(p[1], 0, 1) * 100).toFixed(2)}%;background:${p[0]}"></i>`).join("")}</div>`;
 const ep = p => String(p || "-").replace("/v1/", "").replace("chat/completions", "chat");
-const kv = (k, v) => `<div><dt>${k}</dt><dd>${v}</dd></div>`;
+const kv = (k, v, cls) => `<div><dt>${k}</dt><dd${cls ? ` class="${cls}"` : ""}>${v}</dd></div>`;
 const kvs = rows => `<dl class="kv sm">${rows.filter(Boolean).map(r => kv(r[0], r[1])).join("")}</dl>`;
 // each section: heading, the headline figure, its graphic right under it, then the rows that detail it. A row whose field the
 // server does not send yet (PENDING) is left out
@@ -227,16 +227,22 @@ function lastList(reqs, best) {
 function cacheList(conv, live) {
   const up = !["unloaded", "asleep", "loading"].includes(live.state) && conv;
   if (!up) return "";
+  // an off tier is said, not hidden: the server seeds the configured sizes (0 = that tier off); an engine too old
+  // to seed reports nothing and its figures stand in for the state
+  const ramOff = conv.cache_mib !== undefined && !(conv.cache_mib > 0 && (conv.cache_slots ?? 4) > 0);
+  const diskOn = conv.disk_files !== undefined;
+  const diskOff = conv.disk_mib !== undefined ? conv.disk_mib <= 0 : !diskOn;
   const ram = num(conv.parked) ? conv.parked : 0;
-  const hasDisk = num(conv.disk_files);            // the disk tier reports its own figures only when it is on
-  const diskN = hasDisk ? conv.disk_files : 0;
+  const diskN = diskOn ? conv.disk_files : 0;
   const refused = num(conv.refused) ? conv.refused : 0;
   const evicted = num(conv.evictions) ? conv.evictions : 0;
-  if (!ram && !diskN && !refused && !evicted) return "";
-  let rows = kv(esc(BTI18N.t('requests.ramTier')), esc(BTI18N.t('requests.chatCachedLine', { n: ram, gib: gib(conv.bytes) })));
-  if (hasDisk)
-    rows += kv(esc(BTI18N.t('requests.diskTier')), esc(BTI18N.t('requests.diskTierLine', { n: diskN, gib: gib(conv.disk_bytes), budget: gib(conv.disk_budget) })));
-  if (hasDisk) {
+  if (!ram && !diskN && !refused && !evicted && !ramOff && !diskOff) return "";
+  let rows = ramOff ? kv(esc(BTI18N.t('requests.ramTier')), esc(BTI18N.t('requests.tierOff')), "off")
+                    : kv(esc(BTI18N.t('requests.ramTier')), esc(BTI18N.t('requests.chatCachedLine', { n: ram, gib: gib(conv.bytes) })));
+  rows += diskOff ? kv(esc(BTI18N.t('requests.diskTier')), esc(BTI18N.t('requests.tierOff')), "off")
+                  : diskOn ? kv(esc(BTI18N.t('requests.diskTier')), esc(BTI18N.t('requests.diskTierLine', { n: diskN, gib: gib(conv.disk_bytes), budget: gib(conv.disk_budget) })))
+                           : "";
+  if (diskOn) {
     // the tier's own counters: what moved, what was lost, and what admission turned away
     // num() is a predicate here (it yields true/false, not the value), so the sums add the raw
     // metrics: a zero counter must sum to zero and hide its row, a missing one to zero too

@@ -81,6 +81,7 @@ window.BASALT_LOCALES.ru = {
   "requests.lastRestore": "Последнее восстановление",
   "requests.ramTier": "Уровень RAM",
   "requests.diskTier": "Уровень диска",
+  "requests.tierOff": "выключен",
   "requests.diskTierLine": "{n} чат(ов) · {gib} ГиБ / {budget} ГиБ",
   "requests.diskIo": "Диск I/O",
   "requests.diskIoLine": "чтение {read} ГиБ · запись {written} ГиБ · стрим {streamed} ГиБ",

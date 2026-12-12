@@ -81,6 +81,7 @@ window.BASALT_LOCALES.zh = {
   "requests.lastRestore": "上次恢复",
   "requests.ramTier": "RAM 层",
   "requests.diskTier": "磁盘层",
+  "requests.tierOff": "关闭",
   "requests.diskTierLine": "{n} 条对话 · {gib} GiB / {budget} GiB",
   "requests.diskIo": "磁盘 I/O",
   "requests.diskIoLine": "读取 {read} GiB · 写入 {written} GiB · 流式 {streamed} GiB",

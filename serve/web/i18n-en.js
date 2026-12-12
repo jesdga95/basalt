@@ -81,6 +81,7 @@ window.BASALT_LOCALES.en = {
   "requests.lastRestore": "Last restore",
   "requests.ramTier": "RAM tier",
   "requests.diskTier": "Disk tier",
+  "requests.tierOff": "off",
   "requests.diskTierLine": "{n} chat · {gib} GiB / {budget} GiB",
   "requests.diskIo": "Disk I/O",
   "requests.diskIoLine": "read {read} GiB · written {written} GiB · streamed {streamed} GiB",

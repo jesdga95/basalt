@@ -72,6 +72,7 @@ window.BASALT_LOCALES.tr = {
   "requests.lastRequest": "Son istek",
   "requests.ramTier": "RAM katmanı",
   "requests.diskTier": "Disk katmanı",
+  "requests.tierOff": "kapalı",
   "requests.diskTierLine": "{n} sohbet · {gib} GiB / {budget} GiB",
   "requests.ramDeclined": "RAM reddi",
   "requests.ramDeclinedTip": "Park etme RAM girişinde reddedildi (boş RAM tabanın altında); disk katmanı bunları üstlenir; Disk katmanı satırına bakın.",
