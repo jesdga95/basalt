@@ -141,7 +141,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             bool was_off = false;
             std::string why;
             if (!basalt::core::parse_kv_floor(v, o.kv_floor, was_off, why)) { basalt::log::error("basalt", "--kv-pool: %s", why.c_str()); return 2; }
-            if (was_off) { basalt::log::error("basalt", "--kv-pool: on, full or a count of tokens"); return 2; }
+            if (was_off) basalt::log::info("basalt", "--kv-pool off now means --kv-pool full: the KV for every slot's whole context is allocated at start and held");
         }
         else if (a == "--gap-warnings" || a.rfind("--gap-warnings=", 0) == 0) {
             basalt::core::Diag& d = basalt::core::diagnostics();
