@@ -295,6 +295,7 @@ window.BASALT_LOCALES.en = {
   "topbar.unloadAsk": "Unload?",
   "topbar.unloadConfirm": "Confirm unload",
   "topbar.copyImage": "Copy image",
+  "topbar.switchStyle": "Switch style",
   "topbar.copied": "Copied",
   "topbar.download": "Download",
   "topbar.close": "Close",

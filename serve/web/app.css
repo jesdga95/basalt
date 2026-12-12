@@ -768,14 +768,15 @@ a.tot { color: inherit; text-decoration: none; }
 .shr .cv { position: relative; }
 .shr canvas { display: block; width: 100%; height: auto; outline: 1px solid rgba(255, 255, 255, .07); }
 .shr .sc1 { position: absolute; top: 0; right: 0; width: 22%; height: 20%; background: radial-gradient(ellipse at 100% 0, rgba(8, 10, 12, .85), rgba(8, 10, 12, 0) 70%); pointer-events: none; }
-.shr .sc2 { position: absolute; right: 0; bottom: 0; width: 46%; height: 22%; background: linear-gradient(to left, #0C0F12 0, #0C0F12 62%, rgba(12, 15, 18, 0) 100%);
-  -webkit-mask-image: linear-gradient(to top, #000 62%, transparent); mask-image: linear-gradient(to top, #000 62%, transparent); pointer-events: none; }
 .shr .xb { position: absolute; top: 14px; right: 14px; display: grid; place-items: center; width: 32px; height: 32px; border-radius: 8px; color: var(--fg-3); }
 .shr .xb:hover { color: var(--fg); }
-.shr .bs { position: absolute; right: 16px; bottom: 10px; display: flex; gap: 10px; }
+/* the buttons rest on a shade that fades out to the left and upward, so they stay clear of the card's footer text */
+.shr .bs { position: absolute; right: 0; bottom: 0; z-index: 1; display: flex; gap: 10px; padding: 34px 16px 10px 96px; }
+.shr .bs::before { content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none; background: linear-gradient(to left, #0C0F12 0, #0C0F12 calc(100% - 96px), rgba(12, 15, 18, 0) 100%);
+  -webkit-mask-image: linear-gradient(to top, #000 60%, transparent); mask-image: linear-gradient(to top, #000 60%, transparent); }
 .shr .bs .btn { background: #090B0D; }
 .shr .note { margin: 12px 0 0; min-height: 18px; text-align: center; font: 400 12.5px/1.4 var(--font-sans); color: var(--fg-3); }
-@media (max-width: 900px) { .shr { width: min(860px, calc(calc(100 * var(--vw)) - 40px)); } .shr .bs { right: 8px; bottom: 8px; gap: 6px; } .shr .bs .btn { padding: 0 10px; } }
+@media (max-width: 900px) { .shr { width: min(860px, calc(calc(100 * var(--vw)) - 40px)); } .shr .bs { padding: 28px 8px 8px 56px; gap: 6px; } .shr .bs .btn { padding: 0 10px; } }
 .mon-tb { display: flex; align-items: baseline; gap: 12px; }
 
 /* ---- the chat drawer (chat.js): a right sidebar under the top bar, over the page ---- */

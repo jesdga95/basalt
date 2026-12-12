@@ -295,6 +295,7 @@ window.BASALT_LOCALES.zh = {
   "topbar.unloadAsk": "卸载？",
   "topbar.unloadConfirm": "确认卸载",
   "topbar.copyImage": "复制图片",
+  "topbar.switchStyle": "切换风格",
   "topbar.copied": "已复制",
   "topbar.download": "下载",
   "topbar.close": "关闭",

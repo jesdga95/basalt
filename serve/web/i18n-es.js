@@ -295,6 +295,7 @@ window.BASALT_LOCALES.es = {
   "topbar.unloadAsk": "¿Descargar?",
   "topbar.unloadConfirm": "Confirmar descarga",
   "topbar.copyImage": "Copiar imagen",
+  "topbar.switchStyle": "Cambiar estilo",
   "topbar.copied": "Copiado",
   "topbar.download": "Guardar",
   "topbar.close": "Cerrar",

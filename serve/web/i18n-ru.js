@@ -295,6 +295,7 @@ window.BASALT_LOCALES.ru = {
   "topbar.unloadAsk": "Выгрузить?",
   "topbar.unloadConfirm": "Да, выгрузить",
   "topbar.copyImage": "Копировать",
+  "topbar.switchStyle": "Сменить стиль",
   "topbar.copied": "Скопировано",
   "topbar.download": "Скачать",
   "topbar.close": "Закрыть",
