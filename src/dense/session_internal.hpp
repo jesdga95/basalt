@@ -7,6 +7,7 @@
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/expert_map.hpp"
+#include "basalt/core/head_draws.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -134,7 +135,6 @@ public:
     void kv_trim(int64_t positions) override;
     uint64_t kv_floor_bytes(int, int64_t positions) const override { return st_.pooled.pages_growth(positions); }
     std::string kv_pool_line() const override;
-    int64_t kv_bytes() const override { return st_.pooled.empty() ? -1 : (int64_t) st_.pooled.backing(); }
     size_t cells_bytes(int64_t positions) const override;
     Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
@@ -166,8 +166,7 @@ private:
     }
     bool join_commit();
     Result settle(int64_t pos, bool defer = false);
-    bool device_bias(float*& dev, const float* host, std::string& err);
-    bool device_mask(uint32_t*& dev, const uint32_t* host, std::string& err);
+    core::HeadRows head_rows() const { return {st_.logits, st_.stream, d_hist_, history_len_, output_row_}; }
     bool lp_buffers(std::string& err);
     bool prepare_draw(const model::DecodeRequest& r, std::string& err);
 
@@ -198,10 +197,9 @@ private:
     int64_t pend_pos_ = 0;
     int pend_T_ = 0;
     kernels::SamplerParams sampling_{};
-    bool bias_on_ = false;
+    core::HeadDraws draws_;        // the request's bias and the requests on the last window's head rows
     int history_len_ = 0;
-    float *d_bias_ = nullptr, *d_resample_bias_ = nullptr, *lp_buf_ = nullptr;
-    uint32_t* d_mask_ = nullptr;
+    float* lp_buf_ = nullptr;
     int32_t* d_hist_ = nullptr;
     size_t d_hist_cap_ = 0;
     std::vector<int> lp_scratch_;

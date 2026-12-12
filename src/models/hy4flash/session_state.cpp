@@ -30,7 +30,7 @@ std::string Session::kv_pool_line() const {
     char line[200];
     const core::KvPool& p = m_.kv_pool(0).pool;
     std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
-                  (double) p.budget() / 1048576.0, (double) kv_bytes() / 1048576.0);
+                  (double) p.budget() / 1048576.0, (double) (pk_[0].backing() + pk_[1].backing()) / 1048576.0);
     return line;
 }
 
@@ -65,74 +65,32 @@ void Session::kv_room_take() {
     }
 }
 
-Session::ExpertCounts Session::expert_counts() const {
-    ExpertCounts n;
-    for (int c = 0; c < (split_ ? 2 : 1); ++c) {
-        const core::ExpertTier* t = tier_of(c);
-        if (!t) continue;
-        n.hits += t->hits();
-        n.lookups += t->lookups();
-        n.offloaded += t->offloaded();
-        n.files += t->file_lookups();
-    }
-    return n;
-}
+Session::ExpertCounts Session::expert_counts() const { return core::tier_counts(tiers()); }
 
-std::vector<Session::CardExperts> Session::experts_by_card() const {
-    std::vector<CardExperts> out;
-    for (int c = 0; c < (split_ ? 2 : 1); ++c) {
-        const core::ExpertTier* t = tier_of(c);
-        if (!t) continue;
-        for (const core::ExpertTier::CardSlots& s : t->slots_by_card()) out.push_back({s.device, s.slots, s.bytes});
-    }
+std::vector<Session::CardExperts> Session::experts_by_card() const { return core::tier_cards(tiers()); }
+
+// the conversation's memory as its pools back it now
+std::vector<Session::CardKv> Session::kv_by_card() const {
+    std::vector<CardKv> out;
+    for (int c = 0; c < m_.cards(); ++c) out.push_back({m_.card_device(c), pk_[(size_t) c].backing()});
     return out;
 }
 
-// the conversation's memory as its pools back it now
-int64_t Session::kv_bytes() const {
-    uint64_t n = 0;
-    for (const core::PooledKv& p : pk_) n += p.backing();
-    return (int64_t) n;
+std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
+    std::vector<CardKv> out;
+    for (int c = 0; c < m_.cards(); ++c)
+        if (const uint64_t held = m_.kv_pool(c).reservoir.free_bytes(); held > 0) out.push_back({m_.card_device(c), held});
+    return out;
 }
 
 bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
-    bool any = false;
-    std::vector<uint8_t> pair_home;
-    std::vector<uint32_t> lookups;
-    for (int c = 0; c < (split_ ? 2 : 1); ++c) {
-        core::ExpertTier* t = tier_of(c);
-        if (!t) continue;
-        std::vector<uint8_t> c_home;
-        std::vector<uint32_t> c_look;
-        t->expert_pairs(c_home, c_look);
-        pair_home.insert(pair_home.end(), c_home.begin(), c_home.end());
-        lookups.insert(lookups.end(), c_look.begin(), c_look.end());
-        any = true;
-    }
-    total = (int64_t) pair_home.size();
-    core::expert_map_build(pair_home, lookups, homes, routed);   // one map over the tiers' pairs in layer order
-    return any;
+    return core::tier_map(tiers(), total, homes, routed);
 }
 
 std::string Session::info_words() const {
     const std::string kv = m_.cache_fp8() ? "kv=fp8" : "kv=fp16";   // what a community row records
-    int64_t slots = 0, primary = 0, ram_mib = 0;
-    program::ExpertSpill spill{};
-    bool any = false;
-    for (int c = 0; c < (split_ ? 2 : 1); ++c) {
-        const core::ExpertTier* t = tier_of(c);
-        if (!t) continue;
-        slots += (int64_t) t->gpu_slots();
-        primary += (int64_t) t->slots();
-        ram_mib += t->ram_bytes() >> 20;
-        spill.experts += t->spill().experts;
-        spill.total += t->spill().total;
-        spill.bytes += t->spill().bytes;
-        any = true;
-    }
-    return any ? "expert_slots=" + std::to_string(slots) + " expert_slots_primary=" + std::to_string(primary) +
-                     " ram_experts_mib=" + std::to_string(ram_mib) + " " + kv + " " + program::spill_words(spill)
-               : kv + " " + program::spill_words({});   // no tier: every expert is on the card, none read from the file
+    const std::string words = core::tier_info_words(tiers(), kv);
+    return words.empty() ? kv + " " + program::spill_words({}) : words;   // no tier: every expert is on the card, none read from the file
 }
 
 // SLEEP / WAKE: the tiers' card slots go back to each card (every expert keeps its RAM copy and its slot is remembered), and
