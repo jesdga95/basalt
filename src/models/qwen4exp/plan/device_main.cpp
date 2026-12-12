@@ -23,15 +23,19 @@ int main(int argc, char** argv) {
     bool selftest = false;
     bool list_devices = false;
     bool link_rates = false;
+    bool integrated_only = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--selftest") == 0) selftest = true;
         else if (std::strcmp(argv[i], "--list-devices") == 0) list_devices = true;
         else if (std::strcmp(argv[i], "--link-rates") == 0) link_rates = true;
+        else if (std::strcmp(argv[i], "--integrated") == 0) integrated_only = true;
         else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
-            std::printf("usage: basalt-device [--selftest] [--list-devices] [--link-rates]\n"
+            std::printf("usage: basalt-device [--selftest] [--list-devices] [--link-rates] [--integrated]\n"
                         "  --list-devices  every GPU the runtime enumerates, numbered as\n"
                         "                  CUDA_VISIBLE_DEVICES numbers them, and whether this binary can run it\n"
-                        "  --link-rates    per GPU, one line \"pcie_h2d BUS_ID GB_PER_S\": pinned host-to-device copy speed\n");
+                        "  --link-rates    per GPU, \"pcie_h2d BUS_ID GB_PER_S\" (pinned host-to-device copy speed)\n"
+                        "                  and \"integrated BUS_ID\" for each integrated GPU\n"
+                        "  --integrated    one line \"integrated BUS_ID\" per integrated GPU, without timing copies\n");
             return 0;
         } else {
             basalt::log::error("basalt", "unknown argument: %s", argv[i]);
@@ -42,8 +46,19 @@ int main(int argc, char** argv) {
     if (link_rates) {
         for (int ordinal = 0; ordinal < basalt::core::device_count(); ++ordinal) {
             std::string bus;
+            if (!basalt::core::device_pci_bus_id(ordinal, bus)) continue;
+            if (basalt::core::device_is_integrated(ordinal)) std::printf("integrated %s\n", bus.c_str());
             const double gbps = basalt::core::device_h2d_gbps(ordinal);
-            if (basalt::core::device_pci_bus_id(ordinal, bus) && gbps > 0) std::printf("pcie_h2d %s %.1f\n", bus.c_str(), gbps);
+            if (gbps > 0) std::printf("pcie_h2d %s %.1f\n", bus.c_str(), gbps);
+        }
+        return 0;
+    }
+
+    if (integrated_only) {
+        for (int ordinal = 0; ordinal < basalt::core::device_count(); ++ordinal) {
+            std::string bus;
+            if (basalt::core::device_pci_bus_id(ordinal, bus) && basalt::core::device_is_integrated(ordinal))
+                std::printf("integrated %s\n", bus.c_str());
         }
         return 0;
     }
