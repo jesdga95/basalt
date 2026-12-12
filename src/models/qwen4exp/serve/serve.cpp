@@ -210,8 +210,9 @@ void Engine::warm_prompt_path(Session& s) {
     const int64_t cells0 = basalt::core::session_kv_cells(slot_state(0));
     int64_t read_n[2] = {0, 0};
     int k = 0;
+    constexpr int64_t kWarmChunk = 1024;
     const auto pass = [&](int64_t n) {
-        while (n > 1024 && slot_room_wanted(0, n) > 0) n -= 256;
+        while (n > kWarmChunk && slot_room_wanted(0, n) > 0) n -= 256;
         read_n[k++ & 1] = n;
         if (slot_room_wanted(0, n) > 0) return false;
         std::vector<int32_t> ids((size_t) n);
@@ -233,7 +234,9 @@ void Engine::warm_prompt_path(Session& s) {
         return kv_release(slot_state(0), cells0, ke) && ok;   // the slot's cells back to what the start gave it
     };
     const int64_t cap = o.max_context - 2;   // (the slot's cells end there)
-    const int64_t n1 = std::min<int64_t>(o.prefill_chunk + 1, cap), n2 = std::min<int64_t>(o.prefill_chunk / 2 + 257, cap);
+    // Exercise the prompt kernels without reading two context-sized prompts before READY.
+    const int64_t chunk = std::min(o.prefill_chunk, kWarmChunk);
+    const int64_t n1 = std::min<int64_t>(chunk + 1, cap), n2 = std::min<int64_t>(chunk / 2 + 257, cap);
     const bool a = pass(n1);
     const bool b = pass(n2);
     drive.d.usage = usage;

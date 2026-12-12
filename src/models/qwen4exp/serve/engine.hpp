@@ -601,8 +601,8 @@ private:
     bool batch_graphs_warm = false;
     void warm_batch_graphs();
     void warm_pipe_graphs();
-    /// Slot 0 reads two internal prompts through the real read path, one a full chunk and a one-row tail, one of an odd half chunk, so the
-    /// first request pays no lazy module load or cuBLAS algorithm pick at its chunks' shapes.  The slot, its cells and the
+    /// Slot 0 reads two bounded prompts through the real read path to load the prompt kernels before READY.
+    /// Larger shapes may still need a cuBLAS algorithm pick on first use. The slot, its cells and the
     /// loan end as after any request.
     void warm_prompt_path(Session& s);
     /// The start states the elastic KV's ceiling once everything is loaded, warmed and reserved: the log line, and the word
