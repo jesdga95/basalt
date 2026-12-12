@@ -206,7 +206,8 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | `prompt-cache-root` | engine | tokens | 2048 (`0` = never) | Checkpoint the end of the system prompt when it is at least this long. |
 | `turn-token` | engine | token id | 248045 | The token that opens a chat turn; checkpoints go at the last one. |
 | `tail-role-token` | engine | token id | -1 (off) | A short trailing turn that opens with this token keeps the checkpoint in front of it. |
-| `conversation-cache-mib` | engine | MiB | 0 (off) | RAM budget for parked conversations, not counting the idle slots' own (below), held page-locked while they stay parked. |
+| `conversation-cache-mib` | engine | MiB | 0 (off) | RAM budget for parked conversations outside the idle slots' own (below). |
+| `conversation-cache-page-lock` | engine | `"on"` or `"off"` | on | Page-lock the parked conversation RAM tier. With `"off"` the tier still works and the OS can swap its pages out. |
 | `conversation-cache-prefault-mib` | engine | MiB | 0 (off) | Optional background preparation of host buffers for Qwen4 conversation parking. The ready and in-flight buffers share the RAM cache budget when enabled. |
 | `conversation-cache-slots` | engine | integer | 4 | Most parked conversations, not counting the idle slots' own. |
 | `conversation-cache-min-free-mib` | engine | MiB | 2560 | Physical RAM kept free when parking. |
@@ -218,6 +219,8 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | `conversation-cache-dir` | engine | directory | model cache folder | Another folder for the disk tier. |
 
 Each idle batch slot keeps its own conversation in RAM outside the `conversation-cache-mib` budget, one image per slot (and up to `conversation-cache-slots` images when the RAM is there), so a host sizing the cache needs the budget plus those images. In all, parked RAM stays under `conversation-cache-mib` plus the larger of `conversation-cache-mib` and one image per batch slot (`max-running` × the largest image): twice the budget when images are small, the budget plus those images when they are not. The `conversation` object of `/metrics` counts both together in `parked` and `bytes`.
+
+In `/metrics`, `conversation.bytes` also includes the retained pageable reuse buffer. In the park log, "of the tier page-locked" reports the current total locked for the whole tier. Linux `Mlocked` and `VmLck` counters measure OS-locked memory and exclude CUDA-registered host buffers such as expert storage.
 
 ## Vision
 
