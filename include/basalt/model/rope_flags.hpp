@@ -3,8 +3,8 @@
 // resolve with the model file's rope keys into the run's one scaling (basalt/kernels/rope_scaling.hpp).
 //
 // Precedence: an explicit flag over the model file's key over the model's own values; `none` and `1` are explicit values
-// (the opt-outs), the absent flag is not.  A model takes these flags in its own parse_flag; a model that carries its own
-// scaling leaves them unknown.
+// (the opt-outs), the absent flag is not.  The flag table (data/flags.toml) names the models that take these flags; a model
+// that carries its own scaling is not one of them.
 #pragma once
 
 #include "basalt/kernels/rope_scaling.hpp"
@@ -19,7 +19,6 @@ class GgufFile;
 
 namespace basalt::model {
 
-class FlagArgs;
 
 struct RopeFlags {
     std::string type;          ///< --rope-scaling none|linear|yarn; empty = the flag is absent
@@ -36,8 +35,6 @@ struct RopeFlags {
 /// The flags as words for an identity (a parked conversation's K is stored rotated): empty when none was given.
 std::string rope_flag_words(const RopeFlags& r);
 
-/// Takes one of the flags above; false for any other.
-bool parse_rope_flag(const std::string& a, FlagArgs& args, RopeFlags& r);
 /// The ranges, before the model file is read: exit code 2 after the error line for a bad value.
 std::optional<int> check_rope_flags(const RopeFlags& r, const char* area);
 

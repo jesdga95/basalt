@@ -6,7 +6,6 @@ import contextlib
 import io
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -39,6 +38,7 @@ from serve.config import (  # noqa: E402
     vision_setting,
     video_tokens,
 )
+from serve import flag_table  # noqa: E402
 from serve.engine.flags import flag_value  # noqa: E402
 from serve.security import exposed_without_key  # noqa: E402
 from serve.tests.support import free_port  # noqa: E402
@@ -79,16 +79,8 @@ def parse(cli: list[str], cfg=None):
 
 
 def engine_parser_flags() -> dict:
-    """{flag: takes a value} for every flag the engine's argument parser accepts."""
-    src = (ROOT / "src/program/cli/arguments.cpp").read_text() + (ROOT / "src/models/qwen4exp/flags.cpp").read_text()
-    body = src[src.index('if (a == "--help"'):]
-    body = body[:body.index("--gpu-stages")]
-    out = {}
-    for chunk in re.split(r"\belse if \(|\bif \(", body):
-        names = re.findall(r'a == "(--[a-z0-9-]+)"', chunk)
-        for n in names:
-            out[n] = "next(" in chunk or "value(" in chunk
-    return out
+    """{flag: takes a value} for every flag the engine's table (data/flags.toml) declares."""
+    return {flag_table.spelling(key): flag_table.takes_value(entry) for key, entry in flag_table.load()["engine"].items()}
 
 
 class ConfigFile(unittest.TestCase):

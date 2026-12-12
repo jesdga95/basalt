@@ -352,22 +352,6 @@ model::Result DsparkBatch::take(int slot, int pending, int32_t* ids, float* conf
 
 // ---- flags ----------------------------------------------------------------------------------------------------------------
 
-bool dspark_parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o) {
-    if (a == "--spec") {
-        o.spec = std::atoi(args.next("--spec"));
-        o.spec_given = true;
-    } else if (a == "--suffix-draft") {
-        o.suffix_draft = std::atoi(args.next("--suffix-draft"));
-    } else if (a == "--draft-log") {
-        core::diagnostics().draft_log = args.next("--draft-log");
-    } else if (a == "--draft-vocab") {
-        dflash2_vocab_file() = args.next("--draft-vocab");
-    } else {
-        return false;
-    }
-    return true;
-}
-
 void dspark_finish_flags(program::CommonOptions& o) {
     core::ModelFile file;
     std::string err;

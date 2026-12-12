@@ -5,8 +5,10 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/log.hpp"
 #include "basalt/kernels/window_segs.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/program/options.hpp"
+#include "models/inkling2/dflash2.hpp"   // DSPARK HOOK
 #include "models/inkling2/dspark.hpp"   // DSPARK HOOK
 #include "models/inkling2/meta.hpp"
 #include "models/inkling2/model.hpp"
@@ -56,12 +58,10 @@ public:
     program::GpuModes gpu_modes() const override { return {2, 2, 0}; }
 
     // --kv: attention caches as fp16 (default), fp8, scaled int8 or nvfp4; --spec, --draft-log: drafter windows
-    bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
-        if (a == "--kv") {
-            o.kv = args.next("--kv");
-            return true;
-        }
-        return dspark_parse_flag(a, args, o);   // DSPARK HOOK
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
+        if (row.id != model::Flag::draft_vocab) return false;
+        dflash2_vocab_file() = value.text;   // DSPARK HOOK
+        return true;
     }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {

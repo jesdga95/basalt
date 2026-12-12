@@ -552,6 +552,8 @@ struct TokenNames {
 };
 
 class FlagArgs;
+struct FlagRow;     // flag_table.hpp
+struct FlagValue;
 
 class ModelAdapter {
 public:
@@ -633,9 +635,11 @@ public:
     virtual program::grammar::ReplyForm reply_form(const core::ModelFile& /*file*/) const { return reply_form(); }
     /// The options object of this model: the common flags and its own.
     virtual std::unique_ptr<program::CommonOptions> make_options() const;
-    /// Takes a flag outside the common set; false when this model has no such flag. `code`: an exit code for a bad value.
-    virtual bool parse_flag(const std::string& name, FlagArgs& args, program::CommonOptions& o, int& code) const {
-        (void) name; (void) args; (void) o; (void) code;
+    /// Stores a flag of this model's own (the flag table says which models take a flag; the program stores the ones the
+    /// common options hold). `value` is what the table read for it; a Custom flag reads its own from `args`. False
+    /// when the flag is not this model's to store. `code`: an exit code for a bad value.
+    virtual bool apply_flag(const FlagRow& row, const FlagValue& value, FlagArgs& args, program::CommonOptions& o, int& code) const {
+        (void) row; (void) value; (void) args; (void) o; (void) code;
         return false;
     }
     /// After the last flag: what the model's flags imply; an exit code when they conflict.

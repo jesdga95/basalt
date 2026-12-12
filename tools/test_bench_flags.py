@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -42,13 +43,10 @@ class BenchFlags(unittest.TestCase):
         return r.stdout.split()
 
     def test_the_flag_list_is_found(self):
-        # Every flag the help lists is one the engine parser accepts; an empty or cut-short list would make the
-        # per-flag test vacuous.
+        # Every flag the help lists is one the engine's table declares (data/flags.toml: the parser reads its rows);
+        # an empty or cut-short list would make the per-flag test vacuous.
         flags = engine_flags()
-        sources = [ROOT / "src/program/cli/arguments.cpp", ROOT / "src/model/rope_flags.cpp", ROOT / "src/model/route_flags.cpp",
-                   *sorted((ROOT / "src/models").glob("*/flags.cpp")),
-                   *sorted((ROOT / "src/models").glob("*/adapter.cpp"))]
-        parsed = {f for s in sources for f in re.findall(r'a == "(--[a-z0-9-]+)"', s.read_text())}
+        parsed = {"--" + key for key in tomllib.loads((ROOT / "data/flags.toml").read_text(encoding="utf-8"))["engine"]}
         self.assertTrue(parsed)
         self.assertEqual(sorted(set(flags) - parsed), [])
         for known in ("--spec", "--kv", "--max-context", "--gpu", "--gpu-mode", "--gpu-share"):

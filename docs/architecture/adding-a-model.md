@@ -67,7 +67,10 @@ Check a real pack with `model_registry_test PACK`, which prints the model and qu
 ## Fixtures, flags and loading
 
 - Benchmark token ids go in `data/bench/<arch>`. Quality is measured against a BF16 reference with the [quality suite](../precision/quality-suite.md) (`basalt-bench --quality REF.safetensors`; `--kld --kld-base FILE` runs the wikitext KLD gate).
-- Flags: `parse_flag` and `finish_flags`. A flag a model lacks is the normal unknown-argument error. Token id flags default to the pack's tokens.
+- Flags are declared in `data/flags.toml`: a flag of some models names them in `models`, a flag every model takes but a few in
+  `except`; `python3 tools/flags/gen.py` then writes the files made from the table. The parser reads the value; the adapter stores a
+  flag of its own in `apply_flag` and checks the set in `finish_flags`. A flag a model lacks is the normal unknown-argument error.
+  Token id flags default to the pack's tokens.
 - The start (`ModelAdapter::start`) runs in three steps. The model's `plan` decides and allocates everything, in the order its
   sizing depends on (weights, then what is sized from the memory left: caches, tiers, a peer's prompt stages), and queues every
   range of the file it reads in one `LoadPlan` (`basalt/core/loader.hpp`), with copies of bytes the plan itself places (a second

@@ -232,6 +232,11 @@ if(Python3_Interpreter_FOUND)
   # the two flag tests start the executable, which cannot start on the hosted Windows runner (no cuBLAS runtime DLL,
   # as for version_flag_test); the Linux run covers the flags for every platform
   if(NOT WIN32)
+    # the flags are read through the rows of data/flags.toml: each kind of value, and the models a flag is for
+    basalt_cpu_test(NAME flag_table_test
+                    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/flag_table_test.py
+                            $<TARGET_FILE:flag_dump>)
+    set_tests_properties(flag_table_test PROPERTIES TIMEOUT 60)
     # --gap-warnings: its value is consumed and checked while parsing, with no model and no GPU
     basalt_cpu_test(NAME gap_warnings_flag_test
                     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/gap_warnings_flag_test.py

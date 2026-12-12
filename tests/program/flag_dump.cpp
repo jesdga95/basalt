@@ -71,6 +71,7 @@ void dump_common(const CommonOptions& o) {
     put("spec_given", o.spec_given); put("suffix_draft", o.suffix_draft); put("mtp_max_t", o.mtp_max_t);
     put("reproducible", o.reproducible); put("spec_oracle", o.spec_oracle); put("draft_experts", o.draft_experts);
     put("drafter_device", o.drafter_device); put("diag_teacher", o.diag_teacher); put("diag_tier_frozen", o.diag_tier_frozen);
+    put("diag_sleep_refuse", o.diag_sleep_refuse);
     put("diag_dump", o.diag_dump); put("diag_tier_ram", o.diag_tier_ram); put("diag_tier_vram", o.diag_tier_vram);
     put("diag_serial_prompt", o.diag_serial_prompt); put("diag_logits", o.diag_logits); put("diag_batch_check", o.diag_batch_check);
     put("diag_gpu_check", o.diag_gpu_check); put("diag_gpu_same", o.diag_gpu_same); put("diag_gpu_trace", o.diag_gpu_trace);

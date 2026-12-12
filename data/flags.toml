@@ -218,7 +218,7 @@ spec.doc = {type = "integer", default = "8 (MTP), 6 (DeepSeek DSpark / Hy4 DFly2
 drafter.flag = {value = "NAME", type = "choice", choices = ["mtp", "dflash2", "dmtp"], default = "", error = "--drafter: mtp, dflash2 or dmtp", models = ["qwen4exp"]}
 drafter.help = "a pack with an MTP and a block drafter: dmtp (the MTP's first token plus a\nDFlash 2 block behind it, the default on one card or beside a peer when the pack has the section),\ndflash2 (the plain block drafter, the default on one card or beside a peer; not\nwith a layer split) or mtp (the default with a layer split)"
 drafter.doc = {type = "`dflash2`, `mtp`", default = "`dflash2` on one card, `mtp` with several", text = "A pack with both an MTP and a DFlash 2 block drafter (Qwen4-35B-A3B): which one drafts. `dflash2` does not run with a layer split."}
-draft-experts.flag = {value = "N", type = "custom", default = 32, models = ["deepseek41", "ernie55"]}
+draft-experts.flag = {value = "N", type = "int", default = 32, models = ["deepseek41", "ernie55"]}
 draft-experts.help = "a DSpark drafter keeps each stage's N most routed experts by the shipped ranking\n(32, 64, 96 or 128; default {default}; 0 = all)"
 draft-experts.doc = {type = "32, 64, 96, 128, or 0", default = "32", text = "DeepSeek only. Experts each drafter stage keeps (`0` = all 128)."}
 relaxed-drafting.flag = {value = "[P]", form = "optional", type = "custom", models = ["qwen4exp"]}
@@ -245,7 +245,7 @@ mtp-max-t.doc = {type = "integer", default = "0 (= `spec`)", text = "Flash-Next 
 control-vector-scaled.flag = {value = "FILE:SCALE[,...]", type = "custom", models = ["qwen4exp"]}
 control-vector-scaled.help = "a control vector GGUF on the residual stream (llama.cpp's\nformat; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)"
 control-vector-scaled.doc = {type = "`FILE:SCALE[,...]`", default = "off", text = "Flash-Next only. Vectors with their scales."}
-control-vector.flag = {value = "FILE", type = "custom", models = ["qwen4exp"]}
+control-vector.flag = {value = "FILE", type = "string", models = ["qwen4exp"]}
 control-vector.help_in = "control-vector-scaled"
 control-vector.doc = {type = "file", default = "off", text = "Flash-Next only. A vector at scale 1."}
 control-vector-layer-range.flag = {value = "A B", form = "two", parts = ["start", "end"], type = "custom", models = ["qwen4exp"]}
@@ -398,6 +398,7 @@ diag-serial-prompt.doc = {binary = "CLI", text = "Run the prompt one token a ste
 diag-teacher.flag = {models = ["deepseek41", "hy4flash", "glm5next"]}
 diag-teacher.doc = {binary = "CLI", text = "DeepSeek with `--spec-oracle`: teacher-forces the file's tokens and counts differing picks."}
 diag-tier-frozen.doc = {binary = "CLI, serve", text = "Expert tier: no bus fetches and no promotions, so which experts run on the card never changes after load. A repeatability knob for reproducing or bisecting a run, not a way to fit more or go faster. One flag for every model."}
+diag-sleep-refuse.flag = {}
 diag-tier-ram.flag = {value = "N", type = "int", default = -1}
 diag-tier-ram.doc = {setting = "`--diag-tier-ram N`, `--diag-tier-vram N`", also = ["diag-tier-vram"], binary = "CLI, serve", default = "off", text = "Hold N experts per layer in the RAM tier, and at most N per layer in the VRAM tier, whatever fits. For reproducing and bisecting placements."}
 diag-tier-vram.flag = {value = "N", type = "int", default = -1}
@@ -405,7 +406,7 @@ diag-tier-vram.doc_in = "diag-tier-ram"
 diag-tree-verify.flag = {models = ["qwen35", "qwen35moe"]}
 diag-tree-verify.doc = {binary = "CLI", text = "Qwen3.8-27B: also run each plain verify window as a chain-shaped tree window and compare the two."}
 dmtp-weights.flag = {value = "FORMAT", type = "choice", choices = ["bf16", "nvfp4"], default = "nvfp4", error = "--dmtp-weights: bf16 or nvfp4", models = ["qwen4exp"]}
-draft-vocab.flag = {value = "FILE", type = "custom", models = ["inkling2"]}
+draft-vocab.flag = {value = "FILE", type = "string", models = ["inkling2"]}
 draft-vocab.doc = {type = "file or `none`", default = "the shipped `data/draft-vocab/inkling2-dflash2.txt`", text = "Inkling 2 Mini only. The token list the DFlash 2 drafter scores; `none` scores the whole vocabulary."}
 dump-final-r.flag = {value = "FILE", type = "string", models = ["qwen4exp"]}
 dump-final-r.doc_in = "dump-residual"

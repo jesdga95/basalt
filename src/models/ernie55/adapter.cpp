@@ -5,6 +5,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/program/options.hpp"
@@ -64,36 +65,11 @@ public:
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0}; }
     int max_slots() const override { return 1; }   // one slot: no slot flags
 
-    bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
-        if (model::parse_route_flag(a, args, o.route, code)) return true;
-        if (a == "--kv") {
-            o.kv = args.next("--kv");
-            return true;
-        }
-        if (a == "--spec") {
-            o.spec = std::atoi(args.next("--spec"));
-            o.spec_given = true;
-            return true;
-        }
-        if (a == "--suffix-draft") {
-            o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
-            return true;
-        }
-        if (a == "--draft-log") {
-            basalt::core::diagnostics().draft_log = args.next("--draft-log");
-            return true;
-        }
-        if (a == "--diag-rows") {
-            o.diag_rows = std::atoi(args.next("--diag-rows"));
-            return true;
-        }
-        if (a == "--draft-experts") {
-            const int v = std::atoi(args.next("--draft-experts"));
-            o.draft_experts = v < 0 ? -1 : v;   // any negative is the auto probe's sentinel; 0..128 is the user's number
-            draft_experts_given_ = true;
-            return true;
-        }
-        return false;
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
+        if (row.id != model::Flag::draft_experts) return false;
+        o.draft_experts = value.number < 0 ? -1 : (int) value.number;   // any negative is the auto probe's sentinel; 0..128 is the user's number
+        draft_experts_given_ = true;
+        return true;
     }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
