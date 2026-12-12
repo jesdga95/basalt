@@ -395,21 +395,20 @@ __global__ __launch_bounds__(256) void combine_stream_encode(Inputs o, const Bf*
     store_vec(codes + start, load_vec<uint2>(bits));
 }
 
-// a stage for every K step of a partition: the CTA's weight tiles are all requested before the wait
-template <class Sg, int Columns>
+// a stage for every K step of a partition (or 2 stages for wider tiles so SMEM stays compact):
+// the first Ahead weight tiles are requested before the wait
+template <class Sg, int Columns, int Stages = Sg::kSegmentK / 128>
 struct SmallDownSchedule : Fp8A8TmaMmaSchedule<Columns, Sg::kSmallRows, 128, Columns / 16, Sg::kSmallRows / 16,
-                                               Sg::kSegmentK / 128, 1> {
-    static constexpr std::size_t kPartialBytes = std::size_t(Sg::kRank) * Sg::kSegmentPartitions * Columns * sizeof(float);
-};
+                                               Stages, 1> {};
 
 // Every CTA owns one fixed row/K partition and publishes raw FP32 partials.  The first stages' weight tiles are requested
 // before the wait (a programmatic launch loads them during the combine), the combine's codes after it.
-template <class Sg, int Columns>
-__global__ __launch_bounds__(SmallDownSchedule<Sg, Columns>::kThreads, 1) void down_small(
-    const __grid_constant__ Fp8TmaDescriptors maps, float* partials) {
+template <class Sg, int Columns, int Stages = Sg::kSegmentK / 128>
+__global__ __launch_bounds__(SmallDownSchedule<Sg, Columns, Stages>::kThreads, 1) void down_small(
+    const __grid_constant__ Fp8TmaDescriptors maps, float* partials, int columns) {
     if (threadIdx.x == 0) trigger_dependents();
-    using S = SmallDownSchedule<Sg, Columns>;
-    constexpr int Rows = S::kBlockRows, K = S::kBlockK, Stages = S::kStages;
+    using S = SmallDownSchedule<Sg, Columns, Stages>;
+    constexpr int Rows = S::kBlockRows, K = S::kBlockK;
     constexpr int Steps = Sg::kSegmentK / K;
     static_assert(Sg::kSegmentK % K == 0 && Sg::kRank % Rows == 0);
     extern __shared__ __align__(128) unsigned char storage[];
@@ -477,8 +476,10 @@ __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns>::kThreads, 1) void d
             auto* out = Sg::kTokenMajorPartials
                             ? partials + ((token0 + token) * Sg::kSegmentPartitions + part) * Sg::kRank + row + r
                             : partials + blockIdx.x * Columns * Rows + token * Rows + r;
-            *reinterpret_cast<float2*>(out) = make_float2(sum[mt][mr][0], sum[mt][mr][1]);
-            *reinterpret_cast<float2*>(out + 8 * TokenStride) = make_float2(sum[mt][mr][2], sum[mt][mr][3]);
+            if (token0 + token < columns)
+                *reinterpret_cast<float2*>(out) = make_float2(sum[mt][mr][0], sum[mt][mr][1]);
+            if (token0 + token + 8 < columns)
+                *reinterpret_cast<float2*>(out + 8 * TokenStride) = make_float2(sum[mt][mr][2], sum[mt][mr][3]);
         }
     }
 }
@@ -673,6 +674,105 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
                                                   __bfloat1622float2(*reinterpret_cast<const Pair*>(row_scales + row))};
     };
     A8UpEpilogue<>::template finish<S, true>(output, shared, sum, row_begin, 0, load);
+}
+
+// Weight-cached wide up kernel for m > 80: stages w_up (32 x 256 = 8 KiB) and its 32 BF16 row scales once into SMEM
+// before wait_for_dependencies(), then sweeps Chunks sub-tiles of 16 tokens in ~15.1 KiB SMEM.
+// Executes the exact GroupedUpSchedule<Sg, 16> MMA and A8UpEpilogue arithmetic bit for bit.
+template <class Sg, int Chunks>
+__global__ __launch_bounds__(128, 4) void grouped_up_wide_kernel(const std::uint8_t* input, const float* input_scales,
+                                                                 const std::uint8_t* weights, const Bf* weight_scales,
+                                                                 UpOutput output) {
+    using S = GroupedUpSchedule<Sg, 16>;
+    constexpr int Rows = S::kBlockRows, Group = Sg::kUpGroup, Tokens = 16, Threads = S::kThreads;
+    static_assert(Sg::kRank == Group && Rows == 32);
+    constexpr int kWBytes = Rows * Group;                               // 8192 B
+    constexpr int kXBytes = Tokens * Group;                             // 4096 B
+    constexpr int kEpiBytes = Rows * Tokens * 4;                        // 2048 B
+    constexpr int kNormBytes = Tokens * Rows * 2;                       // 1024 B
+    constexpr int kScaleBytes = Tokens * 4;                             // 64 B
+    constexpr int kRowScaleBytes = Rows * 2;                            // 64 B
+    constexpr int kSharedBytes = kWBytes + kXBytes + kEpiBytes + kNormBytes + kScaleBytes + kRowScaleBytes;
+    auto* shared = shared_storage<kSharedBytes>();
+    auto* w = shared;
+    auto* x = w + kWBytes;
+    auto* epi = x + kXBytes;
+    auto* normalized = reinterpret_cast<Bf*>(epi + kEpiBytes);
+    auto* scales = reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(normalized) + kNormBytes);
+    auto* row_scales = reinterpret_cast<Bf*>(reinterpret_cast<unsigned char*>(scales) + kScaleBytes);
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const int row_begin = blockIdx.x * Rows;
+    // Stage constant weights and row scales once before wait_for_dependencies().
+#pragma unroll
+    for (int i = 0; i < Rows * (Group / 16) / Threads; ++i) {
+        const int row = tid / (Group / 16) + i * Threads / (Group / 16);
+        const int k = tid % (Group / 16) * 16;
+        const int parent = row / (Rows / 4) * Sg::kWidth + row_begin / 4 + row % (Rows / 4);
+        cp_async<16, Cache::cg>(w + row * Group + fp8_mma_shared_byte<S>(row, k),
+                                weights + parent * Sg::kRank + k);
+    }
+    if (tid < Sg::kStreams)
+        cp_async<16, Cache::ca>(row_scales + tid * (Rows / Sg::kStreams),
+                                weight_scales + tid * Sg::kWidth + row_begin / Sg::kStreams);
+    cp_commit();
+    if (tid == 0) trigger_dependents();
+    wait_for_dependencies();
+    const int total_columns = output.columns;
+    const auto load = [&](int row, int token, int) {
+        const auto z = load_vec<Pair>(normalized + A8UpEpilogue<>::template at<Tokens>(row, token));
+        return typename A8UpEpilogue<>::GateInput{__bfloat1622float2(z),
+                                                  __bfloat1622float2(*reinterpret_cast<const Pair*>(row_scales + row))};
+    };
+#pragma unroll 1
+    for (int ch = 0; ch < Chunks; ++ch) {
+        const int c0 = ((int) blockIdx.y * Chunks + ch) * Tokens;
+        if (c0 >= total_columns) break;
+        const int cols = min(Tokens, total_columns - c0);
+        const std::uint8_t* const inp = input + (std::size_t) c0 * Sg::kRank;
+        const float* const isc = input_scales + (std::size_t) c0;
+        UpOutput sub_out{output.z + (std::int64_t) c0 * Sg::kTotal, output.x + (std::int64_t) c0 * Sg::kWidth, cols};
+        if (ch > 0) __syncthreads();
+#pragma unroll
+        for (int i = 0; i < Tokens * (Group / 16) / Threads; ++i) {
+            const int row = tid / (Group / 16) + i * Threads / (Group / 16);
+            const int k = tid % (Group / 16) * 16;
+            const bool valid = row < cols;
+            cp_async_zfill<16, Cache::ca>(x + row * Group + fp8_mma_shared_byte<S>(row, k),
+                                          inp + (valid ? row : 0) * Sg::kRank + k, valid ? 16 : 0);
+        }
+        if (tid < Tokens / 4) {
+            const int bytes = min(16, max(0, (cols - tid * 4) * 4));
+            cp_async_zfill<16, Cache::ca>(scales + tid * 4, isc + (bytes ? tid * 4 : 0), bytes);
+        }
+        if (tid < Tokens * Sg::kStreams) {
+            const int token = tid / Sg::kStreams, stream = tid % Sg::kStreams;
+            const bool valid = token < cols;
+            cp_async_zfill<16, Cache::ca>(
+                normalized + A8UpEpilogue<>::template at<Tokens>(stream * (Rows / Sg::kStreams), token),
+                sub_out.z + std::int64_t(valid ? token : 0) * Sg::kTotal + stream * Sg::kWidth + row_begin / Sg::kStreams,
+                valid ? 16 : 0);
+        }
+        cp_commit();
+        cp_wait<0>();
+        __syncthreads();
+        float value[S::kMmaTokens][S::kMmaRows][4]{};
+        fp8_mma_compute_stage<S>(x, w, value, warp, lane);
+        float sum[S::kMmaTokens][S::kMmaRows][4]{};
+#pragma unroll
+        for (int mt = 0; mt < S::kMmaTokens; ++mt) {
+            const int token = warp / S::kWarpsRows * S::kWarpTokens + mt * 16 + lane / 4;
+            const float s0 = scales[token];
+            const float s1 = scales[token + 8];
+#pragma unroll
+            for (int mr = 0; mr < S::kMmaRows; ++mr) {
+                sum[mt][mr][0] = fmaf(value[mt][mr][0], s0, sum[mt][mr][0]);
+                sum[mt][mr][1] = fmaf(value[mt][mr][1], s0, sum[mt][mr][1]);
+                sum[mt][mr][2] = fmaf(value[mt][mr][2], s1, sum[mt][mr][2]);
+                sum[mt][mr][3] = fmaf(value[mt][mr][3], s1, sum[mt][mr][3]);
+            }
+        }
+        A8UpEpilogue<>::template finish<S, true>(sub_out, epi, sum, row_begin, 0, load);
+    }
 }
 
 // ---- m <= 2: the stream route ---------------------------------------------------------------------------------------
@@ -899,8 +999,9 @@ Scratch scratch() {
 // every window width takes the same K segments (an E4M3 scale per 512 values of a stream row): a token's rounding does
 // not depend on the window it is in
 template <class F>
-decltype(auto) with_segments(int, F f) {
-    return f.template operator()<Segment<16, 16>, 16>();
+decltype(auto) with_segments(int m, F f) {
+    if (m <= 80) return f.template operator()<Segment<16, 16>, 16, 4>();
+    return f.template operator()<Segment<16, 32>, 64, 2>();
 }
 
 template <class F>
@@ -980,19 +1081,19 @@ void launch_stream(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
 
 // `dependent`: down_small starts during the combine (its weight tiles load while the combine runs); otherwise it is a
 // plain launch after it
-template <class Sg, int T, bool Inject>
+template <class Sg, int T, int Stages, bool Inject>
 void launch_encoded_segments(const Read& r, Scratch s, cudaStream_t stream, bool dependent) {
     const int m = r.in.columns;
-    using D = SmallDownSchedule<Sg, T>;
+    using D = SmallDownSchedule<Sg, T, Stages>;
     const Fp8TmaDescriptors maps{fp8_tma_map(s.codes, m, G::kTotal, D::kBlockTokens, D::kBlockK),
                                  fp8_tma_map(r.down.codes, G::kRank, G::kTotal, D::kBlockRows, D::kBlockK)};
-    constexpr auto kernel = down_small<Sg, T>;
+    constexpr auto kernel = down_small<Sg, T, Stages>;
     const int bytes = prepare_shared<D::kSharedBytes, kernel, true>();
     const dim3 grid(G::kRank / D::kBlockRows * Sg::kSegmentPartitions, div_up(m, T));
     if (dependent)
-        FP8_TMA_CUDA_CHECK(launch_dependent({grid, dim3(D::kThreads), std::size_t(bytes), stream}, kernel, maps, s.partials));
+        FP8_TMA_CUDA_CHECK(launch_dependent({grid, dim3(D::kThreads), std::size_t(bytes), stream}, kernel, maps, s.partials, m));
     else
-        kernel<<<grid, D::kThreads, bytes, stream>>>(maps, s.partials);
+        kernel<<<grid, D::kThreads, bytes, stream>>>(maps, s.partials, m);
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     // The reduction consumes only partials and controls: its output replaces down's codes.
     const int controls = down_control_elements<Sg>(m, Inject);
@@ -1007,12 +1108,12 @@ void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream, bo
     const bool inject = r.inject != nullptr;
     with_mode(mode, [&]<Mode M>() {
         const auto submit = [&]<bool Inject>() {
-            with_segments(m, [&]<class Sg, int T>() {
+            with_segments(m, [&]<class Sg, int T, int Stages>() {
                 // the caller's PdlScope says whether the read follows a kernel (and takes its plain launch here)
                 launch_pdl(combine_stream_encode<Sg, M, Inject>, dim3(m * G::kStreams), dim3(256), 0, stream, r.in,
                            r.inject, s.codes, s.controls, s.normalized);
                 FP8_TMA_CUDA_CHECK(cudaGetLastError());
-                launch_encoded_segments<Sg, T, Inject>(r, s, stream, dependent_down);
+                launch_encoded_segments<Sg, T, Stages, Inject>(r, s, stream, dependent_down);
             });
         };
         if (inject)
@@ -1020,19 +1121,33 @@ void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream, bo
         else
             submit.template operator()<false>();
     });
-    const int controls = with_segments(m, [&]<class Sg, int>() { return down_control_elements<Sg>(m, inject); });
+    const int controls = with_segments(m, [&]<class Sg, int, int>() { return down_control_elements<Sg>(m, inject); });
     const std::uint8_t* ucodes = s.codes;
     const float* uscales = s.controls + controls;
     const UpOutput output{s.normalized, r.mixed, m};
-    // the up product in tiles of 16 columns (blockIdx.y), for every window width the same kernel and bits a column
+    // the up product in tiles of 16 columns (or 4x16 weight-cached for m > 16), for every window width the same bits a column
     using Sg = Segment<16, 16>;
     using S = GroupedUpSchedule<Sg, 16>;
-    constexpr auto kernel = grouped_up_kernel<Sg, 16, false>;
-    const int bytes = prepare_shared<S::kSharedBytes, kernel>();
-    FP8_TMA_CUDA_CHECK(launch_dependent({dim3(G::kTotal / S::kBlockRows, (unsigned) div_up(m, 16)), dim3(S::kThreads),
-                                         std::size_t(bytes), stream},
-                                        kernel, ucodes, uscales, r.up.codes, reinterpret_cast<const Bf*>(r.up.scales), output,
-                                        (const float*) nullptr, (const float*) nullptr, (float*) nullptr));
+    if (m <= 80) {
+        constexpr auto kernel = grouped_up_kernel<Sg, 16, false>;
+        const int bytes = prepare_shared<S::kSharedBytes, kernel>();
+        FP8_TMA_CUDA_CHECK(launch_dependent({dim3(G::kTotal / S::kBlockRows, (unsigned) div_up(m, 16)), dim3(S::kThreads),
+                                             std::size_t(bytes), stream},
+                                            kernel, ucodes, uscales, r.up.codes, reinterpret_cast<const Bf*>(r.up.scales), output,
+                                            (const float*) nullptr, (const float*) nullptr, (float*) nullptr));
+    } else if (m <= 160) {
+        constexpr int kChunks = 2;
+        constexpr auto kernel = grouped_up_wide_kernel<Sg, kChunks>;
+        FP8_TMA_CUDA_CHECK(launch_dependent({dim3(G::kTotal / S::kBlockRows, (unsigned) div_up(m, 16 * kChunks)), dim3(S::kThreads),
+                                             0, stream},
+                                            kernel, ucodes, uscales, r.up.codes, reinterpret_cast<const Bf*>(r.up.scales), output));
+    } else {
+        constexpr int kChunks = 4;
+        constexpr auto kernel = grouped_up_wide_kernel<Sg, kChunks>;
+        FP8_TMA_CUDA_CHECK(launch_dependent({dim3(G::kTotal / S::kBlockRows, (unsigned) div_up(m, 16 * kChunks)), dim3(S::kThreads),
+                                             0, stream},
+                                            kernel, ucodes, uscales, r.up.codes, reinterpret_cast<const Bf*>(r.up.scales), output));
+    }
 }
 
 // The read's copies and inputs (false: w_down or w_up has no copy); an invalid read aborts.
