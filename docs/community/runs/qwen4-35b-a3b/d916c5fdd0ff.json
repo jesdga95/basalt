@@ -1,0 +1,37 @@
+{
+  "submitter": "jackcow",
+  "date": "2026-12-12",
+  "commit": "35b7a4bb42",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 52.5
+    }
+  ],
+  "ram_gib": 31,
+  "cpu": "AMD Ryzen 7 9800X3D, 8 cores",
+  "ram_gbps": 63.5,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 17684.0,
+  "prefill_64k_tps": 18494.4,
+  "decode_tps": 606.4,
+  "decode_conv_tps": 368.5,
+  "decode_struct_tps": 808.0,
+  "decode_prose_tps": 317.9,
+  "accept_conv_pct": 64.8,
+  "accept_struct_pct": 93.8,
+  "accept_prose_pct": 62.9,
+  "draft_len_conv": 2.5,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Modifications: GPU Undervolt (3082MHz at 1000mV) with LACT (Linux GPU Configuration And Monitoring Tool)"
+}
