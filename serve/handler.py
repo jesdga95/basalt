@@ -821,9 +821,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                             self._json(404, {"error": {"message": "not found"}})
             except EngineError as e:                         # the engine failed: not the request's fault
                 if path == "/v1/responses":
-                    self._json(500, responses_error_body(str(e), "server_error", code="server_error"))
+                    self._json(e.status, responses_error_body(str(e), "server_error", code="server_error"))
                 else:
-                    self._json(500, {"error": {"type": "server_error", "message": str(e)}})
+                    self._json(e.status, {"error": {"type": "server_error", "message": str(e)}})
             except BadBody as e:
                 self.close_connection = True
                 if path == "/v1/responses":

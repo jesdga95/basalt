@@ -1,5 +1,6 @@
 // src/program/serve/request_image.cpp - what every model checks once the prompt's images are placed.
 #include "basalt/protocol.hpp"
+#include "basalt/platform/memory.hpp"
 #include "request.hpp"
 
 namespace basalt::program::serve {
@@ -47,6 +48,22 @@ Flow Request::prepare_prompt() {
                                                                             runtime_.admit_slot));
         runtime_.admit_slot = -1;
         return Flow::next;
+    }
+    // The admission-time commit headroom check: right before a request backs KV and prompt buffers, compare the
+    // headroom with the reserve. It checks what is free now, not the size this request will allocate, so it does not
+    // reserve memory. The start check cannot see growth after the load; this one does, with a complete line.
+    if (runtime_.o.commit_reserve_mib > 0) {
+        const basalt::platform::CommitBudget budget = basalt::platform::commit_budget();
+        if (budget.known) {
+            const uint64_t reserve = (uint64_t) runtime_.o.commit_reserve_mib << 20;
+            const uint64_t headroom =
+                basalt::platform::commit_headroom(budget, runtime_.o.commit_budget_physical_only);
+            if (headroom < reserve) {
+                basalt::protocol::emit_text(basalt::protocol::commit_reserve_line(headroom, reserve));
+                runtime_.admit_slot = -1;
+                return Flow::next;
+            }
+        }
     }
     if (from_text) { std::printf("PT %lld %lld\n", (long long) n, want); std::fflush(stdout); }
     bad = false;

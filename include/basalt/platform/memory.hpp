@@ -258,6 +258,25 @@ uint64_t ram_reserve();
 void set_ram_reserve(uint64_t bytes);
 inline constexpr uint64_t kDefaultRamReserveBytes = 2ull << 30;
 
+/// The system's commit charge, for --commit-reserve-mib's admission-time check.  Windows reads GetPerformanceInfo's
+/// system-wide counters (the limit Windows actually enforces).  Every other platform reports `known == false`: Linux's
+/// CommitLimit is not an enforced limit under every overcommit policy, so no admission policy is built on it.
+struct CommitBudget {
+    bool known = false;
+    uint64_t committed = 0;   ///< CommitTotal * PageSize (Linux: Committed_AS)
+    uint64_t limit = 0;       ///< CommitLimit * PageSize (RAM plus the page file on Windows)
+    uint64_t physical = 0;    ///< PhysicalTotal * PageSize (Linux: MemTotal)
+};
+CommitBudget commit_budget();
+
+/// The headroom the selected budget leaves: `limit`, or for physical_only the smaller of it and `physical`.  0 when the
+/// budget is unknown or already at or past its limit.  This is the headroom now, not a reserve for an allocation.
+inline uint64_t commit_headroom(const CommitBudget& b, bool physical_only) {
+    if (!b.known) return 0;
+    const uint64_t limit = physical_only && b.physical < b.limit ? b.physical : b.limit;
+    return limit > b.committed ? limit - b.committed : 0;
+}
+
 /// Below this much available RAM a running request stops whatever the stall reading says: what a request still
 /// allocates (its own buffers, a checkpoint) plus room for the OS to compress or drop other programs' idle pages.
 inline constexpr uint64_t kRamHardFloor = 1ull << 30;

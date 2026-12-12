@@ -13,6 +13,11 @@ namespace basalt::core {
 /// The exit code of a start refused for its settings (sysexits' EX_CONFIG); serve/engine/errors.py SETTINGS_REFUSED_EXIT.
 inline constexpr int kExitSettingsRefused = 78;
 
+/// The exit code of a start refused because a temporary resource is short (the system commit headroom): sysexits'
+/// EX_TEMPFAIL.  Unlike kExitSettingsRefused the same settings may work later, so the server does not keep this as a
+/// permanent start failure; a later request may start the engine again.
+inline constexpr int kExitResourceUnavailable = 75;
+
 /// Whether this process refused its settings (set once, never cleared: the start ends after a refusal).
 inline std::atomic<bool>& settings_refused() {
     static std::atomic<bool> refused{false};

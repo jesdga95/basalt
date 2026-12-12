@@ -219,6 +219,8 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::conversation_idle_seconds: o.conversation_idle_seconds = (int) v.number; break;
     case Flag::conversation_cache_disk_min_tokens: o.conversation_cache_disk_min_tokens = (int) v.number; break;
     case Flag::ram_reserve_mib: o.ram_reserve_mib = v.number; break;
+    case Flag::commit_reserve_mib: o.commit_reserve_mib = v.number; break;
+    case Flag::commit_budget_mode: o.commit_budget_physical_only = text == "physical-only"; break;
     case Flag::checkpoint_pool_mib: o.checkpoint_pool_mib = v.number; break;
     case Flag::conversation_cache_slots: o.conversation_cache_slots = (int) v.number; break;
     case Flag::conversation_cache_eviction:
@@ -350,6 +352,20 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
     basalt::platform::set_ram_reserve((uint64_t) o.ram_reserve_mib << 20);
     if (o.serve && o.ram_reserve_mib == 0 && !o.gpu_plan)
         basalt::log::warn("basalt", "RAM guard off (--ram-reserve-mib 0): low RAM can stop the engine or the machine");
+    // The admission-time commit headroom check, once, before the model is loaded. --gpu-plan is the server's planning
+    // query (it loads nothing) and must not reject a model for a headroom the actual start will check.
+    if (basalt::program::commit_check_applies(o.commit_reserve_mib, o.gpu_plan)) {
+        const basalt::platform::CommitBudget budget = basalt::platform::commit_budget();
+        if (!budget.known) {
+            basalt::log::warn("basalt", "%s", "--commit-reserve-mib is ignored: the system commit headroom is "
+                                           "unavailable on this platform");
+        } else if (const std::string problem = basalt::program::commit_reserve_problem(
+                       budget, o.commit_reserve_mib, o.commit_budget_physical_only);
+                   !problem.empty()) {
+            basalt::log::error("basalt", "%s", problem.c_str());
+            return basalt::core::kExitResourceUnavailable;   // transient: a later start may succeed
+        }
+    }
     // a served start runs --max-running slots; 1 given is the same as unset (flag_rules.hpp): a pooled start runs one slot
     // over the KV pool, any other its solo session; a model of one slot has no slot flags
     if (adapter != nullptr && adapter->max_slots() > 1)

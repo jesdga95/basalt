@@ -3,6 +3,10 @@
 // RAM guard.
 #include "memory_internal.hpp"
 
+#if defined(_WIN32)
+#include <psapi.h>   // GetPerformanceInfo
+#endif
+
 namespace basalt::platform {
 
 namespace {
@@ -315,6 +319,36 @@ std::atomic<uint64_t> g_ram_reserve{kDefaultRamReserveBytes};
 uint64_t ram_reserve() { return g_ram_reserve.load(); }
 
 void set_ram_reserve(uint64_t bytes) { g_ram_reserve = bytes; }
+
+#if defined(_WIN32)
+namespace {
+/// `count * page` into `out`; false when the product would overflow 64 bits.
+bool mul_page(uint64_t count, uint64_t page, uint64_t& out) {
+    if (page != 0 && count > UINT64_MAX / page) return false;
+    out = count * page;
+    return true;
+}
+}  // namespace
+
+CommitBudget commit_budget() {
+    CommitBudget b;
+    PERFORMANCE_INFORMATION pi{};
+    if (!GetPerformanceInfo(&pi, sizeof pi) || pi.PageSize == 0) return b;
+    const uint64_t page = (uint64_t) pi.PageSize;
+    if (!mul_page((uint64_t) pi.CommitTotal, page, b.committed) ||
+        !mul_page((uint64_t) pi.CommitLimit, page, b.limit) ||
+        !mul_page((uint64_t) pi.PhysicalTotal, page, b.physical))
+        return CommitBudget{};
+    b.known = true;
+    return b;
+}
+#else
+CommitBudget commit_budget() {
+    // /proc/meminfo's CommitLimit is not an enforced limit under every overcommit policy, so there is no validated
+    // admission policy here: report unknown and let --commit-reserve-mib stay off (with one warning) instead.
+    return {};
+}
+#endif
 
 uint64_t ram_budget(bool* known, bool pinned) {
     HostMemory m;

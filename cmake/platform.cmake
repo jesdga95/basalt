@@ -73,7 +73,7 @@ target_include_directories(platform PUBLIC ${BASALT_CMAKE_ROOT}/include)
 target_link_libraries(platform PUBLIC warnings ${CMAKE_DL_LIBS})
 
 if(WIN32)
-  target_link_libraries(platform PUBLIC advapi32 dxgi)   # processor name and adapter memory budgets
+  target_link_libraries(platform PUBLIC advapi32 dxgi psapi)   # processor name, adapter memory budgets, GetPerformanceInfo
 endif()
 
 # The .basalt reader (host-only like `platform`): the engine's `core` and the vision programs, which open a section in
