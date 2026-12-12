@@ -106,14 +106,12 @@ template<> struct Fmt<149> { static constexpr int qk = 128, ipb = 8, step = 4;
 
 // The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
 // entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
-                   X(144) X(145) X(147) X(148) X(149)
-                  X(144) X(146) X(147) X(148) X(149)
-                     X(144) X(145) X(146) X(147) X(148) X(149)
-// The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
-// entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
 #define GU_FMTS(X) X(16) X(17) X(18) X(19) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(6) X(8) X(39) X(40) X(46) \
+                   X(144) X(145) X(147) X(148) X(149)
 #define D_FMTS(X) X(10) X(11) X(12) X(13) X(14) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(7) X(6) X(8) X(39) X(40) X(46) \
+                  X(144) X(146) X(147) X(148) X(149)
 #define MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(8) X(39) X(40) X(46) \
+                     X(144) X(145) X(146) X(147) X(148) X(149)
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -163,6 +161,7 @@ template<int TY> struct Split;
 // are never instantiated for a type without a Split).
 template<int TY> inline constexpr bool kSplit = false;
 template<int TY> inline constexpr bool kStageIqGrid = (TY == 16 || TY == 17 || TY == 18 || TY == 19 || TY == 22 || TY == 29 ||
+                                                       kTq<TY>);   // APR trellis: tq_lut_i8
 
 template<> inline constexpr bool kSplit<16> = true;
 template<> struct Split<16> {   // IQ2_XXS
