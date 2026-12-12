@@ -1374,7 +1374,8 @@ if(BUILD_TESTING)
 endif()
 # basalt-bench starts the engine, so it waits for it (add_dependencies below). Its sources are
 # an object library, which does not wait: on a clean build they compile beside the engine's, not after its link.
-add_library(basalt_bench_objects OBJECT src/program/bench_main.cpp src/program/quality_suite.cpp)
+add_library(basalt_bench_objects OBJECT src/program/bench_main.cpp src/program/bench_options.cpp src/program/bench_report.cpp
+            src/program/bench_sessions.cpp src/program/quality_suite.cpp)
 add_executable(basalt-bench)
 target_link_libraries(basalt-bench PRIVATE basalt_bench_objects)
 basalt_ship_to_bin(basalt-bench)
