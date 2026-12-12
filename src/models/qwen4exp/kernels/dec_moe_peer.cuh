@@ -1,13 +1,18 @@
 // src/models/qwen4exp/kernels/dec_moe_peer.cuh - the peer window kernel, on dec_moe.cuh's device code.  One TU a variant (dec_moe_peer_*.cu): this kernel is by far the slowest to compile.
 #pragma once
 
+#include <type_traits>
+
 namespace basalt::kernels {
 namespace {
 
 // The peer's shared memory: the expert rings' or the mixer recurrence's (never both at once in a block).
+// MIX keeps the recurrence's kDmMixMaxT rows; without it the union holds only the rings, so a window that
+// never runs the split does not carry - or lose launch bounds to - a member it never touches.
+template<bool MIX>
 union DmPeerShared {
     DmShared d;
-    RecSmem<10, kDmMixMaxT, true> r;   // the mixer split writes kDmMixMaxT rows
+    std::conditional_t<MIX, RecSmem<10, kDmMixMaxT, true>, char> r;
 };
 
 // The peer window.  Per ring: block 0 waits for CUDA0's doorbell and copies the ring's header and q8_1 rows to the
@@ -20,8 +25,8 @@ union DmPeerShared {
 // TILE: the experts run on the tensor-core tiles (dm_tile_experts) over f16 rows from CUDA0 instead of q8_1 rows (a build
 // of its own for the a-variant architecture: every layer the window serves is NVFP4, 2048 wide with 512 rows)
 template<bool Q2, bool MIX, bool TILE>
-__global__ void __launch_bounds__(kDmThreads, TILE ? 1 : 2) dm_peer_kernel(DmPeerArgs a) {
-    __shared__ DmPeerShared su;
+__global__ void __launch_bounds__(kDmThreads, MIX ? (TILE ? 1 : 2) : (TILE ? 2 : 4)) dm_peer_kernel(DmPeerArgs a) {
+    __shared__ DmPeerShared<MIX> su;
     extern __shared__ __align__(128) uint8_t tsmem[];   // TILE: one item's stages
     DmShared& sm = su.d;
     __shared__ uint32_t s_seq;
@@ -111,7 +116,7 @@ __global__ void __launch_bounds__(kDmThreads, TILE ? 1 : 2) dm_peer_kernel(DmPee
                 if (tid < 128)   // one 128-thread item per (value head, rank), grid-strided
                     for (int it = blockIdx.x; it < 4 * R.h_v; it += nb) {
                         if (it != (int) blockIdx.x) rec_sync<true>();
-                        rec_block<kDmMixMaxT, 10, true, true>(R, mt, it >> 2, it & 3, su.r, nullptr);
+                        rec_block<kDmMixMaxT, 10, true, true>(R, mt, it >> 2, it & 3, *reinterpret_cast<RecSmem<10, kDmMixMaxT, true>*>(&su.r), nullptr);
                     }
                 if (!dm_grid_sync(w, bar, ++bars * (unsigned int) nb, &s_ok)) return;
                 stamp(a.steps + s, 2);
