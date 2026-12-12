@@ -1,17 +1,11 @@
 // src/models/hy4flash/session_ops.cpp - Session device allocation and puts, the q8 products, gemm, the heads product and the wide scratch.
 #include "models/hy4flash/session_internal.hpp"
 
+#include "basalt/core/device_take.hpp"
+
 namespace basalt::models::hy4flash {
 
-void* Session::alloc(size_t bytes, bool& ok) {
-    void* p = nullptr;
-    if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
-        ok = false;
-        return nullptr;
-    }
-    alloc_to_->push_back(p);
-    return p;
-}
+void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(*alloc_to_, bytes, ok); }
 
 // A prompt chunk's small inputs from the host: staged in mapped memory and copied by a kernel, so they do not wait on a copy
 // engine behind the expert ring's copies (one piece queued there holds every later copy). A window copies as before.

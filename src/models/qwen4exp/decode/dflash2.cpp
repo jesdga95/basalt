@@ -1,6 +1,7 @@
 // src/models/qwen4exp/decode/dflash2.cpp - the DFlash2 drafter's runtime: bind, commit, draft and take.
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 
+#include "basalt/core/device_take.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
@@ -65,13 +66,8 @@ Dflash2Drafter::~Dflash2Drafter() {
 }
 
 void* Dflash2Drafter::dev(size_t bytes, bool& ok) {
-    void* p = nullptr;
-    if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
-        ok = false;
-        (void) cudaGetLastError();
-        return nullptr;
-    }
-    allocs_.push_back(p);
+    void* const p = core::device_take(allocs_, bytes, ok);
+    if (!p) (void) cudaGetLastError();
     return p;
 }
 

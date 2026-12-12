@@ -6,6 +6,7 @@
 // The forward follows vLLM's Inkling 2 DSpark draft (vllm/models/inkling2/nvidia/dspark.py, Apache-2.0, Copyright
 // contributors to the vLLM project).
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/device_take.hpp"
 #include "models/inkling2/dspark.hpp"
 #include "models/inkling2/dspark_internal.hpp"
 #include "models/inkling2/dflash2.hpp"
@@ -96,13 +97,8 @@ void* DsparkWeights::mapped(size_t bytes, bool& ok) {
 }
 
 void* DsparkWeights::dev(size_t bytes, bool& ok) {
-    void* p = nullptr;
-    if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
-        ok = false;
-        return nullptr;
-    }
-    allocs_.push_back(p);
-    bytes_ += bytes;
+    void* const p = core::device_take(allocs_, bytes, ok);
+    if (p) bytes_ += bytes;
     return p;
 }
 

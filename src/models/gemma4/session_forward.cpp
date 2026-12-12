@@ -2,17 +2,11 @@
 // body, the drafter's chain and the draw.
 #include "models/gemma4/session_internal.hpp"
 
+#include "basalt/core/device_take.hpp"
+
 namespace basalt::models::gemma4 {
 
-void* Session::alloc(size_t bytes, bool& ok) {
-    void* p = nullptr;
-    if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
-        ok = false;
-        return nullptr;
-    }
-    bufs_.push_back(p);
-    return p;
-}
+void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, bytes, ok); }
 
 // The full layers' launch bound: a power of two at least the keys of the call's last position.
 int64_t Session::full_keys_of(int64_t last) {

@@ -1,5 +1,6 @@
 // src/models/inkling2/dspark_batch.cpp - the DSpark drafter's multi-session batch and its flags.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/device_take.hpp"
 #include "models/inkling2/dspark.hpp"
 #include "models/inkling2/dspark_internal.hpp"
 #include "models/inkling2/dflash2.hpp"
@@ -46,13 +47,8 @@ DsparkBatch::~DsparkBatch() {
 }
 
 void* DsparkBatch::dev(size_t bytes, bool& ok) {
-    void* p = nullptr;
-    if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
-        ok = false;
-        return nullptr;
-    }
-    cudaMemset(p, 0, std::max<size_t>(bytes, 16));
-    allocs_.push_back(p);
+    void* const p = core::device_take(allocs_, bytes, ok);
+    if (p) cudaMemset(p, 0, std::max<size_t>(bytes, 16));
     return p;
 }
 
