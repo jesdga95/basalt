@@ -413,6 +413,8 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     selh_ = (float*) dev((size_t) RB * c_.rank * 4, ok);
     mask_x_ = (float*) dev((size_t) (B - 1) * N * 4, ok);
     mask_x_set_ = false;
+    // where a batch commit's rows that no slot keeps are written (one launch for every slot's ring writes): never read
+    junk_kv_ = (uint16_t*) dev((size_t) 2 * cap_ * c_.n_kv * c_.head_dim * sizeof(uint16_t), ok);
     pairs_ = (float*) dev(kernels::candidate_path_pair_floats(B - 1, c_.top_k) * 4, ok);
     hq_ = dev((size_t) RB * N * 2 + 4096, ok);
     lp_ = (float*) dev((size_t) RB * kernels::kLogprobStride * 4, ok);
