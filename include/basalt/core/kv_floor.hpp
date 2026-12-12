@@ -110,4 +110,16 @@ inline std::string kv_floor_refusal(int64_t floor, const std::vector<KvFloorCard
                                    : "; no floor fits (--kv-pool on keeps the pool elastic)");
 }
 
+/// A KV pool's start on one card: its `budget` holds one conversation of the whole context (`plan.conv(plan.context)`, what one
+/// takes from the pool) and the floor asked for the slots asked. "" when it does; else the refusal: the context's when not
+/// even one conversation fits (no count of tokens would start), else the floor's (kv_floor_refusal), naming the largest count
+/// the budget holds.
+inline std::string kv_pool_start_refusal(const std::string& label, int64_t floor, const KvFloorPlan& plan, uint64_t budget) {
+    if (const uint64_t one = plan.conv(plan.context); budget < one)
+        return label + ": the KV pool's " + std::to_string((unsigned long long) (budget >> 20)) +
+               " MiB do not hold one conversation of the whole context (" + std::to_string((unsigned long long) (one >> 20)) +
+               " MiB); lower --max-context or --max-running";
+    return kv_floor_refusal(floor, {{label, "the KV pool has", plan, budget}});
+}
+
 }  // namespace basalt::core

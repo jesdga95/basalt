@@ -172,10 +172,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         err = m.o.arch + ": a session's buffers do not fit its arena";
         return false;
     }
-    if (pooled) {   // what a running slot takes from the pool at least: its own region, a step of every cache, its graphs
-        st.pooled.set_unmapped(kSessionGraphs);
-        m.last_fixed = st.pooled.least_backing();
-    }
+    if (pooled) st.pooled.set_unmapped(kSessionGraphs);   // a running slot's graphs: counted in the pool beside its pages
     // (a pooled region is cleared as it is mapped)
     if (!pooled && ng && cudaMemsetAsync(st.gdn, 0, ng * st.gdn_floats * 4, st.stream) != cudaSuccess) {
         err = "clearing the recurrent state failed";

@@ -162,7 +162,7 @@ model::Result Loaded::attach(const model::LoadRequest& req, std::vector<std::uni
         std::string err;
         // with the KV pool a slot costs nothing idle: slots past the first are made while the pool still holds one
         // conversation of the whole context (running slots are admitted by its pages)
-        if (i > 0 && !dense::room_for_session(*model_, reserve, i + 1)) {
+        if (i > 0 && !dense::room_for_session(*model_, reserve, *sessions.front())) {
             basalt::log::info("basalt qwen35", "%d slots of %d: the next would leave the KV pool short of one conversation "
                               "of the whole context", i, req.sessions);
             break;
@@ -378,15 +378,12 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         o.mmproj = srcs.vision;
     }
     // with the KV pool a session holds no cells and the slots are made as the memory allows (attach): one slot and one
-    // conversation of the whole context must fit
+    // conversation of the whole context must fit. A floor (--kv-pool full|N) is checked once the slots are made, in
+    // dense::size_kv_pool alone: the count its refusal names is the one a start with it holds
     const bool mtp = o.drafter == dense::Drafter::Mtp;
     const uint64_t full_s = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident, 0, split_at_);
-    // --kv-pool full|N: the floor's slots hold their share of cells and own buffers from start
-    const uint64_t floor_s = core::kv_floor_size(o.kv_floor, o.sessions, o.max_context, [&](int64_t p) {
-        return dense::session_bytes(g, p, mtp, o.kv_format(), o.kv_resident, 0, split_at_);
-    });
     const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
-                            (o.kv_pool ? std::max(full_s, floor_s) : (uint64_t) o.sessions * full_s) +
+                            (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s) +
                             (req.gpus.cards.size() < 2 ? 0
                              : split_at_ > 0           ? dense::stage_main_bytes(g, w.dflash)
                                                        : dense::prompt_split_main_bytes(g, w.dflash, o.max_context));
@@ -396,18 +393,6 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
                           (double) host_b / 1073741824.0);
     const uint64_t reserve = (uint64_t) vram_reserve(req).mib << 20;
     const uint64_t spare_b = reserve + (512ull << 20);
-    if (o.kv_pool && o.kv_floor != 0 && floor_s > full_s && need_b + spare_b > free_b) {   // the floor is what does not fit
-        const uint64_t rest = need_b - floor_s;   // everything beside the floor's sessions
-        const uint64_t room = free_b > rest + spare_b ? free_b - rest - spare_b : 0;
-        const int64_t fits = core::kv_floor_fit(o.sessions, o.max_context, room, [&](int64_t p) {
-            return dense::session_bytes(g, p, mtp, o.kv_format(), o.kv_resident, 0, split_at_);
-        });
-        err = "qwen35: --kv-pool " + core::kv_floor_text(o.kv_floor) + " with --max-context " + std::to_string((long long) o.max_context) + " and " +
-              std::to_string((long long) o.sessions) + " slot(s) needs " + std::to_string((unsigned long long) ((need_b + spare_b) >> 20)) +
-              " MiB, " + std::to_string((unsigned long long) (free_b >> 20)) + " MiB are free; the largest that fits is --kv-pool " +
-              std::to_string((long long) fits) + " (tokens)";
-        return false;
-    }
     if (need_b + spare_b > free_b) {
         err = "qwen35: " + std::to_string((long long) o.sessions) + " session(s) of " + std::to_string((long long) o.max_context) +
               " cells need " + std::to_string((unsigned long long) (need_b >> 20)) + " MiB, " +

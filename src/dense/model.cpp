@@ -491,17 +491,15 @@ uint64_t pool_room(const Model& m, uint64_t reserve) {
 }  // namespace
 
 namespace {
-// --kv-pool full|N: the pages a floor holds for `slots` slots, from one slot's fixed bytes and a position's
-uint64_t pool_floor_bytes(const Model& m, int slots) {
-    return core::kv_floor_size(m.o.kv_floor, slots, m.o.max_context,
-                               [&](int64_t p) { return m.last_fixed + pool_position_bytes(m) * (uint64_t) p; });
-}
+// with the KV pool: what one conversation of p positions takes from the pool, the first slot's pages (the largest slot's: it
+// keeps the second GDN buffer) and its window graphs. One count for every check of the pool's room at start.
+uint64_t pool_conv_bytes(const model::ModelSession& first, int64_t p) { return first.kv_floor_bytes(0, p) + kSessionGraphs; }
 }  // namespace
 
-bool room_for_session(Model& m, uint64_t reserve, int slots) {
+bool room_for_session(Model& m, uint64_t reserve, const model::ModelSession& first) {
     if (!m.o.kv_pool) return true;
     const core::OnDevice on(m.dev);
-    return pool_room(m, reserve) >= std::max(m.last_fixed + pool_position_bytes(m) * (uint64_t) m.o.max_context, pool_floor_bytes(m, slots));
+    return pool_room(m, reserve) >= pool_conv_bytes(first, m.o.max_context);
 }
 
 bool size_kv_pool(Model& m, uint64_t reserve, const model::ModelSession& first, std::string& err) {
@@ -513,29 +511,16 @@ bool size_kv_pool(Model& m, uint64_t reserve, const model::ModelSession& first, 
     // a floor is sized for the slots asked: when fewer were made (the pool's room ran out), a full floor of the slots made
     // would run with less than asked, so it is refused with the count that fits instead
     const int slots = std::max(m.o.kv_floor != 0 ? m.o.sessions : m.sessions_made, 1);
-    const uint64_t full = std::max(m.last_fixed + pos_bytes * (uint64_t) m.o.max_context, pool_floor_bytes(m, slots));
-    if (budget < full) {
-        if (m.o.kv_floor != 0)
-            err = m.o.arch + ": --kv-pool " + core::kv_floor_text(m.o.kv_floor) + " needs " + std::to_string(full >> 20) + " MiB of KV held from start (" +
-                  std::to_string(slots) + " slot" + (slots == 1 ? "" : "s") + " of " + std::to_string((long long) m.o.max_context) +
-                  " tokens at most), the KV pool has " + std::to_string(budget >> 20) + " MiB; the largest that fits is --kv-pool " +
-                  std::to_string((long long) core::kv_floor_fit(slots, m.o.max_context, budget, [&](int64_t p) {
-                      return m.last_fixed + pos_bytes * (uint64_t) p;
-                  })) +
-                  " (tokens)";
-        else
-            err = m.o.arch + ": the KV pool's " + std::to_string(budget >> 20) + " MiB do not hold one conversation of the whole context (" +
-                  std::to_string(full >> 20) + " MiB); lower --max-context or --max-running";
-        return false;
-    }
+    const core::KvFloorPlan plan{slots, m.o.max_context, [&](int64_t p) { return pool_conv_bytes(first, p); }};
+    if (err = core::kv_pool_start_refusal(m.o.arch, m.o.kv_floor, plan, budget); !err.empty()) return false;
     m.kv_pool.pool.set_budget(budget);
-    if (m.o.kv_floor != 0) {
+    if (m.o.kv_floor != 0) {   // the floor holds the pages alone: the graphs are not pages
         const auto conv = [&](int64_t p) { return first.kv_floor_bytes(0, p); };
         if (!core::hold_kv_floor(m.kv_pool, m.o.kv_floor, {slots, m.o.max_context, conv}, budget, m.o.arch, err))
             return false;
     }
     basalt::log::info("basalt dense", "KV pool: %.2f GiB for the running slots' own buffers (%.0f MiB each at least) and cells, %lld positions in all (%.1f KiB each)",
-                      (double) budget / 1073741824.0, (double) m.last_fixed / 1048576.0,
+                      (double) budget / 1073741824.0, (double) pool_conv_bytes(first, 1) / 1048576.0,
                       (long long) (budget / std::max<uint64_t>(pos_bytes, 1)), (double) pos_bytes / 1024.0);
     return true;
 }

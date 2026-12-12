@@ -187,7 +187,6 @@ public:
     core::SharedKvPool kv_pool;                  // with Options::kv_pool: the bytes every session's cells are backed from
     int sessions_made = 0;                       // with the KV pool only the first session keeps the one-row windows' second
                                                  // GDN buffer (batch windows commit instead), so a slot costs less
-    uint64_t last_fixed = 0;                     // with the KV pool: what a running slot takes from it at least
     std::unique_ptr<prefill::mmq::Context> mmq;        // the decode windows' MMQ products
     std::unique_ptr<prefill::mmq::Context> mmq_chunk;  // the prompt chunks' (their stream-k scratch apart from the windows')
     // a prompt chunk runs on pre_stream, at the greatest priority: decode windows of other sessions (at the lowest) run

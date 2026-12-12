@@ -179,13 +179,16 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
 bool attach_drafter(Model& m, std::string& err);
 std::unique_ptr<model::ModelSession> make_session(Model& m, std::string& err);
 /// With the KV pool, once every session is made: the prompt workspaces placed, then the pool sized from the device memory
-/// left past `reserve` bytes and the spare the batch windows' graphs take; it holds one session of the whole context or
-/// fails. Without it nothing.
+/// left past `reserve` bytes and the spare the batch windows' graphs take; it holds one session of the whole context and the
+/// floor --kv-pool asks for the slots asked, or fails (core::kv_pool_start_refusal: the floor's refusal names the largest count
+/// this start holds). Without it nothing.
 bool size_kv_pool(Model& m, uint64_t reserve, const model::ModelSession& first, std::string& err);
-/// With the KV pool: whether one more session (its device memory outside the pool), `slots` in all, still leaves the pool one
-/// conversation of the whole context and the floor --kv-pool asks for (true without). Sessions cost the pool nothing idle:
-/// running ones are admitted by its pages, and the newest give way to a conversation the pool cannot otherwise hold (preemption).
-bool room_for_session(Model& m, uint64_t reserve, int slots);
+/// With the KV pool: whether one more session (its device memory outside the pool) still leaves the pool one conversation of
+/// the whole context on `first`, the first session (true without). A floor (--kv-pool full|N) is not counted: it is sized for
+/// the slots asked and refused in size_kv_pool, so a refused start and one with the count it names make the same slots. Sessions
+/// cost the pool nothing idle: running ones are admitted by its pages, and the newest give way to a conversation the pool
+/// cannot otherwise hold (preemption).
+bool room_for_session(Model& m, uint64_t reserve, const model::ModelSession& first);
 /// Layers a prompt split's card may hold (the last ones): the most its share's cut puts there.
 constexpr int kPromptSplitLayers = 20;
 /// The prompt split: CUDA device `dev` reads layers [l_min, n_layers) of long prompts' chunks while the main card reads the

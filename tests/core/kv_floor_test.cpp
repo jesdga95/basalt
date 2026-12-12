@@ -82,6 +82,30 @@ int main() {
         check(kv_floor_size(1000000, 1, 700000, c) < kv_floor_size(1000000, 2, 700000, c), "a count past one slot's context shrinks too");
         check(kv_floor_size(300000, 1, 700000, c) == kv_floor_size(300000, 2, 700000, c), "a count one slot holds stays whole");
     }
+    {   // a KV pool's start (the dense engine's, Qwen3.8-27B 16 x 131072 fp16): one conversation takes the first slot's pages and
+        // its window graphs from the pool (the first slot keeps the second GDN buffer, so it is the largest). The count a refusal
+        // of full names is the largest the budget holds: it starts, one more is refused with the same count, whatever was asked.
+        const uint64_t graphs = 32 * kMiB, budget = 11399 * kMiB;
+        const KvFloorPlan pool{16, 131072, [&](int64_t p) { return conv_of(32768, 378 * kMiB)(p) + graphs; }};
+        const std::string e = kv_pool_start_refusal("qwen35", kKvFloorFull, pool, budget);
+        const int64_t n = kv_floor_fit(pool.slots, pool.context, budget, pool.conv);
+        check(n > pool.context && n < pool.slots * pool.context, "the budget holds more than one conversation and less than full");
+        check(has(e, "qwen35: --kv-pool full (16 slots x 131072 tokens) needs "), "the start's refusal says what was asked");
+        check(has(e, "the KV pool has 11399 MiB; the largest that fits is --kv-pool " + std::to_string((long long) n) + " (tokens)"),
+              "the start's refusal names the count the budget holds");
+        check(kv_pool_start_refusal("qwen35", n, pool, budget).empty(), "the count named starts");
+        const std::string e1 = kv_pool_start_refusal("qwen35", n + 1, pool, budget);
+        check(has(e1, "--kv-pool " + std::to_string((long long) (n + 1)) + " tokens needs ") &&
+                  has(e1, "the largest that fits is --kv-pool " + std::to_string((long long) n) + " (tokens)"),
+              "one more is refused with the same count");
+        check(kv_pool_start_refusal("qwen35", 0, pool, budget).empty(), "no floor starts when one conversation fits");
+        // a budget below one conversation of the whole context refuses any start, floor or not, without a count
+        const uint64_t short_budget = pool.conv(pool.context) - 1;
+        for (const int64_t f : {int64_t(0), int64_t(1000), kKvFloorFull}) {
+            const std::string s = kv_pool_start_refusal("qwen35", f, pool, short_budget);
+            check(has(s, "do not hold one conversation of the whole context") && !has(s, "largest"), "one conversation must fit first");
+        }
+    }
     if (fails == 0) std::printf("kv_floor_test: ok\n");
     return fails == 0 ? 0 : 1;
 }
