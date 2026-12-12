@@ -22,7 +22,9 @@ conversations. `--kv-pool N` (a count of tokens: `300000`, `300k` or `1M`; k is 
 and holds it until exit, a floor: above N the pool grows and shrinks as with `on`, never below N. `--kv-pool full` holds everything the
 pool could need, `--max-running` x `--max-context`, all allocated at start and never trimmed: no slot waits for room or parks, at N times the
 KV, and the process's VRAM stays flat. `--max-context` still caps every conversation, whatever N is. A start whose floor does not fit is
-refused with the numbers and the largest N that does. `--no-kv-pool` (config `"kv-pool": false`) is the old word for `full`. Qwen4 does
+refused with the numbers and the largest N that does (with that N the start runs). A floor held from start is VRAM the expert tier does not get:
+a small one fits the room the tier leaves for prompts and caches and changes nothing else, a larger one makes the tier smaller (the
+start log says by how much). `--no-kv-pool` (config `"kv-pool": false`) is the old word for `full`. Qwen4 does
 not take `full` or N yet.
 
 A request's tokens are the same alone and batched (greedy) when every routed expert is computed on one side: all on the GPU
