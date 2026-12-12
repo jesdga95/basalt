@@ -1258,6 +1258,7 @@ endif()
 
 add_library(serve_shared STATIC src/program/serve/commands.cpp
             src/program/serve/batch_round.cpp
+            src/program/serve/slot_window.cpp
             src/program/serve/protocol.cpp
             src/program/serve/runtime.cpp
             src/program/serve/request.cpp
