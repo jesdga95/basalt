@@ -200,8 +200,10 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     const bool pair = stq_pair_supported(gu_type) || stq_pair_supported(d_type);
     if (exl3_supported(gu_type) || exl3_supported(d_type) || pair) {
         if constexpr (platform::kArm64) {
-            err = "native experts: EXL3 experts need an x86-64 build (no NEON kernels)";
-            return false;
+            if (!pair) {
+                err = "native experts: EXL3 experts need an x86-64 build (no NEON kernels)";
+                return false;
+            }
         }
         // one trellis codebook per layer: the mul1 ids and the PAIR1 ids do not mix
         if ((!exl3_supported(gu_type) && !stq_pair_supported(gu_type)) ||

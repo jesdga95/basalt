@@ -44,7 +44,7 @@ inline size_t exl3_matrix_bytes(int type, int64_t n_in, int64_t n_out) noexcept 
 /// Bytes of an expert blob's six fp16 vectors.
 inline size_t exl3_vec_bytes(int64_t n_embd, int64_t n_ff) noexcept { return (size_t) (6 * (n_embd + n_ff)); }
 
-enum class Exl3Isa : int { scalar = 0, avx2 = 1, avx512 = 2 };
+enum class Exl3Isa : int { scalar = 0, avx2 = 1, avx512 = 2, neon = 3 };
 Exl3Isa exl3_isa();
 bool exl3_isa_ok(Exl3Isa isa);
 const char* exl3_isa_name(Exl3Isa isa);
@@ -82,7 +82,7 @@ struct Exl3Act {
 extern const uint8_t kExl3Slot[32];
 void exl3_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
 /// STQ PAIR1 activation prep: quantizes H (suh * x) directly to signed 15-bit q15 (`|qi| <= 16384`, `d = amax / 16384`)
-/// and skips unused EXL3 `a.qp`/`qs`/`off`. Bit-exact between scalar and AVX2.
+/// and skips unused EXL3 `a.qp`/`qs`/`off`. Bit-exact across scalar, AVX2 and NEON.
 void stq_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
 /// out[t][r] = inner_r . a[t] for rows [r0, r1), both multiples of 16; `w` is the matrix's trellis.
 void exl3_rows(Exl3Isa isa, int type, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out,
@@ -132,7 +132,7 @@ void stq_tile_codewords(const uint8_t* tile, int n, uint16_t cw[128]) noexcept;
 /// The reference: a pair-major trellis decoded to its inner matrix, out[r * n_in + k] (row r = output).
 void stq_dequant_inner(int type, const uint8_t* w, int n_in, int n_out, float* out);
 /// The PAIR1 rows: out[t][r] = inner_r . a[t] for rows [r0, r1), both multiples of 16; `w` is the pair-major trellis.
-/// The activation must be prepared by stq_prep (`|qi| <= 16384`, `d = amax / 16384`). Bit-exact across scalar/AVX2/AVX-512.
+/// The activation must be prepared by stq_prep (`|qi| <= 16384`, `d = amax / 16384`). Bit-exact across scalar/AVX2/AVX-512/NEON.
 void stq_rows(Exl3Isa isa, int type, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out,
               int r0, int r1);
 /// Gate, up and SwiGLU of one PAIR1 blob; the same contract as exl3_gu_rows.
@@ -178,11 +178,14 @@ void rows_avx512(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, in
 void prep_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
 void prep_stq_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
 void finish_avx2(float* v, const uint8_t* svh_f16, int r0, int r1);
+void prep_stq_neon(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
+void finish_neon(float* v, const uint8_t* svh_f16, int r0, int r1);
 // the PAIR1 rows (stq_rows), n the halfword count; the same floats as the scalar kernel
 void stq_rows_avx2(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);
 void stq_rows_avx2_vnni(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0,
                         int r1);
 void stq_rows_avx512(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);
+void stq_rows_neon(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);
 }  // namespace exl3_detail
 
 }  // namespace basalt::kernels::cpu
