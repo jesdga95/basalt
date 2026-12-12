@@ -287,6 +287,24 @@ class ConvertTest(unittest.TestCase):
         self.writer.add("macaq.hadamard_block", 64, "u32")
         self.assert_unsupported_refused(self.writer.write(self.t / "macaq-00001-of-00001.gguf"), "unsupported GGUF metadata")
 
+    def test_foreign_architecture_metadata_namespace_is_refused(self):
+        self.writer.add("deepseek41.block_count", N_LAYERS, "u32")
+        self.assert_unsupported_refused(self.writer.write(self.t / "foreign-00001-of-00001.gguf"),
+                                        "unsupported GGUF metadata")
+
+    def test_unknown_metadata_namespace_is_warned_and_preserved(self):
+        self.writer.add("wisp.base_head", "edited")
+        self.writer.add("wisp.lambda", 0.25, "f32")
+        self.writer.add("wisp.method", "weight-editor")
+        path = self.writer.write(self.t / "wisp-00001-of-00001.gguf")
+        with self.assertWarnsRegex(UserWarning, "wisp") as caught:
+            convert.convert(self.args(gguf=[str(path)]))
+        self.assertEqual(len(caught.warnings), 1, "the unknown metadata prefix should be warned once")
+        meta = json.loads(self.model().read("meta"))
+        self.assertEqual(meta["gguf_kv"]["wisp.base_head"], "edited")
+        self.assertEqual(meta["gguf_kv"]["wisp.lambda"], 0.25)
+        self.assertEqual(meta["gguf_kv"]["wisp.method"], "weight-editor")
+
     def test_unsupported_expert_tensor_is_refused(self):
         self.writer.add_f32("blk.0.ffn_gate_exps.pre_scale", np.ones((N_EXPERT, 8), dtype=np.float32))
         self.assert_unsupported_refused(self.writer.write(self.t / "macaq-00001-of-00001.gguf"), "unsupported expert tensor")
