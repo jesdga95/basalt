@@ -293,14 +293,22 @@ class ConvertTest(unittest.TestCase):
                                         "unsupported GGUF metadata")
 
     def test_unknown_metadata_namespace_is_warned_and_preserved(self):
+        base_path = self.t / "base.basalt"
+        convert.convert(self.args(out=str(base_path)))
+        base = ModelFile(str(base_path))
         self.writer.add("wisp.base_head", "edited")
         self.writer.add("wisp.lambda", 0.25, "f32")
         self.writer.add("wisp.method", "weight-editor")
         path = self.writer.write(self.t / "wisp-00001-of-00001.gguf")
+        output_path = self.t / "wisp.basalt"
         with self.assertWarnsRegex(UserWarning, "wisp") as caught:
-            convert.convert(self.args(gguf=[str(path)]))
+            convert.convert(self.args(gguf=[str(path)], out=str(output_path)))
         self.assertEqual(len(caught.warnings), 1, "the unknown metadata prefix should be warned once")
-        meta = json.loads(self.model().read("meta"))
+        converted = ModelFile(str(output_path))
+        self.assertEqual(set(converted.names()), set(base.names()))
+        for section in set(base.names()) - {"gguf", "meta"}:
+            self.assertEqual(converted.read(section), base.read(section), section)
+        meta = json.loads(converted.read("meta"))
         self.assertEqual(meta["gguf_kv"]["wisp.base_head"], "edited")
         self.assertEqual(meta["gguf_kv"]["wisp.lambda"], 0.25)
         self.assertEqual(meta["gguf_kv"]["wisp.method"], "weight-editor")
