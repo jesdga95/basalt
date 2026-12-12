@@ -46,9 +46,9 @@ def engine_flags_of(engine_bin: str) -> set[str] | None:
 
 
 def server_options(ap: argparse.ArgumentParser) -> dict:
-    """{name: action} of the server's own options (names without the dashes), apart from --config and --help."""
-    return {o[2:]: act for act in ap._actions for o in act.option_strings
-            if o.startswith("--") and o[2:] not in ("help", "config")}
+    """{name: action} of the server's own options under their names in the flag table (a switch's --no- form is not one),
+    apart from --config."""
+    return {o[2:]: act for act in ap._actions for o in act.option_strings if o[2:] in SERVER_FLAGS and o[2:] != "config"}
 
 
 def grammar_words(known: set[str] | None) -> list[str]:
