@@ -77,9 +77,9 @@ from serve.engine.slots import AdmissionQueue
 from serve.prompt import CLIP_KEY, REPLY_KEY
 from serve.util.loglevel import unstamp
 from serve.engine.progress import narrate_start, start_errors, start_failure_hint, start_last_line
-from serve.engine.process_lines import (AUTO_FLAGS, PreemptClock, conversation_facts, engine_line, frame_pipes,
-                                        info_facts, info_kv_rooms, log_unparsed, pump_lines, relay_auto_flags,
-                                        stamped_writer)
+from serve.engine.process_lines import (AUTO_FLAGS, PreemptClock, conversation_config, conversation_facts, engine_line,
+                                        frame_pipes, info_facts, info_kv_rooms, log_unparsed, pump_lines,
+                                        relay_auto_flags, stamped_writer)
 from serve.engine.process_lines import request_err  # noqa: F401
 from serve.engine.process_control import EngineControl
 from serve.engine.process_control import WakeEvent, _WAKE, _attach_wake  # noqa: F401
@@ -245,7 +245,8 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self.slot_drafts = {}
         self.info = {}                   # INFO key=value facts
         self.video = None                # the in-engine encoder's VIDEO line: "on ..." or "off <reason>"
-        self.conversation = {}           # the cache's figures from the engine's CONV lines; this process's only
+        self._conv_cfg = conversation_config(args)  # the tiers' configured sizes: 0 = that tier off, kept across resets
+        self.conversation = dict(self._conv_cfg)    # the cache's figures from the engine's CONV lines; this process's only
         self.conversation_totals = None  # cumulative restore counts/tokens/ms from CONV restore lines; this process's only
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens, from PP lines
@@ -951,6 +952,6 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                     if self.proc is proc:
                         self.proc = None
                         self.ended = True
-                self.progress, self.last, self.conversation, self.conversation_totals = None, {}, {}, None
+                self.progress, self.last, self.conversation, self.conversation_totals = None, {}, dict(self._conv_cfg), None
         if not exited and self.proc is proc:
             raise EngineStuck("the engine is still releasing GPU/RAM; retry unloading after it exits")

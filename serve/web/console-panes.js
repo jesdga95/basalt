@@ -41,7 +41,7 @@ function slotRows(rows, series, all = rows) {
 }
 const seg = parts => `<div class="sbar">${parts.map(p => `<i style="width:${(clamp(p[1], 0, 1) * 100).toFixed(2)}%;background:${p[0]}"></i>`).join("")}</div>`;
 const ep = p => String(p || "-").replace("/v1/", "").replace("chat/completions", "chat");
-const kv = (k, v) => `<div><dt>${k}</dt><dd>${v}</dd></div>`;
+const kv = (k, v, cls) => `<div><dt>${k}</dt><dd${cls ? ` class="${cls}"` : ""}>${v}</dd></div>`;
 const kvs = rows => `<dl class="kv sm">${rows.filter(Boolean).map(r => kv(r[0], r[1])).join("")}</dl>`;
 // each section: heading, the headline figure, its graphic right under it, then the rows that detail it. A row whose field the
 // server does not send yet (PENDING) is left out
@@ -228,12 +228,38 @@ function lastList(reqs, best) {
     + (bp ? `<div title="${esc(BTI18N.t('requests.bestPrefillTitle', { id: bp.id, tokens: fmt(bp.read_tokens), time: clock(bp.time * 1000) }) + (bp.recent ? `, ${esc(BTI18N.t('requests.fastestRecent'))}` : ""))}"><dt>${esc(BTI18N.t('requests.prefill'))}</dt><dd>${fmt(bp.tok_s)} tok/s</dd></div>` : kv(BTI18N.t('requests.prefill'), "-")) + `</dl>`;
 }
 function cacheList(conv, live) {
-  const up = !["unloaded", "asleep", "loading"].includes(live.state) && conv, refused = up && num(conv.refused) && conv.refused > 0;
-  if (!cached(conv, live) && !refused) return "";
-  return `<h3>${esc(BTI18N.t('requests.conversationCache'))}</h3><dl class="kv">${cached(conv, live) ? kv(esc(BTI18N.t('requests.cached')), esc(BTI18N.t('requests.chatCachedLine', { n: conv.parked, gib: gib(conv.bytes) }))) : ""}`
-    + (num(conv.evictions) && cached(conv, live) ? kv(esc(BTI18N.t('requests.evictedToMakeRoom')), fmt(conv.evictions)) : "")
-    + (refused ? kv(esc(BTI18N.t('requests.parkingRefused')), fmt(conv.refused)) : "")
-    + (num(conv.restored) && cached(conv, live) ? kv(esc(BTI18N.t('requests.lastRestore')), num(conv.restored_ms) ? esc(BTI18N.t('requests.restoredTimed', { tokens: fmt(conv.restored), ms: Math.round(conv.restored_ms) })) : esc(BTI18N.t('requests.restoredPlain', { tokens: fmt(conv.restored) }))) : "") + `</dl>`;
+  const up = !["unloaded", "asleep", "loading"].includes(live.state) && conv;
+  if (!up) return "";
+  // an off tier is said, not hidden: the server seeds the configured sizes (0 = that tier off); an engine too old
+  // to seed reports nothing and its figures stand in for the state
+  const ramOff = conv.cache_mib !== undefined && !(conv.cache_mib > 0 && (conv.cache_slots ?? 4) > 0);
+  const diskOn = conv.disk_files !== undefined;
+  const diskOff = conv.disk_mib !== undefined ? conv.disk_mib <= 0 : !diskOn;
+  const ram = num(conv.parked) ? conv.parked : 0;
+  const diskN = diskOn ? conv.disk_files : 0;
+  const refused = num(conv.refused) ? conv.refused : 0;
+  const evicted = num(conv.evictions) ? conv.evictions : 0;
+  if (!ram && !diskN && !refused && !evicted && !ramOff && !diskOff) return "";
+  let rows = ramOff ? kv(esc(BTI18N.t('requests.ramTier')), esc(BTI18N.t('requests.tierOff')), "off")
+                    : kv(esc(BTI18N.t('requests.ramTier')), esc(BTI18N.t('requests.chatCachedLine', { n: ram, gib: gib(conv.bytes) })));
+  rows += diskOff ? kv(esc(BTI18N.t('requests.diskTier')), esc(BTI18N.t('requests.tierOff')), "off")
+                  : diskOn ? kv(esc(BTI18N.t('requests.diskTier')), esc(BTI18N.t('requests.diskTierLine', { n: diskN, gib: gib(conv.disk_bytes), budget: gib(conv.disk_budget) })))
+                           : "";
+  if (diskOn) {
+    // the tier's own counters: what moved, what was lost, and what admission turned away
+    // num() is a predicate here (it yields true/false, not the value), so the sums add the raw
+    // metrics: a zero counter must sum to zero and hide its row, a missing one to zero too
+    const io = (conv.disk_read_bytes || 0) + (conv.disk_written_bytes || 0) + (conv.disk_streamed_bytes || 0);
+    if (io) rows += kv(esc(BTI18N.t('requests.diskIo')), esc(BTI18N.t('requests.diskIoLine', { read: gib(conv.disk_read_bytes), written: gib(conv.disk_written_bytes), streamed: gib(conv.disk_streamed_bytes) })));
+    const lost = (conv.disk_evicted || 0) + (conv.disk_dropped || 0);
+    if (lost) rows += kv(esc(BTI18N.t('requests.diskLost')), esc(BTI18N.t('requests.diskLostLine', { evicted: fmt(conv.disk_evicted), dropped: fmt(conv.disk_dropped) })));
+    const declined = (conv.disk_refused_budget || 0) + (conv.disk_refused_queue || 0) + (conv.disk_refused_volume || 0);
+    if (declined) rows += kv(esc(BTI18N.t('requests.diskRefused')), esc(BTI18N.t('requests.diskRefusedLine', { budget: fmt(conv.disk_refused_budget), queue: fmt(conv.disk_refused_queue), volume: fmt(conv.disk_refused_volume) })));
+  }
+  if (evicted) rows += kv(esc(BTI18N.t('requests.evictedToMakeRoom')), fmt(evicted));
+  if (refused) rows += `<div title="${esc(BTI18N.t('requests.ramDeclinedTip'))}"><dt>${esc(BTI18N.t('requests.ramDeclined'))}</dt><dd>${fmt(refused)}</dd></div>`;
+  if (num(conv.restored)) rows += kv(esc(BTI18N.t('requests.lastRestore')), num(conv.restored_ms) ? esc(BTI18N.t('requests.restoredTimed', { tokens: fmt(conv.restored), ms: Math.round(conv.restored_ms) })) : esc(BTI18N.t('requests.restoredPlain', { tokens: fmt(conv.restored) })));
+  return `<h3>${esc(BTI18N.t('requests.conversationCache'))}</h3><dl class="kv">${rows}</dl>`;
 }
 function drawReq(live, reqs, total) {
   html($("#p-req"), `<div class="rq"><div class="rq-main"><h3>${esc(BTI18N.t('requests.queue'))}</h3>${queuePane(live)}<h3>${esc(BTI18N.t('requests.recentRequests'))}</h3>${requestsPane(live, reqs, total > 1)}</div></div>`);
