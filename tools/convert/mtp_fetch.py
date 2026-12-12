@@ -7,7 +7,14 @@ list each tensor's byte range, so HTTP range requests read only the headers and 
     python tools/convert/mtp_fetch.py fetch --out DIR [--only SUBSTR]  # the tensors, resumable
     python tools/convert/mtp_fetch.py verify --out DIR             # against SHA256 (exit 3: bad ones)
 
+`--repo ORG/NAME` reads another model's checkpoint (its `main`, or `--revision`); a repository or revision named on
+the command line that does not exist is an error, also when it names the default. `--hidden N` stops before
+anything is read or written when the draft layer's hidden size is not N, the hidden size of the model the tensors
+are for.
+
 `fetch` writes one raw file per tensor plus `mtp-manifest.json` (dtype, shape, source shard, byte range, sha256).
+`tensors/source.json` names the checkpoint and byte range each tensor file was read from: a file from another
+checkpoint is never resumed or kept, it is fetched again.
 
 A mirror that ignores Range answers 200 with the whole shard (possibly cut to length), which size and hash of the
 download alone would not catch. A range read therefore needs a 206 with the asked Content-Range, and every tensor
@@ -29,8 +36,11 @@ PINNED_REVISION = "de4b8e4d43b917e7706784d8bb445c9af86a3540"
 REVISION = PINNED_REVISION
 # HF_ENDPOINT may name a mirror; the SHA256 checks still apply
 HF_ENDPOINT = (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/") or "https://huggingface.co"
-REPO = HF_ENDPOINT + "/Qwen/Qwen3.8-Flash-Next/resolve/%s/" % REVISION
-PINNED = HF_ENDPOINT + "/Qwen/Qwen3.8-Flash-Next/resolve/%s/" % PINNED_REVISION   # the revision SHA256 covers
+DEFAULT_REPO = "Qwen/Qwen3.8-Flash-Next"            # --repo names another model's checkpoint
+REPO = HF_ENDPOINT + "/%s/resolve/%s/" % (DEFAULT_REPO, REVISION)
+PINNED = HF_ENDPOINT + "/%s/resolve/%s/" % (DEFAULT_REPO, PINNED_REVISION)   # the revision SHA256 covers
+ASKED = False                                       # --repo or --revision was given: no fallback to other files
+EXPERTS = ("mtp.layers.0.mlp.experts.gate_up_proj", "mtp.layers.0.mlp.experts.down_proj")
 DTYPE_BYTES = {"BF16": 2, "F16": 2, "F32": 4, "F8_E4M3": 1, "I64": 8, "I32": 4}
 BAD = 3                                             # `verify`'s exit code: a tensor is missing or corrupt
 
@@ -145,13 +155,16 @@ def sha256_of(path):
 
 
 def resolve_repo():
-    """REPO, or the repository's current files when the pinned revision is gone from it (a 404 on its index)."""
+    """REPO, or the repository's current files when the pinned revision is gone from it (a 404 on its index).
+    A repository or revision asked for on the command line has no fallback: its 404 is an error."""
     global REPO
     try:
         req = urllib.request.Request(REPO + "model.safetensors.index.json", method="HEAD",
                                      headers={"User-Agent": "mtp-fetch"})
         urllib.request.urlopen(req, timeout=120).close()
     except urllib.error.HTTPError as e:
+        if e.code == 404 and ASKED:
+            sys.exit("%s: no checkpoint index there (HTTP 404); check --repo and --revision" % REPO)
         if e.code == 404 and "/resolve/main/" not in REPO:
             print("the checkpoint's pinned revision %s is gone: reading its current files (main)" % REVISION,
                   file=sys.stderr)
@@ -161,6 +174,28 @@ def resolve_repo():
     return REPO
 
 
+def geometry(rows):
+    """The draft layer's (experts, ff, hidden) from its two expert tensors' shapes, or None when they do not agree."""
+    shape = {r["name"]: r["shape"] for r in rows}
+    gu, dn = (shape.get(n) or [] for n in EXPERTS)
+    if len(gu) == 3 and len(dn) == 3 and dn[:2] == [gu[0], gu[2]] and gu[1] == 2 * dn[2]:
+        return gu[0], dn[2], gu[2]
+    return None
+
+
+def check_hidden(rows, hidden):
+    """Stop when the checkpoint's draft layer is not built for a model of this hidden size (tensor names alone do
+    not tell: two models' checkpoints can carry the same `mtp.*` names with different shapes)."""
+    if hidden is None:
+        return
+    g = geometry(rows)
+    if g is None:
+        sys.exit("--hidden %d: %s has no draft layer expert tensors with matching shapes" % (hidden, REPO))
+    if g[2] != hidden:
+        sys.exit("%s: its draft layer is %d experts x ff %d x hidden %d, not hidden %d - the checkpoint of another "
+                 "model (see --repo)" % ((REPO,) + g + (hidden,)))
+
+
 def shard_header(shard):
     url = REPO + shard
     n = struct.unpack("<Q", get(url, 0, 7))[0]
@@ -168,7 +203,8 @@ def shard_header(shard):
     return 8 + n, header
 
 
-def inventory(out):
+def read_inventory():
+    """The MTP tensors' rows and total bytes, from the index and the shard headers; writes nothing."""
     index = json.loads(get(REPO + "model.safetensors.index.json"))["weight_map"]
     mtp = {k: v for k, v in index.items() if k.startswith("mtp.")}
     rows, total = [], 0
@@ -184,6 +220,12 @@ def inventory(out):
     if missing:
         sys.exit("tensors named in the index but absent from their shard headers: %s" % missing)
     rows.sort(key=lambda r: r["name"])
+    return rows, total
+
+
+def inventory(out, hidden=None):
+    rows, total = read_inventory()
+    check_hidden(rows, hidden)                      # before anything is written: a refusal leaves out as it was
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, "mtp-inventory.json"), "w", encoding="utf-8") as f:
         json.dump(dict(repo=REPO, total_bytes=total, tensors=rows), f, indent=1)
@@ -198,7 +240,19 @@ def inventory(out):
     return rows
 
 
-def fetch(out, only):
+def load_source(tdir):
+    """tensors/source.json: the checkpoint the tensor files were read from, and each file's shard and byte range."""
+    try:
+        with open(os.path.join(tdir, "source.json"), encoding="utf-8") as f:
+            src = json.load(f)
+        if src["repo"] == REPO and isinstance(src["tensors"], dict):
+            return src
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return dict(repo=REPO, tensors={})              # another checkpoint's files, or unknown ones: none is this one's
+
+
+def fetch(out, only, hidden=None):
     inv_path = os.path.join(out, "mtp-inventory.json")
     tdir = os.path.join(out, "tensors")
     inv = None
@@ -210,18 +264,25 @@ def fetch(out, only):
             inv = None
     # byte ranges belong to one revision: an inventory from another repository or revision is read again
     same = isinstance(inv, dict) and inv.get("repo") == REPO
-    rows = inv["tensors"] if same else inventory(out)
+    if same:
+        rows = inv["tensors"]
+        check_hidden(rows, hidden)
+    else:
+        rows = inventory(out, hidden)
     os.makedirs(tdir, exist_ok=True)
+    # a tensor file is resumed or kept only when this checkpoint wrote it from the same byte range; the inventory
+    # alone does not say whose bytes are on disk
+    src = load_source(tdir)
+    mine = {r["name"] for r in rows if src["tensors"].get(r["name"]) == [r["shard"], r["start"], r["end"]]}
     manifest_path = os.path.join(out, "mtp-manifest.json")
     existing = {}
-    if same and os.path.exists(manifest_path):
+    if os.path.exists(manifest_path):
         try:
             with open(manifest_path, encoding="utf-8") as f:
                 old = json.load(f)
             if isinstance(old, list):
-                row_names = {r["name"] for r in rows}
                 for entry in old:
-                    if isinstance(entry, dict) and entry.get("name") in row_names and isinstance(entry.get("file"), str):
+                    if isinstance(entry, dict) and entry.get("name") in mine and isinstance(entry.get("file"), str):
                         if os.path.isfile(os.path.join(out, entry["file"])):
                             existing[entry["name"]] = entry
         except (OSError, ValueError):
@@ -232,9 +293,12 @@ def fetch(out, only):
             continue
         path = os.path.join(tdir, r["name"] + ".bin")
         want = SHA256.get(r["name"]) if pinned() else None
-        if os.path.exists(path) and not same and (
+        if os.path.exists(path) and r["name"] not in mine and (
                 want is None or os.path.getsize(path) != r["bytes"] or sha256_of(path) != want):
             os.remove(path)
+        src["tensors"][r["name"]] = [r["shard"], r["start"], r["end"]]
+        with open(os.path.join(tdir, "source.json"), "w", encoding="utf-8") as f:    # before the file's first byte
+            json.dump(src, f, indent=1)
         for attempt in range(2):
             have = os.path.getsize(path) if os.path.exists(path) else 0
             if have > r["bytes"]:
@@ -295,25 +359,35 @@ def verify(out):
     return bad
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["inventory", "fetch", "verify"])
     ap.add_argument("--out", required=True)
     ap.add_argument("--only")
     ap.add_argument("--revision", help="read this revision of the checkpoint instead of the pinned one (e.g. main); "
-                                       "its tensors are not hash-checked")
-    a = ap.parse_args()
-    if a.revision:
-        global REVISION, REPO
-        REVISION = a.revision
-        REPO = REPO.replace("/resolve/%s/" % PINNED_REVISION, "/resolve/%s/" % a.revision)
+                                       "its tensors are not hash-checked; an error when it does not exist")
+    ap.add_argument("--repo", metavar="ORG/NAME",
+                    help="the checkpoint's repository (default " + DEFAULT_REPO + " at its pinned revision); another "
+                         "one is read at --revision, or main, and is not hash-checked. A repository named here that "
+                         "does not have the revision is an error, the default one too: only a run with neither "
+                         "--repo nor --revision falls back to main when the pinned revision is gone")
+    ap.add_argument("--hidden", type=int, metavar="N",
+                    help="the hidden size of the model the tensors are for (the source GGUF's embedding_length): "
+                         "stop, with nothing written, when the checkpoint's draft layer has another")
+    a = ap.parse_args(argv)
+    if a.revision is not None or a.repo is not None:
+        global REVISION, REPO, ASKED
+        repo = (a.repo or DEFAULT_REPO).strip("/")
+        REVISION = a.revision or (PINNED_REVISION if repo == DEFAULT_REPO else "main")
+        REPO = HF_ENDPOINT + "/%s/resolve/%s/" % (repo, REVISION)
+        ASKED = True
     if a.cmd == "verify":                           # offline
         bad = verify(a.out)
         for name in bad:
             print("MTP tensor missing or corrupt: %s" % name, file=sys.stderr)
         sys.exit(BAD if bad else 0)
     resolve_repo()
-    inventory(a.out) if a.cmd == "inventory" else fetch(a.out, a.only)
+    inventory(a.out, a.hidden) if a.cmd == "inventory" else fetch(a.out, a.only, a.hidden)
 
 
 if __name__ == "__main__":
