@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import shutil
 import subprocess
 import sys
 import threading
@@ -28,6 +29,23 @@ TOOL = "plum_ledger_5518"                       # the offered and called tool's 
 SCRIPT = (f"</think>\n\nThe note says {SAID}, so I file it.\n<tool_call>\n<function={TOOL}>\n<parameter=entry>\n"
           f"{SAID}\n</parameter>\n</function>\n</tool_call>")
 VIEWS = ("/status", "/metrics", "/v1/status", "/slots", "/health", "/v1/models", "/props")
+NODE = shutil.which("node")
+# topbar.js in node over the page the server sent (its <html> tag, on stdin): the bar's nav before the first state event
+# and after one
+TOPBAR = r"""
+const fs = require("fs"), vm = require("vm");
+const page = fs.readFileSync(0, "utf8"), tag = page.match(/<html\b[^>]*>/)[0];
+const off = /\sdata-requests="off"/.test(tag);
+const bar = { innerHTML: "", addEventListener() {}, contains: () => false };
+const ctx = { console, CSS: { escape: x => x }, BTLock: { key: () => "" },
+  BTI18N: { t: k => k === "topbar.requests" ? "Requests" : k, onChange() {} },
+  document: { documentElement: { dataset: off ? { requests: "off" } : {} }, addEventListener() {}, activeElement: null } };
+vm.runInNewContext(fs.readFileSync(process.argv.at(-1), "utf8") + "\nglobalThis.BTBar = BTBar;", ctx);
+ctx.BTBar.init(bar, "console");
+const before = bar.innerHTML;
+ctx.BTBar.update({ live: { state: "idle", slots: {} }, engine: {}, models: [] });
+process.stdout.write(JSON.stringify({ before, after: bar.innerHTML }));
+"""
 
 
 class Run:
@@ -46,7 +64,7 @@ class Run:
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 self.reply = self._run(stream)
-                self.after = {path: self.call(path) for path in ("/api/monitor", "/api-monitor", "/api/logs")}
+                self.after = {path: self.call(path) for path in ("/api/monitor", "/api-monitor", "/api/logs", "")}
                 self.after["/api/monitor/clear"] = self.call("/api/monitor/clear", b"{}")
         finally:
             self.httpd.shutdown()
@@ -87,6 +105,20 @@ class Run:
             poller.join()
 
 
+def page(private: bool) -> str:
+    """The console page a served mock model sends, with or without --private."""
+    tok = ByteTokenizer()
+    svc = Service(MockEngine(tok, "ok"), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+    svc.private = private
+    httpd = serve(svc, port=0)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{httpd.server_address[1]}/", timeout=30) as r:
+            return r.read().decode()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 class PrivateOffTest(unittest.TestCase):
     def test_the_monitor_and_the_status_show_the_text(self):
         served = Run(private=False)
@@ -98,6 +130,9 @@ class PrivateOffTest(unittest.TestCase):
         self.assertEqual(served.after["/api-monitor"][0], 200)
         self.assertEqual(json.loads(served.after["/api/monitor/clear"][1]), {"remaining": 0})
         self.assertEqual(rec["path"], "/v1/chat/completions")
+
+    def test_the_page_is_the_file_as_it_is(self):
+        self.assertEqual(page(private=False), (ROOT / "serve/web/index.html").read_text(encoding="utf-8"))
 
 
 class PrivateOnTest(unittest.TestCase):
@@ -117,6 +152,11 @@ class PrivateOnTest(unittest.TestCase):
                 self.assertEqual(code, 404, path)
                 self.assertIn("--private", json.loads(body)["error"]["message"], path)
 
+    def test_the_page_tells_the_top_bar_the_monitor_is_off(self):
+        code, body = self.served.after[""]
+        self.assertEqual(code, 200)
+        self.assertIn('<html data-requests="off" lang="en"', body)
+
     def test_no_view_and_no_log_line_carries_the_text(self):
         for served in (self.served, self.streamed):
             self.assertTrue(any(s.get("busy") for s in served.status))
@@ -130,6 +170,28 @@ class PrivateOnTest(unittest.TestCase):
             busy = [s for s in served.status if s.get("busy")]
             self.assertTrue(all(not s.get("tail") and not s.get("tool") for s in busy))
             self.assertTrue(any(isinstance(s.get("generated"), int) and s["generated"] > 0 for s in busy))
+
+
+@unittest.skipUnless(NODE, "needs node")
+class PrivateTopBarTest(unittest.TestCase):
+    """The page the server sends decides the top bar's Requests link, before the first state event and after it."""
+
+    def nav(self, page: str) -> dict:
+        run = subprocess.run([NODE, "-e", TOPBAR, "--", str(ROOT / "serve/web/topbar.js")], input=page,
+                             capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return json.loads(run.stdout)
+
+    def test_the_link_shows_by_default(self):
+        for html in self.nav(page(private=False)).values():
+            self.assertIn('href="api-monitor" data-view="requests"', html)
+            self.assertIn('data-view="console"', html)
+
+    def test_the_link_is_gone_with_private(self):
+        for html in self.nav(page(private=True)).values():
+            self.assertNotIn('data-view="requests"', html)
+            self.assertNotIn("api-monitor", html)
+            self.assertIn('data-view="console"', html)
 
 
 class PrivateNotesTest(unittest.TestCase):

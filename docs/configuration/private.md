@@ -7,7 +7,8 @@ one sees the others' requests.
 
 `--private` (`"private": true` under `server`) keeps what requests and replies say out of everything the server shows or logs:
 
-- The request monitor records nothing. `/api-monitor`, `/api/monitor` and `POST /api/monitor/clear` answer 404.
+- The request monitor records nothing. `/api-monitor`, `/api/monitor` and `POST /api/monitor/clear` answer 404, and the
+  console's top bar has no Requests link.
 - `/status`, `/metrics`, `/api/state/stream` and the console carry figures only: no answer tail, no tool name.
 - The log (`/api/logs` and the console) carries no client text: a request the engine refuses is logged without the reason, a
   document without its name, a reply retried for stray tool-call markup without the names in it, a failed request's stack

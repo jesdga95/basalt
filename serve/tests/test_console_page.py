@@ -360,7 +360,7 @@ const getEl = sel => {
 const posts = [];
 const copied = [];
 const ctx = {
-  document: { querySelector: getEl, addEventListener() {}, createElement: makeEl, hidden: false, activeElement: null },
+  document: { querySelector: getEl, addEventListener() {}, createElement: makeEl, hidden: false, activeElement: null, documentElement: { dataset: {} } },
   navigator: { clipboard: { writeText: s => { copied.push(s); return Promise.resolve(); } } }, isSecureContext: true,
   sessionStorage: { getItem: () => null, setItem() {} }, location: { hash: "", host: "localhost" },
   fetch: (path, opts) => {

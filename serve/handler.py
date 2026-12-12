@@ -353,6 +353,8 @@ def make_handler(target: Service | Router):
                 return self._json(404, {"error": {"message": PRIVATE_MONITOR}})
             if path in ("", "/api-monitor"):                # one shell serves both views; it is inert without the data, so it needs no key
                 body = (ROOT / "serve" / "web" / "index.html").read_bytes()
+                if shared.private:                          # the top bar leaves out Requests from its first draw
+                    body = body.replace(b"<html ", b'<html data-requests="off" ', 1)
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
