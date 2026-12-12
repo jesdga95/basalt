@@ -239,6 +239,11 @@ public:
     void vision_detach();
 };
 
+/// The decode windows' forms of the weights, which make_model makes (model_planes.cpp): the block drafter's matrices, and a
+/// routed-expert model's dense matrices as Q8 planes.
+bool decode_drafter(Model& m, std::string& err);
+bool decode_planes(Model& m, std::string& err);
+
 struct SessionState;
 struct PeerStateDeleter {
     void operator()(SessionState* s) const;
