@@ -180,6 +180,7 @@ public:
     virtual bool slots_share_cells() const { return true; }   // one slot's positional state can be copied to another
     /// Another slot's checkpoint (a decoding slot's too) can be copied into the request's slot: copy_from_slot with `at`.
     virtual bool slots_copy_checkpoints() const { return slots_share_cells(); }
+    virtual int64_t idle_copy_limit() const { return 0; }
     virtual bool slot_copy_possible(int, int64_t) { return true; }
     virtual bool slot0_solo() const = 0;   // slot 0 of the batch windows is the solo session
     virtual void enc_command(const std::string& cmd) = 0;

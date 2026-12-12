@@ -16,6 +16,10 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
   pack's E4M3 `hc_fp8` rows through the drafter's own FP8 read, which gives each token the same bits at any window
   width; a pack with BF16 hc matrices takes its BF16 read. Only the drafts depend on these cells: the target verifies
   every draft, so the output is unchanged.
+- **Idle slot reuse:** with single-card INT8 KV and MTP batch drafting, a matching checkpoint can also supply the
+  committed text that follows it from its idle slot. This requires the same next pick and a valid draft window. When
+  the original suffix exceeds `--short-read`, the restore still starts at the checkpoint: replaying those rows in a
+  batched prompt can round differently from the decode windows that produced the reply.
 - **Prompt attention:** eight adjacent queries walk the union of their selected blocks once (FP16 MMAs, FP32
   accumulation) when that union holds at most 2,048 blocks and the tile's last query reads at most 32,768 cells; any
   other tile takes split-D per query, which sums in another order. A query's bits depend on its tile alone;

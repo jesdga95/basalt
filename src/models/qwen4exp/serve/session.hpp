@@ -78,6 +78,8 @@ public:
                                               basalt::core::ConversationKvReuse& reuse, size_t* reused_bytes) override;
     basalt::model::Result restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override;
     bool copies_cells() const override;
+    int64_t idle_copy_limit() const override;
+    basalt::model::Result copy_idle_end(basalt::model::ModelSession& from, int64_t positions) override;
     bool can_copy_cells_from(const basalt::model::ModelSession& from, int64_t positions) const override;
     basalt::model::Result copy_cells_from(basalt::model::ModelSession& from, int64_t positions) override;
     bool streams_cells() const override;
