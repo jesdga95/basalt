@@ -22,7 +22,10 @@ VERSION = 2
 PER_MODEL = {key for key, entry in flag_table.load()["server"].items()
              if flag_table.facts(entry).get("scope") in ("entry", "model-entry")}
 SHARED = {"idle-sleep", "idle-unload", "min-free-vram-mib"}    # of those, what applies to every model added later
-WITH_MODEL = {"max-context", "kv", "slot-full-context"}        # the engine flags that stay with the model
+WITH_MODEL = {"max-context", "kv"}                             # the engine flags that stay with the model
+# v1 settings v2 has no key for: slot-full-context gave each slot the whole --max-context, which every slot reaches
+# from the KV pool, so it is left out
+GONE = {"slot-full-context"}
 # stays with the model: its identity, what it costs and how it answers
 ENTRY_KEYS = (PER_MODEL - SHARED) | WITH_MODEL
 # server options that apply per model and leave "server"
@@ -47,6 +50,8 @@ def migrated(old) -> dict:
     server, engine, entry, shared = {}, {}, {}, {}
     for key, value in old.get("server", {}).items():
         name = name_of(key)
+        if name in GONE:
+            continue
         if name in ENTRY_KEYS:
             entry[name] = value
         elif name in MODEL_OPTIONS:
@@ -55,6 +60,8 @@ def migrated(old) -> dict:
             server[name] = value
     for key, value in old.get("engine", {}).items():
         name = name_of(key)
+        if name in GONE:
+            continue
         (entry if name in ENTRY_KEYS else shared)[name] = value
     if "model" not in entry:
         raise ValueError("this config names no model (\"model\" in \"server\"): add it first")
