@@ -185,6 +185,56 @@ static void test_tools() {
     CHECK(tool_call_gbnf("[{\"parameters\":{}}]", ToolGrammarOptions{}, err).empty());
 }
 
+// A union of bare types is the type list it spells: the same raw values pass or fail in both spellings, so a raw date
+// passes when one of the types is "string". A constrained branch keeps the union a JSON value, also in a tool open to
+// other parameters, whose extra-parameter rule must not take a declared name (#2206).
+static void test_bare_type_unions() {
+    std::string err;
+    auto tool = [&](const std::string& params) {
+        return Grammar::parse(tool_call_gbnf(R"([{"name":"log","parameters":)" + params + "}]", ToolGrammarOptions{}, err), err);
+    };
+    auto closed = [&](const std::string& p) {
+        return tool(R"({"type":"object","properties":{"day":)" + p + R"(},"required":["day"]})");
+    };
+    auto open = [&](const std::string& p) {
+        return tool(R"({"type":"object","properties":{"day":)" + p +
+                    R"(,"note":{"type":"string"}},"additionalProperties":true})");
+    };
+    const std::string head = "<tool_call>\n<function=log>\n";
+    const std::string tail = "</function>\n</tool_call>";
+    auto par = [](const std::string& k, const std::string& v) {
+        return "<parameter=" + k + ">\n" + v + "\n</parameter>\n";
+    };
+    const std::pair<const char*, const char*> spellings[] = {
+        {R"({"anyOf":[{"type":"number"},{"type":"string"}],"description":"YYYY-MM-DD"})", R"({"type":["number","string"]})"},
+        {R"({"oneOf":[{"type":"string"},{"type":"integer"}]})", R"({"type":["string","integer"]})"},
+        {R"({"anyOf":[{"type":"boolean"},{"type":"string","title":"text"}]})", R"({"type":["boolean","string"]})"},
+        {R"({"anyOf":[{"type":"number"},{"type":["string","null"]}]})", R"({"type":["number","string","null"]})"},
+        {R"({"anyOf":[{"type":"number"},{"type":"integer"}]})", R"({"type":["number","integer"]})"},
+    };
+    for (const auto& [u, l] : spellings) {
+        auto gu = closed(u), gl = closed(l), ou = open(u), ol = open(l);
+        CHECK(gu && gl && ou && ol);
+        if (!gu || !gl || !ou || !ol) continue;
+        for (const char* v : {"2026-12-10", "2026", "1.5", "true", "\"x\"", "null"}) {
+            const std::string call = head + par("day", v) + tail;
+            CHECK(call_ok(gu, call) == call_ok(gl, call));
+            CHECK(call_ok(ou, call) == call_ok(ol, call));
+        }
+    }
+    auto date = closed(spellings[0].first);
+    CHECK(date && call_ok(date, head + par("day", "2026-12-10") + tail));
+    for (const char* p : {R"({"anyOf":[{"type":"number"},{"type":"string","enum":["today","yesterday"]}]})",
+                          R"({"anyOf":[{"type":"number"},{"type":"string","maxLength":4}]})"}) {
+        for (const auto& g : {closed(p), open(p)}) {
+            CHECK(g);
+            if (!g) continue;
+            CHECK(!pre(g, head + "<parameter=day>\n2026-12-10"));
+            CHECK(call_ok(g, head + par("day", "2026") + tail));
+        }
+    }
+}
+
 static void test_text_unions() {
     std::string err;
     auto tool = [&](const std::string& param) {
@@ -217,9 +267,9 @@ static void test_text_unions() {
         CHECK(choices && call_ok(choices, head + "pending" + tail) && call_ok(choices, head + "deleted" + tail) &&
               !call_ok(choices, head + "\"deleted\"" + tail) && !call_ok(choices, head + "other" + tail));
     }
-    // not a plain string: stays the JSON value
-    for (const char* form : {R"({"anyOf":[{"type":"string"},{"type":"integer"}]})",
-                             R"({"anyOf":[{"type":"integer"},{"type":"null"}]})",
+    // not a plain string: stays the JSON value (a union of bare types naming a string is raw text like its type list:
+    // test_bare_type_unions)
+    for (const char* form : {R"({"anyOf":[{"type":"integer"},{"type":"null"}]})",
                              R"({"anyOf":[{"type":"string","enum":["a","b"]},{"type":"null"}]})",
                              R"({"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]})",
                              R"({"anyOf":[{"const":7},{"const":"notes/x.txt"}]})",
@@ -1299,6 +1349,7 @@ int run_grammar_schema_test() {
     test_ernie55_tool_form();
     test_shared_block_tool_form();
     test_text_unions();
+    test_bare_type_unions();
     test_union_parameters();
     test_open_parameters();
     test_control_escapes();
