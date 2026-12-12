@@ -635,9 +635,6 @@ def main() -> int:
             Server((a.web_host, a.web_port), BaseHTTPRequestHandler).server_close()
         except OSError:
             fail(f"port {a.web_port} is in use (--web-port N)")
-        page_origin = f"http://{url_host(a.web_host)}:{a.web_port}"
-        if "*" not in shared.cors_origins and page_origin not in shared.cors_origins:
-            shared.cors_origins.append(page_origin)      # the page calls /v1 on the API port from another port
     if shared.allowed_hosts:
         print(tagged("warning", "Host check off, any name is accepted (--allowed-host *)") if "*" in shared.allowed_hosts
               else tagged("hosts", ",".join(shared.allowed_hosts)), flush=True)
@@ -655,24 +652,22 @@ def main() -> int:
                          for m, _, file_engine, cli_engine in settings])
     router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
                     queue_timeout=a.queue_timeout)
-    httpd = serve(router, host=a.host, port=a.port,
-                  web_host=a.web_host if split else None, web_port=a.web_port if split else None)
-    here = url_host(a.host)
+    httpd = serve(router, host=a.host, port=a.port, web_host=a.web_host, web_port=a.web_port)
+    page_host, page_port = (a.web_host, a.web_port) if split else (a.host, a.port)
+    here, page = url_host(a.host), f"http://{url_host(page_host)}:{page_port}/"
     # the one place the addresses and the APIs are printed: the server listens before the models are checked
-    print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  stats http://{here}:{a.port}/"
+    print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  stats {page}"
                  + (" api-key=on" if shared.api_key else "")), flush=True)
-    if split:
-        print(tagged("web", f"http://{url_host(a.web_host)}:{a.web_port}/  page only"
-                            f" (api at http://{here}:{a.port}/v1)"), flush=True)
-    if a.host not in LOOPBACK_NAMES:
-        # reachable from other devices: print the addresses
+    # reachable from other devices: print the addresses
+    listeners = [(a.host, a.port, "/v1")] + ([(a.web_host, a.web_port, "/")] if split else [])
+    for host, port, path in [x for x in listeners if x[0] not in LOOPBACK_NAMES]:
         ips = lan_addresses()
         for ip in ips:
-            print(tagged("network", f"http://{url_host(ip)}:{a.port}/v1"), flush=True)
+            print(tagged("network", f"http://{url_host(ip)}:{port}{path}"), flush=True)
         if not ips:
-            print(tagged("network", f"port={a.port}"), flush=True)
-        if exposed_without_key(a.host, shared.api_key):
-            print(tagged("warning", "no api key, open to the network (--api-key KEY)"), flush=True)
+            print(tagged("network", f"port={port}"), flush=True)
+    if any(exposed_without_key(host, shared.api_key) for host, _, _ in listeners):
+        print(tagged("warning", "no api key, open to the network (--api-key KEY)"), flush=True)
 
     def announcer(s: Service, m):
         first_load, said_video = [True], [False]
@@ -799,7 +794,6 @@ def main() -> int:
             else:
                 first.start_load()                      # the page and the API are up; requests wait for the load
         if a.open:
-            page = f"http://{url_host(a.web_host)}:{a.web_port}/" if split else f"http://{here}:{a.port}/"
             open_when_ready(router.front, page, now=bool(a.mock_engine or a.lazy))
 
     def refuse(index: int, why: str) -> None:

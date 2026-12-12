@@ -183,6 +183,17 @@ def origin_allowed(origin: str, host, names, origins=()) -> bool:
     return bool(name) and (name in LOOPBACK_NAMES or name.endswith(".localhost") or _name_in(name, names))
 
 
+def page_origin(origin, host, names, port) -> bool:
+    """Whether `origin` is this server's page on its own listener at `port` (split ports): http(s), that port, and the
+    name the request came to (`host`, its Host header), a loopback name or a name this server answers to."""
+    scheme, sep, rest = (origin or "").strip().rstrip("/").lower().partition("://")
+    name = host_name(rest)
+    if scheme not in ("http", "https") or not sep or not name or not rest.endswith(f":{port}"):
+        return False
+    return (name == host_name(host) or name in LOOPBACK_NAMES or name.endswith(".localhost")
+            or _name_in(name, names))
+
+
 def peer_of(client_address) -> str:
     """The socket peer's address as text; "" when there is none."""
     try:
