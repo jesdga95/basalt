@@ -2576,6 +2576,15 @@ class OwnPage(unittest.TestCase):
         finally:
             self.svc.trusted_origins = []
 
+    def test_a_cors_origin_is_not_the_server_s_own_page(self):
+        # --cors-origin opens llama.cpp's /models/load and /models/unload to a page, not these
+        self.svc.cors_origins = ["https://chat.example.com"]
+        try:
+            for path in ("/load", "/unload", "/v1/load", "/v1/unload"):
+                self.assertEqual(self.req(path, {}, {"Origin": "https://chat.example.com"})[0], 403, path)
+        finally:
+            self.svc.cors_origins = []
+
 
 class WebApp(unittest.TestCase):
     """The stats page and its files, GET /metrics and the llama.cpp-style discovery endpoints."""
@@ -2592,8 +2601,9 @@ class WebApp(unittest.TestCase):
     def tearDownClass(cls):
         cls.httpd.shutdown()
 
-    def get(self, path, headers=None):
-        req = urllib.request.Request(self.base + path, headers=headers or {})
+    def get(self, path, headers=None, method="GET", body=None):
+        data = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(self.base + path, headers=headers or {}, method=method, data=data)
         try:
             with urllib.request.urlopen(req, timeout=10) as r:
                 return r.status, r.headers.get("Content-Type", ""), r.read()
@@ -2655,6 +2665,7 @@ class WebApp(unittest.TestCase):
                     self.assertEqual(model["meta"]["n_ctx"], 262144)
                     self.assertEqual(model["architecture"]["input_modalities"],
                                      ["text", "image"] if vision else ["text"])
+                    self.assertEqual((model["can_remove"], model["source"]), (False, "preset"))
                 code, _, body = self.get("/props?model=" + svc.model + "&autoload=false")
                 self.assertEqual(code, 200)
                 props = json.loads(body)
@@ -2665,6 +2676,8 @@ class WebApp(unittest.TestCase):
                 self.assertEqual(props["modalities"]["vision"], vision is not None)
                 self.assertEqual(props["total_slots"], 1)
                 self.assertFalse(props["models_autoload"])
+                self.assertNotIn("role", props)                    # one model: llama-server's model mode
+            self.assertNotIn("role", json.loads(self.get("/props")[2]))
             self.assertEqual(self.get("/props?model=not-loaded&autoload=true")[0], 404)
         finally:
             svc.engine.max_context, svc.vision, svc.sampling_defaults = previous
@@ -2715,6 +2728,37 @@ class WebApp(unittest.TestCase):
             self.assertEqual(json.loads(self.get("/slots")[2]), [])
         finally:
             del self.svc.engine.alive
+
+    def test_no_model_files_are_downloaded_or_deleted(self):
+        for method, body in (("POST", {"model": "org/repo:Q4_K_M"}), ("DELETE", None)):
+            code, _, raw = self.get("/models", {"Content-Type": "application/json"}, method, body)
+            self.assertEqual(code, 501, method)
+            self.assertIn("basalt does not", json.loads(raw)["error"]["message"])
+
+    def test_no_tools_are_run_on_the_server(self):
+        # llama-server's answer without --tools: the app takes the 403 as "disabled" and stops asking
+        for method, body in (("GET", None), ("POST", {"tool": "read_file", "params": {"path": "/etc/passwd"}})):
+            code, _, raw = self.get("/tools", {"Content-Type": "application/json"}, method, body)
+            self.assertEqual((code, json.loads(raw)["error"]["type"]), (403, "feature_disabled"), method)
+        self.svc.api_key = "secret"
+        try:
+            self.assertEqual(self.get("/tools")[0], 401)
+            self.assertEqual(self.get("/tools", {"Authorization": "Bearer secret"})[0], 403)
+        finally:
+            self.svc.api_key = ""
+
+    def test_streams_are_not_kept_to_resume(self):
+        code, _, raw = self.get("/v1/streams/lookup", {"Content-Type": "application/json"}, "POST", {"conv_ids": ["x"]})
+        self.assertEqual((code, json.loads(raw)), (200, []))
+        code, _, raw = self.get("/v1/stream?conv_id=x", method="DELETE")
+        self.assertEqual((code, json.loads(raw)), (200, {"success": True}))
+        self.assertEqual(self.get("/v1/other", method="DELETE")[0], 404)
+        self.svc.api_key = "secret"
+        try:
+            self.assertEqual(self.get("/v1/stream?conv_id=x", method="DELETE")[0], 401)
+            self.assertEqual(self.get("/v1/stream?conv_id=x", {"Authorization": "Bearer secret"}, "DELETE")[0], 200)
+        finally:
+            self.svc.api_key = ""
 
     def test_metrics_need_the_key_when_one_is_set(self):
         self.svc.api_key = "secret"
@@ -2796,11 +2840,18 @@ class UsageAndStatus(unittest.TestCase):
             self.assertIn("authorization", h.get("Access-Control-Allow-Headers", ""))
             self.assertIsNone(self.preflight("/v1/chat/completions", "https://evil.example.com")[1]
                               .get("Access-Control-Allow-Origin"))
-            # never on the server's own controls (/unload, ...)
-            self.assertIsNone(self.preflight("/unload")[1].get("Access-Control-Allow-Origin"))
-            req = urllib.request.Request(self.base + "/v1/models", headers={"Origin": "https://chat.example.com"})
-            with urllib.request.urlopen(req, timeout=10) as r:
-                self.assertEqual(r.headers.get("Access-Control-Allow-Origin"), "https://chat.example.com")
+            self.assertIn("DELETE", h.get("Access-Control-Allow-Methods", ""))      # llama.cpp's DELETE /v1/stream
+            # llama.cpp's routes outside /v1 that its web UI calls from its own site
+            for path in ("/props", "/models", "/models/load", "/models/unload", "/models/sse", "/slots", "/tools"):
+                self.assertEqual(self.preflight(path)[1].get("Access-Control-Allow-Origin"), "https://chat.example.com", path)
+                self.assertIsNone(self.preflight(path, "https://evil.example.com")[1].get("Access-Control-Allow-Origin"), path)
+            # never on the server's own controls (/unload, ...), the stats or the page
+            for path in ("/unload", "/load", "/metrics", "/"):
+                self.assertIsNone(self.preflight(path)[1].get("Access-Control-Allow-Origin"), path)
+            for path in ("/v1/models", "/props", "/models", "/slots"):
+                req = urllib.request.Request(self.base + path, headers={"Origin": "https://chat.example.com"})
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    self.assertEqual(r.headers.get("Access-Control-Allow-Origin"), "https://chat.example.com", path)
             self.svc.cors_origins = ["*"]
             self.assertEqual(self.preflight("/v1/messages", "https://any.example.com")[1]
                              .get("Access-Control-Allow-Origin"), "*")
@@ -2977,7 +3028,34 @@ class SharingTheGpu(unittest.TestCase):
     def test_unload_refused_while_a_request_runs(self):
         with self.svc.fifo:
             self.assertEqual(self.svc.unload(), "busy")
+            code, body = self.req("/models/unload", {"model": "basalt"})
+            self.assertEqual((code, body["error"]["code"]), (409, 409))
         self.assertTrue(self.engine.alive())
+
+    def test_models_unload_and_load(self):
+        # llama-server's routes: success also when the model is already so; the load is answered before it ends
+        for _ in range(2):
+            self.assertEqual(self.req("/models/unload", {"model": "basalt"}), (200, {"success": True}))
+            self.assertFalse(self.engine.alive())
+        self.assertEqual(self.req("/models/load", {"model": "basalt"}), (200, {"success": True}))
+        end = time.time() + 10
+        while not self.engine.alive() and time.time() < end:
+            time.sleep(0.01)
+        self.assertEqual(self.req("/v1/models")[1]["data"][0]["status"]["value"], "loaded")
+        self.assertEqual(self.req("/models/load", {"model": "basalt"}), (200, {"success": True}))
+        self.assertEqual(self.engine.starts, 1)
+        self.assertEqual(self.req("/models/load", {"model": "other"})[0], 404)
+
+    def test_models_unload_of_an_engine_that_cannot_unload(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok"), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        try:
+            self.base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            self.assertEqual(self.req("/models/unload", {"model": "basalt"})[0], 400)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
     def test_idle_unload(self):
         self.svc.idle_unload_s = 1

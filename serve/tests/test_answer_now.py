@@ -254,13 +254,37 @@ class AnswerNowServer(unittest.TestCase):
         self.assertIn("thinking off", b["error"]["message"])
         th.join(30)
 
+    def test_by_llama_cpp_s_control_route(self):
+        """llama.cpp's web UI asks with POST /v1/chat/completions/control {action: "reasoning_end", id}."""
+        path = "/v1/chat/completions"
+        req = urllib.request.Request(self.base + path, data=json.dumps(self.chat_body(path, True)).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            rid = r.headers["X-Request-Id"]
+            self.assertTrue(self.engine.thinking.wait(10))
+            code, _, b = self.request(path + "/control", {"action": "reasoning_end", "id": rid})
+            self.assertEqual((code, b["success"], b["request_id"], b["state"]), (200, True, rid, "thinking"), b)
+            raw = r.read().decode()
+        self.check_closed(path, True, raw, rid)
+        code, _, b = self.request(path + "/control", {"action": "reasoning_end", "id": rid})     # finished
+        self.assertEqual((code, b["success"], b["error"]["code"]), (409, False, "not_thinking"))
+
+    def test_control_route_refusals(self):
+        path = "/v1/chat/completions/control"
+        code, _, b = self.request(path, {"action": "reasoning_end", "id": "chatcmpl-nope"})
+        self.assertEqual((code, b["success"], b["error"]["code"]), (404, False, "unknown_request"))
+        for body in ({"action": "stop", "id": "chatcmpl-nope"}, {"action": "reasoning_end"}, {"action": "reasoning_end", "id": 5}):
+            self.assertEqual(self.request(path, body)[0], 400, body)
+
     def test_capabilities_in_props(self):
         """/props names Basalt and what it offers in one added key; llama.cpp's own fields stay as they were."""
         code, _, props = self.request("/props")
         self.assertEqual(code, 200)
         self.assertEqual(props["basalt"], {"version": None, "capabilities": ["answer_now", "logprobs", "documents"]})
         self.assertEqual(set(props), {"default_generation_settings", "total_slots", "model_alias", "chat_template",
-                                      "modalities", "models_autoload", "is_sleeping", "chat_template_caps", "basalt"})
+                                      "modalities", "models_autoload", "is_sleeping", "chat_template_caps", "ui_agent",
+                                      "basalt"})
+        self.assertIs(props["ui_agent"], True)          # Llama Chat's tools and MCP: on, run in the browser
         self.engine.info = {"version": "0.4.0"}
         _, _, props = self.request("/props")
         self.assertEqual((props["build_info"], props["basalt"]["version"]), ("basalt 0.4.0", "0.4.0"))

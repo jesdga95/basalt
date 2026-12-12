@@ -427,6 +427,29 @@ class OverHttp(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("web_search", log)
 
+    # --- llama-server's /models/load and /models/unload: the own page's rules, and the --cors-origin origins
+    def model_control(self, origin=None, ctype="application/json", **headers):
+        """The statuses of /models/load and /models/unload (400 there: the mock engine cannot unload)."""
+        h = {**({"Content-Type": ctype} if ctype else {}), **({"Origin": origin} if origin else {}), **headers}
+        return [self.req("POST", path, {"model": "basalt"}, h)[0] for path in ("/models/load", "/models/unload")]
+
+    def test_model_control_from_the_own_page_and_the_cors_origins(self):
+        self.start(cors_origins=["https://chat.example.com"])
+        passed = [200, 400]
+        for origin in (None, f"http://127.0.0.1:{self.port}", "https://chat.example.com"):
+            self.assertEqual(self.model_control(origin), passed, origin)
+        self.assertEqual(self.model_control("http://evil.example.com"), [403, 403])
+        self.assertEqual(self.model_control("https://chat.example.com", ctype="text/plain"), [415, 415])
+        self.assertEqual(self.model_control(ctype=None), [415, 415])
+
+    def test_model_control_from_any_origin_with_the_wildcard(self):
+        self.start(cors_origins=["*"])
+        self.assertEqual(self.model_control("http://other.example.com"), [200, 400])    # as a chat request
+        self.assertEqual(self.model_control("http://other.example.com", ctype="text/plain"), [415, 415])
+        self.svc.api_key = "s3cret"                                                     # a key then decides
+        self.assertEqual(self.model_control("http://evil.example.com"), [401, 401])
+        self.assertEqual(self.model_control("http://evil.example.com", Authorization="Bearer s3cret"), [200, 400])
+
 
 class ServerBind(unittest.TestCase):
     def test_duplicate_bind_fails_and_rebind_after_close_succeeds(self):

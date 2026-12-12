@@ -78,8 +78,6 @@ OWN_PAGE_ROUTES = {
     "/load": "the model can be loaded or unloaded",
     "/v1/load": "the model can be loaded or unloaded",
     "/v1/unload": "the model can be loaded or unloaded",
-    "/models/load": "the model can be loaded or unloaded",
-    "/models/unload": "the model can be loaded or unloaded",
     "/api/pricing": "pricing can be changed",
     "/api/totals-reset": "totals can be reset",
     "/v1/vram": "the VRAM reserve can be changed",
@@ -88,6 +86,10 @@ OWN_PAGE_ROUTES = {
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 # What this server offers beyond the OpenAI, Anthropic and llama.cpp APIs, listed under /props "basalt"
 CAPABILITIES = ["answer_now", "logprobs", "documents"]
+# llama.cpp's paths outside /v1 that its web UI calls from its own site: CORS covers them too
+CORS_PATHS = ("/props", "/models", "/models/load", "/models/unload", "/models/sse", "/slots", "/tools")
+# llama-server's answer on /tools when it runs no tools itself: the app then stops asking. Basalt never runs a tool.
+TOOLS_DISABLED = {"error": {"code": 403, "type": "feature_disabled", "message": "this feature is disabled"}}
 TURN_POLL_S = 0.5                           # how soon a request waiting for its turn notices its client left
 # The longest a connection may stay silent before its handler thread gives it up. Without one, a client whose
 # connection died without a close (a laptop sleeping, a link dropping mid-body) left the thread blocked in
@@ -426,8 +428,9 @@ def make_handler(target: Service | Router):
             threading.Thread(target=watch, daemon=True, name="client-watch").start()
 
         def _cors(self):
-            """CORS headers, only for /v1/* and a listed origin."""
-            if not shared.cors_origins or not self.path.split("?")[0].startswith("/v1/"):
+            """CORS headers, only for /v1/*, llama.cpp's CORS_PATHS and a listed origin."""
+            path = self.path.split("?")[0]
+            if not shared.cors_origins or not (path.startswith("/v1/") or path.rstrip("/") in CORS_PATHS):
                 return
             origin = (self.headers.get("Origin") or "").rstrip("/")
             if "*" in shared.cors_origins:
@@ -438,7 +441,7 @@ def make_handler(target: Service | Router):
             else:
                 return
             self.send_header("Access-Control-Allow-Origin", allow)
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
             # echo the requested headers: "*" does not cover Authorization
             asked = (self.headers.get("Access-Control-Request-Headers") or "").strip()
             if not asked or len(asked) > 4096 or not _CORS_HEADER_RE.fullmatch(asked):
@@ -644,6 +647,12 @@ def make_handler(target: Service | Router):
                     models = router.models()
                     # "data" is the OpenAI list shape; "models" is what newer Codex builds decode
                     self._json(200, {"object": "list", "data": models, "models": models})
+            elif path == "/models/sse":                          # before /models/{id}: no model is named "sse"
+                if self._authorized():
+                    def write(data):
+                        self.wfile.write(data)
+                        self.wfile.flush()
+                    router.model_feed().stream(self._sse, write)    # subscribed before the client sees the headers
             elif path.startswith("/v1/models/") or path.startswith("/models/"):
                 if self._authorized():
                     self._one_model(path.split("/models/", 1)[1])
@@ -661,6 +670,9 @@ def make_handler(target: Service | Router):
             elif path in POST_ONLY_PATHS:
                 self._json(405, {"error": {"type": "invalid_request_error",
                                            "message": f"{path} answers a POST, not a GET"}}, headers={"Allow": "POST"})
+            elif path == "/tools":
+                if self._authorized():
+                    self._json(403, TOOLS_DISABLED)
             else:
                 family = unimplemented_family(path)           # a GET on an unserved family, like the POSTs beside it
                 if family is None:
@@ -678,6 +690,8 @@ def make_handler(target: Service | Router):
             # own page and JSON only before reading any body: a form POST from any site must not control the server
             own_what = OWN_PAGE_ROUTES.get(path)
             if own_what is not None and not self._own_page(own_what):
+                return
+            if path in ("/models/load", "/models/unload") and not self._control_origin():
                 return
             if path in ("/unload", "/load", "/api/monitor/clear") and not self._control_body():
                 return
@@ -705,8 +719,12 @@ def make_handler(target: Service | Router):
                     self._end_request()
                 return
             try:
-                body_limit = CONTROL_BODY_MAX if own_what is not None else None
-                req = json.loads(self._body(body_limit) or b"{}")
+                control = own_what is not None or path in ("/models/load", "/models/unload")
+                body = self._body(CONTROL_BODY_MAX if control else None)
+                if path == "/tools":                         # any body: no tool is run
+                    self._json(403, TOOLS_DISABLED)
+                    return
+                req = json.loads(body or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
                 if path in ("/sleep", "/wake"):
@@ -724,7 +742,7 @@ def make_handler(target: Service | Router):
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))
                     return
-                if path in ("/v1/load", "/v1/unload", "/models/load", "/models/unload"):
+                if path in ("/v1/load", "/v1/unload"):
                     if req.get("model") is not None:
                         router.await_model(req["model"])
                     target = router.shown() if req.get("model") is None else router.service_for(req["model"])
@@ -732,7 +750,7 @@ def make_handler(target: Service | Router):
                         self._json(404, {"error": {"message": "model not found"}})
                         return
                     self.svc = target
-                    if path in ("/v1/unload", "/models/unload"):
+                    if path == "/v1/unload":
                         result = router.unload(target)
                         if result == "busy":
                             raise ModelBusy("a request is running or queued")
@@ -794,6 +812,27 @@ def make_handler(target: Service | Router):
                         shown.started_at = time.time()
                         shown._save_totals()
                     self._json(200, {"status": "reset", "previous": str(prev) if prev else None})
+                    return
+                if path in ("/models/load", "/models/unload"):
+                    self._model_control(path, req)
+                    return
+                if path == "/models":                        # llama-server downloads a model here
+                    self._json(501, {"error": {"code": 501, "type": "not_supported_error", "message":
+                                     "basalt does not download models; list them in the configuration"}})
+                    return
+                if path == "/v1/streams/lookup":             # no stream is kept for a client to resume
+                    self._json(200, [])
+                    return
+                if path == "/v1/chat/completions/control":   # llama.cpp's name for answer now
+                    if req.get("action") != "reasoning_end":
+                        raise ValueError("action: only reasoning_end is supported")
+                    rid = req.get("id")
+                    if not isinstance(rid, str) or not rid:
+                        raise ValueError("id: the request's id")
+                    try:
+                        self._json(200, {"success": True, **router.live.answer_now(rid, None)})
+                    except AnswerNowRefused as e:
+                        self._json(e.status, {**e.body(), "success": False})
                     return
                 if path == "/v1/answer_now":
                     rid = req.get("request_id")
@@ -908,6 +947,55 @@ def make_handler(target: Service | Router):
             finally:
                 self._end_request()
 
+        def do_DELETE(self):
+            if not self._authorized():
+                return
+            path = self.path.split("?")[0].rstrip("/")
+            if path == "/v1/stream":                         # no stream is kept, so there is none to drop
+                self._json(200, {"success": True})
+            elif path == "/models":
+                self._json(501, {"error": {"code": 501, "type": "not_supported_error",
+                                           "message": "basalt does not delete model files"}})
+            else:
+                self._json(404, {"error": {"message": "not found"}})
+
+        def _model_control(self, path, req):
+            """llama-server's POST /models/load and /models/unload. A load is queued and answered at once; GET
+            /models/sse reports its progress. A model already in the asked state answers success too, and the feed
+            sends its status again: the client's view was out of date."""
+            if req.get("model") is not None:
+                router.await_model(req["model"])        # a model still being registered is waited for, bounded
+            target = router.service_for(req.get("model"))
+            if target is None:
+                self._json(404, {"error": {"code": 404, "type": "not_found_error", "message": "model not found"}})
+                return
+            if path == "/models/load":
+                if req.get("extra_args"):
+                    raise ValueError("extra_args: basalt takes no per-load arguments")
+                if router.entry(target)["status"]["value"] in ("loaded", "loading"):
+                    self._repeat(target)
+                else:
+                    router.load_soon(target)
+                self._json(200, {"success": True})
+                return
+            try:
+                result = router.unload(target)              # a parked model is ended without waking it
+            except EngineStuck as e:
+                self._json(503, {"error": {"code": 503, "type": "unavailable_error", "message": str(e)}})
+                return
+            if result == "busy":
+                self._json(409, {"error": {"code": 409, "type": "model_busy", "message": "a request is running or queued"}})
+            elif result == "unsupported":
+                self._json(400, {"error": {"code": 400, "type": "invalid_request_error",
+                                           "message": "this engine cannot be unloaded"}})
+            else:
+                self._repeat(target)
+                self._json(200, {"success": True})
+
+        def _repeat(self, target):
+            if router.feed is not None:
+                router.feed.repeat(target.model)
+
         def _end_request(self) -> None:
             if getattr(self, "svc", None) is not None:
                 self.svc.monitor.finish()
@@ -921,6 +1009,10 @@ def make_handler(target: Service | Router):
 
         def _props(self):
             name = parse_qs(urlsplit(self.path).query).get("model", [None])[0]
+            # several models and no ?model=: llama-server's router answer, which llama.cpp's web UI reads to pick models
+            # by name. The fields still describe the shown model, but the sampling defaults are not sent (a client
+            # would apply them to every model) and the engine need not be running.
+            router_mode = router.multi and name is None
             svc = router.shown() if name is None else router.service_for(name)
             if svc is None:
                 self._json(404, {"error": {"message": "model not found"}})
@@ -931,7 +1023,7 @@ def make_handler(target: Service | Router):
             except (GpuBusy, EngineStuck, EngineDied) as e:
                 self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                 return
-            if not svc.loaded() and not getattr(svc.engine, "unloaded", False):
+            if not router_mode and not svc.loaded() and not getattr(svc.engine, "unloaded", False):
                 self._json(503, {"error": {"message": "the engine is not running"}})
                 return
             names = {"repetition_penalty": "repeat_penalty", "penalty_last_n": "repeat_last_n"}
@@ -939,12 +1031,18 @@ def make_handler(target: Service | Router):
                       if k in ("temperature", "top_p", "top_k", "min_p", "seed", "repetition_penalty",
                                "presence_penalty", "frequency_penalty", "penalty_last_n")}
             params["n_predict"] = -1
+            if router_mode:
+                params = {}
             props = {"default_generation_settings": {"n_ctx": svc.engine.max_context, "params": params},
                      "total_slots": sum(r.slot_stats()["total"] for r in router.replicas_for(svc)),
                      "model_alias": svc.model, "chat_template": svc.template.source,
                      "modalities": {"vision": svc.vision is not None, "video": svc.video_on()},
                      "models_autoload": hasattr(svc.engine, "restart"),
-                     "is_sleeping": not svc.loaded(), "chat_template_caps": dict(svc.dialect.caps)}
+                     "is_sleeping": not svc.loaded(), "chat_template_caps": dict(svc.dialect.caps),
+                     # llama-server's --ui-agent: Llama Chat's tools and MCP run in the browser, none on the server
+                     "ui_agent": True}
+            if router_mode:
+                props.update(role="router", max_instances=1)        # one model loaded at a time
             if getattr(svc.engine, "model_path", None):
                 props["model_path"] = svc.engine.model_path
             version = getattr(svc.engine, "info", {}).get("version")
@@ -1005,6 +1103,18 @@ def make_handler(target: Service | Router):
                     self._json(403, {"error": {"message": f"{what} only from the server's own page"}})
                     return False
             return True
+
+        def _control_origin(self) -> bool:
+            """/models/load and /models/unload: _own_page's rules, and an origin given with --cors-origin passes too,
+            where llama.cpp's web UI is served from its own site. "*" passes every origin, as it does for /v1: a chat
+            request already swaps models, so a load or unload adds little."""
+            origin = (self.headers.get("Origin") or "").strip().rstrip("/")
+            if origin and (origin in shared.cors_origins or "*" in shared.cors_origins):
+                if not self._is_json_content_type():
+                    self._json(415, {"error": {"message": "send application/json"}})
+                    return False
+                return True
+            return self._own_page("the model can be loaded or unloaded")
 
         def _logs(self):
             """GET /api/logs?after=<id>&limit=<n>: the newest lines after that id, and the newest id."""
