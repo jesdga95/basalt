@@ -17,6 +17,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/ggml/ggml.h"
@@ -393,6 +394,7 @@ public:
             if (!init_card(c, err)) return false;
         }
         set_card(0);
+        if (!hold_kv_floor(err)) return false;
         if (!ensure_positions(elastic() ? kv_base() : m_.context(), err)) return false;
         if (split_ && !ck(cudaEventCreateWithFlags(&cut_ev_, cudaEventDisableTiming), "cut event", err)) return false;
         return true;
@@ -1315,13 +1317,36 @@ public:
         return {};
     }
 
-    // ---- elastic MLA-DSA KV (core/elastic_kv.hpp): with context > kv_base_limit(), each session backs its first
+    // --kv-pool full|N: each card holds the pages of its DSA caches' first kv_base() positions (the floor) before they are mapped,
+    // so growth above them takes new pages and a trim never gives the floor back to the driver
+    bool hold_kv_floor(std::string& err) {
+        if (m_.flags().kv_floor == 0) return true;
+        const int64_t floor = std::min<int64_t>(m_.context(), m_.flags().kv_floor == core::kKvFloorFull ? m_.context() : m_.flags().kv_floor);
+        const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
+        const auto up = [&](uint64_t b) { return gran ? (b + gran - 1) / gran * gran : b; };
+        for (int c = 0; c < nc_; ++c) {
+            const auto bytes_at = [&](int64_t p) {
+                uint64_t n = 0;
+                for (int l = 0; l < g_.n_layers; ++l)
+                    if (g_.is_dsa(l) && m_.card_of(l) == c) n += up((uint64_t) p * dsa_row_bytes()) + up((uint64_t) p * idx_row_bytes());
+                return n;
+            };
+            ToCard here{*this, c};
+            if (bytes_at(floor) == 0) continue;
+            if (!core::hold_kv_floor(m_.kv_hold(c), m_.flags().kv_floor, {1, m_.context(), bytes_at}, UINT64_MAX,
+                                     std::string("ernie55") + (nc_ > 1 ? " card " + std::to_string(c) : ""), err))
+                return false;
+        }
+        return true;
+    }
+
+    // ---- elastic MLA-DSA KV (core/elastic_kv.hpp): with context > kv_base(), each session backs its first
     // kv_base() positions at start (kElasticKvBase solo, kElasticKvBaseBatch batch); more come out of the expert tier
     // in steps of kGrowPositions (4096) when a prompt or generation needs them (ensure_positions), and trim_kv() gives
     // them back to the expert tier when a shorter prompt starts or a conversation is parked.
-    int64_t kv_base_limit() const { return m_.sessions() > 1 ? core::kElasticKvBaseBatch : core::kElasticKvBase; }
-    bool elastic() const { return m_.context() > kv_base_limit(); }
-    int64_t kv_base() const { return std::min<int64_t>(m_.context(), kv_base_limit()); }
+    // (--kv-pool full|N raises the base to the floor: those positions are held from start and never trimmed)
+    int64_t kv_base() const { return ctxp::dsa_base_positions(m_.context(), m_.sessions(), m_.flags().kv_floor); }
+    bool elastic() const { return m_.context() > kv_base(); }
     bool kv_above_base() const override { return elastic() && backed_ > kv_base(); }
 
     static constexpr uint64_t kPromptFloorBuffers = 1ull << 30;
@@ -1418,8 +1443,9 @@ public:
                 const core::ExpertTier* tier = m_.shared_tier(c).tier.get();
                 const uint64_t keep = tier ? tier->free_floor() : (256ull << 20);
                 auto& s = dsa_[(size_t) l];
-                ok = s.kv_ea->ensure((uint64_t) target * dsa_r, keep, e) &&
-                     s.idx_ea->ensure((uint64_t) target * idx_r, keep, e);
+                core::KvReservoir* pages = &m_.kv_hold(c).reservoir;
+                ok = s.kv_ea->ensure((uint64_t) target * dsa_r, keep, e, nullptr, pages) &&
+                     s.idx_ea->ensure((uint64_t) target * idx_r, keep, e, nullptr, pages);
             }
             if (ok) {
                 backed_ = target;
@@ -1470,8 +1496,9 @@ public:
             if (!g_.is_dsa(l)) continue;
             ToCard lc{*this, m_.card_of(l)};
             auto& s = dsa_[(size_t) l];
-            if (s.kv_ea) s.kv_ea->trim((uint64_t) target * dsa_r);
-            if (s.idx_ea) s.idx_ea->trim((uint64_t) target * idx_r);
+            core::KvReservoir* pages = &m_.kv_hold(m_.card_of(l)).reservoir;
+            if (s.kv_ea) s.kv_ea->trim((uint64_t) target * dsa_r, pages);
+            if (s.idx_ea) s.idx_ea->trim((uint64_t) target * idx_r, pages);
         }
         const int64_t freed = backed_ - target;
         basalt::log::info("basalt ernie55", "elastic KV: %lld -> %lld positions backed", (long long) backed_,
