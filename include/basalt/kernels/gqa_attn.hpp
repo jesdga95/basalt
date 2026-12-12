@@ -64,10 +64,12 @@ struct KvFar {
 /// spans plus the window's rows).
 size_t gqa_decode_scratch_floats(int64_t max_cells, int T, int n_head, int head_dim = 256);
 /// `pos_dev` (optional): pos0 read from the device instead, the grid sized for `max_cells` (a captured window).
+/// `head_dim`: 128 or 256 — the cache's per-head width; the scale is 1/sqrt(head_dim).
 void gqa_decode_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
                      int64_t pos0, int T, float* scratch, int64_t max_cells, float* out, void* stream,
                      const int32_t* pos_dev = nullptr, KvInt8 q8 = {}, const float* gate_q = nullptr,
-                     uint16_t* gated16 = nullptr, KvFar far_kv = {}, const uint32_t* tree_mask = nullptr);
+                     uint16_t* gated16 = nullptr, KvFar far_kv = {}, const uint32_t* tree_mask = nullptr,
+                     int head_dim = 256);
 /// (gate_q, gated16: also each head's output times sigmoid of its gate, q_full [T][n_head][512]'s second half, as bf16
 /// rows [T][n_head * 256] into gated16 (bitwise attn_gate, then rounded); `out` may then be null.)
 /// One window of each of several sequences (a batch window's segments) in one launch: segment k's rows follow segment
@@ -85,7 +87,7 @@ struct GqaSeg {
 };
 void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* segs, int n_seg, float* scratch,
                           int64_t max_cells, float* out, void* stream, const float* gate_q = nullptr,
-                          uint16_t* gated16 = nullptr);
+                          uint16_t* gated16 = nullptr, int head_dim = 256);
 /// Device-resident segment geometry shared across all attention layers of one batch window.
 struct AttnBatchMeta {
     int32_t n = 0;
@@ -152,14 +154,16 @@ void gqa_warmup();
 /// values rounded by the int8 cache's rule.  A prompt chunk reads them through the int8 kernel.
 void kv4_to_int8(const KvInt8& f4, const KvInt8& out, int64_t cells, int n_kv, void* stream);
 /// Scratch floats gqa_prompt_attn needs to split a T-row chunk's cells `splits` ways (an int8 cache).
-size_t gqa_prompt_split_floats(int64_t T, int n_head, int splits);
+size_t gqa_prompt_split_floats(int64_t T, int n_head, int splits, int head_dim = 256);
 /// `split_scratch` (optional, `split_floats` floats): lets an int8-cache launch split its cells over more blocks.
+/// `head_dim`: 128 or 256 — the cache's per-head width; the scale is 1/sqrt(head_dim).
 void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
                      int64_t pos0, int64_t T, float* out, void* stream, KvInt8 q8 = {}, float* split_scratch = nullptr,
-                     size_t split_floats = 0, KvFar far_kv = {});
+                     size_t split_floats = 0, KvFar far_kv = {}, int head_dim = 256);
 /// The prompt chunk's form on an int8 cache: BF16 queries and BF16 output rows (the same arithmetic; the output rounded once).
 void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0, int64_t T, uint16_t* out, void* stream,
-                          KvInt8 q8, float* split_scratch = nullptr, size_t split_floats = 0, KvFar far_kv = {});
+                          KvInt8 q8, float* split_scratch = nullptr, size_t split_floats = 0, KvFar far_kv = {},
+                          int head_dim = 256);
 /// The normalized 256-point Hadamard transform of each row of a K8V5 attention output (rows of head_dim 256), applied
 /// once after attention: the values were stored rotated, so the mixed output is rotated back. Its own inverse.
 void kv8_rotate_rows(float* x, int64_t rows, void* stream);

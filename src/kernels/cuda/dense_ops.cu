@@ -564,8 +564,16 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
     const bool is_q = j < n_head;
     const int head = is_q ? j : j - n_head;
     const float x = is_q ? ldf(q_full + (t * n_head + head) * q_stride + d) : ldf(k + (t * n_kv + head) * HDW + d);
-    const float inv = rsqrtf(block_sum(x * x, red) / (float) HDW + eps);
-    float y = x * inv * (is_q ? q_norm[d] : k_norm[d]);
+    // The learned q/k norm (the Qwen family's): unit RMS, then a per-dimension scale. A plain llama's checkpoint
+    // carries neither tensor and its adapter passes null: q and k go to the rope exactly as the projections made
+    // them (HF's LlamaAttention normalizes neither). Every block sees the same pointer, so the branch is uniform.
+    float y;
+    if (q_norm != nullptr) {
+        const float inv = rsqrtf(block_sum(x * x, red) / (float) HDW + eps);
+        y = x * inv * (is_q ? q_norm[d] : k_norm[d]);
+    } else {
+        y = x;
+    }
     const int half = rope.rot / 2;
     xs[d] = y;
     __syncthreads();
@@ -1190,10 +1198,11 @@ void attn_qk_prepare_segs(const float* q_full, const float* k, const float* v, c
 
 void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint16_t* v, const float* q_norm, const float* k_norm,
                           float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv, uint16_t* q_out,
-                          int64_t cell0, void* stream, KvInt8 q8, uint16_t* k_cache, uint16_t* v_cache, KvFar far_kv) {
+                          int64_t cell0, void* stream, KvInt8 q8, uint16_t* k_cache, uint16_t* v_cache, KvFar far_kv,
+                          int hd, bool gated) {
     if (T <= 0) return;
-    if (rope.rot <= 0 || rope.rot > 256 || rope.rot % 2) {
-        basalt::log::error("basalt", "attn_qk_prepare_bf16: a rotary width of %d", rope.rot);
+    if (rope.rot <= 0 || rope.rot > hd || rope.rot % 2 || (hd != 128 && hd != 256)) {
+        basalt::log::error("basalt", "attn_qk_prepare_bf16: a rotary width of %d in %d-wide heads", rope.rot, hd);
         std::exit(1);
     }
     const dim3 grid((unsigned) T, (unsigned) (n_head + n_kv));
@@ -1201,9 +1210,15 @@ void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint1
     const __nv_bfloat16* qf = reinterpret_cast<const __nv_bfloat16*>(q_full);
     const __nv_bfloat16* kk = reinterpret_cast<const __nv_bfloat16*>(k);
     const __nv_bfloat16* vv = reinterpret_cast<const __nv_bfloat16*>(v);
-    launch_pdl(attn_qk_prepare_kernel<256, __nv_bfloat16, __nv_bfloat16>, grid, dim3(256), 0, (cudaStream_t) stream, qf, kk, vv,
-               q_norm, k_norm, eps, r, pos, n_head, n_kv, reinterpret_cast<__nv_bfloat16*>(q_out), (__half*) k_cache, (__half*) v_cache, cell0, 512, (int64_t) 0,
-               (const int32_t*) nullptr, q8, far_kv, NoPrepSegs{});
+    const int qs = gated ? 2 * hd : hd;
+    if (hd == 256)
+        launch_pdl(attn_qk_prepare_kernel<256, __nv_bfloat16, __nv_bfloat16>, grid, dim3(256), 0, (cudaStream_t) stream, qf, kk, vv,
+                   q_norm, k_norm, eps, r, pos, n_head, n_kv, reinterpret_cast<__nv_bfloat16*>(q_out), (__half*) k_cache,
+                   (__half*) v_cache, cell0, qs, (int64_t) 0, (const int32_t*) nullptr, q8, far_kv, NoPrepSegs{});
+    else
+        launch_pdl(attn_qk_prepare_kernel<128, __nv_bfloat16, __nv_bfloat16>, grid, dim3(128), 0, (cudaStream_t) stream, qf, kk, vv,
+                   q_norm, k_norm, eps, r, pos, n_head, n_kv, reinterpret_cast<__nv_bfloat16*>(q_out), (__half*) k_cache,
+                   (__half*) v_cache, cell0, qs, (int64_t) 0, (const int32_t*) nullptr, q8, far_kv, NoPrepSegs{});
     check("attn_qk_prepare_bf16");
 }
 
