@@ -488,7 +488,7 @@ Apache License, Version 2.0, reproduced above.
 The Qwen4 prompt path's block-union QSA attention (src/models/qwen4exp/kernels/qsa_prompt_union.cu and its qsa_prompt_union_*.cuh parts) is adapted from
 ninfer's src/ops/softmax_attention/qsa/sparse_gqa/rtx5090/block_union.cu with its split-D fallback (sparse_gqa/rtx5090/split_d.cuh) and
 its staging and softmax helpers (sparse_gqa/tile.cuh, cache.cuh, compact.cuh), and its BF16 indexer block scorer (block_scores_bf16_kernel in
-src/models/qwen4exp/kernels/qsa_select.cu) from ninfer's src/ops/softmax_attention/qsa/indexer/score.cuh, and its partitioned radix top-k
+src/models/qwen4exp/kernels/qsa_select.cu and its qsa_select_*.cuh parts) from ninfer's src/ops/softmax_attention/qsa/indexer/score.cuh, and its partitioned radix top-k
 (src/models/qwen4exp/kernels/qsa_topk_part.cu) from ninfer's src/ops/softmax_attention/qsa/indexer/select.cuh,
 indexer/rtx5090/radix.cuh and src/ops/softmax_attention/kernels/topk_512.cuh. Licensed under the Apache License, Version 2.0, reproduced above.
 
