@@ -229,22 +229,13 @@ bool KernelOps::ensure_tier(std::string& err) {
     constexpr unsigned kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
     if (!sc_->experts) {   // the card's expert staging, once for every session
         CardScratch& c = *sc_;
-        for (const ExpertLayer& el : m_.pack().experts) {
-            const bool ex = layer_is_exl3(el);
-            c.has_exl3 = c.has_exl3 || ex;
-            c.has_gguf = c.has_gguf || !ex;
-            c.has_v8 = c.has_v8 || el.has_per_expert();
-        }
-        const size_t plan_bytes = (size_t) (c.has_v8 ? kMaxPlanBuckets : 1) * kPlanSlotBytes;
-        size_t scr_bytes = kernels::native_expert_scratch_bytes(routed, g_.n_ff_exp);
-        if (c.has_exl3)
-            scr_bytes = std::max(scr_bytes, kernels::exl3_expert_scratch_bytes(routed, g_.n_embd, g_.n_ff_exp));
+        const Staging st = staging();
+        c.has_exl3 = st.exl3;
+        c.has_gguf = st.gguf;
+        c.has_v8 = st.v8;
         c.share_g.assign((size_t) g_.n_layers * (kMaxK + 1), nullptr);
-        if ((c.has_gguf && !c.alloc(&c.ex_xq, kernels::native_q8_1_bytes(g_.n_embd, rows))) ||
-            (c.has_exl3 && !c.alloc(&c.ex_xf32, (size_t) rows * (size_t) g_.n_embd * sizeof(float))) ||
-            !c.alloc(&c.ex_scr, scr_bytes) ||
-            !c.alloc((void**) &c.ex_rows, (size_t) routed * g_.n_embd * 4) || !c.alloc(&c.ex_plan, plan_bytes) ||
-            !c.alloc(&c.ex_plan2, plan_bytes))
+        if ((c.has_gguf && !c.alloc(&c.ex_xq, st.xq)) || (c.has_exl3 && !c.alloc(&c.ex_xf32, st.xf32)) || !c.alloc(&c.ex_scr, st.scr) ||
+            !c.alloc((void**) &c.ex_rows, st.rows) || !c.alloc(&c.ex_plan, st.plan) || !c.alloc(&c.ex_plan2, st.plan))
             return oom(err);
         // the hits plan of a token and the CPU's rows are mapped host memory read by kernels (a captured launch reads
         // the plan at replay): no copy-engine job queues behind the promotion copies, and the host sync at the top of
@@ -293,21 +284,7 @@ bool KernelOps::ensure_tier(std::string& err) {
     }
     core::PeerExperts::set_capacity((int64_t) routed);   // a batch window's entries on a second card
     auto t = std::make_shared<core::ExpertTier>(m_.tier_spec(card_));
-    const prefillp::Dims d = m_.prompt_dims();
-    const uint64_t mod_room = d.stq_dq_bytes > 0 ? kStqModuleRoom : kModuleRoom;
-    core::ExpertTier::Reserve r;
-    // the caches of one full-context conversation grow into the reserve beside the copies (the slots' caches beside it
-    // come from the KV pool as they grow, the tier giving its copies way); a prompt borrows the copies; a card of a
-    // split counts only its own layers' caches, and the image encoder opens with the first card's tier alone
-    r.copies = m_.context_bytes(card_) + mod_room;
-    // beside the homes a prompt keeps the full context's caches and a kHomeChunk chunk, and a shorter prompt (whose
-    // caches are small) the largest chunk the context allows
-    const uint64_t prompt_room = std::max(m_.context_bytes(card_) + prefillp::workspace_bytes(d, prefillp::kHomeChunk),
-                                          prefillp::workspace_bytes(d, std::min(prefillp::kMaxChunk, ctx_)));
-    r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + mod_room +
-              (card_ == 0 && m_.pack().vision.bytes ? kVisionRoom : 0);
-    r.beside_homes = prefillp::workspace_bytes(d, prefillp::kShortChunk) + prefillp::kShortMargin;
-    r.modules = mod_room;
+    const core::ExpertTier::Reserve r = tier_reserve();
     // the tier is opened once, in the start's plan, which reads its experts in the start's pass
     core::LoadPlan* reads = m_.planning();
     if (reads == nullptr) {

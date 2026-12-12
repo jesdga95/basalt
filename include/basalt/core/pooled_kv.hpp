@@ -26,29 +26,32 @@ struct SharedKvPool {
     std::mutex mu;
     /// The pages the sessions' growth takes from (kv_reservoir.hpp): empty unless a floor is held.
     KvReservoir reservoir;
+    /// The floor asked on this card (--kv-pool full|N; 0: none) and the room the start leaves it (hold_kv_floor).
+    int64_t floor_asked = 0;
+    KvFloorCard floor_card;
     /// Holds `bytes` of the current device as the floor (--kv-pool full|N), before any session backs a position. False
     /// with `err` when the driver has no virtual memory management or the card cannot give them.
     bool hold_floor(uint64_t bytes, std::string& err);
 };
 
-/// What a floor holds: `slots` conversations of at most `context` positions, `conv(p)` the pages one of p positions maps
-/// (its fixed regions included).
-struct KvFloorPlan {
-    int slots = 1;
-    int64_t context = 0;
-    std::function<uint64_t(int64_t)> conv;
-    uint64_t bytes(int64_t floor) const { return kv_floor_size(floor, slots, context, conv); }
-};
-
-/// Holds a model's KV floor on the current device (--kv-pool full|N; core/kv_floor.hpp) out of the pool's `budget`. A floor past
-/// the budget or the card is refused with the numbers and the largest count of tokens that fits (the floor is never cut to
-/// what fits). `label` names the model and card in the message.
+/// Holds a model's KV floor on the current device (--kv-pool full|N; core/kv_floor.hpp) out of the pool's `budget` and what
+/// the card has free beyond `after`, the bytes the start still places on it once the floor is held (the expert tier's least
+/// placement and what is staged before it; kv_floor_room). A floor past that room is refused with the numbers and the
+/// largest count of tokens that fits (the floor is never cut to what fits). With `defer` it is not refused here: nothing is
+/// held, the start goes on and check_kv_floors refuses it once the slots are made, the count it names counting their
+/// buffers too (a model whose cards hold one floor each names the count every card fits). `label` names the model and card.
 bool hold_kv_floor(SharedKvPool& shared, int64_t floor, const KvFloorPlan& plan, uint64_t budget, const std::string& label,
-                   std::string& err);
+                   std::string& err, uint64_t after = 0, bool defer = false);
 
-/// After a model's pool budget is final: the floor held on this card must fit in it, with `unmapped` more bytes the sessions
-/// count beside their pages. A budget below it (the slots' own buffers took the room) is refused with the numbers.
-bool check_kv_floor_fits(const SharedKvPool& shared, uint64_t unmapped, const std::string& label, std::string& err);
+/// Once a model's pool budgets are final (the slots' own buffers placed): every card's floor must fit its room at the hold
+/// and its budget less `unmapped`, the bytes the sessions count beside their pages there. Refused (kv_floor_refusal) with the
+/// first card short and the largest count of tokens every card fits. Reads the plans hold_kv_floor kept with `defer`, then
+/// drops them (they read the start's state).
+struct KvFloorCheck {
+    SharedKvPool* shared = nullptr;
+    uint64_t unmapped = 0;
+};
+bool check_kv_floors(const std::vector<KvFloorCheck>& cards, std::string& err);
 
 /// Bytes [at, at + n) of a cache's cells laid end to end (`row` bytes a cell) between host memory and the card, where cell c
 /// lives at dev + c * cs (cs 0: end to end there too). Synchronous.

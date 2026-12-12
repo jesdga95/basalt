@@ -92,6 +92,8 @@ public:
     virtual bool kv_pool_short() const { return false; }
     /// The device bytes of KV pages backing `positions` positions of this session on this card (core::PooledKv::pages_growth).
     virtual uint64_t kv_floor_bytes(int64_t positions) const { (void) positions; return 0; }
+    /// The device bytes the start places on this card once a KV floor is held (ModelSession::kv_floor_after).
+    virtual uint64_t kv_floor_after() const { return 0; }
     /// A new sequence starts: gives back the cache memory a long earlier one left mapped (`ensure_positions` maps it
     /// again as positions arrive).
     virtual void trim_positions() {}

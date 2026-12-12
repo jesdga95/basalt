@@ -457,6 +457,10 @@ public:
     /// The device bytes of KV pages this session maps on card `card` to back `positions` positions (its caches' cells and fixed
     /// regions, allocation rounding included); 0 without a KV pool. The size of a --kv-pool floor.
     virtual uint64_t kv_floor_bytes(int card, int64_t positions) const { (void) card; (void) positions; return 0; }
+    /// The device bytes the start still places on card `card` once a --kv-pool floor is held there: the expert tier's least
+    /// placement (core::ExpertTier::least_free) and what this session stages on the card before the tier opens. 0 for a model
+    /// that holds its floor after everything else is placed.
+    virtual uint64_t kv_floor_after(int card) const { (void) card; return 0; }
     /// The pool's figures for the log, empty without a pool: its bytes, what is free and what this session backs.
     virtual std::string kv_pool_line() const { return {}; }
     /// The device bytes the model's experts want beyond what the cards have free once this session's cells back

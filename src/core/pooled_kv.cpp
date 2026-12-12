@@ -39,39 +39,53 @@ bool SharedKvPool::hold_floor(uint64_t bytes, std::string& err) {
 }
 
 bool hold_kv_floor(SharedKvPool& shared, int64_t floor, const KvFloorPlan& plan, uint64_t budget, const std::string& label,
-                   std::string& err) {
+                   std::string& err, uint64_t after, bool defer) {
     const uint64_t floor_bytes = plan.bytes(floor);
     if (floor == 0 || floor_bytes == 0) return true;
-    const int slots = plan.slots;
-    const int64_t context = plan.context;
-    const auto mib = [](uint64_t b) { return std::to_string(b >> 20) + " MiB"; };
-    const std::string asked = floor == kKvFloorFull ? "full (" + std::to_string(slots) + " slots x " + std::to_string((long long) context) +
-                                                          " tokens)"
-                                                    : std::to_string((long long) floor) + " tokens";
-    const auto refuse = [&](uint64_t room, const std::string& why) {
-        const int64_t fits = kv_floor_fit(slots, context, room, plan.conv);
-        err = label + ": --kv-pool " + asked + " needs " + mib(floor_bytes) + " of KV held from start, " + why + " " + mib(room) +
-              "; the largest that fits is --kv-pool " + std::to_string((long long) fits) + " (tokens)";
-        return false;
-    };
-    if (floor_bytes > budget) return refuse(budget, "the KV pool has");
     size_t free_b = 0, total_b = 0;
     gpu_mem_info(&free_b, &total_b);
-    if (floor_bytes > free_b) return refuse(free_b, "the card has");
+    const uint64_t room = kv_floor_room(budget, free_b, after);
+    shared.floor_asked = floor;
+    shared.floor_card = {label,
+                         room < budget ? "the card leaves it, beside the " + std::to_string(after >> 20) + " MiB the expert tier and its staging need at least,"
+                                       : "the KV pool has",
+                         plan, room};
+    if (floor_bytes > room) {
+        if (defer) return true;   // check_kv_floors refuses it, with the slots' buffers counted
+        err = kv_floor_refusal(floor, {shared.floor_card});
+        shared.floor_card.plan.conv = nullptr;
+        return false;
+    }
+    if (!defer) shared.floor_card.plan.conv = nullptr;   // the plan reads the start's state: check_kv_floors alone uses it
     std::string why;
-    if (!shared.hold_floor(floor_bytes, why)) return refuse(std::min<uint64_t>(budget, free_b), "the card could not give it (" + why + "); it has");
-    basalt::log::info("basalt kv", "%s: --kv-pool %s: %.2f GiB of KV held from start%s", label.c_str(), asked.c_str(),
+    if (!shared.hold_floor(floor_bytes, why)) {
+        err = label + ": --kv-pool " + kv_floor_text(floor) + ": the card could not give the " + std::to_string(floor_bytes >> 20) +
+              " MiB of KV held from start (" + why + ")";
+        return false;
+    }
+    basalt::log::info("basalt kv", "%s: --kv-pool %s: %.2f GiB of KV held from start%s", label.c_str(), kv_floor_text(floor).c_str(),
                       (double) floor_bytes / 1073741824.0, floor == kKvFloorFull ? ", never trimmed" : ", elastic above it");
     return true;
 }
 
-bool check_kv_floor_fits(const SharedKvPool& shared, uint64_t unmapped, const std::string& label, std::string& err) {
-    if (!shared.reservoir.active()) return true;
-    const uint64_t need = shared.reservoir.floor_bytes() + unmapped;
-    if (need <= shared.pool.budget()) return true;
-    err = label + ": the KV floor of " + std::to_string(need >> 20) + " MiB (pages and the slots' unmapped buffers) does not fit the pool's " +
-          std::to_string(shared.pool.budget() >> 20) + " MiB once the slots' own buffers are placed; a smaller --kv-pool or --max-running";
-    return false;
+bool check_kv_floors(const std::vector<KvFloorCheck>& cards, std::string& err) {
+    std::vector<KvFloorCard> rooms;
+    int64_t floor = 0;
+    for (const KvFloorCheck& c : cards) {
+        if (!c.shared || c.shared->floor_asked == 0 || !c.shared->floor_card.plan.conv) continue;
+        floor = c.shared->floor_asked;
+        KvFloorCard k = c.shared->floor_card;
+        const uint64_t budget = c.shared->pool.budget(), left = budget > c.unmapped ? budget - c.unmapped : 0;
+        if (left < k.room) {
+            k.room = left;
+            k.why = "the KV pool keeps, once the slots' own buffers are placed,";
+        }
+        rooms.push_back(std::move(k));
+    }
+    err = kv_floor_refusal(floor, rooms);
+    for (const KvFloorCheck& c : cards)
+        if (c.shared) c.shared->floor_card.plan.conv = nullptr;   // its captures live only through the start
+    return err.empty();
 }
 
 void* PooledKv::add(uint64_t per_cell, int64_t cells, std::string& err) {

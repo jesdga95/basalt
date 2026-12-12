@@ -76,6 +76,14 @@ ExpertTier::~ExpertTier() {
     cudaFree(zero_row_);
 }
 
+uint64_t ExpertTier::least_free(const ExpertTierSpec& spec, const Reserve& reserve) {
+    uint64_t one_each = 0;   // one slot in every layer, as open() counts it
+    for (const ExpertTierSpec::Layer& e : spec.layers) one_each += (e.blob_bytes + 255) / 256 * 256;
+    const uint64_t asked_free = (uint64_t) spec.vram_reserve_mib << 20;
+    const uint64_t vram_floor = core::current_device_unified_memory() ? std::max(asked_free, platform::ram_reserve()) : asked_free;
+    return reserve.copies + vram_floor + (uint64_t) std::max(spec.top_k, 1) * one_each;
+}
+
 bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& reads, std::string& err) {
     n_layers_ = s_.n_layers;
     n_expert_ = s_.n_expert;

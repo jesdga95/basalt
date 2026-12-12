@@ -165,6 +165,10 @@ public:
     uint64_t kv_floor_bytes(int card, int64_t positions) const override {
         return card >= 0 && card < 2 ? pk_[(size_t) card].pages_growth(positions) : 0;
     }
+    // the card's tier opens after the floor is held (its staging is pinned host memory)
+    uint64_t kv_floor_after(int card) const override {
+        return card >= 0 && card < 2 ? core::ExpertTier::least_free(m_.tier_spec(card), tier_reserve()) : 0;
+    }
     std::string kv_pool_line() const override;
     uint64_t kv_room_wanted(int64_t) override;
     void kv_room_take() override;
@@ -420,6 +424,15 @@ private:
     bool engram_step(int l, int64_t pos0, int R, const int32_t* tokens, std::string& err, int off = 0);
     // session_moe.cpp
     bool ffn(int l, int R, std::string& err, bool fuse_tail = false);
+    // What a card's expert tier leaves free beside its slots.
+    static core::ExpertTier::Reserve tier_reserve() {
+        core::ExpertTier::Reserve r;
+        r.copies = kModuleRoom;
+        r.homes = kPromptRoom + kModuleRoom;
+        r.beside_homes = 1ull << 30;
+        r.modules = kModuleRoom;
+        return r;
+    }
     bool ensure_tier(std::string& err);
     bool moe(int l, int R, std::string& err, bool fuse_tail = false);
     void moe_head(int l, int R, bool prompt);

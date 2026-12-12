@@ -72,11 +72,7 @@ bool Session::ensure_tier(std::string& err) {
         }
         core::PeerExperts::set_capacity((int64_t) rows * g_.n_used);   // a batch window's entries on a second card
         auto t = std::make_shared<core::ExpertTier>(m_.tier_spec(card));
-        core::ExpertTier::Reserve r;
-        r.copies = kModuleRoom;
-        r.homes = kPromptRoom + kModuleRoom;
-        r.beside_homes = 1ull << 30;
-        r.modules = kModuleRoom;
+        const core::ExpertTier::Reserve r = tier_reserve();
         core::LoadPlan* reads = m_.planning();
         if (reads == nullptr) {
             err = "the expert tier opens only while the model starts";

@@ -187,6 +187,9 @@ public:
     uint64_t kv_floor_bytes(int card, int64_t positions) const override {
         return card >= 0 && card < nc_ ? op_[(size_t) card]->kv_floor_bytes(positions) : 0;
     }
+    uint64_t kv_floor_after(int card) const override {
+        return card >= 0 && card < nc_ && op_[(size_t) card] ? op_[(size_t) card]->kv_floor_after() : 0;
+    }
     std::string kv_pool_line() const override;
     uint64_t kv_room_wanted(int64_t) override;
     void kv_room_take() override;

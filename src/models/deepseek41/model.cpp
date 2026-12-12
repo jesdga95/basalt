@@ -783,13 +783,14 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
     }
     // --kv-pool full|N: each card's floor is held now, before the expert tier takes what the card has left
+    // (a floor that does not fit is refused once the slots are made, with the count of tokens every card fits)
     for (int c = 0; r.ok() && c < cards() && req.kv_floor != 0; ++c) {
         core::OnDevice here(card_device(c));
-        const int64_t ctx = context();
-        const auto bytes = [&](int64_t p) { return sessions.front()->kv_floor_bytes(c, p); };
+        const model::ModelSession* first = sessions.front().get();
+        const auto bytes = [first, c](int64_t p) { return first->kv_floor_bytes(c, p); };
         std::string e;
-        if (!core::hold_kv_floor(kv_pool_[(size_t) c], req.kv_floor, {std::max(req.sessions, 1), ctx, bytes}, kv_pool_[(size_t) c].pool.budget(),
-                                 "deepseek41" + std::string(cards() > 1 ? " card " + std::to_string(c) : ""), e))
+        if (!core::hold_kv_floor(kv_pool_[(size_t) c], req.kv_floor, {std::max(req.sessions, 1), context(), bytes}, kv_pool_[(size_t) c].pool.budget(),
+                                 "deepseek41" + std::string(cards() > 1 ? " card " + std::to_string(c) : ""), e, first->kv_floor_after(c), true))
             r = {model::Status::Error, e};
     }
     if (r.ok()) r = sessions.front()->prepare();
@@ -807,9 +808,10 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         const uint64_t took = before[(size_t) c] > after ? before[(size_t) c] - after : 0;
         p.set_budget(p.budget() > took ? p.budget() - took : 0);
     }
-    for (int c = 0; r.ok() && c < cards(); ++c) {
-        std::string e;
-        if (!core::check_kv_floor_fits(kv_pool_[(size_t) c], 0, "deepseek41", e)) r = {model::Status::Error, e};
+    if (r.ok()) {
+        std::vector<core::KvFloorCheck> floors;
+        for (int c = 0; c < cards(); ++c) floors.push_back({&kv_pool_[(size_t) c], 0});
+        if (std::string e; !core::check_kv_floors(floors, e)) r = {model::Status::Error, e};
     }
     batch_.set_slots((int) sessions.size());
     planning_ = nullptr;

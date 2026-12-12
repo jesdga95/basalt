@@ -450,14 +450,32 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     const uint64_t one_cells = conv_b(want);
     floor_extra_ = floor_b > one_cells ? floor_b - one_cells : 0;
     const uint64_t need = one_conv + floor_extra_;
-    if (need > free_b) {
+    // with a floor the expert tier, opened after it, keeps its least placement: top-k slots in every layer beside a prompt's
+    // staging of every expert (open_tier with no homes)
+    uint64_t tier_least = 0;
+    if (req.kv_floor != 0 && g.moe()) {
+        core::ExpertTierSpec ls;
+        ls.top_k = g.n_used;
+        for (const ExpertLayer& el : pack_.experts) {
+            core::ExpertTierSpec::Layer lay;
+            lay.blob_bytes = el.blob_bytes;
+            ls.layers.push_back(lay);
+        }
+        core::ExpertTier::Reserve lr;
+        lr.copies = 2 * (uint64_t) g.n_expert * expert_room().slot;
+        tier_least = core::ExpertTier::least_free(ls, lr);
+    }
+    if (need + tier_least > free_b) {
         if (req.kv_floor == 0)
             return fail("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) + " MiB beside the weights for one " +
                         "conversation of the whole context, " + std::to_string(free_b >> 20) + " MiB are free (a smaller --max-context or --kv fp8)");
-        // the floor's pages fit once the rest of the one-conversation need is paid: what the card has left for them
-        const uint64_t room = free_b + one_cells > one_conv ? free_b + one_cells - one_conv : 0;
+        // the floor's pages fit once the rest of the one-conversation need and the tier's least are paid: what the card has
+        // left for them
+        const uint64_t rest = one_conv - one_cells + tier_least;
+        const uint64_t room = free_b > rest ? free_b - rest : 0;
         return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " with --max-context " + std::to_string(want) + " and " + std::to_string(n_sess) +
-                    " slot" + (n_sess == 1 ? "" : "s") + " needs " + std::to_string(need >> 20) + " MiB beside the weights, " +
+                    " slot" + (n_sess == 1 ? "" : "s") + " needs " + std::to_string((need + tier_least) >> 20) + " MiB beside the weights" +
+                    (tier_least ? " (the expert tier's least " + std::to_string(tier_least >> 20) + " MiB included)" : "") + ", " +
                     std::to_string(free_b >> 20) + " MiB are free; the largest that fits is --kv-pool " +
                     std::to_string((long long) core::kv_floor_fit((int) n_sess, want, room, conv_b)) + " (tokens)");
     }
@@ -521,9 +539,9 @@ model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std
             const int slots = (int) sessions.size();
             const auto conv = [&](int64_t p) { return sessions.front()->kv_floor_bytes(0, p); };
             std::string e;
-            if (!core::hold_kv_floor(kv_pool_, kv_floor_, {std::max(req.sessions, 1), ctx_, conv}, budget, "gemma4", e))
+            if (!core::hold_kv_floor(kv_pool_, kv_floor_, {std::max(req.sessions, 1), ctx_, conv}, budget, "gemma4", e, 0, true))
                 return {model::Status::Error, e};
-            if (!core::check_kv_floor_fits(kv_pool_, (uint64_t) slots * kSessionGraphs, "gemma4", e)) return {model::Status::Error, e};
+            if (!core::check_kv_floors({{&kv_pool_, (uint64_t) slots * kSessionGraphs}}, e)) return {model::Status::Error, e};
         }
         basalt::log::info("basalt gemma4", "KV pool: %.2f GiB for the running slots' logits (%.0f MiB each at least), rings and cells, "
                           "%lld positions in all (%.1f KiB each)", (double) budget / (double) kGiB, (double) least_ / (double) kMiB,
