@@ -19,6 +19,9 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+from batch_identity import run_slots as batch_slots  # noqa: E402
+
 PROMPTS = ("conv", "struct", "prose")
 
 
@@ -69,35 +72,7 @@ class Engine:
 
 
 def run_slots(eng: Engine, jobs: list[tuple[int, str]], max_new: int) -> dict[int, list[int]]:
-    toks: dict[int, list[int]] = {b: [] for b, _ in jobs}
-    live: set[int] = set()
-
-    def handle(line: str, admitting: int) -> int | None:
-        f = line.split()
-        if not f:
-            return None
-        if f[0] == "T" and admitting >= 0:
-            toks[admitting].append(int(f[1]))
-        elif f[0] == "BT":
-            toks[int(f[1])].extend(int(x) for x in f[2:])
-        elif f[0] == "BDONE":
-            live.discard(int(f[1]))
-        elif f[0] == "BADM":
-            b = int(f[1])
-            if f[2] != "0":
-                live.add(b)
-            return b
-        elif f[0] == "ERR":
-            raise RuntimeError(line)
-        return None
-
-    for b, ids in jobs:
-        eng.send(f"BGEN {b} {max_new} {ids}")
-        while handle(eng.read(), b) != b:
-            pass
-    while live:
-        handle(eng.read(), -1)
-    return toks
+    return batch_slots(eng, jobs, max_new)[0]
 
 
 def main() -> int:
@@ -116,6 +91,8 @@ def main() -> int:
     fixtures = Path(args.fixtures) if args.fixtures else default_fixtures(args.model)
     flag = "--max-running"
     slot_counts = [int(x) for x in args.slots.split(",") if x.strip()]
+    if not slot_counts or min(slot_counts) < 1 or args.tokens < 1:
+        ap.error("--slots and --tokens must be positive")
 
     with tempfile.TemporaryDirectory(prefix="basalt_batch_spec_") as tmp:
         tmp_dir = Path(tmp)
