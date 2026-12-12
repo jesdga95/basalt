@@ -1087,7 +1087,12 @@ bool ExpertTier::load_rank(std::string& err) {
 }
 
 uint64_t ExpertTier::slot_cap(int layer, int32_t slot) const {
-    if (slot >= 0 && slot < (int32_t) base_cap_.size()) return base_cap_[(size_t) slot];
+    const int64_t nb = base_slots();
+    if (slot >= 0 && slot < nb) {
+        if ((size_t) slot < base_cap_.size()) return base_cap_[(size_t) slot];
+        return s_.layers[(size_t) layer].blob_bytes;
+    }
+    if (slot >= nb && (size_t) (slot - nb) < ext_cap_.size()) return ext_cap_[(size_t) (slot - nb)];
     return s_.layers[(size_t) layer].blob_bytes;
 }
 
@@ -1167,6 +1172,78 @@ int64_t ExpertTier::fit_tiered_slots(uint64_t free_b, uint64_t room_reserve, uin
     return lo;
 }
 
+// The ext_ arena's classes mirror plan_layer_classes, but over the experts beyond the permanently pinned homes_.main:
+// ext_ is the dynamic LRU cache for [rank_off, n_expert_), so its Hall condition counts only those ranks.
+void ExpertTier::plan_ext_classes(int layer, int64_t N, std::vector<SlotClass>& out) const {
+    out.clear();
+    if (N <= 0) return;
+    const uint64_t max_b = (s_.layers[(size_t) layer].blob_bytes + 255) / 256 * 256;
+    if (!has_per_expert(layer)) {
+        out.push_back({max_b, N});
+        return;
+    }
+    const int64_t rank_off = (homes_.main > 0 && homes_.file == 0) ? homes_.main : 0;
+    const int64_t avail = std::max<int64_t>(0, n_expert_ - rank_off);
+    std::vector<uint64_t> szs;
+    for (int64_t r = rank_off; r < n_expert_; ++r) {
+        const uint64_t b = (blob_bytes_at(layer, ranked(layer, (int) r)) + 255) / 256 * 256;
+        if (b > 0 && std::find(szs.begin(), szs.end(), b) == szs.end()) szs.push_back(b);
+    }
+    std::sort(szs.begin(), szs.end());
+    if (szs.size() <= 1) {
+        out.push_back({szs.empty() ? max_b : szs[0], N});
+        return;
+    }
+    const size_t M = szs.size();
+    const int64_t K = std::min<int64_t>(avail, N);
+    const int64_t K2 = std::min<int64_t>(avail, std::max<int64_t>(N, 100));
+    std::vector<int64_t> cnt(M, 0);
+    int64_t cum_used = 0;
+    for (size_t i = M - 1; i >= 1; --i) {
+        const uint64_t prev_cap = szs[i - 1];
+        int64_t c_raw = 0, c_dom_cnt = 0;
+        for (int64_t r = 0; r < K2; ++r) {
+            const uint64_t b = (blob_bytes_at(layer, ranked(layer, (int) (rank_off + r))) + 255) / 256 * 256;
+            if (b > prev_cap) {
+                ++c_dom_cnt;
+                if (r < K) ++c_raw;
+            }
+        }
+        const int64_t c_dom = (c_dom_cnt * N + K2 - 1) / K2;
+        int64_t need_cum = std::max(c_raw, c_dom);
+        if (i == M - 1 && N < avail) need_cum = std::max<int64_t>(2, need_cum + 1);
+        need_cum = std::min<int64_t>(N, need_cum);
+        const int64_t take = std::max<int64_t>(0, need_cum - cum_used);
+        cnt[i] = take;
+        cum_used += take;
+    }
+    cnt[0] = std::max<int64_t>(0, N - cum_used);
+    for (size_t i = 0; i < M; ++i)
+        if (cnt[i] > 0) out.push_back({szs[i], cnt[i]});
+}
+
+uint64_t ExpertTier::tiered_ext_bytes(int64_t ext_per_layer) const {
+    std::vector<SlotClass> cls;
+    uint64_t total = core::ExpertCache::kReadPast;
+    for (int l = 0; l < n_layers_; ++l) {
+        plan_ext_classes(l, ext_per_layer, cls);
+        for (const SlotClass& sc : cls) total += (uint64_t) sc.count * sc.cap;
+    }
+    return total;
+}
+
+int64_t ExpertTier::fit_tiered_ext_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap) const {
+    if (cap <= 0 || free_b <= room_reserve + floor_b) return 0;
+    const uint64_t avail_b = free_b - (room_reserve + floor_b);
+    int64_t lo = 0, hi = std::min<int64_t>(cap, n_expert_ - per_layer_);
+    while (lo < hi) {
+        const int64_t mid = lo + (hi - lo + 1) / 2;
+        if (tiered_ext_bytes(mid) <= avail_b) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+
 uint64_t ExpertTier::tiered_base_bytes(int64_t per_layer) const {
     const std::vector<int64_t> counts = base_counts_for(per_layer, /*allow_weighted=*/true);
     std::vector<SlotClass> cls;
@@ -1188,6 +1265,7 @@ void ExpertTier::set_base(int64_t per_layer) {
 // Copies the most routed RAM tier experts the main card does not hold yet into `n` slots of each layer.
 void ExpertTier::seed_copies(int64_t n_each, bool base_shares) {
     const int64_t nb = base_slots();
+    const bool sized = !base_cap_.empty() || !ext_cap_.empty();
     for (int l = 0; l < n_layers_; ++l) {
         const int64_t n = base_shares ? base_n(l) : n_each;
         const int64_t lo = base_lo_[(size_t) l], xlo = nb + (int64_t) l * ext_per_layer_;
@@ -1202,7 +1280,7 @@ void ExpertTier::seed_copies(int64_t n_each, bool base_shares) {
         for (int64_t r = 0, placed = 0; r < n_expert_ && placed < n; ++r) {
             const int e = ranked(l, (int) r);
             if (!pinned(l, e) || res_[(size_t) l * n_expert_ + e] >= 0) continue;
-            if (!base_cap_.empty() && !has_empty_for(e)) continue;
+            if (sized && !has_empty_for(e)) continue;
             ++tick_;
             if (claim(l, e, blob_of(l, e), copy_stream_) < 0) {
                 if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess)
@@ -1210,7 +1288,7 @@ void ExpertTier::seed_copies(int64_t n_each, bool base_shares) {
                 land_all();
                 ++tick_;
                 if (claim(l, e, blob_of(l, e), copy_stream_) < 0) {
-                    if (!base_cap_.empty()) continue;
+                    if (sized) continue;
                     return;
                 }
             }
@@ -2071,7 +2149,7 @@ void ExpertTier::restore(bool ranked_too) {
             return true;
         };
         std::vector<int32_t>& r = recall_[(size_t) l];
-        if (base_cap_.empty()) {
+        if (base_cap_.empty() && ext_cap_.empty()) {
             size_t used = 0;
             for (; used < r.size() && empty > 0; ++used)
                 if (!place(r[used])) break;
@@ -2119,6 +2197,7 @@ void ExpertTier::shrink() {
     owner_.resize((size_t) nb);
     busy_.resize((size_t) nb);
     ext_.close();
+    ext_cap_.clear();
     ext_per_layer_ = 0;
 }
 
@@ -2523,8 +2602,16 @@ bool ExpertTier::plan_ext(std::string& err) {
         return false;
     }
     const bool no_ext_source = homes_.main > 0 && cover_ == 0 && exact_per_layer_ <= 0;
-    ext_n_ = per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source
-        ? 0 : core::policy::grow_slots(free_b, reserve_ + modules_, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
+    if (per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source) {
+        ext_n_ = 0;
+    } else {
+        const int64_t uniform_ext = core::policy::grow_slots(free_b, reserve_ + modules_, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
+        const int64_t limit = cap_per_layer_ >= 0 && cap_per_layer_ < n_expert_ ? cap_per_layer_ : n_expert_;
+        const int64_t max_ext = std::max<int64_t>(0, limit - per_layer_);
+        ext_n_ = any_per_expert()
+            ? std::max(uniform_ext, fit_tiered_ext_slots(free_b, reserve_ + modules_, free_floor_, max_ext))
+            : uniform_ext;
+    }
     if (!core::policy::holds_exact(exact_per_layer_, per_layer_, ext_n_)) {
         err = core::exact_slots_refusal(s_.expert_cache, per_layer_ + ext_n_, " per layer", free_b,
                                         s_.vram_reserve_mib);
@@ -2556,8 +2643,15 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
         }
     }
     const bool no_ext_source = homes_.main > 0 && cover_ == 0 && exact_per_layer_ <= 0;
-    ext_n_ = per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source
-        ? 0 : core::policy::grow_slots(free_b, reserve_ + (token_ > 0 ? 0 : modules_), free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
+    if (per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source) {
+        ext_n_ = 0;
+    } else {
+        const uint64_t room = reserve_ + (token_ > 0 ? 0 : modules_);
+        const int64_t uniform_ext = core::policy::grow_slots(free_b, room, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
+        const int64_t limit = cap_per_layer_ >= 0 && cap_per_layer_ < n_expert_ ? cap_per_layer_ : n_expert_;
+        const int64_t max_ext = std::max<int64_t>(0, limit - per_layer_);
+        ext_n_ = any_per_expert() ? std::max(uniform_ext, fit_tiered_ext_slots(free_b, room, free_floor_, max_ext)) : uniform_ext;
+    }
     grow();
     open_fetch_scratch(/*after_reclaim=*/token_ > 0);
     return true;
@@ -2567,8 +2661,24 @@ void ExpertTier::grow() {
     if (ext_per_layer_ > 0 || ext_n_ < 1 || per_layer_ >= n_expert_ || !cache_.valid()) return;
     const int64_t n = ext_n_;
     std::vector<int64_t> slot_bytes;
-    for (int l = 0; l < n_layers_; ++l)
-        for (int64_t s = 0; s < n; ++s) slot_bytes.push_back((int64_t) s_.layers[(size_t) l].blob_bytes);
+    std::vector<uint64_t> caps;
+    bool any_tiered = false;
+    if (any_per_expert()) {
+        std::vector<SlotClass> cls;
+        for (int l = 0; l < n_layers_; ++l) {
+            const uint64_t max_b = (s_.layers[(size_t) l].blob_bytes + 255) / 256 * 256;
+            plan_ext_classes(l, n, cls);
+            if (cls.size() > 1 || (!cls.empty() && cls[0].cap < max_b)) any_tiered = true;
+            for (const SlotClass& sc : cls)
+                for (int64_t j = 0; j < sc.count; ++j) {
+                    slot_bytes.push_back((int64_t) sc.cap);
+                    caps.push_back(sc.cap);
+                }
+        }
+    } else {
+        for (int l = 0; l < n_layers_; ++l)
+            for (int64_t s = 0; s < n; ++s) slot_bytes.push_back((int64_t) s_.layers[(size_t) l].blob_bytes);
+    }
     std::string err;
     if (!ext_.open_sized(slot_bytes, n_layers_, n_expert_, err)) {
         basalt::log::warn(s_.area.c_str(), "VRAM expert tier cannot take back its %lld slots per layer beside the prompt workspaces: %s",
@@ -2576,6 +2686,7 @@ void ExpertTier::grow() {
         return;
     }
     ext_per_layer_ = n;
+    ext_cap_ = any_tiered ? std::move(caps) : std::vector<uint64_t>{};
     owner_.resize((size_t) slot_total(), -1);
     busy_.resize((size_t) slot_total(), 0);
     basalt::log::info(s_.area.c_str(), "VRAM expert tier %lld of %d experts per layer (%lld beside the prompt workspaces)",
@@ -2630,7 +2741,8 @@ uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
         closed += tiered_copies ? (tiered_base_bytes(planned_per_layer_) - tiered_base_bytes(per_layer_))
                                 : (uint64_t) (planned_per_layer_ - per_layer_) * one_each_;
     }
-    if (ext_per_layer_ == 0 && ext_n_ > 0) closed += (uint64_t) ext_n_ * one_each_;
+    if (ext_per_layer_ == 0 && ext_n_ > 0)
+        closed += any_per_expert() ? tiered_ext_bytes(ext_n_) : (uint64_t) ext_n_ * one_each_;
     if (closed == 0) return 0;
     return closed + free_floor_ > free_bytes ? closed + free_floor_ - free_bytes : 0;
 }
