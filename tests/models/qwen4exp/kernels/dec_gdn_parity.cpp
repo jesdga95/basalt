@@ -140,7 +140,7 @@ bool parity_seg(cudaStream_t s) {
                 a.qkv = d_qkv; a.conv_w = L.conv_w; a.x = d_x; a.w_alpha = L.wa; a.w_beta = L.wb; a.dt = L.dt;
                 a.ssm_a = L.ssm_a; a.z = d_z; a.gamma = L.gamma; a.h = h_f; a.gate = g_f; a.beta = b_f; a.y = y_f;
                 a.yq = yq_f; a.C = C; a.n_embd = N; a.h_k = HK; a.h_v = HV; a.eps = EPS;
-                dec_gdn_rec_seg(a, d_rows, layer * SF, R, tmax, s);
+                dec_gdn_rec_seg(a, d_rows, layer * SF, R, std::min(tmax, basalt::kernels::kSegMaxT), s);   // a segment holds kSegMaxT rows
             }
             CK(cudaStreamSynchronize(s));
             long long d = 0;
