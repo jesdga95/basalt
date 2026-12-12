@@ -25,9 +25,8 @@ sys.path.insert(0, str(HERE.parent))
 import checkpoint as C  # noqa: E402
 import checkpoint_llama as L  # noqa: E402
 import model_sections as S  # noqa: E402
-from model_sections import ConvertError  # noqa: E402
-
 from model_file import ModelFile  # noqa: E402
+from model_sections import ConvertError  # noqa: E402
 
 SEED = 11
 HIDDEN, FFN, HEADS, KV, HDIM, LAYERS, VOCAB = 256, 256, 4, 1, 128, 2, 272

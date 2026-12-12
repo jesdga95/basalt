@@ -48,21 +48,18 @@ import numpy as np
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 # the NVFP4 mechanics are shared with the qwen35 converter (same family, same rounding)
+from checkpoint_qwen35 import E2M1  # noqa: E402
+from checkpoint_qwen35 import E4M3  # noqa: E402
+from checkpoint_qwen35 import LICENSE  # noqa: E402
 from checkpoint_qwen35 import ROWS_PER_JOB  # noqa: E402
-from checkpoint_qwen35 import (
-    E2M1,
-    E4M3,
-    LICENSE,
-    Tensor,  # noqa: E402
-    _bf16_amax,
-    _bf16_row_amax,
-    _job,
-    bf16_round,
-    f8q_row_scales,
-    fp4q_global,
-    nvfp4_scale_tiles,
-)
-
+from checkpoint_qwen35 import Tensor  # noqa: E402
+from checkpoint_qwen35 import _bf16_amax  # noqa: E402
+from checkpoint_qwen35 import _bf16_row_amax  # noqa: E402
+from checkpoint_qwen35 import _job  # noqa: E402
+from checkpoint_qwen35 import bf16_round  # noqa: E402
+from checkpoint_qwen35 import f8q_row_scales  # noqa: E402
+from checkpoint_qwen35 import fp4q_global  # noqa: E402
+from checkpoint_qwen35 import nvfp4_scale_tiles  # noqa: E402
 from model_file import TENSOR_ALIGN, Stream  # noqa: E402
 
 ARCH = "llama"

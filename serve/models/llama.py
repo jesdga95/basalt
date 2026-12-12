@@ -5,7 +5,9 @@ The model's template (chat_template.jinja) writes `<|im_start|>` turns, an assis
 `<think>\\n...\\n</think>\\n\\n` before its answer, and its calls as `<tool_call>\\n<function=NAME>\\n<parameter=P>\\nV
 \\n</parameter ...>\\n</function>\\n</tool_call>`. A text-only model: the server refuses images and videos before
 rendering (no --vision), and the template's own reminder text stands for media inside a message. The template has an
-`enable_thinking` switch (on unless a request turns it off) and reads no effort levels."""
+`enable_thinking` switch (on unless a request turns it off) and reads no effort levels.
+"""
+
 from __future__ import annotations
 
 from serve import frontend
@@ -17,17 +19,26 @@ class Llama(Dialect):
     name = "llama"
     stop_texts = (IM_END, "<|endoftext|>")
     reasoning_close = "\n</think>\n\n"
-    grammar_bans_thinking = True        # a prompt with thinking off already holds its <think></think>
+    grammar_bans_thinking = (
+        True  # a prompt with thinking off already holds its <think></think>
+    )
     # chat_template.jinja: tools and several calls per turn, a leading system turn, `enable_thinking` with no levels
     # and `preserve_thinking`; text only, so no image or video pad is ever asked for
-    caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": False,
-            "supports_system_role": True, "supports_preserve_reasoning": True}
+    caps = {
+        "supports_tool_calls": True,
+        "supports_parallel_tool_calls": True,
+        "supports_reasoning_effort": False,
+        "supports_system_role": True,
+        "supports_preserve_reasoning": True,
+    }
 
     def effort_level(self, level):
         """The frontend's level as the model takes it: every level thinks, `none` is the thinking switch's -- the
         template reads no levels."""
         if isinstance(level, int):
-            raise ValueError(f"unknown reasoning effort {level!r}: use none, low, medium, high or max")
+            raise ValueError(
+                f"unknown reasoning effort {level!r}: use none, low, medium, high or max"
+            )
         return level
 
     def template_kwargs(self, kwargs):
@@ -40,7 +51,9 @@ class Llama(Dialect):
         return frontend.ChatTemplate(source)
 
     def parser(self, thinking, tools, stream_tools=True):
-        return frontend.OutputParser(thinking=thinking, tools=tools, stream_tools=stream_tools)
+        return frontend.OutputParser(
+            thinking=thinking, tools=tools, stream_tools=stream_tools
+        )
 
     def literal_tags(self, controls):
         return frontend.literal_tags(controls)

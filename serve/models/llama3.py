@@ -9,6 +9,7 @@ constrains a call to and what `Llama3Parser` reads back; the template itself wri
 object alone, without the tag, which the tag is only a generation-time opener for. `<|eom_id|>` ends a built-in-tool
 call the template's other branch writes, so it stops a turn too.
 """
+
 from __future__ import annotations
 
 import json
@@ -18,11 +19,11 @@ from serve import frontend
 from serve.frontend import Event, JsonPrefix, ToolCall
 from serve.models import Dialect
 
-OPEN = "<|python_tag|>"        # what opens a generated call (the template never writes it)
-END = "<|eot_id|>"             # what ends the turn, and with it the call
+OPEN = "<|python_tag|>"  # what opens a generated call (the template never writes it)
+END = "<|eot_id|>"  # what ends the turn, and with it the call
 NAME = re.compile(r'"name"\s*:\s*"([^"]*)"')
 PARAMS = re.compile(r'"(?:parameters|arguments)"\s*:\s*')
-HELD = (OPEN, END)             # markers a reply may still be starting when it is cut off mid-token
+HELD = (OPEN, END)  # markers a reply may still be starting when it is cut off mid-token
 
 
 class Llama3Parser:
@@ -34,18 +35,27 @@ class Llama3Parser:
     stays text. A body the model left incomplete, or JSON that is not a call, is passed on as text too — a reply is
     never held back waiting for a call that never comes."""
 
-    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True):
-        self.state = "content"          # the model writes no thinking: the reply is its answer
+    def __init__(
+        self,
+        thinking: bool = True,
+        tools: list[dict] | None = None,
+        stream_tools: bool = True,
+    ):
+        self.state = "content"  # the model writes no thinking: the reply is its answer
         self.buf = ""
         self.stream_tools = stream_tools
         self.calls = bool(tools)
-        self.body = ""                  # the call's JSON while it is read
+        self.body = ""  # the call's JSON while it is read
         self.call: ToolCall | None = None
-        self.started = False            # its "tool_start" sent (waits for the name)
-        self.args_at = -1               # where the parameters value starts in the body, -1 until seen
-        self.json = JsonPrefix()        # the arguments read, up to where they close into valid JSON
-        self.fed = 0                    # characters of the arguments fed to it
-        self.streamed = 0               # characters of its arguments already streamed
+        self.started = False  # its "tool_start" sent (waits for the name)
+        self.args_at = (
+            -1
+        )  # where the parameters value starts in the body, -1 until seen
+        self.json = (
+            JsonPrefix()
+        )  # the arguments read, up to where they close into valid JSON
+        self.fed = 0  # characters of the arguments fed to it
+        self.streamed = 0  # characters of its arguments already streamed
 
     # ---------------------------------------------------------------- answer text
     def _content(self, out: list) -> bool:
@@ -54,12 +64,12 @@ class Llama3Parser:
         if at < 0:
             keep = frontend.hold_back(self.buf, (OPEN,)) if self.calls else 0
             if len(self.buf) > keep:
-                out.append(Event("content", self.buf[:len(self.buf) - keep]))
-                self.buf = self.buf[len(self.buf) - keep:]
+                out.append(Event("content", self.buf[: len(self.buf) - keep]))
+                self.buf = self.buf[len(self.buf) - keep :]
             return False
         if at:
             out.append(Event("content", self.buf[:at]))
-        self.body, self.buf, self.state = "", self.buf[at + len(OPEN):], "body"
+        self.body, self.buf, self.state = "", self.buf[at + len(OPEN) :], "body"
         return True
 
     # ---------------------------------------------------------------- a call's body
@@ -82,17 +92,21 @@ class Llama3Parser:
     def _stream(self, out: list) -> None:
         if not self.stream_tools or self.args_at < 0:
             return
-        rest = self.body[self.args_at:]
+        rest = self.body[self.args_at :]
         if len(rest) > self.fed:
-            self.json.feed(rest[self.fed:])
+            self.json.feed(rest[self.fed :])
             self.fed = len(rest)
         if self.json.safe > self.streamed:
-            out.append(Event("tool_args", rest[self.streamed:self.json.safe], call=self.call))
+            out.append(
+                Event("tool_args", rest[self.streamed : self.json.safe], call=self.call)
+            )
             self.streamed = self.json.safe
 
     def _close(self, out: list) -> None:
         """The call ends: the arguments are completed from the body's own text and the call is handed over."""
-        if not self._open(out):                     # the last chunk may hold the name or the parameters key
+        if not self._open(
+            out
+        ):  # the last chunk may hold the name or the parameters key
             out.append(Event("content", OPEN + self.body))
             self._reset()
             self.state = "content"
@@ -110,14 +124,25 @@ class Llama3Parser:
             return
         args = obj.get("parameters")
         if not isinstance(args, dict):
-            args = obj.get("arguments") if isinstance(obj.get("arguments"), dict) else {}
-        rest = self.body[self.args_at:] if self.args_at >= 0 else ""
+            alt = obj.get("arguments")
+            args = alt if isinstance(alt, dict) else {}
+        rest = self.body[self.args_at :] if self.args_at >= 0 else ""
         if self.stream_tools and self.json.closer and self.streamed < len(rest):
             out.append(Event("tool_args", self.json.closer, call=self.call))
-        if self.buf.startswith(END):            # the call's own end token: it is not the answer's text
-            self.buf = self.buf[len(END):].lstrip("\n")
-        out.append(Event("tool_call", call=ToolCall(name=obj["name"], arguments=args,
-                                                    id=self.call.id if self.call else "call_" + obj["name"])))
+        if self.buf.startswith(
+            END
+        ):  # the call's own end token: it is not the answer's text
+            self.buf = self.buf[len(END) :].lstrip("\n")
+        out.append(
+            Event(
+                "tool_call",
+                call=ToolCall(
+                    name=obj["name"],
+                    arguments=args,
+                    id=self.call.id if self.call else "call_" + obj["name"],
+                ),
+            )
+        )
         self._reset()
         self.state = "content"
 
@@ -128,7 +153,8 @@ class Llama3Parser:
     @staticmethod
     def _closed_at(text: str) -> int:
         """The index just after the one JSON object `text` holds, or -1 while its braces are still open. Outside
-        strings only: the grammar writes the call, so a body that never closes falls back to text at the reply's end."""
+        strings only: the grammar writes the call, so a body that never closes falls back to text at the reply's end.
+        """
         depth, in_str, esc = 0, False, False
         for i, c in enumerate(text):
             if esc:
@@ -152,9 +178,11 @@ class Llama3Parser:
     def _ended(self):
         """The call's split once it is complete: (body, text after it), or None while it still streams."""
         at = self.buf.find(END)
-        if at >= 0:                                 # the end token stays in the buffer: only a real call consumes it
+        if at >= 0:  # the end token stays in the buffer: only a real call consumes it
             return self.body + self.buf[:at], self.buf[at:]
-        cut = self._closed_at(self.body + self.buf)  # the object closed itself before the turn did
+        cut = self._closed_at(
+            self.body + self.buf
+        )  # the object closed itself before the turn did
         if cut > 0:
             whole = self.body + self.buf
             return whole[:cut], whole[cut:]
@@ -181,7 +209,7 @@ class Llama3Parser:
 
     def finish(self) -> list[Event]:
         out: list[Event] = []
-        if self.state == "body":                    # a call the reply left unfinished goes on as text
+        if self.state == "body":  # a call the reply left unfinished goes on as text
             out.append(Event("content", OPEN + self.body + self.buf))
             self._reset()
             self.buf, self.state = "", "content"
@@ -199,8 +227,13 @@ class Llama3(Dialect):
     # chat_template.jinja: a leading system turn, tools in the first user turn, at most one call per turn, and no
     # `enable_thinking`, no effort level and no `preserve_thinking` switch; text only, so no image or video pad.
     # The one call a turn may hold is `<|python_tag|>` and its JSON; parallel calls the template refuses are off.
-    caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": False, "supports_reasoning_effort": False,
-            "supports_system_role": True, "supports_preserve_reasoning": False}
+    caps = {
+        "supports_tool_calls": True,
+        "supports_parallel_tool_calls": False,
+        "supports_reasoning_effort": False,
+        "supports_system_role": True,
+        "supports_preserve_reasoning": False,
+    }
 
     def template_kwargs(self, kwargs: dict) -> dict:
         """The template reads no thinking switch and no effort level, so neither is passed to it: a level only says
