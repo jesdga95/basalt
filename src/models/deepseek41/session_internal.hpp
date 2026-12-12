@@ -125,6 +125,8 @@ public:
 
     int max_window() const override { return std::clamp(m_.tiers().spec, 1, kMaxWindow); }
     bool copy_drafts() const override { return max_window() > 1; }
+    // the model's Engram table: its lookup fills its window's whole room
+    int lookup_fill_cap() const override { return kMaxWindow; }
     // session_decode.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) override;

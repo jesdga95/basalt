@@ -161,6 +161,9 @@ public:
     std::optional<basalt::spec::DraftPolicy> policy;
     /// Prompt lookup (--suffix-draft) for a model whose sessions take copied drafts: the solo request's history.
     bool lookup_on() const { return o.suffix_draft > 0 && sessions_[0]->copy_drafts(); }
+    /// The model's lookup fill cap (ModelSession::lookup_fill_cap): the proposals a wide window's prompt lookup may
+    /// carry to replace a drafter's launch.
+    int lookup_fill_cap() const { return sessions_[0]->lookup_fill_cap(); }
     std::optional<basalt::spec::SuffixDrafter> sfx;
     FILE* draft_log();
 private:
@@ -245,13 +248,13 @@ public:
         hybrid_drafts_ = false;
         if (!will_draft || max_window() < 2 || ppl != nullptr) return true;
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
-        // (the token test is the window's own room, not LONG_ORDER: a lookup proposal never holds more than max_window() - 1
-        // tokens, so a fixed LONG_ORDER test could only pass from a window of 9 up, never in a window of 8)
+        // (the token test is the window's own room up to the drafter's fill cap: a lookup proposal never holds more
+        // than max_window() - 1 tokens, so a window of 8 skips on the 7 it can carry; above that the cap decides)
         if (rt_.sfx && ppl == nullptr && a >= e0) {
             int pre_match = 0;
             const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data(), &pre_match);
-            if (basalt::spec::SuffixDrafter::replaces_launch(pre_match, pre_k, max_window(),
-                                                            rt_.policy->lookup_rate(pre_match) >= 0.90, grammar_window)) {
+            if (rt_.sfx->replaces_launch(pre_match, pre_k, max_window(),
+                                         rt_.policy->lookup_rate(pre_match) >= 0.90, grammar_window)) {
                 if (draft_log_ != nullptr) {   // --draft-log: one line per skipped drafter launch (the K counter)
                     std::fprintf(draft_log_, "K %d %d %d\n", pre_match, pre_k, max_window());
                 }

@@ -38,6 +38,8 @@ public:
     int prompt_fold_window() const override;
     int own_window(const float* chance, int n) const override;
     bool copy_drafts() const override { return max_window() > 1; }   // a window of one row has nothing to copy
+    // the model's PLE table: its lookup fills its window's whole room
+    int lookup_fill_cap() const override { return basalt::kernels::kVerifySegMaxT; }
     basalt::model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     void set_draft_launch_hook(const std::function<void()>* hook) override { e_.solo_hook_ = hook; }
     basalt::model::Result draft_batch(basalt::model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos,

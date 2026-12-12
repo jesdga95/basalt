@@ -105,6 +105,8 @@ public:
     // DFLY HOOK: --spec sets the window (DeepSeek's rule: 0 or 1 is plain decode), and the drafter's calls (dfly.hpp)
     int max_window() const override { return std::clamp(m_.spec(), 1, kMaxWindow); }
     bool copy_drafts() const override { return max_window() > 1; }
+    // the model's Engram table: its lookup fills its window's whole room
+    int lookup_fill_cap() const override { return kMaxWindow; }
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
     model::Result decode_window(const model::DecodeRequest& r) override;
