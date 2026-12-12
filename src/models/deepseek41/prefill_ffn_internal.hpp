@@ -62,16 +62,6 @@ struct alignas(32) StqFusedPlan {
     int32_t ng;
 };
 
-inline bool is_exl3_type(int t) {
-    return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t);
-}
-inline bool layer_is_exl3(const ExpertLayer& el) {
-    if (is_exl3_type(el.gu_type)) return true;
-    for (int t : el.expert_gu_type)
-        if (is_exl3_type(t)) return true;
-    return false;
-}
-
 // The scale tails of a launch's experts (NVFP4 only), either via per-expert device pointers or strided staging blobs.
 inline basalt::prefill::mmq::ClampedTails clamped_tails_of(const ExpertLayer& el, const void* const* w_ptrs,
                                                     const uint8_t* blobs, const int32_t* bounds, int n) {

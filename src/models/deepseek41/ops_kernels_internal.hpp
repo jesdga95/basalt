@@ -92,28 +92,12 @@ static_assert(sizeof(ExpertPlan) <= 4 * kPutWords, "a token's plan fits one put_
 constexpr int kMaxPlanBuckets = 8;   // distinct (gu_type, d_type) buckets per v8 layer launch without aliasing
 constexpr size_t kPlanSlotBytes = (std::max(sizeof(ExpertPlan), sizeof(WindowPlan)) + 255) & ~(size_t) 255;
 
-inline bool is_exl3_type(int t) {
-    return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t);
-}
-inline bool layer_is_exl3(const ExpertLayer& el) {
-    if (is_exl3_type(el.gu_type)) return true;
-    for (int t : el.expert_gu_type)
-        if (is_exl3_type(t)) return true;
-    return false;
-}
-
 // Layer roles: the kv source whose compressed rows a layer reads (derived from ctxp::kSplitCuts so split cuts and
 // kv_source cannot drift), and the latest index source at or below it.
 inline int kv_source(int il) {
     int s = -1;
     for (int b : ctxp::kSplitCuts)
         if (b <= il) s = b;
-    return s;
-}
-inline int index_source(int il) {
-    int s = -1;
-    for (int c : {2, 8, 14, 20, 24, 28, 32, 36})
-        if (c <= il) s = c;
     return s;
 }
 inline IndexMode index_mode(int il) { return il == 20 ? IndexMode::Level1 : il > 20 ? IndexMode::Level2 : IndexMode::Full; }
