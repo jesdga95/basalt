@@ -143,6 +143,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     const bool tail = tail_on() && T <= dm_rows_;   // the graph launched below runs the device-planned tail, for windows it holds
     gs_split_ = tail && gs_mixl_ != nullptr;
     if (gs_split_ && !gs_live_ && !gs_move(true, err)) return false;
+    if (!gs_split_ && gs_live_ && !gs_move(false, err)) return false;   // the state comes back to this card
     if (tail) {   // this window's residency, then the peer window ahead of CUDA0's
         if (!dm_begin(err, &gm)) return false;
     }

@@ -194,7 +194,7 @@ size_t dec_moe_xh_bytes(int n_embd);
 bool dec_moe_peer_tile_ok();
 /// Blocks the peer kernel runs with on the current device (all co-resident); 0 when it cannot run there.  q2: the
 /// kernel for a model with Q2_0 gate/up layers.
-int dec_moe_peer_blocks(bool q2 = false, bool tile = false);
+int dec_moe_peer_blocks(bool q2 = false, bool tile = false, bool mix = false);
 /// Whether the persistent kernels cover this layer's expert formats (`up_type`: the up rows' type, -1 for gu_type's).
 /// `peer`: the peer card's kernel too (experts up to 640 wide, in 32-value steps); without it CUDA0's grouped kernels
 /// take any width they support.
