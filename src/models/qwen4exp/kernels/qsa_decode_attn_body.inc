@@ -107,12 +107,8 @@ __device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long lo
         if (value) load8_q51(p, row, d0, out);
         else load8_q80(p, row, d0, out);
     }
-    else if constexpr (KV_MODE == 3) {
-        // hybrid K8V4: both sides are defined - K unrotated INT8, V rotated Q4_0 - so a value=true call
-        // reads the Q4_0 pool instead of dereferencing the null v_q (no call site does today; PR review)
-        if (value) load8_q4(p, value, row, d0, out);
-        else load8_q8(p, value, row, d0, out);
-    }
+    else if constexpr (KV_MODE == 3)
+        load8_q8(p, false, row, d0, out);   // K8V4's K is INT8, the only side read here; its V has the reader below
 }
 
 template <int KV_MODE, bool SEG = false>
@@ -228,7 +224,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
             const uint8_t byte = blk->qs[j];
             const uint32_t nibble = (rem < 16) ? (byte & 0x0Fu) : (byte >> 4);
             v = kv4_e2m1_value14(nibble) * d;
-        } else {   // modes 2 and 3: V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
+        } else {   // mode 3 (K8V4): V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
             constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
             const int b = t / QK4_0;
             const int rem = t % QK4_0;
