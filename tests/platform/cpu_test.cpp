@@ -4,13 +4,13 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <future>
 #include <string>
 #include <thread>
 #include <vector>
 
 #if defined(_WIN32)
 #include "basalt/platform/win.hpp"
-#include <future>
 #endif
 
 namespace {
@@ -103,6 +103,36 @@ int main() {
 #endif
 
 #if defined(__linux__)
+    {
+        const auto host_groups = cpu_l3_groups();
+        const auto target = std::find_if(all.worker_cores.begin(), all.worker_cores.end(), [&](int cpu) {
+            return std::any_of(host_groups.begin(), host_groups.end(), [cpu](const auto& group) {
+                return std::binary_search(group.begin(), group.end(), cpu);
+            });
+        });
+        if (target != all.worker_cores.end()) {
+            std::promise<void> start;
+            auto ready = start.get_future();
+            std::vector<std::vector<int>> scoped, unscoped;
+            std::thread worker([&] {
+                ready.wait();
+                scoped = cpu_l3_groups(true);
+                unscoped = cpu_l3_groups();
+            });
+            const bool pinned = pin_thread_to_cpus(worker, {*target});
+            start.set_value();
+            worker.join();
+            if (pinned) {
+                check(scoped == std::vector<std::vector<int>>{{*target}}, "L3 worker groups respect inherited CPU affinity");
+                check(unscoped == host_groups, "unrestricted L3 reporting still sees the host topology");
+            } else {
+                std::puts("cpu the OS refused worker pinning: the L3 affinity cases are skipped");
+            }
+        } else {
+            std::puts("cpu no available CPU belongs to an L3 group: the L3 affinity cases are skipped");
+        }
+    }
+
     if (all.is_hybrid) {
         check(all.p_cores > 0 && all.e_cores > 0, "a hybrid processor has cores of both classes");
         check(all.p_cores + all.e_cores == (int) all.worker_cores.size(), "and the two classes add up to its cores");
