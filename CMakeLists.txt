@@ -2464,6 +2464,7 @@ add_executable(grammar_tests
   tests/program/grammar_llama_parser_test.cpp
   tests/program/grammar_llama_state_test.cpp
   tests/program/grammar_llama_accept_test.cpp
+  tests/program/grammar_llama_accept_schema_test.cpp
   tests/program/grammar_llama_schema_test.cpp)
 target_include_directories(grammar_tests PRIVATE src/program/grammar)
 target_link_libraries(grammar_tests PRIVATE grammar warnings)
