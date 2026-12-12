@@ -25,4 +25,18 @@ inline std::string cuda_cc_name() { return "sm_" + std::to_string(kCudaCC); }
 /// "12.0" / "12.1", for messages.
 inline std::string cuda_cc_dotted() { return std::to_string(kCudaCCMajor) + "." + std::to_string(kCudaCCMinor); }
 
+/// For a card of the project's other Blackwell (12.1 under a 12.0 build, 12.0 under a 12.1 build): what the card is, what the
+/// build is for and which release package runs the card, as the rest of "<card> is ...". Empty for any other card.
+/// build_cc is kCudaCC; the tests pass both.
+inline std::string cuda_cc_package_hint(int major, int minor, int build_cc) {
+    const int cc = major * 10 + minor;
+    if (build_cc == 120 && cc == 121)
+        return "sm_121, an integrated Blackwell: this build is for sm_120 (discrete cards); use the arm64 package "
+               "(basalt-vX.Y.Z-linux-arm64 or -windows-arm64)";
+    if (build_cc == 121 && cc == 120)
+        return "sm_120, a discrete Blackwell: this build is for sm_121 (integrated Blackwell); use the x64 package "
+               "(basalt-vX.Y.Z-linux-x64 or -windows-x64)";
+    return {};
+}
+
 }  // namespace basalt::core

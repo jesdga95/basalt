@@ -1,0 +1,337 @@
+"""A request's prompt: rendering, thinking switches, encoding, images and video, fitting, and its progress lines."""
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+from serve.engine.errors import EngineStarting
+from serve.frontend import effort_kwargs, images_of, mark_think_literals, media_of, unmark_think_literals
+from serve.prompt import CTX_SLACK, PromptText, overflow_error, room_error
+from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND
+from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT_EVERY, _refuse_images, slot_tag
+
+
+class ServicePrompt:
+    """Service's prompt work: render and encode a request, place its media, fit it, note it and report progress."""
+
+    def template_args(self, kwargs) -> dict:
+        """The request's template kwargs as the model's template takes them."""
+        kwargs = self.minimal_off(kwargs)
+        if kwargs.get("reasoning_effort") not in (None, ""):
+            kwargs = dict(kwargs, reasoning_effort=self.dialect.effort_level(kwargs["reasoning_effort"]))
+        return self.dialect.template_kwargs(kwargs)
+
+    def render_prompt(self, messages, tools, kwargs) -> str:
+        """Render the template. With `effort_end`, a non-default effort is rendered as the default up to the answer
+        (same prefix, cache kept) and follows as a short system turn right before it."""
+        kwargs = self.template_args(kwargs)
+        effort = kwargs.get("reasoning_effort")
+        off = kwargs.get("enable_thinking") is False
+        if not self.effort_end or not self.dialect.effort_turn or (not off and effort in (None, "", "xhigh", "high")):
+            return self.template.render(messages, tools=tools, **kwargs)
+        base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
+        history = self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
+        full = self.template.render(messages, tools=tools, add_generation_prompt=True, **kwargs)
+        mine = self.template.render(messages, tools=tools, add_generation_prompt=False, **kwargs)
+        if not full.startswith(mine):                  # a template that cannot be split: render as asked
+            return full
+        tail = "" if off else self.dialect.effort_turn.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
+        return history + tail + full[len(mine):]
+
+    def render_text(self, messages, tools, kwargs) -> tuple[str, list, list]:
+        """(prompt, plain, cuts): the rendered prompt, the character spans in it where special-token text stays plain
+        text, and the offsets where tokenizing starts afresh. A template of segments (a model's own encoder) says both:
+        its data segments are text, and each segment is tokenized on its own as the model's tokenizer does. Otherwise
+        think tags and control-token text inside messages are text, only the template's own are special, and the
+        prompt is tokenized whole."""
+        segmented = getattr(self.template, "render_spans", None)
+        if segmented is not None:
+            return segmented(messages, tools=tools, **self.template_args(kwargs))
+        marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
+        prompt = self.render_prompt(marked, marked_tools, kwargs)
+        if not changed:
+            return prompt, [], []
+        return *unmark_think_literals(prompt, self.literals), []
+
+    def thinking_on(self, kwargs: dict) -> bool:
+        """Whether the reply may open a thinking block. A request's thinking off bans it, except on a template with
+        its own `none` level (Inkling 2): there the level turns thinking down and the model still opens a short block,
+        so banning the block as well changes the reply (a call turn opens as text and ends, #980)."""
+        if kwargs.get("enable_thinking", True) is not False:
+            return True
+        return self.dialect.none_effort
+
+    def minimal_off(self, kwargs: dict) -> dict:
+        """`minimal` as thinking off, for a template without that level."""
+        if kwargs.get("reasoning_effort") != "minimal" or self.dialect.minimal_effort:
+            return kwargs
+        return {**{k: v for k, v in kwargs.items() if k != "reasoning_effort"}, "enable_thinking": False}
+
+    def thinking_kwargs(self, kwargs: dict) -> dict:
+        """The request's template kwargs, with the server's default effort when it names no effort and no thinking
+        switch (a request's budget already named a level); `minimal` is thinking off for a template without that level."""
+        kwargs = self.minimal_off(kwargs)
+        if self.reasoning_effort is None or "reasoning_effort" in kwargs or "enable_thinking" in kwargs:
+            return kwargs
+        return {**kwargs, **effort_kwargs(self.reasoning_effort)}
+
+    def encode_prompt(self, messages, tools, kwargs, videos=None) -> list[int]:
+        """The rendered, tokenized prompt (see render_text). `videos`: the text standing for each video in prompt order,
+        put in place of the template's marker before the prompt is tokenized, so its timestamps are tokenized with the
+        text around them as the reference processor's are."""
+        kwargs = self.thinking_kwargs(kwargs)
+        prompt, plain, cuts = self.render_text(messages, tools, kwargs)
+        if videos is not None:
+            prompt, plain, cuts = self._splice_videos(prompt, plain, cuts, videos)
+        if not plain and not cuts:
+            return self.tok.encode(prompt, parse_special=True)
+        return self.tok.encode(prompt, parse_special=True, plain=plain, cuts=cuts)
+
+    def _splice_videos(self, prompt: str, plain: list, cuts: list, videos: list[str]) -> tuple[str, list, list]:
+        """Each of the template's video markers replaced by its video's text, in order; the plain spans and cuts after
+        each move with it. A marker inside message text is plain text, not a video's (render_text marked it)."""
+        marker = self.dialect.video_marker
+        found, at = [], 0
+        while (j := prompt.find(marker, at)) >= 0:
+            if not any(a < j + len(marker) and j < b for a, b in plain):
+                found.append(j)
+            at = j + 1
+        if len(found) != len(videos):
+            _refuse_images("the prompt and its videos do not match")
+        out, at = [], 0
+        for j, text in zip(found, videos):
+            out += [prompt[at:j], text]
+            at = j + len(marker)
+        out.append(prompt[at:])
+        growth = [(j, len(text) - len(marker)) for j, text in zip(found, videos)]
+
+        def moved(a):
+            return a + sum(d for j, d in growth if j < a)
+        return "".join(out), [(moved(a), b + moved(a) - a) for a, b in plain], [moved(c) for c in cuts]
+
+    def video_on(self) -> bool:
+        """Video input works: image input is on, the model reads video and its encoder found FFmpeg."""
+        if self.vision is None or not self.dialect.video_pad:
+            return False
+        state = getattr(self.vision, "video_state", lambda: None)()
+        return bool(state) and state.startswith("on")
+
+    def _check_videos(self, items) -> None:
+        """Refuse, before anything is read, a request whose videos cannot reach the prompt; the sampling a part asks
+        for must be in range."""
+        if self.vision is None:
+            _refuse_images("this server was started without image input (--vision), so it cannot read videos")
+        if not self.dialect.video_pad:
+            _refuse_images("this model reads no video")
+        for item in items:
+            if item["role"] == "system":
+                _refuse_images("a system prompt cannot hold a video")
+            if item["role"] == "tool":
+                _refuse_images("a tool result cannot hold a video")
+            if not item.get("source"):
+                _refuse_images(VIDEO_KIND.usage)
+            fps, frames = item.get("fps"), item.get("max_frames")
+            if fps is not None and (isinstance(fps, bool) or not isinstance(fps, (int, float)) or not 0 < fps <= 60):
+                _refuse_images(f"a video's fps must be a number above 0 and at most 60, not {fps!r}")
+            if frames is not None and (isinstance(frames, bool) or not isinstance(frames, int) or not 4 <= frames <= 768):
+                _refuse_images(f"a video's max_frames must be a whole number from 4 to 768, not {frames!r}")
+
+    def _video_state_check(self) -> None:
+        """Refuse the video when the encoder process reads none (no FFmpeg found); the reason is its own."""
+        state = getattr(self.vision, "video_state", lambda: None)() or "off its encoder has not said whether it reads video"
+        if not state.startswith("on"):
+            _refuse_images("this server cannot read video: " + state[4:].strip())
+
+    def prepare(self, messages, tools, kwargs, max_new=None, force=None, image_access=None):
+        """Return (ids, thinking, max_new); an unset or non-positive max_new means the rest of the context.
+        `force` (frontend.forced_call): the opening of the call the reply must make.  Without thinking it ends the
+        prompt; with thinking, run() writes it once the thinking is over.  `image_access`: what this request's
+        connection may name as an image; without one, the remote policy."""
+        self.embeddings.path = None
+        kwargs = self.thinking_kwargs(kwargs)
+        try:
+            return self._prepare(messages, tools, kwargs, max_new, force, image_access or self.image_sources)
+        except BaseException:
+            if self.embeddings.path:
+                Path(self.embeddings.path).unlink(missing_ok=True)
+                self.embeddings.path = None
+            raise
+
+    def _prepare_text(self, messages, tools, kwargs, max_new, force):
+        """The text path: the engine tokenizes, so the server sends the rendered prompt as it is and settles the
+        answer cap with the engine (clip: cut to the room the context leaves)."""
+        text, plain, cuts = self.render_text(messages, tools, kwargs)
+        tail = self.dialect.nothink_lead + force if force and kwargs.get("enable_thinking", True) is False else ""
+        ctx = self.engine.max_context
+        if ctx <= 0:
+            if getattr(self.engine, "starting", False):
+                raise EngineStarting("the engine is starting (a minute or two); try again shortly")
+            ctx = getattr(self.engine, "known_ctx", 0)
+            if ctx <= 0:
+                raise EngineStarting("the engine is starting (a minute or two); try again shortly")
+        unset = max_new is None or max_new <= 0
+        if unset:
+            max_new = ctx - CTX_SLACK
+        prompt = PromptText(self.tok, text + tail, plain, tail, clip=unset or self.fit_max_tokens, cuts=cuts)
+        prompt.max_new = max_new
+        return prompt, self.thinking_on(kwargs), max_new
+
+    def _check_images(self, messages, images) -> None:
+        """Refuse, before rendering, a request whose images cannot reach the prompt."""
+        if self.vision is None:
+            _refuse_images("this server was started without image input (--vision), so it cannot read images")
+        if images_of(m for m in messages if m.get("role") == "system"):
+            _refuse_images("a system prompt cannot hold an image")
+        if not all(images):
+            _refuse_images(IMAGE_USAGE)
+
+    def _prepare(self, messages, tools, kwargs, max_new, force, image_access):
+        media = media_of(messages)
+        images = [item["source"] for item in media if item["type"] == "image"]
+        videos = [item for item in media if item["type"] == "video"]
+        if images:
+            self._check_images(messages, images)
+        if videos:
+            self._check_videos(videos)
+        if not media and getattr(self.engine, "takes_text", False):
+            return self._prepare_text(messages, tools, kwargs, max_new, force)
+        results, spliced = [], None
+        if media:
+            results = self._encode_media(media, images, videos, image_access)
+            # each video's marker becomes its groups' text before the prompt is tokenized
+            spliced = [self.dialect.video_text(r.times, r.rows) for r in results if not isinstance(r, int)] if videos else None
+        ids = self.encode_prompt(messages, tools, kwargs, spliced)
+        if force and kwargs.get("enable_thinking", True) is False:
+            ids = ids + self.tok.encode(self.dialect.nothink_lead + force, parse_special=True)
+        if images:
+            ids = self._expand_images(ids, [r for r in results if isinstance(r, int)])
+        return self._fit(ids, kwargs, max_new)
+
+    def _expand_images(self, ids: list[int], counts: list[int]) -> list[int]:
+        """Each image's pad expanded to one per image token; a pad not after <|vision_start|> is message text."""
+        pad = self.tok.encode(self.dialect.image_pad, parse_special=True)[0]
+        start = self.tok.encode(self.dialect.image_start, parse_special=True)[0] if self.dialect.image_start else None
+        literal = self.tok.encode(self.dialect.image_pad, parse_special=False)
+        out, k = [], 0
+        for j, t in enumerate(ids):
+            if t == pad and (start is None or (j > 0 and ids[j - 1] == start)):
+                if k == len(counts):                    # more markers than images
+                    _refuse_images("the prompt and its images do not match")
+                out += [pad] * counts[k]
+                k += 1
+            elif t == pad:
+                out += literal
+            else:
+                out.append(t)
+        if k != len(counts):
+            _refuse_images("the prompt and its images do not match")
+        return out
+
+    def _fit(self, ids, kwargs, max_new):
+        """(ids, thinking, max_new) with the answer cap settled against the context."""
+        ctx = self.engine.max_context
+        if ctx <= 0:
+            if getattr(self.engine, "starting", False):   # starting, not an oversized prompt
+                raise EngineStarting("the engine is starting (a minute or two); try again shortly")
+            # a failed restart leaves max_context 0: use the last known context so run() can restart the engine
+            ctx = getattr(self.engine, "known_ctx", 0)
+            if ctx <= 0:
+                raise EngineStarting("the engine is starting (a minute or two); try again shortly")
+        room = ctx - CTX_SLACK - len(ids)
+        if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
+            if room < 1:
+                raise room_error(len(ids), ctx)
+            max_new = room
+        elif max_new > room:
+            if not self.fit_max_tokens:
+                raise overflow_error(len(ids), max_new, ctx)
+            max_new = max(1, room)          # fit_max_tokens: shorten rather than 400
+        return ids, self.thinking_on(kwargs), max_new
+
+    def _note(self, n, evs, st=None, rate=None):
+        with self.status_lock:
+            s = self.status if st is None else st
+            s["generated"] = n
+            run_windows = getattr(self.engine, "window_stats", None)
+            if run_windows is not None:                  # the run in progress: its windows are known at its end
+                s["run_windows"], s["run_tokens"] = run_windows()
+            if s.get("first_token") is None:
+                s["first_token"] = time.time()
+                # the read time as the engine's last progress line has it; its DONE line gives the exact one later
+                progress = getattr(self.engine, "prompt_progress", None)
+                pp = (progress() or {}) if callable(progress) else {}
+                ms = pp.get("ms")
+                s["prompt_ms"] = round(ms, 1) if isinstance(ms, (int, float)) else s.get("prompt_ms")
+                # the reused prefix as the engine's RESUME line said it, until its DONE line gives it
+                if s.get("reused") is None and isinstance(pp.get("cache"), int):
+                    s["reused"] = min(pp["cache"], int(s.get("prompt_tokens") or pp["cache"]))
+            (self.rate if rate is None else rate).append((time.time(), n))   # live rate window
+            for ev in evs:
+                if ev.kind == "reasoning":
+                    s["phase"] = "thinking"
+                elif ev.kind == "content":
+                    s["phase"] = "answering"
+                elif ev.kind == "tool_start":
+                    s["phase"], s["tool"] = f"writing a tool call: {ev.call.name}", ev.call.name
+                elif ev.kind == "tool_call":
+                    s["phase"] = "tool call complete"
+                s["tail"] = ((s.get("tail") or "") + (ev.text or ""))[-600:]
+
+    def _slot_of(self, st) -> int | None:
+        """The slot a running request holds, as the slot table shows it (the lowest free one, kept to its end).
+        Call with status_lock held."""
+        total = max(1, int(getattr(self.engine, "batch", 0) or 0))
+        if st.get("slot") is None or st["slot"] >= total:
+            taken = {o["slot"] for o, _ in self.live_reqs.values()
+                     if o is not st and o.get("slot") is not None and o["slot"] < total}
+            st["slot"] = next((i for i in range(total) if i not in taken), None)
+        return st["slot"]
+
+    def live_line(self, now: float) -> str | None:
+        """One line for every request that is generating; None when none is."""
+        with self.status_lock:
+            reqs = [st for st, _ in self.live_reqs.values()] or ([self.status] if self.status.get("busy") else [])
+            rows = []
+            for st in sorted(reqs, key=lambda x: x.get("started") or 0):
+                if not st.get("busy") or st.get("first_token") is None:
+                    continue
+                slot = self._slot_of(st)
+                rows.append((-1 if slot is None else slot, dict(st)))
+        if not rows:
+            return None
+        parts, total = [], 0.0
+        for slot, st in sorted(rows, key=lambda r: r[0]):
+            seen = now - st["first_token"]
+            rate = st["generated"] / seen if seen >= LIVE_MIN_S else None   # too soon after the first token for a rate
+            total += rate or 0.0
+            parts.append(f"{slot_tag(None if slot < 0 else slot)} tg={st['generated']}/{st.get('max_tokens')}"
+                         + (f" {rate:.1f}t/s" if rate is not None else ""))
+        return "[server] live | " + " | ".join(parts) + f" | total {total:.0f}t/s"
+
+    def _progress(self, last_print, every=1.0, st=None):
+        """Print progress while a request runs: its prompt read, then the shared live line. The common case, nothing
+        due, takes no lock and copies nothing: the two fields that decide it are plain scalar reads."""
+        now = time.time()
+        s = self.status if st is None else st
+        if now - last_print < (READ_PRINT_EVERY if s.get("first_token") is None else every):
+            return last_print
+        if s.get("first_token") is None:
+            with self.status_lock:
+                cur = st if st is not None else self.status
+                slot = self._slot_of(cur)
+                prompt_tokens, started = cur.get("prompt_tokens", 0), cur.get("started", now)
+            pr = getattr(self.engine, "progress", None)   # (position, prompt tokens); a reused prefix counts as read
+            done = f"{pr[0]}/{pr[1]}" if pr and pr[1] else f"{prompt_tokens}"   # as read
+            # the engine's average over the tokens it read for this request (a reused prefix is not in it)
+            pp = getattr(self.engine, "prefill_tok_s_mean", None) if pr and pr[1] else None
+            speed = f" {pp:.0f}t/s" if pp and pp > 0 else ""
+            print(f"[server] {slot_tag(slot)} read  pp={done}{speed} {now - started:.0f}s", flush=True)
+        else:
+            with self.live_lock:
+                due = now - self.live_at >= LIVE_EVERY_S
+                if due:
+                    self.live_at = now
+            line = self.live_line(now) if due else None
+            if line:
+                print(line, flush=True)
+        return now

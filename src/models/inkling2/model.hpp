@@ -110,7 +110,7 @@ public:
     /// [vision] The image encoder: staged with --vision, else it refuses pictures. One per model; ENC runs between requests
     /// and windows, so nothing reads the experts while it holds their memory (lend_room).
     ImageEncoder& encoder() const { return vis_; }
-    /// What the sessions share (session.cpp's Shared): made by the first, gone with the last.
+    /// What the sessions share (session_internal.hpp's Shared): made by the first, gone with the last.
     std::weak_ptr<void>& shared() { return shared_; }
     const DsparkWeights* dspark() const { return dspark_.get(); }   // DSPARK HOOK: null without a drafter or with --spec 1
     /// Whether expert e of layer l is on the card (every one, unless the context asked for made some spill to RAM), a

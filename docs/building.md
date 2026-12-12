@@ -1,6 +1,45 @@
 # Building and testing
 
-The build commands are in the [README](../README.md). Windows: [platforms](platforms.md).
+`cmake --workflow --preset release` configures `build/` and builds every model into `bin/` and the server's Python
+environment into `.venv` (the [README](../README.md)'s quick start). The rest of this page is for builds of your own:
+some models, the tests, another generator. Windows: [platforms](platforms.md).
+
+## What a build needs
+
+The configure checks these before anything compiles, and stops with one line naming what is missing, what it found and
+where to get it:
+
+- nvcc of the CUDA version the release archives are built with (`CUDA_VERSION` in `.github/workflows/release.yml`, as
+  major.minor) or newer. It is the one in `-DCMAKE_CUDA_COMPILER`, `CUDACXX`, `PATH`, `CUDA_PATH` or `/usr/local/cuda/bin`,
+  in that order; with a Visual Studio generator, the toolkit of the toolset's `cuda=` or of `CUDA_PATH`, which needs its
+  Visual Studio integration.
+- A generator Basalt builds with: Ninja (with `ninja` on `PATH`; on Windows, inside the Visual Studio environment), Unix
+  Makefiles, or Visual Studio 2022 or newer.
+- GCC 13 or newer on Linux, MSVC 19.44 or newer on Windows. Clang is accepted as it is, untested.
+
+`CMakePresets.json` needs CMake 3.30 or newer (it picks the host's preset file under `cmake/presets/`); a configure by hand
+needs 3.24.
+
+## The server's Python environment
+
+The `python_env` target, part of every build, runs `uv sync --locked --inexact` in the source tree: `.venv` there gets the
+packages `pyproject.toml` names at the versions `uv.lock` pins, and uv installs a Python 3.12+ when the machine has none.
+`basalt serve` runs the server with that interpreter. Packages added to `.venv` by hand are left in place. The build runs it
+again after `pyproject.toml` or `uv.lock` changes, or when `.venv` is deleted.
+
+uv is the one on `PATH`, or `-DBASALT_UV=/path/to/uv`. Without one, the configure downloads the uv release
+`cmake/python_env.cmake` pins into the build folder and checks it against its SHA256. `-DBASALT_PYTHON_ENV=OFF` leaves the
+environment to you (`uv sync` by hand, as for a release archive). `uv sync --group test` adds what the tests need.
+
+## The CUDA libraries
+
+The CUDA runtime is linked into every program. cuBLAS and cuBLASLt are loaded on first use, through one table of the
+functions Basalt calls (`cmake/cublas.cmake`, `src/platform/cublas_library.cpp`): Linux asks the system loader for
+`libcublas.so.13` (`LD_LIBRARY_PATH`, then the toolkit's library folder, which a source build writes into each program
+as its RUNPATH, then the loader's cache), Windows looks beside `basalt.exe` and in each `PATH` directory for
+`cublas64_13.dll`. `-DBASALT_CUDA_RUNPATH=OFF` leaves the RUNPATH out, as the release archives do. A program therefore starts without them; `basalt doctor` reports whether they load, and a run that
+needs them without them stops with one line saying how to install them. A call to a cuBLAS function the table does not
+hold fails to link: add it to the list in `src/platform/cublas_library.cpp`.
 
 ## What is in the repository
 
@@ -17,7 +56,21 @@ The build fetches nothing. The ggml and llama.cpp parts Basalt uses (quantizatio
 
 ## The generator
 
-Build with Ninja (`-G Ninja`; `ninja-build` on Debian and Ubuntu). `cmake --build build` then runs one compile a CPU thread
+The release preset uses Ninja on Linux and Visual Studio on Windows. Its two steps also run alone, and take options:
+
+```sh
+cmake --preset release -DBASALT_MODELS=qwen4exp -DBUILD_TESTING=ON
+cmake --build --preset release
+```
+
+By hand (on Windows from a Developer prompt, [platforms](platforms.md#building-on-windows)):
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+```
+
+By hand, build with Ninja (`-G Ninja`; `ninja-build` on Debian and Ubuntu). `cmake --build build` then runs one compile a CPU thread
 (Ninja's default; `-j <n>` sets another number), and a compile starts as soon as a thread is free: the libraries compile side by
 side.
 
@@ -30,7 +83,7 @@ The generator is fixed when a build folder is first configured: to change it, co
 
 ## Building only some models
 
-`-DBASALT_MODELS=<ids>` is a semicolon list of architecture ids, or `all`, which builds every model, including any added later. The option is required: a configure that leaves it out stops and says so. A model left out is not compiled at
+`-DBASALT_MODELS=<ids>` is a semicolon list of architecture ids, or `all`, the default, which builds every model, including any added later. A model left out is not compiled at
 all: its C++ and CUDA sources, its kernels and its tests are skipped, which is most of the build time for DeepSeek.
 
 | Model | Id |
@@ -57,7 +110,7 @@ cmake -S . -B build "-DBASALT_MODELS=qwen4exp;deepseek41"     # a list; quote th
 
 For single-configuration generators, Basalt defaults to `Release` when no build type is set. Pass `-DCMAKE_BUILD_TYPE=Debug` to build with debug settings.
 
-An unknown id, an empty value or no value stops the configure and names the valid ids. A pack of a model the build left out fails at load with
+An unknown id or an empty value stops the configure and names the valid ids. A pack of a model the build left out fails at load with
 `architecture is 'deepseek41', a Basalt model this build left out (built with BASALT_MODELS=qwen4exp); rebuild with cmake
 -DBASALT_MODELS="qwen4exp;deepseek41;qwen35" to load it`. The value is kept in the build folder's cache: to change it, pass the option again (`-DBASALT_MODELS=all` goes back to every
 model).
@@ -67,7 +120,7 @@ model).
 Configure with `-DBUILD_TESTING=ON`, build, and run `ctest --test-dir build`.
 
 - Kernel parity tests need the GPU. `expert_parity` and `pool_test` use a synthetic fixture; `--file experts.bin` checks real blobs.
-- Server tests: `python -m unittest discover -s serve/tests -t .` after `pip install -r requirements-test.txt`.
+- Server tests: `uv sync --group test`, then `.venv/bin/python -m pytest serve/tests -q`.
 - Tokenizer parity: register `tokenizer_parity` with `-DBASALT_TOKENIZER_DIR=<a pack's tokenizer/ directory>`.
 
 A tail over-read is a read past the last byte a tensor owns, and the driver hands out device memory in slabs, so a plain

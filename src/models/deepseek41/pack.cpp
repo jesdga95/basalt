@@ -1,6 +1,7 @@
 // src/models/deepseek41/pack.cpp - reads the DeepSeek-V4.1 pack's meta section.
 #include "models/deepseek41/pack.hpp"
 
+#include "basalt/model/pack_json.hpp"
 #include "models/deepseek41/engram_rows.hpp"
 
 #include <climits>
@@ -13,24 +14,11 @@ namespace basalt::models::deepseek41 {
 namespace {
 
 using core::Json;
+using namespace basalt::model::pack_json;
 
 double num_or(const Json* j, double d) { return j && j->is_number() ? j->num() : d; }
 
 const Json* member(const Json& o, const char* k) { return o.get(k); }
-
-std::vector<double> numbers(const Json* j) {
-    std::vector<double> v;
-    if (j && j->is_array())
-        for (const Json& x : j->items) v.push_back(x.num());
-    return v;
-}
-
-std::vector<uint64_t> unsigneds(const Json* j) {
-    std::vector<uint64_t> v;
-    if (j && j->is_array())
-        for (const Json& x : j->items) v.push_back(x.u64());
-    return v;
-}
 
 // The meta parser keeps only the head of long arrays; the Engram token map (one entry per vocabulary id) is read
 // from the raw text.
