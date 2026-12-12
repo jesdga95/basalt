@@ -300,7 +300,7 @@ public:
         std::vector<std::pair<double, int>> idle;
         const double now = busy_now();
         auto holds = [&](int idx, double since) {
-            return idx != exclude_session && (any || now - since >= kParkAfterBusy) &&
+            return idx != exclude_session && (any || now - since >= park_after_busy()) &&
                    sessions_[(size_t) idx]->kv_above_base();
         };
         const bool solo = solo_out != nullptr ? solo_out->live_ok && !solo_out->live.empty()
@@ -1203,14 +1203,14 @@ public:
     /// True when one left: the experts then take the room the back leaves. `failed`: a window beside a write failed
     /// (pool_park), and no other conversation leaves.
     bool pool_yield(int b, int64_t positions, bool solo, bool& failed) {
-        // An idle conversation keeps its KV until the work beside it has run kParkAfterBusy seconds (state.hpp): until then
+        // An idle conversation keeps its KV until the work beside it has run park_after_busy() seconds (state.hpp): until then
         // the cells a back needs come from the expert cache, a few slots against moving the conversation out and back at its
         // next turn (both stall the running slot, and each move halves the expert cache for a moment). Past that time it goes
         // before the expert cache, as the design says; one no tier keeps stays (pool_park's yield).
         const double now = busy_now();
         std::vector<std::pair<double, int>> idle;
         for (const auto& it : pool_idle(b, solo))
-            if (now - it.first >= kParkAfterBusy) idle.push_back(it);
+            if (now - it.first >= park_after_busy()) idle.push_back(it);
         if (idle.empty()) return false;
         basalt::model::ModelSession& s = *sessions_[(size_t) b];
         int parked = 0;
@@ -1238,10 +1238,10 @@ public:
         int parked = 0;
         bool ok = true;
         for (const auto& it : pool_idle(b, b != 0)) {
-            // the same grace as pool_yield: a conversation idle for less than kParkAfterBusy keeps its KV, and the read borrows the
+            // the same grace as pool_yield: a conversation idle for less than park_after_busy() keeps its KV, and the read borrows the
             // experts' slots for its buffers as it does with no idle conversation beside it (a request's first read is a few tokens:
             // evicting for it cost the other session a restore at every turn)
-            if (park_refused(it.second) || busy_now() - it.first < kParkAfterBusy) continue;
+            if (park_refused(it.second) || busy_now() - it.first < park_after_busy()) continue;
             bool beside_failed = false;
             const bool left = pool_park(it.second, true, &beside_failed);
             ok = !beside_failed;

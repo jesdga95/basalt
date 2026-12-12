@@ -527,14 +527,14 @@ public:
     /// The decode expert cache hit rate line of a request's summary.
     static void log_expert_counts(int64_t hits, int64_t lookups, int64_t offloaded);
     // ---- idle conversations out of VRAM.  An idle conversation (a cached batch slot's, or the solo session's while
-    // no request works there) keeps its KV in VRAM until the work beside it has run kParkAfterBusy seconds: the
+    // no request works there) keeps its KV in VRAM until the work beside it has run park_after_busy() seconds: the
     // expert-cache slots its cells hold have then cost that work about what moving it out and back costs, both
     // in proportion to its tokens.  From then on, the VRAM a session is short of comes from it before the expert
     // cache's slots, and an idle engine moves it out to regrow the cache.  It goes to the RAM tier outside its
     // budget when RAM admits it, else it stays only on the disk tier when that holds it, else in VRAM; its next
     // turn reads it back like any parked conversation.  Before a prompt is refused for want of VRAM, any idle
     // conversation goes.
-    static constexpr double kParkAfterBusy = 15.0;
+    double park_after_busy() const { return o.park_after_busy; }   // --park-after-busy
     /// the solo session's conversation while a request works in another slot (that request's, moved out of `live`)
     struct SoloBook {
         std::vector<int32_t> live;
