@@ -3,6 +3,7 @@
 #include "tokens.hpp"
 
 #include "basalt/core/diag.hpp"
+#include "basalt/core/kv_floor.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/flags.hpp"
@@ -46,6 +47,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--diag-tier-ram") o.diag_tier_ram = std::atoi(next("--diag-tier-ram"));
         else if (a == "--diag-tier-vram") o.diag_tier_vram = std::atoi(next("--diag-tier-vram"));
         else if (a == "--diag-tier-frozen") o.diag_tier_frozen = true;
+        else if (a == "--diag-sleep-refuse") o.diag_sleep_refuse = true;
         else if (a == "--diag-serial-prompt") o.diag_serial_prompt = true;
         else if (a == "--diag-logits") o.diag_logits = next("--diag-logits");
         else if (a == "--diag-batch-check") o.diag_batch_check = true;
@@ -136,8 +138,10 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         }
         else if (a == "--kv-pool") {
             const std::string v = next("--kv-pool");
-            if (v != "on" && v != "off") { basalt::log::error("basalt", "--kv-pool: on or off"); return 2; }
-            o.kv_pool = v == "on";
+            bool was_off = false;
+            std::string why;
+            if (!basalt::core::parse_kv_floor(v, o.kv_floor, was_off, why)) { basalt::log::error("basalt", "--kv-pool: %s", why.c_str()); return 2; }
+            if (was_off) basalt::log::info("basalt", "--kv-pool off now means --kv-pool full: the KV for every slot's whole context is allocated at start and held");
         }
         else if (a == "--gap-warnings" || a.rfind("--gap-warnings=", 0) == 0) {
             basalt::core::Diag& d = basalt::core::diagnostics();
@@ -285,11 +289,6 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
     }
     if (o.stall_seconds < 0) {
         basalt::log::error("basalt", "--stall-seconds %d: a count of seconds, 0 = never", o.stall_seconds);
-        return 2;
-    }
-    if (!o.kv_pool && o.batch <= 1) {
-        basalt::log::error("basalt", "--kv-pool off takes --max-running 2 or more; with one slot leave it out (the default pool "
-                                     "backs the slot's KV as its conversation grows)");
         return 2;
     }
     if (!o.lossy.empty()) {

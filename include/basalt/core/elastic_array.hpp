@@ -2,6 +2,8 @@
 // physical memory as it is used. The address never moves, so kernel arguments and captured graphs stay valid.
 #pragma once
 
+#include "basalt/core/kv_reservoir.hpp"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -21,12 +23,15 @@ public:
     /// Backs at least the first `bytes` bytes (rounded up to the allocation granularity; the new bytes are zeroed, on
     /// `stream`, which this waits for: null is the legacy stream, whose work queues behind whatever else runs on the card).
     /// False with `err` when the device has no memory for them with `keep_free` left; what was backed stays.
-    bool ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream = nullptr);
+    /// With an active `reservoir` (a held KV floor) the new bytes are backed by its pages, one granule each: the floor's free
+    /// pages first (no device memory is asked for), new ones above it (those need `keep_free` left free).
+    bool ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream = nullptr, KvReservoir* reservoir = nullptr);
     /// The device bytes ensure(bytes) would back beyond what is backed now (its rounding included); 0 when it backs nothing.
     uint64_t growth(uint64_t bytes) const;
     /// Gives back the whole allocations that lie past `bytes` (the device is synchronised first); the address range stays.
     /// Nothing is released when the device cannot be confirmed idle or the array's backing is uncertain.
-    void trim(uint64_t bytes);
+    /// With an active `reservoir` the pages go back to it (the floor first, the driver above it).
+    void trim(uint64_t bytes, KvReservoir* reservoir = nullptr);
     /// False once a new extent's map, clear or release could not be confirmed: the array is not grown or trimmed again.
     bool usable() const { return !unusable_; }
     /// The last ensure failed only because the device lacked the memory (nothing was mapped).
@@ -36,6 +41,7 @@ public:
     uint64_t capacity() const { return reserved_; }
 
 private:
+    bool ensure_paged(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir& reservoir);
     struct Extent {
         uint64_t off, bytes;
         unsigned long long handle;
@@ -47,6 +53,7 @@ private:
     bool out_of_memory_ = false;
     bool plain_ = false;   // one cudaMalloc, no virtual memory
     std::vector<Extent> extents_;
+    KvReservoir* reservoir_ = nullptr;   // set while extents_ hold its pages (one granule each)
 };
 
 }  // namespace basalt::core

@@ -286,6 +286,7 @@ int main(int argc, char** argv) {
                 }
             }
             if (bads) std::printf("  %ld stored scale(s) are not finite\n", bads);
+            bad += (size_t) bads;   // identical non-finite scales pass the bitwise comparisons above
         }
         auto af = down(st[0].pooled, (size_t) (max_cells / 4 + 2) * ID), bf = down(st[1].pooled, (size_t) (max_cells / 4 + 2) * ID);
         cmp("pooled", ndiff(af.data(), bf.data(), af.size()));

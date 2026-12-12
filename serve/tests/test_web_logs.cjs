@@ -57,10 +57,10 @@ const ctx = {
   AbortController: class { constructor() { this.signal = { aborted: false }; } abort() { this.signal.aborted = true; } },
   TextDecoder, createLogParser,
 };
-// app.js, lock.js and topbar.js (which it needs: the stream, the best-read rule, the bar) run as one script. app.js is a view
-// (its code sits between the registration line and the final return); the test runs that code at the top level to reach its functions.
-const unwrap = src => src.replace(/^\(globalThis\.BTViews[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n");
-const page = () => ["topbar.js", "lock.js", "app.js"].map(f => { const src = fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8"); return f === "app.js" ? unwrap(src) : src; }).join("\n");
+// topbar.js, lock.js and the console's three files (which it needs: the stream, the best-read rule, the bar) run as one script. The console's
+// files are wrapped (their code sits between the wrapper line and the final return); the test runs that code at the top level to reach its functions.
+const unwrap = src => src.replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");
+const page = () => ["topbar.js", "lock.js", "console-kit.js", "console-panes.js", "app.js"].map(f => { const src = fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8"); return /^(?:console-|app)/.test(f) ? unwrap(src) : src; }).join("\n");
 // app.js resolves UI strings through BTI18N; give the vm the English dictionary.
 {
   const enCtx = { window: {} };
@@ -124,6 +124,36 @@ assert.equal(restrictedCtx.restrictedTab, "logs");
   for (const [name, out] of [["totals", hostile.hostileTotals], ["session", hostile.hostileSession], ["queue", hostile.hostileQueue], ["tabs", hostile.hostileTabs]]) {
     assert.ok(out && !out.includes("<img"), `${name}: dictionary markup reached html unescaped: ${out}`);
     assert.ok(out.includes("&lt;img src=x onerror="), `${name}: dictionary text missing from html`);
+  }
+}
+
+// The page loads the console's files one script after another, wrapped as they are: the import lines of console-panes.js and app.js
+// must find what console-kit.js and console-panes.js return. Each tab is opened and drawn with a snapshot that runs every pane builder.
+{
+  const GiB = 1024 ** 3;
+  const slot = (id, busy) => ({ id, n_ctx: 8192, ctx_used: 1200, is_processing: busy, state: busy ? "generation" : "idle", api: "openai", tok_s: busy ? 40 : 0,
+    generated: busy ? 10 : 0, prompt_tokens: 900, reused: 600, ttft_s: .2, draft_len: 2.5, drafts_offered: 154, drafts_accepted: 108, max_tokens: 512 });
+  const req = { id: "r_0001", slot: 0, t: 5, time: 5, api: "openai", path: "/v1/chat/completions", prompt_tokens: 900, reused: 600, output_tokens: 120, written: 120,
+    decode_tok_s: 95.5, prompt_ms: 300, read_tokens: 300, duration_s: 1.6, ttft_s: .3, draft_len: 2.5, finish: "stop" };
+  const series = Array.from({ length: 60 }, (_, i) => i % 7 * 10);
+  const snapshot = {
+    live: { state: "generating", queued: 1, tok_s: 40, elapsed_s: 2, queue: [{ id: "q1", api: "openai", prompt_tokens: 50, waited_s: 1 }], slots: { total: 2, active: 1 } },
+    engine: { model: "Test", version: "1.0", commit: "abc1234", expert_slots: 8, expert_total: 16, gpu_weight_bytes: 4 * GiB, host_weight_bytes: 2 * GiB },
+    models: [{ name: "Test", status: { value: "loaded" }, parked_mib: null }],
+    slots: [slot(0, true), slot(1, false)], requests: [req], best: { decode: { id: "r_0001", tok_s: 95.5, output_tokens: 120, time: 5 } },
+    history: { tok_s: series, prefill_tok_s_mean: series, slot_tok_s: [series, series], gpus: [{ index: 0, util: series, power: series, temp: series, mem: series }] },
+    conversation: { parked: 1, bytes: GiB, evictions: 0 },
+    totals: { requests: 3, prompt: 2700, written: 360, reused: 1800, prompt_ms: 900, decode_ms: 3800, since: 1 },
+    hardware: { cpu: 25, cpu_ccd: [40, 10], ram_used: 30 * GiB, ram_total: 64 * GiB, ram_parts: { experts: 10 * GiB, other: 20 * GiB, page_cache: 8 * GiB }, disk_hist: series, disk_read_mb: 12,
+      gpus: [{ index: 0, util: 60, power: 200, power_limit: 450, temp: 55, mem_used: 4 * GiB, mem_total: 24 * GiB, pcie_gen: 5, pcie_width: 16 }] },
+    hardware_static: { cpu_name: "Test CPU", driver: "570", cuda: "12.8", gpus: [{ index: 0, name: "NVIDIA Test GPU" }] },
+  };
+  for (const tabName of ["req", "stats", "slots", "hw", "logs"]) {
+    const pageCtx = vm.createContext({ ...ctx, location: { hash: "#tab=" + tabName, host: "localhost" } });
+    for (const f of ["topbar.js", "lock.js", "console-kit.js", "console-panes.js", "app.js"]) vm.runInContext(fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8"), pageCtx, { filename: f });
+    vm.runInContext(`BTViews.console.start(); BTViews.console.state(${JSON.stringify(snapshot)});`, pageCtx);
+    const pane = { req: "#p-req", stats: "#p-stats", slots: "#p-slots", hw: "#p-hw" }[tabName];
+    if (pane) assert.ok(getEl(pane).innerHTML.length > 100, `${tabName}: the pane was not drawn`);
   }
 }
 

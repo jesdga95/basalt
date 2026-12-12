@@ -20,8 +20,8 @@ try:
     import regex  # noqa: F401
 except ImportError:      # the converter's tokenizer (tools/tokenizer.py) needs the regex package
     regex = None
-# a conversion that writes the pack's tokenizer needs regex (requirements.txt): skipped without it
-needs_regex = unittest.skipUnless(regex is not None, "needs the regex package (the converter's tokenizer; requirements.txt)")
+# a conversion that writes the pack's tokenizer needs regex (uv.lock): skipped without it
+needs_regex = unittest.skipUnless(regex is not None, "needs the regex package (the converter's tokenizer; uv.lock)")
 
 E2M1 = [0, 0.5, 1, 1.5, 2, 3, 4, 6]
 
