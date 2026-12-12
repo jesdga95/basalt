@@ -32,6 +32,7 @@
 #include "models/deepseek41/prefill.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/tier_reports.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 
 #include <cuda_runtime.h>
@@ -162,6 +163,13 @@ public:
 
     // a read of a few thousand tokens streams every expert over the bus
     int64_t disk_min_tokens() const override { return 2048; }
+    /// Each card's tier, made by its operations at the first ask.
+    std::array<core::ExpertTier*, 2> tiers() const {
+        std::string e;
+        std::array<core::ExpertTier*, 2> t{};
+        for (int c = 0; c < nc_; ++c) t[(size_t) c] = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
+        return t;
+    }
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
     double off_card_expert_share() const override;

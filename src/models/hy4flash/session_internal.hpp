@@ -20,6 +20,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/tier_reports.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/core/file_reads.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
@@ -183,6 +184,7 @@ public:
     core::ExpertTier* tier_of(int c) const {
         return (!split_ || c == card_) ? tier_.get() : cs_[(size_t) c].tier.get();
     }
+    std::array<core::ExpertTier*, 2> tiers() const { return {tier_of(0), split_ ? tier_of(1) : nullptr}; }
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
     int64_t kv_bytes() const override;

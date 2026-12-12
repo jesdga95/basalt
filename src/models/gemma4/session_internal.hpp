@@ -13,6 +13,7 @@
 #include "basalt/core/expert_map.hpp"
 #include "basalt/core/graph.hpp"
 #include "basalt/core/head_draws.hpp"
+#include "basalt/core/tier_reports.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/expert_plan.hpp"

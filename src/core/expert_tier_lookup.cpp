@@ -205,14 +205,6 @@ void ExpertTier::expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint3
     map_.take(lookups);
 }
 
-void ExpertTier::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
-    std::vector<uint8_t> pair_home;
-    std::vector<uint32_t> lookups;
-    expert_pairs(pair_home, lookups);
-    total = (int64_t) pair_home.size();
-    core::expert_map_build(pair_home, lookups, homes, routed);
-}
-
 ExpertTier::Source ExpertTier::locate(int layer, int e) const {
     Source r;
     const int32_t s = res_[(size_t) layer * n_expert_ + e];

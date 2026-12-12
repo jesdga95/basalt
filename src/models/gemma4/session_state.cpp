@@ -177,11 +177,8 @@ Session::ExpertCounts Session::expert_counts() const {
 }
 
 std::vector<Session::CardExperts> Session::experts_by_card() const {
-    const core::ExpertTier* t = m_.tier();
-    if (!t) return {};
-    std::vector<CardExperts> out;
-    for (const auto& c : t->slots_by_card()) out.push_back({c.device, c.slots, c.bytes});
-    return out;
+    core::ExpertTier* const t = m_.tier();
+    return core::tier_cards({&t, 1});
 }
 
 }  // namespace basalt::models::gemma4

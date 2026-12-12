@@ -21,6 +21,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/tier_reports.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/bf16_gemv.hpp"
@@ -402,6 +403,10 @@ public:
     uint64_t grow_bytes_card(int c, int64_t target) const;
     bool ensure_positions(int64_t positions, std::string& err);
     int64_t trim_kv(int64_t keep) override;
+    /// Each card's tier, the model's own: every session of the model shares it.
+    std::array<core::ExpertTier*, 2> tiers() const {
+        return {m_.shared_tier(0).tier.get(), nc_ > 1 ? m_.shared_tier(1).tier.get() : nullptr};
+    }
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
     int64_t kv_bytes() const override;

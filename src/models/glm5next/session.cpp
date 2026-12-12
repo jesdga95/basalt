@@ -9,6 +9,7 @@
 
 #include "basalt/log.hpp"
 #include "basalt/core/expert_tier.hpp"          // lend(), the card room a window borrows back from the tier's copies
+#include "basalt/core/tier_reports.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/core/device_copy.hpp"          // device_copy, a parked conversation's cells
 #include "basalt/core/gpu_mem_info.hpp"         // gpu_mem_info, the card room a window is sized from
@@ -253,26 +254,21 @@ model::ModelSession::ExpertCounts GlmSession::expert_counts() const {
     // The tier counts from the first lookup it served, so these are totals: the serve layer deltas them against what
     // it read when the request started. The drafter's tier is not folded in - the same choice the deepseek41 and
     // hy4flash sessions make - because a draft is one row, and its experts would blur the per-request split.
-    core::ExpertTier* t = model_.tier();
-    if (t == nullptr) return {};
-    return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups()};
+    core::ExpertTier* const t = model_.tier();
+    return core::tier_counts({&t, 1});
 }
 
 std::vector<model::ModelSession::CardExperts> GlmSession::experts_by_card() const {
     // One line per card the tier keeps a card arena on: the main card and, with `--gpu-mode peer`, each second card.
     // The drafter's tier keeps arenas of its own and is not folded in, as in the deepseek41 and hy4flash sessions,
     // which report the one tier their sessions have.
-    std::vector<CardExperts> out;
-    if (core::ExpertTier* t = model_.tier())
-        for (const core::ExpertTier::CardSlots& c : t->slots_by_card()) out.push_back({c.device, c.slots, c.bytes});
-    return out;
+    core::ExpertTier* const t = model_.tier();
+    return core::tier_cards({&t, 1});
 }
 
 bool GlmSession::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
-    core::ExpertTier* t = model_.tier();
-    if (t == nullptr) return false;
-    t->expert_map(total, homes, routed);
-    return true;
+    core::ExpertTier* const t = model_.tier();
+    return core::tier_map({&t, 1}, total, homes, routed);
 }
 
 model::Result GlmSession::draft_begin(int32_t anchor, int64_t pos, int n) {
