@@ -3168,7 +3168,10 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME inkling2_native_expert_cpu_parity COMMAND inkling2_native_expert_cpu_parity)
   set_tests_properties(inkling2_native_expert_cpu_parity PROPERTIES SKIP_RETURN_CODE 77)
   # the AVX2 i-quant rows: the madd build against the AVX-VNNI build (bitwise) and a double reference
-  add_executable(iq_avx2_test tests/kernels/cpu/iq_avx2_test.cpp)
+  add_executable(iq_avx2_test
+    tests/kernels/cpu/iq_avx2_test.cpp
+    tests/kernels/cpu/iq_avx2_checks.cpp
+    tests/kernels/cpu/iq_avx2_rows.cpp)
   target_link_libraries(iq_avx2_test PRIVATE kernels_cpu platform)
   basalt_cpu_test(NAME iq_avx2_test COMMAND iq_avx2_test)
   add_executable(iq1_avx2_test tests/kernels/cpu/iq1_avx2_test.cpp)
