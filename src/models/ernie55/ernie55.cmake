@@ -77,6 +77,10 @@ if(BUILD_TESTING)
 
     add_executable(ernie55_kernels_parity
         src/models/ernie55/kernels/kernels_parity.cpp
+        src/models/ernie55/kernels/kernels_parity_hca.cpp
+        src/models/ernie55/kernels/kernels_parity_dsa.cpp
+        src/models/ernie55/kernels/kernels_parity_prefill.cpp
+        src/models/ernie55/kernels/kernels_parity_long_ctx.cpp
     )
     target_include_directories(ernie55_kernels_parity PRIVATE ${_gpu_include_directories})
     target_link_libraries(ernie55_kernels_parity PRIVATE ernie55_kernels kernels cublas_library ${_gpu_runtime_target})
