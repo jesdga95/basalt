@@ -72,4 +72,4 @@ class WakeBlocked(RuntimeError):
 
 
 class GpuBusy(RuntimeError):
-    """The model is unloaded and free VRAM is below min_free_vram_mib, so the engine is not started."""
+    """A load guard refused the model: free VRAM is below its floor or before_load failed, so the engine is not started."""

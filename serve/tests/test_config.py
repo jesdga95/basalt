@@ -306,6 +306,26 @@ class ConfigFile(unittest.TestCase):
 
 
 class Precedence(unittest.TestCase):
+    def test_before_load_is_a_model_setting_with_cli_precedence(self):
+        a, *_ = parse([], {"engine": {"before-load": "gpu-guard --shared"}})
+        self.assertEqual(a.before_load, "gpu-guard --shared")
+        a, *_ = parse(["--before-load", "gpu-guard --model"], {"engine": {"before-load": "gpu-guard --shared"}})
+        self.assertEqual(a.before_load, "gpu-guard --model")
+        a, *_ = parse([], None)
+        self.assertIsNone(a.before_load)
+        self.assertIn("before-load", MODEL_OPTIONS)
+        self.assertNotIn("before-load", ENTRY_OPTIONS)
+        with self.assertRaisesRegex(ValueError, "server.before-load: a model setting"):
+            load_config_file(conf({"server": {"before-load": "guard"}, "models": [{"model": "m"}]}), build_parser())
+        with self.assertRaisesRegex(ValueError, "before-load: one value, not a list"):
+            load_config_file(conf({"models": [{"model": "m", "before-load": ["a", "b"]}]}), build_parser())
+        with self.assertRaisesRegex(ValueError, "expected a string or number"):
+            load_config_file(conf({"models": [{"model": "m", "before-load": True}]}), build_parser())
+
+    def test_before_load_command_must_not_be_empty(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parse_settings(build_parser(), ["--before-load", "   "])
+
     def test_server_options(self):
         a, *_ = parse([], {"server": {"port": 9000, "alias": "cfg"}})
         self.assertEqual((a.port, a.alias), (9000, "cfg"))

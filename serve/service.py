@@ -5,7 +5,10 @@ import collections
 import contextlib
 import ctypes
 import inspect
+import os
+import signal
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -81,6 +84,43 @@ BEST_MAX_READ_TOK_S = 200000  # a prompt read faster than this pairs the wrong t
 RATE_MIN_SPAN_S = 0.25      # below this span there is no rate yet: use the mean with the span floored
 # diagnostics, off unless the server flag sets them
 DEBUG = False            # --debug: one line per request plus the raw model text
+BEFORE_LOAD_TIMEOUT = 120
+
+
+def _run_before_load(cmd: str) -> None:
+    """Run one load guard with bounded output capture; a timeout ends its whole process group."""
+    popen_args = {"start_new_session": True} if os.name != "nt" else {
+        "creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)}
+    with tempfile.TemporaryFile() as out_file, tempfile.TemporaryFile() as err_file:
+        with subprocess.Popen(cmd, shell=True, stdin=subprocess.DEVNULL, stdout=out_file,
+                              stderr=err_file, **popen_args) as proc:
+            try:
+                proc.wait(timeout=BEFORE_LOAD_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                if os.name == "nt":
+                    try:
+                        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                else:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                proc.wait()
+                raise
+            if proc.returncode:
+                out_file.seek(0)
+                err_file.seek(0)
+                raise subprocess.CalledProcessError(proc.returncode, cmd,
+                                                    output=out_file.read(501).decode("utf-8", "replace").strip(),
+                                                    stderr=err_file.read(501).decode("utf-8", "replace").strip())
 
 
 class Outcome(str):
@@ -501,22 +541,32 @@ class Service:
         finally:
             self.loading = False
 
+    def _check_before_load(self) -> None:
+        """Run the configured load guard once, before a load or wake can allocate GPU memory."""
+        if not self.before_load:
+            return
+        cmd = self.before_load
+        print(f"[server] before_load: {cmd}", flush=True)
+        try:
+            _run_before_load(cmd)
+        except (OSError, subprocess.SubprocessError) as e:
+            output = (getattr(e, "stderr", None) or getattr(e, "stdout", None) or "").strip()
+            if len(output) > 500:
+                output = output[:500] + "..."
+            detail = f": {output}" if output else ""
+            raise GpuBusy(f"before_load command failed ({e}){detail}; the model stays unloaded") from None
+
     def _ensure_loaded(self):
         if self.stopping.is_set():
             raise EngineDied("the server is stopping")
+        if not self.loaded() or getattr(self.engine, "asleep", False) is True:
+            self._check_before_load()
         woke = getattr(self.engine, "asleep", False) is not True or self._wake()
         if self.loaded():
             if self._vision_down():
                 print("[server] restarting the vision encoder", flush=True)
                 self.vision.restart()
             return
-        if self.before_load:
-            cmd = self.before_load
-            print(f"[server] before_load: {cmd if isinstance(cmd, str) else ' '.join(map(str, cmd))}", flush=True)
-            try:
-                subprocess.run(cmd, shell=isinstance(cmd, str), timeout=120, stdin=subprocess.DEVNULL)
-            except (OSError, subprocess.SubprocessError) as e:
-                print(f"[server] warning: before_load command failed ({e}), loading anyway", flush=True)
         reap = getattr(self.engine, "reap", None)
         if callable(reap):
             # an engine that ended (retired on an encode timeout, silent, crashed) may still have a child

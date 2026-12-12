@@ -75,6 +75,18 @@ class SleepControl(unittest.TestCase):
         self.assertEqual((self.engine.sleeps, self.engine.wakes), (1, 1))
         self.assertFalse(self.svc.external_sleep)
 
+    def test_before_load_failure_refuses_explicit_wake(self):
+        self.assertEqual(self.post("/sleep")[0], 200)
+        self.svc.before_load = "exit 9"
+        code, body = self.post("/wake")
+        self.assertEqual(code, 503)
+        self.assertIn("before_load command failed", body["error"]["message"])
+        self.assertEqual(self.engine.wakes, 0)
+        self.assertTrue(self.svc.external_sleep)
+        self.svc.before_load = "exit 0"
+        self.assertEqual(self.post("/wake")[0], 200)
+        self.assertEqual(self.engine.wakes, 1)
+
     def test_busy_does_not_sleep_or_hold_ownership(self):
         turn = self.router.join(self.svc)
         try:
