@@ -633,12 +633,28 @@ private:
     bool kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1);
     bool kv_release_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow = true, bool to_zero = false);
     bool cache_regrow_side(const KvSide& sd, std::string& e);
+    /// `keep_free`: device bytes that stay free beside `bytes` above the reserve (a KV grow's headroom for window graphs)
     bool graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, const char* what = "batch window graphs",
-                         const basalt::core::SessionState* self = nullptr);
+                         const basalt::core::SessionState* self = nullptr, int64_t keep_free = 0);
     basalt::program::KvCeiling kv_ceiling_side(const KvSide& sd, int64_t cap = -1);
     bool kv_fit(basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1);
     bool kv_release(basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow = true, bool to_zero = false);
     int64_t slot_cells(const basalt::core::SessionState& u, int64_t positions) const;
+    /// The cells slot state `u` needs for `positions`: the positions and the next window.
+    static int64_t cells_needed(const basalt::core::SessionState& u, int64_t positions);
+    // ---- the KV floor (--kv-pool full|N; kv_pool_floor.cpp): each side's sessions take their pages from that card's pool
+    // (kv_pools[side]), which holds the floor from the end of the start
+    /// Holds the floor on every side once the start has placed everything else: the pages it lacks beyond the cells backed
+    /// by then come out of the side's free memory and, past that, its expert cache's tail, as a conversation's would.
+    /// False with `e` when a side cannot hold it: the refusal, with the largest count of tokens every side holds.
+    bool hold_pool_floor(std::string& e);
+    /// The device bytes of the side's floor no session backs now: a grow takes them before any new device memory.
+    int64_t pool_floor_free(int side) const;
+    /// The new device memory that backing `cells` cells of `s` takes on the side: its grow less the floor's free pages.
+    int64_t kv_fresh_bytes(const KvSide& sd, const basalt::core::SessionState& s, int64_t cells) const;
+    /// Whether an idle conversation that leaves VRAM gives the side's card memory back. With a floor held and no page
+    /// out above it, its cells go back to the floor: the card gets nothing.
+    bool park_frees_vram(int side) const;
     uint64_t row_hash(int c, int t);
     void enc_command(const std::string& cmd);
     // ---- the solo path: a start without slots runs the verifier's solo windows (solo.cpp)
@@ -707,7 +723,9 @@ private:
     uint64_t slot_room_wanted(int b, int64_t positions);
     uint64_t read_room_wanted(int64_t tokens);   ///< prompt_read.cpp: what a read of `tokens` lacks for buffers of its own
     int64_t room_above_reserve(int side = 0) const;   ///< side's free device memory past the reserve and the window graphs' room
-    int64_t slot_kv_bytes(int b);
+    std::vector<basalt::model::ModelSession::CardKv> slot_kv_by_card(int b);
+    /// each card's KV floor pages no session maps (its reservoir's free pages)
+    std::vector<basalt::model::ModelSession::CardKv> kv_unmapped_by_card();
     std::string kv_line(int b);
     size_t running_bytes(int b);
     bool slot_running_state(int b, int64_t pos, bool save, basalt::core::RunningState& s, std::string& e);

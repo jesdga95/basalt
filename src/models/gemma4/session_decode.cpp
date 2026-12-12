@@ -86,27 +86,17 @@ void Session::batch_take(const model::BatchView& v, int i) {
 }
 
 model::Result Session::set_logit_bias(const float* bias) {
-    bias_on_ = bias != nullptr;
-    if (!bias_on_) return {};
     std::string e;
-    if (!device_bias(d_bias_, bias, e)) return {model::Status::Error, "gemma4: " + e};
+    if (!draws_.set_bias(bias, stream_, e)) return {model::Status::Error, "gemma4: " + e};
     return {};
 }
 
 model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     std::string e;
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "gemma4: the row is not in the last window"};
-    if (allow_mask && !device_mask(d_mask_, allow_mask, e)) return {model::Status::Error, "gemma4: " + e};
-    if (bias && !device_bias(d_resample_bias_, bias, e)) return {model::Status::Error, "gemma4: " + e};
-    bk::SamplerParams sp = sampling_;
-    sp.logit_bias = bias ? d_resample_bias_ : (bias_on_ ? d_bias_ : nullptr);
-    sp.allow_mask = allow_mask ? d_mask_ : nullptr;
-    sp.counter += (uint64_t) row;
-    bk::sample_tokens(logits_ + (size_t) row * g_.n_vocab, 1, g_.n_vocab,
-                      history_len_ > 0 ? d_hist_ + (size_t) row * history_len_ : nullptr, history_len_, sp, pick_ + 24, stream_);
     int32_t t = 0;
-    if (cudaMemcpyAsync(&t, pick_ + 24, 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess)
-        return {model::Status::Error, "gemma4: the masked draw failed"};
+    if (!draws_.redraw(head_rows(), row, sampling_, allow_mask, bias, false, pick_ + 24, &t, e))
+        return {model::Status::Error, "gemma4: " + e};
     token = t;
     return {};
 }
@@ -114,11 +104,7 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
 model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
     if (row0 < 0 || n < 1 || row0 + n > head_rows_) return {model::Status::Error, "gemma4: the session keeps the last window's logits only"};
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
-    int32_t* d_pick = pick_ + 16;
-    cudaMemcpyAsync(d_pick, picks, (size_t) n * 4, cudaMemcpyHostToDevice, stream_);
-    bk::row_logprobs(logits_ + (size_t) row0 * g_.n_vocab, n, g_.n_vocab, d_pick, top, d_out, lp_, stream_);
-    if (cudaMemcpyAsync(out, d_out, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
-        cudaStreamSynchronize(stream_) != cudaSuccess)
+    if (draws_.logprobs(head_rows(), row0, n, picks, top, lp_, d_out, pick_ + 16, out) != core::HeadDraws::Logprobs::ok)
         return {model::Status::Error, "gemma4: the log probabilities failed"};
     return {};
 }

@@ -8,6 +8,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/head_draws.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
@@ -31,6 +32,7 @@
 #include "models/deepseek41/prefill.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/tier_reports.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 
 #include <cuda_runtime.h>
@@ -161,6 +163,13 @@ public:
 
     // a read of a few thousand tokens streams every expert over the bus
     int64_t disk_min_tokens() const override { return 2048; }
+    /// Each card's tier, made by its operations at the first ask.
+    std::array<core::ExpertTier*, 2> tiers() const {
+        std::string e;
+        std::array<core::ExpertTier*, 2> t{};
+        for (int c = 0; c < nc_; ++c) t[(size_t) c] = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
+        return t;
+    }
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
     double off_card_expert_share() const override;
@@ -193,7 +202,8 @@ public:
     std::string kv_pool_line() const override;
     uint64_t kv_room_wanted(int64_t) override;
     void kv_room_take() override;
-    int64_t kv_bytes() const override;
+    std::vector<CardKv> kv_by_card() const override;
+    std::vector<CardKv> kv_unmapped_by_card() const override;
     // A slot's prompt reads in chunks of the canonical grid. The prompt path shares the expert tier, the CPU pool and the
     // second cards' shares with the windows, so every chunk reads on the serving thread and the windows run between chunks.
     // While no other slot is decoding, keep the wider kHomeChunk grid (8192) so solo reads on slots >= 1 do not stream
@@ -259,8 +269,7 @@ private:
     void tap_features();
     bool flush_features(int64_t upto, std::string& err);
     // session_decode.cpp
-    bool device_bias(float*& dev, const float* host, std::string& err);
-    bool device_mask(uint32_t*& dev, const uint32_t* host, std::string& err);
+    core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }   // on the head card
     bool prepare_draw(const model::DecodeRequest& r, std::string& err);
     bool fail(const std::string& s);
     const float* wf(int layer, const char* suffix);
@@ -379,11 +388,9 @@ private:
         float q_p[kDsparkBlock * kDsparkQMax];
     };
     kernels::SamplerParams sampling_{};
-    bool has_sampling_ = false, draw_kernel_ = false, bias_on_ = false;
+    bool has_sampling_ = false, draw_kernel_ = false;
     int history_len_ = 0;
-    float* d_bias_ = nullptr;
-    float* d_resample_bias_ = nullptr;
-    uint32_t* d_mask_ = nullptr;
+    core::HeadDraws draws_;          // the request's bias and the requests on the head rows, on the head card
     int32_t* d_hist_ = nullptr;
     DrawnPack* h_drawn_ = nullptr;   // pinned staging for drawn drafts (per session, uploaded to head_ on sample stream)
     DrawnPack* d_drawn_ = nullptr;   // head_-card device copy of DrawnPack (freed with head_ allocs_)

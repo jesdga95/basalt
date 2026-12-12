@@ -14,6 +14,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/start_refusal.hpp"
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/window_sync.hpp"
@@ -500,7 +501,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                 core::OnDevice here(card_device(c));
                 std::string e;
                 if (!core::hold_kv_floor(kv_pool_[c], floor_tok, {n_sess, want, floor_conv(c)}, kv_pool_[c].pool.budget(),
-                                         "inkling2" + std::string(cards() > 1 ? " CUDA" + std::to_string(card_device(c)) : ""), e))
+                                         cards() > 1 ? "CUDA" + std::to_string(card_device(c)) : std::string(), e))
                     return {model::Status::Error, e};
             }
             return {};
@@ -520,9 +521,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             if (req.kv_floor != 0 && fb[0] >= kept_on(0) + pool_at(0, want) && fb[1] >= kept_on(1) + pool_at(1, want)) {
                 std::vector<core::KvFloorCard> rooms;
                 for (int c = 0; c < 2; ++c)
-                    rooms.push_back({"inkling2 CUDA" + std::to_string(card_device(c)),
-                                     "beside the weights and the slots' own buffers the card has", {n_sess, want, floor_conv(c)},
-                                     fb[(size_t) c] - kept_on(c)});
+                    rooms.push_back({"CUDA" + std::to_string(card_device(c)), {n_sess, want, floor_conv(c)}, fb[(size_t) c] - kept_on(c)});
                 if (const std::string e = core::kv_floor_refusal(req.kv_floor, rooms); !e.empty()) return {model::Status::Error, e};
             }
             for (int c = 0; c < 2; ++c) {
@@ -606,13 +605,11 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                 n_sess = slots;
                 std::string e;
                 if (fit < 0)
-                    e = "inkling2: --kv-pool " + core::kv_floor_text(req.kv_floor) + " with --max-running " + std::to_string(slots) +
-                        ": the slots' own buffers do not fit beside one conversation of --max-context " + std::to_string(want) +
-                        " on CUDA" + std::to_string(device_) + " even without a floor (a smaller --max-running or --max-context)";
+                    e = core::refuse_settings("--max-running " + std::to_string(slots) + " with --max-context " + std::to_string(want) +
+                                              " does not fit even without a KV floor; lower --max-running or --max-context");
                 else
-                    e = core::kv_floor_refusal(req.kv_floor, {{"inkling2", "beside the experts (spilled to RAM as far as they go) and the "
-                                                                           "slots' own buffers the card has",
-                                                               {slots, want, floor_conv(0)}, core::kv_floor_size(fit, slots, want, floor_conv(0))}});
+                    e = core::kv_floor_refusal(req.kv_floor, {{"", {slots, want, floor_conv(0)},
+                                                               core::kv_floor_size(fit, slots, want, floor_conv(0))}});
                 return {model::Status::Error, e};
             };
             if (asked > 1 && !fits(asked)) {
