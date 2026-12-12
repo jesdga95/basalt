@@ -116,7 +116,16 @@ NativeExpertLayout layout_of(const Experts& e) {
 template<typename KT, typename KF, typename... Args>
 void launch_tile(KT kt, KF kf, dim3 grid, dim3 block, size_t smem, cudaStream_t s, Args... args) {
     const bool pdl = pdl_will_launch((const void*) kt);
-    cudaFuncSetAttribute(pdl ? (const void*) kt : (const void*) kf, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    const void* kern = pdl ? (const void*) kt : (const void*) kf;
+    static thread_local int set_dev = -1;
+    static thread_local const void* set_kern = nullptr;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (set_dev != dev || set_kern != kern) {
+        cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+        set_dev = dev;
+        set_kern = kern;
+    }
     if (pdl)
         launch_pdl(kt, grid, block, smem, s, args...);
     else

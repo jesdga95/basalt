@@ -144,7 +144,11 @@ void down_stream(int64_t cap_entries, cudaStream_t s, bool chain, const unsigned
 void iq_set_old_kernels(bool old) { g_old_kernels = old; }
 int native_grouped_gu2() { return g_gu2; }
 void native_grouped_set_gu2(int mode) { g_gu2 = mode; }
-void native_grouped_set_dependents(bool on) { t_dependents = on; }
+bool native_grouped_set_dependents(bool on) {
+    const bool prev = t_dependents;
+    t_dependents = on;
+    return prev;
+}
 bool iq_old_kernels() { return g_old_kernels; }
 void iq_set_mmvq_mma(bool on) { g_mmvq_mma = on; g_mmvq_mma_min_t = 1; }   // tests: every column count
 bool iq_mmvq_mma() { return g_mmvq_mma; }

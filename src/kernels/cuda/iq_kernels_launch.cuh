@@ -60,7 +60,7 @@ constexpr bool g_gu_stage = false;
 // (native_down2_kernel); native_grouped_set_gu2 sets it for tests.  The same bits.
 int g_gu2 = 2;
 // This thread's grouped calls may launch SwiGLU/down as programmatic dependents (see native_grouped_set_dependents)
-thread_local bool t_dependents = true;
+inline thread_local bool t_dependents = true;
 // the most block rows a grouped call launches when its caller leaves grid_groups to it (more groups take the stride;
 // the same bits)
 constexpr int g_dec_gy = 24;
