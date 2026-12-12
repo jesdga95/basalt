@@ -1130,7 +1130,7 @@ class Service:
             cons = console.slot(i, by_slot[i][0].get("started") if i in by_slot else last_start.get(i)) \
                 if console is not None else {"accept_pos": None, "accept_hist": None, "hit": None}
             row = {"id": i, "n_ctx": self.engine.max_context, "is_processing": i in by_slot, "state": "idle",
-                   "api": None, "model": None, "tok_s": 0.0, "generated": 0, "max_tokens": None, "prompt_tokens": 0,
+                   "api": None, "model": None, "request_id": None, "tok_s": 0.0, "generated": 0, "max_tokens": None, "prompt_tokens": 0,
                    "prefill_done": 0, "reused": None, "ttft_s": None, "draft_len": None,
                    "ctx_used": held.get("ctx", 0), "drafts_offered": held.get("offered"),
                    "drafts_accepted": held.get("accepted"),       # draft counts are the slot's last finished request's
@@ -1154,6 +1154,7 @@ class Service:
                            else None,
                            draft_len=round(win_tokens / windows, 2) if windows else None,
                            started=st.get("started"), path=st.get("path"), prompt_ms=st.get("prompt_ms"),
+                           request_id=st.get("rid"),      # this running request's id, as its X-Request-Id header
                            # a running request's own drafts (the engine's XSLOT counts), none before its first window
                            drafts_offered=row.get("drafts_offered") if console is None or "drafts_offered" in cons else None,
                            drafts_accepted=row.get("drafts_accepted") if console is None or "drafts_accepted" in cons else None)
@@ -1225,9 +1226,27 @@ class Service:
         with self.status_lock:
             self._drop_stale_best()
             best = {k: dict(v) for k, v in self.best.items()}
+        # the 85th percentiles over the same gates as best's: numbers dragged around by requests too short
+        # to reach steady speed would not be comparable to the best standing beside them
+        dec = sorted(r["decode_tok_s"] for r in hist if (r["output_tokens"] or 0) >= BEST_MIN_OUT and r.get("decode_tok_s"))
+        pre = sorted(((r["prompt_tokens"] or 0) - (r["reused"] or 0)) * 1000 / r["prompt_ms"]
+                     for r in hist if (r["prompt_tokens"] or 0) - (r["reused"] or 0) >= BEST_MIN_READ and r.get("prompt_ms"))
+
+        def nearest_rank(v):                                    # the 85th percentile of a sorted rate list
+            return v[(len(v) * 85 + 99) // 100 - 1]
+
+        p85 = {k: {"tok_s": round(nearest_rank(v), 1), "n": len(v), "min_tokens": gate}
+               for k, v, gate in (("decode", dec, BEST_MIN_OUT), ("prefill", pre, BEST_MIN_READ)) if v}
+        # the whole per-request rate series (every kept finish, no gates, since the engine started):
+        # what the click-the-big-number distribution modal plots
+        rates = {"decode": sorted(r["decode_tok_s"] for r in hist if r.get("decode_tok_s")),
+                 "prefill": sorted(round(((r["prompt_tokens"] or 0) - (r["reused"] or 0)) * 1000 / r["prompt_ms"], 1)
+                                   for r in hist
+                                   if (r["prompt_tokens"] or 0) - (r["reused"] or 0) > 0 and r.get("prompt_ms"))}
         console = getattr(self.engine, "console", None)
         return {**({"slots": rows if self.loaded() else []} if include_slots else {}),
-                "engine": engine, "live": live, "requests": hist[::-1][:REQUESTS_SHOWN], "best": best,
+                "engine": engine, "live": live, "requests": hist[::-1][:REQUESTS_SHOWN], "best": best, "p85": p85,
+                "rates": rates,
                 "experts_map": console.expert_map() if console is not None else None,
                 "gaps": console.gaps() if console is not None else None,
                 "totals": totals, "conversation": dict(getattr(self.engine, "conversation", None) or {}),
@@ -1851,6 +1870,7 @@ class Service:
                                   generated=0, started=time.time(), first_token=None, tool=None, tail="",
                                   path=path, prompt_ms=None, decode_ms=None, decoded=None, passes=None, windows=None,
                                   window_tokens=None,
+                                  rid=live.id if live is not None else None,   # the id the client sees (X-Request-Id)
                                   max_tokens=max_new, slot=None, reused=None, thread=threading.get_ident(),
                                   api="anthropic" if path == "/v1/messages" else "openai",
                                   model=getattr(self.request_ctx, "model", None) or self.model)
@@ -2136,10 +2156,12 @@ class Service:
                                 drained = True
                         except EngineDied as e:
                             finish = "error"
+                            st["err_msg"] = f"engine died: {e}"
                             self._say_died(e)
                             raise
                         except ValueError as e:             # the engine's ERR line
                             finish = "error"
+                            st["err_msg"] = str(e)
                             print(f"[server] error: engine reported {e}", flush=True)
                             raise
                         except GeneratorExit:               # the client went away
@@ -2150,6 +2172,7 @@ class Service:
                                 gen.close()             # STOP and drain to this request's DONE under the fifo
                             except EngineSilent as e:   # the STOP was never acknowledged
                                 finish = "error"
+                                st["err_msg"] = f"engine went silent: its STOP was never acknowledged ({e})"
                                 self._say_died(e)
                                 if not leaving and not cancel.is_set():
                                     raise
@@ -2174,6 +2197,7 @@ class Service:
                                    "waited for room; the conversation is kept, so asking again continues it"
                                    if run_last.get("finish") == "room" else
                                    "the grammar allowed no token to continue the reply; the engine log has the state")
+                            st["err_msg"] = err
                             print(f"[server] error: engine reported {err}", flush=True)
                             raise EngineError(err)
                         if reused0 is None and isinstance(run_last, dict) and run_last is not engine_last0 \
@@ -2314,11 +2338,14 @@ class Service:
                         quoted = False                  # one continuation per marker, not one per pass
                     if cancel.is_set():
                         finish = "cancel"
+                        st["err_msg"] = st.get("err_msg") or "cancelled by the client"
                     elif finish == "length" and n < max_new and self.stopping.is_set():
                         finish = "error"                # the engine's QUIT ended the reply short of its cap
+                        st["err_msg"] = "the server is stopping"
                         raise EngineDied("the server is stopping")
                 except GeneratorExit:                  # client disconnected
                     finish = "disconnect"
+                    st["err_msg"] = "client disconnected before the reply ended"
                     raise
                 finally:
                     # settle status and history under the fifo, before the next request sets its own
@@ -2367,6 +2394,7 @@ class Service:
                                 **({"gpu": self.pool_gpu} if self.pool_gpu is not None else {}),
                                 "id": f"r_{account.requests_done:04d}", "path": path, "slot": self._slot_of(st),
                                 "time": started, "duration_s": round(now_done - started, 1), "finish": finish,
+                                "error_msg": (st.get("err_msg") if finish != "stop" else None),
                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
                                 "prompt_ms": last.get("prompt_ms"),
                                 "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
@@ -2501,6 +2529,7 @@ class Service:
                     with self.status_lock:
                         st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids), generated=0,
                                   started=time.time(), first_token=None, tool=None, tail="", max_tokens=max_new,
+                                  rid=live.id if live is not None else None,   # the id the client sees (X-Request-Id)
                                   slot=None, reused=None, thread=threading.get_ident(), api="completions",
                                   model=self.model)
                         if par:

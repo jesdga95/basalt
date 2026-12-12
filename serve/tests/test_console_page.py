@@ -30,7 +30,8 @@ class PageContract(unittest.TestCase):
         self.m = self.svc.metrics()
 
     def reads(self, var, text=APP_JS):
-        return set(re.findall(rf"\b{var}\.([a-z_]+)", text))
+        # fork: this branch's /metrics adds `p85`, so a field name may hold digits
+        return set(re.findall(rf"\b{var}\.([a-z_][a-z_0-9]*)", text))
 
     def test_the_top_level_fields(self):
         top = self.reads("M") - {"slots", "models", "swap", "startup"}          # /slots, and the router's
@@ -153,6 +154,7 @@ class MissingFieldsHide(unittest.TestCase):
         self.assertIn("Context", out["slot"])
         for gone in ("Expert lookups", "Elapsed", "Endpoint", "Read time", "Drafting", 'class="pos"'):
             self.assertNotIn(gone, out["slot"])                         # no per-slot split, start, path, read time or drafts
+        self.assertNotIn('class="rid"', out["card"].split("</header>")[0])   # no request id sent: no chip in the header
         self.assertIn("PCIe link", out["gpu"])
         self.assertIn("Traffic in", out["gpu"])
         for gone in ("SM clock", "Memory clock", "Host → GPU", "Experts held", "Throttling"):
@@ -161,11 +163,16 @@ class MissingFieldsHide(unittest.TestCase):
     def test_each_lights_up_when_its_field_arrives(self):
         slot = {**self.slot, "started": 1, "path": "/v1/messages", "prompt_ms": 310.0, "accept_pos": [0.9, 0.5],
                 "drafts_offered": 40, "drafts_accepted": 30, "draft_len": 2.0,
+                "request_id": "chatcmpl-0123456789abcdef01234567",
                 "hit": {"vram": 0.9, "peer": None, "cpu": 0.1, "lookups_s": 1, "peer_s": 0, "ram_s": 1}}
         out = self.draw(slot, {**self.gpu, "sm_clock": 2680, "throttle": "", "expert_slots": 9})
         for shown in ("Expert lookups", "Elapsed", "Read time", "Drafting", 'class="pos"'):
             self.assertIn(shown, out["slot"])
         self.assertIn("messages", out["card"].split("</header>")[0])          # the endpoint, in the card's header
+        head = out["card"].split("</header>")[0]
+        self.assertIn('class="rid"', head)                                    # the request it serves, named in the header
+        self.assertIn("chatcmpl-0123456789abcdef01234567", head)              # whole id in the tooltip
+        self.assertIn(">· 01234567", head)                                    # the visible form: the id's first eight, after the prefix
         # the panel never scrolls: at most four rows under each section's figure
         for sec in out["card"].split("<section>")[1:]:
             self.assertLessEqual(sec.count("<dt>"), 4)
@@ -424,7 +431,9 @@ class LogStreamAndLevels(unittest.TestCase):
     def test_css_matches_server_log_levels(self):
         self.assertIn(f"#log .{ERR} span, #log .{ERR} u", APP_CSS)
         self.assertIn(f"#log.warnonly > div:not(.{WARN}):not(.{ERR}):not(.empty)", APP_CSS)
-        self.assertIn(f"#log > div:last-child:not(.{WARN}):not(.{ERR}):not(.empty) span", APP_CSS)
+        # the order puts :not(.empty) first and carries :not(.err)/:not(.warn) after it;
+        # same meaning as upstream's :not(.warn):not(.err):not(.empty), different order
+        self.assertIn(f"#log > div:last-child:not(.empty):not(.{ERR}):not(.{WARN}) span", APP_CSS)
         self.assertIn(f'.ticker[data-lvl="{ERR}"] span', APP_CSS)
         self.assertNotIn("#log .error", APP_CSS)
         self.assertNotIn(":not(.error)", APP_CSS)
@@ -676,7 +685,8 @@ process.stdout.write(JSON.stringify(ctx.out));
         self.assertIn("<b>-</b>", o["hwHtml"])
         self.assertIn("<span>CCD 2</span>", o["hwHtml"])
         self.assertIn("<b>0%</b>", o["hwHtml"])
-        self.assertEqual(re.findall(r'title="([^"]+ [\d.]+ GiB)"', o["hwHtml"]),
+        # a full-term bar titles each segment twice: its swatch and the label row under it
+        self.assertEqual(list(dict.fromkeys(re.findall(r'title="([^"]+ [\d.]+ GiB)"', o["hwHtml"]))),
                          ["Experts 20.0 GiB", "Other 40.0 GiB", "Available 4.0 GiB"])
         self.assertIn("<dt>Page cache</dt><dd>16.0", o["hwHtml"])
 
