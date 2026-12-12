@@ -401,7 +401,8 @@ def make_handler(target: Service | Router):
                 body = {"status": "ok", "max_context": shown.engine.max_context, "model": shown.model,
                         "images": shown.vision is not None, "api_key": bool(shared.api_key),
                         "loaded": shown.loaded(), "loading": shown.loading, "service": "basalt",
-                        "percent": load.get("percent") if load else None, "swap": router.swap_status()}
+                        "percent": load.get("percent") if load else None, "swap": router.swap_status(),
+                        **router.extra_fields()}
                 if shown.loading and getattr(shared, "health_loading_503", False):
                     # --health-loading 503: a proxy in front takes any 200 as ready; this is the load, in the shape it reads
                     pct = body["percent"]
@@ -458,7 +459,8 @@ def make_handler(target: Service | Router):
                 if self._authorized():
                     status = router.shown().v1_status() if router.services else {"service": "basalt"}
                     startup = {"startup": router.registry.status()} if router.registry is not None else {}
-                    self._json(200, {**status, "models": router.models(), "swap": router.swap_status(), **startup})
+                    self._json(200, {**status, "models": router.models(), "swap": router.swap_status(), **startup,
+                                     **router.extra_fields()})
             elif path in POST_ONLY_PATHS:
                 self._json(405, {"error": {"type": "invalid_request_error",
                                            "message": f"{path} answers a POST, not a GET"}}, headers={"Allow": "POST"})

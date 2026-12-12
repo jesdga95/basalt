@@ -462,6 +462,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.force_call_on_reopen = a.force_call_on_reopen
     svc.gpu_indices = gpus_in_play(cfg, engine_args(cfg) if not a.mock_engine else [])   # the cards /metrics reads
     svc.gpu_index = svc.gpu_indices[0]
+    svc.vision_card = vision_card(cfg["vision"].get("mode")) if cfg.get("vision") else None   # a numbered sidecar's card
     # what the console's model menu shows: the cards and whether it reads video, and in its tooltip the KV type and slots
     svc.card = {k: v for k, v in {"gpus": len(svc.gpu_indices),
                                   "kv": flag_value(engine_args(cfg), "--kv") if not a.mock_engine else None,
@@ -508,6 +509,27 @@ def check_model_cache(a, models: int) -> None:
     if not suspend.available():
         fail("--model-cache-mib needs the driver's process suspend, which is Linux only: it parks a model as an engine "
              "asleep in RAM (idle-sleep uses the same)")
+
+
+def check_router_limits(a) -> None:
+    """The router's own settings, before the server listens; fail() for one out of range."""
+    if a.max_loaded_models < 1:
+        fail(f"--max-loaded-models {a.max_loaded_models} must be at least 1")
+
+
+def co_resident_refusal(max_loaded: int, cards: dict[str, frozenset]) -> str | None:
+    """Why `max-loaded-models` above 1 cannot work with these models (name -> the cards it uses), or None. Two loaded
+    models never share a card: no engine setting caps what an engine takes of a card's VRAM, so a second engine on it
+    would take what the first needs. With no two models on separate cards, a second one could never load beside the first."""
+    if max_loaded < 2:
+        return None
+    names = list(cards)
+    if any(not cards[x] & cards[y] for i, x in enumerate(names) for y in names[i + 1:]):
+        return None
+    used = ",".join(str(c) for c in sorted(set().union(*cards.values())))
+    return (f"--max-loaded-models {max_loaded}: no two models run on separate cards (GPU {used}), and two loaded models "
+            f"never share a card, as no engine setting caps a model's VRAM; give the models separate cards (\"gpu\") "
+            f"or leave the setting at 1")
 
 
 def model_cache_plan(a, services: list[Service]) -> tuple[int, int]:
@@ -566,6 +588,7 @@ def main() -> int:
         if aliases.count(alias) > 1:
             fail(f"--config: {alias!r} names two models: give each its own alias")
     check_model_cache(a, len(settings))
+    check_router_limits(a)
     if (a.image_url_host or a.image_dir) and not a.mock_engine and all(m[0].vision == "off" for m in settings):
         fail("--image-url-host and --image-dir need --vision (image input is off)")
     try:
@@ -625,7 +648,7 @@ def main() -> int:
                           Path(m.model).name if m.model else "basalt",
                           int(flag_value(cli_engine, "--max-context") or flag_value(file_engine, "--max-context") or 0))
                          for m, _, file_engine, cli_engine in settings])
-    router = Router([], shared=shared, registry=registry)
+    router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models)
     httpd = serve(router, host=a.host, port=a.port)
     here = url_host(a.host)
     # the one place the addresses and the APIs are printed: the server listens before the models are checked
@@ -741,6 +764,12 @@ def main() -> int:
         services = list(router.services)
         if not services:
             return give_up("no model passed its checks")
+        refusal = co_resident_refusal(a.max_loaded_models, {s.model: router.cards(s) for s in services})
+        if refusal:
+            return give_up(refusal)
+        if a.max_loaded_models > 1:
+            print(tagged("models", f"up to {a.max_loaded_models} loaded at once, one per card; the least recently used "
+                                   f"idle one makes room"), flush=True)
         try:
             if a.model_cache_mib and len(services) > 1:
                 router.set_cache(*model_cache_plan(a, services))

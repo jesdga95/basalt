@@ -739,6 +739,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="park a model the router switches away from in RAM, up to this many MiB across all parked "
                          "models (least recently used out first), so switching back is a RAM copy and not a load from the "
                          "SSD; 0 = off (Linux; the driver suspends the engine's GPU state)")
+    ap.add_argument("--max-loaded-models", type=int, default=1, metavar="N",
+                    help="the most models loaded at once (default 1): a request for a loaded model runs at once, one for "
+                         "another loads it, first ending the models on its cards and, with the count full, the least "
+                         "recently used idle one; two models never share a card")
     ap.add_argument("--idle-sleep", type=float, default=None, metavar="SECONDS",
                     help="put the model to sleep after this many seconds without requests: its VRAM is freed, its RAM "
                          "copy, conversations and learned expert placement stay, and the next request wakes it in a few "
