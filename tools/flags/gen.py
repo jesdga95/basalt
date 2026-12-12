@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from serve.flag_table import PATH, load  # noqa: E402
-from tools.flags import cpp_out  # noqa: E402
+from tools.flags import cpp_out, schema_out  # noqa: E402
 from tools.flags.table import built_in_models, problems  # noqa: E402
 
 
@@ -28,6 +28,7 @@ def outputs(table: dict, root: Path) -> dict[str, str]:
     return {
         "include/basalt/model/flag_table.inc": cpp_out.flag_rows(table, models, table_stamp()),
         "src/program/cli/flag_help.inc": cpp_out.engine_help(table),
+        **schema_out.outputs(table),
     }
 
 
