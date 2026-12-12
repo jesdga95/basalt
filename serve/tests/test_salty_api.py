@@ -12,6 +12,7 @@ from pathlib import Path
 
 from serve import ROOT
 from serve.frontend import ChatTemplate
+from serve.config import settings_view
 from serve.docs_api import SKIP, TOP, _snippet, query_terms, READ_CAP, DocsError, DocsIndex, split_sections
 from serve.handler import serve
 from serve.service import Service
@@ -287,25 +288,30 @@ class Routes(unittest.TestCase):
         self.assertEqual(self.get("/api/docs/read?path=running.md")[0], 503)
 
     def test_config(self):
-        self.assertEqual(self.get("/api/salty/config")[0], 409)            # not started from a config file
-        entries = [{"model": "/m/other.gguf"}, {"model": "/m/x.gguf", "alias": self.svc.model, "kv": "fp8", "max-context": 4096, "api-key": "s3"}]
-        self.svc.api_key = ""
-        self.svc.config_entries = entries
-        code, body = self.get("/api/salty/config")
+        self.assertEqual(self.get("/api/salty/config")[0], 409)            # nothing recorded (a server records it at start)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "basalt.json")
+            with open(path, "w") as f:
+                f.write('{"version": 2, // a comment\n "server": {"port": 9000, "api-key": "s1"},'
+                        ' "engine": {"kv": "int8", "hf-token": "s2", "apiKey": "s3"},'
+                        ' "models": [{"model": "/m/x.gguf", "alias": "a", "max-tokens": 5, "password": "s4",'
+                        ' "nested": {"secret": "s5", "keep": [{"token": "s6", "n": 1}]}}]}')
+            self.svc.settings_view = settings_view(path, ["--config", path, "--api-key", "s7", "--host", "0.0.0.0",
+                                                          "--api-key=s8", "--hf-token", "s9", "--max-running", "4"])
+            code, body = self.get("/api/salty/config")
         self.assertEqual(code, 200)
-        self.assertEqual(body["entry"], {"model": "/m/x.gguf", "alias": self.svc.model, "kv": "fp8", "max-context": 4096})
-        self.svc.config_entries = [{"model": "/m/other.gguf"}]
-        self.assertEqual(self.get("/api/salty/config")[0], 409)
-
-    def test_unloaded_is_409(self):
-        self.svc.config_entries = [{"model": "x", "alias": self.svc.model}]
-        self.svc.loaded = lambda: False
-        code, body = self.get("/api/salty/config")
-        self.assertEqual((code, body["error"]["message"]), (409, "no model is loaded"))
+        self.assertEqual(body, {"config_path": path, "command_line": ["--config", path, "--host", "0.0.0.0", "--max-running", "4"],
+                                "config": {"version": 2, "server": {"port": 9000}, "engine": {"kv": "int8"},
+                                           "models": [{"model": "/m/x.gguf", "alias": "a", "max-tokens": 5,
+                                                       "nested": {"keep": [{"n": 1}]}}]}})
+        self.assertNotRegex(json.dumps(body), r"s[1-9]\b")
+        # no config file: the command line alone
+        self.svc.settings_view = settings_view(None, ["--model", "/m/x.gguf", "--api-key", "s1", "--kv", "int8"])
+        self.assertEqual(self.get("/api/salty/config"), (200, {"command_line": ["--model", "/m/x.gguf", "--kv", "int8"]}))
 
     def test_auth(self):
         self.svc.api_key = "secret"
-        self.svc.config_entries = [{"model": "x", "alias": self.svc.model}]
+        self.svc.settings_view = {"command_line": []}
         for p in ("/api/docs/search?q=peer", "/api/docs/read?path=running.md", "/api/salty/config"):
             with self.subTest(path=p):
                 self.assertEqual(self.get(p)[0], 401)

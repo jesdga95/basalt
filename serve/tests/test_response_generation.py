@@ -45,7 +45,7 @@ class RecoveryHttp(Server):
             raise BrokenPipeError
 
         # Retain the primed source and the service iterator so both must be closed explicitly.
-        with patch("serve.handler.primed", wraps=primed) as prime, \
+        with patch("serve.handler_chat.primed", wraps=primed) as prime, \
              patch.object(self.svc, "run", side_effect=retain_inference), \
              patch.object(self.httpd.RequestHandlerClass, "end_headers", side_effect=fail_headers), \
              patch.object(self.httpd, "handle_error") as error:

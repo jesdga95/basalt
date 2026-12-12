@@ -14,13 +14,9 @@ from pathlib import Path
 from unittest import mock
 
 from serve.engine.progress import narrate_start
+from serve.tests.support import Tty
 
 TOTAL = 12 * 1024**3
-
-
-class Tty(io.StringIO):
-    def isatty(self) -> bool:
-        return True
 
 
 def narrate(log: Path, out, **kw):
