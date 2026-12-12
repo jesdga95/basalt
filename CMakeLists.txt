@@ -1259,6 +1259,12 @@ add_library(serve_shared STATIC src/program/serve/commands.cpp
             src/program/serve/request_restore.cpp
             src/program/serve/prompt_handles.cpp
             src/program/serve/session_engine.cpp
+            src/program/serve/session_park.cpp
+            src/program/serve/session_pool.cpp
+            src/program/serve/session_request.cpp
+            src/program/serve/session_request_read.cpp
+            src/program/serve/session_swap.cpp
+            src/program/serve/session_write.cpp
             src/program/cli/tokens.cpp
             src/program/cli/help.cpp)
 target_include_directories(serve_shared PUBLIC include PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
