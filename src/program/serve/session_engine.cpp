@@ -486,6 +486,18 @@ public:
         }
         return false;
     }
+    // The earliest conversation that could be parked but is not ripe yet: the `kParkAfterBusy` grace still running on
+    // the least-idle candidate.  0 when something is ripe and `park_idle_engine` would not take it (the tiers refused
+    // it, or its KV is no more than its base), which is no reason to keep the idle wait open.
+    double next_park_due() const override {
+        double due = -1.0;
+        for (const auto& it : idle_slots(-1, /*any=*/true)) {
+            const double left = kParkAfterBusy - (busy_now() - it.first);
+            if (left <= 0.0) return 0.0;
+            if (due < 0.0 || left < due) due = left;
+        }
+        return due;
+    }
     // a model with an elastic KV: its ceiling as an INFO line whenever it moves (the server reports it in /v1/status)
     int64_t kv_ceiling_sent_ = -1;
     void kv_ceiling_note() override {
