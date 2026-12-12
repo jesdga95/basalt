@@ -118,12 +118,12 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/engine_flags.cmake)
 # The application manifest, for every program that names a file path in its command line. Windows decodes argv and
 # the CRT's narrow opens in the machine's ANSI code page unless the image says otherwise, so the same pack path
 # opens at one call site and fails at another. The manifest says the process code page is UTF-8 and that long paths
-# are in use; `link.exe` merges the file into the RT_MANIFEST resource it already writes, so there is no mt.exe step
-# and no external .manifest beside the exe. Nothing changes on Linux, where a path is bytes.
+# are in use; it is listed as a source, so CMake hands it to its own manifest step, which embeds it in the
+# RT_MANIFEST resource. Nothing changes on Linux, where a path is bytes.
 set(_basalt_manifest ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/basalt.exe.manifest)
 function(basalt_embed_manifest target)
   if(MSVC)
-    target_link_options(${target} PRIVATE "/MANIFEST:EMBED" "/MANIFESTINPUT:${_basalt_manifest}")
+    target_sources(${target} PRIVATE ${_basalt_manifest})
     # a manifest edit has to relink the program, and the link command is the only thing that reads the file
     set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS ${_basalt_manifest})
   endif()
