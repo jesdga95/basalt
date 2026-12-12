@@ -338,8 +338,10 @@ inline int peer_bus_count(int pinned, int file) { return adaptive_peer_bus_count
 /// by kBusShareStep toward whatever the machine's bus and CPU finish first.
 constexpr float kBusShareInit = 0.50f;
 constexpr float kBusShareMin = 0.15f;
-constexpr float kBusShareMax = 0.85f;
+constexpr float kBusShareMax = 0.95f;
 constexpr float kBusShareStep = 0.005f;
+constexpr float kBusShareFastStep = 0.025f;
+constexpr uint32_t kBusShareFastObs = 24;   // first N paired CPU+bus observations per regime
 constexpr int kBusSmallMaxTokens = 2;   // a window of at most this many tokens is the small regime
 constexpr int kBusRegimes = 2;
 
@@ -354,7 +356,10 @@ inline int bus_regime(int n_tokens) { return n_tokens <= kBusSmallMaxTokens ? 0 
 inline int adaptive_bus_count(int pinned, int file, float share) {
     const float s = std::clamp(share, kBusShareMin, kBusShareMax);
     const int m = pinned + file;
-    int want_bus = (int) ((float) m * s);
+    // A measured share above the even split means PCIe has proven faster than the CPU, so round to the nearest miss
+    // instead of flooring: a single pinned miss (m == 1) then goes over the bus instead of blocking the CPU. At or
+    // below the even split the floor keeps adaptive_bus_count(pinned, file, kBusShareInit) == bus_count(pinned, file).
+    int want_bus = s > 0.55f ? (int) ((float) m * s + 0.5f) : (int) ((float) m * s);
     if (want_bus == 0 && pinned > 0 && m >= 2) want_bus = 1;
     const int cpu = std::max(file, m - want_bus);
     const int n = m - cpu;
@@ -362,9 +367,11 @@ inline int adaptive_bus_count(int pinned, int file, float share) {
 }
 
 /// One fetch observation (the CPU share joined, the bus not awaited): the share shrinks when the bus was still busy,
-/// grows when it was idle, and always stays in [kBusShareMin, kBusShareMax].
-inline float update_bus_share(float share, bool bus_busy) {
-    const float next = share + (bus_busy ? -kBusShareStep : kBusShareStep);
+/// grows when it was idle, and always stays in [kBusShareMin, kBusShareMax]. The first kBusShareFastObs observations of
+/// a regime ramp by kBusShareFastStep so a short cold probe reaches the measured split quickly.
+inline float update_bus_share(float share, bool bus_busy, uint32_t obs = kBusShareFastObs) {
+    const float step = obs < kBusShareFastObs ? kBusShareFastStep : kBusShareStep;
+    const float next = share + (bus_busy ? -step : step);
     return next < kBusShareMin ? kBusShareMin : next > kBusShareMax ? kBusShareMax : next;
 }
 

@@ -2,6 +2,8 @@
 listener, each answering 404 for the other's routes; one socket, as before, when the ports are not split (#2347)."""
 import json
 import socket
+import subprocess
+import sys
 import tempfile
 import unittest
 import urllib.error
@@ -11,7 +13,7 @@ from pathlib import Path
 from serve.config import build_parser, load_config_file
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
-from serve.handler import serve
+from serve.handler import api_origin_script, serve
 from serve.service import Service
 from serve.util.text import ByteTokenizer
 
@@ -32,9 +34,11 @@ def _service(key=""):
     return svc
 
 
-def _request(port, path, key=None, method="GET", body=None, origin=None):
+def _request(port, path, key=None, method="GET", body=None, origin=None, host=None, headers=None):
     url = f"http://127.0.0.1:{port}{path}"
-    headers = {}
+    headers = dict(headers or {})
+    if host:
+        headers["Host"] = host
     if key:
         headers["Authorization"] = f"Bearer {key}"
     data = None
@@ -52,10 +56,20 @@ def _request(port, path, key=None, method="GET", body=None, origin=None):
         return e.code, b""
 
 
+def _preflight(port, origin, host=None):
+    """The Access-Control-Allow-Origin a preflight from `origin` gets on /v1/chat/completions, or None."""
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", method="OPTIONS",
+                                 headers={"Origin": origin, "Access-Control-Request-Method": "POST",
+                                          "Access-Control-Request-Headers": "authorization, content-type",
+                                          **({"Host": host} if host else {})})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return r.headers.get("Access-Control-Allow-Origin")
+
+
 class ParserAndConfig(unittest.TestCase):
     def test_the_defaults_keep_one_socket(self):
         a = build_parser().parse_args([])
-        self.assertEqual(a.web_host, "127.0.0.1")
+        self.assertIsNone(a.web_host)
         self.assertIsNone(a.web_port)
 
     def test_a_config_file_can_set_them(self):
@@ -66,6 +80,49 @@ class ParserAndConfig(unittest.TestCase):
             cfg = load_config_file(str(path), build_parser())
             self.assertIn("--web-port", cfg.server_argv)
             self.assertEqual(cfg.server_argv[cfg.server_argv.index("--web-port") + 1], "9001")
+
+
+def _start_refused(*argv):
+    """A mock-engine start with `argv`: its exit status and stderr."""
+    r = subprocess.run([sys.executable, "-m", "serve.server", "--mock-engine", *argv], cwd=ROOT, capture_output=True,
+                       text=True, timeout=60)
+    return r.returncode, r.stderr
+
+
+class Start(unittest.TestCase):
+    def test_a_web_port_equal_to_the_port_is_refused(self):
+        port = _free_port()
+        code, err = _start_refused("--port", str(port), "--web-port", str(port))
+        self.assertEqual(code, 2, err)
+        self.assertIn("--web-port must differ from --port", err)
+
+    def test_a_web_host_without_a_web_port_is_refused(self):
+        code, err = _start_refused("--port", str(_free_port()), "--web-host", "127.0.0.1")
+        self.assertEqual(code, 2, err)
+        self.assertIn("--web-host needs --web-port N", err)
+
+    def test_the_config_file_form_is_refused_the_same_way(self):
+        port = _free_port()
+        with tempfile.TemporaryDirectory() as d:
+            for server, why in (({"port": port, "web-port": port}, "--web-port must differ from --port"),
+                                ({"port": port, "web-host": "127.0.0.1"}, "--web-host needs --web-port N")):
+                path = Path(d) / "basalt.json"
+                path.write_text(json.dumps({"version": 2, "server": server, "models": [{"model": "m.basalt"}]}),
+                                encoding="utf-8")
+                code, err = _start_refused("--config", str(path))
+                self.assertEqual(code, 2, err)
+                self.assertIn(why, err)
+
+    def test_a_web_port_in_use_stops_the_start_and_names_the_flag(self):
+        api_port = _free_port()
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.1", 0))
+            taken.listen()
+            web_port = taken.getsockname()[1]
+            r = subprocess.run([sys.executable, "-m", "serve.server", "--mock-engine", "--port", str(api_port),
+                                "--web-port", str(web_port)], cwd=ROOT, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn(f"port {web_port} is in use (--web-port N)", r.stderr)
 
 
 class SplitListeners(unittest.TestCase):
@@ -88,6 +145,7 @@ class SplitListeners(unittest.TestCase):
         self.assertEqual(_request(self.api_port, "/api-monitor", "k3y")[0], 404)
         self.assertEqual(_request(self.api_port, "/api/monitor", "k3y")[0], 404)   # the key does not bring them back
         self.assertEqual(_request(self.api_port, "/api/state/stream", "k3y")[0], 404)
+        self.assertEqual(_request(self.api_port, "/status", "k3y")[0], 404)         # it shows the live answer's tail
         self.assertEqual(_request(self.api_port, "/v1/chat/completions", "k3y", "POST",
                                   {"messages": [{"role": "user", "content": "hi"}]})[0], 200)
         self.assertEqual(_request(self.api_port, "/metrics", "k3y")[0], 200)
@@ -96,12 +154,57 @@ class SplitListeners(unittest.TestCase):
         self._start("k3y")
         status, body = _request(self.web_port, "/")
         self.assertEqual(status, 200)
-        self.assertIn(f"http://127.0.0.1:{self.api_port}/".encode(), body)         # the page is given the API origin
         self.assertEqual(_request(self.web_port, "/api/monitor", "k3y")[0], 200)
-        self.assertEqual(_request(self.web_port, "/health")[0], 200)
+        self.assertEqual(_request(self.web_port, "/status")[0], 401)
+        self.assertEqual(_request(self.web_port, "/status", "k3y")[0], 200)
         self.assertEqual(_request(self.web_port, "/v1/chat/completions", "k3y", "POST",
                                   {"messages": [{"role": "user", "content": "hi"}]})[0], 404)
         self.assertEqual(_request(self.web_port, "/metrics", "k3y")[0], 404)
+
+    def test_health_answers_on_both(self):
+        self._start("k3y")
+        for port in (self.api_port, self.web_port):
+            self.assertEqual(_request(port, "/health")[0], 200)
+            self.assertEqual(_request(port, "/api/health")[0], 200)
+
+    def test_the_page_finds_the_api_by_the_host_it_was_opened_by(self):
+        self._start()
+        body = _request(self.web_port, "/")[1]
+        script = api_origin_script(None, self.api_port)
+        self.assertIn(script + b"<script", body)                                    # before every script of the page
+        self.assertIn(b"location.hostname", script)
+        self.assertIn(f":{self.api_port}/".encode(), script)
+        self.assertNotIn(b"127.0.0.1", script)
+        self.assertIn(b'"10.0.0.5"', api_origin_script("10.0.0.5", self.api_port))  # an API on an address of its own
+        self.assertNotIn(b"</script", api_origin_script("</script>", 1).split(b"</script>")[0])
+
+    def test_one_page_origin_passes_the_api_cors_and_no_other(self):
+        self._start("k3y")
+        page = f"http://localhost:{self.web_port}"
+        self.assertEqual(_preflight(self.api_port, page), page)
+        self.assertEqual(_preflight(self.api_port, f"http://127.0.0.1:{self.web_port}"), f"http://127.0.0.1:{self.web_port}")
+        lan = f"http://box.lan:{self.web_port}"                                    # opened by a name the API is reached by
+        self.assertEqual(_preflight(self.api_port, lan, host=f"box.lan:{self.api_port}"), lan)
+        self.assertIsNone(_preflight(self.api_port, f"http://evil.example:{self.web_port}"))
+        self.assertIsNone(_preflight(self.api_port, f"http://localhost:{self.web_port + 1}"))
+        self.assertIsNone(_preflight(self.api_port, "http://localhost:1" + str(self.web_port)))
+
+    def test_without_a_key_the_page_may_post_to_the_api_and_another_site_may_not(self):
+        self._start()
+        chat = {"messages": [{"role": "user", "content": "hi"}]}
+        self.assertEqual(_request(self.api_port, "/v1/chat/completions", None, "POST", chat,
+                                  f"http://localhost:{self.web_port}")[0], 200)
+        self.assertEqual(_request(self.api_port, "/v1/chat/completions", None, "POST", chat,
+                                  f"http://evil.example:{self.web_port}")[0], 403)
+
+    def test_a_web_port_in_use_closes_the_api_socket(self):
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.1", self.web_port))
+            taken.listen()
+            with self.assertRaises(OSError):
+                serve(_service(), host="127.0.0.1", port=self.api_port, web_host="127.0.0.1", web_port=self.web_port)
+        with socket.socket() as again:                                             # the API port is free again
+            again.bind(("127.0.0.1", self.api_port))
 
     def test_the_web_port_needs_the_key_for_its_data(self):
         self._start("k3y")
@@ -115,14 +218,14 @@ class SplitListeners(unittest.TestCase):
         self.assertNotEqual(code, 404)
         self.assertEqual(_request(self.api_port, "/api/totals-reset", "k3y", "POST", {}, origin)[0], 404)
 
-    def test_one_socket_serves_both_when_the_ports_are_not_split(self):
-        self.httpd = serve(_service("k3y"), host="127.0.0.1", port=self.api_port,
-                           web_host="127.0.0.1", web_port=self.api_port)           # equal: one socket
+    def test_one_socket_serves_both_without_a_web_port(self):
+        self.httpd = serve(_service("k3y"), host="127.0.0.1", port=self.api_port)
         self.addCleanup(self._stop)
-        self.assertFalse(hasattr(self.httpd, "web"))
+        self.assertIsNone(self.httpd.web)
         port = self.api_port
         self.assertEqual(_request(port, "/")[0], 200)
         self.assertEqual(_request(port, "/api-monitor")[0], 200)
+        self.assertEqual(_request(port, "/status", "k3y")[0], 200)
         self.assertEqual(_request(port, "/v1/chat/completions", "k3y", "POST",
                                   {"messages": [{"role": "user", "content": "hi"}]})[0], 200)
 
