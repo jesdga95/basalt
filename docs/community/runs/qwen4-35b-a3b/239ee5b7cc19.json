@@ -14,7 +14,7 @@
     }
   ],
   "ram_gib": 93,
-  "cpu": "Intel Xeon Gold 6230, 13 cores",
+  "cpu": "Intel Xeon Gold 6230 - host: 1 socket, 20 cores / 40 threads; container: cpuset-pinned to 16 logical CPUs = 13 physical cores",
   "ram_gbps": 111.1,
   "os": "Linux",
   "quant": "NVFP4",
@@ -32,5 +32,5 @@
   "draft_len_struct": 6.8,
   "draft_len_prose": 1.6,
   "engine_args": "--gpu 0 --max-context 66661 --kv int8",
-  "notes": "Proxmox LXC container (16 of 40 threads, 72 of 93 GiB RAM), PCIe 3.0 host, GPU power-capped at 300 W"
+  "notes": "Proxmox LXC container: cpuset-pinned to 16 of the host's 40 threads (= 13 physical cores; 3 cores contribute both HT siblings), no CPU quota, 72 of 93 GiB RAM; ..."
 }
