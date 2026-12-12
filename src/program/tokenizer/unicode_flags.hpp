@@ -94,4 +94,7 @@ inline uint32_t ascii_lower(uint32_t c) { return (c >= 'A' && c <= 'Z') ? c + 32
 /// (undefined = 1), so "flags == 0" means out of range.
 const uint16_t* cpt_flag_table();
 
+/// The end of the third regex's match at `p` in [p, end); `p` when it does not match there.
+size_t match_words(const std::vector<uint32_t>& cps, const std::vector<uint16_t>& fl, size_t p, size_t end);
+
 }  // namespace basalt::program::tokenizer
