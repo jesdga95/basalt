@@ -55,6 +55,7 @@
 #include "models/hy4flash/vision_encoder.hpp"   // [vision]
 
 #include <cuda_runtime.h>
+#include <cublas_v2.h>
 
 #include <algorithm>
 #include <chrono>
@@ -351,6 +352,7 @@ private:
     // session_ring.cpp
     bool layer_zero_copy(const ExpertLayer& el) const;
     bool all_layers_zero_copy() const;
+    bool all_card_layers_exl3() const;
     size_t expert_past() const;
     size_t expert_ring_bytes(int cap) const { return 2 * (size_t) cap * stride_ + expert_past(); }
     size_t expert_ring_bytes() const { return expert_ring_bytes(g_.n_expert); }
@@ -483,6 +485,7 @@ private:
     // session_moe_prompt.cpp
     void moe_prompt_fp4(int l, int tl, int R, const kernels::NativeExpertLayout& lay, const uint8_t* const* ptrs, bool ringed);
     bool moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout& lay, std::string& err);
+    bool moe_prompt_stq(int l, int tl, int R, std::string& err);
     void publish(int g0, int G);
     bool await_ids(std::string& err);
 
@@ -564,6 +567,7 @@ private:
         const void **w_gu = nullptr, **w_dn = nullptr;
         cudaEvent_t copied = nullptr, done = nullptr;
     } stage_[2];
+    Stage stq_stage_[2];   // the prompt STQ path's blob staging: its own slots (copy_ and the ring's are not shared)
     cudaStream_t copy_ = nullptr, ids_st_ = nullptr;
     cudaEvent_t ids_ev_ = nullptr, ids_done_ = nullptr, h_done_[2] = {nullptr, nullptr};
     size_t stride_ = 0;
@@ -602,6 +606,14 @@ private:
     void* xq_n_ = nullptr;   // quant_n
     void *q8_ = nullptr, *ex_xq_ = nullptr, *ex_scr_ = nullptr, *ex_plan_ = nullptr, *ex_plan2_ = nullptr;
     float* ex_rows_ = nullptr;
+    // the STQ / EXL3 prompt path (the card's scratch's, adopt): the FP16 dequant ring, the fused path, the gate/up
+    // intermediate, and the stream and events that overlap them
+    uint16_t *stq_dq_gu_[2] = {nullptr, nullptr}, *stq_dq_dn_[2] = {nullptr, nullptr};
+    void *stq_gu_ = nullptr, *stq_fused_scr_ = nullptr;
+    uint8_t* stq_stage_host_[2] = {nullptr, nullptr};   // the card's scratch's pinned pack-read twins
+    StqFusedPlan *stq_fused_plan_ = nullptr, *h_stq_fused_plan_ = nullptr;
+    cudaStream_t stq_dq_stream_ = nullptr;
+    cudaEvent_t stq_dq_done_[2] = {nullptr, nullptr}, stq_dq_free_[2] = {nullptr, nullptr};
     float *h_x_ = nullptr, *d_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr, *h_e_ = nullptr, *h_evalid_ = nullptr;
     float *d_e_ = nullptr, *d_evalid_ = nullptr;
     uint8_t *eraw_ = nullptr, *h_eraw_ = nullptr, *d_eraw_ = nullptr;
@@ -617,6 +629,8 @@ private:
     // the L2 read-ahead during a MoE layer's wait (read_ahead): its stream, the event it starts behind, the mark it stops at
     // (device: the last word the weighted sum's wait saw) and each layer's ranges
     cudaStream_t ra_st_ = nullptr;
+    cublasHandle_t blas_ = nullptr;   // the STQ prompt path's FP16 GEMMs (this card's, init_card)
+    uint64_t stq_stage_seq_ = 0, stq_dq_seq_ = 0;   // the prompt STQ path's staging and dequant ring slots' sequence
     cudaEvent_t ra_ev_ = nullptr;
     uint32_t* ra_mark_ = nullptr;
     std::vector<L2Ranges> ra_;
@@ -671,9 +685,12 @@ private:
     struct CardState {
         cudaStream_t stream = nullptr, copy = nullptr, ids_st = nullptr, ra_st = nullptr;
         cudaEvent_t ev = nullptr, eng_ev = nullptr, ra_ev = nullptr, ids_ev = nullptr, ids_done = nullptr, h_done[2] = {nullptr, nullptr};
+        cublasHandle_t blas = nullptr;   // the STQ prompt's FP16 GEMMs (made on this card)
+        uint64_t stq_stage_seq = 0, stq_dq_seq = 0;   // the staging and dequant ring slots' sequence counters
         std::shared_ptr<Scratch> sc;
         std::shared_ptr<core::ExpertTier> tier;
         Stage stage[2];
+        Stage stq_stage[2];   // the prompt STQ path's blob staging slots
         uint32_t* ra_mark = nullptr;
         int32_t* rope_dev = nullptr;   // [vision] the 3-D rotary table, per card
         float *fin = nullptr, *logits = nullptr, *lp = nullptr;   // the head card's window products

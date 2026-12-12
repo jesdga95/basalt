@@ -18,6 +18,13 @@ bool Session::all_layers_zero_copy() const {
     return true;
 }
 
+bool Session::all_card_layers_exl3() const {
+    if (tier_n_c_ <= 0) return false;
+    for (int l = tier_lo_c_; l < tier_lo_c_ + tier_n_c_; ++l)
+        if (!layer_is_exl3(m_.pack().experts[(size_t) l])) return false;
+    return true;
+}
+
 size_t Session::expert_past() const {
     namespace mmq = basalt::prefill::mmq;
     size_t past = 16;
@@ -341,6 +348,11 @@ void Session::ring_start(int tl, int R) {
 
 // Layer `tl`'s experts are in their slot (waits for the worker thread that issued the copy); false when they could not be.
 bool Session::ring_ready(int tl, int R) {
+    // an EXL3/STQ layer's experts run staged or fused on their own path: the ring's slot layout (one stride per expert)
+    // does not fit their per-expert sizes
+    if (!ring_ || !tier_ || R < kRingRows || tl >= tier_n_c_ ||
+        layer_is_exl3(m_.pack().experts[(size_t) (tl + tier_lo_c_)]))
+        return false;
     const int slot = tl & 1;
     if (ring_layer_[slot] != tl) ring_start(tl, R);
     std::unique_lock<std::mutex> lk(ring_m_);
@@ -353,6 +365,7 @@ void Session::ring_ahead(int l, int R) {
     if (!ring_ || !tier_ || R < kRingRows) return;
     const int target = l < tier_lo_c_ ? 0 : l - tier_lo_c_ + 1;
     if (target >= tier_n_c_) return;
+    if (layer_is_exl3(m_.pack().experts[(size_t) (target + tier_lo_c_)])) return;   // STQ layers do not ring (ring_ready)
     if (ring_layer_[target & 1] != target) ring_start(target, R);
 }
 
@@ -370,6 +383,7 @@ prefill::CpuBusRates Session::cpu_rates() {
 bool Session::plan_cpu(int tl, int R, const std::vector<int32_t>& by_off, const std::vector<int32_t>& by_pairs, std::vector<int>& used, CpuShare& s, std::string& err) {
     const int K = g_.n_used, L = g_.n_latent;
     if (!tier_ || !tier_->pool() || R > kRingRows) return true;
+    if (layer_is_exl3(m_.pack().experts[(size_t) (tl + tier_lo_c_)])) return true;   // an STQ layer's rows run on the card (moe_prompt_stq)
     int bus = 0;
     for (int e : used) {
         const core::ExpertTier::Source src = tier_->locate(tl, e);

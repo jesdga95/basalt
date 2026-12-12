@@ -441,6 +441,31 @@ __global__ void swa_meta_kernel(const int32_t* __restrict__ pos0, int R, int win
     meta[3 * arows + t] = pos;
 }
 
+// a STQ prompt launch's rows, gathered from the latent's FP32 rows and narrowed to fp16 for the GEMMs
+__global__ void k_gather_f32_to_f16(const float* __restrict__ x, const int32_t* __restrict__ tok,
+                                    uint16_t* __restrict__ dst, int64_t total, int n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int64_t r = i / n;
+    const int c = (int) (i - r * n);
+    dst[i] = __half_as_ushort(__float2half_rn(x[(size_t) tok[r] * (size_t) n + (size_t) c]));
+}
+
+// the gate/up GEMM's interleaved fp32 rows (row t: gate j at 2j, up j at 2j + 1) through the clamped SwiGLU, narrowed to
+// fp16; gate capped at `limit`, up clamped to [-limit, limit] (limit 0: unclamped) -- the same clamp as the decode's
+__global__ void k_swiglu_interleaved_clamped_f16(const float* __restrict__ gu, uint16_t* __restrict__ h, int64_t n,
+                                                 float limit) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float g = gu[2 * i], u = gu[2 * i + 1];
+    if (limit > 0.f) {
+        g = fminf(g, limit);
+        u = fminf(fmaxf(u, -limit), limit);
+    }
+    const float v = g / (1.f + expf(-g)) * u;
+    h[i] = __half_as_ushort(__float2half_rn(v));
+}
+
 void swa_meta(const int32_t* pos0, int R, int window, int arows, int32_t* meta, void* stream) {
     if (R < 0 || R > arows || window <= 0) throw std::invalid_argument("swa_meta: invalid bounds");
     if (R == 0) return;
@@ -457,6 +482,18 @@ void weighted_sum_window(const float* const* rows, const float* w, int n_tok, in
     if (n_tok <= 0 || n <= 0) return;
     wsum_kernel<<<dim3((n + 255) / 256, n_tok), 256, 0, (cudaStream_t) stream>>>(rows, w, K, n, out);
     if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void gather_f32_to_f16(const float* x, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream) {
+    const int64_t total = rows * n;
+    if (total <= 0) return;
+    k_gather_f32_to_f16<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, tok, dst, total, n);
+}
+
+void swiglu_interleaved_clamped_f16(const float* gu, uint16_t* h, int64_t rows, int n_ff, float limit, void* stream) {
+    const int64_t n = rows * n_ff;
+    if (n <= 0) return;
+    k_swiglu_interleaved_clamped_f16<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(gu, h, n, limit);
 }
 
 void put_words(const void* src, void* dst, int n_words, void* stream) {

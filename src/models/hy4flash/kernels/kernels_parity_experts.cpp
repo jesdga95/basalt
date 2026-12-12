@@ -582,4 +582,63 @@ void test_fused_q8_planes() {
     bench_fused("swiglu_q8_planes", true, 2048, 1536);
 }
 
+void test_stq_prompt_helpers() {
+    std::mt19937 grng(2026);
+    std::uniform_real_distribution<float> ud(-8.0f, 8.0f);
+    // 1. gather_f32_to_f16: bit-exact against __float2half_rn
+    {
+        const int T = 17, R = 29, N = 1536;
+        std::vector<float> hx((size_t) T * N);
+        for (float& v : hx) v = ud(grng);
+        std::vector<int32_t> htok((size_t) R);
+        for (int i = 0; i < R; ++i) htok[(size_t) i] = (int32_t) (grng() % (unsigned) T);
+        float* dx = dev(hx);
+        int32_t* dtok = dev(htok);
+        uint16_t* ddst = nullptr;
+        cudaMalloc(&ddst, (size_t) R * N * sizeof(uint16_t));
+        gather_f32_to_f16(dx, dtok, ddst, R, N, nullptr);
+        cudaDeviceSynchronize();
+        std::vector<uint16_t> hgot = host(ddst, (size_t) R * N);
+        int bad = 0;
+        for (int r = 0; r < R; ++r) {
+            const int src = htok[(size_t) r];
+            for (int c = 0; c < N; ++c) {
+                const uint16_t want = __half_as_ushort(__float2half_rn(hx[(size_t) src * N + c]));
+                if (hgot[(size_t) r * N + c] != want) ++bad;
+            }
+        }
+        std::printf("%-30s bad %d  %s\n", "gather_f32_to_f16", bad, bad == 0 ? "ok" : "FAIL");
+        failures += (bad != 0);
+        cudaFree(dx);
+        cudaFree(dtok);
+        cudaFree(ddst);
+    }
+    // 2. swiglu_interleaved_clamped_f16: clamped (Hy4 limit = 10.0) and unclamped (limit = 0.0) vs fp64
+    for (float limit : {10.0f, 0.0f}) {
+        const int R = 19, F = 1536;
+        std::vector<float> hgu((size_t) R * 2 * F);
+        for (float& v : hgu) v = ud(grng) * 3.0f;   // spans [-24, 24] so limit=10.0 triggers on both gate and up
+        float* dgu = dev(hgu);
+        uint16_t* dh = nullptr;
+        cudaMalloc(&dh, (size_t) R * F * sizeof(uint16_t));
+        swiglu_interleaved_clamped_f16(dgu, dh, R, F, limit, nullptr);
+        cudaDeviceSynchronize();
+        std::vector<uint16_t> hgot = host(dh, (size_t) R * F);
+        std::vector<float> got_f((size_t) R * F);
+        std::vector<double> ref_d((size_t) R * F);
+        for (size_t i = 0; i < got_f.size(); ++i) {
+            got_f[i] = __half2float(__ushort_as_half(hgot[i]));
+            double g = hgu[2 * i], u = hgu[2 * i + 1];
+            if (limit > 0.0f) {
+                g = std::min(g, (double) limit);
+                u = std::min(std::max(u, -(double) limit), (double) limit);
+            }
+            ref_d[i] = g * sig(g) * u;
+        }
+        report(limit > 0.0f ? "swiglu_interleaved_clamped" : "swiglu_interleaved_unclamped", got_f, ref_d, 1e-3);
+        cudaFree(dgu);
+        cudaFree(dh);
+    }
+}
+
 }  // namespace hy4flash_kernels_parity_detail

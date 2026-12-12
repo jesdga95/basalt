@@ -101,8 +101,10 @@ bool Session::moe(int l, int R, std::string& err, bool fuse_tail) {
     const int E = g_.n_embd, K = g_.n_used, L = g_.n_latent;
     const int tl = l - tier_lo_c_;   // the tier's layer
     const ExpertLayer& el = m_.pack().experts[(size_t) l];
-    kernels::NativeExpertLayout lay = kernels::native_expert_layout(el.gu_type, el.d_type, L, g_.n_ff_exp);
-    if (lay.bytes != el.blob_bytes) {
+    const bool exl3 = layer_is_exl3(el);
+    kernels::NativeExpertLayout lay =
+        exl3 ? kernels::NativeExpertLayout{} : kernels::native_expert_layout(el.gu_type, el.d_type, L, g_.n_ff_exp);
+    if (!exl3 && !el.has_per_expert() && lay.bytes != el.blob_bytes) {
         err = "layer " + std::to_string(l) + "'s expert blob size does not match the layout";
         return false;
     }
@@ -112,10 +114,14 @@ bool Session::moe(int l, int R, std::string& err, bool fuse_tail) {
     ra.k = K;
     ra.weight_scale = g_.expert_scale;
     ra.gate = bk::RouterGate::Sigmoid;
-    const bool prompt = !win(R) && basalt::prefill::mmq::built();
-    moe_head(l, R, prompt);
-    if (prompt) {
-        if (!moe_prompt(l, tl, R, lay, err)) return false;
+    const bool batched = !win(R);   // more rows than a session's window: a prompt chunk or a batch window
+    moe_head(l, R, batched);
+    if (batched && (basalt::prefill::mmq::built() || exl3)) {
+        if (exl3) {
+            if (!moe_prompt_stq(l, tl, R, err)) return false;
+        } else if (!moe_prompt(l, tl, R, lay, err)) {
+            return false;
+        }
     } else if (!bsegs_.empty()) {   // a batch window's rows in one group
         if (!moe_group(l, tl, lay, 0, R, err)) return false;
     } else {
@@ -204,7 +210,7 @@ void Session::moe_head(int l, int R, bool prompt) {
             gemm_n(wsu, su, g_.n_ff_exp, R);
         }
     }
-    if (prompt && xq_lat_ && !fp4_head_skip) {
+    if (prompt && xq_lat_ && !fp4_head_skip && !layer_is_exl3(m_.pack().experts[(size_t) l])) {
         const ExpertLayer& el = m_.pack().experts[(size_t) l];
         mmq::quantize(xlat_, nullptr, xq_lat_, el.gu_type, L, L, R, stream_);
     }
@@ -247,8 +253,10 @@ bool Session::layer_replayed(int l, int64_t pos0, int R, const bk::HcPlainArgs& 
     const int E = g_.n_embd;
     const int tl = l - tier_lo_c_;
     const ExpertLayer& el = m_.pack().experts[(size_t) l];
-    const kernels::NativeExpertLayout lay = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_latent, g_.n_ff_exp);
-    if (lay.bytes != el.blob_bytes) {
+    const bool exl3 = layer_is_exl3(el);
+    const kernels::NativeExpertLayout lay =
+        exl3 ? kernels::NativeExpertLayout{} : kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_latent, g_.n_ff_exp);
+    if (!exl3 && !el.has_per_expert() && lay.bytes != el.blob_bytes) {
         err = "layer " + std::to_string(l) + "'s expert blob size does not match the layout";
         return false;
     }
@@ -310,8 +318,10 @@ bool Session::layer_batched(int l, int64_t pos0, int R, const bk::HcPlainArgs& h
     const int E = g_.n_embd;
     const int tl = l - tier_lo_c_;
     const ExpertLayer& el = m_.pack().experts[(size_t) l];
-    const kernels::NativeExpertLayout lay = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_latent, g_.n_ff_exp);
-    if (lay.bytes != el.blob_bytes) {
+    const bool exl3 = layer_is_exl3(el);
+    const kernels::NativeExpertLayout lay =
+        exl3 ? kernels::NativeExpertLayout{} : kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_latent, g_.n_ff_exp);
+    if (!exl3 && !el.has_per_expert() && lay.bytes != el.blob_bytes) {
         err = "layer " + std::to_string(l) + "'s expert blob size does not match the layout";
         return false;
     }

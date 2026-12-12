@@ -1,0 +1,159 @@
+// src/models/hy4flash/pack_test.cpp - the experts.layout parser (v6, v7 and v8's per-expert lines) and the CPU experts'
+// PAIR1 format, with hand-computed blob sizes. No GPU.
+#include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/platform/compiler.hpp"
+#include "models/hy4flash/pack.hpp"
+
+#include <cstdio>
+#include <string>
+#include <vector>
+
+using namespace basalt::models::hy4flash;
+
+namespace {
+
+int failures = 0;
+void check(bool ok, const std::string& what) {
+    std::printf("%-64s %s\n", what.c_str(), ok ? "ok" : "FAIL");
+    failures += !ok;
+}
+
+// A pack's geometry: 4 dense lead layers and 2 with experts, 4 experts, 1536 wide latent and experts.
+Geometry geo() {
+    Geometry g;
+    g.n_layers = 6;
+    g.n_dense = 4;
+    g.n_embd = 3072;
+    g.n_expert = 4;
+    g.n_used = 8;
+    g.n_latent = 1536;
+    g.n_ff_exp = 1536;
+    return g;
+}
+
+// PAIR1 at rate 24 (type 192) over 1536 x 1536 per matrix, hand-computed: gate 1536 * 1536 * 24 / 128 = 442368 bytes,
+// up the same, down 1536 * 1536 * 24 / 128, and six fp16 vectors 6 * (1536 + 1536) = 18432: 3 * 442368 + 18432.
+constexpr uint64_t kBlobRate24 = 1345536;
+// rate 28 (194), 32 (196) and 36 (198) at the same geometry: n_in * n_out * n / 128 per matrix plus the same tail.
+constexpr uint64_t kBlobRate28 = 1566720;
+constexpr uint64_t kBlobRate32 = 1787904;
+constexpr uint64_t kBlobRate36 = 2009088;
+// rate 40 (200) and rate 64 (212): 1536 * 1536 * n / 128 per matrix, the same tail.
+constexpr uint64_t kBlobRate40 = 2230272;
+constexpr uint64_t kBlobRate64 = 3557376;
+
+}  // namespace
+
+int main() {
+    const Geometry g = geo();
+    const uint64_t section = 1ull << 30;
+    std::vector<ExpertLayer> out;
+    std::string err;
+
+    // v6: one line per expert layer, `<l> <gu> <d> <off> <bytes>` (the layer's own types).
+    if (parse_experts_layout("4 8 8 0 1320960\n5 8 8 1320960 1320960\n", g, section, out, err)) {
+        check(out[4].present && out[4].gu_type == 8 && out[4].blob_bytes == 1320960, "v6: both layers parsed");
+        check(!out[4].has_per_expert(), "v6: no per-expert lines");
+    } else {
+        check(false, "v6: parses (" + err + ")");
+    }
+    // v7 adds the up rows' type, which must equal gate's; a pack that differs is refused.
+    check(parse_experts_layout("# experts v7\n4 8 8 0 1320960 8\n5 8 8 1320960 1320960 8\n", g, section, out, err) &&
+              out[5].d_type == 8,
+          "v7: gate and up agree");
+    check(!parse_experts_layout("# experts v7\n4 8 8 0 1320960 10\n5 8 8 1320960 1320960 8\n", g, section, out, err),
+          "v7: gate and up differing is refused");
+
+    // v8: per-expert lines `e <l> <expert> <gu> <d> <up> <bytes>`, the layer line's bytes the widest blob; the blobs
+    // pack one after another from the layer's offset, in expert order.
+    const std::string v8 =
+        "# experts v8\n"
+        "4 192 192 0 2009088 192\n"
+        "5 194 194 10000000 1566720 194\n"
+        "e 4 0 192 192 192 1345536\n"
+        "e 4 1 194 194 194 1566720\n"
+        "e 4 2 196 196 196 1787904\n"
+        "e 4 3 198 198 198 2009088\n"
+        "e 5 0 194 194 194 1566720\ne 5 1 194 194 194 1566720\n"
+        "e 5 2 194 194 194 1566720\ne 5 3 194 194 194 1566720\n";
+    if (parse_experts_layout(v8, g, section, out, err)) {
+        const ExpertLayer& el = out[4];
+        check(el.has_per_expert() && el.blob_bytes == kBlobRate36, "v8: per-expert lines parsed, slot is the widest blob");
+        check(el.gu_type_of(2) == 196 && el.d_type_of(3) == 198, "v8: each expert keeps its own rate");
+        check(el.blob_size(0) == kBlobRate24 && el.blob_size(1) == kBlobRate28 && el.blob_size(2) == kBlobRate32 &&
+                  el.blob_size(3) == kBlobRate36,
+              "v8: per-expert blob sizes");
+        check(el.blob_offset(0) == 0 && el.blob_offset(1) == kBlobRate24 &&
+                  el.blob_offset(2) == kBlobRate24 + kBlobRate28 &&
+                  el.blob_offset(3) == kBlobRate24 + kBlobRate28 + kBlobRate32,
+              "v8: blobs packed one after another from the layer's offset");
+        check(el.total_bytes(g.n_expert) == kBlobRate24 + kBlobRate28 + kBlobRate32 + kBlobRate36, "v8: the section's exact bytes");
+        check(out[5].blob_offset(3) == 10000000 + 3 * kBlobRate28, "v8: a uniform-rate layer packs at its own rate");
+    } else {
+        check(false, "v8: parses (" + err + ")");
+    }
+    // a layer line's slot must be exactly the widest expert's blob, and no expert may exceed it
+    check(!parse_experts_layout(
+              "# experts v8\n4 192 192 0 1345535 192\n"
+              "e 4 0 192 192 192 1345536\ne 4 1 192 192 192 1345536\ne 4 2 192 192 192 1345536\ne 4 3 192 192 192 1345536\n"
+              "5 194 194 0 1566720 194\ne 5 0 194 194 194 1566720\ne 5 1 194 194 194 1566720\ne 5 2 194 194 194 1566720\ne 5 3 194 194 194 1566720\n",
+              g, section, out, err),
+          "v8: a slot smaller than its widest expert is refused");
+    // duplicate and missing experts, an expert's gate and up differing, a short layer list, a run past the section
+    check(!parse_experts_layout(
+              "# experts v8\n4 192 192 0 1345536 192\n"
+              "e 4 0 192 192 192 1345536\ne 4 0 194 194 194 1345536\ne 4 1 192 192 192 1345536\ne 4 2 192 192 192 1345536\ne 4 3 192 192 192 1345536\n"
+              "5 194 194 0 1566720 194\ne 5 0 194 194 194 1566720\ne 5 1 194 194 194 1566720\ne 5 2 194 194 194 1566720\ne 5 3 194 194 194 1566720\n",
+              g, section, out, err),
+          "v8: a duplicate expert is refused");
+    check(!parse_experts_layout(
+              "# experts v8\n4 192 192 0 1345536 192\n"
+              "e 4 0 192 192 192 1345536\ne 4 1 192 192 192 1345536\ne 4 2 192 192 192 1345536\n"
+              "5 194 194 0 1566720 194\ne 5 0 194 194 194 1566720\ne 5 1 194 194 194 1566720\ne 5 2 194 194 194 1566720\ne 5 3 194 194 194 1566720\n",
+              g, section, out, err),
+          "v8: a missing expert is refused");
+    check(!parse_experts_layout(
+              "# experts v8\n4 192 192 0 1345536 192\n"
+              "e 4 0 192 192 194 1345536\ne 4 1 192 192 192 1345536\ne 4 2 192 192 192 1345536\ne 4 3 192 192 192 1345536\n"
+              "5 194 194 0 1566720 194\ne 5 0 194 194 194 1566720\ne 5 1 194 194 194 1566720\ne 5 2 194 194 194 1566720\ne 5 3 194 194 194 1566720\n",
+              g, section, out, err),
+          "v8: an expert whose gate and up differ is refused");
+    check(!parse_experts_layout("# experts v8\n4 192 192 0 1345536 192\ne 4 0 192 192 192 1345536\n", g, section, out, err),
+          "v8: a layer list shorter than the model's is refused");
+    check(!parse_experts_layout(
+              "# experts v8\n4 192 192 1073741820 1345536 192\n"
+              "e 4 0 192 192 192 1345536\ne 4 1 192 192 192 1345536\ne 4 2 192 192 192 1345536\ne 4 3 192 192 192 1345536\n"
+              "5 194 194 0 1566720 194\ne 5 0 194 194 194 1566720\ne 5 1 194 194 194 1566720\ne 5 2 194 194 194 1566720\ne 5 3 194 194 194 1566720\n",
+              g, section, out, err),
+          "v8: a layer running past the experts section is refused");
+    check(!parse_experts_layout("# experts v8\n4 x 192 0 1345536 192\n", g, section, out, err), "v8: a malformed line is refused");
+
+    // The CPU experts' PAIR1 format (expert_tier builds one per expert with the layer's SwiGLU limit): the blob's parts
+    // at hand-computed places, and the limit arriving as the format's clamp. PAIR1 CPU kernels are x86-only.
+    basalt::kernels::cpu::NativeFmt f;
+    if constexpr (!basalt::platform::kX86) {
+        check(!basalt::kernels::cpu::native_fmt(192, 192, 1536, 1536, f, err, 10.0f),
+              "PAIR1: native_fmt is refused on non-x86 builds");
+    } else {
+        if (basalt::kernels::cpu::native_fmt(192, 192, 1536, 1536, f, err, 10.0f)) {
+            check(f.bytes == kBlobRate24, "PAIR1: the blob's exact bytes match the layout's");
+            check(f.up_off == 442368 && f.down_off == 2 * 442368, "PAIR1: gate, up and down at hand-computed places");
+            check(f.tail == 6 * (1536 + 1536), "PAIR1: the six fp16 vectors' tail");
+            check(f.swiglu_limit == 10.0f, "PAIR1: the layer's SwiGLU limit reaches the format");
+        } else {
+            check(false, "PAIR1: native_fmt accepts the pair (" + err + ")");
+        }
+        basalt::kernels::cpu::NativeFmt f2;
+        check(!basalt::kernels::cpu::native_fmt(192, 160, 1536, 1536, f2, err, 0.f),
+              "PAIR1: gate and down of different trellis families are refused");
+        basalt::kernels::cpu::NativeFmt f3;
+        check(basalt::kernels::cpu::native_fmt(200, 200, 1536, 1536, f3, err, 0.f) && f3.bytes == kBlobRate40 &&
+                  f3.swiglu_limit == 0.f,
+              "PAIR1: rate 40 at the hand-computed size, no clamp");
+        basalt::kernels::cpu::NativeFmt f4;
+        check(basalt::kernels::cpu::native_fmt(212, 212, 1536, 1536, f4, err, 10.0f) && f4.bytes == kBlobRate64 &&
+                  f4.swiglu_limit == 10.0f,
+              "PAIR1: rate 64 (4.000 bpw) at the hand-computed size with clamp");
+    }
+    return failures ? 1 : 0;
+}

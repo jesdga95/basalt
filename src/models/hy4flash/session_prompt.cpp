@@ -66,9 +66,11 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
     }
     if (floor_R) want = floor_R;   // with a split: the chunk runs on both cards whole, so this card takes the other's size
     else if (max_rows > 0) want = std::min(want, max_rows);
-    // When every expert is already on the main card and MMQ reads them zero-copy (no read-past padding), keep the expert
-    // tier intact and skip the expert ring: zero D2D copies, zero lending, and zero post-prompt restore.
-    if (tier_ && tier_->all_on_main() && all_layers_zero_copy()) {
+    // When every expert is already on the main card and the prompt reads them zero-copy (MMQ without read-past padding,
+    // or STQ which never uses the uniform-stride ring), keep the expert tier intact and skip the ring: zero D2D copies,
+    // zero lending, and zero post-prompt restore.
+    const bool all_stq = all_card_layers_exl3();
+    if (tier_ && tier_->all_on_main() && (all_layers_zero_copy() || all_stq)) {
         for (int R = want; R >= (floor_R ? want : std::min(want, 8192)); R /= 2) {
             std::string e;
             if (make_bufs(big_, R, e)) {
@@ -78,7 +80,7 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
             }
         }
     }
-    const bool ringed = total >= kRingRows && tier_ && !ring_;
+    const bool ringed = total >= kRingRows && tier_ && !ring_ && !all_stq;
     const int rcap = ringed ? ring_target_cap(want) : 0;
     // a bounded lend: the tier gives up only the slots the chunk's buffers and the ring need, and the rest keep their experts
     // (the ring stages those card to card, and the first turn after the prompt finds them); all of them when that is not enough
