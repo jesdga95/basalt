@@ -5,11 +5,6 @@ cmake_minimum_required(VERSION 3.24)
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(_basalt_cuda_arch_default ON)
 endif()
-# CUDA code links the static CUDA runtime by default, while CUDA::cudart links the shared one. MSVC rejects the symbols
-# the two define in common, so Windows links the shared runtime alone. A -DCMAKE_CUDA_RUNTIME_LIBRARY given overrides.
-if(WIN32 AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
-  set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
-endif()
 # The generator, its build tool and nvcc, before project() runs any of them (cmake/requirements.cmake).
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/requirements.cmake)
 basalt_check_build_tools()
@@ -79,16 +74,18 @@ endfunction()
 if(NOT DEFINED CUDAToolkit_ROOT AND NOT DEFINED ENV{CUDAToolkit_ROOT} AND CMAKE_CUDA_COMPILER_TOOLKIT_ROOT)
   set(CUDAToolkit_ROOT "${CMAKE_CUDA_COMPILER_TOOLKIT_ROOT}")
 endif()
-# the CUDA language gives the .cu compile rules but not the imported targets, so `CUDA::cudart` is brought in
-# explicitly for the host-side programs that call the runtime themselves
+# the CUDA language gives the .cu compile rules but not the imported targets, so the runtime is brought in explicitly
+# for the host-side programs that call it themselves
 find_package(CUDAToolkit REQUIRED)
 # Main kernels (NVFP4 tensor cores, TMA, Blackwell instructions) compile for sm_120 only.
 # When PEER_ADA or PEER_AMPERE is enabled, peer kernels (Q8_1/Q2_0 expert rows, standard CUDA) additionally
 # compile for sm_89 (Ada) or sm_86 / sm_80 (Ampere) so a non-Blackwell card can serve as the expert tier.
 # cmake/target_arch.cmake has checked CMAKE_CUDA_ARCHITECTURES: one capability, 12.0 or 12.1 (BASALT_CUDA_CC).
 message(STATUS "basalt: CUDA arch ${CMAKE_CUDA_ARCHITECTURES}")
-set(_gpu_runtime_target CUDA::cudart)
-set(_gpu_blas_target CUDA::cublas)
+# The CUDA runtime is linked statically everywhere (CUDA code takes it so by default, CMAKE_CUDA_RUNTIME_LIBRARY), so a
+# program never needs a cudart library at run time; only the driver's own library loads. cuBLAS is reached through
+# `cublas_library` (cmake/cublas.cmake), never linked.
+set(_gpu_runtime_target CUDA::cudart_static)
 set(_gpu_include_directories ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 
 # MSVC reports __cplusplus as 199711L unless /Zc:__cplusplus is given. cuda.h applies alignas(TENSOR_MAP_ALIGN) to
@@ -116,6 +113,7 @@ endif()
 
 # The `warnings` and `platform` targets, one file shared with the standalone `tools/vision` configuration.
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/platform.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/cublas.cmake)
 
 # BASALT_MODELS: which models this build contains (all by default).
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/models.cmake)
@@ -337,12 +335,12 @@ if(BUILD_TESTING)
   # the dmtp section's kernels: the tap layouts, the positions and the selector's mix (a GPU check)
   add_executable(qwen4exp_dmtp_ops_test tests/models/qwen4exp/dmtp_ops_test.cpp src/models/qwen4exp/kernels/dmtp_ops.cu)
   target_include_directories(qwen4exp_dmtp_ops_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_link_libraries(qwen4exp_dmtp_ops_test PRIVATE CUDA::cudart ${_gpu_runtime_target})
+  target_link_libraries(qwen4exp_dmtp_ops_test PRIVATE ${_gpu_runtime_target})
   basalt_gpu_test(NAME qwen4exp_dmtp_ops_test COMMAND qwen4exp_dmtp_ops_test)
   add_executable(qwen4exp_dmtp_forward_test tests/models/qwen4exp/dmtp_forward_test.cpp src/models/qwen4exp/decode/dmtp.cpp
     src/models/qwen4exp/decode/native_head.cpp)
   target_include_directories(qwen4exp_dmtp_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_link_libraries(qwen4exp_dmtp_forward_test PRIVATE model_qwen4exp_kernels window_gemm core model CUDA::cudart ${_gpu_runtime_target})
+  target_link_libraries(qwen4exp_dmtp_forward_test PRIVATE model_qwen4exp_kernels window_gemm core model ${_gpu_runtime_target})
 # per-phase sampling (thinking temperature until the closing token), host only
   add_executable(qwen4exp_phase_sampler_test tests/models/qwen4exp/phase_sampler_test.cpp)
   target_include_directories(qwen4exp_phase_sampler_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -1024,13 +1022,13 @@ if(BASALT_MODEL_QWEN4EXP)
 if(BUILD_TESTING)
   add_executable(qsa_prompt_attn_parity tests/models/qwen4exp/kernels/qsa_prompt_attn_parity.cpp)
   target_include_directories(qsa_prompt_attn_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-  target_link_libraries(qsa_prompt_attn_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_prefill CUDA::cudart)
+  target_link_libraries(qsa_prompt_attn_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_prefill ${_gpu_runtime_target})
   basalt_gpu_test(NAME qsa_prompt_attn_parity COMMAND qsa_prompt_attn_parity 32768 2048 1)
   set_tests_properties(qsa_prompt_attn_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # the block-union prompt attention's union and split-D tiles vs FP64 (GPU, synthetic); --dump --bench: the microbench
   add_executable(qsa_prompt_union_parity tests/models/qwen4exp/kernels/qsa_prompt_union_parity.cpp)
   target_include_directories(qsa_prompt_union_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-  target_link_libraries(qsa_prompt_union_parity PRIVATE model_qwen4exp_kernels CUDA::cudart)
+  target_link_libraries(qsa_prompt_union_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME qsa_prompt_union_parity COMMAND qsa_prompt_union_parity)
   set_tests_properties(qsa_prompt_union_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
@@ -1039,7 +1037,7 @@ endif()
 if(BUILD_TESTING)
   add_executable(qsa_topk_active_parity tests/models/qwen4exp/kernels/qsa_topk_active_parity.cpp)
   target_include_directories(qsa_topk_active_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-  target_link_libraries(qsa_topk_active_parity PRIVATE model_qwen4exp_kernels CUDA::cudart)
+  target_link_libraries(qsa_topk_active_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME qsa_topk_active_parity COMMAND qsa_topk_active_parity)
   set_tests_properties(qsa_topk_active_parity PROPERTIES SKIP_RETURN_CODE 77)
 endif()
