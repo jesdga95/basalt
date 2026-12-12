@@ -121,9 +121,8 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         if (pools.v_q51 == nullptr) return false;
         return launch<7>(q, pools, ids, steps, cap, s, attn, n_q, st);
     }
-    if (pools.k_q4 != nullptr) {   // Q4_0 K and V: mode 4; NVFP4: the v3 warp kernel
-        if (pools.v_q4 == nullptr) return false;
-        if (!pools.kv_fp4) return launch<4>(q, pools, ids, steps, cap, s, attn, n_q, st);
+    if (pools.k_q4 != nullptr) {   // NVFP4: the v3 warp kernel
+        if (pools.v_q4 == nullptr || !pools.kv_fp4) return false;
         // NVFP4 rows run on the v3 warp kernel, which decodes the code bytes into its MMA fragments at use.
         return launch_warp<KV3_NVFP4, false>(q, pools, ids, steps, cap, s, attn, n_q, st, nullptr, nullptr);
     }
@@ -147,8 +146,7 @@ bool qsa_prompt_attn_gated(const float* q, const QsaAttnPools& pools, const int3
         return false;
     cudaStream_t st = (cudaStream_t) stream;
     if (pools.k_q80) return false;   // K8V5: no gated kernel for it
-    if (pools.k_q4) {   // Q4_0: the caller rotates q and un-rotates the output, so the gate stays outside; NVFP4
-                        // takes the gated kernel, which rotates q in its prologue and the output in its epilogue
+    if (pools.k_q4) {   // NVFP4 rotates q in the gated kernel's prologue and the output in its epilogue
         if (pools.v_q4 == nullptr || !pools.kv_fp4) return false;
         return launch_warp<KV3_NVFP4, true>(q, pools, ids, steps, cap, s, nullptr, n_q, st, q_full, out16);
     }

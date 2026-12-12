@@ -112,7 +112,7 @@ __device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long lo
         // reads the Q4_0 pool instead of dereferencing the null v_q (no call site does today; PR review)
         if (value) load8_q4(p, value, row, d0, out);
         else load8_q8(p, value, row, d0, out);
-    } else load8_q4(p, value, row, d0, out);
+    }
 }
 
 template <int KV_MODE, bool SEG = false>
@@ -284,8 +284,12 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         std::exit(1);
     }
     const int kv_mode = pools.k_q80 != nullptr ? 7
-                        : pools.k_q4 != nullptr ? (pools.kv_fp4 ? 4 : 2)
+                        : pools.k_q4 != nullptr ? 4
                         : (pools.k_q != nullptr && pools.v_q4 != nullptr ? 3 : (pools.k_q != nullptr ? 1 : 0));
+    if (kv_mode == 4 && (!pools.v_q4 || !pools.kv_fp4)) {
+        basalt::log::error("basalt", "qsa_decode_attn_batch: incomplete NVFP4 pools");
+        std::exit(1);
+    }
     const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
     // per query: [acc: n_chunks*n_head*HD][m: n_chunks*n_head][l: n_chunks*n_head], all offsets from one stride
     const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
@@ -303,9 +307,6 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
                                                         scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     else if (kv_mode == 3)
         ATTN_CHUNK(3)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
-                                                        scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
-    else if (kv_mode == 2)
-        ATTN_CHUNK(2)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     else if (kv_mode == 1)
         ATTN_CHUNK(1)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
@@ -364,11 +365,11 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
         std::exit(1);
     }
     const int kv_mode = pools.k_q80 != nullptr ? 7
-                        : pools.k_q4 != nullptr ? (pools.kv_fp4 ? 4 : 2)
+                        : pools.k_q4 != nullptr ? 4
                         : (pools.k_q != nullptr && pools.v_q4 != nullptr ? 3 : (pools.k_q != nullptr ? 1 : 0));
     if (kv_mode == 7 ? (!pools.v_q51)
                      : (kv_mode == 3 ? (!pools.k_scale || !pools.v_q4)
-                     : ((kv_mode == 2 || kv_mode == 4) ? (!pools.v_q4) : (kv_mode == 1 ? (!pools.v_q || !pools.k_scale || !pools.v_scale)
+                     : (kv_mode == 4 ? (!pools.v_q4 || !pools.kv_fp4) : (kv_mode == 1 ? (!pools.v_q || !pools.k_scale || !pools.v_scale)
                                                                                        : (!pools.k_pool || !pools.v_pool))))) {
         basalt::log::error("basalt", "qsa_decode_attn: incomplete KV pools");
         std::exit(1);
@@ -388,9 +389,6 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
                                                         scale, part_acc, part_m, part_l, n_chunks, 0, 0);
     else if (kv_mode == 3)
         ATTN_CHUNK(3)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
-                                                        scale, part_acc, part_m, part_l, n_chunks, 0, 0);
-    else if (kv_mode == 2)
-        ATTN_CHUNK(2)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, 0, 0);
     else if (kv_mode == 1)
         ATTN_CHUNK(1)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,

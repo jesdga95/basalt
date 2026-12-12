@@ -1,7 +1,7 @@
 // tests/models/qwen4exp/kernels/qsa_dec_fused_parity.cpp - qsa_dec_kv_post / qsa_dec_q_post against the separate kernels the verify
-// window ran, including rotated Q4_0 or NVFP4 or INT8 appends with a host copy. Checks bitwise parity for windows of
+// window ran, including rotated NVFP4 or INT8 appends with a host copy. Checks bitwise parity for windows of
 // 1..8 rows at every block phase, with and without a rotary offset, then measures the separate and fused stages.
-//   qsa_dec_fused_parity [iters] [split] [q4] [fp4]   (fp4: NVFP4 blocks instead of Q4_0; needs q4)
+//   qsa_dec_fused_parity [iters] [split] [nvfp4]
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
@@ -67,11 +67,6 @@ int main(int argc, char** argv) {
     const int iters = argc > 1 ? std::atoi(argv[1]) : 500;
     const bool split = argc > 2 && std::atoi(argv[2]) != 0;   // kv_post as its two parts
     const bool q4 = argc > 3 && std::atoi(argv[3]) != 0;
-    const bool fp4 = argc > 4 && std::atoi(argv[4]) != 0;   // NVFP4 in the same 18-byte slots
-    if (fp4 && !q4) {
-        std::fprintf(stderr, "fp4 needs q4\n");
-        return 2;
-    }
     const k::QsaShapes s = k::qsa_real_shapes();
     const int NKV = (int) s.n_head_kv, HD = (int) s.head_dim, NH = (int) s.n_head, IQ = (int) s.idx_n_head,
               ID = (int) s.idx_dim, P = (int) s.page_size;
@@ -142,7 +137,7 @@ int main(int argc, char** argv) {
                 k::fwht256_cuda(vcur, vrot, n * NKV, cs);
                 for (int t = 0; t < n; ++t)
                     k::kv_append_q4_step(x.k4, x.v4, d_table, steps + t * k::kStepCount, kc + t * NKV * HD,
-                                         vrot + t * NKV * HD, s, cs, &hp, fp4);
+                                         vrot + t * NKV * HD, s, cs, &hp, true);
             } else {
                 for (int t = 0; t < n; ++t)
                     k::kv_append_q8_step(x.kq, x.vq, x.ks, x.vs, d_table, steps + t * k::kStepCount, kc + t * NKV * HD,
@@ -169,7 +164,7 @@ int main(int argc, char** argv) {
             k::QsaDecKvPost a;
             a.kcur = kc; a.vcur = vcur; a.pos_k = pos_k; a.k_norm = knorm; a.steps = steps;
             a.k_q = x.kq; a.v_q = x.vq; a.k_scale = x.ks; a.v_scale = x.vs; a.page_table = d_table; a.host = hp;
-            a.k_q4 = x.k4; a.v_q4 = x.v4; a.kv_fp4 = fp4;
+            a.k_q4 = x.k4; a.v_q4 = x.v4; a.kv_fp4 = q4;
             a.idx_raw = raw; a.idx_k_norm = iknorm; a.tail = x.tail; a.dead = x.dead; a.pooled = x.pooled; a.pooled_stride = (int) ID;
             a.block_pos = x.bpos; a.tail_snap = x.snap; a.max_cells = max_cells; a.eps = 1e-6f;
             if (split) {   // the indexer part, then the K/V part
@@ -242,7 +237,7 @@ int main(int argc, char** argv) {
                     compare_cpu(k_before_rotation, k1);
                     compare_cpu(q_before_rotation, q1);
                     const double relative = max_error / std::max(max_ref, 1e-30);
-                    std::printf("%s CPU rotation: max abs %.3g | relative max %.3g\n", fp4 ? "NVFP4" : "Q4_0", max_error,
+                    std::printf("NVFP4 CPU rotation: max abs %.3g | relative max %.3g\n", max_error,
                                 relative);
                     if (relative > 1e-6) ++g_fail;
                 }
@@ -306,7 +301,7 @@ int main(int argc, char** argv) {
         cmp("q_idx (last window)", ndiff(af.data(), bf.data(), af.size()));
     }
     if (bad) ++g_fail;
-    std::printf("%s: %d windows, %lld cells: %s\n", !q4 ? "int8" : (fp4 ? "NVFP4" : "Q4_0"), windows, (long long) p,
+    std::printf("%s: %d windows, %lld cells: %s\n", !q4 ? "int8" : "NVFP4", windows, (long long) p,
                 bad ? "FAIL" : "bitwise");
     // microbench: a window of n rows at a block-completing position
     for (int n : {1, 2, 3, 4, 8}) {
