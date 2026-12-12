@@ -11,6 +11,7 @@ context are rejected with a 400, never truncated.
 """
 from __future__ import annotations
 
+import copy
 import faulthandler
 import json
 import math
@@ -30,9 +31,10 @@ faulthandler.enable()   # a segfault leaves a Python traceback on stderr, before
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # also runnable as a script
-from serve import ROOT, service  # noqa: E402
+from serve import ROOT, model_catalog, service  # noqa: E402
 from serve.config import (build_parser, check_engine_flags,  # noqa: E402
-                          engine_flags_of, grammar_words, model_line, model_settings, more_samplers_on, settings_view,
+                          config_dir, engine_flags_of, grammar_words, model_line, model_settings, more_samplers_on,
+                          read_config, settings_view,
                           sampling_defaults_from_config, sampling_items, shared_line, slots_text,
                           start_items, with_spec)
 from serve.engine import process as engine_process  # noqa: E402
@@ -619,6 +621,10 @@ def main() -> int:
     shared = Shared(logs)
     shared.image_sources = image_sources
     shared.settings_view = settings_view(a.config, sys.argv[1:])
+    if a.config:
+        shared.config_entries = copy.deepcopy(read_config(a.config)["models"])
+        shared.config_dir = str(config_dir(a.config))
+    shared.model_dir = model_catalog.load_dir(shared)
     used_argv = settings[0][1]
     if any(x == "--api-key" and i + 1 < len(used_argv) and not used_argv[i + 1].strip() or x.strip() == "--api-key="
            for i, x in enumerate(used_argv)):
