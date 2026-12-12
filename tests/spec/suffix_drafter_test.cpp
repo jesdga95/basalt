@@ -256,6 +256,23 @@ void unit_tests() {
         init_slot(prompt, pick, false, "a matching slot prefix extends without copying tables");
         compare();
     }
+    {   // the shortcut's token test is the window's own room: a window of 8 needs 7 proposals, which it can carry
+        check(SuffixDrafter::fill_tokens(8) == 7, "a window of 8 asks for 7 proposals");
+        check(SuffixDrafter::fill_tokens(9) == 8 && SuffixDrafter::fill_tokens(16) == SuffixDrafter::LONG_ORDER,
+              "a wider window asks for at most LONG_ORDER");
+        check(SuffixDrafter::fill_tokens(4) == 3 && SuffixDrafter::fill_tokens(2) == 1, "a narrow window asks for its own room");
+        std::vector<int32_t> doc;   // a 16-token stretch quoted once more: a 16-token match behind the tail
+        for (int i = 0; i < 32; ++i) doc.push_back(7000 + i);
+        for (int i = 0; i < 16; ++i) doc.push_back(7000 + i);
+        SuffixDrafter d;
+        d.append(doc.data(), doc.size());
+        int32_t out[16] = {};
+        int match = 0;
+        const int k = d.propose_after(nullptr, 0, SuffixDrafter::fill_tokens(8), out, &match);
+        check(match == 16 && k == 7, "a window of 8 carries 7 proposals behind a 16-token match");
+        check(k < SuffixDrafter::LONG_ORDER, "the fixed LONG_ORDER test could not pass in a window of 8");
+        check(out[0] == 7016 && out[6] == 7022, "the proposals are the quoted stretch's continuation");
+    }
     {   // min_match < 3 clamps both min_match_ and max_match_ to at least 3
         SuffixDrafter d(1, 2, 1024);
         const std::vector<int32_t> doc = {10, 11, 12, 13, 14, 10, 11, 12};

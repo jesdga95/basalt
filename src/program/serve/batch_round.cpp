@@ -45,6 +45,8 @@ struct SlotWin {
     std::string line;
     const char* fin = nullptr;
     int want = 0;
+    int sfx_skip = 0;        // the lookup match that skipped this round's drafter launch (0: not skipped)
+    int sfx_skip_k = 0;      // and the proposals it held
     bool drafting = false;
     bool solo = true;
     bool reading = false;    // the rows are prompt tokens the slot reads (BSlot::pend)
@@ -337,11 +339,17 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     w.fin = fin;
     w.want = fin == nullptr && s.max_window() > 1 ? drafts_ahead(T, s.max_window()) : 0;
     // a lone slot as the solo loop: no drafter pass when prompt lookup already holds a long, reliable match at the new tail
+    // (the token test is the window's own room, not LONG_ORDER: a lookup proposal never holds more than max_window() - 1
+    // tokens, so a fixed 8 asked for more than a window of 8 or 9 can carry and never held there)
     if (w.want > 0 && sl.sfx && lone_round) {
         const int k = sl.sfx->propose(s.max_window() - 1, sl.sbuf);
         const int m = sl.sfx->last_match();
-        if (m >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && k >= basalt::spec::SuffixDrafter::LONG_ORDER && bpolicy->lookup_rate(m) >= 0.90)
+        const int fill = basalt::spec::SuffixDrafter::fill_tokens(s.max_window());
+        if (m >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && k >= fill && bpolicy->lookup_rate(m) >= 0.90) {
             w.want = 0;
+            w.sfx_skip = m;
+            w.sfx_skip_k = k;
+        }
     }
     w.drafting = false;
     return true;
@@ -465,6 +473,8 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
                          msd(tw1, Clock::now()));
             for (int i = 0; i < T - 1; ++i) std::fprintf(f, " %.4f", (double) w.chance[i]);
             std::fputc('\n', f);
+            // one line per skipped drafter launch (the K counter)
+            if (w.sfx_skip > 0) std::fprintf(f, "K %d %d %d\n", w.sfx_skip, w.sfx_skip_k, s.max_window());
             if (fin != nullptr) std::fflush(f);
         }
     }
