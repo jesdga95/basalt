@@ -887,9 +887,7 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
 
 void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, void* stream,
                      const SegDst* dst, size_t off_c, size_t off_hv) {
-    bool too_wide = false;
-    for (int i = 0; i < n_rows; ++i) too_wide = too_wide || rows[i].n > max_n;   // a segment holds max_n, and rec_block indexes MAXT rows
-    if (n_rows < 1 || max_n < 1 || max_n > kSegMaxT || too_wide || !rows || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 ||
+    if (n_rows < 1 || max_n < 1 || max_n > kSegMaxT || !rows || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 ||
         a.h_v % a.h_k != 0 || a.nk != 0) {
         basalt::log::error("basalt", "dec_gdn_rec_seg: invalid arguments");
         std::exit(1);
