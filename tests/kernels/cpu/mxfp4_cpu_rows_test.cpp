@@ -1,4 +1,4 @@
-// tests/kernels/cpu/mxfp4_cpu_rows_test.cpp - MXFP4 multi-token CPU expert rows on AVX2, AVX-VNNI and AVX-512
+// tests/kernels/cpu/mxfp4_cpu_rows_test.cpp - MXFP4 multi-token CPU expert rows on AVX2, AVX-VNNI, AVX-512 and NEON
 // against ggml's single-token MXFP4 dot (bitwise equal) and a double-precision reference.
 //
 //     build/mxfp4_cpu_rows_test [--bench]
@@ -6,8 +6,10 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx2.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
+#include "basalt/kernels/cpu/mxfp4_neon.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
+#include "basalt/platform/compiler.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -24,7 +26,7 @@ namespace cpu = basalt::kernels::cpu;
 
 namespace {
 
-enum class Mode { Avx2Base, Avx2Vnni, Avx2Disp, Avx512 };
+enum class Mode { Avx2Base, Avx2Vnni, Avx2Disp, Avx512, Neon };
 
 const char* mode_name(Mode m) {
     switch (m) {
@@ -32,6 +34,7 @@ const char* mode_name(Mode m) {
         case Mode::Avx2Vnni: return "AVX2-vnni";
         case Mode::Avx2Disp: return "AVX2";
         case Mode::Avx512: return "AVX512";
+        case Mode::Neon: return "NEON";
     }
     return "";
 }
@@ -44,6 +47,7 @@ void run_mode(Mode m, bool gate, const uint8_t* w, size_t stride, size_t up, int
             case Mode::Avx2Vnni: cpu::mxfp4_256_gu_rows_vnni(w, stride, up, n, glu, act, nt, out, r0, r1); break;
             case Mode::Avx2Disp: cpu::mxfp4_256_gu_rows(w, stride, up, n, glu, act, nt, out, r0, r1); break;
             case Mode::Avx512: cpu::mxfp4_512_gu_rows(w, stride, up, n, glu, act, nt, out, r0, r1); break;
+            case Mode::Neon: cpu::mxfp4_neon_gu_rows(w, stride, up, n, glu, act, nt, out, r0, r1); break;
         }
     } else {
         switch (m) {
@@ -51,6 +55,7 @@ void run_mode(Mode m, bool gate, const uint8_t* w, size_t stride, size_t up, int
             case Mode::Avx2Vnni: cpu::mxfp4_256_down_rows_vnni(w, stride, n, act, nt, out, r0, r1); break;
             case Mode::Avx2Disp: cpu::mxfp4_256_down_rows(w, stride, n, act, nt, out, r0, r1); break;
             case Mode::Avx512: cpu::mxfp4_512_down_rows(w, stride, n, act, nt, out, r0, r1); break;
+            case Mode::Neon: cpu::mxfp4_neon_down_rows(w, stride, n, act, nt, out, r0, r1); break;
         }
     }
 }
@@ -80,7 +85,14 @@ int check(int n, int rows, bool gate, bool edge_scales, Mode mode, const cpu::Sw
         weights[i] = edge_scales ? (uint8_t) ((i / 17) % 140) : (uint8_t) (118 + rng() % 14);
         for (int k = 1; k < 17; ++k) weights[i + k] = (uint8_t) rng();
     }
-    const auto traits = wide ? ggml_get_type_traits_cpu_avx512 : ggml_get_type_traits_cpu_avx2;
+    const auto traits = [&](ggml_type t) -> const ggml_type_traits_cpu* {
+        if constexpr (basalt::platform::kArm64) {
+            (void) wide;
+            return ggml_get_type_traits_cpu(t);
+        } else {
+            return wide ? ggml_get_type_traits_cpu_avx512(t) : ggml_get_type_traits_cpu_avx2(t);
+        }
+    };
     const auto* q = traits(GGML_TYPE_Q8_0);
     const auto* dot = traits(GGML_TYPE_MXFP4);
     const auto* dw = ggml_get_type_traits(GGML_TYPE_MXFP4);
@@ -229,7 +241,6 @@ int check_dispatch() {
 }
 
 void run_bench() {
-    const bool vnni = cpu::cpu_avxvnni_ok(), avx512 = cpu::cpu_avx512_ok();
     const int hw = std::max(1, (int) std::thread::hardware_concurrency());
     const int threads = std::min(24, hw);
     std::printf("\nbench (%s, threads=%d):\n", cpu::cpu_name().c_str(), threads);
@@ -294,13 +305,19 @@ void run_bench() {
         };
         for (bool gate : {true, false}) {
             for (int nt : {1, 4, 6}) {
-                bench_one("AVX2-base", gate, Mode::Avx2Base, nt, 1);
-                if (vnni) bench_one("AVX2-vnni", gate, Mode::Avx2Vnni, nt, 1);
-                if (avx512) bench_one("AVX512", gate, Mode::Avx512, nt, 1);
-                if (threads > 1) {
-                    bench_one("AVX2-base", gate, Mode::Avx2Base, nt, threads);
-                    if (vnni) bench_one("AVX2-vnni", gate, Mode::Avx2Vnni, nt, threads);
-                    if (avx512) bench_one("AVX512", gate, Mode::Avx512, nt, threads);
+                if constexpr (basalt::platform::kArm64) {
+                    bench_one("NEON", gate, Mode::Neon, nt, 1);
+                    if (threads > 1) bench_one("NEON", gate, Mode::Neon, nt, threads);
+                } else {
+                    const bool vnni = cpu::cpu_avxvnni_ok(), avx512 = cpu::cpu_avx512_ok();
+                    bench_one("AVX2-base", gate, Mode::Avx2Base, nt, 1);
+                    if (vnni) bench_one("AVX2-vnni", gate, Mode::Avx2Vnni, nt, 1);
+                    if (avx512) bench_one("AVX512", gate, Mode::Avx512, nt, 1);
+                    if (threads > 1) {
+                        bench_one("AVX2-base", gate, Mode::Avx2Base, nt, threads);
+                        if (vnni) bench_one("AVX2-vnni", gate, Mode::Avx2Vnni, nt, threads);
+                        if (avx512) bench_one("AVX512", gate, Mode::Avx512, nt, threads);
+                    }
                 }
             }
         }
@@ -313,13 +330,22 @@ int main(int argc, char** argv) {
     bool bench = false;
     for (int i = 1; i < argc; ++i)
         if (std::string(argv[i]) == "--bench") bench = true;
-    if (!cpu::cpu_avx2_ok()) {
-        std::printf("mxfp4_cpu_rows_test SKIPPED: this CPU lacks AVX2\n");
-        return 77;
+    std::vector<Mode> modes;
+    if constexpr (basalt::platform::kArm64) {
+        if (!cpu::cpu_neon_ok()) {
+            std::printf("mxfp4_cpu_rows_test SKIPPED: this CPU lacks Arm64 NEON dotprod\n");
+            return 77;
+        }
+        modes.push_back(Mode::Neon);
+    } else {
+        if (!cpu::cpu_avx2_ok()) {
+            std::printf("mxfp4_cpu_rows_test SKIPPED: this CPU lacks AVX2\n");
+            return 77;
+        }
+        modes = {Mode::Avx2Base, Mode::Avx2Disp};
+        if (cpu::cpu_avxvnni_ok()) modes.push_back(Mode::Avx2Vnni);
+        if (cpu::cpu_avx512_ok()) modes.push_back(Mode::Avx512);
     }
-    std::vector<Mode> modes = {Mode::Avx2Base, Mode::Avx2Disp};
-    if (cpu::cpu_avxvnni_ok()) modes.push_back(Mode::Avx2Vnni);
-    if (cpu::cpu_avx512_ok()) modes.push_back(Mode::Avx512);
 
     int bad = 0;
     for (Mode m : modes) {
@@ -332,8 +358,16 @@ int main(int argc, char** argv) {
         bad += check(256, 33, true, false, m, cpu::SwiGlu{0.f, 0.f, 0.f, true});
         bad += check(2048, 37, true, false, m, cpu::SwiGlu{0.f, 4.f, 25.f, false});
         bad += check(2304, 37, false, false, m);
+        if (m == Mode::Neon) {   // odd block counts (nb = 1, 3, 5) exercise the 1..3 block tail loop
+            bad += check(32, 17, false, false, m);
+            bad += check(96, 17, true, false, m);
+            bad += check(160, 17, false, true, m);
+        }
     }
-    if (cpu::cpu_avx512_ok()) {
+    if constexpr (basalt::platform::kArm64) {
+        cpu::mxfp4_neon_gu_rows(nullptr, 0, 0, 256, cpu::SwiGlu{}, nullptr, 0, nullptr, 0, 1);
+        cpu::mxfp4_neon_down_rows(nullptr, 0, 256, nullptr, 0, nullptr, 0, 1);
+    } else if (cpu::cpu_avx512_ok()) {
         cpu::mxfp4_512_gu_rows(nullptr, 0, 0, 256, cpu::SwiGlu{}, nullptr, 0, nullptr, 0, 1);
         cpu::mxfp4_512_down_rows(nullptr, 0, 256, nullptr, 0, nullptr, 0, 1);
     }
