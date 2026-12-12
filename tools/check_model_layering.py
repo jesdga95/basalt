@@ -84,6 +84,8 @@ WIDTH_OK = {
     "include/basalt/kernels/q80p.cuh": "the Q8_0 head screen's instance for this row width; other widths are refused",
     "src/kernels/cuda/gdn_window.cu": "the block widths the GDN window kernel is instantiated for; others are refused",
     "src/prefill/moe_fp4.cu": "the row widths the FP4 quantizer is instantiated for; others are refused",
+    "src/prefill/moe_fp4_common.cuh": "the row widths the FP4 quantizer is instantiated for; others are refused",
+    "src/prefill/moe_fp4_quant.cuh": "the row widths the FP4 quantizer is instantiated for; others are refused",
     "src/prefill/moe_mmq.cu": "the Q2_0 blob layout of that format's instance",
     "include/basalt/prefill/moe_mmq.hpp": "the Q2_0 blob layout of that format's instance",
     "include/basalt/kernels/cpu/expert.hpp": "the capacity of the Q8_1 activation block, not a model width",
