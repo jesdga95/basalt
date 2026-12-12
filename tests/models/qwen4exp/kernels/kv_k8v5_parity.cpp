@@ -1,6 +1,6 @@
 // tests/models/qwen4exp/kernels/kv_k8v5_parity.cpp - K8V5 KV against host references (GPU, no model).
 //
-// Exercises the exact composed calls the engine's K8V5 path makes (layer.cpp, prefill/qsa.cpp, record_qsa.cpp):
+// Exercises the exact composed calls the engine's K8V5 path makes (layer_run.cpp, prefill/qsa.cpp, record_qsa.cpp):
 // the fwht256 rotation of K and V, the Q8_0 K / Q5_1 V block packers, the prompt batch packer, the gather, and
 // decode attention's KV_MODE 7 followed by the output's inverse Hadamard.
 //   1. K and V blocks: byte for byte vs the host packers (kv_k8v5.hpp's rules, ggml's block layouts);

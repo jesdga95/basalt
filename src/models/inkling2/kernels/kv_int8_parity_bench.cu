@@ -265,7 +265,7 @@ bool bench_attention() {
                                 "shards=%d waves=%.3f\n", (long long) depth, rows, mma_us, kv / mma_us / 1000.,
                                 chosen.shards, (double) chosen.blocks / chosen.slots);
                     // The shard rule against the halving rule it falls back to, interleaved: at the cell's own bound, then at
-                    // the serving graph's bucket bound with its proven lower bound (session.cpp's full_keys_of and its use).
+                    // the serving graph's bucket bound with its proven lower bound (session_forward.cpp's full_keys_of and its use).
                     using Shards = ink::Int8MmaShards;
                     const auto pair = [&](const ink::AttnArgs* args, int64_t bound, ink::Int8MmaPlanInfo& automatic,
                                           ink::Int8MmaPlanInfo& previous, double& auto_us, double& previous_us) {

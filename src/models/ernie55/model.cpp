@@ -51,7 +51,7 @@ constexpr float kLayerSlotWeights[42] = {
 // what a card holds for the forward's row buffers and state whatever its layers (the prompt path halves its chunk until
 // the buffers fit, so this is the floor a run needs, not what it spends)
 constexpr uint64_t kSplitPromptFloor = 1ull << 30;
-// the HCA window ring's capacity (session.cpp's kHcaWinCap)
+// the HCA window ring's capacity (session_internal.hpp's kHcaWinCap)
 constexpr int kSplitHcaWinCap = 256;
 
 inline float bf16_to_f32(uint16_t u) {

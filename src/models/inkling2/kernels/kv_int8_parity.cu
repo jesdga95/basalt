@@ -504,7 +504,7 @@ static bool check_decode_graph(bool reduced) {
     for (const ink::Int8MmaPlan plan : {ink::Int8MmaPlan::Auto, ink::Int8MmaPlan::SharedRing}) {
         if (!ok) break;
         const int pos0 = shape.depth - rows;   // the last row reads `depth` keys
-        int64_t bucket = 1024;                 // the serving graph's key bound (session.cpp full_keys_of)
+        int64_t bucket = 1024;                 // the serving graph's key bound (session_forward.cpp full_keys_of)
         while (bucket < shape.depth) bucket <<= 1;
         const int64_t fewest = shape.tight ? pos0 + 1 : bucket / 2 + 2 - rows;
         const int32_t pos[rows] = {pos0, pos0 + 1};

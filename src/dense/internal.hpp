@@ -146,7 +146,7 @@ struct ChunkScratch {
 
 struct SessionState;
 /// A second card that holds the model's last layers and reads them for the main card: the prompt split reads a long prompt's
-/// chunks through them while the main card reads the next chunk's first layers (stage.cpp).
+/// chunks through them while the main card reads the next chunk's first layers (stage_prompt_split.cpp).
 class Stage;
 struct StageDeleter {
     void operator()(Stage* p) const;

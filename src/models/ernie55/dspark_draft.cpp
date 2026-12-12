@@ -99,7 +99,7 @@ bool ErnieDsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_o
             !oa || !ob)
             return false;
 
-        {   // the fused decode sequence, as the main model's windows run it (session.cpp): one launch for the mixes,
+        {   // the fused decode sequence, as the main model's windows run it (session_forward.cpp): one launch for the mixes,
             // the pre and the norm, and one for the q_a and kv_a products off the one quantization
             kernels::PdlScope pdl(true, true);   // ends before the stage's host syncs
             mhc_pre_norm(res, (const float*) hc_fn->ptr, (const float*) hc_sc->ptr, (const float*) hc_bs->ptr, B, H,
@@ -124,7 +124,7 @@ bool ErnieDsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_o
                               win.ctx_start, B, g.hca_heads, g.hca_head_dim, p_->dp.window, kDsparkWinCap,
                               p_->d_attn_o, p_->stream);
         // the post, the split and the quantizations in one launch, the eight group products off one xq, the merge,
-        // the gate and the quantization in one (as the main model's windows: session.cpp's fused HCA path)
+        // the gate and the quantization in one (as the main model's windows: session_forward.cpp's fused HCA path)
         const int hpg = g.hca_heads / g.hca_o_groups;
         const int gin = hpg * g.hca_head_dim;
         const int gout = g.hca_o_lora;

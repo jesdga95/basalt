@@ -61,7 +61,7 @@ static_assert(CN_XOFF + MAXT * CN_W * 4 <= SMEM, "cn item fits");
 static_assert(32 * (4 * LR + 16) + 128 + 4 * 32 * 16 * 2 + (MAXT * (LR + 8) + 3 * MAXT * 4 * 32) * 4 + 10240 + 3 * (2 * 512 + 20) * 4 <= SMEM,
               "an 8-bit mma up slice of 32 columns with its B fragments and the top-10's dry run");
 
-// One q8_1 block (iq_kernels.cu's block_q8_1) and its q8_1_store: lane i holds value i of block ib.
+// One q8_1 block (block_q8_1) and its q8_1_store (iq_kernels_quant.cuh): lane i holds value i of block ib.
 struct HcQ81 {
     half2 ds;
     int8_t qs[32];

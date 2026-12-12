@@ -200,10 +200,10 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
 
 namespace {
 
-// The session's row constants (session.cpp): the rows of one attention step inside a chunk, and the indexer's raw ring.
+// The session's row constants (session_bufs.hpp): the rows of one attention step inside a chunk, and the indexer's raw ring.
 constexpr int kSplitAttRows = 2048;
 constexpr int kSplitRawRing = kSplitAttRows + 16;
-constexpr int kSplitSwaStep = 256;   // a window layer's ring beside its window (session.cpp kSwaStep)
+constexpr int kSplitSwaStep = 256;   // a window layer's ring beside its window (session_bufs.hpp kSwaStep)
 // what a card holds for the forward's row buffers and state whatever its layers (the prompt path halves its chunk until
 // the buffers fit, so this is the floor a run needs, not what it spends)
 constexpr uint64_t kSplitPromptFloor = 1ull << 30;

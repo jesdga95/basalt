@@ -39,7 +39,7 @@ namespace {
 constexpr int kClaimsPerRow = 128;
 // tokens after which the lookup counts that choose the main card's victims halve: the experts that recur over hundreds of
 // tokens keep their slots through runs of experts that come once (core::ExpertTierSpec::victim_half_life; a prompt clears
-// the counts, session.cpp)
+// the counts, session_prompt.cpp)
 constexpr int kVictimHalfLife = 256;
 // how many more lookups an admitted miss needs over its victim before promoting (core::ExpertTierSpec::admit_margin)
 constexpr int kAdmitMargin = 2;
@@ -100,7 +100,7 @@ uint64_t layer_cache_bytes(const Geometry& g, int il, int64_t positions, CacheFo
 
 /// The device bytes the drafter's weights take on its card (its scratch is kDrafterScratch beside them): the dspark
 /// section's tensors at their payload sizes, each expert matrix scaled to the kept experts when a ranking profile trims
-/// it and padded as dspark.cpp allocates it.
+/// it and padded as dspark_load.cpp allocates it.
 bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string& profile_dir, uint64_t& bytes, std::string& err) {
     bytes = 0;
     if (pack.dspark.empty() || pack.dspark.bytes == 0) return true;   // the pack carries none
@@ -497,7 +497,7 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
         uint64_t dsp = 0;
         std::string derr;
         if (dspark_weight_bytes(pack_, req_->draft_experts, req_->profile_dir, dsp, derr)) {
-            // on the head card the drafter reads its output matrix in place, on card 0 it carries a copy (dspark.cpp)
+            // on the head card the drafter reads its output matrix in place, on card 0 it carries a copy (dspark_load.cpp)
             split_dsp_head_ = dsp + kDrafterScratch;
             const TensorRef* ow = pack_.find("output.weight");
             split_dsp_card0_ = split_dsp_head_ + (ow ? ow->bytes : 0);

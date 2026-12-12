@@ -292,7 +292,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             return fail("out of device memory loading the loop's message queries");
     }
     // A pack converted with --trunk bf16 carries the fused projections in BF16. The pack says so itself — the probe is
-    // the first layer's q rows — and decode may then read them as they are (session.cpp), while every other path keeps
+    // the first layer's q rows — and decode may then read them as they are (session_forward.cpp), while every other path keeps
     // the Q8_0 copy the loader rounds from the same tensor.
     trunk_bf16_ = pack_trunk_bf16();
     if (trunk_bf16_) log::info("basalt inkling2", "trunk: BF16 in the pack, decode reads it as BF16");

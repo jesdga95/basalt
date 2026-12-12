@@ -333,7 +333,7 @@ void test_dsa_preabsorbed_mma512() {
 }
 
 // -----------------------------------------------------------------------------
-// 11. The batched Tensor-Core Lightning Indexer of session.cpp's `use_tc_indexer` path at its widest batch: tw = 128
+// 11. The batched Tensor-Core Lightning Indexer of session_forward.cpp's `use_tc_indexer` path at its widest batch: tw = 128
 //     query tokens per pass, one dequantized BF16 key tile of tile_k = 64 keys per cuBLAS GEMM, tiles over
 //     k0 = 0, 64, 128.  pos[t] = 70..197 with win_size = 32 puts the `older_n == top_k` boundary inside the batch (at
 //     pos = 95): the first 26 tokens take the select kernel's `older_n <= top_k` shortcut (whose scores the reduce

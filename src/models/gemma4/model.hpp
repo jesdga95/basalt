@@ -100,7 +100,7 @@ public:
     const model::LoadRequest& flags() const { return flags_; }
     /// The assistant drafter; null without one in the pack or with --spec below 2.
     const DrafterWeights* drafter() const { return drafter_.get(); }
-    /// What the sessions share (session.cpp's Shared): made by the first, gone with the last.
+    /// What the sessions share (session_internal.hpp's Shared): made by the first, gone with the last.
     std::weak_ptr<void>& shared() { return shared_; }
     /// [vision] The image encoder: staged with --vision, else it refuses pictures. One per model; ENC runs between requests.
     ImageEncoder& encoder() const { return vis_; }
