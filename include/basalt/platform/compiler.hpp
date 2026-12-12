@@ -37,8 +37,10 @@
 // Keeps per-width kernel instantiations out of their dispatch switch so each width gets its own register frame.
 #if defined(_MSC_VER)
 #define BASALT_NOINLINE __declspec(noinline)
+#define BASALT_FORCEINLINE __forceinline
 #else
 #define BASALT_NOINLINE __attribute__((noinline))
+#define BASALT_FORCEINLINE __attribute__((always_inline)) inline
 #endif
 
 namespace basalt::platform {

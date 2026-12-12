@@ -39,6 +39,7 @@ std::mutex g_fail_mu;
 constexpr uint64_t kHeader = 192;   // misaligned offset so rows straddle 4 KiB pages
 constexpr uint32_t kRows = 300000;
 constexpr int kHeads = 16;
+constexpr int kMinTickets = 8;   // per hammer thread, whatever the host's scheduling
 
 void expected_row(uint32_t row, uint32_t rb, uint8_t* out) {
     for (uint32_t b = 0; b < rb; ++b) out[b] = (uint8_t) ((row * 2654435761u + b * 97u) >> 7);
@@ -87,8 +88,10 @@ std::vector<uint32_t> window_rows(std::mt19937_64& rng, size_t tokens) {
     return rows;
 }
 
-// Threads that each keep up to three tickets in flight and collect them in a random order. Returns the number
-// of tickets collected; `ids` receives every ticket id seen, so a duplicate shows.
+// Threads that each keep up to three tickets in flight and collect them in a random order, for `secs` and at least
+// kMinTickets tickets each: a thread the host starts after `secs` still issues its share, so every call reads, and
+// a later call's thread `w` (the same seed) asks again for the rows an earlier one cached. Returns the number of
+// tickets collected; `ids` receives every ticket id seen, so a duplicate shows.
 uint64_t hammer(ng::PleReader& rd, uint32_t rb, int threads, double secs, std::set<uint32_t>& ids, const char* what) {
     std::atomic<bool> stop{secs <= 0};   // 0 s: the timer has ended before any thread runs
     std::atomic<uint64_t> issued{0}, collected{0};
@@ -110,9 +113,7 @@ uint64_t hammer(ng::PleReader& rd, uint32_t rb, int threads, double secs, std::s
                 mine.push_back(p.t.id);
                 ++collected;
             };
-            // every thread issues a few tickets even when the timer ends before it is scheduled
-            constexpr uint64_t kMinTickets = 16;
-            for (uint64_t mine_issued = 0; mine_issued < kMinTickets || !stop.load(std::memory_order_relaxed); ++mine_issued) {
+            for (int k = 0; k < kMinTickets || !stop.load(std::memory_order_relaxed); ++k) {
                 Pending p;
                 // mostly decode windows (1..8 tokens), sometimes a prompt chunk much larger than the in-flight window
                 const size_t tokens = (rng() % 16) == 0 ? 64 + rng() % 128 : 1 + rng() % 8;

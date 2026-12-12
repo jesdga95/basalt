@@ -61,15 +61,4 @@ inline Plan plan_context(int64_t requested, int64_t native, uint64_t free_bytes,
     return p;
 }
 
-/// The model's own spare (MiB) on top of `kModuleRoom` (512 MiB) when `--vram-reserve-mib` is omitted; a value given is
-/// honoured as it is (program/flag_rules.hpp).
-/// - Single card / peer main card (`cards <= 1`): 1536 MiB, headroom for 41-layer graph capture, `dfly`, and `mmq` prefill
-///   scratch.
-/// - Multi-card layer split (`cards > 1`): 512 MiB per card (+ 512 MiB `kModuleRoom` = 1024 MiB/card, 2048 MiB combined),
-///   since each card runs half the layers and only the head card runs the drafter.
-constexpr int kDefaultSingleCardReserveMib = 1536;
-constexpr int kDefaultSplitCardReserveMib = 512;
-
-inline int default_vram_reserve_mib(int cards) { return cards > 1 ? kDefaultSplitCardReserveMib : kDefaultSingleCardReserveMib; }
-
 }  // namespace basalt::models::hy4flash::ctxp

@@ -42,8 +42,8 @@ int vision(Context& context) {
         basalt::kernels::PleIoOptions pio;
         pio.mode = o.ple_io == "ram" ? basalt::kernels::PleIo::Mmap : basalt::kernels::PleIo::Direct;
         pio.lock = o.ple_io == "ram";
+        pio.reads = context.reads;   // the table in RAM is a part of the start's one pass
         pio.consts = ple_consts;
-        const auto tpl = Clock::now();
         pio.max_inflight = (uint32_t) o.ple_inflight;
         pio.cache_rows = (uint64_t) o.ple_row_cache;
         // Keep the SSD awake while rows are being asked for (PleReader::set_keepalive): some SSDs stall the first reads
@@ -75,10 +75,6 @@ int vision(Context& context) {
                                      "--ple-io ram (it then needs RAM for the table) or the model on an SSD is "
                                      "recommended", o.model.c_str(), dev.c_str());
         }
-        if (pio.lock)
-            basalt::log::info("basalt generate", "PLE table %s (--ple-io ram) in %.1f s",
-                         ple_table.locked() ? "locked in RAM" : "loaded (not locked)",
-                         std::chrono::duration<double>(Clock::now() - tpl).count());
         if (pio.keepalive_ms > 0)
             basalt::log::info("basalt generate", "the SSD is kept awake while rows are read: one page of the table after "
                                  "%.0f ms without a read, until %.0f s after the last request ", pio.keepalive_ms, pio.keepalive_window_s);

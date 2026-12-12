@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from serve.util.logbuf import CAPACITY, MAX_LINE, ColorStream, LogBuffer, TeeStream, tail_file
+from serve.tests.support import Tty
 from serve.util.loglevel import LevelReader, engine_line
 
 
@@ -249,11 +250,6 @@ class Tail(unittest.TestCase):
                 f.write("basalt load: cuda0 100 200\nbasalt: system: Linux\n")
             self.wait_for(b, 1)
             self.assertEqual([x["msg"] for x in b.since(0)[0]], ["basalt: system: Linux"])
-
-
-class Tty(io.StringIO):
-    def isatty(self):
-        return True
 
 
 LINES = ("[server] warning: model 76.9 GiB\nbasalt generate: error: boom\n[server] error: refused Host 'x'\n"

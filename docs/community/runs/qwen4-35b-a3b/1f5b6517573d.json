@@ -1,0 +1,34 @@
+{
+  "submitter": "SERVICIOIT",
+  "date": "2026-12-08",
+  "commit": "7f065b409b",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "5.0 x8"
+    }
+  ],
+  "ram_gib": 61,
+  "cpu": "AMD Ryzen 9 7900X, 12 cores",
+  "ram_gbps": 68.6,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 7948.5,
+  "prefill_64k_tps": 8788.5,
+  "decode_tps": 316.5,
+  "decode_conv_tps": 190.4,
+  "decode_struct_tps": 409.3,
+  "decode_prose_tps": 151.6,
+  "accept_conv_pct": 67.4,
+  "accept_struct_pct": 93.9,
+  "accept_prose_pct": 60.7,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.5,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

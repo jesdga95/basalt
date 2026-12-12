@@ -81,7 +81,7 @@ public:
     const Geometry& geo() const { return pack_.geo; }
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
     const uint8_t* head() const { return head_; }              ///< Q8_0 [n_vocab][n_embd]
-    const uint16_t* embedding() const { return embd_dev_; }    ///< BF16 [n_vocab][n_embd], mapped host memory
+    const uint16_t* embedding() const { return embd_dev_; }    ///< BF16 [n_vocab][n_embd], mapped host memory or VRAM fallback
     const float* embed_norm() const { return embed_norm_; }
     const float* output_norm() const { return output_norm_; }
     const float* output_query() const { return output_query_; }
@@ -110,7 +110,7 @@ public:
     /// [vision] The image encoder: staged with --vision, else it refuses pictures. One per model; ENC runs between requests
     /// and windows, so nothing reads the experts while it holds their memory (lend_room).
     ImageEncoder& encoder() const { return vis_; }
-    /// What the sessions share (session.cpp's Shared): made by the first, gone with the last.
+    /// What the sessions share (session_internal.hpp's Shared): made by the first, gone with the last.
     std::weak_ptr<void>& shared() { return shared_; }
     const DsparkWeights* dspark() const { return dspark_.get(); }   // DSPARK HOOK: null without a drafter or with --spec 1
     /// Whether expert e of layer l is on the card (every one, unless the context asked for made some spill to RAM), a
@@ -282,6 +282,12 @@ private:
                          uint16_t* dst = nullptr);
     /// Every layer's experts, the ones `spill_` sends to RAM there; their bytes on the card into `experts`.
     model::Result load_experts(core::LoadPlan& reads, int file, uint64_t& experts);
+    /// Unmaps and releases every expert range, last first; false on a CUDA failure, the steps already done recorded so a
+    /// later call resumes there.
+    bool release_expert_ranges();
+    /// Frees one expert placement (the buffers from `first_buffer` on, the ranges, the staging and the RAM copies) so
+    /// a start can place the experts again; dense weights and the drafter stay.
+    model::Result discard_start_experts(size_t first_buffer);
     /// Two cards (gpu-mode split): the layer split's cut by the shares (SplitHooks: split_spec and split_place below).
     model::Result plan_cards(const model::LoadRequest& req);
     // gpu-mode peer (PeerHooks): one second card holding spilled experts
@@ -325,6 +331,7 @@ private:
         uint8_t* va = nullptr;
         uint64_t bytes = 0, own = 0;
         unsigned long long handle = 0;   ///< the own backing; 0 while lent (lend_room)
+        bool own_unmapped = false, tail_unmapped = false;   ///< cleanup steps done (release_expert_ranges)
     };
     SpillPlan spill_;
     std::vector<Range> ranges_;

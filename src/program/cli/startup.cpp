@@ -1,5 +1,6 @@
 #include "startup.hpp"
 #include "arguments.hpp"
+#include "doctor.hpp"
 #include "help.hpp"
 #include "serve.hpp"
 
@@ -7,6 +8,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
@@ -112,13 +114,11 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
         return 0;
     }
     if (argc == 2 && std::strcmp(argv[1], "--list-flags") == 0) {   // the server's flag check: before anything touches CUDA
-        static const char* const kFlags[] = {
-#include "engine_flags.inc"
-        };
-        for (const char* flag : kFlags) std::printf("%s\n", flag);
+        for (const char* flag : model::built_flag_names()) std::printf("%s\n", flag);
         return 0;
     }
     if (argc >= 2 && std::strcmp(argv[1], "serve") == 0) return serve_subcommand(argc, argv);
+    if (argc >= 2 && std::strcmp(argv[1], "doctor") == 0) return doctor_subcommand(argc, argv);
     basalt::platform::install_crash_handler();
     // if memory runs out the kernel ends this process first, not the rest of the machine
     basalt::platform::prefer_oom_victim();
@@ -169,6 +169,12 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     // reads beside windows loads every kernel up front.  An explicit CUDA_MODULE_LOADING wins.
     if (o.serve && o.batch >= 2 && (adapter == nullptr || adapter->reads_beside(o)) && !module_loading_set)
         basalt::platform::set_env("CUDA_MODULE_LOADING", "EAGER");
+    // cuBLAS allocates a default workspace pool with each handle. A model whose handles all run on workspaces of their
+    // own never uses it, so it gets the smallest pool the cuBLAS guide names. Such a handle keeps that only while it sets
+    // its workspace after every cublasSetStream (which resets the handle to the default pool). An explicit
+    // CUBLAS_WORKSPACE_CONFIG wins.
+    if (adapter != nullptr && adapter->blas_own_workspaces() && std::getenv("CUBLAS_WORKSPACE_CONFIG") == nullptr)
+        basalt::platform::set_env("CUBLAS_WORKSPACE_CONFIG", ":16:8");
     return std::nullopt;
 }
 

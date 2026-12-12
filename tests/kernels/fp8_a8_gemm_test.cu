@@ -6,15 +6,15 @@
 //     products is exact in double, so the bound is the GPU's FP32 accumulation, its two scale products and the tile
 //     epilogue's BF16 staging;
 //   - the zero token's outputs are +0;
-//   - a token's outputs are the same bits at every call length (the token tiers Thin, Mid and Bulk, a partial tile);
+//   - a token's outputs are the same bits at every call length (the token tiers Thin, Mid and Narrow, a partial tile);
 //   - nothing past the last token is written;
 //   - the longest call repeated beside copy traffic on another stream (host-to-device and device-to-device) keeps its
 //     quiet bits, through the public entry and through a 64 x 128 schedule that runs two CTAs a SM: a stage refilled
 //     before every consumer's shared reads completed shows up only under such timing.
 // `hash` lines give an FNV-1a hash of each call's output for comparing builds.
-// --stress N: that repeat count (default 100; 0 only with --bench, which skips the repeat).  --bench: the long call
-// timed, us a call.  --tiers (with --bench): tile schedules timed through the same launcher, each checked bitwise
-// against the first.  Exit 77 without a GPU.
+// --stress N: that repeat count (default 100; 0 only with --bench, which skips the repeat).  --bench: the call timed at
+// 200, 300, 1024, 4096 and 16743 tokens, us a call.  --tiers (with --bench): at each of those lengths, tile schedules
+// timed through the same launcher, each checked bitwise against the public entry.  Exit 77 without a GPU.
 #include "basalt/kernels/fp8_gemm.hpp"
 #include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
 
@@ -160,10 +160,25 @@ struct F32Out {
     }
 };
 
+// us a call: the best of three rounds of 20
+template <typename F> double time_us(F f, cudaEvent_t a, cudaEvent_t b) {
+    double best = 1e30;
+    for (int round = 0; round < 3; ++round) {
+        ck(cudaEventRecord(a), "record");
+        for (int i = 0; i < 20; ++i) f();
+        ck(cudaEventRecord(b), "record");
+        ck(cudaEventSynchronize(b), "sync");
+        float ms = 0.0f;
+        ck(cudaEventElapsedTime(&ms, a, b), "elapsed");
+        best = std::min(best, 1000.0 * ms / 20.0);
+    }
+    return best;
+}
+
 struct Bench {
-    const ft::Fp8A8Operands& p;
+    ft::Fp8A8Operands p;
     float* y;
-    const std::vector<float>& ref;   // the first schedule's output
+    const std::vector<float>& ref;   // the public entry's outputs at the longest call: a T-token call's are its leading ones
     cudaEvent_t a, b;
     template <class S> void run(const char* name) {
         constexpr auto kernel = ft::fp8_a8_tma_mma_kernel<S, false, F32Out, ft::LinearIdentityEpilogue, false, ft::Fp8IdentityRows>;
@@ -173,32 +188,23 @@ struct Bench {
         ck(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes), "smem attribute");
         int per_sm = 0;
         ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, S::kThreads, bytes), "occupancy");
-        const int ctas = ROWS / S::kBlockRows * ((TMAX + S::kBlockTokens - 1) / S::kBlockTokens);
+        const int T = p.tokens, ctas = ROWS / S::kBlockRows * ((T + S::kBlockTokens - 1) / S::kBlockTokens);
         if (per_sm == 0) {
-            std::printf("tier %-26s regs %3d local %3zu B, smem %6d B, %3d threads: does not fit an SM\n", name, at.numRegs,
-                        (size_t) at.localSizeBytes, bytes, S::kThreads);
+            std::printf("tier T %5d %-26s regs %3d local %3zu B, smem %6d B, %3d threads: does not fit an SM\n", T, name,
+                        at.numRegs, (size_t) at.localSizeBytes, bytes, S::kThreads);
             return;
         }
         const auto launch = [&] { ft::launch_fp8_a8_tma_mma<S>(p, F32Out{y, ROWS}, ft::LinearIdentityEpilogue{}, nullptr); };
-        ck(cudaMemset(y, 0xff, (size_t) TMAX * ROWS * 4), "memset");
+        ck(cudaMemset(y, 0xff, (size_t) T * ROWS * 4), "memset");
         launch();
         ck(cudaDeviceSynchronize(), "tier run");
-        std::vector<float> got((size_t) TMAX * ROWS);
+        std::vector<float> got((size_t) T * ROWS);
         ck(cudaMemcpy(got.data(), y, got.size() * 4, cudaMemcpyDeviceToHost), "download");
         const bool same = std::memcmp(got.data(), ref.data(), got.size() * 4) == 0;
-        if (!same) FAIL("tier %s: output differs from the first tier's", name);
-        double best = 1e30;
-        for (int round = 0; round < 3; ++round) {
-            ck(cudaEventRecord(a), "record");
-            for (int i = 0; i < 20; ++i) launch();
-            ck(cudaEventRecord(b), "record");
-            ck(cudaEventSynchronize(b), "sync");
-            float ms = 0.0f;
-            ck(cudaEventElapsedTime(&ms, a, b), "elapsed");
-            best = std::min(best, 1000.0 * ms / 20.0);
-        }
-        std::printf("tier %-26s regs %3d local %3zu B, smem %6d B, %3d threads, %d a SM, %4d CTAs: %7.1f us, %s\n", name,
-                    at.numRegs, (size_t) at.localSizeBytes, bytes, S::kThreads, per_sm, ctas, best,
+        if (!same) FAIL("tier T %d %s: output differs from the public entry's", T, name);
+        const double us = time_us(launch, a, b);
+        std::printf("tier T %5d %-26s regs %3d local %3zu B, smem %6d B, %3d threads, %d a SM, %4d CTAs: %7.1f us, %s\n", T,
+                    name, at.numRegs, (size_t) at.localSizeBytes, bytes, S::kThreads, per_sm, ctas, us,
                     same ? "bitwise" : "DIFFERS");
     }
 };
@@ -356,34 +362,23 @@ int main(int argc, char** argv) {
     }
 
     if (bench) {
-        g.tokens = TMAX;
         cudaEvent_t a, b;
         ck(cudaEventCreate(&a), "event");
         ck(cudaEventCreate(&b), "event");
-        double best = 1e30;
-        for (int round = 0; round < 3; ++round) {
-            ck(cudaEventRecord(a), "record");
-            for (int i = 0; i < 20; ++i) bk::fp8_a8_gemm_f32(g, dy, nullptr);
-            ck(cudaEventRecord(b), "record");
-            ck(cudaEventSynchronize(b), "sync");
-            float ms = 0.0f;
-            ck(cudaEventElapsedTime(&ms, a, b), "elapsed");
-            best = std::min(best, 1000.0 * ms / 20.0);
-        }
-        const double flop = 2.0 * TMAX * K * ROWS;
-        std::printf("bench fp8_a8_gemm_f32 T %d k %d rows %d: %.1f us a call (%.0f TFLOP/s)\n", TMAX, K, ROWS, best,
-                    flop / best * 1e-6);
-        if (tiers) {
-            const ft::Fp8A8Operands p{dx, dxs, dw, reinterpret_cast<const __nv_bfloat16*>(dws), ROWS, K, TMAX};
-            Bench bt{p, dy, full, a, b};
+        for (const int T : {200, 300, 1024, 4096, TMAX}) {
+            g.tokens = T;
+            const double us = time_us([&] { bk::fp8_a8_gemm_f32(g, dy, nullptr); }, a, b);
+            std::printf("bench fp8_a8_gemm_f32 T %d k %d rows %d: %.1f us a call (%.0f TFLOP/s)\n", T, K, ROWS, us,
+                        2.0 * T * K * ROWS / us * 1e-6);
+            if (!tiers) continue;
+            Bench bt{{dx, dxs, dw, reinterpret_cast<const __nv_bfloat16*>(dws), ROWS, K, T}, dy, full, a, b};
             using ft::Fp8A8TmaMmaSchedule;
             using R = ft::Fp8MmaRaster;
-            bt.run<Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>>("128x128 k128 2x4 token-fast");
+            bt.run<Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 3, 1>>("Mid 64x128 k128 2x4 x3");
+            bt.run<Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>>("Bulk 128x128 k128 2x4");
             bt.run<Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1, R::RowFast>>("128x128 k128 2x4 row-fast");
-            bt.run<Fp8A8TmaMmaSchedule<128, 128, 64, 2, 4, 4, 1, R::RowFast>>("128x128 k64 x4 row-fast");
             bt.run<Fp8A8TmaMmaSchedule<64, 256, 128, 1, 8, 2, 1>>("64x256 k128 1x8");
-            bt.run<Fp8A8TmaMmaSchedule<64, 256, 128, 2, 4, 2, 1>>("64x256 k128 2x4");
-            bt.run<Fp8A8TmaMmaSchedule<64, 256, 64, 1, 8, 4, 1>>("64x256 k64 x4 1x8");
+            bt.run<Fp8A8TmaMmaSchedule<64, 128, 128, 1, 4, 2, 1>>("64x128 k128 1x4 token-fast");
             bt.run<Fp8A8TmaMmaSchedule<64, 128, 128, 1, 4, 2, 1, R::RowFast>>("64x128 k128 1x4 row-fast");
         }
     }

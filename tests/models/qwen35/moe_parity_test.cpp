@@ -88,7 +88,7 @@ int main(int argc, char** argv) {
     CK(cudaMemcpy(didx, idx.data(), idx.size() * 4, cudaMemcpyHostToDevice));
     mmq::iota(dident, P, nullptr);
 
-    // the decode path (as forward.cpp's moe_apply runs a window's rows)
+    // the decode path (as forward_ops.hpp's moe_apply runs a window's rows)
     {
         std::vector<unsigned long long> blobs(E);
         for (int e = 0; e < E; ++e) blobs[(size_t) e] = (unsigned long long) (uintptr_t) (dev + (size_t) e * blob);
@@ -100,7 +100,7 @@ int main(int argc, char** argv) {
         CK(cudaDeviceSynchronize());
     }
 
-    // the grouped path (as forward.cpp's moe_apply runs it)
+    // the grouped path (as forward_ops.hpp's moe_apply runs it)
     mmq::load(kType, 2 * F);
     mmq::load(kType, H);
     mmq::Context ctx;
@@ -151,7 +151,7 @@ int main(int argc, char** argv) {
     const double rel = std::sqrt(yn / yd);
     std::printf("y   : mmq vs decode: relative RMS difference = %.5f, max abs = %.4f (rms of y %.4f)\n", rel, ymax, std::sqrt(yd / y_old.size()));
 
-    // the FP4 block-scaled path, as forward.cpp's moe_apply runs it, for the first n tokens: y by pair index, H16 by entry
+    // the FP4 block-scaled path, as forward_ops.hpp's moe_apply runs it, for the first n tokens: y by pair index, H16 by entry
     void *da4x, *da4h;
     float *dgsx, *dgsh, *dy_fp4;
     int32_t *dtile, *dblk;

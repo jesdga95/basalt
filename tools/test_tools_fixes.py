@@ -381,9 +381,17 @@ class TestCheckIsaIsolation(unittest.TestCase):
                 self.assertEqual(isa.main(["check_isa_isolation.py", d]), 1)
 
 
+def cmake_text(path):
+    """A CMake file with each `include(${CMAKE_CURRENT_LIST_DIR}/...)` replaced by the file it names, in order."""
+    def expand(m):
+        return cmake_text(path.parent / m.group(1))
+    return re.sub(r"^\s*include\(\$\{CMAKE_CURRENT_LIST_DIR\}/([^)\s]+)\).*$", expand,
+                  path.read_text(encoding="utf-8"), flags=re.M)
+
+
 class TestCMakeInvariants(unittest.TestCase):
     def test_cmake_ordering_and_windows_settings(self):
-        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        cmake = cmake_text(ROOT / "CMakeLists.txt")
         self.assertLess(cmake.index("add_subdirectory(tools/vision)"),
                         cmake.index("basalt_gpu_test(NAME hy4_encoder_parity COMMAND hy4_encoder_parity)"))
         self.assertLess(cmake.index("find_package(Python3 3.12 COMPONENTS Interpreter QUIET)"),

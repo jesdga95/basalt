@@ -32,8 +32,10 @@ class Lines(unittest.TestCase):
                               "accept": [(9, 10), (5, 9), (1, 4)]}))
         self.assertEqual(parse_xslot("XSLOT 0 3 3 0 0 0 0 -")[1]["accept"], [])
         self.assertIsNone(parse_xslot("XSLOT 0 x"))
-        self.assertEqual(parse_xmap("XMAP 20480 0123 4,0,1,2"), (20480, [0, 1, 2, 3], [4, 0, 1, 2]))
-        self.assertIsNone(parse_xmap("XMAP 20480 012 4,0"))                 # one count per sampled expert
+        self.assertEqual(parse_xmap("XMAP experts 20480 0123 4,0,1,2"), ("experts", 20480, [0, 1, 2, 3], [4, 0, 1, 2]))
+        self.assertIsNone(parse_xmap("XMAP experts 20480 012 4,0"))
+        self.assertEqual(parse_xmap("XMAP weights 900 0012 0,0,0,0"), ("weights", 900, [0, 0, 1, 2], [0, 0, 0, 0]))
+        self.assertIsNone(parse_xmap("XMAP 20480 0123 4,0,1,2"))             # no kind: not a line of this engine                 # one count per sampled expert
 
     def test_a_slots_acceptance_split_and_rates(self):
         clk = Clock()
@@ -90,11 +92,12 @@ class Lines(unittest.TestCase):
         clk = Clock()
         c = ConsoleLines(clock=clk)
         self.assertIsNone(c.expert_map())
-        c.feed("XMAP 8 0123 2,0,0,4")
+        c.feed("XMAP experts 8 0123 2,0,0,4")
         m = c.expert_map()
+        self.assertEqual(m["kind"], "experts")
         self.assertEqual((m["total"], m["tier"], m["routed"], m["recent"]), (8, [0, 1, 2, 3], [2.0, 0, 0, 4.0], [2.0, 0, 0, 4.0]))
         clk.t += 0.5
-        c.feed("XMAP 8 0123 1,0,0,0")
+        c.feed("XMAP experts 8 0123 1,0,0,0")
         m = c.expert_map()
         self.assertEqual(m["routed"], [2.0, 0, 0, 2.67])                      # a second over this line and the one before
         self.assertAlmostEqual(m["recent"][0], 2 * 0.85 ** 0.5 + 1, places=2)
@@ -105,14 +108,14 @@ class Lines(unittest.TestCase):
 
     def test_expert_map_is_thread_safe_under_concurrent_xmap_feeds(self):
         c = ConsoleLines()
-        c.feed("XMAP 8 0123 1,2,3,4")
+        c.feed("XMAP experts 8 0123 1,2,3,4")
         stop = threading.Event()
         errors = []
 
         def writer():
             try:
                 for i in range(1000):
-                    c.feed(f"XMAP 8 0123 {i % 5},1,2,3")
+                    c.feed(f"XMAP experts 8 0123 {i % 5},1,2,3")
             except BaseException as exc:
                 errors.append(exc)
             finally:
@@ -191,6 +194,17 @@ class Hardware(unittest.TestCase):
                          "skipped_refills": {"no_source_mapping": 1, "source_in_flight": 2, "destination_mapped": 3,
                                              "missing_host_copy": 4, "destination_in_flight": 5}})
 
+    def test_a_kv_floor_shows_in_the_kv_part(self):
+        # a KV floor held from start (--kv-pool N): the engine counts its unmapped pages in the card's KV figure
+        info = {"cards": "0000:01:00.0/6348/-/6348/20480;0000:08:00.0/9000/-/28000/0"}
+        cards, l3 = engine_facts(info)
+        now = {"gpus": [{"index": 0, "mem_used": int(30.8 * (1 << 30))}, {"index": 1, "mem_used": 29 << 30}]}
+        static = {"gpus": [{"index": 0, "bus": "0000:01:00.0"}, {"index": 1, "bus": "0000:08:00.0"}]}
+        main, peer = hardware_view(now, static, {}, cards, l3)["gpus"]
+        self.assertEqual(main["vram_parts"]["kv"], 20 << 30)
+        self.assertEqual(main["vram_parts"]["other"], int(30.8 * (1 << 30)) - (6348 << 20) - (20 << 30))
+        self.assertEqual(peer["vram_parts"]["kv"], 0)
+
     def test_cards_and_groups(self):
         self.assertEqual(parse_cards("0000:01:00.0/9052/52.1/23869/512;0000:08:00.0/5497/-/14500/0;bad/1/2"),
                          {"0:1:0.0": {"expert_slots": 9052, "h2d_gbps": 52.1, "experts": 23869 << 20, "kv": 512 << 20},
@@ -219,7 +233,7 @@ class Served(unittest.TestCase):
         eng = MockEngine(tok, "Hi.")
         eng.console = ConsoleLines()
         eng.console.feed("XSLOT 0 10 30 60 90 10 0 8/10")
-        eng.console.feed("XMAP 4 0122 1,0,0,3")
+        eng.console.feed("XMAP experts 4 0122 1,0,0,3")
         svc = Service(eng, tok, ChatTemplate.from_file(TEMPLATE))
         row = svc.slot_table()[0][0]
         for k in ("started", "path", "prompt_ms"):

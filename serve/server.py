@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import faulthandler
 import json
+import math
 import os
 import signal
 import sys
@@ -31,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # also runnable as a script
 from serve import ROOT, service  # noqa: E402
 from serve.config import (build_parser, check_engine_flags,  # noqa: E402
-                          engine_flags_of, grammar_words, model_line, model_settings, more_samplers_on,
+                          engine_flags_of, grammar_words, model_line, model_settings, more_samplers_on, settings_view,
                           sampling_defaults_from_config, sampling_items, shared_line, slots_text,
                           start_items, with_spec)
 from serve.engine import process as engine_process  # noqa: E402
@@ -242,7 +243,8 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
         mode = a.vision
         spec = modelfile.ModelSpec(a.model, alias=a.alias, gpu=a.gpu,
                                    vision=False if a.mock_engine or mode == "off" else mode,
-                                   engine_words=tuple(file_engine + cli_engine))
+                                   engine_words=tuple(file_engine + cli_engine),
+                                   vision_exe=a.vision_exe)
         try:
             cfg.update(modelfile.model_config(spec, a.engine_bin))
         except (OSError, ValueError, KeyError) as e:
@@ -368,6 +370,11 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         if missing:                                     # the tokenizer is built at the first request: a pack without
             raise ModelError(f"tokenizer missing: {', '.join(missing)}" if cfg.get("tokenizer") is not None
                              else f"tokenizer missing: {a.tokenizer}/vocab.json")   # one fails here instead
+        try:
+            import tokenizer  # noqa: F401  # the same goes for a package the tokenizer imports
+        except ModuleNotFoundError as e:
+            raise ModelError(f"the tokenizer needs the Python package {e.name} "
+                             f"(`uv sync` in {ROOT})") from None
         tok = Lazy(lambda: tokenizer_of(files))
     else:
         tok = tokenizer_of(files)
@@ -387,7 +394,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         if cfg.get("vision"):
             mode = cfg["vision"].get("mode")
             if mode == "dynamic":
-                vision = EngineVision(cfg["vision"])
+                vision = EngineVision({**cfg["vision"], "media_cache": a.media_cache})
             else:
                 vision = Vision(cfg["vision"], log=cfg.get("log"), env=vision_env(env, mode), start=not multi)
         if a.lazy and not multi:
@@ -435,6 +442,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     template = files["chat_template.jinja"].decode("utf-8") if "chat_template.jinja" in files else \
         (ROOT / "serve/chat_template.jinja").read_text(encoding="utf-8")
     dialect = dialect_for(cfg.get("arch"), template, cfg.get("chat_protocol"))
+    if cfg.get("tokenizer") is not None and "chat_template.jinja" not in files and dialect.uses_template_source:
+        print(tagged("model", f"{cfg.get('model_name', 'basalt')}: no chat template in pack; using bundled template"), flush=True)
     svc = Service(engine, tok, Lazy(lambda: dialect.template(template)),
                   model_name=cfg.get("model_name", "basalt"), vision=vision,
                   sampling_defaults=sampling_defaults, fit_max_tokens=a.fit_max_tokens, grammar=a.grammar,
@@ -449,10 +458,18 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.answer_room = a.answer_room
     svc.reasoning_effort = a.reasoning_effort
     svc.thinking_loop_tokens = a.thinking_loop_tokens
+    svc.thinking_max_codeblocks = a.thinking_max_codeblocks
     svc.force_call_on_reopen = a.force_call_on_reopen
     svc.private = a.private
     svc.gpu_indices = gpus_in_play(cfg, engine_args(cfg) if not a.mock_engine else [])   # the cards /metrics reads
     svc.gpu_index = svc.gpu_indices[0]
+    svc.vision_card = vision_card(cfg["vision"].get("mode")) if cfg.get("vision") else None   # a numbered sidecar's card
+    # what the console's model menu shows: the cards and whether it reads video, and in its tooltip the KV type and slots;
+    # the cards' nvidia-smi numbers name them for the chat's Salty
+    svc.card = {k: v for k, v in {"gpus": len(svc.gpu_indices), "gpu_ids": list(svc.gpu_indices),
+                                  "kv": flag_value(engine_args(cfg), "--kv") if not a.mock_engine else None,
+                                  "slots": a.max_running or None,
+                                  "video": vision is not None and bool(dialect.video_pad)}.items() if v}   # reads video, known before a load
     if multi:
         svc.start_tries = SWAP_START_TRIES
     return svc
@@ -494,6 +511,31 @@ def check_model_cache(a, models: int) -> None:
     if not suspend.available():
         fail("--model-cache-mib needs the driver's process suspend, which is Linux only: it parks a model as an engine "
              "asleep in RAM (idle-sleep uses the same)")
+
+
+def check_router_limits(a) -> None:
+    """The router's own settings, before the server listens; fail() for one out of range."""
+    if a.max_loaded_models < 1:
+        fail(f"--max-loaded-models {a.max_loaded_models} must be at least 1")
+    if a.max_queue < 0:
+        fail(f"--max-queue {a.max_queue} must be 0 (no limit) or more")
+    if not (a.queue_timeout >= 0 and math.isfinite(a.queue_timeout)):
+        fail(f"--queue-timeout {a.queue_timeout} must be 0 (no limit) or more seconds")
+
+
+def co_resident_refusal(max_loaded: int, cards: dict[str, frozenset]) -> str | None:
+    """Why `max-loaded-models` above 1 cannot work with these models (name -> the cards it uses), or None. Two loaded
+    models never share a card: no engine setting caps what an engine takes of a card's VRAM, so a second engine on it
+    would take what the first needs. With no two models on separate cards, a second one could never load beside the first."""
+    if max_loaded < 2:
+        return None
+    names = list(cards)
+    if any(not cards[x] & cards[y] for i, x in enumerate(names) for y in names[i + 1:]):
+        return None
+    used = ",".join(str(c) for c in sorted(set().union(*cards.values())))
+    return (f"--max-loaded-models {max_loaded}: no two models run on separate cards (GPU {used}), and two loaded models "
+            f"never share a card, as no engine setting caps a model's VRAM; give the models separate cards (\"gpu\") "
+            f"or leave the setting at 1")
 
 
 def model_cache_plan(a, services: list[Service]) -> tuple[int, int]:
@@ -552,6 +594,7 @@ def main() -> int:
         if aliases.count(alias) > 1:
             fail(f"--config: {alias!r} names two models: give each its own alias")
     check_model_cache(a, len(settings))
+    check_router_limits(a)
     if a.private and a.debug:
         fail("--debug logs request and reply text, which --private keeps out of the log: give one of them")
     if (a.image_url_host or a.image_dir) and not a.mock_engine and all(m[0].vision == "off" for m in settings):
@@ -562,6 +605,7 @@ def main() -> int:
         fail(str(e))
     shared = Shared(logs)
     shared.image_sources = image_sources
+    shared.settings_view = settings_view(a.config, sys.argv[1:])
     shared.private = a.private
     used_argv = settings[0][1]
     if any(x == "--api-key" and i + 1 < len(used_argv) and not used_argv[i + 1].strip() or x.strip() == "--api-key="
@@ -572,6 +616,7 @@ def main() -> int:
     if a.max_payload_mib < 1:
         fail(f"--max-payload-mib {a.max_payload_mib} must be at least 1")
     shared.max_payload = a.max_payload_mib << 20
+    shared.health_loading_503 = a.health_loading == "503"
     if a.api_key_file:
         if a.api_key:
             print("[server] error: give --api-key or --api-key-file, not both", file=sys.stderr)
@@ -613,7 +658,8 @@ def main() -> int:
                           Path(m.model).name if m.model else "basalt",
                           int(flag_value(cli_engine, "--max-context") or flag_value(file_engine, "--max-context") or 0))
                          for m, _, file_engine, cli_engine in settings])
-    router = Router([], shared=shared, registry=registry)
+    router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
+                    queue_timeout=a.queue_timeout)
     httpd = serve(router, host=a.host, port=a.port)
     here = url_host(a.host)
     # the one place the addresses and the APIs are printed: the server listens before the models are checked
@@ -729,6 +775,12 @@ def main() -> int:
         services = list(router.services)
         if not services:
             return give_up("no model passed its checks")
+        refusal = co_resident_refusal(a.max_loaded_models, {s.model: router.cards(s) for s in services})
+        if refusal:
+            return give_up(refusal)
+        if a.max_loaded_models > 1:
+            print(tagged("models", f"up to {a.max_loaded_models} loaded at once, one per card; the least recently used "
+                                   f"idle one makes room"), flush=True)
         try:
             if a.model_cache_mib and len(services) > 1:
                 router.set_cache(*model_cache_plan(a, services))

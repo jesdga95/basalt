@@ -2,7 +2,11 @@
 //
 // A pack is identified from what every pack carries: its architecture and the shape in its GGUF metadata (layers, width,
 // routed experts), and its quant from the tensor formats it stores (the routed experts' format from experts.layout, else
-// the dense weights'). Nothing reads the pack's display name. A pack that matches no entry is "Unknown".
+// the dense weights'). The UD packs quantize their blocks by difficulty, so their experts hold several types and no one
+// type names them: such a pack takes its quant from the UD tag in its name ("Model UD-IQ2_XS" is IQ2_XS),
+// the tag the converter read off the source GGUF's file name, and a mix with no tag and no majority type is "Unknown".
+// A plain pack's quant is its one expert type. The name is read for that UD tag and nothing else. A pack that matches
+// no entry is "Unknown".
 //
 // The table of models is not here: it is src/models/registry_table.cpp, one list of every supported model, registered at
 // startup with register_model_shapes (basalt::models::register_builtin_models does it). This file matches a pack against

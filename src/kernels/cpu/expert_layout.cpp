@@ -177,6 +177,12 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
     L.offset.assign((size_t) n_layers, ~0ull);
     L.bytes.assign((size_t) n_layers, 0);
     L.max_blob = 0;
+    // v8: per-expert lines, collected first and associated with their layer below
+    struct ELine {
+        int64_t layer, expert, gu, d, up;
+        uint64_t blob;
+    };
+    std::vector<ELine> elines;
     std::string line;
     while (std::getline(in, line)) {
         if (line.empty() || line[0] == '#') {
@@ -201,6 +207,23 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
             continue;
         }
         std::istringstream ss(line);
+        // v8's per-expert line starts with the literal `e`; every other line starts with the layer number
+        if (L.version >= 8 && line.size() > 1 && line[0] == 'e' && (line[1] == ' ' || line[1] == '\t')) {
+            char tag = 0;
+            long long l = -1, e = -1, gt = -1, dt = -1, ut = -1;
+            unsigned long long blob = 0;
+            if (!(ss >> tag >> l >> e >> gt >> dt >> ut >> blob) || tag != 'e') {
+                err = "expert layout: a malformed per-expert line: " + line;
+                return false;
+            }
+            if (l < 0 || l >= n_layers || e < 0 || e >= L.n_expert || gt != (int) gt || dt != (int) dt ||
+                ut != (int) ut) {
+                err = "expert layout: a per-expert line out of range: " + line;
+                return false;
+            }
+            elines.push_back({l, e, (int) gt, (int) dt, (int) ut, blob});
+            continue;
+        }
         long long l = -1, gt = -1, dt = -1, ut = -1;
         unsigned long long off = 0, blob = 0;
         // v7 adds the up rows' type as a sixth column
@@ -219,11 +242,6 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
         }
         NativeFmt f;
         if (!native_fmt((int) gt, (int) dt, n_embd, n_ff, f, err, swiglu_limit, (int) ut)) return false;
-        if (f.bytes != blob) {
-            err = "expert layout: layer " + std::to_string(l) + " blob is " + std::to_string(blob) +
-                  " B but its formats make " + std::to_string(f.bytes);
-            return false;
-        }
         L.fmt[(size_t) l] = f;
         L.offset[(size_t) l] = off;
         L.bytes[(size_t) l] = blob;
@@ -233,19 +251,93 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
         err = "expert layout: invalid expert count";
         return false;
     }
-    uint64_t at = 0;
     const uint64_t ne = (uint64_t) L.n_expert;
+    // v8: each layer's per-expert types and sizes; a layer without e lines stays uniform
+    std::vector<uint8_t> has_e((size_t) n_layers, 0);
+    for (const ELine& x : elines) has_e[(size_t) x.layer] = 1;
+    if (!elines.empty()) {
+        // only a v8 pack pays for the per-layer vectors; every uniform model keeps them empty
+        L.expert_off.resize((size_t) n_layers);
+        L.expert_bytes.resize((size_t) n_layers);
+        L.expert_gu_type.resize((size_t) n_layers);
+        L.expert_d_type.resize((size_t) n_layers);
+        L.expert_up_type.resize((size_t) n_layers);
+    }
+    for (int64_t l = 0; l < n_layers; ++l) {
+        if (!has_e[(size_t) l]) {
+            if (L.offset[(size_t) l] != ~0ull && L.fmt[(size_t) l].bytes != L.bytes[(size_t) l]) {
+                err = "expert layout: layer " + std::to_string(l) + " blob is " + std::to_string(L.bytes[(size_t) l]) +
+                      " B but its formats make " + std::to_string(L.fmt[(size_t) l].bytes);
+                return false;
+            }
+            if (L.bytes[(size_t) l] > UINT64_MAX / ne) {
+                err = "expert layout: layer size overflow";
+                return false;
+            }
+            continue;
+        }
+        std::vector<uint64_t> off((size_t) ne, 0), size((size_t) ne, 0);
+        std::vector<int> gu((size_t) ne, 0), d((size_t) ne, 0), up((size_t) ne, 0);
+        std::vector<uint8_t> seen((size_t) ne, 0);
+        uint64_t max_seen = 0;
+        for (const ELine& x : elines) {
+            if (x.layer != l) continue;
+            if (seen[(size_t) x.expert]) {
+                err = "expert layout: duplicate expert " + std::to_string(x.expert) + " in layer " + std::to_string(l);
+                return false;
+            }
+            seen[(size_t) x.expert] = 1;
+            if (x.blob > L.bytes[(size_t) l]) {
+                err = "expert layout: layer " + std::to_string(l) + " expert " + std::to_string(x.expert) + " is " +
+                      std::to_string(x.blob) + " B, past its " + std::to_string(L.bytes[(size_t) l]) + " B slot";
+                return false;
+            }
+            NativeFmt f;
+            if (!native_fmt(x.gu, x.d, n_embd, n_ff, f, err, swiglu_limit, x.up)) return false;
+            if (f.bytes != x.blob) {
+                err = "expert layout: layer " + std::to_string(l) + " expert " + std::to_string(x.expert) + " blob is " +
+                      std::to_string(x.blob) + " B but its formats make " + std::to_string(f.bytes);
+                return false;
+            }
+            size[(size_t) x.expert] = x.blob;
+            gu[(size_t) x.expert] = x.gu;
+            d[(size_t) x.expert] = x.d;
+            up[(size_t) x.expert] = x.up;
+            if (x.blob > max_seen) max_seen = x.blob;
+        }
+        for (int64_t e = 0; e < L.n_expert; ++e) {
+            if (!seen[(size_t) e]) {
+                err = "expert layout: layer " + std::to_string(l) + " has no line for expert " + std::to_string(e);
+                return false;
+            }
+        }
+        if (max_seen != L.bytes[(size_t) l]) {
+            err = "expert layout: layer " + std::to_string(l) + " slot is " + std::to_string(L.bytes[(size_t) l]) +
+                  " B but its widest expert is " + std::to_string(max_seen) + " B";
+            return false;
+        }
+        uint64_t sum = 0;
+        for (int64_t e = 0; e < L.n_expert; ++e) {
+            off[(size_t) e] = sum;
+            if (size[(size_t) e] > UINT64_MAX - sum) {
+                err = "expert layout: layer size overflow";
+                return false;
+            }
+            sum += size[(size_t) e];
+        }
+        L.expert_off[(size_t) l] = std::move(off);
+        L.expert_bytes[(size_t) l] = std::move(size);
+        L.expert_gu_type[(size_t) l] = std::move(gu);
+        L.expert_d_type[(size_t) l] = std::move(d);
+        L.expert_up_type[(size_t) l] = std::move(up);
+    }
+    uint64_t at = 0;
     for (int64_t l = 0; l < n_layers; ++l) {
         if (L.offset[(size_t) l] != at) {
             err = "expert layout: layer " + std::to_string(l) + " is missing or not contiguous";
             return false;
         }
-        const uint64_t b = L.bytes[(size_t) l];
-        if (b > UINT64_MAX / ne) {
-            err = "expert layout: layer size overflow";
-            return false;
-        }
-        const uint64_t layer_bytes = b * ne;
+        const uint64_t layer_bytes = L.layer_total_bytes(l);
         if (layer_bytes > UINT64_MAX - at) {
             err = "expert layout: total size overflow";
             return false;

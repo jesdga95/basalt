@@ -36,6 +36,7 @@ bool Verifier::dm_begin(std::string& err, DecodeGaps* gm) {
         const OnDevice on(dm_->pdev);
         basalt::kernels::DmPeerArgs pa;
         pa.rings_m = dm_->h_ring; pa.xq_m = dm_->h_xq; pa.xq_stride = dm_->xq_stride;
+        pa.xh_m = dm_->h_xh; pa.xh_stride = dm_->xh_stride;
         pa.seq_m = dm_->h_w + 0; pa.done_m = dm_->h_w + 16; pa.rows_m = dm_->h_rows;
         pa.ptr = dm_->ptab; pa.lay = dm_->lay; pa.n_expert = (int) g_->n_expert; pa.k = (int) ss_->k;
         pa.n_embd = (int) g_->n_embd; pa.n_ff = (int) basalt::kernels::cpu::expert_layout().fmt[0].n_ff;
@@ -47,7 +48,7 @@ bool Verifier::dm_begin(std::string& err, DecodeGaps* gm) {
             pa.mx_m = gs_h_x_; pa.mixl = gs_mixl_; pa.part_m = gs_h_part_;
         }
         if (!basalt::kernels::dec_moe_zero_words(dm_->parr, 16, dm_->ps) ||
-            !basalt::kernels::dec_moe_peer_launch(pa, dm_->pblocks, dm_->ps, dm_->pq2)) {
+            !basalt::kernels::dec_moe_peer_launch(pa, dm_->pblocks, dm_->ps, dm_->pq2, dm_->ptile)) {
             err = "verify: the peer window did not launch";
             return false;
         }
@@ -59,13 +60,14 @@ bool Verifier::dm_begin(std::string& err, DecodeGaps* gm) {
         const OnDevice on(x.dev);
         basalt::kernels::DmPeerArgs pa;
         pa.rings_m = x.h_ring; pa.xq_m = dm_->h_xq; pa.xq_stride = dm_->xq_stride;
+        pa.xh_m = dm_->h_xh; pa.xh_stride = dm_->xh_stride;
         pa.seq_m = x.h_w + 0; pa.done_m = x.h_w + 16; pa.rows_m = dm_->h_rows;
         pa.ptr = x.ptab; pa.lay = x.lay; pa.n_expert = (int) g_->n_expert; pa.k = (int) ss_->k;
         pa.n_embd = (int) g_->n_embd; pa.n_ff = (int) basalt::kernels::cpu::expert_layout().fmt[0].n_ff;
         pa.steps = (int) dm_->rings; pa.scratch = x.pscr; pa.arrive = x.parr; pa.diag_m = x.h_w + 32;
         pa.rq = x.rq; pa.rs = x.rs;
         if (!basalt::kernels::dec_moe_zero_words(x.parr, 16, x.ps) ||
-            !basalt::kernels::dec_moe_peer_launch(pa, x.pblocks, x.ps, dm_->pq2)) {
+            !basalt::kernels::dec_moe_peer_launch(pa, x.pblocks, x.ps, dm_->pq2, dm_->ptile)) {
             release_gpu_waits(5000);
             (void) peer_released();
             err = "verify: a further peer's window did not launch";
