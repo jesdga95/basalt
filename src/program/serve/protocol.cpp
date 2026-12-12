@@ -486,13 +486,18 @@ int Runtime::init_protocol() {
 // for good
 void Runtime::note_free_vram() {
     size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    const cudaError_t e = basalt::core::gpu_mem_info(&free_b, &total_b);
+    if (e != cudaSuccess) {
+        basalt::log::warn("basalt", "could not measure free VRAM after loading (%s)", cudaGetErrorString(e));
+        return;
+    }
     const int64_t free_mib = (int64_t) (free_b >> 20);
-    if (free_mib >= vram_floor_mib()) {
+    const int floor = vram_floor_mib();
+    if (free_mib >= floor) {
         basalt::log::info("basalt serve", "%lld MiB of VRAM free with everything loaded", (long long) free_mib);
     } else {
-        basalt::log::warn("basalt", "only %lld MiB of VRAM free, requests may stall; close other "
-                             "programs that use the GPU", (long long) free_mib);
+        basalt::log::warn("basalt", "requests may stall with %lld MiB of VRAM free after loading (below the %d MiB floor). "
+                                    "With --expert-cache auto, try raising --vram-reserve-mib", (long long) free_mib, floor);
     }
 }
 
