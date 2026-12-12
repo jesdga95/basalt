@@ -458,6 +458,11 @@ class Mtp:
         for n in MTP_EXPERTS:
             if n not in self.manifest:
                 raise ConvertError(f"{mf}: tensor {n} is missing")
+        # the draft layer's geometry (experts, ff, hidden) is the source's, read from its gate_up shape
+        global MTP_H, MTP_FF, MTP_NE
+        gu_shape = self.manifest[MTP_EXPERTS[0]]["shape"]
+        if len(gu_shape) == 3 and gu_shape[1] % 2 == 0 and gu_shape[2] % 64 == 0 and (gu_shape[1] // 2) % 64 == 0:
+            MTP_NE, MTP_FF, MTP_H = int(gu_shape[0]), int(gu_shape[1]) // 2, int(gu_shape[2])
         self.dense_lines: list[str] = []
         self.dense_bytes = 0
 
