@@ -292,6 +292,7 @@ window.BASALT_LOCALES.es = {
   "topbar.factVision": "visión",
   "topbar.address": "Dirección",
   "topbar.copyAddress": "Copiar dirección",
+  "topbar.copyModelTitle": "Copiar nombre del modelo",
   "topbar.language": "Idioma",
   "topbar.sleepModel": "Dormir",
   "topbar.wakeModel": "Despertar",
