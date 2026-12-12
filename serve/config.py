@@ -668,6 +668,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="the mock engine's answer (default: a short greeting); given more than once, requests get "
                          "them in turn and the last one repeats")
     ap.add_argument("--port", type=int, default=8080, help="the TCP port to listen on (default 8080)")
+    ap.add_argument("--pool-spread", action=argparse.BooleanOptionalAction, default=False,
+                    help="in GPU pool mode, route requests without a session ID by load first and shared prompt "
+                         "prefix second (off by default); sessions keep their affinity")
     ap.add_argument("--gpu", help="the GPUs to use, as nvidia-smi numbers them: a number (0), a list whose first is the main "
                                   "card (0,1), or all (default: GPU 0 alone)")
     ap.add_argument("--gpu-mode", help="what the GPUs do together, required with two or more: peer (the main card runs every "

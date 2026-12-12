@@ -120,6 +120,14 @@ class ConfigFile(unittest.TestCase):
         self.assertEqual(entry.shared_words, ["--kv", "int8", "--resident-experts"])
         self.assertEqual(entry.own_words, ["--max-context", "32768"])
 
+    def test_pool_spread_is_a_server_setting_with_a_cli_override(self):
+        path = conf({"server": {"pool-spread": True}, "models": [{"model": "model.basalt"}]})
+        parser = build_parser()
+        self.assertFalse(parser.parse_args([]).pool_spread)
+        self.assertTrue(parser.parse_args(["--pool-spread"]).pool_spread)
+        self.assertTrue(model_settings(parser, ["--config", path])[0][0].pool_spread)
+        self.assertFalse(model_settings(parser, ["--config", path, "--no-pool-spread"])[0][0].pool_spread)
+
     def test_paths_are_relative_to_the_file(self):
         p = conf({"server": {"tokenizer": "tok"}, "models": [{"model": "m/x.basalt"}]})
         cfg = load_config_file(p, build_parser())
@@ -604,8 +612,9 @@ class EveryOption(unittest.TestCase):
     def test_every_server_option_by_both_paths(self):
         ap = build_parser()
         for name, act in server_options(ap).items():
-            # grammar and kv-pool are on by default: their no- forms differ (test_grammar, test_kv_pool_setting)
-            if name in ("api-key", "api-key-file", "engine-bin", "grammar", "kv-pool", "no-kv-pool"):
+            # These boolean options have dedicated tests for defaults and CLI overrides.
+            if name in ("api-key", "api-key-file", "engine-bin", "grammar", "kv-pool", "no-kv-pool",
+                        "no-pool-spread"):
                 continue
             v = "localhost" if name == "host" else self.sample(act)
             if isinstance(act, argparse._AppendAction):
