@@ -74,6 +74,18 @@ def check(community, *flags):
     return r.returncode, r.stdout
 
 
+def tool_run(mode, paths):
+    """--ids or --dup over the files in batches: all paths in one call can pass the Windows command line limit."""
+    tokens, err = [], ""
+    for i in range(0, len(paths), 64):
+        ran = subprocess.run([exe, mode, *paths[i:i + 64]], capture_output=True, text=True)
+        tokens += ran.stdout.split()
+        err += ran.stderr
+        if ran.returncode != 0:
+            return ran.returncode, tokens, err
+    return 0, tokens, err
+
+
 with tempfile.TemporaryDirectory() as d:
     # the bench's file is the checker's house format, at the checker's path
     for case in ("plain", "odd"):
@@ -95,11 +107,11 @@ with tempfile.TemporaryDirectory() as d:
     odd = os.path.join(d, "odd.json")
     cb.write_text(odd, cb.canonical_row(row(True)))
     files = real_files + [odd]
-    ran = subprocess.run([exe, "--ids", *files], capture_output=True, text=True)
+    code, ids, err = tool_run("--ids", files)
     want = [cb.row_id(json.loads(cb.read_text(f))) for f in files]
-    report(f"ids of {len(files)} files match row_id", ran.returncode == 0 and ran.stdout.split() == want, ran.stdout[:200], ran.stderr)
-    ran = subprocess.run([exe, "--dup", *real_files], capture_output=True, text=True)
-    report("the real runs hold no duplicate setup", ran.returncode == 0 and ran.stdout.strip() == "" and check(os.path.join(root, "docs", "community"))[0] == 0, ran.stdout)
+    report(f"ids of {len(files)} files match row_id", code == 0 and ids == want, ids[:5], err)
+    code, dups, err = tool_run("--dup", real_files)
+    report("the real runs hold no duplicate setup", code == 0 and not dups and check(os.path.join(root, "docs", "community"))[0] == 0, dups[:5], err)
 
     # the setup rule: (name, change, same setup?); C++ and Python agree on each, and the checker refuses the pairs that
     # have two ids (a row that lacks a field matches the row that has it)
