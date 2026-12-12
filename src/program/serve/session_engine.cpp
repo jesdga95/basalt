@@ -1506,11 +1506,18 @@ public:
         hybrid_drafts_ = false;
         if (!will_draft || max_window() < 2 || ppl != nullptr) return true;
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
+        // (the token test is the window's own room, not LONG_ORDER: a lookup proposal never holds more than max_window() - 1
+        // tokens, so a fixed 8 asked for more than a window of 8 or 9 can carry and never held there)
         if (rt_.sfx && ppl == nullptr && a >= e0) {
             int pre_match = 0;
             const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data(), &pre_match);
-            if (pre_match >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && pre_k >= basalt::spec::SuffixDrafter::LONG_ORDER &&
+            const int fill = std::min(basalt::spec::SuffixDrafter::LONG_ORDER, max_window() - 1);
+            if (pre_match >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && pre_k >= fill &&
                 rt_.policy->lookup_rate(pre_match) >= 0.90) {
+                if (draft_log_ != nullptr) {   // --draft-log: one line per skipped drafter launch (the K counter)
+                    std::fprintf(draft_log_, "K %d %d %d\n", pre_match, pre_k, max_window());
+                    std::fflush(draft_log_);
+                }
                 after_launch();
                 return true;
             }
