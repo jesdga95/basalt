@@ -10,11 +10,13 @@
 // `--bench` prints the time and rate of one layer of 15 experts.
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
+#include "basalt/kernels/f16_bits.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -314,7 +316,223 @@ int main(int argc, char** argv) {
                 std::printf("FAIL: Q2_0 pool did not apply swiglu_limit\n");
                 ++bad;
             }
+            // Q2_0 with gelu = true must apply the GELU gate via SwiGlu, matching the scalar swiglu() reference.
+            cpu::NativeFmt gelu_f = fm.f;
+            gelu_f.gelu = true;
+            cpu::ExpertJobMulti gj;
+            gj.blob = fm.blobs[0].data();
+            gj.nt = 2;
+            std::vector<float> gout0(H), gout1(H), gref0(H), gref1(H), sref0(H), sref1(H);
+            gj.act[0] = &fm.actq[0];
+            gj.act[1] = &fm.actq[1];
+            gj.nact[0] = fm.nact[0].data();
+            gj.nact[1] = fm.nact[1].data();
+            gj.out[0] = gout0.data();
+            gj.out[1] = gout1.data();
+            pool.run_split_multi_native(gelu_f, &gj, 1);
+            const cpu::SwiGlu gglu{0.f, 0.f, 0.f, true};
+            for (int t = 0; t < 2; ++t)
+                for (int r = 0; r < FF; ++r) ff[t][r] = cpu::swiglu(gglu, g[t][r], u[t][r]);
+            for (int t = 0; t < 2; ++t) cpu::act_quant_any(ff[t], FF, a2[t]);
+            float* grp[2] = {gref0.data(), gref1.data()};
+            cpu::q2_rows_any(gj.blob + gelu_f.down_off, gelu_f.d_row, (int) (gelu_f.n_ff / 64), a2p, 2, grp, 0, H);
+            float* srp[2] = {sref0.data(), sref1.data()};
+            serial_expert(fm, gj.blob, 2, srp);
+            if (std::memcmp(gref0.data(), sref0.data(), H * sizeof(float)) == 0) {
+                std::printf("FAIL: Q2_0 GELU reference did not differ from SiLU\n");
+                ++bad;
+            }
+            if (std::memcmp(gout0.data(), gref0.data(), H * sizeof(float)) != 0 ||
+                std::memcmp(gout1.data(), gref1.data(), H * sizeof(float)) != 0) {
+                std::printf("FAIL: Q2_0 pool did not apply GELU gate\n");
+                ++bad;
+            }
             break;
+        }
+        // EXL3 and STQ_PAIR1 through native_gu_rows and ExpertPool with swiglu_limit, softcap, and gelu.
+        {
+            constexpr int kExH = 256, kExFF = 256;
+            std::mt19937 exrng(0x51a7u);
+            std::normal_distribution<float> exnd(0.f, 1.f);
+            std::uniform_real_distribution<float> vecd(0.5f, 1.5f);
+            std::vector<float> ex0(kExH), ex1(kExH);
+            for (int i = 0; i < kExH; ++i) { ex0[(size_t) i] = exnd(exrng); ex1[(size_t) i] = exnd(exrng); }
+            for (int etype : {cpu::kExl3TypeBase + 6, cpu::kStqPairTypeBase + 4}) {
+                const bool is_stq = cpu::stq_pair_supported(etype);
+                cpu::NativeFmt base_f;
+                if (!cpu::native_fmt(etype, etype, kExH, kExFF, base_f, ferr)) {
+                    std::printf("FAIL: native_fmt(%d, %d): %s\n", etype, etype, ferr.c_str());
+                    ++bad;
+                    continue;
+                }
+                std::vector<uint8_t> eblob(base_f.bytes);
+                for (size_t i = 0; i < base_f.bytes - base_f.tail; ++i) eblob[i] = (uint8_t) (exrng() & 0xffu);
+                const size_t n_vec = base_f.tail / 2;
+                uint8_t* tail = eblob.data() + base_f.bytes - base_f.tail;
+                for (size_t i = 0; i < n_vec; ++i) {
+                    const uint16_t h16 = basalt::kernels::f16_from_f32(vecd(exrng));
+                    std::memcpy(tail + 2 * i, &h16, 2);
+                }
+                std::vector<uint8_t> aq0(base_f.act_bytes), aq1(base_f.act_bytes);
+                cpu::native_quant_act(base_f, ex0.data(), aq0.data());
+                cpu::native_quant_act(base_f, ex1.data(), aq1.data());
+                const void* actp[2] = {aq0.data(), aq1.data()};
+                const float* xp[2] = {ex0.data(), ex1.data()};
+                std::vector<float> plain0(kExFF), plain1(kExFF);
+                float* plainp[2] = {plain0.data(), plain1.data()};
+                cpu::native_gu_rows(base_f, eblob.data(), actp, 2, plainp, 0, kExFF);
+
+                struct Mode { float limit; float gcap; float ucap; bool gelu; const char* name; };
+                const Mode modes[] = {
+                    {0.25f, 0.f, 0.f, false, "swiglu_limit"},
+                    {0.f, 1.5f, 2.0f, false, "softcap"},
+                    {0.f, 0.f, 0.f, true, "gelu"},
+                };
+                for (const Mode& m : modes) {
+                    cpu::NativeFmt mf = base_f;
+                    mf.swiglu_limit = m.limit;
+                    mf.gate_softcap = m.gcap;
+                    mf.up_softcap = m.ucap;
+                    mf.gelu = m.gelu;
+                    std::vector<float> got_ff0(kExFF), got_ff1(kExFF), ref_ff0(kExFF), ref_ff1(kExFF);
+                    float* gfp[2] = {got_ff0.data(), got_ff1.data()};
+                    float* rfp[2] = {ref_ff0.data(), ref_ff1.data()};
+                    cpu::native_gu_rows(mf, eblob.data(), actp, 2, gfp, 0, kExFF);
+                    if (is_stq) cpu::stq_gu_rows(cpu::exl3_isa(), mf, eblob.data(), xp, 2, rfp, 0, kExFF);
+                    else cpu::exl3_gu_rows(cpu::exl3_isa(), mf, eblob.data(), xp, 2, rfp, 0, kExFF);
+                    if (std::memcmp(got_ff0.data(), plain0.data(), kExFF * sizeof(float)) == 0) {
+                        std::printf("FAIL: type %d %s did not differ from plain SiLU\n", etype, m.name);
+                        ++bad;
+                    }
+                    if (std::memcmp(got_ff0.data(), ref_ff0.data(), kExFF * sizeof(float)) != 0 ||
+                        std::memcmp(got_ff1.data(), ref_ff1.data(), kExFF * sizeof(float)) != 0) {
+                        std::printf("FAIL: type %d native_gu_rows %s mismatch vs direct kernel\n", etype, m.name);
+                        ++bad;
+                    }
+                    std::vector<uint8_t> hq0(mf.h_bytes), hq1(mf.h_bytes);
+                    cpu::native_quant_h(mf, ref_ff0.data(), hq0.data());
+                    cpu::native_quant_h(mf, ref_ff1.data(), hq1.data());
+                    const void* hqp[2] = {hq0.data(), hq1.data()};
+                    std::vector<float> dref0(kExH), dref1(kExH), pout0(kExH, kSentinel), pout1(kExH, kSentinel);
+                    float* drp[2] = {dref0.data(), dref1.data()};
+                    cpu::native_down_rows(mf, eblob.data(), hqp, 2, drp, 0, kExH);
+                    cpu::ExpertJobMulti ej;
+                    ej.blob = eblob.data();
+                    ej.nt = 2;
+                    ej.nact[0] = aq0.data();
+                    ej.nact[1] = aq1.data();
+                    ej.out[0] = pout0.data();
+                    ej.out[1] = pout1.data();
+                    pool.run_split_multi_native(mf, &ej, 1);
+                    if (std::memcmp(pout0.data(), dref0.data(), kExH * sizeof(float)) != 0 ||
+                        std::memcmp(pout1.data(), dref1.data(), kExH * sizeof(float)) != 0) {
+                        std::printf("FAIL: type %d pool %s mismatch vs native_gu_rows/native_down_rows\n", etype, m.name);
+                        ++bad;
+                    }
+                }
+            }
+        }
+        // Non-64B-aligned byte slices in warm_work and prefetch_until_ready (Q2_0 tails with bytes % 64 in 1..7).
+        {
+            cpu::ExpertPool tail_pool(std::max(3, std::min(7, W)));
+            std::mt19937 trng(0x7a11u);
+            std::normal_distribution<float> tnd(0.f, 1.f);
+            auto check_tail_shape = [&](int te_h, int te_ff, int nb, bool grouped) {
+                cpu::NativeFmt tf;
+                if (!cpu::native_fmt(GGML_TYPE_Q2_0, GGML_TYPE_Q2_0, te_h, te_ff, tf, ferr)) {
+                    std::printf("FAIL: native_fmt(Q2_0, %d, %d): %s\n", te_h, te_ff, ferr.c_str());
+                    ++bad;
+                    return;
+                }
+                std::vector<uint8_t> tblob(tf.bytes);
+                fill_blob(tblob.data(), tf, (uint64_t) te_h * 97 + (uint64_t) te_ff);
+                std::vector<float> tx0((size_t) te_h), tx1((size_t) te_h);
+                for (int i = 0; i < te_h; ++i) { tx0[(size_t) i] = tnd(trng); tx1[(size_t) i] = tnd(trng); }
+                cpu::ActQ taq[2];
+                cpu::act_quant_any(tx0.data(), te_h, taq[0]);
+                cpu::act_quant_any(tx1.data(), te_h, taq[1]);
+                std::vector<uint8_t> tnact0(tf.act_bytes), tnact1(tf.act_bytes);
+                cpu::native_quant_act(tf, tx0.data(), tnact0.data());
+                cpu::native_quant_act(tf, tx1.data(), tnact1.data());
+
+                std::vector<float> tg0((size_t) te_ff), tg1((size_t) te_ff), tu0((size_t) te_ff), tu1((size_t) te_ff);
+                std::vector<float> tff0((size_t) te_ff), tff1((size_t) te_ff);
+                float* tgp[2] = {tg0.data(), tg1.data()};
+                float* tup[2] = {tu0.data(), tu1.data()};
+                const cpu::ActQ* tap[2] = {&taq[0], &taq[1]};
+                cpu::q2_rows_any(tblob.data(), tf.gu_row, te_h / 64, tap, 2, tgp, 0, te_ff);
+                cpu::q2_rows_any(tblob.data() + tf.up_off, tf.gu_row, te_h / 64, tap, 2, tup, 0, te_ff);
+                const cpu::SwiGlu tglu{};
+                for (int r = 0; r < te_ff; ++r) {
+                    tff0[(size_t) r] = cpu::swiglu(tglu, tg0[(size_t) r], tu0[(size_t) r]);
+                    tff1[(size_t) r] = cpu::swiglu(tglu, tg1[(size_t) r], tu1[(size_t) r]);
+                }
+                cpu::ActQ ta2[2];
+                cpu::act_quant_any(tff0.data(), te_ff, ta2[0]);
+                cpu::act_quant_any(tff1.data(), te_ff, ta2[1]);
+                const cpu::ActQ* ta2p[2] = {&ta2[0], &ta2[1]};
+                std::vector<float> tref0((size_t) te_h), tref1((size_t) te_h);
+                float* trp[2] = {tref0.data(), tref1.data()};
+                cpu::q2_rows_any(tblob.data() + tf.down_off, tf.d_row, te_ff / 64, ta2p, 2, trp, 0, te_h);
+
+                std::vector<std::vector<float>> tout((size_t) nb * 2, std::vector<float>((size_t) te_h, kSentinel));
+                std::vector<cpu::ExpertJobMulti> tjobs((size_t) nb);
+                for (int e = 0; e < nb; ++e) {
+                    cpu::ExpertJobMulti& tj = tjobs[(size_t) e];
+                    tj.blob = tblob.data();
+                    tj.nt = 2;
+                    tj.act[0] = &taq[0];
+                    tj.act[1] = &taq[1];
+                    tj.nact[0] = tnact0.data();
+                    tj.nact[1] = tnact1.data();
+                    tj.out[0] = tout[(size_t) e * 2].data();
+                    tj.out[1] = tout[(size_t) e * 2 + 1].data();
+                }
+
+                if (grouped) {
+                    tail_pool.warm_clear();
+                    for (int rep = 0; rep < 64; ++rep) tail_pool.warm_expert(tf, tblob.data());
+                    tail_pool.warm_start();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    tail_pool.warm_stop();
+                    if (tail_pool.start_split_multi_native(tf, tjobs.data(), nb)) tail_pool.finish_split_multi_native();
+                    for (int e = 0; e < nb; ++e)
+                        if (std::memcmp(tout[(size_t) e * 2].data(), tref0.data(), (size_t) te_h * sizeof(float)) != 0 ||
+                            std::memcmp(tout[(size_t) e * 2 + 1].data(), tref1.data(), (size_t) te_h * sizeof(float)) != 0) {
+                            std::printf("FAIL: Q2_0 grouped tail (%d, %d) mismatch\n", te_h, te_ff);
+                            ++bad;
+                            break;
+                        }
+                    return;
+                }
+                for (int wk : {1, tail_pool.workers()}) {
+                    tail_pool.set_active_workers(wk);
+                    for (int rep = 0; rep < 8; ++rep) {
+                        for (auto& v : tout) std::fill(v.begin(), v.end(), kSentinel);
+                        tail_pool.run_split_multi_native(tf, tjobs.data(), nb);
+                        bool ok = true;
+                        for (int e = 0; e < nb && ok; ++e)
+                            if (std::memcmp(tout[(size_t) e * 2].data(), tref0.data(), (size_t) te_h * sizeof(float)) != 0 ||
+                                std::memcmp(tout[(size_t) e * 2 + 1].data(), tref1.data(), (size_t) te_h * sizeof(float)) != 0) {
+                                std::printf("FAIL: Q2_0 tail (%d, %d) workers=%d mismatch\n", te_h, te_ff, wk);
+                                ++bad;
+                                ok = false;
+                            }
+                        if (!ok) break;
+                    }
+                }
+            };
+            // Final down slice ends on a non-64-byte boundary (bytes % 64 in {2, 4, 6}).
+            check_tail_shape(64, 1920, 6, false);
+            check_tail_shape(64, 640, 6, false);
+            check_tail_shape(128, 640, 1, false);
+            const std::vector<int> cores = cpu::detect_cpu_topology(false).worker_cores;
+            if (cores.size() >= 3 && tail_pool.split_by_groups({{cores[0]}, {cores[1]}, {cores[2]}})) {
+                tail_pool.set_active_workers(tail_pool.workers());
+                // Final group down span ends on a non-64-byte boundary at blob + tf.bytes.
+                check_tail_shape(128, 64, 1, true);
+                check_tail_shape(64, 640, 2, true);
+            }
         }
         // IQ1_M gate/up and IQ2_XXS/IQ2_XS/IQ1_M down with swiglu_limit == 0 must match ggml single-token bitwise.
         constexpr int kFFK = 512;   // QK_K-aligned (256) intermediate width for IQ2/IQ1 down projections
