@@ -67,6 +67,8 @@ public:
     basalt::model::Result running_state(int64_t pos, bool save, basalt::core::RunningState& s) override;
     basalt::model::Result running_restored(int64_t pos, const uint8_t* head) override;
     size_t cells_bytes(int64_t positions) const override;
+    int64_t slot_cells() const override;
+    bool side_slot() const override;
     bool reuses_restored_cells() const override { return true; }
     size_t cells_capture_bytes(int64_t positions, const basalt::core::ConversationKvReuse* reuse) const override;
     basalt::model::Result save_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override;

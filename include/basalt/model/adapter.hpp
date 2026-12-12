@@ -470,6 +470,11 @@ public:
     /// An elastic KV's ceiling (core/elastic_kv.hpp): the positions the session can back before the expert cache would go below
     /// the slots a prompt chunk needs; -1 without an elastic KV.
     virtual int64_t kv_ceiling() { return -1; }
+    /// The cells this slot's session holds when it is smaller than --max-context (a side slot); 0: the whole context.
+    virtual int64_t slot_cells() const { return 0; }
+    /// Whether this slot is the side slot (--side-context): short calls only, no conversation checkpoints, no restore of
+    /// a conversation parked from another slot.
+    virtual bool side_slot() const { return false; }
     /// True when an elastic-KV session backs cells past its start base.
     virtual bool kv_above_base() const { return false; }
     /// Trim an elastic KV down to at least `keep` positions (0: down to its start base) and return freed VRAM to the expert

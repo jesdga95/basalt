@@ -76,6 +76,7 @@ Flow Request::restore() {
     in_slot = runtime_.slot0_solo() && slot_b > 0;
     solo_req = in_slot && runtime_.solo_slot > 0;   // decoded here, solo-style, on the slot's own state
     batch_first = in_slot && !solo_req;
+    runtime_.side_req = runtime_.side_slot >= 0 && slot_b == runtime_.side_slot;   // short calls: nothing restored, nothing kept
     runtime_.stats.start(slot_b);   // the slot's figures (BDONE's expert counts, the console's XSLOT) are this request's from here
     runtime_.stats_tick(true);
     runtime_.gaps.request_begin(slot_b < 0 ? 0 : slot_b);   // and so is the gap warning tally of its decode gaps
@@ -186,9 +187,9 @@ Flow Request::restore() {
     // RAM guard's wait below (the read takes RAM)
     on_disk = runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec)
                        : basalt::core::ConversationStore::Match{};
-    from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
+    from_disk = !runtime_.side_req && on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
     incoming_lent = false;
-    if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) {
+    if (!runtime_.side_req && !from_disk && parked.tokens > std::max(resume, slot_tokens)) {
         incoming_lent = runtime_.conversations->shares_start_only(parked);
         runtime_.conversations->note_hit(parked.index);
         incoming.emplace(runtime_.conversations->take(parked.index));

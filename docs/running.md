@@ -25,6 +25,13 @@ A request's tokens are the same alone and batched (greedy) when every routed exp
 share) a token's bits can depend on where its experts ran, which depends on the cache's history, so outputs can differ in the
 last bits between runs and between alone and batched ([batching](architecture/batching.md#lossless-identity)).
 
+Flash-Next and Qwen4-35B-A3B take `--side-context N`: the last of the `--max-running` slots becomes a side slot of N tokens
+(at most `--max-context`) for a client's short calls beside its conversations. Only a request with `"cache_slot": "side"` runs
+there, one at a time; ordinary requests never take it, so a helper call (a title, a summary, a check) neither waits behind
+a conversation nor takes its slot and cached prefix. Its calls restore no conversation, write no checkpoint and are dropped
+when they leave VRAM. A side request that does not fit the side slot, or an engine without one, runs in the ordinary slots.
+`--max-running 3 --side-context 30000` serves two conversations and the side slot; the start log names it.
+
 GLM and ERNIE run one slot and take no slot flag. Every slot can reach the whole `--max-context`; a request longer than that is refused
 with a 400 that names the length.
 
