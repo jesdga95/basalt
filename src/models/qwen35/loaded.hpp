@@ -75,7 +75,8 @@ private:
                                 std::string& err);
     const uint16_t* bf16(const GgufFile& gg, const std::string& name, int64_t elems, std::string& err);
     const TensorInfo* need(const GgufFile& gg, const std::string& name, int type, int64_t elems, std::string& err);
-    bool reserve_block(const GgufFile& gg, const dense::Options& o, int lo, int hi, std::string& err);
+    static constexpr size_t kNoBlock = (size_t) -1;
+    size_t reserve_block(const GgufFile& gg, const dense::Options& o, int lo, int hi, std::string& err);
     void* take(uint64_t bytes, const std::string& name, std::string& err);
     void* upload(const GgufFile& gg, const TensorInfo& t, std::string& err);
     void queue(const GgufFile& gg, const TensorInfo& t, void* dst);
@@ -87,10 +88,13 @@ private:
     dense::ModelPtr model_;
     std::map<std::string, TensorInfo> tensors_;
     struct Block {
+        int dev = 0;                     // the card it was allocated on
         uint8_t* base = nullptr;
         uint64_t size = 0, used = 0;
     };
-    std::map<int, Block> blocks_;        // per CUDA device: its weights, one allocation
+    std::vector<Block> blocks_;          // one per weights block reserved: the main card's, each later card's, the stage's
+    size_t cur_block_ = 0;               // the block take() carves from: the card whose weights are in hand
+    size_t stage_block_ = kNoBlock;      // the prompt split's weights' block
     size_t n_tensors_ = 0;
     uint64_t dev_bytes_ = 0;
     void* embd_ = nullptr;
