@@ -909,3 +909,59 @@ a.tot { color: inherit; text-decoration: none; }
 @media (min-width: 2600px) { :root { zoom: 1.33; --vw: calc(1vw / 1.33); --vh: calc(1vh / 1.33); } }
 @media (min-width: 3200px) { :root { zoom: 1.6; --vw: calc(1vw / 1.6); --vh: calc(1vh / 1.6); } }
 @media (min-width: 3600px) { :root { zoom: 2; --vw: calc(1vw / 2); --vh: calc(1vh / 2); } }
+
+/* the Models page: the docs' model list, each card with the packs this machine has and the ones the config loads */
+#view-models { overflow-y: auto; padding-top: 32px; padding-bottom: 48px; }
+#view-models .mcat { width: 100%; max-width: 1280px; margin: 0 auto; display: flex; flex-direction: column; gap: 22px; }
+.mcat-top { display: flex; align-items: flex-end; gap: 16px; }
+.mcat-title { margin: 0; font: 600 22px/1.2 var(--font-sans); letter-spacing: -.01em; }
+.mcat-sum { margin-top: 7px; font: var(--fs-meta)/1.4 var(--font-sans); color: var(--fg-3); }
+.mcat-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 14px; }
+.mcard { border: 1px solid var(--line); border-radius: 12px; background: var(--surface); padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.mcard h2 { font: 600 16px/1.2 var(--font-sans); }
+.mhead { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.mflags { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.mstate { font: 500 var(--fs-meta)/1 var(--font-mono); padding: 3px 7px; border-radius: 5px; border: 1px solid var(--line); color: var(--fg-3); white-space: nowrap; }
+.mstate.done { color: var(--ok); border-color: rgba(163, 184, 75, .35); }
+.mstate.hot { color: var(--accent); border-color: var(--accent-line); }
+.mfacts { font: var(--fs-meta)/1.4 var(--font-sans); color: var(--fg-2); }
+.mbody { display: flex; flex-direction: column; gap: 6px; }
+.mpack { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: baseline; column-gap: 8px; row-gap: 3px; }
+.mfile { grid-column: 1; grid-row: 1; min-width: 0; font: 500 var(--fs-body)/1.4 var(--font-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mtag { grid-column: 2; grid-row: 1; justify-self: end; font: 500 var(--fs-meta)/1 var(--font-sans); color: var(--fg-3); border: 1px solid var(--line); border-radius: 5px; padding: 2px 6px; }
+.mmeta { grid-column: 1 / -1; grid-row: 2; min-width: 0; font: var(--fs-meta)/1.3 var(--font-mono); color: var(--fg-3); word-break: break-all; }
+.mtag.dim { border-color: var(--line-soft); }
+.mempty { color: var(--fg-3); font: var(--fs-body)/1.4 var(--font-sans); }
+.mlinks { margin-top: auto; padding-top: 2px; }
+.mlinks a { font: 500 var(--fs-ui)/1.4 var(--font-sans); color: var(--accent); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 4px; }
+.mlinks a:hover { filter: brightness(1.1); }
+
+/* a pack the config names loads from its own row: the button sits by its tag, the size line keeps the full width */
+.mpack .mserve { grid-column: 3; grid-row: 1; justify-self: end; }
+.mpack .mserve .btn { flex: none; }
+
+/* the download row of a model with no pack here: the button, the progress bar and its line, the failure */
+.mdown { margin-top: 4px; display: flex; flex-direction: column; gap: 7px; }
+.mdown .btn { align-self: flex-start; }
+.mprog { height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
+.mprog i { display: block; height: 100%; background: var(--accent); border-radius: 2px; transition: width .3s linear; }
+.mprogline { display: flex; align-items: center; gap: 10px; font: var(--fs-meta)/1.4 var(--font-mono); color: var(--fg-3); }
+.mprogline span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mprogline .btn { flex: none; }
+.mprogline > .btn { margin-left: auto; }
+.mprogline .macts { margin-left: auto; display: flex; gap: 6px; flex: none; }
+.mfail { font: var(--fs-meta)/1.4 var(--font-sans); color: var(--err); }
+
+/* the folder the page looks for packs in: its path, the change form and the scanned count */
+.mcat-dir:empty { display: none; }
+.mcat-dir { display: flex; align-items: center; gap: 10px; margin-top: -8px; }
+.mdir-view, .mdir-edit { display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap; }
+.mdir-lab { font: 500 var(--fs-ui)/1.4 var(--font-sans); color: var(--fg-2); white-space: nowrap; }
+.mdir-path { font: var(--fs-meta)/1.4 var(--font-mono); color: var(--fg-3); background: var(--surface); border: 1px solid var(--line-soft); border-radius: 5px; padding: 3px 7px; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mdir-edit input { font: var(--fs-meta)/1.4 var(--font-mono); color: var(--fg-1); background: var(--surface); border: 1px solid var(--line); border-radius: 5px; padding: 4px 7px; min-width: 260px; flex: 1 1 380px; }
+.mdir-err { font: var(--fs-meta)/1.4 var(--font-sans); color: var(--err); }
+.mdir-ok { font: var(--fs-meta)/1.4 var(--font-sans); color: var(--ok); }
+@media (max-width: 760px) {
+  #view-models { padding-top: 20px; }
+  .mcat-grid { grid-template-columns: minmax(0, 1fr); }
+}

@@ -34,6 +34,10 @@ class Shared:
         self.host_names: set[str] = set(LOOPBACK_NAMES)
         self.telemetry = None
         self.config_entries: list[dict] = []          # the --config file's "models", as written, for /api/salty/config
+        self.config_dir: str = ""                     # the --config file's directory: the models page resolves packs against it
+        self.pack_downloads = None                    # the models page's pack downloads (serve.pack_download.Manager)
+        self.model_dir = None                         # the folder the models page chose for packs (serve.model_catalog)
+        self.settings_file: str = ""                  # the models page's settings file (tests point it elsewhere)
 
 
 @dataclass
