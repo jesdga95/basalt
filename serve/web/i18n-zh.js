@@ -3,8 +3,8 @@ window.BASALT_LOCALES.zh = {
   name: "中文",
   strings: {
   "upgrade.update": "更新到 {version}",
-  "upgrade.tip": "下载 {version}（本机版本）并重启服务",
-  "upgrade.updating": "正在更新 {percent}%",
+  "upgrade.tip": "下载 {version} 并重启服务",
+  "upgrade.updating": "正在下载 {percent}%",
   "upgrade.cancelTip": "取消下载",
   "upgrade.installing": "正在安装 {version}",
   "upgrade.restarting": "正在重启服务",
