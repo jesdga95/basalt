@@ -27,7 +27,10 @@ public:
         const basalt::core::ModelGeometry* g = nullptr;
         const DenseI8* dense_i8 = nullptr;              ///< the int8 projections by layer
         int64_t k = 0, max_context = 0;
+        int extra_slots = 0;                            ///< batch slot sessions beyond slot 0 (which reuses the solo session)
+        bool balance_experts = false;                   ///< balance total VRAM (including experts and card headroom) when all experts fit
         std::function<uint64_t(size_t card)> room;      ///< per card: its free memory past its reserves
+        std::function<uint64_t(size_t card)> total_vram;///< per card: total device memory (used with room to account for pre-existing/reserved VRAM)
         std::vector<int64_t>* split_at = nullptr;       ///< out: each later stage's first layer
         std::vector<int>* split_devs = nullptr;         ///< out: each later stage's device
     };

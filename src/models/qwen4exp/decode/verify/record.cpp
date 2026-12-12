@@ -6,6 +6,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include <algorithm>
 #include <string>
 
 namespace basalt::core {
@@ -34,8 +35,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 bool Verifier::WindowRecorder::run() {
     using namespace basalt::kernels;
     if (!inputs()) return false;
-    fuse_head_gr = (v_.le_ == g.n_layers) && (v_.head_ != nullptr && v_.head_->loaded()) &&
-                              !cvec().covers(g.n_layers - 1);
+    fuse_head_gr = (v_.le_ == g.n_layers) &&
+                   ((v_.head_ != nullptr && v_.head_->loaded()) || v_.tp_head_w_ != nullptr) &&
+                   !cvec().covers(g.n_layers - 1);
     if (!pre(v_.lb_)) return false;
     for (int64_t l = v_.lb_; l < v_.le_; ++l) {
         if (!post(l)) return false;
@@ -47,12 +49,12 @@ bool Verifier::WindowRecorder::run() {
         copy_from_mapped(hout, v_.R_, (int64_t) T * HC * N, cs);
         copy_from_mapped(hout + (size_t) T * HC * N, v_.bo_, (int64_t) T * N, cs);
         copy_from_mapped(hout + (size_t) T * (HC + 1) * N, v_.inj2_, (int64_t) T * HC, cs);
-        if (!v_.batch_rec_ && v_.next_ != nullptr && v_.next_->m_flag_ != nullptr) signal_flag(v_.next_->m_flag_ + 12, 1, cs);
+        if (v_.next_ != nullptr && v_.next_->m_flag_ != nullptr) signal_flag(v_.next_->m_flag_ + 12, 1, cs);
         return true;
     }
-    // the layers are done, so are a solo window's taps: the drafter's commit of its rows may start beside the head
+    // the layers are done, so are the window's taps: the drafter's commit of its rows may start beside the head
     // (df_taps_event; beside the layers it would slow their full-GPU kernels by as much as it saves)
-    if (v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_ && !v_.df_layers_.empty() &&
+    if (v_.df_taps_event() != nullptr && cs == v_.cs_ && !v_.df_layers_.empty() &&
         std::find(v_.df_layers_.begin(), v_.df_layers_.end(), (int) g.n_layers - 1) == v_.df_layers_.end())
         cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
     return head();

@@ -219,14 +219,14 @@ Result Session::decode_kept(basalt::model::ModelSession* const* sessions, const 
                 basalt::log::raw("LH %d %lld %016llx\n", s.b_, (long long) (s.pos0_ + e), (unsigned long long) rt.row_hash(kc, s.r0_ + e));
     }
     std::string err;
-    if (rt.df_on) {   // the block drafter's context takes every window's kept rows, all slots in one pass
+    if (rt.df_on && !rt.batch_early_) {   // the block drafter's context takes every window's kept rows, all slots in one pass
         int sb[basalt::kernels::kVerifyMaxT], r0[basalt::kernels::kVerifyMaxT], nn[basalt::kernels::kVerifyMaxT];
         int64_t p0[basalt::kernels::kVerifyMaxT];
         for (int i = 0; i < n; ++i) {
             const Session& s = *static_cast<Session*>(sessions[i]);
             sb[i] = s.b_; r0[i] = s.r0_; nn[i] = s.kept_; p0[i] = s.pos0_;
         }
-        if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, ch.v0->stream(), err)) return {Status::Error, err};
+        if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, rt.df_stream(), err, kc)) return {Status::Error, err};
     }
     if (rt.dm_on) {   // the DMTP drafter's context: the same rows, all slots in one pass
         int sb[basalt::kernels::kVerifyMaxT], r0[basalt::kernels::kVerifyMaxT], nn[basalt::kernels::kVerifyMaxT];
@@ -280,7 +280,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
     });
     const int nfull = std::min(count, MR - count);
     if (rt.dm_on) {   // the MTP proposes T1 per slot, the DMTP block drafts T2..T7 behind it: proposals [T1, d1..d6]
-        const cudaStream_t st = ch.v0->stream();
+        const cudaStream_t st = rt.df_stream();
         const float* Rw = rt.mtp.keep_rows(ch.v0->final_R_all(), ch.rows, err);
         if (Rw == nullptr) return {Status::Error, err};
         const int64_t HCN = (int64_t) rt.g.hc * rt.g.n_embd;
@@ -317,7 +317,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         // Order the selected drafting slots canonically by slot id so the batch draft CUDA graph key depends
         // only on the active slot set, not their fluctuating acceptance-rate sort order.
         sort_small(ord, nfull, [&](int x1, int x2) { return ss[x1]->b_ < ss[x2]->b_; });
-        const cudaStream_t st = ch.v0->stream();
+        const cudaStream_t st = rt.df_stream();
         // every drafting slot's block in one call of the drafter (its passes)
         int sb[MR];
         int32_t an[MR];
@@ -431,7 +431,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
 Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
     if (solo_now()) return e_.solo_draft_end(ids, conf, max_n, n);
     if (take_i_ >= 0) {   // the block drafter's pass: the first read waits for the GPU, then the last window's commit lands
-        n_dr_ = e_.dflash2.take_batch(take_i_, e_.chain(chain_).v0->stream(), dr_, dp_, basalt::kernels::kVerifyMaxT);
+        n_dr_ = e_.dflash2.take_batch(take_i_, e_.df_stream(), dr_, dp_, basalt::kernels::kVerifyMaxT);
         take_i_ = -1;
         std::string err;
         if (!e_.commit_settle(err)) return {Status::Error, err};
@@ -545,6 +545,21 @@ size_t Session::cells_capture_bytes(int64_t positions, const basalt::core::Conve
             bytes += extra;
         }
     }
+    if (e_.tp.active) {
+        const auto& u = e_.tp_slot_state(b_);
+        for (int64_t j = 0; j < u.qsa_alloc; ++j, ++i) {
+            if (i >= reuse->kv.size()) return SIZE_MAX;
+            const auto& st = u.qsa_states[u.qsa_ord0 + j];
+            size_t peak = 0;
+            std::string err;
+            if (!basalt::core::conversation_kv_capture_bytes(reuse->kv[i], st, e_.g, positions, true, peak, err, reuse->unchanged_tokens > 0))
+                return SIZE_MAX;
+            const size_t fresh = basalt::core::conversation_kv_bytes(st, e_.g, positions, true);
+            const size_t extra = peak > fresh ? peak - fresh : 0;
+            if (extra > SIZE_MAX - bytes) return SIZE_MAX;
+            bytes += extra;
+        }
+    }
     return bytes;
 }
 
@@ -601,8 +616,8 @@ Result Session::copy_cells_from(basalt::model::ModelSession& from, int64_t posit
     return {};
 }
 
-// a layer split's later stages hold cells these do not reach
-bool Session::streams_cells() const { return e_.n_stages <= 1; }
+// a layer split's later stages or TP=2 rank 1 hold cells these do not reach
+bool Session::streams_cells() const { return e_.n_stages <= 1 && !e_.tp.active; }
 
 Result Session::cells_source(std::vector<basalt::core::ConversationKvSource>& kv, int64_t positions) {
     std::string err;

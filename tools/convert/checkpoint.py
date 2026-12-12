@@ -1562,7 +1562,7 @@ class PleFloat:
 
     def __init__(self, ck: Checkpoint, dim: int, chunk_rows: int = 65536, quant: str = "q8_0"):
         if quant not in S.PLE_ROW_BLOCK_BYTES:
-            raise S.ConvertError(f"{quant}: the PLE is iq4_nl or q8_0")
+            raise S.ConvertError(f"{quant}: the PLE is iq4_nl, q8_0 or bf16")
         if dim % 32:
             raise S.ConvertError(f"PLE rows of {dim} values are not whole blocks of 32")
         self.chunk_rows, self.dim, self.quant = chunk_rows, dim, quant
@@ -1604,7 +1604,9 @@ def _ple_float_job(args):
         x = np.fromfile(path, dtype="<f4", count=rows * dim, offset=off)
     if not np.isfinite(x).all():
         raise S.ConvertError("the n-gram table holds a non-finite value")
-    return S.iq4_nl(x) if quant == "iq4_nl" else S.q8_0(x)
+    if quant == "iq4_nl":
+        return S.iq4_nl(x)
+    return S.bf16(x) if quant == "bf16" else S.q8_0(x)
 
 
 def _ple_nvfp4_job(args):

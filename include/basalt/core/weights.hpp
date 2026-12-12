@@ -162,6 +162,8 @@ public:
     /// Serve a row from a native matrix (WeightRef::native_data) of another form. False when there is no such row or it
     /// already has one.
     bool set_native(const std::string& name, const void* data, int type, void* q8_1_scratch);
+    /// Update a row's dimensions (and optionally data/bytes) after tensor-parallel sharding.
+    bool set_shape(const std::string& name, int64_t ne0, int64_t ne1, const void* data = nullptr, uint64_t bytes = 0);
     const std::map<std::string, WeightRef>& all() const { return table_; }
     const LoadReport& report() const { return report_; }
 

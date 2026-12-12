@@ -15,7 +15,7 @@ bool Prefill::Run::Chunk::shared_expert(const core::LayerView& v, const core::We
         return false;
     if (!g.native_dense) {
         // the SwiGLU straight into the down product's int8 activations
-        swiglu_pair_i8(m.sgate, m.sup, m.gemm.i8_plane(), T, m.cs);
+        swiglu_pair_i8(m.sgate, m.sup, m.gemm.i8_plane(), T, m.cs, SFF);
         if (!dense_proj(m.gemm, false, v, nullptr, T, {{"ffn_down_shexp.weight", wsd, m.shared}}, err, i8::Epilogue::StoreBF16))
             return false;
     } else {   // native GGUF blocks: the SwiGLU's FP16 rows (over the gate's) against the dequantized down
