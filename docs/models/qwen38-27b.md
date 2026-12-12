@@ -36,7 +36,7 @@ width from the pack; the GDN and attention kernels are shared with Flash-Next.
   transform) and the experimental `--kv k8v5` 29 KiB (Q8_0 K and Q5_1 V, both turned by the Hadamard transform;
   [precision](../precision/qwen38-27b.md)). On a 32 GB card one slot holds about 190K positions in fp16 and the
   full 262,144 in int8. `--kv nvfp4` adds one int8 copy of a layer's positions that prompt chunks read (2 KiB per position
-  of `--max-context`). Both `gpu-mode`s run `--kv nvfp4`: in `split` each card holds its layers' cells, and in `peer` the
+  of `--max-context`). Both `gpu-mode`s accept `--kv nvfp4`: in `split` each card holds its layers' cells, and in `peer` the
   stage hands a chunk's cells back whole (1,152 B each). `--kv k8v5` is checked on one card only (its rotated blocks are not
   part of the prompt split's copies), so a second card is refused in either mode with the reason, and neither format runs
   with `--kv-resident`.

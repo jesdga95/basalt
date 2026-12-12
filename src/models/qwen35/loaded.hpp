@@ -39,6 +39,7 @@ namespace basalt::models::qwen35 {
 
 /// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
+bool block_meta(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers, std::string& err);
 
 class Loaded final : public model::LoadedModel, private model::PeerHooks, private model::SplitHooks {
 public:
