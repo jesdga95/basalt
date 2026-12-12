@@ -14,6 +14,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/mapped_table.hpp"
+#include "basalt/core/start_refusal.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/log.hpp"
@@ -468,17 +469,18 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     }
     if (need + tier_least > free_b) {
         if (req.kv_floor == 0)
-            return fail("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) + " MiB beside the weights for one " +
-                        "conversation of the whole context, " + std::to_string(free_b >> 20) + " MiB are free (a smaller --max-context or --kv fp8)");
+            return fail(core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
+                                              " MiB beside the weights for one conversation of the whole context, " +
+                                              std::to_string(free_b >> 20) + " MiB are free (a smaller --max-context or --kv fp8)"));
         // the floor's pages fit once the rest of the one-conversation need and the tier's least are paid: what the card has
         // left for them
         const uint64_t rest = one_conv - one_cells + tier_least;
         const uint64_t room = free_b > rest ? free_b - rest : 0;
-        return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " with --max-context " + std::to_string(want) + " and " + std::to_string(n_sess) +
+        return fail(core::refuse_settings("--kv-pool " + core::kv_floor_text(req.kv_floor) + " with --max-context " + std::to_string(want) + " and " + std::to_string(n_sess) +
                     " slot" + (n_sess == 1 ? "" : "s") + " needs " + std::to_string((need + tier_least) >> 20) + " MiB beside the weights" +
                     (tier_least ? " (the expert tier's least " + std::to_string(tier_least >> 20) + " MiB included)" : "") + ", " +
                     std::to_string(free_b >> 20) + " MiB are free; the largest that fits is --kv-pool " +
-                    std::to_string((long long) floor_plan.fit(room)) + " (tokens)");
+                    std::to_string((long long) floor_plan.fit(room)) + " (tokens)"));
     }
     ctx_ = want;
     uint64_t experts = 0;
@@ -533,8 +535,9 @@ model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std
     {
         const uint64_t budget = pool_room(), full = least_ + position_bytes() * (uint64_t) ctx_ + rings_bytes();
         if (budget < full)
-            return {model::Status::Error, "gemma4: the KV pool's " + std::to_string(budget >> 20) + " MiB do not hold one conversation of " +
-                                              "the whole context (" + std::to_string(full >> 20) + " MiB); lower --max-context"};
+            return {model::Status::Error, core::refuse_settings("gemma4: the KV pool's " + std::to_string(budget >> 20) +
+                                                                " MiB do not hold one conversation of the whole context (" +
+                                                                std::to_string(full >> 20) + " MiB); lower --max-context")};
         kv_pool_.pool.set_budget(budget);
         if (kv_floor_ != 0) {   // --kv-pool full|N: the floor's pages are held now, the tier having left room for them
             const int slots = (int) sessions.size();

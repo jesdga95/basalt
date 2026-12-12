@@ -4,6 +4,7 @@
 
 #include "basalt/core/diag.hpp"
 #include "basalt/core/kv_floor.hpp"
+#include "basalt/core/start_refusal.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/flag_table.hpp"
@@ -315,7 +316,8 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
     if (adapter != nullptr)
         if (const std::optional<int> code = adapter->finish_flags(o)) return code;
     if (adapter != nullptr && o.batch > adapter->max_slots()) {
-        basalt::log::error("basalt", "--max-running %d: %s batches at most %d slots", o.batch, adapter->arch(), adapter->max_slots());
+        basalt::log::error("basalt", "%s", basalt::core::refuse_settings("--max-running " + std::to_string(o.batch) + ": " + adapter->arch() +
+                                                                       " batches at most " + std::to_string(adapter->max_slots()) + " slots").c_str());
         return 2;
     }
     if (o.stall_seconds < 0) {

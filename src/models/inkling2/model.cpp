@@ -14,6 +14,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/start_refusal.hpp"
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/window_sync.hpp"
@@ -606,9 +607,10 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                 n_sess = slots;
                 std::string e;
                 if (fit < 0)
-                    e = "inkling2: --kv-pool " + core::kv_floor_text(req.kv_floor) + " with --max-running " + std::to_string(slots) +
-                        ": the slots' own buffers do not fit beside one conversation of --max-context " + std::to_string(want) +
-                        " on CUDA" + std::to_string(device_) + " even without a floor (a smaller --max-running or --max-context)";
+                    e = core::refuse_settings("inkling2: --kv-pool " + core::kv_floor_text(req.kv_floor) + " with --max-running " +
+                                              std::to_string(slots) + ": the slots' own buffers do not fit beside one conversation of "
+                                              "--max-context " + std::to_string(want) + " on CUDA" + std::to_string(device_) +
+                                              " even without a floor (a smaller --max-running or --max-context)");
                 else
                     e = core::kv_floor_refusal(req.kv_floor, {{"inkling2", "beside the experts (spilled to RAM as far as they go) and the "
                                                                            "slots' own buffers the card has",

@@ -323,6 +323,13 @@ for line in sys.stdin:
         break
 '''
 
+FAKE_ENGINE_REFUSES = '''import pathlib, sys, time
+with open(sys.argv[sys.argv.index("--starts") + 1], "a") as f:
+    f.write("x")
+if pathlib.Path(sys.argv[sys.argv.index("--refuse") + 1]).exists():   # what was asked does not fit (kExitSettingsRefused)
+    sys.exit(78)
+''' + FAKE_ENGINE.split("\n", 1)[1]
+
 FAKE_ENGINE_FAIL_ONCE = '''import pathlib, sys, time
 fail = pathlib.Path(sys.argv[sys.argv.index("--fail") + 1])
 if fail.exists():                            # this start fails before READY (as one next to a dying engine did)
@@ -396,11 +403,41 @@ class RestartWindow(unittest.TestCase):
                     fail.touch()                          # the next start exits before READY, the one after works
                     eng.proc.kill()
                     eng.proc.wait(10)
-                    eng.restart()
+                    with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                        eng.restart()
                     self.assertFalse(fail.exists(), "the failing start never ran")
+                    warnings = [x for x in out.getvalue().splitlines() if "did not start" in x]
+                    self.assertEqual(warnings, ["[server] warning: the engine did not start (try 1 of 3): the engine exited "
+                                                "before it was ready; retrying in 0 s"])
                     self.assertTrue(eng.alive())
                     self.assertEqual(eng.max_context, 4096)
                     self.assertFalse(eng.starting)
+                finally:
+                    gate.touch()
+                    eng.unload()
+
+    def test_a_start_refused_for_its_settings_is_not_retried(self):
+        """An engine that exits with SETTINGS_REFUSED_EXIT would refuse the same flags again: one start, no retry."""
+        from unittest import mock
+        from serve.engine.errors import EngineStartError
+        with tempfile.TemporaryDirectory() as d:
+            script, gate, refuse, starts = (Path(d) / n for n in ("fake_engine.py", "ready", "refuse", "starts"))
+            script.write_text(FAKE_ENGINE_REFUSES, encoding="utf-8")
+            real = subprocess.Popen
+            with mock.patch.object(subprocess, "Popen",
+                                   lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)), \
+                 mock.patch.object(ProcessEngine, "RESTART_RETRY_S", 0.0):
+                gate.touch()
+                eng = ProcessEngine("basalt", ["--gate", str(gate), "--refuse", str(refuse), "--starts", str(starts)])
+                try:
+                    refuse.touch()                        # every start from here refuses its settings
+                    eng.proc.kill()
+                    eng.proc.wait(10)
+                    with mock.patch("sys.stdout", new_callable=io.StringIO) as out, self.assertRaises(EngineStartError):
+                        eng.restart(tries=3)
+                    self.assertEqual(starts.read_text(), "xx", "the refused start was retried")   # the first start and one more
+                    self.assertNotIn("did not start", out.getvalue())
+                    self.assertFalse(eng.alive())
                 finally:
                     gate.touch()
                     eng.unload()

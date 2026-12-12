@@ -3,6 +3,7 @@
 // (so a run with it starts) and one more does not; a floor is never cut to fewer slots; a first slot that maps differently
 // is sized by its own pages.
 #include "basalt/core/kv_floor.hpp"
+#include "basalt/core/start_refusal.hpp"
 
 #include <cstdio>
 #include <string>
@@ -36,10 +37,14 @@ int main() {
         check(kv_floor_room(1000, 500, 600) == 0, "nothing is left when the tier needs more than the card has");
     }
     const KvFloorPlan plan{4, 1048576, conv_of(4096, 3 * kMiB)};
-    {   // a card that fits: no refusal
+    {   // a card that fits: no refusal, and a failed start keeps its own exit code (the server retries it)
         const KvFloorCard card{"m", "the KV pool has", plan, plan.bytes(kKvFloorFull)};
         check(kv_floor_refusal(kKvFloorFull, {card}).empty(), "full fits a room of its own size");
         check(kv_floor_refusal(0, {KvFloorCard{"m", "x", plan, 0}}).empty(), "no floor is never refused");
+        check(!settings_refused().load() && start_exit_code(1) == 1, "a failure without a refusal keeps its exit code");
+        // a refusal: the start's failure ends with the settings code (the server does not retry it); a clean exit stays 0
+        check(!kv_floor_refusal(kKvFloorFull, {KvFloorCard{"m", "x", plan, 0}}).empty(), "full in no room is refused");
+        check(start_exit_code(1) == kExitSettingsRefused && start_exit_code(0) == 0, "a refused start exits with the settings code");
     }
     {   // the shape of the Hy4 refusal: budget 20083 MiB, a tier whose least is more than the budget's own keep. The count
         // named must leave the tier its least and fit the budget; one more must not.

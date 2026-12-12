@@ -864,7 +864,8 @@ class Router:
                 loaded.append(replica)
                 replica.loading = False
         except Exception as e:  # noqa: BLE001 - fail the waiting batch and leave the other models servable
-            print(f"[server] error: {new.model} did not load: {e}", flush=True)
+            if not getattr(e, "shown", False):          # the replica's load printed an engine's start error already
+                print(f"[server] error: {new.model} did not load: {e}", flush=True)
             if parked:
                 with self.park_lock:
                     for replica, mib in parked.items():

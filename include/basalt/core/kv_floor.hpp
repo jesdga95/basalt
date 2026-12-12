@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+#include "basalt/core/start_refusal.hpp"
+
 namespace basalt::core {
 
 constexpr int64_t kKvFloorFull = -1;   ///< the floor is everything the pool could need: --max-running x --max-context
@@ -111,9 +113,10 @@ inline std::string kv_floor_refusal(int64_t floor, const std::vector<KvFloorCard
     const std::string asked = floor == kKvFloorFull
                                   ? "full (" + std::to_string(c.plan.slots) + " slots x " + std::to_string((long long) c.plan.context) + " tokens)"
                                   : std::to_string((long long) floor) + " tokens";
-    return c.label + ": --kv-pool " + asked + " needs " + mib(c.plan.bytes(floor)) + " of KV held from start, " + c.why + " " +
-           mib(c.room) + (fits > 0 ? "; the largest that fits is --kv-pool " + std::to_string((long long) fits) + " (tokens)"
-                                   : "; no floor fits (--kv-pool on keeps the pool elastic)");
+    return refuse_settings(c.label + ": --kv-pool " + asked + " needs " + mib(c.plan.bytes(floor)) + " of KV held from start, " + c.why +
+                           " " + mib(c.room) +
+                           (fits > 0 ? "; the largest that fits is --kv-pool " + std::to_string((long long) fits) + " (tokens)"
+                                     : "; no floor fits (--kv-pool on keeps the pool elastic)"));
 }
 
 /// A KV pool's start on one card: its `budget` holds one conversation of the whole context (`plan.bytes(plan.context)`, what
@@ -122,9 +125,9 @@ inline std::string kv_floor_refusal(int64_t floor, const std::vector<KvFloorCard
 /// the budget holds.
 inline std::string kv_pool_start_refusal(const std::string& label, int64_t floor, const KvFloorPlan& plan, uint64_t budget) {
     if (const uint64_t one = plan.bytes(plan.context); budget < one)
-        return label + ": the KV pool's " + std::to_string((unsigned long long) (budget >> 20)) +
-               " MiB do not hold one conversation of the whole context (" + std::to_string((unsigned long long) (one >> 20)) +
-               " MiB); lower --max-context or --max-running";
+        return refuse_settings(label + ": the KV pool's " + std::to_string((unsigned long long) (budget >> 20)) +
+                               " MiB do not hold one conversation of the whole context (" +
+                               std::to_string((unsigned long long) (one >> 20)) + " MiB); lower --max-context or --max-running");
     return kv_floor_refusal(floor, {{label, "the KV pool has", plan, budget}});
 }
 

@@ -71,7 +71,7 @@ from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, engine_key as logpro
 from serve.engine import lifeline, suspend
 from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines
 from serve.engine.flags import flag_value
-from serve.engine.errors import EngineDied, EngineSilent, EngineStartError, EngineStuck
+from serve.engine.errors import SETTINGS_REFUSED_EXIT, EngineDied, EngineSilent, EngineStartError, EngineStuck
 from serve.engine.slots import AdmissionQueue
 from serve.prompt import REPLY_KEY
 from serve.util.loglevel import unstamp
@@ -653,7 +653,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                 try:
                     self.__init__(*self.spawn)
                     break
-                except EngineStartError:
+                except EngineStartError as e:
                     if self.proc is None:               # the program could not be started: a retry cannot help
                         raise
                     try:
@@ -662,9 +662,9 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                         pass
                     if self.proc.poll() is None:
                         raise EngineStuck("the engine is still releasing GPU/RAM; retry starting after it exits") from None
-                    if i == tries - 1:
+                    if i == tries - 1 or self.proc.returncode == SETTINGS_REFUSED_EXIT:   # refused its settings: so would a retry
                         raise
-                    print(f"[server] warning: the engine did not start (try {i + 1} of {tries}), retrying in "
+                    print(f"[server] warning: the engine did not start (try {i + 1} of {tries}): {e}; retrying in "
                           f"{self.RESTART_RETRY_S:g} s", flush=True)
                     time.sleep(self.RESTART_RETRY_S)
         finally:

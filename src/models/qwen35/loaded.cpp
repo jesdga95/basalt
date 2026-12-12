@@ -1,5 +1,6 @@
 // src/models/qwen35/loaded.cpp - the Qwen3.5 loader's members: planning, loading, card splits and the sessions it makes.
 #include "models/qwen35/loaded.hpp"
+#include "basalt/core/start_refusal.hpp"
 
 namespace basalt::models::qwen35 {
 namespace {
@@ -394,9 +395,11 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     const uint64_t reserve = (uint64_t) vram_reserve(req).mib << 20;
     const uint64_t spare_b = reserve + (512ull << 20);
     if (need_b + spare_b > free_b) {
-        err = "qwen35: " + std::to_string((long long) o.sessions) + " session(s) of " + std::to_string((long long) o.max_context) +
-              " cells need " + std::to_string((unsigned long long) (need_b >> 20)) + " MiB, " +
-              std::to_string((unsigned long long) (free_b >> 20)) + " MiB are free; lower --max-context or --max-running";
+        err = basalt::core::refuse_settings("qwen35: " + std::to_string((long long) o.sessions) + " session(s) of " +
+                                            std::to_string((long long) o.max_context) + " cells need " +
+                                            std::to_string((unsigned long long) (need_b >> 20)) + " MiB, " +
+                                            std::to_string((unsigned long long) (free_b >> 20)) +
+                                            " MiB are free; lower --max-context or --max-running");
         return false;
     }
     model_ = dense::make_model(g, w, o, err);
@@ -436,8 +439,9 @@ bool Loaded::plan_cards(const GgufFile& gg, const dense::Geometry& g, const dens
     uint64_t all = s.fixed[0];
     for (uint64_t b : s.layer) all += b;
     if (all > s.room[0]) {
-        err = "gpu-mode peer: Qwen3.8-27B and its cells need " + model::gib(all) + " on " + req.gpus.cards[0].label + ", " +
-              model::gib(s.room[0]) + " free; use gpu-mode split or lower --max-context or --max-running";
+        err = basalt::core::refuse_settings("gpu-mode peer: Qwen3.8-27B and its cells need " + model::gib(all) + " on " +
+                                            req.gpus.cards[0].label + ", " + model::gib(s.room[0]) +
+                                            " free; use gpu-mode split or lower --max-context or --max-running");
         return false;
     }
     if (dense::resident_cells(o.max_context, o.kv_resident) < o.max_context) {   // the stage copies cells between the cards' caches

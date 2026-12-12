@@ -13,6 +13,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/start_refusal.hpp"
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/window_sync.hpp"
@@ -622,8 +623,9 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
         size_t free_b = 0, total_b = 0;
         if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b < spare_) {
             return {model::Status::Error,
-                    "inkling2: --vram-reserve-mib " + std::to_string(spare_ / kMiB) + " MiB cannot be met after loading: only " +
-                        std::to_string(free_b / kMiB) + " MiB free; lower --max-context or --spec, or use a bigger card"};
+                    basalt::core::refuse_settings("inkling2: --vram-reserve-mib " + std::to_string(spare_ / kMiB) +
+                                                  " MiB cannot be met after loading: only " + std::to_string(free_b / kMiB) +
+                                                  " MiB free; lower --max-context or --spec, or use a bigger card")};
         }
     }
     if (copies()) {   // the sessions' buffers are in place (their caches back only what the pool gave them): the RAM experts
@@ -708,9 +710,10 @@ model::Result InklingModel::settle_start() {
         free_now = room();
     }
     if (spare_ && free_now < spare_)
-        return {model::Status::Error, "inkling2: --vram-reserve-mib " + std::to_string(spare_ / kMiB) +
-                                          " MiB cannot be met beside the server's buffers: only " + std::to_string(free_now / kMiB) +
-                                          " MiB free; lower --max-context or --spec, or use a bigger card"};
+        return {model::Status::Error, basalt::core::refuse_settings("inkling2: --vram-reserve-mib " + std::to_string(spare_ / kMiB) +
+                                                                    " MiB cannot be met beside the server's buffers: only " +
+                                                                    std::to_string(free_now / kMiB) +
+                                                                    " MiB free; lower --max-context or --spec, or use a bigger card")};
     start_settled_ = true;   // only a start that succeeded: a failed one reads the card again when called again
     return {};
 }
