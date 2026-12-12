@@ -47,30 +47,36 @@ uint64_t kv_floor_size(int64_t floor, int slots, int64_t context, F bytes) {
     return (uint64_t) whole * bytes(context) + (rest > 0 ? bytes(rest) : 0);
 }
 
-/// The largest floor in tokens (at most every slot at the whole context) whose bytes fit in `room`: the count a refusal names.
-template <class F>
-int64_t kv_floor_fit(int slots, int64_t context, uint64_t room, F bytes) {
-    int64_t lo = 0, hi = (int64_t) slots * context;
-    while (lo < hi) {
-        const int64_t mid = lo + (hi - lo + 1) / 2;
-        if (kv_floor_size(mid, slots, context, bytes) <= room) lo = mid;
-        else hi = mid - 1;
-    }
-    return lo;
-}
-
 /// The floor in words: "on", "full" or "300000 tokens".
 inline std::string kv_floor_text(int64_t floor) {
     return floor == 0 ? "on" : floor == kKvFloorFull ? "full" : std::to_string((long long) floor) + " tokens";
 }
 
 /// What a floor holds on one card: `slots` conversations of at most `context` positions, `conv(p)` the pages one of p
-/// positions maps there (its fixed regions included).
+/// positions maps there (its fixed regions included). `first`, when set, is the same for the first slot's conversation, where
+/// that slot maps differently (a session whose state is not a range of the pool): the floor's first conversation is its.
 struct KvFloorPlan {
     int slots = 1;
     int64_t context = 0;
     std::function<uint64_t(int64_t)> conv;
-    uint64_t bytes(int64_t floor) const { return kv_floor_size(floor, slots, context, conv); }
+    std::function<uint64_t(int64_t)> first = nullptr;
+    uint64_t bytes(int64_t floor) const {
+        const uint64_t b = kv_floor_size(floor, slots, context, conv);
+        if (!first || b == 0) return b;
+        const int64_t p = floor == kKvFloorFull || floor >= context ? context : floor;   // the first conversation's positions
+        return b - conv(p) + first(p);
+    }
+    /// The largest floor in tokens (at most every slot at the whole context) whose bytes fit in `room`: the count a refusal
+    /// names.
+    int64_t fit(uint64_t room) const {
+        int64_t lo = 0, hi = (int64_t) slots * context;
+        while (lo < hi) {
+            const int64_t mid = lo + (hi - lo + 1) / 2;
+            if (bytes(mid) <= room) lo = mid;
+            else hi = mid - 1;
+        }
+        return lo;
+    }
 };
 
 /// The room a floor may take on a card: the pool's `budget`, and the card's `free` memory less `after`, what the start
@@ -96,7 +102,7 @@ inline std::string kv_floor_refusal(int64_t floor, const std::vector<KvFloorCard
     int64_t fits = -1;
     for (const KvFloorCard& c : cards) {
         if (!short_card && c.plan.bytes(floor) > c.room) short_card = &c;
-        const int64_t f = kv_floor_fit(c.plan.slots, c.plan.context, c.room, c.plan.conv);
+        const int64_t f = c.plan.fit(c.room);
         fits = fits < 0 ? f : std::min(fits, f);
     }
     if (!short_card) return "";
@@ -110,12 +116,12 @@ inline std::string kv_floor_refusal(int64_t floor, const std::vector<KvFloorCard
                                    : "; no floor fits (--kv-pool on keeps the pool elastic)");
 }
 
-/// A KV pool's start on one card: its `budget` holds one conversation of the whole context (`plan.conv(plan.context)`, what one
-/// takes from the pool) and the floor asked for the slots asked. "" when it does; else the refusal: the context's when not
+/// A KV pool's start on one card: its `budget` holds one conversation of the whole context (`plan.bytes(plan.context)`, what
+/// the first takes from the pool) and the floor asked for the slots asked. "" when it does; else the refusal: the context's when not
 /// even one conversation fits (no count of tokens would start), else the floor's (kv_floor_refusal), naming the largest count
 /// the budget holds.
 inline std::string kv_pool_start_refusal(const std::string& label, int64_t floor, const KvFloorPlan& plan, uint64_t budget) {
-    if (const uint64_t one = plan.conv(plan.context); budget < one)
+    if (const uint64_t one = plan.bytes(plan.context); budget < one)
         return label + ": the KV pool's " + std::to_string((unsigned long long) (budget >> 20)) +
                " MiB do not hold one conversation of the whole context (" + std::to_string((unsigned long long) (one >> 20)) +
                " MiB); lower --max-context or --max-running";

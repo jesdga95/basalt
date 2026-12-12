@@ -8,9 +8,12 @@
 //   grow:    take()        a free page of the floor, else a new one created now (above the floor, as without a reservoir)
 //   shrink:  give(page)    back to the floor until it is whole again, released to the driver above it
 //
-// Every page is one granule, so any extent of any session can be backed by any page. Without a floor (`active()` false) the
-// reservoir holds nothing and its callers map and release exactly as they would without one. Adapted from the fixed KV pool
-// of the community's PR #2349 (anthonyyya).
+// A model whose sessions back cells while it loads, before the room a floor may take is known, opens the reservoir first
+// (open): pages taken meanwhile are created on demand, and hold then creates only what the floor lacks beyond them.
+//
+// Every page is one granule, so any extent of any session can be backed by any page. A reservoir never opened or held
+// (`active()` false) holds nothing and its callers map and release exactly as they would without one. Adapted from the
+// fixed KV pool of the community's PR #2349 (anthonyyya).
 #pragma once
 
 #include <atomic>
@@ -38,35 +41,55 @@ public:
     KvReservoir(const KvReservoir&) = delete;
     KvReservoir& operator=(const KvReservoir&) = delete;
 
-    /// Creates the pages of a floor of `bytes` (rounded up to whole `granule` pages) from `src`. False with `err`, and
-    /// nothing held, when a page cannot be created or a floor is already held.
+    /// Makes the reservoir its callers' page source, pages of `granule` bytes from `src`, with no floor yet: take creates
+    /// a page and give releases it until hold sets the floor. False when it is open already or `granule` is 0.
+    bool open(uint64_t granule, PageSource src) {
+        const std::lock_guard<std::mutex> lk(mu_);
+        if (gran_ > 0 || granule == 0) return false;
+        src_ = std::move(src);
+        gran_ = granule;
+        open_.store(true, std::memory_order_release);
+        return true;
+    }
+    /// Holds a floor of `bytes` (rounded up to whole `granule` pages): creates the pages it lacks beyond those the
+    /// reservoir has, in use or free (all of them unless open ran first, whose page source and granule stay). False with
+    /// `err`, and no floor held, when a page cannot be created, a floor is already held or the granule is not the open one.
     bool hold(uint64_t bytes, uint64_t granule, PageSource src, std::string& err) {
         const std::lock_guard<std::mutex> lk(mu_);
-        if (floor_ > 0 || granule == 0 || bytes == 0) {
+        if (floor_ > 0 || granule == 0 || bytes == 0 || (gran_ > 0 && gran_ != granule)) {
             err = "the KV floor is already held or empty";
             return false;
         }
-        src_ = std::move(src);
-        gran_ = granule;
-        const uint64_t pages = (bytes + granule - 1) / granule;
-        free_.reserve((size_t) pages);
-        for (uint64_t i = 0; i < pages; ++i) {
+        const bool opened = gran_ > 0;
+        if (!opened) {
+            src_ = std::move(src);
+            gran_ = granule;
+        }
+        const uint64_t pages = (bytes + granule - 1) / granule, lack = pages > owned_ ? pages - owned_ : 0;
+        const size_t had = free_.size();
+        free_.reserve(had + (size_t) lack);
+        for (uint64_t i = 0; i < lack; ++i) {
             const unsigned long long h = src_.create(granule, nullptr);
             if (h == 0) {
-                err = "the card gave " + std::to_string((i * granule) >> 20) + " of the " + std::to_string((pages * granule) >> 20) +
+                err = "the card gave " + std::to_string(((owned_ + i) * granule) >> 20) + " of the " + std::to_string((pages * granule) >> 20) +
                       " MiB of the KV floor";
-                for (const unsigned long long p : free_) src_.release(p);
-                free_.clear();
+                while (free_.size() > had) {
+                    src_.release(free_.back());
+                    free_.pop_back();
+                }
+                if (!opened) gran_ = 0;
                 return false;
             }
             free_.push_back(h);
         }
-        owned_ = pages;
+        owned_ += lack;
         floor_ = pages;
+        open_.store(true, std::memory_order_release);
         return true;
     }
-    /// Whether a floor is held: false leaves every page to its caller's own map and release.
-    bool active() const { return floor_.load(std::memory_order_acquire) > 0; }
+    /// Whether the reservoir is its callers' page source (opened, or a floor held): false leaves every page to its
+    /// caller's own map and release.
+    bool active() const { return open_.load(std::memory_order_acquire); }
     uint64_t granule() const { return gran_; }
 
     /// A page: a free one of the floor, else one created now (counted above the floor). 0 when the device has none to give;
@@ -107,6 +130,9 @@ public:
         return owned_;
     }
     uint64_t floor_bytes() const { return floor_pages() * gran_; }
+    /// The device bytes of the free pages (what a grow takes without new device memory) and of every page.
+    uint64_t free_bytes() const { return free_pages() * gran_; }
+    uint64_t owned_bytes() const { return owned_pages() * gran_; }
 
 private:
     void drop() {
@@ -118,6 +144,7 @@ private:
     PageSource src_;
     uint64_t gran_ = 0, owned_ = 0;
     std::atomic<uint64_t> floor_{0};
+    std::atomic<bool> open_{false};
 };
 
 }  // namespace basalt::core

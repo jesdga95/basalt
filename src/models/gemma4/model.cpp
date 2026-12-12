@@ -446,7 +446,8 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     const auto up = [&](uint64_t b) { return gran ? (b + gran - 1) / gran * gran : b; };   // each range of a session maps whole granules
     const auto conv_b = [&](int64_t p) { return up(pos_b * (uint64_t) p) + up(ring_b) + up(fixed_b); };
     kv_floor_ = req.kv_floor;
-    const uint64_t floor_b = core::kv_floor_size(req.kv_floor, (int) n_sess, want, conv_b);
+    const core::KvFloorPlan floor_plan{(int) n_sess, want, conv_b};
+    const uint64_t floor_b = floor_plan.bytes(req.kv_floor);
     const uint64_t one_cells = conv_b(want);
     floor_extra_ = floor_b > one_cells ? floor_b - one_cells : 0;
     const uint64_t need = one_conv + floor_extra_;
@@ -477,7 +478,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
                     " slot" + (n_sess == 1 ? "" : "s") + " needs " + std::to_string((need + tier_least) >> 20) + " MiB beside the weights" +
                     (tier_least ? " (the expert tier's least " + std::to_string(tier_least >> 20) + " MiB included)" : "") + ", " +
                     std::to_string(free_b >> 20) + " MiB are free; the largest that fits is --kv-pool " +
-                    std::to_string((long long) core::kv_floor_fit((int) n_sess, want, room, conv_b)) + " (tokens)");
+                    std::to_string((long long) floor_plan.fit(room)) + " (tokens)");
     }
     ctx_ = want;
     uint64_t experts = 0;

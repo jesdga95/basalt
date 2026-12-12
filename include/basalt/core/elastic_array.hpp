@@ -24,7 +24,8 @@ public:
     /// `stream`, which this waits for: null is the legacy stream, whose work queues behind whatever else runs on the card).
     /// False with `err` when the device has no memory for them with `keep_free` left; what was backed stays.
     /// With an active `reservoir` (a held KV floor) the new bytes are backed by its pages, one granule each: the floor's free
-    /// pages first (no device memory is asked for), new ones above it (those need `keep_free` left free).
+    /// pages first (no device memory is asked for), new ones above it (those need `keep_free` left free). An array that
+    /// has backing keeps the source of its first bytes (the reservoir, or its own mappings) until a trim leaves it none.
     bool ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream = nullptr, KvReservoir* reservoir = nullptr);
     /// The device bytes ensure(bytes) would back beyond what is backed now (its rounding included); 0 when it backs nothing.
     uint64_t growth(uint64_t bytes) const;
@@ -39,6 +40,8 @@ public:
     uint8_t* data() const { return base_; }
     uint64_t backed() const { return backed_; }
     uint64_t capacity() const { return reserved_; }
+    /// The array is one whole allocation (no virtual memory management): backed and zeroed from open, never trimmed.
+    bool plain() const { return plain_; }
 
 private:
     bool ensure_paged(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir& reservoir);
@@ -53,7 +56,7 @@ private:
     bool out_of_memory_ = false;
     bool plain_ = false;   // one cudaMalloc, no virtual memory
     std::vector<Extent> extents_;
-    KvReservoir* reservoir_ = nullptr;   // set while extents_ hold its pages (one granule each)
+    KvReservoir* reservoir_ = nullptr;   // the source of extents_' pages (one granule each); null: its own mappings
 };
 
 }  // namespace basalt::core
