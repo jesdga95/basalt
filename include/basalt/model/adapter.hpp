@@ -120,7 +120,7 @@ struct LoadRequest {
     RopeFlags rope;                   ///< the rope scaling flags, for a model that takes them (rope_flags.hpp)
     RouteFlags route;                 ///< the lossy routing flags, for a model that takes them (route_flags.hpp)
     int64_t kv_resident = 0;          ///< --kv-resident: K/V cells per attention layer kept in VRAM (0: all)
-    bool kv_pool = true;              ///< --kv-pool: a model with a KV pool backs every session's cells from it (false: each its own, fixed)
+    int64_t kv_floor = 0;             ///< --kv-pool: the KV held from start as a floor, in tokens (core::kKvFloorFull: all of it); 0: none, the pool is elastic
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
     bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
 };
@@ -454,6 +454,13 @@ public:
     virtual Result kv_back(int64_t positions) { (void) positions; return {}; }
     /// Gives the pool back the cells past `positions` (0: the conversation left the card).
     virtual void kv_trim(int64_t positions) { (void) positions; }
+    /// The device bytes of KV pages this session maps on card `card` to back `positions` positions (its caches' cells and fixed
+    /// regions, allocation rounding included); 0 without a KV pool. The size of a --kv-pool floor.
+    virtual uint64_t kv_floor_bytes(int card, int64_t positions) const { (void) card; (void) positions; return 0; }
+    /// The device bytes the start still places on card `card` once a --kv-pool floor is held there: the expert tier's least
+    /// placement (core::ExpertTier::least_free) and what this session stages on the card before the tier opens. 0 for a model
+    /// that holds its floor after everything else is placed.
+    virtual uint64_t kv_floor_after(int card) const { (void) card; return 0; }
     /// The pool's figures for the log, empty without a pool: its bytes, what is free and what this session backs.
     virtual std::string kv_pool_line() const { return {}; }
     /// The device bytes the model's experts want beyond what the cards have free once this session's cells back

@@ -55,8 +55,10 @@ public:
     /// Copies `experts` metadata and all `tok` indices synchronously into internal pinned staging BEFORE returning,
     /// so caller vectors may be destroyed right after `run()` returns.
     /// Writes each expert's output rows to `dst_main + e.out_off * n_embd` on main_device.
+    /// When `x_f16_main` is non-null and every expert in `experts` uses the large FP16 GEMM path (> 24 rows),
+    /// transfers pre-converted FP16 activations (half the P2P copy volume) and gathers directly in FP16.
     bool run(const float* x_main, int n_tokens, float clamp_limit, const std::vector<Expert>& experts,
-             float* dst_main, void* main_stream, std::string& err);
+             float* dst_main, void* main_stream, std::string& err, const uint16_t* x_f16_main = nullptr);
 
     /// Waits on host only until the worker thread finishes queuing peer work & D2Main copies, then orders
     /// `main_stream` (on main_device) behind `layer_done_ev_` via `cudaStreamWaitEvent`.

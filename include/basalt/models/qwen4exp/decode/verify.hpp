@@ -311,7 +311,7 @@ public:
         lb_ = layer_begin; le_ = layer_end; hand_in_ = handoff_in; hand_out_ = handoff_out;
     }
     /// The next stage: `run` and `commit` continue into it (its pool calls get `next_user`); sampling settings
-    /// and `final_R` are the last stage's.
+    /// and `final_R_all` are the last stage's.
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
@@ -494,8 +494,6 @@ public:
     bool continues() const { return next_ != nullptr && le_ < g_->n_layers; }
     /// The user pointer next_stage()'s pool calls get.
     void* next_user() const { return next_user_; }
-    /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
-    const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
 
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
@@ -936,8 +934,6 @@ static_assert(Verifier::batch_graph_bucket(65, 256) == 80 && Verifier::batch_gra
 static_assert(Verifier::batch_graph_bucket(65, 70) == 70 && Verifier::batch_graph_count(16) == 16);
 static_assert(Verifier::batch_graph_count(64) == 36 && Verifier::batch_graph_count(128) == 40 && Verifier::batch_graph_count(256) == 48);
 
-/// The loaded hc8 table (model_file.hpp) has a copy of `name` of this shape.
-bool hc8_table_has(const std::string& name, int rows, int cols);
 /// Registers the table's copy of `name` on the current device, keyed by the bf16 matrix `w` or, with w == nullptr, by
 /// the copy itself (the key is returned); its bytes are copied from the table in `reads`' pass.  nullptr: no such
 /// copy, or no VRAM.

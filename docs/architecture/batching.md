@@ -118,10 +118,20 @@ would send some back, idle conversations park the same way and `kv_room_take` pu
 start also gives the pool the cells past its prompt and first window. Nothing parks between backs: an idle conversation
 stays in VRAM until a back asks for its room, as vLLM's cached blocks go only when a new block needs them.
 
-With `--kv-pool off` (the server's `--no-kv-pool`) the model sizes the pool as every session at the whole context and each
-session backs all of it when it starts and never trims it: dedicated, fixed per-slot KV, the same cells and bits as a model
-without a pool, and `kv_back` never refuses. It takes `--max-running` 2 or more (the engine refuses it with one slot,
-whose pool already grows with its conversation and lends the rest of the card to expert copies).
+With `--kv-pool full|N` (the server's `kv-pool` entry key; `off` and `--no-kv-pool` are the old words for `full`) a floor of the
+pool is held from start. One `core::KvReservoir` per card sits under `SharedKvPool`: `PooledKv::back` and `trim` pass it to
+`ElasticArray`, which takes a granule-sized physical page from the reservoir's free pages first and creates a new one only above the
+floor, and gives pages back to the floor until it is whole and to the driver above it. The model sizes the floor from its sessions'
+`kv_floor_bytes` (full: every slot at the whole context; N tokens: whole conversations of the context and the rest in one), holds it
+(`core::hold_kv_floor`) before the expert tier takes what the card has left, and refuses a floor that does not fit with the largest
+N that does. That N leaves the card what the start still places once the floor is held (`ModelSession::kv_floor_after`: the expert
+tier's least placement, `ExpertTier::least_free`, and the staging made before it) and the slots' own buffers; on a split it is the N
+both cards hold, and a floor is never cut to fewer slots than `--max-running`. The tier counts a held floor free up to one conversation of the
+whole context and the room it leaves beside its slots for prompt workspaces and caches (`ExpertTierSpec::kv_floor_bytes`,
+`kv_floor_one_conv`), where a conversation's pages map without a floor, so a floor that fits there leaves homes, copies and extension
+slots as without one; a larger one sizes the tier from the rest less and keeps the prompt workspaces' room, and the start log says
+which. Without a floor the reservoir holds nothing and every page is mapped and released as before. The cells and bits are
+those of the elastic pool, whatever the floor.
 
 ### Adding batching to a model
 

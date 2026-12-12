@@ -1,6 +1,8 @@
 // src/models/hy4flash/pack.cpp - reads the Hy4-flash pack's meta section.
 #include "models/hy4flash/pack.hpp"
 
+#include "basalt/model/pack_json.hpp"
+
 #include <cstdlib>
 #include <sstream>
 
@@ -8,29 +10,9 @@ namespace basalt::models::hy4flash {
 namespace {
 
 using core::Json;
+using namespace basalt::model::pack_json;
 
 double num_or(const Json* j, double d) { return j && j->is_number() ? j->num() : d; }
-
-std::vector<double> numbers(const Json* j) {
-    std::vector<double> v;
-    if (j && j->is_array())
-        for (const Json& x : j->items) v.push_back(x.num());
-    return v;
-}
-
-std::vector<uint64_t> unsigneds(const Json* j) {
-    std::vector<uint64_t> v;
-    if (j && j->is_array())
-        for (const Json& x : j->items) v.push_back(x.u64());
-    return v;
-}
-
-std::vector<bool> bools(const Json* j) {
-    std::vector<bool> v;
-    if (j && j->is_array())
-        for (const Json& x : j->items) v.push_back(x.is_number() ? x.num() != 0 : x.b);
-    return v;
-}
 
 // The meta parser keeps only the head of long arrays; the Engram token map (one entry per vocabulary id) is read from
 // the raw text.

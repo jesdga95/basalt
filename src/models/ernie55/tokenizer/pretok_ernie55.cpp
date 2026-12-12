@@ -20,8 +20,7 @@ using program::tokenizer::kLetter;
 using program::tokenizer::kMark;
 using program::tokenizer::kNumber;
 using program::tokenizer::kWhitespace;
-
-constexpr uint16_t kPunctuation = 0x0020, kSymbol = 0x0040;
+using program::tokenizer::match_words;
 
 bool is_cjk(uint32_t c) {
     return (c >= 0x4e00 && c <= 0x9fa5) || (c >= 0x3040 && c <= 0x309f) || (c >= 0x30a0 && c <= 0x30ff);
@@ -31,54 +30,6 @@ bool is_decimal_digit(uint32_t c, uint16_t flag) {
     if (c >= '0' && c <= '9') return true;
     if (c >= 0xFF10 && c <= 0xFF19) return true;
     return (flag & kNumber) != 0;
-}
-
-bool ascii_punct(uint32_t c) {
-    return c < 0x80 && c != 0 &&
-           std::string_view("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~").find((char) c) != std::string_view::npos;
-}
-
-bool ascii_letter(uint32_t c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
-
-size_t match_words(const std::vector<uint32_t>& cps, const std::vector<uint16_t>& fl, size_t p, size_t end) {
-    const auto word = [&](size_t i) { return i < end && (fl[i] & (kLetter | kMark)) != 0; };
-    const auto mark = [&](size_t i) { return i < end && (fl[i] & (kPunctuation | kSymbol)) != 0; };
-    const auto space = [&](size_t i) { return i < end && (fl[i] & kWhitespace) != 0; };
-    const auto newline = [&](size_t i) { return i < end && (cps[i] == '\r' || cps[i] == '\n'); };
-    const uint32_t c0 = cps[p];
-    if (ascii_punct(c0) && p + 1 < end && ascii_letter(cps[p + 1])) {
-        size_t q = p + 1;
-        while (q < end && ascii_letter(cps[q])) ++q;
-        return q;
-    }
-    const bool lead = c0 != '\r' && c0 != '\n' && (fl[p] & (kLetter | kPunctuation | kSymbol)) == 0;
-    if (lead && word(p + 1)) {
-        size_t q = p + 1;
-        while (word(q)) ++q;
-        return q;
-    }
-    if (word(p)) {
-        size_t q = p;
-        while (word(q)) ++q;
-        return q;
-    }
-    const size_t m = c0 == ' ' && mark(p + 1) ? p + 1 : p;
-    if (mark(m)) {
-        size_t q = m;
-        while (mark(q)) ++q;
-        while (newline(q)) ++q;
-        return q;
-    }
-    if (!space(p)) return p;
-    size_t run = p;
-    size_t last_newline = end;
-    while (space(run)) {
-        if (newline(run)) last_newline = run;
-        ++run;
-    }
-    if (last_newline != end) return last_newline + 1;
-    if (run == end) return run;
-    return run - p >= 2 ? run - 1 : run;
 }
 
 void split_cjk_and_words(const std::vector<uint32_t>& cps, const std::vector<uint16_t>& fl,
