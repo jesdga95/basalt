@@ -2457,6 +2457,7 @@ set_tests_properties(auto_plan_test PROPERTIES TIMEOUT 60)
 add_executable(grammar_tests
   tests/program/grammar_suite_main.cpp
   tests/program/grammar_test.cpp
+  tests/program/grammar_lazy_test.cpp
   tests/program/grammar_guard_test.cpp
   tests/program/grammar_schema_test.cpp
   tests/program/grammar_llama_parser_test.cpp
