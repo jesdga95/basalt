@@ -8,7 +8,7 @@ from serve import frontend
 
 
 CHAT_PROTOCOL_KEY = "tokenizer.chat_protocol"      # the pack's gguf_kv key naming the protocol its chat is written in
-PROTOCOL_PRETOKENIZERS = {"qwen4": "qwen4"}         # a pre-tokenizer only one chat protocol's models use -> that protocol
+PROTOCOL_PRETOKENIZERS = {"qwen4": "qwen4", "llama3": "llama3"}   # a pre-tokenizer only one chat protocol's models use -> that protocol
 
 
 def chat_protocol(kv: dict) -> str | None:
@@ -124,6 +124,15 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
     if arch == "inkling2":
         from serve.models.inkling2 import Inkling2
         return Inkling2()
+    if arch == "llama":
+        # the plain-llama family carries two chats: the Metaspace family as Nanbeige4.3-33B writes ChatML with a <think>
+        # block, Llama-3.1-8B `<|start_header_id|>` turns and none. The pack's `pre` says which by its pre-tokenizer
+        # (PROTOCOL_PRETOKENIZERS), and its own Jinja template says so by the tool tag only Llama-3 writes.
+        if protocol == "llama3" or (template is not None and "<|python_tag|>" in template):
+            from serve.models.llama3 import Llama3
+            return Llama3()
+        from serve.models.llama import Llama
+        return Llama()
     if arch in ("qwen4exp", "qwen35", "qwen35moe", None):
         from serve.models.qwen import Qwen
         from serve.models.qwen4 import QWEN4_PROTOCOL, Qwen4, is_qwen4_template
