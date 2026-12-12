@@ -28,6 +28,7 @@ from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.engine.progress import start_failure_hint  # noqa: E402
 from serve.handler import serve  # noqa: E402
 from serve.service import CTX_SLACK, Service, prompt_tokens_seen, request_timings  # noqa: E402
+from serve.tests.support import Tty  # noqa: E402
 from serve.util.text import ByteTokenizer, control_literals  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 
@@ -1780,11 +1781,6 @@ class StartFailureLog(unittest.TestCase):
         h = start_failure_hint(str(p), 0)
         self.assertIn("348 MiB", h)
         self.assertIn("free VRAM", h)
-
-
-class Tty(io.StringIO):
-    def isatty(self):
-        return True
 
 
 class LoadProgress(unittest.TestCase):

@@ -7,7 +7,6 @@ import io
 import json
 import os
 import re
-import socket
 import subprocess
 import sys
 import tempfile
@@ -42,6 +41,7 @@ from serve.config import (  # noqa: E402
 )
 from serve.engine.flags import flag_value  # noqa: E402
 from serve.security import exposed_without_key  # noqa: E402
+from serve.tests.support import free_port  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TMP = tempfile.TemporaryDirectory()
@@ -696,12 +696,6 @@ class ApiKey(unittest.TestCase):
         self.assertTrue(exposed_without_key("0.0.0.0", ""))
         self.assertFalse(exposed_without_key("0.0.0.0", "k"))
         self.assertFalse(exposed_without_key("127.0.0.1", ""))
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 class Startup(unittest.TestCase):
