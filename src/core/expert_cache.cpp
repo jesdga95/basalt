@@ -16,6 +16,11 @@ namespace basalt::core {
 
 bool read_expert_profile(const FileRange& range, int64_t n_layers, int64_t n_expert,
                          std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t& slots, std::string& err) {
+    if (n_layers <= 0 || n_expert <= 0 ||
+        (uint64_t) n_layers > (uint64_t) std::numeric_limits<size_t>::max() / (uint64_t) n_expert) {
+        err = "read_expert_profile: invalid model expert geometry";
+        return false;
+    }
     const std::string& path = range.path;
     std::vector<uint8_t> raw_file;
     std::string rerr;
@@ -44,7 +49,12 @@ bool read_expert_profile(const FileRange& range, int64_t n_layers, int64_t n_exp
         err = "read_expert_profile: the header claims more ranked pairs than slots";
         return false;
     }
-    ranked.assign(n_ranked, {0, 0});
+    const uint64_t max_pairs = (uint64_t) n_layers * (uint64_t) n_expert;
+    if ((uint64_t) n_ranked > max_pairs) {
+        err = "read_expert_profile: the header claims more ranked pairs than experts";
+        return false;
+    }
+    std::vector<std::pair<int32_t, int32_t>> parsed(n_ranked, {0, 0});
     std::vector<uint16_t> raw((size_t) n_ranked * 2);
     if (n_ranked > 0) {
         if (raw_file.size() - at < raw.size() * 2) {
@@ -53,6 +63,7 @@ bool read_expert_profile(const FileRange& range, int64_t n_layers, int64_t n_exp
         }
         std::memcpy(raw.data(), raw_file.data() + at, raw.size() * 2);
     }
+    std::vector<uint8_t> seen((size_t) max_pairs, 0);
     for (uint32_t i = 0; i < n_ranked; ++i) {
         const int32_t l = (int32_t) raw[(size_t) i * 2], e = (int32_t) raw[(size_t) i * 2 + 1];
         if (l < 0 || l >= n_layers || e < 0 || e >= n_expert) {
@@ -62,8 +73,17 @@ bool read_expert_profile(const FileRange& range, int64_t n_layers, int64_t n_exp
             err = buf;
             return false;
         }
-        ranked[(size_t) i] = {l, e};
+        const size_t idx = (size_t) l * (size_t) n_expert + (size_t) e;
+        if (seen[idx]) {
+            char buf[256];
+            std::snprintf(buf, sizeof buf, "read_expert_profile: duplicate pair %u (layer %d, expert %d)", i, l, e);
+            err = buf;
+            return false;
+        }
+        seen[idx] = 1;
+        parsed[(size_t) i] = {l, e};
     }
+    ranked = std::move(parsed);
     slots = (int64_t) want;
     (void) version;   // a future format bumps it; the layout check above is what protects this reader today
     return true;
