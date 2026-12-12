@@ -4,10 +4,18 @@
 // pages in use are backed by VRAM.  The addresses never move, so the captured graphs and every kernel argument that
 // points into a pool stay valid; mapping more pages or giving the tail back changes only the backing.  The pools'
 // layout is page-major ([page][kv_head][page_size][...]), so the first `n` pages of every array are a prefix of it.
+//
+// The arena is the layout: which bytes of each array a count of cells needs, and where a mapping starts and ends.  The
+// ranges themselves are core::ElasticArray, which backs and gives back their bytes: from the driver, or with a KV floor
+// held (--kv-pool full|N) from the card's core::KvReservoir, as every other model's sessions do.
 #pragma once
+
+#include "basalt/core/elastic_array.hpp"
+#include "basalt/core/kv_reservoir.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -22,6 +30,12 @@ public:
     ~KvArena();
     KvArena(const KvArena&) = delete;
     KvArena& operator=(const KvArena&) = delete;
+
+    /// The reservoir of a card's KV pages (a KV floor, --kv-pool full|N): every arena opened on `device` while one is set
+    /// takes its pages from it and gives them back to it, the same cells at the same cuts as without one, so the card's
+    /// sessions share one floor.  Null clears it: the arenas opened from then on map their own.  The reservoir outlives
+    /// the arenas opened with it.
+    static void set_card_reservoir(int device, KvReservoir* reservoir);
 
     /// Reserves one range per array, `page_bytes[i] * pages + tail_bytes[i]` bytes each (rounded up to the
     /// granularity).  The tail is a few rows past the last page that an array keeps once it has any page (the
@@ -45,7 +59,7 @@ public:
     /// The ranges are allocated whole (no virtual memory management): `unmap` gives nothing back.
     bool flat() const { return flat_; }
 
-    uint8_t* array(size_t i) const { return i < arrays_.size() ? arrays_[i].base : nullptr; }
+    uint8_t* array(size_t i) const { return i < arrays_.size() ? arrays_[i].range->data() : nullptr; }
     int64_t page_cells() const { return page_cells_; }
     int64_t max_cells() const { return pages_ * page_cells_; }
     /// The cells every array has backed now (a whole number of pages).
@@ -67,9 +81,9 @@ public:
     uint64_t unmap_bytes(int64_t cells) const;
 
 private:
-    struct Extent { uint64_t off, bytes; unsigned long long handle; };
+    struct Extent { uint64_t off, bytes; };   // one mapping: what a `map` backed up to a grid line, the unit `unmap` gives back
     struct Array {
-        uint8_t* base = nullptr;
+        std::unique_ptr<ElasticArray> range;   // the address range and its backing
         uint64_t page_bytes = 0;
         uint64_t tail_bytes = 0;
         uint64_t reserved = 0;
@@ -87,7 +101,8 @@ private:
     bool ring_ = false;
     int64_t margin_ = 0;
     uint64_t gran_ = 0;
-    bool flat_ = false;   // no virtual memory management: every range is one cudaMalloc, backed from the start
+    bool flat_ = false;   // no virtual memory management: every range is one allocation, backed from the start
+    KvReservoir* reservoir_ = nullptr;   // the card's, as set when the arena was opened
 };
 
 }  // namespace basalt::core
