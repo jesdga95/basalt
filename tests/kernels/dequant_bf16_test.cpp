@@ -60,7 +60,7 @@ int main(int argc, char** argv) {
             const int type = (int) t.type;
             if (done.count(type) || !basalt::kernels::dequant_bf16_supported(type) || t.shape.size() != 2) continue;
             int be = 0, bb = 0;
-            if (!basalt::block_geometry(t.type, be, bb)) continue;
+            if (!basalt::block_geometry(t, be, bb)) continue;
             const int64_t cols = (int64_t) t.shape[0];
             const int64_t rows = (std::min<int64_t>)(4, (int64_t) t.shape[1]);
             const int64_t row_bytes = cols / be * bb;

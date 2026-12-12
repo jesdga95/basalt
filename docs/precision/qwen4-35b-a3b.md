@@ -178,20 +178,21 @@ model's page.
 ## EXL3 packs
 
 The [EXL3 pack](../model-file/qwen4-35b-a3b.md#qwen4-35b-a3b-exl3-pack) at 6.08 bpw on an RTX 5080 16 GB (power limit 396 W),
-by BASE. KLD is the [wikitext KLD](quality.md#wikitext-kld) gate, 100 chunks, against Unsloth's Q8_0 GGUF, whose own n-gram table
-is the GGUF route's; the EXL3 rounding is the same in both, so the difference is the n-gram table. The ± is the 95% interval
-over the chunks.
+by n-gram table. KLD is the [wikitext KLD](quality.md#wikitext-kld) gate, 100 chunks, against Unsloth's Q8_0 GGUF, whose own
+n-gram table is the Q8_0 one; the EXL3 rounding is the same in all three, so the difference is the n-gram table. The ± is the
+95% interval over the chunks.
 
-| BASE | Pack | n-gram table | KLD, drafting off / DFlash 2 | Same top-1, drafting off / DFlash 2 |
+| n-gram table | From | Pack | KLD, drafting off / DFlash 2 | Same top-1, drafting off / DFlash 2 |
 |---|---|---|---|---|
-| Published pack | 39.0 GiB | IQ4_NL, 10.7 GiB | 0.0360 ± 0.0023 / 0.0357 ± 0.0021 | 92.30% / 92.17% |
-| Q8_0 pack from the GGUF | 48.6 GiB | Q8_0, 20.3 GiB | 0.0321 ± 0.0021 / 0.0314 ± 0.0018 | 92.50% / 92.84% |
+| `EXL3R_8`, 19.4 GiB | the checkpoint | 47.7 GiB with the published pack as BASE | 0.0316 ± 0.0019 / 0.0316 ± 0.0020 | 92.49% / 92.52% |
+| IQ4_NL, 10.7 GiB | the published pack | 39.0 GiB | 0.0360 ± 0.0023 / 0.0357 ± 0.0021 | 92.30% / 92.17% |
+| Q8_0, 20.3 GiB | the GGUF | 48.6 GiB | 0.0321 ± 0.0021 / 0.0314 ± 0.0018 | 92.50% / 92.84% |
 
-Paired over the same chunks, the IQ4_NL table adds 0.0040 ± 0.0013 KLD with drafting off. Decode without drafting is the same:
-180 and 179 tok/s from a short prompt, 162 and 162 after 126K tokens. With DFlash 2 the Q8_0 table's drafts are accepted more
-often (70% against 66%): 252 against 242 tok/s from a short prompt; after 126K tokens the two are 205-209 tok/s, within
-run-to-run noise. Decode is 800 tokens at temperature 0, two
-runs of each pack in ABBA order on one build, with the same expert placement.
+Paired over the same chunks with drafting off, `EXL3R_8` is 0.0005 ± 0.0009 KLD below the Q8_0 table and 0.0045 ± 0.0011 below
+IQ4_NL. Decode without drafting is the same for all three: 179-180 tok/s from a short prompt, 161-163 after 126K tokens. With
+DFlash 2, `EXL3R_8` decodes 236 tok/s from a short prompt, against 243 with IQ4_NL and 256 with Q8_0 (drafts accepted 65%, 66%
+and 71%); after 126K tokens all three are 200-208 tok/s, within run-to-run noise. Decode is 800 tokens at temperature 0, two
+runs of each pack in ABCCBA order on one build, with the same expert placement.
 
 ### STQ packs
 

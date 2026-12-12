@@ -44,13 +44,13 @@ Both decode paths treat a transformed block of 128 inputs with `amax < 2^-100` a
 
 ## N-gram table
 
-A checkpoint's `ngram_embedding.safetensors` holds the table as EXL3 ring rows: an fp16 scale and 160 steps of K bits
-(K = 1 to 8, `2 + 20K` bytes), type `180 + K`, and a vector of 160 fp16 biases per hash head, 16 heads
-(`per_layer_token_embd.head_bias`). The converter copies the rows byte for byte after checking the file's byte ranges, its
-row count and its hash constants against the base pack; the table may end in padding rows past the last head's
-vocabulary, which take the last head's bias and which no hash reaches. `meta.exl3.n_gram_table` records which table the
-pack has, and the conversion prints it. A table of another row width is refused; `--ngram-from-base` takes the base pack's
-instead.
+A checkpoint's `ngram_embedding.safetensors` holds the table as EXL3 ring rows: an fp16 scale and `row_dim` steps of K bits
+(K = 1 to 8; `row_dim` = `n_embd` / 16, 160 for Flash-Next and 128 for Qwen4-35B-A3B; `2 + row_dim K / 8` bytes), type
+`180 + K`, and a vector of `row_dim` fp16 biases per hash head, 16 heads (`per_layer_token_embd.head_bias`). The converter copies
+the rows byte for byte after checking the file's byte ranges, its row count and its hash constants against the base pack; the
+table may end in padding rows past the last head's vocabulary, which take the last head's bias and which no hash reaches.
+`meta.exl3.n_gram_table` records which table the pack has, and the conversion prints it. A table whose row width is not the
+base pack's is refused; `--ngram-from-base` takes the base pack's instead.
 
 The CPU decodes a row as the mul1 codebook value at the step's state, times the scale, plus the head's bias, in fp32.
 Rows are read like any other table type.

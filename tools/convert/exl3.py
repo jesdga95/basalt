@@ -172,25 +172,25 @@ def embedding_rows(rows: np.ndarray, signs: np.ndarray) -> np.ndarray:
     return v.reshape(rows.shape[0], groups * RING).astype(np.float32)
 
 
-NGRAM_DIM = 160
+def ngram_bits(words: int, width: int) -> int:
+    """K of an n-gram row of `words` uint16 and `width` values."""
+    if width <= 0 or width % 16:
+        raise Exl3Error(f"n-gram rows of {width} values are not whole 16-value ring words")
+    k, rest = divmod(16 * (words - 1), width)
+    if rest or not 1 <= k <= 8:
+        raise Exl3Error(f"n-gram rows of {words} uint16 are not a scale and a ring of {width} values")
+    return k
 
 
-def ngram_bits(words: int) -> int:
-    """K of an n-gram row of `words` uint16."""
-    if (words - 1) % 10 or not 1 <= (words - 1) // 10 <= 8:
-        raise Exl3Error(f"n-gram rows of {words} uint16 are not a scale and a ring of {NGRAM_DIM} values")
-    return (words - 1) // 10
-
-
-def ngram_rows(rows: np.ndarray, bias: np.ndarray | None = None) -> np.ndarray:
-    """N-gram rows, uint16 [n, 1 + 10 K] (an fp16 scale, then a ring of 160 steps of K bits) -> float32 [n, 160]:
-    codebook value * scale, plus `bias` (float32 [n, 160] or [160], each row's head's) when given."""
+def ngram_rows(rows: np.ndarray, width: int, bias: np.ndarray | None = None) -> np.ndarray:
+    """N-gram rows, uint16 [n, 1 + width K / 16] (an fp16 scale, then a ring of `width` steps of K bits) -> float32
+    [n, width]: codebook value * scale, plus `bias` (float32 [n, width] or [width], each row's head's) when given."""
     r = np.ascontiguousarray(rows).view("<u2")
-    k = ngram_bits(r.shape[1])
+    k = ngram_bits(r.shape[1], width)
     scale = r[:, 0].copy().view("<f2").astype(np.float32)
     stream = r[:, 1:].astype(np.int64)
     words = stream.shape[1]
-    bit = np.arange(NGRAM_DIM) * k
+    bit = np.arange(width) * k
     window = stream[:, bit >> 4] | (stream[:, ((bit >> 4) + 1) % words] << 16)
     sym = (window >> (bit & 15)) & ((1 << k) - 1)
     st = np.zeros_like(sym)
