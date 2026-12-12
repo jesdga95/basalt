@@ -1,7 +1,8 @@
 # Every flag and config key of basalt, basalt-bench and the server, declared once.
 #
-# The engine's parser rows and --help, the server's argument parser and config checks, the JSON schema of
-# basalt_config.json and the reference tables of docs/configuration are written from this file or read from it:
+# The engine's parser rows, defaults and --help, the option lines of basalt-bench --help, the server's argument
+# parser and config checks, the JSON schema of basalt_config.json and the flag rows of docs/configuration are
+# written from this file or read from it:
 # after an edit run `python3 tools/flags/gen.py` and commit what it writes (tools/flags/gen.py --check fails in CI
 # when a written file differs from this table).
 #
@@ -22,8 +23,13 @@
 #            forward  the value goes on to the engine flag (or server option) of the same name
 #            label    the name the server's start line shows the engine flag under
 #            command  read by `basalt` before any model is opened
+#            short    a second, one-letter spelling; section: bench: the part of the usage text the flag stands in
+#            action   server: switch, append (default_none: the list starts as none), const (stores `const`), on-off
+#                     (--name and --no-name), optional (the value may be left out: `const` is the option alone)
+#            dest     server: the attribute the value is stored under; hidden: left out of --help
+#            path     a file path, read relative to the config file; max: the largest value ({max} in the help)
 #   help     the text beside `--name VALUE` in --help; "\n" starts a line under the text's first. A list of
-#            {usage, text, pad} writes blocks under other usages. {default}, {min} stand for the entry's own facts.
+#            {usage, text, pad} writes blocks under other usages. {default}, {min}, {max}: the entry's own facts.
 #            help_in: the entry whose help covers this flag.
 #   doc      the cells of the flag's row in docs/configuration (where, binary, type, default, text); `where` left out
 #            is the entry's scope. The page holds the row's place and first cell. doc_in: the entry whose row names
