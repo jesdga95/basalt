@@ -121,8 +121,8 @@ The model runs one slot and takes no slot flag (`--max-running`).
 
 - `--kv fp8|fp16` — KV cache format (`fp8` default).
 - `--spec N` — verify window size (default `8` when the `dspark` section is present, `0` to disable).
-- `--draft-experts N` — per-stage GPU-0 expert cache slots for DSpark (default `0`: CPU-only with L3-grouped warming, freeing
-  ~321 MiB VRAM on GPU 0 for main-model experts).
+- `--draft-experts N` — per-stage GPU-0 expert cache slots for DSpark, 0 to 128 (default, or any negative N: sized by GPU 0's
+  free VRAM; `0`: CPU-only with L3-grouped warming, freeing ~321 MiB VRAM on GPU 0 for main-model experts).
 - `--route-tail-skip [R]` / `--route-prior [LAMBDA]` — optional lossy decode routing flags (default off; bare `--route-prior`
   uses `0.05`; see [precision](../precision/ernie55.md#lossy-routing-flags)).
 - `--diag-rows N` / `--draft-log PATH` — diagnostic chunk cap and drafter acceptance log.

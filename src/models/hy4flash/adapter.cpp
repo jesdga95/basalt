@@ -124,11 +124,11 @@ public:
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer: experts by layer block; split: the layer split; peer_ada: ops.cu builds for sm_89
 
-    // --kv (the sparse layers' latent rows, fp16 by default or fp8), --ple-io (Engram table reads) and, DFLY HOOK, --spec and its companions as DeepSeek's
+    // --kv (the sparse layers' latent rows, fp16 by default, fp8 or f32), --ple-io (Engram table reads) and, DFLY HOOK, --spec and its companions as DeepSeek's
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (!o.kv.empty() && o.kv != "fp16" && o.kv != "fp8" && o.kv != "f32") {
-            basalt::log::error("basalt hy4flash", "--kv %s: the latent caches are fp16 (the default) or fp8", o.kv.c_str());
+            basalt::log::error("basalt hy4flash", "--kv %s: the latent caches are fp16 (the default), fp8 or f32", o.kv.c_str());
             return 2;
         }
         if (o.ple_io != "direct" && o.ple_io != "ram") {

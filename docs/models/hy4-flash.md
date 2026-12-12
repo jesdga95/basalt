@@ -76,7 +76,8 @@ The `hy4flash` architecture (code in `src/models/hy4flash`): 42 layers over four
 - **Context:** `--max-context` from 1,024 up to 1,048,576, default 8,192. The 12 sparse layers keep a row of every position;
   the window layers' rings do not grow.
 - **Cache precision:** `--kv fp16` (default) keeps the rows in fp16; `--kv fp8` stores vLLM's 656-byte FP8 row
-  ([precision](../precision/hy4-flash.md#attention-caches)). With the pooled indexer keys, a position takes:
+  ([precision](../precision/hy4-flash.md#attention-caches)); `--kv f32` keeps the sparse layers' rows in fp32, twice `fp16`'s.
+  With the pooled indexer keys, a position takes:
 
   | | Per position | 128K | 256K | 1M |
   | --- | ---: | ---: | ---: | ---: |
