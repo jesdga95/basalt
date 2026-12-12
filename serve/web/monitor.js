@@ -158,7 +158,7 @@ function toolsView(d) {
   const tools = d.tools || [];
   if (!tools.length) return `<p class="mon-note">${esc(BTI18N.t('monitor.tools.noneOffered'))}</p>`;
   return `<div class="mon-tools">${tools.map(t => `<section><h3>${esc(t.name)}</h3>${t.description ? `<p>${esc(t.description)}</p>` : ""}
-    ${t.params.length ? `<dl>${t.params.map(p => `<div><dt>${esc(p.name)}</dt><dd><span>${esc([p.type, p.required ? esc(BTI18N.t('monitor.tools.required')) : esc(BTI18N.t('monitor.tools.optional'))].filter(Boolean).join(" · "))}</span>${p.description ? esc(p.description) : ""}</dd></div>`).join("")}</dl>` : `<p class="none">${esc(BTI18N.t('monitor.tools.noParameters'))}</p>`}</section>`).join("")}</div>`;
+    ${t.params.length ? `<dl>${t.params.map(p => `<div><dt>${esc(p.name)}</dt><dd><span>${esc([p.type, p.required ? BTI18N.t('monitor.tools.required') : BTI18N.t('monitor.tools.optional')].filter(Boolean).join(" · "))}</span>${p.description ? esc(p.description) : ""}</dd></div>`).join("")}</dl>` : `<p class="none">${esc(BTI18N.t('monitor.tools.noParameters'))}</p>`}</section>`).join("")}</div>`;
 }
 
 function rawView(d) {
@@ -219,10 +219,17 @@ function drawFoot(err) {
 }
 
 /* ---------- data ---------- */
+let pullSeq = 0;
 async function pull(id) {
-  try { detail = await get(`api/monitor?id=${encodeURIComponent(id)}`); } catch (err) { detail = null; selected = null; }
-  if (!active) return;                                   // hidden while this was in flight
-  if (detail && detail.id !== selected) return;          // the reader moved on while this was in flight
+  const mine = ++pullSeq;
+  try {
+    const d = await get(`api/monitor?id=${encodeURIComponent(id)}`);
+    if (!active || id !== selected || mine !== pullSeq) return;
+    detail = d;
+  } catch (err) {
+    if (!active || id !== selected || mine !== pullSeq) return;
+    detail = null; selected = null;
+  }
   drawDetail(); drawList();
 }
 
@@ -285,14 +292,17 @@ $("#clear").addEventListener("click", async () => {
     if (r.status === 401) { BTLock.show(!!apiKey()); return; }
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
   } catch (err) { drawFoot(err); return; }
-  records = []; selected = null; detail = null; unfolded.clear();
+  records = []; selected = null; detail = null; ++pullSeq; unfolded.clear();
   $("#read").classList.remove("open");
   drawList(); drawDetail(); refresh();                 // requests still running come straight back
 });
 $("#back").addEventListener("click", () => $("#read").classList.remove("open"));
 // the list's keys are for the page itself: a key typed in a field (the search, the chat's message) or inside a dialog is left alone
 const onKey = e => {
-  if (e.target.closest("input, textarea, select, [contenteditable], dialog, .scrim")) { if (e.key === "Escape" && e.target.matches("input")) e.target.blur(); return; }
+  if (e.target?.closest?.("input, textarea, select, [contenteditable], .top, #chat, .chat-drawer, dialog, [role=\"dialog\"], .scrim")) {
+    if (e.target.id === "search" && e.key === "Escape") e.target.blur();
+    return;
+  }
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === "j" || e.key === "ArrowDown") { e.preventDefault(); move(1); }
   else if (e.key === "k" || e.key === "ArrowUp") { e.preventDefault(); move(-1); }
@@ -317,6 +327,7 @@ function start() {
 }
 function stop() {
   active = false;
+  ++pullSeq;
   document.removeEventListener("keydown", onKey);
   clearTimeout(timer);
 }

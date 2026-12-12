@@ -679,3 +679,69 @@ process.stdout.write(JSON.stringify(ctx.out));
         self.assertEqual(re.findall(r'title="([^"]+ [\d.]+ GiB)"', o["hwHtml"]),
                          ["Experts 20.0 GiB", "Other 40.0 GiB", "Available 4.0 GiB"])
         self.assertIn("<dt>Page cache</dt><dd>16.0", o["hwHtml"])
+
+    def test_pricing_dialog_save_button_submits_form(self):
+        if not NODE:
+            self.skipTest("needs node")
+        script = HARNESS.split("const input =")[0] + r"""
+const created = [];
+const posts = [];
+const dlgState = { shown: 0, closed: 0 };
+const inputs = { "#p-in": { value: "2.5", focus() {}, placeholder: "" }, "#p-out": { value: "10", placeholder: "" },
+  "#p-cw": { value: "", placeholder: "" }, "#p-ch": { value: "0.5", placeholder: "" } };
+const form = { onsubmit: null };
+const msgEl = { textContent: "", className: "" };
+const resetBtn = { textContent: "", setAttribute() {}, classList: { contains: () => false, add() {}, remove() {} } };
+const dlg = {
+  id: "", className: "", innerHTML: "",
+  addEventListener() {}, showModal() { dlgState.shown++; }, close() { dlgState.closed++; },
+};
+ctx.document.body = { append(x) { created.push(x); } };
+ctx.document.createElement = tag => tag === "dialog" ? dlg : el();
+ctx.document.querySelector = sel => {
+  if (sel === "#pricing-dlg") return created.includes(dlg) ? dlg : null;
+  if (sel === "#p-form") return form;
+  if (sel === "#p-msg") return msgEl;
+  if (sel === "#p-reset") return resetBtn;
+  if (inputs[sel]) return inputs[sel];
+  return el();
+};
+ctx.fetch = async (path, opts) => {
+  posts.push({ path, method: opts && opts.method, body: opts && opts.body ? JSON.parse(opts.body) : null });
+  return { ok: true, status: 200, json: async () => ({}) };
+};
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + unwrap(fs.readFileSync(process.argv[2], "utf8")) + `
+  globalThis.run = async () => {
+    openPricing();
+    let prevented = false;
+    inputs["#p-in"].value = "3.25";
+    inputs["#p-out"].value = "12.5";
+    inputs["#p-cw"].value = "";
+    inputs["#p-ch"].value = "0.75";
+    form.onsubmit({ preventDefault() { prevented = true; } });
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    return { html: dlg.innerHTML, shown: dlgState.shown, closed: dlgState.closed, prevented, posts };
+  };`, Object.assign(ctx, { inputs, form, dlg, posts, dlgState }));
+ctx.run().then(o => process.stdout.write(JSON.stringify(o)));
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
+            f.write(script)
+        self.addCleanup(os.unlink, f.name)
+        r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "app.js")],
+                           capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        o = json.loads(r.stdout)
+        self.assertIn('<button type="submit" class="price-save"', o["html"])
+        self.assertNotIn('<button type="button" class="price-save"', o["html"])
+        self.assertTrue(o["prevented"])
+        self.assertEqual((o["shown"], o["closed"]), (1, 1))
+        self.assertEqual(o["posts"], [{
+            "path": "api/pricing",
+            "method": "POST",
+            "body": {
+                "cost_input_per_million": 3.25,
+                "cost_output_per_million": 12.5,
+                "cost_cache_write_per_million": None,
+                "cost_cache_hit_per_million": 0.75,
+            },
+        }])
