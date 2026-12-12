@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 
-from serve.util.console import tagged
+from serve.util.console import field, render_spans, tagged
 from serve.util.loglevel import ERR, WARN, engine_line, unstamp
 
 
@@ -72,7 +72,6 @@ class LoadBars:
 
     WIDTH = 24
     WEIGHTS = "weights"                                # every model byte placed: the one bar
-    LABEL = "loading model weights"
     STILL = 1.0                                        # s without new bytes: the stretch of movement ended
     WINDOW = 1.0                                       # s floor of the window a moving row's rate covers
     MIN_SPAN = 0.5                                     # s: a shorter span gives no rate
@@ -99,6 +98,9 @@ class LoadBars:
         self.kv: list[tuple[str, int, int, str]] = []       # (target, bytes, tokens, kind): backed, not loaded
         self.kv_room: dict[str, tuple[int, int]] = {}       # target: (more bytes, tokens), where the state grows
 
+    def tagged(self, label: str, text: str) -> str:
+        return tagged(label, text, stream=self.out)
+
     def key(self, target: str) -> str:
         """A part's name in a console line: `cuda<N>` as nvidia-smi numbers it, any other as the engine names it."""
         if target.startswith("cuda") and target[4:].isdigit() and int(target[4:]) < len(self.gpus):
@@ -109,18 +111,20 @@ class LoadBars:
     def _part(done: int, total: int) -> str:
         return f"{done / 2**30:.1f}/{total / 2**30:.1f}"
 
-    def label(self, target: str, staged: bool = True) -> str:
-        """A row's name: the weights' row says where the engine places now and that destination's own part so far
-        (`staged`, on a terminal), as v0.4.1's stages read."""
-        name = self.LABEL if target == self.WEIGHTS else target
-        if target != self.WEIGHTS or not self.into or not staged:
-            return name
-        head = f"{name}: {self.key(self.into).ljust(self.into_pad)}"
-        if not self.shares:
-            return head
-        width = max(len(self._part(sh["total"], sh["total"])) for sh in self.shares.values())
-        sh = self.shares.get(self.into)
-        return f"{head} {(self._part(sh['done'], sh['total']) if sh else '').rjust(width)}"
+    def _label(self, target: str) -> list[tuple[str, str]]:
+        spans = [("dim", "[server] ")]
+        if target != self.WEIGHTS:
+            return spans + [("label", target)]
+        spans.append(("accent", "loading"))
+        if not self.tty or not self.into:
+            return spans + [("secondary", " model weights")]
+        spans.extend([("secondary", " model weights: "), ("label", self.key(self.into).ljust(self.into_pad))])
+        if self.shares:
+            width = max(len(self._part(sh["total"], sh["total"])) for sh in self.shares.values())
+            sh = self.shares.get(self.into)
+            part = self._part(sh["done"], sh["total"]) if sh else ""
+            spans.append(("value", " " + part.rjust(width)))
+        return spans
 
     def set_share(self, target: str, done: int, total: int) -> None:
         """`done` of `total` bytes of the engine's plan land in `target` (`basalt load: share`): the label's part on a
@@ -135,7 +139,7 @@ class LoadBars:
             if total > 0 and sh["done"] >= total and not sh["reported"]:
                 sh["reported"] = True
                 if not self.tty:
-                    self.say(tagged("placed", f"{self.key(target)} {total / 2**30:.1f}GiB {time.time() - self.t0:.1f}s"))
+                    self.say(self.tagged("placed", f"{self.key(target)} {total / 2**30:.1f}GiB {time.time() - self.t0:.1f}s"))
             if self.tty and self.drawn and target == self.into:
                 self._erase()
                 self._draw()
@@ -154,7 +158,7 @@ class LoadBars:
                 units[i] += 1
         else:                                          # a miscounted start: each part as it is
             units = [round(x) for x in tenths]
-        return " ".join(f"{self.key(t)}={u / 10:.1f}GiB" for (t, _), u in zip(parts, units))
+        return " ".join(field(self.key(t), f"{u / 10:.1f}GiB", stream=self.out) for (t, _), u in zip(parts, units))
 
     def set_stages(self, targets: list[str]) -> None:
         """Where the engine will place, in order (`basalt load: stages <target>...`): the label is as wide as the longest."""
@@ -248,10 +252,8 @@ class LoadBars:
         n = int(f * width)
         return "=" * n + (">" if n < width else "") + " " * (width - n - 1)
 
-    def _rows(self, bar: int = WIDTH, beat: tuple[float, dict] | None = None) -> list[tuple[str, str]]:
-        """(target, row) per started row, oldest start first, with bars `bar` wide. `beat` (the previous busy
-        heartbeat's time and per-row bytes) rates a row too young for its own window; a tty redraw passes no beat
-        and keeps the row's own rules alone."""
+    def _rows(self, beat: tuple[float, dict] | None = None, *, terminal: bool = False, width: int = 0) -> list[tuple[str, str]]:
+        """Measure plain labels and counts once. Fit all bars to the same width before adding color."""
         rows = []
         started = [kv for kv in self.rows.items() if kv[1]["start"] is not None]
         now = time.monotonic()
@@ -261,16 +263,28 @@ class LoadBars:
             rate = self._rate(t, now)
             if not rate and beat is not None:
                 rate = self._beat_rate(have, now, (beat[0], beat[1].get(target, have)))
-            rows.append((target, f"[server] {self.label(target, self.tty)}", have, plan, rate))
-        pad = max((len(r[1]) for r in rows), default=0)
-        out = []
-        for target, label, have, plan, rate in rows:
-            if plan <= 0:                              # no total yet: a count, not a bar
-                out.append((target, f"{label.ljust(pad)}  {have / 2**30:5.1f} GiB{rate}"))
-            else:
+            label = self._label(target)
+            size = sum(len(text) for _, text in label)
+            count = f"{have / 2**30:5.1f}"
+            if plan > 0:
                 plan = max(plan, have)
-                out.append((target, f"{label.ljust(pad)} [{self._bar(have, plan, bar)}] "
-                                    f"{have / 2**30:5.1f}/{plan / 2**30:.1f} GiB{rate}"))
+                count += f"/{plan / 2**30:.1f}"
+            rows.append((target, label, size, have, plan, count + " GiB", rate))
+        pad = max((row[2] for row in rows), default=0)
+        bar = self.WIDTH
+        if width > 0:
+            for _, _, _, _, plan, count, rate in rows:
+                if plan > 0:
+                    bar = min(bar, max(8, width - pad - 4 - len(count) - len(rate)))
+        out = []
+        for target, spans, size, have, plan, count, rate in rows:
+            spans.append(("", " " * (pad - size + 1)))
+            if plan > 0:
+                spans.extend([("dim", "["), ("accent", self._bar(have, plan, bar)), ("dim", "]")])
+            spans.append(("label", " " + count))
+            if rate and (width <= 0 or sum(len(text) for _, text in spans) + len(rate) <= width):
+                spans.append(("secondary", rate))
+            out.append((target, render_spans(spans, self.out if terminal else None, width)))
         return out
 
     def progress(self) -> dict:
@@ -298,16 +312,11 @@ class LoadBars:
     def _fitted(self) -> list[str]:
         """The rows within the terminal width: shorter bars first, then without the rate, then cut. A wrapped row
         would take two lines and the erase, which counts rows, would leave its first half behind."""
-        rows = self.lines()
         try:
             width = os.get_terminal_size(self.out.fileno()).columns - 1
         except (AttributeError, OSError, ValueError):
             width = 0
-        if width <= 0 or all(len(r) <= width for r in rows):   # no size known, or it fits
-            return rows
-        bar = max(8, self.WIDTH - (max(map(len, rows)) - width))
-        rows = [text for _, text in self._rows(bar)]
-        return [r if len(r) <= width else re.sub(r"  \d+ MB/s$", "", r)[:width] for r in rows]
+        return [text for _, text in self._rows(terminal=True, width=width)]
 
     def refresh(self) -> None:
         """Redraw the bars when time alone changed them (a rate that ended)."""
@@ -364,18 +373,18 @@ class LoadBars:
                 if slots:
                     tags.append((f"solo={solo[0]} " if solo else "") + f"slots={len(slots)}")
                 tags.append(f"ceiling={tokens}")
-                out.append(tagged("kv", f"{total / 2**30:.1f}/{(total + more) / 2**30:.1f}GiB {name} {' '.join(tags)}"))
+                out.append(self.tagged("kv", f"{total / 2**30:.1f}/{(total + more) / 2**30:.1f}GiB {name} {' '.join(tags)}"))
                 continue
             head = f"{total / 2**30:.1f}GiB {name}"
             if not slots and not draft:
-                out.append(tagged("kv", head + "".join(f" tokens={tok}" for tok in solo)))
+                out.append(self.tagged("kv", head + "".join(f" tokens={tok}" for tok in solo)))
                 continue
             parts = [f"solo={tok}" for tok in solo]
             for tok in dict.fromkeys(slots):           # slots of one size read as `slots=2x262144`
                 parts.append(f"slots={slots.count(tok)}x{tok}")
             if draft:
                 parts.append(f"draft={draft / 2**30:.1f}GiB")
-            out.append(tagged("kv", head + " " + " ".join(parts)))
+            out.append(self.tagged("kv", head + " " + " ".join(parts)))
         return out
 
     def set_total(self, total: int) -> None:
@@ -408,7 +417,7 @@ class LoadBars:
             want = self.total or self.rows.get(self.WEIGHTS, {}).get("plan", 0)
             if done > 0 and done >= want:                  # a failed start is reported elsewhere
                 split = self.split(done)
-                self.out.write(tagged("loaded", f"{done / 2**30:.1f}GiB {time.time() - self.t0:.1f}s"
+                self.out.write(self.tagged("loaded", f"{done / 2**30:.1f}GiB {time.time() - self.t0:.1f}s"
                                                 + (f"  {split}" if split else "")) + "\n")
             for line in self.kv_lines():
                 self.out.write(line + "\n")
@@ -422,13 +431,13 @@ class LoadBars:
 _active: "LoadBars | None" = None                     # the bars on screen during a start
 
 
-def server_line(text: str) -> None:
+def server_line(label: str, text: str) -> None:
     """Print a `[server]` line; while load bars are on screen it goes above them, so they are redrawn in place."""
     bars = _active
     if bars is not None:
-        bars.say(text)
+        bars.say(bars.tagged(label, text))
     else:
-        print(text, flush=True)
+        print(tagged(label, text), flush=True)
 
 
 def load_progress(line: str):
@@ -549,7 +558,7 @@ def narrate_start(log_path: str, offset: int, done: threading.Event, heartbeat=2
             pos += cut
             for line in map(unstamp, chunk[:cut].decode("utf-8", "replace").splitlines()):
                 if load_planning(line):
-                    bars.say("[server] planning weight allocation")
+                    bars.say(bars.tagged("planning", "weight allocation"))
                     last = time.time()
                 elif (stages := load_stages(line)) is not None:
                     bars.set_stages(stages)
@@ -568,7 +577,7 @@ def narrate_start(log_path: str, offset: int, done: threading.Event, heartbeat=2
                 elif (w := engine_warning(line)) is not None:
                     bars.say(f"[server] warning: {w}")
                 elif (r := engine_ram_floor(line)) is not None:
-                    bars.say(tagged("ram", f"floor {r}"))
+                    bars.say(bars.tagged("ram", f"floor {r}"))
         if on_progress is not None and chunk.count(b"\n"):
             on_progress(bars.progress())
         bars.refresh()
@@ -585,4 +594,4 @@ def narrate_start(log_path: str, offset: int, done: threading.Event, heartbeat=2
                 bars.say(r)                                        # prints nothing when no bytes moved
         if time.time() - last > heartbeat:
             last = time.time()
-            bars.say(tagged("starting", f"{time.time() - t0:.0f}s"))
+            bars.say(bars.tagged("starting", f"{time.time() - t0:.0f}s"))

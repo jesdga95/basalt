@@ -1,6 +1,12 @@
 """Test helpers shared by several test files: a stream that reports a terminal, a free TCP port, merged dialect events."""
 import io
+import re
 import socket
+
+
+def strip_sgr(text: str) -> str:
+    """Remove styles but keep cursor movement and erasure for terminal tests."""
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
 
 
 class Tty(io.StringIO):

@@ -25,7 +25,7 @@ from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.engine.progress import start_failure_hint  # noqa: E402
 from serve.handler import serve  # noqa: E402
 from serve.service import Service, prompt_tokens_seen  # noqa: E402
-from serve.tests.support import Tty  # noqa: E402
+from serve.tests.support import Tty, strip_sgr  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 from serve.tests.test_server import CTX, ROOT  # noqa: E402
@@ -207,7 +207,7 @@ class LoadProgress(unittest.TestCase):
         out = Tty()
         bars = LoadBars(out, gpus=[2, 3])
         bars.update("weights", 1 << 30, 0)                              # no total yet: a count
-        self.assertEqual(out.getvalue().splitlines()[-1].split("\x1b[2K")[-1], "[server] loading model weights    1.0 GiB")
+        self.assertEqual(strip_sgr(out.getvalue()).splitlines()[-1].split("\x1b[2K")[-1], "[server] loading model weights    1.0 GiB")
         bars.update("weights", 3 << 30, 4 << 30)
         self.assertEqual(len(bars.lines()), 1)
         self.assertEqual(bars.lines()[0], "[server] loading model weights [" + "=" * 18 + ">" + " " * 5 + "]   3.0/4.0 GiB")
@@ -233,7 +233,7 @@ class LoadProgress(unittest.TestCase):
         self.assertEqual(bars.lines(), ["[server] loading model weights: cuda3 [" + "=" * 12 + ">" + " " * 11 + "]   2.0/4.0 GiB"])
         bars.set_into("ram")                                            # then RAM, on the same bar, which stays put
         self.assertEqual(bars.lines(), ["[server] loading model weights: ram   [" + "=" * 12 + ">" + " " * 11 + "]   2.0/4.0 GiB"])
-        self.assertTrue(out.getvalue().splitlines()[-1].endswith("ram   [" + "=" * 12 + ">" + " " * 11 + "]   2.0/4.0 GiB"))
+        self.assertTrue(strip_sgr(out.getvalue()).splitlines()[-1].endswith("ram   [" + "=" * 12 + ">" + " " * 11 + "]   2.0/4.0 GiB"))
         log = io.StringIO()                                             # off a terminal: a change prints nothing,
         bars = LoadBars(log)                                            # a sample of the whole load is no stage's
         bars.set_total(4 << 30)
@@ -302,14 +302,14 @@ class LoadProgress(unittest.TestCase):
         self.assertTrue(seen["ram"][1].startswith("[server] loading model weights: ram   64.3/64.3 ["), seen)
         rows = [r for rs in seen.values() for r in rs]
         self.assertEqual(len({r.index(" [") for r in rows}), 1, rows)   # the bar starts in one column throughout
-        loaded = [x.split("\x1b[2K")[-1] for x in out.getvalue().splitlines() if "[server] loaded" in x]
+        loaded = [x.split("\x1b[2K")[-1] for x in strip_sgr(out.getvalue()).splitlines() if "[server] loaded" in x]
         self.assertEqual(len(loaded), 1)
         self.assertRegex(loaded[0], r"^\[server\] loaded   76\.8GiB \d+\.\ds  cuda0=12\.5GiB ram=64\.3GiB$")
 
     def test_two_cards_the_result_names_each_card_as_nvidia_smi_numbers_it(self):
         out = Tty()
         self._start(out, [2, 3], [("cuda0", 23 * self.G), ("cuda1", 9 * self.G), ("ram", 40 * self.G)], overlap=True)
-        loaded, = [x.split("\x1b[2K")[-1] for x in out.getvalue().splitlines() if "[server] loaded" in x]
+        loaded, = [x.split("\x1b[2K")[-1] for x in strip_sgr(out.getvalue()).splitlines() if "[server] loaded" in x]
         self.assertTrue(loaded.endswith("  cuda2=23.0GiB cuda3=9.0GiB ram=40.0GiB"), loaded)
         self.assertNotIn("placed", out.getvalue())                       # a terminal keeps its one bar
 
@@ -320,7 +320,7 @@ class LoadProgress(unittest.TestCase):
         rows = [r for rs in seen.values() for r in rs]
         self.assertEqual(len({r.index(" [") for r in rows}), 1, rows)
         self.assertTrue(seen["cuda1"][0].startswith("[server] loading model weights: cuda10    7.0/14.0 ["), seen)
-        loaded, = [x.split("\x1b[2K")[-1] for x in out.getvalue().splitlines() if "[server] loaded" in x]
+        loaded, = [x.split("\x1b[2K")[-1] for x in strip_sgr(out.getvalue()).splitlines() if "[server] loaded" in x]
         self.assertTrue(loaded.endswith("  cuda3=30.0GiB cuda10=14.0GiB cuda1=0.0GiB cuda0=7.0GiB ram=101.0GiB"), loaded)
 
     def test_off_a_terminal_each_stage_prints_once_with_its_own_total(self):
@@ -387,13 +387,13 @@ class LoadProgress(unittest.TestCase):
         bars.set_into("n-gram table")
         bars.set_share("n-gram table", 1 << 30, 3 << 30)
         bars.update("weights", 3 << 30, 5 << 30)
-        rows = self._screen(out.getvalue())
+        rows = self._screen(strip_sgr(out.getvalue()))
         self.assertEqual(rows, ["[server] loading model weights: n-gram table 1.0/3.0 [" + "=" * 14 + ">" + " " * 9 + "]   3.0/5.0 GiB"])
         self.assertEqual(bars.progress(), {"percent": 60, "gib": 3.0})
         bars.set_share("n-gram table", 3 << 30, 3 << 30)
         bars.update("weights", 5 << 30, 5 << 30)
         bars.finish()
-        self.assertRegex(out.getvalue(), r"\[server\] loaded   5\.0GiB \S+s  cuda2=2\.0GiB n-gram table=3\.0GiB\n")
+        self.assertRegex(strip_sgr(out.getvalue()), r"\[server\] loaded   5\.0GiB \S+s  cuda2=2\.0GiB n-gram table=3\.0GiB\n")
 
     @staticmethod
     def _screen(raw: str) -> list[str]:
@@ -430,7 +430,7 @@ class LoadProgress(unittest.TestCase):
                 bars.set_share("n-gram table", 6 * G * k, 18 * G)
                 bars.update("weights", (40 + 6 * k) * G, 58 * G)
             if foreign:
-                progress.server_line("[server] auto flags: spec 7")
+                progress.server_line("auto", "flags: spec 7")
             bars.finish()
         finally:
             progress._active = None
@@ -439,7 +439,7 @@ class LoadProgress(unittest.TestCase):
         for foreign in (False, True):
             out = Tty()
             self._ple_ram_start(out, foreign)
-            shown = self._screen(out.getvalue())
+            shown = self._screen(strip_sgr(out.getvalue()))
             self.assertEqual(len([x for x in shown if "loading" in x]), 0, shown)
             self.assertTrue(shown[0].startswith("[server] auto ") if foreign else shown[0].startswith("[server] loaded"), shown)
             self.assertTrue(any(x.startswith("[server] loaded") for x in shown), shown)
@@ -590,7 +590,7 @@ class LoadProgress(unittest.TestCase):
         time.sleep(0.6)
         done.set()
         t.join(5)
-        text = out.getvalue()
+        text = strip_sgr(out.getvalue())
         self.assertIn("[server] planning weight allocation", text)
         self.assertLess(text.index("planning weight allocation"), text.index("loading model weights"))
 
@@ -605,7 +605,7 @@ class LoadProgress(unittest.TestCase):
         time.sleep(0.6)
         done.set()
         t.join(5)
-        text = out.getvalue()
+        text = strip_sgr(out.getvalue())
         self.assertIn("[server] loading model weights    0.0 GiB", text)
         self.assertNotIn("[=", text)
 

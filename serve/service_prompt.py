@@ -9,6 +9,7 @@ from serve.frontend import effort_kwargs, images_of, mark_think_literals, media_
 from serve.prompt import CTX_SLACK, PromptText, overflow_error, room_error
 from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND
 from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT_EVERY, _refuse_images, slot_tag
+from serve.util.console import paint, paint_fields, server_prefix
 
 
 class ServicePrompt:
@@ -287,7 +288,7 @@ class ServicePrompt:
             st["slot"] = next((i for i in range(total) if i not in taken), None)
         return st["slot"]
 
-    def live_line(self, now: float) -> str | None:
+    def live_line(self, now: float, *, color: bool = False) -> str | None:
         """One line for every request that is generating; None when none is."""
         with self.status_lock:
             reqs = [st for st, _ in self.live_reqs.values()] or ([self.status] if self.status.get("busy") else [])
@@ -299,14 +300,18 @@ class ServicePrompt:
                 rows.append((-1 if slot is None else slot, dict(st)))
         if not rows:
             return None
-        parts, total = [], 0.0
+        parts = []
+        total: float | None = 0.0
         for slot, st in sorted(rows, key=lambda r: r[0]):
             seen = now - st["first_token"]
             rate = st["generated"] / seen if seen >= LIVE_MIN_S else None   # too soon after the first token for a rate
-            total += rate or 0.0
+            # A partial sum would understate throughput while another slot warms up.
+            total = total + rate if total is not None and rate is not None else None
             parts.append(f"{slot_tag(None if slot < 0 else slot)} tg={st['generated']}/{st.get('max_tokens')}"
                          + (f" {rate:.1f}t/s" if rate is not None else ""))
-        return "[server] live | " + " | ".join(parts) + f" | total {total:.0f}t/s"
+        speed = f"{total:.0f}t/s" if total is not None else "--"
+        body = " | " + " | ".join(parts) + f" | total {speed}"
+        return server_prefix() + paint("live", "accent") + paint_fields(body, request=True) if color else "[server] live" + body
 
     def _progress(self, last_print, every=1.0, st=None):
         """Print progress while a request runs: its prompt read, then the shared live line. The common case, nothing
@@ -325,13 +330,14 @@ class ServicePrompt:
             # the engine's average over the tokens it read for this request (a reused prefix is not in it)
             pp = getattr(self.engine, "prefill_tok_s_mean", None) if pr and pr[1] else None
             speed = f" {pp:.0f}t/s" if pp and pp > 0 else ""
-            print(f"[server] {slot_tag(slot)} read  pp={done}{speed} {now - started:.0f}s", flush=True)
+            body = f"{slot_tag(slot)} " + paint("read", "accent") + f"  pp={done}{speed} {now - started:.0f}s"
+            print(server_prefix() + paint_fields(body, request=True), flush=True)
         else:
             with self.live_lock:
                 due = now - self.live_at >= LIVE_EVERY_S
                 if due:
                     self.live_at = now
-            line = self.live_line(now) if due else None
+            line = self.live_line(now, color=True) if due else None
             if line:
                 print(line, flush=True)
         return now

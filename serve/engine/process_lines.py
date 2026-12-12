@@ -7,7 +7,6 @@ import time
 from serve.engine.console import LINES as CONSOLE_LINES
 from serve.engine.errors import EngineError, split_err
 from serve.prompt import kv_room_error
-from serve.util.console import tagged
 from serve.util.loglevel import STAMP_FORMAT
 from serve.engine.progress import server_line
 
@@ -64,7 +63,7 @@ def relay_auto_flags(line: str) -> bool:
     for item in line.rstrip("\n")[len(AUTO_FLAGS):].split(", "):
         name, _, value = item.partition(" ")
         pairs.append(f"{AUTO_NAMES.get(name, name)}={value.replace(' ', '')}" if value else name)
-    server_line(tagged("auto", " ".join(pairs)))
+    server_line("auto", " ".join(pairs))
     return True
 
 

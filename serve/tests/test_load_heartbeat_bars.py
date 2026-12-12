@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from serve.engine.progress import narrate_start
-from serve.tests.support import Tty
+from serve.tests.support import Tty, strip_sgr
 
 TOTAL = 12 * 1024**3
 
@@ -294,7 +294,7 @@ class TerminalRates(unittest.TestCase):
             if s.startswith("\x1b[2K") and s.endswith("\n"):
                 if not frames or frames[-1][2]:
                     frames.append((at, [], False))
-                frames[-1][1].append(s[4:-1])
+                frames[-1][1].append(strip_sgr(s[4:-1]))
             elif frames:
                 frames[-1] = (frames[-1][0], frames[-1][1], True)       # anything else ends the redraw
         return [(at, rows) for at, rows, _ in frames]
@@ -319,7 +319,7 @@ class TerminalRates(unittest.TestCase):
 
     def test_on_a_narrow_terminal_the_bar_does_not_wrap_or_pile_up(self):
         out, _, _ = self._run(60)
-        raw = out.getvalue()
+        raw = strip_sgr(out.getvalue())
         end = re.search(r"(?:\x1b\[1A\x1b\[2K)*\[server\] loaded", raw).start()
         bars = screen(raw[:end], 60)                                           # the screen before the result line
         self.assertEqual(len(bars), 1, "\n".join(bars))

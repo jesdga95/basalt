@@ -14,7 +14,7 @@ from serve import ROOT, flag_table
 from serve.engine.image_source import parse_url_host
 from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE, vision_mode
 from serve.util.config_json import load_config_json
-from serve.util.console import tagged
+from serve.util.console import paint, paint_fields, server_prefix
 from serve.util.parallel import parallel_map
 
 
@@ -440,8 +440,11 @@ def shared_line(shared: list[str], sleeps: list) -> tuple[str, bool]:
 
 
 def model_line(name: str, width: int, items: list[str]) -> str:
-    """A model's startup line: its name padded to the column of the longest name, then its items."""
-    return f"[server] {name:<{width}} {' '.join(items)}".rstrip()
+    """A model's startup line: its name padded to the column of the longest name, then its items. The name is the
+    label column, so it is painted as one."""
+    head = server_prefix() + paint(name, "accent") + " " * (width - len(name))
+    text = paint_fields(" ".join(items))
+    return f"{head} {text}".rstrip()
 
 
 def _num(v):

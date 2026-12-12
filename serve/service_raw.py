@@ -251,7 +251,7 @@ class ServiceRaw:
                             now = time.time()
                             rate = n / max(1e-6, now - ft) if ft else 0.0
                             print(done_line(self._slot_of(st), seen, n, finish, cancel.is_set(), timings, ttft,
-                                            rate, dl, hit_rate, pcie_share, ssd_share), flush=True)
+                                            rate, dl, hit_rate, pcie_share, ssd_share, color=True), flush=True)
                         st["busy"] = False
                         st.pop("tail", None)
                         if par:

@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 
+from serve.util import console
 from serve.util.loglevel import ERR, WARN, LevelReader
 
 CAPACITY = 2000
@@ -86,30 +87,33 @@ class TeeStream:
 
 
 class ColorStream:
-    """Wraps a terminal stream: error lines are red and warning lines yellow, by the markers of serve/util/loglevel.py.
-    Off a terminal, or with NO_COLOR set, the stream is returned unwrapped. Text that moves the cursor (escape
-    codes, carriage returns) is passed through at once so in-place redraws keep working."""
-
-    RED, YELLOW, RESET = "\x1b[31m", "\x1b[33m", "\x1b[0m"
+    """Wraps a terminal stream: error lines are red and warning lines yellow, by the markers of serve/util/loglevel.py,
+    and on any other `[server]` line the repeated prefix is dimmed. A line that already carries color (its writer painted
+    individual fields) is left as it is. Off a terminal, or with NO_COLOR set, the stream is
+    returned unwrapped. Text that moves the cursor (escape codes, carriage returns) is passed through at once so in-place
+    redraws keep working."""
 
     @classmethod
     def wrap(cls, stream):
-        try:
-            tty = stream.isatty()
-        except (AttributeError, ValueError):
-            tty = False
-        return cls(stream) if tty and not os.environ.get("NO_COLOR") else stream
+        return cls(stream) if console.color_on(stream) else stream
 
     def __init__(self, stream):
         self._stream = stream
         self._partial = ""
         self._lock = threading.Lock()
         self._reader = LevelReader()
+        self._colors = console.palette()
 
     def paint(self, line: str) -> str:
-        lvl = self._reader.read(ANSI.sub("", line))
-        color = self.RED if lvl == ERR else self.YELLOW if lvl == WARN else ""
-        return color + line + self.RESET if color else line
+        plain = ANSI.sub("", line)
+        lvl = self._reader.read(plain)
+        if "\x1b" in line:  # its writer chose the color
+            return line
+        if lvl in (ERR, WARN):
+            return self._colors[lvl] + line + console.RESET
+        if plain.startswith(SERVER_PREFIX):
+            return self._colors["dim"] + "[server]" + console.RESET + plain[len("[server]"):]
+        return line
 
     def write(self, text):
         if not isinstance(text, str):

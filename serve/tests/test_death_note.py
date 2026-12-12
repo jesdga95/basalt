@@ -3,15 +3,19 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import signal
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from serve.engine.process import ProcessEngine
 from serve.server import engine_echo
 from serve.service import Service
+from serve.tests.support import Tty
+from serve.util.console import RESET, TRUECOLOR
 
 
 def note(log: str, rc, last_err: str = "") -> str:
@@ -152,8 +156,8 @@ class DeathNote(unittest.TestCase):
 
 
 class EngineEcho(unittest.TestCase):
-    def echo(self, engine, lines, pos=100):
-        out = io.StringIO()
+    def echo(self, engine, lines, pos=100, out=None):
+        out = io.StringIO() if out is None else out
         with contextlib.redirect_stdout(out):
             cb = engine_echo(engine)
             for line in lines:
@@ -172,6 +176,14 @@ class EngineEcho(unittest.TestCase):
     def test_nothing_is_echoed_before_ready(self):
         engine = SimpleNamespace(loading=False, known_ctx=4096, log_ready_pos=500)
         self.assertEqual(self.echo(engine, ["basalt serve: warning: slow"]), "")
+
+    @mock.patch.dict(os.environ, {"NO_COLOR": "", "TERM": "xterm", "COLORTERM": "24bit"})
+    def test_a_terminal_gets_the_echo_colored_by_level(self):
+        engine = SimpleNamespace(loading=False, known_ctx=4096, log_ready_pos=10)
+        got = self.echo(engine, ["basalt serve: warning: slow", "basalt serve: error: stall", "  pool: 0 waiting"],
+                        out=Tty())
+        self.assertEqual(got, f"{TRUECOLOR['warn']}basalt serve: warning: slow{RESET}\n"
+                              f"{TRUECOLOR['err']}basalt serve: error: stall{RESET}\n{TRUECOLOR['err']}  pool: 0 waiting{RESET}\n")
 
 
 if __name__ == "__main__":
