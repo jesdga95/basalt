@@ -131,7 +131,9 @@ void Runtime::report_conversations(long long restored, double restored_ms) {
     }
     basalt::protocol::emit_text(basalt::protocol::conversation_line(conversations->size(), conversations->bytes(),
                                                                     conversations->evictions(), parking_refusals.total(),
-                                                                    restored, restored_ms, disk_figures));
+                                                                    restored, restored_ms, disk_figures,
+                                                                    (long long) (conversations->locked_bytes() >> 20),
+                                                                    (long long) (conversations->lock_skipped_bytes() >> 20), &park_figures));
 }
 
 bool Runtime::capture_admit(uint64_t need, uint64_t floor, basalt::core::Admission* verdict) {
@@ -190,6 +192,7 @@ size_t Runtime::park_recycle_limit(std::optional<size_t> full_segments) {
 }
 
 void Runtime::refuse_parking(const basalt::core::Admission& why, const char* what, size_t tokens, uint64_t snapshot_bytes) {
+    park_figures.note(why);
     if (parking_refusals.refused()) {
         const bool ram = conversations && conversations->enabled();
         basalt::log::warn("basalt serve", "conversation cache: %s refused for %zu tokens (snapshot %llu MiB): %s; %s closed "

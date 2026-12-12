@@ -519,6 +519,20 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         check(cache.locked_bytes() == 0 && g_unlocked == both / 2,
               "clearing the tier hands back every lock it held");
     }
+    {   // what the cap and the OS leave unlocked counts itself instead of vanishing
+        g_locked = g_unlocked = 0;
+        const size_t kv = 64 << 10, both = 2 * kv;
+        ConversationCache capped(1 << 20, 4);
+        capped.set_lock(&kFakeLock, kv);                  // the cap holds one buffer's worth
+        check(capped.put(kv_image({1, 2}, kv)), "park an image under a tight cap");
+        check(capped.locked_bytes() == kv && capped.lock_skipped_bytes() == kv,
+              "the cap's leftover counts as skipped, not lost");
+        ConversationCache halved(1 << 20, 4);
+        halved.set_lock(&kHalfLock, both);                // the OS takes half of each range
+        check(halved.put(kv_image({3, 4}, kv)), "park an image the OS only half-locks");
+        check(halved.locked_bytes() == kv && halved.lock_skipped_bytes() == kv,
+              "a partial lock's remainder counts as skipped too");
+    }
     {   // the ceiling is read for every park: what the machine spares at one instant is not what it spares later
         g_locked = g_unlocked = 0;
         const size_t kv = 64 << 10, both = 2 * kv;

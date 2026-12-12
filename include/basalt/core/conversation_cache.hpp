@@ -530,6 +530,9 @@ public:
     void enable_default_lock();
     /// The bytes of parked K/V page-locked now.
     size_t locked_bytes() const { return locked_; }
+    /// Bytes a park asked to page-lock and did not get: the lock cap's leftover or the OS's refusal.  The image
+    /// parks either way, only slower to bring back; without this count the difference is invisible.
+    size_t lock_skipped_bytes() const { return skipped_; }
 
     // Retain only the restored K/V buffers, not duplicate running checkpoints.
     // This optimization never evicts a parked conversation to make itself fit.
@@ -808,9 +811,10 @@ private:
         if (on) {
             const size_t cap = cap_of_ ? cap_of_() : 0;   // what the tier may hold locked, as the machine stands
             each_kv_range(e, [&](const void* p, size_t n) {
-                if (locked_ >= cap) return;
+                if (locked_ >= cap) { skipped_ += n; return; }
                 const size_t ask = std::min(n, cap - locked_);
                 const size_t got = range_lock_->lock(p, ask);
+                skipped_ += n - got;
                 if (got == 0) return;
                 locked_ranges_[p] = got;
                 locked_ += got;
@@ -875,6 +879,7 @@ private:
     const HostRangeLock* range_lock_ = nullptr;   // parks K/V out of the OS's reach while it stays parked
     std::function<size_t()> cap_of_;              // the most bytes held locked at once, read at each park
     size_t locked_ = 0;
+    size_t skipped_ = 0;
     std::map<const void*, size_t> locked_ranges_;   // what is locked now, by range start: what to hand back
     bool value_eviction_ = false;
     std::deque<SavedConversation> entries_; // oldest first; the value policy removes budgeted entries by score
