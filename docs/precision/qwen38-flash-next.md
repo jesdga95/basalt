@@ -106,6 +106,55 @@ QAD against NVFP4, paired: dKLD +0.0205 [+0.0175, +0.0236], dNLL -0.048 [-0.055,
 +0.0039 [+0.0025, +0.0053] of that KLD; the rest is the checkpoint, which the distillation made sharper on wikitext and
 further from the BF16 model. On one RTX 5090 decode is the same (355 against 357 tok/s).
 
+## Candidate expert quantization
+
+Not shipped. Measured for [#37](https://github.com/jesdga95/basalt/issues/37): experts-only candidates built by swapping the
+expert section of the NVFP4 pack (`tools/convert/convert.py --sections-from`); every other section byte-identical. Gate: 100
+wikitext-2 chunks, int8 KV, T=3. One KLD base per table; values do not compare across bases.
+
+Q8_0 base (base PPL 3.2306), calibration `llama-imatrix` over the same 100 chunks (per-expert `in_sum2`, 98% coverage), encoded
+from the BF16 checkpoint by `llama-quantize`. The GPTQ row ran ModelOpt's group update first, with a stand-in IQ2_S-shaped
+encoder in the loop rather than the real one. The NVFP4 row is re-measured on this base. The thread's GSQ Q2_0 and IQ3_S
+rows are not repeated here.
+
+| Pack | Experts | PPL | KLD mean | Same top-1 |
+| --- | ---: | ---: | ---: | ---: |
+| NVFP4 (re-measured) | 63.3 GiB | 3.2643 | 0.06979 | 91.45% |
+| IQ2_S gate/up, Q2_0 down, imatrix only | 34.6 GiB | 3.7118 | 0.34419 | 80.97% |
+| IQ2_S gate/up, Q2_0 down, GPTQ + imatrix | 34.6 GiB | 3.9290 | 0.39327 | 79.53% |
+| IQ3_XXS gate/up, Q2_0 down, imatrix only | 39.3 GiB | 3.5880 | 0.30202 | 82.50% |
+| GSQ-RCO IQ3_XXS | 40.0 GiB | 3.470 | 0.2434 | 83.96% |
+
+- The down projection cannot take an IQ2_S (or any block-256) type: at `n_ff = 640` the rows are not whole 256-value blocks,
+  and the native expert format rejects non-whole blocks. Down takes a 64-block (Q2_0, 2.25 bpw) or 32-block (IQ4_NL, 4.5 bpw)
+  type, which matches the shipped native packs, pairing IQ gate/up with Q2_0 or IQ4_NL down.
+- Encode with `llama-quantize`, not ModelOpt's Python encoder: the same 48x512 experts take about 7 minutes in C++ against
+  about 30 h in Python. Any GPTQ step runs in Python first; `llama-quantize` encodes.
+- The GSQ-RCO IQ3_XXS row is not allocation-matched to the candidates. Its allocation file
+  ([ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/tree/main/tensor-allocation)) gives down
+  IQ4_NL on 18 of 48 layers and Q2_0 on 30, where the candidates are Q2_0 throughout, and mixes gate/up over IQ2_XXS (18),
+  IQ2_XS (20), IQ2_S (20), IQ3_XXS (12) and IQ3_S (26) across the 96 fused-expert tensors, where the candidates are uniform
+  IQ3_XXS. The 0.06 KLD gap at near-equal bytes (39.3 against 40.0 GiB) includes that allocation difference on top of the
+  calibration difference. The GPTQ row used a stand-in encoder, so it does not settle faithful GPTQ; on this gate the cheap
+  version loses to imatrix alone (0.39327 against 0.34419). No candidate replaces a shipped pack: at 34.6 GiB of experts
+  under the NVFP4 dense side the file is 93 GiB in the thread's measurement, larger than the GSQ-RCO IQ3_S pack it would
+  displace.
+
+Matched-allocation rerun on the BF16 base (base PPL 3.2733): candidate encoded from BF16 with `llama-quantize` at GSQ's
+per-tensor types for all 144 fused expert tensors, using the unsloth repo's imatrix for this model (45 calibration chunks)
+instead of the wikitext-2 imatrix above, which was not available for the rerun. Only `experts` and `experts.layout` were
+swapped into the NVFP4-DQ6_K base pack, so every other section is byte-identical to that base. The GSQ comparator was built
+from the ISTA IQ3_XXS GGUF against the same base pack. Both packs carry 39.9658 GiB of experts.
+
+| Pack | Experts | PPL | KLD mean | Same top-1 |
+| --- | ---: | ---: | ---: | ---: |
+| Matched allocation, unsloth imatrix | 39.9658 GiB | 4.210 | 0.4560 | 78.10% |
+| GSQ-RCO IQ3_XXS | 39.9658 GiB | 3.475 | 0.2405 | 84.04% |
+
+Matching the allocation did not close the gap in this run: mean KLD 0.4560 against 0.2405 (gap 0.22), median 0.1309 against
+0.0584 (gap 0.07). A faithful GPTQ run in this setup would have to beat GSQ at matched allocation by more than the 0.07
+median gap (0.22 mean), with the imatrix source held fixed. Paired intervals were not recorded for either table.
+
 ## Measured costs
 
 Gate: 100 chunks, 400 W + 180 W, tiers pinned. Paired against the default (Q6_K dense, int8 KV),
