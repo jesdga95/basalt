@@ -5,6 +5,7 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 
 ## One-shot generation
 
+<!-- flag rows: engine -->
 | Flag | Binary | Default | What it does |
 |---|---|---|---|
 | `--tokens`, `--tokens-file` | CLI | required | The prompt as token ids. |
@@ -20,6 +21,7 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 
 ## Timing and profiles
 
+<!-- flag rows: engine -->
 | Flag | Binary | What it does |
 |---|---|---|
 | `--stats` | CLI | Per-token wall time, host phases and the pool's breakdown. |
@@ -49,6 +51,7 @@ other slots' work and must not be summed across slots.
 
 ## Dumps and speculation tests
 
+<!-- flag rows: engine -->
 | Flag | Binary | What it does |
 |---|---|---|
 | `--dump-residual`, `--dump-mixed`, `--dump-final-r` | CLI | Write residual or head inputs as f32, for bisecting. |
@@ -74,6 +77,7 @@ other slots' work and must not be summed across slots.
 
 ## Experts and n-gram table
 
+<!-- flag rows: engine -->
 | Flag | Binary | Default | What it does |
 |---|---|---|---|
 | `--ple-delay-us U` | engine | 0 | Fault injection: each n-gram row read completes no earlier than U microseconds. Settings of the table's reads (`ple-io`, `ple-row-cache`, `ple-inflight`) are in [configuration](index.md#expert-cache-and-memory). |
@@ -81,6 +85,7 @@ other slots' work and must not be summed across slots.
 
 ## Quality suite, KLD gate and bench
 
+<!-- flag rows: bench engine -->
 | Flag or key | Binary | Default | What it does |
 |---|---|---|---|
 | `--quality FILE` | bench | | Run the quality suite against a stored BF16 `.safetensors` reference. [quality suite](../precision/quality-suite.md) |
@@ -96,6 +101,7 @@ other slots' work and must not be summed across slots.
 | `ppl=K`, `ppl_t=T` | request keys | | Wikitext KLD gate: score chunk K; window width T. |
 | `score=N`, `score_top=K` | request keys | | Teacher-force the request's own ids and write the rows from position N to `--ppl-out` with their K likeliest ids (0: the whole row). [quality suite](../precision/quality-suite.md) |
 
+<!-- flag rows: bench -->
 | Bench flag | Default | What it does |
 |---|---|---|
 | `-t conv,struct,prose[,grammar]` | `conv,struct,prose` | Decode fixtures, run in that order. `grammar` is opt-in: runs `conv.ids` under a multi-field JSON-object schema and passes `--grammar on` unless overridden. |
@@ -108,7 +114,7 @@ other slots' work and must not be summed across slots.
 | `--power-label W` | read from the GPU | The power limit to print. |
 | `--logs DIR`, `--no-windows`, `--print-command` | | Logs, window stats, command printing. |
 | `--hardware` | | Measure CPU, RAM and each GPU's link, then exit. |
-| `--community`, `--submitter NAME`, `--community-dir DIR` | bench | | The community preset and its row, which names the model ([community runs](../community.md)). |
+| `--community`, `--submitter NAME`, `--community-dir DIR` | | The community preset and its row, which names the model ([community runs](../community.md)). |
 
 `basalt-device` (the build folder, or an unpacked release's `bin/`): `--list-devices`, `--link-rates`, `--selftest`.
 

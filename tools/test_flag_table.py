@@ -6,7 +6,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from serve.flag_table import load  # noqa: E402
-from tools.flags import gen  # noqa: E402
+from tools.flags import docs_out, gen  # noqa: E402
 from tools.flags.help_text import block_lines  # noqa: E402
 from tools.flags.table import built_in_models, problems  # noqa: E402
 
@@ -31,6 +31,23 @@ class FlagTable(unittest.TestCase):
         }
         for text, table in cases.items():
             self.assertTrue(any(text in line for line in problems(table, models)), text)
+
+    def test_the_rows_of_a_marked_docs_table_are_the_tables(self):
+        table = {"server": {"port": {"doc": {"type": "integer", "default": "`8080`", "text": "TCP port."}},
+                            "seed": {"flag": {"scope": "entry"}, "doc": {"type": "integer", "text": "Seed."}},
+                            "top-k": {"doc_in": "seed"}},
+                 "engine": {"kv": {"flag": {"value": "F"}, "doc": {"type": "name", "default": "", "text": "KV."}}}}
+        page = "\n".join(["<!-- flag rows: server engine -->", "| Setting | Where | Type, values | Default | What it does |",
+                          "|---|---|---|---|---|", "| `port` | edited | by | hand | here |", "| `seed`, `top-k` | | | | |",
+                          "| `kv` | | | | |", "| `ppl=K` | request key | | | left as it stands |", "", "| `port` | not | a | marked | table |"])
+        used = []
+        self.assertEqual(docs_out.written(table, page, used).split("\n")[3:], [
+            "| `port` | server | integer | `8080` | TCP port. |", "| `seed`, `top-k` | entry | integer | | Seed. |",
+            "| `kv` | engine | name | | KV. |", "| `ppl=K` | request key | | | left as it stands |", "",
+            "| `port` | not | a | marked | table |"])
+        self.assertEqual(used, [("server", "port"), ("server", "seed"), ("engine", "kv")])
+        with self.assertRaisesRegex(ValueError, "top-k has no doc"):
+            docs_out.written(table, page.replace("`seed`, `top-k`", "`top-k`"))
 
     def test_help_text_starts_at_the_column(self):
         flag = {"default": 16}

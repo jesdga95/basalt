@@ -25,8 +25,9 @@
 #   help     the text beside `--name VALUE` in --help; "\n" starts a line under the text's first. A list of
 #            {usage, text, pad} writes blocks under other usages. {default}, {min} stand for the entry's own facts.
 #            help_in: the entry whose help covers this flag.
-#   doc      the row of docs/configuration: the cells that are not the flag's facts (setting, where, binary, type,
-#            default, text); also: the flags that share the row (each names it with doc_in).
+#   doc      the cells of the flag's row in docs/configuration (where, binary, type, default, text); `where` left out
+#            is the entry's scope. The page holds the row's place and first cell. doc_in: the entry whose row names
+#            this flag too.
 
 [engine]
 help.flag = {short = "-h"}
@@ -37,7 +38,7 @@ expert-profile.help = "the expert profile to place at start (the format of data/
 expert-profile.doc = {type = "file", default = "`data/profiles/<arch>-<layers>x<experts>.prof`", text = "Which experts start in VRAM."}
 tokens.flag = {value = "LIST", type = "custom"}
 tokens.help = "the prompt as comma-separated token IDS (required)"
-tokens.doc = {also = ["tokens-file"], binary = "CLI", default = "required", text = "The prompt as token ids."}
+tokens.doc = {binary = "CLI", default = "required", text = "The prompt as token ids."}
 tokens-file.flag = {value = "PATH", type = "custom"}
 tokens-file.help = "pretokenized prompt, commas or whitespace (alternative to --tokens)"
 tokens-file.doc_in = "tokens"
@@ -52,7 +53,7 @@ ple-inflight.help = "outstanding SSD reads (default {default})"
 ple-inflight.doc = {type = "integer, at least 1", default = "256", text = "Qwen4-35B-A3B. Outstanding SSD reads of the n-gram table with `ple-io direct`."}
 ple-delay-us.flag = {value = "U", type = "f64", default = 0.0, models = ["qwen4exp"]}
 ple-delay-us.help = "fault injection: each row read completes no earlier than U us"
-ple-delay-us.doc = {setting = "`--ple-delay-us U`", binary = "engine", default = "0", text = "Fault injection: each n-gram row read completes no earlier than U microseconds. Settings of the table's reads (`ple-io`, `ple-row-cache`, `ple-inflight`) are in [configuration](index.md#expert-cache-and-memory)."}
+ple-delay-us.doc = {binary = "engine", default = "0", text = "Fault injection: each n-gram row read completes no earlier than U microseconds. Settings of the table's reads (`ple-io`, `ple-row-cache`, `ple-inflight`) are in [configuration](index.md#expert-cache-and-memory)."}
 kv.flag = {value = "FORMAT", type = "string", models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "inkling2", "ernie55", "gemma4"]}
 kv.help = [
   {usage = "--kv fp16|int8", text = "KV storage: int8 codes + fp16 scale per 64 values, half the\nVRAM; default fp16"},
@@ -105,13 +106,13 @@ rope-scale.help = "the extension factor for linear/yarn (default: the model file
 rope-scale.doc = {type = "number", default = "model's, else 1", text = "Flash-Next and Qwen3.8-27B. Factor for `linear` and `yarn`."}
 rope-freq-base.flag = {value = "N", type = "f64", default = 0.0, models = ["qwen4exp", "qwen35", "qwen35moe"]}
 rope-freq-base.help = "the raw ggml knobs: the frequency base (0 = the model's) and"
-rope-freq-base.doc = {also = ["rope-freq-scale"], type = "number", default = "0 (model's own)", text = "Flash-Next and Qwen3.8-27B. Raw RoPE values. Leave at 0 unless you know them."}
+rope-freq-base.doc = {type = "number", default = "0 (model's own)", text = "Flash-Next and Qwen3.8-27B. Raw RoPE values. Leave at 0 unless you know them."}
 rope-freq-scale.flag = {value = "F", type = "f64", default = 0.0, models = ["qwen4exp", "qwen35", "qwen35moe"]}
 rope-freq-scale.help = "the angle shrink (0 = 1/--rope-scale)"
 rope-freq-scale.doc_in = "rope-freq-base"
 yarn-orig-ctx.flag = {value = "N", type = "f64", default = 0.0, models = ["qwen4exp", "qwen35", "qwen35moe"]}
 yarn-orig-ctx.help = "the trained context the correction targets (0 = the model's)"
-yarn-orig-ctx.doc = {also = ["yarn-ext-factor", "yarn-attn-factor", "yarn-beta-fast", "yarn-beta-slow"], type = "number", default = "0 (the model's 262144), auto, 1, 32, 1", text = "Flash-Next and Qwen3.8-27B. YaRN parameters, as in llama.cpp."}
+yarn-orig-ctx.doc = {type = "number", default = "0 (the model's 262144), auto, 1, 32, 1", text = "Flash-Next and Qwen3.8-27B. YaRN parameters, as in llama.cpp."}
 yarn-ext-factor.flag = {value = "F", type = "f64", default = -1.0, models = ["qwen4exp", "qwen35", "qwen35moe"]}
 yarn-ext-factor.help = [{usage = "--yarn-ext-factor F --yarn-attn-factor F --yarn-beta-fast F --yarn-beta-slow F", text = "\nYaRN's knobs; defaults: -1 (auto: 1 for yarn), 1, 32, 1"}]
 yarn-ext-factor.doc_in = "yarn-orig-ctx"
@@ -137,7 +138,7 @@ temperature.flag = {value = "F", type = "custom", default = 1.0}
 temperature.help_in = "top-k"
 dump-residual.flag = {value = "PATH", type = "string", models = ["qwen4exp"]}
 dump-residual.help = "write the final R (hc x n_embd, f32) for head bisection"
-dump-residual.doc = {also = ["dump-mixed", "dump-final-r"], binary = "CLI", text = "Write residual or head inputs as f32, for bisecting."}
+dump-residual.doc = {binary = "CLI", text = "Write residual or head inputs as f32, for bisecting."}
 dump-routing.flag = {value = "PATH", type = "string", models = ["qwen4exp"]}
 dump-routing.help = "write the routed expert ids and weights per layer per position"
 dump-routing.doc = {binary = "CLI", text = "Routed expert ids and weights per layer and position."}
@@ -288,22 +289,22 @@ gap-warnings.flag = {value = "[N|all]", form = "optional", eq = true, type = "cu
 gap-warnings.help = [
   {usage = "--gap-warnings [N|all]", text = "a warning line per decode gap over N ms (50), with its cause;\nall: no per-slot limit; at most 1000 lines an hour (serve path)", pad = 1},
 ]
-gap-warnings.doc = {setting = "`--gap-warnings[=N\\|all]`", binary = "serve", text = "A warning line per decode gap over N ms (default 50), naming its cause; `all` drops the per-slot limit; at most 1000 lines an hour, then one capped line. `basalt serve --debug` turns it on."}
+gap-warnings.doc = {binary = "serve", text = "A warning line per decode gap over N ms (default 50), naming its cause; `all` drops the per-slot limit; at most 1000 lines an hour, then one capped line. `basalt serve --debug` turns it on."}
 trace-ring.flag = {value = "SECONDS", form = "optional", eq = true, type = "custom"}
 trace-ring.help = "flight recorder: the last SECONDS (at most 60) of trace events,\ndumped to a file on request (serve path)"
-trace-ring.doc = {setting = "`--trace-ring[=S]`", binary = "serve", text = "Flight recorder: keeps the last S s of trace events in RAM (default 10, at most 60), dumped to a JSON file by `POST /v1/trace`; the dumps open in [ui.perfetto.dev](https://ui.perfetto.dev). `basalt serve --debug` turns it on."}
+trace-ring.doc = {binary = "serve", text = "Flight recorder: keeps the last S s of trace events in RAM (default 10, at most 60), dumped to a JSON file by `POST /v1/trace`; the dumps open in [ui.perfetto.dev](https://ui.perfetto.dev). `basalt serve --debug` turns it on."}
 trace-dir.flag = {value = "DIR", type = "string"}
 trace-dir.help = "where the trace dumps go (default: basalt-traces, serve path)"
-trace-dir.doc = {setting = "`--trace-dir DIR`", binary = "serve", text = "Where the trace dumps go (default `basalt-traces`)."}
+trace-dir.doc = {binary = "serve", text = "Where the trace dumps go (default `basalt-traces`)."}
 trace-gap-ms.flag = {value = "MS", eq = true, type = "custom"}
 trace-gap-ms.help = "a decode gap of MS ms or more dumps the flight recorder too, at\nmost once a minute (serve path)"
-trace-gap-ms.doc = {setting = "`--trace-gap-ms MS`", binary = "serve", text = "A decode gap of MS ms or more dumps the flight recorder on its own too, at most once a minute."}
+trace-gap-ms.doc = {binary = "serve", text = "A decode gap of MS ms or more dumps the flight recorder on its own too, at most once a minute."}
 decode-timing.flag = {models = ["qwen4exp"]}
 decode-timing.help = "decode windows, host phases and adaptive swap bytes (serve path)"
 decode-timing.doc = {binary = "serve", text = "Qwen4: decode windows, host phases and adaptive swap bytes."}
 draft-log.flag = {value = "FILE", type = "string", models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "inkling2", "ernie55", "gemma4", "glm5next"]}
 draft-log.help = "one line per decode window for draft-policy study"
-draft-log.doc = {setting = "`--draft-log FILE`", binary = "serve", text = "One line per verify window (width, accepted, time), and a `K` line each time prompt lookup skips the drafter launch (match, proposals, window)."}
+draft-log.doc = {binary = "serve", text = "One line per verify window (width, accepted, time), and a `K` line each time prompt lookup skips the drafter launch (match, proposals, window)."}
 reproducible.help = "decisions use fixed costs instead of measured times, so greedy requests replayed\none at a time repeat their text and expert placement (benchmarks)"
 reproducible.doc = {binary = "serve", text = "Decisions that otherwise follow measured times use fixed costs: the draft policy prices a window by its size's prior shape, batch rounds take their fixed rules, the adaptive tier takes each step at a fixed round (waiting for its copies), the prompt split keeps its first cut, and the expert split plans with the link rate the driver reports (generation and width, not probed) and the pool's prior cost. Greedy requests replayed one at a time from the same start then repeat their text and expert placement; concurrent requests repeat only when they are admitted at the same windows. The elastic KV plans its expert-cache cuts from the free VRAM after startup checkpoint reservation (rounded to 32 MiB). If that query fails, it uses live room; otherwise only live room more than 256 MiB below the plan overrides it. Both fallbacks warn. It changes which path computes an expert (GPU or CPU), not the arithmetic of either. `qwen4exp` packs (Flash-Next, Qwen4-MoE) have all of these; other models the draft policy and batch rounds. For benchmarks. Config: `\"reproducible\": true` under `engine`."}
 force-zero-doorbell.flag = {models = ["qwen4exp"]}
@@ -311,7 +312,7 @@ force-zero-doorbell.help = "TEST: every decode window on the zero-doorbell graph
 force-zero-doorbell.doc = {binary = "serve", text = "Scheduling test on a card that cannot hold every expert. The output is wrong by design."}
 ppl-base.flag = {value = "FILE", type = "string"}
 ppl-base.help = "llama.cpp KL-divergence base for ppl= requests (wikitext KLD gate)"
-ppl-base.doc = {also = ["ppl-out"], binary = "serve", default = "", text = "Base file for `ppl=` requests (wikitext KLD), and where `ppl=` and `score=` requests write rows."}
+ppl-base.doc = {binary = "serve", default = "", text = "Base file for `ppl=` requests (wikitext KLD), and where `ppl=` and `score=` requests write rows."}
 ppl-out.flag = {value = "FILE", type = "string"}
 ppl-out.help = "where ppl= and score= requests write their per-row lines"
 ppl-out.doc_in = "ppl-base"
@@ -377,30 +378,30 @@ resident-budget-gib.help = "the resident mode with at most N GiB of experts in R
 resident-budget-gib.doc = {type = "GiB", default = "auto", text = "At most N GiB of experts in RAM, hottest first."}
 diag-batch-check.doc = {binary = "CLI", text = "With N sessions (2 or more: `--max-running N`) and a prompt: every session's windows alone from a fresh start against the same windows in company from a fresh start, bitwise. A control pass then runs the company pass again and must match it ([batched decoding](../architecture/batching.md)). On Qwen4-35B-A3B with a two-card split and the pipeline on, two more passes run. The staged pass must match the company pass bitwise. The overlapped pass must match each session's window run alone (measured on Qwen4-35B-A3B only)."}
 diag-drafter-gpu.flag = {value = "N", type = "int", default = -1, models = ["deepseek41"]}
-diag-drafter-gpu.doc = {setting = "`--diag-drafter-gpu DEV`", binary = "CLI, serve", text = "DeepSeek: the card the drafter runs on."}
+diag-drafter-gpu.doc = {binary = "CLI, serve", text = "DeepSeek: the card the drafter runs on."}
 diag-dump.flag = {value = "FILE", type = "string"}
-diag-dump.doc = {setting = "`--diag-dump DIR`", binary = "CLI", text = "DeepSeek and Inkling 2 Mini: write the drafter's block dumps into DIR (Inkling 2 Mini: `dspark.bin`, the screened picks against the exact head's)."}
+diag-dump.doc = {binary = "CLI", text = "DeepSeek and Inkling 2 Mini: write the drafter's block dumps into DIR (Inkling 2 Mini: `dspark.bin`, the screened picks against the exact head's)."}
 diag-fixed-experts.flag = {models = ["qwen4exp"]}
 diag-fixed-experts.doc = {binary = "CLI, serve", text = "Flash-Next: a prompt's experts all run on the GPU and a window's verifiers see none in VRAM, so the CPU pool computes every window row; two placements of the same experts (a split and its `--diag-gpu-same` reference) then compute the same rows."}
 diag-gpu-check.doc = {binary = "CLI", text = "With `--tokens-file`, `--max-new N` and two or more cards: the prompt and N greedy steps, each step's logits recorded (`--diag-gpu-trace FILE`) or compared with a reference run's (`--diag-gpu-ref FILE`, which feeds the reference's picks so every step sees the same context): bitwise steps, greedy identity, KLD (mean and worst step), top-1 ([several GPUs](../architecture/multi-gpu.md))."}
 diag-gpu-cut.flag = {value = "N", type = "int", default = 0}
-diag-gpu-cut.doc = {setting = "`--diag-gpu-cut L`", binary = "CLI, serve", text = "With `gpu-mode split`: the first layer of the second card, in place of the cut the shares make. One flag for every model."}
+diag-gpu-cut.doc = {binary = "CLI, serve", text = "With `gpu-mode split`: the first layer of the second card, in place of the cut the shares make. One flag for every model."}
 diag-gpu-ref.flag = {value = "FILE", type = "string"}
 diag-gpu-same.doc = {binary = "serve", text = "Flash-Next with `gpu-mode split` and `--diag-gpu-cut L`: both stages of the split on GPU 0, the split's reference."}
 diag-gpu-trace.flag = {value = "FILE", type = "string"}
 diag-logits.flag = {value = "FILE", type = "string"}
-diag-logits.doc = {setting = "`--diag-logits FILE`", binary = "CLI", text = "Write each decoded row's logits (f32) to FILE: the prompt's last token and, with `--diag-serial-prompt`, every prompt token; with more than one row a window, no drafting."}
+diag-logits.doc = {binary = "CLI", text = "Write each decoded row's logits (f32) to FILE: the prompt's last token and, with `--diag-serial-prompt`, every prompt token; with more than one row a window, no drafting."}
 diag-main-card-bits.flag = {models = ["qwen4exp"]}
 diag-main-card-bits.doc = {binary = "CLI, serve", text = "Flash-Next: the other cards' stages run the main card's cuBLAS algorithms and plan by its SM count, so a peer's prompt stages and a split are bitwise against the main card (and `--diag-gpu-same`). A normal run lets each card use its own, which costs nothing and keeps the BF16 KLD level; the flag costs a little prefill speed."}
 diag-rows.flag = {value = "N", type = "int", default = 0, models = ["hy4flash", "ernie55"]}
-diag-rows.doc = {setting = "`--diag-rows N`", binary = "CLI", text = "Hy4-flash and ERNIE-5.5-Flash: read the prompt in windows of exactly N rows."}
+diag-rows.doc = {binary = "CLI", text = "Hy4-flash and ERNIE-5.5-Flash: read the prompt in windows of exactly N rows."}
 diag-serial-prompt.doc = {binary = "CLI", text = "Run the prompt one token a step through the decode path."}
 diag-teacher.flag = {models = ["deepseek41", "hy4flash", "glm5next"]}
 diag-teacher.doc = {binary = "CLI", text = "DeepSeek with `--spec-oracle`: teacher-forces the file's tokens and counts differing picks."}
 diag-tier-frozen.doc = {binary = "CLI, serve", text = "Expert tier: no bus fetches and no promotions, so which experts run on the card never changes after load. A repeatability knob for reproducing or bisecting a run, not a way to fit more or go faster. One flag for every model."}
 diag-sleep-refuse.flag = {}
 diag-tier-ram.flag = {value = "N", type = "int", default = -1}
-diag-tier-ram.doc = {setting = "`--diag-tier-ram N`, `--diag-tier-vram N`", also = ["diag-tier-vram"], binary = "CLI, serve", default = "off", text = "Hold N experts per layer in the RAM tier, and at most N per layer in the VRAM tier, whatever fits. For reproducing and bisecting placements."}
+diag-tier-ram.doc = {binary = "CLI, serve", default = "off", text = "Hold N experts per layer in the RAM tier, and at most N per layer in the VRAM tier, whatever fits. For reproducing and bisecting placements."}
 diag-tier-vram.flag = {value = "N", type = "int", default = -1}
 diag-tier-vram.doc_in = "diag-tier-ram"
 diag-tree-verify.flag = {models = ["qwen35", "qwen35moe"]}
@@ -411,17 +412,17 @@ draft-vocab.doc = {type = "file or `none`", default = "the shipped `data/draft-v
 dump-final-r.flag = {value = "FILE", type = "string", models = ["qwen4exp"]}
 dump-final-r.doc_in = "dump-residual"
 image.flag = {value = "FILE", type = "string"}
-image.doc = {setting = "`--image FILE`, `--image-at N`, `--image-pad-id ID`", also = ["image-at", "image-pad-id"], binary = "CLI, serve", default = "", text = "A picture for the one-shot prompt: its embedding block goes before the prompt token at index N (every `--image` needs an `--image-at`; they rise and stay inside the prompt). `--image-pad-id` is the prompt token that stands for a picture's rows (`--serve`; default the pack's)."}
+image.doc = {binary = "CLI, serve", default = "", text = "A picture for the one-shot prompt: its embedding block goes before the prompt token at index N (every `--image` needs an `--image-at`; they rise and stay inside the prompt). `--image-pad-id` is the prompt token that stands for a picture's rows (`--serve`; default the pack's)."}
 image-at.flag = {value = "N", type = "i64"}
 image-at.doc_in = "image"
 image-pad-id.flag = {value = "N", type = "i64", default = -1}
 image-pad-id.doc_in = "image"
 prefill-until.flag = {value = "N", type = "i64", default = 0, models = ["qwen4exp"]}
-prefill-until.doc = {setting = "`--prefill-until P`", binary = "CLI", text = "Batch the first P prompt positions; run the rest teacher-forced."}
+prefill-until.doc = {binary = "CLI", text = "Batch the first P prompt positions; run the rest teacher-forced."}
 spec-corrupt.flag = {value = "N", type = "int", default = 0, models = ["qwen4exp"]}
-spec-corrupt.doc = {setting = "`--spec-corrupt N`", binary = "CLI", text = "Replace every Nth draft with a wrong token, to test rejection."}
+spec-corrupt.doc = {binary = "CLI", text = "Replace every Nth draft with a wrong token, to test rejection."}
 spec-oracle.flag = {value = "FILE", type = "string", models = ["qwen4exp", "deepseek41", "hy4flash", "glm5next"]}
-spec-oracle.doc = {setting = "`--spec-oracle FILE`", binary = "CLI", text = "With `--spec N` on a pack without a drafter: draft from an expected continuation. The verify exactness test."}
+spec-oracle.doc = {binary = "CLI", text = "With `--spec N` on a pack without a drafter: draft from an expected continuation. The verify exactness test."}
 version.flag = {command = true}
 list-flags.flag = {command = true}
 list-flags.doc = {binary = "engine", default = "", text = "Print the flags this build accepts and exit, touching no GPU; the server asks for them to check a config."}
@@ -547,7 +548,7 @@ idle-sleep.help = "put the model to sleep after this many seconds without reques
 idle-sleep.doc = {type = "seconds", default = "off", text = "Sleep after this long idle: VRAM freed, RAM kept, wake in seconds. Linux only. [running](../running.md#sleep---idle-sleep)"}
 temperature.flag = {value = "N", type = "sampling", scope = "entry"}
 temperature.help = "default temperature for requests that leave it out, over the model file's: 0 = greedy; higher is more random"
-temperature.doc = {also = ["top-p", "top-k", "min-p", "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed"], type = "number (`top-k`, `penalty-last-n`, `seed`: integer)", default = "the model file's `sampling`, else the engine's", text = "Default for a request that leaves the field out. See [sampling](sampling.md)."}
+temperature.doc = {type = "number (`top-k`, `penalty-last-n`, `seed`: integer)", default = "the model file's `sampling`, else the engine's", text = "Default for a request that leaves the field out. See [sampling](sampling.md)."}
 top-p.flag = {value = "N", type = "sampling", scope = "entry"}
 top-p.help = "default top_p for requests that leave it out, over the model file's: nucleus cutoff, 0 < value <= 1 (1 = off)"
 top-p.doc_in = "temperature"
@@ -574,7 +575,7 @@ seed.help = "default seed for requests that leave it out, over the model file's:
 seed.doc_in = "temperature"
 tfs.flag = {value = "N", type = "sampling"}
 tfs.help = "default tfs for requests that leave it out, over the model file's: tail-free cutoff 0..1 (0 or 1 = off)"
-tfs.doc = {also = ["typical", "top-a", "xtc-threshold", "xtc-probability", "dynatemp-min", "dynatemp-max", "dynatemp-exponent", "smoothing-factor", "smoothing-curve"], type = "number", default = "the model file's `sampling`, else off", text = "Default for a request that leaves the field out; needs `more-samplers` `on` when it switches the sampler on. Ranges: [sampling](sampling.md)."}
+tfs.doc = {type = "number", default = "the model file's `sampling`, else off", text = "Default for a request that leaves the field out; needs `more-samplers` `on` when it switches the sampler on. Ranges: [sampling](sampling.md)."}
 typical.flag = {value = "N", type = "sampling"}
 typical.help = "default typical for requests that leave it out, over the model file's: locally typical cutoff 0..1 (0 or 1 = off)"
 typical.doc_in = "tfs"
@@ -639,13 +640,13 @@ totals-reset.help = "reset the persistent counters: move the current file to .pr
 totals-reset.doc = {where = "command line", type = "switch", default = "off", text = "Start the totals fresh: the current file moves to `.prev.json`."}
 cost-in.flag = {value = "USD", type = "cost", default = 0}
 cost-in.help = "price per million input tokens in US dollars (default 0)"
-cost-in.doc = {also = ["cost-out"], type = "USD per million tokens, at least 0", default = "`0`", text = "Price of a million input and output tokens, for the dollar figure in the totals."}
+cost-in.doc = {type = "USD per million tokens, at least 0", default = "`0`", text = "Price of a million input and output tokens, for the dollar figure in the totals."}
 cost-out.flag = {value = "USD", type = "cost", default = 0}
 cost-out.help = "price per million output tokens in US dollars (default 0)"
 cost-out.doc_in = "cost-in"
 cost-cache-write.flag = {value = "USD", type = "cost"}
 cost-cache-write.help = "price per million new (cache-write) input tokens (default: same as --cost-in)"
-cost-cache-write.doc = {also = ["cost-cache-hit"], type = "USD per million tokens, at least 0", default = "`cost-in`", text = "Price of a million new (written) and reused (cache-hit) input tokens. A price given on the command line wins over the one saved in the totals file; `POST /api/pricing` changes them while the server runs."}
+cost-cache-write.doc = {type = "USD per million tokens, at least 0", default = "`cost-in`", text = "Price of a million new (written) and reused (cache-hit) input tokens. A price given on the command line wins over the one saved in the totals file; `POST /api/pricing` changes them while the server runs."}
 cost-cache-hit.flag = {value = "USD", type = "cost"}
 cost-cache-hit.help = "price per million reused (cache-hit) input tokens (default: same as --cost-in)"
 cost-cache-hit.doc_in = "cost-cache-write"
@@ -653,49 +654,52 @@ cost-cache-hit.doc_in = "cost-cache-write"
 [bench]
 "-t".flag = {value = "LIST", type = "custom", section = "run"}
 "-t".help = "decode fixtures, any of conv,struct,prose,grammar (grammar is opt-in: runs struct.ids\nunder a matching JSON-array schema and passes --grammar on unless overridden); they\nalways run in that order, because draft state carries across requests: one fixture\nalone does not match a full run"
-"-t".doc = {setting = "`-t conv,struct,prose[,grammar]`", default = "`conv,struct,prose`", text = "Decode fixtures, run in that order. `grammar` is opt-in: runs `conv.ids` under a multi-field JSON-object schema and passes `--grammar on` unless overridden."}
+"-t".doc = {default = "`conv,struct,prose`", text = "Decode fixtures, run in that order. `grammar` is opt-in: runs `conv.ids` under a multi-field JSON-object schema and passes `--grammar on` unless overridden."}
 "-p".flag = {value = "LIST", type = "custom", section = "run"}
 "-p".help = "prefill depths in tokens (16384,32768,65536,131072; 32k style also accepted)"
-"-p".doc = {setting = "`-p DEPTHS`", default = "`-p 16384` with no `-t` or `-p`", text = "Prefill depths, e.g. `32k`."}
+"-p".doc = {default = "`-p 16384` with no `-t` or `-p`", text = "Prefill depths, e.g. `32k`."}
 "-r".flag = {value = "N", type = "int", default = 1, section = "run"}
 "-r".help = "repetitions of the whole set (default {default}); with N > 1 the table shows mean +- stddev\nand the first repetition is the cold one"
-"-r".doc = {setting = "`-r N`", default = "1", text = "Repetitions; above 1 the table shows mean and deviation."}
+"-r".doc = {default = "1", text = "Repetitions; above 1 the table shows mean and deviation."}
 quality.flag = {value = "FILE", type = "string", section = "run"}
 quality.help = "the quality suite against a stored BF16 .safetensors reference: KLD / top-1 / PPL\nwith conversation-level bootstrap error bars. Alone it runs only the quality suite;\nwith -p / -t it runs after them"
-quality.doc = {setting = "`--quality FILE`", binary = "bench", default = "", text = "Run the quality suite against a stored BF16 `.safetensors` reference. [quality suite](../precision/quality-suite.md)"}
+quality.doc = {binary = "bench", default = "", text = "Run the quality suite against a stored BF16 `.safetensors` reference. [quality suite](../precision/quality-suite.md)"}
 smoke.flag = {section = "run"}
 smoke.help = "quality suite: fixed smoke slice (every 20th conversation shorter than 5000 tokens)"
 smoke.doc = {binary = "bench", default = "", text = "Quality suite: deterministic smoke slice (every 20th conversation shorter than 5,000 tokens)."}
 quality-top.flag = {value = "K", type = "int", default = 256, section = "run"}
 quality-top.help = "quality suite: top-K ids written per row by the engine (default {default}, 1..256)"
-quality-top.doc = {setting = "`--quality-top K`", binary = "bench", default = "256", text = "Quality suite: top-K ids written per row (`score_top=K`, 1..256)."}
+quality-top.doc = {binary = "bench", default = "256", text = "Quality suite: top-K ids written per row (`score_top=K`, 1..256)."}
 quality-role.flag = {value = "R", type = "choice", choices = ["assistant", "other", "all"], default = "assistant", error = "--quality-role takes assistant, other, or all", section = "run"}
 quality-role.help = "quality suite: rows to score: assistant (default), other, or all"
-quality-role.doc = {setting = "`--quality-role R`", binary = "bench", default = "`assistant`", text = "Quality suite: rows to score (`assistant`, `other`, or `all`)."}
+quality-role.doc = {binary = "bench", default = "`assistant`", text = "Quality suite: rows to score (`assistant`, `other`, or `all`)."}
 quality-max-context.flag = {value = "N", type = "int", default = 5120, section = "run"}
 quality-max-context.help = "quality suite: --max-context N for the engine (unless overridden after --)\nand skip conversations longer than N (default {default})"
-quality-max-context.doc = {setting = "`--quality-max-context N`", binary = "bench", default = "5120", text = "Quality suite: `--max-context N` for the engine (unless overridden after `--`) and skip longer conversations."}
+quality-max-context.doc = {binary = "bench", default = "5120", text = "Quality suite: `--max-context N` for the engine (unless overridden after `--`) and skip longer conversations."}
 quality-boot.flag = {value = "B", type = "int", default = 2000, section = "run"}
 quality-boot.help = "quality suite: conversation bootstrap resamples, fixed seed 0 (default {default})"
-quality-boot.doc = {setting = "`--quality-boot B`", binary = "bench", default = "2000", text = "Quality suite: conversation-level bootstrap resamples (fixed seed 0)."}
+quality-boot.doc = {binary = "bench", default = "2000", text = "Quality suite: conversation-level bootstrap resamples (fixed seed 0)."}
 kld.flag = {value = "[N]", form = "optional", type = "custom", default = 20, section = "run"}
 kld.help = "the wikitext KLD gate on N chunks (default {default}): PPL / KLD / top-1 against --kld-base,\nthrough the decode path, adaptation off, --spec 5. Alone it runs\nonly the gate; with -p / -t it runs after them"
-kld.doc = {setting = "`--kld [N]`", binary = "bench", default = "20 chunks", text = "Run the wikitext PPL/KLD/top-1 gate through decode. [wikitext KLD](../precision/quality.md#wikitext-kld)"}
+kld.doc = {binary = "bench", default = "20 chunks", text = "Run the wikitext PPL/KLD/top-1 gate through decode. [wikitext KLD](../precision/quality.md#wikitext-kld)"}
 kld-base.flag = {value = "FILE", type = "string", section = "run"}
 kld-base.help = "llama.cpp KL-divergence base for the wikitext KLD gate"
-kld-base.doc = {setting = "`--kld-base FILE`", binary = "bench", default = "", text = "The llama.cpp KL-divergence base for `--kld`."}
+kld-base.doc = {binary = "bench", default = "", text = "The llama.cpp KL-divergence base for `--kld`."}
 kld-t.flag = {value = "T", type = "int", default = 3, section = "run"}
 kld-t.help = "tokens per verify window in the wikitext KLD gate (default {default})"
-kld-t.doc = {setting = "`--kld-t N`", binary = "bench", default = "3", text = "Tokens per verify window in `--kld`."}
+kld-t.doc = {binary = "bench", default = "3", text = "Tokens per verify window in `--kld`."}
 seed.flag = {value = "N", type = "custom", default = 0, section = "run"}
 seed.help = "sampling seed (N >= 1) sent with every decode request, so the sampled fixtures\n(conv, prose) give the same text on every run; without it each request is seeded\nfrom the clock"
-seed.doc = {setting = "`--seed N`", default = "", text = "Seed every decode request."}
+seed.doc = {default = "", text = "Seed every decode request."}
 community.flag = {section = "community"}
 community.help = "the fixed preset \"community-1\" for the public benchmark table: the three decode\nfixtures, a 16384-token prefill and a 65536-token prefill, once each, with int8 KV cache\nwhere the model takes it, else the KV format the model's adapter names for community rows, else its own default (the row records the model and the\nKV format used), and the engine's own defaults otherwise (no warm-up, no repetition, drafting at its\ndefault). The decode fixtures and each prefill run in their own fresh engine process, so\nevery number is cold. Prints the table, writes the row to its own file, runs/MODEL/ID.json, and prints it; the ID is a hash of the\nsetup (submitter, model, quant, GPUs, CPU, RAM, system), so a run of the same setup overwrites its file and keeps its notes. prefill_16k_tps and\nprefill_64k_tps = engine tokens/s of those requests; the row also records the CPU, the RAM read speed and, per GPU, the\nPCIe link (maximum generation and width) and the pinned host-to-device copy speed, measured before the engine starts; decode_tps = tokens / decode time\nsummed over conv, struct and prose (token-weighted); the per-fixture decode speeds, acceptance and draft length and the engine\narguments are recorded too. Needs NVML for the GPU names, VRAM and enforced power limits. Only\n--model, --submitter, --community-dir, --fixtures, --logs and --print-command may be given with it:\nany other option or engine flag would make rows incomparable and is refused"
+community.doc = {default = "", text = "The community preset and its row, which names the model ([community runs](../community.md))."}
 submitter.flag = {value = "NAME", type = "string", section = "community"}
 submitter.help = "the name shown in the table, written into the row (required with --community)"
+submitter.doc_in = "community"
 community-dir.flag = {value = "DIR", type = "string", section = "community"}
 community-dir.help = "the community folder the run file is written under, DIR/runs/MODEL/ID.json (default: docs/community\nof the checkout this build came from); when it cannot be written the row is printed instead"
+community-dir.doc_in = "community"
 hardware.flag = {section = "community"}
 hardware.help = "measure and print this machine's CPU, RAM read speed and, per GPU, PCIe link and\nhost-to-device copy speed (the figures --community records), then exit; no model, no engine"
 hardware.doc = {default = "", text = "Measure CPU, RAM and each GPU's link, then exit."}
@@ -709,20 +713,20 @@ print-command.flag = {section = "engine"}
 print-command.doc_in = "logs"
 engine.flag = {value = "BIN", type = "string", section = "engine"}
 engine.help = "engine binary (default: basalt beside this program, else the build's)"
-engine.doc = {setting = "`--engine PATH`, `--fixtures DIR`", also = ["fixtures"], default = "`basalt` beside the bench, `data/bench`", text = "Binary and fixtures."}
+engine.doc = {default = "`basalt` beside the bench, `data/bench`", text = "Binary and fixtures."}
 set.flag = {value = "\"F V ...\"", type = "custom", section = "engine"}
 set.help = "FLAG VALUE pairs that replace or add engine arguments (repeatable)"
-set.doc = {setting = "`--set \"FLAG VALUE\"`", default = "", text = "Replace or add engine arguments (repeatable)."}
+set.doc = {default = "", text = "Replace or add engine arguments (repeatable)."}
 spec.flag = {value = "N", type = "string", forward = true, section = "engine"}
 spec.help = "speculation window for the engine (--spec N, e.g. 7; also --spec after --); without it\nthe engine default (speculation with the pack drafter, window 8); --spec 0 is a\nplain-decode baseline"
 "-o".flag = {value = "md|json", type = "choice", choices = ["md", "json"], default = "md", error = "-o takes md or json", section = "output"}
 "-o".help = "a markdown table (default), or the full detail as JSON on stdout: per-repetition\nvalues, tokens, drafted, accepted, ms/window, verify ms by window width, GPU names,\ndriver, clocks, model, expert tiers, engine arguments, lossy flags"
 power-label.flag = {value = "W", type = "string", section = "output"}
 power-label.help = "the power limit to print, instead of the one read from the GPU"
-power-label.doc = {setting = "`--power-label W`", default = "read from the GPU", text = "The power limit to print."}
+power-label.doc = {default = "read from the GPU", text = "The power limit to print."}
 logs.flag = {value = "DIR", type = "string", section = "output"}
 logs.help = "keep the engine log, the draft log and the quality rows there"
-logs.doc = {setting = "`--logs DIR`, `--no-windows`, `--print-command`", also = ["no-windows", "print-command"], default = "", text = "Logs, window stats, command printing."}
+logs.doc = {default = "", text = "Logs, window stats, command printing."}
 no-windows.flag = {section = "output"}
 no-windows.help = "do not ask the engine for the per-window log (no window statistics)"
 no-windows.doc_in = "logs"

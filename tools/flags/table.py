@@ -27,7 +27,7 @@ FLAG_KEYS = {
 FORMS = {"optional", "two"}
 SCOPES = {"server", "entry", "model-entry", "command-line"}
 ACTIONS = {"switch", "append", "const", "on-off", "optional"}
-DOC_KEYS = {"setting", "also", "where", "binary", "type", "default", "text"}
+DOC_KEYS = {"where", "binary", "type", "default", "text"}
 
 
 def built_in_models(root: Path = ROOT) -> list[str]:
@@ -97,9 +97,6 @@ def problems(table: dict, models: list[str]) -> list[str]:
             doc = entry.get("doc", {})
             for k in sorted(set(doc) - DOC_KEYS):
                 out.append(f"{where}: doc.{k} is not a cell of the docs tables")
-            for other in doc.get("also", []):
-                if entries.get(other, {}).get("doc_in") != key:
-                    out.append(f"{where}: doc.also names {other}, whose doc_in does not name {key}")
     # a name two programs take is handed on to the engine's flag or is another option: the entry says which
     engine = table.get("engine", {})
     for section, target in (("server", "engine"), ("bench", "engine"), ("launcher", "server")):
