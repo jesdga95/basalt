@@ -168,6 +168,16 @@ basalt::program::KvCeiling Engine::kv_ceiling_side(const KvSide& sd, int64_t cap
 
 // cells: the least over the sides; grow_bytes: side 0's (the whole figure without a split)
 basalt::program::KvCeiling Engine::kv_ceiling_fit() {
+    if (o.kv_ram_pool_mib > 0) {   // the cells the RAM pool holds over the slots
+        std::vector<int64_t> backed, max_cells;
+        for (int b = 0; b < std::max(o.batch, 1); ++b) {
+            backed.push_back(basalt::core::session_kv_host_cells(slot_state(b)));
+            max_cells.push_back(slot_state(b).max_cells);
+        }
+        return basalt::program::kv_ceiling(backed, max_cells, (int64_t) kv_ram_room(), [&](size_t b, int64_t cells) {
+            return (int64_t) basalt::core::session_kv_host_grow_bytes(slot_state((int) b), cells);
+        }, -1);
+    }
     if (kv_floor <= 0) return {-1, 0};
     int64_t c = -1;
     basalt::program::KvCeiling side0;

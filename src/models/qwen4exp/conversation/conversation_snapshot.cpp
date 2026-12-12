@@ -131,6 +131,7 @@ bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error
 bool backed(const QsaState& st, const Layout& l, std::string& error) {
     int64_t have = st.kv_arena ? st.kv_arena->cells() : l.cells;
     if (st.kv_group) have = std::min(have, st.kv_group->cells());
+    if (st.kv_host) have = std::min(have, st.kv_host->cells());
     if (have >= l.cells) return true;
     error = "conversation snapshot: " + std::to_string((long long) l.cells) + " cells to copy, " +
             std::to_string((long long) have) + " backed";

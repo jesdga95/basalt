@@ -61,6 +61,34 @@ int file_cache_keeps_cases() {
     }
     return fail;
 }
+// RAM a pool has claimed is left out of what other sizings read, and never takes a reading below zero
+int ram_claim_cases() {
+    using namespace basalt::platform;
+    int fail = 0;
+    auto check = [&](const char* what, bool ok) {
+        std::printf("ram claim %s%s\n", what, ok ? "" : "   <-- WRONG");
+        fail |= !ok;
+    };
+    const std::string path = (std::filesystem::temp_directory_path() / "basalt_ram_claim_meminfo").string();
+    {
+        std::ofstream f(path);
+        f << "MemTotal: 33554432 kB\nMemFree: 16777216 kB\nMemAvailable: 16777216 kB\n";
+    }
+    const std::string none = path + ".none";   // no cgroup limit beside the figures above
+    auto read = [&](HostMemory& m) { return host_available_memory(m, path, none, none); };
+    HostMemory plain, claimed, over;
+    check("reads the figures", read(plain) && plain.available > gib(5));
+    set_ram_claim(gib(4));
+    check("4 GiB leave what is available and pinnable",
+          read(claimed) && claimed.available == plain.available - gib(4) &&
+              claimed.pinnable == plain.pinnable - std::min(plain.pinnable, gib(4)));
+    set_ram_claim(gib(1000));
+    check("a claim past the RAM leaves nothing", read(over) && over.available == 0 && over.pinnable == 0);
+    set_ram_claim(0);
+    check("none changes nothing", read(over) && over.available == plain.available);
+    std::filesystem::remove(path);
+    return fail;
+}
 // The reserve and the serve guard's decision, on injected MemAvailable readings
 int ram_reserve_cases() {
     using namespace basalt::platform;
@@ -1001,7 +1029,7 @@ int working_set_ledger_cases() {
 }  // namespace
 
 int main() {
-    int fail_keeps = file_cache_keeps_cases() | ram_reserve_cases() | read_ahead_cases() | drop_view_cases() |
+    int fail_keeps = file_cache_keeps_cases() | ram_claim_cases() | ram_reserve_cases() | read_ahead_cases() | drop_view_cases() |
                     working_set_ledger_cases() | guard_reclaim_cases() | reclaim_due_cases() | exhausted_message_cases() | ram_level_cases() |
                     admit_wait_cases() | guard_pause_cases() | stall_parse_cases() | stop_message_cases() |
 #if !defined(_WIN32)

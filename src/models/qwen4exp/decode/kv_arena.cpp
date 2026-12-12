@@ -21,7 +21,11 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
         err = "KvArena: empty layout";
         return false;
     }
-    flat_ = !vmm::supported() || (gran_ = vmm::granularity()) == 0;
+    if (host_ && (gran_ = vmm::host_granularity()) == 0) {
+        err = "this driver has no virtual memory management for pinned RAM";
+        return false;
+    }
+    flat_ = !host_ && (!vmm::supported() || (gran_ = vmm::granularity()) == 0);
     if (flat_) gran_ = 2ull << 20;   // the same rounding as a typical VMM granularity
     pages_ = pages;
     page_cells_ = page_cells;
@@ -112,10 +116,14 @@ bool KvArena::map(int64_t cells, std::string& err) {
             const int64_t step = extent_cells_ > 0 ? std::max(extent_cells_, page_cells_) : 0;
             for (int64_t c = step; c > 0 && c < max_cells(); c += step)
                 if (need(a, c) > at) { end = std::min(end, need(a, c)); break; }
-            const unsigned long long h = flat_ ? 1ull : vmm::map(a.base + at, end - at);
+            const unsigned long long h = flat_ ? 1ull : host_ ? vmm::map_host(a.base + at, end - at) : vmm::map(a.base + at, end - at);
             if (h == 0) {
                 (void) cudaGetLastError();
                 recount();
+                if (host_) {
+                    err = std::string(kKvNoRam) + " (" + std::to_string((end - at) >> 20) + " MiB wanted)";
+                    return false;
+                }
                 size_t fb = 0, tb = 0;
                 (void) basalt::core::gpu_mem_info(&fb, &tb);
                 err = std::string(kKvNoVram) + " (" + std::to_string(fb >> 20) + " MiB free, " +
@@ -123,6 +131,7 @@ bool KvArena::map(int64_t cells, std::string& err) {
                 return false;
             }
             a.extents.push_back({at, end - at, h});
+            if (host_) continue;   // no reader names a cell its sequence has not written
             const uint64_t have = at < a.contents.size() ? std::min<uint64_t>(end - at, a.contents.size() - at) : 0;
             if (cudaMemset(a.base + at, 0, (size_t) (end - at)) != cudaSuccess ||
                 (have > 0 && basalt::core::device_copy(a.base + at, a.contents.data() + at, (size_t) have, cudaMemcpyHostToDevice) != cudaSuccess)) {

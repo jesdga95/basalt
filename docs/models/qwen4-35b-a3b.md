@@ -105,7 +105,8 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
   `--kv-resident N` keeps N cells in VRAM and the rest in pinned RAM ([KV cache formats](#kv-cache-formats)).
 - **Slots:** one request runs at a time unless `--max-running N` asks for up to 64, each slot's cells and recurrent state
   from the KV pool ([running](../running.md#concurrent-requests)). Requests beyond the slots queue
-  and are admitted as the pool has room.
+  and are admitted as the pool has room. The pool is VRAM, or pinned RAM with `--kv-resident` and `--kv-ram-pool-mib`
+  ([which to use](../configuration/kv-memory.md)).
 - **Several cards:** the engine is Flash-Next's, so `gpu-mode peer` (experts and prompt layers over up to 4 cards) and `split`
   (up to 8) take the same flags as there. A peer also takes the experts the elastic KV pushes off the
   main card: its room past the experts the main card lacks holds copies of the main card's coldest experts, so a long context's KV does not

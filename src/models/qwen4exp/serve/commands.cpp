@@ -1,5 +1,7 @@
 // src/models/qwen4exp/serve/commands.cpp - the protocol commands that reach Flash-Next's tiers.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/models/qwen4exp/decode/layer.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/program/qwen_forms.hpp"
 #include "models/qwen4exp/adapter.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -163,6 +165,8 @@ bool Engine::vram_reserve(int64_t mib, int64_t& slots_now, std::string& e) {
 }
 
 Engine::~Engine() {
+    basalt::platform::set_ram_claim(0);   // the pool's budget ends with its sessions
+    basalt::core::qsa_set_kv_host_pool(false);
     if (loan_return_.worker.joinable()) loan_return_.worker.join();
     ba_join();
     {

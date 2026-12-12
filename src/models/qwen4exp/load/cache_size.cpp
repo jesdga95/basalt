@@ -213,7 +213,8 @@ int cache_size(Context& context) {
         }
         const int64_t base_b = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b + first_b;
         // page-locked host memory takes device memory per GiB mapped: a 1 GiB probe gives the rate, applied to what a
-        // server locks after this (pin_plan.hpp): the RAM copy of the experts and the checkpoint pool
+        // server locks after this (pin_plan.hpp): the RAM copy of the experts, the checkpoint pool and what the KV's RAM pool
+        // has not committed yet (--kv-ram-pool-mib)
         if (o.serve) {
             PinFacts pf;
             pf.experts_in_ram = o.resident_cpu_experts;
@@ -247,7 +248,7 @@ int cache_size(Context& context) {
                                                            basalt::core::kRunningHeadBytes,
                                                        limit, o.prompt_cache, o.batch);
             }
-            const uint64_t pinned = pinned_after_cache(pf).total();
+            const uint64_t pinned = pinned_after_cache(pf).total() + basalt::platform::ram_claim();
             if (pinned > 0) {
                 uint64_t probed_map = 0;
                 void* probe = nullptr;

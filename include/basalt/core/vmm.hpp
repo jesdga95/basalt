@@ -23,6 +23,9 @@ bool host_mappable(int dev);
 /// free_host; no portable registration is involved.
 uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped);
 void free_host(uint8_t* ptr, uint64_t mapped);
+/// As `map`, backed by CUDA-pinned system memory with alloc_host's access; `va` and `bytes` are multiples of
+/// host_granularity. `unmap` gives it back.
+unsigned long long map_host(uint8_t* va, uint64_t bytes);
 /// Reserves `bytes` of address space (a multiple of the granularity); null on failure.
 uint8_t* reserve(uint64_t bytes);
 bool release_range(uint8_t* va, uint64_t bytes);

@@ -286,6 +286,44 @@ uint64_t session_kv_unmap_bytes(const SessionState& s, int64_t cells) {
     return b;
 }
 
+int64_t session_kv_host_cells(const SessionState& s) {
+    int64_t c = -1;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
+        const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_host;
+        if (a == nullptr) return -1;
+        c = c < 0 ? a->cells() : std::min(c, a->cells());
+    }
+    return c;
+}
+
+uint64_t session_kv_host_grow_bytes(const SessionState& s, int64_t cells) {
+    uint64_t b = 0;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_host) b += a->grow_bytes(cells);
+    return b;
+}
+
+uint64_t session_kv_host_mapped_bytes(const SessionState& s) {
+    uint64_t b = 0;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_host) b += a->mapped_bytes();
+    return b;
+}
+
+bool session_kv_host_map(SessionState& s, int64_t cells, std::string& err) {
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_host)
+            if (!a->map(cells, err)) return false;
+    return true;
+}
+
+bool session_kv_host_unmap(SessionState& s, int64_t cells, std::string& err) {
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_host)
+            if (!a->unmap(cells, err)) return false;
+    return true;
+}
+
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {
     cudaStream_t cs = (cudaStream_t) stream;
     // the residual: `hc` copies of the one vector a caller hands in.  A real sequence's first token is the

@@ -561,6 +561,12 @@ private:
     int64_t lend_floor_slots(const PfPart& p, int64_t chunk, const basalt::core::ExpertCache& cache);
     int64_t split_floor_slots();
     basalt::program::KvCeiling kv_ceiling_fit();
+    /// The RAM pool (--kv-ram-pool-mib): the pinned RAM the slots' cells hold, what they may still take (the budget, and the
+    /// free RAM above the reserve), and the claim that keeps the rest of the engine off it.
+    uint64_t kv_ram_mapped();
+    uint64_t kv_ram_room();
+    void kv_ram_claim_note();
+    basalt::model::Result slot_ram_back(int b, int64_t positions);
     int64_t kv_ceiling();
     void kv_ceiling_note();
     bool move_routed_below(int64_t first, const char* why, std::string& e,
