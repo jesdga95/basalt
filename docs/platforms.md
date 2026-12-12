@@ -30,7 +30,9 @@ They hold no CUDA libraries and no Python environment. Needs:
   update the driver before anything else.
 - The CUDA 13 runtime libraries (cudart, cuBLAS) on the library path (`PATH` on Windows, where a Windows-on-Arm toolkit keeps
   them in its `bin\arm64` and a CUDA 13.5 x64 toolkit in its `bin\x64`). Without them `basalt.exe` exits at once with no
-  message and exit code -1073741515 (0xC0000135, a DLL not found).
+  message and exit code -1073741515 (0xC0000135, a DLL not found). On a Windows-on-Arm machine the x64 archive exits this way
+  too when no x64 runtime is on `PATH` (an x64 process cannot load the Arm64 ones), and refuses the sm_121 GPU when one is:
+  use `windows-arm64` there.
 - glibc 2.38 and a libstdc++ that provides `GLIBCXX_3.4.32` (GCC 13's), on the Linux archives. Both are built on
   Ubuntu 24.04, so they will not start on Ubuntu 22.04 (glibc 2.35) and fail with
   `version 'GLIBC_2.38' not found` and `version 'GLIBCXX_3.4.32' not found`. Build from source on such a host, or use a
