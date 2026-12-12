@@ -1102,11 +1102,11 @@ bool PeerExperts::sleep(std::string& err) {
 }
 
 bool PeerExperts::wake(std::string& err, std::function<bool(const void*, uint64_t)> ready) {
-    if (asleep_.empty()) return true;
     {
         On on(device_);
         if (!cache_.grow(std::numeric_limits<int64_t>::max(), err)) return false;   // every segment, the last one too
     }
+    if (asleep_.empty()) return true;   // a sleep that lent nothing left the cache shrunk; the grow above put its size back
     if (!ready) return give_back(asleep_, err);
     // every source and destination looked up here: the thread only copies
     struct Copy { const uint8_t* src; uint8_t* dst; uint64_t bytes; };
