@@ -94,6 +94,9 @@ bool QfnEngine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
     std::vector<std::string> perrs(all_peers.size());
     for (size_t i = 0; i < all_peers.size(); ++i)
         peer_ok[i] = (uint8_t) (down ? all_peers[i]->sleep(perrs[i]) : all_peers[i]->wake(perrs[i], ready));
+    bool any_slept = false;
+    if (down)
+        for (size_t i = 0; i < all_peers.size(); ++i) any_slept = any_slept || peer_ok[i] != 0;
     vram_command(down ? "VRAM " + std::to_string(1ll << 30) : std::string("VRAM"), verr, true, &reply);
     if (repin) {
         if (!src.repin_finish(uerr) && verr.empty()) verr = "WAKE: " + uerr;
@@ -121,7 +124,25 @@ bool QfnEngine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
             }
         }
     }
-    if (!all_peers.empty() && !any_peer_fail) {
+    if (down && !verr.empty() && any_slept) {
+        // the sleep was refused after the peer tiers slept: the server does not suspend the process, so no WAKE
+        // command follows, and the tiers would stay asleep with their VRAM given back for the rest of the run
+        bool undo_ok = true;
+        for (size_t i = 0; i < all_peers.size(); ++i) {
+            if (!peer_ok[i]) continue;
+            std::string uerr;
+            if (all_peers[i]->wake(uerr, nullptr)) (void) all_peers[i]->wake_wait(uerr);
+            if (!uerr.empty()) {
+                undo_ok = false;
+                basalt::log::error("basalt serve", "SLEEP: the peer tier on CUDA%d could not come back after the"
+                                                   " refusal (%s)", all_peers[i]->device(), uerr.c_str());
+            }
+        }
+        if (undo_ok)
+            basalt::log::warn("basalt serve", "SLEEP: %s; the peer tier is back", verr.c_str());
+    } else if (down && !verr.empty())
+        basalt::log::warn("basalt serve", "SLEEP: %s", verr.c_str());
+    if (!all_peers.empty() && !any_peer_fail && !(down && !verr.empty())) {
         basalt::log::info("basalt serve", "%s: the peer tier%s %s; %.0f ms with the main cache",
                           (down ? "SLEEP" : "WAKE"), all_peers.size() > 1 ? "s" : "",
                           down ? "gave VRAM back" : "is back",
