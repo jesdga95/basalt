@@ -298,6 +298,24 @@ class PoolRouting(Base):
         for turn in (first, second, third, fourth):
             self.router.leave(turn)
 
+    def test_uneven_replicas_fill_by_share(self):
+        # "max-running": "4,2": the replicas fill by how full they are, not by request count, so the smaller one
+        # takes a third of the work and not half
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        primary.engine.batch, replica.engine.batch = 4, 2
+        turns = []
+        for _ in range(6):
+            turn = self.router.join(primary, generation=True)
+            self.assertTrue(self.router.wait(turn, 5))
+            turns.append(turn)
+        landed = [t.replica for t in turns]
+        self.assertEqual(landed.count(primary), 4)
+        self.assertEqual(landed.count(replica), 2)
+        self.assertIs(landed[0], primary)        # both idle: the tie goes to the one with more slots
+        for turn in turns:
+            self.router.leave(turn)
+
     def test_partial_load_is_released_and_retried(self):
         self.engines["A replica"].fail = "replica failed"
         status, body = self.chat("A")

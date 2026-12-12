@@ -55,11 +55,12 @@ peer`. More cards than a mode takes is refused with the most it takes. One mode 
 
 With `basalt serve --gpu 0,1 --gpu-mode pool`, the server runs one single-GPU engine per selected card. In a config file
 set `"gpu": "0,1", "gpu-mode": "pool"` in the model entry. `gpu: all` uses every visible card. Each card needs room for
-its own model and KV cache. The slot limit `max-running` applies per replica. Pool mode has no
-`gpu-share` setting.
+its own model and KV cache. The slot limit `max-running` applies per replica; a list gives each card its own, in the
+order of `gpu` (`"max-running": "16,8"` runs 16 slots on the first card and 8 on the second), for cards of different
+sizes. Pool mode has no `gpu-share` setting.
 
-Clients use the same model alias for every request. The server sends each request to the replica with the fewest
-outstanding requests when it has no affinity. A session ID keeps the conversation on the last replica that served it.
+Clients use the same model alias for every request. The server sends each request to the least full replica (its
+outstanding requests over its slots; with equal slots, the one with the fewest) when it has no affinity. A session ID keeps the conversation on the last replica that served it.
 Without a session ID, the server prefers the replica with the longest recently seen prompt prefix. Both preferences
 yield when the preferred replica has at least two more outstanding requests than the least busy replica. Each response
 is generated on one GPU, so higher throughput comes from concurrent requests. `/metrics` reports the aggregate generation rate and each replica's
