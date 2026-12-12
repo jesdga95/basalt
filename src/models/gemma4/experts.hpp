@@ -29,8 +29,10 @@ class Gemma4Model;
 class TierExperts {
 public:
     ~TierExperts();
-    /// `rows`: mapped host rows [kMoePairs][n_embd] the host's pairs land in.
-    static std::unique_ptr<TierExperts> make(const Gemma4Model& m, core::ExpertTier& tier, float* rows, std::string& err);
+    /// `rows`: mapped host rows [kMoePairs][n_embd] the host's pairs land in. `card`'s tier covers the model's layers
+    /// [tier_lo(card), tier_lo(card) + tier_n(card)) (a split card's slice; one card: every layer).
+    static std::unique_ptr<TierExperts> make(const Gemma4Model& m, core::ExpertTier& tier, int card, float* rows,
+                                             std::string& err);
 
     /// Some expert is (or may be) off the card: windows hand those pairs off and prompts stage them.
     bool off_card() const;
@@ -50,6 +52,8 @@ public:
     void issue_copies();
     /// At the window's end (before its sync): the choices' log to the host, for the next begin_window.
     void end_window(int rows, cudaStream_t stream);
+    /// A window whose layers did not run: its choices are not taken up (the next begin_window promotes nothing).
+    void abort_window();
     /// Before a prompt: every queued copy lands and the tables follow (the prompt reads the places as they are).
     bool prompt_begin(cudaStream_t stream, std::string& err);
     /// Whether the doorbell's thread hit an error: the bell is aborted for good.

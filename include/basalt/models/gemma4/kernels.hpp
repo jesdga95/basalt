@@ -20,6 +20,8 @@ constexpr int kRows = 16;          ///< rows of a decode window (one conversatio
 constexpr int kBatchRows = 64;     ///< the widest batch window (a pack with experts keeps kRows without the KV pool or with experts off the card)
 /// Rows of the batch windows of `sessions` sessions (model::batch_window_rows): up to kBatchRows when `wide`, else kRows.
 constexpr int window_rows(int sessions, bool wide) { return model::batch_window_rows(sessions, kRows, wide ? kBatchRows : kRows); }
+/// Packed BF16 activations for all rows, including the rows past a solo window in a batch.
+constexpr size_t packed_act_bytes(int rows, int64_t width) { return (size_t) rows * (size_t) width * sizeof(uint16_t); }
 constexpr int kMaxHeads = 32;      ///< query heads a layer may have
 constexpr int kMaxGroup = 16;      ///< query heads per key/value head
 

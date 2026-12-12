@@ -66,11 +66,13 @@ public:
         p.sentencepiece = true;
         return p;
     }
-    // one card holds every weight; a second card has nothing to take yet
-    program::GpuModes gpu_modes() const override { return {0, 0, 0}; }
+    program::GpuModes gpu_modes() const override { return {0, 2, 0}; }
     // the slots back their caches from the KV pool and pack into batch windows of kBatchRows rows
     int max_slots() const override { return kMaxSlots; }
     bool pooled_slots(const program::CommonOptions& o) const override { return o.kv_pool; }
+    // a split reads its prompts between the decode windows: its prefill and its batch forward share both cards' scratch
+    // and streams, so a chunk cannot read beside a window
+    bool reads_beside(const program::CommonOptions& o) const override { return o.gpu_mode != "split"; }
     // one architecture for every size: the pack's experts and layer count name it
     // --kv: attention caches as fp16 (default) or fp8; --spec, --suffix-draft, --draft-log: the drafter's windows
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
@@ -89,6 +91,13 @@ public:
         return true;
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
+        if (o.gpu_mode == "split") {
+            if (!o.kv_pool) {
+                // each card's caches always come from that card's KV pool: a split has no fixed per-slot caches
+                basalt::log::error("basalt gemma4", "--kv-pool off: a layer split backs each card's caches from that card's KV pool");
+                return 2;
+            }
+        }
         if (!o.kv.empty() && o.kv != "fp16" && o.kv != "fp8") {
             basalt::log::error("basalt gemma4", "--kv %s: the attention caches are fp16 (the default) or fp8", o.kv.c_str());
             return 2;
@@ -101,7 +110,7 @@ public:
         const bool moe = kv != nullptr && kv->get("gemma4.expert_count") != nullptr;
         // without the pool a pack with experts keeps at most kRows slots, each with caches of the whole context
         if (moe && !o.kv_pool) o.batch = std::min(o.batch, kRows);
-        if (!o.spec_given) o.spec = n ? std::min(kRows, (int) n->num() + 1) : 0;
+        if (!o.spec_given) o.spec = o.gpu_mode == "split" ? 0 : n ? std::min(kRows, (int) n->num() + 1) : 0;
         if (o.spec >= 2 && !n) {
             basalt::log::warn("basalt gemma4", "--spec %d off: the pack has no drafter", o.spec);
             o.spec = 0;

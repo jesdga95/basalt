@@ -28,6 +28,7 @@ constexpr std::chrono::milliseconds kSpin{20}, kNap{1};
 
 struct TierExperts::Impl {
     core::ExpertTier* tier = nullptr;
+    int lo = 0;                 // the model layer this tier's layer 0 is (a split card's slice)
     int n_layers = 0, n_expert = 0, k = 0, width = 0;
     bool off = false;
     // placement, written between windows: the device tables and their pinned staging; the host's view of each expert
@@ -40,6 +41,7 @@ struct TierExperts::Impl {
     int32_t* d_log = nullptr;
     int32_t* h_log = nullptr;
     int log_rows = 0;
+    cudaEvent_t log_ev = nullptr;        // the last window's choice-log read-back to the host
     std::vector<cudaEvent_t> done_ev;    // [layer] behind the layer's merge
     // mapped: the bell, the experts' inputs [kRows][width], the choices [kMoePairs], the host's rows [kMoePairs][width]
     MoeBell* bell = nullptr;
@@ -74,6 +76,7 @@ struct TierExperts::Impl {
         }
         for (cudaEvent_t e : done_ev)
             if (e) cudaEventDestroy(e);
+        if (log_ev) cudaEventDestroy(log_ev);
         if (seq) cudaFree(seq);
         if (d_tab) cudaFree(d_tab);
         if (d_log) cudaFree(d_log);
@@ -196,6 +199,12 @@ struct TierExperts::Impl {
     // landed and the tables took them.
     bool learn(cudaStream_t stream, std::string& err) {
         tier->settle();
+        // the window before queued its choice log to the host on whichever card's stream ran it: wait for that read-back
+        // here, where every caller (begin_window, prompt_begin) reaches it before the log is read
+        if (log_rows > 0 && log_ev && cudaEventSynchronize(log_ev) != cudaSuccess) {
+            err = std::string("gemma4: the experts' choice log read-back: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
         if (!place(stream, err)) return false;
         if (log_rows <= 0) return true;
         const int n = log_rows * k;
@@ -224,16 +233,19 @@ struct TierExperts::Impl {
 TierExperts::TierExperts() : impl_(std::make_unique<Impl>()) {}
 TierExperts::~TierExperts() = default;
 
-std::unique_ptr<TierExperts> TierExperts::make(const Gemma4Model& m, core::ExpertTier& tier, float* rows, std::string& err) {
+std::unique_ptr<TierExperts> TierExperts::make(const Gemma4Model& m, core::ExpertTier& tier, int card, float* rows,
+                                             std::string& err) {
     const Geometry& g = m.geo();
-    if (g.n_used * kRows > kMoePairs || g.n_layers > 0xff + 1) {
+    const int lo = m.tier_lo(card), n = m.tier_n(card);
+    if (g.n_used * kRows > kMoePairs || n <= 0 || n > 0xff + 1 || lo < 0 || lo + n > g.n_layers) {
         err = "gemma4: the experts off the card do not fit this geometry";
         return nullptr;
     }
     std::unique_ptr<TierExperts> out(new TierExperts());
     Impl& p = *out->impl_;
     p.tier = &tier;
-    p.n_layers = g.n_layers;
+    p.lo = lo;
+    p.n_layers = n;
     p.n_expert = g.n_expert;
     p.k = g.n_used;
     p.width = g.n_embd;
@@ -266,6 +278,10 @@ std::unique_ptr<TierExperts> TierExperts::make(const Gemma4Model& m, core::Exper
             err = "gemma4: cannot create the experts' events";
             return nullptr;
         }
+    if (cudaEventCreateWithFlags(&p.log_ev, cudaEventDisableTiming) != cudaSuccess) {
+        err = "gemma4: cannot create the experts' events";
+        return nullptr;
+    }
     std::memset(p.h_tab, 0, tab_n * sizeof(unsigned long long));
     *p.bell = MoeBell{};
     tier.settle();
@@ -274,7 +290,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Gemma4Model& m, core::Exper
         return nullptr;
     }
     // every expert a home on the card (no RAM home and no prompt staging, so nothing ever moves): no hand-off, no lookups
-    p.off = m.stage_experts() > 0 || std::find(p.on_card.begin(), p.on_card.end(), (uint8_t) 0) != p.on_card.end();
+    p.off = m.stage_experts(card) > 0 || std::find(p.on_card.begin(), p.on_card.end(), (uint8_t) 0) != p.on_card.end();
     if (p.off) {
         p.server = std::thread([&p] { p.serve(); });
         basalt::log::info("basalt gemma4", "experts: the card's from its tables, the others through the doorbell (%d pool workers)",
@@ -284,7 +300,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Gemma4Model& m, core::Exper
 }
 
 bool TierExperts::off_card() const { return impl_->off; }
-const unsigned long long* TierExperts::tab(int l) const { return impl_->d_tab + (size_t) l * impl_->n_expert; }
+const unsigned long long* TierExperts::tab(int l) const { return impl_->d_tab + (size_t) (l - impl_->lo) * impl_->n_expert; }
 
 bool TierExperts::begin_window(cudaStream_t stream, std::string& err) {
     Impl& p = *impl_;
@@ -296,8 +312,9 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err) {
 
 void TierExperts::ring(int l, int rows, const float* xr, const float* w, const int32_t* ids, cudaStream_t stream) {
     Impl& p = *impl_;
-    moe_ring(ids, rows, p.k, tab(l), xr, w, p.width, l, p.x_dev, p.ids_dev, p.bell_dev, p.seq, stream);
-    if (const cudaError_t ce = cudaMemcpyAsync(p.d_log + (size_t) l * kMoePairs, ids, (size_t) rows * p.k * sizeof(int32_t),
+    const int i = l - p.lo;
+    moe_ring(ids, rows, p.k, tab(l), xr, w, p.width, i, p.x_dev, p.ids_dev, p.bell_dev, p.seq, stream);
+    if (const cudaError_t ce = cudaMemcpyAsync(p.d_log + (size_t) i * kMoePairs, ids, (size_t) rows * p.k * sizeof(int32_t),
                                                cudaMemcpyDeviceToDevice, stream);
         ce != cudaSuccess)
         p.fail(std::string("choice log copy: ") + cudaGetErrorString(ce));
@@ -305,10 +322,11 @@ void TierExperts::ring(int l, int rows, const float* xr, const float* w, const i
 
 void TierExperts::merge(int l, int rows, const int32_t* ids, float* out, cudaStream_t stream) {
     Impl& p = *impl_;
+    const int i = l - p.lo;
     moe_merge(ids, rows, p.k, tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream);
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing(stream, &cs);   // a captured window records the event as its own node
-    if (const cudaError_t ce = cudaEventRecordWithFlags(p.done_ev[(size_t) l], stream,
+    if (const cudaError_t ce = cudaEventRecordWithFlags(p.done_ev[(size_t) i], stream,
                                                         cs == cudaStreamCaptureStatusActive ? cudaEventRecordExternal : cudaEventRecordDefault);
         ce != cudaSuccess)
         p.fail(std::string("merge event: ") + cudaGetErrorString(ce));
@@ -328,6 +346,13 @@ void TierExperts::end_window(int rows, cudaStream_t stream) {
                                                cudaMemcpyDeviceToHost, stream);
         ce != cudaSuccess)
         p.fail(std::string("choice log read-back: ") + cudaGetErrorString(ce));
+    else if (const cudaError_t ce = cudaEventRecord(p.log_ev, stream); ce != cudaSuccess)
+        p.fail(std::string("choice log event: ") + cudaGetErrorString(ce));
+}
+
+void TierExperts::abort_window() {
+    Impl& p = *impl_;
+    if (p.off) p.log_rows = 0;   // nothing to learn: the window's choices may be partial
 }
 
 bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {

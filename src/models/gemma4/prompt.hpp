@@ -26,7 +26,7 @@ struct Geometry;
 class PromptPath {
 public:
     ~PromptPath();
-    bool init(const Gemma4Model& m, std::string& err);
+    bool init(const Gemma4Model& m, int card, std::string& err);
     /// [vision] The buffers go back to the driver while a request's pictures are read (no chunk runs then: ENC comes between
     /// calls, each of which syncs its stream), and come back before the next chunk; `unpark` fails when the card no longer
     /// has their room.
@@ -40,28 +40,36 @@ public:
     /// The device bytes init takes for a model of geometry `g`, MLP width `n_ff_pad` (NVFP4 or FP8), `context` positions and
     /// caches of `kv`; `mxfp8`: some layer's experts are MXFP8 (their buffers are carved too).
     static uint64_t bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8);
-    /// One chunk: `rows` (at most kChunk) tokens at positions pos0.. through every layer, their keys and values written to
+    /// One chunk: `rows` (at most kChunk) tokens at positions pos0.. through layers before `last_layer` (all by default), their keys and values written to
     /// `caches` ([layer]); no head. Queued on `st`; `tokens` are host memory, staged before the call returns. `paced`: decode
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
     /// (model/beside.hpp), at most two slices in flight.
-    void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false);
+    void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false,
+               int last_layer = -1);
+    const float* output_rows() const { return x_; }
+    void chunk_suffix(const int32_t* tokens, int rows, int64_t pos0, const float* input, int first_layer,
+                      const std::vector<SegKv>& caches, cudaStream_t st, bool span = false);
     /// The stream a chunk read beside decode windows runs on (the greatest priority: the windows take what it leaves).
     cudaStream_t beside_stream() const { return beside_; }
     /// One picture: its `rows` (at most kChunk) embedding rows (host [rows][n_embd]) at positions pos0.., as chunk() reads
     /// tokens but the rows as they are and the window layers' attention both ways among them.
-    void picture(const float* emb, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st);
+    void picture(const float* emb, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st,
+                 int last_layer = -1);
 
 private:
     // positions pos0.. (and the tokens, when given) to the card
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
     // the layers over the chunk's rows in x_, the positions staged
-    void layers(int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false);
+    void layers(int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false,
+                int first_layer = 0, int last_layer = -1);
     struct Carve;
     void layout(Carve& c, const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8);
     // layer l's RAM experts into staging buffer l % 2, once the layer that read it last is done
     void issue(int l);
 
     const Gemma4Model* m_ = nullptr;
+    int device_ = 0;
+    int card_ = 0;                     // the card whose layers this path reads (a split has one per card)
     void* base_ = nullptr;
     int32_t* io_h_ = nullptr;          // pinned: tokens [kChunk], positions [kChunk]
     cudaEvent_t staged_ = nullptr;     // the last chunk's staging read

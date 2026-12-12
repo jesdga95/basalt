@@ -1031,6 +1031,58 @@ void pinned_fallback(const TestFile& f) {
         }
     }
 
+    int devices = 0;
+    (void) cudaGetDeviceCount(&devices);
+    if (devices > 1) {   // a split reads the embedding once and gives the drafter's card an exact BF16 copy
+        const int second = cur_dev == 0 ? 1 : 0;
+        constexpr uint64_t kBytes = 2u << 20, kOff = 16384 + 3;
+        LoadPlan plan;
+        LoadItem main;
+        main.file = plan.file(f.path);
+        main.off = kOff;
+        main.bytes = kBytes;
+        MappedTable first;
+        std::string split_err;
+        auto alloc = [](uint64_t b) -> void* {
+            void* p = nullptr;
+            return cudaMalloc(&p, b) == cudaSuccess ? p : nullptr;
+        };
+        const bool ready = alloc_mapped_or_vram(kBytes, main, "basalt split test", "the token embedding",
+                                                 alloc, first, split_err, always_fail_pin);
+        check(ready && first.in_vram(), "split fallback: the first card takes BF16 bytes when pinning fails");
+        void* other = nullptr;
+        if (ready) {
+            (void) cudaSetDevice(second);
+            (void) cudaMalloc(&other, kBytes);
+            (void) cudaSetDevice(cur_dev);
+            check(other != nullptr, "split fallback: the drafter's card holds its own embedding");
+        }
+        if (first.dev && other) {
+            plan.add(main);
+            LoadItem copy = main;
+            copy.from = (const uint8_t*) first.dev;
+            copy.from_device = cur_dev;
+            copy.dev = other;
+            copy.device = second;
+            copy.count = 0;
+            plan.add(copy);
+            check(plan.counted() == kBytes, "split fallback: one file read counts both device copies once");
+            Loader loader(2);
+            check(loader.run(plan, split_err), "split fallback: the loader copies to the drafter's card");
+            std::vector<uint8_t> back(kBytes);
+            check(cudaMemcpy(back.data(), first.dev, kBytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                      std::memcmp(back.data(), f.bytes.data() + kOff, kBytes) == 0,
+                  "split fallback: main card's embedding is unchanged");
+            (void) cudaSetDevice(second);
+            check(cudaMemcpy(back.data(), other, kBytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                      std::memcmp(back.data(), f.bytes.data() + kOff, kBytes) == 0,
+                  "split fallback: drafter's embedding is bitwise identical");
+        }
+        if (other) { (void) cudaSetDevice(second); (void) cudaFree(other); }
+        (void) cudaSetDevice(cur_dev);
+        if (first.dev) (void) cudaFree(first.dev);
+    }
+
     std::fflush(stderr);
     check(std::freopen(after.c_str(), "w", stderr) != nullptr, "pinned fallback: release warning file");
     std::ifstream in(path);
