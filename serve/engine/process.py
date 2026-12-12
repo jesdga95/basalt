@@ -395,6 +395,8 @@ class ProcessEngine:
         self.configured_ctx = self.max_context          # configured --max-context, kept across start() before first READY
         self.can_stop = False            # READY <ctx> stop
         self.last = {}
+        if "_slot_drafts_lock" not in self.__dict__:    # restart() keeps the lock: never swap it under holders
+            self._slot_drafts_lock = threading.Lock()
         self.slot_drafts = {}
         self.info = {}                   # INFO key=value facts
         self.video = None                # the in-engine encoder's VIDEO line: "on ..." or "off <reason>"
@@ -1383,10 +1385,25 @@ class ProcessEngine:
         threading.Thread(target=wait, daemon=True).start()
         return None
 
+    def get_slot_drafts(self) -> dict:
+        """A thread-safe flat snapshot of the slot drafts ({slot: (accepted, offered, time)}) for telemetry readers.
+        Under `_slot_drafts_lock` when this instance has one; instances built via `__new__` copy unlocked."""
+        lock = getattr(self, "_slot_drafts_lock", None)
+        if lock is not None:
+            with lock:
+                return dict(self.slot_drafts)
+        return dict(self.slot_drafts)
+
     def _note_bdone(self, slot: int, f: list[str]):
         """Keep a slot's draft counts from its BDONE line (optional trailing accepted, offered; None when absent)."""
         known = len(f) >= 7 and f[5].isdigit() and f[6].isdigit()
-        self.slot_drafts[slot] = (int(f[5]) if known else None, int(f[6]) if known else None, time.time())
+        counts = (int(f[5]) if known else None, int(f[6]) if known else None, time.time())
+        lock = getattr(self, "_slot_drafts_lock", None)
+        if lock is not None:
+            with lock:                     # inner lock: callers may hold slot_cv (free()) around this
+                self.slot_drafts[slot] = counts
+        else:
+            self.slot_drafts[slot] = counts
 
     def _bdone_last(self, f: list[str]):
         """This thread's `last` after a BDONE: finish, decode ms and the request's own draft counts and windows
