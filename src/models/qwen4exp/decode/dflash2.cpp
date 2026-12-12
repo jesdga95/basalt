@@ -565,6 +565,8 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
         return true;
     }
     if (head->weights() == nullptr) { err = "dflash2: the int8 head's top-k takes a 2048-wide model and top_k 16 or less"; return false; }
+    // the other heads score the whole vocabulary: a list given on its own (--draft-vocab) is refused, not ignored
+    if (vocab_.held) { err = "dflash2: --draft-vocab: this head scores the whole vocabulary"; return false; }
     logits_ = (float*) dev((size_t) B * n_vocab * 4, ok);
     lp_scr_ = (float*) dev(kernels::row_logprobs_scratch_floats(B, (int) n_vocab) * 4, ok);
     if (!ok) { err = "dflash2: out of device memory for the head's rows"; return false; }

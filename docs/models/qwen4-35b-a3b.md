@@ -128,8 +128,20 @@ On by default (`--spec` default 8; `--spec 0` turns it off): on one card or besi
 one (below), else, and with a layer split, with its MTP drafter. Greedy output is bitwise the same
 with drafting on or off. The converter gives the drafter a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`, the
 `mtp/draft_vocab` section): its draft steps score those tokens' head rows, plus the conversation's own tokens that the list
-lacks, instead of the whole 248,320-row head, from a copy of those rows. A pack converted without it drafts over the whole
-head and is slower, as does a pack whose head is int8 rows (`head_i8`, the published pack): that head has no second copy.
+lacks, instead of the whole 248,320-row head: an int8 head (`head_i8`, the published pack) or a Q6_K one is read in place
+through the list, other heads from a copy of those rows. A pack converted without it drafts over the whole head and is
+slower.
+`--draft-vocab FILE` replaces the pack's list at load, without converting again. FILE holds int32 token ids in the
+converter's `--draft-vocab` form: a base tier in strictly ascending order, then optionally an added tier in strictly
+ascending order, no id twice, and at least 1,024 vocabulary tokens left out. It is read and checked once at start (a
+malformed file is refused even with drafting off). The MTP scores the base tier and its 512 context rows, and the added
+tier too for 32 rounds after a window holds one of its tokens; the block drafters (DFlash 2, DMTP) score the base tier
+and their 1,024 context rows. A drafter whose head scores the whole vocabulary (a block drafter without the int8 head,
+the MTP's whole-head diagnostic modes) refuses the flag. Each draft step reads one head row per listed token, so a
+shorter base tier makes the steps cheaper; tokens it lacks are proposed only from the context rows. Greedy output is
+the same with any list. Exactly sampled output keeps the model's distribution, but a seeded reply can differ, since the
+drafts decide which draws are made. Under `--relaxed-drafting` the list changes which drafts can be kept, so no
+equivalence holds.
 
 `--mtp-window` limits MTP attention to the last N cells (default 32768, or 0 for every cell). With KV streaming enabled
 (`--kv-resident` above 0), a window shorter than the configured context can keep the draft KV in a GPU ring backed by

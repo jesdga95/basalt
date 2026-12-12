@@ -92,6 +92,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
             { code = 2; return true; }
         }
     }
+    else if (a == "--draft-vocab") o.draft_vocab = args.next("--draft-vocab");
     else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(args.next("--mtp-max-t")));
     else if (a == "--control-vector") o.cvec_files.push_back({args.next("--control-vector"), 1.0f});
     else if (a == "--control-vector-scaled") {

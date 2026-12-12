@@ -674,6 +674,8 @@ bool DmtpDrafter::bind(const NativeHead* head, int64_t n_vocab, std::string& err
         return true;
     }
     if (head->weights() == nullptr) { err = "dmtp: the int8 head's top-k takes a 2048-wide model and top_k 16 or less"; return false; }
+    // the other heads score the whole vocabulary: a list given on its own (--draft-vocab) is refused, not ignored
+    if (vocab_.held) { err = "dmtp: --draft-vocab: this head scores the whole vocabulary"; return false; }
     if (head->type() == kGgmlQ8_0 && (!head->planes() || n_embd_ == 2048) &&
         kernels::q80_screen_supported((int) n_embd_)) {   // screened through a 2-bit copy
         screen_ = dev(kernels::q80_screen_bytes((int) n_embd_, n_vocab), ok);

@@ -6,9 +6,11 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 
 - **Drafting:** greedy output with either drafter on is bitwise identical to plain decoding. The DFlash 2 drafter with
   the pack's draft vocabulary proposes only the listed and context-row tokens: their scores are the whole head's, so only
-  the drafts change, never what verify keeps. When a request starts from another slot's checkpoint, DFlash 2 leaves out
-  the draft history that was not copied; a prompt chunk that commits only its tail moves that floor past the gap. One-slot
-  serving keeps the usual draft window for checkpoint resumes and conversation restores.
+  the drafts change, never what verify keeps; the same holds for the MTP drafter and for a list `--draft-vocab` gives
+  (under exact verification: greedy text is identical, sampled text keeps its distribution but a seeded reply can
+  differ; `--relaxed-drafting` gives no such guarantee). When a request starts from another slot's checkpoint, DFlash 2 leaves out the draft history that was not copied; a
+  prompt chunk that commits only its tail moves that floor past the gap. One-slot serving keeps the usual draft window
+  for checkpoint resumes and conversation restores.
 - **MTP prompt K/V:** a prompt chunk that needs at least 64 of the drafter's cells computes their K/V in batched
   passes sized to the prompt workspace; a smaller chunk takes the drafter's own decode pass. Where MMQ is built and fits,
   the batched pass's input branches and K/V projections use the drafter's Q8_0 matrices through MMQ, where the drafter's
