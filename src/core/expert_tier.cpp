@@ -184,11 +184,13 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // The prompt and image buffers first, so the free memory the tier reads already lacks them. The ring of file reads
     // comes only when experts may stay in the file.
     platform::HostMemory hm;
+    uint64_t free_raw = 0;
     // A split tier's sibling plans before this one and its spans commit only when the load reads them, so the OS still
     // shows the RAM they will take: the free RAM a tier sizes itself against is less what the tiers before this one
     // planned (0 for the first tier, so a single tier's own reading is unchanged).
     auto available = [&] {
         const uint64_t free_now = platform::host_available_memory(hm) ? hm.pinnable : 0;
+        free_raw = free_now;
         return free_now > reads.planned_ram_bytes ? free_now - reads.planned_ram_bytes : 0;
     };
     uint64_t tier_reserve = ram_reserve;   // and the file cache's floor once experts stay in the file
@@ -329,7 +331,6 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // What the tiers' plans add up to against the free RAM the machine showed: a split's tiers plan one after another
     // against the same RAM, and the load commits the sum, so a sum past the free RAM runs the guard down mid-load
     const uint64_t planned_before = reads.planned_ram_bytes;
-    const uint64_t free_raw = avail + planned_before;   // what the OS showed, before the earlier plans came out of it
     reads.planned_ram_bytes += est_ram_bytes;
     if (reads.planned_ram_bytes > free_raw)
         basalt::log::warn("basalt generate",
