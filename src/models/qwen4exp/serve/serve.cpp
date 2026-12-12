@@ -40,6 +40,7 @@ private:
 
 int Engine::init_slots() {
     rviews = std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1));
+    if (tp.active) tp_rviews = std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1));
     sviews.assign(stages.size(), std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1)));
     // stage_evicted is sized in init_verify; kv_side() hands out pointers into it, so keep it here
     if (stage_evicted.size() != stages.size()) stage_evicted.assign(stages.size(), {});

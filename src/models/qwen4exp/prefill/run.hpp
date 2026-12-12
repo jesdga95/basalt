@@ -137,7 +137,7 @@ struct Prefill::Run::Chunk {
     // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's
     // `used` event recorded), so the copy stream never waits on an event that is not queued yet
     const basalt::kernels::cpu::ExpertLayout& lay0 = basalt::kernels::cpu::expert_layout();
-    const bool stream_all = m.ring > STAGE && T >= stream_all_min() && m.src != nullptr;
+    const bool stream_all = (m.tp_sync != nullptr || m.ring > STAGE) && T >= stream_all_min() && m.src != nullptr;
     // the peer takes the rows of a routed-only chunk up to its buffers' size
     PeerPrefill* const ppc = m.pp && m.peer_share && T <= m.pp->T_max ? m.pp.get() : nullptr;
     std::vector<StreamEntry> seq;
@@ -171,9 +171,9 @@ struct Prefill::Run::Chunk {
         std::thread* t;
         ~IssuerJoin() { if (t->joinable()) { stop->store(true); t->join(); } }
     } issuer_join{&a_stop, &issuer};
-    const bool threaded_issue = stream_all;
+    const bool threaded_issue = stream_all && m.tp_sync == nullptr;
     bool peer_async = false;
-    const int ahead_n = !stream_all && m.host_res != nullptr && m.cache != nullptr && m.src != nullptr &&
+    const int ahead_n = !stream_all && m.tp_sync == nullptr && m.host_res != nullptr && m.cache != nullptr && m.src != nullptr &&
                                 m.guess_cap >= T * K
                             ? (m.ring - STAGE) / 2 : 0;
     int64_t guess_for = -1;   // the layer whose routing this layer's half guessed

@@ -66,6 +66,7 @@ bool Prefill::Run::Chunk::start_stream() {
     }
     if (stream_all) {
         seq_start.assign((size_t) g.n_layers + 1, 0);
+        if (m.tp_sync != nullptr) return true;   // TP=2 EP=2: all local experts are permanently VRAM-resident
         std::vector<Stager::Job> js;
         for (int64_t l = LB; l < LE; ++l) {
             seq_start[(size_t) l] = seq.size();

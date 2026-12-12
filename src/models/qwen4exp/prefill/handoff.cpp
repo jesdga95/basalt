@@ -43,10 +43,12 @@ int Prefill::Run::Chunk::finish() {
         owner.next_err_.clear();
         owner.next_->hand_in_ = h;
         owner.next_->single_chunk_ = single_chunk;
+        owner.next_->df_slot_ = owner.df_slot_;
         owner.next_run_ = std::async(std::launch::async, [&owner = owner, tokens = tokens, c0 = c0, T = T, p0 = p0] {
             return owner.next_->run_impl(tokens + c0, T, p0, owner.next_err_);
         });
         owner.hand_buf_ ^= 1;
+        if (owner.stage_lb_ == 0 && owner.df_n_slots_ > 1) owner.df_slot_ = (owner.df_slot_ + 1) % owner.df_n_slots_;
         return 0;   // the last stage reports the chunk (on_chunk)
     }
     if (owner.on_chunk || owner.on_stage_chunk) {

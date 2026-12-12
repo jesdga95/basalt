@@ -54,7 +54,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                                  {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
                      : indexer_bf16()))
             return false;
-        norm_rope(m.Kb, 512, 256, m.Kb, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
+        norm_rope(m.Kb, s.n_head_kv * 256, 256, m.Kb, s.n_head_kv * 256, 256, (const float*) wkn->data, T, s.n_head_kv, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     } else {
         if (idx_i8 && !g.native_dense) {
@@ -69,7 +69,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                             : indexer_bf16())) {
             return false;
         }
-        norm_rope(m.Kc, 512, 256, m.Kc, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
+        norm_rope(m.Kc, s.n_head_kv * 256, 256, m.Kc, s.n_head_kv * 256, 256, (const float*) wkn->data, T, s.n_head_kv, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     }
     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
@@ -84,18 +84,18 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (m.qsa_bf16) {   // the default int8 / FP16 KV
         kv_append(m.Kb, m.Vb, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                   st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
-                  host_w, staged ? &m.stage : nullptr);
+                  host_w, staged ? &m.stage : nullptr, (int) s.n_head_kv);
     } else if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
-        basalt::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
+        basalt::kernels::fwht256_inplace_cuda(m.Vc, T * s.n_head_kv, m.cs);
         kv_append(m.Kc, m.Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr,
                   st.k_q, st.k_q, st.k_scale, st.k_scale, m.cs, nullptr,   // mode 0: no host mirror
-                  staged ? &m.stage : nullptr);
+                  staged ? &m.stage : nullptr, (int) s.n_head_kv);
         basalt::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, p0, T, m.Vc, m.Vc, s, m.cs,
                                       nullptr, staged ? &m.stage : nullptr);
     } else {
         if (st.kv_rot) {   // rotated K and V (kv_q4.hpp), the queries below too, the output back
-            basalt::kernels::fwht256_inplace_cuda(m.Kc, T * 2, m.cs);
-            basalt::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
+            basalt::kernels::fwht256_inplace_cuda(m.Kc, T * s.n_head_kv, m.cs);
+            basalt::kernels::fwht256_inplace_cuda(m.Vc, T * s.n_head_kv, m.cs);
         }
         if (st.kv_k8v5)
             basalt::kernels::kv_append_k8v5(st.k_q80, st.v_q51, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
@@ -107,7 +107,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         else
             kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
-                      host_w, staged ? &m.stage : nullptr);
+                      host_w, staged ? &m.stage : nullptr, (int) s.n_head_kv);
     }
     // NVFP4 (kv_fp4 implies kv_rot) over the pools the gated kernel takes: the gated prompt attention rotates q
     // in its prologue and the output back in its epilogue and runs the gate itself, so q stays UNROTATED here.
@@ -291,7 +291,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                        s, m.attn_scratch, m.attn + t0 * ZV, nb, m.cs);
             }
         if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * NH, m.cs);
-        gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
+        gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, NH);
     }
     // the o-projection: from the plane the attention filled (rows_i8), else from its FP16 rows
     if (!dense_proj(m.gemm, g.native_dense, v, rows_i8 ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, m.bo}}, err,

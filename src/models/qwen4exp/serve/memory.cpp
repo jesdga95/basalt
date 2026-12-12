@@ -122,7 +122,7 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
     if (!finish_loan_return(true, e)) return false;
     for (const PfPart& p : pf_parts)
         if (!p.lent.empty()) { e = "VRAM: a prompt's loan is still out"; return false; }
-    if (!ver.wait_commit(e)) return false;
+    if (!wait_all_commits(e)) return false;
     apply_pending(true);                     // the adaptive tier's swaps in flight land first
     if (!xq_drain()) { e = "VRAM: an adaptive swap failed"; return false; }
     if (cudaDeviceSynchronize() != cudaSuccess) {

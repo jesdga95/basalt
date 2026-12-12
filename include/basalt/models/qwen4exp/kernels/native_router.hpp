@@ -30,6 +30,7 @@ struct ResidentPlanArgs {
     long long capx = 0;
     uint32_t* plan_err = nullptr;
     uint32_t* tally = nullptr;   ///< the layer's routed-expert counts [n_expert] (device, added to; null: none kept)
+    bool partial = false;        ///< EP=2: skip entries with res[id] < 0 instead of aborting
 };
 /// native_router_multi followed by resident_plan over its n_tok * k entries, in one launch with the same outputs
 /// (n_tok * k at most kRoutePlanMax).

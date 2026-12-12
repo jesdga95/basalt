@@ -93,6 +93,7 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
     for (int64_t i = 0; i < T * K; ++i) {
         const int32_t e = ids_h[(size_t) i];
         if (e < 0 || e >= m.g->n_expert) { err = "prefill: routed id out of range"; return false; }
+        if (m.tp_sync != nullptr && m.host_res != nullptr && m.host_res[(size_t) l * m.g->n_expert + e] < 0) continue;
         ++m.cnt[(size_t) e];
     }
     // multi-GPU: the rows of the experts the peer computes go last, as one block [rows_local, T*K)
@@ -123,10 +124,15 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
         for (int32_t e = 0; e < m.g->n_expert && !on_cpu.empty(); ++e)   // the CPU's block, last
             if (on_cpu[(size_t) e]) { m.off[(size_t) e] = r; r += m.cnt[(size_t) e]; }
         m.off[(size_t) m.g->n_expert] = r;
+        if (m.tp_sync != nullptr) rows_local = r;
     }
     std::vector<int32_t> fill(m.off.begin(), m.off.end() - 1);
     for (int64_t i = 0; i < T * K; ++i) {
         const int32_t e = ids_h[(size_t) i];
+        if (m.tp_sync != nullptr && m.host_res != nullptr && m.host_res[(size_t) l * m.g->n_expert + e] < 0) {
+            slot_h[(size_t) i] = -1;
+            continue;
+        }
         const int32_t p = fill[(size_t) e]++;
         slot_h[(size_t) i] = p;
         src_h[(size_t) p] = (int32_t) (i / K);

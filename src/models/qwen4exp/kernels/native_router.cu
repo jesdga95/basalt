@@ -144,7 +144,7 @@ __global__ void route_plan(const float* __restrict__ logits, int32_t* __restrict
                                  threadIdx.x);
     __syncthreads();   // the ids the block wrote, read back by other threads of the block
     resident_plan_block((int) (threadIdx.y * blockDim.x + threadIdx.x), ids, n_tok * KT, KT, p.res, p.n_expert,
-                        p.cache_base, p.slot_off, p.blob, p.plan, p.capx, nullptr, 0, p.plan_err, p.tally);
+                        p.cache_base, p.slot_off, p.blob, p.plan, p.capx, nullptr, 0, p.plan_err, p.tally, p.partial);
 }
 // One token: route_plan's output for n_tok == 1 from one warp. The picks are distinct experts, so every expert has one entry
 // and one group: entry j is group j (pointer of its slot, start j), dst j, token 0; the same bits as resident_plan_block's
@@ -159,9 +159,10 @@ __global__ void route_plan1(const float* __restrict__ logits, int32_t* __restric
     pdl_launch_dependents();
     const int lane = (int) threadIdx.x;
     const int expert = route_row<REG, KT, NORM>(logits, ids, weights, lane);
-    const int32_t slot = lane < KT && expert >= 0 && expert < p.n_expert ? p.res[expert] : -1;
+    const bool in_range = lane < KT && expert >= 0 && expert < p.n_expert;
+    const int32_t slot = in_range ? p.res[expert] : -1;
     if (p.tally != nullptr && slot >= 0) atomicAdd(&p.tally[expert], 1u);   // the expert map's routed counts
-    if (__ballot_sync(0xffffffffu, lane < KT && slot < 0) != 0u) {   // an expert not in VRAM: the empty plan, and the host is told
+    if (!p.partial && __ballot_sync(0xffffffffu, lane < KT && slot < 0) != 0u) {   // an expert not in VRAM: the empty plan, and the host is told
         if (lane == 0) {
             p.plan[0] = 0; p.plan[1] = 0; p.plan[2] = 0;
             if (p.plan_err != nullptr) { *p.plan_err = 1; __threadfence_system(); }
@@ -176,17 +177,21 @@ __global__ void route_plan1(const float* __restrict__ logits, int32_t* __restric
     const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
     unsigned long long* ptr = (unsigned long long*) (p.plan + ptr_off);
     int32_t* start2 = p.plan + ptr_off + 4 * capx;
-    if (lane < KT) {
-        ptr[lane] = (unsigned long long) (p.cache_base + (p.slot_off ? (size_t) p.slot_off[slot] : (size_t) slot * (size_t) p.blob));
-        start[lane] = lane;
-        dst[lane] = lane;
-        tok[lane] = 0;
+    const bool hit = lane < KT && slot >= 0;
+    const unsigned hits = __ballot_sync(0xffffffffu, hit);
+    const int m = __popc(hits);
+    if (hit) {
+        const int idx = p.partial ? __popc(hits & ((1u << lane) - 1u)) : lane;
+        ptr[idx] = (unsigned long long) (p.cache_base + (p.slot_off ? (size_t) p.slot_off[slot] : (size_t) slot * (size_t) p.blob));
+        start[idx] = idx;
+        dst[idx] = lane;
+        tok[idx] = 0;
     }
     if (lane == 0) {
-        start[KT] = KT;
-        start2[0] = KT;
-        counts[0] = KT;
-        counts[1] = KT;
+        start[m] = m;
+        start2[0] = m;
+        counts[0] = m;
+        counts[1] = m;
         counts[2] = 0;
     }
 }
@@ -207,26 +212,28 @@ __global__ void route_plan_few(const float* __restrict__ logits, int32_t* __rest
     const int x = lane < n ? ids[lane] : -1;
     const int32_t slot = lane < n && x >= 0 && x < p.n_expert ? p.res[x] : -1;
     if (p.tally != nullptr && slot >= 0) atomicAdd(&p.tally[x], 1u);   // the expert map's routed counts
-    if (__ballot_sync(0xffffffffu, lane < n && slot < 0) != 0u) {   // an expert not in VRAM: the empty plan, and the host is told
+    if (!p.partial && __ballot_sync(0xffffffffu, lane < n && slot < 0) != 0u) {   // an expert not in VRAM: the empty plan, and the host is told
         if (lane == 0) {
             p.plan[0] = 0; p.plan[1] = 0; p.plan[2] = 0;
             if (p.plan_err != nullptr) { *p.plan_err = 1; __threadfence_system(); }
         }
         return;
     }
-    unsigned same = __ballot_sync(0xffffffffu, lane < n);   // the lanes of x (resident_plan_block's ballots)
+    const bool valid = lane < n && slot >= 0;
+    const unsigned valids = __ballot_sync(0xffffffffu, valid);
+    unsigned same = valids;   // the lanes of x (resident_plan_block's ballots)
 #pragma unroll
     for (int bit = 0; bit < 10; ++bit) {
-        const unsigned set = __ballot_sync(0xffffffffu, (x >> bit) & 1);
-        same &= (x >> bit) & 1 ? set : ~set;
+        const unsigned set = __ballot_sync(0xffffffffu, valid && ((x >> bit) & 1));
+        same &= (valid && ((x >> bit) & 1)) ? set : ~set;
     }
-    const int first = lane < n ? __ffs(same) - 1 : 32;
-    const bool is_first = lane < n && first == lane;
+    const int first = valid ? __ffs(same) - 1 : 32;
+    const bool is_first = valid && first == lane;
     const unsigned firsts = __ballot_sync(0xffffffffu, is_first);
     int ent = 0;   // the entries of the experts whose first entry comes earlier
     for (int i = 0; i < 32; ++i) {
         const int fi = __shfl_sync(0xffffffffu, first, i);
-        ent += i < n && fi < first ? 1 : 0;
+        ent += ((valids >> i) & 1u) && fi < first ? 1 : 0;
     }
     const long long capx = p.capx;
     int32_t* counts = p.plan;
@@ -241,17 +248,18 @@ __global__ void route_plan_few(const float* __restrict__ logits, int32_t* __rest
         ptr[grp] = (unsigned long long) (p.cache_base + (p.slot_off ? (size_t) p.slot_off[slot] : (size_t) slot * (size_t) p.blob));
         start[grp] = ent;
     }
-    if (lane < n) {
+    if (valid) {
         const int at = ent + __popc(same & ((1u << lane) - 1u));
         dst[at] = lane;
         tok[at] = lane / KT;
     }
     if (lane == 0) {
         const int groups = __popc(firsts);
-        start[groups] = n;
-        start2[0] = n;
+        const int m = __popc(valids);
+        start[groups] = m;
+        start2[0] = m;
         counts[0] = groups;
-        counts[1] = n;
+        counts[1] = m;
         counts[2] = 0;
     }
 }

@@ -1,4 +1,4 @@
-"""The numeric codecs: Q2_0, Q8_0, IQ4_NL and Q6_K quantizers and the FP8 E4M3 table."""
+"""The numeric codecs: Q2_0, Q8_0, IQ4_NL, Q6_K and BF16 quantizers and the FP8 E4M3 table."""
 from __future__ import annotations
 
 import numpy as np
@@ -85,6 +85,13 @@ def q8_0(x: np.ndarray) -> bytes:
 
 def _bf16_to_f32(u16: np.ndarray) -> np.ndarray:
     return (u16.astype(np.uint32) << 16).view(np.float32)
+
+
+def bf16(x: np.ndarray) -> bytes:
+    """float32 values -> BF16, round-to-nearest-even (ggml's fp32->bf16: 0x7FFF plus the kept bit, so halfway cases
+    go to the even mantissa). The values must be finite."""
+    v = np.ascontiguousarray(np.asarray(x, dtype=np.float32).reshape(-1)).view(np.uint32)
+    return (((v + np.uint32(0x7FFF) + ((v >> 16) & np.uint32(1))) >> 16).astype(np.uint16)).tobytes()
 
 
 

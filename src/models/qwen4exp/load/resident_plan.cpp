@@ -176,6 +176,15 @@ int resident_plan(Context& context) {
             uint64_t bytes = 0;   // a checkpoint: every stage's part
             std::vector<uint64_t> parts;
             checkpoint_parts(g, ss, stages, bytes, parts);
+            if (context.tp != nullptr && context.tp->active) {
+                bytes += basalt::core::conversation_checkpoint_bytes(context.tp->ss, g);
+                basalt::core::ConversationStateSizes z;
+                std::string ze;
+                const bool known = basalt::core::conversation_session_sizes(g, context.tp->ss, z, ze);
+                parts.push_back(known && z.gdn >= basalt::core::CheckpointBytes::allocator_type::kMinBytes
+                                    ? (uint64_t) z.gdn
+                                    : 0);
+            }
             const CheckpointBlocks cb = checkpoint_blocks(bytes, parts, (uint64_t) o.checkpoint_pool_mib << 20,
                                                           o.prompt_cache, 0);
             if (cb.pool == 0)
@@ -190,9 +199,10 @@ int resident_plan(Context& context) {
         if (!ok) return fatal_start_error("out of host memory for the prompt path's and the checkpoints' buffers");
     }
     // the GPU cache's last slots are lent to the prompt path (and the elastic KV): their experts are kept in RAM too
+    const bool tp_on = context.tp != nullptr && context.tp->active;
     int64_t lend_from = -1;
     int64_t lend_chunk = o.prefill_chunk;
-    if (o.prefill_chunk > 0 && d_res != nullptr && xcache.slots() > 0) {
+    if (!tp_on && o.prefill_chunk > 0 && d_res != nullptr && xcache.slots() > 0) {
         int64_t chunk = o.prefill_chunk;
         const int64_t k = serve_loans::plan_lend(chunk, xcache, g, ss, o.prefill_auto, auto_ceiling,
                                                 (int) auto_lend_pct);

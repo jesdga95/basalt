@@ -56,6 +56,7 @@ int model(Context& context) {
         // split's stages), before anything is sized there; a tier card's come with its experts, after its slots are sized
         std::vector<int> devices;
         if (*context.multi_gpu) devices = o.gpus.peers();   // (the cut comes later; every card runs a stage)
+        else if (context.tp != nullptr && context.tp->active) devices.push_back(context.tp->dev);
         devices.push_back(0);
         std::sort(devices.begin(), devices.end());
         devices.erase(std::unique(devices.begin(), devices.end()), devices.end());
@@ -150,6 +151,7 @@ int model(Context& context) {
     std::vector<std::pair<int32_t, int32_t>> profile_loaded;
     if (!o.expert_profile_save.empty()) profile_loaded = profile;
 
+    if (context.tp != nullptr && context.tp->active) context.tp->g_full = g;
     context.g = &g;
     context.K = &K;
     context.skip = &skip;

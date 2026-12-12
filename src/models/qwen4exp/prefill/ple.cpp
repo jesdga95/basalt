@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/ple.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
@@ -10,6 +11,7 @@
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
+#include <cstring>
 #include <exception>
 #include <string>
 #include <vector>
@@ -20,6 +22,35 @@ using namespace detail;
 
 bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
     const int64_t T = chunk_len(c0);
+    if (m.tp_sync != nullptr && m.tp_ple != nullptr) {
+        TpPleShare& sh = *m.tp_ple;
+        if (m.tp_sync->rank == 1) {
+            const float* src = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(sh.mu);
+                sh.cv.wait(lk, [&] { return sh.aborted || sh.r0_ready_c0[buf] >= c0; });
+                if (sh.aborted || !sh.r0_ok[buf] || sh.r0_ptr[buf] == nullptr) {
+                    e = "prefill (tp2): rank 0 PLE gather aborted";
+                    return false;
+                }
+                src = sh.r0_ptr[buf];
+            }
+            std::memcpy(m.ple_emb_host[buf], src, (size_t) T * (size_t) N * sizeof(float));
+            {
+                std::lock_guard<std::mutex> lk(sh.mu);
+                sh.r1_done_c0[buf] = c0;
+            }
+            sh.cv.notify_all();
+            return true;
+        }
+        // Rank 0: wait until Rank 1 finished copying the previous chunk out of this double-buffer slot.
+        std::unique_lock<std::mutex> lk(sh.mu);
+        sh.cv.wait(lk, [&] { return sh.aborted || sh.r0_ready_c0[buf] < 0 || sh.r1_done_c0[buf] >= sh.r0_ready_c0[buf]; });
+        if (sh.aborted) {
+            e = "prefill (tp2): PLE share aborted";
+            return false;
+        }
+    }
     auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
     // tokens [a, b): their rows' ids, then the rows.  A long chunk's share runs on several threads: the first chunk's
     // gather runs beside layer 0 alone, and one thread's random reads of the table outlast that layer several times
@@ -37,16 +68,30 @@ bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
     };
     constexpr int64_t kPerThread = 2048;
     const int nt = (int) std::clamp<int64_t>(T / kPerThread, 1, 8);
-    if (nt == 1) return part(0, T, e);
-    std::vector<std::string> errs((size_t) nt);
-    std::vector<std::future<bool>> fut;
-    for (int w = 1; w < nt; ++w)
-        fut.push_back(std::async(std::launch::async, part, T * w / nt, T * (w + 1) / nt, std::ref(errs[(size_t) w])));
-    bool ok = part(0, T / nt, errs[0]);
-    for (std::future<bool>& f : fut) ok = f.get() && ok;
-    if (!ok)
-        for (const std::string& x : errs)
-            if (!x.empty()) { e = x; break; }
+    bool ok = true;
+    if (nt == 1) {
+        ok = part(0, T, e);
+    } else {
+        std::vector<std::string> errs((size_t) nt);
+        std::vector<std::future<bool>> fut;
+        for (int w = 1; w < nt; ++w)
+            fut.push_back(std::async(std::launch::async, part, T * w / nt, T * (w + 1) / nt, std::ref(errs[(size_t) w])));
+        ok = part(0, T / nt, errs[0]);
+        for (std::future<bool>& f : fut) ok = f.get() && ok;
+        if (!ok)
+            for (const std::string& x : errs)
+                if (!x.empty()) { e = x; break; }
+    }
+    if (m.tp_sync != nullptr && m.tp_ple != nullptr && m.tp_sync->rank == 0) {
+        TpPleShare& sh = *m.tp_ple;
+        {
+            std::lock_guard<std::mutex> lk(sh.mu);
+            sh.r0_ptr[buf] = m.ple_emb_host[buf];
+            sh.r0_ok[buf] = ok;
+            sh.r0_ready_c0[buf] = c0;
+        }
+        sh.cv.notify_all();
+    }
     return ok;
 }
 
