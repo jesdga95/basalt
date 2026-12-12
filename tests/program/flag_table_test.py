@@ -39,6 +39,8 @@ CASES = [
     ("-", ["--grammar", "on"], None, "grammar=true"),                                 # one of the flag's words
     ("-", ["--grammar", "maybe"], 2, "--grammar: on or off"),
     ("-", ["--pool-affinity", "cores"], 2, "basalt generate: error: unknown --pool-affinity value 'cores' (expected auto, p-cores, or all)"),
+    ("-", ["--pool-affinity", "pcores"], 2, "unknown --pool-affinity value 'pcores' (expected auto, p-cores, or all)"),
+    ("-", ["--pool-affinity", "p-cores"], None, "pool_affinity=1"),
     ("-", ["--gap-warnings=5"], None, "diag.gap_warnings_bar_ms=5"),                  # --flag=VALUE where the flag reads it
     ("-", ["--max-new=5"], 2, "unknown argument: --max-new=5"),
     ("-", ["-h"], 0, "basalt generate --model FILE.basalt"),

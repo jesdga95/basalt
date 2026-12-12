@@ -106,7 +106,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         o.pool_affinity_given = true;
         o.pool_affinity = text == "auto" ? basalt::kernels::cpu::PoolAffinity::Auto
                           : text == "all" ? basalt::kernels::cpu::PoolAffinity::All
-                                          : basalt::kernels::cpu::PoolAffinity::PCores;   // p-cores, pcores
+                                          : basalt::kernels::cpu::PoolAffinity::PCores;   // p-cores
         break;
     case Flag::expert_cache: {
         const char* value = args.next(row.name);
