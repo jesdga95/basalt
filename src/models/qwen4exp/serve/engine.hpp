@@ -735,6 +735,12 @@ private:
     ReadingClaims reading_claims{};    ///< the slots whose prompt read is open: a read claims its slot, the serving round reclaims the kept regions only when none is open
     std::string vram_line_;            ///< the last VRAM, SLEEP or WAKE reply line, for the session to write once
     bool regrow_due_ = false;          ///< the cells gave room back that the expert cache has not mapped again
+    // One card (#1629): a regrow that found no free VRAM above the reserve (a read's own buffers, another slot's cells, a
+    // loan still out) used to clear regrow_due_ for good, so the experts the KV evicted stayed out of VRAM until some later
+    // trim. The serving round now tries again every kRegrowRetryRounds rounds while evicted experts wait for their slots.
+    static constexpr int kRegrowRetryRounds = 256;
+    bool regrow_short_ = false;        ///< one card: the last regrow left evicted experts without their slots
+    int regrow_wait_ = 0;              ///< rounds left until room_take tries that regrow again
     bool give_back_due_ = false;   ///< chain B's give-back waits for round_begin (a window of it was not kept)
     Clock::time_point last_window_end_{};
     double bt_gap{}, bt_up{};
