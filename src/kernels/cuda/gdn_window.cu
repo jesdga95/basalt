@@ -853,7 +853,7 @@ template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kerne
 
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     const bool wide_dense = (a.n_embd == 5120 || a.n_embd == 2048 || a.n_embd == 2560) && n_tok <= kRecBlockRows;
-    if (n_tok < 1 || (n_tok > kDecMaxT && !wide_dense) || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 ||
+    if (n_tok < 1 || (wide_dense ? n_tok > kRecBlockRows : n_tok > kSegMaxT) || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 ||
         mapped_heads(a) < 1) {
         basalt::log::error("basalt", "dec_gdn_rec: invalid arguments");
         std::exit(1);
