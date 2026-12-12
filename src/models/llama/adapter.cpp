@@ -420,11 +420,40 @@ public:
         return {pretokenizer(), {"llama3", program::tokenizer::pretok_glm4}};
     }
     // The ChatML tokens are the Qwen family's own (<|im_start|>, <|im_end|>, <tool_response>, <|endoftext|>); the
-    // model is text-only, so its image and video pads are never asked for.
+    // model is text-only, so its image and video pads are never asked for. A Llama-3 pack names none of them, which
+    // token_names(const core::ModelFile&) below answers from the pack's vocabulary.
     model::TokenNames token_names() const override { return program::qwen_token_names(); }
+    // The vocabulary names which dialect the pack is: `<|eot_id|>` is a control token of Llama-3's alone (the
+    // Metaspace family as Nanbeige4.3-33B writes ChatML and names neither), so the same sniff tool_form() below uses
+    // picks the names here too; without a readable vocabulary the ChatML names stand, as they always did.
+    model::TokenNames token_names(const core::ModelFile& file) const override {
+        std::vector<uint8_t> text;
+        std::string err;
+        if (!core::read_range(file.range("tokenizer/vocab.json"), text, err) ||
+            !vocab_is_llama3(std::string_view((const char*) text.data(), text.size())))
+            return program::qwen_token_names();
+        return llama3_token_names();
+    }
     // The pack's tool form is the XML `<tool_call>` / `<function=NAME>` / `<parameter=NAME>` blocks of its chat
     // template (chat_template.jinja), which is qwen_tool_form()'s to the character.
     program::grammar::ToolForm tool_form() const override { return program::qwen_tool_form(); }
+    // Llama-3 packs write a call as `<|python_tag|>` then one JSON object of the tool's parameters, its own object
+    // closed and the turn ended by the end-of-turn token; the Metaspace family as Nanbeige4.3-33B writes the XML
+    // blocks above. The pack's vocabulary names which dialect it is (vocab_is_llama3), the same rule token_names() asks.
+    program::grammar::ToolForm tool_form(const core::ModelFile& file) const override {
+        std::vector<uint8_t> text;
+        std::string err;
+        if (!core::read_range(file.range("tokenizer/vocab.json"), text, err) ||
+            !vocab_is_llama3(std::string_view((const char*) text.data(), text.size())))
+            return program::qwen_tool_form();
+        program::grammar::ToolForm f;
+        f.call_open = "<|python_tag|>";
+        f.fn_mid = "{\"name\":{name},\"parameters\":";
+        f.fn_close = "}";
+        f.call_close = "<|eot_id|>";
+        f.json_args = true;
+        return f;
+    }
     // A reply's thinking: <think>\n ... \n</think>, then the answer (the chat template's).
     program::grammar::ReplyForm reply_form() const override {
         program::grammar::ReplyForm f;
