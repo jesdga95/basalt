@@ -4,7 +4,8 @@ Basalt is a local inference engine for large language models. It runs mixture-of
 Blackwell GPUs (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark (Arm64,
 sm_121). What does not fit in VRAM, the experts of a mixture-of-experts model, lives in system RAM, and more GPUs can help
 as peers or a layer split. The server speaks the OpenAI and Anthropic APIs and comes with a web console: live numbers, a
-request monitor, a benchmark, and a chat with Salty, the assistant that reads the running server and these docs.
+request monitor, a benchmark, a model page that lists the packs, downloads them and loads them into
+the engine, and a chat with Salty, the assistant that reads the running server and these docs.
 
 Each model is one `.basalt` file; [models](models/index.md) lists the ones Basalt runs and what each supports. To start, see
 [running](running.md) and [configuration](configuration/index.md).
