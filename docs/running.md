@@ -193,7 +193,7 @@ more; what stops hurting is the switch.
 ## Conversations on disk: `--conversation-cache-disk-mib`
 
 Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder when they leave
-RAM, a session, or at exit. Only the system prompt's and the last three turns' states are stored. Files are bound to the model and settings
+RAM, a session, or at exit. All checkpoints in each saved conversation stay on disk until eviction. Files are bound to the model and settings
 they were made with, and checked by hash; a bad file is deleted. The folder is capped by the budget (least recently used first), and a
 write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
 A model that goes to sleep writes its conversations first.

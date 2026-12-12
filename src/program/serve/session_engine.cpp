@@ -653,7 +653,7 @@ public:
         return ok && !failed;
     }
     /// The least such a write puts on disk, for the disk tier's checks before anything makes room for it: the running
-    /// state and the cells, the checkpoints' states counted out (the store keeps only some of them).
+    /// state and the cells, before adding any checkpoint states.
     size_t least_written(int64_t positions) { return session().running_bytes() + session().cells_bytes(positions); }
     /// write_from_session after what decides before anything makes room for it: a write the disk tier refuses at once
     /// is not begun, and RAM for it is made as for any step of the disk tier (admit_streamed).  `what` names the step
