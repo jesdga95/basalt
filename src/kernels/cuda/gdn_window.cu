@@ -461,28 +461,25 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
             }
         }
 #if !DM_REC_NO_CLUSTERS
-        // every rank's sums of squares, pushed into every rank's shared memory (every rank has started: the gates' barrier)
-        // before one cluster barrier
-        if (rg == 0) {
-#pragma unroll
-            for (int t0 = 0; t0 < MAXT; t0 += 8) {   // eight tokens a pass: lane 4 i + r sends token t0 + i to rank r
-                const int t = t0 + lane / 4, r = lane % 4;
-                const float v = __shfl_sync(0xffffffffu, wsum_t, t & 31);
-                if (t < T) *cluster->map_shared_rank(&sm.wsum[t][rank], r) = v;
-            }
-        }
+        // this rank's sums of squares stay in its own shared memory; after one cluster barrier every rank reads the
+        // four partials from the cluster's shared memory (the destination rank is uniform per load)
+        if (rg == 0 && lane < T) sm.wsum[lane][rank] = wsum_t;
         cluster->sync();
         stamp(a, 7);
 
         // ---- the gated RMS norm and the q8_1 of the output: one warp, one q8_1 block per token
         if (rg == 0) {
+            const float* wsum[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) wsum[q] = cluster->map_shared_rank(&sm.wsum[0][0], q);
 #pragma unroll
             for (int t = 0; t < MAXT; ++t) {
                 if (t >= T) break;
-                const float ss = sm.wsum[t][0] + sm.wsum[t][1] + sm.wsum[t][2] + sm.wsum[t][3];
+                const float ss = wsum[0][4 * t] + wsum[1][4 * t + 1] + wsum[2][4 * t + 2] + wsum[3][4 * t + 3];
                 norm_q8(a, t, head, hm.nvl, rank, lane, sm.oc[t][lane], ss, gam, zz[t]);
             }
         }
+        cluster->sync();   // no block leaves while another still reads its partials
         stamp(a, 8);
         stamp(a, 9);
 #endif  // !DM_REC_NO_CLUSTERS
