@@ -68,7 +68,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         kp.k_pool = st.k_pool; kp.v_pool = st.v_pool;
         kp.page_table = st.page_table; kp.host = st.host;
         kp.idx_raw = idx_raw; kp.idx_k_norm = (const float*) wikn->data;
-        kp.tail = st.idx_tail; kp.dead = st.idx_dead; kp.pooled = st.idx_pooled; kp.pooled_stride = (int) st.idx_pooled_stride; kp.block_pos = st.idx_block_pos;
+        kp.tail = st.idx_tail; kp.dead = st.idx_dead; kp.pooled = st.idx_pooled; kp.pooled_fp8 = st.idx_pooled_fp8;
+        kp.pooled_stride = (int) st.idx_pooled_stride; kp.block_pos = st.idx_block_pos;
         kp.tail_snap = v_.batch_rec_ ? v_.tail_snap_b_ : v_.tail_snap_ + (size_t) qi * TS;
         kp.max_cells = (int) st.max_cells; kp.eps = EPS;
         return kp;
@@ -150,16 +151,19 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         }
         cudaStreamWaitEvent(v_.qs_[2], v_.qev_[4], 0);
         if (v_.batch_rec_) {
-            qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, v_.qs_[2], true);
+            qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, v_.qs_[2], true,
+                                 st.idx_pooled_fp8);
             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
+            qsa_block_watch(l, 0, v_.scores_, v_.step_, v_.sel_, n, v_.max_blocks_, v_.cap_, v_.qs_[2]);
         } else {
             {
                 PdlScope pb(pdl);   // after the indexer query post
                 qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_,
-                                 v_.qs_[2], -1, true);
+                                 v_.qs_[2], -1, true, st.idx_pooled_fp8);
             }
             PdlScope pt(pdl);   // after the scores kernel
             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
+            qsa_block_watch(l, 0, v_.scores_, v_.step_, v_.sel_, n, v_.max_blocks_, v_.cap_, v_.qs_[2]);
         }
         cudaEventRecord(v_.qev_[2], v_.qs_[2]);
         if (kv_after_q) cudaStreamWaitEvent(v_.qs_[0], v_.qev_[0], 0);
@@ -242,7 +246,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
                                v_.vcur_ + t * NKV * HD, s, cs, &st.host);
         }
         for (int t = 0; t < T; ++t) {
-            const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_pooled_stride, st.idx_block_pos};
+            const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_pooled_stride, st.idx_block_pos,
+                                       st.idx_pooled_fp8};
             native_qsa_indexer_append(idx_raw + t * ID, v_.step_ + t * kStepCount + kStepPos, 0,
                                       (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                       rope_scaling(), cs, pos_k + t * NKV);
@@ -298,8 +303,10 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     bool attn_q8 = false;   // the merge wrote the q8_1 rows
     if (v_.batch_rec_) {   // each row selects and attends over its own slot's K/V, from the layer's table
         if (!qsaf_wide) {   // else on the selection's branch
-            qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, cs, true);
+            qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, cs, true,
+                                 st.idx_pooled_fp8);
             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
+            qsa_block_watch(l, 0, v_.scores_, v_.step_, v_.sel_, n, v_.max_blocks_, v_.cap_, cs);
         }
         stamp(l, 11);
         // KV streaming: each streamed slot's selections resident in its own pool (device-side, in the graph)
@@ -324,11 +331,12 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         {
             PdlScope pb(pdl);   // after the query post kernel
             qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n,
-                             v_.max_blocks_, s, v_.scores_, cs, -1, true);
+                             v_.max_blocks_, s, v_.scores_, cs, -1, true, st.idx_pooled_fp8);
         }
         PdlScope pt(pdl);   // after the scores kernel
         qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s,
                        v_.sel_, cs);
+        qsa_block_watch(l, 0, v_.scores_, v_.step_, v_.sel_, n, v_.max_blocks_, v_.cap_, cs);
     }
     stamp(l, 11);
     // KV streaming: the n selections' blocks resident (device-side, inside the graph)

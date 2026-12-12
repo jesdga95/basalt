@@ -2005,6 +2005,14 @@ add_executable(qsa_scores_parity tests/models/qwen4exp/kernels/qsa_scores_parity
 target_include_directories(qsa_scores_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(qsa_scores_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME qsa_scores_parity COMMAND qsa_scores_parity 20)
+
+# --indexer-fp8's device WRITE path: the appends, the batch, the commits, the fused verify post's indexer block
+# and the restores' spare recode store their E4M3 rows bitwise as the host codec codes the FP32 writer's own
+# rows, and the written bytes read back bitwise through the FP8 scorer (GPU, synthetic, no model).
+add_executable(qsa_indexer_fp8_parity tests/models/qwen4exp/kernels/qsa_indexer_fp8_parity.cpp)
+target_include_directories(qsa_indexer_fp8_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(qsa_indexer_fp8_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME qsa_indexer_fp8_parity COMMAND qsa_indexer_fp8_parity)
 endif()
 add_executable(dequant_f16_parity tests/kernels/dequant_f16_parity.cpp)
 target_include_directories(dequant_f16_parity PRIVATE ${_gpu_include_directories})
