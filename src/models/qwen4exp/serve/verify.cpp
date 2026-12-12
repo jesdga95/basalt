@@ -350,7 +350,9 @@ int Engine::capture_windows() {
         return 1;
     }
     S = o.spec;
-    S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
+    // the MTP's windows: the chain (kMtpChainMax) bounds them and suffixes go up to S; a wide --spec leaves the
+    // rows above the chain's window to the lookup
+    S_mtp = std::min(o.mtp_max_t > 0 ? o.mtp_max_t : S, std::min(S, basalt::core::kMtpChainMax));
     if (mtp_on && S_mtp < S) mtp.set_max_drafts(S_mtp - 1);
     if (dm_on) {   // one MTP draft per round, its pre-head hidden captured for the block: in the graphs before prewarm
         mtp.set_max_drafts(1);

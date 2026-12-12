@@ -137,7 +137,9 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     if (ple_ss_ == nullptr) ple_ss_ = &ss;
     max_t_ = max_t;
     draft_vocab_ = files.draft_vocab;
-    if (max_t < 1 || max_t > kMtpChainMax) { err = "mtp: max_t out of range"; return false; }
+    // the working width: a draft carries a whole verify window's rows, so max_t is the window's own width, bounded by
+    // kVerifySegMaxT; the chain past the window stays within kMtpChainMax (draft.cpp's max_steps)
+    if (max_t < 1 || max_t > basalt::kernels::kVerifySegMaxT) { err = "mtp: max_t out of range"; return false; }
     // the two reads below are the whole "drafter files" cost; reported apart from the rest of the stage
     const auto t_files = std::chrono::steady_clock::now();
     // the draft layer's dense weights and experts, as one load phase
