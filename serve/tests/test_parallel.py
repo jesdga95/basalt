@@ -906,6 +906,23 @@ class ParallelService(unittest.TestCase):
         e._bdone_last("BDONE 0 30 stop 9.0 20 40".split())                           # an older engine: no windows
         self.assertNotIn("windows", e.last)
 
+    def test_file_reads_come_from_the_same_run_as_the_lookups(self):
+        e = ProcessEngine("missing-executable", [], lazy=True)
+        e.batch = 2
+        admission = "DONE 1 10 1.0 2.0 length 0 0 0 180 240 0 24 0.0 10 0 1"
+        for suffix, files in ((" 120", 120), (" 0", 0), ("", None), (" -1", None), (" invalid", None)):
+            with self.subTest(suffix=suffix):
+                e._parse_done(admission)
+                self.assertEqual(e.last["file_reads"], 24)
+                e._bdone_last(("BDONE 0 10 stop 9.0 0 0 9 1920 2160 240" + suffix).split())
+                self.assertEqual(e.last.get("file_reads"), files)
+                self.assertEqual((e.last["hits"], e.last["lookups"], e.last["offloaded"]), (1920, 2160, 240))
+                self.assertEqual(e.last["prompt_read"], 10)
+        e._parse_done(admission)
+        e._bdone_last("BDONE 0 3 cancel 2.0".split())   # an older engine without expert counts
+        self.assertNotIn("file_reads", e.last)
+        self.assertNotIn("lookups", e.last)
+
     def timed_chats(self, texts, gap=0.05, max_tokens=200):
         """Each text as a streamed request started `gap` s after the previous; the `timings` of every reply."""
         out = [None] * len(texts)
