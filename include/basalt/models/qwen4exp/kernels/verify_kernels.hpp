@@ -27,7 +27,7 @@ inline constexpr int kVerifyMaxT = 256;
 inline constexpr int kResidentPlanEntries = 2048;
 /// Rows of one window of a single sequence (a solo window, a batch window's segment, a commit's kept rows): the
 /// kernels with per-row registers and the GDN window kernels take this many.
-inline constexpr int kVerifySegMaxT = 8;
+inline constexpr int kVerifySegMaxT = 32;
 /// The most sequences (slots) a verifier keeps state for: a batch window holds at most kVerifyMaxT of their rows, so a round of
 /// more slots runs several windows (the rows of each are bitwise what they are alone).
 inline constexpr int kMaxBatchSlots = 64;

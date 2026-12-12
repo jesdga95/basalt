@@ -99,7 +99,7 @@ bool Verifier::dm_init(std::string& err) {
     }
     DecMoe* d = new DecMoe;
     dm_ = d;
-    dm_rows_ = std::min(max_t_, rows);
+    dm_rows_ = std::min(std::min(max_t_, rows), (int) kDmMixMaxT);   // the mixer split keeps kDmMixMaxT shared rows
     const int64_t LE = g.n_layers * g.n_expert, N = g.n_embd, T = dm_rows_, K = ss_->k;
     d->rings = le_ - lb_;
     d->x_stride = (size_t) (T * N);
