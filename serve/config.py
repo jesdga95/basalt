@@ -7,8 +7,12 @@ import math
 import os
 import re
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+
+if __name__ == "__main__":  # basalt-bench runs this file from the caller's working directory
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from serve import ROOT
 from serve.engine.image_source import parse_url_host
@@ -788,3 +792,32 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--cost-cache-hit", type=cost_rate, default=None, metavar="USD",
                     help="price per million reused (cache-hit) input tokens (default: same as --cost-in)")
     return ap
+
+
+def bench_args(path: str, engine_bin: str) -> list[str]:
+    """Engine arguments for a benchmark. Server options and request settings stay with the server."""
+    settings = model_settings(build_parser(), ["--config", path])
+    if len(settings) != 1:
+        raise ValueError("basalt-bench needs exactly one model in the config file")
+    args, _, words, _ = settings[0]
+    known = engine_flags_of(engine_bin)
+    if known is None:
+        raise ValueError(f"cannot run {engine_bin} --list-flags")
+    check_engine_flags(words, known, "engine")
+    out = ["--model", args.model]
+    for flag, value in (("--gpu", args.gpu), ("--gpu-mode", args.gpu_mode), ("--gpu-share", args.gpu_share)):
+        if value is not None:
+            out += [flag, value]
+    out += words
+    if any(not word or "\0" in word for word in out):
+        raise ValueError("empty argument or NUL in an engine argument")
+    return out
+
+
+if __name__ == "__main__":
+    try:
+        words = bench_args(*sys.argv[1:])
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
+    # Preserve spaces and newlines in paths. An empty final word marks a complete reply.
+    sys.stdout.buffer.write(("\0".join(words) + "\0\0").encode("utf-8"))
