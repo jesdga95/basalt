@@ -8,6 +8,7 @@
 namespace basalt::core { struct Json; }
 namespace basalt::models::qwen4exp { struct Options; }
 namespace basalt::kernels { struct RopeScaling; struct SamplerParams; }
+namespace basalt::program { struct CommonOptions; }
 
 namespace basalt::models::qwen4exp::cli {
 
@@ -25,6 +26,9 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu);
 std::optional<int> prepare_input_options(Options& o);
 
 std::optional<int> validate_kv_streaming(const Options& o);
+
+// The verifier width when prompt lookup gives the MTP its own cap.
+std::optional<int> lookup_window(const CommonOptions& o);
 
 // Normalize the draft window options; returns whether serving uses one-token windows.
 bool normalize_speculation_options(Options& o);
