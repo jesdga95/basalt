@@ -37,6 +37,7 @@ from serve.config import (  # noqa: E402
     model_line,
     server_options,
     split_engine_extras,
+    vision_max_pixels,
     vision_setting,
     video_tokens,
 )
@@ -591,6 +592,8 @@ class EveryOption(unittest.TestCase):
             return 7
         if act.type is vision_setting:                      # --vision: a GPU number is a valid sample
             return "1"
+        if act.type is vision_max_pixels:
+            return 1_150_000
         if act.type is video_tokens:
             return 1024
         if act.type is float or act.type is cost_rate:   # --cost-*: a price per million tokens

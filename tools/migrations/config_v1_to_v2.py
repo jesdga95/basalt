@@ -18,7 +18,7 @@ from serve.util.config_json import load_config_json  # noqa: E402
 
 VERSION = 2
 # stays with the model: its identity, what it costs and how it answers
-ENTRY_KEYS = {"model", "alias", "gpu", "gpu-mode", "gpu-share", "vision", "vision-exe", "media-cache", "max-running", "kv-pool", "slot-full-context",
+ENTRY_KEYS = {"model", "alias", "gpu", "gpu-mode", "gpu-share", "vision", "vision-exe", "vision-max-pixels", "media-cache", "max-running", "kv-pool", "slot-full-context",
               "max-context", "kv", "temperature", "top-p", "top-k", "min-p", "presence-penalty",
               "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "reasoning-effort",
               "reasoning-budget-tokens", "thinking-loop-tokens", "thinking-max-codeblocks", "answer-room", "grammar", "fit-max-tokens",
