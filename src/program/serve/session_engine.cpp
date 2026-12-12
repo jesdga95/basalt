@@ -2153,7 +2153,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 at, text_end,
                 admission_gridded(rt_.batch_on(), runtime_.admit_slot, rt_.bs.size(), slot_idle, runtime_.o.prompt_cache),
                 rt_.batch_running(), rt_.session().prefill_window_rows(), rt_.session().prefill_alone_rows(),
-                rt_.session().prefill_beside_rows(), one_part);
+                rt_.session().prefill_beside_rows(), one_part, rt_.session().prefill_alone_min_rows());
             const int grid = gs.grid;
             const int64_t end = gs.end;
             basalt::model::PrefillRequest pr;
