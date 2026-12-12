@@ -15,6 +15,7 @@ add_library(model_ernie55 STATIC
     src/models/ernie55/adapter.cpp
     src/models/ernie55/pack.cpp
     src/models/ernie55/dspark.cpp
+    src/models/ernie55/dspark_draft.cpp
     src/models/ernie55/model.cpp
     src/models/ernie55/session.cpp
     src/models/ernie55/tokenizer/pretok_ernie55.cpp
