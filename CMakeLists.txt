@@ -1832,7 +1832,9 @@ target_link_libraries(dense_tc_parity PRIVATE model_qwen4exp_kernels ggml_quants
 basalt_gpu_test(NAME dense_tc_parity COMMAND dense_tc_parity)
 set_tests_properties(dense_tc_parity PROPERTIES SKIP_RETURN_CODE 77)
 # the DEC_COMMIT launches against the commit graph's per-layer calls, bitwise (synthetic, GPU; --bench)
-add_executable(dec_commit_parity tests/models/qwen4exp/kernels/dec_commit_parity.cpp)
+add_executable(dec_commit_parity
+    tests/models/qwen4exp/kernels/dec_commit_parity.cpp
+    tests/models/qwen4exp/kernels/dec_commit_parity_finisher.cpp)
 target_include_directories(dec_commit_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(dec_commit_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME dec_commit_parity COMMAND dec_commit_parity)
