@@ -158,6 +158,16 @@ def page_routes(router, shared):
                                                   "code": "model_not_found"}})
             self._json(200, row)
 
+        def _upgrade(self) -> None:
+            """GET /api/upgrade: this build's version, the newest release and the download's progress; it starts a
+            check when the last answer is stale. The archive's URL is not shown: only the download route uses it."""
+            if not self._authorized():
+                return
+            manager = getattr(shared, "upgrade", None)
+            if manager is None:
+                return self._json(409, {"error": {"message": "upgrades are unavailable"}})
+            manager.maybe_check()
+            self._json(200, manager.snapshot())
         def _salty(self, path: str) -> None:
             """The read-only routes of the console chat's tools: the docs (search, read) and the loaded model's config entry."""
             q = parse_qs(urlsplit(self.path).query)
