@@ -599,6 +599,37 @@ private:
     void open_fetch_scratch(bool after_reclaim = false);
     void close_fetch_scratch();
     int fetch_impl(int layer, Lookup& lk, const Use* use, const int* start);
+
+    // Unified-memory direct file->VRAM staging ring: bypasses the per-layer RAM LRU when file experts spill on a
+    // unified-memory GPU by reading misses via FileReads into a small shared device-accessible host ring and copying
+    // them inline on the caller's stream into permanent VRAM slots via copy_spans_sm.
+    struct DirectPending {
+        int layer = 0;
+        int expert = 0;
+        int32_t vram_slot = -1;
+        int stage_slot = 0;
+        uint64_t bytes = 0;
+    };
+    static constexpr int kStageSlots = 16;
+    bool direct_vram_ssd_ = false;
+    uint8_t* stage_buf_ = nullptr;
+    const uint8_t* stage_dev_ = nullptr;
+    uint64_t stage_mapped_ = 0;             ///< > 0 when backed by vmm::alloc_host; 0 when cudaHostAllocMapped
+    uint64_t stage_stride_ = 0;             ///< 4096-byte aligned slot stride for unbuffered file reads
+    uint64_t stage_bytes_ = 0;              ///< total ring bytes
+    int stage_head_ = 0;
+    cudaEvent_t stage_ev_[kStageSlots] = {};
+    bool stage_in_flight_[kStageSlots] = {};
+    std::vector<DirectPending> direct_pending_;
+    std::string direct_read_err_;
+    bool open_direct_staging(uint64_t max_blob);
+    void close_direct_staging();
+    void wait_stage_all();
+    void drain_direct_pending();
+    void seed_direct_ext();
+    int fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const int* start);
+    void await_direct_ssd(cudaStream_t main);
+
     bool held(int layer, int e) const;
     int32_t* held_dev_ = nullptr;            ///< [layer * n_expert + e] 0 when a GPU holds it, else -1 (device)
     int32_t* held_pin_ = nullptr;            ///< its staging (pinned host)
