@@ -73,14 +73,14 @@ Command line `--name`; the Where column says which config block takes it.
 | `alias` | model entry | string | name in the file | The model name the API reports. |
 | `host` | server | address | `127.0.0.1` | Listen address. `0.0.0.0` serves the network; never without `api-key`. |
 | `port` | server | integer | `8080` | TCP port. |
+| `web-host` | server | address | `127.0.0.1` | The page's listen address when `web-port` differs from `port`. |
+| `web-port` | server | integer | `port` | The page's own port. When it differs from `port`, the page, its data and the model controls listen on `web-host`/`web-port` and the client APIs (`/v1/*`, Anthropic, Kobold, `/metrics`) on `host`/`port`; each answers 404 for the other's routes, `/health` answers on both, and `api-key` guards both. Equal to `port`: one port serves everything. [running](../running.md#the-page-on-its-own-port---web-port) |
 | `api-key` | command line | string | none | Require this key on `/v1/*` (`Authorization: Bearer` or `x-api-key`). Command line only. |
 | `api-key-file` | command line | path | none | Read that key from the first line of this file, which keeps it out of the process list. Not with `api-key`. Command line only. |
 | `allowed-host` | server | string, repeatable | none | Also answer to this `Host` name; `"*"` turns the check off. |
 | `cors-origin` | server | string, repeatable | none | Let web pages from this origin call `/v1/*`. |
 | `fit-max-tokens` | entry | switch | off | Clamp `max_tokens` to the remaining context instead of a 400. |
 | `open` | server | switch | off | Open the web page when ready. |
-| `web-host` | server | address | `127.0.0.1` | The address the page listens on when `web-port` differs from `port`. |
-| `web-port` | server | integer | `port`'s value | When this differs from `port`, the page and the API listen on two ports: the page on `web-host`/`web-port`, the client APIs (`/v1/*`, Anthropic, Kobold) on `host`/`port`. The page is given the API origin, and both listeners require `api-key`. Omitted or equal to `port`: one socket as today. |
 | `lazy` | server | switch | off | Start unloaded; load on the first request. Drops a sidecar encoder. |
 | `idle-unload` | entry | seconds | off | Unload after this long idle. Frees VRAM for other programs. |
 | `idle-sleep` | entry | seconds | off | Sleep after this long idle: VRAM freed, RAM kept, wake in seconds. Linux only. [running](../running.md#sleep---idle-sleep) |
