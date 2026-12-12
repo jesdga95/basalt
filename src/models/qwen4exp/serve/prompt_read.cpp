@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/prompt_read.cpp - how Flash-Next lends the prompt path its buffers: slots of the expert cache, or
 // memory of its own, and gives them back.
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "prompt_read.hpp"
@@ -305,6 +306,12 @@ uint64_t Engine::read_room_wanted(int64_t tokens) {
 // participant's own cache, and marking only that participant's own layers
 // `chunk` > 0: that chunk (a split read's), its first one `head` tokens (0: none)
 bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) {
+    // As at the chunk boundaries: the latch is drained so an error is named where it was first seen, and the
+    // read fails on it.
+    if (!basalt::core::cuda_drain_error("an error was first seen at the prompt read's lend")) {
+        e = "a CUDA error was pending at the prompt read's lend";
+        return false;
+    }
     // whether the slots decode while this part is read: it decides the layout, and read_part() reads the part alone
     // when it is false.  On a layer split the read is always exclusive so the windows wait and the loan sizes as on
     // an idle engine.
