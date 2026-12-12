@@ -279,6 +279,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
+    s.lend_segment = 128ull << 20;
     // Non-evicting flat byte-packed PCIe fetch scratch (~80 MiB/bank, 2 double-buffered banks allocated in attach()
     // strictly from post-slot headroom so permanent VRAM slots per layer are never reduced).
     uint64_t max_layer_blob = 0;

@@ -511,8 +511,9 @@ public:
         }
         core::OnDevice here(dev_);   // the mappings and the tier's slots are the card's own
         core::SharedKvPool& pool = m_.kv_pool(card_);
+        uint64_t need = 0;
         {
-            uint64_t need = fixed_.growth(1);
+            need = fixed_.growth(1);
             for (int il = 0; il < g_.n_layers; ++il)
                 if (!pk_[(size_t) il].empty()) need += pk_[(size_t) il].growth(rows_of(il, positions));
             const std::lock_guard<std::mutex> lk(pool.mu);
@@ -523,7 +524,7 @@ public:
                 return false;
             }
         }
-        for (int attempt = 0; attempt < 3; ++attempt) {
+        for (int attempt = 0; attempt < 4; ++attempt) {
             std::string e;
             bool ok = true;
             const uint64_t keep = tier_ ? tier_->free_floor() : 0;
@@ -545,7 +546,19 @@ public:
                 tier_->shrink();
                 continue;
             }
-            if (attempt == 1 && tier_) {
+            if (attempt == 1 && tier_ && tier_->partial_lend() && need > 0) {
+                const int64_t before = tier_->slots();
+                cudaDeviceSynchronize();
+                if (tier_->lend(need)) {
+                    if (tier_->slots() < before) {
+                        lent_here_ = true;
+                        basalt::log::warn("basalt deepseek41", "the compressed caches borrowed VRAM tier slots at %lld positions",
+                                          (long long) positions);
+                    }
+                    continue;
+                }
+            }
+            if (attempt <= 2 && tier_) {
                 const int64_t before = tier_->slots();
                 cudaDeviceSynchronize();
                 tier_->lend_all();
@@ -554,6 +567,7 @@ public:
                     basalt::log::warn("basalt deepseek41", "the compressed caches took the VRAM tier's slots at %lld positions",
                                       (long long) positions);
                 }
+                attempt = 2;
                 continue;
             }
             err = "deepseek41: not enough free device memory for a context of " + std::to_string(positions) +

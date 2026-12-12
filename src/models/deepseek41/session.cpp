@@ -590,7 +590,7 @@ public:
             {
                 if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
                 open_prompt_path(plan_tokens);
-                if (plan_tokens >= kLendTierTokens) lend_tiers();
+                if (plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
                 // the caches take their memory before the prompt workspaces do
                 if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
                 if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
@@ -611,8 +611,12 @@ public:
                     }
                     err.clear();
                     short_prompt_ = false;
-                    lend_tiers();
-                    if (!make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
+                    lend_tiers(prefill_lend_bytes(plan_tokens));
+                    if (!make_prefill_fit(plan_tokens, err)) {
+                        err.clear();
+                        lend_tiers();
+                        if (!make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
+                    }
                 }
                 if (split_) prefill_->open_split_shares(plan_tokens);
                 prefill_->progress = r.progress;
@@ -1020,8 +1024,12 @@ public:
         if (!prefill_ && !make_prefill_fit(n_rows, err)) {
             err.clear();
             short_prompt_ = false;
-            lend_tiers();
-            if (!make_prefill_fit(n_rows, err)) return prompt_no_room(err);
+            lend_tiers(prefill_lend_bytes(n_rows));
+            if (!make_prefill_fit(n_rows, err)) {
+                err.clear();
+                lend_tiers();
+                if (!make_prefill_fit(n_rows, err)) return prompt_no_room(err);
+            }
         }
         if (split_) prefill_->open_split_shares(n_rows);
         tap_features();
@@ -1346,12 +1354,24 @@ private:
         return false;
     }
 
+    uint64_t prefill_lend_bytes(int tokens) const {
+        const prefillp::Dims d = m_.prompt_dims();
+        int c = prefillp::kMaxChunk;
+        while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
+        return prefillp::chunk_bytes(d, c, tokens) + prefillp::kMargin + (256ull << 20);
+    }
+
     // Both cards' tiers, and both cards' caches: a split run asks each card for its own layers.
-    void lend_tiers() {
+    // When need_bytes > 0 and segmented VMM lending is active, unmap only enough tail segments for the prompt
+    // workspaces so the remaining hottest experts stay resident in VRAM; fall back to lend_all() otherwise.
+    void lend_tiers(uint64_t need_bytes = 0) {
         std::string te;
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
-            if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(te)) t->lend_all();
+            if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(te)) {
+                if (need_bytes > 0 && t->partial_lend() && t->lend(need_bytes)) continue;
+                t->lend_all();
+            }
         }
     }
     bool ensure_positions(int64_t positions, std::string& err) {

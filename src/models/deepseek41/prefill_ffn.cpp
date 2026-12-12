@@ -633,7 +633,7 @@ private:
                     peer_rows += ae.ne;
                     continue;
                 }
-                if (ae.src.pinned) {   // RAM experts: the second card takes a priced share of them
+                if (!ae.src.dev && ae.src.pinned) {   // RAM-only experts: the second card takes a priced share of them
                     ram_list.push_back(ae);
                     ram_bytes += (double) ae.ebytes;
                     continue;
