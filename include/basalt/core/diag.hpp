@@ -21,6 +21,7 @@ struct Diag {
     bool main_card_bits = false;   ///< --diag-main-card-bits: a stage on another card computes the main card's bits (its cuBLAS algorithms, the SM count its kernels plan by): the bitwise A/B of a peer or a split against one card
     std::map<std::string, double> exp;   ///< --exp NAME=V: short-lived experiment gates, removed when they resolve
     std::string exp_case;   ///< --exp <name>=PATH: path argument for an experiment gate
+    std::string exp_df2_section;         ///< --exp df2_section=PATH: override DFlash 2 section bytes from file
 };
 
 inline Diag& diagnostics() {

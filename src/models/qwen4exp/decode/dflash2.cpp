@@ -22,6 +22,7 @@
 #include <chrono>
 #include <climits>
 #include <cstring>
+#include <fstream>
 #include <optional>
 #include <vector>
 
@@ -239,7 +240,26 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     const int64_t N = n_embd_, AQ = (int64_t) c_.n_head * c_.head_dim, KV = (int64_t) c_.n_kv * c_.head_dim;
     const int NT = (int) c_.targets.size();
     std::vector<uint8_t> host((size_t) section.bytes);
-    if (!read_range_at(section, 0, host.data(), section.bytes, err)) return false;
+    const std::string& sec_override = basalt::core::diagnostics().exp_df2_section;
+    if (!sec_override.empty()) {
+        std::ifstream sf(sec_override, std::ios::binary | std::ios::ate);
+        if (!sf) { err = "dflash2: cannot open override section " + sec_override; return false; }
+        const auto sz = sf.tellg();
+        if (sz != (std::streamoff) section.bytes) {
+            err = "dflash2: override section size mismatch (" + std::to_string((long long) sz) + " vs " +
+                  std::to_string((long long) section.bytes) + ")";
+            return false;
+        }
+        sf.seekg(0, std::ios::beg);
+        if (!sf.read((char*) host.data(), (std::streamsize) section.bytes)) {
+            err = "dflash2: failed reading override section " + sec_override;
+            return false;
+        }
+        basalt::log::info("basalt dflash2", "loaded override section from %s (%llu bytes)", sec_override.c_str(),
+                          (unsigned long long) section.bytes);
+    } else if (!read_range_at(section, 0, host.data(), section.bytes, err)) {
+        return false;
+    }
     bool ok = true;
     // a tensor's place in the section; `type` its stored type (BF16 when the record names none)
     auto find_as = [&](const std::string& name, int64_t elems, uint64_t& off, std::string& type) {
