@@ -26,7 +26,6 @@ __host__ __device__ constexpr bool kDown40Type(int t) {
     return t == 20 || t == 40 || t == 7 || t == 6 || (t >= 144 && t <= 149);
 }
 
-
 // One row against the n <= NC activations x + off[0..n) (n >= 1, warp-uniform; offsets in q8_1 blocks, 32-bit to
 // spare registers), the whole warp.  Per activation this is row_dot: the same calls k, lane-strided the same way,
 // summed in the same order, then the same warp_sum.  Only the weight side moves out of the per-activation loop.
