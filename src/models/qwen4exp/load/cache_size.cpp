@@ -132,8 +132,8 @@ int cache_size(Context& context) {
         const int64_t draft_bind =
             ((!o.mtp.empty() && draft_head.loaded())
                  ? (int64_t) mtp.bind_bytes(draft_head.row_bytes(), draft_head.type(), n_vocab) : 0) +
-            ((o.serve && *context.df_on && native_head.loaded())
-                 ? (int64_t) context.dflash2->bind_bytes(native_head, n_vocab) : 0) +
+            ((o.serve && *context.df_on && draft_head.loaded())
+                 ? (int64_t) context.dflash2->bind_bytes(draft_head, n_vocab) : 0) +
             ((o.serve && *context.dm_on && native_head.loaded())
                  ? (int64_t) context.dmtp->bind_bytes(native_head, n_vocab) : 0);
         // What loads after the cache is sized.  The reserve is the VRAM this card keeps free while the engine serves, so

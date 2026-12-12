@@ -162,7 +162,7 @@
     "short-read": {"type": ["string", "number"], "description": "Flash-Next only. A fresh part of at most N tokens is read through decode windows."},
     "suffix-draft": {"type": ["string", "number"], "description": "Every model but GLM. Prompt lookup: fill a window from an earlier repeat of at least N tokens. Its index takes host RAM by `max-context`: 64 MiB per slot at 262,144 tokens."},
     "spec": {"type": ["string", "number"], "description": "Verify windows of at most N tokens (Qwen3.8-27B: up to 16). `0` or `1` turns it off."},
-    "drafter": {"enum": ["mtp", "dflash2", "dmtp"], "description": "A pack with both an MTP and a DFlash 2 block drafter (Qwen4-35B-A3B): which one drafts. `dmtp`: the MTP drafts the first token and a DFlash 2 block the rest behind it. `dmtp` and `dflash2` do not run with a layer split."},
+    "drafter": {"enum": ["mtp", "dflash2", "dmtp"], "description": "A pack with both an MTP and a DFlash 2 block drafter (Qwen4-35B-A3B): which one drafts. `dmtp`: the MTP drafts the first token and a DFlash 2 block the rest behind it; `dmtp` does not run with a layer split."},
     "dmtp-weights": {"enum": ["bf16", "nvfp4"], "description": "the dmtp drafter's projections: nvfp4 (default) or bf16 (an A/B arm)"},
     "draft-vocab": {"type": ["string", "number"], "description": "Inkling 2 Mini only. The token list the DFlash 2 drafter scores; `none` scores the whole vocabulary."},
     "draft-experts": {"type": ["string", "number"], "description": "DeepSeek and ERNIE-5.5-Flash. DeepSeek: experts each drafter stage keeps (`0` = all 128). ERNIE-5.5-Flash: hot drafter experts each stage caches on the main card (`0`: none; a larger value is 128; a negative one is the default)."},

@@ -477,7 +477,8 @@ public:
         df_taps_ = taps;
         df_ld_ = ld;
         df_layers_ = std::move(layers);
-        if (df_taps_ev_ == nullptr) (void) cudaEventCreateWithFlags(&df_taps_ev_, cudaEventDisableTiming);
+        if (lb_ == 0 && next_ == nullptr && df_taps_ev_ == nullptr)
+            (void) cudaEventCreateWithFlags(&df_taps_ev_, cudaEventDisableTiming);
     }
     /// A solo window's graph records this once its layers (so its taps) are done (a one-card chain of one stage, its
     /// windows without the device-planned MoE tail), else null: the block drafter's commit of the window's rows may

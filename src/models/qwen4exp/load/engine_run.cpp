@@ -82,12 +82,11 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         const bool whole_stack = o.gpus.mode == basalt::program::GpuMode::One || o.gpus.mode == basalt::program::GpuMode::Peer;
         const bool dmtp_on = has_dmtp && has_mtp && o.gpus.mode != basalt::program::GpuMode::Split &&
                              (o.drafter == "dmtp" || (o.drafter.empty() && whole_stack));
-        // the pack's plain block drafter where one card runs the whole stack (one card, or beside a peer), the MTP with a
-        // layer split or when --drafter mtp asks for it
-        const bool block = !dmtp_on && !srcs.dflash2.empty() && o.gpus.mode != basalt::program::GpuMode::Split &&
-                           (o.drafter == "dflash2" || (o.drafter.empty() && (whole_stack || !has_mtp)));
+        // the pack's plain block drafter (one card, beside a peer, or across a layer split), or the MTP when --drafter mtp asks for it
+        const bool block = !dmtp_on && !srcs.dflash2.empty() &&
+                           (o.drafter == "dflash2" || o.drafter.empty());
         if (o.drafter == "dflash2" && !block)
-            return fatal_start_error(o.model + (srcs.dflash2.empty() ? " has no dflash2 section" : ": --drafter dflash2 runs without a layer split"));
+            return fatal_start_error(o.model + (srcs.dflash2.empty() ? " has no dflash2 section" : ": --drafter dflash2 is unavailable"));
         if (o.drafter == "dmtp") {
             if (!has_dmtp) return fatal_start_error(o.model + " has no dmtp section");
             if (!has_mtp) return fatal_start_error(o.model + " has no MTP drafter: the dmtp drafter needs it for its first token");
@@ -250,8 +249,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     if (const auto code = cli::resolve_model_options(o, multi_gpu)) return *code;
     // chain B for batch windows (batch > 1 takes no pair): on by rule, no flag. The first-card reserve is added here
     // and taken back by chain_b_off when the experts would not fit beside it.
-    bool pipe_batch_want = multi_gpu && o.gpus.cards.size() == 2 && !o.mtp.empty() && o.serve && o.batch > 1 &&
-                           o.dflash2.empty() && o.dmtp.empty() && !o.reproducible && !o.vision &&
+    bool pipe_batch_want = multi_gpu && o.gpus.cards.size() == 2 && (!o.mtp.empty() || !o.dflash2.empty()) && o.serve && o.batch > 1 &&
+                           o.dmtp.empty() && !o.reproducible && !o.vision &&
                            cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
     if (pipe_batch_want) o.vram_reserve_mib += kPairMib0;
     if (o.serve) basalt::platform::watch_resident_ram(o.resident_cpu_experts, 0);

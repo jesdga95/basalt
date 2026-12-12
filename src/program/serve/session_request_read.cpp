@@ -466,6 +466,9 @@ Flow SessionRequest::complete_begin() {
 Flow SessionRequest::read_windows(int64_t to, int fw) {
     int32_t pick = 0;
     basalt::model::ModelSession* s = &rt_.session();
+    // Return any open prompt-path cache loan before running verifier windows (mirrors slot_read's read_window path),
+    // so folded prompt tail tokens run with the full resident expert cache instead of spilling to the doorbell graph.
+    if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;
     while (at < to) {
         int keep = (int) std::min<int64_t>(fw, to - at);
         basalt::model::DecodeRequest d;

@@ -508,8 +508,9 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
 
 bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& progress, std::string& e) {
     progress_ = progress;
+    basalt::prefill::Prefill& head = rt_.multi_gpu ? rt_.stages.back()->sp : rt_.sp;
     // the drafter's K/V of each chunk's rows, which the prompt path hands over after the chunk
-    const auto on_chunk = [this](const float* R_rows_in, int64_t T, int64_t p0, std::string& ce) -> bool {
+    const auto on_chunk = [this, &head](const float* R_rows_in, int64_t T, int64_t p0, std::string& ce) -> bool {
         const float* R_rows = R_rows_in;
         std::vector<int32_t> nxt((size_t) T);
         for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = ids[(size_t) (p0 + t + 1)];
@@ -576,10 +577,13 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
             if (!ok) return false;
         }
         if (rt_.df_on) {   // the block drafter's context: the chunk's last rows, the ones its window can still reach
-            const int64_t nt = rt_.sp.dflash2_tap_rows(T);
+            const int64_t nt = head.dflash2_tap_rows(T);
             const int64_t tail = p0 + T - nt;
             if (nt < T) rt_.dflash2.skip_prompt_gap(rt_.df_read_sess, tail);
-            if (!rt_.dflash2.commit(1, rt_.df_read_sess, 0, (int) nt, tail, nullptr, ce)) return false;
+            const basalt::core::OnDevice on_df(0);
+            if (!rt_.dflash2.commit(1, rt_.df_read_sess, 0, (int) nt, tail, nullptr, ce,
+                                    rt_.multi_gpu ? head.last_dflash2_taps() : nullptr))
+                return false;
         }
         if (rt_.dm_on) {   // the DMTP drafter's context: the same chunk rows
             const int64_t nt = rt_.sp.dflash2_tap_rows(T);
@@ -590,7 +594,6 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
         basalt::core::progress_beat();
         return true;
     };
-    basalt::prefill::Prefill& head = rt_.multi_gpu ? rt_.stages.back()->sp : rt_.sp;
     head.on_chunk = on_chunk;
     const SplitPlan split = split_plan(a0, b0, rt_.read_no_split_ ? "the read has pictures or the slot's own position table" : nullptr);
     bool ok = lend(b0 - a0, e, split.chunk, split.head);

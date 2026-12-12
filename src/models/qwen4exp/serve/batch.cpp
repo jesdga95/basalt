@@ -204,10 +204,10 @@ bool Engine::slot_windows(Session* const* ss, const basalt::model::DecodeRequest
 
 bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequest* reqs, int n, int c, WinArgs& w, std::string& e) {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
-    struct SlotDrawn { bool valid; int64_t pos; int32_t anchor; int n; } drawn[MR];
+    struct SlotDrawn { bool valid; int64_t pos; int32_t anchor; int n; int bank; } drawn[MR];
     for (int i = 0; i < n; ++i) {
         Session& s = *ss[i];
-        if (i < MR) drawn[i] = {s.drawn_valid_, s.drawn_pos_, s.drawn_anchor_, s.drawn_n_};
+        if (i < MR) drawn[i] = {s.drawn_valid_, s.drawn_pos_, s.drawn_anchor_, s.drawn_n_, s.drawn_bank_};
         s.clear_drawn();
     }
     if (n < 1 || n > MR) { e = "a batch window of " + std::to_string(n) + " segments"; return false; }
@@ -241,15 +241,16 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
             sp.q_n = 0;
             const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
             if (df_on && draw_scale > 0.0f && sp.draw_drafts && !sp.greedy && sp.temperature > 0.0f && r.drawn_drafts &&
-                r.n_tokens > 1 && drawn[i].valid && drawn[i].pos == r.pos && drawn[i].anchor == r.tokens[0] &&
+                r.n_tokens > 1 && drawn[i].valid && (!pipe_batch_on || drawn[i].bank == (c & 1)) &&
+                drawn[i].pos == r.pos && drawn[i].anchor == r.tokens[0] &&
                 r.n_tokens - 1 <= drawn[i].n && r.n_tokens - 1 <= s.n_dr_) {
                 bool match = true;
                 for (int j = 0; j < r.n_tokens - 1; ++j)
                     if (r.tokens[j + 1] != s.dr_[j]) { match = false; break; }
                 if (match) {
                     sp.n_drawn = r.n_tokens - 1;
-                    sp.q_ids = dflash2.slot_q_ids_dev(s.b_);
-                    sp.q_p = dflash2.slot_q_p_dev(s.b_);
+                    sp.q_ids = dflash2.slot_q_ids_dev(s.b_, drawn[i].bank);
+                    sp.q_p = dflash2.slot_q_p_dev(s.b_, drawn[i].bank);
                     sp.q_n = dflash2.config().top_k;
                 }
             }
