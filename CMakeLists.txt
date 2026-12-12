@@ -2042,7 +2042,10 @@ target_include_directories(s_gemv_q8k_parity PRIVATE ${_gpu_include_directories}
 target_link_libraries(s_gemv_q8k_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME s_gemv_q8k_parity COMMAND s_gemv_q8k_parity --selftest)
 
-add_executable(qsa_parity tests/models/qwen4exp/kernels/qsa_parity.cpp)
+add_executable(qsa_parity
+    tests/models/qwen4exp/kernels/qsa_parity.cpp
+    tests/models/qwen4exp/kernels/qsa_parity_decode.cpp
+    tests/models/qwen4exp/kernels/qsa_parity_select.cpp)
 target_include_directories(qsa_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(qsa_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME qsa_parity COMMAND qsa_parity --selftest)
