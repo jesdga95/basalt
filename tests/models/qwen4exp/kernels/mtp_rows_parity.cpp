@@ -12,6 +12,7 @@
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -128,6 +129,7 @@ void w8a8_rows(int n_in, int n_out, int n_rows, cudaStream_t s, std::mt19937& rn
     const size_t pb = k::w8a8_plane_bytes(n_out, n_in);
     uint8_t* plane = dev<uint8_t>(pb);
     put(plane, weight_bytes(pb, rng));
+    k::i8p_pack(plane, n_in, n_out, s);   // the int8 rows as the bit planes the head reads
     std::vector<int32_t> ids((size_t) n_rows);
     std::uniform_int_distribution<int> r(0, n_out - 1);
     for (auto& v : ids) v = r(rng);
@@ -142,20 +144,20 @@ void w8a8_rows(int n_in, int n_out, int n_rows, cudaStream_t s, std::mt19937& rn
     std::vector<std::vector<float>> alone(8);
     for (int j = 0; j < 8; ++j) {
         k::w8a8_quantize(dx + (size_t) j * n_in, key, n_in, 1, s);
-        k::w8a8_head_rows(plane, n_in, n_out, dids, n_rows, key, 1, y, s);
+        k::i8p_head_rows(plane, n_in, n_out, dids, n_rows, key, 1, y, s);
         alone[j] = get(y, n_rows);
     }
     bool ok = true;
     int bad_c = 0, bad_j = 0;
     for (int c = 2; c <= 8 && ok; ++c) {
         k::w8a8_quantize(dx, key, n_in, c, s);
-        k::w8a8_head_rows(plane, n_in, n_out, dids, n_rows, key, c, y, s);
+        k::i8p_head_rows(plane, n_in, n_out, dids, n_rows, key, c, y, s);
         const std::vector<float> h = get(y, (size_t) n_rows * c);
         for (int j = 0; j < c && ok; ++j)
             if (std::memcmp(h.data() + (size_t) j * n_rows, alone[j].data(), (size_t) n_rows * 4) != 0) { ok = false; bad_c = c; bad_j = j; }
     }
     char name[128], d[64];
-    std::snprintf(name, sizeof name, "w8a8_head_rows %d of %d x %d: ncols 2..8 == each column alone", n_rows, n_out, n_in);
+    std::snprintf(name, sizeof name, "i8p_head_rows %d of %d x %d: ncols 2..8 == each column alone", n_rows, n_out, n_in);
     std::snprintf(d, sizeof d, "ncols %d column %d differs", bad_c, bad_j);
     verdict(name, ok, ok ? "" : d);
     cudaFree(plane); cudaFree(dids); cudaFree(dx); cudaFree(key); cudaFree(y);
