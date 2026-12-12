@@ -392,7 +392,7 @@ def make_handler(target: Service | Router):
                     if shown is None:
                         self._json(404, {"error": {"message": "model not found"}})
                     else:
-                        self._json(200, router.metrics(shown))
+                        self._json(200, router.metrics(shown, combined=name is None))
             elif path in ("/api/docs/search", "/api/docs/read", "/api/salty/config"):
                 if self._authorized():
                     self._salty(path)
@@ -528,9 +528,17 @@ def make_handler(target: Service | Router):
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
                 if path in ("/sleep", "/wake"):
-                    if req:
-                        raise ValueError("send an empty JSON object")
-                    result = router.sleep_control(wake=path == "/wake")
+                    if req and set(req) != {"model"}:
+                        raise ValueError('send an empty JSON object, or {"model": NAME}')
+                    if req:                                     # one model, as idle-sleep: its next request wakes it
+                        router.await_model(req["model"])
+                        target = router.service_for(req["model"])
+                        if target is None:
+                            self._json(404, {"error": {"message": "model not found"}})
+                            return
+                        result = router.sleep_model(target, wake=path == "/wake")
+                    else:                                       # every loaded model, held until POST /wake
+                        result = router.sleep_control(wake=path == "/wake")
                     code = (200 if result in ("asleep", "awake") else 409 if result == "busy"
                             else 501 if result == "unsupported" else 503)
                     body = {"status": str(result)}

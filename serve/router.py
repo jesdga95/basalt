@@ -269,6 +269,10 @@ class Router:
             with self.park_lock:
                 held = [self.cache.held_mib(r) for r in self.replicas_for(svc) if r in self.cache]
                 model["parked_mib"] = sum(held) if held else None
+        if self.max_loaded > 1:                         # each loaded model's own load: its requests granted and waiting
+            with self.cv:
+                model["running"] = self.busy[svc]
+                model["queued"] = sum(t.holds for t in self.queue if t.svc is svc)
         return model
 
     def starting_frame(self) -> dict:
@@ -315,8 +319,9 @@ class Router:
         return [row for replica, offset in self._slot_offsets(svc).items() if replica.loaded()
                 for row in self._rows_at(replica.slot_table()[0], offset)]
 
-    def metrics(self, svc, include_slots: bool = False, *, model_queue: bool = False) -> dict:
-        """Include the router queue for the console or only this model's turns for its Prometheus series."""
+    def metrics(self, svc, include_slots: bool = False, *, model_queue: bool = False, combined: bool = False) -> dict:
+        """Include the router queue for the console or only this model's turns for its Prometheus series. `combined`
+        (the console, /metrics without a model): with several models loaded, the generation rate is all of theirs."""
         m = svc.metrics(include_slots=True) if include_slots else svc.metrics()
         if svc in self.pools:
             replicas = [m, *(r.metrics(include_slots=True) if include_slots else r.metrics() for r in self.pools[svc][1:])]
@@ -343,6 +348,15 @@ class Router:
             m["live"]["queue"] = [q for r in live for q in r["queue"]]
             rates = [r["tok_s"] for r in live if r["tok_s"] is not None]
             m["live"]["tok_s"] = round(sum(rates), 1) if rates else None
+        if combined and self.max_loaded > 1:
+            with self.cv:
+                others = [r for s in self.active if s is not svc for r in self.replicas_for(s)]
+            rate = sum(r.telemetry_extra()["tok_s"] or 0.0 for r in others)
+            if rate > 0:                                # another model generates: the figure is the sum, like a pool's
+                live = m["live"] = dict(m["live"])
+                live["tok_s"] = round((live["tok_s"] or 0.0) + rate, 1)
+                if live["state"] in ("idle", "asleep", "unloaded"):
+                    live["state"] = "generating"
         now = time.time()
         with self.cv:
             waiting = [{"api": None, "model": t.svc.model, "prompt_tokens": None, "waited_s": round(now - t.at, 1)}
@@ -520,6 +534,29 @@ class Router:
             with self.cv:
                 self.slept = [svc for svc in svcs if any(r.external_sleep for r in self.replicas_for(svc))]
                 self._sleep_control = False
+                self._unloading = None
+                self.cv.notify_all()
+
+    def sleep_model(self, svc, wake: bool = False) -> str:
+        """One model sleeps as idle-sleep does (its VRAM freed, its next request wakes it) or wakes, every loaded replica
+        of a pool, while the others serve. It holds the model like an unload: no swap, unload, load or hold overlaps it."""
+        with self.cv:
+            if self.stopping or self.slept or self._sleep_control:
+                return Outcome("busy", "GPU control is held; POST /wake before using the models")
+            if self.swap or self._unloading:
+                return Outcome("busy", "another model is swapping or unloading")
+            if self.busy[svc] or any(t.svc is svc for t in self.queue):
+                return Outcome("busy", "a request is running or queued")
+            replicas = [r for r in self.replicas_for(svc) if r.loaded()] if svc in self.active else []
+            if not replicas:                            # a parked model wakes through a load, which swaps it in
+                return "not loaded"
+            self._unloading = svc                       # its new requests wait, and no swap starts
+        want = "awake" if wake else "asleep"
+        try:
+            results = [r.wake() if wake else r.sleep() for r in replicas]
+            return next((r for r in results if r != want), want)
+        finally:
+            with self.cv:
                 self._unloading = None
                 self.cv.notify_all()
 

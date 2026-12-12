@@ -88,7 +88,7 @@ class FakeRouter:
     def shown(self):
         return self.current
 
-    def metrics(self, svc, include_slots=False):
+    def metrics(self, svc, include_slots=False, combined=False):
         return self._metrics_fn(svc, include_slots=include_slots)
 
 

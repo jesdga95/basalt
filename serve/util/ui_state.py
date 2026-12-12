@@ -42,7 +42,7 @@ class UIState:
             try:
                 key = self._key()
                 if key != previous or time.monotonic() >= deadline:
-                    data = self.router.metrics(self.router.shown(), include_slots=True) if self.router.services \
+                    data = self.router.metrics(self.router.shown(), include_slots=True, combined=True) if self.router.services \
                         else self.router.starting_frame()
                     frame = b"event: state\ndata: " + json.dumps(data, ensure_ascii=False).encode() + b"\n\n"
                     with self.cv:

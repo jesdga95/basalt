@@ -4,6 +4,7 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import threading
 import time
 import unittest
 from unittest import mock
@@ -47,9 +48,13 @@ class CoResident(Base):
         self.out = io.StringIO()
         self.printing = mock.patch("builtins.print", lambda *a, **k: self.out.write(" ".join(map(str, a)) + "\n"))
         self.printing.start()
-        self.router = Router(list(self.svcs.values()), self.CACHE, 1024 if self.CACHE else 0, max_loaded=self.MAX)
+        self.router = Router(list(self.svcs.values()), self.CACHE, 1024 if self.CACHE else 0, max_loaded=self.MAX,
+                             pools=self.pools())
         self.httpd = handler.serve(self.router, port=0)
         self.port = self.httpd.server_address[1]
+
+    def pools(self):
+        return None
 
     def tearDown(self):
         self.printing.stop()
@@ -232,6 +237,202 @@ class Control(CoResident):
             return r.status, json.loads(r.read())
         finally:
             c.close()
+
+
+class SleepOne(CoResident):
+    """POST /sleep and /wake naming a model: that model sleeps as idle-sleep does, the others keep serving."""
+
+    def control(self, path, body):
+        c = self.conn()
+        try:
+            c.request("POST", path, body=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+            r = c.getresponse()
+            return r.status, json.loads(r.read())
+        finally:
+            c.close()
+
+    def rows(self):
+        return {m["id"]: m for m in self.get("/v1/models")[1]["data"]}
+
+    def test_one_model_sleeps_and_its_next_request_wakes_it(self):
+        self.chat("A")
+        self.chat("B")
+        self.assertEqual(self.control("/sleep", {"model": "A"}), (200, {"status": "asleep"}))
+        self.assertEqual((self.engines["A"].asleep, self.engines["B"].asleep), (True, False))
+        self.assertEqual(self.router.slept, [])                 # no hold: the others serve, and A's request wakes it
+        self.assertEqual((self.rows()["A"]["status"]["value"], self.rows()["A"]["asleep"]), ("loaded", True))
+        self.assertEqual(self.chat("B")[0], 200)
+        self.assertTrue(self.engines["A"].asleep)
+        self.assertEqual(self.chat("A")[0], 200)
+        self.assertFalse(self.engines["A"].asleep)
+        self.assertEqual([e for e in self.events if e[0] in ("start", "end", "sleep", "wake")],
+                         [("start", "A"), ("start", "B"), ("sleep", "A"), ("wake", "A")])
+        self.assertEqual(self.loaded(), ["B", "A"])
+
+    def test_wake_names_one_model(self):
+        self.chat("A")
+        self.chat("B")
+        self.control("/sleep", {"model": "B"})
+        self.assertEqual(self.control("/wake", {"model": "B"}), (200, {"status": "awake"}))
+        self.assertFalse(self.engines["B"].asleep)
+        self.assertEqual(self.control("/wake", {"model": "A"}), (200, {"status": "awake"}))   # awake already
+        self.assertEqual(self.order(), [("start", "A"), ("start", "B")])
+
+    def test_a_model_serving_or_waiting_is_refused_and_the_others_are_not(self):
+        self.chat("B")
+        self.engines["A"].release.clear()
+        replies = {}
+        running = self.chat_later("A", replies)
+        self.wait_until(lambda: self.engines["A"].generating == 1)
+        self.assertEqual(self.rows()["A"]["running"], 1)
+        status, body = self.control("/sleep", {"model": "A"})
+        self.assertEqual((status, body["status"], body["reason"]), (409, "busy", "a request is running or queued"))
+        self.assertEqual(self.control("/sleep", {"model": "B"})[0], 200)
+        self.svcs["C"].gpu_indices = [0]                        # C needs A gone: it waits for A's request
+        waiting = self.chat_later("C", replies)
+        self.wait_until(lambda: self.queued() == ["C"])
+        self.assertEqual((self.rows()["C"]["running"], self.rows()["C"]["queued"]), (0, 1))
+        self.assertEqual(self.control("/wake", {"model": "C"})[0], 409)
+        self.engines["A"].release.set()
+        for t in (running, waiting):
+            t.join(10)
+        self.assertEqual((replies["A"][0], replies["C"][0]), (200, 200))
+        self.assertEqual(self.rows()["C"]["running"], 0)
+
+    def test_unknown_unsupported_and_not_loaded(self):
+        self.chat("A")
+        self.assertEqual(self.control("/sleep", {"model": "Z"})[0], 404)
+        self.assertEqual(self.control("/sleep", {"model": "A", "x": 1})[0], 400)
+        self.assertEqual(self.control("/sleep", {"model": "C"}), (503, {"status": "not loaded"}))
+        self.assertEqual(self.control("/wake", {"model": "C"}), (503, {"status": "not loaded"}))
+        self.assertEqual(self.order(), [("start", "A")])        # a wake never loads a model
+        self.engines["A"].can_sleep = lambda: False
+        status, body = self.control("/sleep", {"model": "A"})
+        self.assertEqual((status, body["status"]), (501, "unsupported"))
+
+    def test_a_swap_under_way_refuses_it(self):
+        self.chat("A")
+        self.chat("B")
+        self.engines["C"].hold_start = True
+        replies = {}
+        late = self.chat_later("C", replies)
+        self.wait_until(lambda: ("start", "C") in self.events)
+        status, body = self.control("/sleep", {"model": "B"})   # B is not the one going, but no sleep overlaps a swap
+        self.assertEqual((status, body["reason"]), (409, "another model is swapping or unloading"))
+        self.engines["C"].gate.set()
+        late.join(10)
+        self.assertEqual(replies["C"][0], 200)
+
+    def test_a_sleep_under_way_holds_swaps_unloads_and_the_model_s_requests(self):
+        self.chat("A")
+        self.chat("B")
+        gate, entered, sleep = threading.Event(), threading.Event(), self.engines["A"].sleep
+
+        def slow_sleep(*a, **k):
+            entered.set()
+            gate.wait(10)
+            sleep(*a, **k)
+        self.engines["A"].sleep = slow_sleep
+        out = {}
+        t = threading.Thread(target=lambda: out.update(r=self.control("/sleep", {"model": "A"})))
+        t.start()
+        self.assertTrue(entered.wait(10))
+        replies = {}
+        swap = self.chat_later("C", replies, key="C")            # the count is full: C waits for the sleep to end
+        self.wait_until(lambda: self.queued() == ["C"])
+        mine = self.chat_later("A", replies, key="A")            # A's request waits too
+        self.wait_until(lambda: self.queued() == ["C", "A"])
+        self.assertEqual(self.post("/v1/unload", {"model": "B"})[0], 409)
+        self.assertEqual(self.control("/sleep", {"model": "B"})[0], 409)
+        self.assertEqual(self.control("/sleep", {})[0], 409)
+        self.assertNotIn(("start", "C"), self.events)
+        gate.set()
+        for th in (t, swap, mine):
+            th.join(10)
+        self.assertEqual(out["r"], (200, {"status": "asleep"}))
+        self.assertEqual((replies["A"][0], replies["C"][0]), (200, 200))
+        self.assertEqual(self.order(("start", "end", "sleep")),   # the sleep ended first; then C took the oldest, A
+                         [("start", "A"), ("start", "B"), ("sleep", "A"), ("end", "A"), ("start", "C"), ("end", "B"),
+                          ("start", "A")])
+
+
+class PoolSleep(CoResident):
+    """A pooled model (one replica per card) sleeps and wakes as one."""
+    control = SleepOne.control
+
+    def pools(self):
+        primary = self.svcs["A"]
+        second = self.engines["A2"] = CardEngine(primary.tok, "A2", self.events)
+        replica = Service(second, primary.tok, primary.template, model_name="A")
+        replica.gpu_index, replica.gpu_indices = 3, [3]
+        replica._sleep_fits = lambda *a, **k: None
+        replica.share_model_state(primary)
+        return {primary: [primary, replica]}
+
+    def test_a_pool_sleeps_and_wakes_every_replica(self):
+        self.chat("A")
+        self.chat("B")
+        self.assertEqual(self.control("/sleep", {"model": "A"}), (200, {"status": "asleep"}))
+        self.assertEqual([self.engines[n].asleep for n in ("A", "A2", "B")], [True, True, False])
+        self.assertEqual(self.control("/wake", {"model": "A"}), (200, {"status": "awake"}))
+        self.assertEqual([self.engines[n].asleep for n in ("A", "A2")], [False, False])
+
+
+class SleepOneAtATime(CoResident):
+    """max-loaded-models 1, the console's rows name their model too: the same per-model sleep, and the rows as before."""
+    MAX = 1
+    control = SleepOne.control
+
+    def test_the_loaded_model_sleeps_and_wakes_by_name(self):
+        self.chat("A")
+        self.assertEqual(self.control("/sleep", {"model": "A"}), (200, {"status": "asleep"}))
+        self.assertEqual(self.control("/sleep", {"model": "B"}), (503, {"status": "not loaded"}))
+        self.assertEqual(self.chat("A")[0], 200)
+        self.assertEqual(self.order(("start", "end", "sleep", "wake")), [("start", "A"), ("sleep", "A"), ("wake", "A")])
+        for row in self.get("/v1/models")[1]["data"]:
+            self.assertNotIn("running", row)
+            self.assertNotIn("queued", row)
+
+
+class SleepTheOnlyModel(SleepOneAtATime):
+    NAMES = ("A",)
+    CARDS = {"A": [0]}
+
+    def test_the_loaded_model_sleeps_and_wakes_by_name(self):
+        self.assertEqual(self.control("/wake", {"model": "A"}), (503, {"status": "not loaded"}))   # it does not load
+        self.chat("A")
+        self.assertEqual(self.control("/sleep", {"model": "A"}), (200, {"status": "asleep"}))
+        self.assertEqual(self.chat("A")[0], 200)
+        self.assertEqual(self.order(("start", "end", "sleep", "wake")), [("start", "A"), ("sleep", "A"), ("wake", "A")])
+
+
+class Combined(CoResident):
+    """With several models loaded, the console's and /metrics' generation rate is all of theirs; ?model= is one's."""
+
+    def test_the_rate_sums_the_loaded_models(self):
+        self.chat("A")
+        self.chat("B")
+        shown = self.router.shown().model
+        other = "A" if shown == "B" else "B"
+        extra = {"tok_s": 40.0, "prefill_tok_s_mean": 0.0, "slot_tok_s": []}
+        with mock.patch.object(self.svcs[other], "telemetry_extra", return_value=extra):
+            live = self.get("/metrics")[1]["live"]
+            self.assertEqual((live["state"], live["tok_s"]), ("generating", 40.0))
+            self.assertEqual(self.get(f"/metrics?model={shown}")[1]["live"]["tok_s"], None)
+            self.assertEqual(self.router.metrics(self.router.shown(), combined=True)["live"]["tok_s"], 40.0)
+            with mock.patch.object(self.svcs[shown], "_tok_s", return_value=25.0):
+                self.svcs[shown].status.update(busy=True, first_token=time.time())
+                try:
+                    live = self.get("/metrics")[1]["live"]
+                finally:
+                    self.svcs[shown].status.update(busy=False, first_token=None)
+            self.assertEqual((live["state"], live["tok_s"]), ("generating", 65.0))
+            c = self.conn()
+            c.request("GET", "/metrics?format=prometheus")
+            text = c.getresponse().read().decode()
+            c.close()
+        for name in ("A", "B"):                                   # Prometheus keeps one series per model
+            self.assertIn(f'basalt_decode_tokens_per_second{{model_name="{name}"}} 0\n', text)
 
 
 class OneAtATime(Base):
