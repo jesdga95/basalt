@@ -2,8 +2,10 @@
 // reference, on random weights (no model file).
 //
 //   glm5next_vision_parity [--bench]
+//   glm5next_vision_parity <model.basalt | mmproj.gguf> [--dump DIR] [--reps N] [--cells N] <image>...
 // --bench times whole encodes at 48 x 24 and reports GB/s over the weight bytes one encode reads.
-//
+// With a model/projector and image(s): encodes real pictures on the shipped projector, reports plan and
+// encode time, and optionally dumps DIR/<stem>.f32 (embeddings [tokens][proj]) for an outside reference.
 // Writes a projector GGUF of the glm5next layout (two layers, E = 1024, F = 4096, 16 heads of 64, patch 14,
 // merge 2, projection = context = 1024: the encoder's hard-wired geometry) and compares the embeddings it
 // returns against the same computation in double on the CPU, at three patch grids:
@@ -14,19 +16,24 @@
 // and the approximate math functions; the gate is the relative L2 of the whole output.
 #include "basalt/core/model_file.hpp"
 #include "basalt/vision/mmproj.hpp"
+#include "basalt/vision/preprocess.hpp"
 #include "models/glm5next/vision.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <random>
 #include <string>
 #include <vector>
-
 namespace {
 
 using basalt::models::glm5next::VisionEncoder;
@@ -427,10 +434,101 @@ bool bench_grid(VisionEncoder& enc, int gx, int gy) {
                 gx, gy, n, ng, per, 1000.0 / per, 1000.0 * per / ng, wb / per / 1e6, wb / 1048576.0);
     return true;
 }
+using Clock = std::chrono::steady_clock;
+double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+
+std::string stem(const std::string& path) {
+    const size_t slash = path.find_last_of("/\\");
+    const size_t start = slash == std::string::npos ? 0 : slash + 1;
+    const size_t dot = path.find_last_of('.');
+    const size_t end = (dot == std::string::npos || dot < start) ? path.size() : dot;
+    return path.substr(start, end - start);
+}
+
+bool write_bytes(const std::string& path, const void* p, size_t n) {
+    std::ofstream f(path, std::ios::binary);
+    return f && f.write(static_cast<const char*>(p), (std::streamsize) n).good();
+}
+
+int run_real(int argc, char** argv) {
+    std::string model, dump;
+    int reps = 3, cells = basalt::models::glm5next::kVisionMaxTokens, fail = 0;
+    std::vector<std::string> images;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--dump" && i + 1 < argc) dump = argv[++i];
+        else if (a == "--reps" && i + 1 < argc) reps = std::max(1, std::atoi(argv[++i]));
+        else if (a == "--cells" && i + 1 < argc) cells = std::max(1, std::atoi(argv[++i]));
+        else if (!a.empty() && a[0] == '-') { model.clear(); break; }
+        else if (model.empty()) model = a;
+        else images.push_back(a);
+    }
+    if (model.empty() || images.empty()) {
+        std::fprintf(stderr, "usage: glm5next_vision_parity [--bench]\n"
+                             "       glm5next_vision_parity <model.basalt | mmproj.gguf> [--dump DIR] [--reps N] [--cells N] <image>...\n");
+        return 2;
+    }
+    std::string err;
+    basalt::core::ModelFile file;
+    basalt::core::FileRange range(model);
+    if (model.size() > 7 && model.compare(model.size() - 7, 7, ".basalt") == 0) {
+        if (!file.open(model, err) || file.range("vision/mmproj").empty()) {
+            std::printf("no vision/mmproj in %s %s\n", model.c_str(), err.c_str());
+            return 2;
+        }
+        range = file.range("vision/mmproj");
+    }
+    basalt::vision::Mmproj mp;
+    if (!mp.open(range, err, "glm5next")) { std::printf("projector: %s\n", err.c_str()); return 2; }
+    basalt::models::glm5next::VisionBlas blas;
+    VisionEncoder enc;
+    if (!enc.init(mp, blas, err)) { std::printf("init: %s\n", err.c_str()); return 2; }
+    std::printf("encoder: %d layers, %d wide, proj %d, merge %d\n",
+                mp.hp().layers, mp.hp().embd, mp.hp().proj, mp.hp().merge);
+    for (const std::string& path : images) {
+        std::ifstream f(path, std::ios::binary);
+        const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        basalt::vision::Image img;
+        const auto t0 = Clock::now();
+        if (bytes.empty() || !basalt::vision::decode_image(bytes.data(), bytes.size(), img, err)) {
+            std::printf("%s: %s\n", path.c_str(), bytes.empty() ? "cannot read" : err.c_str());
+            ++fail;
+            continue;
+        }
+        const VisionPlan plan = basalt::models::glm5next::plan_image(img.w, img.h, mp.hp().merge, mp.hp().min_pixels, cells);
+        std::vector<float> rows, out;
+        basalt::models::glm5next::image_patches(img, plan, mp.hp().mean, mp.hp().std, rows);
+        const double t_prep = ms_since(t0);
+        if (!enc.encode(rows, plan, out, err)) { std::printf("%s: %s\n", path.c_str(), err.c_str()); ++fail; continue; }
+        const auto t1 = Clock::now();
+        bool ok = true;
+        for (int r = 0; r < reps; ++r) {
+            if (!enc.encode(rows, plan, out, err)) { std::printf("%s: %s\n", path.c_str(), err.c_str()); ++fail; ok = false; break; }
+        }
+        if (!ok) continue;
+        const double t_enc = ms_since(t1) / reps;
+        std::printf("%s: %dx%d -> %dx%d (%d patches -> %d tokens); prep %.1f ms, encode %.2f ms\n",
+                    stem(path).c_str(), img.w, img.h, plan.width, plan.height, plan.n_patches(), plan.n_tokens(), t_prep, t_enc);
+        if (out.size() != (size_t) plan.n_tokens() * mp.hp().proj) {
+            std::printf("  %zu values, expected %zu\n", out.size(), (size_t) plan.n_tokens() * mp.hp().proj);
+            ++fail;
+        } else if (!std::all_of(out.begin(), out.end(), [](float v) { return std::isfinite(v); })) {
+            std::printf("  non-finite value in encoder output\n");
+            ++fail;
+        }
+        if (!dump.empty() && !write_bytes(dump + "/" + stem(path) + ".f32", out.data(), out.size() * sizeof(float))) {
+            std::printf("  cannot write dump\n");
+            ++fail;
+        }
+    }
+    std::printf("%s\n", fail ? "FAILED" : "all ok");
+    return fail ? 1 : 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     if (cudaFree(nullptr) != cudaSuccess) { std::printf("no CUDA device\n"); return 77; }
+    if (argc > 1 && std::strcmp(argv[1], "--bench") != 0) return run_real(argc, argv);
     const std::string path = "glm5next_vision_parity.gguf";
     write_gguf(path.c_str());
     basalt::core::FileRange fr;
