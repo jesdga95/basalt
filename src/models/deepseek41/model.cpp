@@ -8,6 +8,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
+#include "basalt/model/pack_json.hpp"
 #include "models/deepseek41/model.hpp"
 
 #include "basalt/artifact/dequant.hpp"
@@ -68,15 +69,6 @@ constexpr int kMxfp4 = 39;
 constexpr uint64_t kMxfp4BlockElems = 32;
 constexpr uint64_t kMxfp4BlockBytes = 17;
 constexpr uint64_t kMxfp4Pad = 16;
-
-/// The layer `name` belongs to ("blk.<l>.*"), -1 for a global tensor.
-int tensor_layer(const std::string& name) {
-    if (name.compare(0, 4, "blk.") != 0) return -1;
-    size_t i = 4;
-    int l = 0;
-    while (i < name.size() && name[i] >= '0' && name[i] <= '9') l = l * 10 + (name[i++] - '0');
-    return i < name.size() && name[i] == '.' && i > 4 ? l : -1;
-}
 
 /// The device bytes `name` takes as it loads (the tensor loop's own roundings: the BF16 routers widen to F32).
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
@@ -151,7 +143,7 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
             d.bytes = t.bytes * 2;
         }
         // the card of a split runs the tensor's layer (the global tensors and the head ride with the head card)
-        const int tl = tensor_layer(name);
+        const int tl = model::pack_json::tensor_layer(name);
         d.device = card_device(tl >= 0 ? card_of(tl) : head_card());
         core::OnDevice here(d.device);
         if (cudaMalloc(&d.ptr, d.bytes) != cudaSuccess) {
@@ -482,7 +474,7 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
     for (int l = 0; l < g.n_layers; ++l) {
         uint64_t bytes = 0;
         for (const auto& [name, t] : pack_.tensors)
-            if (tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t);
+            if (model::pack_json::tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t);
         bytes += layer_cache_bytes(g, l, want, cache_format_);
         s.layer.push_back(bytes);
     }
@@ -491,7 +483,7 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
     uint64_t head_side = 0;
     uint64_t card0_side = 0;
     for (const auto& [name, t] : pack_.tensors)
-        if (tensor_layer(name) < 0 && name != "token_embd.weight" && name != "per_layer_token_embd.weight")
+        if (model::pack_json::tensor_layer(name) < 0 && name != "token_embd.weight" && name != "per_layer_token_embd.weight")
             head_side += tensor_dev_bytes(name, t);
     const uint64_t ws_bytes = ctxp::workspace_bytes(want);
     split_dsp_head_ = split_dsp_card0_ = 0;
@@ -791,7 +783,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         const auto bytes = [first, c](int64_t p) { return first->kv_floor_bytes(c, p); };
         std::string e;
         if (!core::hold_kv_floor(kv_pool_[(size_t) c], req.kv_floor, {std::max(req.sessions, 1), context(), bytes}, kv_pool_[(size_t) c].pool.budget(),
-                                 "deepseek41" + std::string(cards() > 1 ? " card " + std::to_string(c) : ""), e, first->kv_floor_after(c), true))
+                                 cards() > 1 ? "CUDA" + std::to_string(card_device(c)) : std::string(), e, first->kv_floor_after(c), true))
             r = {model::Status::Error, e};
     }
     if (r.ok()) r = sessions.front()->prepare();

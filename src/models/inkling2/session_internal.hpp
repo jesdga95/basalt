@@ -19,6 +19,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/graph.hpp"
+#include "basalt/core/head_draws.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/vmm.hpp"
@@ -318,8 +319,16 @@ public:
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
 
-    int64_t kv_bytes() const override {
-        return (int64_t) backing_bytes();   // the rings are in the pool
+    std::vector<CardKv> kv_by_card() const override {   // the rings are in the pool
+        std::vector<CardKv> out{{m_.card_device(0), backing_on(0)}};
+        if (m_.cards() > 1) out.push_back({m_.card_device(1), backing_on(1)});
+        return out;
+    }
+    std::vector<CardKv> kv_unmapped_by_card() const override {
+        std::vector<CardKv> out;
+        for (int c = 0; c < m_.cards(); ++c)
+            if (const uint64_t held = m_.kv_pool(c).reservoir.free_bytes(); held > 0) out.push_back({m_.card_device(c), held});
+        return out;
     }
     model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override {
@@ -379,8 +388,7 @@ private:
     };
     bool check(std::string& err);
     // session_decode.cpp
-    bool device_bias(float*& dev, const float* host, std::string& err);
-    bool device_mask(uint32_t*& dev, const uint32_t* host, std::string& err);
+    core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }
     bool pick(const model::DecodeRequest& r, int t0, int rows, std::string& err);
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st);
     bool draw_setup(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st);
@@ -457,10 +465,7 @@ private:
     std::vector<int32_t> picks_;
     std::vector<int32_t> hist_;
     bool stale_ = false;   // a read failed past its start: only a new conversation (position 0) or a restored checkpoint goes on
-    float* d_bias_ = nullptr;
-    float* d_resample_bias_ = nullptr;
-    uint32_t* d_mask_ = nullptr;
-    bool bias_on_ = false;
+    core::HeadDraws draws_;                  // the request's bias and the requests on the last window's head rows
     int32_t* d_hist_ = nullptr;
     size_t d_hist_len_ = 0;
     int history_len_ = 0;

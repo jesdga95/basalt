@@ -80,7 +80,7 @@ class StartFailureLog(unittest.TestCase):
         eng.restart.side_effect = EngineStartError("no room", "/x/engine.log")
         svc = Service.__new__(Service)
         svc.engine, svc.vision, svc.before_load, svc.min_free_vram_mib = eng, None, None, 0
-        svc.vram_reserve = None
+        svc.vram_reserve, svc.model = None, "M"
         svc.stopping = threading.Event()
         out = io.StringIO()
         with mock.patch.object(Service, "loaded", lambda self: False), \
@@ -88,8 +88,8 @@ class StartFailureLog(unittest.TestCase):
                 contextlib.redirect_stdout(out):
             with self.assertRaises(EngineDied):
                 svc.ensure_loaded()
-        self.assertIn("[server] error: no room", out.getvalue())
-        self.assertIn("[server] engine log: /x/engine.log", out.getvalue())
+        self.assertEqual(out.getvalue().splitlines()[-2:], ["[server] error: M did not load: no room",
+                                                        "[server] engine log: /x/engine.log"])
 
 
     def test_the_engines_own_error_is_the_message(self):

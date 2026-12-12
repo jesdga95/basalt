@@ -62,6 +62,12 @@ bool Session::init(std::string& err) {
     split_ = nc_ > 1;
     xcut_ = m_.split_at();
     head_ = m_.head_card();
+    draws_.init((int) g_.n_vocab, [this](size_t bytes) -> void* {
+        void* v = nullptr;
+        if (cudaMalloc(&v, bytes) != cudaSuccess) return nullptr;
+        allocs_.push_back(v);
+        return v;
+    });
     drafter_card_ = split_ ? m_.drafter_card() : 0;   // init_drafter lets an explicit --drafter-device override it
     cs_[(size_t) 0].dev = m_.card_device(0);
     if (split_) {

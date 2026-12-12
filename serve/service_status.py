@@ -170,20 +170,14 @@ class ServiceStatus:
         processed = min(max(int(s["read"]), cache), total) if s.get("read") is not None else cache
         return {"total": total, "cache": cache, "processed": processed, "time_ms": int(s.get("ms") or 0)}
 
-    def metrics(self, include_slots: bool = False) -> dict:
-        """GET /metrics: engine facts, live state, recent requests, hardware and speed history."""
-        account = self.accounting
+    def run_state(self) -> dict:
+        """What the model does now: its state and, while busy, the newest request's tokens and time and the model's rate."""
         with self.status_lock:
             s = dict(self.status)
             if self.live_reqs:                          # parallel: the newest request
-                s = {**s, **dict(list(self.live_reqs.values())[-1][0]), "queued": s.get("queued", 0)}
+                s = {**s, **dict(list(self.live_reqs.values())[-1][0])}
             # parallel: generating while any slot decodes, though the newest request may still wait or read
             decoding = any(st.get("first_token") is not None for st, _ in self.live_reqs.values())
-            hist = list(self.history)
-            totals = {"since": int(account.started_at), "requests": account.requests_done, **account.totals}
-            from serve.totals import totals_with_cost
-            totals_with_cost(totals, account.cost_input_per_million, account.cost_output_per_million,
-                             account.cost_cache_write_per_million, account.cost_cache_hit_per_million)
         busy = bool(s.get("busy"))
         if self.loading:
             state = "loading"
@@ -197,15 +191,27 @@ class ServiceStatus:
             state = "asleep"
         else:
             state = "idle"
-        slots = self.slot_stats()
-        rows, queue = self.slot_table()
-        live = {"state": state, "load": self.load_progress(), "queued": slots["queue_depth"], "slots": slots, "queue": queue,
+        return {"state": state,
                 "prompt_tokens": s.get("prompt_tokens") if busy else None,
                 "generated": s.get("generated") if busy else None,
                 "elapsed_s": round(time.time() - s["started"], 1) if busy and s.get("started") else None,
                 "tok_s": round(self._tok_s(), 1) if state == "generating" else None,
                 "phase": s.get("phase") if busy else None,
                 "prefill_tok_s_mean": getattr(self.engine, "prefill_tok_s_mean", None) if busy else None}
+
+    def metrics(self, include_slots: bool = False) -> dict:
+        """GET /metrics: engine facts, live state, recent requests, hardware and speed history."""
+        account = self.accounting
+        with self.status_lock:
+            hist = list(self.history)
+            totals = {"since": int(account.started_at), "requests": account.requests_done, **account.totals}
+            from serve.totals import totals_with_cost
+            totals_with_cost(totals, account.cost_input_per_million, account.cost_output_per_million,
+                             account.cost_cache_write_per_million, account.cost_cache_hit_per_million)
+        run = self.run_state()
+        slots = self.slot_stats()
+        rows, queue = self.slot_table()
+        live = {**run, "load": self.load_progress(), "queued": slots["queue_depth"], "slots": slots, "queue": queue}
         info = dict(getattr(self.engine, "info", {}) or {})
         experts_total = info.get("spill_total")          # every routed (layer, expert) pair, on the SSD or not
         spill = spill_of(info)

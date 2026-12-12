@@ -162,11 +162,17 @@ std::string Session::kv_pool_line() const {
     return line;
 }
 
-int64_t Session::kv_bytes() const {
-    if (!pooled_.empty()) return (int64_t) pooled_.backing();
-    int64_t n = 0;
-    for (int l = 0; l < g_.n_layers; ++l) n += (int64_t) (g_.swa[(size_t) l] ? 2 * ring_bytes(l) : cells_bytes_layer(l));
-    return n;
+std::vector<Session::CardKv> Session::kv_by_card() const {
+    if (!pooled_.empty()) return {{m_.device(), pooled_.backing()}};
+    uint64_t n = 0;
+    for (int l = 0; l < g_.n_layers; ++l) n += g_.swa[(size_t) l] ? 2 * ring_bytes(l) : cells_bytes_layer(l);
+    return {{m_.device(), n}};
+}
+
+std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
+    const uint64_t held = m_.kv_pool().reservoir.free_bytes();
+    if (held == 0) return {};
+    return {{m_.device(), held}};
 }
 
 // the tier's lookups when experts are off the card; else every lookup is a hit
@@ -177,11 +183,8 @@ Session::ExpertCounts Session::expert_counts() const {
 }
 
 std::vector<Session::CardExperts> Session::experts_by_card() const {
-    const core::ExpertTier* t = m_.tier();
-    if (!t) return {};
-    std::vector<CardExperts> out;
-    for (const auto& c : t->slots_by_card()) out.push_back({c.device, c.slots, c.bytes});
-    return out;
+    core::ExpertTier* const t = m_.tier();
+    return core::tier_cards({&t, 1});
 }
 
 }  // namespace basalt::models::gemma4

@@ -101,6 +101,14 @@ def is_ip(name: str) -> bool:
         return False
 
 
+def url_host(host: str) -> str:
+    """Format a bind host for an http:// URL: map wildcard addresses to loopback and bracket IPv6 literals."""
+    here = "127.0.0.1" if host in ("0.0.0.0", "", "::") else host
+    if ":" in here and not (here.startswith("[") and here.endswith("]")):
+        return f"[{here}]"
+    return here
+
+
 def _name_in(name: str, names) -> bool:
     """`name` is one of `names`, or below an entry that starts with a dot (".example.com")."""
     return name in names or any(n.startswith(".") and (name.endswith(n) or name == n[1:]) for n in names)
@@ -173,6 +181,17 @@ def origin_allowed(origin: str, host, names, origins=()) -> bool:
         return True
     name = host_name(rest)
     return bool(name) and (name in LOOPBACK_NAMES or name.endswith(".localhost") or _name_in(name, names))
+
+
+def page_origin(origin, host, names, port) -> bool:
+    """Whether `origin` is this server's page on its own listener at `port` (split ports): http(s), that port, and the
+    name the request came to (`host`, its Host header), a loopback name or a name this server answers to."""
+    scheme, sep, rest = (origin or "").strip().rstrip("/").lower().partition("://")
+    name = host_name(rest)
+    if scheme not in ("http", "https") or not sep or not name or not rest.endswith(f":{port}"):
+        return False
+    return (name == host_name(host) or name in LOOPBACK_NAMES or name.endswith(".localhost")
+            or _name_in(name, names))
 
 
 def peer_of(client_address) -> str:
