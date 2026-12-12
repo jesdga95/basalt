@@ -42,7 +42,7 @@ int main() {
     check(batch_window_rows(0, 8, 256) == 8, "no slots count as one");
 
     namespace q = basalt::kernels;
-    model_rows("qwen4exp", [](int n) { return q::verify_window_rows(n, 0); }, q::kVerifySegMaxT, q::kVerifyMaxT);
+    model_rows("qwen4exp", [](int n) { return q::verify_window_rows(n, 0); }, q::kSegMaxT, q::kVerifyMaxT);
     check(q::verify_window_rows(1, 5) == q::kSegMaxT && q::verify_window_rows(0, 5) == 5,
       "qwen4exp: a batch slot takes the segmented kernels' rows, a solo verifier keeps --spec");
     namespace ds = basalt::models::deepseek41;
