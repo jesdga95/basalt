@@ -170,11 +170,13 @@ static bool route_k(const float* logits, int32_t* ids, float* weights, int64_t T
     else return false;
     return true;
 }
-void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, int64_t k, void* stream, bool norm) {
-    // the warp kernels for 512 or 256 experts and 10 or 8 picks; any other count takes the generic top-k kernel
-    const bool warp = k == 10 ? route_k<10>(logits, ids, weights, T, n_expert, stream, norm)
-                    : k == 8 ? route_k<8>(logits, ids, weights, T, n_expert, stream, norm) : false;
-    if (!warp) basalt::kernels::router_top10(logits, (int) T, (int) n_expert, (int) k, ids, weights, stream, norm);
+void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, int64_t k, void* stream,
+           bool norm, int64_t k_norm) {
+    // the warp kernels for 512 or 256 experts and 10 or 8 picks (uncalibrated); any other count or Eq. 4 calibration takes router_top10
+    const bool warp = (k_norm <= 0 || k_norm == k) &&
+                      (k == 10 ? route_k<10>(logits, ids, weights, T, n_expert, stream, norm)
+                               : k == 8 ? route_k<8>(logits, ids, weights, T, n_expert, stream, norm) : false);
+    if (!warp) basalt::kernels::router_top10(logits, (int) T, (int) n_expert, (int) k, ids, weights, stream, norm, (int) k_norm);
     check("route");
 }
 __global__ void route_count_kernel(const int32_t* __restrict__ ids, int64_t n, uint32_t* __restrict__ hist, int n_expert) {

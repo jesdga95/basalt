@@ -125,6 +125,15 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::expert_profile_save_every: o.expert_profile_save_min = value.real; break;
     case Flag::gpu_stages: o.gpu_stages = true; break;
     case Flag::mmap_experts: o.mmap_experts = true; break;
+    case Flag::moe_topk:
+        if (value.number < 0 || value.number > 64) {
+            basalt::log::error("basalt", "--moe-topk: K must be in 0..64");
+            code = 2;
+            return true;
+        }
+        o.moe_topk = (int) value.number;
+        break;
+    case Flag::moe_topk_norm: o.moe_topk_eq4 = text != "renorm"; break;
     case Flag::shared_expert_arena: o.shared_expert_arena = text; break;
     case Flag::resident_cpu_experts: o.resident_cpu_experts = o.resident_cpu_explicit = true; break;
     case Flag::resident_experts:
@@ -172,6 +181,11 @@ std::optional<int> finish_flags(Options& o) {
     if (o.relaxed_drafting > 0.0f) {
         std::snprintf(effect, sizeof effect, "--relaxed-drafting %g accepts draft tokens the model would not pick", (double) o.relaxed_drafting);
         o.lossy.push_back({"--relaxed-drafting", effect});
+    }
+    if (o.moe_topk > 0) {
+        std::snprintf(effect, sizeof effect, "--moe-topk %d (%s) overrides the model's routed expert count",
+                      o.moe_topk, o.moe_topk_eq4 ? "eq4" : "renorm");
+        o.lossy.push_back({"--moe-topk", effect});
     }
     return model::finish_route_flags(o, kTopK, kRoutePriorBare, "basalt");
 }

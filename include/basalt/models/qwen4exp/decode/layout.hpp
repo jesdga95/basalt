@@ -58,6 +58,7 @@ struct ModelGeometry {
     int64_t n_expert = 512;   ///< 0: a dense model
     int64_t n_ff = 640;
     int64_t n_expert_used = 10;   ///< experts the router picks per token (`expert_used_count`; a dense model keeps the default, unused)
+    int64_t n_expert_norm = 0;    ///< Watch Your Norms Eq. 4 calibration k_train (0 = off / standard renorm over n_expert_used)
     /// A dense model has no routed experts (`qwen4exp.expert_count` absent or 0): each layer's feed-forward is a gated MLP, `ffn_gate`,
     /// `ffn_up` and `ffn_down`, of width `n_ff` (`qwen4exp.feed_forward_length`).  A MoE model's `n_ff` is its experts' (and the shared
     /// expert's) width.  Nothing of the expert machinery (tiers, cache, pool, peers, profile, the experts section) exists for a dense one.

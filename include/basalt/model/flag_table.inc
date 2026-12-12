@@ -87,6 +87,8 @@ BASALT_FLAG(max_new, "--max-new", I64, true, false, 0x0, 0x0, 0, "", "", "basalt
 BASALT_FLAG(max_running, "--max-running", Int, true, false, 0x140, 0x1ff, 0, "", "", "basalt")
 BASALT_FLAG(mmap_experts, "--mmap-experts", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(model, "--model", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(moe_topk, "--moe-topk", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(moe_topk_norm, "--moe-topk-norm", Choice, false, false, 0x1, 0x0, 0, "eq4|renorm", "--moe-topk-norm: eq4 or renorm", "basalt")
 BASALT_FLAG(more_samplers, "--more-samplers", Choice, true, false, 0x0, 0x0, 0, "on|off", "--more-samplers: on or off", "basalt")
 BASALT_FLAG(mtp_max_t, "--mtp-max-t", Int, false, false, 0x1, 0x1ff, 0, "", "", "basalt")
 BASALT_FLAG(mtp_window, "--mtp-window", I64, false, false, 0x1, 0x0, 0, "", "", "basalt")

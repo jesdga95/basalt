@@ -33,6 +33,23 @@ int model(Context& context) {
                     return 1;
                 }
                 select_shape(g);
+                if (o.moe_topk > 0) {
+                    if (g.dense()) {
+                        basalt::log::error("basalt generate", "--moe-topk: %s is a dense model with no routed experts", o.model.c_str());
+                        return 2;
+                    }
+                    if (o.moe_topk > g.n_expert) {
+                        basalt::log::error("basalt generate", "--moe-topk %d exceeds the model's %lld routed experts",
+                                           o.moe_topk, (long long) g.n_expert);
+                        return 2;
+                    }
+                    const int64_t k_train = g.n_expert_used;
+                    g.n_expert_used = o.moe_topk;
+                    if (o.moe_topk != k_train && o.moe_topk_eq4 && g.norm_topk) g.n_expert_norm = k_train;
+                    basalt::log::info("basalt generate", "moe-topk: active k=%lld (trained %lld, norm=%s)",
+                                      (long long) g.n_expert_used, (long long) k_train,
+                                      g.n_expert_norm > 0 ? "eq4" : (g.norm_topk ? "renorm" : "none"));
+                }
                 g.native_dense = o.native_dense;
                 g.hc_bf16 = o.hc_bf16;
                 K = g.n_expert_used;

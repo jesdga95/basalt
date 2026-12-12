@@ -89,6 +89,10 @@ struct Options : CommonOptions {
     /// own draw differs (0 = exact; the flag alone = kRelaxedDraftingDefault).  This changes the output distribution:
     /// docs/precision/qwen38-flash-next.md#relaxed-drafting.  Solo decode only; a request's relax=P key overrides it.
     float relaxed_drafting = 0.0f;
+    /// --moe-topk K: opt-in runtime override of routed experts per token (0 = model's trained k).
+    int moe_topk = 0;
+    /// --moe-topk-norm: true = Watch Your Norms Eq. 4 per-token calibration when moe_topk != k_train; false = plain renorm.
+    bool moe_topk_eq4 = true;
     /// Never relaxed: the added tokens (control and tool tags, ids from relax_special_from on) and every token
     /// between the tool-call tags, so tool calls are sampled exactly.
     int64_t relax_special_from = 248044;

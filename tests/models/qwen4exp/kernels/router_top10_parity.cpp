@@ -10,6 +10,7 @@
 // near-ties (where a float difference decides).  It also asserts that the 2**-14 CLAMP CANNOT TRIGGER for this
 // model's geometry - see below - so the absence of a clamp test is a proven fact rather than an omission.
 #include "basalt/models/qwen4exp/kernels/router_top10.hpp"
+#include "basalt/models/qwen4exp/kernels/native_router.hpp"
 
 #include <cuda_runtime.h>
 
@@ -32,8 +33,9 @@ void check(cudaError_t e, const char* what) {
 
 constexpr double RENORM_CLAMP = 6.103515625e-05;      // 2**-14
 
-// The host reference: softmax over all experts, stable descending argsort, gather, clamp, renormalise.
-void reference(const float* logits, int n_expert, int k, int* ids, float* w) {
+// The host reference: softmax over all experts, stable descending argsort, gather, clamp, renormalise
+// (or Watch Your Norms Eq. 4 calibration when k_norm > 0 && k_norm != k).
+void reference(const float* logits, int n_expert, int k, int* ids, float* w, int k_norm = 0) {
     double mx = logits[0];
     for (int e = 1; e < n_expert; ++e) mx = std::max(mx, (double) logits[e]);
     double sum = 0;
@@ -49,24 +51,25 @@ void reference(const float* logits, int n_expert, int k, int* ids, float* w) {
     std::iota(idx.begin(), idx.end(), 0);
     std::stable_sort(idx.begin(), idx.end(),
                      [&](int a, int b) { return p[(size_t) a] > p[(size_t) b]; });
+    const int n_sum = (k_norm > 0 && k_norm != k) ? k_norm : k;
     double s = 0;
+    for (int i = 0; i < n_sum; ++i) s += p[(size_t) idx[(size_t) i]];
     for (int i = 0; i < k; ++i) {
         ids[i] = idx[(size_t) i];
         w[i] = (float) p[(size_t) idx[(size_t) i]];
-        s += p[(size_t) idx[(size_t) i]];
     }
     s = std::max(s, RENORM_CLAMP);
     for (int i = 0; i < k; ++i) w[i] = (float) ((double) w[i] / s);
 }
 
 int run_case(const char* name, const std::vector<float>& logits, int n_tokens, int n_expert, int k,
-             double tol) {
+             double tol, int k_norm = 0, bool use_native = false) {
     std::vector<int> h_ids((size_t) n_tokens * k);
     std::vector<float> h_w((size_t) n_tokens * k);
     std::vector<int> r_ids((size_t) n_tokens * k);
     std::vector<float> r_w((size_t) n_tokens * k);
     for (int t = 0; t < n_tokens; ++t) {
-        reference(&logits[(size_t) t * n_expert], n_expert, k, &r_ids[(size_t) t * k], &r_w[(size_t) t * k]);
+        reference(&logits[(size_t) t * n_expert], n_expert, k, &r_ids[(size_t) t * k], &r_w[(size_t) t * k], k_norm);
     }
 
     float* d_l = nullptr;
@@ -76,7 +79,15 @@ int run_case(const char* name, const std::vector<float>& logits, int n_tokens, i
     check(cudaMalloc(&d_ids, h_ids.size() * sizeof(int)), "malloc ids");
     check(cudaMalloc(&d_w, h_w.size() * sizeof(float)), "malloc w");
     check(cudaMemcpy(d_l, logits.data(), logits.size() * sizeof(float), cudaMemcpyHostToDevice), "copy");
-    basalt::kernels::router_top10(d_l, n_tokens, n_expert, k, d_ids, d_w, nullptr);
+    if (use_native) {
+        cudaStream_t st = nullptr;
+        check(cudaStreamCreate(&st), "stream");
+        basalt::kernels::native_router_multi(d_l, d_ids, d_w, n_tokens, n_expert, k, st, true, k_norm);
+        check(cudaStreamSynchronize(st), "sync");
+        cudaStreamDestroy(st);
+    } else {
+        basalt::kernels::router_top10(d_l, n_tokens, n_expert, k, d_ids, d_w, nullptr, true, k_norm);
+    }
     check(cudaMemcpy(h_ids.data(), d_ids, h_ids.size() * sizeof(int), cudaMemcpyDeviceToHost), "back ids");
     check(cudaMemcpy(h_w.data(), d_w, h_w.size() * sizeof(float), cudaMemcpyDeviceToHost), "back w");
 
@@ -89,17 +100,17 @@ int run_case(const char* name, const std::vector<float>& logits, int n_tokens, i
         worst = std::max(worst, rel);
         if (!(rel <= tol)) ++w_bad;
     }
-    // every token's weights must sum to 1 unless the clamp replaced the sum
+    // compare token weight sums against the reference (1.0 for standard renorm, alpha for Eq. 4)
     double worst_sum = 0;
     for (int t = 0; t < n_tokens; ++t) {
-        double s = 0;
-        for (int i = 0; i < k; ++i) s += (double) h_w[(size_t) t * k + i];
-        double raw = 0;
-        for (int i = 0; i < k; ++i) raw += (double) r_w[(size_t) t * k + i];
-        // both sides divide by the same clamped scale, so the ratios agree; check the kernel's own sum
-        worst_sum = std::max(worst_sum, std::fabs(s - 1.0));
+        double s = 0, rs = 0;
+        for (int i = 0; i < k; ++i) {
+            s += (double) h_w[(size_t) t * k + i];
+            rs += (double) r_w[(size_t) t * k + i];
+        }
+        worst_sum = std::max(worst_sum, std::fabs(s - rs));
     }
-    std::printf("  %-26s ids %s (%lld bad)   weights worst rel %.3e (%lld over tol)   |sum-1| %.1e\n", name,
+    std::printf("  %-26s ids %s (%lld bad)   weights worst rel %.3e (%lld over tol)   |sum-ref| %.1e\n", name,
                 id_bad ? "*** WRONG ***" : "exact", id_bad, worst, w_bad, worst_sum);
     cudaFree(d_l);
     cudaFree(d_ids);
@@ -159,7 +170,15 @@ int main(int argc, char** argv) {
         ++bad;
     }
 
-    std::printf("\nrouter_top10: %d failures over 4 distributions x %d tokens x %d experts, top-%d\n", bad, NT, NE,
+    // ---- Watch Your Norms Eq. 4 per-token norm calibration (256 experts, k_train = 8)
+    std::vector<float> e256((size_t) NT * 256);
+    for (float& x : e256) x = norm(rng);
+    bad += run_case("eq4 k=16/8 router_top10", e256, NT, 256, 16, 1e-5, 8, false);
+    bad += run_case("eq4 k=16/8 native_router", e256, NT, 256, 16, 1e-5, 8, true);
+    bad += run_case("eq4 k=4/8  router_top10", e256, NT, 256, 4, 1e-5, 8, false);
+    bad += run_case("renorm k=16 native_router", e256, NT, 256, 16, 1e-5, 0, true);
+
+    std::printf("\nrouter_top10: %d failures over 4 distributions x %d tokens x %d experts, top-%d + Eq.4 cases\n", bad, NT, NE,
                 K);
     if (bad) return 1;
     if (selftest) std::printf("router_top10_parity OK\n");
