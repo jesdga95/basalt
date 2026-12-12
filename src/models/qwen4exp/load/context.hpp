@@ -1,6 +1,7 @@
 #pragma once
 
 #include "basalt/core/loader.hpp"
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/stage_tuner.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "dense_i8.hpp"
@@ -74,6 +75,9 @@ struct Context {
     std::function<int(int64_t)> stage_of;
     std::vector<std::pair<int32_t, int32_t>>* profile_all = nullptr;
     const int64_t* kv_floor = nullptr;
+    /// The KV floor (--kv-pool full|N) over the elastic KV: one pool a card (0: CUDA0, k: stage k - 1) whose reservoir
+    /// the card's sessions take their pages from. Empty without a floor. Owned here so it outlives every session.
+    std::vector<std::unique_ptr<basalt::core::SharedKvPool>> kv_pools;
     std::vector<std::vector<SlotSession>>* bslot_ss = nullptr;
     std::vector<int64_t>* slot_cap = nullptr;
     uint64_t* slot_kv_cuda0 = nullptr;
