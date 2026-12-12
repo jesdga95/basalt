@@ -6,7 +6,7 @@
 // int32 sums per 4 bytes (dpbusd equals maddubs + madd at these magnitudes), the same per-lane fp32 products
 // d_y * scale, the same fused accumulation across blocks and the same final reduction, so results are bitwise equal.
 #include "basalt/kernels/cpu/nvfp4_avx512.hpp"
-#include "basalt/platform/compiler.hpp"
+#include "basalt/kernels/cpu/swiglu.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -48,14 +48,8 @@ float* scale_buf() {
 
 inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
 
-// One decoded weight block: |w| bytes, the sign mask, the 16-lane fp32 scale (sub-block s on lanes 4s..4s+3).
-struct Blk {
-    __m512i aw;
-    __mmask64 m;
-    __m512 ws;
-};
-
-inline Blk decode(const block_nvfp4* x) {
+// One decoded weight block: the signed weight bytes, |w| bytes, the 16-lane fp32 scale (sub-block s on lanes 4s..4s+3).
+inline void decode(const block_nvfp4* x, __m512i& sw, __m512i& aw, __m512& ws) {
     const __m512i values = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kvalues_fp4));
     const __m256i m4b = _mm256_set1_epi8(0x0f);
     const __m512i lane = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
@@ -66,13 +60,11 @@ inline Blk decode(const block_nvfp4* x) {
                                               _mm256_unpackhi_epi64(lo, hi), 1);
     const __m512i codes = _mm512_shuffle_i64x2(c02_13, c02_13, _MM_SHUFFLE(3, 1, 2, 0));
     const __m512i w = _mm512_shuffle_epi8(values, codes);
-    Blk b;
-    b.aw = _mm512_abs_epi8(w);
-    b.m = _mm512_movepi8_mask(w);
+    sw = w;
+    aw = _mm512_abs_epi8(w);
     const __m128 s = _mm_setr_ps(kLut.v[x->d[0] & 0x7F], kLut.v[x->d[1] & 0x7F], kLut.v[x->d[2] & 0x7F],
                                  kLut.v[x->d[3] & 0x7F]);
-    b.ws = _mm512_permutexvar_ps(lane, _mm512_castps128_ps512(s));
-    return b;
+    ws = _mm512_permutexvar_ps(lane, _mm512_castps128_ps512(s));
 }
 
 // Per token: the activation's Q8_0 scales as fp32, d0 on lanes 0..7 and d1 on lanes 8..15 for each NVFP4 block.
@@ -96,25 +88,19 @@ inline void rows_dot(const block_nvfp4* const* w, int nb, const block_q8_0* cons
         for (int t = 0; t < NT; ++t) acc[k][t] = _mm512_setzero_ps();
     const __m512i zero = _mm512_setzero_si512();
     for (int ib = 0; ib < nb; ++ib) {
-        Blk b[R];
-        for (int k = 0; k < R; ++k) {
-            if constexpr (platform::kPreferMemberwiseVectorAssignment) {
-                const Blk decoded = decode(w[k] + ib);
-                b[k].aw = decoded.aw;
-                b[k].m = decoded.m;
-                b[k].ws = decoded.ws;
-            } else {
-                b[k] = decode(w[k] + ib);
-            }
-        }
+        // the sign mask is taken from the weights where it is used: one mask per row kept live across the tokens' loop
+        // is not kept apart from the other rows' by every compiler
+        __m512i sw[R], aw[R];
+        __m512 ws[R];
+        for (int k = 0; k < R; ++k) decode(w[k] + ib, sw[k], aw[k], ws[k]);
         for (int t = 0; t < NT; ++t) {
             const __m512i a = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) y[t][2 * ib].qs)),
                                                  _mm256_loadu_si256((const __m256i*) y[t][2 * ib + 1].qs), 1);
             const __m512 d = _mm512_load_ps(dv + 16 * ((size_t) t * nb + ib));
             for (int k = 0; k < R; ++k) {
-                const __m512i sa = _mm512_mask_sub_epi8(a, b[k].m, zero, a);
-                const __m512i p = _mm512_dpbusd_epi32(zero, b[k].aw, sa);
-                acc[k][t] = _mm512_fmadd_ps(_mm512_mul_ps(d, b[k].ws), _mm512_cvtepi32_ps(p), acc[k][t]);
+                const __m512i sa = _mm512_mask_sub_epi8(a, _mm512_movepi8_mask(sw[k]), zero, a);
+                const __m512i p = _mm512_dpbusd_epi32(zero, aw[k], sa);
+                acc[k][t] = _mm512_fmadd_ps(_mm512_mul_ps(d, ws[k]), _mm512_cvtepi32_ps(p), acc[k][t]);
             }
         }
     }
@@ -123,7 +109,7 @@ inline void rows_dot(const block_nvfp4* const* w, int nb, const block_q8_0* cons
 }
 
 template <int NT>
-void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg, float su, float limit,
+void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg, float su, const SwiGlu& glu,
              const void* const* act, float* const* ff, int r0, int r1) {
     const block_q8_0* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
@@ -136,12 +122,7 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg,
                                    (const block_nvfp4*) (blob + up_off + (size_t) r * gu_row)};
         rows_dot<2, NT>(w, nb, y, dv, res);
         for (int t = 0; t < NT; ++t) {
-            float g = res[0][t] * sg, u = res[1][t] * su;
-            if (limit > 0.f) {
-                g = std::fmin(g, limit);
-                u = std::fmax(std::fmin(u, limit), -limit);
-            }
-            ff[t][r] = (g / (1.f + std::exp(-g))) * u;
+            ff[t][r] = swiglu(glu, res[0][t] * sg, res[1][t] * su);
         }
     }
 }
@@ -178,21 +159,21 @@ bool nvfp4_512_fits(int n_embd, int n_ff) noexcept {
     return n_embd % QK_NVFP4 == 0 && n_ff % QK_NVFP4 == 0 && n_embd <= kMaxN && n_ff <= kMaxN;
 }
 
-void nvfp4_512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg, float su, float limit,
+void nvfp4_512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg, float su, const SwiGlu& glu,
                        const void* const* act, int nt, float* const* ff, int r0, int r1) {
     for (int t0 = 0; t0 < nt; t0 += kMaxT) {
         const int k = nt - t0 < kMaxT ? nt - t0 : kMaxT;
         const void* const* a = act + t0;
         float* const* o = ff + t0;
         switch (k) {
-            case 1: gu_rows<1>(blob, gu_row, up_off, n, sg, su, limit, a, o, r0, r1); break;
-            case 2: gu_rows<2>(blob, gu_row, up_off, n, sg, su, limit, a, o, r0, r1); break;
-            case 3: gu_rows<3>(blob, gu_row, up_off, n, sg, su, limit, a, o, r0, r1); break;
-            case 4: gu_rows<4>(blob, gu_row, up_off, n, sg, su, limit, a, o, r0, r1); break;
-            case 5: gu_rows<5>(blob, gu_row, up_off, n, sg, su, limit, a, o, r0, r1); break;
-            case 6: gu_rows<6>(blob, gu_row, up_off, n, sg, su, limit, a, o, r0, r1); break;
-            case 7: gu_rows<7>(blob, gu_row, up_off, n, sg, su, limit, a, o, r0, r1); break;
-            default: gu_rows<8>(blob, gu_row, up_off, n, sg, su, limit, a, o, r0, r1); break;
+            case 1: gu_rows<1>(blob, gu_row, up_off, n, sg, su, glu, a, o, r0, r1); break;
+            case 2: gu_rows<2>(blob, gu_row, up_off, n, sg, su, glu, a, o, r0, r1); break;
+            case 3: gu_rows<3>(blob, gu_row, up_off, n, sg, su, glu, a, o, r0, r1); break;
+            case 4: gu_rows<4>(blob, gu_row, up_off, n, sg, su, glu, a, o, r0, r1); break;
+            case 5: gu_rows<5>(blob, gu_row, up_off, n, sg, su, glu, a, o, r0, r1); break;
+            case 6: gu_rows<6>(blob, gu_row, up_off, n, sg, su, glu, a, o, r0, r1); break;
+            case 7: gu_rows<7>(blob, gu_row, up_off, n, sg, su, glu, a, o, r0, r1); break;
+            default: gu_rows<8>(blob, gu_row, up_off, n, sg, su, glu, a, o, r0, r1); break;
         }
     }
 }

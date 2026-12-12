@@ -5,8 +5,7 @@
 // own slots or from pinned host memory over its own link, or the caller's own staging), runs each launch's products and
 // sends the result rows back, which the main card lays into one contiguous block of the caller's rows. Every call is
 // asynchronous: the main card's own experts run while the second card works, and only `join` makes a main stream wait.
-// Model-agnostic: the formats, the blobs, the staging, the step between the two products and, for a family MMQ does not
-// run, the products themselves come from the caller.
+// Model-agnostic: the formats, the blobs, the staging and the step between the two products come from the caller.
 #pragma once
 
 #include <cstddef>
@@ -26,7 +25,7 @@ public:
     struct Dims {
         int64_t n_embd = 0, n_ff = 0;   ///< a routed expert's [2 n_ff, n_embd] gate/up and [n_embd, n_ff] down
         size_t group_bytes = 0;        ///< a staged group's buffer
-        size_t act_bytes = 0;          ///< a layer's activations as `Layer::quantize` writes them, for max_tokens tokens
+        size_t act_bytes = 0;          ///< a layer's activations in q8_1, for max_tokens tokens
         int max_tokens = 0;            ///< tokens of the longest chunk
         int64_t max_rows = 0;          ///< rows a layer may send: the chunk's tokens times the routed experts per token
         int n_expert = 0;              ///< experts per layer
@@ -50,14 +49,11 @@ public:
     struct Launch {
         const uint8_t* stage = nullptr;           ///< the group's staged buffer
         int q0 = 0, n = 0;                        ///< the launch's first expert in the group, and how many
-        const uint8_t* const* blob = nullptr;     ///< their blobs, as `run` got them
         const int32_t* tok = nullptr;             ///< device: the token of each of the launch's rows
         const int32_t* bounds = nullptr;          ///< device: n + 1 row bounds, relative to the launch's first row
-        const int32_t* bounds_host = nullptr;     ///< the same bounds on the host
         int64_t rows = 0, max_rows = 0;           ///< its rows, and the most one expert has
         const void* act = nullptr;                ///< the layer's activations (mapped host memory)
         int n_tokens = 0;
-        bool first = false;                       ///< the layer's first launch
         float* out = nullptr;                     ///< rows x n_embd results
     };
     /// One layer's formats and steps. The MMQ products read expert q of a launch's group at stage + q gu_stride (gate/up)
@@ -69,14 +65,10 @@ public:
         size_t up_at = 0;
         size_t blob_bytes = 0, stride = 0;        ///< staging by copies: blob i of a group at stage + i stride
         size_t gu_stride = 0, down_off = 0, d_stride = 0;
-        /// Main card: the layer's activations x [n_tokens][n_embd] into `dst`; empty: q8_1 for the MMQ products.
-        std::function<void(const float* x, int n_tokens, void* dst, void* stream)> quantize;
         /// Second card: a group's blobs into its staged buffer; empty: copies of blob_bytes each.
         std::function<void(const std::vector<std::pair<const uint8_t*, bool>>& blobs, uint8_t* stage, void* stream)> stage;
         /// The step between the MMQ products: gu [rows][2 n_ff] -> h [rows][n_ff].
         std::function<void(const float* gu, float* h, const Launch& l, void* stream)> act;
-        /// Second card: a launch's products into l.out in place of the MMQ products.
-        std::function<void(const Launch& l, void* stream)> products;
     };
     /// An expert (or a piece of one) the second card computes: its blob on the second card, or in pinned portable host
     /// memory; its row i reads row tok[i] of x (it may have none). `group`: it starts a new group, and so a new launch.
@@ -116,32 +108,62 @@ struct ShareRates {
     double rows0 = 0, rows1 = 0;   ///< (token, slot) rows per second each card's products run for this layer's formats
     double sm_hz0 = 0;             ///< the main card's SMs x clock, which prices its work before the routing
 };
+/// One layer's rates from two cards' links and clocks and the geometry: `link0`/`link1` and the main card's
+/// `sm_hz0` pass through; each card's products run `sm_hz * kMmqMacsPerSmCycle / (3.0 * n_embd * n_ff)` rows (a row of a
+/// layer's products is three matrices of `n_embd x n_ff` multiply-adds).
+inline ShareRates share_rates(double link0, double sm_hz0, double link1, double sm_hz1, int64_t n_embd, int64_t n_ff) {
+    ShareRates r;
+    r.link0 = link0;
+    r.link1 = link1;
+    r.sm_hz0 = sm_hz0;
+    const double macs = 3.0 * (double) n_embd * (double) n_ff;
+    r.rows0 = sm_hz0 * kMmqMacsPerSmCycle / macs;
+    r.rows1 = sm_hz1 * kMmqMacsPerSmCycle / macs;
+    return r;
+}
 /// `ram_rows[i]`: the rows of the i-th expert from pinned host memory that the second card may take, in the order it
 /// takes them; `main_rows`, `main_bytes`: the rows and bus bytes the main card has anyway; `peer_rows`: the rows of the
 /// second card's own experts. `blob`: an expert's bytes; `in_row`, `out_row`: the bytes of one row crossing to the second
-/// card and back (the second card's link carries both, the main card's the way back); `lead`: the main card's head start. Returns how many of `ram_rows` (from the front) the second card takes.
-inline int peer_take(const ShareRates& r, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes,
-                     int64_t peer_rows, double blob, double in_row, double out_row, double lead = 0) {
-    if (r.link0 <= 0 || r.link1 <= 0 || r.rows0 <= 0 || r.rows1 <= 0) return 0;
+/// card and back (the second card's link carries both, the main card's the way back); `lead`: the main card's head start.
+/// `peer_blob`: the bytes of one expert the second card pays itself; negative means `blob`.
+struct SharePlan {
+    int take = 0;               ///< the winning `k` (rows taken from the front of `ram_rows`)
+    double best_seconds = 0;    ///< the minimum of the layer's time over all `k`
+    double none_seconds = 0;    ///< the `k = N` corner's time (the only no-arena future)
+};
+inline SharePlan peer_plan(const ShareRates& r, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes,
+                           int64_t peer_rows, double blob, double in_row, double out_row, double lead = 0,
+                           double peer_blob = -1.0) {
+    // Non-positive rates: nothing is taken and no `t` is computed, so every field is 0 - including `none_seconds`,
+    // which would be the `k = N` corner's time had the loop run.
+    if (r.link0 <= 0 || r.link1 <= 0 || r.rows0 <= 0 || r.rows1 <= 0) return {0, 0, 0};
     int64_t all = 0;
     for (int64_t n : ram_rows) all += n;
     const size_t N = ram_rows.size();
     int best = 0;
     double best_t = 0;
+    double none_t = 0;
     int64_t taken = 0;
     for (size_t k = 0; k <= N; ++k) {
         if (k > 0) taken += ram_rows[k - 1];
         const int64_t p_rows = peer_rows + taken, m_rows = main_rows + (all - taken);
         const double m_bytes = main_bytes + (double) (N - k) * blob + (double) p_rows * out_row;
-        const double p_bytes = (double) k * blob + (double) p_rows * (in_row + out_row);
+        const double p_bytes = (double) k * (peer_blob < 0.0 ? blob : peer_blob) + (double) p_rows * (in_row + out_row);
         const double t = std::max(std::max(m_bytes / r.link0 - lead, (double) m_rows / r.rows0),
                                   std::max(p_bytes / r.link1, (double) p_rows / r.rows1));
         if (k == 0 || t < best_t) {
             best_t = t;
             best = (int) k;
         }
+        if (k == N) none_t = t;
     }
-    return best;
+    return {best, best_t, none_t};
+}
+
+/// The winning `k` of `peer_plan` - the second card's share of the layer's RAM experts, from the front.
+inline int peer_take(const ShareRates& r, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes,
+                     int64_t peer_rows, double blob, double in_row, double out_row, double lead = 0, double peer_blob = -1.0) {
+    return peer_plan(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, lead, peer_blob).take;
 }
 
 }  // namespace basalt::prefill

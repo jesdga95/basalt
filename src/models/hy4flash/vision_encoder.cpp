@@ -1,6 +1,7 @@
 // src/models/hy4flash/vision_encoder.cpp - see vision_encoder.hpp.
 #include "models/hy4flash/vision_encoder.hpp"
 
+#include "basalt/core/on_device.hpp"
 #include "basalt/vision/mmproj.hpp"
 
 #include <cuda_runtime.h>
@@ -34,10 +35,15 @@ bool ImageEncoder::stage(const core::FileRange& section, int n_embd, std::string
     return ok;
 }
 
+// sized for this picture and no smaller than a typical one, so a few pictures of a request share one region
+static int region_tokens(const ImagePlan& plan) { return std::min(std::max(plan.n_merged(), 1024), vision_geometry().max_tokens); }
+
+size_t ImageEncoder::region_bytes(const ImagePlan& plan) const { return enc_ ? enc_->arena_bytes(region_tokens(plan)) : 0; }
+
 bool ImageEncoder::reserve(const ImagePlan& plan, std::string& err) {
     release();
-    // sized for this picture and no smaller than a typical one, so a few pictures of a request share one region
-    const int tokens = std::min(std::max(plan.n_merged(), 1024), vision_geometry().max_tokens);
+    cudaGetDevice(&device_);
+    const int tokens = region_tokens(plan);
     const size_t bytes = enc_->arena_bytes(tokens);
     if (cudaMalloc(&region_, bytes) != cudaSuccess) {
         cudaGetLastError();
@@ -55,7 +61,8 @@ bool ImageEncoder::reserve(const ImagePlan& plan, std::string& err) {
 
 void ImageEncoder::release() {
     if (!region_) return;
-    enc_->detach();
+    const core::OnDevice on(device_);
+    if (enc_) enc_->detach();
     cudaFree(region_);
     region_ = nullptr;
     tokens_ = 0;

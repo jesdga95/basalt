@@ -40,9 +40,11 @@
 //    Every comparison still passed at any sane tolerance, the spare key landing 0.4 f32 ulp away; only a
 //    BIT-EXACT assertion plus a full-precision probe of the intermediate found it.  That is the strongest
 //    argument in this file for keeping both.
+#include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/rope.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
@@ -130,15 +132,16 @@ __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __rest
     // `[page][kv_head][page_size][head_dim]`: one head's consecutive cells are contiguous inside a page.
     // KV streaming: the host copy (identity layout) always, the VRAM page only if the block is resident.
     const long long page = (long long) table[pos / page_size];
+    // the value is held to the finite half range, as the INT8 appends hold it: past fp16's max it would store inf
     if (page >= 0) {
         const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
-        k_pool[row * head_dim + d] = f16_from_f32(kcur[i]);
-        v_pool[row * head_dim + d] = f16_from_f32(vcur[i]);
+        k_pool[row * head_dim + d] = f16_from_f32(q8_1_finite(kcur[i]));
+        v_pool[row * head_dim + d] = f16_from_f32(q8_1_finite(vcur[i]));
     }
     if (host.k_pool != nullptr) {
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
-        host.k_pool[row * head_dim + d] = f16_from_f32(kcur[i]);
-        host.v_pool[row * head_dim + d] = f16_from_f32(vcur[i]);
+        host.k_pool[row * head_dim + d] = f16_from_f32(q8_1_finite(kcur[i]));
+        host.v_pool[row * head_dim + d] = f16_from_f32(q8_1_finite(vcur[i]));
     }
 }
 
@@ -549,7 +552,7 @@ int32_t* step_scratch() {
 
 void step_upload_raw(const int32_t* h_step) {
     int32_t* d = step_scratch();
-    if (cudaMemcpy(d, h_step, qsa_step_bytes(), cudaMemcpyHostToDevice) != cudaSuccess) {
+    if (basalt::core::device_copy(d, h_step, qsa_step_bytes(), cudaMemcpyHostToDevice) != cudaSuccess) {
         basalt::log::error("basalt", "qsa: step upload: cudaMemcpy failed");
         std::exit(1);
     }
@@ -725,6 +728,7 @@ void indexer_key_append(const float* raw, const int32_t* pos_dev, int32_t pos_ba
     if (pos_dev == nullptr) fail("indexer_key_append: pos_dev is null");
     if (b.tail == nullptr || b.dead == nullptr || b.pooled == nullptr || b.block_pos == nullptr)
         fail("indexer_key_append: the indexer buffers are not all set (tail/dead/pooled/block_pos)");
+    if (b.pooled_stride != s.idx_dim) fail("indexer_key_append: the reference append reads contiguous pooled rows");
     const int threads = (int) s.idx_dim;
     const size_t smem = (size_t) s.idx_dim * sizeof(double);
     // **ONE LAUNCH, NO HOST BRANCH ON THE POSITION.**  The completion rotation is inside the kernel now.  The

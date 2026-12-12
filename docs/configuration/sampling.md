@@ -1,7 +1,8 @@
 # Sampling and thinking
 
 A request's sampling fields win. A field it leaves out takes the server option of the same name, then the model file's `sampling`
-default, then the engine's. `/props` reports what is in effect. An out-of-range value is a 400 that names the field.
+default, then the engine's. A greedy request (`temperature` 0) takes no penalty from those defaults, only its own. `/props`
+reports what is in effect. An out-of-range value is a 400 that names the field.
 
 | Field | Type, values | What it does |
 | --- | --- | --- |
@@ -14,6 +15,15 @@ default, then the engine's. `/props` reports what is in effect. An out-of-range 
 | `penalty_last_n` | 0..4096 | Window for the penalties (default 64). |
 | `seed` | integer | Fixes the draw for a reproducible sampled reply on Qwen3.8-27B; on Flash-Next the same seeded request repeats run to run for the same session history (the same requests in the same order, one at a time; see [adaptive tier](adaptive.md)). Without one, a request with `top_k` 1 to 64 on a model with a block drafter (Qwen3.8-27B) draws its drafts and keeps them by speculative sampling ([precision](../precision/qwen38-27b.md#sampling-with-drafts)): the same distribution, more drafts kept, but the text then depends on the windows the draft policy picks. |
 | `relaxed_drafting` | [0, 1] or `false` | This request's relaxed-drafting threshold. `false` or `0` forces exact sampling. |
+| `tfs` | [0, 1] | Tail-free sampling (koboldcpp's `sample_tail_free`): cut the list where its normalized second-derivative mass passes `tfs`. `0` or `1` is off. Needs `top_k` 1..64. |
+| `typical` | [0, 1] | Locally typical sampling: keep the smallest set of tokens whose shifted score holds `typical` of the mass. `0` or `1` is off. Needs `top_k` 1..64. |
+| `top_a` | [0, 1] | Keep tokens with p >= `top_a` * p_max². `0` is off. Needs `top_k` 1..64. |
+| `xtc_probability`, `xtc_threshold` | [0, 1], [0, 0.5] | XTC (llama.cpp's): with chance `xtc_probability`, drop the top tokens at or above `xtc_threshold` and keep the tail - an anti-repetition cut drawn from its own random stream, so toggling it does not shift the picks. Needs `top_k` 1..64. |
+| `dynatemp_min`, `dynatemp_max`, `dynatemp_exponent` | numbers >= 0 | Koboldcpp's dynamic temperature: the temperature becomes `min + (max - min) * (the surviving list's normalized entropy)^exponent`. Off while min = max (the default). Needs `top_k` 1..64. |
+| `smoothing_factor`, `smoothing_curve` | >= 0, number | Koboldcpp's smoothing: the divided logits reshape to `-(k*sf*(l-h)²) + (s*sf*(l-h)³) + h`, h their maximum, k = (3-curve)/2, s = (curve-1)/2. `smoothing_factor` 0 is off (the default); curve 1 is the linear-cubic default shape. Needs `top_k` 1..64. |
+| `thinking_temperature` | number >= 0 | The temperature of the reply's thinking block; `temperature` applies from the `</think>` tag on, and a request that sets this without `temperature` answers greedily. `0` is greedy thinking. The tag is read as one added token or as the ordinary tokens that spell it. |
+| `mirostat` | 0 | Not supported: mirostat's state spans the reply, which the speculative decode windows cannot follow. A request with `mirostat` > 0 is a 400. |
+| `samplers_order` | list | Only the default `rep_pen, top_k, top_a, tfs, typical, top_p, temp` is accepted (the engine's chain is fixed); anything else is a 400. |
 
 Also read: `max_tokens` / `max_completion_tokens` (`0` or `-1` = the rest of the context), `stop`, `logit_bias`, `reasoning_effort`,
 `enable_thinking`, `reasoning_budget_tokens` (`0` = no thinking budget). Anthropic's `thinking.budget_tokens` is the same budget.
@@ -57,17 +67,18 @@ them, and decode speed stays within a few percent.
 - **Uses:** with `response_format` set to a schema whose field is an `enum`, the `top_logprobs` at the value's first
   token give each label's probability (a classifier); in an agent, a tool call whose least likely token sits far below
   its alternative is one the model was unsure of.
-- Tokens the server writes itself (the close of a thinking budget) have none. Refused with parallel slots split over GPUs by
-  layer (pipelined batch groups).
+- Tokens the server writes itself (the close of a thinking budget) have none.
 
 ## Thinking
 
-- **Budget:** `answer-room` keeps output tokens for the close and the answer by limiting the thinking to the cap minus the reserve. A smaller
-  budget (the request's, else the entry's `reasoning-budget-tokens`) still wins. Reserved space does not guarantee a complete answer.
-  - `auto` (the default): the reserve is `min(max(512, cap // 4), cap // 2)`. An 8,192-token cap allows 6,144 thinking tokens and keeps
-    2,048; a 700-token cap allows 350 and keeps 350. A cap under 32 tokens is left as it is.
-  - A whole number `N`: a fixed reserve at any cap, larger or smaller than `auto`'s, so thinking is limited to `cap - N` (`1024` with a
-    4,096-token cap leaves 3,072). `0` reserves nothing. An `N` of the cap or more leaves thinking one token.
+- **Budget:** `answer-room` keeps output tokens for the answer by limiting the thinking to the cap minus the reserve and minus the
+  wrap-up sentence the server writes at the limit, so the answer keeps the whole reserve. A cap too small to hold the wrap-up past the
+  reserve closes the thinking with the bare close instead. A smaller budget (the request's, else the entry's
+  `reasoning-budget-tokens`) still wins. Reserved space does not guarantee a complete answer.
+  - `auto` (the default): the reserve is `min(max(512, cap // 4), cap // 2)`. An 8,192-token cap keeps 2,048 for the answer; a
+    700-token cap keeps 350. A cap under 32 tokens is left as it is.
+  - A whole number `N`: a fixed reserve at any cap, larger or smaller than `auto`'s, so thinking is limited to `cap - N` less the
+    wrap-up. `0` reserves nothing. An `N` of the cap or more leaves thinking one token.
   - In a config file the value is `"auto"` or a whole number, written `100` or `"100"`; on the command line, `--answer-room auto` or
     `--answer-room 100`. A negative number, `true`, `false` or any other text is refused at start.
   Examples: `"answer-room": "auto"`, `"answer-room": 2048` (think longer at large caps), `"answer-room": 0` (no reserve).
@@ -78,8 +89,8 @@ them, and decode speed stays within a few percent.
 A client can end a reply's thinking while it runs: `POST /v1/answer_now` closes the thinking and the reply goes on to its answer
 in the same response. The engine finishes the decode window under way, so a few more thinking tokens may arrive first; the close
 then follows them, the way the budget closes, and the engine reads only the close, however long the thinking was. It works on
-`/v1/chat/completions`, `/v1/messages` and `/v1/responses`, streaming or not, and with `--parallel` slots. A request nobody asks
-runs exactly as before.
+`/v1/chat/completions`, `/v1/messages` and `/v1/responses`, streaming or not, and with several slots. A request nobody asks
+runs unchanged.
 
 - **Naming the request:** every chat response carries `X-Request-Id`, the response's own id (`chatcmpl-...`, `msg_...`, `resp_...`,
   also the `id` of a stream's chunks). Send `{"request_id": "<id>"}`. A client that sends `x-client-request-id` with its request can
@@ -102,13 +113,31 @@ The call takes the API key like every `/v1` route. A page on another origin read
 ["answer_now", "logprobs", "documents"]}`. A client that finds `basalt` there talks to Basalt; `"answer_now" in basalt.capabilities` says the
 endpoint above is served, `"logprobs"` that logprobs come back on all three APIs with the thinking's and tool calls' tokens
 ([logprobs](#logprobs)), `"documents"` that messages may carry PDF and text documents ([documents](documents.md)), and `"video"` (only
-while video is on) that this model takes video parts now (image input on, a model that reads video, FFmpeg found:
-[video](../running.md#video)). Later features add their names to the same list.
+while video is on) that this model takes video parts (image input on, a model that reads video, FFmpeg found:
+[video](../running.md#video)).
+
+## The optional samplers and raw grammars
+
+`tfs`, `typical`, `top_a`, `xtc_*`, `dynatemp_*` and `smoothing_factor` are off until the server is started with
+`--more-samplers on`: without it, a request on any API that switches one on gets a 400 naming the flag. The values
+that switch nothing (`tfs` 1, `top_a` 0, `smoothing_factor` 0, `dynatemp_min` = `dynatemp_max`...) pass either way.
+
+With `--gbnf-grammar on` a request on any generation API may hold its text to a grammar of its own: `grammar` is
+GBNF (llama.cpp's syntax), `grammar_schema` a JSON schema. It takes the place of what the request's response format
+asks for, and a request cannot hold both tools and a grammar. Without the flag such a request gets a 400. The grammar
+of tool calls and of `response_format` on the chat APIs is `--grammar`'s.
+
+`POST /v1/completions` and the KoboldCpp API (`POST /api/v1/generate`, `POST /api/extra/generate/stream`) continue the
+prompt as plain text: no chat template, no thinking, no tool parsing, so a grammar there is held from the first
+generated token.
 
 ## Thinking loops
 
-- **Loops:** when one token repeats 256 times inside the thinking, the server closes the thinking and the model answers
-  (`thinking-loop-tokens`). Only the thinking is watched. `finish_reason` stays honest.
+- **Single-token loops:** when one token repeats 256 times inside the thinking, the server closes the thinking and the model answers
+  (`thinking-loop-tokens`, `0` turns it off). Only the thinking is watched. `finish_reason` stays honest.
+- **Repeated code-block drafts:** `thinking-max-codeblocks` (default `0`, off; e.g. `6` to `8`) closes the thinking once it completes
+  that many fenced code blocks (` ``` `), stopping runaway draft-rewrite loops. The counter resets whenever the parser leaves
+  the thinking state.
 
 ## The model file's defaults
 

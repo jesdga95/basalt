@@ -5,6 +5,7 @@
 
 #include "basalt/models/deepseek41/attn_index.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -28,11 +29,63 @@ constexpr int kDecodeTokens = 8;                // tokens one decode call scores
 constexpr int64_t kLegacyContext = 8192;        // the maximum of a pack that names no context length
 constexpr int64_t kMinContext = 1024;
 
+/// Single source of truth for the kv-source layers (shared by owns_cache, split_cuts, and ops_kernels.cpp's kv_source).
+inline constexpr int kSplitCuts[] = {2, 8, 14, 20};
+
 /// The kv-source layers: the ones that own compressed caches (ratio != 0 and one of the source layer indices).
-inline bool owns_cache(int layer, int ratio) { return ratio != 0 && (layer == 2 || layer == 8 || layer == 14 || layer == 20); }
+inline bool owns_cache(int layer, int ratio) {
+    if (ratio == 0) return false;
+    for (int b : kSplitCuts)
+        if (layer == b) return true;
+    return false;
+}
+
+/// The layer split's valid cuts (gpu-mode split): every layer reads its kv source's caches through device pointers, and
+/// those stand on the card that runs the layer that owns them, so the cut can only fall ON a kv-source layer - and it
+/// must leave the second card a layer. The only exception-free 50/50 cut of a 40-layer pack is 20: the first card keeps
+/// the caches of layers 2, 8 and 14, the second runs layers 20..39 over layer 20's.
+inline std::vector<int> split_cuts(int n_layers) {
+    std::vector<int> cuts;
+    for (int b : kSplitCuts)
+        if (b < n_layers) cuts.push_back(b);
+    return cuts;
+}
 
 /// Rows a cache holds for `positions` positions at a compression ratio.
 inline uint64_t cache_rows(int64_t positions, int ratio) { return (uint64_t) positions / (uint64_t) ratio + 1; }
+
+/// The card the drafter of a two-card split runs on: 1 (the head card, where it shares its output matrix in place and
+/// stages beside the window), or 0 when that feeds both cards' expert tiers better. `room` is what each card had for
+/// the model at the cut, `base_no_drafter` the mandatory non-expert bytes it would hold without the drafter (the head
+/// card's with its output matrix), `expert_slot_bytes` one expert across each card's routed layers, and the drafter's
+/// own bytes `drafter_on_head` (sharing that matrix) or `drafter_on_card0` (carrying a copy of it). A card that cannot
+/// hold the drafter loses its slots: each feasible candidate scores the expert slots per layer the cards would still
+/// back, and the bottleneck card's count decides. The head card wins ties: no output matrix copy, no cross-card staging.
+inline int choose_drafter_card(const uint64_t room[2], const uint64_t base_no_drafter[2], const uint64_t expert_slot_bytes[2],
+                               uint64_t drafter_on_head, uint64_t drafter_on_card0, bool same_device) {
+    if (same_device || drafter_on_head == 0) return 1;   // one card backs both parts, or there is no drafter to move
+    const uint64_t need[2][2] = {
+        {base_no_drafter[0] + drafter_on_card0, base_no_drafter[1]},   // card 0: the drafter and its copy of the matrix
+        {base_no_drafter[0], base_no_drafter[1] + drafter_on_head},    // card 1: the drafter beside the head
+    };
+    const auto fits = [&](int c) { return need[c][0] <= room[0] && need[c][1] <= room[1]; };
+    const auto min_slots = [&](int c) {   // the expert slots per layer the tighter card would still back
+        uint64_t least = UINT64_MAX;
+        for (int k = 0; k < 2; ++k)
+            if (expert_slot_bytes[k] > 0) least = std::min(least, (room[k] - need[c][k]) / expert_slot_bytes[k]);
+        return least;
+    };
+    if (!fits(0)) return 1;                                    // card 0 cannot take it: the head card keeps it whatever it costs
+    if (!fits(1)) return 0;                                    // card 1 would starve under the drafter
+    return min_slots(0) > min_slots(1) ? 0 : 1;
+}
+
+/// Sums each layer's mean routed-expert blob size onto its split card for `choose_drafter_card`.
+inline void mean_expert_slot_bytes(const std::vector<uint64_t>& layer_avg_blob, int cut, uint64_t out[2]) {
+    out[0] = 0;
+    out[1] = 0;
+    for (int l = 0; l < (int) layer_avg_blob.size(); ++l) out[l >= cut] += layer_avg_blob[(size_t) l];
+}
 
 /// Device bytes of the compressed latents and index keys of every kv-source layer at `positions`.
 inline uint64_t cache_bytes(int64_t positions, const std::vector<int>& ratios, CacheFormat f) {

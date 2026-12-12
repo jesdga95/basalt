@@ -1,7 +1,8 @@
 // The elastic KV pools (kv_arena.hpp).  Mapping backs whole pages of every array, zeroed; unmapping gives the VRAM
 // back and keeps the cells below the cut exactly as they were; the addresses never move.  Needs a CUDA device with
-// virtual memory management (exits 77 without one).
+// virtual memory management (exits 77 without one: the arena then allocates whole and gives nothing back).
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 
 #include <cuda_runtime.h>
 
@@ -17,7 +18,7 @@ int fail(const char* what, const std::string& err = "") {
 
 size_t free_vram() {
     size_t f = 0, t = 0;
-    cudaMemGetInfo(&f, &t);
+    basalt::core::gpu_mem_info(&f, &t);
     return f;
 }
 
@@ -42,12 +43,10 @@ int main() {
     const std::vector<uint64_t> page_bytes = {kPage * 4 * 128, kPage * 4 * 128, kPage * 4 * 2 * 2, kPage * 4 * 2 * 2};
     basalt::core::KvArena a;
     std::string err;
-    if (!a.open(page_bytes, kPages, kPage, err)) {
-        if (err.find("virtual memory management") != std::string::npos) {
-            std::printf("%s: skipped\n", err.c_str());
-            return 77;
-        }
-        return fail("open", err);
+    if (!a.open(page_bytes, kPages, kPage, err)) return fail("open", err);
+    if (a.flat()) {
+        std::puts("no virtual memory management: the arena allocates whole, skipped");
+        return 77;
     }
     if (a.cells() != 0 || a.mapped_bytes() != 0 || a.max_cells() != kPages * kPage) return fail("open sizes");
     std::vector<uint8_t*> base;
@@ -128,6 +127,26 @@ int main() {
         if (!one.open(page_bytes, kPages, kPage, err) || !one.map(kGrid, err) || !one.map(8 * kGrid, err) ||
             !one.unmap(2 * kGrid + 1, err) || one.mapped_bytes() != one.bytes_for(8 * kGrid))
             return fail("one mapping per call stays", err);
+    }
+    // unmap_bytes predicts what unmap gives back: 0 inside the last mapping, the whole mappings at or above the cut,
+    // and an extent that starts one cell past a cut stays
+    {
+        constexpr int64_t kGrid = 128 * kPage;
+        basalt::core::KvArena e;
+        if (!e.open(page_bytes, kPages, kPage, err)) return fail("open unmap_bytes", err);
+        e.set_extent_cells(kGrid);
+        if (!e.map(kGrid, err) || !e.map(8 * kGrid, err)) return fail("map unmap_bytes", err);
+        if (e.unmap_bytes(7 * kGrid + 1) != 0) return fail("unmap_bytes inside the last mapping");
+        if (e.unmap_bytes(e.cells()) != 0) return fail("unmap_bytes of all cells");
+        const uint64_t hi = e.unmap_bytes(3 * kGrid + 1), mid = e.unmap_bytes(3 * kGrid), low = e.unmap_bytes(2 * kGrid + 1);
+        if (hi == 0 || mid <= hi || low != mid) return fail("unmap_bytes at the grid lines");
+        if (mid - hi != e.bytes_for(4 * kGrid) - e.bytes_for(3 * kGrid)) return fail("unmap_bytes one mapping at the edge");
+        // each prediction is what the unmap then gives back
+        for (const int64_t cut : {3 * kGrid + 1, 3 * kGrid, 2 * kGrid + 1}) {
+            const uint64_t want = e.unmap_bytes(cut), before = e.mapped_bytes();
+            if (!e.unmap(cut, err) || before - e.mapped_bytes() != want) return fail("unmap_bytes matches unmap", err);
+        }
+        if (e.unmap_bytes(2 * kGrid + 1) != 0) return fail("unmap_bytes after the cuts");
     }
     std::puts("kv arena: whole pages backed and zeroed on demand, given back past the cut, addresses fixed, mappings "
               "on a grid");

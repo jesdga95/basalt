@@ -1,0 +1,531 @@
+"""The request monitor: capture of prompts, answers and CoT for /api-monitor."""
+import json
+import unittest
+import urllib.error
+import urllib.request
+
+from serve.monitor import CHARS, Monitor, clear, gather
+
+
+class _Svc:
+    """The minimum the monitor touches: a lock, a name, a loaded flag, live requests."""
+
+    def __init__(self):
+        import threading
+        self.status_lock = threading.Lock()
+        self.model = "test-model"
+        self.live_reqs = {}
+
+    def loaded(self):
+        return True
+
+
+def _monitor():
+    return Monitor(_Svc())
+
+
+class MonitorTest(unittest.TestCase):
+    def test_without_a_request_it_is_transparent(self):
+        mon = _monitor()                                # no begin() on this thread: nothing to record into
+        self.assertEqual(list(mon.capture(iter([{"choices": [{"delta": {"content": "hi"}}]}]), "openai")),
+                         [{"choices": [{"delta": {"content": "hi"}}]}])
+        mon.json(200, {"ok": True})
+        mon.finish()
+        self.assertEqual(mon.snapshot()["requests"], [])
+
+    def test_openai_stream_records_reasoning_and_answer(self):
+        mon = _monitor()
+        rec = mon.begin("/v1/chat/completions", {"model": "test-model", "stream": True, "messages": []})
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["state"], "queued")
+        chunks = [
+            {"choices": [{"delta": {"reasoning_content": "think"}}]},
+            {"choices": [{"delta": {"content": "Hel"}}]},
+            {"choices": [{"delta": {"content": "lo"}, "finish_reason": "stop"}]},
+            {"usage": {"completion_tokens": 2}, "timings": {"generated": 2, "decode_ms": 40.0}},
+        ]
+        self.assertEqual(list(mon.capture(iter(chunks), "openai")), chunks)
+        self.assertEqual(rec["reasoning"], "think")
+        self.assertEqual(rec["output"], "Hello")
+        self.assertEqual(rec["usage"], {"completion_tokens": 2})
+        self.assertEqual(rec["timings"]["predicted_per_second"] if "predicted_per_second" in rec["timings"] else None,
+                         None)  # raw timings as the engine sent them; the read side adds the rate
+        self.assertEqual(rec["state"], "generating")
+        self.assertIsNotNone(rec["first_token_s"])
+        mon.finish()
+        self.assertEqual(rec["state"], "completed")
+        self.assertEqual(rec["http_status"], 200)  # SSE never goes through _json
+
+    def test_responses_and_anthropic_shapes(self):
+        mon = _monitor()
+        rec = mon.begin("/v1/responses", {"model": "test-model", "input": "hi"})
+        events = [
+            {"type": "response.reasoning_text.delta", "delta": "r1"},
+            {"type": "response.output_text.delta", "delta": "a1"},
+            {"type": "response.completed", "response": {"usage": {"output_tokens": 1}}},
+        ]
+        list(mon.capture(iter(events), "responses"))
+        self.assertEqual((rec["reasoning"], rec["output"]), ("r1", "a1"))
+        self.assertEqual(rec["usage"], {"output_tokens": 1})
+        mon.finish()
+
+        mon = _monitor()
+        rec = mon.begin("/v1/messages", {"model": "test-model", "messages": []})
+        events = [
+            ("content_block_delta", {"delta": {"type": "thinking_delta", "thinking": "tt"}}),
+            ("content_block_delta", {"delta": {"type": "text_delta", "text": "tx"}}),
+            ("message_delta", {"usage": {"output_tokens": 3}}),
+        ]
+        list(mon.capture(iter(events), "anthropic"))
+        self.assertEqual((rec["reasoning"], rec["output"]), ("tt", "tx"))
+        self.assertEqual(rec["usage"], {"output_tokens": 3})
+        mon.finish()
+
+    def test_json_reply_captures_body_usage_and_errors(self):
+        mon = _monitor()
+        rec = mon.begin("/v1/chat/completions", {"model": "test-model", "messages": []})
+        list(mon.capture(iter([{"choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}],
+                                "usage": {"completion_tokens": 1}}]), "openai"))
+        mon.json(200, {"choices": [], "usage": {"completion_tokens": 1}})
+        self.assertEqual(rec["http_status"], 200)
+        self.assertEqual(rec["usage"], {"completion_tokens": 1})
+        mon.finish()
+
+        mon = _monitor()
+        rec = mon.begin("/v1/chat/completions", {"model": "test-model"})
+        mon.json(400, {"error": {"message": "bad request"}})
+        mon.finish()
+        self.assertEqual(rec["state"], "error")
+        self.assertEqual(rec["error"], {"message": "bad request"})
+
+    def test_snapshot_order_detail_and_truncation(self):
+        mon = _monitor()
+        first = mon.begin("/v1/chat/completions", {"model": "test-model", "messages": []})
+        mon.finish()
+        second = mon.begin("/v1/chat/completions", {"model": "test-model", "messages": [{"role": "user", "content": "x" * (CHARS + 10)}]})
+        mon.finish()
+        snap = mon.snapshot()
+        self.assertEqual([r["id"] for r in snap["requests"]], [second["id"], first["id"]])
+        self.assertNotIn("input", snap["requests"][0])  # the list is summaries only
+        detail = mon.snapshot(second["id"])
+        self.assertTrue(detail["input_truncated"])
+        self.assertEqual(len(detail["input"]), CHARS)
+        self.assertIsNone(mon.snapshot("deadbeef0000"))
+
+    def test_openai_stream_assembles_tool_calls_by_index(self):
+        mon = _monitor()
+        rec = mon.begin("/v1/chat/completions", {"model": "test-model", "stream": True, "messages": []})
+        part = lambda **kw: {"choices": [{"delta": {"tool_calls": [kw]}}]}
+        list(mon.capture(iter([
+            part(index=0, id="call_a", type="function", function={"name": "get_weather", "arguments": ""}),
+            part(index=1, id="call_b", type="function", function={"name": "search", "arguments": '{"q":'}),
+            part(index=0, function={"arguments": '{"city":'}),
+            part(index=0, function={"arguments": ' "Oslo"}'}),
+            part(index=1, function={"arguments": ' "x"}'}),
+        ]), "openai"))
+        self.assertEqual(rec["tool_calls"], [{"id": "call_a", "name": "get_weather", "arguments": '{"city": "Oslo"}'},
+                                             {"id": "call_b", "name": "search", "arguments": '{"q": "x"}'}])
+        mon.finish()
+
+    def test_anthropic_stream_records_tool_use(self):
+        mon = _monitor()
+        rec = mon.begin("/v1/messages", {"model": "test-model", "stream": True, "messages": []})
+        list(mon.capture(iter([
+            ("content_block_start", {"index": 1, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "search", "input": {}}}),
+            ("content_block_delta", {"index": 1, "delta": {"type": "input_json_delta", "partial_json": '{"q": "a'}}),
+            ("content_block_delta", {"index": 1, "delta": {"type": "input_json_delta", "partial_json": 'b"}'}}),
+            ("content_block_stop", {"index": 1}),
+        ]), "anthropic"))
+        self.assertEqual(rec["tool_calls"], [{"id": "toolu_1", "name": "search", "arguments": '{"q": "ab"}'}])
+        mon.finish()
+
+        mon = _monitor()
+        rec = mon.begin("/v1/responses", {"model": "test-model", "stream": True, "input": "hi"})
+        list(mon.capture(iter([
+            {"type": "response.output_item.added", "output_index": 0, "item": {"type": "function_call", "call_id": "c1", "name": "f"}},
+            {"type": "response.function_call_arguments.delta", "output_index": 0, "delta": '{"a":1}'},
+        ]), "responses"))
+        self.assertEqual(rec["tool_calls"], [{"id": "c1", "name": "f", "arguments": '{"a":1}'}])
+        mon.finish()
+
+    def test_non_streamed_tool_call_is_read_from_the_body(self):
+        mon = _monitor()
+        rec = mon.begin("/v1/chat/completions", {"model": "test-model", "messages": []})
+        mon.json(200, {"choices": [{"message": {"tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city":"Oslo"}'}}]}}]})
+        mon.finish()
+        self.assertEqual(rec["tool_calls"], [{"id": "call_1", "name": "get_weather", "arguments": '{"city":"Oslo"}'}])
+
+        mon = _monitor()
+        rec = mon.begin("/v1/messages", {"model": "test-model", "messages": []})
+        mon.json(200, {"content": [{"type": "text", "text": "ok"}, {"type": "tool_use", "id": "t1", "name": "f", "input": {"a": 1}}]})
+        mon.finish()
+        self.assertEqual((rec["tool_calls"][0]["id"], rec["tool_calls"][0]["name"]), ("t1", "f"))
+        self.assertEqual(json.loads(rec["tool_calls"][0]["arguments"]), {"a": 1})
+
+    def test_offered_tools_are_recorded_with_their_parameters(self):
+        mon = _monitor()
+        schema = {"type": "object", "required": ["city"], "properties": {
+            "city": {"type": "string", "description": "Where\nto look"}, "days": {"type": "integer"}}}
+        rec = mon.begin("/v1/chat/completions", {"model": "test-model", "messages": [], "tools": [
+            {"type": "function", "function": {"name": "get_weather", "description": "Weather.\nSecond line.", "parameters": schema}},
+            {"name": "search", "description": "x" * 1000, "input_schema": {"type": "object", "properties": {}}}]})
+        mon.finish()
+        weather, search = rec["tools"]
+        self.assertEqual(weather["name"], "get_weather")
+        self.assertEqual(weather["description"], "Weather. Second line.")
+        self.assertEqual(weather["params"], [
+            {"name": "city", "type": "string", "required": True, "description": "Where to look"},
+            {"name": "days", "type": "integer", "required": False, "description": ""}])
+        self.assertLess(len(search["description"]), 300)
+        self.assertNotIn("tools", mon.snapshot()["requests"][0])
+        self.assertEqual(len(mon.snapshot(rec["id"])["tools"]), 2)
+
+    def test_gather_merges_every_model_newest_first(self):
+        a, b = _monitor(), _monitor()
+        a.svc.model, b.svc.model = "alpha", "beta"
+        one = a.begin("/v1/chat/completions", {"messages": []})
+        a.finish()
+        two = b.begin("/v1/messages", {"messages": []})
+        b.finish()
+        one["started_at"], two["started_at"] = 1.0, 2.0
+        a.svc.monitor, b.svc.monitor = a, b
+        got = gather([a.svc, b.svc])
+        self.assertNotIn("enabled", got)
+        self.assertEqual([(r["model"], r["id"]) for r in got["requests"]], [("beta", two["id"]), ("alpha", one["id"])])
+        self.assertEqual(gather([a.svc, b.svc], two["id"])["id"], two["id"])
+        self.assertIsNone(gather([a.svc, b.svc], "deadbeef0000"))
+
+    def test_clear_drops_finished_keeps_running_until_they_finish(self):
+        a, b = _monitor(), _monitor()
+        a.svc.monitor, b.svc.monitor = a, b
+        done = a.begin("/v1/chat/completions", {"messages": []})
+        a.finish()
+        running = b.begin("/v1/chat/completions", {"stream": True, "messages": []})
+        self.assertEqual(clear([a.svc, b.svc]), {"remaining": 1})
+        self.assertEqual(a.snapshot()["requests"], [])
+        self.assertEqual([r["id"] for r in b.snapshot()["requests"]], [running["id"]])
+        list(b.capture(iter([{"choices": [{"delta": {"content": "still recorded"}}]}]), "openai"))
+        self.assertEqual(running["output"], "still recorded")
+        b.finish()
+        self.assertEqual(b.snapshot()["requests"], [])
+        self.assertNotIn(done["id"], [r["id"] for r in a.snapshot()["requests"]])
+
+    def test_an_unauthenticated_get_is_answered_once(self):
+        """One HTTP/1.0 request gets one reply; a second 401 on the same connection confuses clients."""
+        import socket
+        from pathlib import Path
+
+        from serve.engine.mock import MockEngine
+        from serve.frontend import ChatTemplate
+        from serve.handler import serve
+        from serve.service import Service
+        from serve.util.text import ByteTokenizer
+        tok = ByteTokenizer()
+        root = Path(__file__).resolve().parents[2]
+        svc = Service(MockEngine(tok, "ok", max_context=4096), tok, ChatTemplate.from_file(root / "serve/chat_template.jinja"))
+        svc.api_key = "k3y"
+        svc.monitor.begin("/v1/chat/completions", {"messages": []})
+        svc.monitor.finish()
+        httpd = serve(svc, port=0)
+        try:
+            sock = socket.create_connection(("127.0.0.1", httpd.server_address[1]), timeout=10)
+            try:
+                sock.sendall(b"GET /api/monitor HTTP/1.0\r\n\r\n")
+                resp = b""
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    resp += chunk
+            finally:
+                sock.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+        self.assertEqual(resp.count(b"HTTP/1."), 1, resp)   # the bug sent a second 401 after the first
+        self.assertIn(b"401", resp)
+
+    def test_clear_endpoint_needs_the_key(self):
+        from pathlib import Path
+
+        from serve.engine.mock import MockEngine
+        from serve.frontend import ChatTemplate
+        from serve.handler import serve
+        from serve.service import Service
+        from serve.util.text import ByteTokenizer
+        tok = ByteTokenizer()
+        root = Path(__file__).resolve().parents[2]
+        svc = Service(MockEngine(tok, "ok", max_context=4096), tok, ChatTemplate.from_file(root / "serve/chat_template.jinja"))
+        svc.api_key = "k3y"
+        svc.monitor.begin("/v1/chat/completions", {"messages": []})
+        svc.monitor.finish()
+        httpd = serve(svc, port=0)
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/api/monitor/clear"
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(urllib.request.Request(url, data=b"{}", method="POST"), timeout=10)
+            self.assertEqual(e.exception.code, 401)
+            e.exception.close()
+            self.assertEqual(len(svc.monitor.snapshot()["requests"]), 1)
+            req = urllib.request.Request(url, data=b"{}", method="POST",
+                                         headers={"Authorization": "Bearer k3y", "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                self.assertEqual(json.loads(r.read()), {"remaining": 0})
+            self.assertEqual(svc.monitor.snapshot()["requests"], [])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_stream_truncation_boundaries_output_and_reasoning(self):
+        from unittest.mock import patch
+
+        # Exhaustive boundary checks (CHARS - 1, CHARS, CHARS + 1) across ASCII, CJK, and emoji
+        for limit in (32, CHARS):
+            with patch("serve.monitor.CHARS", limit):
+                for unit in ("a", "汉", "😀"):
+                    for field, key in (("output", "content"), ("reasoning", "reasoning_content")):
+                        # Build chunks that land on limit - 1, then +1 to limit, then empty, then +1 over limit
+                        mon = _monitor()
+                        rec = mon.begin("/v1/chat/completions", {"model": "test-model", "stream": True, "messages": []})
+                        step = 7 if limit == 32 else 4093
+                        base_len = limit - 1
+                        chunks = [unit * step] * (base_len // step)
+                        if base_len % step:
+                            chunks.append(unit * (base_len % step))
+                        for chunk in chunks:
+                            mon._eat(rec, "openai", {"choices": [{"delta": {key: chunk}}]})
+
+                        d_under = mon.snapshot(rec["id"])
+                        self.assertEqual(d_under[field], unit * (limit - 1))
+                        self.assertFalse(d_under[field + "_truncated"])
+
+                        mon._eat(rec, "openai", {"choices": [{"delta": {key: unit}}]})
+                        d_exact = mon.snapshot(rec["id"])
+                        self.assertEqual(d_exact[field], unit * limit)
+                        self.assertFalse(d_exact[field + "_truncated"])
+
+                        # Empty delta at exact limit must not mark truncated
+                        mon._eat(rec, "openai", {"choices": [{"delta": {key: ""}}]})
+                        self.assertFalse(mon.snapshot(rec["id"])[field + "_truncated"])
+
+                        # One more character tips over the limit and stops appending
+                        mon._eat(rec, "openai", {"choices": [{"delta": {key: unit}}]})
+                        mon._eat(rec, "openai", {"choices": [{"delta": {key: unit * 5}}]})
+                        d_over = mon.snapshot(rec["id"])
+                        self.assertEqual(d_over[field], unit * limit)
+                        self.assertTrue(d_over[field + "_truncated"])
+
+                        mon.finish()
+                        self.assertIsNone(rec["_bufs"])
+                        self.assertEqual(rec[field], unit * limit)
+                        self.assertTrue(rec[field + "_truncated"])
+                        d_final = mon.snapshot(rec["id"])
+                        s_final = mon.snapshot()["requests"][0]
+                        self.assertFalse(any(k.startswith("_") for k in d_final))
+                        self.assertFalse(any(k.startswith("_") for k in s_final))
+                        self.assertEqual(d_final[field], unit * limit)
+                        self.assertTrue(d_final[field + "_truncated"])
+
+        # Multi-character chunk straddling the exact boundary
+        with patch("serve.monitor.CHARS", 10):
+            mon = _monitor()
+            rec = mon.begin("/v1/chat/completions", {"model": "test-model", "stream": True, "messages": []})
+            list(mon.capture(iter([
+                {"choices": [{"delta": {"content": "你好世界你好世界", "reasoning_content": "😀🚀🔥✨😀🚀🔥✨"}}]},
+                {"choices": [{"delta": {"content": "甲乙丙丁", "reasoning_content": "🎉🎊🎈🎁"}}]},
+                {"choices": [{"delta": {"content": "戊己", "reasoning_content": "🌟"}}]},
+            ]), "openai"))
+            self.assertEqual(rec["output"], "你好世界你好世界甲乙")
+            self.assertTrue(rec["output_truncated"])
+            self.assertEqual(rec["reasoning"], "😀🚀🔥✨😀🚀🔥✨🎉🎊")
+            self.assertTrue(rec["reasoning_truncated"])
+            mon.finish()
+
+    def test_tool_call_arguments_truncation_incremental_and_whole(self):
+        from unittest.mock import patch
+
+        with patch("serve.monitor.CHARS", 16):
+            for unit in ("x", "中", "🚀"):
+                # Incremental streaming across CHARS - 1, CHARS, CHARS + 1
+                mon = _monitor()
+                rec = mon.begin("/v1/chat/completions", {"model": "test-model", "stream": True, "messages": []})
+                part = lambda args, **kw: {"choices": [{"delta": {"tool_calls": [
+                    {"index": 0, **kw, "function": {"arguments": args, **({"name": "fn"} if "id" in kw else {})}}
+                ]}}]}
+                mon._eat(rec, "openai", part(unit * 10, id="c0"))
+                mon._eat(rec, "openai", part(unit * 5))
+                d1 = mon.snapshot(rec["id"])
+                self.assertEqual(d1["tool_calls"], [{"id": "c0", "name": "fn", "arguments": unit * 15}])
+                self.assertFalse(d1["tool_calls_truncated"])
+
+                mon._eat(rec, "openai", part(unit))
+                d2 = mon.snapshot(rec["id"])
+                self.assertEqual(d2["tool_calls"], [{"id": "c0", "name": "fn", "arguments": unit * 16}])
+                self.assertFalse(d2["tool_calls_truncated"])
+
+                # Empty fragment at exact CHARS must not set truncated
+                mon._eat(rec, "openai", part(""))
+                self.assertFalse(mon.snapshot(rec["id"])["tool_calls_truncated"])
+
+                # Exceeding CHARS caps arguments and sets truncated
+                mon._eat(rec, "openai", part(unit * 3))
+                d3 = mon.snapshot(rec["id"])
+                self.assertEqual(d3["tool_calls"], [{"id": "c0", "name": "fn", "arguments": unit * 16}])
+                self.assertTrue(d3["tool_calls_truncated"])
+                mon.finish()
+                self.assertEqual(rec["tool_calls"], [{"id": "c0", "name": "fn", "arguments": unit * 16}])
+
+            # whole=True via Responses output_item.done at CHARS - 1, CHARS, CHARS + 1
+            for count, expected_cut in ((15, False), (16, False), (17, True)):
+                mon = _monitor()
+                rec = mon.begin("/v1/responses", {"model": "test-model", "stream": True, "input": "hi"})
+                payload = "你" * count
+                list(mon.capture(iter([
+                    {"type": "response.output_item.added", "output_index": 0,
+                     "item": {"type": "function_call", "call_id": "fc1", "name": "run"}},
+                    {"type": "response.function_call_arguments.delta", "output_index": 0, "delta": "ab"},
+                    {"type": "response.output_item.done", "output_index": 0,
+                     "item": {"type": "function_call", "call_id": "fc1", "name": "run", "arguments": payload}},
+                ]), "responses"))
+                self.assertEqual(rec["tool_calls"], [{"id": "fc1", "name": "run", "arguments": payload[:16]}])
+                self.assertEqual(rec["tool_calls_truncated"], expected_cut)
+                mon.finish()
+
+            # whole=True shorter replacement preserves earlier truncation flag and resets buffer length
+            mon = _monitor()
+            rec = mon.begin("/v1/responses", {"model": "test-model", "stream": True, "input": "hi"})
+            mon._eat(rec, "responses", {"type": "response.output_item.added", "output_index": 0,
+                                        "item": {"type": "function_call", "call_id": "fc2", "name": "run"}})
+            mon._eat(rec, "responses", {"type": "response.function_call_arguments.delta", "output_index": 0,
+                                        "delta": "😀" * 20})
+            self.assertTrue(mon.snapshot(rec["id"])["tool_calls_truncated"])
+            mon._eat(rec, "responses", {"type": "response.output_item.done", "output_index": 0,
+                                        "item": {"type": "function_call", "call_id": "fc2", "name": "run",
+                                                 "arguments": "ok"}})
+            d_done = mon.snapshot(rec["id"])
+            self.assertEqual(d_done["tool_calls"], [{"id": "fc2", "name": "run", "arguments": "ok"}])
+            self.assertTrue(d_done["tool_calls_truncated"])
+            mon._eat(rec, "responses", {"type": "response.function_call_arguments.delta", "output_index": 0,
+                                        "delta": "!"})
+            self.assertEqual(mon.snapshot(rec["id"])["tool_calls"][0]["arguments"], "ok!")
+            mon.finish()
+
+    def test_detail_and_summary_return_detached_copies(self):
+        mon = _monitor()
+        rec = mon.begin("/v1/chat/completions", {"model": "test-model", "stream": True, "messages": []})
+        mon._eat(rec, "openai", {"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "call_1", "type": "function", "function": {"name": "search", "arguments": '{"q": "a'}}
+        ]}}], "usage": {"completion_tokens": 1}, "timings": {"generated": 1, "decode_ms": 50.0}})
+
+        before_detail = mon.snapshot(rec["id"])
+        before_summary = mon.snapshot()["requests"][0]
+        self.assertEqual(before_detail["tool_calls"], [{"id": "call_1", "name": "search", "arguments": '{"q": "a'}])
+
+        # Subsequent _call() updates slot 0 and adds slot 1
+        mon._eat(rec, "openai", {"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"arguments": 'b"}'}},
+            {"index": 1, "id": "call_2", "type": "function", "function": {"name": "fetch", "arguments": "{}"}},
+        ]}}]})
+
+        # Previously returned detail must be completely unchanged
+        self.assertEqual(before_detail["tool_calls"], [{"id": "call_1", "name": "search", "arguments": '{"q": "a'}])
+
+        # Mutating returned snapshots must not leak back into the monitor's stored record
+        before_detail["tool_calls"][0]["arguments"] = "mutated"
+        before_detail["tool_calls"].append({"id": "fake", "name": "fake", "arguments": ""})
+        before_detail["usage"]["completion_tokens"] = 999
+        before_detail["timings"]["generated"] = 999
+        before_summary["usage"]["completion_tokens"] = 888
+        before_summary["timings"]["generated"] = 888
+
+        after_detail = mon.snapshot(rec["id"])
+        self.assertEqual(after_detail["tool_calls"], [
+            {"id": "call_1", "name": "search", "arguments": '{"q": "ab"}'},
+            {"id": "call_2", "name": "fetch", "arguments": "{}"},
+        ])
+        self.assertEqual(after_detail["usage"], {"completion_tokens": 1})
+        self.assertEqual(after_detail["timings"]["generated"], 1)
+        mon.finish()
+
+    def test_concurrent_snapshot_clear_eat_and_call_are_thread_safe(self):
+        import sys
+        import threading
+
+        mon = _monitor()
+        stop = threading.Event()
+        errors: list[BaseException] = []
+        active_ids: list[str] = []
+        ids_lock = threading.Lock()
+        prev_interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-5)
+        try:
+            def producer(worker_idx: int) -> None:
+                try:
+                    for i in range(40):
+                        rec = mon.begin("/v1/chat/completions",
+                                        {"model": "test-model", "stream": True,
+                                         "messages": [{"role": "user", "content": f"w{worker_idx}-{i}"}]})
+                        with ids_lock:
+                            active_ids.append(rec["id"])
+                            if len(active_ids) > 16:
+                                del active_ids[:-16]
+                        for step in range(25):
+                            mon._eat(rec, "openai", {"choices": [{"delta": {
+                                "reasoning_content": "思",
+                                "content": f"t{step} ",
+                                "tool_calls": [
+                                    {"index": 0, "id": f"c_{worker_idx}_{i}", "type": "function",
+                                     "function": {"name": "calc", "arguments": f"{step},"}},
+                                ],
+                            }}]})
+                        with mon.lock:
+                            mon._call(rec, 1, f"w_{worker_idx}_{i}", "done", '{"ok":true}', whole=True)
+                        mon.finish()
+                except BaseException as exc:
+                    errors.append(exc)
+
+            def reader() -> None:
+                try:
+                    while not stop.is_set():
+                        snap = mon.snapshot()
+                        encoded = json.dumps(snap, ensure_ascii=False)
+                        self.assertIn("requests", encoded)
+                        for item in snap["requests"]:
+                            self.assertFalse(any(k.startswith("_") for k in item))
+                        with ids_lock:
+                            ids = list(active_ids)
+                        for rid in ids[-4:]:
+                            det = mon.snapshot(rid)
+                            if det is not None:
+                                json.dumps(det, ensure_ascii=False)
+                                self.assertFalse(any(k.startswith("_") for k in det))
+                                for call in det["tool_calls"]:
+                                    self.assertEqual(set(call.keys()), {"id", "name", "arguments"})
+                except BaseException as exc:
+                    errors.append(exc)
+
+            def clearer() -> None:
+                try:
+                    while not stop.is_set():
+                        mon.clear()
+                except BaseException as exc:
+                    errors.append(exc)
+
+            producers = [threading.Thread(target=producer, args=(i,)) for i in range(3)]
+            readers = [threading.Thread(target=reader) for _ in range(2)]
+            cleaner = threading.Thread(target=clearer)
+            for t in (*readers, cleaner, *producers):
+                t.start()
+            for t in producers:
+                t.join(timeout=30)
+            stop.set()
+            for t in (*readers, cleaner):
+                t.join(timeout=10)
+        finally:
+            sys.setswitchinterval(prev_interval)
+        self.assertEqual(errors, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

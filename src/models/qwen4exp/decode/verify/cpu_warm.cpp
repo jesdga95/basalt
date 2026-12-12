@@ -1,8 +1,10 @@
+#include "basalt/core/device_copy.hpp"
 #include "cpu_warm.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
 #include "basalt/platform/compiler.hpp"
+#include "basalt/kernels/cpu/neon.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -13,46 +15,66 @@
 #include <cmath>
 #include <cstring>
 #include <vector>
-#include <immintrin.h>
 
 namespace basalt::core::verify_detail {
 
+#if defined(BASALT_ARCH_X86)
 // layer `c.layer`'s router rows [e0, e1) on the job's tokens
 BASALT_TARGET_AVX2_FMA_F16C void warm_logits(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
     const int NB = c.n_embd / 32, pt = c.n_tok;
     const uint8_t* R = c.rq.data() + (size_t) c.layer * c.n_expert * (c.n_embd / 2);
     const float* S = c.rs.data() + (size_t) c.layer * c.n_expert * NB;
     const __m128i lo4 = _mm_set1_epi8(0x0f), off = _mm_set1_epi8(8);
+    constexpr int kTile = 8;
     for (int e = e0; e < e1; ++e) {
         if (stop.load(std::memory_order_relaxed)) return;
-        __m256 acc[basalt::kernels::kVerifyMaxT];
-        for (int t = 0; t < pt; ++t) acc[t] = _mm256_setzero_ps();
         const uint8_t* row = R + (size_t) e * (c.n_embd / 2);
-        for (int b = 0; b < NB; ++b) {
-            const __m128i q = _mm_loadu_si128((const __m128i*) (row + b * 16));
-            const __m128i ql = _mm_sub_epi8(_mm_and_si128(q, lo4), off);
-            const __m128i qh = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(q, 4), lo4), off);
-            const __m256i wl = _mm256_cvtepi8_epi16(ql);
-            const __m256i wh = _mm256_cvtepi8_epi16(qh);
-            const float sw = S[(size_t) e * NB + b];
-            for (int t = 0; t < pt; ++t) {
-                const uint8_t* blk = c.xq + ((size_t) t * NB + b) * 36;   // block_q8_1: half d, half s, 32 x int8
-                uint16_t dh;
-                std::memcpy(&dh, blk, 2);
-                const __m256i x = _mm256_loadu_si256((const __m256i*) (blk + 4));
-                const __m256i p = _mm256_add_epi32(_mm256_madd_epi16(wl, _mm256_cvtepi8_epi16(_mm256_castsi256_si128(x))),
-                                                   _mm256_madd_epi16(wh, _mm256_cvtepi8_epi16(_mm256_extracti128_si256(x, 1))));
-                acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(sw * _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(dh)))), acc[t]);
+        for (int t0 = 0; t0 < pt; t0 += kTile) {
+            const int nt = std::min(kTile, pt - t0);
+            __m256 acc[kTile];
+            for (int t = 0; t < nt; ++t) acc[t] = _mm256_setzero_ps();
+            for (int b = 0; b < NB; ++b) {
+                const __m128i q = _mm_loadu_si128((const __m128i*) (row + b * 16));
+                const __m128i ql = _mm_sub_epi8(_mm_and_si128(q, lo4), off);
+                const __m128i qh = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(q, 4), lo4), off);
+                const __m256i wl = _mm256_cvtepi8_epi16(ql);
+                const __m256i wh = _mm256_cvtepi8_epi16(qh);
+                const float sw = S[(size_t) e * NB + b];
+                for (int t = 0; t < nt; ++t) {
+                    const uint8_t* blk = c.xq + ((size_t) (t0 + t) * NB + b) * 36;   // block_q8_1: half d, half s, 32 x int8
+                    uint16_t dh;
+                    std::memcpy(&dh, blk, 2);
+                    const __m256i x = _mm256_loadu_si256((const __m256i*) (blk + 4));
+                    const __m256i p = _mm256_add_epi32(_mm256_madd_epi16(wl, _mm256_cvtepi8_epi16(_mm256_castsi256_si128(x))),
+                                                       _mm256_madd_epi16(wh, _mm256_cvtepi8_epi16(_mm256_extracti128_si256(x, 1))));
+                    acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(sw * _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(dh)))), acc[t]);
+                }
             }
-        }
-        for (int t = 0; t < pt; ++t) {
-            __m128 v = _mm_add_ps(_mm256_castps256_ps128(acc[t]), _mm256_extractf128_ps(acc[t], 1));
-            v = _mm_add_ps(v, _mm_movehl_ps(v, v));
-            v = _mm_add_ss(v, _mm_shuffle_ps(v, v, 1));
-            c.logits[(size_t) t * c.n_expert + e] = _mm_cvtss_f32(v);
+            for (int t = 0; t < nt; ++t) {
+                __m128 v = _mm_add_ps(_mm256_castps256_ps128(acc[t]), _mm256_extractf128_ps(acc[t], 1));
+                v = _mm_add_ps(v, _mm_movehl_ps(v, v));
+                v = _mm_add_ss(v, _mm_shuffle_ps(v, v, 1));
+                c.logits[(size_t) (t0 + t) * c.n_expert + e] = _mm_cvtss_f32(v);
+            }
         }
     }
 }
+#else
+// layer `c.layer`'s router rows [e0, e1) on the job's tokens
+void warm_logits(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
+    const int NB = c.n_embd / 32, pt = c.n_tok;
+    const uint8_t* R = c.rq.data() + (size_t) c.layer * c.n_expert * (c.n_embd / 2);
+    const float* S = c.rs.data() + (size_t) c.layer * c.n_expert * NB;
+    float out[basalt::kernels::kVerifyDmMaxRows];
+    for (int e = e0; e < e1; ++e) {
+        if (stop.load(std::memory_order_relaxed)) return;
+        for (int t0 = 0; t0 < pt; t0 += basalt::kernels::cpu::MAXT)   // (the dot takes MAXT tokens)
+            basalt::kernels::cpu::router_q4_dot_neon(R + (size_t) e * (c.n_embd / 2), S + (size_t) e * NB, NB,
+                                                     c.xq + (size_t) t0 * NB * 36, std::min(pt - t0, basalt::kernels::cpu::MAXT), out + t0);
+        for (int t = 0; t < pt; ++t) c.logits[(size_t) t * c.n_expert + e] = out[t];
+    }
+}
+#endif
 
 // every token's top k (softmax weights over them), summed per predicted expert only the CPU holds; the likeliest
 void warm_select(CpuWarm& c) {
@@ -85,17 +107,23 @@ void warm_select(CpuWarm& c) {
     c.blob = best >= 0 ? c.src->resident_blob(c.layer, best) : nullptr;
 }
 
-void warm_job(void* ctx, int w, int W, const std::atomic<bool>& stop) {
+// 2 W jobs: jobs 0..W-1 each score a slice of the router, and the last to finish picks the expert; jobs W..2W-1 each
+// read a share of it.  The pool hands out the jobs in index order, so a share job is claimed only after every slice
+// job is, and a slice job never waits: the share jobs' wait ends however many workers took part.
+void warm_job(void* ctx, int j, int W, const std::atomic<bool>& stop) {
     CpuWarm& c = *(CpuWarm*) ctx;
-    warm_logits(c, c.n_expert * w / W, c.n_expert * (w + 1) / W, stop);
-    if (c.arrive.fetch_add(1, std::memory_order_acq_rel) + 1 == W) {
-        if (!stop.load(std::memory_order_relaxed)) warm_select(c);
-        c.ready.store(1, std::memory_order_release);
-    } else {
-        while (c.ready.load(std::memory_order_acquire) == 0) {
-            if (stop.load(std::memory_order_relaxed)) return;
-            _mm_pause();
+    if (j < W) {
+        warm_logits(c, c.n_expert * j / W, c.n_expert * (j + 1) / W, stop);
+        if (c.arrive.fetch_add(1, std::memory_order_acq_rel) + 1 == W) {
+            if (!stop.load(std::memory_order_relaxed)) warm_select(c);
+            c.ready.store(1, std::memory_order_release);
         }
+        return;
+    }
+    const int w = j - W;
+    while (c.ready.load(std::memory_order_acquire) == 0) {
+        if (stop.load(std::memory_order_relaxed)) return;
+        basalt::platform::cpu_relax();
     }
     // this worker's share of the blob, one load per line: the gate and up rows first (computed first), then the down
     // rows, so a read the doorbell cuts short has warmed the start of the computation
@@ -134,7 +162,7 @@ bool router_codes(const WeightTable& wt, const ModelGeometry& g, std::vector<int
     for (int64_t l = 0; l < L; ++l) {
         const WeightRef* w = LayerView(wt, l).get("ffn_gate_inp.weight");
         if (w == nullptr || w->bytes != (uint64_t) (NE * N * 2)) return false;
-        if (cudaMemcpy(src.data(), w->data, (size_t) w->bytes, cudaMemcpyDefault) != cudaSuccess) {
+        if (basalt::core::device_copy(src.data(), w->data, (size_t) w->bytes, cudaMemcpyDefault) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }
@@ -170,8 +198,8 @@ bool router_codes(const WeightTable& wt, const ModelGeometry& g, std::vector<int
 // The peer warm-up's predictor rows (router_codes' int8 ones) on the current device.
 bool warm_router(const std::vector<int8_t>& q, const std::vector<float>& sc, int8_t** rq, float** rs) {
     if (cudaMalloc((void**) rq, q.size()) != cudaSuccess || cudaMalloc((void**) rs, sc.size() * 4) != cudaSuccess ||
-        cudaMemcpy(*rq, q.data(), q.size(), cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(*rs, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+        basalt::core::device_copy(*rq, q.data(), q.size(), cudaMemcpyHostToDevice) != cudaSuccess ||
+        basalt::core::device_copy(*rs, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
         cudaGetLastError();
         if (*rq) cudaFree(*rq);
         if (*rs) cudaFree(*rs);

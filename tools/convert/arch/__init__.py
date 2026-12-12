@@ -7,6 +7,13 @@ Everything else (tokenizer, dense/gguf, experts, container) is shared.
 from __future__ import annotations
 
 import re
+from pathlib import Path
+
+
+def gguf_stem(path) -> str:
+    """The file name alone, with a trailing `.gguf` (any case) and a shard suffix `-<digits>-of-<digits>` (any case) stripped."""
+    name = re.sub(r"\.gguf$", "", Path(path).name, flags=re.IGNORECASE)
+    return re.sub(r"-\d+-of-\d+$", "", name, flags=re.IGNORECASE)
 
 
 class Arch:
@@ -17,6 +24,11 @@ class Arch:
     not_in_dense: frozenset = frozenset()
     # tensor name -> section that holds it alone (2 MiB aligned); such tensors are left out of `gguf`
     own_sections: dict[str, str] = {}
+
+    def own_section_bytes(self, name, tensor):
+        """Bytes of a tensor that gets a section of its own (default: the GGUF block geometry)."""
+        return tensor.expected_bytes()
+
     # drafter, hc8 and vision sections
     side_sections = True
     # only the vision projector section (vision/mmproj), written when --mmproj is given
@@ -35,6 +47,10 @@ class Arch:
     def native(self, name: str, type_name: str) -> bool:
         """A quantized tensor the engine reads from the source bytes as they are."""
         return self.form_of(name) is None
+
+    def split_source(self, model, kv: dict) -> None:
+        """Rewrites the source model's tensor table before anything reads it (a weight a converter stored merged is two tensors
+        of the pack)."""
 
     def mtp_layers(self, kv: dict) -> list[int]:
         """Layers of the source that are the drafter's: written to mtp/* sections instead of the main ones."""
@@ -57,6 +73,9 @@ class Arch:
     def check(self, kv: dict, own: dict) -> None:
         """Raise ConvertError when the source does not fit this architecture."""
 
+    def check_tensors(self, tensors: dict) -> None:
+        """Raise ConvertError when any source tensor's type or layout does not fit this architecture."""
+
 
 REGISTRY: dict[str, Arch] = {}
 
@@ -68,5 +87,5 @@ def register(arch: Arch, *names: str) -> None:
 
 def for_architecture(name) -> Arch:
     """The rules for `general.architecture`; an architecture without its own entry is converted as Flash-Next."""
-    from . import qwen4exp, deepseek41, hy4flash  # noqa: F401  (register themselves)
+    from . import qwen4exp, deepseek41, hy4flash, glm5next  # noqa: F401  (register themselves)
     return REGISTRY.get(name) or REGISTRY["qwen4exp"]

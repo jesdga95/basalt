@@ -39,9 +39,11 @@
 //     produces - computed in ONE parallel pass over the experts instead of k serial ones.  It is O(n^2)
 //     comparisons and that is the right trade here: n = 512 and every comparison is independent.
 #include "basalt/models/qwen4exp/kernels/router_top10.hpp"
+#include "smem_opt_in.cuh"
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -55,7 +57,7 @@ constexpr int RT_MAX_THREADS = 512;
 /// One BLOCK per token, so the reductions have somewhere to happen.  `n_tokens` is 1 in decode; the grid keeps
 /// the batch case working without a second code path.
 __global__ void router_top10_kernel(const float* __restrict__ logits, int n_tokens, int n_expert, int k,
-                                    int* __restrict__ ids, float* __restrict__ weights) {
+                                    int* __restrict__ ids, float* __restrict__ weights, bool renorm) {
     // **`s_taken` IS FIRST SO THE OTHER TWO KEEP THEIR ALIGNMENT WITHOUT AN OFFSET PARAMETER**, and `s_p`'s
     // existing `s_ex + n_expert` stays correct because it is relative to `s_ex`.  One byte per expert.
     extern __shared__ unsigned char s_raw[];
@@ -153,10 +155,17 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
                 const int oi = __shfl_down_sync(0xffffffffu, ix, off);
                 if (ov > v || (ov == v && oi < ix)) { v = ov; ix = oi; }
             }
-            if (tid == 0 && ix < n_expert) {
+            if (tid == 0) {
+                if (ix >= n_expert) {
+                    ix = 0;
+                    v = 0.0f;
+                    for (int e = 0; e < n_expert; ++e) {
+                        if (!s_taken[e]) { ix = e; break; }
+                    }
+                }
                 ids[(size_t) t * k + i] = ix;
                 weights[(size_t) t * k + i] = v;
-                s_taken[ix] = 1;
+                if (ix < n_expert) s_taken[ix] = 1;
             }
         }
         __syncthreads();
@@ -164,7 +173,7 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
     __syncthreads();
 
     // ---- renormalise, with ggml's lower clamp.  Order preserved.
-    if (tid == 0) {
+    if (renorm && tid == 0) {
         double s = 0.0;
         for (int i = 0; i < k; ++i) s += (double) weights[(size_t) t * k + i];
         const double sc = fmax(s, 6.103515625e-05);       // 2**-14
@@ -179,7 +188,7 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
 }  // namespace
 
 void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
-                  void* stream) {
+                  void* stream, bool renorm) {
     if (n_tokens <= 0 || n_expert <= 0 || k <= 0) return;
     if (k > 64) {
         basalt::log::error("basalt", "router_top10: k %d exceeds the kernel's 64", k);
@@ -197,8 +206,21 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
     const size_t taken_bytes = ((size_t) n_expert + 15u) & ~(size_t) 15u;
     const size_t smem =
         taken_bytes + (size_t) n_expert * sizeof(double) + (size_t) n_expert * sizeof(float);
+    if (smem > 48 * 1024) {
+        static std::atomic<size_t> smem_set[64];
+        const int dev = opt_in_device("router_top10");
+        if (smem > smem_set[dev].load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(opt_in_mutex());
+            if (smem > smem_set[dev].load(std::memory_order_relaxed)) {
+                opt_in_check(cudaFuncSetAttribute(router_top10_kernel,
+                                                  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem),
+                             "router_top10");
+                smem_set[dev].store(smem, std::memory_order_release);
+            }
+        }
+    }
     router_top10_kernel<<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
-        logits, n_tokens, n_expert, k, ids, weights);
+        logits, n_tokens, n_expert, k, ids, weights, renorm);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "router_top10 launch: %s", cudaGetErrorString(e));

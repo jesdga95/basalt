@@ -9,12 +9,11 @@ int dispatch(Context& context) {
     auto& ppl_base = *context.ppl_base;
     auto& ppl_out = *context.ppl_out;
     auto& model_file = *context.model_file;
-    auto& peer_streamed_share = *context.peer_streamed_share;
     auto& split_at = *context.split_at;
     auto& split_devs = *context.split_devs;
     auto& split_same = *context.split_same;
     auto& multi_gpu = *context.multi_gpu;
-    auto& pipe_want = *context.pipe_want;
+    auto& pipe_batch_want = *context.pipe_batch_want;
     auto& no_spec = *context.no_spec;
     auto& err = *context.err;
     auto& main_link_gbps = *context.main_link_gbps;
@@ -43,6 +42,10 @@ int dispatch(Context& context) {
     auto& slot0_is_solo = *context.slot0_is_solo;
     auto& mtp = *context.mtp;
     auto& mtp_on = *context.mtp_on;
+    auto& dflash2 = *context.dflash2;
+    auto& df_on = *context.df_on;
+    auto& dmtp = *context.dmtp;
+    auto& dm_on = *context.dm_on;
     auto& mtp_kv = *context.mtp_kv;
     auto& n_vocab = *context.n_vocab;
     auto& grammar_vocab = *context.grammar_vocab;
@@ -69,9 +72,10 @@ int dispatch(Context& context) {
     auto& split_hand_rows = *context.split_hand_rows;
     auto& split_chunk_cap = *context.split_chunk_cap;
     auto& split_peer_rows = *context.split_peer_rows;
-    auto& split_price = context.split_price;
+    auto& split_part = context.split_part;
     auto& split_layers_text = context.split_layers_text;
-    auto& split_stages_text = context.split_stages_text;
+    auto& split_cuts = *context.split_cuts;
+    auto& split_tuner = *context.split_tuner;
     auto& split_stages = *context.split_stages;
 
     // Where the routed experts live, fastest tier first, and a warning when any of them is only in the file (decode
@@ -84,8 +88,8 @@ int dispatch(Context& context) {
         // the arena holds every expert in RAM (opening it fails when it cannot), so nothing it serves is file-backed
         const bool arena_ok = srcp == &arena_src && arena_src.mapped();
         for (int64_t l = 0; l < g.n_layers; ++l) {
-            const uint64_t blob = basalt::kernels::cpu::expert_layout().blob_bytes(l);
             for (int64_t e = 0; e < g.n_expert; ++e) {
+                const uint64_t blob = basalt::kernels::cpu::expert_layout().blob_size(l, e);
                 const size_t i = (size_t) (l * g.n_expert + e);
                 bool on_gpu = (i < host_res.size() && host_res[i] >= 0);
                 for (const auto& st : stages) on_gpu = on_gpu || st->cache.slot_of(l, e) >= 0;
@@ -116,23 +120,46 @@ int dispatch(Context& context) {
                      pct(b_ram + b_top), (double) b_file / kGiB, pct(b_file), total / kGiB);
         std::string levers = ", or a smaller quant";
         if (!o.resident_cpu_experts) levers += ", --resident-experts";
-        if (o.peer_device < 1) levers += ", --gpu 0,1";
-        if (o.batch > 1) levers += ", fewer --parallel slots";
+        if (o.peer_device < 1) levers += ", gpu 0,1 with gpu-mode peer";
+        if (o.batch > 1) levers += ", a lower --max-running";
         basalt::program::warn_spill(tier_spill, levers);
     };
-    if (!o.serve) report_expert_tiers();
+    if (o.gpus.cards.size() > 1) {   // the start line after the load: each card's part
+        std::vector<std::string> parts(o.gpus.cards.size());
+        auto experts = [&](int64_t n, double gib) {
+            char b[64];
+            std::snprintf(b, sizeof b, "%lld experts (%.1f GiB)", (long long) n, gib);
+            return std::string(b);
+        };
+        if (o.gpus.mode == basalt::program::GpuMode::Split) {
+            // each card's expert cache beside its layers (both stages share CUDA0's under --diag-gpu-same)
+            context.split->part = [&](size_t c) {
+                if (c == 0) return experts(xcache.slots(), xcache.gib());
+                return multi_gpu && c - 1 < stages.size() ? experts(stages[c - 1]->cache.slots(), stages[c - 1]->cache.gib())
+                                                          : std::string();
+            };
+            for (size_t c = 0; c < parts.size(); ++c) parts[c] = context.split->split_report(c);
+            context.split->part = nullptr;   // (its captures end with this block)
+        } else {
+            for (size_t c = 0; c < parts.size(); ++c) parts[c] = context.peers->peer_report(c);
+        }
+        const std::string line = basalt::model::gpu_parts_line(o.gpus, parts);
+        if (!line.empty()) basalt::log::info("basalt", "%s", line.c_str());
+    }
+    if (!o.serve && !g.dense()) report_expert_tiers();
     if (o.serve) {
+        // read before the declaration below: inside its initializer `context` names the serve context itself
+        const uint64_t window_arena_planned = context.window_arena_planned;
         basalt::models::qwen4exp::serve::Context context{
             .o = o,
             .ppl_base = ppl_base,
             .ppl_out = ppl_out,
             .model_file = model_file,
-            .peer_streamed_share = peer_streamed_share,
             .split_at = split_at,
             .split_devs = split_devs,
             .split_same = split_same,
             .multi_gpu = multi_gpu,
-            .pipe_want = pipe_want,
+            .pipe_batch_want = pipe_batch_want,
             .no_spec = no_spec,
             .err = err,
             .main_link_gbps = main_link_gbps,
@@ -161,6 +188,11 @@ int dispatch(Context& context) {
             .slot0_is_solo = slot0_is_solo,
             .mtp = mtp,
             .mtp_on = mtp_on,
+            .dflash2 = dflash2,
+            .df_on = df_on,
+            .window_arena_planned = window_arena_planned,
+            .dmtp = dmtp,
+            .dm_on = dm_on,
             .mtp_kv = mtp_kv,
             .n_vocab = n_vocab,
             .grammar_vocab = grammar_vocab,
@@ -186,9 +218,10 @@ int dispatch(Context& context) {
             .split_hand_rows = split_hand_rows,
             .split_chunk_cap = split_chunk_cap,
             .split_peer_rows = split_peer_rows,
-            .split_price = split_price,
+            .split_part = split_part,
             .split_layers_text = split_layers_text,
-            .split_stages_text = split_stages_text,
+            .split_cuts = split_cuts,
+            .split_tuner = split_tuner,
             .split_stages = split_stages,
             .tier_spill = tier_spill,
             .report_expert_tiers = report_expert_tiers,

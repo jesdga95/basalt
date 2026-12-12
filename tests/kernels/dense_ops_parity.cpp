@@ -1,7 +1,8 @@
 // tests/kernels/dense_ops_parity.cpp - the dense stack's element-wise kernels (basalt/kernels/dense_ops.hpp) and the block
-// drafter's windowed attention (gqa_window_attn) against CPU references in double precision, at the Qwen3.8-27B widths
+// drafters' windowed attention (gqa_window_attn) against CPU references in double precision, at the Qwen3.8-27B widths
 // (5120 hidden, 17408 FFN) and its DFlash 2 drafter's (32 x 128 query heads, 8 KV heads, a 2048-cell window, groups of
-// 16 channels, 16 candidates of rank 256).  Prints max abs / rel error per kernel.  Exit 77 without a GPU.
+// 16 channels, 16 candidates of rank 256), and Inkling 2's DSpark window (24 x 128 query heads, 8 KV heads, a block's
+// shared 1,024-position window).  Prints max abs / rel error per kernel.  Exit 77 without a GPU.
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/gdn_prompt.hpp"
@@ -10,6 +11,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -104,6 +106,59 @@ int main() {
         }
         report("swiglu_scaled", h, want, 1e-4);
     }
+    {   // swiglu_clamped: the gate's upper clamp, the up stream's two-sided clamp, and the row stride.
+        // The spread is wider than the limit on purpose - a fixture that never reaches the limit would test
+        // swiglu and call it swiglu_clamped. ld_gu wider than width is what a caller with the two streams
+        // interleaved passes, and a kernel that read them contiguously would pass the flat case alone.
+        const float limit = 2.5f;
+        const int W = FF / 2;
+        std::mt19937 local(4242);   // its own stream: the cases after this one must see the numbers they saw before
+        std::normal_distribution<float> nrm(0.f, 3.f);
+        std::vector<float> g((size_t) T * FF), u((size_t) T * FF);
+        for (auto& v : g) v = nrm(local);
+        for (auto& v : u) v = nrm(local);
+        size_t clamped_g = 0, clamped_u = 0;
+        for (size_t i = 0; i < g.size(); ++i) {
+            if (g[i] > limit) ++clamped_g;
+            if (u[i] > limit || u[i] < -limit) ++clamped_u;
+        }
+        float *dg = up(g), *du = up(u), *dh = nullptr;
+        cudaMalloc(&dh, (size_t) T * FF * 4);
+        basalt::kernels::swiglu_clamped(dg, du, limit, dh, T, FF, FF, S);
+        auto h = down(dh, (size_t) T * FF);
+        std::vector<double> want(h.size());
+        for (size_t i = 0; i < h.size(); ++i) {
+            const double a = std::min((double) g[i], (double) limit);
+            const double b = std::min(std::max((double) u[i], -(double) limit), (double) limit);
+            want[i] = a / (1 + std::exp(-a)) * b;
+        }
+        report("swiglu_clamped", h, want, 1e-4);
+        std::printf("                      (%zu of %zu gates above the limit, %zu up-stream values clamped)\n",
+                    clamped_g, g.size(), clamped_u);
+
+        std::vector<float> gs((size_t) T * FF), us((size_t) T * FF);
+        for (int r = 0; r < T; ++r)
+            for (int c = 0; c < W; ++c) {
+                gs[(size_t) r * FF + c] = g[(size_t) r * FF + 2 * c];        // two streams living in wider rows
+                us[(size_t) r * FF + c] = u[(size_t) r * FF + 2 * c + 1];
+            }
+        float* dgs = up(gs);
+        float* dus = up(us);
+        cudaMemset(dh, 0, (size_t) T * FF * 4);
+        basalt::kernels::swiglu_clamped(dgs, dus, limit, dh, T, W, FF, S);
+        auto hs = down(dh, (size_t) T * FF);
+        std::vector<float> got;
+        std::vector<double> want_s;
+        for (int r = 0; r < T; ++r)
+            for (int c = 0; c < W; ++c) {
+                got.push_back(hs[(size_t) r * W + c]);  // the output is packed: width per row, whatever ld_gu was
+                const double a = std::min((double) gs[(size_t) r * FF + c], (double) limit);
+                const double b = std::min(std::max((double) us[(size_t) r * FF + c], -(double) limit), (double) limit);
+                want_s.push_back(a / (1 + std::exp(-a)) * b);
+            }
+        report("swiglu_clamped strided", got, want_s, 1e-4);
+        cudaFree(dg); cudaFree(du); cudaFree(dgs); cudaFree(dus); cudaFree(dh);
+    }
     {   // bf16_rows_dot (the GDN gates' and the selector's projections)
         const int N = 96;
         auto x = randn((size_t) T * H);
@@ -188,21 +243,6 @@ int main() {
             }
         }
     }
-    {   // gdn_conv at a 2,048-row chunk: timing and its bandwidth (the fp32 traffic bound: a float4 variant gained 8% and was dropped)
-        const int C = 10240, Tc = 2048;
-        auto q = randn((size_t) Tc * C), cw = randn((size_t) C * 4, 0.5f), hh = randn((size_t) C * 3);
-        float *dq = up(q), *dcw = up(cw), *dh = up(hh), *dout = nullptr;
-        cudaMalloc(&dout, (size_t) Tc * C * 4);
-        cudaEvent_t e0, e1;
-        cudaEventCreate(&e0); cudaEventCreate(&e1);
-        cudaEventRecord(e0, S);
-        for (int r = 0; r < 100; ++r) basalt::kernels::gdn_conv(dh, dq, dcw, dout, Tc, S);
-        cudaEventRecord(e1, S);
-        cudaEventSynchronize(e1);
-        float ms = 0;
-        cudaEventElapsedTime(&ms, e0, e1);
-        std::printf("  bench gdn_conv T=2048: %.1f us per call, %.0f GB/s\n", 1e3 * ms / 100, 2.0 * Tc * C * 4 / (ms / 100 * 1e-3) / 1e9);
-    }
     {   // dyn_conv2: base + dynamic two-tap convolution along the block, 16-channel groups
         const int G = 16, groups = H / G, LD = 4 * groups;
         auto x = randn((size_t) T * H), dyn = randn((size_t) T * LD, 0.3f), base = randn(2 * (size_t) H, 0.5f);
@@ -221,7 +261,7 @@ int main() {
         report("dyn_conv2", y, want, 1e-5);
     }
     {   // candidate_path against the same walk on the CPU
-        const int V = 4096, R = 256, K = 16, P = 7;
+        const int V = 4096, R = 256, K = 64, P = 7;
         std::vector<uint16_t> pred((size_t) V * R), succ((size_t) V * R);
         for (auto& v : pred) v = bf(0.3f * nd(rng));
         for (auto& v : succ) v = bf(0.3f * nd(rng));
@@ -268,10 +308,385 @@ int main() {
         std::printf("candidate_path          picks differing from the CPU walk: %d of %d\n", differ, P);
         if (differ) ++fails;
         report("candidate_path conf", gc, wc, 1e-4);
+        // the walk over precomputed pair scores against the walk alone: ids, conf and the draw's q bit for bit, argmax
+        // and sampled, at both candidate counts, with missing candidates and a row of none
+        {
+            float* dpairs = nullptr;
+            cudaMalloc(&dpairs, basalt::kernels::candidate_path_pair_floats(P, K) * 4);
+            int32_t* dq_ids = nullptr;
+            float* dq_p = nullptr;
+            cudaMalloc(&dq_ids, (size_t) P * K * 4);
+            cudaMalloc(&dq_p, (size_t) P * K * 4);
+            int bad = 0, cases = 0;
+            for (int top : {K, 16})
+                for (int holes = 0; holes < 2; ++holes)
+                    for (float temp : {0.0f, 0.8f}) {
+                        std::vector<float> lp2 = lp;
+                        if (holes) {   // a few missing candidates, row 3 without any
+                            const int32_t none = -1;
+                            for (int p = 0; p < P; ++p)
+                                for (int k = 0; k < top; ++k)
+                                    if (p == 3 || (k * 7 + p) % 5 == 0)
+                                        std::memcpy(&lp2[(size_t) p * basalt::kernels::kLogprobStride + 2 + 2 * k], &none, 4);
+                        }
+                        float* dlp2 = up(lp2);
+                        basalt::kernels::CandidateDraw dr;
+                        dr.temperature = temp;
+                        dr.seed = 1234;
+                        dr.pos0 = 99;
+                        dr.q_ids = dq_ids;
+                        dr.q_p = dq_p;
+                        std::vector<int32_t> ri[2], rq[2];
+                        std::vector<float> rc[2], rp[2];
+                        for (int f = 0; f < 2; ++f) {
+                            cudaMemset(dids, 0xff, P * 4);
+                            cudaMemset(dconf, 0xff, P * 4);
+                            cudaMemset(dq_ids, 0xff, (size_t) P * K * 4);
+                            cudaMemset(dq_p, 0xff, (size_t) P * K * 4);
+                            basalt::kernels::candidate_path(dlp2, basalt::kernels::kLogprobStride, top, dh, dp, ds, R, da, P,
+                                                            dids, dconf, dr, S, nullptr, nullptr, f ? dpairs : nullptr);
+                            ri[f] = down(dids, P);
+                            rc[f] = down(dconf, P);
+                            rq[f] = down(dq_ids, (size_t) P * top);
+                            rp[f] = down(dq_p, (size_t) P * top);
+                        }
+                        const bool d = ri[0] != ri[1] || std::memcmp(rc[0].data(), rc[1].data(), P * 4) != 0 ||
+                                       rq[0] != rq[1] || std::memcmp(rp[0].data(), rp[1].data(), rp[0].size() * 4) != 0;
+                        if (d) std::printf("candidate_path pairs    top %d holes %d temperature %.1f: FAIL\n", top, holes, temp);
+                        bad += d;
+                        ++cases;
+                        cudaFree(dlp2);
+                    }
+            std::printf("candidate_path pairs    cases differing from the walk alone: %d of %d\n", bad, cases);
+            if (bad) ++fails;
+            {   // more positions than a grid's height: with a pair buffer it takes the walk alone, the same picks
+                const int LP = 65536, LT = 1, LR = 32;
+                std::vector<float> lpl((size_t) LP * basalt::kernels::kLogprobStride, 0.f);
+                for (int p = 0; p < LP; ++p) {
+                    const int32_t id = (int32_t) (rng() % V);
+                    std::memcpy(&lpl[(size_t) p * basalt::kernels::kLogprobStride + 2], &id, 4);
+                    lpl[(size_t) p * basalt::kernels::kLogprobStride + 3] = 0.1f * nd(rng);
+                }
+                auto hl = randn((size_t) LP * LR, 0.3f);
+                float *dlpl = up(lpl), *dhl = up(hl), *dcl = nullptr, *dpl = nullptr;
+                int32_t* dil = nullptr;
+                cudaMalloc(&dcl, (size_t) LP * 4);
+                cudaMalloc(&dil, (size_t) LP * 4);
+                cudaMalloc(&dpl, basalt::kernels::candidate_path_pair_floats(LP, LT) * 4);
+                std::vector<int32_t> li[2];
+                for (int f = 0; f < 2; ++f) {
+                    cudaMemset(dil, 0xff, (size_t) LP * 4);
+                    basalt::kernels::candidate_path(dlpl, basalt::kernels::kLogprobStride, LT, dhl, dp, ds, LR, da, LP, dil,
+                                                    dcl, {}, S, nullptr, nullptr, f ? dpl : nullptr);
+                    li[f] = down(dil, LP);
+                }
+                const bool d = cudaGetLastError() != cudaSuccess || li[0] != li[1];
+                std::printf("candidate_path pairs    %d positions (past the grid height): %s\n", LP, d ? "FAIL" : "same picks");
+                if (d) ++fails;
+                cudaFree(dlpl);
+                cudaFree(dhl);
+                cudaFree(dcl);
+                cudaFree(dil);
+                cudaFree(dpl);
+            }
+            cudaFree(dq_ids);
+            cudaFree(dq_p);
+            cudaFree(dpairs);
+        }
+        {   // shortlisted codebooks (SelectorRows): the listed tokens' rows on the device, the whole tables in mapped host
+            // memory for the others (a third of the vocabulary here, among the candidates and as the anchor).  Ids, conf and
+            // the draw's q bit for bit as the whole tables, through the walk alone, the pairs and the slots launch
+            std::vector<int32_t> listed, col((size_t) V, -1);
+            for (int v = 0; v < V; ++v)
+                if (v % 3 != 1) listed.push_back(v);
+            std::vector<uint16_t> lpred(listed.size() * R), lsucc(listed.size() * R);
+            for (size_t i = 0; i < listed.size(); ++i) {
+                col[(size_t) listed[i]] = (int32_t) i;
+                std::memcpy(&lpred[i * R], &pred[(size_t) listed[i] * R], (size_t) R * 2);
+                std::memcpy(&lsucc[i * R], &succ[(size_t) listed[i] * R], (size_t) R * 2);
+            }
+            uint16_t *hpa = nullptr, *hsa = nullptr, *vpa = nullptr, *vsa = nullptr;
+            cudaHostAlloc((void**) &hpa, pred.size() * 2, cudaHostAllocMapped);
+            cudaHostAlloc((void**) &hsa, succ.size() * 2, cudaHostAllocMapped);
+            std::memcpy(hpa, pred.data(), pred.size() * 2);
+            std::memcpy(hsa, succ.data(), succ.size() * 2);
+            cudaHostGetDevicePointer((void**) &vpa, hpa, 0);
+            cudaHostGetDevicePointer((void**) &vsa, hsa, 0);
+            uint16_t *dlpred = up(lpred), *dlsucc = up(lsucc);
+            int32_t* dcol = up(col);
+            const basalt::kernels::SelectorRows sel{dcol, vpa, vsa};
+            float* dpairs = nullptr;
+            cudaMalloc(&dpairs, basalt::kernels::candidate_path_pair_floats(P, K) * 4);
+            int32_t *dq_ids = nullptr, *dan = up(std::vector<int32_t>{17, 16}), *dsi = nullptr;   // a listed and an unlisted anchor
+            float *dq_p = nullptr, *dsc = nullptr;
+            cudaMalloc(&dq_ids, (size_t) P * K * 4);
+            cudaMalloc(&dq_p, (size_t) P * K * 4);
+            cudaMalloc(&dsi, (size_t) 2 * P * 4);
+            cudaMalloc(&dsc, (size_t) 2 * P * 4);
+            int unlisted = 0;
+            for (int p = 0; p < P; ++p)
+                for (int k = 0; k < K; ++k) {
+                    int32_t c;
+                    std::memcpy(&c, &lp[(size_t) p * basalt::kernels::kLogprobStride + 2 + 2 * k], 4);
+                    unlisted += col[(size_t) c] < 0;
+                }
+            int bad = 0, cases = 0;
+            for (int a = 0; a < 2; ++a)
+                for (int top : {K, 16})
+                    for (float temp : {0.0f, 0.8f})
+                        for (int f = 0; f < 2; ++f) {
+                            basalt::kernels::CandidateDraw dr;
+                            dr.temperature = temp;
+                            dr.seed = 77;
+                            dr.pos0 = 5;
+                            dr.q_ids = dq_ids;
+                            dr.q_p = dq_p;
+                            std::vector<int32_t> ri[2], rq[2];
+                            std::vector<float> rc[2], rp[2];
+                            for (int sl = 0; sl < 2; ++sl) {
+                                cudaMemset(dids, 0xff, P * 4);
+                                cudaMemset(dconf, 0xff, P * 4);
+                                cudaMemset(dq_ids, 0xff, (size_t) P * K * 4);
+                                cudaMemset(dq_p, 0xff, (size_t) P * K * 4);
+                                basalt::kernels::candidate_path(dlp, basalt::kernels::kLogprobStride, top, dh, sl ? dlpred : dp,
+                                                                sl ? dlsucc : ds, R, dan + a, P, dids, dconf, dr, S, nullptr,
+                                                                nullptr, f ? dpairs : nullptr,
+                                                                sl ? sel : basalt::kernels::SelectorRows{});
+                                ri[sl] = down(dids, P);
+                                rc[sl] = down(dconf, P);
+                                rq[sl] = down(dq_ids, (size_t) P * top);
+                                rp[sl] = down(dq_p, (size_t) P * top);
+                            }
+                            const bool d = cudaGetLastError() != cudaSuccess || ri[0] != ri[1] ||
+                                           std::memcmp(rc[0].data(), rc[1].data(), P * 4) != 0 || rq[0] != rq[1] ||
+                                           std::memcmp(rp[0].data(), rp[1].data(), rp[0].size() * 4) != 0;
+                            if (d)
+                                std::printf("candidate_path shortlist anchor %d top %d temperature %.1f %s: FAIL\n", a ? 16 : 17,
+                                            top, temp, f ? "pairs" : "walk");
+                            bad += d;
+                            ++cases;
+                        }
+            {   // the slots launch: both anchors at once
+                std::vector<int32_t> si[2];
+                std::vector<float> sc[2];
+                for (int sl = 0; sl < 2; ++sl) {
+                    cudaMemset(dsi, 0xff, (size_t) 2 * P * 4);
+                    cudaMemset(dsc, 0xff, (size_t) 2 * P * 4);
+                    basalt::kernels::candidate_path_slots(dlp, basalt::kernels::kLogprobStride, K, dh, sl ? dlpred : dp,
+                                                          sl ? dlsucc : ds, R, dan, P, dsi, dsc, 2, 0, 0, 1, P, S,
+                                                          sl ? sel : basalt::kernels::SelectorRows{});
+                    si[sl] = down(dsi, (size_t) 2 * P);
+                    sc[sl] = down(dsc, (size_t) 2 * P);
+                }
+                const bool d = cudaGetLastError() != cudaSuccess || si[0] != si[1] ||
+                               std::memcmp(sc[0].data(), sc[1].data(), sc[0].size() * 4) != 0;
+                if (d) std::printf("candidate_path_slots shortlist: FAIL\n");
+                bad += d;
+                ++cases;
+            }
+            std::printf("candidate_path shortlist cases differing from the whole tables: %d of %d (%d of %d candidates "
+                        "unlisted)\n", bad, cases, unlisted, P * K);
+            if (bad || unlisted == 0 || unlisted == P * K) ++fails;
+            cudaFree(dlpred);
+            cudaFree(dlsucc);
+            cudaFree(dcol);
+            cudaFree(dpairs);
+            cudaFree(dq_ids);
+            cudaFree(dq_p);
+            cudaFree(dan);
+            cudaFree(dsi);
+            cudaFree(dsc);
+            cudaFreeHost(hpa);
+            cudaFreeHost(hsa);
+        }
+        {   // microbench at the DFlash 2 selector's shape: a full-vocabulary codebook, 16 candidates, 7 positions; 64
+            // candidate sets in turn, so most codebook rows come from DRAM
+            const int BV = 248320, BK = 16, NS = 64;
+            uint16_t *bp = nullptr, *bs = nullptr;
+            float *blp = nullptr, *bpairs = nullptr;
+            cudaMalloc(&bp, (size_t) BV * R * 2);
+            cudaMalloc(&bs, (size_t) BV * R * 2);
+            cudaMemset(bp, 0x3c, (size_t) BV * R * 2);
+            cudaMemset(bs, 0x3c, (size_t) BV * R * 2);
+            std::vector<float> lps((size_t) NS * P * basalt::kernels::kLogprobStride, 0.f);
+            for (int q = 0; q < NS * P; ++q)
+                for (int k = 0; k < BK; ++k) {
+                    const int32_t id = (int32_t) (rng() % BV);
+                    std::memcpy(&lps[(size_t) q * basalt::kernels::kLogprobStride + 2 + 2 * k], &id, 4);
+                    lps[(size_t) q * basalt::kernels::kLogprobStride + 3 + 2 * k] = -0.3f * k + 0.1f * nd(rng);
+                }
+            blp = up(lps);
+            cudaMalloc(&bpairs, basalt::kernels::candidate_path_pair_floats(P, BK) * 4);
+            cudaEvent_t e0, e1;
+            cudaEventCreate(&e0);
+            cudaEventCreate(&e1);
+            for (int f = 0; f < 2; ++f) {
+                const int iters = 640;
+                for (int it = -NS; it < iters; ++it) {
+                    if (it == 0) cudaEventRecord(e0, S);
+                    basalt::kernels::candidate_path(blp + (size_t) ((it + NS) % NS) * P * basalt::kernels::kLogprobStride,
+                                                    basalt::kernels::kLogprobStride, BK, dh, bp, bs, R, da, P, dids, dconf, {},
+                                                    S, nullptr, nullptr, f ? bpairs : nullptr);
+                }
+                cudaEventRecord(e1, S);
+                cudaEventSynchronize(e1);
+                float ms = 0;
+                cudaEventElapsedTime(&ms, e0, e1);
+                std::printf("  bench candidate_path K=%d R=%d P=%d vocab %d %s: %.2f us per call\n", BK, R, P, BV,
+                            f ? "pairs + walk" : "walk alone", 1e3 * ms / iters);
+            }
+            {   // the shortlist at that shape: a sixth of the vocabulary listed, the candidates listed and every eighth
+                // set's anchor not (its predecessor rows from mapped host memory)
+                std::vector<int32_t> col((size_t) BV, -1);
+                int64_t nl = 0;
+                for (int v = 0; v < BV; v += 6) col[(size_t) v] = (int32_t) nl++;
+                for (int q = 0; q < NS * P; ++q)
+                    for (int k = 0; k < BK; ++k) {
+                        const int32_t id = (int32_t) (rng() % (BV / 6)) * 6;
+                        std::memcpy(&lps[(size_t) q * basalt::kernels::kLogprobStride + 2 + 2 * k], &id, 4);
+                    }
+                cudaMemcpy(blp, lps.data(), lps.size() * 4, cudaMemcpyHostToDevice);
+                uint16_t *lp_ = nullptr, *ls_ = nullptr, *hpa = nullptr, *hsa = nullptr, *vpa = nullptr, *vsa = nullptr;
+                cudaMalloc(&lp_, (size_t) nl * R * 2);
+                cudaMalloc(&ls_, (size_t) nl * R * 2);
+                cudaMemset(lp_, 0x3c, (size_t) nl * R * 2);
+                cudaMemset(ls_, 0x3c, (size_t) nl * R * 2);
+                cudaHostAlloc((void**) &hpa, (size_t) BV * R * 2, cudaHostAllocMapped);
+                cudaHostAlloc((void**) &hsa, (size_t) BV * R * 2, cudaHostAllocMapped);
+                std::memset(hpa, 0x3c, (size_t) BV * R * 2);
+                std::memset(hsa, 0x3c, (size_t) BV * R * 2);
+                cudaHostGetDevicePointer((void**) &vpa, hpa, 0);
+                cudaHostGetDevicePointer((void**) &vsa, hsa, 0);
+                int32_t *dcol = up(col), *anc = nullptr;
+                std::vector<int32_t> av(NS);
+                for (int q = 0; q < NS; ++q) av[(size_t) q] = q % 8 == 0 ? 6 * (int32_t) (rng() % (BV / 6)) + 1 : 6 * q;
+                anc = up(av);
+                const basalt::kernels::SelectorRows sel{dcol, vpa, vsa};
+                for (int c = 0; c < 4; ++c) {   // the whole tables, then the shortlist; the walk alone, then the pairs
+                    const int iters = 640;
+                    const bool sl = c >= 2, f = c % 2;
+                    for (int it = -NS; it < iters; ++it) {
+                        if (it == 0) cudaEventRecord(e0, S);
+                        const int q = (it + NS) % NS;
+                        basalt::kernels::candidate_path(blp + (size_t) q * P * basalt::kernels::kLogprobStride,
+                                                        basalt::kernels::kLogprobStride, BK, dh, sl ? lp_ : bp, sl ? ls_ : bs, R,
+                                                        anc + q, P, dids, dconf, {}, S, nullptr, nullptr, f ? bpairs : nullptr,
+                                                        sl ? sel : basalt::kernels::SelectorRows{});
+                    }
+                    cudaEventRecord(e1, S);
+                    cudaEventSynchronize(e1);
+                    float ms = 0;
+                    cudaEventElapsedTime(&ms, e0, e1);
+                    std::printf("  bench candidate_path listed candidates, an eighth of the anchors unlisted, %s %s: %.2f us "
+                                "per call\n", sl ? "shortlist" : "whole tables", f ? "pairs + walk" : "walk alone",
+                                1e3 * ms / iters);
+                }
+                cudaFree(lp_);
+                cudaFree(ls_);
+                cudaFree(dcol);
+                cudaFree(anc);
+                cudaFreeHost(hpa);
+                cudaFreeHost(hsa);
+            }
+            cudaEventDestroy(e0);
+            cudaEventDestroy(e1);
+            cudaFree(bp);
+            cudaFree(bs);
+            cudaFree(blp);
+            cudaFree(bpairs);
+        }
+        // Best-first tree versus a double-precision CPU queue, including parent/depth/visibility metadata.
+        using basalt::kernels::DraftTree;
+        DraftTree* dtree = nullptr;
+        cudaMalloc(&dtree, sizeof(DraftTree));
+        basalt::kernels::candidate_tree(dlp, basalt::kernels::kLogprobStride, K, dh, dp, ds, R, da, P, 32, dtree, S);
+        const auto tree = down(dtree, 1)[0];
+        struct Edge { double score; int parent, token; };
+        std::vector<Edge> queue;
+        std::vector<int> tokens{anchor}, parents{-1}, depths{0};
+        std::vector<uint32_t> masks{1};
+        auto expand = [&](int parent, double base) {
+            const int p = depths[parent];
+            if (p >= P) return;
+            std::vector<double> scores(K);
+            double mx = -INFINITY;
+            for (int k = 0; k < K; ++k) {
+                int32_t token;
+                std::memcpy(&token, &lp[(size_t) p * basalt::kernels::kLogprobStride + 2 + 2 * k], 4);
+                double dot = 0;
+                for (int r = 0; r < R; ++r)
+                    dot += (double) fb(pred[(size_t) tokens[parent] * R + r]) * h[(size_t) p * R + r] * fb(succ[(size_t) token * R + r]);
+                scores[k] = dot + lp[(size_t) p * basalt::kernels::kLogprobStride + 3 + 2 * k];
+                mx = std::max(mx, scores[k]);
+            }
+            double sum = 0;
+            for (double score : scores) sum += std::exp(score - mx);
+            const double lse = mx + std::log(sum);
+            for (int k = 0; k < K; ++k) {
+                int32_t token;
+                std::memcpy(&token, &lp[(size_t) p * basalt::kernels::kLogprobStride + 2 + 2 * k], 4);
+                queue.push_back({base + scores[k] - lse, parent, token});
+            }
+        };
+        expand(0, 0);
+        for (int i = 1; i < 32; ++i) {
+            const auto best = std::max_element(queue.begin(), queue.end(), [](const Edge& a, const Edge& b) { return a.score < b.score; });
+            const Edge edge = *best;
+            queue.erase(best);
+            tokens.push_back(edge.token);
+            parents.push_back(edge.parent);
+            depths.push_back(depths[edge.parent] + 1);
+            masks.push_back(masks[edge.parent] | (1u << i));
+            expand(i, edge.score);
+        }
+        int tree_diff = tree.n_nodes != 32;
+        for (int i = 0; i < 32; ++i)
+            tree_diff += tree.tokens[i] != tokens[i] || tree.parent[i] != parents[i] || tree.depth[i] != depths[i] || tree.mask[i] != masks[i];
+        std::printf("candidate_tree          nodes differing from CPU best-first: %d\n", tree_diff);
+        if (tree_diff) ++fails;
+        cudaEvent_t begin, end;
+        cudaEventCreate(&begin); cudaEventCreate(&end);
+        for (int nodes : {16, 32}) {
+            cudaEventRecord(begin, S);
+            for (int repeat = 0; repeat < 100; ++repeat)
+                basalt::kernels::candidate_tree(dlp, basalt::kernels::kLogprobStride, K, dh, dp, ds, R, da, P, nodes, dtree, S);
+            cudaEventRecord(end, S);
+            cudaEventSynchronize(end);
+            float ms;
+            cudaEventElapsedTime(&ms, begin, end);
+            int expanded = 0;
+            for (int i = 0; i + 1 < nodes; ++i) expanded += depths[i] < P;
+            std::printf("  bench candidate_tree nodes=%d K=64 R=256 cache-warm: %.1f us, %.1f effective GB/s\n",
+                        nodes, ms * 10.0, expanded * R * (6.0 + 2.0 * K) / (ms * 10.0) / 1e3);
+        }
+        cudaEventDestroy(begin); cudaEventDestroy(end);
+        std::fill(lp.begin(), lp.end(), 0.0f);
+        for (int p = 0; p < P; ++p)
+            for (int k = 0; k < K; ++k)
+                std::memcpy(&lp[(size_t) p * basalt::kernels::kLogprobStride + 2 + 2 * k], &k, sizeof(k));
+        cudaMemcpyAsync(dlp, lp.data(), lp.size() * sizeof(float), cudaMemcpyHostToDevice, S);
+        cudaMemsetAsync(dh, 0, h.size() * sizeof(float), S);
+        basalt::kernels::candidate_tree(dlp, basalt::kernels::kLogprobStride, K, dh, dp, ds, R, da, P, 32, dtree, S);
+        const auto tied = down(dtree, 1)[0];
+        int tie_diff = tied.n_nodes != 32;
+        for (int i = 1; i < 32; ++i)
+            tie_diff += tied.tokens[i] != i - 1 || tied.parent[i] != 0 || tied.depth[i] != 1 || tied.mask[i] != (1u | (1u << i));
+        std::printf("candidate_tree          stable tied frontier differences: %d\n", tie_diff);
+        if (tie_diff) ++fails;
+        cudaFree(dtree);
     }
-    {   // gqa_window_attn at the drafter's shape: 8 non-causal rows over a 2048-cell window in a cyclic cache
-        const int NH = 32, NKV = 8, HD = 128, W = 2048, CAP = W + 256, B = 8;
-        const int64_t pos = 5000;   // rows at 5000..5007; the cache wraps
+    // gqa_window_attn: the DFlash 2 drafter's shape (8 non-causal rows over a 2048-cell window, each row its own), then
+    // Inkling 2's DSpark (24 query heads, every row of the block in the anchor's 1,024-position window); both caches wrap
+    struct WinCase {
+        const char* name;
+        int NH, W, CAP;
+        int64_t pos;
+        bool block;
+    };
+    for (const WinCase& wc : {WinCase{"gqa_window_attn", 32, 2048, 2048 + 256, 5000, false},
+                              WinCase{"gqa_window_attn block", 24, 1025, 1088, 3000, true}}) {
+        const int NH = wc.NH, NKV = 8, HD = 128, W = wc.W, CAP = wc.CAP, B = 8;
+        const int64_t pos = wc.pos;
         std::vector<uint16_t> kc((size_t) CAP * NKV * HD), vc(kc.size());
         for (auto& v : kc) v = basalt::kernels::f16_from_f32(nd(rng));
         for (auto& v : vc) v = basalt::kernels::f16_from_f32(nd(rng));
@@ -281,13 +696,13 @@ int main() {
         float *dout = nullptr, *dscr = nullptr;
         cudaMalloc(&dout, (size_t) B * NH * HD * 4);
         cudaMalloc(&dscr, basalt::kernels::gqa_decode_scratch_floats(CAP, B, NH, HD) * 4);
-        basalt::kernels::gqa_window_attn(dq, dk, dv, NH, NKV, HD, pos, B, pos + B, W, CAP, dscr, CAP, dout, S);
+        basalt::kernels::gqa_window_attn(dq, dk, dv, NH, NKV, HD, pos, B, pos + B, W, CAP, dscr, CAP, dout, S, wc.block);
         auto out = down(dout, (size_t) B * NH * HD);
         std::vector<double> want(out.size());
         for (int t = 0; t < B; ++t)
             for (int h = 0; h < NH; ++h) {
                 const int kvh = h / (NH / NKV);
-                const int64_t lo = pos + t - W + 1, hi = pos + B;
+                const int64_t lo = pos + (wc.block ? 0 : t) - W + 1, hi = pos + B;
                 std::vector<double> s;
                 double mx = -1e300;
                 for (int64_t p = lo; p < hi; ++p) {
@@ -306,7 +721,71 @@ int main() {
                     want[((size_t) t * NH + h) * HD + i] = a / l;
                 }
             }
-        report("gqa_window_attn", out, want, 2e-4);
+        report(wc.name, out, want, 2e-4);
+        cudaFree(dq);
+        cudaFree(dk);
+        cudaFree(dv);
+        cudaFree(dout);
+        cudaFree(dscr);
+    }
+    {   // f32_rows_dot: K % 32 != 0 fallback (K = 48, K % 16 == 0) and T = 1023, 1024, 3072 dispatch boundaries
+        for (const int TR : {65, 1024}) {
+            const int NR = 67, KR = 48;
+            auto x = randn((size_t) TR * KR), w = randn((size_t) NR * KR, 0.2f);
+            float *dx = up(x), *dw = up(w), *dy = nullptr;
+            cudaMalloc(&dy, (size_t) TR * NR * 4);
+            basalt::kernels::f32_rows_dot(dx, dw, dy, TR, NR, KR, S);
+            auto y = down(dy, (size_t) TR * NR);
+            std::vector<double> want(y.size());
+            for (int r = 0; r < TR; ++r)
+                for (int n = 0; n < NR; ++n) {
+                    double acc = 0;
+                    for (int k = 0; k < KR; ++k) acc += (double) x[(size_t) r * KR + k] * w[(size_t) n * KR + k];
+                    want[(size_t) r * NR + n] = acc;
+                }
+            report(TR == 65 ? "f32_rows_dot K=48" : "f32_rows_dot K=48 1K", y, want, 1e-4);
+            cudaFree(dx);
+            cudaFree(dw);
+            cudaFree(dy);
+        }
+        {
+            const int TMAX = 3072, NR = 130, KR = 64;
+            auto x = randn((size_t) TMAX * KR), w = randn((size_t) NR * KR, 0.2f);
+            float *dx = up(x), *dw = up(w), *dy_1023 = nullptr, *dy_1024 = nullptr, *dy_3072 = nullptr;
+            cudaMalloc(&dy_1023, (size_t) 1023 * NR * 4);
+            cudaMalloc(&dy_1024, (size_t) 1024 * NR * 4);
+            cudaMalloc(&dy_3072, (size_t) TMAX * NR * 4);
+            basalt::kernels::f32_rows_dot(dx, dw, dy_1023, 1023, NR, KR, S);
+            basalt::kernels::f32_rows_dot(dx, dw, dy_1024, 1024, NR, KR, S);
+            basalt::kernels::f32_rows_dot(dx, dw, dy_3072, TMAX, NR, KR, S);
+            auto y1023 = down(dy_1023, (size_t) 1023 * NR);
+            auto y1024 = down(dy_1024, (size_t) 1024 * NR);
+            auto y3072 = down(dy_3072, (size_t) TMAX * NR);
+            auto cpu_check = [&](const char* label, const std::vector<float>& yv, const std::vector<int>& rows) {
+                std::vector<double> want;
+                std::vector<float> got;
+                for (const int r : rows)
+                    for (int n = 0; n < NR; ++n) {
+                        double acc = 0;
+                        for (int k = 0; k < KR; ++k) acc += (double) x[(size_t) r * KR + k] * w[(size_t) n * KR + k];
+                        want.push_back(acc);
+                        got.push_back(yv[(size_t) r * NR + n]);
+                    }
+                report(label, got, want, 1e-4);
+            };
+            cpu_check("f32_rows_dot T=1023", y1023, {0, 15, 16, 1008, 1022});
+            cpu_check("f32_rows_dot T=1024", y1024, {0, 31, 32, 992, 1022, 1023});
+            cpu_check("f32_rows_dot T=3072", y3072, {0, 47, 48, 1022, 1023, 1024, 3024, 3071});
+            const bool bit_1023 = std::memcmp(y1023.data(), y3072.data(), y1023.size() * 4) == 0;
+            const bool bit_1024 = std::memcmp(y1024.data(), y3072.data(), y1024.size() * 4) == 0;
+            std::printf("f32_rows_dot tiles    T=1023/1024/3072 %s\n", (bit_1023 && bit_1024) ? "bitwise" : "FAIL");
+            if (!(bit_1023 && bit_1024)) ++fails;
+            cudaFree(dx);
+            cudaFree(dw);
+            cudaFree(dy_1023);
+            cudaFree(dy_1024);
+            cudaFree(dy_3072);
+        }
     }
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;

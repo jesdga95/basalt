@@ -1,3 +1,5 @@
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/device_copy.hpp"
 #include "common.hpp"
 
 namespace basalt::core {
@@ -44,7 +46,8 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         const uint64_t dense_in = files.dense.size();
         uint64_t dense_size = dense_in;
         std::vector<uint64_t> from;   // each tensor's offset in the file's dense section, before it is re-placed
-        if (basalt::kernels::hc8_only()) {   // the hyper-connection matrices as 8-bit copies only: out of the blob
+        const bool hc8_out = basalt::kernels::hc8_only() && !hc_fp8_loaded();
+        if (hc8_out) {   // the hyper-connection matrices as 8-bit copies only: out of the blob
             uint64_t kept = 0, staged = 0;
             for (Tensor& t : tensors_) {
                 if (t.off + t.bytes > dense_in) { err = "mtp: the dense index names bytes past the dense section: " + t.name; return false; }
@@ -67,13 +70,13 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         const cudaError_t alloc = cudaMalloc((void**) &dense_, dense_size);
         if (alloc != cudaSuccess) {
             size_t free_bytes = 0, total_bytes = 0;
-            const cudaError_t info = cudaMemGetInfo(&free_bytes, &total_bytes);
+            const cudaError_t info = basalt::core::gpu_mem_info(&free_bytes, &total_bytes);
             err = "mtp: dense weights allocation failed (" + std::string(cudaGetErrorString(alloc)) +
                   "), requested " + std::to_string(dense_size >> 20) + " MiB, CUDA0 free " +
                   (info == cudaSuccess ? std::to_string(free_bytes >> 20) + " MiB" : "unknown");
             return false;
         }
-        if (basalt::kernels::hc8_only()) {
+        if (hc8_out) {
             (void) cudaMemset(dense_, 0, (size_t) dense_size);   // the gaps between the matrices read as zero
             for (size_t i = 0; i < tensors_.size(); ++i) {
                 if (is_hc8_matrix(tensors_[i])) continue;
@@ -97,14 +100,14 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         vram_ += dense_size;
         dense_bytes_ = dense_size;
     }
-    // ---- the 512 routed experts, one blob each
+    // ---- the routed experts, one Q2_0 blob each
     {
-        const uint64_t bytes = (uint64_t) g.n_expert * basalt::kernels::cpu::BLOB;
+        const uint64_t bytes = (uint64_t) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
         if (files.experts.empty() || !files.experts.exists() || files.experts.size() < bytes) {
             err = "mtp: " + files.experts.path + " is missing or shorter than the draft layer's experts";
             return false;
         }
-        if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }
+        if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the draft layer's experts do not fit in VRAM"; return false; }
         LoadItem it;
         it.file = plan.file(files.experts.path);
         it.off = files.experts.offset;
@@ -137,30 +140,51 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     if (windowed && n_stores_ > 0) ring = store_ring * s.page_size;
     // K8V4 never applies to the drafter: its own attention paths (below, and src/core/verify/) handle whole formats
     // only, whatever ring shape it takes (a window, or -1: fully resident).
-    const bool kv_hybrid_was = qsa_kv_hybrid();
-    const bool kv_int8_was = qsa_kv_int8();
-    qsa_set_kv_hybrid(false);
-    if (kv_hybrid_was) qsa_set_kv_int8(true);   // the drafter under --kv k8v4: plain INT8
-    // the draft K/V is elastic like the layers' (its arena grows and shrinks with the session's), except where a
-    // store per batch slot copies whole pools
-    const int64_t kv_elastic_was = qsa_kv_elastic();
-    if (n_stores_ > 0) qsa_set_kv_elastic(0);
-    uint64_t sb = qsa_state_bytes(g, max_cells, false, ring);
-    if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
-    if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
-        if (st_.kv_mode == 0) { err = "mtp: state init failed"; return false; }
-        basalt::log::warn("basalt mtp", "no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM");
-        cudaGetLastError();
-        cudaFree(state_arena_);
-        st_ = QsaState{};
-        ring = -1;   // fully resident
+    uint64_t sb = 0;
+    {
+        struct KvFlagGuard {
+            bool hybrid, int8, k8v5;
+            int64_t elastic;
+            ~KvFlagGuard() {
+                qsa_set_kv_int8(int8);
+                qsa_set_kv_hybrid(hybrid);
+                qsa_set_kv_k8v5(k8v5);
+                qsa_set_kv_elastic(elastic);
+            }
+        } kv_flags{qsa_kv_hybrid(), qsa_kv_int8(), qsa_kv_k8v5(), qsa_kv_elastic()};
+        qsa_set_kv_hybrid(false);
+        qsa_set_kv_k8v5(false);
+        if (kv_flags.hybrid || kv_flags.k8v5) qsa_set_kv_int8(true);   // the drafter under --kv k8v4/k8v5: plain INT8
+        // the draft K/V is elastic like the layers' (its arena grows and shrinks with the session's), except where a
+        // store per batch slot copies whole pools
+        if (n_stores_ > 0) qsa_set_kv_elastic(0);
         sb = qsa_state_bytes(g, max_cells, false, ring);
-        if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
-        if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) { err = "mtp: state init failed"; return false; }
+        if (cudaMalloc(&state_arena_, sb) != cudaSuccess) {
+            state_arena_ = nullptr;
+            err = "mtp: the K/V state does not fit";
+            return false;
+        }
+        if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
+            if (st_.kv_mode == 0) { err = "mtp: state init failed"; return false; }
+            basalt::log::warn("basalt mtp", "no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM");
+            cudaGetLastError();
+            qsa_state_release(st_);
+            cudaFree(state_arena_);
+            state_arena_ = nullptr;
+            st_ = QsaState{};
+            ring = -1;   // fully resident
+            sb = qsa_state_bytes(g, max_cells, false, ring);
+            if (cudaMalloc(&state_arena_, sb) != cudaSuccess) {
+                state_arena_ = nullptr;
+                err = "mtp: the K/V state does not fit";
+                return false;
+            }
+            if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
+                err = "mtp: state init failed";
+                return false;
+            }
+        }
     }
-    qsa_set_kv_int8(kv_int8_was);
-    qsa_set_kv_hybrid(kv_hybrid_was);
-    qsa_set_kv_elastic(kv_elastic_was);
     if (st_.kv_arena != nullptr) ss.kv_extra.push_back(st_.kv_arena);
     qsa_state_zero(st_, g, nullptr);
     cudaDeviceSynchronize();
@@ -174,32 +198,35 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
             basalt::log::warn("basalt mtp", "batch windows need the draft layer's K/V whole or a ring; no drafts there");
             n_stores_ = cur_ = 0;
         } else {
-            stores_.assign((size_t) n_stores_ + 1, std::array<void*, 4>{});
+            store_arena_.assign((size_t) n_stores_ + 1, nullptr);
             store_hi_.assign((size_t) n_stores_ + 1, 0);
+            store_lo_.assign((size_t) n_stores_ + 1, 0);
             store_pages_.assign((size_t) n_stores_ + 1, st_.n_pages);
             const int64_t ps0 = shapes_of(g).page_size;
             for (size_t id = 0; id < store_cells_.size() && (int) id < n_stores_; ++id)
                 store_pages_[id] = std::min<int64_t>(st_.n_pages, (store_cells_[id] + ps0 - 1) / ps0);
             const int64_t ring_pages = store_ring > 0 ? store_ring : st_.n_pages;
             store_ring_.assign((size_t) n_stores_ + 1, 0);
-            for (size_t id = 0; id < stores_.size(); ++id) store_ring_[id] = std::min(store_pages_[id], ring_pages);
-            for (size_t id = 0; id < stores_.size(); ++id)
-                for (int i = 0; i < na; ++i) {
-                    auto& st = stores_[id];
-                    const uint64_t bytes = (uint64_t) store_ring_[id] * lay[i].page_bytes;
-                    if (cudaMalloc(&st[(size_t) i], bytes) != cudaSuccess) { err = "mtp: the slots' K/V do not fit"; return false; }
-                    cudaMemset(st[(size_t) i], 0, bytes);
-                    vram_ += bytes;
-                    draft_kv_bytes += bytes;
-                }
+            for (size_t id = 0; id < store_arena_.size(); ++id) store_ring_[id] = std::min(store_pages_[id], ring_pages);
+            // one range a store, page-major (a page's arrays side by side), so a store that holds few pages maps one
+            // allocation granule and not one of every array
+            store_ps_ = 0;
+            for (int i = 0; i < na; ++i) { store_off_[i] = store_ps_; store_ps_ += lay[i].page_bytes; }
+            // the writes that run ahead of a sequence's end (note_cells: a window and a catch-up) land in backed pages
+            const int64_t ahead = 4 * (int64_t) max_t_ + 64 + 2 * ps0;
+            for (size_t id = 0; id < store_arena_.size(); ++id) {
+                KvArena* a = new KvArena();
+                if (!a->open({store_ps_}, store_ring_[id], ps0, err)) { delete a; return false; }
+                a->set_ring(ahead);
+                store_arena_[id] = a;
+                if (!lazy_stores_ && !a->map(a->max_cells(), err)) return false;
+                draft_kv_bytes += a->mapped_bytes();
+                vram_ += a->mapped_bytes();
+            }
         }
     }
-    uint64_t draft_kv_max = draft_kv_bytes;
-    if (st_.kv_arena != nullptr) {   // the elastic working K/V: what is backed now, and what the whole context takes
-        draft_kv_bytes += st_.kv_arena->mapped_bytes();
-        draft_kv_max += st_.kv_arena->bytes_for(st_.kv_arena->max_cells());
-    }
-    LoadProgress::kv(LoadProgress::cuda(device_), draft_kv_bytes, max_cells, "draft", draft_kv_max);
+    if (st_.kv_arena != nullptr) draft_kv_bytes += st_.kv_arena->mapped_bytes();   // the elastic working K/V: what is backed now
+    LoadProgress::kv(LoadProgress::cuda(device_), draft_kv_bytes, max_cells, "draft");
 
     // ---- buffers
     window_ = (window > 0 && window < max_cells) ? window : 0;
@@ -211,12 +238,12 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     bool ok = mapped(T * 4 + 64, (void**) &h_tok_, (void**) &m_tok_) &&
               mapped(R2 * 4 * 4 + 64, (void**) &h_step_, (void**) &m_step_) &&
               mapped(R2 * NH * 4 + 64, (void**) &h_pos_, (void**) &m_pos_) &&
-              mapped(64, (void**) &h_row_, (void**) &m_row_) &&
+              mapped(256, (void**) &h_row_, (void**) &m_row_) &&
               mapped(T * 4 + 64, (void**) &h_out_, (void**) &m_out_) &&
               mapped(T * 4 + 64, (void**) &h_prob_, (void**) &m_prob_);
     if (!ok) { err = "mtp: mapped staging failed"; return false; }
     auto carve = [&](Bump& b) {
-        tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(R2 * 4); pos_ = b.take<int32_t>(R2 * NH); row_ = b.take<int32_t>(4);
+        tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(R2 * 4); pos_ = b.take<int32_t>(R2 * NH); row_ = b.take<int32_t>(4 + kDraftRuleWords);
         ident_ = b.take<int32_t>(T * (uint64_t) cap_);
         Rin_ = b.take<float>(T * HC * N); R_ = b.take<float>(T * HC * N);
         emb_ = b.take<float>(T * N); en_ = b.take<float>(T * N); e2_ = b.take<float>(T * N);
@@ -234,6 +261,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); y_ = b.take<float>(T * N);
         sample_ = b.take<float>(T * N);
+        draft_h_ = b.take<float>(N);
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         grp_ptr_ = b.take<unsigned long long>(T * K); grp_start_ = b.take<int32_t>(T * K + 1);
         grp_counts_ = b.take<int32_t>(4);
@@ -255,8 +283,8 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     if (n_stores_ > 0) {
         if (cudaMalloc((void**) &rstage_, T * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row staging"; return false; }
         vram_ += T * HC * N * sizeof(float);
-        if (cudaMalloc((void**) &rkeep_, kKeepRows * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row copy"; return false; }
-        vram_ += kKeepRows * HC * N * sizeof(float);
+        if (cudaMalloc((void**) &rkeep_, basalt::kernels::kVerifyMaxT * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row copy"; return false; }
+        vram_ += basalt::kernels::kVerifyMaxT * HC * N * sizeof(float);
         pend_R_.assign((size_t) n_stores_ + 1, nullptr);
         pend_tok_.assign((size_t) n_stores_ + 1, std::vector<int32_t>{});
         pend_cell0_.assign((size_t) n_stores_ + 1, 0);
@@ -269,7 +297,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         std::vector<int32_t> id((size_t) (T * (uint64_t) cap_));
         for (uint64_t t = 0; t < T; ++t)
             for (int64_t i = 0; i < cap_; ++i) id[(size_t) (t * (uint64_t) cap_ + (uint64_t) i)] = (int32_t) i;
-        cudaMemcpy(ident_, id.data(), id.size() * 4, cudaMemcpyHostToDevice);
+        basalt::core::device_copy(ident_, id.data(), id.size() * 4, cudaMemcpyHostToDevice);
     }
     const int prio = 0;
     if (cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, prio) != cudaSuccess) { err = "mtp: stream"; return false; }
@@ -287,16 +315,33 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         return false;
     }
     {
-        if (basalt::kernels::hc8_enabled()) {   // the draft layer's reads on 8-bit copies too
+        if (hc_fp8_loaded()) {   // the 2048-wide shape: the down and up matrices are the pack's FP8 rows (their only form)
+            const int LR = (int) g.hc_lr, D = (int) (g.hc * g.n_embd);
+            for (const char* p : {"attn_hyper_connection.", "mlp_hyper_connection.", "hyper_connection_mixer."})
+                for (const auto& [m, rows, cols] : {std::make_tuple("input_mix_weight_down.weight", LR, D),
+                                                    std::make_tuple("input_mix_weight_up.weight", D, LR)}) {
+                    Tensor t;
+                    t.name = std::string(p) + m;
+                    t.kind = "fp8";
+                    t.rows = rows;
+                    t.cols = cols;
+                    t.dev = hc_fp8_draft("mtp." + t.name, rows, cols, plan);
+                    if (t.dev == nullptr) { err = "mtp: no FP8 copy of " + t.name + " (the pack's hc_fp8 section)"; return false; }
+                    tensors_.push_back(t);
+                }
+        } else if (basalt::kernels::hc8_enabled()) {   // the draft layer's reads on 8-bit copies too
             const int LR = (int) g.hc_lr, D = (int) (g.hc * g.n_embd), HCn = (int) g.hc;
             for (const char* p : {"attn_hyper_connection.", "mlp_hyper_connection.", "hyper_connection_mixer."}) {
                 const std::string s(p);
                 // the copies of the matrices the blob still holds in bf16, from the model file's table
                 auto prepare = [&](const std::string& n, int rows, int cols) {
                     const uint16_t* w = bf16(n.c_str());
-                    if (w == nullptr || hc8_table_adopt("mtp." + n, w, rows, cols, plan) != nullptr) return true;
-                    err = "mtp: no 8-bit copy of " + n;
-                    return false;
+                    if (w == nullptr) return true;
+                    if (hc8_table_adopt("mtp." + n, w, rows, cols, plan) == nullptr) {
+                        err = "mtp: no 8-bit copy of " + n;
+                        return false;
+                    }
+                    return true;
                 };
                 if (!prepare(s + "input_mix_weight_down.weight", LR, D) || !prepare(s + "input_mix_weight_up.weight", D, LR) ||
                     !prepare(s + "block_inject_weight.weight", HCn, D))
@@ -308,9 +353,9 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         cudaMemset(gstamp_, 0, 16);
     const double files_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_files).count();
     basalt::log::info("basalt mtp", "draft layer loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)",
-                 (double) vram_ / 1048576.0, (double) g.n_expert * basalt::kernels::cpu::BLOB / 1048576.0,
+                 (double) vram_ / 1048576.0, (double) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff) / 1048576.0,
                  (double) tensors_.back().off / 1048576.0, files_s,
-                 files_s > 0 ? ((double) g.n_expert * basalt::kernels::cpu::BLOB + (double) tensors_.back().off) /
+                 files_s > 0 ? ((double) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff) + (double) tensors_.back().off) /
                                    1048576.0 / files_s : 0.0);
     return true;
 }

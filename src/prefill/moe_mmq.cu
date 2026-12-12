@@ -86,30 +86,51 @@ __global__ void q2_kernel(const uint8_t* __restrict__ blob, uint16_t* __restrict
         return;
     }
     const uint4 q = *(const uint4*) codes;
-    const uint16_t* qh = (const uint16_t*) &q;
     out[0] = *scale;
-#pragma unroll
-    for (int k = 0; k < 8; ++k) out[1 + k] = qh[k];
+    out[1] = (uint16_t) (q.x & 0xffffu);
+    out[2] = (uint16_t) (q.x >> 16);
+    out[3] = (uint16_t) (q.y & 0xffffu);
+    out[4] = (uint16_t) (q.y >> 16);
+    out[5] = (uint16_t) (q.z & 0xffffu);
+    out[6] = (uint16_t) (q.z >> 16);
+    out[7] = (uint16_t) (q.w & 0xffffu);
+    out[8] = (uint16_t) (q.w >> 16);
 }
 
+template <bool CAP>
 __global__ void swiglu_kernel(const float* __restrict__ gu, float* __restrict__ h, int64_t rows, int64_t n_ff,
-                              bool interleaved, const float4* __restrict__ tail, const int32_t* __restrict__ bounds, int n) {
+                              bool interleaved, const float4* __restrict__ tail, const int32_t* __restrict__ bounds, int n,
+                              float cg, float cu, const int32_t* __restrict__ row_expert, size_t tail_stride) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * n_ff) return;
     const int64_t r = i / n_ff, k = i % n_ff;
     const float* row = gu + r * 2 * n_ff;
     float g = interleaved ? row[2 * k] : row[k], u = interleaved ? row[2 * k + 1] : row[n_ff + k];
     if (tail == nullptr) {
-        h[i] = g / (1.0f + __expf(-g)) * u;
+        if constexpr (CAP) {
+            const float gc = cg > 0.0f ? cg * tanhf(g / cg) : g;
+            const float uc = cu > 0.0f ? cu * tanhf(u / cu) : u;
+            h[i] = __fmul_rn(__fmul_rn(gc, 1.0f / (1.0f + expf(-g))), uc);
+        } else {
+            h[i] = g / (1.0f + __expf(-g)) * u;
+        }
         return;
     }
-    // the row's expert: the last q with bounds[q] <= r
+    // the row's expert: given, or the last q with bounds[q] <= r
     int q = 0;
-    while (q + 1 < n && bounds[q + 1] <= r) ++q;
-    const float4 s = tail[q];   // {s_gate, s_up, s_down, -}
+    if (row_expert != nullptr) q = row_expert[r];
+    else
+        while (q + 1 < n && bounds[q + 1] <= r) ++q;
+    const float4 s = *(const float4*) ((const uint8_t*) tail + (size_t) q * tail_stride);   // {s_gate, s_up, s_down, -}
     g *= s.x;
     u *= s.y;
-    h[i] = g / (1.0f + __expf(-g)) * u * s.z;
+    if constexpr (CAP) {
+        const float gc = cg > 0.0f ? cg * tanhf(g / cg) : g;
+        const float uc = cu > 0.0f ? cu * tanhf(u / cu) : u;
+        h[i] = __fmul_rn(__fmul_rn(gc, 1.0f / (1.0f + expf(-g))), uc) * s.z;
+    } else {
+        h[i] = g / (1.0f + __expf(-g)) * u * s.z;
+    }
 }
 
 __global__ void iota_kernel(int32_t* dst, int64_t n) {
@@ -147,6 +168,7 @@ void with_type(ggml_type t, F&& f) {
         case GGML_TYPE_IQ3_XXS: f(std::integral_constant<ggml_type, GGML_TYPE_IQ3_XXS>{}); break;
         case GGML_TYPE_IQ3_S: f(std::integral_constant<ggml_type, GGML_TYPE_IQ3_S>{}); break;
         case GGML_TYPE_IQ4_NL: f(std::integral_constant<ggml_type, GGML_TYPE_IQ4_NL>{}); break;
+        case GGML_TYPE_MXFP4: f(std::integral_constant<ggml_type, GGML_TYPE_MXFP4>{}); break;
         case GGML_TYPE_IQ4_XS: f(std::integral_constant<ggml_type, GGML_TYPE_IQ4_XS>{}); break;
         case GGML_TYPE_Q8_0: f(std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{}); break;
         case GGML_TYPE_Q5_1: f(std::integral_constant<ggml_type, GGML_TYPE_Q5_1>{}); break;
@@ -173,6 +195,7 @@ bool supported(int t) {
         case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ1_M:
         case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S:
         case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_MXFP4:   // the MXFP4 experts (E8M0 scale per 32 values, no per-expert tail)
         case GGML_TYPE_Q8_0:   // the draft layer's dense matrices (E-9)
         case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q5_1:   // the UD-Q4_K_XL experts
         case GGML_TYPE_Q5_0:   // the UD packs' down layers that keep 5 bits
@@ -213,6 +236,11 @@ bool fits(int t, int64_t w_rows) {
 
 size_t matrix_bytes(int t, int64_t rows, int64_t cols) {
     return (size_t) rows * (size_t) (cols / ggml_blck_size((ggml_type) t)) * ggml_type_size((ggml_type) t);
+}
+
+size_t read_past_bytes(int t, int64_t cols) {
+    const int64_t qk = ggml_blck_size((ggml_type) t), per = MMQ_ITER_K / qk, blocks = cols / qk;
+    return per > 1 ? (size_t) ((per - blocks % per) % per) * ggml_type_size((ggml_type) t) : 0;
 }
 
 size_t gu_slot_bytes(int gate_type, int up_type, int64_t n_ff, int64_t n_embd) {
@@ -256,11 +284,25 @@ void Context::run(const Product& p, void* stream) {
                         p.w_cols, p.w_rows, p.total_rows, bpr, p.total_rows, p.ld_dst,
                         p.n, p.n, (int64_t) (p.expert_bytes / ggml_type_size(t)), 0, 0,
                         1, 1, 0, 0, 0,
-                        p.max_rows, opt};
+                        p.max_rows, opt, (const char* const*) p.w_ptrs};
     auto& ctx = *(ggml_backend_cuda_context*) ctx_;
     const cudaStream_t s = (cudaStream_t) stream;
     with_type(t, [&](auto c) { mul_mat_q_case<decltype(c)::value>(ctx, a, s); });
     ck(cudaGetLastError(), "mul_mat_q");
+}
+
+void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d_type, int64_t rows, int64_t n_ff,
+                             float limit, void* stream, const ClampedTails* tails, bool exact_exp) {
+    if (rows <= 0) return;
+    const ClampedTails t = tails ? *tails : ClampedTails{};
+    if (exact_exp) {
+        swiglu_clamped_quantize_exact_mmq_q8_1_cuda(gate, up, xq, (ggml_type) d_type, n_ff, pad512(n_ff), rows, limit,
+                                                    t.ptrs, t.blobs, t.stride, t.tail_off, t.bounds, t.n, (cudaStream_t) stream);
+    } else {
+        swiglu_clamped_quantize_mmq_q8_1_cuda(gate, up, xq, (ggml_type) d_type, n_ff, pad512(n_ff), rows, limit,
+                                              t.ptrs, t.blobs, t.stride, t.tail_off, t.bounds, t.n, (cudaStream_t) stream);
+    }
+    ck(cudaGetLastError(), "swiglu_clamped_quantize");
 }
 
 void load(int t, int64_t w_rows) {
@@ -312,6 +354,31 @@ bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gate_bytes,
     return true;
 }
 
+struct PointArgs {
+    const uint8_t* blob[kGatherGroupMax];
+};
+__global__ void point_group_kernel(PointArgs pa, int first, int n, size_t up_off, size_t down_off, const void** ptrs,
+                                   size_t tail_off, uint8_t* tail_dst) {
+    const int q = first + (int) threadIdx.x;
+    if (q >= n) return;
+    const uint8_t* b = pa.blob[q];
+    ptrs[q] = b;
+    ptrs[kGatherGroupMax + q] = b + up_off;
+    ptrs[2 * kGatherGroupMax + q] = b + down_off;
+    if (tail_dst != nullptr)
+        for (int i = 0; i < 16; ++i) tail_dst[16 * q + i] = b[tail_off + i];
+}
+
+void point_group(const GatherGroup& g, size_t up_off, size_t down_off, const void** ptrs, void* stream, size_t tail_off,
+                 void* tail_dst) {
+    if (g.n <= g.first) return;
+    PointArgs pa{};
+    for (int q = g.first; q < g.n; ++q) pa.blob[q] = g.blob[q];
+    point_group_kernel<<<1, kGatherGroupMax, 0, (cudaStream_t) stream>>>(pa, g.first, g.n, up_off, down_off, ptrs, tail_off,
+                                                                         (uint8_t*) tail_dst);
+    ck(cudaGetLastError(), "point_group");
+}
+
 void gather_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stream) {
     q2_kernel<<<blocks(1280LL * 40 + 2560LL * 10), 256, 0, (cudaStream_t) stream>>>(blob, (uint16_t*) gu_dst,
                                                                                          (uint16_t*) d_dst);
@@ -319,11 +386,17 @@ void gather_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stream) {
 }
 
 void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream, const float* tail,
-            const int32_t* bounds, int n) {
+            const int32_t* bounds, int n, const SwigluForm& form) {
     if (rows <= 0) return;
-    if (bounds == nullptr || n <= 0) tail = nullptr;
-    swiglu_kernel<<<blocks(rows * n_ff), 256, 0, (cudaStream_t) stream>>>(gu, h, rows, n_ff, interleaved,
-                                                                           (const float4*) tail, bounds, n);
+    if (form.row_expert == nullptr && (bounds == nullptr || n <= 0)) tail = nullptr;
+    const cudaStream_t s = (cudaStream_t) stream;
+    const size_t ts = form.tail_stride ? form.tail_stride : sizeof(float4);
+    if (form.gate_softcap > 0.0f || form.up_softcap > 0.0f)
+        swiglu_kernel<true><<<blocks(rows * n_ff), 256, 0, s>>>(gu, h, rows, n_ff, interleaved, (const float4*) tail, bounds, n,
+                                                                form.gate_softcap, form.up_softcap, form.row_expert, ts);
+    else
+        swiglu_kernel<false><<<blocks(rows * n_ff), 256, 0, s>>>(gu, h, rows, n_ff, interleaved, (const float4*) tail, bounds, n,
+                                                                 0.0f, 0.0f, form.row_expert, ts);
     ck(cudaGetLastError(), "swiglu");
 }
 

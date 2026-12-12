@@ -43,6 +43,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 #include "basalt/log.hpp"
 
 namespace basalt::core {
@@ -108,6 +109,9 @@ struct MoEBuffers {
     uint8_t* x_q8_0 = nullptr;    ///< n_embd, block_q8_0 - the shared expert's weights want Q8_0 on the layers
                                   ///< whose types are Q2_0/Q4_0/Q5_0/Q8_0/IQ4_NL, which is most of them
     uint8_t* x_q8k = nullptr;     ///< n_embd, block_q8_K - and Q8_K on the K-quant ones
+    float* dense_gate = nullptr;  ///< n_ff: a dense feed-forward's gate and up projections
+    float* dense_up = nullptr;    ///< n_ff
+    uint8_t* dense_q8_1 = nullptr;///< native_q8_1_bytes(n_embd): its activation, block_q8_1
 };
 
 uint64_t moe_buffers_bytes(const ModelGeometry& g, int64_t k);
@@ -204,21 +208,32 @@ struct QsaState {
     int8_t* v_q = nullptr;
     uint16_t* k_scale = nullptr;
     uint16_t* v_scale = nullptr;
-    /// Q4_0 KV with Walsh-Hadamard rotation (qsa_set_kv_q4, kv_q4.hpp): 144 B per cell and head
+    /// Q4_0 / NVFP4 KV with Walsh-Hadamard rotation (qsa_set_kv_q4 / qsa_set_kv_fp4, kv_q4.hpp): 144 B per cell and head
     bool kv_q4 = false;
+    bool kv_fp4 = false;
     uint8_t* k_q4 = nullptr;
     uint8_t* v_q4 = nullptr;
     /// Hybrid K8V4: K in INT8 (unrotated - the scores stay exact), V in rotated Q4_0 (kv_q4.hpp): 816 B per cell.
     /// Uses k_q/k_scale + v_q4. Mode 0 only (no KV streaming, no ring); under this setting the MTP drafter's
     /// ring state stays plain INT8, so the block movers never see the hybrid layout.
     bool kv_hybrid = false;
+    /// K8V5 (`--kv k8v5`): K in rotated Q8_0 blocks, V in rotated Q5_1 blocks (kv_k8v5.hpp): 928 B per cell.
+    /// Mode 0 only, like K8V4; the drafter's ring stays plain INT8.
+    bool kv_k8v5 = false;
+    uint8_t* k_q80 = nullptr;        ///< Q8_0 K blocks [page][kv_head][page_size][head_dim / 32 * 34]
+    uint8_t* v_q51 = nullptr;        ///< Q5_1 V blocks [page][kv_head][page_size][head_dim / 32 * 24]
     /// K and V go through kv_q4.hpp's Walsh-Hadamard rotation before they are stored, the queries too, the output
-    /// back: for Q4_0
+    /// back: for Q4_0, and for k8v5
     bool kv_rot = false;
     int32_t* page_table = nullptr;   ///< (n_pages,) logical page -> physical page (-1: not resident, streamed)
     /// The elastic KV (qsa_set_kv_elastic): the pool arrays above live in this arena's ranges, and only its first
     /// `cells()` cells are backed.  Null: the pools are carved from the session arena, all backed.
     KvArena* kv_arena = nullptr;
+    /// A session's pool arrays side by side in one range (QsaKvGroup): array i of this layer sits `page_mul` pages' bytes
+    /// apart from its next page, the page table holds logical page * `page_mul`, and `kv_group` is the range's arena (not
+    /// owned). `page_mul` 1: the arrays are this state's own, contiguous.
+    KvArena* kv_group = nullptr;
+    int64_t page_mul = 1;
     int64_t n_pages = 0;
     int64_t max_cells = 0;
 
@@ -234,7 +249,8 @@ struct QsaState {
 
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
-    float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim)
+    float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2) rows of idx_dim, `idx_pooled_stride` floats apart
+    int64_t idx_pooled_stride = 0;   ///< idx_dim: the state's own rows; layers x idx_dim: a session's layers interleaved
     int32_t* idx_block_pos = nullptr;
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
@@ -259,7 +275,16 @@ struct QsaState {
     /// copy and give back the overlap the doorbell protocol exists for.
     int32_t* host_step = nullptr;    ///< (kStepCount,) pinned
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
+    void* host_pinned = nullptr;     ///< pinned backing for `host` pools (kv_mode != 0)
 };
+
+/// The state's K/V format as the `kv_mode` codes of the attention kernels (`kernels/qsa_dec_attn_body.inc`'s
+/// `kv_mode_of`): 0 FP16, 1 INT8, 5 Q4_0, 6 NVFP4, 7 K8V5. Q4_0 reports 5 so a caller can name it in a refusal.
+inline int qsa_kv_mode_code(const QsaState& st) {
+    if (st.kv_k8v5) return 7;
+    if (st.kv_q4) return st.kv_fp4 ? 6 : 5;
+    return st.kv_int8 ? 1 : 0;
+}
 
 /// The RoPE cos/sin table (max_cells x n_rot/2 x 2 floats) is identical in every QSA layer.  `with_rope = false` sizes a
 /// state that borrows it; `share_rope` points `st` at another state's table instead of building a copy (the session
@@ -281,16 +306,43 @@ void qsa_set_kv_int8(bool enabled);
 /// The elastic KV: states initialized while `floor_cells` > 0 (and not streamed, not a ring) put their K/V pools in a
 /// KvArena with the first `floor_cells` cells backed, instead of in the session arena; 0 turns it off.
 void qsa_set_kv_elastic(int64_t floor_cells);
+/// While set, an elastic state opens its ranges and backs nothing: its first cells are mapped by the first session_kv_map (a slot
+/// that holds no conversation costs no VRAM).
+void qsa_set_kv_lazy(bool lazy);
+/// One session's elastic states share their K/V pools: each pool array of every layer is a tenant of one range per page size
+/// (the pool arrays of equal page bytes interleave, tenant t at t pages' bytes into each page's stride), so a conversation
+/// maps one allocation granule for every granule's worth of positions and not a granule of every array of every layer. The
+/// session sets this while it initializes its states (`layers` of them); the first state opens the range, the rest take
+/// tenants, and the caller adopts `arena` (the session's `kv_group`). A format whose arrays do not interleave evenly takes
+/// per-state ranges as before. Null clears it.
+struct QsaKvGroup {
+    int64_t layers = 0;                 ///< the states that will take tenants
+    KvArena* arena = nullptr;           ///< opened by the first state
+    int64_t mul = 0;                    ///< tenants of every array group (the page table's multiplier)
+    std::vector<uint64_t> page_bytes;   ///< the arrays' page bytes, one entry for every group of equal size
+    std::vector<int64_t> taken;         ///< tenants taken so far per group
+    bool refused = false;               ///< the format does not interleave: states keep their own ranges
+    /// The arena's array of every layer's pooled indexer keys, row-interleaved (row r of tenant t at (r * layers + t) rows),
+    /// when a page holds one pooled row; -1: each state keeps its pooled keys in its own range.
+    int pooled = -1;
+    int64_t pooled_taken = 0;           ///< pooled tenants taken so far
+};
+void qsa_set_kv_group(QsaKvGroup* group);
 int64_t qsa_kv_elastic();
 /// Frees a state's elastic KV (no-op without one).
 void qsa_state_release(QsaState& st);
 bool qsa_kv_int8();
 /// Store K/V as Q4_0 after a Hadamard rotation (`--kv q4_0`): 576 B per cell, vs 1,056 in INT8.
 void qsa_set_kv_q4(bool enabled);
+/// Store K/V as NVFP4 (E2M1 + E4M3/16) after a Hadamard rotation (`--kv nvfp4`): 576 B per cell.
+void qsa_set_kv_fp4(bool enabled);
 /// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell. Not with --kv-resident.
 void qsa_set_kv_hybrid(bool enabled);
 bool qsa_kv_hybrid();
-/// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4).
+/// K8V5 (`--kv k8v5`): K in rotated Q8_0 blocks, V in rotated Q5_1 blocks - 928 B per cell.
+void qsa_set_kv_k8v5(bool enabled);
+bool qsa_kv_k8v5();
+/// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvK8V5).
 inline int qsa_kv_format(const QsaState& st) {
     // A hybrid K8V4 state is mode 0 only and never reaches the block movers; refuse rather than let it
     // fall through to kKvF16 - a wrong layout silently applied is worse than a hard stop (PR review).
@@ -298,7 +350,10 @@ inline int qsa_kv_format(const QsaState& st) {
         basalt::log::error("basalt", "qsa_kv_format: a hybrid K8V4 state must never reach the block movers");
         std::exit(1);   // the kernels' own "unsupported geometry" convention (kv_q8.cu, qsa_decode_attn.cu)
     }
-    return st.kv_q4 ? basalt::kernels::kKvQ4 : st.kv_int8 ? basalt::kernels::kKvInt8 : basalt::kernels::kKvF16;
+    return st.kv_k8v5 ? basalt::kernels::kKvK8V5
+         : st.kv_q4   ? basalt::kernels::kKvQ4
+         : st.kv_int8 ? basalt::kernels::kKvInt8
+                      : basalt::kernels::kKvF16;
 }
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope = nullptr, int64_t ring_cells = 0);
@@ -318,10 +373,14 @@ uint64_t qsa_prompt_state_carve(const ModelGeometry& g, int64_t max_cells, void*
 void qsa_prompt_state_clear(const QsaState& st, const ModelGeometry& g, void* stream);
 /// A queued copy of device memory between two sessions' cards (`dst`, `src`, bytes); false when it could not be queued.
 using DeviceCopy = std::function<bool(void* dst, const void* src, uint64_t bytes)>;
+/// Optional queued 2D pitched copy between two sessions' cards (`rows` rows of `width` bytes); accelerates strided
+/// QsaKvGroup (`page_mul > 1`) transfers when supplied.
+using DeviceCopy2D =
+    std::function<bool(void* dst, size_t dst_pitch, const void* src, size_t src_pitch, size_t width, size_t rows)>;
 /// Copies the K/V and pooled keys of cells [cell0, cell1), and the indexer's tail, spare and block position, from `src`
-/// into `dst` (both whole in VRAM, one format) through `copy`.
+/// into `dst` (both whole in VRAM, one format) through `copy` (and `copy_2d` when a side is strided via QsaKvGroup).
 bool qsa_state_copy_cells(QsaState& dst, const QsaState& src, const ModelGeometry& g, int64_t cell0, int64_t cell1,
-                          const DeviceCopy& copy, std::string& err);
+                          const DeviceCopy& copy, std::string& err, const DeviceCopy2D& copy_2d = {});
 
 // ================================ PER-STAGE TIMING, DEBUG ONLY ================================
 //

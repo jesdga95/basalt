@@ -12,7 +12,7 @@ namespace basalt::core {
 namespace {
 
 constexpr uint32_t kPiece = 1u << 20;    // one unbuffered read
-constexpr int kDepth = 16;               // pieces in flight: the readers stay busy while landed ones are copied out
+constexpr int kDepth = 32;               // pieces in flight: dst-aligned pieces hold no staging buffer to wait behind
 constexpr int kReaders = 8;              // threads issuing the reads
 constexpr uint64_t kAlign = platform::DirectFile::alignment();
 constexpr size_t kStage = kPiece + kAlign;   // a piece and the alignment its ends round out to
@@ -107,20 +107,27 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
         for (uint64_t at = b.off / kAlign * kAlign; at < end; at += kPiece) {
             const uint64_t lo = std::max(at, b.off), hi = std::min(at + kPiece, end);
             const uint64_t stop = (hi + kAlign - 1) / kAlign * kAlign;
-            pieces_.push_back({at, (uint32_t) (stop - at), (uint32_t) (lo - at), (uint32_t) (hi - lo), b.dst + (lo - b.off)});
+            uint8_t* dst = b.dst + (lo - b.off);
+            // the O_DIRECT contract holds: land the piece in its slot, no staging copy
+            const bool direct = at == lo && stop == hi && (reinterpret_cast<uintptr_t>(dst) % kAlign) == 0;
+            pieces_.push_back({at, (uint32_t) (stop - at), (uint32_t) (lo - at), (uint32_t) (hi - lo), dst, direct});
         }
     }
     bool ok = true;
     const auto by_cache = [&](const Piece& p) { ok = platform::pread_all(fd_, p.dst, p.copy, p.at + p.skip) && ok; };
     size_t next = 0;
     int in_flight = 0;
-    int piece_of[kDepth];
+    int piece_of[kDepth] = {};
+    bool active[kDepth] = {};
     std::string err;
     const auto submit = [&](int buf) {
         while (next < pieces_.size()) {
             const size_t i = next++;
-            if (direct_.submit(pieces_[i].at, stage_ + (size_t) buf * kStage, pieces_[i].length, (uint64_t) buf, err)) {
+            const Piece& pc = pieces_[i];
+            uint8_t* into = pc.direct ? pc.dst : stage_ + (size_t) buf * kStage;
+            if (direct_.submit(pc.at, into, pc.length, (uint64_t) buf, err)) {
                 piece_of[buf] = (int) i;
+                active[buf] = true;
                 ++in_flight;
                 return;
             }
@@ -131,12 +138,28 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     platform::Completion done[kDepth];
     while (in_flight > 0) {
         const int n = direct_.wait(done, kDepth, -1);
+        if (n <= 0) {
+            direct_.close();
+            for (int buf = 0; buf < kDepth; ++buf) {
+                if (active[buf]) {
+                    by_cache(pieces_[(size_t) piece_of[buf]]);
+                    active[buf] = false;
+                }
+            }
+            while (next < pieces_.size()) by_cache(pieces_[next++]);
+            break;
+        }
         for (int c = 0; c < n; ++c) {
             if (done[c].tag == platform::DirectFile::WAKE_TAG) continue;
+            if (done[c].tag >= (uint64_t) kDepth) continue;
             const int buf = (int) done[c].tag;
+            if (!active[buf]) continue;
             const Piece& p = pieces_[(size_t) piece_of[buf]];
+            active[buf] = false;
             --in_flight;
-            if (done[c].ok && done[c].bytes >= p.skip + p.copy) std::memcpy(p.dst, stage_ + (size_t) buf * kStage + p.skip, p.copy);
+            if (done[c].ok && p.direct && done[c].bytes == p.length) { /* landed in the slot */ }
+            else if (done[c].ok && done[c].bytes >= p.skip + p.copy)
+                std::memcpy(p.dst, stage_ + (size_t) buf * kStage + p.skip, p.copy);
             else by_cache(p);
             submit(buf);
         }

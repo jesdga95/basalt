@@ -8,10 +8,11 @@
 // Every reader (`qsa_decode_attn_*`, `kv_gather_*`) is unchanged: it goes through the page table as before. What
 // changes is that after the selection and before the attention, `kv_stream_resolve` makes every block the
 // selection names resident - on device, inside the captured graphs:
-//   1. one block of 1,024 threads walks the selected ids: a resident block gets this call's epoch and its clock
-//      reference bit, a missing block is claimed once (page_table -1 -> -2) into a miss list;
-//   2. the same block picks one victim slot per miss with a CLOCK sweep (second chance) that never takes a slot
-//      this call uses, re-points the page table (old block -> -1, new block -> slot);
+//   1. blocks of 1,024 threads walk the selected ids side by side (one block per query and 1,024-id chunk): a
+//      resident block gets this call's epoch and its clock reference bit, a missing block is claimed once
+//      (page_table -1 -> -2) into a miss list;
+//   2. the last of those blocks to finish picks one victim slot per miss with a CLOCK sweep (second chance) that
+//      never takes a slot this call uses, re-points the page table (old block -> -1, new block -> slot);
 //   3. a copy kernel reads the missed blocks from the host copy (zero-copy, over PCIe) into their slots.
 // Writers (`kv_append_*`) write the host copy always, and the slot only if the block is resident, so the slots
 // never go stale and nothing needs invalidating - not after a rejected draft, not on a conversation-cache resume.
@@ -38,12 +39,14 @@ struct KvHostPools {
     uint16_t* v_scale = nullptr;
     uint8_t* k_q4 = nullptr;      ///< q4_0 mode (kv_q4.hpp): block_q4_0 codes, 144 B per cell and head
     uint8_t* v_q4 = nullptr;
-    bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr; }
+    uint8_t* k_q80 = nullptr;     ///< k8v5 mode (kv_k8v5.hpp): block_q8_0_kv K + block_q5_1_kv V
+    uint8_t* v_q51 = nullptr;
+    bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr || k_q80 != nullptr; }
 };
 
-/// The KV storage format, for the functions below that move whole blocks (`fmt`): fp16, int8 (+ scales), q4_0.
+/// The KV storage format, for the functions below that move whole blocks (`fmt`): fp16, int8 (+ scales), q4_0, k8v5.
 /// (A bool `int8` argument still reads as kKvF16 / kKvInt8.)
-enum KvFormat : int { kKvF16 = 0, kKvInt8 = 1, kKvQ4 = 2 };
+enum KvFormat : int { kKvF16 = 0, kKvInt8 = 1, kKvQ4 = 2, kKvK8V5 = 3 };
 
 /// The residency map of a streamed layer, all device memory at fixed addresses (the graphs bake them in).
 struct KvStreamMap {
@@ -58,7 +61,7 @@ struct KvStreamMap {
     int64_t n_slots = 0;
 };
 
-inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls
+inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls; [10] misses found so far, [12] blocks arrived (both 0 between calls)
 /// The fewest slots a streamed map may have: one step of the resolve's clock sweep (one thread per slot).
 inline constexpr int64_t kKvStreamMinSlots = 1024;
 /// Bytes of the map's arrays besides the page table (which the state already has): 5 per-slot ints + ctl.

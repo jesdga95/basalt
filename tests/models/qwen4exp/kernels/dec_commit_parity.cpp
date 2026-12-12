@@ -3,7 +3,8 @@
 //     build/dec_commit_parity [--bench | --finisher [--bench] | --lazy [--bench]]
 //
 // GDN: gdn_commit_layers against gdn_conv_commit + gdn_step_norm_multi (state-only commit) per layer; QSA:
-// native_qsa_indexer_commit_layers against the tail restore + n_tok native_qsa_indexer_append calls per layer.
+// native_qsa_indexer_commit_layers against the tail restore + n_tok native_qsa_indexer_append calls per layer, also
+// with the window's rotary positions offset from the cells (an image prompt).
 // Every state, conv history and indexer buffer must match bit for bit for n_keep = 0..7 at the model's geometry.
 // Inputs random normal.  --bench: both as CUDA graphs over a window's layers (36 GDN, 12 QSA), in microseconds; the
 // grid-stride GDN form per block count, alone and beside a chain of small copies on another stream.
@@ -14,9 +15,11 @@
 // pending it touches nothing.  With --bench: the finisher's cost with nothing pending and its drain of what is left.
 // --lazy: gdn_commit_lazy against the commit kernel (bit for bit) and a CPU reference (within rounding), for n_keep 1..8:
 // one launch owing every layer, one launch per layer with and without further items, a stop word turned mid-launch, two
-// epochs in a row, nothing owed before the first epoch or after an epoch is done, and the read-ahead (waiting for the
-// pool or the peers, never waiting, every entry on CUDA0).  With --bench: its throughput against the commit kernel, the
-// cost of a launch with nothing owed and the read-ahead's rate.
+// epochs in a row, nothing owed before the first epoch or after an epoch is done, the commit changing form between
+// epochs (every layer in the commit kernel, or the first there and the rest lazy; settled in between), and the
+// read-ahead (waiting for the pool or the peers, never waiting, every entry on CUDA0, the combine not started: the
+// launches end without the word turning, the wait for it bounded).  With --bench: its throughput
+// against the commit kernel, the cost of a launch with nothing owed and the read-ahead's rate.
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/rope_scaling.hpp"
@@ -124,20 +127,21 @@ Qsa make_qsa(std::mt19937& rng, int nl, const int32_t* pos) {
         L.tail = dev_rand<float>(rng, TS, 1.0f);
         L.dead = dev_rand<float>(rng, ID, 1.0f);
         L.pooled = dev_rand<float>(rng, q.pooled_n, 1.0f);
+        L.pooled_stride = (int) ID;
         CK(cudaMalloc(&L.block_pos, 4)); CK(cudaMemset(L.block_pos, 0, 4));
         L.max_cells = CELLS;
     }
     return q;
 }
-void qsa_ref(const Qsa& q, cudaStream_t s) {
+void qsa_ref(const Qsa& q, cudaStream_t s, const int32_t* rope_pos = nullptr) {
     const QsaShapes sh = qsa_real_shapes();
     for (int l = 0; l < q.a.n_layers; ++l) {
         const QsaCommitLayer& L = q.a.layer[l];
         CK(cudaMemcpyAsync(L.tail, L.tail_snap, TS * 4, cudaMemcpyDeviceToDevice, s));
-        const QsaIndexerBuffers b{L.tail, L.dead, L.pooled, L.block_pos};
+        const QsaIndexerBuffers b{L.tail, L.dead, L.pooled, L.pooled_stride, L.block_pos};
         for (int t = 0; t < MT; ++t)
             native_qsa_indexer_append(L.raw + (size_t) t * ID, q.a.pos + t, 0, L.gamma, EPS, b, sh, L.max_cells,
-                                      RopeScaling{}, s);
+                                      RopeScaling{}, s, rope_pos != nullptr ? rope_pos + t : nullptr);
     }
 }
 // per layer: tail | dead | pooled | block_pos bytes
@@ -174,10 +178,12 @@ bool parity(cudaStream_t s) {
     std::mt19937 rng(7);
     int32_t* commit = nullptr;
     CK(cudaMalloc(&commit, (2 + MT) * 4));
+    int32_t* rope = nullptr;   // the window's K rotary positions: the cells plus an image prompt's offset
+    CK(cudaMalloc(&rope, MT * 4));
     Gdn g = make_gdn(rng, 3);
     Qsa q = make_qsa(rng, 3, commit + 2);
     const auto q0 = qsa_snapshot(q);
-    bool ok = true;
+    bool ok = true, offset_moves = false;
     for (int n_keep = 0; n_keep <= MT; ++n_keep)
         for (int p0 : {0, 1, 5, 6, 1001}) {
             set_commit(commit, n_keep, p0);
@@ -206,8 +212,33 @@ bool parity(cudaStream_t s) {
             const auto qb = qsa_snapshot(q);
             if (qa != qb) { std::printf("  QSA n_keep=%d p0=%d: indexer buffers differ\n", n_keep, p0); ok = false; }
             if (qa == q0 && n_keep > 0) { std::printf("  QSA n_keep=%d p0=%d: no change (no power)\n", n_keep, p0); ok = false; }
+            for (int off : {23, -1}) {   // the commit rotates the kept rows as the window's appends did
+                if (p0 + off < 0) continue;
+                int32_t hr[MT];
+                for (int t = 0; t < MT; ++t) hr[t] = p0 + t + off;
+                CK(cudaMemcpy(rope, hr, sizeof(hr), cudaMemcpyHostToDevice));
+                qsa_restore(q, q0);
+                CK(cudaDeviceSynchronize());
+                qsa_ref(q, s, rope);
+                CK(cudaStreamSynchronize(s));
+                const auto ra_off = qsa_snapshot(q);
+                qsa_restore(q, q0);
+                CK(cudaDeviceSynchronize());
+                q.a.rope_pos = rope; q.a.rope_stride = 1;
+                native_qsa_indexer_commit_layers(q.a, qsa_real_shapes(), RopeScaling{}, s);
+                q.a.rope_pos = nullptr; q.a.rope_stride = 0;
+                CK(cudaStreamSynchronize(s));
+                const auto rb_off = qsa_snapshot(q);
+                if (ra_off != rb_off) {
+                    std::printf("  QSA n_keep=%d p0=%d offset %d: indexer buffers differ\n", n_keep, p0, off);
+                    ok = false;
+                }
+                offset_moves = offset_moves || ra_off != qa;
+            }
         }
-    std::printf("dec_commit parity (n_keep 0..7, GDN state + conv, QSA indexer): %s\n", ok ? "BITWISE" : "FAILED");
+    if (!offset_moves) { std::printf("  QSA: a rotary offset never changed the pooled keys (no power)\n"); ok = false; }
+    std::printf("dec_commit parity (n_keep 0..7, GDN state + conv, QSA indexer with and without a rotary offset): %s\n",
+                ok ? "BITWISE" : "FAILED");
     return ok;
 }
 
@@ -281,7 +312,7 @@ void bench_seg(cudaStream_t s) {
             CK(cudaMalloc(&keep[k], 4));
             const int one = 1;
             CK(cudaMemcpy(keep[k], &one, 4, cudaMemcpyHostToDevice));
-            rows[k] = SegRow{st[k], k, 0, 1, 1, k, 100};
+            rows[k] = SegRow{st[k], k, 0, 1, 1, k, 100, nullptr};
         }
         SegRow* d_rows = nullptr;
         CK(cudaMalloc(&d_rows, nseg * sizeof(SegRow)));
@@ -878,6 +909,70 @@ bool lazy_tests(cudaStream_t s) {
         ++cases;
         if (host(z.g.state, bytes) != ref2) { std::printf("  lazy n_keep=%d: two epochs differ from two commits\n", n_keep); ok = false; }
     }
+    // The commit changes form between epochs, as a verifier's windows do when they change graphs: an epoch the commit
+    // kernel takes whole is settled (its finisher, then gdn_commit_lazy_none) before windows whose finisher takes the
+    // first layer and whose lazy launches take the rest; an epoch in that form is settled before whole-form windows.
+    // The whole epoch's begin kernel leaves the lazy claims at zero: without gdn_commit_lazy_none the next lazy launches
+    // commit its layers a second time (pass 0, the check's power).
+    {
+        const GdnCommitLayers whole = lazy_args(z);
+        GdnCommitLayers first = whole, rest = whole;
+        first.n_layers = 1;
+        rest.state += GDN_FLOATS; rest.h += (size_t) MT * C; rest.qkv += (size_t) MT * C;
+        rest.gate += (size_t) MT * HV; rest.beta += (size_t) MT * HV;
+        rest.n_layers = NL - 1;
+        set_commit(z.commit, 3, 100);
+        std::vector<std::vector<uint8_t>> ref;   // the state after one, two and three commits
+        reset();
+        for (int e = 0; e < 3; ++e) {
+            gdn_new(z.g, z.commit, s, 32);
+            CK(cudaStreamSynchronize(s));
+            ref.push_back(host(z.g.state, bytes));
+        }
+        auto epoch = [&](const GdnCommitLayers& a) {
+            lazy_begin(z, s);
+            gdn_commit_layers_dyn(a, z.ctl, s, 32);
+        };
+        auto settle = [&](const GdnCommitLayers& a, bool none) {
+            gdn_commit_finish(a, z.ctl, s, FIN_BLOCKS);
+            CK(cudaStreamSynchronize(s));
+            if (none && !gdn_commit_lazy_none(z.ctl)) { std::printf("gdn_commit_lazy_none failed\n"); std::exit(1); }
+        };
+        auto lazy_window = [&] {   // a window of the lazy form: its finisher, then its layers' launches
+            gdn_commit_finish(first, z.ctl, s, FIN_BLOCKS);
+            for (int i = 0; i < NL - 1; ++i) gdn_commit_lazy(rest, z.ctl, i + 1, nullptr, 0, s, 170);
+            CK(cudaStreamSynchronize(s));
+        };
+        auto whole_window = [&] {
+            gdn_commit_finish(whole, z.ctl, s, FIN_BLOCKS);
+            CK(cudaStreamSynchronize(s));
+        };
+        for (int pass = 0; pass < 2; ++pass) {
+            reset();
+            epoch(whole);
+            settle(whole, pass == 1);
+            lazy_window();
+            const bool same = host(z.g.state, bytes) == ref[0];
+            if (pass == 0) {
+                if (same) { std::printf("  lazy forms: the lazy launches after a whole commit owed nothing without the settle (no power)\n"); ok = false; }
+                continue;
+            }
+            ++cases;
+            if (!same) { std::printf("  lazy forms: a lazy window after a settled whole commit changed the state\n"); ok = false; }
+            epoch(first);
+            lazy_window();
+            ++cases;
+            if (host(z.g.state, bytes) != ref[1]) { std::printf("  lazy forms: a lazy epoch after a whole one differs from two commits\n"); ok = false; }
+            settle(first, true);
+            whole_window();
+            ++cases;
+            if (host(z.g.state, bytes) != ref[1]) { std::printf("  lazy forms: a whole window after a settled lazy commit changed the state\n"); ok = false; }
+            epoch(whole);
+            whole_window();
+            ++cases;
+            if (host(z.g.state, bytes) != ref[2]) { std::printf("  lazy forms: a whole epoch after a lazy one differs from three commits\n"); ok = false; }
+        }
+    }
     // the stop word turned while a launch takes further items (another stream lowers it after a spin)
     {
         set_commit(z.commit, 4, 100);
@@ -924,8 +1019,9 @@ bool lazy_tests(cudaStream_t s) {
         CK(cudaMemcpy(ids, hid.data(), 80 * 4, cudaMemcpyHostToDevice));
         cudaStream_t o;
         CK(cudaStreamCreateWithFlags(&o, cudaStreamNonBlocking));
-        for (int form = 0; form < 4; ++form) {   // 0: waiting for the pool, then turned; 1: never waiting; 2: every entry
-                                                 // on CUDA0; 3: waiting for the peers' rows, then turned
+        for (int form = 0; form < 5; ++form) {   // 0: waiting for the pool, then turned; 1: never waiting; 2: every entry
+                                                 // on CUDA0; 3: waiting for the peers' rows, then turned; 4: the combine
+                                                 // not started (the previous ring), never turned
             std::vector<unsigned long long> hp(512, form == 2 ? 1ull : 0ull);
             CK(cudaMemcpy(ptab, hp.data(), 512 * 8, cudaMemcpyHostToDevice));
             GdnLazyPf pf;
@@ -933,11 +1029,25 @@ bool lazy_tests(cudaStream_t s) {
             pf.ids = ids; pf.n_ids = 80; pf.n_expert = 512; pf.ptab = ptab;
             const uint32_t ring = 5;
             reset();
-            const uint32_t w0 = form == 1 ? ring : form == 3 ? (ring | 0x40000000u) : (ring | 0x80000000u);
+            const uint32_t w0 = form == 1 ? ring : form == 3 ? (ring | 0x40000000u) : form == 4 ? ring - 1 : (ring | 0x80000000u);
             CK(cudaMemcpy(z.stop, &w0, 4, cudaMemcpyHostToDevice));
             lazy_begin(z, s);
             for (int i = 0; i < NL; ++i) gdn_commit_lazy(lazy_args(z), z.ctl, i + 1, z.stop, ring, s, 170, &pf);
-            std::this_thread::sleep_for(std::chrono::microseconds(200));
+            if (form == 4) {   // the launches end on their own: the wait for the combine to start is bounded
+                bool ended = false;
+                for (int t = 0; t < 2000 && !ended; ++t) {
+                    const cudaError_t q = cudaStreamQuery(s);
+                    if (q != cudaErrorNotReady) {
+                        CK(q);
+                        ended = true;
+                    } else {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                }
+                if (!ended) { std::printf("  lazy read-ahead: a launch waited for the combine to start without a bound\n"); ok = false; }
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
             CK(cudaMemcpyAsync(z.stop, &ring, 4, cudaMemcpyHostToDevice, o));
             CK(cudaDeviceSynchronize());
             ++cases;
@@ -946,7 +1056,7 @@ bool lazy_tests(cudaStream_t s) {
         CK(cudaStreamDestroy(o));
         CK(cudaFree(wbuf)); CK(cudaFree(ids)); CK(cudaFree(ptab));
     }
-    std::printf("dec_commit lazy (n_keep 1..8, %d cases, launch forms, stop words, epochs, read-ahead): %s; GPU vs CPU max rel diff %.2e\n",
+    std::printf("dec_commit lazy (n_keep 1..8, %d cases, launch forms, stop words, epochs, form changes, read-ahead): %s; GPU vs CPU max rel diff %.2e\n",
                 cases, ok ? "BITWISE" : "FAILED", worst);
     if (worst > 1e-4) { std::printf("  lazy: the commit is off the CPU reference\n"); ok = false; }
     return ok;

@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <stdexcept>
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -15,54 +17,89 @@
 
 namespace basalt::vision {
 
-bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err, int64_t max_pixels) {
+bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err, int64_t max_pixels, std::vector<uint8_t>* alpha) {
     if (data == nullptr || len == 0) { err = "empty image"; return false; }
     const int n = (int) std::min<size_t>(len, 0x7fffffff);
     int w = 0, h = 0, c = 0;
     // The header first: a file that claims more pixels than the guard allows is refused before the decode allocates
     // anything.  stb's own size checks still apply afterwards.
-    if (!stbi_info_from_memory(data, n, &w, &h, &c)) {
+    if (!stbi_info_from_memory(data, n, &w, &h, &c) || w <= 0 || h <= 0) {
         err = stbi_failure_reason() ? stbi_failure_reason() : "unreadable image";
         return false;
     }
-    if ((int64_t) w * (int64_t) h > max_pixels) {
+    if (max_pixels <= 0 || (int64_t) w * (int64_t) h > max_pixels) {
         const std::string limit = max_pixels >= (1 << 20) ? std::to_string(max_pixels >> 20) + " megapixels"
                                                           : std::to_string(max_pixels) + " pixels";
         err = "the image is " + std::to_string(w) + "x" + std::to_string(h) + " pixels; the limit is " + limit;
         return false;
     }
-    uint8_t* px = stbi_load_from_memory(data, n, &w, &h, &c, 3);
+    if (alpha) alpha->clear();
+    const bool keep = alpha && (c == 2 || c == 4);   // grey or colour with an alpha channel (or a transparent colour)
+    uint8_t* px = stbi_load_from_memory(data, n, &w, &h, &c, keep ? 4 : 3);
     if (!px) {
         err = stbi_failure_reason() ? stbi_failure_reason() : "unreadable image";
         return false;
     }
     out.w = w;
     out.h = h;
-    out.rgb.assign(px, px + (size_t) w * h * 3);
+    if (keep) {
+        const size_t np = (size_t) w * h;
+        out.rgb.resize(np * 3);
+        alpha->resize(np);
+        for (size_t i = 0; i < np; ++i) {
+            out.rgb[i * 3] = px[i * 4];
+            out.rgb[i * 3 + 1] = px[i * 4 + 1];
+            out.rgb[i * 3 + 2] = px[i * 4 + 2];
+            (*alpha)[i] = px[i * 4 + 3];
+        }
+    } else {
+        out.rgb.assign(px, px + (size_t) w * h * 3);
+    }
     stbi_image_free(px);
     return true;
 }
 
 Size fit_size(int w, int h, const Geometry& g) {
-    if (w <= 0 || h <= 0) return {0, 0};
-    const int f = g.patch * g.merge;
-    const int64_t min_px = (int64_t) g.min_tokens * f * f, max_px = (int64_t) g.max_tokens * f * f;
+    if (w <= 0 || h <= 0 || g.patch <= 0 || g.merge <= 0 || g.max_tokens <= 0) return {0, 0};
+    const int64_t f = (int64_t) g.patch * g.merge;
+    const int64_t min_px = (int64_t) std::max(0, g.min_tokens) * f * f, max_px = (int64_t) g.max_tokens * f * f;
     // the reference smart_resize's arithmetic: doubles, and Python round() (nearbyint rounds half to even in the
     // default rounding mode)
-    auto round_f = [f](double x) { return (int) std::nearbyint(x / (double) f) * f; };
-    auto ceil_f = [f](double x) { return (int) std::ceil(x / (double) f) * f; };
-    auto floor_f = [f](double x) { return (int) std::floor(x / (double) f) * f; };
-    int wb = round_f((double) w), hb = round_f((double) h);
-    if ((int64_t) hb * wb > max_px) {
+    auto round_f = [f](double x) { return (int64_t) std::nearbyint(x / (double) f) * f; };
+    auto ceil_f = [f](double x) { return (int64_t) std::ceil(x / (double) f) * f; };
+    auto floor_f = [f](double x) { return (int64_t) std::floor(x / (double) f) * f; };
+    int64_t wb = round_f((double) w), hb = round_f((double) h);
+    if (hb * wb > max_px) {
         const double beta = std::sqrt((double) h * (double) w / (double) max_px);
         hb = std::max(f, floor_f((double) h / beta));
         wb = std::max(f, floor_f((double) w / beta));
-    } else if ((int64_t) hb * wb < min_px) {
+    } else if (hb * wb < min_px) {
         const double beta = std::sqrt((double) min_px / ((double) h * (double) w));
         hb = ceil_f((double) h * beta);
         wb = ceil_f((double) w * beta);
     }
-    return {wb, hb};
+    hb = std::max(f, hb);
+    wb = std::max(f, wb);
+    // Clamping one axis up to `f` (or extreme aspect ratios) can push the product past max_tokens; shrink until it fits.
+    while ((hb / f) * (wb / f) > g.max_tokens) {
+        if (hb == f && wb == f) break;
+        if (hb == f) {
+            wb = std::max(f, (int64_t) g.max_tokens * f);
+        } else if (wb == f) {
+            hb = std::max(f, (int64_t) g.max_tokens * f);
+        } else {
+            const double beta = std::sqrt((double) hb * (double) wb / (double) max_px);
+            const int64_t h2 = std::max(f, floor_f((double) hb / beta));
+            const int64_t w2 = std::max(f, floor_f((double) wb / beta));
+            if (h2 == hb && w2 == wb) {
+                if (hb > wb) hb -= f; else wb -= f;
+            } else {
+                hb = h2;
+                wb = w2;
+            }
+        }
+    }
+    return {(int) wb, (int) hb};
 }
 
 namespace {
@@ -164,6 +201,8 @@ Image resize_bicubic(const Image& s, int ow, int oh) {
     d.h = oh;
     const bool hx = ow != s.w, hy = oh != s.h;
     if (hx && hy) {
+        // horizontal pass first, as torchvision's resize (the processors' own) and Pillow up to 12.3 do; Pillow 13 runs
+        // the vertical pass first when the height shrinks by more than twice what the width does
         const auto mid = resample_x(s.rgb.data(), s.w, s.h, ow, make_taps(s.w, ow));
         d.rgb = resample_y(mid.data(), ow, oh, make_taps(s.h, oh));
     } else if (hx) {
@@ -188,7 +227,7 @@ void normalize_planar(const Image& c, std::vector<float>& out) {
     const size_t n = (size_t) c.w * c.h;
     out.resize(n * 3);
     for (size_t i = 0; i < n; ++i)
-        for (int ch = 0; ch < 3; ++ch) out[ch * n + i] = ((float) c.rgb[i * 3 + ch] / 255.0f - 0.5f) / 0.5f;
+        for (int ch = 0; ch < 3; ++ch) out[ch * n + i] = ((float) c.rgb[i * 3 + ch] - 127.5f) / 127.5f;
 }
 
 void patchify(const std::vector<float>& planar, Size canvas, const Geometry& g, std::vector<float>& out) {
@@ -205,6 +244,43 @@ void patchify(const std::vector<float>& planar, Size canvas, const Geometry& g, 
                         for (int ky = 0; ky < P; ++ky)
                             std::copy_n(&planar[c * plane + (size_t) ((yb + dy) * P + ky) * canvas.w + (xb + dx) * P], P,
                                         d + ((size_t) c * P + ky) * P);
+                }
+}
+
+Size padded_canvas(int w, int h, const Geometry& g) {
+    const int f = g.patch * g.merge;
+    return {(w + f - 1) / f * f, (h + f - 1) / f * f};
+}
+
+void patchify_padded(const Image& img, const Geometry& g, const float mean[3], const float std[3], std::vector<float>& out) {
+    const Size canvas = padded_canvas(img.w, img.h, g);
+    const int P = g.patch, gx = canvas.w / P, gy = canvas.h / P, m = g.merge;
+    const size_t row = (size_t) 3 * P * P;
+    // round to nearest even bf16, as the device's __float2bfloat16_rn (no NaN reaches here)
+    const auto bf16 = [](float f) {
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        u = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+    float cm[3], cs[3];
+    for (int c = 0; c < 3; ++c) { cm[c] = bf16(kClipMean[c]); cs[c] = bf16(kClipStd[c]); }
+    out.resize((size_t) gx * gy * row);
+    size_t n = 0;
+    for (int yb = 0; yb < gy; yb += m)
+        for (int xb = 0; xb < gx; xb += m)
+            for (int dy = 0; dy < m; ++dy)
+                for (int dx = 0; dx < m; ++dx, ++n) {
+                    float* d = &out[n * row];
+                    for (int c = 0; c < 3; ++c)
+                        for (int ky = 0; ky < P; ++ky)
+                            for (int kx = 0; kx < P; ++kx) {
+                                const int X = (xb + dx) * P + kx, Y = (yb + dy) * P + ky;
+                                const float v = X < img.w && Y < img.h ? (float) img.rgb[((size_t) Y * img.w + X) * 3 + c] : -1.0f;
+                                const float x = bf16((v / 255.0f - kClipMean[c]) / kClipStd[c]);
+                                d[((size_t) c * P + ky) * P + kx] = bf16((x * cs[c] + cm[c] - mean[c]) / std[c]);
+                            }
                 }
 }
 

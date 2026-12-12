@@ -30,9 +30,8 @@ int resident_load(Context& context) {
     auto& peer_only = *context.peer_only;
     auto& peer_only_bytes = *context.peer_only_bytes;
 
-    // ---- the resident RAM mode (--resident-experts / --resident-cpu-experts): the experts the GPU cache does not
-    // hold are copied from the experts section into RAM once, so no decode or prompt step reads the file (the plain mmap
-    // mode reads them through the OS file cache, which a small-RAM PC keeps giving back to the SSD).  Built here,
+    // ---- the resident RAM mode (--resident-experts / --resident-cpu-experts): copy as many experts outside the GPU
+    // cache into RAM as fit.  Decode, prompts and adaptive swaps can read the rest from the file.  Built here,
     // after the prompt path's lend plan is known: the slots it may lend (the cache's last ones) have their experts
     // streamed during a prompt and copied back after it, so those are kept in RAM too as far as RAM allows.  The
     // bytes are the file's bytes and the placement is the same, so the answers are the plain mmap mode's; the
@@ -68,42 +67,47 @@ int resident_load(Context& context) {
             const uint64_t gpu_held = std::min(expert_total_bytes, cache_fill_bytes + peer_only_bytes);
             const uint64_t complement = expert_total_bytes - gpu_held;
             basalt::platform::HostMemory hm;
-            const uint64_t avail = basalt::platform::host_available_memory(hm) ? hm.available : 0;
-            const uint64_t cache_keep =
+            const bool have_hm = basalt::platform::host_available_memory(hm);
+            const uint64_t avail = have_hm ? (o.resident_pin ? hm.pinnable : hm.available) : 0;
+            const uint64_t total = basalt::platform::total_physical_memory();
+            const uint64_t cgroup = have_hm ? hm.cgroup_limit : ~0ull;
+            const uint64_t physical = std::min(total > 0 ? total : avail, cgroup);
+            uint64_t cache_keep =
                 basalt::core::file_cache_keep(avail, resident_headroom, o.resident_pin, complement, *context.file_cache);
+            if (o.resident_pin) cache_keep = basalt::core::pinned_cache_keep(cache_keep, hm.available - hm.pinnable);
             resident_headroom += cache_keep;
-            const uint64_t room = basalt::core::ram_tier_room(avail, resident_headroom, o.resident_pin);
-            const uint64_t copy =
-                std::min({o.resident_budget > 0 ? o.resident_budget : auto_resident_bytes, complement, room});
-            const uint64_t file_bytes = complement - copy;
-            if (avail > 0 && file_bytes > 0) {
+            const uint64_t room_avail = basalt::core::ram_tier_room(avail, resident_headroom, o.resident_pin);
+            const uint64_t room_total = basalt::core::ram_tier_room(physical, resident_headroom, o.resident_pin);
+            const uint64_t requested = o.resident_budget > 0 ? std::min(o.resident_budget, complement) : 0;
+            const uint64_t copy = o.resident_budget > 0 ? requested : std::min({auto_resident_bytes, complement, room_avail});
+            const uint64_t file_bytes = complement - std::min(copy, room_total);
+            if (o.resident_budget > 0 && requested > room_avail) {
                 constexpr double kGiB = 1073741824.0;
-                if (o.resident_budget > 0 && o.resident_budget > room) {
-                    return fatal_start_error(
-                        "--resident-budget-gib " + gib_text(o.resident_budget) + " too high: " + gib_text(avail) +
-                        " GiB free, " + gib_text(resident_headroom) + " GiB reserve, file cache and the driver's page "
-                        "tracking; max " +
-                        gib_text(room));
-                }
+                basalt::log::warn("basalt generate", "--resident-budget-gib %s exceeds available-room estimate %s (%.1f GiB "
+                                     "available, %.1f GiB reserve/cache/driver overhead); total-room cap %s",
+                             gib_text(o.resident_budget).c_str(), gib_text(room_avail).c_str(), (double) avail / kGiB,
+                             (double) (avail > room_avail ? avail - room_avail : 0) / kGiB,
+                             gib_text(room_total).c_str());
+            }
+            if (avail > 0) {
+                constexpr double kGiB = 1073741824.0;
                 basalt::log::info("basalt generate", "RAM floor %.1f GiB (%.1f file cache) of %.1f GiB free, %.1f GiB "
-                                     "experts on SSD, RAM copy <= %.1f GiB", (double) (avail - room) / kGiB,
-                                  (double) cache_keep / kGiB, (double) avail / kGiB, (double) file_bytes / kGiB,
-                                  (double) (o.resident_budget > 0 ? std::min(o.resident_budget, room) : room) / kGiB);
+                                     "experts on SSD, RAM copy target %.1f GiB",
+                                  (double) (avail - room_avail) / kGiB, (double) cache_keep / kGiB, (double) avail / kGiB,
+                                  (double) file_bytes / kGiB, (double) copy / kGiB);
             }
         }
         std::vector<std::pair<int32_t, int32_t>> gpu_only = peer_only;
         gpu_only.insert(gpu_only.end(), stage_held.begin(), stage_held.end());
         const auto& rank = stages.empty() ? profile : profile_all;
+        if (o.serve) basalt::platform::stop_memory_watchdog();
         bool resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, lend_from,
                                                      resident_headroom, o.resident_budget, &rank);
         std::string whole_err;
         if (!resident_ok && o.resident_soft) {
-            // the whole complement does not fit - keep what does, the hottest by the profile, through the budget
-            // path (sized by the RAM alone) instead of none: the misses outside it read the same file bytes the mmap
-            // fallback reads, so the answers are unchanged.  Nothing pinned: the fallback below.
             whole_err = err;
             resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, -1, resident_headroom,
-                                                    basalt::core::FileExpertSource::kResidentWhatFits, &rank);
+                                                    basalt::core::FileExpertSource::kResidentWhatFits, &rank, o.serve);
             if (resident_ok) {
                 basalt::log::warn("basalt generate", "the whole complement does not fit in RAM (%s); the hottest %.2f GiB "
                                      "are kept in RAM", whole_err.c_str(), (double) src.resident_bytes() / 1073741824.0);
@@ -111,6 +115,7 @@ int resident_load(Context& context) {
             else
                 err = whole_err + "; " + err;
         }
+        if (o.serve) basalt::platform::start_memory_watchdog(o.resident_budget > 0 ? 0 : (1ull << 30));
         if (resident_ok && o.prefill_auto_fit && lend_from >= 0) {
             // A lent slot whose expert the complement holds is refilled from RAM; the others are read from the file.
             // Allow the backed slots plus a fixed amount of file reading per prompt.  Those reads are evictable page
@@ -118,8 +123,12 @@ int resident_load(Context& context) {
             // (kMaxAutoChunk) bounds the chunk, so the ceiling stops there too.
             const int64_t allow = std::max<int64_t>(0, src.resident_lent_slots() - kv_tail_slots) +
                                   (int64_t) (2 * basalt::platform::kPromptFileReadBytes / std::max<uint64_t>(1, basalt::kernels::cpu::expert_layout().max_blob));
-            auto_ceiling = std::max<int64_t>(8192, engine_local::biggest_chunk(std::min<int64_t>(auto_ceiling, kMaxAutoChunk),
-                                                                 [&](int64_t t) { return serve_loans::lend_slots(xcache, g, ss, t) <= allow; }));
+            const auto funded = [&](int64_t t) { return serve_loans::lend_slots(xcache, g, ss, t) <= allow; };
+            const int64_t cap = std::min<int64_t>(auto_ceiling, kMaxAutoChunk);
+            int64_t chunk_cap = engine_local::biggest_chunk(cap, funded);
+            const int64_t up = (cap + 255) / 256 * 256;   // the grid step above the ceiling, when the slots fund it
+            if (up > cap && funded(up)) chunk_cap = up;
+            auto_ceiling = std::max<int64_t>(8192, chunk_cap);
         }
         if (resident_ok) {
             // the copy is registered with the driver once the pass has filled it, and what it pinned then sizes the loans
@@ -131,8 +140,7 @@ int resident_load(Context& context) {
                              (double) src.resident_bytes() / 1073741824.0,
                              src.complement_pinned() ? "page-locked" : src.locked_bytes() > 0 ? "locked" : "pageable",
                              (long long) xcache.resident(),
-                             o.adapt_every > 0 && o.adapt_swaps > 0 ? "exchange them with the GPU cache (no file reads)"
-                                                                    : "off");
+                             o.adapt_every > 0 && o.adapt_swaps > 0 ? "on" : "off");
                 measure_pinned_share();   // the loans sized from here on see the pinned complement
                 auto_lend_pct = lend_pct_for_share();
                 if (o.prefill_auto)

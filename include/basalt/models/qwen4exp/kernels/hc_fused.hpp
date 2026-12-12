@@ -26,10 +26,17 @@ namespace basalt::kernels {
 
 struct HcFusedArgs {
     int T = 0;                          ///< tokens, 1..8; token t's rows at the fixed strides below
+    int n_embd = 2560;                  ///< the width: Flash-Next's, or 2048 (hc_lr 256, no router)
     const float* R = nullptr;           ///< [T][hc * n_embd]
     float* R_out = nullptr;             ///< == R for the in-place update
     bool apply = false;                 ///< fold the previous half's write
     const float* bo_prev = nullptr;     ///< [T][n_embd]
+    /// Or (when c_parts): bo_prev formed here as the routed experts' combine, native_moe_combine_multi's arithmetic
+    /// and order: sum of c_w[t][j] * c_parts[t][j] over the c_k picks, plus c_shared[t] (null: none)
+    const float* c_parts = nullptr;     ///< [T][c_k][n_embd]
+    const float* c_w = nullptr;         ///< [T][c_k]
+    const float* c_shared = nullptr;    ///< [T][n_embd]
+    int c_k = 0;
     const float* inj_prev = nullptr;    ///< [T][hc]
     const float* w_norm = nullptr;      ///< [hc * n_embd] f32
     const uint16_t* w_down = nullptr;   ///< bf16 [hc_lr][hc * n_embd]
@@ -72,6 +79,13 @@ struct HcFusedArgs {
     const uint16_t* s_up = nullptr;     ///< f16 [hc * n_embd][16] (hc_lr / 32 used)
     const int8_t* q_inject = nullptr;
     const uint16_t* s_inject = nullptr; ///< f16 [hc][hc * n_embd / 32]
+    /// The int8-row copies of w_down and w_up (the pack's dense_i8: int8 codes, then one FP32 scale a row), or null.
+    /// Set (both), the down and up products take Q8_1 activations (x = R' * w_norm per half-stream, lo) in the int8-row
+    /// form's chain (native_mmvq.hpp's planes chain: each 32-value block's exact integer dot times s_row * d_x, four
+    /// chains over the blocks, (c0 + c1) + (c2 + c3)); a window of more than a tile's tokens then runs as int8 tensor-core
+    /// products over the whole window (xn its up logits), the same bits. Without a router.
+    const int8_t* i8_down = nullptr;    ///< [hc_lr][hc * n_embd], scales [hc_lr] right after
+    const int8_t* i8_up = nullptr;      ///< [hc * n_embd][hc_lr], scales [hc * n_embd] right after
 };
 
 /// The hyper-connection reads use 8-bit copies of their matrices (every token's outputs stay independent of T and

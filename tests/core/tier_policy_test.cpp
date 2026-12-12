@@ -51,21 +51,104 @@ int main() {
             CHECK(p + f - b >= f);   // the CPU always takes every file-backed miss
         }
 
-    // the second card's link: half the bus's misses, rounded down, when the bus has as many as the CPU
+    // the second card's link: half the bus's misses, rounded down, whenever the bus takes at least two misses
     CHECK(peer_bus_count(1, 0) == 0);
     CHECK(peer_bus_count(2, 0) == 0);
     CHECK(peer_bus_count(3, 0) == 0);
     CHECK(peer_bus_count(4, 0) == 1);
-    CHECK(peer_bus_count(5, 0) == 0);
+    CHECK(peer_bus_count(5, 0) == 1);
     CHECK(peer_bus_count(6, 0) == 1);
+    CHECK(peer_bus_count(7, 0) == 1);
     CHECK(peer_bus_count(8, 0) == 2);
+    CHECK(peer_bus_count(15, 0) == 3);
     CHECK(peer_bus_count(3, 1) == 1);   // the file-backed miss and a pinned one on the CPU, two pinned on the bus
     CHECK(peer_bus_count(1, 3) == 0);
+    for (int b = 0; b <= 24; ++b) {
+        const int n = adaptive_peer_bus_count(b);
+        CHECK(n >= 0 && n <= b - n);
+    }
+    // asymmetric PCIe links: fast main (8:1 link ratio) + slow peer keeps misses on main; 2:1 gives 1/3 to peer;
+    // faster peer (1:4) shifts proportionally more misses to the peer without starving main
+    CHECK(adaptive_peer_bus_count(4, 63.0, 7.8) == 0);
+    CHECK(adaptive_peer_bus_count(6, 31.5, 15.75) == 2);
+    CHECK(adaptive_peer_bus_count(5, 15.75, 63.0) == 4);
+    CHECK(adaptive_peer_bus_count(2, 15.75, 63.0) == 1);
     for (int p = 0; p <= 16; ++p)
         for (int f = 0; f <= 16 - p; ++f) {
             const int n = peer_bus_count(p, f);
             CHECK(n >= 0 && n <= bus_count(p, f) - n);   // the main card's link keeps at least as many
         }
+
+    // adaptive bus/CPU split: at the even share it is exactly bus_count, and the share only walks the split, never
+    // dropping a bus fetch as it grows, keeping every file-backed miss with the CPU and never fetching more than pinned
+    for (int p = 0; p <= 24; ++p)
+        for (int f = 0; f <= 12; ++f) {
+            CHECK(adaptive_bus_count(p, f, kBusShareInit) == bus_count(p, f));
+            CHECK(adaptive_bus_count(p, f, 0.0f) == adaptive_bus_count(p, f, kBusShareMin));   // shares below clamp to the floor
+            CHECK(adaptive_bus_count(p, f, 1.0f) == adaptive_bus_count(p, f, kBusShareMax));   // ... and above to the ceiling
+            int prev = -1;
+            for (int i = 0; i <= 100; ++i) {   // monotone and within bounds across every share
+                const int b = adaptive_bus_count(p, f, 0.01f * (float) i);
+                CHECK(b >= 0 && b <= p);
+                CHECK(p + f - b >= f);   // the CPU always takes every file-backed miss
+                CHECK(b >= prev);
+                prev = b;
+            }
+        }
+    CHECK(adaptive_bus_count(0, 5, kBusShareMax) == 0);   // no pinned miss: no bus fetch
+    CHECK(adaptive_bus_count(1, 0, kBusShareMin) == 0);   // single miss stays on the CPU (matches bus_count)
+    CHECK(adaptive_bus_count(6, 0, kBusShareMin) == 1);   // small-K T=1 window (e.g. deepseek41 K=6) still probes the bus at the floor
+    CHECK(adaptive_bus_count(2, 0, kBusShareMin) == 1);
+    CHECK(adaptive_bus_count(10, 0, kBusShareMin) >= 1);  // the floor share still keeps a pinned miss on the bus
+
+    // one fetch observation nudges one step toward the idle side and the share never leaves the band
+    CHECK(update_bus_share(kBusShareInit, true) == kBusShareInit - kBusShareStep);
+    CHECK(update_bus_share(kBusShareInit, false) == kBusShareInit + kBusShareStep);
+    CHECK(update_bus_share(kBusShareMin, true) == kBusShareMin);
+    CHECK(update_bus_share(kBusShareMax, false) == kBusShareMax);
+    {
+        float down = kBusShareInit;
+        for (int i = 0; i < 1000; ++i) down = update_bus_share(down, true);
+        CHECK(down == kBusShareMin);
+        float up = kBusShareInit;
+        for (int i = 0; i < 1000; ++i) up = update_bus_share(up, false);
+        CHECK(up == kBusShareMax);
+        for (int i = 1; i < 120; ++i) {   // every share with a whole step free on both sides moves exactly one, down when busy, up when idle
+            const float s = kBusShareMin + kBusShareStep * (float) i;
+            if (s - kBusShareStep < kBusShareMin || s + kBusShareStep > kBusShareMax) continue;
+            CHECK(update_bus_share(s, true) == s - kBusShareStep);
+            CHECK(update_bus_share(s, false) == s + kBusShareStep);
+        }
+    }
+
+    // the adaptive controller rounds to the nearest miss above the even split, ramps fast for its first observations,
+    // and keeps the floor at or below the even split
+    CHECK(adaptive_bus_count(1, 0, 0.50f) == 0);
+    CHECK(adaptive_bus_count(1, 0, 0.60f) == 1);   // a single pinned miss goes over the bus once PCIe proved faster
+    CHECK(adaptive_bus_count(6, 0, 0.95f) == 6);   // fast PCIe + slow CPU: every miss on the bus
+    CHECK(adaptive_bus_count(4, 0, 0.95f) == 4);
+    CHECK(adaptive_bus_count(6, 0, 0.60f) == 4);   // nearest, not floor (3.6 rounds to 4)
+    CHECK(adaptive_bus_count(6, 0, 0.55f) == 3);   // at the even split the floor stays
+    CHECK(adaptive_bus_count(1, 3, 0.95f) == 1);   // the bus never takes more than pinned
+    CHECK(update_bus_share(kBusShareInit, false, 0) == kBusShareInit + kBusShareFastStep);
+    CHECK(update_bus_share(kBusShareInit, true, kBusShareFastObs - 1) == kBusShareInit - kBusShareFastStep);
+    CHECK(update_bus_share(kBusShareInit, false, kBusShareFastObs) == kBusShareInit + kBusShareStep);
+    CHECK(update_bus_share(kBusShareMin, true, 0) == kBusShareMin);
+    CHECK(update_bus_share(kBusShareMax, false, 0) == kBusShareMax);
+    {
+        float up = kBusShareInit;
+        for (uint32_t i = 0; i < kBusShareFastObs; ++i) up = update_bus_share(up, false, i);
+        CHECK(up == kBusShareMax);   // the fast ramp reaches the ceiling in kBusShareFastObs observations
+        float down = kBusShareInit;
+        for (uint32_t i = 0; i < kBusShareFastObs; ++i) down = update_bus_share(down, true, i);
+        CHECK(down == kBusShareMin);
+    }
+
+    // the decode-window regimes: the small windows of at most kBusSmallMaxTokens, and the longer ones
+    CHECK(bus_regime(1) == 0);
+    CHECK(bus_regime(kBusSmallMaxTokens) == 0);
+    CHECK(bus_regime(kBusSmallMaxTokens + 1) == 1);
+    CHECK(bus_regime(8) == 1);
 
     // slots by layer weight: the uniform total, within the bounds, deterministic; no weights or equal ones: uniform
     {
@@ -250,6 +333,56 @@ int main() {
         CHECK(halvings == 10);
         CHECK(!use_half_life(0, kUseHalfLife - 1));
         CHECK(use_half_life(kUseHalfLife - 1, 1));
+    }
+
+    // victims by use: the counts saturate and halve once per period however the tokens come in windows; fewer lookups give
+    // way first, the one used longest ago among equals
+    {
+        uint16_t looks = 0;
+        for (int i = 0; i < 3 * kLookCap; ++i) count_look(looks);
+        CHECK(looks == kLookCap);
+        int halvings = 0;
+        for (uint64_t t = 0; t < 10 * 256; t += 3) halvings += crosses(t, 3, 256);
+        CHECK(halvings == 10);
+        CHECK(!crosses(5, 1000, 0));
+        CHECK(yields_before(1, 100, 2, 50));   // fewer lookups first, however recent
+        CHECK(yields_before(3, 40, 3, 50));    // the older among equals
+        CHECK(!yields_before(3, 50, 3, 50));
+        // 4 slots; expert 0 comes every 6th token and every other token brings a new expert: oldest-first always evicts expert 0
+        // before it returns, by use it keeps the slot its second visit takes
+        for (bool by_use : {false, true}) {
+            std::vector<int> slot(4, -1);
+            std::vector<uint64_t> stamp(400, 0);
+            std::vector<uint16_t> lk(400, 0);
+            int hits0 = 0, visits0 = 0, next = 1;
+            for (uint64_t t = 1; t <= 300; ++t) {
+                if (crosses(t - 1, 1, 64))
+                    for (uint16_t& x : lk) x >>= 1;
+                const int e = t % 6 == 0 ? 0 : next++;
+                visits0 += e == 0;
+                stamp[(size_t) e] = t;
+                count_look(lk[(size_t) e]);
+                if (std::find(slot.begin(), slot.end(), e) != slot.end()) {
+                    hits0 += e == 0;
+                    continue;
+                }
+                int v = -1;
+                for (int s = 0; s < 4 && (v < 0 || slot[(size_t) v] >= 0); ++s) {
+                    const int a = slot[(size_t) s];
+                    if (v < 0 || a < 0) {
+                        v = s;
+                        continue;
+                    }
+                    const int b = slot[(size_t) v];
+                    if (by_use ? yields_before(lk[(size_t) a], stamp[(size_t) a], lk[(size_t) b], stamp[(size_t) b])
+                               : stamp[(size_t) a] < stamp[(size_t) b])
+                        v = s;
+                }
+                slot[(size_t) v] = e;
+            }
+            CHECK(visits0 == 50);
+            CHECK(by_use ? hits0 == visits0 - 2 : hits0 == 0);
+        }
     }
 
     // several second cards: each owns a contiguous block of layers, larger blocks first
@@ -451,6 +584,184 @@ int main() {
         // admission at k = 2 on a miss stream: the second miss of an expert admits it
         uint16_t u = 0;
         CHECK(!count_use(u, 2) && count_use(u, 2));
+    }
+
+    // split_ram_share: a split card's tier owns only a slice of the model's layers and shares the machine's expert RAM
+    // room proportionally so ram_cap stays invariant with the whole-model tier instead of doubling on every card.
+    {
+        const uint64_t GiB = 1ull << 30;
+        const uint64_t whole = 206 * GiB;
+        // single-card / unset total_layers returns whole_room unchanged
+        CHECK(split_ram_share(whole, 40, 0) == whole);
+        CHECK(split_ram_share(whole, 40, 40) == whole);
+        CHECK(split_ram_share(whole, 40, 20) == whole);
+        CHECK(split_ram_share(whole, 0, 40) == whole);
+        // exact integer proportionality without overflow on large totals
+        CHECK(split_ram_share(whole, 20, 40) == whole / 2);
+        CHECK(split_ram_share(whole, 25, 40) + split_ram_share(whole, 15, 40) == whole);
+        CHECK(split_ram_share((1ull << 62) + 37, 1, 2) == (1ull << 61) + 18);
+
+        // invariance on uniform layers: 40-layer single-card, 20+20 split, and 25+15 split compute identical ram_cap
+        const uint64_t layer_blob = 12 * (1ull << 20);
+        auto cap_of = [&](int n_layers, int total_layers) {
+            const uint64_t one_each = (uint64_t) n_layers * layer_blob;
+            const uint64_t places = split_ram_share(whole, n_layers, total_layers) / one_each;
+            return (int) (places > 0 ? places - 1 : 0);
+        };
+        const int cap_single = cap_of(40, 0);
+        CHECK(cap_of(20, 40) == cap_single);
+        CHECK(cap_of(25, 40) == cap_single);
+        CHECK(cap_of(15, 40) == cap_single);
+
+        // 2x 96 GB + ~256 GB host RAM (whole_room ~206 GiB) on a 40-layer 384-expert UD-Q2_K_XL (81.8 + 96.2 GiB):
+        // each split card keeps its VRAM homes (377 / 324) and pins only the remainder (7 / 60) in RAM instead of
+        // falsely claiming the whole host RAM and pinning all 384/384 experts on both cards.
+        const uint64_t one_c0 = (81800ull << 20) / 384;
+        const uint64_t one_c1 = (96200ull << 20) / 384;
+        const int cap_c0 = (int) (split_ram_share(whole, 20, 40) / one_c0 - 1);
+        const int cap_c1 = (int) (split_ram_share(whole, 20, 40) / one_c1 - 1);
+        const Homes h0 = plan_homes(384, 377, 0, 384, cap_c0);
+        const Homes h1 = plan_homes(384, 324, 0, 384, cap_c1);
+        CHECK(h0.main == 377 && h0.ram == 7 && h0.file == 0);
+        CHECK(h1.main == 324 && h1.ram == 60 && h1.file == 0);
+
+        // 2x 16 GB + 192 GB host RAM (whole_room ~160 GiB) on a ~116 GiB model (36 main slots):
+        // RAM still leaves >= left + homed headroom per slice, so copies-only (and long-prompt lend_all) is preserved.
+        const uint64_t small_whole = 160 * GiB;
+        const uint64_t one_small = (58000ull << 20) / 384;
+        const int cap_small = (int) (split_ram_share(small_whole, 20, 40) / one_small - 1);
+        const Homes hs = plan_homes(384, 36, 0, 384, cap_small);
+        CHECK(hs.main == 0 && hs.ram == 384 && hs.file == 0);
+    }
+
+    // unified-memory GPU (e.g. GB10 / DGX Spark): GPU VRAM and host RAM share one physical pool, so the RAM tier sees
+    // only what remains after the main card's homes + prompt reserve, never duplicates into copies-only, and carves a
+    // small pinned RAM LRU cache when experts spill to the file so async reads and VRAM promotion stay active.
+    {
+        const uint64_t GiB = 1ull << 30;
+        const uint64_t MiB = 1ull << 20;
+        auto ram_room = [](uint64_t avail, uint64_t reserve) -> uint64_t {
+            const uint64_t above = avail > reserve ? avail - reserve : 0;
+            return above - (above + 36) / 37;
+        };
+
+        // (a) unified_ram_available never underflows and subtracts main_homes + gpu_reserve exactly
+        CHECK(unified_ram_available(110 * GiB, 292, 320 * MiB, 12 * GiB) == 110 * GiB - (292ull * 320 * MiB + 12 * GiB));
+        CHECK(unified_ram_available(100 * GiB, 292, 320 * MiB, 12 * GiB) == 0);
+        CHECK(unified_ram_available(100 * GiB, 0, 320 * MiB, 12 * GiB) == 88 * GiB);
+
+        // (b) full-fit model on 122 GiB unified memory (e.g. Hy4-flash 78 GiB or Gemma-4 20 GiB):
+        // with ram_cap = 0, every expert stays in GPU homes with zero RAM duplication and zero spill.
+        CHECK(unified_file_cache_slots(512, 512, 0, 8) == 0);
+        const Homes full_u = plan_homes(512, 512, 0, 0, 0);
+        CHECK(full_u.main == 512 && full_u.ram == 0 && full_u.file == 0);
+
+        // (c) DeepSeek-V4.1 UD-IQ1_M (384 experts, ~320.7 MiB/slot = 123 GiB) on 122 GiB GB10 (~103.5 GiB free after
+        // dense + drafter + ring, ~11.7 GiB prompt reserve, 2 GiB RAM reserve): main_homes = 280 -> spills to file ->
+        // carves enough homes for 12 pinned RAM LRU slots (2 * top_k = 12) so total GPU + RAM + reserves <= host_avail.
+        const uint64_t one_ds = 336277504ull;   // ~320.7 MiB
+        const uint64_t avail_ds = 103500ull * MiB;
+        const uint64_t gpu_res = 11700ull * MiB;
+        const uint64_t ram_res = 2048ull * MiB;
+        const int init_homes = (int) ((avail_ds - gpu_res - ram_res) / one_ds);
+        CHECK(init_homes > 270 && init_homes < 384);
+        const int want_ram = unified_file_cache_slots(384, init_homes, 0, 6);
+        CHECK(want_ram == 12);
+        const int carve = unified_carve_homes(avail_ds, init_homes, one_ds, one_ds, gpu_res, ram_res, want_ram, 6);
+        CHECK(carve > 0 && init_homes - carve >= 6);
+        const int final_homes = init_homes - carve;
+        const uint64_t rem_avail = unified_ram_available(avail_ds, final_homes, one_ds, gpu_res);
+        const uint64_t room = ram_room(rem_avail, ram_res);
+        const int ram_slots = (int) (room / one_ds - 1);
+        CHECK(ram_slots == want_ram);
+        const Homes h_ds = plan_homes(384, final_homes, 0, ram_slots, 0);
+        CHECK(h_ds.main == final_homes && h_ds.ram == want_ram && h_ds.file == 384 - final_homes - want_ram);
+        // Physical sum check: GPU homes + RAM tier (incl. spare) + GPU prompt reserve + RAM reserve fits inside avail_ds
+        const uint64_t phys_used = (uint64_t) h_ds.main * one_ds + (uint64_t) (h_ds.ram + 1) * one_ds + gpu_res + ram_res;
+        CHECK(phys_used <= avail_ds);
+
+        // (d) explicit --expert-cache cap (e.g. 100 homes on GB10) leaves ample unified memory for RAM without carving
+        CHECK(unified_carve_homes(avail_ds, 100, one_ds, one_ds, gpu_res, ram_res, 12, 6) == 0);
+        const uint64_t cap_avail = unified_ram_available(avail_ds, 100, one_ds, gpu_res);
+        CHECK(cap_avail > 50 * GiB);
+
+        // (e) tight memory never shrinks main_homes below min_main (top_k) and handles tiny/zero inputs safely
+        CHECK(unified_file_cache_slots(384, 6, 0, 6) == 0);
+        CHECK(unified_file_cache_slots(384, 20, 0, 6) == 5);   // capped at main_homes / 4
+        CHECK(unified_carve_homes(15 * GiB, 10, one_ds, one_ds, gpu_res, ram_res, 12, 6) == 4);
+        CHECK(unified_carve_homes(avail_ds, init_homes, one_ds, one_ds, gpu_res, ram_res, 0, 6) == 0);
+
+        // (f) exact ram_tier_room inverse across varied want_ram counts and aligned vs unaligned GPU/RAM blob sizes
+        const uint64_t one_gpu_pad = one_ds + 4096;
+        for (int w = 1; w <= 32; ++w) {
+            const int c = unified_carve_homes(avail_ds, init_homes, one_gpu_pad, one_ds, gpu_res, ram_res, w, 6);
+            const uint64_t rem = unified_ram_available(avail_ds, init_homes - c, one_gpu_pad, gpu_res);
+            CHECK(ram_room(rem, ram_res) >= (uint64_t) (w + 1) * one_ds);
+            if (c > 0) {
+                const uint64_t rem_less = unified_ram_available(avail_ds, init_homes - (c - 1), one_gpu_pad, gpu_res);
+                CHECK(ram_room(rem_less, ram_res) < (uint64_t) (w + 1) * one_ds);   // minimal carve, never off by one
+            }
+        }
+    }
+
+    // compact_peer_slots: exact 256B-aligned per-expert peer sizing across single/multi-peer topologies
+    {
+        const uint64_t MiB = 1ull << 20, GiB = 1ull << 30;
+        // Ground-truth hand-calculated case: 2 layers, 10 experts/layer, rank offset = 2.
+        // Experts r=2..9 have sizes: r=2..5 are 4 MiB, r=6..9 are 8 MiB (max_blob = 12 MiB for r=0..1).
+        // Per-step costs across 2 layers: steps 0..3 cost 8 MiB each (cum: 8, 16, 24, 32 MiB);
+        // steps 4..7 cost 16 MiB each (cum: 48, 64, 80, 96 MiB).
+        std::vector<std::vector<uint64_t>> rb(2, std::vector<uint64_t>(10, 4 * MiB));
+        for (int l = 0; l < 2; ++l) {
+            rb[l][0] = rb[l][1] = 12 * MiB;
+            for (int r = 6; r < 10; ++r) rb[l][r] = 8 * MiB;
+        }
+        const PeerBlocks b1 = split_layers(2, 1);
+        const std::vector<int> off2 = {2, 2};
+        const uint64_t res = 10 * MiB;
+        // Exact 48 MiB usable + 64B read_past -> 5 experts/layer (4*8 + 1*16 = 48 MiB); 1 byte less -> 4 experts/layer.
+        CHECK(compact_peer_slots(b1, rb, off2, {res + 48 * MiB + 64}, {res}, 10) == 5);
+        CHECK(compact_peer_slots(b1, rb, off2, {res + 48 * MiB + 63}, {res}, 10) == 4);
+        // Uniform max_blob (12 MiB * 2 = 24 MiB/slot) would only fit 48 / 24 = 2 slots/layer, vs. 5 compact.
+        CHECK(uniform_peer_slots({res + 48 * MiB + 64}, {24 * MiB}, res, 10) == 2);
+        // Huge card caps cleanly at n_expert - rank_offset = 10 - 2 = 8 (never exceeds available experts).
+        CHECK(compact_peer_slots(b1, rb, off2, {64 * GiB}, {res}, 10) == 8);
+        // Below reserve -> 0.
+        CHECK(compact_peer_slots(b1, rb, off2, {res}, {res}, 10) == 0);
+
+        // Multi-topology sweep (40 layers, 384 experts, mixed 10.7 MiB hot / 7.5 MiB mid / 6.0 MiB cold):
+        std::vector<std::vector<uint64_t>> ds_rb(40, std::vector<uint64_t>(384, 6 * MiB));
+        for (int l = 0; l < 40; ++l) {
+            for (int r = 0; r < 24; ++r) ds_rb[l][r] = 11000000ull;   // ~10.49 MiB (unaligned, tests 256B rounding)
+            for (int r = 24; r < 120; ++r) ds_rb[l][r] = 7500000ull;
+            for (int r = 120; r < 384; ++r) ds_rb[l][r] = 6000000ull;
+        }
+        const uint64_t max_b_aligned = (11000000ull + 255) / 256 * 256;
+        const std::vector<uint64_t> lb40(40, max_b_aligned);
+        const uint64_t peer_res = 600 * MiB + 448 * MiB;
+        const std::vector<int> ds_off(40, 20);
+        // Single peer across 8 / 12 / 16 / 24 / 32 / 48 / 96 GB cards: compact >= uniform, bounded by 384 - 20 = 364.
+        int prev_c = -1;
+        for (uint64_t gb : {8ull, 12ull, 16ull, 24ull, 32ull, 48ull, 96ull}) {
+            const uint64_t room = gb * GiB - 512 * MiB;
+            int uni_h = 0;
+            const PeerBlocks b = split_by_bytes(lb40, {room}, peer_res, 384, uni_h);
+            const int comp_h = compact_peer_slots(b, ds_rb, ds_off, {room}, {peer_res}, 384);
+            CHECK(comp_h >= uni_h);
+            CHECK(comp_h <= 384 - 20);
+            CHECK(comp_h >= prev_c);
+            if (gb >= 12 && gb <= 32) CHECK(comp_h > uni_h);
+            prev_c = comp_h;
+        }
+        // Asymmetric 3-GPU (1 main + 2 peers: 32 GB + 8 GB) via split_by_bytes: both peers fit compact >= uniform.
+        {
+            const std::vector<uint64_t> rooms = {31 * GiB, 7 * GiB};
+            int uni_h = 0;
+            const PeerBlocks ba = split_by_bytes(lb40, rooms, peer_res, 384, uni_h);
+            CHECK(ba.lo.size() == 2 && ba.hi[0] - ba.lo[0] > ba.hi[1] - ba.lo[1]);
+            const int comp_h = compact_peer_slots(ba, ds_rb, ds_off, rooms, {peer_res, peer_res}, 384);
+            CHECK(comp_h > uni_h && comp_h <= 364);
+        }
     }
 
     if (g_fail) return 1;

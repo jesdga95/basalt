@@ -1,11 +1,11 @@
 # Qwen3.8-27B precision
 
-What the dense stack computes in, where it rounds, and what that costs against the BF16 model. The method:
-[how quality is measured](quality.md).
+What the dense stack computes in, where it rounds, and what that costs against the BF16 model.
+Method: the [quality suite](quality-suite.md) (preferred). The KLD, PPL and top-1 figures on this page were measured with [wikitext KLD](quality.md#wikitext-kld).
 
 ## Weights
 
-The published pack, from QUASAR's quantization-aware checkpoint ([model file](../model-file.md#qwen38-27b-pack)):
+The published pack, from QUASAR's quantization-aware checkpoint ([model file](../model-file/qwen38-27b.md)):
 
 | Tensors | Stored as | From QUASAR's checkpoint |
 | --- | --- | --- |
@@ -31,7 +31,7 @@ as F8_E4M3 (E4M3 codes, FP32 per matrix), both bit for bit; the rest as above.
   chunks the activations are rounded to E4M3 once per row (scale amax / 448) and multiplied on FP8 tensor cores (W8A8, as
   NVIDIA's checkpoint specifies; its static input_scale is not used); in decode windows as the head, with the matrix's FP32
   scale at the end.
-- **Decode windows:** a row's products are summed in K slices fixed by the matrix's shape and added in order, and the
+- **Linear decode windows:** a row's products are summed in K slices fixed by the matrix's shape and added in order, and the
   attention splits a row's cells by position alone, so a token's arithmetic is the same in a drafted window and in plain
   decoding: greedy output with drafting is bitwise plain greedy, alone or beside other slots. Tokens read through the
   prompt path round differently from decoded ones, so this holds where every request reads the same prompt the same way. A
@@ -43,8 +43,12 @@ as F8_E4M3 (E4M3 codes, FP32 per matrix), both bit for bit; the rest as above.
   normed rows as two bf16 terms on tensor cores (about fp32's precision), the gates applied in the same kernel.
 - **Attention:** K and V stored fp16, or with `--kv int8` as int8 codes and an fp16 scale per 64 values (amax / 127, codes rounded
   to nearest against the stored scale); with `--kv-resident` the positions in RAM are read where they live, the same bytes in
-  the same order (bitwise the output with every position on the card). Decode reads them with fp32 dot products and softmax (int8: code x scale in fp32), in chunks of 64 cells folded in a fixed
-  order.
+  the same order (bitwise the output with every position on the card). With `--kv nvfp4` each 16 values take an E4M3 scale
+  (amax / 6) and E2M1 codes rounded to nearest against it; K, and every query read against it, is first turned by the
+  normalized 256-point Hadamard transform (orthonormal, so the dot products are unchanged before rounding), V is stored as it
+  is. Decode reads them with fp32 dot products and softmax (int8: code x scale in fp32; nvfp4: code x scale exact in fp32,
+  then fp16), in chunks of 64 cells folded in a fixed order. A prompt chunk on an nvfp4 cache first rounds the layer's
+  positions to int8 by the int8 cache's rule into one model-wide copy, and reads that as below.
   Prompt chunks, fp16 cache: QK^T with fp16 q and k on tensor cores, fp32 accumulation; P V with fp16 p and v, each tile of
   32 cells summed in fp16 and added to the fp32 output. int8 cache: q rounded to int8 per 64 values (amax / 127), each
   64-value group's integer sum times both scales in fp32; P V in 8 bits (Infernix's prompt-pv8): per 64-value V group
@@ -54,6 +58,11 @@ as F8_E4M3 (E4M3 codes, FP32 per matrix), both bit for bit; the rest as above.
   decode (the prompt path vs the same prompt one token at a time, int8 KV, natural text, NVIDIA's pack): KL 0.059 at 16,023 tokens and
   0.016 at 64,023, the same next token (one row each, BF16 activations in both paths). The gate's int8-KV rows below read
   this path.
+  With the experimental `--kv k8v5` both sides are turned by the normalized Hadamard transform and stored as Q8_0 K blocks
+  (fp16 scale per 32 values) and Q5_1 V blocks (fp16 scale and minimum per 32); every query is turned the same way and the
+  attention output is turned back once after the softmax, before the gate. Decode reads the blocks directly (fp32 dot
+  products and softmax), prompt chunks stage the decoded blocks as fp16 tiles for the tensor cores. Not with `--kv-resident`
+  and one card only.
 - **Residual and norms:** prompt chunks keep the residual stream in BF16 (each add in fp32, rounded once) and pass BF16
   activations between kernels (qkv, z, the conv output, q/k/v, the normed rows for GDN's a/b); norms and softmax in fp32.
   Decode windows keep the residual in BF16 by the same rule (every add in fp32, rounded once, in the window gemm's epilogue),
@@ -61,12 +70,14 @@ as F8_E4M3 (E4M3 codes, FP32 per matrix), both bit for bit; the rest as above.
 
 ## Quality against BF16
 
-Reference: [quality](quality.md#the-bf16-reference). 100 chunks, 25,500 rows, one RTX 5090 at 400 W, the current build.
+Reference: [quality](quality.md#the-bf16-reference). 100 chunks, 25,500 rows, one RTX 5090 at 400 W.
 
 | Pack | PPL | KLD mean | KLD median | KLD p99 | Top-1 |
 |---|---:|---:|---:|---:|---:|
 | QUASAR, every projection NVFP4, the head FP8 rows (the published pack), `--kv fp16` | 6.8388 | 0.0262 | 0.0119 | 0.252 | 92.82% |
 | The same, `--kv int8` | 6.8260 | 0.0259 | 0.0118 | 0.252 | 92.89% |
+| The same, `--kv nvfp4` | 6.8600 | 0.0283 | 0.0134 | 0.267 | 92.69% |
+| The same, `--kv k8v5` | 6.8333 | 0.0259 | 0.0120 | 0.252 | 92.90% |
 | QUASAR with the head rounded to NVFP4 (`--head nvfp4`), `--kv fp16` | 6.8622 | 0.0312 | 0.0168 | 0.265 | 91.83% |
 | The same, `--kv int8` | 6.8498 | 0.0308 | 0.0168 | 0.267 | 91.87% |
 | NVIDIA's checkpoint: NVFP4 MLP and head, F8_E4M3 GDN and attention, `--kv fp16` | 6.7843 | 0.0239 | 0.0128 | 0.209 | 92.52% |
@@ -81,6 +92,17 @@ QUASAR's weights take 2.4 GiB less on the card and decode faster ([guide](../mod
 The base scores 6.7411 on the same rows. Each chunk's first half is read as one 257-row prompt and the scored rows are then
 decoded against it, so every scored row sees a cache and recurrent state the prompt path wrote, W4A4 on the NVFP4 matrices at
 any chunk length (as the checkpoints and Infernix do). Decode never uses it.
+
+`--kv k8v5` is lossless against both the int8 and fp16 caches on these rows: paired over the 100 chunks, dKLD +0.00008
+[-0.00041, +0.00058] against int8 and -0.00041 [-0.00102, +0.00016] against fp16, top-1 +0.01 and +0.06 points (intervals
+contain 0). Its p99.9 is lower than both (0.67 against 0.69 and 0.74) and one row's maximum is higher (6.08 against 3.96
+and 6.67). Two runs of one format, and T 3 windows against T 1 (5,100 of 5,100 rows), are row-for-row identical. At 16,384 tokens prefill is 11,256 tok/s against int8's 14,126
+and fp16's 12,246; struct decode is 789 tok/s against 811 and 830.
+
+## Two cards
+
+`gpu-mode peer` and `gpu-mode split` give the tokens of one card, greedy, at 65,536 context on conversation, struct, prose and a
+16,672-token prompt (`tools/gpu_identity.py` against `--gpu 0`): the second card runs the main card's kernels on the same rows.
 
 ## Context past 262,144
 
@@ -111,10 +133,36 @@ distribution exactly. `sampler_drawn_parity` checks it on each sampler implement
 give a total-variation distance of 0.001 to 0.003 from p (the sampling noise) and keep the draft as often as the sum of
 min(p, q).
 
-Which tokens come out depends on the drafts, and so on the windows the draft policy picks from measured round times. A request
+Which tokens come out depends on the drafts, and so on the windows the draft policy picks from measured round times. With DFlash 2, a request
 with a `seed` keeps the plain rule instead (the drafter's best candidates, kept where the row's own draw is the draft), so its
 reply is the same at any window. Greedy requests, `top_k` 0 or above 64, lookup drafts and the MTP drafter also keep the
 plain rule, which is exact too.
+
+## UBTree verification
+
+UBTree uses the same target weights. Its branching verifier computes the recurrent state through ancestor contributions,
+which reorders floating-point operations relative to a linear window. Greedy output can consequently differ from plain
+decoding. A proposal with at least seven eighths of its nodes on one path keeps that path and uses ordinary causal
+verification. Sampled requests use causal chains, keeping random draws indexed by token position. Narrow lists without a
+seed use the rejection sampler described above, with 64 selector candidates.
+
+On 100 fixed wikitext chunks (25,500 scored rows, int8 KV), T=3 teacher-forced windows routed through the ancestry kernels
+against the same rows with linear verification:
+
+| Verifier | Mean KLD | Top-1 | PPL / BF16 PPL |
+| --- | ---: | ---: | ---: |
+| Linear | 0.025851 | 92.890% | 1.012593 |
+| Ancestry | 0.025724 | 92.863% | 1.012512 |
+
+Paired differences, with 95% intervals from 10,000 whole-chunk bootstrap samples: KLD -0.000126
+[-0.000336, +0.000013], top-1 -0.027 percentage points [-0.102, +0.047], PPL ratio 0.999919
+[0.999686, 1.000151]. No significant quality change was detected on these rows. The reference is
+`qwen38-27b-bf16-base.kld`, SHA-256 `9ffb3bd9ca44bd10b7fbf1f52b6691aad929778704299f084e65fdd19e482f30`.
+The diagnostic run adds `--diag-tree-verify` to `basalt-bench --kld 100 --kld-t 3 --kld-base BASE -- --kv int8 --spec 5`.
+
+These teacher-forced windows are chains; branching recurrence is also checked against a double-precision CPU reference
+at 16 and 32 nodes, with maximum relative error 2.52e-6 at the 27B geometry. This is a wikitext check, not the full chat
+quality suite.
 
 ## Agreement with Hugging Face
 

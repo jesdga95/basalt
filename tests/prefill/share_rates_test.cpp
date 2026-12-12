@@ -1,0 +1,94 @@
+// tests/prefill/share_rates_test.cpp - the layer's share rates from two cards' rates and the geometry (host only).
+#include "basalt/prefill/peer_share.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <vector>
+
+using basalt::prefill::kMmqMacsPerSmCycle;
+using basalt::prefill::share_rates;
+using basalt::prefill::peer_plan;
+using basalt::prefill::peer_take;
+using basalt::prefill::SharePlan;
+using basalt::prefill::ShareRates;
+
+static int g_fail = 0;
+#define CHECK(c)                                                          \
+    do {                                                                  \
+        if (!(c)) {                                                       \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); \
+            ++g_fail;                                                    \
+        }                                                                 \
+    } while (0)
+
+int main() {
+    // links and the main card's clock pass through; rows come from the geometry and both cards' clocks
+    const ShareRates r = share_rates(30e9, 4.0e11, 15e9, 1.5e11, 4096, 1024);
+    CHECK(r.link0 == 30e9);
+    CHECK(r.link1 == 15e9);
+    CHECK(r.sm_hz0 == 4.0e11);
+    CHECK(r.rows0 == 4.0e11 * kMmqMacsPerSmCycle / (3.0 * 4096 * 1024));
+    CHECK(r.rows1 == 1.5e11 * kMmqMacsPerSmCycle / (3.0 * 4096 * 1024));
+    // hand-computed pin: 3 * 4096 * 1024 = 12582912 MACs, rows = clock * 128 / macs
+    CHECK(r.rows0 == 4069010.4166666665);
+    CHECK(r.rows1 == 1525878.90625);
+    // a zero rate prices zero rows and keeps the zeros the current body leaves
+    const ShareRates zero = share_rates(0.0, 0.0, 0.0, 0.0, 4096, 1024);
+    CHECK(zero.link0 == 0.0 && zero.link1 == 0.0 && zero.rows0 == 0.0 && zero.rows1 == 0.0 && zero.sm_hz0 == 0.0);
+    // a zero main clock keeps the links but prices no main-card rows
+    const ShareRates slow = share_rates(30e9, 0.0, 15e9, 1.5e11, 4096, 1024);
+    CHECK(slow.link0 == 30e9 && slow.link1 == 15e9 && slow.sm_hz0 == 0.0);
+    CHECK(slow.rows0 == 0.0);
+    CHECK(slow.rows1 == 1.5e11 * kMmqMacsPerSmCycle / (3.0 * 4096 * 1024));
+    // peer_plan reports the same winning k as peer_take, for every rate the file exercises
+    const std::vector<int64_t> ram_rows{10, 20, 30};
+    const int64_t main_rows = 5, peer_rows = 7;
+    const double main_bytes = 1e6, blob = 4e6, in_row = 1000, out_row = 2000;
+    const int64_t all = 60;
+    auto checks = [&](const ShareRates& rr) {
+        const SharePlan p = peer_plan(rr, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row);
+        CHECK(peer_take(rr, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row) == p.take);
+        if (p.take > 0) {
+            CHECK(p.take <= (int) ram_rows.size());
+            CHECK(p.best_seconds > 0);
+        }
+    };
+    checks(r);
+    checks(zero);
+    checks(slow);
+    // peer_blob defaults to blob: no peer_blob argument is identical to an explicit one
+    CHECK(peer_take(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row) ==
+          peer_take(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, 0, blob));
+    // a zero price for the second card's expert bytes cannot make it less useful
+    {
+        const ShareRates free_r{30e9, 30e9, 1e12, 1e12};
+        const std::vector<int64_t> free_rows{300, 4};
+        const int k_default = peer_take(free_r, free_rows, 0, 0, 0, blob, in_row, out_row);
+        const int k_free = peer_take(free_r, free_rows, 0, 0, 0, blob, in_row, out_row, 0, 0.0);
+        CHECK(k_free >= k_default);
+        const SharePlan p_default = peer_plan(free_r, free_rows, 0, 0, 0, blob, in_row, out_row);
+        const SharePlan p_free = peer_plan(free_r, free_rows, 0, 0, 0, blob, in_row, out_row, 0, 0.0);
+        CHECK(p_free.none_seconds < p_default.none_seconds);
+    }
+
+    // none_seconds is the k = N corner: t for taking every ram_row, computed by hand here
+    {
+        const double p_rows = peer_rows + all;
+        const double m_rows = main_rows;
+        const double m_bytes = main_bytes + p_rows * out_row;
+        const double p_bytes = ram_rows.size() * blob + p_rows * (in_row + out_row);
+        const double hand_none = std::max(std::max(m_bytes / r.link0, m_rows / r.rows0),
+                                           std::max(p_bytes / r.link1, p_rows / r.rows1));
+        const SharePlan p = peer_plan(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row);
+        CHECK(p.none_seconds == hand_none);
+
+        // the same corner with the peer paying nothing for its own experts
+        const double hand_free = std::max(std::max(m_bytes / r.link0, m_rows / r.rows0),
+                                          std::max(p_rows * (in_row + out_row) / r.link1, p_rows / r.rows1));
+        const SharePlan p_free = peer_plan(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, 0, 0.0);
+        CHECK(p_free.none_seconds == hand_free);
+    }
+
+    if (g_fail == 0) std::printf("share_rates_test: ok\n");
+    return g_fail ? 1 : 0;
+}

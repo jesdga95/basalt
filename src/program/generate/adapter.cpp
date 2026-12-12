@@ -5,13 +5,18 @@
 #include "../serve/session_engine.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/batch_check.hpp"
+#include "basalt/model/gpu_check.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/process.hpp"
 #include "basalt/program/options.hpp"
+#include "basalt/kernels/sampler.hpp"
 #include "basalt/protocol.hpp"
 #include <cuda_runtime.h>
 #include <chrono>
@@ -88,7 +93,9 @@ struct AdapterTimes {
 /// read, the reused positions counted as read and left out of the speed.
 bool adapter_prompt(basalt::model::ModelSession& sess, const std::vector<int32_t>& toks,
                     const std::vector<AdapterImage>& images, int32_t& next, int64_t& pos, AdapterTimes& tm,
-                    std::string& err, float* logits = nullptr, size_t reuse = 0, bool report = false) {
+                    std::string& err, float* logits = nullptr, size_t reuse = 0, bool report = false,
+                    const basalt::kernels::SamplerParams* sampling = nullptr) {
+    if (toks.empty()) { err = "empty prompt"; return false; }
     const auto t0 = Clock::now();
     pos = (int64_t) reuse;
     int64_t total = (int64_t) toks.size();
@@ -135,6 +142,7 @@ bool adapter_prompt(basalt::model::ModelSession& sess, const std::vector<int32_t
                         one.logits = row_logits.data();
                     }
                     r = sess.decode_window(one);
+                    if (!r.ok()) break;
                     if (g_diag_logits) std::fwrite(row_logits.data(), sizeof(float), row_logits.size(), g_diag_logits);
                     std::printf("R %lld %d\n", (long long) (pos + t), row_next);
                 }
@@ -168,6 +176,7 @@ bool adapter_prompt(basalt::model::ModelSession& sess, const std::vector<int32_t
         dr.n_tokens = 1;
         dr.pos = pos;
         dr.next_token = &next;
+        dr.sampling = sampling;   // the first token is draw 0
         std::vector<float> diag_row;
         if (g_diag_logits && logits == nullptr) {
             diag_row.resize((size_t) g_n_vocab);
@@ -175,7 +184,7 @@ bool adapter_prompt(basalt::model::ModelSession& sess, const std::vector<int32_t
         }
         dr.logits = logits;
         r = sess.decode_window(dr);
-        if (g_diag_logits) std::fwrite(logits, sizeof(float), (size_t) g_n_vocab, g_diag_logits);
+        if (r.ok() && g_diag_logits) std::fwrite(logits, sizeof(float), (size_t) g_n_vocab, g_diag_logits);
         ++pos;
     }
     tm.prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -187,11 +196,16 @@ bool adapter_prompt(basalt::model::ModelSession& sess, const std::vector<int32_t
 
 }  // namespace
 
-// The CLI path of a session model: greedy decode of a pre-tokenized prompt, one `T <id>` line per token.
+// The CLI path of a session model: decode (greedy unless `sampling` says otherwise) of a pre-tokenized prompt, one `T <id>` line per token.
 // Each --image's embedding block goes before the prompt token at its --image-at index.
 int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_t>& prompt, int64_t max_new,
                             const std::vector<int64_t>& stop_ids, const std::vector<std::string>& images,
-                            const std::vector<int64_t>& image_at, const std::vector<int64_t>& oracle, bool teacher) {
+                            const std::vector<int64_t>& image_at, const std::vector<int64_t>& oracle, bool teacher,
+                     const basalt::kernels::SamplerParams& sampling) {
+    if (prompt.empty()) {
+        basalt::log::error("basalt generate", "empty prompt: supply --tokens or --tokens-file");
+        return 2;
+    }
     if (images.size() != image_at.size()) {
         basalt::log::error("basalt generate", "every --image needs an --image-at");
         return 2;
@@ -205,10 +219,17 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
             return 2;
         }
         blocks[i].at = image_at[i];
-        std::ifstream f(images[i], std::ios::binary);
-        const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        std::vector<uint8_t> bytes;
+        if (std::FILE* fi = basalt::platform::open_file_utf8(images[i], "rb")) {
+            uint8_t buf[16384];
+            for (size_t got = 0; (got = std::fread(buf, 1, sizeof buf, fi)) > 0;)
+                bytes.insert(bytes.end(), buf, buf + got);
+            std::fclose(fi);
+        }
         const auto te = Clock::now();
-        const basalt::model::Result er = sess->encode_image(bytes.data(), bytes.size(), blocks[i].rows, blocks[i].n_rows, blocks[i].grid);
+        const basalt::model::Result er = bytes.empty()
+            ? basalt::model::Result{basalt::model::Status::Error, "cannot read the image"}
+            : sess->encode_image(bytes.data(), bytes.size(), blocks[i].rows, blocks[i].n_rows, blocks[i].grid);
         if (!er.ok()) {
             basalt::log::error("basalt generate", "%s: %s", images[i].c_str(), er.message.c_str());
             return 1;
@@ -222,16 +243,23 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
     AdapterTimes tm;
     std::string err;
     const auto t0 = Clock::now();
-    if (!adapter_prompt(*sess, toks, blocks, next, pos, tm, err)) {
+    if (!adapter_prompt(*sess, toks, blocks, next, pos, tm, err, nullptr, 0, false, &sampling)) {
         basalt::log::error("basalt generate", "%s", err.c_str());
         return 1;
     }
     const auto t1 = Clock::now();
     // A window holds the last pick and the drafts after it, from the drafter or from the expected continuation.
-    const int cap = sess->max_window();
+    const int max_rows = sess->max_window();
+    // --diag-logits: a file's row i is the distribution the pick at token i came from, and a session owes
+    // DecodeRequest::logits the logits of one row - the window's last - so a drafted window would leave the file's later
+    // slots unwritten and its earlier ones the wrong position. One row per window keeps every row of the dump real.
+    const bool logits_only = g_diag_logits && max_rows > 1;
+    if (logits_only) basalt::log::info("basalt generate", "--diag-logits: no drafting, one row per window");
+    const int cap = logits_only ? 1 : max_rows;
     std::vector<int32_t> window((size_t) cap), rows((size_t) cap), drafts((size_t) cap);
     std::vector<float> conf((size_t) cap);
     std::vector<float> diag_rows;
+    basalt::kernels::SamplerParams window_sp = sampling;
     int64_t made = 0, windows = 0, offered = 0, accepted = 0, differ = 0;
     std::vector<int64_t> offered_at((size_t) cap, 0), accepted_at((size_t) cap, 0);   // by draft position (1 = the first draft)
     double ms_draft = 0, ms_verify = 0;
@@ -241,9 +269,11 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
         ++made;
         for (int64_t s : stop_ids) stop = stop || s == tok;
     };
-    emit(next);
-    std::fflush(stdout);
-    if (teacher) next = (int32_t) oracle[0];
+    if (max_new > 0) {
+        emit(next);
+        std::fflush(stdout);
+    }
+    if (teacher && !oracle.empty()) next = (int32_t) oracle[0];
     while (!stop && made < max_new) {
         const auto w0 = Clock::now();
         int n_draft = 0;
@@ -254,9 +284,9 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
             }
         } else if (cap > 1) {
             basalt::model::Result dres = sess->draft_begin(next, pos, cap - 1);
-            if (dres.ok()) dres = sess->draft_end(drafts.data(), conf.data(), cap - 1, n_draft);
+            if (dres.ok()) dres = sess->draft_end(drafts.data(), conf.data(), cap - 1, n_draft, {});   // a fixed window verifies every draft
             if (dres.ok() && !basalt::core::diagnostics().draft_log.empty()) {   // --draft-log: the position, the anchor and the drafts of each window
-                if (std::FILE* f = std::fopen(basalt::core::diagnostics().draft_log.c_str(), "a")) {
+                if (std::FILE* f = basalt::platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a")) {
                     std::fprintf(f, "D %lld %d", (long long) pos, next);
                     for (int i = 0; i < n_draft; ++i) std::fprintf(f, " %d/%.3f", drafts[(size_t) i], (double) conf[(size_t) i]);
                     std::fputc('\n', f);
@@ -276,9 +306,13 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
         dr.tokens = window.data();
         dr.n_tokens = T;
         dr.pos = pos;
+        dr.sampling = &window_sp;
+        window_sp.counter = (uint64_t) made;   // row 0 draws token number `made`, so a seed gives one text at any window
         (T > 1 ? dr.row_tokens : dr.next_token) = rows.data();
-        if (g_diag_logits) {
-            diag_rows.resize((size_t) cap * (size_t) g_n_vocab);
+        int tree_acc = -1;
+        if (T > 1) dr.tree_accepted = &tree_acc;
+        if (g_diag_logits && T == 1) {
+            diag_rows.resize((size_t) g_n_vocab);
             dr.logits = diag_rows.data();
         }
         const basalt::model::Result r = sess->decode_window(dr);
@@ -290,7 +324,11 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
         ms_draft += std::chrono::duration<double, std::milli>(w1 - w0).count();
         ms_verify += std::chrono::duration<double, std::milli>(w2 - w1).count();
         int a = 0;
-        while (a < T - 1 && window[(size_t) a + 1] == rows[(size_t) a]) ++a;
+        if (tree_acc >= 0) {
+            a = tree_acc;
+        } else {
+            while (a < T - 1 && window[(size_t) a + 1] == rows[(size_t) a]) ++a;
+        }
         ++windows;
         offered += T - 1;
         accepted += a;
@@ -298,7 +336,20 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
             ++offered_at[(size_t) k];
             accepted_at[(size_t) k] += k < a;
         }
-        if (g_diag_logits) std::fwrite(diag_rows.data(), sizeof(float), (size_t) (teacher ? T : a + 1) * (size_t) g_n_vocab, g_diag_logits);
+        if (g_diag_logits) {
+            const int n_write = teacher ? T : a + 1;
+            if (T > 1) {
+                diag_rows.resize((size_t) n_write * (size_t) g_n_vocab);
+                for (int i = 0; i < n_write; ++i) {
+                    const basalt::model::Result cr = sess->copy_logits(i, diag_rows.data() + (size_t) i * (size_t) g_n_vocab);
+                    if (!cr.ok()) {
+                        basalt::log::error("basalt generate", "diag-logits: %s", cr.message.c_str());
+                        return 1;
+                    }
+                }
+            }
+            std::fwrite(diag_rows.data(), sizeof(float), (size_t) n_write * (size_t) g_n_vocab, g_diag_logits);
+        }
         if (teacher) {
             // the expected text goes on whatever the picks: every row runs, and each pick that differs is counted
             for (int i = 0; i < T && !stop && made < max_new; ++i) {
@@ -327,10 +378,15 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
             by += (k ? " " : "") + std::to_string(accepted_at[(size_t) k]) + "/" + std::to_string(offered_at[(size_t) k]);
         basalt::log::info("basalt generate", "drafts accepted by position: %s", by.c_str());
     }
-    if (cap > 1)
-        basalt::log::info("basalt generate", "windows %lld of %.2f tokens: %lld of %lld drafts accepted, %lld picks differ from the oracle; draft %.2f ms, verify %.2f ms per window",
+    if (cap > 1) {
+        // Only a teacher run (--diag-teacher over a --spec-oracle) compares picks with an expected text: without it the
+        // count would sit at 0 and read as a check that never ran.
+        const std::string oracle_clause =
+            !teacher ? std::string() : ", " + std::to_string(differ) + " picks differ from the oracle";
+        basalt::log::info("basalt generate", "windows %lld of %.2f tokens: %lld of %lld drafts accepted%s; draft %.2f ms, verify %.2f ms per window",
                           (long long) windows, windows ? (double) (accepted + windows) / (double) windows : 0.0, (long long) accepted,
-                          (long long) offered, (long long) differ, windows ? ms_draft / (double) windows : 0.0, windows ? ms_verify / (double) windows : 0.0);
+                          (long long) offered, oracle_clause.c_str(), windows ? ms_draft / (double) windows : 0.0, windows ? ms_verify / (double) windows : 0.0);
+    }
     return 0;
 }
 
@@ -344,7 +400,18 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
     }
     o.native_shards = {o.model};
     g_diag_serial_prompt = o.diag_serial_prompt;
-    if (!o.diag_logits.empty()) g_diag_logits = std::fopen(o.diag_logits.c_str(), "wb");
+    struct DiagLogitsGuard {
+        ~DiagLogitsGuard() {
+            if (g_diag_logits != nullptr) {
+                std::fclose(g_diag_logits);
+                g_diag_logits = nullptr;
+            }
+        }
+    } diag_logits_guard;
+    if (!o.diag_logits.empty()) {
+        g_diag_logits = basalt::platform::open_file_utf8(o.diag_logits, "wb");
+        if (g_diag_logits == nullptr) return fatal_start_error("cannot open --diag-logits " + o.diag_logits);
+    }
     try {
         const basalt::GgufFile model_gguf(o.native_shards.front());
         std::string err = adapter->validate(model_gguf);
@@ -352,12 +419,13 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         const basalt::model::ModelDesc desc = adapter->describe(model_gguf);
         g_n_vocab = desc.n_vocab;
         basalt::model::Started started;
+        const basalt::core::GpuLeftRunningExit left_running;
         basalt::model::LoadRequest lreq;
         lreq.paths = o.native_shards;
         lreq.diag_dump = o.diag_dump;
         lreq.diag_tier_ram = o.diag_tier_ram;
         lreq.diag_tier_vram = o.diag_tier_vram;
-        lreq.peer_devices = o.peer_devices;
+        lreq.gpus = o.gpus;
         lreq.max_context = o.max_context;
         lreq.sessions = std::max(o.batch, 1);
         lreq.vision = o.vision;
@@ -384,6 +452,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.peer_reserve_mib = o.peer_reserve_mib;
         lreq.prompt_skip = !o.no_prompt_skip;
         lreq.vram_reserve_mib = o.vram_reserve_given ? o.vram_reserve_mib : 0;
+        lreq.vram_reserve_given = o.vram_reserve_given;
         lreq.spec = o.spec;
         lreq.draft = o.spec >= 2 && o.spec_oracle.empty();
         lreq.drafter_device = o.drafter_device;
@@ -391,22 +460,81 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.draft_experts = o.draft_experts;
         lreq.diag_tier_frozen = o.diag_tier_frozen;
         lreq.kv = o.kv;
+        lreq.ple_io = o.ple_io;
         lreq.rope = o.rope;
+        lreq.route = o.route;
         lreq.kv_resident = o.kv_resident;
-        lreq.card_gbps.push_back(o.main_gbps);
-        lreq.card_gbps.insert(lreq.card_gbps.end(), o.peer_gbps.begin(), o.peer_gbps.end());
-        lreq.diag_split_at = o.diag_split_at;
+        lreq.kv_pool = o.kv_pool;
         lreq.diag_rows = o.diag_rows;
         const basalt::model::Result r = adapter->start(lreq, started);
         if (!r.ok() || started.sessions.empty()) return fatal_start_error(r.message);
+        if (o.gpus.cards.size() > 1) {   // the start line after the load: each card's part as the model reports it
+            std::vector<std::string> parts;
+            for (size_t c = 0; c < o.gpus.cards.size(); ++c) parts.push_back(started.model->gpu_report((int) c));
+            const std::string line = basalt::model::gpu_parts_line(o.gpus, parts);
+            if (!line.empty()) basalt::log::info("basalt", "%s", line.c_str());
+        }
         std::vector<int64_t> stop;
         if (o.stop_eos) stop = o.eos_ids;
         if (started.model->context() != 0) o.max_context = started.model->context();
+        if (o.batch > 0) o.batch = (int) started.sessions.size();   // a model may make fewer slots than asked (the memory left)
         if (o.serve) return basalt::program::serve::run_session(o, model_file, *adapter, started);
+        if (o.diag_batch_check) {   // every session's windows alone from a fresh start against the same windows in company, bitwise
+            if (o.tokens.empty()) return fatal_start_error("empty prompt: supply --tokens or --tokens-file");
+            std::vector<basalt::model::ModelSession*> ss;
+            for (auto& s : started.sessions) ss.push_back(s.get());
+            const std::vector<int32_t> prompt(o.tokens.begin(), o.tokens.end());
+            basalt::model::BatchCheck bc;
+            const basalt::model::Result r = basalt::model::check_batch(ss.data(), (int) ss.size(), prompt, (int) std::max<int64_t>(o.max_new, 4),
+                                                                       started.model->desc().n_vocab, bc);
+            std::printf("%s", bc.report.c_str());
+            if (!r.ok()) return fatal_start_error(r.message);
+            std::printf("%s", bc.summary().c_str());
+            if (bc.failed()) return 1;
+            // a prompt read beside decode windows: neither changes the other's bits (a model whose grid chunks read between the
+            // rounds, not beside them, has no such step)
+            if (ss.size() < 3 || ss[0]->prefill_window_rows() <= 0 || ss[0]->prefill_beside_rows() > ss[0]->prefill_window_rows()) return 0;
+            basalt::model::BatchCheck mc;
+            const basalt::model::Result mr = basalt::model::check_mixed(ss.data(), (int) ss.size(), prompt, started.model->desc().n_vocab, mc);
+            std::printf("%s", mc.report.c_str());
+            if (!mr.ok()) return fatal_start_error(mr.message);
+            std::printf("mixed-step check: %d windows compared, %d differ: %s\n", mc.compared, mc.differ, mc.differ ? "FAILED" : "PASSED");
+            return mc.differ ? 1 : 0;
+        }
+        if (o.diag_gpu_same) return fatal_start_error("--diag-gpu-same: this model does not run a layer split with both stages on one GPU");
+        if (o.diag_gpu_check) {   // the prompt and its greedy steps recorded, and compared with a reference run's trace
+            if (o.tokens.empty()) return fatal_start_error("empty prompt: supply --tokens or --tokens-file");
+            const std::vector<int32_t> prompt(o.tokens.begin(), o.tokens.end());
+            std::string err;
+            basalt::model::GpuTrace ref;   // a comparing run feeds the reference's picks, so each step sees the reference's context
+            if (!o.diag_gpu_ref.empty() && !basalt::model::read_gpu_trace(o.diag_gpu_ref, ref, err)) return fatal_start_error(err);
+            basalt::model::GpuTrace trace;
+            const basalt::model::Result r = basalt::model::record_gpu_trace(*started.sessions.front(), prompt, (int) std::max<int64_t>(o.max_new, 1),
+                                                                            started.model->desc().n_vocab, trace,
+                                                                            o.diag_gpu_ref.empty() ? nullptr : &ref.tokens);
+            if (!r.ok()) return fatal_start_error(r.message);
+            if (!o.diag_gpu_trace.empty() && !basalt::model::write_gpu_trace(o.diag_gpu_trace, trace, err)) return fatal_start_error(err);
+            if (o.diag_gpu_ref.empty()) {
+                std::printf("gpu check: %d steps recorded\n", trace.steps());
+                return 0;
+            }
+            const basalt::model::GpuCompare c = basalt::model::compare_gpu_traces(ref, trace);
+            std::printf("%s\n", basalt::model::gpu_compare_line(c).c_str());
+            return c.same() ? 0 : 1;
+        }
         std::vector<int64_t> oracle;
         if (const auto code = cli::load_spec_oracle(o.spec_oracle, oracle)) return *code;
         if (o.diag_teacher && oracle.empty()) return fatal_start_error("--diag-teacher needs --spec-oracle");
-        return adapter_generate(started.sessions.front().get(), o.tokens, o.max_new, stop, o.images, o.image_at, oracle, o.diag_teacher);
+        basalt::kernels::SamplerParams sampler;   // --seed S samples with Philox; no seed, or temperature 0, is greedy
+        sampler.greedy = o.greedy || o.temperature <= 0.0f;
+        sampler.seed = o.seed;
+        sampler.top_k = o.top_k;
+        sampler.top_p = o.top_p;
+        sampler.temperature = sampler.greedy ? 0.0f : o.temperature;
+        sampler.draw_drafts = false;   // the reply follows the seed at any window (sampler.hpp)
+        if (sampler.greedy) basalt::log::info("basalt generate", "sampling greedy");
+        else basalt::log::info("basalt generate", "sampling temperature=%g top_k=%d top_p=%g seed=%llu", (double) sampler.temperature, sampler.top_k, (double) sampler.top_p, (unsigned long long) sampler.seed);
+        return adapter_generate(started.sessions.front().get(), o.tokens, o.max_new, stop, o.images, o.image_at, oracle, o.diag_teacher, sampler);
     } catch (const std::exception& e) {
         return fatal_start_error(e.what());
     }

@@ -1,10 +1,13 @@
 // src/models/qwen4exp/decode/kv_arena.cpp - the elastic KV pools.  Read the header first.
+#include "basalt/core/device_copy.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/core/vmm.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <utility>
 
 namespace basalt::core {
@@ -18,11 +21,8 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
         err = "KvArena: empty layout";
         return false;
     }
-    if (!vmm::supported() || (gran_ = vmm::granularity()) == 0) {
-        err = "KvArena: the elastic KV needs the driver's virtual memory management, which this GPU or driver does "
-              "not offer";
-        return false;
-    }
+    flat_ = !vmm::supported() || (gran_ = vmm::granularity()) == 0;
+    if (flat_) gran_ = 2ull << 20;   // the same rounding as a typical VMM granularity
     pages_ = pages;
     page_cells_ = page_cells;
     for (size_t i = 0; i < page_bytes.size(); ++i) {
@@ -31,9 +31,17 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
         a.page_bytes = pb;
         a.tail_bytes = i < tail_bytes.size() ? tail_bytes[i] : 0;
         a.reserved = (pb * (uint64_t) pages + a.tail_bytes + gran_ - 1) / gran_ * gran_;
-        a.base = vmm::reserve(a.reserved);
+        if (flat_) {
+            void* p = nullptr;
+            a.base = cudaMalloc(&p, (size_t) a.reserved) == cudaSuccess ? (uint8_t*) p : nullptr;
+            if (a.base == nullptr) (void) cudaGetLastError();
+        } else {
+            a.base = vmm::reserve(a.reserved);
+        }
         if (a.base == nullptr) {
-            err = "KvArena: cannot reserve the address range of a KV pool";
+            err = flat_ ? std::string(kKvNoVram) + " (no virtual memory management: a KV pool is allocated whole, " +
+                              std::to_string(a.reserved >> 20) + " MiB)"
+                        : "KvArena: cannot reserve the address range of a KV pool";
             close();
             return false;
         }
@@ -49,6 +57,10 @@ void KvArena::set_contents(size_t i, std::vector<uint8_t> bytes) {
 void KvArena::close() {
     if (!arrays_.empty()) cudaDeviceSynchronize();
     for (Array& a : arrays_) {
+        if (flat_) {
+            cudaFree(a.base);
+            continue;
+        }
         for (const Extent& x : a.extents) vmm::unmap(a.base + x.off, x.bytes, x.handle);
         vmm::release_range(a.base, a.reserved);
     }
@@ -58,7 +70,8 @@ void KvArena::close() {
 }
 
 uint64_t KvArena::need(const Array& a, int64_t cells) const {
-    const int64_t pages = std::min<int64_t>(pages_, (std::max<int64_t>(cells, 0) + page_cells_ - 1) / page_cells_);
+    const int64_t want = cells > 0 ? cells + margin_ : 0;
+    const int64_t pages = std::min<int64_t>(pages_, (want + page_cells_ - 1) / page_cells_);
     if (pages == 0) return 0;
     return std::min(a.reserved, ((uint64_t) pages * a.page_bytes + a.tail_bytes + gran_ - 1) / gran_ * gran_);
 }
@@ -67,7 +80,7 @@ void KvArena::recount() {
     int64_t pages = pages_;
     for (const Array& a : arrays_)
         pages = std::min<int64_t>(pages, (int64_t) ((a.mapped() > a.tail_bytes ? a.mapped() - a.tail_bytes : 0) / a.page_bytes));
-    cells_ = pages * page_cells_;
+    cells_ = ring_ && pages >= pages_ ? INT64_MAX / 4 : std::max<int64_t>(pages * page_cells_ - margin_, 0);
 }
 
 uint64_t KvArena::mapped_bytes() const {
@@ -83,6 +96,7 @@ uint64_t KvArena::bytes_for(int64_t cells) const {
 }
 
 uint64_t KvArena::grow_bytes(int64_t cells) const {
+    if (flat_) return 0;   // already backed
     uint64_t b = 0;
     for (const Array& a : arrays_) b += std::max(need(a, cells), a.mapped()) - a.mapped();
     return b;
@@ -98,17 +112,20 @@ bool KvArena::map(int64_t cells, std::string& err) {
             const int64_t step = extent_cells_ > 0 ? std::max(extent_cells_, page_cells_) : 0;
             for (int64_t c = step; c > 0 && c < max_cells(); c += step)
                 if (need(a, c) > at) { end = std::min(end, need(a, c)); break; }
-            const unsigned long long h = vmm::map(a.base + at, end - at);
+            const unsigned long long h = flat_ ? 1ull : vmm::map(a.base + at, end - at);
             if (h == 0) {
                 (void) cudaGetLastError();
                 recount();
-                err = "the driver has no VRAM for the KV pools";
+                size_t fb = 0, tb = 0;
+                (void) basalt::core::gpu_mem_info(&fb, &tb);
+                err = std::string(kKvNoVram) + " (" + std::to_string(fb >> 20) + " MiB free, " +
+                      std::to_string((end - at) >> 20) + " MiB wanted)";
                 return false;
             }
             a.extents.push_back({at, end - at, h});
             const uint64_t have = at < a.contents.size() ? std::min<uint64_t>(end - at, a.contents.size() - at) : 0;
             if (cudaMemset(a.base + at, 0, (size_t) (end - at)) != cudaSuccess ||
-                (have > 0 && cudaMemcpy(a.base + at, a.contents.data() + at, (size_t) have, cudaMemcpyHostToDevice) != cudaSuccess)) {
+                (have > 0 && basalt::core::device_copy(a.base + at, a.contents.data() + at, (size_t) have, cudaMemcpyHostToDevice) != cudaSuccess)) {
                 recount();
                 err = std::string("zeroing new KV pages failed: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
@@ -139,7 +156,7 @@ bool KvArena::unmap(int64_t cells, std::string& err) {
                 synced = true;
             }
             const Extent x = a.extents.back();
-            if (!vmm::unmap(a.base + x.off, x.bytes, x.handle)) {
+            if (!flat_ && !vmm::unmap(a.base + x.off, x.bytes, x.handle)) {
                 recount();
                 err = "the driver refused to release a KV pool mapping";
                 return false;
@@ -149,6 +166,16 @@ bool KvArena::unmap(int64_t cells, std::string& err) {
     }
     recount();
     return true;
+}
+
+uint64_t KvArena::unmap_bytes(int64_t cells) const {
+    uint64_t b = 0;
+    for (const Array& a : arrays_) {
+        const uint64_t want = need(a, cells);
+        // the same walk as `unmap`: from the back, while a mapping starts at or above the cut
+        for (auto it = a.extents.rbegin(); it != a.extents.rend() && it->off >= want; ++it) b += it->bytes;
+    }
+    return b;
 }
 
 }  // namespace basalt::core

@@ -1,8 +1,12 @@
 #pragma once
 
 #include "basalt/core/loader.hpp"
+#include "basalt/model/stage_tuner.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "dense_i8.hpp"
 #include "helpers.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
+#include "basalt/models/qwen4exp/decode/dmtp.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -22,18 +26,15 @@ struct Context {
     basalt::core::ModelFile* model_file = nullptr;
     const basalt::core::PackFiles* pack_files = nullptr;
     const basalt::core::ExpertFiles* expert_files = nullptr;
-    const bool* peer_streamed_share = nullptr;
     bool* split_want = nullptr;
-    const int* split_cap = nullptr;
-    std::function<void ()> set_split_cap;
-    std::function<std::vector<basalt::program::TierRoom> ()> peer_tier_rooms;
-    std::function<void ()> set_stream_all_min;
     std::vector<int64_t>* split_at = nullptr;
     std::vector<int>* split_devs = nullptr;
-    bool* split_auto = nullptr;
     bool* split_same = nullptr;
+    const DenseI8* dense_i8 = nullptr;   ///< the int8 projections by layer (meta.dense_i8)
+    LayerSplit* split = nullptr;   ///< gpu-mode split: the stages' cut, behind the shared SplitHooks driver
     bool* multi_gpu = nullptr;
-    const bool* pipe_want = nullptr;
+    bool* pipe_batch_want = nullptr;
+    const int* kPairMib0 = nullptr;
     const int* kPairMibLater = nullptr;
     const bool* no_spec = nullptr;
     basalt::kernels::RopeScaling* rope_cfg = nullptr;
@@ -43,11 +44,9 @@ struct Context {
     int64_t* K = nullptr;
     std::set<std::string>* skip = nullptr;
     std::vector<std::pair<int32_t, int32_t>>* profile = nullptr;
-    bool* peer_hot_share = nullptr;
+    double* peer_hot_share = nullptr;
     std::vector<std::pair<int32_t, int32_t>>* profile_loaded = nullptr;
     const bool* pf_borrow = nullptr;
-    const int64_t* kWindowMib = nullptr;
-    std::function<int64_t(int, bool, int64_t)> stage_room;
     const std::set<std::string>* skip_base = nullptr;
     const bool* stage_trim = nullptr;
     std::function<void (int64_t, int64_t, std::set<std::string> &)> add_foreign;
@@ -56,6 +55,7 @@ struct Context {
     uint64_t* model_bytes = nullptr;
     uint64_t* expert_total_bytes = nullptr;
     uint64_t* cuda0_fixed_bytes = nullptr;
+    uint64_t cuda0_post_sessions_bytes = 0;   ///< CUDA0 fixed allocations after sessions() (drafter, head)
     void ** arena = nullptr;
     basalt::core::WeightTable* wt = nullptr;
     int32_t ** d_mrope = nullptr;
@@ -80,6 +80,12 @@ struct Context {
     bool* slot0_is_solo = nullptr;
     basalt::core::MtpDrafter* mtp = nullptr;
     const bool* mtp_on = nullptr;
+    basalt::core::Dflash2Drafter* dflash2 = nullptr;
+    const bool* df_on = nullptr;
+    uint64_t window_arena_planned = 0;   ///< the verify window's arena the auto cache was sized for (0: not sized)
+    uint64_t pin_map_bytes = 0;          ///< per-card device page tables for portable pinned host memory
+    basalt::core::DmtpDrafter* dmtp = nullptr;
+    const bool* dm_on = nullptr;
     const basalt::core::QsaState *const* mtp_kv = nullptr;
     const int64_t* n_vocab = nullptr;
     std::optional<basalt::program::grammar::PackVocab>* grammar_vocab = nullptr;
@@ -100,6 +106,7 @@ struct Context {
     std::function<uint64_t()> peer_expert_room;
     basalt::core::PeerExperts* peer = nullptr;
     std::vector<std::unique_ptr<basalt::core::PeerExperts>>* xpeers = nullptr;
+    TierPeers* peers = nullptr;   ///< gpu-mode peer: the tiers above, behind the shared PeerHooks driver
     Drive* drive = nullptr;
     std::FILE ** routing = nullptr;
     basalt::core::SessionGraphs* gr = nullptr;
@@ -131,7 +138,7 @@ struct Context {
     int64_t* auto_lend_pct = nullptr;
     const int64_t* kMaxAutoChunk = nullptr;
     int64_t* auto_ceiling = nullptr;
-    std::function<bool()> open_peer;
+    std::function<int()> open_peer;   ///< 0, or the start's exit code
     const bool* adapt_fast_on = nullptr;
     int64_t* lend_from = nullptr;
     std::vector<std::pair<int32_t, int32_t>>* stage_held = nullptr;
@@ -139,15 +146,15 @@ struct Context {
     std::vector<std::pair<int32_t, int32_t>>* peer_only = nullptr;
     uint64_t* peer_only_bytes = nullptr;
     std::vector<std::unique_ptr<PromptStage>>* pstages = nullptr;
-    double* split_host_gbps = nullptr;
     std::function<int64_t()> read_cap;
     const int64_t* kSplitRefCells = nullptr;
     int64_t* split_hand_rows = nullptr;
     int64_t* split_chunk_cap = nullptr;
     int64_t* split_peer_rows = nullptr;
-    std::function<engine_local::SplitPricing(int64_t, int64_t, int64_t, int)> split_price;
+    std::function<engine_local::SplitPart(int64_t, int64_t, int64_t)> split_part;
     std::function<std::string (int, const std::vector<int> &)> split_layers_text;
-    std::function<std::basic_string<char> (const basalt::program::PsPrice &)> split_stages_text;
+    const std::vector<int>* split_cuts = nullptr;
+    basalt::model::StageTuner* split_tuner = nullptr;
     int* split_stages = nullptr;
     int64_t* spec_pos = nullptr;
 };
@@ -160,6 +167,8 @@ int sessions(Context& context);
 int sources(Context& context);
 int cache_size(Context& context);
 int cache_fill(Context& context);
+int64_t elastic_kv_floor(Context& context);
+void chain_b_off(Context& context, int dev);
 int token_path(Context& context);
 int resident_plan(Context& context);
 int split_plan(Context& context);

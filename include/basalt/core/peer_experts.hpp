@@ -8,8 +8,9 @@
 // pool thread launches them on the peer right after publishing the primary's plan, the CPU computes the rest at
 // the same time, and the peer's rows are written into the same mapped rows before the pool returns.
 //
-// The peer computes with the SAME kernels as the primary's hit path (q8_1 activations + native_expert_grouped),
-// from the same activation values, so an expert gives bit-identical rows on either card.
+// The peer computes with the SAME kernels as the primary's hit path, from the same activation values, so an expert gives
+// bit-identical rows on either card: a layer of NVFP4 or MXFP8 experts at a width moe::tile_layout_ok names runs the
+// tensor-core tiles on 16-bit activations (moe_ffn.hpp), any other layer q8_1 activations + native_expert_grouped.
 //
 // The tier follows the conversation like the primary's: `adapt` swaps the most-routed experts that neither card
 // holds into the peer's least-used slots (per layer, so a slot keeps its layer's blob size).
@@ -57,7 +58,7 @@ public:
     bool verify_fill(std::string& err);
     /// A tier whose owner keeps the experts' places and fills the slots itself: no expert source, no adaptation.
     /// `rows`: the pinned, portable, mapped host rows a share lands in; a share's activations are pinned, portable
-    /// and mapped too.
+    /// and mapped too. A null `rows`: the card writes into the `out` of each launch, never into an armed share's rows.
     bool open_plain(int device, int64_t n_layers, int64_t n_expert, int64_t n_embd, int64_t n_ff, float* rows, std::string& err);
     /// The device bytes free for expert slots.
     uint64_t room() const;
@@ -92,10 +93,20 @@ public:
     bool open_scratch(int n, uint64_t bytes, std::string& err);
     /// Scratch slots still free for the armed share (all of them again once the next one is armed).
     int scratch_free() const { return (int) scratch_.size() - scratch_used_; }
+    /// Wait for the previous share before submitting peer copies.
+    bool prepare_for_copy_pump(std::string& err);
+    /// Whether a share is armed and not raised yet.
+    bool armed() const { return armed_; }
+    /// Whether the armed share holds `expert` in a scratch slot (fetch).
+    bool fetched(int64_t expert) const;
+    /// Non-blocking check whether the armed share's peer PCIe fetch copies are still in flight.
+    bool fetch_busy() const;
     /// Copies `bytes` at `src` (pinned host memory) into a free scratch slot for `expert`, over this card's own link on a
     /// stream of its own; the slot, or null when none is free.  The armed share's next `raise` plans the expert's entries
     /// where kind is 3, and `run_fetched` queues them behind the copies.
     const uint8_t* fetch(int64_t expert, const uint8_t* src, uint64_t bytes);
+    /// Whether `bytes` still fit flat-packed into the scratch buffer (256B-aligned) with a free metadata slot.
+    bool scratch_fits(uint64_t bytes) const;
     /// Queues the entries the last `raise` planned in scratch slots behind their copies and the share: the grouped kernels
     /// over the share's activations, the scatter into open_plain's rows.  `finish` waits for them too.
     bool run_fetched(std::string& err);
@@ -107,6 +118,9 @@ public:
     static uint64_t device_overhead_bytes(int64_t n_embd, int64_t n_ff);
     /// The least scratch a tier opens with, for a model whose experts need more than the native kernels (before any open).
     static void set_min_scratch(size_t bytes);
+    /// The most entries (rows x routed experts) a launch takes, for a model whose wide windows use the tier (before any open); never less than the default.
+    static void set_capacity(int64_t entries);
+    static int64_t capacity();
     bool valid() const { return device_ >= 0; }
     int device() const { return device_; }
 
@@ -142,11 +156,18 @@ public:
     bool wake_wait(std::string& err);
     bool asleep() const { return !asleep_.empty(); }
 
+    /// Sets per-expert STQ/EXL3 v8 types for `layer` (empty vectors for a uniform STQ/EXL3 layer) and grows
+    /// the peer scratch buffer for EXL3/STQ grouped dispatch if needed (before `room()` is queried).
+    bool set_stq_layer(int64_t layer, std::vector<int> gu_types, std::vector<int> d_types, std::string& err);
+
     /// Starts the peer's share of one layer: the entries i with kind[i] == 2 (x: n_tok rows of n_embd floats).
     /// multi-GPU: with `out` (pinned, portable host rows) the peer writes its rows straight into
     /// out[entry] with a scatter kernel (no D2H copy + host memcpy in finish).
     bool launch(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k, const int32_t* kind,
                 std::string& err, float* out = nullptr);
+    /// `launch` for a model that states its own layout: the entries i with kind[i] == 2 of `layer`, whose blobs the layout describes.
+    bool launch_layout(int64_t layer, const kernels::NativeExpertLayout& L, const float* x, const int32_t* ids, int64_t n_tok,
+                       int64_t k, const int32_t* kind, std::string& err, float* out);
     /// Waits for the launched share and writes its rows into `out` (row i = entry i, n_embd floats).
     bool finish(float* out, std::string& err);
 
@@ -188,6 +209,23 @@ public:
     int64_t entries() const { return entries_; }      ///< routed entries the peer computed
     int64_t experts() const { return experts_; }      ///< distinct (layer, expert) the peer computed
     int64_t swaps() const { return swaps_; }
+    struct RefillSkips {
+        uint64_t no_source_mapping = 0;
+        uint64_t source_in_flight = 0;
+        uint64_t destination_mapped = 0;
+        uint64_t missing_host_copy = 0;
+        uint64_t destination_in_flight = 0;
+    };
+    struct SlotStats {
+        size_t allocated = 0;
+        size_t mapped = 0;
+        size_t in_flight = 0;   ///< includes evictions whose source is still mapped
+        size_t loaned = 0;      ///< until the borrowed slots have been refilled and remapped
+        int64_t unaccounted = 0;
+        RefillSkips skipped_refills;
+    };
+    /// Read on the tier's owning thread, outside the decode loop.
+    SlotStats slot_stats() const;
     double ms_wait = 0;                               ///< host time spent in finish() waiting for the peer
 
 private:
@@ -196,6 +234,8 @@ private:
     ExpertCache cache_;
     ExpertSource* src_ = nullptr;
     std::vector<int32_t> res_;                        ///< [n_layers * n_expert] -> peer slot or -1
+    size_t loaned_ = 0;
+    RefillSkips refill_skips_;
     std::vector<std::pair<int32_t, int32_t>> pending_;   ///< (residency index, slot) once the copies land
     FileExpertSource* fsrc_ = nullptr;                ///< set with --peer-exclusive
     std::vector<std::pair<int32_t, int32_t>> asleep_; ///< (residency index, slot) that `sleep` took out
@@ -216,12 +256,14 @@ private:
     float* h_x_ = nullptr;   float* d_x_ = nullptr;   // n_tok x n_embd
     float* h_out_ = nullptr; float* d_out_ = nullptr; // compact rows
     void* h_meta_ = nullptr; void* d_meta_ = nullptr; // groups: ptr | start | dst | tok | count
-    uint8_t* d_q8_ = nullptr;
+    uint8_t* d_q8_ = nullptr;                         ///< activation rows: q8_1 blocks, or the tiles' f16 / bf16 rows
     void* d_scratch_ = nullptr;
+    size_t d_scratch_bytes_ = 0;
     std::vector<int32_t> row_of_;                     ///< compact row -> original entry
     int64_t launched_rows_ = 0;
     bool launched_direct_ = false;
     int64_t n_embd_ = 0;                              ///< activation width of the launched shares
+    int64_t n_ff_ = 0;                                ///< expert intermediate width of the launched shares
     float* rows_map_ = nullptr;                       ///< open_plain's rows as this card addresses them
     void* meta_map_ = nullptr;                        ///< open_plain: the plan staging as this card addresses it
     const float* x_host_ = nullptr;                   ///< open_plain: the last activations armed, and as this card
@@ -230,12 +272,30 @@ private:
     uint32_t* go_map_ = nullptr;                      ///< ... as this card addresses it
     uint32_t go_seq_ = 0;                             ///< the value the last share was armed with
     bool armed_ = false;                              ///< a share waits for its plan
+    bool armed_stq_ = false;                          ///< the armed share runs the STQ/EXL3 v8 float-activation path
+    int64_t armed_layer_ = 0;                         ///< the layer passed to the last raise (for run_fetched)
     bool queued_ = false;                             ///< a share was armed since the stream was last seen idle
     int64_t armed_tok_ = 0, armed_k_ = 0;
     kernels::NativeExpertLayout armed_L_{};           ///< the armed share's kernels, which its fetched entries run too
-    uint8_t* scratch_base_ = nullptr;                 ///< open_scratch: the scratch slots, `scratch_bytes_` apart
-    uint64_t scratch_bytes_ = 0;
+    std::vector<int32_t> plan_experts_;               ///< [group] expert id for h_meta_
+    std::vector<int32_t> fplan_experts_;              ///< [group] expert id for h_fplan_
+    std::vector<std::vector<int>> stq_gu_types_;      ///< [layer][expert] per-expert STQ gate/up type (empty = uniform)
+    std::vector<std::vector<int>> stq_d_types_;       ///< [layer][expert] per-expert STQ down type (empty = uniform)
+    std::vector<uint8_t> stq_layer_;                  ///< [layer] 1 if `layer` runs EXL3/STQ dispatch
+    bool has_stq_layers_ = false;
+    bool is_stq_layer(int64_t layer) const {
+        return layer >= 0 && (size_t) layer < stq_layer_.size() && stq_layer_[(size_t) layer] != 0;
+    }
+    bool ensure_stq_scratch(std::string& err);
+    bool launch_stq_v8(int64_t layer, void* h_meta, const void* meta_map, void* d_meta,
+                       const std::vector<int32_t>& experts, int groups, int rows, cudaStream_t s, std::string& err,
+                       float* out_override = nullptr);
+    uint8_t* scratch_base_ = nullptr;                 ///< open_scratch: the scratch buffer, flat-packed in 256B-aligned bytes
+    uint64_t scratch_bytes_ = 0;                      ///< the largest blob the buffer was opened for (the old stride)
+    uint64_t scratch_total_bytes_ = 0;                ///< the whole buffer's bytes (stride * n)
+    uint64_t scratch_off_ = 0;                        ///< the next free byte in scratch_base_
     std::vector<int64_t> scratch_;                    ///< [scratch slot] the expert fetched into it, or -1
+    std::vector<const uint8_t*> scratch_ptr_;         ///< [scratch slot] the flat-packed destination of its copy
     int scratch_used_ = 0;
     cudaStream_t fetch_ = nullptr;                    ///< the scratch slots' copies
     cudaEvent_t fetch_ev_ = nullptr;                  ///< behind the last of them
@@ -252,8 +312,6 @@ private:
     /// The plan of a share in h_meta_ (and row_of_): its groups and entries, or false when an entry is not resident.
     bool plan(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t k, const int32_t* kind, int& groups, int& rows,
               std::string& err);
-    bool launch_layout(int64_t layer, const kernels::NativeExpertLayout& L, const float* x, const int32_t* ids, int64_t n_tok,
-                       int64_t k, const int32_t* kind, std::string& err, float* out);
 };
 
 }  // namespace basalt::core

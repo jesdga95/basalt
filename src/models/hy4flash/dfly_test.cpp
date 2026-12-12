@@ -2,6 +2,7 @@
 // (the real checkpoint's shapes), the source row, the draft loop, the flags, and the exactness of verification: whatever
 // drafts a window holds, the stream equals plain decoding's, greedy or drawn, against a fake target.
 #include "models/hy4flash/dfly.hpp"
+#include "models/hy4flash/engram.hpp"
 
 #include "basalt/model/flags.hpp"
 #include "basalt/program/options.hpp"
@@ -131,6 +132,12 @@ void test_pack_record() {
     bad["3.mlp.up_proj.weight"].shape = {9216, 3071};
     CHECK(parse(meta_text(bad), p, err) && !dfly_check_shapes(p.tensors, p.dims, err));
     bad = tensors;
+    bad["0.self_attn.linear_gate.weight"].shape = {100, 3072};   // not a multiple of 256
+    CHECK(parse(meta_text(bad), p, err) && !dfly_check_shapes(p.tensors, p.dims, err));
+    bad = tensors;
+    bad["final_norm.weight"].shape = {0};
+    CHECK(parse(meta_text(bad), p, err) && !dfly_check_shapes(p.tensors, p.dims, err));
+    bad = tensors;
     bad.erase("mtp_fusion.gate");
     CHECK(parse(meta_text(bad), p, err) && !dfly_check_shapes(p.tensors, p.dims, err));
     CHECK(!parse(meta_text(tensors).replace(meta_text(tensors).find("\"context_local_window\":0"), 24, "\"context_local_window\":64"), p, err));
@@ -163,46 +170,67 @@ void test_draft_loop() {
     std::vector<int32_t> seen;
     int32_t ids[5];
     float conf[5];
+    int made = -1;
     CHECK(dfly_draft_loop(
         5, 7,
-        [&](int j, int32_t prev, int32_t& tok, float& c) {
+        [&](int j, int32_t prev, int32_t& tok, float& c, bool&) {
             seen.push_back(prev);
             tok = 10 * (j + 1) + (int32_t) seen.size();
             c = 0.5f + 0.1f * (float) j;
             return true;
         },
-        ids, conf));
-    CHECK(seen == (std::vector<int32_t>{7, 11, 22, 33, 44}));
+        ids, conf, made));
+    CHECK(seen == (std::vector<int32_t>{7, 11, 22, 33, 44}) && made == 5);
     CHECK(ids[4] == 55 && std::fabs(conf[3] - 0.8f) < 1e-6f);
-    CHECK(!dfly_draft_loop(3, 0, [](int j, int32_t, int32_t&, float&) { return j < 1; }, ids, conf));
+    CHECK(!dfly_draft_loop(3, 0, [](int j, int32_t, int32_t&, float&, bool&) { return j < 1; }, ids, conf, made));
+    // a step that ends the block: the drafts before it are kept, no step runs after it
+    seen.clear();
+    CHECK(dfly_draft_loop(
+        5, 7,
+        [&](int j, int32_t prev, int32_t& tok, float&, bool& go) {
+            seen.push_back(prev);
+            if (j == 2) go = false;
+            else tok = 100 + j;
+            return true;
+        },
+        ids, conf, made));
+    CHECK(made == 2 && ids[1] == 101 && seen == (std::vector<int32_t>{7, 100, 101}));
 }
 
 void test_flags() {
     program::CommonOptions o;
     char a0[] = "x", a1[] = "--spec", a2[] = "4", a3[] = "--spec-oracle", a4[] = "t.txt", a5[] = "--draft-log", a6[] = "d.log",
-         a7[] = "--diag-teacher", a8[] = "--unknown";
-    char* argv[] = {a0, a1, a2, a3, a4, a5, a6, a7, a8};
+         a7[] = "--diag-teacher", a8[] = "--suffix-draft", a9[] = "0", a10[] = "--unknown";
+    char* argv[] = {a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10};
     int i = 1;
-    model::FlagArgs args(9, argv, i);
+    model::FlagArgs args(11, argv, i);
     CHECK(dfly_parse_flag("--spec", args, o) && o.spec == 4 && o.spec_given && i == 2);
     i = 3;
     CHECK(dfly_parse_flag("--spec-oracle", args, o) && o.spec_oracle == "t.txt");
     i = 5;
     CHECK(dfly_parse_flag("--draft-log", args, o));
     CHECK(dfly_parse_flag("--diag-teacher", args, o) && o.diag_teacher);
+    i = 8;
+    CHECK(dfly_parse_flag("--suffix-draft", args, o) && o.suffix_draft == 0 && i == 9);
     CHECK(!dfly_parse_flag("--unknown", args, o));
-    // no pack: a given --spec without an oracle is dropped, none stays 0
+    // no pack: with --suffix-draft 0 a given --spec without an oracle is dropped, none stays 0; with prompt lookup on it opens at kDflyMaxWindow
     program::CommonOptions p;
     p.spec = 6;
     p.spec_given = true;
+    p.suffix_draft = 0;
     dfly_finish_flags(p);
     CHECK(p.spec == 0);
     program::CommonOptions q;
+    q.suffix_draft = 0;
     dfly_finish_flags(q);
     CHECK(q.spec == 0);
+    program::CommonOptions s;
+    dfly_finish_flags(s);
+    CHECK(s.spec == kDflyMaxWindow);
     program::CommonOptions r;
     r.spec = 6;
     r.spec_given = true;
+    r.suffix_draft = 0;
     r.spec_oracle = "t.txt";
     dfly_finish_flags(r);
     CHECK(r.spec == 6);
@@ -269,9 +297,10 @@ std::vector<int32_t> drafted(const FakeTarget& t, std::vector<int32_t> prompt, i
         std::vector<int32_t> truth_hist = hist;
         truth_hist.push_back(next);
         std::vector<int32_t> ids((size_t) block);
+        int made = 0;
         dfly_draft_loop(
             nd, next,
-            [&](int j, int32_t prev, int32_t& tok, float& chance) {
+            [&](int j, int32_t prev, int32_t& tok, float& chance, bool&) {
                 (void) prev;
                 const int64_t at = (int64_t) out.size() + j;
                 const int32_t truth = t.pick(truth_hist, at);   // what plain decoding picks next
@@ -280,7 +309,7 @@ std::vector<int32_t> drafted(const FakeTarget& t, std::vector<int32_t> prompt, i
                 chance = 0.5f;
                 return true;
             },
-            ids.data(), c.data());
+            ids.data(), c.data(), made);
         std::vector<int32_t> window = {next};
         window.insert(window.end(), ids.begin(), ids.begin() + nd);
         // row i: the pick after hist + window[0..i], drawn at the output index of the token it picks
@@ -327,10 +356,79 @@ void test_exact_verify() {
     CHECK(offered > 1000 && accepted > 100 && accepted < offered);   // the windows really held drafts, some right, some wrong
 }
 
+void test_engram_bounds() {
+    EngramInfo en;
+    en.present = true;
+    en.n_gram = 3;
+    en.n_head = 2;
+    en.pad_token_id = 0;
+    en.token_map = {1, 2, 3, 4};
+    en.mult = {3, 5, 7};
+    en.primes = {11, 13, 17, 19};
+    en.offsets = {0, 100, 200, 300};
+    uint32_t ids[4] = {};
+    float valid = 0.f;
+    engram_ids(en, 0, 2, 1, 3, 5, false, ids, valid);
+    CHECK(valid == 1.f);
+    CHECK(ids[0] < 11 && ids[1] >= 100 && ids[1] < 113 && ids[2] >= 200 && ids[2] < 217 && ids[3] >= 300 && ids[3] < 319);
+
+    // n_gram > 3 must not read past prev[2] / toks[4]
+    EngramInfo bad_gram = en;
+    bad_gram.n_gram = 4;
+    bad_gram.mult = {3, 5, 7, 11};
+    bad_gram.primes = {11, 13, 17, 19, 23, 29};
+    bad_gram.offsets = {0, 100, 200, 300, 400, 500};
+    valid = 1.f;
+    uint32_t ids6[6] = {};
+    engram_ids(bad_gram, 0, 2, 1, 3, 5, false, ids6, valid);
+    CHECK(valid == 0.f);
+
+    // n_gram < 2, n_head <= 0, and negative or out-of-range layer index must fail safely
+    EngramInfo small_gram = en;
+    small_gram.n_gram = 1;
+    valid = 1.f;
+    engram_ids(small_gram, 0, 2, 1, 3, 5, false, ids, valid);
+    CHECK(valid == 0.f);
+
+    EngramInfo zero_head = en;
+    zero_head.n_head = 0;
+    valid = 1.f;
+    engram_ids(zero_head, 0, 2, 1, 3, 5, false, ids, valid);
+    CHECK(valid == 0.f);
+
+    valid = 1.f;
+    engram_ids(en, -1, 2, 1, 3, 5, false, ids, valid);
+    CHECK(valid == 0.f);
+
+    valid = 1.f;
+    engram_ids(en, 1, 2, 1, 3, 5, false, ids, valid);
+    CHECK(valid == 0.f);
+
+    // zero prime must not divide by zero
+    EngramInfo zero_prime = en;
+    zero_prime.primes[1] = 0;
+    valid = 0.f;
+    engram_ids(zero_prime, 0, 2, 1, 3, 5, false, ids, valid);
+    CHECK(valid == 1.f && ids[1] == 100);
+
+    // out-of-range pad_token_id (positive or negative) must not read OOB
+    EngramInfo bad_pad = en;
+    bad_pad.pad_token_id = 999;
+    valid = 0.f;
+    engram_ids(bad_pad, 0, 2, 1, 3, 0, false, ids, valid);
+    CHECK(valid == 1.f);
+
+    bad_pad.pad_token_id = -1;
+    valid = 0.f;
+    engram_ids(bad_pad, 0, 2, 1, 3, 0, false, ids, valid);
+    CHECK(valid == 1.f);
+}
+
 }  // namespace
 
 int main() {
     test_pack_record();
+    test_engram_bounds();
     test_source_row();
     test_draft_loop();
     test_flags();

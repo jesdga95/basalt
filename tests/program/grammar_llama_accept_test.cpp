@@ -1425,7 +1425,7 @@ static void test_json_schema() {
     );
 }
 
-int main() {
+int run_grammar_llama_accept_test() {
     fprintf(stdout, "Running grammar integration tests...\n");
     test_simple_grammar();
     test_complex_grammar();

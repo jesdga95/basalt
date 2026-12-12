@@ -1,0 +1,35 @@
+{
+  "submitter": "KoliaNik",
+  "date": "2026-12-05",
+  "commit": "89c9403421",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070",
+      "vram_gib": 12,
+      "power_w": 250,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.9
+    }
+  ],
+  "ram_gib": 31,
+  "cpu": "AMD Ryzen 7 7700, 8 cores",
+  "ram_gbps": 55.1,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 4939.6,
+  "prefill_64k_tps": 6035.2,
+  "decode_tps": 307.5,
+  "decode_conv_tps": 152.3,
+  "decode_struct_tps": 412.6,
+  "decode_prose_tps": 152.0,
+  "accept_conv_pct": 61.2,
+  "accept_struct_pct": 92.9,
+  "accept_prose_pct": 57.1,
+  "draft_len_conv": 2.0,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.5,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

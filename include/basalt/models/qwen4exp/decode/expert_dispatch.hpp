@@ -1,6 +1,7 @@
 // basalt/models/qwen4exp/decode/expert_dispatch.hpp - the pool's side of a layer: its state and its entry points.
 #pragma once
 
+#include "basalt/core/expert_map.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
@@ -100,7 +101,7 @@ struct ExpertDispatch {
     /// Verify window: one quantized activation per token, the multi-token jobs, and the expert -> job map (reset after
     /// every layer).
     std::vector<basalt::kernels::cpu::ActQ> act_multi;
-    /// a native pack's per-token activations (MAXT x kNativeActBytes).
+    /// a native pack's per-token activations (MAXT x native_act_stride()).
     std::vector<uint8_t> nact_multi;
     std::vector<basalt::kernels::cpu::ExpertJobMulti> jobs_multi;
     std::vector<int16_t> job_of;
@@ -108,6 +109,11 @@ struct ExpertDispatch {
     /// missed experts (the last ones in routing order) are read by the GPU over PCIe.
     GpuPlanSink* plan = nullptr;
     int pcie_num = 0;
+    double bus_gbps = 0;           ///< the probed host-to-device speed (0: not probed)
+    double cpu_us_expert = 80.0;   ///< what the pool takes a missed expert of a wide window, as measured (a running mean)
+    bool fixed_costs = false;      ///< --reproducible: cpu_us_expert stays at its prior
+    /// the blob copies (PCIe groups) the host planner sent over the bus for each layer of the last window (the link's rate is measured from them)
+    std::vector<int32_t> fetch_groups;
     int64_t pcie_experts = 0;      ///< distinct experts the GPU read over PCIe in verify windows
     /// routed (token, expert) entries the GPU computed from outside its cache in verify windows: read over PCIe
     /// (the PCIe share, kind 1) or on another GPU (kind 2).  In neither cache_hits nor cache_refused.
@@ -121,6 +127,8 @@ struct ExpertDispatch {
     /// Multi-GPU: the second GPU's tier.  Its experts are computed there instead of on the CPU (kind 2).
     PeerExperts* peer = nullptr;
     int64_t peer_entries = 0;      ///< routed entries the peer served in verify windows
+    /// The server's expert map: the sample's routed entries in verify windows (counted once the server asks for it).
+    ExpertMapTally map;
     /// Set when `dispatch` could not produce an answer.  The loop itself has no error channel, so this is
     /// where a source failure surfaces: the driver checks it after `session_loop` returns rather than the
     /// engine computing from a half-filled `parts`.
@@ -130,6 +138,8 @@ struct ExpertDispatch {
     /// after it is built on a hole - and resuming into a plausible-looking token is the exact outcome this
     /// whole mechanism exists to prevent.  `failed` is what the short-circuit reads.
     bool failed = false;
+    /// The windows carry a prompt's rows (read_windows), not a decode window's: the pool's tuning does not count them.
+    bool prompt = false;
     const char* fail = nullptr;
     int64_t fail_layer = -1;
     int64_t fail_expert = -1;

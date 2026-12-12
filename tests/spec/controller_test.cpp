@@ -13,7 +13,7 @@ void check(bool ok, const char* what) {
 const char* name(Source s) { return s == Source::Mtp ? "mtp" : s == Source::Lookup ? "lookup" : "none"; }
 }  // namespace
 
-int main() {
+int run_controller_test() {
     {   // priors (MTP 0.86 per draft): MTP with a short-to-medium window beats plain decoding
         Controller c;
         const Choice ch = c.choose(0, 0, true);

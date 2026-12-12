@@ -1,0 +1,36 @@
+{
+  "submitter": "syaffers",
+  "date": "2026-12-10",
+  "commit": "a4013f2663",
+  "engine_version": "0.7.2",
+  "preset": "community-1",
+  "model": "Inkling-2-Mini",
+  "gpus": [
+    {
+      "name": "RTX 5050",
+      "vram_gib": 8,
+      "power_w": 130,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 14.4
+    }
+  ],
+  "ram_gib": 62,
+  "cpu": "AMD Ryzen 5 7600, 6 cores",
+  "ram_gbps": 63.5,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 2281.7,
+  "prefill_64k_tps": 2010.9,
+  "decode_tps": 78.0,
+  "decode_conv_tps": 49.5,
+  "decode_struct_tps": 95.7,
+  "decode_prose_tps": 37.5,
+  "accept_conv_pct": 64.5,
+  "accept_struct_pct": 92.8,
+  "accept_prose_pct": 53.5,
+  "draft_len_conv": 1.5,
+  "draft_len_struct": 5.5,
+  "draft_len_prose": 1.0,
+  "engine_args": "--gpu 0 --max-context 63233 --kv int8"
+}

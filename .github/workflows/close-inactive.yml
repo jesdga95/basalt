@@ -1,0 +1,133 @@
+name: close inactive
+
+# Closes an open issue when either rule holds:
+#   waiting-on-reporter: the last human comment is a maintainer's (author_association OWNER, MEMBER or COLLABORATOR), at
+#     least INACTIVE_DAYS old, with no reply since. An issue with no human comments is never caught by this rule.
+#   stale-90d: the last human comment, or the issue's creation when it has none, is at least STALE_DAYS old, whoever wrote it.
+# Bot comments, this workflow's own included, are ignored; label and edit events do not count as activity, and updated_at is
+# not used. Issues labelled keep-open, issues an open pull request of this repo references (read from the issue's timeline,
+# not from its status, which a closed pull request can leave at In progress), and pull requests are left alone.
+on:
+  schedule:
+    - cron: "41 6 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only log the issues that would be closed"
+        type: boolean
+        default: true
+
+permissions:
+  issues: write
+
+concurrency:
+  group: close-inactive
+  cancel-in-progress: false
+
+# Set as repository variables (Settings > Secrets and variables > Actions > Variables). Scheduled runs only log what they
+# would close unless CLOSE_INACTIVE_DRY_RUN is "false"; a missing or non-positive day count fails the run.
+env:
+  INACTIVE_DAYS: ${{ vars.CLOSE_INACTIVE_DAYS }}
+  STALE_DAYS: ${{ vars.CLOSE_STALE_DAYS }}
+  SCHEDULED_DRY_RUN: ${{ vars.CLOSE_INACTIVE_DRY_RUN }}
+
+jobs:
+  close:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Close issues a maintainer is waiting on
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          DRY_RUN_INPUT: ${{ inputs.dry_run }}
+        with:
+          script: |
+            // every call takes the current REST API version: the 2022-11-28 default marks issues.update deprecated
+            github.hook.before('request', (options) => { options.headers['x-github-api-version'] = '2026-03-10'; });
+            const MAINTAINERS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+            const SKIP_LABEL = 'keep-open';
+            const MESSAGE = "This issue was closed because of inactivity. If it's still happening, reply here with the details and we'll reopen it.";
+            const days = Number(process.env.INACTIVE_DAYS);
+            const staleDays = Number(process.env.STALE_DAYS);
+            for (const [name, value] of [['INACTIVE_DAYS', days], ['STALE_DAYS', staleDays]]) {
+              if (!Number.isFinite(value) || value <= 0) {
+                core.setFailed(`${name} must be a positive number, got "${process.env[name]}"`);
+                return;
+              }
+            }
+            const dryRun = context.eventName === 'workflow_dispatch'
+              ? process.env.DRY_RUN_INPUT === 'true'
+              : process.env.SCHEDULED_DRY_RUN !== 'false';
+            const DAY = 24 * 60 * 60 * 1000;
+            const cutoff = Date.now() - days * DAY;
+            const staleCutoff = Date.now() - staleDays * DAY;
+            const { owner, repo } = context.repo;
+            core.info(`${dryRun ? 'Dry run: ' : ''}closing issues a maintainer has waited on for ${days}+ days ` +
+              `or with no human activity for ${staleDays}+ days`);
+
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner, repo, state: 'open', per_page: 100,
+            });
+            // An open pull request of this repo that mentions the issue shows up as a cross-referenced event on its timeline.
+            const openPrRefs = async (number) => {
+              const events = await github.paginate(github.rest.issues.listEventsForTimeline, {
+                owner, repo, issue_number: number, per_page: 100,
+              });
+              return events
+                .filter((e) => e.event === 'cross-referenced')
+                .map((e) => e.source && e.source.issue)
+                .filter((src) => src && src.pull_request && src.state === 'open' &&
+                  src.repository && src.repository.full_name === `${owner}/${repo}`)
+                .map((src) => src.number);
+            };
+
+            let failed = 0;
+            for (const issue of issues) {
+              if (issue.pull_request) continue;
+              if (issue.labels.some((l) => (typeof l === 'string' ? l : l.name) === SKIP_LABEL)) continue;
+
+              const comments = issue.comments === 0 ? [] : await github.paginate(github.rest.issues.listComments, {
+                owner, repo, issue_number: issue.number, per_page: 100,
+              });
+              const human = comments
+                .filter((c) => c.user && c.user.type !== 'Bot')
+                .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at));
+              const last = human[human.length - 1];
+              const lastActivity = last ? last.created_at : issue.created_at;
+
+              let rule;
+              let why;
+              if (last && MAINTAINERS.has(last.author_association) && Date.parse(last.created_at) <= cutoff) {
+                rule = 'waiting-on-reporter';
+                why = `last human comment by ${last.user.login} (${last.author_association}) at ${last.created_at}, no reply since`;
+              } else if (Date.parse(lastActivity) <= staleCutoff) {
+                rule = 'stale-90d';
+                why = last
+                  ? `last human comment by ${last.user.login} (${last.author_association}) at ${last.created_at}`
+                  : `no human comments since it was opened at ${issue.created_at}`;
+              } else {
+                continue;
+              }
+              const prs = await openPrRefs(issue.number);
+              if (prs.length) {
+                const refs = prs.map((n) => `#${n}`).join(', ');
+                core.info(`Skipping #${issue.number}: [${rule}] would apply, but open PR ${refs} references it`);
+                continue;
+              }
+              why = `[${rule}] ${why}`;
+              if (dryRun) {
+                core.info(`Would close #${issue.number} "${issue.title}": ${why}`);
+                continue;
+              }
+              try {
+                await github.rest.issues.createComment({ owner, repo, issue_number: issue.number, body: MESSAGE });
+                await github.rest.issues.update({
+                  owner, repo, issue_number: issue.number, state: 'closed', state_reason: 'not_planned',
+                });
+                core.info(`Closed #${issue.number} "${issue.title}": ${why}`);
+              } catch (err) {
+                failed += 1;
+                core.error(`Could not close #${issue.number}: ${err.message}`);
+              }
+            }
+            if (failed) core.setFailed(`${failed} issue(s) could not be closed`);

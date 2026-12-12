@@ -75,8 +75,8 @@ class Http(unittest.TestCase):
     def test_the_contract(self):
         code, m = self.call("/metrics")
         self.assertEqual(code, 200)
-        self.assertEqual(set(m), {"engine", "live", "requests", "best", "totals", "conversation", "hardware", "hardware_static",
-                                 "history", "models", "swap"})
+        self.assertEqual(set(m), {"engine", "live", "requests", "best", "totals", "conversation", "experts_map", "hardware", "hardware_static",
+                                 "history", "gaps", "models", "swap"})
         self.assertEqual(m["best"], {})
         self.assertEqual((m["engine"]["model"], m["engine"]["max_context"]), (self.svc.model, 16384))
         self.assertEqual((m["engine"]["version"], m["engine"]["kv"], m["engine"]["expert_slots"]), ("1.2.3", "fp8", 100))
@@ -85,7 +85,8 @@ class Http(unittest.TestCase):
         self.assertEqual(m["live"]["queue"], [])
         self.assertEqual((m["live"]["state"], m["live"]["queued"]), ("idle", 0))
         self.assertEqual(m["requests"], [])
-        self.assertEqual(set(m["hardware"]), {"gpus", "cpu", "ram_used", "ram_total", "disk_read_mb"})
+        self.assertEqual(set(m["hardware"]), {"gpus", "cpu", "ram_used", "ram_total", "disk_read_mb", "disk_hist", "cpu_ccd",
+                                              "ram_parts"})
         self.assertIsInstance(m["hardware"]["gpus"], list)
         self.assertEqual(set(m["hardware_static"]), {"gpus", "cpu_name", "cores", "threads", "driver", "cuda"})
         self.assertEqual(set(m["history"]), {"tok_s", "prefill_tok_s_mean", "slot_tok_s", "gpus"})
@@ -105,18 +106,31 @@ class Http(unittest.TestCase):
         e = self.call("/metrics")[1]["engine"]
         self.assertEqual((e["host_weight_bytes"], e["host_embedding_bytes"], e["expert_total"], e["spill"]), (0, 2576980378, 0, None))
         js = (TEMPLATE.parent / "web/app.js").read_text(encoding="utf-8")
+        en = (TEMPLATE.parent / "web/i18n-en.js").read_text(encoding="utf-8")   # English wording lives in the dictionary
         self.assertIn("num(eng.host_weight_bytes)", js)          # the page tells a dense model by the field only it reports
         self.assertIn("function drawWeights", js)
         self.assertEqual(self.call("/metrics")[1]["engine"]["host_vision_bytes"], 900000000)
         self.assertEqual(self.call("/metrics")[1]["engine"]["gpu_weight_bytes"], 19756849562)
         self.assertIn("eng.gpu_weight_bytes", js)                # the VRAM segment of the Weights bar
-        self.assertIn('"On the GPU"', js)
+        self.assertIn('"On the GPU"', en)
         self.assertNotIn("Vision encoder in RAM", js)
 
     def test_the_experts_card_reads_the_engine_when_there_is_no_ledger(self):
         js = (TEMPLATE.parent / "web/app.js").read_text(encoding="utf-8")
+        en = (TEMPLATE.parent / "web/i18n-en.js").read_text(encoding="utf-8")   # English wording lives in the dictionary
         self.assertIn("eng.expert_slots >= eng.expert_total", js)
-        self.assertIn("All in VRAM", js)
+        self.assertIn("All in VRAM", en)
+
+    def test_prefill_tok_s_mean_drops_to_zero_when_live_req_starts_decoding(self):
+        self.engine.prefill_tok_s_mean = 8544.7
+        self.svc.status.update(busy=True, first_token=None)
+        self.svc.live_reqs[1] = ({"busy": True, "first_token": None}, None)
+        self.assertEqual(self.svc._prefill_tok_s_mean(), 8544.7)
+        # Streaming/parallel path sets first_token on live_reqs[rid], leaving outer status.first_token None
+        self.svc.live_reqs[1] = ({"busy": True, "first_token": 123.4}, None)
+        self.assertEqual(self.svc._prefill_tok_s_mean(), 0.0)
+        self.svc.live_reqs.clear()
+        self.svc.status.update(busy=False, first_token=None)
 
     def test_the_context_stays_through_a_restart(self):
         self.engine.max_context, self.engine.known_ctx = 0, 16384    # a start under way: no READY yet
@@ -195,10 +209,164 @@ class Http(unittest.TestCase):
         self.assertEqual(self.svc.waiting, {})
 
     def test_the_removed_endpoints_are_gone(self):
-        for path in ("/api/requests", "/api-monitor", "/settings", "/config", "/mcp"):
+        for path in ("/api/requests", "/settings", "/config", "/mcp"):
             self.assertEqual(self.call(path)[0], 404, path)
 
+    def test_both_urls_serve_the_one_shell(self):
+        pages = {}
+        for path in ("/", "/?x=1", "/api-monitor", "/api-monitor/", "/api-monitor?id=1", "/#tab=logs"):
+            with urllib.request.urlopen(self.base + path, timeout=10) as r:
+                self.assertEqual(r.status, 200, path)
+                self.assertTrue(r.headers["Content-Type"].startswith("text/html"), path)
+                pages[path] = r.read()
+        self.assertEqual(len(set(pages.values())), 1)        # one document, whichever URL
+        body = pages["/"]
+        for part in (b"web/app.js", b"web/monitor.js", b"web/shell.js", b'id="view-console"', b'id="view-requests"'):
+            self.assertIn(part, body)
+
+    def test_api_monitor_shell_and_empty_trace(self):
+        with urllib.request.urlopen(self.base + "/api-monitor", timeout=10) as r:
+            self.assertEqual(r.status, 200)
+            self.assertIn(b"monitor.js", r.read())          # the page is inert without the API, hence no auth
+        status, body = self.call("/api/monitor")
+        self.assertEqual(status, 200)
+        self.assertIsInstance(body["requests"], list)       # always on: no switch and no off state
+        self.assertNotIn("enabled", body)
+        self.assertNotIn("api_monitor", self.call("/health")[1])
+        self.assertEqual(self.call("/api/monitor?id=deadbeef0000")[0], 404)
+
     # --- /api/logs
+    def state_event(self, response):
+        self.assertEqual(response.readline(), b"event: state\n")
+        data = json.loads(response.readline().removeprefix(b"data: "))
+        self.assertEqual(response.readline(), b"\n")
+        return data
+
+    def test_ui_stream_combines_metrics_and_slots(self):
+        with urllib.request.urlopen(self.base + "/api/state/stream", timeout=3) as r:
+            self.assertEqual(r.headers["Content-Type"], "text/event-stream")
+            first = self.state_event(r)
+            self.assertEqual(first["slots"], self.call("/slots")[1])
+            self.assertEqual(first["engine"], self.call("/metrics")[1]["engine"])
+            self.assertIn("models", first)
+            self.assertIn("history", first)
+            self.state_event(r)  # periodic snapshot on the same connection
+            self.httpd.ui_state.close()
+            self.assertEqual(r.read(), b"")
+
+    def test_ui_stream_publishes_request_changes_before_periodic_tick(self):
+        state = self.httpd.ui_state
+        with urllib.request.urlopen(self.base + "/api/state/stream", timeout=3) as r:
+            self.state_event(r)
+            with self.svc.status_lock:
+                self.svc.status["queued"] = 1
+            started = time.monotonic()
+            data = self.state_event(r)
+            self.assertEqual(data["live"]["queued"], 1)
+            self.assertLess(time.monotonic() - started, .8)
+            with state.cv:
+                version = state.version
+            with urllib.request.urlopen(self.base + "/api/state/stream", timeout=3) as other:
+                self.assertEqual(self.state_event(other)["live"]["queued"], 1)
+                with state.cv:
+                    self.assertEqual(state.version, version)  # clients share the published frame
+
+    def test_ui_stream_auth_and_client_limit(self):
+        self.svc.api_key = "secret"
+        self.assertEqual(self.call("/api/state/stream")[0], 401)
+        state = self.httpd.ui_state
+        self.assertIsNone(state.worker)
+        for _ in range(8):
+            self.assertTrue(state.clients.acquire(blocking=False))
+        try:
+            self.assertEqual(self.call("/api/state/stream", headers={"Authorization": "Bearer secret"})[0], 503)
+        finally:
+            for _ in range(8):
+                state.clients.release()
+        req = urllib.request.Request(self.base + "/api/state/stream", headers={"Authorization": "Bearer secret"})
+        with urllib.request.urlopen(req, timeout=3) as r:
+            self.state_event(r)
+
+    def test_ui_stream_reconnect_gets_latest_snapshot(self):
+        with urllib.request.urlopen(self.base + "/api/state/stream", timeout=3) as r:
+            self.state_event(r)
+        with self.svc.status_lock:
+            self.svc.status["queued"] = 2
+        state = self.httpd.ui_state
+        deadline = time.monotonic() + 3
+        with state.cv:
+            while json.loads(state.frame.split(b"data: ", 1)[1])["live"]["queued"] != 2:
+                remaining = deadline - time.monotonic()
+                self.assertGreater(remaining, 0)
+                state.cv.wait(remaining)
+        with urllib.request.urlopen(self.base + "/api/state/stream", timeout=3) as r:
+            self.assertEqual(self.state_event(r)["live"]["queued"], 2)
+
+    def test_ui_state_key_tracks_model_and_request_transitions(self):
+        state = self.httpd.ui_state
+        before = state._key()
+        self.svc.loading = True
+        self.assertNotEqual(state._key(), before)
+        self.svc.loading = False
+        self.assertEqual(state._key(), before)
+        with self.svc.status_lock:
+            self.svc.status.update(busy=True, started=time.time(), first_token=None)
+        reading = state._key()
+        self.assertNotEqual(reading, before)
+        with self.svc.status_lock:
+            self.svc.status["first_token"] = time.time()
+        self.assertNotEqual(state._key(), reading)
+
+    def log_event(self, response):
+        self.assertEqual(response.readline(), b"event: logs\n")
+        data = json.loads(response.readline().removeprefix(b"data: "))
+        self.assertEqual(response.readline(), b"\n")
+        return data
+
+    def test_log_stream_backlog_live_and_resume(self):
+        self.svc.logs.add("srv", "first")
+        with urllib.request.urlopen(self.base + "/api/logs/stream", timeout=3) as r:
+            self.assertEqual(r.headers["Content-Type"], "text/event-stream")
+            self.assertEqual(r.headers["X-Accel-Buffering"], "no")
+            first = self.log_event(r)
+            self.assertEqual([x["msg"] for x in first["lines"]], ["first"])
+            self.svc.logs.add("eng", "basalt: warning: live")
+            self.assertEqual([x["id"] for x in self.log_event(r)["lines"]], [2])
+        with urllib.request.urlopen(self.base + "/api/logs/stream?after=1", timeout=3) as r:
+            self.assertEqual([x["id"] for x in self.log_event(r)["lines"]], [2])
+
+    def test_log_stream_empty_and_restart(self):
+        with urllib.request.urlopen(self.base + "/api/logs/stream?after=5&instance=old", timeout=3) as r:
+            data = self.log_event(r)
+            self.assertTrue(data["reset"])
+            self.assertEqual((data["lines"], data["next"]), ([], 0))
+
+    def test_log_stream_shutdown_releases_client(self):
+        with urllib.request.urlopen(self.base + "/api/logs/stream", timeout=3) as r:
+            self.log_event(r)
+            self.httpd.log_stop.set()
+            self.assertEqual(r.read(), b"")
+        for _ in range(8):
+            self.assertTrue(self.svc.logs.clients.acquire(blocking=False))
+        for _ in range(8):
+            self.svc.logs.clients.release()
+
+    def test_log_stream_validation_auth_and_limit(self):
+        for query in ("after=-1", "after=x", "limit=0", "limit=501", "limit="):
+            self.assertEqual(self.call("/api/logs/stream?" + query)[0], 400)
+        self.svc.api_key = "secret"
+        self.assertEqual(self.call("/api/logs/stream")[0], 401)
+        for _ in range(8):
+            self.assertTrue(self.svc.logs.clients.acquire(blocking=False))
+        try:
+            self.assertEqual(self.call("/api/logs/stream", headers={"Authorization": "Bearer secret"})[0], 503)
+        finally:
+            for _ in range(8):
+                self.svc.logs.clients.release()
+        req = urllib.request.Request(self.base + "/api/logs/stream", headers={"Authorization": "Bearer secret"})
+        with urllib.request.urlopen(req, timeout=3) as r:
+            self.assertEqual(self.log_event(r)["next"], 0)
+
     def test_logs(self):
         self.assertEqual(self.call("/api/logs")[1], {"lines": [], "last": 0})
         for i in range(5):
@@ -309,11 +477,13 @@ class PerGpu(unittest.TestCase):
     def test_static_and_snapshot(self):
         tel = self.telemetry([0, 1])
         snap = tel.snapshot()
-        self.assertEqual(snap["static"]["gpus"], [{"index": 0, "name": "Card 0"}, {"index": 1, "name": "Card 1"}])
+        self.assertEqual(snap["static"]["gpus"], [{"index": 0, "name": "Card 0", "bus": None},
+                                                  {"index": 1, "name": "Card 1", "bus": None}])
         self.assertEqual((snap["static"]["driver"], snap["static"]["cuda"]), ("610.57.04", "13.3"))
         self.assertEqual(set(snap["static"]), {"gpus", "cpu_name", "cores", "threads", "driver", "cuda"})
         self.assertEqual(set(snap["history"]), {"tok_s", "prefill_tok_s_mean", "slot_tok_s", "gpus"})
-        self.assertEqual(set(snap["now"]), {"gpus", "cpu", "ram_used", "ram_total", "disk_read_mb"})
+        self.assertEqual(set(snap["now"]), {"gpus", "cpu", "cpu_cores", "ram_used", "ram_total", "ram_cached", "disk_read_mb",
+                                            "disk_hist"})
 
     def test_history_keeps_the_speeds_slots_and_cards(self):
         tel = self.sampler(extra=lambda: {"tok_s": 12.3456, "prefill_tok_s_mean": None, "tok_s_mean": 9,
@@ -361,6 +531,133 @@ class PerGpu(unittest.TestCase):
         self.assertIsNone(nv.cuda_version())
         self.assertIsNone(nv.driver_version())
 
+    def test_nvml_initializes_once_across_repeated_instantiations(self):
+        from unittest import mock
+        from serve.util import vram
+
+        calls = {"init": 0, "handle": 0}
+
+        class FakeLib:
+            def nvmlInit_v2(self):
+                calls["init"] += 1
+                return 0
+
+            def nvmlDeviceGetHandleByIndex_v2(self, idx, ref):
+                calls["handle"] += 1
+                if idx.value < 2:
+                    ref._obj.value = idx.value + 1
+                    return 0
+                return 6
+
+        saved = (telemetry._nvml_lib, telemetry._nvml_ready)
+        telemetry._nvml_lib, telemetry._nvml_ready = None, False
+        try:
+            with mock.patch.object(ctypes, "CDLL", return_value=FakeLib()) as cdll:
+                self.assertTrue(telemetry._Nvml(0).ok())
+                self.assertTrue(telemetry._Nvml(1).ok())
+                self.assertEqual(vram.gpu_count(), 2)
+                self.assertEqual(cdll.call_count, 1)
+                self.assertEqual(calls["init"], 1)
+                self.assertGreaterEqual(calls["handle"], 4)
+        finally:
+            telemetry._nvml_lib, telemetry._nvml_ready = saved
+
+    def test_nvml_prefers_memory_info_v2_and_falls_back_to_v1(self):
+        expected_ver = ctypes.sizeof(telemetry._Nvml.MemV2) | (2 << 24)
+        self.assertEqual(ctypes.sizeof(telemetry._Nvml.MemV2), 40)
+
+        # 1) v2 exported and succeeds -> uses m2.used (excluding driver-reserved) and does not call v1.
+        seen = {}
+
+        class LibV2:
+            def nvmlDeviceGetMemoryInfo_v2(self, dev, ref):
+                seen["version"] = ref._obj.version
+                ref._obj.total = 32 << 30
+                ref._obj.reserved = 550 << 20
+                ref._obj.used = 20 << 30
+                ref._obj.free = ref._obj.total - ref._obj.reserved - ref._obj.used
+                return 0
+
+            def nvmlDeviceGetMemoryInfo(self, dev, ref):
+                seen["v1_called"] = True
+                return 0
+
+        nv = telemetry._Nvml.__new__(telemetry._Nvml)
+        nv.lib, nv.dev = LibV2(), ctypes.c_void_p(1)
+        r = nv.read()
+        self.assertEqual(seen.get("version"), expected_ver)
+        self.assertNotIn("v1_called", seen)
+        self.assertEqual((r["mem_used"], r["mem_total"]), (20 << 30, 32 << 30))
+
+        # 2) v2 returns error -> falls back to v1 cleanly.
+        class LibV2Fail:
+            def nvmlDeviceGetMemoryInfo_v2(self, dev, ref):
+                return 3
+
+            def nvmlDeviceGetMemoryInfo(self, dev, ref):
+                ref._obj.total = 24 << 30
+                ref._obj.used = 12 << 30
+                ref._obj.free = 12 << 30
+                return 0
+
+        nv.lib = LibV2Fail()
+        r = nv.read()
+        self.assertEqual((r["mem_used"], r["mem_total"]), (12 << 30, 24 << 30))
+
+        # 3) v2 missing -> falls back to v1 cleanly.
+        class LibV1Only:
+            def nvmlDeviceGetMemoryInfo(self, dev, ref):
+                ref._obj.total = 16 << 30
+                ref._obj.used = 8 << 30
+                ref._obj.free = 8 << 30
+                return 0
+
+        nv.lib = LibV1Only()
+        r = nv.read()
+        self.assertEqual((r["mem_used"], r["mem_total"]), (8 << 30, 16 << 30))
+
+    def test_disk_uses_monotonic_clock_and_clamps_counter_wrap(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        tel = Telemetry.__new__(Telemetry)
+        readings = iter([SimpleNamespace(read_bytes=10 << 20),
+                         SimpleNamespace(read_bytes=14 << 20),
+                         SimpleNamespace(read_bytes=2 << 20)])
+        tel.ps = SimpleNamespace(disk_io_counters=lambda: next(readings))
+        tel._disk_prev = None
+        mono = iter([100.0, 102.0, 104.0])
+        with mock.patch.object(telemetry.time, "monotonic", lambda: next(mono)), \
+                mock.patch.object(telemetry.time, "time", side_effect=[1000.0, 900.0, 800.0]):
+            self.assertIsNone(tel._disk())
+            self.assertAlmostEqual(tel._disk(), 2.0, places=3)
+            self.assertEqual(tel._disk(), 0.0)
+
+    def test_proc_fallbacks_close_file_handles(self):
+        import builtins
+        import io
+        from unittest import mock
+
+        opened = []
+
+        def fake_open(path, *args, **kwargs):
+            content = {
+                "/proc/cpuinfo": "model name\t: Test CPU\n",
+                "/proc/stat": "cpu  10 20 30 40 50 0 0 0\n",
+                "/proc/meminfo": "MemTotal: 1000 kB\nMemAvailable: 400 kB\n",
+            }[path]
+            fp = io.StringIO(content)
+            opened.append((path, fp))
+            return fp
+
+        with mock.patch.object(os.path, "exists", lambda p: p == "/proc/cpuinfo"), \
+                mock.patch.object(builtins, "open", fake_open):
+            self.assertEqual(telemetry._cpu_name(), "Test CPU")
+            fb = telemetry._CpuRamFallback()
+            self.assertEqual(fb.ram(), (600 * 1024, 1000 * 1024))
+        self.assertEqual([p for p, _ in opened], ["/proc/cpuinfo", "/proc/stat", "/proc/meminfo"])
+        self.assertTrue(all(fp.closed for _, fp in opened))
+
 
 class EngineStderr(unittest.TestCase):
     def test_without_a_log_file_the_engine_stderr_reaches_the_sink(self):
@@ -407,7 +704,7 @@ class GpusInPlay(unittest.TestCase):
     def test_defaults(self):
         self.assertEqual(gpus_in_play({}), [0])
         self.assertEqual(gpus_in_play({"gpu": 2}), [2])
-        self.assertEqual(gpus_in_play({"gpu": "auto"}), [0])
+        self.assertEqual(gpus_in_play({"gpu": "all"}), [0])
 
 
 

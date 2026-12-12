@@ -7,10 +7,11 @@ namespace basalt::spec {
 namespace {
 
 // The shape of a round's cost by window size, relative to one token, used only below the smallest measured size or
-// while a single size is measured (two measured sizes give the cost of a row; measured round times replace both). It
-// sits between the measured curves: steeper with every missed expert on the CPU, flatter with the default CPU/DMA split.
+// while a single size is measured (two measured sizes give the cost of a row; measured round times replace both).
+// `kShape` sits on the CPU-spilled MoE curve; `kResidentRow` is the flatter Tensor Core slope when all weights stay on card.
 constexpr double kShape[DraftPolicy::kMaxT + 1] = {0.0, 1.0, 1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6,
                                                     3.95, 4.3, 4.65, 5.0, 5.35, 5.7, 6.05, 6.4};
+constexpr double kResidentRow = 0.14;
 // A round's cost is scale x base(size): the scale follows every round fast (the context grows, the tiers move, a
 // request's first windows run cold), each size's base follows its own rounds slowly, so the costs of sizes not taken
 // lately move with the ones taken
@@ -38,8 +39,16 @@ constexpr double kProbeChance = 0.85;   // the joint chance at which a drafter w
 
 }  // namespace
 
-DraftPolicy::DraftPolicy(int max_t, double margin, bool timed)
-    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed) {}
+DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_share)
+    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed) {
+    const double w = std::clamp(off_card_share * 2.5, 0.0, 1.0);
+    shape_[0] = 0.0;
+    shape_[1] = 1.0;
+    for (int t = 2; t <= kMaxT; ++t) {
+        const double res = 1.0 + kResidentRow * (double) (t - 1);
+        shape_[t] = (1.0 - w) * res + w * kShape[t];
+    }
+}
 
 int DraftPolicy::bucket(int match) {
     return match < 6 ? 0 : match < 12 ? 1 : match < 24 ? 2 : 3;
@@ -60,6 +69,16 @@ double DraftPolicy::chance_rate(float chance) const {
     return (c_ok_[b] + kChancePriorN * c) / (c_n_[b] + kChancePriorN);
 }
 
+// each bin's rate at its top edge (a chance of 1 in the last bin): no stated chance gets more
+double DraftPolicy::best_rate() const {
+    double hi = 0.0;
+    for (int b = 0; b < kChanceBins; ++b) {
+        const double top = b < kChanceBins - 1 ? (double) kChanceEdge[b] : 1.0;
+        hi = std::max(hi, (c_ok_[b] + kChancePriorN * top) / (c_n_[b] + kChancePriorN));
+    }
+    return hi;
+}
+
 double DraftPolicy::lookup_rate(int match) const {
     const int b = bucket(match);
     return (ok_[b] + kPriorN * kPriorQ[b]) / (ok_[b] + bad_[b] + kPriorN);
@@ -75,7 +94,7 @@ double DraftPolicy::base(int t) const {
         const double b = base_from(t, lately);
         if (b > 0) return b;
     }
-    return kShape[t];
+    return shape_[t];
 }
 
 double DraftPolicy::base_from(int t, bool lately) const {
@@ -90,8 +109,8 @@ double DraftPolicy::base_from(int t, bool lately) const {
     if (lo > 0 && hi > 0) return base_[lo] + (base_[hi] - base_[lo]) * (double) (t - lo) / (double) (hi - lo);
     if (lo > 0 && below > 0)
         return base_[lo] + std::max(0.0, (base_[lo] - base_[below]) / (double) (lo - below)) * (double) (t - lo);
-    if (lo > 0) return base_[lo] * kShape[t] / kShape[lo];
-    if (hi > 0) return base_[hi] * kShape[t] / kShape[hi];
+    if (lo > 0) return base_[lo] * shape_[t] / shape_[lo];
+    if (hi > 0) return base_[hi] * shape_[t] / shape_[hi];
     return -1.0;
 }
 
@@ -180,7 +199,35 @@ int DraftPolicy::window(const float* chance, int n) const {
     return best_t;
 }
 
+// window()'s choice with draft j's chance known and the later ones at best_rate(): the windows without draft j are
+// priced exactly; one with it wins only above them (E grows with every chance), or by the probe one row past t = j + 1
+bool DraftPolicy::may_verify(const float* chance, int j, int n) const {
+    const int most = std::clamp(n + 1, 1, max_t_);
+    if (j < 0 || j + 2 > most) return false;
+    double e = 1.0, all = 1.0, best = 1.0 / cost_ms(1);
+    int best_t = 1;
+    for (int t = 2; t <= j + 1; ++t) {
+        all *= chance_rate(chance[t - 2]);
+        e += all;
+        const double r = e / cost_ms(t);
+        if (r > best) { best = r; best_t = t; }
+    }
+    const double hi = best_rate();
+    double joint = all * chance_rate(chance[j]);
+    for (int t = j + 2; t <= most; ++t) {
+        all *= t == j + 2 ? chance_rate(chance[j]) : hi;
+        e += all;
+        if (e / cost_ms(t) > best) return true;
+    }
+    return best_t == j + 1 && unmeasured(j + 2) && joint >= kProbeChance;
+}
+
 void DraftPolicy::observe_window(const float* chance, int t, int accepted, double round_ms) {
+    observe_chances(chance, t, accepted);
+    observe(false, t, accepted, 0, round_ms);
+}
+
+void DraftPolicy::observe_chances(const float* chance, int t, int accepted) {
     // drafts 0..accepted-1 were accepted given their prefix and draft `accepted` (if the window had it) was not; the
     // drafts after it were never tested
     const int tested = std::min(t - 1, accepted + 1);
@@ -189,15 +236,14 @@ void DraftPolicy::observe_window(const float* chance, int t, int accepted, doubl
         c_ok_[b] = kChanceDecay * c_ok_[b] + (i < accepted ? 1.0 : 0.0);
         c_n_[b] = kChanceDecay * c_n_[b] + 1.0;
     }
-    observe(false, t, accepted, 0, round_ms);
 }
 
-void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {
+void DraftPolicy::observe_cost(int t, double round_ms) {
     t = std::clamp(t, 1, kMaxT);
     ++round_;
-    if (!timed_) round_ms = kShape[t];
+    if (!timed_) round_ms = shape_[t];
     if (round_ms > 0) {
-        if (scale_ <= 0) scale_ = round_ms / kShape[t];          // the first round sets the scale
+        if (scale_ <= 0) scale_ = round_ms / shape_[t];          // the first round sets the scale
         if (!recent(t)) {                                        // new, or measured too long ago: start over from
             base_[t] = base(t);                                  // what the other sizes imply
             base_n_[t] = kBasePrior;
@@ -208,6 +254,11 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
         base_n_[t] += 1.0;
         seen_[t] = round_;
     }
+}
+
+void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {
+    t = std::clamp(t, 1, kMaxT);
+    observe_cost(t, round_ms);
     if (lookup) {
         const int b = bucket(match);
         ok_[b] = kDecay * ok_[b] + accepted;

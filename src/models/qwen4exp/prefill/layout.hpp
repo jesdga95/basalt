@@ -56,21 +56,20 @@ struct MmqPlan {
     bool any = false, fallback = true;
     std::vector<char> layer;                   // per layer: MMQ
     size_t gu_max = 0, d_max = 0;
+    // MXFP8 experts at N x FF (gate, up and down): the FP8 block-scaled tensor cores at every chunk size (expert_mx8.cpp)
+    bool mx8_any = false;
+    std::vector<char> mx8;                     // per layer
 };
 
 // A chunk shorter than this leaves most expert tiles nearly empty and the per-expert launches dominate: MMQ is faster.
 constexpr int64_t FP4_MIN_TOKENS = 1024;
-// The peer computes its experts' rows of a streamed chunk of up to this many
-// tokens (PeerPrefill::T_fp4).  The layer's activations go to it and its rows come back through host memory, and the
-// layer's end waits for that round trip; it grows with the chunk while the blobs it saves do not, so a longer chunk
-// streams the blobs instead.
-constexpr int64_t kPeerFp4Tokens = 5120;
-// A peer card slower than the main one takes the rows of routed-only chunks up to this size, no more.
+// The peer card takes the rows of routed-only chunks up to this size, no more: past it a slower peer's share binds the
+// chunk.
 constexpr int64_t kPeerSlowRows = 2559;
-// In such a chunk the issuing thread keeps at most this many expert copies queued on the primary's link (the ring still
-// runs as far ahead): copies on one link are served in the order they were queued, and the peer's result rows, which
-// the layer's end waits for, would otherwise queue behind the copies for the layers after it.
-constexpr int kPeerInFlight = 16;
+// An NVFP4 pack on a peer without FP4 tensor cores (sm_89): the peer computes its experts with MMQ's integer
+// per-16-scale dot, and past this size its share binds the chunk.  On an RTX 5090 with an RTX 4080 peer the share is
+// x1.26 at 256 tokens, x1.13 at 512, x1.00 at 768 and x0.85 at 1,000 against the main card alone.
+constexpr int64_t kPeerNoFp4Rows = 767;
 constexpr size_t al256(size_t v) { return (v + 255) & ~(size_t) 255; }
 
 struct Fp4Ptrs {
@@ -78,25 +77,44 @@ struct Fp4Ptrs {
     float *gsx, *gsh;
     int32_t *toh, *rel;
 };
+struct Fp4FusedPtrs {
+    uint8_t *a4x, *a4h;
+    float *gsx, *gsh;
+    void* grp;
+    int32_t *tile_off, *blk_off, *blk_gate;
+};
 // Where the FP4 path's tables sit in Xq (the layer's token planes) and Hq (a group's H), as moe_bufs sized them.
+
+// The MXFP8 path's buffers (moe_bufs): the tokens' activation planes in Xq, the products' FP32 H [T * K][FF] in H, its
+// activation planes then the blob table and block plan in Hq, the GPU grouping tables in GU.
+struct Mx8Ptrs {
+    void* xa;
+    float* hf;
+    void* ha;
+    unsigned long long* blobs;
+    int32_t* blk_off;
+    void* grp;
+};
+Mx8Ptrs mx8_ptrs(void* xq, float* h, void* hq, void* gu, int64_t T);
 
 const MmqPlan& mmq_plan();
 float* grp_scales(uint8_t* grp_d);
 void take_stage(Alloc& o, const core::SessionState& ss, const basalt::kernels::QsaShapes& s,
                 basalt::kernels::KvHostPools& st, bool& ok);
 basalt::kernels::QsaAttnPools pools_of(const basalt::kernels::KvHostPools& h, const int32_t* table);
-uint64_t gdn_qkv_bytes(size_t T);
 uint64_t gdn_set_bytes(size_t T);
-uint64_t hc_set_bytes(size_t T);
+uint64_t hc_set_bytes(size_t T, bool hc_bf16, uint64_t moe_bytes);
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
                        const basalt::kernels::QsaShapes& s);
-uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused);
+uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused = false);
 bool fused_layout(size_t T, bool src);
+bool fp4_fused_layout(size_t T, bool src);
 bool fp4_pack();
-size_t fp4_x_bytes(size_t rows, int64_t ne);
+size_t fp4_x_bytes(size_t tokens, int64_t ne);
 size_t fp4_h_bytes(size_t rows);
 bool fp4_every_layer();
 size_t group_rows_cap(size_t T);
 Fp4Ptrs fp4_ptrs(void* xq, void* hq, int64_t T, int64_t n_expert);
+Fp4FusedPtrs fp4_fused_ptrs(void* xq, void* hq, void* gu, int64_t T, int64_t n_expert);
 
 }  // namespace basalt::prefill::detail

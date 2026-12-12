@@ -11,7 +11,7 @@ from serve.service import Service
 
 
 def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, session=None,
-                     live=None):
+                     live=None, pin_session: bool = False):
     mid = live.id if live else "msg_" + uuid.uuid4().hex[:24]
 
     def start():
@@ -42,7 +42,9 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
         return "content_block_delta", e
 
     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came
-    for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, session=session, live=live):
+    for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, session=session, live=live,
+                           pin_session=pin_session,
+                           stream_tools=bool(req.get("stream"))):
         if not started and (kind != "ping" or tokens_known(ids)):
             started = True
             yield start()
@@ -93,12 +95,14 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                 yield close()
             stop = "stop_sequence" if x.get("stop_sequence") is not None else \
                 "tool_use" if used_tool and streamed <= finished and x["finish"] == "stop" else \
-                {"stop": "end_turn", "length": "max_tokens", "cancel": "end_turn"}[x["finish"]]
+                {"stop": "end_turn", "length": "max_tokens"}.get(x["finish"], "end_turn")   # cancel, error, disconnect
             # input_tokens excludes the cached part, which is cache_read_input_tokens
             reused = min(x.get("reused") or 0, len(ids))
             last = {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": x.get("stop_sequence")},
                     "usage": {"input_tokens": len(ids) - reused, "cache_read_input_tokens": reused,
                               "output_tokens": x["completion_tokens"]}}
+            if x.get("timings"):
+                last["timings"] = x["timings"]         # llama.cpp's field: the speed its clients show
             if want_lp:                             # entries no delta took (a call's closing markup)
                 last["logprobs"] = logprobs_part(lps["content"], lps["reasoning"], lps["tool"])
             yield "message_delta", last
@@ -115,17 +119,18 @@ def anthropic_collect(events) -> dict:
         if name == "content_block_start" and e["content_block"]["type"] == "tool_use":
             tool_n += 1
         if "logprobs" in e:
-            lps = lps or []
+            if lps is None:
+                lps = []
             if name == "message_delta":
                 part = e["logprobs"]
-                lps += part["content"]
-                lps_reasoning += part.get("reasoning_content") or []
+                lps.extend(part["content"])
+                lps_reasoning.extend(part.get("reasoning_content") or [])
                 for t in part.get("tool_calls") or []:
                     lps_tools.setdefault(t["index"], []).extend(t["content"])
             elif e["delta"]["type"] == "text_delta":
-                lps += e["logprobs"]
+                lps.extend(e["logprobs"])
             elif e["delta"]["type"] == "thinking_delta":
-                lps_reasoning += e["logprobs"]
+                lps_reasoning.extend(e["logprobs"])
             else:
                 lps_tools.setdefault(tool_n, []).extend(e["logprobs"])
         if name == "message_start":
@@ -147,9 +152,21 @@ def anthropic_collect(events) -> dict:
             except ValueError:                     # a call the output ended inside: it has no input to give
                 blocks.pop()
         elif name == "message_delta":
+            if msg is None:
+                msg = {"id": "", "type": "message", "role": "assistant", "model": "", "content": [],
+                       "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 0, "output_tokens": 0}}
             msg["stop_reason"] = e["delta"]["stop_reason"]
             msg["stop_sequence"] = e["delta"].get("stop_sequence")
             msg["usage"].update(e["usage"])
+            if e.get("timings"):
+                msg["timings"] = e["timings"]
+    if blocks and "_json" in blocks[-1]:
+        blocks.pop()
+    if msg is None:
+        msg = {"id": "", "type": "message", "role": "assistant", "model": "", "content": [],
+               "stop_reason": "end_turn", "stop_sequence": None, "usage": {"input_tokens": 0, "output_tokens": 0}}
+    elif msg.get("stop_reason") is None:
+        msg["stop_reason"] = "end_turn"
     msg["content"] = blocks
     if lps is not None:
         msg["logprobs"] = logprobs_part(lps, lps_reasoning, lps_tools)

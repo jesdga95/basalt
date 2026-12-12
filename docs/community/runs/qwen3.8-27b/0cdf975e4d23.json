@@ -1,0 +1,34 @@
+{
+  "submitter": "andreazauli",
+  "date": "2026-12-04",
+  "commit": "9085245e02",
+  "preset": "community-1",
+  "model": "Qwen3.8-27B",
+  "gpus": [
+    {
+      "name": "GB10",
+      "vram_gib": 122,
+      "power_w": 140,
+      "h2d_gbps": 59.1
+    }
+  ],
+  "ram_gib": 122,
+  "cpu": "10x Cortex-A725 + 10x Cortex-X925, 16 cores",
+  "ram_gbps": 87.3,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 3169.9,
+  "prefill_64k_tps": 2388.0,
+  "decode_tps": 69.4,
+  "decode_conv_tps": 34.6,
+  "decode_struct_tps": 116.7,
+  "decode_prose_tps": 27.1,
+  "accept_conv_pct": 38.3,
+  "accept_struct_pct": 84.1,
+  "accept_prose_pct": 34.2,
+  "draft_len_conv": 6.8,
+  "draft_len_struct": 14.4,
+  "draft_len_prose": 5.3,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

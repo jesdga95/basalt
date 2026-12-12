@@ -1,4 +1,6 @@
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_cache.hpp"
 
 #include <cuda_runtime.h>
@@ -225,6 +227,22 @@ int64_t ExpertCache::slots_after_shrink(int64_t keep_bytes) const {
     return slots_within(kept);
 }
 
+// The largest segment start below `pos` among the segments mapped now: `shrink` keeps the segments whose
+// start is below the keep, so this is the boundary a keep at `pos` would stop at - the last mapped
+// segment's own start when `pos` is the mapped end.  -1 when there is none (not segmented, or one segment).
+// Read-only; the same `seg_off_[i] < pos` rule `shrink` and `slots_after_shrink` select with.
+int64_t ExpertCache::seg_start_below(int64_t pos) const {
+    if (segs_.empty() || pos <= 0) return -1;
+    const int64_t n = std::min<int64_t>((int64_t) segs_.size(), mapped_segs_);   // starts at or past the mapped end are no candidates
+    int64_t lo = 0, hi = n;   // the count of mapped starts below `pos`; seg_off_ is ascending (open_segmented lays them out in order)
+    while (lo < hi) {
+        const int64_t mid = lo + (hi - lo) / 2;
+        if (seg_off_[(size_t) mid] < pos) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo > 0 ? seg_off_[(size_t) (lo - 1)] : -1;
+}
+
 bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
     if (segs_.empty()) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";
@@ -247,6 +265,8 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
         mapped_segs_ = i;
     }
     live_slots_ = slots_within(mapped_bytes());
+    // attribution: what latched since the last checkpoint belongs to the interval ending here
+    cuda_checkpoint("the expert cache shrank");
     return true;
 }
 
@@ -296,7 +316,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     // `device_slot()` walks off the end. So the free-VRAM figure is read and compared BEFORE the allocation,
     // and the two numbers are named in the refusal.
     size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) {
         if ((uint64_t) free_b < want) {
             char buf[320];
             std::snprintf(buf, sizeof buf,
@@ -358,8 +378,10 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
         off[i + 1] = off[i] + ((uint64_t) slot_bytes[i] + 255) / 256 * 256;
         mx = slot_bytes[i] > mx ? slot_bytes[i] : mx;
     }
-    // one allocation of the summed size, through the uniform path's checks: n "slots" of 1 byte
-    if (!open((int64_t) off.back(), n_layers, n_expert, 1, err)) return false;
+    // one allocation of the summed size and kReadPast more, through the uniform path's checks: n "slots" of 1 byte. open()
+    // zeroes all of it: a kernel's last loads read past a blob into the next slot (or past the last one) and multiply what
+    // they find by zero activations, so an empty slot must hold finite values
+    if (!open((int64_t) (off.back() + kReadPast), n_layers, n_expert, 1, err)) return false;
     slots_ = (int64_t) slot_bytes.size();
     live_slots_ = slots_;
     blob_ = mx;
@@ -432,13 +454,13 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
 }
 
 uint8_t* ExpertCache::device_slot(int32_t slot) {
-    if (slot < 0 || slot >= slots_) return nullptr;
+    if (slot < 0 || slot >= live_slots_) return nullptr;
     if (!off_.empty()) return base_ + off_[(size_t) slot];
     return base_ + (size_t) slot * (size_t) blob_;
 }
 
 const uint8_t* ExpertCache::device_slot(int32_t slot) const {
-    if (slot < 0 || slot >= slots_) return nullptr;
+    if (slot < 0 || slot >= live_slots_) return nullptr;
     if (!off_.empty()) return base_ + off_[(size_t) slot];
     return base_ + (size_t) slot * (size_t) blob_;
 }
@@ -448,7 +470,7 @@ bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream
     uint8_t* dst = device_slot(slot);
     if (dst == nullptr) {
         err = "ExpertCache::fill_slot: slot " + std::to_string(slot) + " is outside 0.." +
-              std::to_string(slots_ - 1);
+              std::to_string(slots() - 1);
         return false;
     }
     if (host_blob == nullptr) {
@@ -476,7 +498,7 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
         err = "ExpertCache::fill_slot_blocking: the host blob is null";
         return false;
     }
-    const cudaError_t e = cudaMemcpy(dst, host_blob, n, cudaMemcpyHostToDevice);
+    const cudaError_t e = basalt::core::device_copy(dst, host_blob, n, cudaMemcpyHostToDevice);
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::fill_slot_blocking: ") + cudaGetErrorString(e);
         return false;
@@ -522,7 +544,7 @@ bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::strin
     // has happened is not a check.  It also synchronises the fills queued before it, which is what makes the
     // comparison meaningful.
     std::vector<uint8_t> got((size_t) nb);
-    const cudaError_t e = cudaMemcpy(got.data(), src, (size_t) nb, cudaMemcpyDeviceToHost);
+    const cudaError_t e = basalt::core::device_copy(got.data(), src, (size_t) nb, cudaMemcpyDeviceToHost);
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::verify_slot: ") + cudaGetErrorString(e);
         return false;

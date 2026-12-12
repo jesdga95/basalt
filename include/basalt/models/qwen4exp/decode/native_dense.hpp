@@ -30,7 +30,7 @@ public:
               uint64_t slab_cap = 0, LoadPlan* into = nullptr);
     /// The bytes of the block the matrices of `plan_bytes`' total take (their alignment included).
     static uint64_t slab_bytes(uint64_t plan_total);
-    /// Plan v0.3 P1: the canonical tensor names `load` would serve natively from these shards (eligible name,
+    /// The canonical tensor names `load` would serve natively from these shards (eligible name,
     /// supported type, 2-D), read from the GGUF headers only - so the canonical arena can skip them.
     static bool served_names(const std::vector<std::string>& shards, bool include_ple_key,
                              std::set<std::string>& out, std::string& err);
@@ -44,6 +44,11 @@ public:
     /// Layer split: load only blocks [lb, le) (every other `blk.N.` projection belongs to another GPU's stage; the
     /// PLE tensors are loaded everywhere).  Process-wide, read by the next `load`; (-1, -1) = all layers.
     static void set_layer_range(int lb, int le);
+    /// Matrices another copy serves (the pack's int8 copies, WeightRef::i8): still served (served_names), never
+    /// loaded or planned here.
+    static void set_served_elsewhere(std::set<std::string> names);
+    /// Whether `name` is one of the projections this class serves (by its name alone).
+    static bool projection_name(const std::string& name);
     /// A model whose dense index holds `blk.1.ple_key.weight` unquantized serves the PLE from that row, so the key is
     /// taken out of `skip` and `load` does not upload the source tensor over it.  A quantized row leaves `skip`
     /// unchanged.

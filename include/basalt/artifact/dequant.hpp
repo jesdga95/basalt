@@ -109,6 +109,22 @@ inline void dequantize_q5_0(const uint8_t* block, float* out) {
         out[j + 16] = (float)(x1 - 16) * d;
     }
 }
+// ---- Q5_1: 32 elements from a 24-byte block {fp16 d, fp16 m, uint8 qh[4], uint8 qs[16]}. Same split-half
+// nibble layout as Q5_0, but asymmetric: value = d * code + m (code 0..31, no -16 offset), m is an fp16 min.
+// Transcribed from ggml dequantize_row_q5_1.
+inline void dequantize_q5_1(const uint8_t* block, float* out) {
+    const float d = fp16_to_fp32(read_u16(block));
+    const float m = fp16_to_fp32(read_u16(block + 2));
+    const uint8_t* qh = block + 4;
+    const uint8_t* qs = block + 8;
+    const uint32_t h = (uint32_t)qh[0] | ((uint32_t)qh[1] << 8) | ((uint32_t)qh[2] << 16) | ((uint32_t)qh[3] << 24);
+    for (int j = 0; j < 16; ++j) {
+        const int x0 = (int)(qs[j] & 0x0F) | (int)(((h >> j) & 1u) << 4);
+        const int x1 = (int)(qs[j] >> 4) | (int)(((h >> (j + 16)) & 1u) << 4);
+        out[j] = (float)x0 * d + m;
+        out[j + 16] = (float)x1 * d + m;
+    }
+}
 // ---- IQ4_NL: 32 elements from an 18-byte block. Non-linear 4-bit codebook, NOT a linear grid, so
 // the table must be exact. Copied verbatim from ggml-common.h `kvalues_iq4nl` at 3cf03257:
 //     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
@@ -313,6 +329,30 @@ inline float e8m0_to_fp32_half(uint8_t x) {
     float f;
     std::memcpy(&f, &bits, 4);
     return f;
+}
+
+inline float ue8m0_to_fp32(uint8_t x) {
+    if (x == 0xFFu) return 0.0f;
+    const uint32_t bits = x == 0u ? 0x00400000u : ((uint32_t) x << 23);
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+inline float e4m3_to_fp32(uint8_t b) {
+    const int e = (b >> 3) & 0xF, m = b & 0x7;
+    if (e == 15 && m == 7) return 0.0f;
+    const float v = e == 0 ? std::ldexp((float) m, -9) : std::ldexp(1.0f + (float) m * 0.125f, e - 7);
+    return (b & 0x80) ? -v : v;
+}
+
+inline void dequantize_mxfp8(const uint8_t* block, float* out) {
+    const uint8_t* d = block;
+    const uint8_t* qs = block + 4;
+    for (int s = 0; s < 4; ++s) {
+        const float sc = ue8m0_to_fp32(d[s]);
+        for (int j = 0; j < 32; ++j) out[32 * s + j] = e4m3_to_fp32(qs[32 * s + j]) * sc;
+    }
 }
 
 inline void dequantize_mxfp4(const uint8_t* block, float* out) {

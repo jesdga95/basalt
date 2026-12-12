@@ -26,8 +26,9 @@ struct MlaArgs {
 };
 
 /// A product per head over Q8_0 rows, for n_tok tokens: y[t][h][r] = w[h * rows + r] . x[t][h] for h < heads, r < rows, over `k`
-/// values (k % 32 == 0); x of token t and head h starts at x + t * x_tok_stride + h * x_head_stride. `w` is the tensor's bytes
-/// (34 bytes per 32 values, rows of k / 32 blocks), 16-byte aligned.
+/// values (the model's two: 512, v_b over the latent, and 192, k_b over the query's nope part); x of token t and head h starts
+/// at x + t * x_tok_stride + h * x_head_stride. `w` is the tensor's bytes (34 bytes per 32 values, rows of k / 32 blocks),
+/// 16-byte aligned.
 void q8_0_heads_gemv(const void* w, const float* x, int x_head_stride, int x_tok_stride, int heads, int rows, int k, int n_tok,
                      float* y, void* stream);
 
@@ -84,8 +85,28 @@ void mla_query(const void* w_kb, const float* q, const float* kv_raw, const floa
 /// for h <= heads (each head an "expert" of an MMQ product).
 void head_major_ids(int32_t* ids, int32_t* bounds, int heads, int rows, void* stream);
 
+/// One Q8_0 matrix of a multi-matrix decode launch (`q8x_mmvq`): same bits as kernels::native_q8_0_mmvq.
+constexpr int kQ8xMats = 4;
+struct Q8xMat {
+    const void* w = nullptr;
+    const void* x = nullptr;
+    float* y = nullptr;
+    int n_out = 0;
+};
+/// Up to kQ8xMats Q8_0 matrices of the same width `n_in` (3072 or 6144) in one PDL launch (ncols 1..8),
+/// bit-for-bit identical to calling kernels::native_q8_0_mmvq on each matrix.
+void q8x_mmvq(const Q8xMat* mats, int n, int n_in, int ncols, void* stream);
+
 /// x[i] *= sigmoid(g[i]).
 void mul_sigmoid(const float* g, float* x, int n, void* stream);
+
+/// Fused x[r][c] * sigmoid(g[r][c]) quantized directly into prefill::q8's activation planes [rows][cols]
+/// (bitwise identical to mul_sigmoid followed by prefill::q8::quantize; cols a multiple of 64).
+void mul_sigmoid_q8_planes(const float* g, const float* x, int rows, int cols, void* act, void* stream);
+
+/// Fused silu(g[r][c]) * u[r][c] quantized directly into prefill::q8's activation planes [rows][cols]
+/// (bitwise identical to unscaled swiglu_scaled followed by prefill::q8::quantize; cols a multiple of 64).
+void swiglu_q8_planes(const float* g, const float* u, int rows, int cols, void* act, void* stream);
 
 // ---- the indexer of the sparse layers --------------------------------------------------------------------------------
 
@@ -125,27 +146,43 @@ void idx_select_rows(const float* scores, int stride, const int32_t* meta, int r
 void f32_gemm_rows(const float* x, const float* w, int rows, int cols, float scale, int n_tok, float* y, void* stream);
 /// out[i] = a[i] + b[i].
 void add_vectors(const float* a, const float* b, float* out, int n, void* stream);
-/// A sliding-window layer's row spans for R <= 32 rows from the first position `*pos0` (device memory), as the host writes
+/// A sliding-window layer's row spans for R <= arows rows from the first position `*pos0` (device memory), as the host writes
 /// them: meta[t] = max(0, pos + 1 - window), meta[arows + t] = pos + 1 - first, meta[2 arows + t] = 0, meta[3 arows + t] = pos.
 void swa_meta(const int32_t* pos0, int R, int window, int arows, int32_t* meta, void* stream);
 /// A sublayer's end in one launch: f = a + b (the MoE's routed and shared outputs; b null: f = a, the attention's output), its
-/// rms_norm_rows by `w`, then hc_post of f into the four streams of `x` by `coef` (n_tokens rows of E, E a multiple of 4):
-/// add_vectors, rms_norm_rows and hc_post bit for bit.
+/// rms_norm_rows by `w`, then hc_post of f into the four streams of `x` by `coef` (n_tokens rows of E = 3072, the model's width):
+/// add_vectors, rms_norm_rows and hc_post bit for bit, whatever n_tokens.
 void add_norm_hc_post(const float* a, const float* b, const float* w, float eps, const float* x, const float* coef, int coef_stride,
                       int n_tokens, int E, float* out, void* stream);
 
 // ---- MoE ----------------------------------------------------------------------------------------------------------
 
-/// Most words put_words carries: a decode window's expert plan and its row pointers (the kernel's parameters stay under 4 KB).
+/// Words one put_words launch carries: a session's decode window's expert plan and its row pointers (the kernel's parameters
+/// stay under 4 KB); a longer put (a batch window's plan) takes launches of kPutWordsWide words.
 constexpr int kPutWords = 960;
-/// dst[0..n_words) = src[0..n_words) for `src` in host memory, n_words <= kPutWords: the words travel in the kernel's
-/// parameters, so a plan reaches the device in stream order without a copy-engine job (which would queue behind the tier's
-/// copies) and the host may reuse `src` at once.
+constexpr int kPutWordsWide = 6144;
+/// dst[0..n_words) = src[0..n_words) for `src` in host memory: the words travel in the kernel's parameters, so a plan reaches
+/// the device in stream order without a copy-engine job (which would queue behind the tier's copies) and the host may reuse
+/// `src` at once.
 void put_words(const void* src, void* dst, int n_words, void* stream);
 
 /// out[t][i] = sum_k w[t * K + k] * rows[t * K + k][i] for k < K, in that order (rows: device array of T * K row pointers, each
 /// device or mapped host memory).
 void weighted_sum_window(const float* const* rows, const float* w, int n_tok, int K, int n, float* out, void* stream);
+
+/// Holds the stream until *word (mapped host memory the host writes) equals `value`, fences, then stores `value` in mark[0]
+/// (device memory), which an l2_read_ahead on another stream stops at.
+void wait_word_mark(const uint32_t* word, uint32_t value, uint32_t* mark, void* stream);
+/// Byte ranges of device memory (16-byte aligned, 16-byte multiples) in the order the kernels after a wait read them; empty
+/// ones last.
+constexpr int kL2Ranges = 4;
+struct L2Ranges {
+    const void* p[kL2Ranges] = {};
+    uint64_t n[kL2Ranges] = {};
+};
+/// Requests the ranges into L2, in order, until mark[0] equals `value` (mark: 2 words of device memory; mark[1] is scratch
+/// the kernel never writes in practice). Reads only: nothing queued after it waits for it.
+void l2_read_ahead(const L2Ranges& r, uint32_t* mark, uint32_t value, void* stream);
 
 /// h[r][k] = silu(min(gu[r][k], limit)) * clamp(gu[r][n_ff + k], -limit, limit) for rows of 2 * n_ff values (the gate rows' products
 /// then the up rows').
@@ -164,6 +201,8 @@ void swiglu_split_clamped(const float* gu, float* h, int64_t rows, int n_ff, flo
                           const ExpertTails* tails = nullptr);
 /// out[t][i] = sum_k w[t * K + k] * rows[map[t * K + k]][i] for k < K, in that order.
 void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tok, int K, int n, float* out, void* stream);
+/// out[t][i] = sum_k w[t * K + k] * rows[(t * K + k) * n + i] for k < K, fp16 rows to fp32 out.
+void weighted_sum_tokens_f16(const uint16_t* rows, const float* w, int n_tok, int K, int n, float* out, void* stream);
 
 // ---- hyper-connection streams -------------------------------------------------------------------------------------
 
@@ -174,10 +213,14 @@ void fill_streams(const float* e, int n, int n_tok, float* x, void* stream);
 
 struct EngramArgs {
     int n_embd = 3072;
-    float eps = 1.1920929e-07f;      ///< of the value's norm
-    float gate_eps = 0.0078125f;    ///< of the gate's two norms (the stream and the key): bf16's machine epsilon, which the reference's
-                                    ///< unset RMSNorm eps resolves to in bf16
+    float eps = 1.1920929e-07f;   ///< of the gate's two norms (the stream and the key) and the value's: FP32's machine epsilon
 };
+
+/// Dequantizes packed F8_E4M3 Engram rows `raw` [n_tok][n_cols][W] on the device, applies per-(row, col) RMSNorm
+/// (eps = 1.1920929e-07f) and per-element scale `norm_w` [n_cols][W] and row validity mask `valid` [n_tok], writing
+/// fp32 `out` [n_tok][n_cols][W] bit-for-bit identically to the host loop.
+void engram_norm_e4m3(const uint8_t* raw, const float* norm_w, const float* valid, int n_tok, int n_cols, int W,
+                      float* out, void* stream);
 
 /// The Engram step on the four streams x[t][4][n] of n_tok rows, in place. kv: the fused projection [t][5][n] (four keys, one value)
 /// before its bias kv_b [5][n]; gate_w and hc_scale [4][n]; pre_gamma [n]. valid[t]: 0 leaves row t as it is.

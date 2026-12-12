@@ -9,6 +9,7 @@
 #include <sstream>
 #include <string>
 
+#include "basalt/program/glm_forms.hpp"
 #include "basalt/program/tokenizer.hpp"
 #include "unicode_flags.hpp"
 
@@ -28,6 +29,7 @@ constexpr PreTok kJoyai = basalt::models::deepseek41::pretok_joyai;
 constexpr PreTok kJoyai = nullptr;
 #endif
 constexpr PreTok kQwen35 = basalt::program::tokenizer::pretok_qwen35;
+constexpr PreTok kGlm4 = basalt::program::tokenizer::pretok_glm4;
 }  // namespace
 
 namespace {
@@ -81,40 +83,458 @@ void synthetic() {
     t.set_pretokenize(kQwen35);
     CHECK(t.load(vocab, merges, types, err));
     std::vector<int32_t> ids;
-    CHECK(t.encode("abc", false, {}, ids, err));
+    CHECK(t.encode("abc", false, {}, {}, ids, err));
     // lowest rank first: b+c (0) beats a+b (1), so a, bc
     CHECK((ids == std::vector<int32_t>{'a', 258}));
     // the winning merge is the last pair of a 2-byte and of a 3-byte piece
-    CHECK(t.encode("ab", false, {}, ids, err));
+    CHECK(t.encode("ab", false, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{256}));
-    CHECK(t.encode("bc", false, {}, ids, err));
+    CHECK(t.encode("bc", false, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{258}));
-    CHECK(t.encode("aab", false, {}, ids, err));
+    CHECK(t.encode("aab", false, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{'a', 256}));
-    CHECK(t.encode("xbc", false, {}, ids, err));
+    CHECK(t.encode("xbc", false, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{'x', 258}));
-    CHECK(t.encode("aaa", false, {}, ids, err));
+    CHECK(t.encode("aaa", false, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{260}));
-    CHECK(t.encode("aaaa", false, {}, ids, err));
+    CHECK(t.encode("aaaa", false, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{259, 259}));
     // a long run takes the heap path and must equal the rescanning path piece by piece
     std::string longw(200, 'a');
-    CHECK(t.encode(longw, false, {}, ids, err));
+    CHECK(t.encode(longw, false, {}, {}, ids, err));
     size_t total = 0;
     for (int32_t id : ids) total += t.token_bytes(id).size();
     CHECK(total == 200);
-    CHECK(t.encode("x<|ctl|>y<usr>", false, {}, ids, err));
+    CHECK(t.encode("x<|ctl|>y<usr>", false, {}, {}, ids, err));
     CHECK(ids.back() == 262 && std::find(ids.begin(), ids.end(), 261) == ids.end());
-    CHECK(t.encode("x<|ctl|>y<usr>", true, {}, ids, err));
+    CHECK(t.encode("x<|ctl|>y<usr>", true, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{'x', 261, 'y', 262}));
-    CHECK(t.encode("x<|ctl|>y", true, {{1, 8}}, ids, err));
+    CHECK(t.encode("x<|ctl|>y", true, {{1, 8}}, {}, ids, err));
     CHECK(std::find(ids.begin(), ids.end(), 261) == ids.end());
-    CHECK(t.encode("", true, {}, ids, err) && ids.empty());
+    // plain-span edge cases: unsorted, overlapping, adjacent, empty and reversed spans match brute-force skip
+    {
+        const std::string ptxt = "<|ctl|>a<|ctl|>b<usr>c<|ctl|>d<usr>";
+        const std::vector<Tokenizer::Span> tricky = {
+            {3, 3}, {15, 10}, {16, 22}, {8, 15}, {10, 18}, {7, 8},
+        };
+        CHECK(t.encode(ptxt, true, tricky, {}, ids, err));
+        // only first <|ctl|> (at 0), third <|ctl|> (at 22), and last <usr> (at 30) remain special
+        std::vector<int32_t> want, mid;
+        want.push_back(261);
+        CHECK(t.encode("a<|ctl|>b<usr>c", true, {{0, 15}}, {}, mid, err));
+        want.insert(want.end(), mid.begin(), mid.end());
+        want.push_back(261);
+        want.push_back('d');
+        want.push_back(262);
+        CHECK(ids == want);
+        // empty and reversed spans only behave identically to no plain spans
+        std::vector<int32_t> empty_ref;
+        CHECK(t.encode(ptxt, true, {}, {}, empty_ref, err));
+        CHECK(t.encode(ptxt, true, {{5, 5}, {12, 4}}, {}, ids, err));
+        CHECK(ids == empty_ref);
+    }
+    // a cut: each side pre-tokenized on its own (ab, c instead of a, bc), also after a literal
+    CHECK(t.encode("abc", false, {}, {2}, ids, err));
+    CHECK((ids == std::vector<int32_t>{256, 'c'}));
+    CHECK(t.encode("abc<|ctl|>abc", true, {}, {2, 12}, ids, err));
+    CHECK((ids == std::vector<int32_t>{256, 'c', 261, 256, 'c'}));
+    CHECK(t.is_special(261) && t.is_special(262));
+    CHECK(!t.is_special('a') && !t.is_special(256) && !t.is_special(-1) && !t.is_special(99999));
+    CHECK(t.encode("", true, {}, {}, ids, err) && ids.empty());
     // the same piece twice: the memo returns the same ids
-    CHECK(t.encode("abcabc abcabc", false, {}, ids, err));
-    CHECK(t.encode("abcabc abcabc", false, {}, ids, err));
+    CHECK(t.encode("abcabc abcabc", false, {}, {}, ids, err));
+    CHECK(t.encode("abcabc abcabc", false, {}, {}, ids, err));
+    // ignore_merges: a piece that is an entry is that token (abc, which the merges build as a, bc); others still merge
+    Tokenizer whole;
+    whole.set_pretokenize(kQwen35);
+    whole.set_ignore_merges(true);
+    CHECK(whole.load(vocab, merges, types, err));
+    CHECK(whole.encode("abc", false, {}, {}, ids, err));
+    CHECK((ids == std::vector<int32_t>{257}));
+    CHECK(whole.encode("abcx", false, {}, {}, ids, err));
+    CHECK((ids == std::vector<int32_t>{'a', 258, 'x'}));
+    CHECK(whole.encode("x<|ctl|>y", true, {}, {}, ids, err));
+    CHECK((ids == std::vector<int32_t>{'x', 261, 'y'}));
     std::string bad;
     CHECK(!t.load("{\"a\":1", "", "[]", bad));
+    // a merges.txt saved with CRLF line ends reads like the LF one
+    Tokenizer crlf;
+    crlf.set_pretokenize(kQwen35);
+    CHECK(crlf.load(vocab, "b c\r\na b\r\nab c\r\na a\r\naa a\r\n", types, err));
+    CHECK(crlf.encode("abc", false, {}, {}, ids, err));
+    CHECK((ids == std::vector<int32_t>{'a', 258}));
+    CHECK(crlf.encode("aaa", false, {}, {}, ids, err));
+    CHECK((ids == std::vector<int32_t>{260}));
+
+    // qwen35 pre-tokenizer edge cases: contractions, numbers, punctuation + CRLF, whitespace lookahead, Unicode, invalid UTF-8
+    auto pieces = [](std::string_view s) {
+        std::vector<size_t> ends;
+        kQwen35(s.data(), s.size(), ends);
+        std::vector<std::string> out;
+        size_t start = 0;
+        for (size_t e : ends) { out.emplace_back(s.substr(start, e - start)); start = e; }
+        return out;
+    };
+    CHECK((pieces("it's YOU'RE 'll 'VE 'D") == std::vector<std::string>{"it", "'s", " YOU", "'RE", " '", "ll", " '", "VE", " '", "D"}));
+    CHECK((pieces("a   b  ") == std::vector<std::string>{"a", "  ", " b", "  "}));
+    CHECK((pieces(" ") == std::vector<std::string>{" "}));
+    CHECK((pieces(" !!\r\n12") == std::vector<std::string>{" !!\r\n", "1", "2"}));
+    CHECK((pieces(" \t\r\n  x") == std::vector<std::string>{" \t\r\n", " ", " x"}));
+    CHECK((pieces("caf\xC3\xA9 \xE4\xB8\xAD\xE6\x96\x87\xE3\x80\x80\xE3\x80\x80x") ==
+           std::vector<std::string>{"caf\xC3\xA9", " \xE4\xB8\xAD\xE6\x96\x87", "\xE3\x80\x80", "\xE3\x80\x80x"}));
+    CHECK((pieces("\xFF\xFE" "abc") == std::vector<std::string>{"\xFF\xFE", "abc"}));
+    CHECK((pieces("\xFF" "abc") == std::vector<std::string>{"\xFF" "abc"}));
+
+    // kAsciiFlags matches cpt_flag_table() for every ASCII code point
+    {
+        const uint16_t* tbl = basalt::program::tokenizer::cpt_flag_table();
+        for (uint32_t c = 0; c < 128; ++c) CHECK(basalt::program::tokenizer::kAsciiFlags[c] == tbl[c]);
+    }
+}
+
+void sentencepiece() {
+    auto pretok_whole = [](const char*, size_t size, std::vector<size_t>& ends) {
+        ends.clear();
+        if (size > 0) ends.push_back(size);
+    };
+    auto json_esc = [](const std::string& s) {
+        std::string out;
+        for (char c : s) {
+            if (c == '"' || c == '\\') out += '\\';
+            out += c;
+        }
+        return out;
+    };
+
+    // Vocabulary: 256 <0xNN> byte-fallback tokens (0..255, type 6), selected ASCII & UTF-8 single chars (type 1),
+    // merged tokens (type 1), and special tokens (type 3 and type 4). 'z' and U+1F389 are omitted for byte fallback.
+    std::vector<std::string> toks;
+    std::vector<int> tys;
+    for (int b = 0; b < 256; ++b) {
+        char buf[8];
+        std::snprintf(buf, sizeof buf, "<0x%02X>", b);
+        toks.push_back(buf);
+        tys.push_back(6);
+    }
+    const char* singles[] = {" ", "a", "b", "c", "x", "\xC3\xA9", "\xE4\xB8\xAD", "\xE6\x96\x87"};
+    for (const char* s : singles) { toks.push_back(spell(s)); tys.push_back(1); }
+    // ids: 256=" ", 257="a", 258="b", 259="c", 260="x", 261=U+00E9, 262=U+4E2D, 263=U+6587
+    const char* merged_toks[] = {"bc", "ab", "abc", "aa", "aaa", " a", " ab", "\xE4\xB8\xAD\xE6\x96\x87"};
+    for (const char* s : merged_toks) { toks.push_back(spell(s)); tys.push_back(1); }
+    // ids: 264="bc", 265="ab", 266="abc", 267="aa", 268="aaa", 269=" a", 270=" ab", 271="中文"
+    toks.push_back("<|ctl|>"); tys.push_back(3);   // 272
+    toks.push_back("<usr>");   tys.push_back(4);   // 273
+    toks.push_back("q");       tys.push_back(3);   // 274 (control single ASCII: must not enter chars_/spm_ascii_)
+
+    std::string vocab = "{", types = "[";
+    for (size_t i = 0; i < toks.size(); ++i) {
+        if (i) { vocab += ','; types += ','; }
+        vocab += "\"" + json_esc(toks[i]) + "\":" + std::to_string(i);
+        types += std::to_string(tys[i]);
+    }
+    vocab += '}';
+    types += ']';
+
+    // Ranks: 0:b+c->bc, 1:a+b->ab, 2:ab+c->abc, 3:a+a->aa, 4:aa+a->aaa, 5:" "+a->" a", 6:" "+ab->" ab", 7:中+文->中文
+    const std::string merges =
+        "b c\na b\nab c\na a\naa a\n" +
+        spell(" ") + " a\n" +
+        spell(" ") + " ab\n" +
+        spell("\xE4\xB8\xAD") + " " + spell("\xE6\x96\x87");
+
+    Tokenizer t;
+    std::string err;
+    t.set_pretokenize(pretok_whole);
+    t.set_sentencepiece(true);
+    CHECK(t.load(vocab, merges, types, err));
+
+    std::vector<int32_t> ids;
+    // Length-1 ASCII direct hit, space hit, and missing-ASCII byte fallback
+    CHECK(t.encode("a", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{257}));
+    CHECK(t.encode(" ", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{256}));
+    CHECK(t.encode("z", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{'z'}));
+    CHECK(t.encode("azb", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{257, 'z', 258}));
+    // Single-char type-3 control token stays byte fallback when parse_special is false, special when true
+    CHECK(t.encode("q", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{'q'}));
+    CHECK(t.encode("q", true, {}, {}, ids, err) && (ids == std::vector<int32_t>{274}));
+
+    // U+2581 space normalization (length 1, merged with following tokens, and truncated prefix fallback)
+    CHECK(t.encode("\xE2\x96\x81", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{256}));
+    CHECK(t.encode("\xE2\x96\x81" "a", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{269}));
+    CHECK(t.encode("\xE2\x96\x81" "ab", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{270}));
+    CHECK(t.encode("\xE2\x96", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{0xE2, 0x96}));
+    CHECK(t.encode("\xE2", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{0xE2}));
+
+    // Multi-byte UTF-8 hits, merges, and <0xNN> fallback for missing emoji
+    CHECK(t.encode("\xC3\xA9", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{261}));
+    CHECK(t.encode("\xE4\xB8\xAD\xE6\x96\x87", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{271}));
+    CHECK(t.encode("\xF0\x9F\x8E\x89", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{0xF0, 0x9F, 0x8E, 0x89}));
+    // Piece > 48 raw bytes that decodes to <= 48 symbols (takes stack scan after decode)
+    std::string cjk_piece;
+    for (int i = 0; i < 20; ++i) cjk_piece += "\xE4\xB8\xAD\xE6\x96\x87";   // 120 bytes -> 40 chars -> 20 merged tokens
+    CHECK(t.encode(cjk_piece, false, {}, {}, ids, err) && ids == std::vector<int32_t>(20, 271));
+
+    // Reference O(N^2) SentencePiece BPE over the same rules: verify exact stack-scan (<=48) vs heap (>48) parity
+    auto spm_ref = [](std::string_view s) {
+        std::vector<int32_t> sym;
+        for (size_t i = 0; i < s.size();) {
+            const uint8_t b = (uint8_t) s[i];
+            size_t len = b < 0x80 ? 1 : (b >> 5) == 6 ? 2 : (b >> 4) == 14 ? 3 : (b >> 3) == 30 ? 4 : 1;
+            if (i + len > s.size()) len = 1;
+            std::string_view ch = s.substr(i, len);
+            if (ch == "\xE2\x96\x81") ch = " ";
+            int32_t id = -1;
+            if (ch == " ") id = 256;
+            else if (ch == "a") id = 257;
+            else if (ch == "b") id = 258;
+            else if (ch == "c") id = 259;
+            else if (ch == "x") id = 260;
+            else if (ch == "\xC3\xA9") id = 261;
+            else if (ch == "\xE4\xB8\xAD") id = 262;
+            else if (ch == "\xE6\x96\x87") id = 263;
+            if (id >= 0) sym.push_back(id);
+            else for (size_t j = 0; j < len; ++j) sym.push_back((uint8_t) s[i + j]);
+            i += len;
+        }
+        struct Rule { int32_t l, r, res; uint32_t rank; };
+        const Rule rules[] = {
+            {258, 259, 264, 0}, {257, 258, 265, 1}, {265, 259, 266, 2}, {257, 257, 267, 3},
+            {267, 257, 268, 4}, {256, 257, 269, 5}, {256, 265, 270, 6}, {262, 263, 271, 7},
+        };
+        for (;;) {
+            size_t best_pos = 0;
+            uint32_t best_rank = 0xFFFFFFFFu;
+            int32_t best_res = -1;
+            for (size_t i = 0; i + 1 < sym.size(); ++i) {
+                for (const Rule& r : rules) {
+                    if (sym[i] == r.l && sym[i + 1] == r.r && r.rank < best_rank) {
+                        best_rank = r.rank;
+                        best_pos = i;
+                        best_res = r.res;
+                    }
+                }
+            }
+            if (best_res < 0) break;
+            sym[best_pos] = best_res;
+            sym.erase(sym.begin() + (std::ptrdiff_t) (best_pos + 1));
+        }
+        return sym;
+    };
+
+    const char* patterns[] = {"a", "ab", "abc", "aab", "abcb", "aaaab", " ab", "\xE2\x96\x81" "abcz\xE4\xB8\xAD\xE6\x96\x87\xF0\x9F\x8E\x89"};
+    for (const char* pat : patterns) {
+        std::string s;
+        for (int len = 1; len <= 64; ++len) {
+            while (s.size() < (size_t) len) s += pat;
+            std::string sub = s.substr(0, (size_t) len);
+            CHECK(t.encode(sub, false, {}, {}, ids, err));
+            CHECK(ids == spm_ref(sub));
+        }
+        std::string big;
+        while (big.size() < 160) big += pat;
+        CHECK(t.encode(big, false, {}, {}, ids, err));
+        CHECK(ids == spm_ref(big));
+    }
+
+    // SentencePiece vocabulary without a space (" ") token: literal " " uses <0x20>, U+2581 falls back to 3 bytes
+    std::string v_ns = "{", ty_ns = "[";
+    for (int b = 0; b < 256; ++b) {
+        char buf[8];
+        std::snprintf(buf, sizeof buf, "<0x%02X>", b);
+        if (b) { v_ns += ','; ty_ns += ','; }
+        v_ns += std::string("\"") + buf + "\":" + std::to_string(b);
+        ty_ns += '6';
+    }
+    v_ns += ",\"a\":256,\"b\":257,\"ab\":258}";
+    ty_ns += ",1,1,1]";
+    Tokenizer t_ns;
+    t_ns.set_pretokenize(pretok_whole);
+    t_ns.set_sentencepiece(true);
+    CHECK(t_ns.load(v_ns, "a b", ty_ns, err));
+    CHECK(t_ns.encode(" ", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{0x20}));
+    CHECK(t_ns.encode("\xE2\x96\x81", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{0xE2, 0x96, 0x81}));
+    CHECK(t_ns.encode(" \xE2\x96\x81" "ab", false, {}, {}, ids, err) &&
+          (ids == std::vector<int32_t>{0x20, 0xE2, 0x96, 0x81, 258}));
+}
+
+// The pieces the glm4 expression fixes. Each expected split comes from the reference expression that tools/tokenizer.py
+// ships for the same pre-type, so the two implementations are checked against one another, not against my reading of it.
+// The cases are chosen where glm4 and qwen35 part company: a word run is \p{L} alone (a combining mark starts a piece),
+// a digit run holds at most three digits, and the punctuation class keeps the marks.
+void glm4_pieces() {
+    struct Case { const char* text; std::vector<std::string> pieces; };
+    const std::vector<Case> cases = {
+        {"don't stop believing", {"don", "'t", " stop", " believing"}},
+        {"Don't STOP'T 'RE 've 'M 'LL 'd", {"Don", "'t", " STOP", "'T", " '", "RE", " '", "ve", " '", "M", " '", "LL", " '", "d"}},
+        {"it's a 12345 test", {"it", "'s", " a", " ", "123", "45", " test"}},
+        {"123456789", {"123", "456", "789"}},
+        {"v1.2.3", {"v", "1", ".", "2", ".", "3"}},
+        {"  blank  ", {" ", " blank", "  "}},
+        {"a\n\nb", {"a", "\n\n", "b"}},
+        {"line1\r\nline2", {"line", "1", "\r\n", "line", "2"}},
+        {"trailing spaces   ", {"trailing", " spaces", "   "}},
+        {"tab\tsep\tvals", {"tab", "\tsep", "\tvals"}},
+        {"h\xc3\xa9llo w\xc3\xb6rld", {"h\xc3\xa9llo", " w\xc3\xb6rld"}},
+        {"\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\xe3\x83\x86\xe3\x82\xad\xe3\x82\xb9\xe3\x83\x88", {"\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\xe3\x83\x86\xe3\x82\xad\xe3\x82\xb9\xe3\x83\x88"}},
+        {"e\xcc\x81" "e\xcc\x81" "fa\xc3\xa7 ca", {"e", "\xcc\x81" "e", "\xcc\x81" "fa\xc3\xa7", " ca"}},
+        {"\xc3\xa9\xcc\x81", {"\xc3\xa9", "\xcc\x81"}},
+        {"\xf0\x9f\x8e\x89 emoji \xf0\x9f\x8e\x89", {"\xf0\x9f\x8e\x89", " emoji", " \xf0\x9f\x8e\x89"}},
+        {"<|user|>\nhello\n", {"<|", "user", "|>\n", "hello", "\n"}},
+        {"[id=abc123]call(x) [func=get_weather] {\"a\": 1}", {"[id", "=abc", "123", "]call", "(x", ")", " [", "func", "=get", "_weather", "]", " {\"", "a", "\":", " ", "1", "}"}},
+        {"[get_weather]({\"city\": \"Paris\"})", {"[get", "_weather", "]({\"", "city", "\":", " \"", "Paris", "\"})"}},
+        {"  \n \t \n  ", {"  \n \t \n", "  "}},
+        {"...!?  ok", {"...!?", " ", " ok"}},
+        {"a  b   c  ", {"a", " ", " b", "  ", " c", "  "}},
+        {"don't\xe3\x80\x8ctest\xe3\x80\x8d", {"don", "'t", "\xe3\x80\x8ctest", "\xe3\x80\x8d"}},
+        {"3.14159 42 7", {"3", ".", "141", "59", " ", "42", " ", "7"}},
+        {"-42 +17", {"-", "42", " +", "17"}},
+        {"x'y z", {"x", "'y", " z"}},
+        {"  ", {"  "}},
+        {"\n", {"\n"}},
+        {"\t\t", {"\t\t"}},
+        {"\x0c\x0b x", {"\x0c\x0b", " x"}},
+        {"\xc2\xab\xc3\xa7" "a\xc2\xbb 'l'homme", {"\xc2\xab\xc3\xa7" "a", "\xc2\xbb", " '", "l", "'homme"}},
+        {"caf\xc3\xa9 au lait  ", {"caf\xc3\xa9", " au", " lait", "  "}},
+        {"0123456789012345", {"012", "345", "678", "901", "234", "5"}},
+        {"'s'T'rE'vE'm'LL'D'\xc4\xb0", {"'s", "'T", "'rE", "'vE", "'m", "'LL", "'D", "'\xc4\xb0"}},
+        {"\xd8\xa7\xd9\x84\xd8\xb9\xd8\xb1\xd8\xa8\xd9\x8a\xd8\xa9 \xd9\xa1\xd9\xa2\xd9\xa3\xd9\xa4", {"\xd8\xa7\xd9\x84\xd8\xb9\xd8\xb1\xd8\xa8\xd9\x8a\xd8\xa9", " ", "\xd9\xa1\xd9\xa2\xd9\xa3", "\xd9\xa4"}},
+        {"Hello, world! It's 2026 \xe2\x80\x94 don't you agree?", {"Hello", ",", " world", "!", " It", "'s", " ", "202", "6", " \xe2\x80\x94", " don", "'t", " you", " agree", "?"}},
+        {"R\xc3\xa9" "flexion\xe2\x80\xa6 l'\xc3\xa9t\xc3\xa9 s'ach\xc3\xa8ve.", {"R\xc3\xa9" "flexion", "\xe2\x80\xa6", " l", "'\xc3\xa9t\xc3\xa9", " s", "'ach\xc3\xa8ve", "."}},
+        {"<system>\nYou are GLM.\n</system>", {"<system", ">\n", "You", " are", " GLM", ".\n", "</", "system", ">"}},
+        {"", {}},
+        {" ", {" "}},
+        {"'s't'm'd're've'll'S'T'M'D'RE'VE'LL'rE'vE'lL'Re'Ve'Ll'", {"'s", "'t", "'m", "'d", "'re", "'ve", "'ll", "'S", "'T", "'M", "'D", "'RE", "'VE", "'LL", "'rE", "'vE", "'lL", "'Re", "'Ve", "'Ll", "'"}},
+        {"'r", {"'r"}},
+        {"'v", {"'v"}},
+        {"'l", {"'l"}},
+        {"'\xC3\xA9", {"'\xC3\xA9"}},
+        {"'r\xC3\xA9", {"'r\xC3\xA9"}},
+        {" !!\r\n1234", {" !!\r\n", "123", "4"}},
+        {" \t\r\n  x", {" \t\r\n", " ", " x"}},
+        {" \xCC\x81" "x", {" \xCC\x81", "x"}},
+        {" \xCC\x81\xCC\x82\r\n", {" \xCC\x81\xCC\x82\r\n"}},
+        {"\xE3\x80\x80\xE3\x80\x80" "x", {"\xE3\x80\x80", "\xE3\x80\x80" "x"}},
+        {"\xE3\x80\x80\xE3\x80\x80", {"\xE3\x80\x80\xE3\x80\x80"}},
+        {"\xFF" "abc", {"\xFF" "abc"}},
+        {"\xFF\xFE" "abc", {"\xFF\xFE", "abc"}},
+        {" \xFF", {" \xFF"}},
+        {"\xC3" "abc", {"\xC3" "abc"}},
+        {"\xE4\xB8" "1234", {"\xE4\xB8", "123", "4"}},
+    };
+    for (const Case& c : cases) {
+        std::vector<size_t> ends;
+        kGlm4(c.text, std::string(c.text).size(), ends);
+        std::vector<std::string> got;
+        size_t from = 0;
+        for (size_t e : ends) { got.push_back(std::string(c.text).substr(from, e - from)); from = e; }
+        if (got != c.pieces) {
+            std::fprintf(stderr, "FAIL glm4 '%s':", c.text);
+            for (const std::string& p : got) std::fprintf(stderr, " [%s]", p.c_str());
+            std::fprintf(stderr, " want");
+            for (const std::string& p : c.pieces) std::fprintf(stderr, " [%s]", p.c_str());
+            std::fprintf(stderr, "\n");
+            ++failures;
+        }
+    }
+
+    // Differential check against a two-pass decoded code-point reference over edge and stress inputs
+    auto glm4_ref = [](std::string_view text) {
+        using namespace basalt::program::tokenizer;
+        const uint8_t* s = (const uint8_t*) text.data();
+        const size_t size = text.size();
+        const uint16_t* table = cpt_flag_table();
+        std::vector<uint32_t> cps;
+        std::vector<uint16_t> fl;
+        std::vector<size_t> off;
+        for (size_t i = 0; i < size;) {
+            size_t len = 0;
+            const uint32_t c = decode_cp(s, size, i, len);
+            off.push_back(i);
+            cps.push_back(c);
+            fl.push_back(table[c]);
+            i += len;
+        }
+        off.push_back(size);
+        const size_t n = cps.size();
+        auto cpt_at = [&](size_t pos) { return pos < n ? cps[pos] : kOutOfRange; };
+        auto flags_at = [&](size_t pos) { return pos < n ? fl[pos] : (uint16_t) 0; };
+        const uint16_t kNotPunct = kWhitespace | kLetter | kNumber;
+        std::vector<size_t> ends;
+        size_t prev_end = 0;
+        auto add = [&](size_t end) {
+            if (end > prev_end) ends.push_back(off[end]);
+            prev_end = end;
+        };
+        for (size_t pos = 0; pos < n;) {
+            const uint32_t cpt = cps[pos];
+            const uint16_t flags = fl[pos];
+            if (cpt == '\'' && pos + 1 < n) {
+                const uint32_t c1 = ascii_lower(cpt_at(pos + 1));
+                if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') { pos += 2; add(pos); continue; }
+                if (pos + 2 < n) {
+                    const uint32_t c2 = ascii_lower(cpt_at(pos + 2));
+                    if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
+                        pos += 3; add(pos); continue;
+                    }
+                }
+            }
+            if (!(cpt == '\r' || cpt == '\n' || (flags & kNumber))) {
+                if ((flags & kLetter) || (flags_at(pos + 1) & kLetter)) {
+                    ++pos;
+                    while (flags_at(pos) & kLetter) ++pos;
+                    add(pos);
+                    continue;
+                }
+            }
+            if (flags & kNumber) {
+                size_t run = 1;
+                while (pos + run < n && run < 3 && (flags_at(pos + run) & kNumber)) ++run;
+                pos += run;
+                add(pos);
+                continue;
+            }
+            uint16_t flags2 = (cpt == ' ' ? flags_at(pos + 1) : flags);
+            if (!(flags2 & kNotPunct) && flags) {
+                pos += (cpt == ' ');
+                while (!(flags2 & kNotPunct) && flags2) flags2 = flags_at(++pos);
+                uint32_t c2 = cpt_at(pos);
+                while (c2 == '\r' || c2 == '\n') c2 = cpt_at(++pos);
+                add(pos);
+                continue;
+            }
+            size_t num_ws = 0, last_end_rn = 0;
+            while (flags_at(pos + num_ws) & kWhitespace) {
+                const uint32_t c2 = cpt_at(pos + num_ws);
+                if (c2 == '\r' || c2 == '\n') last_end_rn = pos + num_ws + 1;
+                ++num_ws;
+            }
+            if (last_end_rn > 0) { pos = last_end_rn; add(pos); continue; }
+            if (num_ws > 1 && cpt_at(pos + num_ws) != kOutOfRange) { pos += num_ws - 1; add(pos); continue; }
+            if (num_ws > 0) { pos += num_ws; add(pos); continue; }
+            add(++pos);
+        }
+        return ends;
+    };
+
+    const char* atoms[] = {
+        "a", "Z", "0", "9", "'", "s", "T", "r", "E", "v", "l", "L", " ", "\t", "\r", "\n",
+        "!", ".", "-", "_", "\xC3\xA9", "\xCC\x81", "\xE4\xB8\xAD", "\xE3\x80\x80", "\xC2\xA0",
+        "\xD9\xA1", "\xF0\x9F\x8E\x89", "\xFF", "\xC3", "\xE2\x96",
+    };
+    constexpr size_t kAtoms = sizeof(atoms) / sizeof(atoms[0]);
+    std::string stress;
+    uint64_t rng = 0xCAFEBABE12345678ull;
+    for (int i = 0; i < 3000; ++i) {
+        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+        stress += atoms[(rng >> 32) % kAtoms];
+    }
+    std::string all_bytes(256, '\0');
+    for (int b = 0; b < 256; ++b) all_bytes[(size_t) b] = (char) b;
+    for (const std::string& sample : {stress, all_bytes, std::string("\x00\x01\x7F" "a", 4)}) {
+        std::vector<size_t> got;
+        kGlm4(sample.data(), sample.size(), got);
+        CHECK(got == glm4_ref(sample));
+    }
 }
 
 int parity(const std::string& dir, const std::string& golden) {
@@ -122,12 +542,18 @@ int parity(const std::string& dir, const std::string& golden) {
     std::string err;
     const auto t0 = std::chrono::steady_clock::now();
     // the rule the pack names
-    const PreTok pre = read_all(dir + "/tokenizer.json").find("\"pre\": \"joyai-llm\"") != std::string::npos ? kJoyai : kQwen35;
+    const std::string cfg = read_all(dir + "/tokenizer.json");
+    const PreTok pre = cfg.find("\"pre\": \"joyai-llm\"") != std::string::npos   ? kJoyai
+                       : cfg.find("\"pre\": \"hy_v4\"") != std::string::npos      ? kJoyai
+                       : cfg.find("\"pre\": \"glm4\"") != std::string::npos       ? kGlm4
+                       : cfg.find("\"pre\": \"glm5\"") != std::string::npos       ? kGlm4
+                       : kQwen35;
     if (pre == nullptr) {
         std::fprintf(stderr, "the pre-tokenizer of this pack belongs to a model this build left out\n");
         return 1;
     }
     t.set_pretokenize(pre);
+    t.set_ignore_merges(cfg.find("\"pre\": \"qwen4\"") != std::string::npos);   // the qwen35 split, tiktoken-encoded
     if (!t.load(read_all(dir + "/vocab.json"), read_all(dir + "/merges.txt"), read_all(dir + "/token_type.json"), err)) {
         std::fprintf(stderr, "load: %s\n", err.c_str());
         return 1;
@@ -163,6 +589,15 @@ int parity(const std::string& dir, const std::string& golden) {
             }
         }
         pos = sl + 1;
+        const size_t cl = g.find('\n', pos);
+        std::vector<size_t> cuts;
+        for (const char* p = g.c_str() + pos; p < g.c_str() + cl;) {
+            char* e = nullptr;
+            cuts.push_back((size_t) std::strtoull(p, &e, 10));
+            p = *e == ',' ? e + 1 : e;
+            if (e == p && p < g.c_str() + cl) break;
+        }
+        pos = cl + 1;
         const size_t il = g.find('\n', pos);
         std::vector<int32_t> want;
         {
@@ -178,7 +613,7 @@ int parity(const std::string& dir, const std::string& golden) {
         pos = il + 1;
         std::vector<int32_t> got;
         ++cases;
-        const bool ok = t.encode(text, special != 0, plain, got, err);
+        const bool ok = t.encode(text, special != 0, plain, cuts, got, err);
         std::string back;
         for (int32_t id : got) back += t.token_bytes(id);
         if (!ok || got != want || back != text) {
@@ -198,6 +633,8 @@ int parity(const std::string& dir, const std::string& golden) {
 
 int main(int argc, char** argv) {
     synthetic();
+    sentencepiece();
+    glm4_pieces();
     if (failures) return 1;
     if (argc >= 3) return parity(argv[1], argv[2]);
     std::printf("tokenizer_test: synthetic checks passed\n");

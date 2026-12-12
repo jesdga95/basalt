@@ -1,11 +1,15 @@
 name: release
 
-# A published release gets one archive per platform, built from the release's tag and attached to it.
+# A release gets one archive per platform, built from its tag and attached to it. Create the release as a draft (`gh release create
+# vX.Y.Z --draft`, with the tag already pushed): the build starts when the draft is saved, and once the archives are attached the
+# last job publishes it, so nobody is told of a release whose files are not there yet, and starts the Discord announcement. A release
+# created already published still gets its archives, and is left as it is.
 # workflow_dispatch rebuilds the archives of an existing release (`tag` is its tag, e.g. v0.3.1).
-# Releases made with the workflow's own GITHUB_TOKEN do not start workflows; create them with a user token (`gh release`).
+# Releases made with the workflow's own GITHUB_TOKEN do not start workflows; create them with a user token (`gh release`). A
+# publish by this workflow therefore starts the announcement itself (workflow_dispatch is the one trigger the token may use).
 on:
   release:
-    types: [published]
+    types: [created]
   workflow_dispatch:
     inputs:
       tag:
@@ -32,8 +36,19 @@ jobs:
         include:
           - os: ubuntu-24.04
             platform: linux-x64
+            cuda_arch: 120
+          - os: ubuntu-24.04-arm   # the DGX Spark's build: Arm64 with the integrated GB10 (12.1)
+            platform: linux-arm64
+            cuda_arch: 121
           - os: windows-2022
             platform: windows-x64
+            cuda_arch: 120
+          # Windows on Arm, the RTX Spark's integrated Blackwell (12.1, NEON). CUDA's windows-arm64 packages begin
+          # at 13.4.1, so this row builds against its own toolkit.
+          - os: windows-11-arm
+            platform: windows-arm64
+            cuda_arch: 121
+            cuda_version: "13.5.0"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 360
     defaults:
@@ -48,7 +63,7 @@ jobs:
       # the same toolchain and cache keys as ci.yml, so a release build starts from main's compiler cache
       - uses: ./.github/actions/toolchain
         with:
-          cuda-version: ${{ env.CUDA_VERSION }}
+          cuda-version: ${{ matrix.cuda_version || env.CUDA_VERSION }}
           cache-key: ${{ matrix.os }}
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
@@ -60,7 +75,8 @@ jobs:
           cmake -S . -B build -G Ninja
           -DCMAKE_BUILD_TYPE=Release
           -DBUILD_TESTING=OFF
-          -DCMAKE_CUDA_ARCHITECTURES=120
+          -DBASALT_MODELS=all
+          -DCMAKE_CUDA_ARCHITECTURES=${{ matrix.cuda_arch }}
           -DCMAKE_C_COMPILER_LAUNCHER=ccache
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
@@ -84,6 +100,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
+      actions: write
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -96,3 +113,12 @@ jobs:
         run: |
           ls -l dist
           gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+      - name: Publish a draft and announce it
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+          if [ "$draft" != true ]; then echo "$TAG is already published; nothing to publish"; exit 0; fi
+          gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
+          gh workflow run release-discord.yml --ref "$DEFAULT_BRANCH" -f tag="$TAG" --repo "$GITHUB_REPOSITORY"

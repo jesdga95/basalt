@@ -13,12 +13,16 @@ import json
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from serve.util.config_json import load_config_json  # noqa: E402
+
 VERSION = 2
 # stays with the model: its identity, what it costs and how it answers
-ENTRY_KEYS = {"model", "alias", "gpu", "vision", "parallel", "slot-full-context", "max-context", "kv",
-              "temperature", "top-p", "top-k", "min-p", "presence-penalty", "frequency-penalty", "repetition-penalty",
-              "penalty-last-n", "seed", "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "grammar",
-              "fit-max-tokens"}
+ENTRY_KEYS = {"model", "alias", "gpu", "gpu-mode", "gpu-share", "vision", "vision-exe", "media-cache", "max-running", "kv-pool", "slot-full-context",
+              "max-context", "kv", "temperature", "top-p", "top-k", "min-p", "presence-penalty",
+              "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "reasoning-effort",
+              "reasoning-budget-tokens", "thinking-loop-tokens", "thinking-max-codeblocks", "answer-room", "grammar", "fit-max-tokens",
+              "video-max-tokens"}
 # server options that apply per model and leave "server"
 MODEL_OPTIONS = ENTRY_KEYS | {"idle-sleep", "idle-unload", "min-free-vram-mib"}
 
@@ -35,6 +39,9 @@ def migrated(old) -> dict:
     extra = set(old) - {"v", "version", "server", "engine"}
     if extra:
         raise ValueError(f"not a v1 config: unexpected key {sorted(extra)[0]!r}")
+    for sec in ("server", "engine"):
+        if sec in old and not isinstance(old[sec], dict):
+            raise ValueError(f'not a v1 config: "{sec}" must be a JSON object')
     server, engine, entry, shared = {}, {}, {}, {}
     for key, value in old.get("server", {}).items():
         name = name_of(key)
@@ -64,8 +71,7 @@ def main(argv=None) -> int:
     ap.add_argument("-o", "--output", help="write here instead of printing; the file must not exist")
     a = ap.parse_args(argv)
     try:
-        with open(a.config, encoding="utf-8") as f:
-            new = migrated(json.load(f))
+        new = migrated(load_config_json(a.config))
     except (OSError, ValueError) as e:
         print(f"{a.config}: {e}", file=sys.stderr)
         return 2

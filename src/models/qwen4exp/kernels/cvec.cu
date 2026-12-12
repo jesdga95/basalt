@@ -1,4 +1,5 @@
 // src/models/qwen4exp/kernels/cvec.cu - see include/basalt/models/qwen4exp/kernels/cvec.hpp.
+#include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 
 #include <cuda_runtime.h>
@@ -29,9 +30,12 @@ bool upload_here(std::string& err) {
     const int flag = g_on_host ? 1 : 0;
     if (cudaMalloc(&t.dir, g_dir_host.size() * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&t.s, g_s_host.size() * sizeof(float)) != cudaSuccess || cudaMalloc(&t.on, sizeof(int)) != cudaSuccess ||
-        cudaMemcpy(t.dir, g_dir_host.data(), g_dir_host.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(t.s, g_s_host.data(), g_s_host.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(t.on, &flag, sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess) {
+        basalt::core::device_copy(t.dir, g_dir_host.data(), g_dir_host.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        basalt::core::device_copy(t.s, g_s_host.data(), g_s_host.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        basalt::core::device_copy(t.on, &flag, sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (t.dir != nullptr) cudaFree(t.dir);
+        if (t.s != nullptr) cudaFree(t.s);
+        if (t.on != nullptr) cudaFree(t.on);
         err = "control vector: device allocation failed";
         t = DevTables{};
         return false;
@@ -40,15 +44,16 @@ bool upload_here(std::string& err) {
 }
 
 // the fused hyper-connection read's gate (fused_gr.cu), so a write done here is bitwise the one it would have folded
-__device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + __expf(-x)); }
+__device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf(-x)); }
 
-// one block per (stream, token): the pending write, then h . v over the stream, then the update
+// one block per (token, stream): the pending write, then h . v over the stream, then the update.  The tokens ride the
+// grid's x, whose limit is 2^31 - 1: grid y stops at 65535, a prompt chunk of 65536 rows and more.
 __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir, const float* __restrict__ s_l,
                             const int* __restrict__ on, int mode, int64_t layer, int n, int hc, int64_t r_ld,
                             const float* __restrict__ bo, int64_t bo_ld, const float* __restrict__ inj,
                             int64_t inj_ld, int write) {
-    const int c = blockIdx.x;
-    const int64_t t = blockIdx.y;
+    const int64_t t = blockIdx.x;
+    const int c = blockIdx.y;
     float* r = R + t * r_ld + (int64_t) c * n;
     const float s = s_l[layer];
     const bool steer = *on != 0 && s != 0.0f;   // uniform over the block
@@ -114,10 +119,16 @@ bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int
         g_dev[d] = DevTables{};
     }
     cudaSetDevice(prev);
+    g_cvec = Cvec{};
     g_dir_host = dir;
     g_s_host = s;
     g_on_host = true;
-    if (!upload_here(err)) return false;
+    if (!upload_here(err)) {
+        g_dir_host.clear();
+        g_s_host.clear();
+        g_on_host = false;
+        return false;
+    }
     const DevTables& t = g_dev[cur_device()];
     g_cvec.dir = t.dir;
     g_cvec.s = t.s;
@@ -143,7 +154,7 @@ void cvec_set_enabled(bool on) {
         if (g_dev[d].on == nullptr) continue;
         cudaSetDevice(d);
         cudaDeviceSynchronize();   // nothing in flight may still read the flag
-        cudaMemcpy(g_dev[d].on, &v, sizeof(int), cudaMemcpyHostToDevice);
+        basalt::core::device_copy(g_dev[d].on, &v, sizeof(int), cudaMemcpyHostToDevice);
     }
     cudaSetDevice(prev);
     g_on_host = on;
@@ -156,7 +167,7 @@ void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* b
     if (!g_cvec.loaded() || T < 1) return;
     const DevTables& t = g_dev[cur_device()];
     if (t.dir == nullptr) throw std::runtime_error("cvec_apply: the control vector is not on this device (cvec_replicate)");
-    const dim3 grid((unsigned) g_cvec.hc, (unsigned) T);
+    const dim3 grid((unsigned) T, (unsigned) g_cvec.hc);
     cvec_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(R, t.dir, t.s, t.on, g_cvec.mode, layer,
                                                             (int) g_cvec.n_embd, (int) g_cvec.hc, r_ld, bo, bo_ld,
                                                             inj, inj_ld, write ? 1 : 0);

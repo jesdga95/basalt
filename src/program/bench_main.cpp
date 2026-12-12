@@ -16,6 +16,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <random>
 #include <sstream>
@@ -29,16 +30,16 @@
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
 #include "basalt/program/community_row.hpp"
+#include "basalt/program/model_registry.hpp"
 #include "basalt/program/host_rates.hpp"
 #include "basalt/program/engine_session.hpp"
 #include "basalt/program/gpu_select.hpp"
 #include "basalt/program/options.hpp"
+#include "quality_suite.hpp"
+#include "basalt_version.h"
 
 #include <errno.h>
 
-#ifndef BASALT_VERSION
-#define BASALT_VERSION "unknown"
-#endif
 #ifndef BASALT_BENCH_ENGINE
 #define BASALT_BENCH_ENGINE ""
 #endif
@@ -71,7 +72,9 @@ namespace {
 // ---------------------------------------------------------------------------------------------- small helpers
 
 // Without --engine / --fixtures: the install's own (an unpacked release has them beside this program), else the build's.
+// The device the hardware measurements run through follows the same rule.
 std::string engine_default() { return default_engine(basalt::platform::module_path(), BASALT_BENCH_ENGINE); }
+std::string device_default() { return default_beside(basalt::platform::module_path(), "basalt-device", BASALT_BENCH_DEVICE); }
 std::string fixtures_default() { return default_fixtures(basalt::platform::install_root(), BASALT_BENCH_FIXTURES); }
 
 std::string fmt(const char* f, ...) {
@@ -129,6 +132,7 @@ public:
         std::string name;
         double power_limit_w = -1, power_max_w = -1;
         double power_enforced_w = -1;   // the limit the driver applies now (the management limit when it cannot say)
+        double effective_power_limit_w() const { return power_limit_w > 0 ? power_limit_w : power_enforced_w; }
         double vram_gib = -1;
         int sm_mhz = -1, mem_mhz = -1;
         int pcie_gen = -1, pcie_width = -1;   // the link's maximum generation and its current width: the generation drops at idle, the width does not, and the
@@ -237,36 +241,54 @@ struct Options {
     std::vector<std::pair<std::string, std::string>> sets;
     std::vector<std::string> passthrough;
     std::string spec;                    // --spec N: the engine argument of the same name
-    std::string gpu;                     // --gpu: the cards (gpu_select.hpp); one after -- wins
+    std::string gpu, gpu_mode, gpu_share;   // --gpu, --gpu-mode, --gpu-share: the cards (gpu_select.hpp); one after -- wins
     std::vector<std::string> decode;     // -t: conv, struct, prose
     std::vector<long long> depths;       // -p: prefill depths in tokens
     bool sel_decode = false, sel_prefill = false;
     int reps = 1;
-    bool quality = false, no_windows = false, print_command = false;
+    bool kld = false, quality = false, smoke = false, no_windows = false, print_command = false;
     bool community = false, hardware = false;
     std::string submitter;
-    std::string community_file;          // --community-file: the table the row is added to
-    int quality_chunks = 20, quality_t = 3;
+    std::string community_dir;           // --community-dir: the community folder the run file is written under
+    int kld_chunks = 20, kld_t = 3;
+    std::string quality_ref;
+    int quality_top = 256;
+    basalt::program::quality::RoleFilter quality_role = basalt::program::quality::RoleFilter::Assistant;
+    int quality_max_context = 5120;
+    bool quality_max_context_set = false;
+    int quality_boot = 2000;
+    bool quality_mod_set = false;
     unsigned long long seed = 0;         // --seed N: the sampling seed of every decode request (0: the engine seeds from the clock)
 };
 
 void usage(const std::string& engine) {
     std::printf(
-        "basalt-bench - the standard benchmark: decode fixtures, prefill depths, optional quality gate\n"
+        "basalt-bench - the standard benchmark: decode fixtures, prefill depths, quality suite, wikitext KLD gate\n"
         "\n"
         "usage: basalt-bench --model FILE.basalt [options] [-- ENGINE ARGS...]\n"
         "\n"
         "what to run (default: -p 16384 -t conv,struct,prose; giving one of -p / -t runs only what is given)\n"
-        "  -t LIST            decode fixtures, any of conv,struct,prose; they always run in that order, because\n"
-        "                     draft state carries across requests: one fixture alone does not match a full run\n"
+        "  -t LIST            decode fixtures, any of conv,struct,prose,grammar (grammar is opt-in: runs struct.ids\n"
+        "                     under a matching JSON-array schema and passes --grammar on unless overridden); they\n"
+        "                     always run in that order, because draft state carries across requests: one fixture\n"
+        "                     alone does not match a full run\n"
         "  -p LIST            prefill depths in tokens (16384,32768,65536,131072; 32k style also accepted)\n"
         "  -r N               repetitions of the whole set (default 1); with N > 1 the table shows mean +- stddev\n"
         "                     and the first repetition is the cold one\n"
-        "  --quality [N]      the quality gate on N chunks (default 20): PPL / KLD / top-1 against --kld-base,\n"
+        "  --quality FILE     the quality suite against a stored BF16 .safetensors reference: KLD / top-1 / PPL\n"
+        "                     with conversation-level bootstrap error bars. Alone it runs only the quality suite;\n"
+        "                     with -p / -t it runs after them\n"
+        "  --smoke            quality suite: fixed smoke slice (every 20th conversation shorter than 5000 tokens)\n"
+        "  --quality-top K    quality suite: top-K ids written per row by the engine (default 256, 1..256)\n"
+        "  --quality-role R   quality suite: rows to score: assistant (default), other, or all\n"
+        "  --quality-max-context N  quality suite: --max-context N for the engine (unless overridden after --)\n"
+        "                     and skip conversations longer than N (default 5120)\n"
+        "  --quality-boot B   quality suite: conversation bootstrap resamples, fixed seed 0 (default 2000)\n"
+        "  --kld [N]          the wikitext KLD gate on N chunks (default 20): PPL / KLD / top-1 against --kld-base,\n"
         "                     through the decode path, adaptation off, --spec 5. Alone it runs\n"
         "                     only the gate; with -p / -t it runs after them\n"
-        "  --kld-base FILE    llama.cpp KL-divergence base for the quality gate\n"
-        "  --quality-t T      tokens per verify window in the quality gate (default 3)\n"
+        "  --kld-base FILE    llama.cpp KL-divergence base for the wikitext KLD gate\n"
+        "  --kld-t T          tokens per verify window in the wikitext KLD gate (default 3)\n"
         "  --seed N           sampling seed (N >= 1) sent with every decode request, so the sampled fixtures\n"
         "                     (conv, prose) give the same text on every run; without it each request is seeded\n"
         "                     from the clock\n"
@@ -274,27 +296,28 @@ void usage(const std::string& engine) {
         "community row\n"
         "  --community        the fixed preset \"community-1\" for the public benchmark table: the three decode\n"
         "                     fixtures, a 16384-token prefill and a 65536-token prefill, once each, with int8 KV cache\n"
-        "                     where the model takes it, else fp8 where it takes that, else its own KV format (the row records the model and the\n"
+        "                     where the model takes it, else the KV format the model's adapter names for community rows, else its own default (the row records the model and the\n"
         "                     KV format used), and the engine's own defaults otherwise (no warm-up, no repetition, drafting at its\n"
         "                     default). The decode fixtures and each prefill run in their own fresh engine process, so\n"
-        "                     every number is cold. Prints the table, adds the row to benchmarks.json and prints it; a row of the same\n"
-        "                     setup (submitter, model, quant, GPUs, CPU, RAM, system) is replaced in place and keeps its notes. prefill_16k_tps and\n"
+        "                     every number is cold. Prints the table, writes the row to its own file, runs/MODEL/ID.json, and prints it; the ID is a hash of the\n"
+        "                     setup (submitter, model, quant, GPUs, CPU, RAM, system), so a run of the same setup overwrites its file and keeps its notes. prefill_16k_tps and\n"
         "                     prefill_64k_tps = engine tokens/s of those requests; the row also records the CPU, the RAM read speed and, per GPU, the\n"
         "                     PCIe link (maximum generation and width) and the pinned host-to-device copy speed, measured before the engine starts; decode_tps = tokens / decode time\n"
         "                     summed over conv, struct and prose (token-weighted); the per-fixture decode speeds, acceptance and draft length and the engine\n"
         "                     arguments are recorded too. Needs NVML for the GPU names, VRAM and enforced power limits. Only\n"
-        "                     --model, --submitter, --community-file, --fixtures, --logs and --print-command may be given with it:\n"
+        "                     --model, --submitter, --community-dir, --fixtures, --logs and --print-command may be given with it:\n"
         "                     any other option or engine flag would make rows incomparable and is refused\n"
         "  --submitter NAME   the name shown in the table, written into the row (required with --community)\n"
-        "  --community-file PATH  the benchmarks.json the row is added to (default: docs/community/benchmarks.json of the\n"
-        "                     checkout this build came from); when it cannot be written the row is printed instead\n"
+        "  --community-dir DIR  the community folder the run file is written under, DIR/runs/MODEL/ID.json (default: docs/community\n"
+        "                     of the checkout this build came from); when it cannot be written the row is printed instead\n"
         "\n"
         "  --hardware         measure and print this machine's CPU, RAM read speed and, per GPU, PCIe link and\n"
         "                     host-to-device copy speed (the figures --community records), then exit; no model, no engine\n"
         "\n"
         "engine\n"
         "  --model FILE       a .basalt model file\n"
-        "  --gpu A,B,..|auto  the GPUs, as for the server and the engine (default: GPU 0 alone). Every\n"
+        "  --gpu A,B,..|all   the GPUs, as for the server and the engine (default: GPU 0 alone); --gpu-mode MODE and\n"
+        "                     --gpu-share A,B,.. as for the engine (two or more GPUs need a mode; --community takes all three). Every\n"
         "                     other --flag is an engine flag, passed on as given (same names as `basalt`; the engine\n"
         "                     rejects a bad one at startup); --print-command shows the command and exits\n"
         "  --engine BIN       engine binary (default: basalt beside this program, else the build's)\n"
@@ -376,21 +399,40 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--spec") o.spec = next("--spec");
         else if (a == "--community") o.community = true;
         else if (a == "--gpu") o.gpu = next("--gpu");
+        else if (a == "--gpu-mode") o.gpu_mode = next("--gpu-mode");
+        else if (a == "--gpu-share") o.gpu_share = next("--gpu-share");
         else if (a == "--hardware") o.hardware = true;
         else if (a == "--submitter") o.submitter = next("--submitter");
-        else if (a == "--community-file") o.community_file = next("--community-file");
+        else if (a == "--community-dir") o.community_dir = next("--community-dir");
         else if (a == "--fixtures") o.fixtures = next("--fixtures");
         else if (a == "-o") o.format = next("-o");
         else if (a == "--power-label") o.power_label = next("--power-label");
         else if (a == "--logs") o.logs = next("--logs");
-        else if (a == "--kld-base") o.kld_base = next("--kld-base");
+        else if (a == "--kld-base") { o.kld_base = next("--kld-base"); o.quality_mod_set = true; }
         else if (a == "--no-windows") o.no_windows = true;
         else if (a == "-r") o.reps = std::atoi(next("-r").c_str());
         else if (a == "--seed") {
             const std::string v = next("--seed");
             if (!all_digits(v.c_str()) || std::strtoull(v.c_str(), nullptr, 10) == 0) { err = "--seed needs an integer >= 1"; return false; }
             o.seed = std::strtoull(v.c_str(), nullptr, 10);
-        } else if (a == "--quality-t") o.quality_t = std::atoi(next("--quality-t").c_str());
+        } else if (a == "--kld-t") { o.kld_t = std::atoi(next("--kld-t").c_str()); o.quality_mod_set = true; }
+        else if (a == "--smoke") { o.smoke = true; o.quality_mod_set = true; }
+        else if (a == "--quality-top") { o.quality_top = std::atoi(next("--quality-top").c_str()); o.quality_mod_set = true; }
+        else if (a == "--quality-role") {
+            const std::string r = next("--quality-role");
+            if (err.empty() && !basalt::program::quality::parse_role_filter(r, o.quality_role)) {
+                err = "--quality-role takes assistant, other, or all";
+                return false;
+            }
+            o.quality_mod_set = true;
+        } else if (a == "--quality-max-context") {
+            o.quality_max_context = std::atoi(next("--quality-max-context").c_str());
+            o.quality_max_context_set = true;
+            o.quality_mod_set = true;
+        } else if (a == "--quality-boot") {
+            o.quality_boot = std::atoi(next("--quality-boot").c_str());
+            o.quality_mod_set = true;
+        }
         else if (a == "-p") {
             o.sel_prefill = true;
             for (const auto& d : split(next("-p"), ',')) {
@@ -403,7 +445,10 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
             o.decode = split(next("-t"), ',');
         } else if (a == "--quality") {
             o.quality = true;
-            if (i + 1 < argc && all_digits(argv[i + 1])) o.quality_chunks = std::atoi(argv[++i]);
+            o.quality_ref = next("--quality");
+        } else if (a == "--kld") {
+            o.kld = true;
+            if (i + 1 < argc && all_digits(argv[i + 1])) o.kld_chunks = std::atoi(argv[++i]);
         } else if (a == "--set") {
             const std::vector<std::string> w = split(next("--set"), ' ');
             if (w.size() % 2 != 0) { err = "--set takes FLAG VALUE pairs"; return false; }
@@ -425,9 +470,10 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         if (!err.empty()) return false;
     }
     if (o.community) {
-        const char* bad = o.sel_decode || o.sel_prefill ? "-t / -p" : o.reps != 1 ? "-r" : o.quality ? "--quality"
+        const char* bad = o.sel_decode || o.sel_prefill ? "-t / -p" : o.reps != 1 ? "-r"
+                        : o.quality ? "--quality" : o.kld ? "--kld" : o.quality_mod_set ? "--quality / --kld options"
                         : !o.spec.empty() ? "--spec" : !o.engine.empty() ? "--engine"
-                        : !o.gpu.empty() ? "--gpu" : !o.power_label.empty() ? "--power-label" : o.seed ? "--seed" : o.no_windows ? "--no-windows"
+                        : o.seed ? "--seed" : o.no_windows ? "--no-windows"
                         : o.format != "md" ? "-o" : nullptr;   // engine flags (--set, others) are refused in main, which can ask the engine
         if (bad != nullptr) {
             err = std::string("--community runs the fixed preset: ") + bad + " would make the row incomparable";
@@ -437,13 +483,16 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         // an engine flag is refused first (in main, which asks the engine whether it is lossy): a run with one needs no submitter
         if (o.passthrough.empty() && o.sets.empty() && !community_submitter_error(o, err).empty()) return false;
     }
-    if (!o.community_file.empty() && !o.community) { err = "--community-file needs --community"; return false; }
+    if (!o.community_dir.empty() && !o.community) { err = "--community-dir needs --community"; return false; }
     if (o.reps < 1) { err = "-r needs N >= 1"; return false; }
     if (o.format != "md" && o.format != "json") { err = "-o takes md or json"; return false; }
-    if (o.quality_chunks < 1 || o.quality_t < 1) { err = "--quality and --quality-t need values >= 1"; return false; }
+    if (o.kld_chunks < 1 || o.kld_t < 1) { err = "--kld and --kld-t need values >= 1"; return false; }
+    if (o.quality_top < 1 || o.quality_top > 256) { err = "--quality-top needs a value in 1..256"; return false; }
+    if (o.quality_max_context < 2) { err = "--quality-max-context needs a value >= 2"; return false; }
+    if (o.quality_boot < 0) { err = "--quality-boot needs a value >= 0"; return false; }
     for (const auto& s : o.decode)
-        if (s != "conv" && s != "struct" && s != "prose") {
-            err = "-t: unknown fixture " + s + " (conv, struct, prose)";
+        if (s != "conv" && s != "struct" && s != "prose" && s != "grammar") {
+            err = "-t: unknown fixture " + s + " (conv, struct, prose, grammar)";
             return false;
         }
     if (o.model.empty() && o.passthrough.empty() && !o.hardware) {
@@ -460,14 +509,31 @@ struct Fixture {
     const char* file;
     long long max_new;
     double temperature;   // 0: greedy
+    const char* grammar;  // nullptr: unconstrained; else compact ASCII JSON passed as grammar=...
 };
 
+// Compact JSON-object schema constraining conv.ids (B-tree vs LSM-tree) into a structured multi-field reply.
+constexpr const char* kConvGrammar =
+    R"({"kind":"json_schema","schema":{"type":"object","properties":{)"
+    R"("topic":{"type":"string"},"summary":{"type":"string"},)"
+    R"("comparison":{"type":"array","minItems":4,"items":{"type":"object","properties":{)"
+    R"("dimension":{"type":"string"},"btree_behavior":{"type":"string"},)"
+    R"("lsm_tree_behavior":{"type":"string"},)"
+    R"("winner":{"type":"string","enum":["btree","lsm_tree","depends"]}},)"
+    R"("required":["dimension","btree_behavior","lsm_tree_behavior","winner"],"additionalProperties":false}},)"
+    R"("btree_worked_example":{"type":"string"},"lsm_tree_worked_example":{"type":"string"}},)"
+    R"("required":["topic","summary","comparison","btree_worked_example","lsm_tree_worked_example"],)"
+    R"("additionalProperties":false}})";
+
 // Same content and order as the standard decode set; sampling keys as a server config sends them.
+// "grammar" is opt-in (-t grammar) so default and --community runs stay comparable.
 const Fixture kDecode[] = {
-    {"conv", "conv.ids", 1200, 0.6},
-    {"struct", "struct.ids", 8192, 0.0},
-    {"prose", "prose.ids", 1200, 0.6},
+    {"conv", "conv.ids", 1200, 0.6, nullptr},
+    {"struct", "struct.ids", 8192, 0.0, nullptr},
+    {"prose", "prose.ids", 1200, 0.6, nullptr},
+    {"grammar", "conv.ids", 2048, 0.0, kConvGrammar},
 };
+constexpr size_t kDecodeCount = std::size(kDecode);
 constexpr long long kPrefillBase = 16384;   // the base body's depth in tokens
 constexpr long long kCommunityPrefillShort = 16384, kCommunityPrefillLong = 65536;   // the community preset's depths
 constexpr long long kPrefillBaseDecode = 32;
@@ -562,7 +628,7 @@ double window_count(const Result& r) {
     return r.win.present ? (double) r.win.windows : (double) std::max<long long>(r.d.generated - r.d.accepted, 1);
 }
 
-struct Quality {
+struct KldGate {
     bool ran = false;
     std::string err;
     long long rows = 0, chunks = 0;
@@ -572,19 +638,26 @@ struct Quality {
     std::string args;
 };
 
-void summarize_rows(const std::string& path, Quality& q) {
+void summarize_rows(const std::string& path, KldGate& q) {
     std::ifstream f(path);
     std::string line;
     std::vector<double> nll, nllb, kld, dlp;
     long long same = 0;
     std::vector<long long> chunk_ids;
+    bool kld_finite = true;
+    bool kld_nan = false;
     while (std::getline(f, line)) {
         std::vector<std::string> c = split(line, '\t');
         if (c.size() < 10) continue;
         chunk_ids.push_back(std::atoll(c[0].c_str()));
         nll.push_back(std::atof(c[3].c_str()));
         nllb.push_back(std::atof(c[4].c_str()));
-        kld.push_back(std::atof(c[5].c_str()));
+        const double kv = std::atof(c[5].c_str());
+        if (!std::isfinite(kv)) {
+            kld_finite = false;
+            if (std::isnan(kv)) kld_nan = true;
+        }
+        kld.push_back(kv);
         same += std::atoll(c[6].c_str());
         dlp.push_back(std::atof(c[9].c_str()));
     }
@@ -596,17 +669,25 @@ void summarize_rows(const std::string& path, Quality& q) {
     double mn = 0, mb = 0, sq = 0, mk = 0, md = 0;
     for (size_t i = 0; i < n; ++i) { mn += nll[i]; mb += nllb[i]; sq += nll[i] * nll[i]; mk += kld[i]; md += dlp[i]; }
     mn /= (double) n; mb /= (double) n; mk /= (double) n; md /= (double) n;
-    const double se = std::sqrt(std::max(0.0, sq / (double) n - mn * mn) / (double) std::max<size_t>(1, n - 1));
+    const double var = sq / (double) n - mn * mn;
+    const double se = std::isnan(var) ? var : std::sqrt(std::max(0.0, var) / (double) std::max<size_t>(1, n - 1));
     q.ppl = std::exp(mn);
     q.ppl_err = q.ppl * se;
     q.base_ppl = std::exp(mb);
     q.ln_ratio = mn - mb;
-    std::sort(kld.begin(), kld.end());
-    auto pct = [&](double p) { return kld[std::min(n - 1, (size_t) std::llround(p * (double) (n - 1)))]; };
     q.kld_mean = mk;
-    q.kld_median = pct(0.5);
-    q.kld_p99 = pct(0.99);
-    q.kld_max = kld.back();
+    if (kld_finite || !kld_nan) {
+        std::sort(kld.begin(), kld.end());
+        auto pct = [&](double p) { return kld[std::min(n - 1, (size_t) std::llround(p * (double) (n - 1)))]; };
+        q.kld_median = pct(0.5);
+        q.kld_p99 = pct(0.99);
+        q.kld_max = kld.back();
+    } else {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        q.kld_median = nan;
+        q.kld_p99 = nan;
+        q.kld_max = nan;
+    }
     q.top1_pct = 100.0 * (double) same / (double) n;
     q.dlogp = md;
     q.ran = true;
@@ -644,7 +725,7 @@ Hardware measure_hardware() {
     const basalt::platform::CpuInfo c = basalt::platform::cpu_info();
     h.cpu = basalt::program::cpu_label(c.name, c.physical_cores);
     h.ram_gbps = basalt::program::measure_ram_read_gbps();
-    const std::string dev = BASALT_BENCH_DEVICE;
+    const std::string dev = device_default();
     if (!dev.empty() && fs::exists(dev))
         if (const auto out = basalt::platform::capture_output({dev, "--link-rates"}, false)) h.h2d = basalt::program::parse_link_rates(*out);
     return h;
@@ -673,10 +754,26 @@ std::string hardware_text(const Hardware& h, const std::vector<std::pair<std::st
     for (const auto& c : cards) {
         const double g = h2d_of(h, c.first);
         const std::string link = pcie_text(c.second);
-        t += "  GPU   " + short_card(c.second.name) + "  PCIe " + (link.empty() ? std::string("unknown") : link) +
+        // an integrated GPU (NVML gives it no memory size) has no PCIe link, whatever NVML answers for one
+        const std::string where = c.second.vram_gib <= 0 ? std::string("integrated")
+                                                         : "PCIe " + (link.empty() ? std::string("unknown") : link);
+        t += "  GPU   " + short_card(c.second.name) + "  " + where +
              (g > 0 ? fmt("  host-to-device %.1f GB/s", g) : std::string("  host-to-device not measured")) + "\n";
     }
     return t;
+}
+
+// What the engine said about a plan that did not come off.  The plan's JSON answer is empty then, so the log the
+// probe left behind is the only thing naming the cause; without it the caller has the pack's metadata to blame.
+std::string plan_complaint(const std::string& log_path) {
+    std::ifstream lg(log_path);
+    std::string line, last, err;
+    while (std::getline(lg, line)) {
+        if (line.empty()) continue;
+        last = line;
+        if (line.find("error:") != std::string::npos) err = line;
+    }
+    return err.empty() ? last : err;
 }
 
 // ---------------------------------------------------------------------------------------------- main
@@ -710,19 +807,20 @@ int main(int argc, char** argv) {
     if (o.community) o.no_windows = true;   // the draft log is analysis, not part of the preset
 
     // what to run
-    const bool quality_only = o.quality && !o.sel_decode && !o.sel_prefill;
-    if (!o.sel_decode && !o.sel_prefill && !quality_only) {   // one of -t / -p runs only what it names
+    const bool aux_only = (o.quality || o.kld) && !o.sel_decode && !o.sel_prefill;
+    if (!o.sel_decode && !o.sel_prefill && !aux_only) {   // one of -t / -p runs only what it names
         o.decode = {"conv", "struct", "prose"};
         o.depths = {kPrefillBase};
     }
     if (o.community) o.depths = {kCommunityPrefillShort, kCommunityPrefillLong};
     auto wants = [&](const std::string& s) { return std::find(o.decode.begin(), o.decode.end(), s) != o.decode.end(); };
     const bool do_quality = o.quality;
+    const bool do_kld = o.kld;
     const bool do_decode = !o.decode.empty();
     const bool do_prefill = !o.depths.empty();
     const bool do_perf = do_decode || do_prefill;
-    if (do_quality && o.kld_base.empty()) {
-        basalt::log::error("basalt-bench", "the quality gate needs --kld-base FILE");
+    if (do_kld && o.kld_base.empty()) {
+        basalt::log::error("basalt-bench", "--kld needs --kld-base FILE");
         return 2;
     }
 
@@ -736,6 +834,40 @@ int main(int argc, char** argv) {
         basalt::log::error("basalt-bench", "the engine binary %s does not exist (--engine BIN)", engine_bin.c_str());
         return 2;
     }
+    for (const auto& kv : o.sets) set_arg(args, kv.first, kv.second);
+    if (!o.spec.empty()) set_arg(args, "--spec", o.spec);
+    if (o.model.empty()) for (const auto& a : o.passthrough) args.push_back(a);
+    else merge_args(args, o.passthrough);
+    const std::string model_path = o.model.empty() ? arg_value(args, "--model") : o.model;
+    // the GPUs, chosen here once as the server chooses them: the engine sees only those cards and says nothing again
+    std::string gpu_value;
+    if (!model_path.empty()) {
+        std::string gerr;
+        std::vector<basalt::program::GpuCard> used;
+        // a community run takes the user's cards and mode like any other, and its row records them in engine_args
+        const auto given = [&](const char* flag, const std::string& own) { return has_arg(args, flag) ? arg_value(args, flag) : own; };
+        const std::string want = given("--gpu", o.gpu), mode = given("--gpu-mode", o.gpu_mode), share = given("--gpu-share", o.gpu_share);
+        if (!basalt::program::select_gpus(want, mode, share, "basalt-bench", gpu_value, used, gerr)) {
+            basalt::log::error("basalt-bench", "%s", gerr.c_str());
+            return 2;
+        }
+        set_arg(args, "--gpu", gpu_value);
+        if (!mode.empty()) set_arg(args, "--gpu-mode", mode);
+        if (!share.empty()) set_arg(args, "--gpu-share", share);
+    }
+    // the plan probes ask about these cards and not about GPU 0: on a box whose first visible card is not the main
+    // card's architecture - a Blackwell card with an older expert-tier peer, where enumeration may name the older
+    // one first - a probe at --gpu 0 plans an engine that could never start, and an answer with no plan in it has
+    // no model name in it either.  A probe is not a measurement, so a row made this way is the same row.
+    const std::string probe_gpu = gpu_value.empty() ? std::string("0") : gpu_value;
+    // the model, then the cards as the run has them (cards, mode, shares), then `tail`: what a plan probe passes the engine
+    const auto probe_args = [&](const std::string& model, const std::vector<std::string>& tail) {
+        std::vector<std::string> v = {"--model", model, "--gpu", probe_gpu};
+        for (const char* flag : {"--gpu-mode", "--gpu-share"})
+            if (has_arg(args, flag)) v.insert(v.end(), {flag, arg_value(args, flag)});
+        v.insert(v.end(), tail.begin(), tail.end());
+        return v;
+    };
     if (o.community && (!o.passthrough.empty() || !o.sets.empty())) {
         // any engine flag is refused; the engine's plan for them says which are lossy, so the refusal can name those
         std::vector<std::string> extra = o.passthrough;
@@ -743,7 +875,7 @@ int main(int argc, char** argv) {
             extra.push_back(kv.first);
             extra.push_back(kv.second);
         }
-        std::vector<std::string> plan_args = {"--model", fs::absolute(o.model).string(), "--gpu", "0"};
+        std::vector<std::string> plan_args = probe_args(fs::absolute(model_path).string(), {});
         merge_args(plan_args, extra);
         std::string answer;
         const std::string plan_log = basalt::platform::temp_dir() + "/basalt-bench-plan-" + std::to_string((long long) basalt::platform::process_id());
@@ -760,62 +892,49 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    std::string community_model, community_arch;
+    std::string community_model, community_arch, community_plan_err;
     std::string community_kv;   // the cache format a community run passes; empty when the model takes neither
-    if (o.fixtures.empty() || o.community) {   // the model's own fixtures, when it has them; the community row's model name
+    if ((do_perf && o.fixtures.empty()) || o.community) {   // the model's own fixtures, when it has them; the community row's model name
         std::string answer;
         const std::string plan_log = basalt::platform::temp_dir() + "/basalt-bench-plan-" + std::to_string((long long) basalt::platform::process_id());
-        const std::string abs_model = fs::absolute(o.model).string();
-        const int asked = o.model.empty() ? 0 : engine_plan(engine_bin, {"--model", abs_model, "--gpu", "0"}, plan_log, answer);
+        const std::string abs_model = model_path.empty() ? std::string() : fs::absolute(model_path).string();
+        const int asked = abs_model.empty() ? 0 : engine_plan(engine_bin, probe_args(abs_model, {}), plan_log, answer);
         if (o.community) {
             community_model = asked == 0 ? basalt::program::plan_field(answer, "model") : std::string();
             community_arch = basalt::program::plan_field(answer, "arch");
+            const std::string adapter_kv = basalt::program::plan_field(answer, "community_kv");
+            if (asked != 0) community_plan_err = plan_complaint(plan_log);   // read it before the probes below reuse the log
             // the cache format users run, when the engine accepts one of the flags for this model
             std::string unused;
-            if (engine_plan(engine_bin, {"--model", abs_model, "--gpu", "0", "--kv", "int8"}, plan_log, unused) == 0) community_kv = "int8";
-            else if (engine_plan(engine_bin, {"--model", abs_model, "--gpu", "0", "--kv", "fp8"}, plan_log, unused) == 0) community_kv = "fp8";
+            if (engine_plan(engine_bin, probe_args(abs_model, {"--kv", "int8"}), plan_log, unused) == 0) community_kv = "int8";
+            // else the format the model's adapter names for community rows; a model that names none runs its default
+            else if (!adapter_kv.empty() &&
+                     engine_plan(engine_bin, probe_args(abs_model, {"--kv", adapter_kv}), plan_log, unused) == 0) community_kv = adapter_kv;
         }
         std::error_code rm_ec;
         fs::remove(plan_log, rm_ec);
         if (o.fixtures.empty()) o.fixtures = fixtures_for(fixtures_default(), answer);
     }
-    std::vector<std::string> quality_flags;
-    if (do_quality && !o.model.empty()) {   // what the gate starts this model with, and the window it scores
+    std::vector<std::string> kld_flags;
+    if (do_kld && !model_path.empty()) {   // what the wikitext KLD gate starts this model with, and the window it scores
         std::string answer;
         const std::string plan_log = basalt::platform::temp_dir() + "/basalt-bench-plan-" + std::to_string((long long) basalt::platform::process_id()) + ".log";
-        const int asked = engine_plan(engine_bin, {"--model", fs::absolute(o.model).string(), "--gpu", "0", "--ppl-base", o.kld_base}, plan_log, answer);
+        const int asked = engine_plan(engine_bin, probe_args(fs::absolute(model_path).string(), {"--ppl-base", o.kld_base}), plan_log, answer);
         std::error_code rm_ec;
         fs::remove(plan_log, rm_ec);
         if (asked != 0) {
-            basalt::log::error("basalt-bench", "--quality: the engine cannot plan this model");
+            basalt::log::error("basalt-bench", "--kld: the engine cannot plan this model");
             return 1;
         }
-        quality_flags = split(basalt::program::plan_field(answer, "quality_flags"), ' ');
+        kld_flags = split(basalt::program::plan_field(answer, "quality_flags"), ' ');
         const int window = std::atoi(basalt::program::plan_field(answer, "quality_window").c_str());
-        if (window > 0) o.quality_t = std::min(o.quality_t, window);
+        if (window > 0) o.kld_t = std::min(o.kld_t, window);
     }
-    for (const auto& kv : o.sets) set_arg(args, kv.first, kv.second);
-    if (!o.spec.empty()) set_arg(args, "--spec", o.spec);
-    if (o.model.empty()) for (const auto& a : o.passthrough) args.push_back(a);
-    else merge_args(args, o.passthrough);
-    // the GPUs, chosen here once as the server chooses them: the engine sees only those cards and says nothing again
-    if (!o.model.empty()) {
-        std::string gpu_value, gerr;
-        std::vector<basalt::program::GpuCard> used;
-        // a community run uses every visible card; CUDA_VISIBLE_DEVICES picks them
-        const std::string want = o.community ? "auto" : has_arg(args, "--gpu") ? arg_value(args, "--gpu") : o.gpu;
-        if (!basalt::program::select_gpus(want, "basalt-bench", gpu_value, used, gerr)) {
-            basalt::log::error("basalt-bench", "%s", gerr.c_str());
-            return 2;
-        }
-        set_arg(args, "--gpu", gpu_value);
-    }
-
     // fixtures, read before anything is started
-    std::vector<std::vector<int64_t>> decode_ids(3);
+    std::vector<std::vector<int64_t>> decode_ids(kDecodeCount);
     std::vector<std::vector<int64_t>> prefill_parts;
     if (do_decode)
-        for (size_t i = 0; i < 3; ++i) {
+        for (size_t i = 0; i < kDecodeCount; ++i) {
             if (!wants(kDecode[i].name)) continue;
             std::vector<std::vector<int64_t>> lines;
             if (!read_id_lines((fs::path(o.fixtures) / kDecode[i].file).string(), lines, err) || lines.empty()) {
@@ -831,19 +950,31 @@ int main(int argc, char** argv) {
         }
     }
 
+    const bool user_max_context = has_arg(args, "--max-context");
+    const std::vector<std::string> base_args = args;
     // the context the fixtures need, unless the command line gives one
-    if (!has_arg(args, "--max-context")) {
-        long long need = basalt::program::kDefaultContext;
-        for (size_t i = 0; i < 3; ++i)
-            if (!decode_ids[i].empty()) need = std::max(need, (long long) decode_ids[i].size() + kDecode[i].max_new + 16);
-        if (do_prefill)
-            for (long long depth : o.depths) {
-                const double scale = (double) depth / (double) kPrefillBase;
-                need = std::max(need, (long long) ((double) prefill_parts[1].size() * scale) + (long long) prefill_parts[0].size() +
-                                          (long long) prefill_parts[2].size() + kPrefillBaseDecode + 16);
-            }
-        set_arg(args, "--max-context", std::to_string(need));
+    if (!user_max_context) {
+        if (do_perf) {
+            long long need = basalt::program::kDefaultContext;
+            for (size_t i = 0; i < kDecodeCount; ++i)
+                if (!decode_ids[i].empty()) need = std::max(need, (long long) decode_ids[i].size() + kDecode[i].max_new + 16);
+            if (do_prefill)
+                for (long long depth : o.depths) {
+                    const double scale = (double) depth / (double) kPrefillBase;
+                    need = std::max(need, (long long) ((double) prefill_parts[1].size() * scale) + (long long) prefill_parts[0].size() +
+                                              (long long) prefill_parts[2].size() + kPrefillBaseDecode + 16);
+                }
+            set_arg(args, "--max-context", std::to_string(need));
+        } else if (do_quality) {
+            set_arg(args, "--max-context", std::to_string(o.quality_max_context));
+        } else {
+            set_arg(args, "--max-context", std::to_string(basalt::program::kDefaultContext));
+        }
     }
+    if (!do_perf && do_quality && !has_arg(args, "--prompt-cache"))
+        set_arg(args, "--prompt-cache", "0");
+    if (wants("grammar") && !has_arg(args, "--grammar"))
+        set_arg(args, "--grammar", "on");
     if (!community_kv.empty()) set_arg(args, "--kv", community_kv);
     if (o.print_command) {
         std::printf("%s --serve", engine_bin.c_str());
@@ -852,8 +983,10 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (o.community && community_model.empty()) {
-        basalt::log::error("basalt-bench", "--community: the engine reports no community model name for %s (architecture '%s'); "
-                           "no row was written", o.model.c_str(), community_arch.c_str());
+        const std::string why = fmt("--community: the engine reports no community model name for %s (architecture '%s'); "
+                                    "no row was written", o.model.c_str(), community_arch.c_str()) +
+                                (community_plan_err.empty() ? std::string() : "\n  the engine's plan said: " + community_plan_err);
+        basalt::log::error("basalt-bench", "%s", why.c_str());
         return 1;
     }
 
@@ -907,7 +1040,8 @@ int main(int argc, char** argv) {
     std::string peer_line;
     std::string engine_args_text;
     std::string lossy;   // the engine's flags that change the model's output (its INFO lossy=), comma separated
-    Quality quality;
+    basalt::program::quality::Summary quality;
+    KldGate kld;
 
     // ---- performance session
     std::vector<std::string> perf_args = args;
@@ -932,7 +1066,11 @@ int main(int argc, char** argv) {
         } else {
             sessions.push_back({o.decode, o.depths});
         }
-        std::mt19937_64 rng((uint64_t) std::chrono::steady_clock::now().time_since_epoch().count() ^ ((uint64_t) basalt::platform::process_id() << 32));
+        // --seed also seeds the prompts' random part, so two runs of a depth send the same tokens (the nonce below is the
+        // only random part of a prefill prompt); without it the prompts differ between invocations as before
+        std::mt19937_64 rng(o.seed > 0 ? (uint64_t) o.seed * 0x9E3779B97F4A7C15ull
+                                       : (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count() ^
+                                             ((uint64_t) basalt::platform::process_id() << 32));
         int n_requests = 0, n_decode_requests = 0;
         bool failed = false;
         for (size_t si = 0; si < sessions.size() && !failed; ++si) {
@@ -941,7 +1079,8 @@ int main(int argc, char** argv) {
         Engine eng;
         basalt::log::info("basalt-bench", "starting %s (log: %s)", engine_bin.c_str(), log_path.c_str());
         if (!eng.start(engine_bin, perf_args, log_path, err)) {
-            basalt::log::error("basalt-bench", "%s", err.c_str());
+            cleanup.on = false;   // the line above names this log: keep the directory it sits in
+            basalt::log::error("basalt-bench", "%s (engine log: %s)", err.c_str(), log_path.c_str());
             return 1;
         }
         {   // fixtures of another tokenizer would fail at the first request with ids past the vocabulary
@@ -1006,18 +1145,29 @@ int main(int argc, char** argv) {
             while (std::getline(lg, l))
                 if (l.find("peer GPU") != std::string::npos && l.find("experts") != std::string::npos) peer_line = l;
         }
+        const std::string eng_primary_bus = eng.info.count("gpus") ? eng.info["gpus"].substr(0, eng.info["gpus"].find(',')) : std::string();
+        auto snap_primary = [&]() {
+            Nvml::Snap s;
+            if (!eng_primary_bus.empty() && nvml.snap_bus(eng_primary_bus, s)) return s;
+            return nvml.snap(0);
+        };
         for (int run = 1; run <= o.reps && !failed; ++run) {
-            for (size_t i = 0; i < 3 && !failed; ++i) {
+            for (size_t i = 0; i < kDecodeCount && !failed; ++i) {
                 if (std::find(sess.decode.begin(), sess.decode.end(), kDecode[i].name) == sess.decode.end()) continue;
                 Result r;
                 r.name = kDecode[i].name;
                 r.run = run;
-                if (!eng.request(sampling_keys(kDecode[i].temperature, o.seed), kDecode[i].max_new, decode_ids[i], r.d)) {
+                std::string keys = sampling_keys(kDecode[i].temperature, o.seed);
+                if (kDecode[i].grammar != nullptr) {
+                    keys += " grammar=";
+                    keys += kDecode[i].grammar;
+                }
+                if (!eng.request(keys, kDecode[i].max_new, decode_ids[i], r.d)) {
                     basalt::log::error("basalt-bench", "%s (run %d): %s", r.name.c_str(), run, r.d.err.c_str());
                     failed = true;
                     break;
                 }
-                const Nvml::Snap s = nvml.snap(0);
+                const Nvml::Snap s = snap_primary();
                 r.sm_mhz = s.sm_mhz;
                 r.mem_mhz = s.mem_mhz;
                 ++n_requests;
@@ -1048,7 +1198,7 @@ int main(int argc, char** argv) {
                     failed = true;
                     break;
                 }
-                const Nvml::Snap s = nvml.snap(0);
+                const Nvml::Snap s = snap_primary();
                 r.sm_mhz = s.sm_mhz;
                 r.mem_mhz = s.mem_mhz;
                 ++n_requests;
@@ -1084,39 +1234,150 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ---- quality session
+    // ---- quality suite session (--quality FILE)
     if (do_quality) {
+        quality.ref_path = o.quality_ref;
+        quality.role = o.quality_role;
+        quality.smoke = o.smoke;
+        quality.top_k = o.quality_top;
+        quality.boot = o.quality_boot;
+        int eff_max_context = o.quality_max_context;
+        if (!o.quality_max_context_set && user_max_context) {
+            const int parsed = std::atoi(arg_value(base_args, "--max-context").c_str());
+            if (parsed >= 2) eff_max_context = parsed;
+        }
+        quality.max_context = eff_max_context;
+
+        basalt::program::quality::Reference ref;
+        if (!basalt::program::quality::load_reference(o.quality_ref, ref, quality.err)) {
+            basalt::log::error("basalt-bench", "%s", quality.err.c_str());
+        } else {
+            quality.ref_model = ref.model_name;
+            const std::vector<int64_t> convs =
+                basalt::program::quality::select_conversations(ref, o.smoke, eff_max_context, quality.n_convs_skipped);
+            if (convs.empty()) {
+                quality.err = "no conversations selected from reference (check --quality-max-context / --smoke)";
+                basalt::log::error("basalt-bench", "%s", quality.err.c_str());
+            } else {
+                std::vector<std::string> qa = base_args;
+                if (!user_max_context) set_arg(qa, "--max-context", std::to_string(o.quality_max_context));
+                if (!has_arg(qa, "--prompt-cache")) set_arg(qa, "--prompt-cache", "0");
+                const std::string rows_path = (fs::path(work) / "quality_rows.txt").string();
+                basalt::platform::remove_file(rows_path);
+                set_arg(qa, "--ppl-out", rows_path);
+                for (const auto& a : qa) quality.engine_args += (quality.engine_args.empty() ? "" : " ") + a;
+
+                Engine eng;
+                const auto t0 = Clock::now();
+                basalt::log::info("basalt-bench", "starting the engine for the quality suite (%zu conversations)", convs.size());
+                if (!eng.start(engine_bin, qa, (fs::path(work) / "engine-quality.log").string(), quality.err)) {
+                    basalt::log::error("basalt-bench", "%s", quality.err.c_str());
+                } else {
+                    if (info.empty()) info = eng.info;
+                    if (eng.info.count("lossy")) lossy = eng.info["lossy"];
+                    quality.load_s = secs(t0, Clock::now());
+                    const auto t1 = Clock::now();
+                    basalt::program::quality::Scorer scorer(ref, o.quality_role);
+                    uint64_t prev_off = 0;
+                    bool ok = true;
+                    std::vector<basalt::program::quality::ParsedRow> parsed;
+                    for (size_t idx = 0; idx < convs.size(); ++idx) {
+                        const int64_t c = convs[idx];
+                        const int64_t first_pos = basalt::program::quality::first_scored_pos(ref, c, o.quality_role);
+                        if (first_pos < 0) continue;
+                        const int64_t a = ref.conv_off[static_cast<size_t>(c)];
+                        const int64_t b = ref.conv_off[static_cast<size_t>(c + 1)];
+                        std::vector<int64_t> ids;
+                        ids.reserve(static_cast<size_t>(b - a));
+                        for (int64_t k = a; k < b; ++k) ids.push_back(static_cast<int64_t>(ref.tokens[static_cast<size_t>(k)]));
+                        const std::string keys = fmt(" score=%lld score_top=%d ppl_t=16", (long long) first_pos, o.quality_top);
+                        Done d;
+                        if (!eng.request(keys, 1, ids, d)) {
+                            quality.err = fmt("conv %lld: %s", (long long) c, d.err.c_str());
+                            ok = false;
+                            break;
+                        }
+                        uint64_t cur_size = 0;
+                        if (!basalt::platform::file_size(rows_path, cur_size) || cur_size < prev_off) {
+                            quality.err = fmt("conv %lld: cannot read %s", (long long) c, rows_path.c_str());
+                            ok = false;
+                            break;
+                        }
+                        const uint64_t delta = cur_size - prev_off;
+                        std::string chunk(static_cast<size_t>(delta), '\0');
+                        if (delta > 0) {
+                            const int fd = basalt::platform::open_fd_utf8(rows_path);
+                            const bool r_ok = fd >= 0 && basalt::platform::pread_all(fd, chunk.data(), delta, prev_off);
+                            if (fd >= 0) basalt::platform::close_fd(fd);
+                            if (!r_ok) {
+                                quality.err = fmt("conv %lld: failed reading %s", (long long) c, rows_path.c_str());
+                                ok = false;
+                                break;
+                            }
+                        }
+                        prev_off = cur_size;
+                        if (!basalt::program::quality::parse_basalt_rows(chunk.data(), chunk.size(), parsed, quality.err) ||
+                            !scorer.add_conversation(c, parsed, quality.err)) {
+                            ok = false;
+                            break;
+                        }
+                        if ((idx + 1) % 10 == 0 || idx + 1 == convs.size())
+                            basalt::log::raw("  quality %zu/%zu convs (conv %lld, %zu rows) %.0f s\n",
+                                             idx + 1, convs.size(), (long long) c, parsed.size(), secs(t1, Clock::now()));
+                    }
+                    quality.run_s = secs(t1, Clock::now());
+                    eng.stop();
+                    if (ok) {
+                        quality.missing_ref_ids = scorer.missing_ref_ids();
+                        if (quality.missing_ref_ids > 0) {
+                            basalt::log::warn("basalt-bench", "%lld reference ids were not in the engine top-K rows (non-target ids bounded by row minimum)",
+                                              (long long) quality.missing_ref_ids);
+                        }
+                        if (!basalt::program::quality::summarize(scorer.scored_rows(), o.quality_role, o.quality_boot, 0, quality, quality.err)) {
+                            basalt::log::error("basalt-bench", "%s", quality.err.c_str());
+                        }
+                    } else {
+                        basalt::log::error("basalt-bench", "%s", quality.err.c_str());
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- wikitext KLD gate session (--kld)
+    if (do_kld) {
         uint32_t n_ctx = 0;
         int32_t n_vocab = 0, n_chunk = 0;
         std::vector<std::vector<int64_t>> chunks;
-        quality.t = o.quality_t;
-        quality.n_chunks_asked = o.quality_chunks;
-        if (!read_kld_base(o.kld_base, n_ctx, n_vocab, n_chunk, chunks, o.quality_chunks, quality.err)) {
-            basalt::log::error("basalt-bench", "%s", quality.err.c_str());
+        kld.t = o.kld_t;
+        kld.n_chunks_asked = o.kld_chunks;
+        if (!read_kld_base(o.kld_base, n_ctx, n_vocab, n_chunk, chunks, o.kld_chunks, kld.err)) {
+            basalt::log::error("basalt-bench", "%s", kld.err.c_str());
         } else {
             std::vector<std::string> qa = args;
-            for (size_t f = 0; f < quality_flags.size(); ++f) {
-                const std::string& a = quality_flags[f];
+            for (size_t f = 0; f < kld_flags.size(); ++f) {
+                const std::string& a = kld_flags[f];
                 if (a.empty()) continue;
-                if (f + 1 < quality_flags.size() && quality_flags[f + 1].rfind("--", 0) != 0) {
-                    set_arg(qa, a, quality_flags[++f]);
+                if (f + 1 < kld_flags.size() && kld_flags[f + 1].rfind("--", 0) != 0) {
+                    set_arg(qa, a, kld_flags[++f]);
                 } else if (!has_arg(qa, a) && !(a == "--resident-experts" && has_arg(qa, "--mmap-experts"))) {
                     qa.push_back(a);
                 }
             }
             const std::string rows = (fs::path(work) / "rows.tsv").string();
-            std::remove(rows.c_str());
+            basalt::platform::remove_file(rows);
             set_arg(qa, "--ppl-base", o.kld_base);
             set_arg(qa, "--ppl-out", rows);
-            for (const auto& a : qa) quality.args += (quality.args.empty() ? "" : " ") + a;
+            for (const auto& a : qa) kld.args += (kld.args.empty() ? "" : " ") + a;
             Engine eng;
             const auto t0 = Clock::now();
-            basalt::log::info("basalt-bench", "starting the engine for the quality gate");
-            if (!eng.start(engine_bin, qa, (fs::path(work) / "engine-quality.log").string(), quality.err)) {
-                basalt::log::error("basalt-bench", "%s", quality.err.c_str());
+            basalt::log::info("basalt-bench", "starting the engine for the wikitext KLD gate");
+            if (!eng.start(engine_bin, qa, (fs::path(work) / "engine-kld.log").string(), kld.err)) {
+                basalt::log::error("basalt-bench", "%s", kld.err.c_str());
             } else {
+                if (info.empty()) info = eng.info;
                 if (eng.info.count("lossy")) lossy = eng.info["lossy"];
-                quality.load_s = secs(t0, Clock::now());
+                kld.load_s = secs(t0, Clock::now());
                 const auto t1 = Clock::now();
                 const int64_t first = (int64_t) (n_ctx / 2);
                 double pp_ms = 0, dec_ms = 0;
@@ -1124,22 +1385,22 @@ int main(int argc, char** argv) {
                 for (size_t k = 0; k < chunks.size(); ++k) {
                     std::vector<int64_t> ids(chunks[k].begin(), chunks[k].begin() + first + 1);
                     Done d;
-                    const std::string keys = fmt(" ppl=%zu ppl_t=%d", k, o.quality_t);
+                    const std::string keys = fmt(" ppl=%zu ppl_t=%d", k, o.kld_t);
                     if (!eng.request(keys, (long long) n_ctx - 1 - first, ids, d)) {
-                        quality.err = fmt("chunk %zu: %s", k, d.err.c_str());
+                        kld.err = fmt("chunk %zu: %s", k, d.err.c_str());
                         ok = false;
                         break;
                     }
                     pp_ms += d.prompt_ms;
                     dec_ms += d.decode_ms;
-                    if ((k + 1) % 10 == 0) basalt::log::raw("  quality %zu/%zu chunks, %.0f s\n", k + 1, chunks.size(), secs(t1, Clock::now()));
+                    if ((k + 1) % 10 == 0) basalt::log::raw("  kld %zu/%zu chunks, %.0f s\n", k + 1, chunks.size(), secs(t1, Clock::now()));
                 }
-                quality.run_s = secs(t1, Clock::now());
+                kld.run_s = secs(t1, Clock::now());
                 eng.stop();
                 if (ok) {
-                    summarize_rows(rows, quality);
-                    quality.prompt_ms_chunk = pp_ms / (double) chunks.size();
-                    quality.decode_ms_chunk = dec_ms / (double) chunks.size();
+                    summarize_rows(rows, kld);
+                    kld.prompt_ms_chunk = pp_ms / (double) chunks.size();
+                    kld.decode_ms_chunk = dec_ms / (double) chunks.size();
                 }
             }
         }
@@ -1148,6 +1409,20 @@ int main(int argc, char** argv) {
 
     // ---- report
     const std::string model = arg_value(args, "--model");
+
+    // First finite positive value on the first line of an nvidia-smi CSV reply (e.g. "[N/A], 250.00" -> 250.0).
+    auto first_positive_csv = [](const std::string& csv) -> double {
+        const size_t nl = csv.find_first_of("\r\n");
+        const std::string line = nl == std::string::npos ? csv : csv.substr(0, nl);
+        for (const std::string& field : split(line, ',')) {
+            char* end = nullptr;
+            const double v = std::strtod(field.c_str(), &end);
+            if (end == field.c_str()) continue;
+            while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) ++end;
+            if (*end == '\0' && std::isfinite(v) && v > 0) return v;
+        }
+        return -1;
+    };
 
     // the power limit of the primary GPU (the first card the engine reports, by PCI bus id): as set now, or the label the caller gave
     std::string primary_bus;
@@ -1158,16 +1433,21 @@ int main(int argc, char** argv) {
     if (!o.power_label.empty()) {
         power = o.power_label;
         if (all_digits(power)) power += " W";
-    } else if (have_primary && primary.power_limit_w > 0) {
-        power = fmt("%.0f W", primary.power_limit_w);
-    } else if (primary_bus.empty() && !gpus_start.empty() && gpus_start[0].power_limit_w > 0) {
-        power = fmt("%.0f W", gpus_start[0].power_limit_w);
+    } else if (have_primary && primary.effective_power_limit_w() > 0) {
+        power = fmt("%.0f W", primary.effective_power_limit_w());
+    } else if (primary_bus.empty() && !gpus_start.empty() && gpus_start[0].effective_power_limit_w() > 0) {
+        power = fmt("%.0f W", gpus_start[0].effective_power_limit_w());
     } else if (const auto smi = basalt::platform::capture_output(
-                   {"nvidia-smi", "-i", primary_bus.empty() ? "0" : primary_bus, "--query-gpu=power.limit", "--format=csv,noheader,nounits"}, false);
-               smi && std::atof(smi->c_str()) > 0) {
-        power = fmt("%.0f W", std::atof(smi->c_str()));
+                   {"nvidia-smi", "-i", primary_bus.empty() ? "0" : primary_bus,
+                    "--query-gpu=power.limit,enforced.power.limit", "--format=csv,noheader,nounits"}, false);
+               smi) {
+        if (const double w = first_positive_csv(*smi); w > 0) power = fmt("%.0f W", w);
     }
-    if (power == "unknown") basalt::log::warn("basalt-bench", "the power limit could not be read; pass --power-label W");
+    // an integrated GPU has no power limit NVML reads (the system's is not the GPU's): no warning, the table says unknown.
+    // Under --community a discrete GPU cannot use --power-label; the community-row check below reports any unread limit.
+    const bool primary_integrated = have_primary && primary.vram_gib <= 0;
+    if (power == "unknown" && !primary_integrated && !o.community)
+        basalt::log::warn("basalt-bench", "the power limit could not be read; pass --power-label W");
 
     // one table row per test: values over the repetitions
     struct Row {
@@ -1184,7 +1464,7 @@ int main(int argc, char** argv) {
             if (x.name == "prefill" && x.depth == depth) r.ts.push_back(prefill_engine_ts(x.d));
         if (!r.ts.empty()) rows.push_back(std::move(r));
     }
-    for (size_t i = 0; i < 3; ++i) {
+    for (size_t i = 0; i < kDecodeCount; ++i) {
         Row r;
         r.test = std::string("tg ") + kDecode[i].name;
         r.decode = true;
@@ -1270,9 +1550,31 @@ int main(int argc, char** argv) {
         }
         std::string gpu_err;
         std::vector<std::pair<std::string, Nvml::Snap>> cards;
+        const uint64_t ram_b = basalt::platform::total_physical_memory();
         for (const std::string& id : basalt::program::split_gpu_ids(info.count("gpus") ? info["gpus"] : "")) {
             Nvml::Snap g;
-            if (!nvml.snap_bus(id, g) || g.name.empty() || g.vram_gib <= 0 || g.power_enforced_w <= 0) {
+            if (!nvml.snap_bus(id, g) || g.name.empty()) {
+                gpu_err = "NVML could not read the GPU at " + id;
+                break;
+            }
+            // NVML gives an integrated GPU no memory size and no power limit: its memory is the machine's, and
+            // its power is the submitter's to state, since the SoC's limit is not the GPU's
+            const bool integrated = g.vram_gib <= 0;
+            if (integrated) {
+                g.vram_gib = (double) ram_b / (double) (1ull << 30);
+                g.power_enforced_w = o.power_label.empty() ? -1 : std::atof(o.power_label.c_str());
+                g.pcie_gen = g.pcie_width = -1;   // no PCIe link: NVML's answer for one is not a link
+                if (g.power_enforced_w <= 0) {
+                    gpu_err = "the GPU at " + id + " is integrated and NVML reads no power limit for it: pass --power-label W "
+                              "with the system's power limit";
+                    break;
+                }
+            }
+            if (!integrated && !o.power_label.empty()) {   // a discrete card's row takes the limit NVML reads, never a label
+                gpu_err = "--power-label is for an integrated GPU; NVML reads the limit of the GPU at " + id;
+                break;
+            }
+            if (g.vram_gib <= 0 || g.power_enforced_w <= 0) {
                 gpu_err = "NVML could not read the GPU at " + id;
                 break;
             }
@@ -1280,7 +1582,6 @@ int main(int argc, char** argv) {
             crow.gpus.push_back({g.name, g.vram_gib, g.power_enforced_w, pcie_text(g), h2d_of(hw, id)});
             cards.emplace_back(id, g);
         }
-        const uint64_t ram_b = basalt::platform::total_physical_memory();
         if (gpu_err.empty() && crow.gpus.empty()) gpu_err = "the engine did not report which GPUs it used";
         if (gpu_err.empty() && (pre_tps[0] <= 0 || pre_tps[1] <= 0 || dec_ms <= 0)) gpu_err = "a request reported no time";
         if (gpu_err.empty() && ram_b == 0) gpu_err = "the system RAM size could not be read";
@@ -1295,6 +1596,7 @@ int main(int argc, char** argv) {
         crow.submitter = o.submitter;
         crow.date = day;
         crow.commit = BASALT_BENCH_GIT;
+        crow.engine_version = BASALT_VERSION;
         crow.preset = "community-1";
         crow.model = community_model;
         if (!info.count("kv") || info["kv"].empty()) {
@@ -1306,7 +1608,7 @@ int main(int argc, char** argv) {
         crow.cpu = hw.cpu;
         crow.ram_gbps = hw.ram_gbps;
         crow.os = basalt::platform::host_os_name();
-        crow.quant = info.count("quant") ? info["quant"] : "unknown";
+        crow.quant = info.count("quant") ? info["quant"] : basalt::program::kUnknownLabel;
         crow.prefill_16k_tps = pre_tps[0];
         crow.prefill_64k_tps = pre_tps[1];
         crow.decode_tps = dec_tok / (dec_ms / 1000.0);
@@ -1329,14 +1631,40 @@ int main(int argc, char** argv) {
                    pre_tps[0], pre_s[0], pre_tps[1], pre_s[1], dec_tok / (dec_ms / 1000.0), dec_tok, dec_ms / 1000.0);
     }
     if (o.format == "md" && do_quality) {
-        rep += fmt("\nquality gate: %d chunks asked, T=%d\n", quality.n_chunks_asked, quality.t);
+        rep += fmt("\nquality suite: %s (role=%s, top=%d, max_context=%d, boot=%d%s)\n",
+                   quality.ref_path.c_str(), basalt::program::quality::role_filter_name(quality.role),
+                   quality.top_k, quality.max_context, quality.boot, quality.smoke ? ", smoke" : "");
         if (!quality.ran) {
-            rep += "quality gate failed: " + quality.err + "\n";
+            rep += "quality suite failed: " + quality.err + "\n";
         } else {
-            rep += fmt("chunks %lld  rows %lld\n", quality.chunks, quality.rows);
-            rep += fmt("PPL %.4f +/- %.4f   base PPL %.4f   ln(PPL/base) %.5f\n", quality.ppl, quality.ppl_err, quality.base_ppl, quality.ln_ratio);
-            rep += fmt("KLD mean %.5f  median %.5f  p99 %.4f  max %.4f\n", quality.kld_mean, quality.kld_median, quality.kld_p99, quality.kld_max);
-            rep += fmt("same top-1 %.2f%%   mean |dlogp| of the base top-1 %.5f\n", quality.top1_pct, quality.dlogp);
+            rep += fmt("rows %lld  conversations %lld", (long long) quality.n_rows, (long long) quality.n_convs);
+            if (quality.n_convs_skipped > 0) rep += fmt(" (%lld skipped > max_context)", (long long) quality.n_convs_skipped);
+            rep += "\n";
+            rep += fmt("KLD mean %.6f +/- %.6f  (naive +/- %.6f)\n", quality.kld_mean, quality.kld_se, quality.kld_naive_se);
+            rep += fmt("  median %.6f  p90 %.6f  p95 %.6f  p99 %.6f  p99.9 %.6f  max %.6f\n",
+                       quality.kld_median, quality.kld_p90, quality.kld_p95, quality.kld_p99, quality.kld_p99_9, quality.kld_max);
+            rep += fmt("same top-1 %.2f +/- %.2f%%   mean dp %.2f +/- %.2f%%   RMS dp %.2f +/- %.2f%%\n",
+                       quality.top1 * 100.0, quality.top1_se * 100.0,
+                       quality.dp_mean * 100.0, quality.dp_mean_se * 100.0,
+                       quality.dp_rms * 100.0, quality.dp_rms_se * 100.0);
+            rep += fmt("PPL %.4f +/- %.4f   base PPL %.4f +/- %.4f   ln(PPL/base) %.6f +/- %.6f   ratio %.6f +/- %.6f\n",
+                       quality.ppl_q, quality.ppl_q_se, quality.ppl_base, quality.ppl_base_se,
+                       quality.ln_ppl_ratio, quality.ln_ppl_ratio_se, quality.ppl_ratio, quality.ppl_ratio_se);
+            if (quality.rows_target_outside_topk > 0)
+                rep += fmt("rows with next token outside top-K (excluded from PPL): %lld\n", (long long) quality.rows_target_outside_topk);
+            if (quality.missing_ref_ids > 0)
+                rep += fmt("warning: %lld reference ids missing from top-K rows (non-target ids bounded by row minimum)\n", (long long) quality.missing_ref_ids);
+        }
+    }
+    if (o.format == "md" && do_kld) {
+        rep += fmt("\nkld gate: %d chunks asked, T=%d\n", kld.n_chunks_asked, kld.t);
+        if (!kld.ran) {
+            rep += "kld gate failed: " + kld.err + "\n";
+        } else {
+            rep += fmt("chunks %lld  rows %lld\n", kld.chunks, kld.rows);
+            rep += fmt("PPL %.4f +/- %.4f   base PPL %.4f   ln(PPL/base) %.5f\n", kld.ppl, kld.ppl_err, kld.base_ppl, kld.ln_ratio);
+            rep += fmt("KLD mean %.5f  median %.5f  p99 %.4f  max %.4f\n", kld.kld_mean, kld.kld_median, kld.kld_p99, kld.kld_max);
+            rep += fmt("same top-1 %.2f%%   mean |dlogp| of the base top-1 %.5f\n", kld.top1_pct, kld.dlogp);
         }
     }
     if (o.format == "md" && !lossy.empty()) rep += "\nLOSSY: lossy flags were on, so these numbers don't compare with a run without them\n";
@@ -1357,7 +1685,7 @@ int main(int argc, char** argv) {
         for (const auto& g : gpus_start) {
             j.begin_obj();
             j.key("name"); j.str(g.name);
-            j.key("power_limit_w"); j.num(g.power_limit_w);
+            j.key("power_limit_w"); j.num(g.effective_power_limit_w());
             j.key("power_max_w"); j.num(g.power_max_w);
             j.key("sm_mhz"); j.integer(g.sm_mhz);
             j.key("mem_mhz"); j.integer(g.mem_mhz);
@@ -1446,20 +1774,65 @@ int main(int argc, char** argv) {
             j.begin_obj();
             j.key("ran"); j.boolean(quality.ran);
             j.key("error"); j.str(quality.err);
-            j.key("chunks"); j.integer(quality.chunks);
-            j.key("rows"); j.integer(quality.rows);
-            j.key("t"); j.integer(quality.t);
-            j.key("ppl"); j.num(quality.ppl);
-            j.key("ppl_err"); j.num(quality.ppl_err);
-            j.key("base_ppl"); j.num(quality.base_ppl);
+            j.key("ref"); j.str(quality.ref_path);
+            j.key("ref_model"); j.str(quality.ref_model);
+            j.key("role"); j.str(basalt::program::quality::role_filter_name(quality.role));
+            j.key("smoke"); j.boolean(quality.smoke);
+            j.key("top_k"); j.integer(quality.top_k);
+            j.key("max_context"); j.integer(quality.max_context);
+            j.key("boot"); j.integer(quality.boot);
+            j.key("rows"); j.integer(quality.n_rows);
+            j.key("conversations"); j.integer(quality.n_convs);
+            j.key("conversations_skipped"); j.integer(quality.n_convs_skipped);
+            j.key("missing_ref_ids"); j.integer(quality.missing_ref_ids);
+            j.key("rows_target_outside_topk"); j.integer(quality.rows_target_outside_topk);
             j.key("kld_mean"); j.num(quality.kld_mean);
+            j.key("kld_se"); j.num(quality.kld_se);
+            j.key("kld_naive_se"); j.num(quality.kld_naive_se);
             j.key("kld_median"); j.num(quality.kld_median);
+            j.key("kld_p90"); j.num(quality.kld_p90);
+            j.key("kld_p95"); j.num(quality.kld_p95);
             j.key("kld_p99"); j.num(quality.kld_p99);
+            j.key("kld_p99_9"); j.num(quality.kld_p99_9);
             j.key("kld_max"); j.num(quality.kld_max);
-            j.key("top1_pct"); j.num(quality.top1_pct);
-            j.key("prompt_ms_per_chunk"); j.num(quality.prompt_ms_chunk);
-            j.key("decode_ms_per_chunk"); j.num(quality.decode_ms_chunk);
-            j.key("engine_args"); j.str(quality.args);
+            j.key("top1_pct"); j.num(quality.top1 * 100.0);
+            j.key("top1_pct_se"); j.num(quality.top1_se * 100.0);
+            j.key("dp_mean_pct"); j.num(quality.dp_mean * 100.0);
+            j.key("dp_mean_pct_se"); j.num(quality.dp_mean_se * 100.0);
+            j.key("dp_rms_pct"); j.num(quality.dp_rms * 100.0);
+            j.key("dp_rms_pct_se"); j.num(quality.dp_rms_se * 100.0);
+            j.key("ppl_q"); j.num(quality.ppl_q);
+            j.key("ppl_q_se"); j.num(quality.ppl_q_se);
+            j.key("ppl_base"); j.num(quality.ppl_base);
+            j.key("ppl_base_se"); j.num(quality.ppl_base_se);
+            j.key("ln_ppl_ratio"); j.num(quality.ln_ppl_ratio);
+            j.key("ln_ppl_ratio_se"); j.num(quality.ln_ppl_ratio_se);
+            j.key("ppl_ratio"); j.num(quality.ppl_ratio);
+            j.key("ppl_ratio_se"); j.num(quality.ppl_ratio_se);
+            j.key("load_s"); j.num(quality.load_s);
+            j.key("run_s"); j.num(quality.run_s);
+            j.key("engine_args"); j.str(quality.engine_args);
+            j.end_obj();
+        }
+        if (do_kld) {
+            j.key("kld");
+            j.begin_obj();
+            j.key("ran"); j.boolean(kld.ran);
+            j.key("error"); j.str(kld.err);
+            j.key("chunks"); j.integer(kld.chunks);
+            j.key("rows"); j.integer(kld.rows);
+            j.key("t"); j.integer(kld.t);
+            j.key("ppl"); j.num(kld.ppl);
+            j.key("ppl_err"); j.num(kld.ppl_err);
+            j.key("base_ppl"); j.num(kld.base_ppl);
+            j.key("kld_mean"); j.num(kld.kld_mean);
+            j.key("kld_median"); j.num(kld.kld_median);
+            j.key("kld_p99"); j.num(kld.kld_p99);
+            j.key("kld_max"); j.num(kld.kld_max);
+            j.key("top1_pct"); j.num(kld.top1_pct);
+            j.key("prompt_ms_per_chunk"); j.num(kld.prompt_ms_chunk);
+            j.key("decode_ms_per_chunk"); j.num(kld.decode_ms_chunk);
+            j.key("engine_args"); j.str(kld.args);
             j.end_obj();
         }
         j.end_obj();
@@ -1467,27 +1840,32 @@ int main(int argc, char** argv) {
     }
     std::fputs(rep.c_str(), stdout);
     if (!community_row.empty()) {
-        const std::string path = o.community_file.empty() ? std::string(BASALT_BENCH_SOURCE_DIR) + "/docs/community/benchmarks.json"
-                                                          : o.community_file;
+        const std::string dir = o.community_dir.empty() ? std::string(BASALT_BENCH_SOURCE_DIR) + "/docs/community" : o.community_dir;
         std::string why;
         basalt::program::CommunityEdit edit;
-        const bool added = basalt::program::community_add_row_file(path, crow, why, &edit);
+        bool added = false;
+        std::error_code dir_ec;
+        // a release build names the checkout of the machine that built it: never create that path here
+        if (o.community_dir.empty() && !fs::is_directory(dir, dir_ec))
+            why = "the checkout this build came from is not on this machine; give --community-dir DIR";
+        else
+            added = basalt::program::community_write_run(dir, crow, why, &edit);
         std::printf("\nCOMMUNITY ROW:\n%s\n", (added ? edit.row_text : community_row).c_str());
         std::fflush(stdout);
         if (added && edit.replaced) {
-            basalt::log::info("basalt-bench", "runs[%zu] of %s has this run's setup (submitter, model, quant, GPUs, CPU, RAM, system): it was updated in "
-                              "place, not added", edit.index, path.c_str());
+            basalt::log::info("basalt-bench", "%s already held a run of this setup (submitter, model, quant, GPUs, CPU, RAM, system): it was overwritten",
+                              edit.path.c_str());
             if (!edit.notes.empty())
                 basalt::log::info("basalt-bench", "its notes were kept: \"%s\". Check they still apply to this run", edit.notes.c_str());
-            basalt::log::info("basalt-bench", "review the row, commit it and open a pull request (docs/community.md)");
+            basalt::log::info("basalt-bench", "review the file, commit it and open a pull request (docs/community.md)");
         } else if (added) {
-            basalt::log::info("basalt-bench", "the row was added to %s; review it, commit it and open a pull request (docs/community.md)",
-                              path.c_str());
+            basalt::log::info("basalt-bench", "the run was written to %s; review it, commit it and open a pull request (docs/community.md)",
+                              edit.path.c_str());
         } else {
-            basalt::log::warn("basalt-bench", "the row was not added to %s (%s); paste it at the end of the runs list of docs/community/benchmarks.json, "
-                              "run python3 tools/check_benchmarks.py --fix on it and open a pull request (docs/community.md)",
-                              path.c_str(), why.c_str());
+            basalt::log::warn("basalt-bench", "the run was not written under %s (%s); save the row above as docs/community/runs/MODEL/ID.json "
+                              "(MODEL: the model name in lower case, ID: see docs/community.md), run python3 tools/check_benchmarks.py --fix on "
+                              "docs/community and open a pull request (docs/community.md)", dir.c_str(), why.c_str());
         }
     }
-    return do_quality && !quality.ran ? 1 : 0;
+    return (do_kld && !kld.ran) || (do_quality && !quality.ran) ? 1 : 0;
 }

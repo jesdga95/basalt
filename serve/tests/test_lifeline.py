@@ -33,6 +33,16 @@ SERVER = textwrap.dedent("""
 """)
 
 
+class Reap(unittest.TestCase):
+    def test_reap_ends_a_child_that_ignores_terminate(self):
+        stubborn = [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(600)"]
+        child = lifeline.popen(stubborn)
+        time.sleep(0.5)
+        self.assertGreaterEqual(lifeline.reap(grace=1.0), 1)
+        self.assertIsNotNone(child.poll())
+        self.assertEqual(lifeline.reap(grace=1.0), 0)
+
+
 class Flags(unittest.TestCase):
     """What the Popen gets on each platform, without starting anything."""
 
@@ -80,6 +90,27 @@ class Flags(unittest.TestCase):
         if os.name == "nt":
             self.skipTest("Windows")
         self.assertFalse(lifeline._contain(mock.Mock()))
+
+    def test_contain_closes_job_handle_when_set_information_fails(self):
+        import ctypes
+        from types import SimpleNamespace
+
+        fake_wintypes = SimpleNamespace(HANDLE=ctypes.c_void_p, LPVOID=ctypes.c_void_p,
+                                        LPCWSTR=ctypes.c_wchar_p, DWORD=ctypes.c_uint32)
+        k32 = mock.Mock()
+        k32.CreateJobObjectW.return_value = 12345
+        k32.SetInformationJobObject.return_value = 0
+        saved_job = lifeline._job
+        lifeline._job = None
+        try:
+            with mock.patch.dict(sys.modules, {"ctypes.wintypes": fake_wintypes}), \
+                    mock.patch.object(ctypes, "wintypes", fake_wintypes, create=True), \
+                    mock.patch.object(ctypes, "WinDLL", return_value=k32, create=True):
+                self.assertFalse(lifeline._contain(mock.Mock(_handle=99)))
+            k32.CloseHandle.assert_called_once_with(12345)
+            self.assertIsNone(lifeline._job)
+        finally:
+            lifeline._job = saved_job
 
 
 @unittest.skipUnless(lifeline.LINUX and lifeline._prctl is not None, "needs PR_SET_PDEATHSIG")

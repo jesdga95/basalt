@@ -83,21 +83,22 @@ std::vector<DflySpec> dfly_specs(const DflyDims& d) {
     std::vector<DflySpec> v;
     auto add = [&](std::string n, std::vector<uint64_t> s, bool f32 = false) { v.push_back({std::move(n), std::move(s), f32, false}); };
     auto q8 = [&](std::string n, std::vector<uint64_t> s) { v.push_back({std::move(n), std::move(s), false, true}); };
+    auto q4 = [&](std::string n, std::vector<uint64_t> s) { v.push_back({std::move(n), std::move(s), false, false, true}); };
     for (int i = 0; i < d.layers; ++i) {
         const std::string p = std::to_string(i) + ".";
         add(p + "input_layernorm.weight", {E}, true);
         add(p + "post_attention_layernorm.weight", {E}, true);
-        q8(p + "mlp.gate_proj.weight", {F, E});
-        q8(p + "mlp.up_proj.weight", {F, E});
-        q8(p + "mlp.down_proj.weight", {E, F});
+        q4(p + "mlp.gate_proj.weight", {F, E});
+        q4(p + "mlp.up_proj.weight", {F, E});
+        q4(p + "mlp.down_proj.weight", {E, F});
         q8(p + "self_attn.q_a_proj.weight", {Q, E});
         add(p + "self_attn.q_a_layernorm.weight", {Q}, true);
         q8(p + "self_attn.q_b_proj.weight", {H * 256, Q});
         q8(p + "self_attn.kv_a_proj_with_mqa.weight", {576, E});
         add(p + "self_attn.kv_a_layernorm.weight", {512}, true);
         add(p + "self_attn.kv_b_proj.weight", {H * 448, 512});
-        q8(p + "self_attn.linear_gate.weight", {H * 256, E});
-        q8(p + "self_attn.o_proj.weight", {E, H * 256});
+        q4(p + "self_attn.linear_gate.weight", {H * 256, E});
+        q4(p + "self_attn.o_proj.weight", {E, H * 256});
         add(p + "self_attn.post_proj_norm.weight", {E}, true);
         add(p + "self_attn.learnable_sink_param", {H}, true);
     }
@@ -127,6 +128,10 @@ bool dfly_check_shapes(const std::map<std::string, DflyTensor>& tensors, DflyDim
         err = "dfly: tensors final_norm, 0.mlp.gate_proj, 0.self_attn.q_a_proj, 0.self_attn.linear_gate or hidden_correction.gate_proj are missing";
         return false;
     }
+    if ((*fn)[0] == 0 || (*gp)[0] == 0 || (*qa)[0] == 0 || (*lg)[0] == 0 || (*lg)[0] % 256 != 0 || (*hg)[0] == 0) {
+        err = "dfly: one or more drafter dimensions are zero or not aligned";
+        return false;
+    }
     d.E = (int) (*fn)[0];
     d.ffn = (int) (*gp)[0];
     d.q_lora = (int) (*qa)[0];
@@ -146,11 +151,14 @@ bool dfly_check_shapes(const std::map<std::string, DflyTensor>& tensors, DflyDim
     return true;
 }
 
-bool dfly_draft_loop(int n, int32_t anchor, const std::function<bool(int, int32_t, int32_t&, float&)>& step, int32_t* ids, float* conf) {
+bool dfly_draft_loop(int n, int32_t anchor, const std::function<bool(int, int32_t, int32_t&, float&, bool&)>& step, int32_t* ids,
+                     float* conf, int& made) {
     int32_t prev = anchor;
-    for (int j = 0; j < n; ++j) {
-        if (!step(j, prev, ids[j], conf[j])) return false;
-        prev = ids[j];
+    for (made = 0; made < n; ++made) {
+        bool go = true;
+        if (!step(made, prev, ids[made], conf[made], go)) return false;
+        if (!go) break;
+        prev = ids[made];
     }
     return true;
 }
@@ -159,9 +167,9 @@ bool dfly_parse_flag(const std::string& a, model::FlagArgs& args, program::Commo
     if (a == "--spec") {
         o.spec = std::atoi(args.next("--spec"));
         o.spec_given = true;
-    } else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
+    } else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
+    else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
     else if (a == "--diag-teacher") o.diag_teacher = true;
-    else if (a == "--diag-tier-frozen") o.diag_tier_frozen = true;
     else if (a == "--draft-log") core::diagnostics().draft_log = args.next("--draft-log");
     else return false;
     return true;
@@ -172,13 +180,14 @@ void dfly_finish_flags(program::CommonOptions& o) {
     std::string err;
     const bool opened = !o.model.empty() && file.open(o.model, err);
     const bool drafter = opened && file.find("dfly") != nullptr;
-    // the pack's drafter offers a whole block (the window policy takes the rows that pay) unless --spec caps it; a token
-    // file drafts in its place
+    // the pack's drafter offers a whole block (the window policy takes the rows that pay) unless --spec caps it;
+    // prompt lookup (suffix_draft) can fill up to kDflyMaxWindow rows even when the pack carries no drafter
     if (!o.spec_given) {
-        o.spec = drafter ? kDflyBlock : 0;
-        if (opened && !drafter) basalt::log::info("basalt hy4flash", "no dfly section: plain decode");
+        o.spec = drafter ? (o.suffix_draft > 0 ? kDflyMaxWindow : kDflyBlock) : (o.suffix_draft > 0 ? kDflyMaxWindow : 0);
+        if (opened && !drafter)
+            basalt::log::info("basalt hy4flash", "no dfly section: %s", o.spec >= 2 ? "prompt lookup" : "plain decode");
     }
-    if (o.spec >= 2 && o.spec_oracle.empty() && !drafter) {
+    if (o.spec >= 2 && o.spec_oracle.empty() && !drafter && o.suffix_draft <= 0) {
         basalt::log::warn("basalt hy4flash", "--spec %d off: the pack has no dfly section", o.spec);
         o.spec = 0;
     }

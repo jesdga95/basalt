@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/core/staged_copy.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -42,8 +43,21 @@ std::vector<uint8_t> get(const void* d, size_t bytes) {
     return h;
 }
 
-// one QSA array: its bytes (a streamed state's cells: its host copy) and its bytes per KV page (0: not paged)
-struct Arr { const void* p; uint64_t page, bytes; };
+// one QSA array: its bytes (a streamed state's cells: its host copy), bytes per KV page (0: not paged), and page stride
+struct Arr { const void* p; uint64_t page, bytes, stride; };
+
+void fill_arr(const Arr& a) {
+    if (a.page == 0 || a.stride == a.page) { fill(const_cast<void*>(a.p), a.bytes); return; }
+    std::vector<uint8_t> h(a.bytes);
+    for (uint8_t& b : h) b = (uint8_t) g_rng();
+    cudaMemcpy2D(const_cast<void*>(a.p), a.stride, h.data(), a.page, a.page, a.bytes / a.page, cudaMemcpyDefault);
+}
+std::vector<uint8_t> get_arr(const Arr& a, uint64_t bytes) {
+    if (a.page == 0 || a.stride == a.page) return get(a.p, bytes);
+    std::vector<uint8_t> h(bytes);
+    cudaMemcpy2D(h.data(), a.page, a.p, a.stride, a.page, bytes / a.page, cudaMemcpyDefault);
+    return h;
+}
 
 std::vector<Arr> arrays(const QsaState& st, const ModelGeometry& g) {
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
@@ -52,27 +66,31 @@ std::vector<Arr> arrays(const QsaState& st, const ModelGeometry& g) {
     const uint64_t pr = (uint64_t) s.n_head_kv * s.page_size, n = (uint64_t) st.n_pages;
     const uint64_t code = pr * s.head_dim, scale = pr * (s.head_dim / basalt::kernels::KV_Q8_GROUP) * 2;
     const uint64_t q4 = pr * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+    const uint64_t k80 = pr * basalt::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim);
+    const uint64_t q51 = pr * basalt::kernels::kv_k8v5_value_bytes_per_head((int) s.head_dim);
     const bool h = st.kv_mode == 1;
+    const uint64_t mul = (!h && st.page_mul > 1 && st.kv_group != nullptr) ? (uint64_t) st.page_mul : 1;
     std::vector<Arr> v;
-    if (st.kv_hybrid) v = {{st.k_q, code, 0}, {st.k_scale, scale, 0}, {st.v_q4, q4, 0}};
-    else if (st.kv_q4) v = {{h ? st.host.k_q4 : st.k_q4, q4, 0}, {h ? st.host.v_q4 : st.v_q4, q4, 0}};
+    if (st.kv_hybrid) v = {{st.k_q, code, 0, 0}, {st.k_scale, scale, 0, 0}, {st.v_q4, q4, 0, 0}};
+    else if (st.kv_k8v5) v = {{st.k_q80, k80, 0, 0}, {st.v_q51, q51, 0, 0}};
+    else if (st.kv_q4) v = {{h ? st.host.k_q4 : st.k_q4, q4, 0, 0}, {h ? st.host.v_q4 : st.v_q4, q4, 0, 0}};
     else if (st.kv_int8)
-        v = {{h ? st.host.k_q : st.k_q, code, 0}, {h ? st.host.v_q : st.v_q, code, 0},
-             {h ? st.host.k_scale : st.k_scale, scale, 0}, {h ? st.host.v_scale : st.v_scale, scale, 0}};
-    else v = {{h ? st.host.k_pool : st.k_pool, code * 2, 0}, {h ? st.host.v_pool : st.v_pool, code * 2, 0}};
-    for (Arr& a : v) a.bytes = a.page * n;
+        v = {{h ? st.host.k_q : st.k_q, code, 0, 0}, {h ? st.host.v_q : st.v_q, code, 0, 0},
+             {h ? st.host.k_scale : st.k_scale, scale, 0, 0}, {h ? st.host.v_scale : st.v_scale, scale, 0, 0}};
+    else v = {{h ? st.host.k_pool : st.k_pool, code * 2, 0, 0}, {h ? st.host.v_pool : st.v_pool, code * 2, 0, 0}};
+    for (Arr& a : v) { a.bytes = a.page * n; a.stride = a.page * mul; }
     const uint64_t row = (uint64_t) g.idx_key_dim * 4;
-    v.push_back({st.idx_pooled, row, row * (uint64_t) st.idx_pooled_rows});   // "page": one pooled row
-    v.push_back({st.idx_tail, 0, (uint64_t) (s.idx_block - 1) * row});
-    v.push_back({st.idx_dead, 0, row});
-    v.push_back({st.idx_block_pos, 0, 4});
+    v.push_back({st.idx_pooled, row, row * (uint64_t) st.idx_pooled_rows, (uint64_t) st.idx_pooled_stride * 4});   // "page": one pooled row
+    v.push_back({st.idx_tail, 0, (uint64_t) (s.idx_block - 1) * row, 0});
+    v.push_back({st.idx_dead, 0, row, 0});
+    v.push_back({st.idx_block_pos, 0, 4, 0});
     return v;
 }
 
 void fill_state(const SessionState& s, const ModelGeometry& g, uint64_t gdn_row) {
     fill(s.gdn_state, (size_t) (s.gdn_alloc * (int64_t) gdn_row));
     for (int64_t j = 0; j < s.qsa_alloc; ++j)
-        for (const Arr& a : arrays(s.qsa_states[s.qsa_ord0 + j], g)) fill(const_cast<void*>(a.p), a.bytes);
+        for (const Arr& a : arrays(s.qsa_states[s.qsa_ord0 + j], g)) fill_arr(a);
 }
 
 // [lo, hi) of the bytes of `got` equal `want`'s, the rest `before`'s
@@ -83,10 +101,12 @@ bool range_is(const std::vector<uint8_t>& got, const std::vector<uint8_t>& want,
     return true;
 }
 
-void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, bool streamed = false) {
+void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, bool streamed = false,
+                bool elastic = false, bool k8v5 = false, bool use_2d = true) {
     qsa_set_kv_int8(int8);
     qsa_set_kv_q4(q4);
     qsa_set_kv_hybrid(hybrid);
+    qsa_set_kv_k8v5(k8v5);
     const ModelGeometry g;
     // cell bounds mid-page and mid-block; a streamed session needs more cells than it keeps in VRAM
     const int64_t K = 10, cells = streamed ? qsa_kv_resident_min() + 3000 : 2600, lb = 37, a0 = 1001, c1 = 2302;
@@ -101,10 +121,15 @@ void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, 
     void* pb = nullptr;
     cudaSetDevice(0);
     qsa_set_kv_resident(streamed ? qsa_kv_resident_min() : 0);
+    qsa_set_kv_elastic(elastic ? 4096 : 0);
     const uint64_t sbytes = session_bytes(g, cells, K);
     CHECK(cudaMalloc(&sb, sbytes) == cudaSuccess && session_init(g, cells, K, sb, ss) > 0);
     qsa_set_kv_resident(0);
+    qsa_set_kv_elastic(0);
     CHECK(ss.qsa_states[ss.qsa_primary()].kv_mode == (streamed ? 1 : 0));
+    if (elastic) {
+        CHECK(ss.qsa_states[ss.qsa_primary()].kv_group != nullptr && ss.qsa_states[ss.qsa_primary()].page_mul > 1);
+    }
     cudaSetDevice(dst_dev);
     const uint64_t pbytes = prompt_session_bytes(g, cells, lb, g.n_layers);
     CHECK(cudaMalloc(&pb, pbytes) == cudaSuccess);
@@ -121,8 +146,18 @@ void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, 
     CHECK(in.init(0, dst_dev, 1u << 20, err) && back.init(dst_dev, 0, 3u << 18, err));   // pieces off every array size
     const DeviceCopy copy_in = [&](void* d, const void* s, uint64_t n) { return in.copy(d, s, n, err); };
     const DeviceCopy copy_back = [&](void* d, const void* s, uint64_t n) { return back.copy(d, s, n, err); };
+    const DeviceCopy2D copy_in_2d = use_2d
+        ? DeviceCopy2D([&](void* d, size_t dp, const void* s, size_t sp, size_t w, size_t r) {
+              return in.copy_2d(d, dp, s, sp, w, r, err);
+          })
+        : DeviceCopy2D{};
+    const DeviceCopy2D copy_back_2d = use_2d
+        ? DeviceCopy2D([&](void* d, size_t dp, const void* s, size_t sp, size_t w, size_t r) {
+              return back.copy_2d(d, dp, s, sp, w, r, err);
+          })
+        : DeviceCopy2D{};
     // ---- in: the range's state and its cells [0, a0)
-    CHECK(session_copy_state(ps, ss, g, lb, g.n_layers, 0, a0, copy_in, err) && in.wait(err));
+    CHECK(session_copy_state(ps, ss, g, lb, g.n_layers, 0, a0, copy_in, err, copy_in_2d) && in.wait(err));
     CHECK(get(ps.gdn_state, ps.gdn_alloc * gdn_row) ==
           get((const uint8_t*) ss.gdn_state + g0 * gdn_row, ps.gdn_alloc * gdn_row));
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
@@ -135,7 +170,7 @@ void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, 
             if (to[i].page > 0)
                 n = i + 4 == to.size() ? std::min<uint64_t>(to[i].bytes, (uint64_t) (a0 / s.idx_block + 2) * to[i].page)
                                        : (uint64_t) ((a0 + s.page_size - 1) / s.page_size) * to[i].page;
-            CHECK(get(to[i].p, n) == get(from[i].p, n));
+            CHECK(get_arr(to[i], n) == get_arr(from[i], n));
         }
     }
     // ---- the stage reads its cells [a0, c1); then they go back, and nothing else of the whole session moves
@@ -144,9 +179,9 @@ void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, 
     fill_state(ps, g, gdn_row);
     cudaSetDevice(0);
     for (int64_t q = 0; q < g.n_qsa_layers(); ++q)
-        for (const Arr& a : arrays(ss.qsa_states[q], g)) before.push_back(get(a.p, a.bytes));
+        for (const Arr& a : arrays(ss.qsa_states[q], g)) before.push_back(get_arr(a, a.bytes));
     const std::vector<uint8_t> gdn_before = get(ss.gdn_state, ss.gdn_alloc * gdn_row), ple_before = get(ss.ple_hist, z.ple);
-    CHECK(session_copy_state(ss, ps, g, lb, g.n_layers, a0, c1, copy_back, err) && back.wait(err));
+    CHECK(session_copy_state(ss, ps, g, lb, g.n_layers, a0, c1, copy_back, err, copy_back_2d) && back.wait(err));
     CHECK(get(ss.ple_hist, z.ple) == ple_before);   // the range does not reach layer 1: the PLE window stays
     std::vector<uint8_t> gdn_want = gdn_before;
     {
@@ -158,12 +193,12 @@ void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, 
     for (int64_t q = 0; q < g.n_qsa_layers(); ++q) {
         const std::vector<Arr> to = arrays(ss.qsa_states[q], g);
         for (size_t i = 0; i < to.size(); ++i, ++k) {
-            const std::vector<uint8_t> got = get(to[i].p, to[i].bytes);
+            const std::vector<uint8_t> got = get_arr(to[i], to[i].bytes);
             if (q < q0) {
                 CHECK(got == before[k]);
                 continue;
             }
-            const std::vector<uint8_t> want = get(arrays(ps.qsa_states[q], g)[i].p, to[i].bytes);
+            const std::vector<uint8_t> want = get_arr(arrays(ps.qsa_states[q], g)[i], to[i].bytes);
             uint64_t lo = 0, hi = to[i].bytes;
             if (to[i].page > 0 && i + 4 == to.size()) {   // the pooled rows the cells reach and the spare one after
                 lo = (uint64_t) (a0 / s.idx_block) * to[i].page;
@@ -206,8 +241,9 @@ void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, 
     // a range the session does not hold is refused
     CHECK(!conversation_checkpoint_save_layers(w, ps, g, lb - 4, g.n_layers, err));
     CHECK(!session_copy_state(ss, ps, g, lb - 4, g.n_layers, a0, c1, copy_back, err));
-    std::printf("prompt_split_state_test: %s KV%s, tier card CUDA%d: %s\n", name, streamed ? " streamed" : "", dst_dev,
-                g_fail ? "FAILED" : "ok");
+    std::printf("prompt_split_state_test: %s KV%s%s%s, tier card CUDA%d: %s\n", name,
+                streamed ? " streamed" : "", elastic ? " elastic-grouped" : "",
+                elastic && !use_2d ? " (1D fallback)" : "", dst_dev, g_fail ? "FAILED" : "ok");
     cudaSetDevice(dst_dev);
     cudaStreamDestroy(st);
     cudaFree(pb);
@@ -232,6 +268,13 @@ int main() {
         run_format("fp16", false, false, false, dev, true);
         run_format("int8", true, false, false, dev, true);
         run_format("q4", false, true, false, dev, true);
+        // Elastic grouped KV (QsaKvGroup, page_mul > 1): both StagedCopy::copy_2d and per-page DeviceCopy fallback.
+        run_format("fp16", false, false, false, dev, false, true);
+        run_format("int8", true, false, false, dev, false, true);
+        run_format("q4", false, true, false, dev, false, true);
+        run_format("hybrid K8V4", false, false, true, dev, false, true);
+        run_format("K8V5", false, false, false, dev, false, true, true);
+        run_format("int8", true, false, false, dev, false, true, false, false);
         if (n < 2) break;
     }
     if (g_fail) { std::printf("prompt_split_state_test: %d failures\n", g_fail); return 1; }

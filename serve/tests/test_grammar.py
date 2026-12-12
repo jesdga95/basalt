@@ -23,6 +23,7 @@ from serve.util.text import ByteTokenizer  # noqa: E402
 ROOT = Path(__file__).resolve().parents[2]
 FN = {"name": "get_weather", "description": "weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}
 TOOL = {"type": "function", "function": FN}
+TOOL_ADDITIONAL = {"type": "function", "function": {**FN, "parameters": {**FN["parameters"], "additionalProperties": True}}}
 STRICT_TOOL = {"type": "function", "function": {**FN, "strict": True}}
 SCHEMA = {"type": "object", "properties": {"a": {"type": "integer"}}}
 
@@ -133,7 +134,7 @@ class GrammarOff(Fixture, unittest.TestCase):
 
     def test_strict_json_format_with_plain_tools(self):
         g = self.chat(tools=[TOOL], response_format=self.json_schema(strict=True))
-        self.assertEqual(g, {"kind": "json_schema", "schema": SCHEMA, "tools": [TOOL]})
+        self.assertEqual(g, {"kind": "json_schema", "schema": SCHEMA, "tools": [TOOL_ADDITIONAL]})
 
     def test_responses_strict_schema(self):
         g = self.sent("/v1/responses", {"model": "basalt", "input": "hi", "text": {"format": {"type": "json_schema", "name": "s",
@@ -146,7 +147,16 @@ class GrammarOn(Fixture, unittest.TestCase):
 
     def test_tools(self):
         g = self.chat(tools=[TOOL])
-        self.assertEqual(g, {"kind": "tools", "tools": [TOOL], "tool_choice": "auto"})
+        self.assertEqual(g, {"kind": "tools", "tools": [TOOL_ADDITIONAL], "tool_choice": "auto"})
+
+    def test_tools_strict_keeps_closed(self):
+        g = self.chat(tools=[STRICT_TOOL])
+        self.assertEqual(g, {"kind": "tools", "tools": [STRICT_TOOL], "tool_choice": "auto"})
+
+    def test_tools_with_existing_additional_properties_kept(self):
+        closed = {"type": "function", "function": {**FN, "parameters": {**FN["parameters"], "additionalProperties": False}}}
+        g = self.chat(tools=[closed])
+        self.assertEqual(g["tools"], [closed])
 
     def test_tool_choice_none_offers_no_tools(self):
         self.assertIsNone(self.chat(tools=[TOOL], tool_choice="none"))
@@ -163,16 +173,16 @@ class GrammarOn(Fixture, unittest.TestCase):
 
     def test_anthropic_tools(self):
         g = self.sent("/v1/messages", {"model": "basalt", "max_tokens": 50, "messages": [{"role": "user", "content": "hi"}],
-                                       "tools": [{"name": "get_weather", "description": "weather",
-                                                  "input_schema": FN["parameters"]}], "tool_choice": {"type": "any"}})
-        self.assertEqual(g, {"kind": "tools", "tools": [TOOL], "tool_choice": {"type": "any"}})
+                                        "tools": [{"name": "get_weather", "description": "weather",
+                                                   "input_schema": FN["parameters"]}], "tool_choice": {"type": "any"}})
+        self.assertEqual(g, {"kind": "tools", "tools": [TOOL_ADDITIONAL], "tool_choice": {"type": "any"}})
 
     def test_responses_tools(self):
         g = self.sent("/v1/responses", {"model": "basalt", "input": "hi", "tools": [{"type": "function", "name": "get_weather",
                                                                    "description": "weather",
                                                                    "parameters": FN["parameters"]}]})
         self.assertEqual(g["kind"], "tools")
-        self.assertEqual(g["tools"], [TOOL])
+        self.assertEqual(g["tools"], [TOOL_ADDITIONAL])
 
     def test_responses_json_object(self):
         self.assertEqual(self.sent("/v1/responses", {"model": "basalt", "input": "hi", "text": {"format": {"type": "json_object"}}}),
@@ -205,10 +215,10 @@ class GrammarOn(Fixture, unittest.TestCase):
 
 
     def test_json_format_with_tools(self):
-        want = {"kind": "json_schema", "schema": SCHEMA, "tools": [TOOL]}
+        want = {"kind": "json_schema", "schema": SCHEMA, "tools": [TOOL_ADDITIONAL]}
         self.assertEqual(self.chat(tools=[TOOL], response_format=self.json_schema()), want)
         self.assertEqual(self.chat(tools=[TOOL], tool_choice="auto", response_format={"type": "json_object"}),
-                         {"kind": "json_object", "tools": [TOOL]})
+                         {"kind": "json_object", "tools": [TOOL_ADDITIONAL]})
         self.assertEqual(self.sent("/v1/responses", {"model": "basalt", "input": "hi", "tools": [
             {"type": "function", **FN}], "text": {"format": {"type": "json_schema", "name": "s", "schema": SCHEMA,
                                                              "strict": True}}}), want)
@@ -218,7 +228,7 @@ class GrammarOn(Fixture, unittest.TestCase):
 
     def test_json_format_with_a_forced_call_is_the_call(self):
         g = self.chat(tools=[TOOL], tool_choice="required", response_format=self.json_schema())
-        self.assertEqual(g, {"kind": "tools", "tools": [TOOL], "tool_choice": "required"})
+        self.assertEqual(g, {"kind": "tools", "tools": [TOOL_ADDITIONAL], "tool_choice": "required"})
 
     def test_json_format_with_tool_choice_none_is_the_format(self):
         g = self.chat(tools=[TOOL], tool_choice="none", response_format=self.json_schema())
@@ -233,6 +243,82 @@ class GrammarOn(Fixture, unittest.TestCase):
             out = json.loads(r.read())["output"]
         self.assertEqual([o["type"] for o in out if o["type"] != "reasoning"], ["message"])
         self.assertEqual(json.loads(out[-1]["content"][0]["text"]), {"a": 1})
+
+    def test_responses_namespaced_tool_choice_flattens_for_grammar(self):
+        g = self.sent("/v1/responses", {
+            "model": "basalt",
+            "input": "hi",
+            "tools": [{"type": "namespace", "name": "crm", "description": "CRM", "tools": [
+                {"type": "function", "name": "get_user", "description": "get user",
+                 "parameters": {"type": "object", "properties": {"id": {"type": "string"}}}}
+            ]}],
+            "tool_choice": {"type": "function", "namespace": "crm", "name": "get_user"},
+        })
+        self.assertEqual(g["kind"], "tools")
+        self.assertEqual(g["tools"][0]["function"]["name"], "crm.get_user")
+        self.assertEqual(g["tool_choice"], {"type": "function", "function": {"name": "crm.get_user"}})
+
+    def test_gprompt_set_for_forced_tool_without_thinking_and_after_thinking(self):
+        import threading
+        tok = ByteTokenizer()
+        tpl = ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")
+        # 1) enable_thinking=False with forced tool choice: pass 1 sets _gprompt before the forced opening
+        eng1 = MockEngine(tok, '<parameter=city>\nNYC\n</parameter>\n</function>\n</tool_call>', max_context=4096)
+        svc1 = Service(eng1, tok, tpl, grammar=True)
+        msgs = [{"role": "user", "content": "hi"}]
+        ids, thinking, max_new = svc1.prepare(msgs, [TOOL], {"enable_thinking": False}, 64,
+                                              force=svc1.dialect.forced_opening("get_weather"))
+        g = svc1.grammar_for([TOOL], {"type": "function", "function": {"name": "get_weather"}}, [TOOL], None)
+        list(svc1.run(ids, thinking, [TOOL], max_new, {"_grammar": g}, threading.Event(),
+                      force=svc1.dialect.forced_opening("get_weather")))
+        req_ids, req_samp = eng1.requests[0]
+        gp = req_samp.get("_gprompt")
+        self.assertIsNotNone(gp)
+        self.assertEqual(tok.decode(req_ids[gp:]), svc1.dialect.forced_opening("get_weather"))
+
+        # 2) thinking closes itself then pass 2 opens forced call: pass 2 sets _gprompt right before forced opening
+        eos = tok.encode("<|im_end|>", parse_special=True)[0]
+        replies = iter(["hmm</think>", '<parameter=city>\nNYC\n</parameter>\n</function>\n</tool_call>'])
+
+        class TwoPass(MockEngine):
+            def generate(self, prompt_ids, max_new, sampling, cancel, **kw):
+                self.requests.append((list(prompt_ids), dict(sampling)))
+                text = next(replies)
+                for tid in self.tok.encode(text, parse_special=True):
+                    yield tid
+                yield eos
+
+        eng2 = TwoPass(tok, "", max_context=4096)
+        svc2 = Service(eng2, tok, tpl, grammar=True)
+        ids2, thinking2, max_new2 = svc2.prepare(msgs, [TOOL], {"enable_thinking": True}, 128,
+                                                 force=svc2.dialect.forced_opening("get_weather"))
+        list(svc2.run(ids2, thinking2, [TOOL], max_new2, {"_grammar": g}, threading.Event(),
+                      force=svc2.dialect.forced_opening("get_weather")))
+        self.assertEqual(len(eng2.requests), 2)
+        self.assertNotIn("_gprompt", eng2.requests[0][1])
+        p2_ids, p2_samp = eng2.requests[1]
+        gp2 = p2_samp.get("_gprompt")
+        self.assertIsNotNone(gp2)
+        self.assertIn("<tool_call>", tok.decode(p2_ids[gp2:]))
+
+        # 3) plain thinking-budget wrap-up for json_object (no force): pass 2 must NOT set _gprompt (avoids feeding \n\n)
+        replies3 = iter(["abcde", '{"a": 1}'])
+
+        class WrapPass(MockEngine):
+            def generate(self, prompt_ids, max_new, sampling, cancel, **kw):
+                self.requests.append((list(prompt_ids), dict(sampling)))
+                text = next(replies3)
+                for tid in self.tok.encode(text, parse_special=True):
+                    yield tid
+                yield eos
+
+        eng3 = WrapPass(tok, "", max_context=4096)
+        svc3 = Service(eng3, tok, tpl, grammar=True)
+        ids3, thinking3, max_new3 = svc3.prepare(msgs, None, {"enable_thinking": True}, 128)
+        list(svc3.run(ids3, thinking3, None, max_new3,
+                      {"_grammar": {"kind": "json_object"}, "reasoning_max_tokens": 5}, threading.Event()))
+        self.assertEqual(len(eng3.requests), 2)
+        self.assertNotIn("_gprompt", eng3.requests[1][1])
 
 
 class EngineWithoutTheFlag(unittest.TestCase):
@@ -253,6 +339,11 @@ class Wire(unittest.TestCase):
     def test_no_spec_no_key(self):
         self.assertEqual(engine_key(None), "")
         self.assertNotIn("grammar", ProcessEngine.sampling_keys({"_grammar": None}))
+        self.assertNotIn("gprompt", ProcessEngine.sampling_keys({"_gprompt": 42}))
+
+    def test_gprompt_wire_key(self):
+        keys = ProcessEngine.sampling_keys({"_grammar": {"kind": "json_object"}, "_gprompt": 42})
+        self.assertIn(" gprompt=42", keys)
 
     def test_engine_words(self):
         self.assertEqual(grammar_words({"--kv"}), [])           # an engine without the flag
@@ -284,7 +375,7 @@ ONE_CARD = {"devices": "0", "cards": [{"smi": 0}], "notes": [], "warning": "", "
 class EngineStart(unittest.TestCase):
     """What main() hands the engine when `grammar` comes from the config file or the command line."""
 
-    def engine_args(self, server_block, cli=(), flags=b"\0--grammar\0--kv\0"):
+    def engine_args(self, server_block, cli=(), flags=("--grammar", "--kv")):
         from unittest import mock
         from serve import server
         seen = {}
@@ -297,7 +388,7 @@ class EngineStart(unittest.TestCase):
             raise Stop
         with tempfile.TemporaryDirectory() as d:
             eng = Path(d) / "eng"
-            eng.write_bytes(flags)
+            eng.write_bytes(b"")
             conf = Path(d) / "c.json"
             conf.write_text(json.dumps({"models": [{"model": "m.basalt", **server_block}]}))
             (Path(d) / "m.basalt").write_bytes(b"")              # the launch check wants the file to exist
@@ -312,6 +403,7 @@ class EngineStart(unittest.TestCase):
                     mock.patch("serve.engine.modelfile.model_config", return_value=cfg), \
                     mock.patch.dict(sys.modules, {"tokenizer": types.SimpleNamespace(Tokenizer=lambda *a, **k: ByteTokenizer())}), \
                     mock.patch.object(server, "ProcessEngine", fake), \
+                    mock.patch.object(server, "engine_flags_of", return_value=set(flags)), \
                     mock.patch.object(server, "model_plan", return_value=ONE_CARD):
                 try:
                     server.main()
@@ -341,7 +433,7 @@ class EngineStart(unittest.TestCase):
         self.assertEqual(self.engine_args({}, ["--grammar"]), ["--serve", "--gpu", "0", "--grammar", "on"])
 
     def test_engine_without_the_flag(self):
-        self.assertEqual(self.engine_args({"grammar": True}, flags=b"\0--kv\0"), ["--serve", "--gpu", "0"])
+        self.assertEqual(self.engine_args({"grammar": True}, flags=("--kv",)), ["--serve", "--gpu", "0"])
 
 
 if __name__ == "__main__":

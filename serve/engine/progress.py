@@ -1,6 +1,7 @@
 """Engine start narration from its log: load bars, warnings, errors and start-failure hints."""
 from __future__ import annotations
 
+import math
 import os
 import re
 import sys
@@ -8,7 +9,7 @@ import threading
 import time
 
 from serve.util.console import tagged
-from serve.util.loglevel import ERR, WARN, engine_line
+from serve.util.loglevel import ERR, WARN, engine_line, unstamp
 
 
 DRAFT_HEAD_FAIL = "the draft head does not fit"
@@ -47,7 +48,7 @@ def start_last_line(log: str | None, offset: int) -> str:
         return ""
     lines = text.splitlines()[1 if start > offset else 0:]   # not a line cut in half
     for x in reversed(lines):
-        x = x.strip()
+        x = unstamp(x.strip())
         e = engine_line(x) if x else None
         if x and (e is None or e.level != WARN):
             return x if e is None else e.text
@@ -55,20 +56,23 @@ def start_last_line(log: str | None, offset: int) -> str:
 
 
 class LoadBars:
-    """The load's progress bar: one row, "loading model weights", over every byte the engine placed (a card, a second
-    card, RAM) against the total it announced; the n-gram table lock is its own row, outside the total. finish()
-    collapses the bars into one result line. Off a terminal the rows print as text once per heartbeat, only while
-    their bytes move.
+    """The load's progress bar: one row, "loading model weights", over every byte the engine placed against the one
+    total it announced, labelled on a terminal with where the engine places now and that part's own bytes so far:
+    each card's share in turn ("loading model weights: cuda0 3.1/12.5", then "cuda1" ...), then "ram" and the parts
+    the engine names (an n-gram table kept in RAM), the label padded to the longest so the bar stays put. finish()
+    collapses the bar into one result line that splits the total by part, as the engine's plan does
+    (`basalt load: share`). Off a terminal the row prints as text once per heartbeat, only while its bytes move,
+    without a part: a sample of the whole load is not any part's. Each part instead prints one line when its last
+    byte lands, with its exact total. progress() is the bar of a page that draws no rows: the same one counter.
 
-    A row's MB/s comes from the times its byte counts were read: over the latest window while it moves, over its
+    The row's MB/s comes from the times its byte counts were read: over the latest window while it moves, over its
     whole stretch of movement once it is complete, and none while it stands still unfinished. A row stands still only
-    past its own cadence: the engine reads a target out when its bytes advance 1% of its total or after 250 ms of new
-    bytes, so one row's lines cluster and spread in the same stretch."""
+    past its own cadence: the engine reads it out when its bytes advance 1% of the total or after 250 ms of new
+    bytes, so its lines cluster and spread in the same stretch."""
 
     WIDTH = 24
     WEIGHTS = "weights"                                # every model byte placed: the one bar
-    TABLE = "ngram"                                    # the n-gram table locked into RAM: its own row, outside the total
-    LABELS = {WEIGHTS: "loading model weights", TABLE: "loading the n-gram table into system ram"}
+    LABEL = "loading model weights"
     STILL = 1.0                                        # s without new bytes: the stretch of movement ended
     WINDOW = 1.0                                       # s floor of the window a moving row's rate covers
     MIN_SPAN = 0.5                                     # s: a shorter span gives no rate
@@ -82,6 +86,9 @@ class LoadBars:
         self.gpus = list(gpus or [])                   # CUDA ordinal -> nvidia-smi number
         self.tty = self.out.isatty()
         self.total = 0                                 # announced total bytes (0: none)
+        self.into = ""                                 # where the engine places now: `cuda<N>`, `ram` or none
+        self.into_pad = 0                              # the longest stage: the label's width
+        self.shares: dict[str, dict] = {}              # destination -> {done, total, reported}: the plan's split
         self.rows: dict[str, dict] = {}                # target -> {have, plan, start, moves, phase, moved, cadence}
         self._beat_seen: dict[str, int] = {}           # bytes each row showed at the previous busy heartbeat
         self._beat_t: float | None = None              # when the previous busy heartbeat fired
@@ -89,13 +96,80 @@ class LoadBars:
         self.t0 = None
         self.drawn = 0                                 # lines of bars on screen
         self.shown: list[str] = []                     # the rows on screen
-        self.kv: list[tuple[str, int, int, str, int]] = []  # (target, bytes, tokens, kind, max bytes): allocated only
+        self.kv: list[tuple[str, int, int, str]] = []       # (target, bytes, tokens, kind): backed, not loaded
+        self.kv_room: dict[str, tuple[int, int]] = {}       # target: (more bytes, tokens), where the state grows
 
     def key(self, target: str) -> str:
-        """The device's name as a key in a console line (no spaces): `cuda<N>` as nvidia-smi numbers it."""
+        """A part's name in a console line: `cuda<N>` as nvidia-smi numbers it, any other as the engine names it."""
         if target.startswith("cuda") and target[4:].isdigit() and int(target[4:]) < len(self.gpus):
             return f"cuda{self.gpus[int(target[4:])]}"
         return target
+
+    @staticmethod
+    def _part(done: int, total: int) -> str:
+        return f"{done / 2**30:.1f}/{total / 2**30:.1f}"
+
+    def label(self, target: str, staged: bool = True) -> str:
+        """A row's name: the weights' row says where the engine places now and that destination's own part so far
+        (`staged`, on a terminal), as v0.4.1's stages read."""
+        name = self.LABEL if target == self.WEIGHTS else target
+        if target != self.WEIGHTS or not self.into or not staged:
+            return name
+        head = f"{name}: {self.key(self.into).ljust(self.into_pad)}"
+        if not self.shares:
+            return head
+        width = max(len(self._part(sh["total"], sh["total"])) for sh in self.shares.values())
+        sh = self.shares.get(self.into)
+        return f"{head} {(self._part(sh['done'], sh['total']) if sh else '').rjust(width)}"
+
+    def set_share(self, target: str, done: int, total: int) -> None:
+        """`done` of `total` bytes of the engine's plan land in `target` (`basalt load: share`): the label's part on a
+        terminal; off one, a line once its last byte lands."""
+        with self.lock:
+            if self.t0 is None:
+                self.t0 = time.time()
+            sh = self.shares.setdefault(target, {"done": 0, "total": total, "reported": False})
+            sh["total"] = total
+            sh["done"] = min(done, total)
+            self.into_pad = max(self.into_pad, len(self.key(target)))
+            if total > 0 and sh["done"] >= total and not sh["reported"]:
+                sh["reported"] = True
+                if not self.tty:
+                    self.say(tagged("placed", f"{self.key(target)} {total / 2**30:.1f}GiB {time.time() - self.t0:.1f}s"))
+            if self.tty and self.drawn and target == self.into:
+                self._erase()
+                self._draw()
+
+    def split(self, done: int) -> str:
+        """The plan's split of `done` bytes by destination: `cuda0=12.5GiB ram=64.3GiB`, each part rounded to a
+        tenth so the parts add up to the total as printed; "" when the engine announced none."""
+        parts = [(t, sh["total"]) for t, sh in self.shares.items()]
+        if not parts:
+            return ""
+        tenths = [b / 2**30 * 10 for _, b in parts]
+        units = [math.floor(x) for x in tenths]
+        if sum(b for _, b in parts) == done:          # largest remainders take the tenths the floors left
+            left = round(done / 2**30 * 10) - sum(units)
+            for i in sorted(range(len(parts)), key=lambda i: units[i] - tenths[i])[:max(0, left)]:
+                units[i] += 1
+        else:                                          # a miscounted start: each part as it is
+            units = [round(x) for x in tenths]
+        return " ".join(f"{self.key(t)}={u / 10:.1f}GiB" for (t, _), u in zip(parts, units))
+
+    def set_stages(self, targets: list[str]) -> None:
+        """Where the engine will place, in order (`basalt load: stages <target>...`): the label is as wide as the longest."""
+        with self.lock:
+            self.into_pad = max([self.into_pad] + [len(self.key(t)) for t in targets])
+
+    def set_into(self, target: str) -> None:
+        """The engine places into `target` from now on (`basalt load: into <target>`): the weights' row takes it as its
+        label on a terminal. Off one nothing prints: the destination's own line comes when its last byte lands."""
+        with self.lock:
+            self.into = target
+            self.into_pad = max(self.into_pad, len(self.key(target)))
+            if self.tty and self.drawn:
+                self._erase()
+                self._draw()
 
     def _row(self, target: str) -> dict:
         # moves: (time, bytes) read while moving, the window the rate covers; phase: where the row's current stretch
@@ -187,7 +261,7 @@ class LoadBars:
             rate = self._rate(t, now)
             if not rate and beat is not None:
                 rate = self._beat_rate(have, now, (beat[0], beat[1].get(target, have)))
-            rows.append((target, f"[server] {self.LABELS.get(target, target)}", have, plan, rate))
+            rows.append((target, f"[server] {self.label(target, self.tty)}", have, plan, rate))
         pad = max((len(r[1]) for r in rows), default=0)
         out = []
         for target, label, have, plan, rate in rows:
@@ -200,7 +274,7 @@ class LoadBars:
         return out
 
     def progress(self) -> dict:
-        """The load so far: {"percent": int | None, "gib": GiB placed} over the weights."""
+        """The load so far: {"percent": int | None, "gib": GiB placed}, of the one total the engine announced."""
         with self.lock:
             want = self.total or self.rows.get(self.WEIGHTS, {}).get("plan", 0)
             pct = min(99, int(100 * self.done() / want)) if want > 0 else None
@@ -263,26 +337,34 @@ class LoadBars:
             self.out.write(text + "\n")
             self._draw()
 
-    def set_kv(self, target: str, nbytes: int, tokens: int, kind: str = "", max_bytes: int = 0) -> None:
-        self.kv.append((target, nbytes, tokens, kind, max(max_bytes, nbytes)))
+    def set_kv(self, target: str, nbytes: int, tokens: int, kind: str = "") -> None:
+        self.kv.append((target, nbytes, tokens, kind))
+
+    def set_kv_room(self, target: str, nbytes: int, tokens: int) -> None:
+        """The engine's word at READY for a state that grows: the VRAM it can still take on the device, and the tokens its
+        sessions hold together then."""
+        self.kv_room[target] = (nbytes, tokens)
 
     def kv_lines(self) -> list[str]:
-        """One line per device: all the session state allocated there (solo, batch slots, draft K/V).  An elastic
-        state reads `backed now/most it can take`."""
+        """One line per device: all the session state backed there (solo, batch slots, draft K/V).  A state that grows
+        with its conversations reads `backed now/its ceiling` (the most the device backs of it before a request is
+        refused: what is backed and the room the engine states) and `ceiling=` the tokens its sessions hold together
+        then."""
         out = []
-        for target in dict.fromkeys(x[0] for x in self.kv):
+        for target in dict.fromkeys([x[0] for x in self.kv] + list(self.kv_room)):
             mine = [x for x in self.kv if x[0] == target]
             total = sum(x[1] for x in mine)
-            peak = sum(x[4] for x in mine)
             solo = [x[2] for x in mine if x[3] == ""]
             slots = [x[2] for x in mine if x[3] == "slot"]
             draft = sum(x[1] for x in mine if x[3] == "draft")
             name = self.key(target)
-            if peak > total:
+            if target in self.kv_room:
+                more, tokens = self.kv_room[target]
                 tags = ["elastic"]
                 if slots:
                     tags.append((f"solo={solo[0]} " if solo else "") + f"slots={len(slots)}")
-                out.append(tagged("kv", f"{total / 2**30:.1f}/{peak / 2**30:.1f}GiB {name} {' '.join(tags)}"))
+                tags.append(f"ceiling={tokens}")
+                out.append(tagged("kv", f"{total / 2**30:.1f}/{(total + more) / 2**30:.1f}GiB {name} {' '.join(tags)}"))
                 continue
             head = f"{total / 2**30:.1f}GiB {name}"
             if not slots and not draft:
@@ -301,7 +383,7 @@ class LoadBars:
         self.total = total
 
     def update(self, target: str, done: int, total: int) -> None:
-        """`done` of `total` bytes of `target` (the weights, or the n-gram table lock)."""
+        """`done` of `total` bytes of `target` (the weights: every byte of the start)."""
         if self.t0 is None:
             self.t0 = time.time()
         with self.lock:
@@ -325,11 +407,15 @@ class LoadBars:
             done = self.done()
             want = self.total or self.rows.get(self.WEIGHTS, {}).get("plan", 0)
             if done > 0 and done >= want:                  # a failed start is reported elsewhere
-                self.out.write(tagged("loaded", f"{done / 2**30:.1f}GiB {time.time() - self.t0:.1f}s") + "\n")
+                split = self.split(done)
+                self.out.write(tagged("loaded", f"{done / 2**30:.1f}GiB {time.time() - self.t0:.1f}s"
+                                                + (f"  {split}" if split else "")) + "\n")
             for line in self.kv_lines():
                 self.out.write(line + "\n")
             self.kv.clear()
+            self.kv_room.clear()
             self.rows.clear()
+            self.shares.clear()
             self.out.flush()
 
 
@@ -346,9 +432,9 @@ def server_line(text: str) -> None:
 
 
 def load_progress(line: str):
-    """(target, done, total) from an engine `basalt load: <target> <done> <total>` line (`weights`, or `ngram`), else None."""
+    """(target, done, total) from an engine `basalt load: weights <done> <total>` line, else None."""
     parts = line.split()
-    if parts[:2] != ["basalt", "load:"] or len(parts) != 5 or parts[2] not in (LoadBars.WEIGHTS, LoadBars.TABLE):
+    if parts[:2] != ["basalt", "load:"] or len(parts) != 5 or parts[2] != LoadBars.WEIGHTS:
         return None
     try:
         return parts[2], int(parts[3]), int(parts[4])
@@ -357,22 +443,46 @@ def load_progress(line: str):
 
 
 def load_kv(line: str):
-    """(target, bytes, tokens, kind, max bytes) from an engine
-    `basalt load: kv [slot|draft ]<target> <bytes> <tokens> [<max_bytes>]` line (kind "" for the solo session; the max
-    is the bytes when the line has none), else None."""
+    """(target, bytes, tokens, kind) from an engine `basalt load: kv [slot|draft ]<target> <bytes> <tokens>` line (kind ""
+    for the solo session), else None."""
     parts = line.split()
     if parts[:3] != ["basalt", "load:", "kv"]:
         return None
     rest = parts[3:]
     kind = rest.pop(0) if rest and rest[0] in ("slot", "draft") else ""
-    if len(rest) in (3, 4) and all(x.isdigit() for x in rest[1:]):
-        return rest[0], int(rest[1]), int(rest[2]), kind, int(rest[3]) if len(rest) == 4 else int(rest[1])
+    if len(rest) == 3 and all(x.isdigit() for x in rest[1:]):
+        return rest[0], int(rest[1]), int(rest[2]), kind
     return None
 
 
 def load_planning(line: str) -> bool:
     """Whether an engine line is `basalt load: planning`: the start is deciding where everything goes."""
     return line.split() == ["basalt", "load:", "planning"]
+
+
+# a part of the start's total, as the engine names it: a destination (`cuda0`, `ram`) or words (`n-gram table`)
+_PART = r"[A-Za-z][A-Za-z0-9_-]*(?: [A-Za-z][A-Za-z0-9_-]*)*"
+_STAGES = re.compile(rf"basalt load: stages ({_PART}(?:, {_PART})*)")
+_SHARE = re.compile(rf"basalt load: share ({_PART}) (\d+) (\d+)")
+_INTO = re.compile(rf"basalt load: into ({_PART})")
+
+
+def load_stages(line: str):
+    """The targets of an engine `basalt load: stages <target>, ...` line, in order, else None."""
+    m = _STAGES.fullmatch(" ".join(line.split()))
+    return m.group(1).split(", ") if m else None
+
+
+def load_share(line: str):
+    """(target, done, total) from an engine `basalt load: share <target> <done> <total>` line, else None."""
+    m = _SHARE.fullmatch(" ".join(line.split()))
+    return (m.group(1), int(m.group(2)), int(m.group(3))) if m else None
+
+
+def load_into(line: str):
+    """Where the engine places now from a `basalt load: into <target>` line (one of the stages), else None."""
+    m = _INTO.fullmatch(" ".join(line.split()))
+    return m.group(1) if m else None
 
 
 def load_total(line: str):
@@ -413,13 +523,14 @@ def start_errors(log: str | None, offset: int) -> list[str]:
             lines = f.read().decode("utf-8", "replace").splitlines()
     except (OSError, ValueError):
         return []
-    return [e for x in lines if (e := engine_error(x.strip())) is not None]
+    return [e for x in lines if (e := engine_error(unstamp(x.strip()))) is not None]
 
 
 def narrate_start(log_path: str, offset: int, done: threading.Event, heartbeat=20.0, out=None, gpus=None,
-                  on_progress=None) -> None:
+                  on_progress=None, kv_rooms=None) -> None:
     """Show load progress and warnings from the engine log, with a heartbeat while idle. `on_progress(dict)` gets
-    LoadBars.progress() after each batch of log lines."""
+    LoadBars.progress() after each batch of log lines. `kv_rooms`: the (target, bytes, tokens) the engine's INFO facts
+    gave for a session state that grows, which the caller fills before it sets `done`."""
     global _active
     bars = _active = LoadBars(out, gpus)
     t0 = last = time.time()
@@ -436,10 +547,16 @@ def narrate_start(log_path: str, offset: int, done: threading.Event, heartbeat=2
         if chunk.count(b"\n"):
             cut = chunk.rfind(b"\n") + 1
             pos += cut
-            for line in chunk[:cut].decode("utf-8", "replace").splitlines():
+            for line in map(unstamp, chunk[:cut].decode("utf-8", "replace").splitlines()):
                 if load_planning(line):
                     bars.say("[server] planning weight allocation")
                     last = time.time()
+                elif (stages := load_stages(line)) is not None:
+                    bars.set_stages(stages)
+                elif (into := load_into(line)) is not None:
+                    bars.set_into(into)
+                elif (share := load_share(line)) is not None:
+                    bars.set_share(*share)
                 elif (n := load_total(line)) is not None:
                     bars.set_total(n)
                     last = time.time()
@@ -456,6 +573,8 @@ def narrate_start(log_path: str, offset: int, done: threading.Event, heartbeat=2
             on_progress(bars.progress())
         bars.refresh()
         if stop:
+            for room in kv_rooms or ():
+                bars.set_kv_room(*room)
             bars.finish()
             if _active is bars:
                 _active = None
