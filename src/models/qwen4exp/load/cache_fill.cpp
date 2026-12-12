@@ -460,8 +460,8 @@ int cache_fill(Context& context) {
         auto& tp = *context.tp;
         const auto& lay = basalt::kernels::cpu::expert_layout();
         if (xcache.slots() < (int64_t) profile.size()) {
-            basalt::log::error("basalt generate", "TP=2 rank 0 expert cache fit %lld of %zu experts (need all experts resident)",
-                               (long long) xcache.slots(), profile.size());
+            basalt::log::error("basalt generate", "gpu-mode tensor: CUDA0 fits %lld of the %zu experts it must hold; lower "
+                               "vram-reserve-mib, max-context or max-running", (long long) xcache.slots(), profile.size());
             return 1;
         }
         const basalt::core::OnDevice on1(tp.dev);
