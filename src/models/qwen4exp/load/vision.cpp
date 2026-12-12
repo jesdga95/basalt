@@ -42,6 +42,7 @@ int vision(Context& context) {
         basalt::kernels::PleIoOptions pio;
         pio.mode = o.ple_io == "ram" ? basalt::kernels::PleIo::Mmap : basalt::kernels::PleIo::Direct;
         pio.lock = o.ple_io == "ram";
+        pio.lock_bytes = o.ple_lock_mib < 0 ? ~uint64_t{0} : (uint64_t) o.ple_lock_mib << 20;
         pio.reads = context.reads;   // the table in RAM is a part of the start's one pass
         pio.consts = ple_consts;
         pio.max_inflight = (uint32_t) o.ple_inflight;

@@ -77,7 +77,17 @@ std::optional<int> prepare_input_options(Options& o) {
 
     if ((o.ple_io != "direct" && o.ple_io != "ram") || o.ple_row_cache < 0 || o.ple_inflight < 1 ||
         o.ple_inflight > 1024 || !(o.ple_delay_us >= 0)) {
-        basalt::log::error("basalt generate", "invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us");
+        basalt::log::error("basalt generate",
+                           "invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us");
+        return 2;
+    }
+    if (o.ple_lock_mib < -1) {
+        basalt::log::error("basalt generate",
+                           "--ple-lock-mib takes -1 (the whole table), 0 (no lock) or a positive MiB count");
+        return 2;
+    }
+    if (o.ple_lock_mib >= 0 && o.ple_io != "ram") {
+        basalt::log::error("basalt generate", "--ple-lock-mib needs --ple-io ram");
         return 2;
     }
     if (o.kv.empty()) o.kv = "fp16";

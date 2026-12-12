@@ -82,7 +82,8 @@ Given on the command line or in a config file ([configuration](../configuration/
 
 | Setting | What it does here |
 | --- | --- |
-| `--ple-io direct` or `ram` | `direct` (the default) reads the n-gram table's rows from the SSD, so it takes no RAM of its own; `ram` locks the table in RAM at start and reads its rows faster. A rotational disk needs `ram`. |
+| `--ple-io direct` or `ram` | `direct` (the default) reads the n-gram table's rows from the SSD, so it takes no RAM of its own; `ram` holds the table in RAM and reads its rows faster. A rotational disk needs `ram`. |
+| `--ple-lock-mib` | With `--ple-io ram`, how much of the table is held in RAM: `-1` (the default) the whole table, `0` none (the OS file cache serves it), or a MiB count. |
 | `--kv` | `fp16` (default), `int8` (recommended) or `nvfp4` (7.0 KB a token against int8's 11.8; opt-in, [KV cache](#kv-cache-formats)). `q4_0`, `k8v4` and `k8v5` are accepted as on Flash-Next and are not measured on this model. |
 | `--max-context` | Default 8,192, up to 1,048,576. |
 | `--drafter`, `--spec` | `dflash2` (the default on one card and beside a peer) or `mtp`; `--spec` default 8, `0` turns drafting off ([drafting](#drafting)). |

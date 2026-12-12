@@ -6,6 +6,7 @@
 /// The default of each engine flag that states one, under the flag's name: what an option struct starts from.
 namespace basalt::model::flag_default {
 inline constexpr const char* ple_io = "direct";
+inline constexpr int ple_lock_mib = -1;
 inline constexpr int64_t ple_row_cache = 1048576;
 inline constexpr int ple_inflight = 256;
 inline constexpr double ple_delay_us = 0.0;
