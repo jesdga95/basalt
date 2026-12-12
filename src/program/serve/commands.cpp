@@ -292,7 +292,7 @@ Flow Runtime::dispatch() {
                 std::fflush(stdout);
             }
         } steps{*this};
-        asleep = sleep_or_wake(steps, line == "SLEEP");
+        set_asleep(sleep_or_wake(steps, line == "SLEEP"));
         return Flow::next;
     }
     if (line == "STATS") {   // the server's console: XSLOT and XMAP lines from now on (console_stats.hpp)
@@ -311,7 +311,7 @@ Flow Runtime::dispatch() {
         return Flow::next;
     }
     basalt::platform::ram_guard_pause(false);   // a request without a WAKE first: the guard judges again,
-    asleep = false;                             // and the idle work runs again
+    set_asleep(false);                          // and the idle work runs again
     park_prefault_idle_ = false;
     admit_slot = -1;
     solo_slot = -1;

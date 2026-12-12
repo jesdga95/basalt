@@ -575,6 +575,7 @@ void Runtime::trace_error_dump() {
 }
 
 int Runtime::execute() {
+    init_stay_awake();
     basalt::core::trace::bind_lane(0);   // this thread's events are lane 0's, the recorder's "command" lane
     if (const double s = basalt::core::diagnostics().trace_ring_s; s > 0) {
         std::string rerr;
