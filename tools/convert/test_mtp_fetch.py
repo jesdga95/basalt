@@ -107,6 +107,11 @@ class FetchCase(unittest.TestCase):
     def tensor(self, name):
         return (self.out / "tensors" / (name + ".bin")).read_bytes()
 
+    def run_main(self, urlopen, *argv):
+        with mock.patch.object(M.urllib.request, "urlopen", urlopen), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            M.main(list(argv) + ["--out", str(self.out)])
+
 
 class Ranges(FetchCase):
     def test_check_range(self):
@@ -151,6 +156,8 @@ class Ranges(FetchCase):
             r["start"] += 1                        # that revision's ranges: not this one's
             r["end"] += 1
         (self.out / "mtp-inventory.json").write_text(json.dumps(inv), encoding="utf-8")
+        src = json.loads((self.out / "tensors" / "source.json").read_text(encoding="utf-8"))
+        (self.out / "tensors" / "source.json").write_text(json.dumps(dict(src, repo=inv["repo"])), encoding="utf-8")
         (self.out / "tensors" / "mtp.b.bin").write_bytes(B[:10])     # half a tensor from that revision
         mirror = Mirror()
         self.fetch(mirror)
@@ -206,15 +213,11 @@ class Recording(Mirror):
 
 
 class Repository(FetchCase):
-    def run_main(self, urlopen, *argv):
-        with mock.patch.object(M.urllib.request, "urlopen", urlopen), contextlib.redirect_stdout(io.StringIO()), \
-                contextlib.redirect_stderr(io.StringIO()):
-            M.main(list(argv) + ["--out", str(self.out)])
-
     def test_repo_and_revision_name_the_files_read(self):
         for argv, base in ((["--repo", "Org/Other", "--revision", "abc"], "/Org/Other/resolve/abc/"),
                            (["--repo", "Org/Other"], "/Org/Other/resolve/main/"),
                            (["--revision", "abc"], "/%s/resolve/abc/" % M.DEFAULT_REPO),
+                           (["--repo", M.DEFAULT_REPO], "/%s/resolve/%s/" % (M.DEFAULT_REPO, M.PINNED_REVISION)),
                            ([], "/%s/resolve/%s/" % (M.DEFAULT_REPO, M.PINNED_REVISION))):
             with self.subTest(argv=argv), mock.patch.multiple(M, REPO=M.PINNED, REVISION=M.PINNED_REVISION, ASKED=False):
                 mirror = Recording()
@@ -222,10 +225,12 @@ class Repository(FetchCase):
                 self.assertTrue(mirror.urls)
                 for url in mirror.urls:
                     self.assertTrue(url.startswith(M.HF_ENDPOINT + base), url)
-                self.assertEqual(M.pinned(), not argv)             # the hashes are the default repository's
+                self.assertEqual(M.pinned(), M.PINNED_REVISION in base)    # the hashes are the pinned revision's
+                self.assertEqual(M.ASKED, bool(argv))
 
     def test_a_missing_asked_repo_or_revision_is_an_error(self):
         for argv, base in ((["--revision", "abc"], "/%s/resolve/abc/" % M.DEFAULT_REPO),
+                           (["--repo", M.DEFAULT_REPO], "/%s/resolve/%s/" % (M.DEFAULT_REPO, M.PINNED_REVISION)),
                            (["--repo", "Org/Other"], "/Org/Other/resolve/main/"),
                            (["--repo", "Org/Other", "--revision", "abc"], "/Org/Other/resolve/abc/")):
             with self.subTest(argv=argv), self.assertRaises(SystemExit) as cm:
@@ -238,6 +243,102 @@ class Repository(FetchCase):
         with mock.patch.object(M.urllib.request, "urlopen", Gone()), contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(M.resolve_repo(), M.HF_ENDPOINT + "/%s/resolve/main/" % M.DEFAULT_REPO)
         self.assertIn("is gone", err.getvalue())
+
+
+    def test_only_a_run_without_repo_and_revision_falls_back_to_main(self):
+        """The pinned revision is gone and main is there: the default run reads main, the spelled default repo stops."""
+        main_only = Checkpoints({"/%s/resolve/main/" % M.DEFAULT_REPO: checkpoint(b"\x01")})
+        with self.assertRaisesRegex(SystemExit, "HTTP 404"):
+            self.run_main(main_only, "fetch", "--repo", M.DEFAULT_REPO)
+        self.assertFalse(self.out.exists() and os.listdir(self.out))
+        with mock.patch.multiple(M, REPO=M.PINNED, REVISION=M.PINNED_REVISION, ASKED=False):
+            self.run_main(main_only, "fetch")
+            self.assertIn("/resolve/main/", M.REPO)
+        self.assertEqual(self.tensor(GU), b"\x01" * 16)
+
+
+GU, DN = M.EXPERTS
+
+
+def checkpoint(fill, hidden=4):
+    """A checkpoint's files: a draft layer of one expert with this hidden size, every tensor byte `fill`."""
+    files = {"model-1.safetensors": shard([(GU, fill * (4 * hidden), [1, 2, hidden]),
+                                           (DN, fill * (2 * hidden), [1, hidden, 1])])}
+    files["model.safetensors.index.json"] = json.dumps({"weight_map": {GU: "model-1.safetensors",
+                                                                       DN: "model-1.safetensors"}}).encode()
+    return files
+
+
+class Checkpoints:
+    """urlopen for several checkpoints, by the URL's `/ORG/NAME/resolve/REVISION/`; 404 for any other."""
+
+    def __init__(self, repos):
+        self.repos = repos
+
+    def __call__(self, req, timeout=None):
+        for base, files in self.repos.items():
+            if base in req.full_url:
+                body = files[req.full_url.rsplit("/", 1)[1]]
+                rng = req.get_header("Range")
+                if rng is None:
+                    return Response(body, 200, {})
+                a, b = map(int, rng.split("=")[1].split("-"))
+                return Response(body[a:b + 1], 206, {"Content-Range": "bytes %d-%d/%d" % (a, b, len(body))})
+        raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+
+
+class Identity(FetchCase):
+    """Two checkpoints of the same names, shapes and sizes and other bytes, fetched into one directory."""
+    A, B = b"\xaa", b"\xbb"
+
+    def setUp(self):
+        super().setUp()
+        self.both = Checkpoints({"/Org/A/resolve/main/": checkpoint(self.A), "/Org/B/resolve/main/": checkpoint(self.B)})
+
+    def state(self):
+        return {str(p.relative_to(self.out)): p.read_bytes() for p in sorted(self.out.rglob("*")) if p.is_file()}
+
+    def assert_is(self, fill):
+        self.assertEqual((self.tensor(GU), self.tensor(DN)), (fill * 16, fill * 8))
+        manifest = json.loads((self.out / "mtp-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual({r["name"]: r["sha256"] for r in manifest},
+                         {GU: hashlib.sha256(fill * 16).hexdigest(), DN: hashlib.sha256(fill * 8).hexdigest()})
+
+    def test_a_refused_checkpoint_writes_nothing(self):
+        for cmd in ("inventory", "fetch"):
+            with self.subTest(cmd=cmd), self.assertRaisesRegex(SystemExit, "hidden 4, not hidden 8"):
+                self.run_main(self.both, cmd, "--repo", "Org/A", "--hidden", "8")
+            self.assertFalse(self.out.exists() and os.listdir(self.out))
+
+    def test_a_refused_fetch_keeps_the_directory_and_the_retry_fetches_again(self):
+        self.run_main(self.both, "fetch", "--repo", "Org/A", "--hidden", "4")
+        self.assert_is(self.A)
+        before = self.state()
+        with self.assertRaisesRegex(SystemExit, "hidden 4, not hidden 8"):
+            self.run_main(self.both, "fetch", "--repo", "Org/B", "--hidden", "8")
+        self.assertEqual(self.state(), before)                     # still checkpoint A's, inventory included
+        self.run_main(self.both, "fetch", "--repo", "Org/B", "--hidden", "4")
+        self.assert_is(self.B)
+        self.run_main(self.both, "fetch", "--repo", "Org/A")
+        self.assert_is(self.A)
+
+    def test_an_inventory_of_another_checkpoint_does_not_adopt_the_tensor_files(self):
+        self.run_main(self.both, "fetch", "--repo", "Org/A")
+        self.run_main(self.both, "inventory", "--repo", "Org/B")
+        self.run_main(self.both, "fetch", "--repo", "Org/B", "--only", "gate_up")
+        self.assertEqual((self.tensor(GU), self.tensor(DN)), (self.B * 16, self.A * 8))
+        manifest = json.loads((self.out / "mtp-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual([r["name"] for r in manifest], [GU], "the other file is checkpoint A's: not in B's manifest")
+        self.run_main(self.both, "fetch", "--repo", "Org/B")
+        self.assert_is(self.B)
+
+    def test_files_of_an_unknown_checkpoint_are_fetched_again(self):
+        self.run_main(self.both, "fetch", "--repo", "Org/A")
+        os.remove(self.out / "tensors" / "source.json")
+        (self.out / "tensors" / (DN + ".bin")).write_bytes(b"\xcc" * 8)
+        (self.out / "tensors" / (GU + ".bin")).write_bytes(b"\xcc" * 5)   # a partial file is not resumed either
+        self.run_main(self.both, "fetch", "--repo", "Org/A")
+        self.assert_is(self.A)
 
 
 class Geometry(FetchCase):
