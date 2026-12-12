@@ -963,6 +963,8 @@ void gpu_bench_pair_v8_dev(int h, int ff, int groups, int per, cudaStream_t s) {
 
 }  // namespace
 
+int pair_v8_softcap_check(cudaStream_t s);
+
 int main(int argc, char** argv) {
     cudaStream_t s;
     CK(cudaStreamCreate(&s));
@@ -982,6 +984,7 @@ int main(int argc, char** argv) {
     failures += pair_reference_checks();
     failures += pair_clamped_gpu_check(s);
     failures += pair_v8_grouped_check(s);
+    failures += pair_v8_softcap_check(s);
     for (const int k2 : kRates) failures += gpu_parity(k2, k2, s);
     // gate/up and down at different bitrates (a down matrix decoded at the gate's rate would be wrong)
     for (const auto& [gk, dk] : {std::pair<int, int>{6, 7}, {7, 6}, {3, 8}, {8, 3}, {4, 10}, {14, 2}, {5, 12}})
