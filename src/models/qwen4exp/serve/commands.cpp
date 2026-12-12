@@ -99,13 +99,16 @@ bool Engine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
         basalt::log::info("basalt serve", "WAKE: the RAM copy registered again beside the caches' refill "
                           "in %.0f ms", std::chrono::duration<double, std::milli>(Clock::now() - tp).count());
     }
-    if (down && verr.empty() && cards_idle("SLEEP", verr) && src.complement_ready()) {
-        const auto tu = Clock::now();
-        if (src.unpin_complement(uerr))
-            basalt::log::info("basalt serve", "SLEEP: the RAM copy's registration dropped in %.0f ms",
-                              std::chrono::duration<double, std::milli>(Clock::now() - tu).count());
-        else
-            basalt::log::info("basalt serve", "SLEEP: the RAM copy stays registered (%s)", uerr.c_str());
+    if (down && verr.empty() && cards_idle("SLEEP", verr)) {
+        if (df_on) dflash2.destroy_batch_graphs();
+        if (src.complement_ready()) {
+            const auto tu = Clock::now();
+            if (src.unpin_complement(uerr))
+                basalt::log::info("basalt serve", "SLEEP: the RAM copy's registration dropped in %.0f ms",
+                                  std::chrono::duration<double, std::milli>(Clock::now() - tu).count());
+            else
+                basalt::log::info("basalt serve", "SLEEP: the RAM copy stays registered (%s)", uerr.c_str());
+        }
     }
     bool any_peer_fail = false;
     for (size_t i = 0; i < all_peers.size(); ++i) {

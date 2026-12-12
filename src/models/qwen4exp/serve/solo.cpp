@@ -309,14 +309,15 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
         draw.pos0 = pos;
         draw_ptr = &draw;
     }
-    if (!dflash2.draft(sess, anchor, pos, s, e, draw_ptr))
+    // Route single-session drafting through draft_batch so it shares its captured CUDA graph path.
+    if (!dflash2.draft_batch(&sess, &anchor, &pos, 1, s, e, draw_ptr))
         return {Status::Error, e};
     using Host = basalt::core::DecodeHostTiming;
     Host::mark(Host::kDraftLaunch);
     const bool flushed = ver.commit_flush(ce);
     if (solo_hook_ != nullptr) (*solo_hook_)();
     if (!flushed) return {Status::Error, ce};
-    solo_n_ = dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax);
+    solo_n_ = dflash2.take_batch(0, s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax);
     Host::mark(Host::kDraftWait);
     if (draw_ptr != nullptr) {
         solo_drawn_pos_ = pos;
