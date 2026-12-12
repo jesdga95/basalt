@@ -23,6 +23,11 @@ public:
     static constexpr int WAYS = 8;
     static constexpr int LONG_ORDER = 8;
 
+    /// The proposals that let a lookup window replace a drafter's launch: as many as the window carries (window - 1
+    /// tokens), and no more than LONG_ORDER when the window is wider. A proposal never holds more than window - 1, so a
+    /// test against LONG_ORDER could not pass in a window of 8 or 9.
+    static constexpr int fill_tokens(int window) { return window - 1 < LONG_ORDER ? window - 1 : LONG_ORDER; }
+
     explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19);
 
     void reset();
