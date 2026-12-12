@@ -225,22 +225,27 @@ bool PeerExperts::preload_kernels(std::string& err) {
         bool seen = false;
         for (const auto& o : preloaded) seen = seen || same_kernels(o, L);
         if (seen) continue;
+        // the empty plan the warmups run over: the count word is 0, so no entries run, but the first launch of
+        // these kernels on this device must not wait for a graph to be running beside it
+        int32_t* none = nullptr;
+        if (!ck(cudaMalloc(&none, 256), "preload plan", err)) return false;
+        if (!ck(cudaMemsetAsync(none, 0, 256, s), "preload plan", err)) { cudaFree(none); return false; }
+        basalt::kernels::native_grouped_set_dependents(false);   // the plain images: the peer launches run plain
         if (tile_layer(L)) {
             basalt::kernels::moe::rows_xh(L, d_x_, 1, (uint16_t*) d_q8_, nullptr, nullptr, 0, s);
+            const basalt::kernels::moe::TilePlan w{(const unsigned long long*) none, none, none, none, none, 1};
+            basalt::kernels::moe::warm_layout(L, (int) n_expert_, w, (uint16_t*) d_q8_, (uint16_t*) d_scratch_, d_out_, s);
         } else {
             basalt::kernels::quantize_q8_1_rows(d_x_, 1, n_embd_, d_q8_, s);
-            // the grouped images too: an empty plan (the count word is 0) runs no entries, but the first launch of
-            // these kernels on this device must not wait for a graph to be running beside it
-            int32_t* none = nullptr;
-            if (cudaMalloc(&none, 16) == cudaSuccess) {
-                cudaMemset(none, 0, 16);
-                basalt::kernels::native_grouped_set_dependents(false);   // the plain images: the peer launches run plain
-                basalt::kernels::native_expert_grouped(L, (const unsigned long long*) none, none, none, none, none, 1, 1, d_q8_,
-                                                       d_scratch_, d_out_, s, 1);
-                basalt::kernels::native_grouped_set_dependents(true);
-                cudaFree(none);
-            }
+            basalt::kernels::native_expert_grouped(L, (const unsigned long long*) none, none, none, none, none, 1, 1, d_q8_,
+                                                   d_scratch_, d_out_, s, 1);
+            basalt::kernels::native_grouped_set_mma_hint(true);   // and the tensor-core gate/up image, where it applies
+            basalt::kernels::native_expert_grouped(L, (const unsigned long long*) none, none, none, none, none, 1, 1, d_q8_,
+                                                   d_scratch_, d_out_, s, 1);
+            basalt::kernels::native_grouped_set_mma_hint(false);
         }
+        basalt::kernels::native_grouped_set_dependents(true);
+        cudaFree(none);
         preloaded.push_back(L);
     }
     float* dst = rows_map_;
@@ -250,11 +255,10 @@ bool PeerExperts::preload_kernels(std::string& err) {
     }
     if (dst != nullptr && n_embd_ % 4 == 0) {
         int32_t* idx = nullptr;
-        if (cudaMalloc(&idx, sizeof(int32_t)) == cudaSuccess) {
-            cudaMemset(idx, 0, sizeof(int32_t));
-            basalt::kernels::scatter_rows_f32(d_out_, dst, idx, 1, n_embd_, s);
-            cudaFree(idx);
-        }
+        if (!ck(cudaMalloc(&idx, sizeof(int32_t)), "preload scatter", err)) return false;
+        if (!ck(cudaMemsetAsync(idx, 0, sizeof(int32_t), s), "preload scatter", err)) { cudaFree(idx); return false; }
+        basalt::kernels::scatter_rows_f32(d_out_, dst, idx, 1, n_embd_, s);
+        cudaFree(idx);
     }
     return ck(cudaStreamSynchronize(s), "peer kernel preload", err);
 }
@@ -301,7 +305,9 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
             basalt::kernels::moe::warm_layout(L, (int) n_expert_, w, (uint16_t*) d_q8_, (uint16_t*) d_scratch_, d_out_, s);
         } else {
             basalt::kernels::quantize_q8_1_rows_copy(x_map_, 1, n_embd_, d_q8_, nullptr, nullptr, 0, s);
+            basalt::kernels::native_grouped_set_dependents(false);
             basalt::kernels::native_expert_grouped(L, dm->ptr, none, none, dm->dst, dm->tok, 1, 1, d_q8_, d_scratch_, d_out_, s, 1);
+            basalt::kernels::native_grouped_set_dependents(true);
         }
         basalt::kernels::scatter_rows_f32(d_out_, rows_map_, dm->out_row, 1, n_embd_, s, none);
         loaded_.push_back(L);
