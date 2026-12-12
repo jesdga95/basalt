@@ -128,14 +128,14 @@ __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(const void* __restrict__ vb
                                                      const int& kbx, const int& iqs) {
     const block_iq2_xs* bq2 = (const block_iq2_xs*) vbq + kbx;
     const int2 q2_packed = make_int2(get_int_b2(bq2->qs, iqs + 0), get_int_b2(bq2->qs, iqs + 1));
-    const uint16_t* q2 = (const uint16_t*) &q2_packed;
     const int ls0 = bq2->scales[iqs / 2] & 0x0F;
     const int ls1 = bq2->scales[iqs / 2] >> 4;
     int sumi0 = 0, sumi1 = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-        const uint2 grid_pos = ((const uint2*) iq2xs_grid)[q2[l0 / 2] & 0x1FF];
-        const uint32_t signs = unpack_ksigns(q2[l0 / 2] >> 9);
+        const uint32_t q2l = packed_u16(q2_packed, l0 / 2);
+        const uint2 grid_pos = ((const uint2*) iq2xs_grid)[q2l & 0x1FF];
+        const uint32_t signs = unpack_ksigns(q2l >> 9);
         const int signs0 = __vcmpne4(signs & 0x08040201, 0);
         const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
         const int u0 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 0);
@@ -276,12 +276,11 @@ __device__ __forceinline__ float vec_dot_iq1_s_q8_1(const void* __restrict__ vbq
                                                     const int& kbx, const int& iqs) {
     const block_iq1_s* bq1 = (const block_iq1_s*) vbq + kbx;
     const int qs_packed = get_int_b2(bq1->qs, iqs);
-    const uint8_t* qs = (const uint8_t*) &qs_packed;
     const int qh = bq1->qh[iqs];
     int sumi = 0, sumy = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-        const int grid = iq1s_grid_gpu[qs[l0 / 2] | (((qh >> 3 * (l0 / 2)) & 0x07) << 8)];
+        const int grid = iq1s_grid_gpu[packed_byte(qs_packed, l0 / 2) | (((qh >> 3 * (l0 / 2)) & 0x07) << 8)];
         const int grid0 = (grid >> 0) & 0x0F0F0F0F;
         const int grid1 = (grid >> 4) & 0x0F0F0F0F;
         const int u0 = get_int_b4(bq8_1[iqs].qs, l0 + 0);
@@ -877,7 +876,6 @@ template<> struct Split<17> : SplitLs2 {   // IQ2_XS
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
         const block_iq2_xs* bq2 = (const block_iq2_xs*) vbq + kbx;
         const int2 q2_packed = make_int2(get_int_b2(bq2->qs, iqs + 0), get_int_b2(bq2->qs, iqs + 1));
-        const uint16_t* q2 = (const uint16_t*) &q2_packed;
         const uint2* grid_lut;
         if constexpr (STAGE_GRID) grid_lut = (const uint2*) s_grid;
         else grid_lut = (const uint2*) iq2xs_grid;
@@ -886,8 +884,9 @@ template<> struct Split<17> : SplitLs2 {   // IQ2_XS
         r.ls1 = bq2->scales[iqs / 2] >> 4;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
-            const uint2 grid_pos = grid_lut[q2[l0 / 2] & 0x1FF];
-            const uint32_t signs = unpack_ksigns(q2[l0 / 2] >> 9);
+            const uint32_t q2l = packed_u16(q2_packed, l0 / 2);
+            const uint2 grid_pos = grid_lut[q2l & 0x1FF];
+            const uint32_t signs = unpack_ksigns(q2l >> 9);
             const int signs0 = __vcmpne4(signs & 0x08040201, 0);
             r.g[l0 + 0] = __vsub4(grid_pos.x ^ signs0, signs0);
             const int signs1 = __vcmpne4(signs & 0x80402010, 0);
@@ -1044,7 +1043,6 @@ template<> struct Split<19> {   // IQ1_S
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
         const block_iq1_s* bq1 = (const block_iq1_s*) vbq + kbx;
         const int qs_packed = get_int_b2(bq1->qs, iqs);
-        const uint8_t* qs = (const uint8_t*) &qs_packed;
         const int qh = bq1->qh[iqs];
         const uint32_t* grid_lut;
         if constexpr (STAGE_GRID) grid_lut = s_grid;
@@ -1052,7 +1050,7 @@ template<> struct Split<19> {   // IQ1_S
         W r;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
-            const int grid = grid_lut[qs[l0 / 2] | (((qh >> 3 * (l0 / 2)) & 0x07) << 8)];
+            const int grid = grid_lut[packed_byte(qs_packed, l0 / 2) | (((qh >> 3 * (l0 / 2)) & 0x07) << 8)];
             r.g[l0 + 0] = (grid >> 0) & 0x0F0F0F0F;
             r.g[l0 + 1] = (grid >> 4) & 0x0F0F0F0F;
         }
