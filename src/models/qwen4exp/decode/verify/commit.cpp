@@ -279,7 +279,7 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
         if (gs_split_ && gs_live_) {   // the peer's heads, on its stream behind its window
             const OnDevice on(gs_dev_);
             gs_ca_.n_keep = h_commit_;
-            basalt::kernels::gdn_commit_layers(gs_ca_, dm_->ps, kCommitBlocks);
+            basalt::kernels::gdn_commit_layers(gs_ca_, dm_->ps, kCommitBlocks, dm_rows_);   // the tail keeps at most this many rows
         }
         // set_commit_async: no wait here - the next window's first node waits for the epoch (the host names it in
         // h_pend_), and the drafter (its own stream) reads only this window's final rows and its own K/V.  h_commit_ is
