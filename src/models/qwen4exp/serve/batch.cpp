@@ -295,6 +295,7 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
     w.w0 = Clock::now();
     if (!ch.v0->run_slot_segs_one(slots, lens, n, tok, pos, win_pool_fn, w.chain != 0 ? (void*) &split_drive_b : win_pool_user, ch.out, e)) {
         if ((!w.piped || !ch.v0->zero_doorbell()) && drive.d.failed && drive.d.fail) e = drive.d.fail;
+        if (!w.piped && drive.d.failed) ch.v0->fold_revoke_window();   // the verifier confirmed a window whose pool failed
         return false;
     }
     return true;
@@ -312,6 +313,7 @@ bool Engine::slot_windows_s1(WinArgs& w, std::string& e) {
     const bool rang = !w.piped || !(ch.v0->zero_doorbell() && ch.v1->zero_doorbell());   // a piped window that rang the host
     if (!ok || (rang && drive.d.failed)) {
         if (rang && drive.d.failed && drive.d.fail) e = drive.d.fail;
+        if (rang && drive.d.failed) ch.v0->fold_revoke_window();   // the verifier confirmed a window whose pool failed
         return false;
     }
     if (loan_return_.state.active()) ++loan_return_.windows;
@@ -319,6 +321,7 @@ bool Engine::slot_windows_s1(WinArgs& w, std::string& e) {
     const int n = w.n;
     ch.rows = R;
     ch.segs = n;
+    if (ch.v0->fold_on()) ch.ticket = ch.v0->fold_ticket();
     if (!w.piped) measure_link(w.chain);
     bt_run += std::chrono::duration<double, std::milli>(Clock::now() - w.w0).count();
     ++bt_windows;

@@ -526,19 +526,19 @@ __device__ __forceinline__ GdnCommitLayers seg_commit_args(const GdnCommitSeg& s
     a.gate = s.gate + (size_t) r.row0 * s.h_v; a.beta = s.beta + (size_t) r.row0 * s.h_v;
     a.state_stride = s.state_stride; a.h_stride = s.h_stride; a.gb_stride = s.gb_stride;
     a.C = s.C; a.h_k = s.h_k; a.h_v = s.h_v; a.n_layers = s.n_layers;
-    a.conv_only = s.single_in_place != 0 && r.n == 1;
+    a.conv_only = s.conv_only != 0 || (s.single_in_place != 0 && r.n == 1);
     return a;
 }
 
 // Moves (r, i) on to the next item at or after it that a row commits: rows that keep nothing or are not a segment's first
-// row have none, and a one-row window that wrote its state in place has only its conv items.
+// row have none, and a one-row window that wrote its state in place, or any row under the fold, has only its conv items.
 __device__ __forceinline__ void seg_commit_settle(const GdnCommitSeg& s, int per_state, int per_layer, int per_row, int& r,
                                                   int& i) {
     while (r < s.n_rows) {
         if (i >= per_row) { i -= per_row; ++r; continue; }
         const SegRow row = s.rows[r];
         if (row.j != 0 || row.n_keep <= 0) { ++r; continue; }
-        if (s.single_in_place != 0 && row.n == 1 && i % per_layer < per_state) { i += (int) gridDim.x; continue; }
+        if ((s.conv_only != 0 || (s.single_in_place != 0 && row.n == 1)) && i % per_layer < per_state) { i += (int) gridDim.x; continue; }
         return;
     }
 }

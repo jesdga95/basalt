@@ -219,6 +219,21 @@ int Engine::init_verify() {
             }
         }
     }
+    // --exp gdn_fold (1 on, 2 checked against a shadow): batch rounds drafted by the MTP, on one card
+    if (const int fold = (int) basalt::core::exp_flag("gdn_fold", 0); fold > 0) {
+        const char* need = o.batch < 1 || turns ? "batch rounds"
+                         : n_stages > 1 ? "one card (no layer split)"
+                         : !mtp_on || df_on || dm_on ? "MTP drafting"
+                         : !mrope_host.empty() ? "text prompts (no --vision)" : nullptr;
+        if (need != nullptr) {
+            basalt::log::error("basalt serve", "--exp gdn_fold needs %s", need);
+            return 1;
+        }
+        if (!ver.fold_init(fold, err)) {
+            basalt::log::error("basalt serve", "%s", err.c_str());
+            return 1;
+        }
+    }
     if (pipe_batch_on && o.batch > 0 && !turns) {   // chain B's slot windows: the same slot sessions on each stage
         for (size_t k = 0; k < 2; ++k) {
             std::vector<basalt::core::SessionState*> ptrs;
