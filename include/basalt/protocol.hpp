@@ -72,9 +72,10 @@ struct DiskFigures {
 /// RAM tier's because a write or a restore that went to disk is not the RAM tier's business.
 inline std::string conversation_line(size_t parked, size_t bytes, size_t evictions, uint64_t refused,
                                      long long restored = -1, double restored_ms = 0,
-                                     const DiskFigures* disk = nullptr) {
+                                     const DiskFigures* disk = nullptr, long long locked_mib = -1) {
     std::string l = "CONV parked=" + std::to_string(parked) + " bytes=" + std::to_string(bytes) +
                     " evictions=" + std::to_string(evictions) + " refused=" + std::to_string(refused);
+    if (locked_mib >= 0) l += " locked_mib=" + std::to_string(locked_mib);
     if (disk) {
         const auto word = [&l](const char* name, uint64_t v) { l += " disk_"; l += name; l += "=" + std::to_string(v); };
         word("files", disk->files);
