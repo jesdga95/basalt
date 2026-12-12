@@ -273,6 +273,19 @@ void unit_tests() {
         check(k < SuffixDrafter::LONG_ORDER, "the fixed LONG_ORDER test could not pass in a window of 8");
         check(out[0] == 7016 && out[6] == 7022, "the proposals are the quoted stretch's continuation");
     }
+    {   // the shortcut's own test: a long match, proposals that fill the window, a trusting policy, and no grammar
+        using S = SuffixDrafter;
+        check(S::replaces_launch(16, 7, 8, true, false), "a window of 8 with 7 proposals skips the launch");
+        check(S::replaces_launch(16, 8, 9, true, false), "a window of 9 with 8 proposals also skips: the old fixed test passed here");
+        check(!S::replaces_launch(16, 6, 8, true, false), "one proposal short of the window's fill does not skip");
+        check(!S::replaces_launch(16, 7, 16, true, false), "a wider window asks for LONG_ORDER proposals, not its own room");
+        check(S::replaces_launch(16, 8, 16, true, false), "a wider window with LONG_ORDER proposals skips");
+        check(!S::replaces_launch(15, 7, 8, true, false), "a match under twice LONG_ORDER does not skip");
+        check(!S::replaces_launch(16, 7, 8, false, false), "a policy that distrusts the lookup does not skip");
+        check(!S::replaces_launch(16, 7, 8, true, true), "a grammar request never skips: its prune needs the neural drafts");
+        check(!S::replaces_launch(16, 0, 1, true, false) && !S::replaces_launch(16, 0, 0, true, false),
+              "a window of one or none never skips: it carries no proposal");
+    }
     {   // min_match < 3 clamps both min_match_ and max_match_ to at least 3
         SuffixDrafter d(1, 2, 1024);
         const std::vector<int32_t> doc = {10, 11, 12, 13, 14, 10, 11, 12};

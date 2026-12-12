@@ -1505,22 +1505,20 @@ public:
     void count_round() {}
     // The next window's drafts start before this window's tokens go out, which run in their shadow.
     template <class After>
-    bool draft_next(int T, int a, int e0, int, bool, bool, bool will_draft, After& after_launch) {
+    bool draft_next(int T, int a, int e0, int, bool, bool, bool grammar_window, bool will_draft, After& after_launch) {
         n_draft_ = 0;
         hybrid_drafts_ = false;
         if (!will_draft || max_window() < 2 || ppl != nullptr) return true;
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
         // (the token test is the window's own room, not LONG_ORDER: a lookup proposal never holds more than max_window() - 1
-        // tokens, so a fixed 8 asked for more than a window of 8 or 9 can carry and never held there)
+        // tokens, so a fixed LONG_ORDER test could only pass from a window of 9 up, never in a window of 8)
         if (rt_.sfx && ppl == nullptr && a >= e0) {
             int pre_match = 0;
             const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data(), &pre_match);
-            const int fill = basalt::spec::SuffixDrafter::fill_tokens(max_window());
-            if (pre_match >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && pre_k >= fill &&
-                rt_.policy->lookup_rate(pre_match) >= 0.90) {
+            if (basalt::spec::SuffixDrafter::replaces_launch(pre_match, pre_k, max_window(),
+                                                            rt_.policy->lookup_rate(pre_match) >= 0.90, grammar_window)) {
                 if (draft_log_ != nullptr) {   // --draft-log: one line per skipped drafter launch (the K counter)
                     std::fprintf(draft_log_, "K %d %d %d\n", pre_match, pre_k, max_window());
-                    std::fflush(draft_log_);
                 }
                 after_launch();
                 return true;
@@ -1599,7 +1597,9 @@ public:
     }
     void shed_low() { rt_.shed_if_low(); }
     void stamp_loop_end() {}
-    void decode_end() {}
+    void decode_end() {
+        if (draft_log_ != nullptr) std::fflush(draft_log_);   // the lines of this request reach the file when it ends
+    }
 
 private:
     Flow prepare_image() override;
