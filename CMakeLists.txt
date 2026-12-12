@@ -357,7 +357,9 @@ add_library(hy4flash_kernels STATIC src/models/hy4flash/kernels/mla.cu src/model
 target_include_directories(hy4flash_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(hy4flash_kernels PUBLIC prefill_q8 ${_gpu_runtime_target})
 add_library(model_hy4flash STATIC src/models/hy4flash/adapter.cpp src/models/hy4flash/pretok_hy4.cpp src/models/hy4flash/pack.cpp
-  src/models/hy4flash/model.cpp src/models/hy4flash/session.cpp
+  src/models/hy4flash/model.cpp src/models/hy4flash/session.cpp src/models/hy4flash/session_attention.cpp src/models/hy4flash/session_batch.cpp src/models/hy4flash/session_bufs.cpp
+  src/models/hy4flash/session_decode.cpp src/models/hy4flash/session_engram.cpp src/models/hy4flash/session_moe.cpp src/models/hy4flash/session_moe_prompt.cpp src/models/hy4flash/session_ops.cpp
+  src/models/hy4flash/session_prompt.cpp src/models/hy4flash/session_ring.cpp src/models/hy4flash/session_run.cpp src/models/hy4flash/session_state.cpp
   src/models/hy4flash/vision.cpp src/models/hy4flash/vision_encoder.cpp)
 target_include_directories(model_hy4flash PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_hy4flash PUBLIC model tokenizer hy4flash_kernels expert_tier tiers window_gemm mmq prefill_fp4 prefill_q8 peer_share kernels core vision_cuda ${_gpu_runtime_target})
