@@ -108,6 +108,12 @@ void kq256_rows(int, const uint8_t*, size_t, int, const void* const*, int, float
 
 namespace exl3_detail {
 void rows_avx2(int, const uint8_t*, int, const Exl3Act* const*, int, float* const*, int, int) { absent("exl3 rows_avx2"); }
+void rows_avx2_base(int, const uint8_t*, int, const Exl3Act* const*, int, float* const*, int, int) {
+    absent("exl3 rows_avx2_base");
+}
+void rows_avx2_vnni(int, const uint8_t*, int, const Exl3Act* const*, int, float* const*, int, int) {
+    absent("exl3 rows_avx2_vnni");
+}
 void rows_avx512(int, const uint8_t*, int, const Exl3Act* const*, int, float* const*, int, int) { absent("exl3 rows_avx512"); }
 void prep_avx2(const float*, const uint8_t*, int, Exl3Act&) { absent("exl3 prep_avx2"); }
 void prep_stq_avx2(const float*, const uint8_t*, int, Exl3Act&) { absent("stq prep_stq_avx2"); }
