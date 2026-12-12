@@ -1511,7 +1511,7 @@ public:
         if (rt_.sfx && ppl == nullptr && a >= e0) {
             int pre_match = 0;
             const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data(), &pre_match);
-            const int fill = std::min(basalt::spec::SuffixDrafter::LONG_ORDER, max_window() - 1);
+            const int fill = basalt::spec::SuffixDrafter::fill_tokens(max_window());
             if (pre_match >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && pre_k >= fill &&
                 rt_.policy->lookup_rate(pre_match) >= 0.90) {
                 if (draft_log_ != nullptr) {   // --draft-log: one line per skipped drafter launch (the K counter)
