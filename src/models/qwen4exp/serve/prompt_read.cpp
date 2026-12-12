@@ -120,9 +120,9 @@ void PromptRead::free_own(PfPart& p) {
 // with several stages every stage's copies go out first (each card on its own link), then each is waited
 // for - the same copies into the same slots, so the same cache; one stage: refill_one exactly.
 bool PromptRead::refill(std::string& e) {
-    int64_t n_parts = 0;
+    int64_t n_lent = 0, n_parts = 0;
     for (PfPart& p : rt_.pf_parts)
-        if (!p.lent.empty()) ++n_parts;
+        if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
     if (n_parts > 1) {
         for (PfPart& p : rt_.pf_parts)
             if (!p.lent.empty() && !refill_issue(p, e)) return false;
@@ -520,7 +520,7 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
         // the rest go over in blocks through one pinned buffer, cut at the same group boundaries as one call would use.
         bool bounced = false;
         if (rt_.multi_gpu && rt_.mtp_on && !rt_.stages.empty()) {
-            static constexpr int64_t kBounceRows = 2048;   // a multiple of the prefill group (kVerifySegMaxT at most)
+            static constexpr int64_t kBounceRows = 1536;   // a multiple of the prefill group (kVerifySegMaxT at most)
             static_assert(kBounceRows % basalt::kernels::kVerifySegMaxT == 0, "a block holds whole prefill groups");
             // the bounced prefill runs the drafter's prefill graphs too: the base table, as below
             const bool ok = drafter_prefill_at_base(rt_.vis_sel_off_,

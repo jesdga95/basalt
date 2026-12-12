@@ -256,35 +256,46 @@ void unit_tests() {
         init_slot(prompt, pick, false, "a matching slot prefix extends without copying tables");
         compare();
     }
-    {   // the shortcut's token test is the window's own room: a window of 8 needs 7 proposals, which it can carry
-        check(SuffixDrafter::fill_tokens(8) == 7, "a window of 8 asks for 7 proposals");
-        check(SuffixDrafter::fill_tokens(9) == 8 && SuffixDrafter::fill_tokens(16) == SuffixDrafter::LONG_ORDER,
-              "a wider window asks for at most LONG_ORDER");
-        check(SuffixDrafter::fill_tokens(4) == 3 && SuffixDrafter::fill_tokens(2) == 1, "a narrow window asks for its own room");
+    {   // the shortcut's token test is the drafter's fill cap: the window's own room up to the cap, LONG_ORDER unless
+        // the model raises it (a model with a per-token side table raises it to its window's rows)
+        SuffixDrafter d;
+        check(d.fill_tokens(8) == 7 && d.fill_tokens(9) == 8, "a narrow window asks for its own room");
+        check(d.fill_tokens(16) == SuffixDrafter::LONG_ORDER && d.fill_tokens(32) == SuffixDrafter::LONG_ORDER,
+              "a window past LONG_ORDER + 1 asks the cap, not its own room");
+        check(d.fill_tokens(4) == 3 && d.fill_tokens(2) == 1, "the cap never binds a narrow window");
         std::vector<int32_t> doc;   // a 16-token stretch quoted once more: a 16-token match behind the tail
         for (int i = 0; i < 32; ++i) doc.push_back(7000 + i);
         for (int i = 0; i < 16; ++i) doc.push_back(7000 + i);
-        SuffixDrafter d;
         d.append(doc.data(), doc.size());
         int32_t out[16] = {};
         int match = 0;
-        const int k = d.propose_after(nullptr, 0, SuffixDrafter::fill_tokens(8), out, &match);
+        const int k = d.propose_after(nullptr, 0, d.fill_tokens(8), out, &match);
         check(match == 16 && k == 7, "a window of 8 carries 7 proposals behind a 16-token match");
         check(k < SuffixDrafter::LONG_ORDER, "the fixed LONG_ORDER test could not pass in a window of 8");
         check(out[0] == 7016 && out[6] == 7022, "the proposals are the quoted stretch's continuation");
+        // a model with a per-token side table (qwen4exp's kVerifySegMaxT, 32 rows) raises the cap to its window
+        SuffixDrafter wide(3, 32, 1u << 19, 32);
+        check(wide.fill_tokens(8) == 7 && wide.fill_tokens(16) == 15 && wide.fill_tokens(32) == 31,
+              "a raised cap asks for the window's own room at every width");
     }
     {   // the shortcut's own test: a long match, proposals that fill the window, a trusting policy, and no grammar
-        using S = SuffixDrafter;
-        check(S::replaces_launch(16, 7, 8, true, false), "a window of 8 with 7 proposals skips the launch");
-        check(S::replaces_launch(16, 8, 9, true, false), "a window of 9 with 8 proposals also skips: the old fixed test passed here");
-        check(!S::replaces_launch(16, 6, 8, true, false), "one proposal short of the window's fill does not skip");
-        check(!S::replaces_launch(16, 7, 16, true, false), "a wider window asks for LONG_ORDER proposals, not its own room");
-        check(S::replaces_launch(16, 8, 16, true, false), "a wider window with LONG_ORDER proposals skips");
-        check(!S::replaces_launch(15, 7, 8, true, false), "a match under twice LONG_ORDER does not skip");
-        check(!S::replaces_launch(16, 7, 8, false, false), "a policy that distrusts the lookup does not skip");
-        check(!S::replaces_launch(16, 7, 8, true, true), "a grammar request never skips: its prune needs the neural drafts");
-        check(!S::replaces_launch(16, 0, 1, true, false) && !S::replaces_launch(16, 0, 0, true, false),
+        SuffixDrafter d;   // the default cap: every model without a per-token side table runs this
+        check(d.replaces_launch(16, 7, 8, true, false), "a window of 8 with 7 proposals skips the launch");
+        check(d.replaces_launch(16, 8, 9, true, false), "a window of 9 with 8 proposals also skips: the old fixed test passed here");
+        check(!d.replaces_launch(16, 6, 8, true, false), "one proposal short of the window's fill does not skip");
+        check(!d.replaces_launch(16, 7, 16, true, false), "a window of 16 at LONG_ORDER's cap asks for 8 proposals, not 7");
+        check(d.replaces_launch(16, 8, 16, true, false), "a window of 16 with 8 proposals skips at LONG_ORDER's cap");
+        check(!d.replaces_launch(15, 7, 8, true, false), "a match under twice LONG_ORDER does not skip");
+        check(!d.replaces_launch(16, 7, 8, false, false), "a policy that distrusts the lookup does not skip");
+        check(!d.replaces_launch(16, 7, 8, true, true), "a grammar request never skips: its prune needs the neural drafts");
+        check(!d.replaces_launch(16, 0, 1, true, false) && !d.replaces_launch(16, 0, 0, true, false),
               "a window of one or none never skips: it carries no proposal");
+        // the raised cap (a model with a per-token side table): the window's whole room at every width
+        SuffixDrafter wide(3, 32, 1u << 19, 32);
+        check(wide.replaces_launch(16, 15, 16, true, false), "a raised cap lets a window of 16 with 15 proposals skip");
+        check(!wide.replaces_launch(16, 14, 16, true, false), "one proposal short of a wide window's room does not skip");
+        check(wide.replaces_launch(31, 31, 32, true, false), "a window of 32 with 31 proposals skips");
+        check(!wide.replaces_launch(31, 30, 32, true, false), "a window of 32 with 30 proposals does not skip");
     }
     {   // min_match < 3 clamps both min_match_ and max_match_ to at least 3
         SuffixDrafter d(1, 2, 1024);

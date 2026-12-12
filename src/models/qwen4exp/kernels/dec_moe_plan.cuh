@@ -13,7 +13,8 @@ namespace basalt::kernels {
 namespace {
 
 constexpr int kDmThreads = 256;
-static_assert(kVerifySegMaxT <= kDmMixMaxT, "a solo window (the mixer split's) fits the recurrence block's rows");
+static_assert(kVerifySegMaxT <= kRecBlockRows, "a solo window fits the recurrence block's rows");   // the recurrence kernel takes kRecBlockRows at a time
+static_assert(kDmMixMaxT <= kRecBlockRows, "the mixer split's shared rows fit the recurrence block's");
 static_assert(kVerifyDmMaxRows * 8 <= kDmCap, "a window of the tail's rows fits its entry tables (8 routed experts a row)");
 
 __device__ __forceinline__ unsigned long long dm_clock() {

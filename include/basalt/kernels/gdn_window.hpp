@@ -17,7 +17,9 @@
 
 namespace basalt::kernels {
 
-constexpr int kDecMaxT = 16;   // rows supported by the general and segmented GDN window kernels
+constexpr int kDecMaxT = 32;   // rows the general GDN window kernel supports
+constexpr int kRecBlockRows = 32;   // rows one recurrence block holds (rec_tree32_kernel); independent of the mixer split's shared rows
+constexpr int kSegMaxT = 16;   // the segmented and split kernels' rows: by_width dispatches at most this many
 constexpr int kDecBatchRows = 256;   // rows a batched GDN call (gates, segmented recurrence) takes in all
 
 /// The activation on z in the closing gated RMS norm: y = rms_norm(o) * gamma * act(z).
@@ -89,7 +91,7 @@ struct SegDst {
 };
 /// dec_gdn_rec over a segmented window: each segment's tokens from its own state (the layer's at rows[].gdn +
 /// state_off), one launch for all n_rows window rows; a.state is unused.  max_n: the most rows a segment holds (at
-/// most kDecMaxT).  Every output is the segment's own dec_gdn_rec's, bitwise.  With `dst` (one entry per entry of
+/// most kSegMaxT).  Every output is the segment's own dec_gdn_rec's, bitwise.  With `dst` (one entry per entry of
 /// `rows`): `rows` lists the segments' first rows only, and each segment's qkv channels, h, gate and beta go to
 /// dst[k] + {off_c, off_c, off_hv, off_hv} instead of a.h / a.gate / a.beta at its window rows.
 void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, void* stream,
@@ -117,7 +119,7 @@ inline constexpr int dec_gdnf_mode() { return 3; }
 void gdn_conv_commit(float* history, const float* qkv, int channels, const int32_t* n_keep, void* stream);
 /// n_layers consecutive GDN layers' commits in one launch (layer l's state at state + l * state_stride, its conv
 /// history right after the S x h_v x S state; h / qkv at l * h_stride, gate / beta at l * gb_stride): the conv
-/// history and the state replayed over the first *n_keep rows (at most max_n: 8, or else kDecMaxT), from the rows
+/// history and the state replayed over the first *n_keep rows (at most max_n: 8, kSegMaxT, or kRecBlockRows), from the rows
 /// dec_gdn_rec stored.
 struct GdnCommitLayers {
     float* state = nullptr;
