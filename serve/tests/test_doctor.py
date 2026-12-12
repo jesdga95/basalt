@@ -1,4 +1,4 @@
-"""The Python half of `basalt doctor`: the locked packages, the model files and the port, one line per problem."""
+"""The Python half of `basalt doctor`: the locked packages, the model files and the ports, one line per problem."""
 from __future__ import annotations
 
 import contextlib
@@ -95,6 +95,64 @@ class Settings(unittest.TestCase):
         self.assertEqual(code, doctor.PROBLEMS)
         self.assertEqual(len(lines), 1, lines)
         self.assertRegex(lines[0], rf"^basalt doctor: error: port {port} on 127\.0\.0\.1 is not free .*--port N$")
+
+    def test_ports_out_of_range(self):
+        for flag in ("--port", "--web-port"):
+            for value in ("-1", "65536"):
+                with self.subTest(flag=flag, value=value):
+                    args = ["--port", "0"] if flag == "--web-port" else []
+                    code, lines = run(self.args("--quiet", *args, flag, value))
+                    self.assertEqual(code, doctor.PROBLEMS)
+                    self.assertEqual(lines, [f"basalt doctor: error: {flag} {value} must be between 0 and 65535"])
+
+    def test_zero_port(self):
+        self.assertEqual(run(self.args("--quiet", "--port", "0")), (0, []))
+        self.assertEqual(run(self.args("--quiet", "--port", str(free_port()), "--web-port", "0")), (0, []))
+
+    def test_ipv6_listeners(self):
+        try:
+            with socket.socket(socket.AF_INET6) as s:
+                s.bind(("::1", 0))
+                web = s.getsockname()[1]
+        except OSError as e:
+            self.skipTest(f"IPv6 loopback unavailable: {e}")
+        args = self.args("--quiet", "--host", "::1", "--port", "0", "--web-host", "::1", "--web-port", str(web))
+        self.assertEqual(run(args), (0, []))
+
+    def test_invalid_web_listener(self):
+        port = str(free_port())
+        for option, value, why in (("--web-port", port, "--web-port must differ from --port"),
+                                   ("--web-host", "127.0.0.1", "--web-host needs --web-port N")):
+            with self.subTest(option=option):
+                code, lines = run(self.args("--quiet", "--port", port, option, value))
+                self.assertEqual((code, lines), (doctor.PROBLEMS, [f"basalt doctor: error: {why}"]))
+
+    def test_busy_web_port(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            s.listen()
+            web = s.getsockname()[1]
+            code, lines = run(self.args("--quiet", "--port", str(free_port()), "--web-port", str(web)))
+        self.assertEqual(code, doctor.PROBLEMS)
+        self.assertEqual(lines, [f"basalt doctor: error: port {web} is in use (--web-port N)"])
+
+    def test_split_ports_from_config_are_released(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            web = s.getsockname()[1]
+            port = free_port()
+        cfg = self.here / "basalt_config.json"
+        cfg.write_text(json.dumps({"version": 2, "models": [{"model": self.model.name}],
+                                   "server": {"host": "localhost", "port": port, "web-port": web}}))
+        args = self.args("--config", str(cfg))
+        code, lines = run(args)
+        self.assertEqual(code, 0, lines)
+        self.assertIn(f"basalt doctor: port {port} on localhost is free", lines)
+        self.assertIn(f"basalt doctor: port {web} on 127.0.0.1 is free", lines)
+        self.assertEqual(run(["--quiet", *args]), (0, []))
+        for number in (port, web):
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", number))
 
     def test_a_config_model_that_is_missing(self):
         cfg = self.here / "basalt_config.json"

@@ -1,5 +1,5 @@
 """The Python half of `basalt doctor` (and of the checks `basalt serve` runs first): the interpreter, the packages uv.lock
-pins, the model files the settings name and the port the server would listen on.
+pins, the model files the settings name and the ports the server would listen on.
 
     python -m serve.doctor --tag TAG [--quiet] [server args...]
 
@@ -82,20 +82,10 @@ def environment_problems() -> list[str]:
     return [line] if line else []
 
 
-def port_problem(host: str, port: int) -> str | None:
-    """None when the server could listen on (host, port), else the line that says it cannot."""
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    try:
-        ThreadingHTTPServer((host, port), BaseHTTPRequestHandler).server_close()
-    except OSError as e:
-        return f"port {port} on {host} is not free ({e.strerror or e}): stop what holds it, or give another with --port N"
-    return None
-
-
 def settings_problems(argv: list[str]) -> tuple[list[str], list[str]]:
-    """(problems, passes) for the model files the settings name and the port, read the way the server reads them."""
+    """(problems, passes) for the model files the settings name and the ports, read the way the server reads them."""
     from serve.config import build_parser, model_settings
-    from serve.server import model_file_problems
+    from serve.server import check_listener, check_web_listener, model_file_problems
     ap = build_parser()
     config = ap.parse_known_args(argv)[0].config
     if config and not os.path.isfile(config):
@@ -107,11 +97,22 @@ def settings_problems(argv: list[str]) -> tuple[list[str], list[str]]:
     problems = [f"{line}: give the path of an existing .basalt model file" for line in model_file_problems(settings)]
     passes = [f"model: {m.model}" for m, *_rest in settings if m.model and not problems]
     a = settings[0][0]
-    line = port_problem(a.host, a.port)
-    if line:
-        problems.append(line)
+    try:
+        check_listener(a.host, a.port, "--port")
+    except ValueError as e:
+        problems.append(str(e))
+    except OSError as e:
+        problems.append(f"port {a.port} on {a.host} is not free ({e.strerror or e}): stop what holds it, "
+                        "or give another with --port N")
     else:
         passes.append(f"port {a.port} on {a.host} is free")
+    try:
+        web_host = check_web_listener(a)
+    except ValueError as e:
+        problems.append(str(e))
+    else:
+        if a.web_port is not None:
+            passes.append(f"port {a.web_port} on {web_host} is free")
     return problems, passes
 
 
