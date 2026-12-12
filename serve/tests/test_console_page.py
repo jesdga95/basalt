@@ -210,16 +210,17 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
   const idle = { state: "idle", queued: 0 };
   const settleAll = async () => { for (let i = 0; i < 20; i++) await null; };     // let the post's answer run through
   globalThis.run = async (answer, posts) => {
-    const out = {}, { control, settle, unloadView, state } = BTBar;
+    const out = {}, { control, settle, rowView, state } = BTBar;
+    const power = ms => rowView(ms[0], { live: idle, busy: !!state().pending }).power;   // A's power icon, as the menu draws it
     control("v1/unload", "A"); control("v1/unload", "A"); control("v1/load", "B");
     out.unloadPosts = posts.length;
-    out.during = unloadView(models("loaded", "unloaded"), idle);
+    out.during = power(models("loaded", "unloaded"));
     settle(models("loaded", "unloaded")); out.stillPending = !!state().pending;     // no answer yet: still in flight
     answer()({ ok: true, json: async () => ({}) }); await settleAll();
-    settle(models("unloaded", "unloaded")); out.after = unloadView(models("unloaded", "unloaded"), idle); out.cleared = !state().pending;
+    settle(models("unloaded", "unloaded")); out.after = power(models("unloaded", "unloaded")); out.cleared = !state().pending;
     control("v1/unload", "A"); answer()({ ok: false, status: 409, json: async () => ({ error: { message: "a request is running" } }) });
     await settleAll();
-    out.failedPending = !!state().pending; out.failed = state().failed && state().failed.text; out.restored = unloadView(models("loaded", "unloaded"), idle);
+    out.failedPending = !!state().pending; out.failed = state().failed && state().failed.text; out.restored = power(models("loaded", "unloaded"));
     control("v1/load", "B"); out.loadPending = state().pending && state().pending.path;
     settle(models("unloaded", "loading")); out.loadCleared = !state().pending;
     out.posts = posts.slice();
@@ -241,13 +242,13 @@ class LoadControls(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         o = json.loads(r.stdout)
         self.assertEqual(o["unloadPosts"], 1)                            # repeated clicks and a load meanwhile post nothing
-        self.assertEqual((o["during"]["disabled"], o["during"]["label"]), (True, "Unloading…"))
+        self.assertEqual((o["during"]["off"], o["during"]["title"]), (True, "Unloading…"))
         self.assertTrue(o["stillPending"])
-        self.assertTrue(o["after"]["hidden"])                            # unloaded: the button goes, as with nothing loaded
+        self.assertEqual((o["after"]["act"], o["after"]["on"], o["after"]["off"]), ("rload", False, False))   # unloaded: Load
         self.assertTrue(o["cleared"])
-        self.assertFalse(o["failedPending"])                             # refused: the button is back, the error in the header
+        self.assertFalse(o["failedPending"])                             # refused: the icon is back, the error in the header
         self.assertEqual(o["failed"], "Unload failed: a request is running")
-        self.assertEqual((o["restored"]["disabled"], o["restored"]["label"]), (False, "Unload model"))
+        self.assertEqual((o["restored"]["act"], o["restored"]["off"], o["restored"]["title"]), ("unrow", False, "Unload"))
         self.assertEqual(o["loadPending"], "v1/load")
         self.assertTrue(o["loadCleared"])                                # loading: the load bar takes over
         self.assertEqual(o["posts"], ["v1/unload", "v1/unload", "v1/load"])
@@ -323,7 +324,7 @@ const ctx = {
   setTimeout() { return 1; }, clearTimeout() {}, performance: { now: () => 0 }, devicePixelRatio: 1,
   window: { addEventListener() {} }, console,
   AbortController: class { constructor() { this.signal = { aborted: false }; } abort() { this.signal.aborted = true; } },
-  TextDecoder,
+  TextDecoder, CSS: { escape: v => v },
 };
 // app.js resolves UI strings through BTI18N; give the vm the English dictionary, as test_web_logs.cjs does
 const enCtx = { window: {} };
@@ -348,18 +349,21 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
     { id: "B", status: { value: "loaded" }, asleep: false, parked_mib: null },
   ];
   const out = {};
-  out.unloadActive = BTBar.unloadView(parkedAndActive, idle);
-  out.unloadDuringSwap = BTBar.unloadView(parkedAndActive, loading);
   const handlers = {}, hdr = { innerHTML: "", addEventListener(k, f) { handlers[k] = f; }, contains: () => false, querySelector: () => null, querySelectorAll: () => [] };
   const click = dataset => handlers.click({ target: { closest: () => ({ dataset, getAttribute: () => null, disabled: false }), }, });
-  const rowsOf = h => [...h.matchAll(/<button type="button" class="[^"]*" data-s="\\w+" role="menuitemradio" aria-checked="(\\w+)" data-k="[^"]*" data-model="(\\w+)"( disabled)? title="[^"]*" aria-label="\\w+, ([^"]*)">/g)]
-    .map(m => ({ id: m[2], checked: m[1], disabled: !!m[3], word: m[4] }));
+  // the open model menu: each row's label (name, status word) and its icons as "action [on|check] go|off"
+  const rowsOf = h => h.split('<div class="mi md"').slice(1).map(r => ({
+    label: (r.match(/aria-label="([^"]*)"/) || [])[1],
+    icons: [...r.matchAll(/<button type="button" class="([^"]*)" data-k="[^"]*" data-act="([\\w-]+)" data-id="[^"]*"( aria-disabled="true")?/g)]
+      .map(m => [m[2], m[1].split(" ").includes("on") ? "on" : m[1] === "ckb" ? "check" : "", m[3] ? "off" : "go"].filter(Boolean).join(" ")),
+  }));
+  const barName = () => (hdr.innerHTML.match(/<span class="mn[^"]*">([^<]*)</) || [])[1];
   BTBar.init(hdr, "console");
   BTBar.update({ live: idle, engine: { model: "B" }, models: parkedAndActive });
   click({ dd: "model" });
   out.rows = rowsOf(hdr.innerHTML);
-  out.postsAfterActiveClick = posts.length;                    // active B is a disabled row: nothing to click
-  click({ model: "A" });                                       // parked A: wakes via v1/load
+  out.parkedBar = barName();                                   // a parked model is not counted as loaded
+  click({ act: "rwake", id: "A" });                            // parked A: wakes via v1/load, which swaps it in
   out.postsAfterParkedClick = posts.slice();
   BTBar.settle(parkedAndActive);                               // still asleep: stays pending
   out.pendingWhileAsleep = !!BTBar.state().pending;
@@ -374,11 +378,27 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
     { id: "B", status: { value: "loaded" }, asleep: true, parked_mib: 3000 },
   ], true);
   out.clearedOnWake = !BTBar.state().pending;
+  click({ act: "rsleep", id: "B" });                           // B is loaded and awake in the last state: sleep names it
+  BTBar.settle([{ id: "B", status: { value: "loaded" }, asleep: true }]);
+  click({ dd: "model" });
+  click({ act: "unrow", id: "B" });                            // Unload asks first: the check takes the power icon's place
+  out.confirmRows = rowsOf(hdr.innerHTML);
+  click({ act: "unrow-ok", id: "B" });
+  BTBar.settle([{ id: "B", status: { value: "unloaded" } }]);
+  // two loaded, A serving: only A's Unload and Sleep are off, with the reason, and the bar counts the models
+  BTBar.update({ live: idle, engine: { model: "B" }, models: [
+    { id: "A", status: { value: "loaded" }, asleep: false, running: 1, queued: 0 },
+    { id: "B", status: { value: "loaded" }, asleep: false, running: 0, queued: 0 },
+    { id: "C", status: { value: "unloaded" }, asleep: false, running: 0, queued: 0 }] });
+  click({ dd: "model" });
+  out.busyRows = rowsOf(hdr.innerHTML);
+  out.busyTitles = (hdr.innerHTML.match(/aria-disabled="true" title="A request is running or queued"/g) || []).length;
+  out.twoBar = barName();
+  click({ dd: "model" });
   const onlyParked = [
     { id: "A", status: { value: "loaded" }, asleep: true, parked_mib: 3000 },
     { id: "B", status: { value: "unloaded" }, asleep: false, parked_mib: null },
   ];
-  out.unloadOnlyParked = BTBar.unloadView(onlyParked, idle);
   M = { live: { state: "asleep", queued: 0, slots: { total: 1, active: 0 } }, engine: { model: "A" }, models: onlyParked };
   BTBar.update(M); draw();                                    // the shell hands each state to the bar, then to the view
   out.onlyParkedHeroEmpty = $(".hero").classList.contains("empty");
@@ -387,10 +407,11 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
     { id: "A", status: { value: "loaded" }, asleep: true },
     { id: "B", status: { value: "unloaded" }, asleep: false },
   ];
-  out.unloadIdleAsleep = BTBar.unloadView(idleAsleep, asleep);
   BTBar.update({ live: asleep, engine: { model: "A" }, models: idleAsleep });
   click({ dd: "model" });
   out.idleAsleepRows = rowsOf(hdr.innerHTML);
+  click({ act: "rwake", id: "A" });                            // asleep in its own process: wake names it
+  out.posts = posts.slice();
   globalThis.out = out;`, Object.assign(ctx, { posts }));
 process.stdout.write(JSON.stringify(ctx.out));
 """
@@ -401,23 +422,32 @@ process.stdout.write(JSON.stringify(ctx.out));
                            capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         o = json.loads(r.stdout)
-        self.assertEqual((o["unloadActive"]["hidden"], o["unloadActive"]["id"], o["unloadActive"]["disabled"]), (False, "B", False))
-        self.assertTrue(o["unloadDuringSwap"]["hidden"])
         self.assertEqual(o["rows"], [
-            {"id": "A", "checked": "false", "disabled": False, "word": "Asleep"},
-            {"id": "B", "checked": "true", "disabled": True, "word": "Loaded"},
+            {"label": "A, Asleep", "icons": ["unrow on go", "rwake on go"]},
+            {"label": "B, Loaded", "icons": ["unrow on go", "rsleep go"]},
         ])
-        self.assertEqual(o["postsAfterActiveClick"], 0)
+        self.assertEqual(o["parkedBar"], "B")
         self.assertEqual(o["postsAfterParkedClick"], [{"path": "v1/load", "body": {"model": "A"}}])
         self.assertTrue(o["pendingWhileAsleep"])
         self.assertTrue(o["clearedOnLoading"])
         self.assertTrue(o["clearedOnWake"])
-        self.assertTrue(o["unloadOnlyParked"]["hidden"])
+        self.assertEqual(o["confirmRows"][1]["icons"], ["unrow-ok check go", "rsleep go"])
+        self.assertEqual(o["busyRows"], [
+            {"label": "A, Loaded", "icons": ["unrow on off", "rsleep off"]},
+            {"label": "B, Loaded", "icons": ["unrow on go", "rsleep go"]},
+            {"label": "C, Load", "icons": ["rload go", "rsleep off"]},
+        ])
+        self.assertEqual(o["busyTitles"], 2)
+        self.assertEqual(o["twoBar"], "2 models loaded")
         self.assertTrue(o["onlyParkedHeroEmpty"])
         self.assertIn("Select a model", o["onlyParkedState"])
-        self.assertEqual((o["unloadIdleAsleep"]["hidden"], o["unloadIdleAsleep"]["id"], o["unloadIdleAsleep"]["disabled"]),
-                         (False, "A", False))
-        self.assertEqual(o["idleAsleepRows"][0], {"id": "A", "checked": "false", "disabled": False, "word": "Asleep"})
+        self.assertEqual(o["idleAsleepRows"], [
+            {"label": "A, Asleep", "icons": ["unrow on go", "rwake on go"]},
+            {"label": "B, Load", "icons": ["rload go", "rsleep off"]},
+        ])
+        self.assertEqual(o["posts"], [{"path": "v1/load", "body": {"model": "A"}}, {"path": "v1/load", "body": {"model": "A"}},
+                                      {"path": "sleep", "body": {"model": "B"}},
+                                      {"path": "v1/unload", "body": {"model": "B"}}, {"path": "wake", "body": {"model": "A"}}])
 
 
 class LogStreamAndLevels(unittest.TestCase):
