@@ -8,7 +8,7 @@ namespace bench_detail {
 // ---------------------------------------------------------------------------------------------- options
 
 struct Options {
-    std::string engine, model, fixtures, format = "md", logs, kld_base, power_label;
+    std::string engine, model, config, fixtures, format = "md", logs, kld_base, power_label;
     std::vector<std::pair<std::string, std::string>> sets;
     std::vector<std::string> passthrough;
     std::string spec;                    // --spec N: the engine argument of the same name
@@ -35,6 +35,7 @@ struct Options {
 void usage(const std::string& engine);
 std::string community_submitter_error(const Options& o, std::string& err);
 bool parse_args(int argc, char** argv, Options& o, std::string& err);
+bool config_defaults(const Options& o, const std::string& engine, std::vector<std::string>& args, std::string& err);
 
 }  // namespace bench_detail
 using namespace bench_detail;

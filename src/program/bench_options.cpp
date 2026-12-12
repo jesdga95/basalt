@@ -8,7 +8,7 @@ void usage(const std::string& engine) {
     std::printf(
         "basalt-bench - the standard benchmark: decode fixtures, prefill depths, quality suite, wikitext KLD gate\n"
         "\n"
-        "usage: basalt-bench --model FILE.basalt [options] [-- ENGINE ARGS...]\n"
+        "usage: basalt-bench (--model FILE.basalt | --config FILE) [options] [-- ENGINE ARGS...]\n"
         "\n"
         "what to run (default: -p 16384 -t conv,struct,prose; giving one of -p / -t runs only what is given)\n"
         "  -t LIST            decode fixtures, any of conv,struct,prose,grammar (grammar is opt-in: runs struct.ids\n"
@@ -59,6 +59,8 @@ void usage(const std::string& engine) {
         "\n"
         "engine\n"
         "  --model FILE       a .basalt model file\n"
+        "  --config FILE      read the model, GPUs and engine flags from a single-model serve config (needs Python).\n"
+        "                     Command-line flags win. Cannot be used with --model, --community or --hardware\n"
         "  --gpu A,B,..|all   the GPUs, as for the server and the engine (default: GPU 0 alone); --gpu-mode MODE and\n"
         "                     --gpu-share A,B,.. as for the engine (two or more GPUs need a mode; --community takes all three). Every\n"
         "                     other --flag is an engine flag, passed on as given (same names as `basalt`; the engine\n"
@@ -138,7 +140,11 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
             usage(engine);
             std::exit(0);
         } else if (a == "--model") o.model = next("--model");
-        else if (a == "--engine") o.engine = next("--engine");
+        else if (a == "--config" || a.rfind("--config=", 0) == 0) {
+            if (!o.config.empty()) { err = "give --config only once"; return false; }
+            o.config = a == "--config" ? next("--config") : a.substr(9);
+            if (o.config.empty() || o.config.rfind("--", 0) == 0) { err = "--config needs a file"; return false; }
+        } else if (a == "--engine") o.engine = next("--engine");
         else if (a == "--spec") o.spec = next("--spec");
         else if (a == "--community") o.community = true;
         else if (a == "--gpu") o.gpu = next("--gpu");
@@ -214,6 +220,7 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
     }
     if (o.community) {
         const char* bad = o.sel_decode || o.sel_prefill ? "-t / -p" : o.reps != 1 ? "-r"
+                        : !o.config.empty() ? "--config"
                         : o.quality ? "--quality" : o.kld ? "--kld" : o.quality_mod_set ? "--quality / --kld options"
                         : !o.spec.empty() ? "--spec" : !o.engine.empty() ? "--engine"
                         : o.seed ? "--seed" : o.no_windows ? "--no-windows"
@@ -238,9 +245,35 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
             err = "-t: unknown fixture " + s + " (conv, struct, prose, grammar)";
             return false;
         }
-    if (o.model.empty() && o.passthrough.empty() && !o.hardware) {
-        err = "give --model FILE or engine arguments after --";
+    if (o.hardware && !o.config.empty()) { err = "--hardware does not take --config"; return false; }
+    if (o.model.empty() && o.config.empty() && o.passthrough.empty() && !o.hardware) {
+        err = "give --model FILE, --config FILE or engine arguments after --";
         return false;
+    }
+    return true;
+}
+
+// The server's parser returns NUL-separated words. A command-line option replaces the whole group,
+// including switches and flags with more than one value. The GPU options have their own fields.
+bool config_defaults(const Options& o, const std::string& engine, std::vector<std::string>& args, std::string& err) {
+    if (has_arg(args, "--model")) {
+        err = "the config file names the model; do not give --model";
+        return false;
+    }
+    const std::string root = basalt::platform::install_root();
+    const std::string python = basalt::platform::python_interpreter(root);
+    const auto reply = basalt::platform::capture_output(
+        {python, "-I", "-S", root + "/serve/config.py", o.config, fs::absolute(engine).string()}, true);
+    if (!reply || !reply->starts_with("--model") || !reply->ends_with(std::string("\0\0", 2))) {
+        err = reply && !reply->empty() ? *reply : "cannot read the config with " + python + " and serve/config.py";
+        return false;
+    }
+    bool keep = false;
+    for (const auto& word : split(*reply, '\0')) {
+        if (word.starts_with("--"))
+            keep = !has_arg(args, word) && !(word == "--gpu" && !o.gpu.empty()) &&
+                   !(word == "--gpu-mode" && !o.gpu_mode.empty()) && !(word == "--gpu-share" && !o.gpu_share.empty());
+        if (keep) args.push_back(word);
     }
     return true;
 }

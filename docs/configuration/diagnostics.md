@@ -96,6 +96,12 @@ other slots' work and must not be summed across slots.
 | `ppl=K`, `ppl_t=T` | request keys | | Wikitext KLD gate: score chunk K; window width T. |
 | `score=N`, `score_top=K` | request keys | | Teacher-force the request's own ids and write the rows from position N to `--ppl-out` with their K likeliest ids (0: the whole row). [quality suite](../precision/quality-suite.md) |
 
+`bin/basalt-bench --config basalt_config.json --print-command` reads a [serve config](index.md#how-settings-are-given)
+with exactly one model. Only `--config` needs Python. The model path is relative to the file. The benchmark takes
+the GPU selection and engine flags, leaving server and sampling settings out. Model settings override `engine`,
+and command-line flags override both. The engine rejects flags the model does not accept, even in `engine`.
+Use `--config` without `--model`, `--community` or `--hardware`.
+
 | Bench flag | Default | What it does |
 |---|---|---|
 | `-t conv,struct,prose[,grammar]` | `conv,struct,prose` | Decode fixtures, run in that order. `grammar` is opt-in: runs `conv.ids` under a multi-field JSON-object schema and passes `--grammar on` unless overridden. |

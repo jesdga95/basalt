@@ -93,8 +93,12 @@ int main(int argc, char** argv) {
     }
     for (const auto& kv : o.sets) set_arg(args, kv.first, kv.second);
     if (!o.spec.empty()) set_arg(args, "--spec", o.spec);
-    if (o.model.empty()) for (const auto& a : o.passthrough) args.push_back(a);
+    if (o.model.empty() && o.config.empty()) for (const auto& a : o.passthrough) args.push_back(a);
     else merge_args(args, o.passthrough);
+    if (!o.config.empty() && !config_defaults(o, engine_bin, args, err)) {
+        basalt::log::error("basalt-bench", "--config %s: %s", o.config.c_str(), err.c_str());
+        return 2;
+    }
     const std::string model_path = o.model.empty() ? arg_value(args, "--model") : o.model;
     // the GPUs, chosen here once as the server chooses them: the engine sees only those cards and says nothing again
     std::string gpu_value;
