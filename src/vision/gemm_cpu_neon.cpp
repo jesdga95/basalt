@@ -6,11 +6,14 @@
 // vectors (26 <= 32 NEON registers), avoiding register spills in the inner loop.
 #include "gemm_cpu.hpp"
 
+#include "cpu_pool.hpp"
+
 #include "basalt/platform/compiler.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
-#include <thread>
+#include <utility>
 #include <vector>
 
 namespace basalt::vision {
@@ -69,16 +72,8 @@ void run_col_tile(const float* X, const float* const wrows[4], float* Y, int M, 
 }
 
 template <class Work>
-void dispatch_tiles(int N, int threads, Work work) {
-    const int tiles = (N + 3) / 4;
-    threads = std::max(1, std::min(threads, tiles));
-    std::vector<std::thread> ts;
-    for (int t = 0; t < threads; ++t) {
-        const int a = (int) ((int64_t) tiles * t / threads), b = (int) ((int64_t) tiles * (t + 1) / threads);
-        if (threads == 1) work(a, b);
-        else ts.emplace_back(work, a, b);
-    }
-    for (auto& t : ts) t.join();
+void dispatch_tiles(int N, int threads, Work&& work) {
+    vision_parallel_for((N + 3) / 4, threads, std::forward<Work>(work));
 }
 
 }  // namespace
@@ -91,10 +86,14 @@ void gemm_bf16_avx512(const float* X, const uint16_t* W, float* Y, int M, int N,
 
 void gemm_bf16w(const float* X, const uint16_t* W, float* Y, int M, int N, int K, int threads, bool round_x) {
     if (M <= 0 || N <= 0 || K < 0) return;
-    std::vector<float> xr;
+    if (K == 0) {
+        std::fill_n(Y, static_cast<size_t>(M) * N, 0.0f);
+        return;
+    }
     if (round_x) {
-        const size_t total = (size_t) M * K;
-        xr.resize(total);
+        const size_t total = static_cast<size_t>(M) * K;
+        thread_local std::vector<float> xr;
+        if (xr.size() < total) xr.resize(total);
         const uint32x4_t v7fff = vdupq_n_u32(0x7fffu);
         const uint32x4_t vone = vdupq_n_u32(1u);
         const uint32x4_t vmask = vdupq_n_u32(0xffff0000u);
@@ -108,7 +107,9 @@ void gemm_bf16w(const float* X, const uint16_t* W, float* Y, int M, int N, int K
         X = xr.data();
     }
     dispatch_tiles(N, threads, [&](int a, int b) {
-        std::vector<float> wf((size_t) 4 * K);
+        const size_t wf_need = static_cast<size_t>(4) * K;
+        thread_local std::vector<float> wf;
+        if (wf.size() < wf_need) wf.resize(wf_need);
         for (int t = a; t < b; ++t) {
             const int n0 = t * 4, nc = std::min(4, N - n0);
             const float* wrows[4] = {};
@@ -136,6 +137,10 @@ void gemm_bf16w(const float* X, const uint16_t* W, float* Y, int M, int N, int K
 
 void gemm_f32w(const float* X, const float* W, float* Y, int M, int N, int K, int threads) {
     if (M <= 0 || N <= 0 || K < 0) return;
+    if (K == 0) {
+        std::fill_n(Y, static_cast<size_t>(M) * N, 0.0f);
+        return;
+    }
     dispatch_tiles(N, threads, [&](int a, int b) {
         for (int t = a; t < b; ++t) {
             const int n0 = t * 4, nc = std::min(4, N - n0);

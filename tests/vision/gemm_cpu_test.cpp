@@ -1,13 +1,16 @@
 // tests/vision/gemm_cpu_test.cpp - correctness, edge-case, invariance, and optional --bench tests for vision CPU GEMM.
+#include "cpu_pool.hpp"
 #include "gemm_cpu.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -368,6 +371,167 @@ int main(int argc, char** argv) {
                   [&](const float* x, float* y, int m) { gemm_bf16w(x, Wb.data(), y, m, N, K, 4, false); });
         check_inv("gemm_bf16w(rx=1)",
                   [&](const float* x, float* y, int m) { gemm_bf16w(x, Wb.data(), y, m, N, K, 4, true); });
+    }
+
+    // 5. Thread-count sweep (1, 2, 4, 8, 16) across non-multiple shapes, exercising pool growth and shrinking.
+    {
+        struct SweepShape {
+            int M, N, K;
+        };
+        const SweepShape shapes[] = {
+            {7, 13, 19},
+            {53, 67, 72},
+            {193, 9, 40},
+            {261, 17, 256},
+            {95, 131, 137},
+        };
+        const int thread_counts[] = {1, 2, 4, 8, 16, 4, 16, 2};
+        for (const SweepShape& s : shapes) {
+            std::vector<float> X(static_cast<size_t>(s.M) * s.K);
+            std::vector<float> Wf(static_cast<size_t>(s.N) * s.K);
+            std::vector<uint16_t> Wb(static_cast<size_t>(s.N) * s.K);
+            for (float& v : X) v = rng.uniform();
+            for (size_t i = 0; i < Wf.size(); ++i) {
+                Wf[i] = rng.uniform();
+                Wb[i] = f32_to_bf16(Wf[i]);
+            }
+            const size_t y_size = static_cast<size_t>(s.M) * s.N;
+            std::vector<float> y_f32_ref(y_size), y_b0_ref(y_size), y_b1_ref(y_size), y_got(y_size);
+            gemm_f32w(X.data(), Wf.data(), y_f32_ref.data(), s.M, s.N, s.K, 1);
+            gemm_bf16w(X.data(), Wb.data(), y_b0_ref.data(), s.M, s.N, s.K, 1, false);
+            gemm_bf16w(X.data(), Wb.data(), y_b1_ref.data(), s.M, s.N, s.K, 1, true);
+            for (int th : thread_counts) {
+                gemm_f32w(X.data(), Wf.data(), y_got.data(), s.M, s.N, s.K, th);
+                if (const size_t d = count_bit_diffs(y_got, y_f32_ref); d != 0) {
+                    std::fprintf(stderr, "FAIL sweep gemm_f32w %dx%dx%d T=%d: %zu bit diffs\n", s.M, s.N, s.K, th, d);
+                    ++failures;
+                }
+                gemm_bf16w(X.data(), Wb.data(), y_got.data(), s.M, s.N, s.K, th, false);
+                if (const size_t d = count_bit_diffs(y_got, y_b0_ref); d != 0) {
+                    std::fprintf(stderr, "FAIL sweep gemm_bf16w(rx=0) %dx%dx%d T=%d: %zu bit diffs\n", s.M, s.N, s.K, th, d);
+                    ++failures;
+                }
+                gemm_bf16w(X.data(), Wb.data(), y_got.data(), s.M, s.N, s.K, th, true);
+                if (const size_t d = count_bit_diffs(y_got, y_b1_ref); d != 0) {
+                    std::fprintf(stderr, "FAIL sweep gemm_bf16w(rx=1) %dx%dx%d T=%d: %zu bit diffs\n", s.M, s.N, s.K, th, d);
+                    ++failures;
+                }
+            }
+        }
+    }
+
+    // 6. Nested vision_parallel_for calling multi-threaded GEMMs from inside pool workers (re-entrancy safety).
+    {
+        const int M = 29, N = 35, K = 64, outer = 8;
+        std::vector<float> X(static_cast<size_t>(M) * K);
+        std::vector<float> Wf(static_cast<size_t>(N) * K);
+        std::vector<uint16_t> Wb(static_cast<size_t>(N) * K);
+        for (float& v : X) v = rng.uniform();
+        for (size_t i = 0; i < Wf.size(); ++i) {
+            Wf[i] = rng.uniform();
+            Wb[i] = f32_to_bf16(Wf[i]);
+        }
+        const size_t y_size = static_cast<size_t>(M) * N;
+        std::vector<float> y_f32_ref(y_size), y_b0_ref(y_size), y_b1_ref(y_size);
+        gemm_f32w(X.data(), Wf.data(), y_f32_ref.data(), M, N, K, 1);
+        gemm_bf16w(X.data(), Wb.data(), y_b0_ref.data(), M, N, K, 1, false);
+        gemm_bf16w(X.data(), Wb.data(), y_b1_ref.data(), M, N, K, 1, true);
+
+        std::atomic<int> nested_bad{0};
+        vision_parallel_for(outer, 4, [&](int lo, int hi) {
+            std::vector<float> y(y_size);
+            for (int u = lo; u < hi; ++u) {
+                gemm_f32w(X.data(), Wf.data(), y.data(), M, N, K, 4);
+                if (count_bit_diffs(y, y_f32_ref) != 0) ++nested_bad;
+                gemm_bf16w(X.data(), Wb.data(), y.data(), M, N, K, 4, false);
+                if (count_bit_diffs(y, y_b0_ref) != 0) ++nested_bad;
+                gemm_bf16w(X.data(), Wb.data(), y.data(), M, N, K, 4, true);
+                if (count_bit_diffs(y, y_b1_ref) != 0) ++nested_bad;
+            }
+        });
+        if (nested_bad.load() != 0) {
+            std::fprintf(stderr, "FAIL nested vision_parallel_for GEMM: %d mismatches\n", nested_bad.load());
+            ++failures;
+        }
+    }
+
+    // 7. Concurrent callers executing multi-threaded GEMMs simultaneously (contention + thread_local scratch isolation).
+    {
+        const int M = 67, N = 53, K = 128;
+        std::vector<float> X(static_cast<size_t>(M) * K);
+        std::vector<float> Wf(static_cast<size_t>(N) * K);
+        std::vector<uint16_t> Wb(static_cast<size_t>(N) * K);
+        for (float& v : X) v = rng.uniform();
+        for (size_t i = 0; i < Wf.size(); ++i) {
+            Wf[i] = rng.uniform();
+            Wb[i] = f32_to_bf16(Wf[i]);
+        }
+        const size_t y_size = static_cast<size_t>(M) * N;
+        std::vector<float> y_f32_ref(y_size), y_b0_ref(y_size), y_b1_ref(y_size);
+        gemm_f32w(X.data(), Wf.data(), y_f32_ref.data(), M, N, K, 1);
+        gemm_bf16w(X.data(), Wb.data(), y_b0_ref.data(), M, N, K, 1, false);
+        gemm_bf16w(X.data(), Wb.data(), y_b1_ref.data(), M, N, K, 1, true);
+
+        std::atomic<int> conc_bad{0};
+        std::vector<std::thread> callers;
+        for (int c = 0; c < 4; ++c) {
+            callers.emplace_back([&, c] {
+                std::vector<float> y(y_size);
+                const int th = (c % 2 == 0) ? 8 : 4;
+                for (int rep = 0; rep < 6; ++rep) {
+                    gemm_f32w(X.data(), Wf.data(), y.data(), M, N, K, th);
+                    if (count_bit_diffs(y, y_f32_ref) != 0) ++conc_bad;
+                    gemm_bf16w(X.data(), Wb.data(), y.data(), M, N, K, th, false);
+                    if (count_bit_diffs(y, y_b0_ref) != 0) ++conc_bad;
+                    gemm_bf16w(X.data(), Wb.data(), y.data(), M, N, K, th, true);
+                    if (count_bit_diffs(y, y_b1_ref) != 0) ++conc_bad;
+                }
+            });
+        }
+        for (auto& t : callers) t.join();
+        if (conc_bad.load() != 0) {
+            std::fprintf(stderr, "FAIL concurrent GEMM calls: %d mismatches\n", conc_bad.load());
+            ++failures;
+        }
+    }
+
+    // 8. Pool idle-to-CV sleep then wakeup, and exception safety (pool stays usable after a throwing shard).
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        std::vector<int> seen(64, 0);
+        vision_parallel_for(64, 8, [&](int lo, int hi) {
+            for (int i = lo; i < hi; ++i) seen[static_cast<size_t>(i)] = i + 1;
+        });
+        for (int i = 0; i < 64; ++i) {
+            if (seen[static_cast<size_t>(i)] != i + 1) {
+                std::fprintf(stderr, "FAIL pool CV wakeup at index %d\n", i);
+                ++failures;
+                break;
+            }
+        }
+        bool caught = false;
+        try {
+            vision_parallel_for(16, 4, [&](int lo, int hi) {
+                if (lo <= 8 && 8 < hi) throw std::runtime_error("shard fault");
+            });
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        if (!caught) {
+            std::fprintf(stderr, "FAIL pool did not propagate shard exception\n");
+            ++failures;
+        }
+        std::fill(seen.begin(), seen.end(), 0);
+        vision_parallel_for(64, 8, [&](int lo, int hi) {
+            for (int i = lo; i < hi; ++i) seen[static_cast<size_t>(i)] = i + 2;
+        });
+        for (int i = 0; i < 64; ++i) {
+            if (seen[static_cast<size_t>(i)] != i + 2) {
+                std::fprintf(stderr, "FAIL pool unusable after shard exception at index %d\n", i);
+                ++failures;
+                break;
+            }
+        }
     }
 
     if (failures == 0) std::printf("vision_gemm_cpu_test: PASS (cpu_has_bf16=%d)\n", has_bf16 ? 1 : 0);
