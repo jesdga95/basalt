@@ -1193,7 +1193,10 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME conversation_validation_test COMMAND conversation_validation_test)
   set_tests_properties(conversation_validation_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
   # the disk tier: write, match, cut reads (queued and from the file, in a fresh store), corruption, identity, budget
-  add_executable(conversation_store_test tests/core/conversation_store_test.cpp)
+  add_executable(conversation_store_test
+    tests/core/conversation_store_test.cpp
+    tests/core/conversation_store_write_cases.cpp
+    tests/core/conversation_store_tier_cases.cpp)
   target_link_libraries(conversation_store_test PRIVATE model_qwen4exp_engine)
   basalt_cpu_test(NAME conversation_store_test COMMAND conversation_store_test)
   set_tests_properties(conversation_store_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
