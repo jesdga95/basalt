@@ -71,7 +71,8 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
 /// shared_expert_multi's projections alone, for a caller that has x's q8_1 rows (native_quantize_q8_1's) in
 /// `nw.q8_1` and applies the per-token gate itself: `out` = down(swiglu(gate, up)), bitwise shared_expert_multi's
 /// before its gate.  With `stream2` (and `join`, an event) the up projection runs there beside the gate projection;
-/// stream2 must already follow everything `nw.q8_1`'s rows wait for.
+/// stream2 must already follow everything `nw.q8_1`'s rows wait for.  `nw.q8_1` holds n_tok rows of the wider of
+/// n_embd and n_ff: the down input is quantized over x's rows.
 void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* gate, float* up, float* out,
                               int64_t n_embd, int64_t n_ff, void* stream, void* stream2 = nullptr,
                               void* join = nullptr);

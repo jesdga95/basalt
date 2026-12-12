@@ -48,7 +48,8 @@ namespace basalt::kernels {
 
 constexpr bool s2_widths_built() {
     for (const models::qwen4exp::Shape& s : models::qwen4exp::kShapes)
-        if (!(s.embd == 2560 && s.ff == 640) && !(s.embd == 2048 && s.ff == 512)) return false;
+        if (!(s == models::qwen4exp::k27b) &&   // dense: no experts
+            !(s.embd == 2560 && s.ff == 640) && !(s.embd == 2048 && s.ff == 512)) return false;
     return true;
 }
 static_assert(s2_widths_built(), "each shape's expert widths have a copy above");

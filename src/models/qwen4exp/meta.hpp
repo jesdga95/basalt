@@ -8,6 +8,7 @@
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 
+#include <initializer_list>
 #include <string>
 
 namespace basalt::models::qwen4exp {
@@ -17,8 +18,9 @@ inline int shape_of(const core::ModelGeometry& g) {
     for (int i = 0; i < kShapeCount; ++i) {
         const Shape& s = kShapes[i];
         // a dense model has no experts: its feed-forward width is its own, not the shape's expert width
-        if (s.embd == g.n_embd && s.heads == g.n_head && s.gdn_v == g.ssm_v_heads && s.idx_dim == g.idx_key_dim &&
-            s.lr == g.hc_lr && (g.dense() || s.ff == g.n_ff))
+        if (s.embd == g.n_embd && s.heads == g.n_head && s.kv == g.n_head_kv && s.gdn_v == g.ssm_v_heads &&
+            s.idx_heads == g.idx_q_heads && s.idx_dim == g.idx_key_dim && s.lr == g.hc_lr &&
+            (g.dense() || s.ff == g.n_ff))
             return i;
     }
     return -1;
@@ -49,14 +51,14 @@ inline std::string geometry_from_meta(const Meta& g, core::ModelGeometry& out) {
         {"qwen4exp.expert_count", &out.n_expert, built.n_expert, true},
         {"qwen4exp.embedding_length", &out.n_embd, built.n_embd, true},
         {"qwen4exp.attention.head_count", &out.n_head, built.n_head, true},
-        {"qwen4exp.attention.head_count_kv", &out.n_head_kv, built.n_head_kv, false},
+        {"qwen4exp.attention.head_count_kv", &out.n_head_kv, built.n_head_kv, true},
         {"qwen4exp.attention.key_length", &out.head_dim, built.head_dim, false},
         {"qwen4exp.full_attention_interval", &out.qsa_interval, built.qsa_interval, false},
         {"qwen4exp.ssm.state_size", &out.ssm_state_size, built.ssm_state_size, false},
         {"qwen4exp.ssm.group_count", &out.ssm_k_heads, built.ssm_k_heads, false},
         {"qwen4exp.ssm.time_step_rank", &out.ssm_v_heads, built.ssm_v_heads, true},
         {"qwen4exp.ssm.conv_kernel", &out.ssm_d_conv, built.ssm_d_conv, false},
-        {"qwen4exp.attention.indexer.head_count", &out.idx_q_heads, built.idx_q_heads, false},
+        {"qwen4exp.attention.indexer.head_count", &out.idx_q_heads, built.idx_q_heads, true},
         {"qwen4exp.attention.indexer.key_length", &out.idx_key_dim, built.idx_key_dim, true},
         {"qwen4exp.attention.indexer.top_k", &out.idx_top_k, built.idx_top_k, true},
         {"qwen4exp.rope.dimension_count", &out.n_rot, built.n_rot, false},
@@ -81,15 +83,17 @@ inline std::string geometry_from_meta(const Meta& g, core::ModelGeometry& out) {
         else refused += std::string(refused.empty() ? "" : "; ") + "no qwen4exp.expert_count and no qwen4exp.feed_forward_length";
     }
     if (shape_of(out) < 0) {
-        const auto widths = [](int64_t e, int64_t h, int64_t v, int64_t i, int64_t f, int64_t r) {
-            return "(" + std::to_string(e) + ", " + std::to_string(h) + ", " + std::to_string(v) + ", " + std::to_string(i) + ", " +
-                   std::to_string(f) + ", " + std::to_string(r) + ")";
+        const auto widths = [](std::initializer_list<int64_t> w) {
+            std::string s;
+            for (const int64_t v : w) s += (s.empty() ? "(" : ", ") + std::to_string(v);
+            return s + ")";
         };
         std::string built_in;
         for (const Shape& s : kShapes)
-            built_in += (built_in.empty() ? "" : ", ") + widths(s.embd, s.heads, s.gdn_v, s.idx_dim, s.ff, s.lr);
-        refused += std::string(refused.empty() ? "" : "; ") + "the widths (hidden, heads, GDN value heads, indexer, expert, " +
-                   "hyper-connection rank) " + widths(out.n_embd, out.n_head, out.ssm_v_heads, out.idx_key_dim, out.n_ff, out.hc_lr) +
+            built_in += (built_in.empty() ? "" : ", ") + widths({s.embd, s.heads, s.kv, s.gdn_v, s.idx_heads, s.idx_dim, s.ff, s.lr});
+        refused += std::string(refused.empty() ? "" : "; ") + "the widths (hidden, heads, KV heads, GDN value heads, indexer heads, " +
+                   "indexer width, expert, hyper-connection rank) " +
+                   widths({out.n_embd, out.n_head, out.n_head_kv, out.ssm_v_heads, out.idx_q_heads, out.idx_key_dim, out.n_ff, out.hc_lr}) +
                    " are none of the built shapes: " + built_in;
     }
     if (const MetaValue* v = g.get("qwen4exp.attention.compress_ratios")) {

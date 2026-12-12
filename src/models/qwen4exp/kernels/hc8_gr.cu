@@ -24,7 +24,7 @@ namespace {
 constexpr int MT = kHc8MaxT;
 constexpr int TILE = 8;   // tokens a CTA takes; a wider window runs its tiles side by side (grid z)
 constexpr int MAX_HC = 4;
-constexpr int MAX_LR = 512;
+constexpr int MAX_LR = 640;   // the up kernel is built for ranks up to 512 and up to 640
 constexpr int G8 = 32;
 constexpr int DOWN_ROWS = 4;      // rows per cluster (even)
 constexpr int DOWN_THREADS = 256;   // two halves of one stream's columns
@@ -203,11 +203,12 @@ __global__ void __cluster_dims__(MAX_HC, 1, 1) __launch_bounds__(DOWN_THREADS) h
 __device__ __forceinline__ uint32_t pick4(const uint4& w, int j) {
     return j == 0 ? w.x : j == 1 ? w.y : j == 2 ? w.z : w.w;
 }
-template <int TT>
+template <int TT, int LRMAX>
 __device__ void hc8_up(const Hc8Gr& p, int blk) {
-    constexpr int MAXCH = MAX_HC * MAX_LR / 16 / 32;   // chunks per lane at most
+    static_assert(LRMAX % (16 * 32 / MAX_HC) == 0 && LRMAX <= MAX_LR, "whole chunks per lane");
+    constexpr int MAXCH = MAX_HC * LRMAX / 16 / 32;   // chunks per lane at most
     constexpr int P = pow2_at_least(MAX_HC * TT);
-    __shared__ __align__(16) float slo[TT * MAX_LR];
+    __shared__ __align__(16) float slo[TT * LRMAX];
     const int lr = p.lr, U = lr / 16, nch = p.hc * U;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int d = blk * (UP_THREADS / 32) + warp;
@@ -305,8 +306,16 @@ __device__ void hc8_up(const Hc8Gr& p, int blk) {
         mixed[d] = m / (float) p.hc;
     }
 }
+template <int TT, int LRMAX>
+__global__ void __launch_bounds__(UP_THREADS) hc8_up_kernel(Hc8Gr p) { hc8_up<TT, LRMAX>(p, blockIdx.x); }
+
+// the down kernel and the up kernel built for the rank: 512 and below the build that always ran, else 640's
 template <int TT>
-__global__ void __launch_bounds__(UP_THREADS) hc8_up_kernel(Hc8Gr p) { hc8_up<TT>(p, blockIdx.x); }
+void launch_read(const Hc8Gr& p, dim3 down_grid, dim3 up_grid, cudaStream_t st) {
+    hc8_down_kernel<TT><<<down_grid, DOWN_THREADS, 0, st>>>(p);
+    if (p.lr <= 512) hc8_up_kernel<TT, 512><<<up_grid, UP_THREADS, 0, st>>>(p);
+    else hc8_up_kernel<TT, MAX_LR><<<up_grid, UP_THREADS, 0, st>>>(p);
+}
 
 }  // namespace
 
@@ -356,20 +365,19 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     const int full = n_tok / TILE, rest = n_tok % TILE;
     if (full > 0) {
         p.t_base = 0;
-        hc8_down_kernel<TILE><<<dim3((unsigned) MAX_HC, rows, (unsigned) full), DOWN_THREADS, 0, st>>>(p);
-        hc8_up_kernel<TILE><<<dim3(cols, 1, (unsigned) full), UP_THREADS, 0, st>>>(p);
+        launch_read<TILE>(p, dim3((unsigned) MAX_HC, rows, (unsigned) full), dim3(cols, 1, (unsigned) full), st);
     }
     p.t_base = full * TILE;
     const dim3 down_grid((unsigned) MAX_HC, rows), up_grid(cols);
     switch (rest) {
         case 0: break;
-        case 1: hc8_down_kernel<1><<<down_grid, DOWN_THREADS, 0, st>>>(p); hc8_up_kernel<1><<<up_grid, UP_THREADS, 0, st>>>(p); break;
-        case 2: hc8_down_kernel<2><<<down_grid, DOWN_THREADS, 0, st>>>(p); hc8_up_kernel<2><<<up_grid, UP_THREADS, 0, st>>>(p); break;
-        case 3: hc8_down_kernel<3><<<down_grid, DOWN_THREADS, 0, st>>>(p); hc8_up_kernel<3><<<up_grid, UP_THREADS, 0, st>>>(p); break;
-        case 4: hc8_down_kernel<4><<<down_grid, DOWN_THREADS, 0, st>>>(p); hc8_up_kernel<4><<<up_grid, UP_THREADS, 0, st>>>(p); break;
-        case 5: hc8_down_kernel<5><<<down_grid, DOWN_THREADS, 0, st>>>(p); hc8_up_kernel<5><<<up_grid, UP_THREADS, 0, st>>>(p); break;
-        case 6: hc8_down_kernel<6><<<down_grid, DOWN_THREADS, 0, st>>>(p); hc8_up_kernel<6><<<up_grid, UP_THREADS, 0, st>>>(p); break;
-        default: hc8_down_kernel<7><<<down_grid, DOWN_THREADS, 0, st>>>(p); hc8_up_kernel<7><<<up_grid, UP_THREADS, 0, st>>>(p); break;
+        case 1: launch_read<1>(p, down_grid, up_grid, st); break;
+        case 2: launch_read<2>(p, down_grid, up_grid, st); break;
+        case 3: launch_read<3>(p, down_grid, up_grid, st); break;
+        case 4: launch_read<4>(p, down_grid, up_grid, st); break;
+        case 5: launch_read<5>(p, down_grid, up_grid, st); break;
+        case 6: launch_read<6>(p, down_grid, up_grid, st); break;
+        default: launch_read<7>(p, down_grid, up_grid, st); break;
     }
     static_assert(TILE == 8, "one instantiation per token count below a tile");
     const cudaError_t e = cudaGetLastError();

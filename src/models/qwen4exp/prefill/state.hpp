@@ -82,6 +82,9 @@ struct Prefill::Impl {
     float *logits = nullptr, *w = nullptr, *GU = nullptr, *Dm = nullptr,
           *sg = nullptr;
     uint16_t *shared = nullptr, *sgate = nullptr, *sup = nullptr;   // BF16 rows
+    // a dense MLP held as NVFP4 planes: the FP4 activations, the tokens' scales and h's row maxima (h in sgate)
+    uint8_t* mlp_a4 = nullptr;
+    float *mlp_gs = nullptr, *mlp_hmax = nullptr;
     int32_t *ids = nullptr, *slot_dev = nullptr, *src_dev = nullptr;
     uint16_t *Xs = nullptr, *Hh = nullptr;
     // MMQ: the activations quantized per layer, H in FP32 and its group's quantized rows, the identity

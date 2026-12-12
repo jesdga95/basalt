@@ -39,7 +39,7 @@ UNUSED, NORMAL, CONTROL, USER_DEFINED = 5, 1, 3, 4
 QWEN35_HF_SPLIT = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}"
                    r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+")
 VALUES_PER_JOB = 1 << 22
-TYPE_ID = {"F32": 0, "F16": 1, "Q8_0": 8, "Q6_K": 14, "BF16": 30}
+TYPE_ID = {"F32": 0, "F16": 1, "Q8_0": 8, "Q6_K": 14, "BF16": 30, "NVFP4_PLANES": 45}
 E4M3 = S.fp8_e4m3_table()          # a code byte -> its float32 value (the two NaN codes are NaN)
 FP8_BLOCK = 128                     # Qwen's FP8 checkpoints: one `weight_scale_inv` per 128 x 128 block
 
@@ -658,6 +658,7 @@ GLOBAL = {
     "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight": ("output_hc_up.weight", "BF16", "id"),
 }
 # read for the metadata or written elsewhere (experts, the n-gram table); the drafter and vision come from the base pack
+DENSE_MLP = ("ffn_gate.weight", "ffn_up.weight", "ffn_down.weight")   # a dense model's MLP (--mlp-nvfp4)
 SKIP = re.compile(r"^(mtp\.|model\.visual\.|model\.language_model\.layers\.\d+\.(mlp\.experts\.|ple\.ple_embedding\.))")
 QUANT_SIDE = re.compile(r"\.(weight_scale|weight_scale_2|input_scale|weight_global_scale|input_global_scale)$")
 METHODS = {
@@ -671,6 +672,7 @@ METHODS = {
     "zrows": "rows in the GGUF value-head order",
     "vcols": "columns in the GGUF value-head order",
     "split": "the fused indexer projection split into q and k rows",
+    "fp4_scale": "an NVFP4_PLANES matrix's FP32 tensor scale: an NVFP4 source's weight_scale_2, a BF16 one's amax / (6 x 448)",
 }
 
 
@@ -685,7 +687,8 @@ class Tensor:
 
     def expected_bytes(self) -> int:
         n = int(np.prod(self.ne))
-        return {"F32": 4 * n, "F16": 2 * n, "BF16": 2 * n, "Q8_0": n // 32 * 34, "Q6_K": n // 256 * 210}[self.type_name]
+        return {"F32": 4 * n, "F16": 2 * n, "BF16": 2 * n, "Q8_0": n // 32 * 34, "Q6_K": n // 256 * 210,
+                "NVFP4_PLANES": n // 64 * 36}[self.type_name]
 
 
 def _index(how: str, n: int, first: int, v_heads: int = S.GDN_V_HEADS, k_heads: int = S.GDN_K_HEADS,
@@ -704,9 +707,14 @@ class CheckpointDense:
     `bytes(name)` the stored bytes of a float tensor and `chunks(name, pool)` the streamed bytes of a quantized one.
     `where` and `bytes` are what model_sections.Dense reads."""
 
-    def __init__(self, ck: Checkpoint, q6k: bool = True, require_complete: bool = True):
+    def __init__(self, ck: Checkpoint, q6k: bool = True, require_complete: bool = True, mlp_nvfp4: bool = False):
+        """`mlp_nvfp4`: a dense model's MLP (ffn_gate, ffn_up, ffn_down) as NVFP4_PLANES with its FP32 tensor scale
+        `<name>.scale`: an NVFP4 checkpoint's codes and group scales as stored, BF16 rounded once (checkpoint_qwen35's
+        forms FP4 and FP4Q)."""
         tc = ck.text
         self.ck, self.q6k = ck, q6k
+        self.planes: dict[str, tuple] = {}     # NVFP4_PLANES tensor -> ("fp4", qsrc) or ("fp4q", tensor scale)
+        self.plane_scale: dict[str, float] = {}   # its `.scale` tensor -> the value
         self.gdn = (int(tc["linear_num_key_heads"]), int(tc["linear_num_value_heads"]), int(tc["linear_key_head_dim"]))
         if int(tc["linear_value_head_dim"]) != self.gdn[2] or self.gdn[1] % self.gdn[0]:
             raise S.ConvertError("the GDN heads: key and value heads must share a width, value heads a multiple of key heads")
@@ -743,6 +751,9 @@ class CheckpointDense:
                 # an NVFP4 source stores two values per byte: its file shape is [rows, columns / 2]
                 ne = [shape[1] * 2, shape[0]] if qsrc is not None and qsrc["kind"] == "nvfp4" \
                     else list(reversed(shape))
+            if ty == "MAT" and mlp_nvfp4 and m and rule[0] in DENSE_MLP:
+                self._add_planes(name, k, ne, qsrc, how)
+                continue
             if ty == "MAT":
                 ty = self._mat_type(k, ne)
             if ty in ("Q8_0", "Q6_K") and (len(ne) != 2 or ne[0] % 32):
@@ -754,6 +765,28 @@ class CheckpointDense:
         if require_complete:
             self._check_complete(tc)
         self.where = {n: (None, t, ck.t[t.src][0]) for n, t in self.tensors.items()}
+
+    def _add_planes(self, name, src, ne, qsrc, how):
+        """`name` [rows][K] (ne = [K, rows]) as NVFP4_PLANES, and its `.scale` (F32 [1])."""
+        import checkpoint_qwen35 as Q35
+        if ne[1] % 128 or ne[0] % 256:
+            raise S.ConvertError(f"{src}: NVFP4 planes take rows in 128s and K in 256s, not [{ne[1]}, {ne[0]}]")
+        if qsrc is not None and qsrc["kind"] == "nvfp4":
+            self.planes[name] = ("fp4", qsrc)
+            scale = qsrc["scale"]
+        elif qsrc is None:   # BF16
+            p, off, _, shape, _ = self.ck.t[src]
+            amax = Q35._bf16_amax(p, off, shape)
+            if not np.isfinite(amax):
+                raise S.ConvertError(f"{src}: a non-finite value")
+            scale = float(Q35.fp4q_global(amax))
+            self.planes[name] = ("fp4q", scale)
+        else:
+            raise S.ConvertError(f"{src} is {how}; --mlp-nvfp4 reads the MLP from BF16 or NVFP4")
+        self._add(name, "NVFP4_PLANES", src, "id", ne, None, qsrc, how)
+        sname = name[: -len(".weight")] + ".scale"
+        self._add(sname, "F32", src, "fp4_scale", [1], None, None, how)
+        self.plane_scale[sname] = scale
 
     def _mat_type(self, key, ne) -> str:
         """The type a projection `key` of GGUF shape `ne` is stored as."""
@@ -873,6 +906,8 @@ class CheckpointDense:
 
     def bytes(self, name) -> np.ndarray:
         t = self.tensors[name]
+        if name in self.plane_scale:
+            return np.frombuffer(np.array([self.plane_scale[name]], "<f4").tobytes(), dtype=np.uint8)
         if t.type_name not in ("F32", "F16", "BF16"):
             raise S.ConvertError(f"{name} is {t.type_name}; read it with chunks()")
         x = self.values(name)
@@ -895,6 +930,20 @@ class CheckpointDense:
     def jobs(self, name):
         t = self.tensors[name]
         ne0, ne1 = t.ne
+        if name in self.planes:   # checkpoint_qwen35's jobs: the code plane, then the scale plane in 128-row tiles
+            step = max(128, VALUES_PER_JOB // ne0 // 128 * 128)
+            form, arg = self.planes[name]
+            if form == "fp4q":
+                p, off = self.ck.t[t.src][:2]
+                for r in range(0, ne1, step):
+                    yield ("fp4q", str(p), off, ne0, r, min(step, ne1 - r), arg)
+                return
+            p, off = arg["codes"]
+            sp, soff = arg["scales"]
+            for op, path, o in (("fp4c", p, off), ("fp4s", sp, soff)):
+                for r in range(0, ne1, step):
+                    yield (op, str(path), o, ne0, ne1, r, min(step, ne1 - r), None, 0, self.gdn[1])
+            return
         step = max(1, VALUES_PER_JOB // ne0)
         kind = {"vrows": "rows", "zrows": "rows", "vcols": "cols"}.get(t.how)
         first = self.gdn_first if t.how == "vrows" else 0
@@ -904,6 +953,19 @@ class CheckpointDense:
             yield (src, ne0, ne1, r, min(step, ne1 - r), kind, first, t.type_name, self.gdn)
 
     def chunks(self, name, pool, depth: int = 64):
+        if name in self.planes:
+            import checkpoint_qwen35 as Q35
+            scales = []
+            for b in bounded_imap(pool, Q35._job, self.jobs(name), depth):
+                if isinstance(b, str):
+                    raise S.ConvertError(f"{name}: {b}")
+                if isinstance(b, tuple):   # rounded from BF16: the codes now, the scales once every row is done
+                    scales.append(b[1])
+                    b = b[0]
+                yield b
+            if scales:
+                yield Q35.nvfp4_scale_tiles(np.concatenate(scales)).tobytes()
+            return
         for b in bounded_imap(pool, _mat_job, self.jobs(name), depth):
             if isinstance(b, str):
                 raise S.ConvertError(f"{name}: {b}")

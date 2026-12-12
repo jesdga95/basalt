@@ -16,6 +16,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import checkpoint as C  # noqa: E402
+import checkpoint_qwen35 as Q35  # noqa: E402
 import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q  # noqa: E402
 from model_file import ModelFile  # noqa: E402
@@ -25,12 +26,12 @@ FIXTURE = json.loads((Path(__file__).resolve().parent / "testdata" / "qwen4moe_t
 PREFIX = "model.language_model."
 
 
-def build(d: Path, variant: str = "base", seed: int = 0, drop=(), experts: str = "nvfp4"):
+def build(d: Path, variant: str = "base", seed: int = 0, drop=(), experts: str = "nvfp4", config: dict | None = None):
     """Writes the variant's checkpoint (config, tokenizer, one shard) and returns (spec, values of the BF16 tensors).
     `experts`: "nvfp4" (random codes), "bf16" (per-expert BF16 matrices), "fused" (transformers' fused BF16 tensors) or
     "fp8" / "fp8bf16" (Qwen's block FP8: E4M3 codes and 128 x 128 `weight_scale_inv` in F32 / BF16); the BF16 experts'
     values are in the returned dict, the FP8 ones' decoded values under their weight names."""
-    cfg = FIXTURE[variant]["config"]
+    cfg = config or FIXTURE[variant]["config"]
     spec = Q.Spec.from_text_config(cfg)
     rng = np.random.default_rng(seed)
     tens, vals = {}, {}
@@ -1007,6 +1008,71 @@ class DensePackTest(unittest.TestCase):
             build(d, "dense", drop=(PREFIX + "layers.2.mlp.up_proj.weight",))
             with self.assertRaisesRegex(S.ConvertError, "ffn_up"):
                 C.CheckpointDense(C.Checkpoint(d))
+
+
+class DenseMlpNvfp4Test(unittest.TestCase):
+    """--mlp-nvfp4 on a dense Qwen4 checkpoint: the MLP's three matrices as NVFP4_PLANES with their `.scale`, a BF16 source
+    rounded once as checkpoint_qwen35's FP4Q rounds it, an NVFP4 source's codes and group scales kept; the other
+    projections as without it."""
+
+    CFG = {**FIXTURE["dense"]["config"], "intermediate_size": 512}   # the planes take K in 256s
+
+    def planes(self, dn, name, rows, K):
+        with multiprocessing.Pool(2) as pool:
+            b = b"".join(dn.chunks(name, pool))
+        self.assertEqual(len(b), rows * K // 64 * 36)
+        return np.frombuffer(b[:rows * K // 2], np.uint8).reshape(rows, K // 2), np.frombuffer(b[rows * K // 2:], np.uint8)
+
+    def test_bf16_mlp_is_rounded_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            _, vals = build(d, "dense", config=self.CFG)
+            dn = C.CheckpointDense(C.Checkpoint(d), mlp_nvfp4=True)
+            for role, src in (("ffn_gate", "gate_proj"), ("ffn_up", "up_proj"), ("ffn_down", "down_proj")):
+                name = f"blk.1.{role}.weight"
+                self.assertEqual((dn.tensors[name].type_name, dn.tensors[name].type_id), ("NVFP4_PLANES", 45))
+                x = vals[PREFIX + f"layers.1.mlp.{src}.weight"].astype(np.float32)
+                gs = Q35.fp4q_global(float(np.abs(x).max()))
+                want_codes, want_sc = Q35.fp4q_rows(x, gs)
+                codes, tiles = self.planes(dn, name, *x.shape)
+                np.testing.assert_array_equal(codes, want_codes)
+                np.testing.assert_array_equal(tiles, Q35.nvfp4_scale_tiles(want_sc))
+                self.assertEqual(dn.tensors[f"blk.1.{role}.scale"].type_name, "F32")
+                self.assertEqual(dn.bytes(f"blk.1.{role}.scale").view("<f4")[0], np.float32(gs))
+            self.assertEqual(dn.tensors["blk.0.attn_qkv.weight"].type_name, "Q6_K")
+
+    def test_nvfp4_mlp_keeps_its_codes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            mlp = [PREFIX + f"layers.{l}.mlp.{p}_proj.weight" for l in range(4) for p in ("gate", "up", "down")]
+            spec, _ = build(d, "dense", drop=tuple(mlp), config=self.CFG)
+            rng = np.random.default_rng(5)
+            tens, want = {}, {}
+            for n in mlp:
+                rows, K = (spec.hidden, spec.dense_ff) if ".down_proj." in n else (spec.dense_ff, spec.hidden)
+                codes = rng.integers(0, 256, (rows, K // 2), np.uint8)
+                sc = rng.integers(1, 0x70, (rows, K // 16), np.uint8)
+                p = n[:-len("weight")]
+                tens[n] = ("U8", (rows, K // 2), codes.tobytes())
+                tens[p + "weight_scale"] = ("F8_E4M3", (rows, K // 16), sc.tobytes())
+                tens[p + "weight_scale_2"] = ("F32", (), np.float32(0.003).tobytes())
+                want[n] = (codes, sc)
+            write_safetensors(d / "model-00002-of-00002.safetensors", tens)
+            dn = C.CheckpointDense(C.Checkpoint(d), mlp_nvfp4=True)
+            for name, src in (("blk.2.ffn_up.weight", "layers.2.mlp.up_proj.weight"),
+                              ("blk.3.ffn_down.weight", "layers.3.mlp.down_proj.weight")):
+                codes, sc = want[PREFIX + src]
+                got, tiles = self.planes(dn, name, codes.shape[0], codes.shape[1] * 2)
+                np.testing.assert_array_equal(got, codes)
+                np.testing.assert_array_equal(tiles, Q35.nvfp4_scale_tiles(sc))
+                self.assertEqual(dn.bytes(name[:-len("weight")] + "scale").view("<f4")[0], np.float32(0.003))
+
+    def test_a_width_off_the_tiles_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            build(d, "dense")   # MLP 384: K of the down product not a multiple of 256
+            with self.assertRaisesRegex(S.ConvertError, "NVFP4 planes"):
+                C.CheckpointDense(C.Checkpoint(d), mlp_nvfp4=True)
 
 
 class Fp8PleTableRecordTest(unittest.TestCase):

@@ -295,6 +295,20 @@ bool Verifier::WindowRecorder::layer_tail(int64_t l) {
 bool Verifier::WindowRecorder::dense_ffn(int64_t l, const LayerView& v) {
     using namespace basalt::kernels;
     const int n = T;
+    {   // NVFP4 planes: the window gemm's products
+        DenseMlpPlanes mp;
+        std::string perr;
+        if (dense_mlp_planes(v, N, g.n_ff, mp, perr)) {
+            PdlScope psh(false);
+            dense_mlp_window(mp, v_.mixed_, n, v_.bo_, v_.mlp_planes_, cs);
+            stamp(l, 18);
+            return true;
+        }
+        if (!perr.empty()) {
+            err = "verify dense feed-forward: " + perr;
+            return false;
+        }
+    }
     const WeightRef *wg = need(v, "ffn_gate.weight", err), *wu = need(v, "ffn_up.weight", err),
                     *wd = need(v, "ffn_down.weight", err);
     if (!wg || !wu || !wd) return false;

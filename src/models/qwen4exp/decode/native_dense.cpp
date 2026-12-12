@@ -5,6 +5,7 @@
 #include "basalt/core/weights.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
@@ -39,6 +40,20 @@ bool eligible(const basalt::TensorInfo& tensor, bool include_ple_key) {
     for (const char* suffix : suffixes) if (name.ends_with(suffix)) return true;
     return false;
 }
+constexpr int kTypeNvfp4Planes = 45;   // NVFP4_PLANES (nvfp4_planes.hpp)
+// The forms a matrix is served in: the native MMVQ types, and NVFP4 planes for a dense model's MLP (its products are the
+// window gemm's and fp4_dense's, dense_mlp_planes.hpp)
+bool servable(const basalt::TensorInfo& t) {
+    if (basalt::kernels::native_mmvq_supported(t.type)) return true;
+    const auto& n = t.name;
+    return t.type == kTypeNvfp4Planes && t.shape.size() == 2 &&
+           (n.ends_with(".ffn_gate.weight") || n.ends_with(".ffn_up.weight") || n.ends_with(".ffn_down.weight")) &&
+           basalt::kernels::nvfp4p::fits((int64_t) t.shape[1], (int64_t) t.shape[0]);
+}
+uint64_t served_bytes(int type, int64_t ne0, int64_t ne1) {
+    return type == kTypeNvfp4Planes ? (uint64_t) basalt::kernels::nvfp4p::bytes(ne1, ne0)
+                                    : basalt::kernels::native_mmvq_weight_bytes(type, (int) ne0, (int) ne1);
+}
 struct DeviceFree { void operator()(void* p) const { if (p) cudaFree(p); } };
 using DevicePtr = std::unique_ptr<void, DeviceFree>;
 struct Pending {
@@ -56,8 +71,7 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
         for (const auto& path : shards) {
             basalt::GgufFile gguf(path);
             for (const auto& tensor : gguf.tensors())
-                if (eligible(tensor, include_ple_key) && basalt::kernels::native_mmvq_supported(tensor.type) &&
-                    tensor.shape.size() == 2)
+                if (eligible(tensor, include_ple_key) && servable(tensor) && tensor.shape.size() == 2)
                     out.insert(tensor.name);
         }
         return true;
@@ -81,11 +95,10 @@ bool NativeDense::plan_bytes(const std::vector<std::string>& shards, bool includ
             for (const auto& tensor : gguf.tensors()) {
                 if (!eligible(tensor, include_ple_key) || outside(tensor.name) || g_elsewhere.count(tensor.name)) continue;
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
-                if (!basalt::kernels::native_mmvq_supported(tensor.type) || tensor.shape.size() != 2 ||
+                if (!servable(tensor) || tensor.shape.size() != 2 ||
                     tensor.shape[0] == 0 || tensor.shape[0] > INT_MAX || tensor.shape[1] == 0 || tensor.shape[1] > INT_MAX)
                     continue;
-                out += basalt::kernels::native_mmvq_weight_bytes(tensor.type, (int) tensor.shape[0],
-                                                                 (int) tensor.shape[1]);
+                out += served_bytes((int) tensor.type, (int64_t) tensor.shape[0], (int64_t) tensor.shape[1]);
             }
         }
         return true;
@@ -103,13 +116,11 @@ bool NativeDense::plan_bytes_by_layer(const std::vector<std::string>& shards, bo
         for (const auto& path : shards) {
             basalt::GgufFile gguf(path);
             for (const auto& tensor : gguf.tensors()) {
-                if (!eligible(tensor, include_ple_key) || g_elsewhere.count(tensor.name) ||
-                    !basalt::kernels::native_mmvq_supported(tensor.type) ||
+                if (!eligible(tensor, include_ple_key) || g_elsewhere.count(tensor.name) || !servable(tensor) ||
                     tensor.shape.size() != 2 || tensor.shape[0] == 0 || tensor.shape[0] > INT_MAX ||
                     tensor.shape[1] == 0 || tensor.shape[1] > INT_MAX)
                     continue;
-                const uint64_t bytes = basalt::kernels::native_mmvq_weight_bytes(tensor.type, (int) tensor.shape[0],
-                                                                                 (int) tensor.shape[1]);
+                const uint64_t bytes = served_bytes((int) tensor.type, (int64_t) tensor.shape[0], (int64_t) tensor.shape[1]);
                 const long l = std::strtol(tensor.name.c_str() + 4, nullptr, 10);
                 if (tensor.name.find("ple") == std::string::npos && l >= 0 && l < n_layers) per_layer[(size_t) l] += bytes;
                 else shared += bytes;
@@ -259,7 +270,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
                 auto& ref = found->second;
                 if (ref.native_data) { err = "native dense: override already attached"; return false; }
-                if (!basalt::kernels::native_mmvq_supported(tensor.type)) continue;
+                if (!servable(tensor)) continue;
                 // the file keeps an unquantized key here, which the PLE reads from the arena
                 if (tensor.name == "blk.1.ple_key.weight" && !ref.quantized()) continue;
                 if (!ref.quantized() || tensor.shape.size() != 2 ||
@@ -267,8 +278,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name; return false;
                 }
-                const auto bytes = basalt::kernels::native_mmvq_weight_bytes(
-                    tensor.type, (int) ref.ne0, (int) ref.ne1);
+                const auto bytes = served_bytes((int) tensor.type, ref.ne0, ref.ne1);
                 void* where = nullptr;
                 DevicePtr own;
                 if (slab_base != nullptr && slab_used + bytes <= slab_bytes) {

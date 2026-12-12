@@ -4,7 +4,7 @@ namespace Q4_NS {
 namespace {
 
 constexpr int HD = 256;          // head_dim
-constexpr int G = Q4_SHAPE.heads / 2;            // query heads per KV head
+constexpr int G = Q4_SHAPE.group();      // query heads per KV head
 constexpr int CHUNK = 64;        // cells per block (the reference's chunk: the partial sums depend on it)
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
@@ -267,8 +267,8 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
         }
     }
     __syncthreads();
-    // per-head chunk max and exp-sum: warp w handles heads w and w+8
-    {
+    // per-head chunk max and exp-sum: warp w handles heads w and w+8 (a warp past the last head has none)
+    if (G >= WARPS || warp < G) {
         const bool ok0 = lane < n_here && sm.row[lane] >= 0, ok1 = lane + 32 < n_here && sm.row[lane + 32] >= 0;
         const int h0 = warp, h1 = warp + WARPS;   // heads w and w+8 (the second exists for w < 4)
         const bool two = h1 < G;
@@ -544,13 +544,18 @@ __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
             }
         }
     };
-    // the query rows as the A operand: 12 heads, rows 12..15 zero
+    // the query rows as the A operand: the G heads, rows G..15 zero (a group of fewer than 8 heads leaves lanes' rows
+    // empty: they read no query and write no partial)
+    const bool g8_head = G >= 8 || g8 < G;
     uint32_t qa[HD / 16][4];
 #pragma unroll
     for (int s = 0; s < HD / 16; ++s) {
         const int d0 = 16 * s + 2 * c4;
-        const float2 x0 = *reinterpret_cast<const float2*>(q + (size_t) g8 * HD + d0);
-        const float2 x2 = *reinterpret_cast<const float2*>(q + (size_t) g8 * HD + d0 + 8);
+        float2 x0 = make_float2(0.0f, 0.0f), x2 = x0;
+        if (g8_head) {
+            x0 = *reinterpret_cast<const float2*>(q + (size_t) g8 * HD + d0);
+            x2 = *reinterpret_cast<const float2*>(q + (size_t) g8 * HD + d0 + 8);
+        }
         float2 x1 = make_float2(0.0f, 0.0f), x3 = x1;
         if (g8 + 8 < G) {
             x1 = *reinterpret_cast<const float2*>(q + (size_t) (g8 + 8) * HD + d0);
@@ -621,7 +626,7 @@ __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
             if (lane == 0) sm.alpha[h] = alpha;
         }
         __syncthreads();
-        const float alA = sm.alpha[g8], alB = g8 + 8 < G ? sm.alpha[g8 + 8] : 1.0f;
+        const float alA = g8_head ? sm.alpha[g8] : 1.0f, alB = g8 + 8 < G ? sm.alpha[g8 + 8] : 1.0f;
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
             o[nt][0] *= alA; o[nt][1] *= alA; o[nt][2] *= alB; o[nt][3] *= alB;
@@ -661,7 +666,8 @@ __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt) {
         const int dim = 32 * warp + 8 * nt + 2 * c4;
-        *reinterpret_cast<float2*>(&part_acc[((size_t) slot * G + g8) * HD + dim]) = make_float2(o[nt][0], o[nt][1]);
+        if (g8_head)
+            *reinterpret_cast<float2*>(&part_acc[((size_t) slot * G + g8) * HD + dim]) = make_float2(o[nt][0], o[nt][1]);
         if (g8 + 8 < G)
             *reinterpret_cast<float2*>(&part_acc[((size_t) slot * G + g8 + 8) * HD + dim]) = make_float2(o[nt][2], o[nt][3]);
     }

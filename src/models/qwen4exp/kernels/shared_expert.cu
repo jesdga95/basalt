@@ -100,7 +100,7 @@ __global__ void sigmoid_scale_rows_kernel(float* __restrict__ out, const float* 
 
 constexpr bool fused_swiglu_q81_enabled() { return true; }
 // rows a shared_expert_multi call runs at once (the products' column cap); a chunk's down input takes its own rows of
-// x's q8_1 (n_ff <= n_embd)
+// x's q8_1 (shared_expert_multi: n_ff <= n_embd)
 constexpr int kSharedMultiRows = 320;
 // silu(gate) * up into the down projection: one launch where the down rows are int8 (each block quantizes the input
 // itself, the same bits), else the q8_1 kernel and the projection
@@ -164,7 +164,11 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
 void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* gate, float* up, float* out,
                               int64_t n_embd, int64_t n_ff, void* stream, void* stream2, void* join) {
     if (n_tok > kSharedMultiRows) {   // by calls of kSharedMultiRows rows, each chunk's rows of nw.q8_1 its own
-        for (int t0 = 0; t0 < n_tok; t0 += kSharedMultiRows) {
+        // a feed-forward wider than its input writes a chunk's down input past the chunk's rows, over the next chunk's
+        // inputs: then the chunks run last first (every row's arithmetic is its own either way)
+        const int nc = (n_tok + kSharedMultiRows - 1) / kSharedMultiRows;
+        for (int i = 0; i < nc; ++i) {
+            const int t0 = (n_ff > n_embd ? nc - 1 - i : i) * kSharedMultiRows;
             NativeSharedWeights c = nw;
             c.q8_1 = static_cast<uint8_t*>(nw.q8_1) + (size_t) t0 * (size_t) (n_embd / 32) * 36;
             shared_expert_multi_rows(std::min(kSharedMultiRows, n_tok - t0), c, gate + (size_t) t0 * n_ff,
@@ -172,7 +176,7 @@ void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* g
         }
         return;
     }
-    if (n_tok < 1 || n_ff > n_embd || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream ||
+    if (n_tok < 1 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream ||
         (stream2 != nullptr && join == nullptr))
         throw std::invalid_argument("shared_expert_multi_rows: needs tokens, native weights, rows and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
