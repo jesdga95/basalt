@@ -37,6 +37,11 @@ class Shared:
         self.config_editor = None                     # the changes the console's Salty may propose to it (config_edit)
         self.config_text = None                       # the same file as text, for the console's config editor (config_text)
         self.build: dict | None = None                # the engine binary's {"version", "commit"} (--version); None: unknown
+        self.config_entries: list[dict] = []          # the --config file's "models", as written, for the models page
+        self.config_dir: str = ""                     # the --config file's directory: the models page resolves packs against it
+        self.pack_downloads = None                    # the models page's pack downloads (serve.pack_download.Manager)
+        self.model_dir = None                         # the folder the models page chose for packs (serve.model_catalog)
+        self.settings_file: str = ""                  # the models page's settings file (tests point it elsewhere)
 
 
 @dataclass

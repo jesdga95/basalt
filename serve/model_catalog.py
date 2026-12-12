@@ -1,0 +1,203 @@
+"""The models page's catalog: every model the docs list and the packs this machine has for it.
+
+The list is docs/models/models.json, the same file the model index is built from. A local pack belongs to a model
+when the file name's letters and digits start with the model id's ("Qwen4-35B-A3B" takes "Qwen4-35B-A3B-NVFP4"), with
+one alias for a pack whose name abbreviates its model ("Qwen3.8-FN-..." is Qwen3.8-Flash-Next). A pack is "registered"
+when a model entry of the --config file names it: only registered packs are loaded. A pack the config does not name is
+still listed when it sits in the directory the configured packs live in, as registered: false.
+
+The folder downloads go to is the page's own setting, kept in serve-settings.json beside the --config file (or under
+the user's Basalt cache when the server has no config). That folder is scanned like the configured packs' directory,
+so a pack copied there shows up on the page without a config edit, and the page can show and change the folder.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+DOCS = ROOT / "docs" / "models" / "models.json"
+ALIASES = {"qwen3.8-flash-next": ("qwen3.8-fn",)}   # this model's packs abbreviate Flash-Next as FN
+SETTINGS_FILE = "serve-settings.json"               # the models page's own settings, beside the --config file
+
+
+def _squash(text) -> str:
+    """Letters and digits only, lower-cased: a model id and a pack name differ in punctuation and spacing."""
+    return re.sub(r"[^a-z0-9]", "", str(text).lower())
+
+
+def belongs(model_id: str, file_name: str) -> bool:
+    """Whether file_name is a pack of model_id: one squashed name starts with the other's, or a known alias does."""
+    want = _squash(model_id)
+    have = _squash(Path(str(file_name)).stem)
+    if not want or not have:
+        return False
+    if have.startswith(want) or want.startswith(have):
+        return True
+    return any(have.startswith(_squash(alias)) for alias in ALIASES.get(str(model_id).lower(), ()))
+
+
+def _path(entry: dict, base) -> Path | None:
+    value = str(entry.get("model") or "")
+    if not value:
+        return None
+    path = Path(value)
+    return path if path.is_absolute() else Path(base or ".") / path
+
+
+
+def _packs(entries, base, model_dir=None) -> list[dict]:
+    """Every local pack the config names, then every .basalt file in the folder the page chose and the one the
+    configured packs live in."""
+    rows: list[dict] = []
+    seen: set[str] = set()
+
+    def row(path: Path, alias, registered: bool) -> None:
+        key = str(path)
+        if key in seen:
+            return
+        seen.add(key)
+        try:
+            size = path.stat().st_size if path.is_file() else None
+        except OSError:
+            size = None
+        rows.append({"alias": alias or path.stem, "file": path.name, "size": size, "registered": registered})
+
+    configs = [e for e in entries or [] if isinstance(e, dict)]
+    dirs: list[Path] = []
+    for entry in configs:
+        path = _path(entry, base)
+        if path is not None:
+            row(path, entry.get("alias"), True)
+            if path.parent not in dirs:
+                dirs.append(path.parent)
+    if model_dir is not None and Path(model_dir) not in dirs:
+        dirs.append(Path(model_dir))
+    for directory in dirs or [ROOT / "model"]:
+        try:
+            files = sorted(directory.glob("*.basalt"))
+        except OSError:
+            files = []
+        for path in files:
+            row(path, None, False)
+    return rows
+
+
+def pack_dir(entries=None, base=None, model_dir=None) -> Path:
+    """Where a download goes: the folder the page chose, else the directory of the configured packs, else model/."""
+    if model_dir is not None:
+        return Path(model_dir)
+    for entry in entries or []:
+        if isinstance(entry, dict):
+            path = _path(entry, base)
+            if path is not None:
+                return path.parent
+    return ROOT / "model"
+
+
+def pack_count(directory) -> int:
+    """How many .basalt packs a folder holds (a .part download is not one)."""
+    try:
+        return sum(1 for path in Path(directory).glob("*.basalt") if path.is_file())
+    except OSError:
+        return 0
+
+
+def settings_path(shared) -> Path:
+    """Where the models page keeps its settings: beside the --config file, else in the user Basalt cache."""
+    override = str(getattr(shared, "settings_file", "") or "")
+    if override:
+        return Path(override)
+    base = str(getattr(shared, "config_dir", "") or "")
+    if base:
+        return Path(base) / SETTINGS_FILE
+    return Path.home() / ".cache" / "basalt" / SETTINGS_FILE
+
+
+def read_settings(path) -> dict:
+    """The settings file object; {} when it is absent, unreadable or not JSON."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def write_settings(path, data: dict) -> None:
+    """Replace the settings file atomically; ValueError when it cannot be written."""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as e:
+        tmp.unlink(missing_ok=True)
+        raise ValueError(f"cannot save the model folder: {e.strerror or e}") from None
+
+
+def load_dir(shared):
+    """The folder the page chose, or None when it never did: keeps the setting across server restarts."""
+    value = read_settings(settings_path(shared)).get("model_dir")
+    return Path(value) if isinstance(value, str) and value else None
+
+
+def save_dir(shared, path: Path) -> Path:
+    """Keep path as the download folder, in the settings file and on shared, and return it."""
+    write_settings(settings_path(shared), {"model_dir": str(path)})
+    shared.model_dir = path
+    return path
+
+
+def clear_dir(shared) -> None:
+    """Forget the chosen folder: downloads and the scan go back to the configured packs directory."""
+    path = settings_path(shared)
+    data = read_settings(path)
+    data.pop("model_dir", None)
+    if data:
+        write_settings(path, data)
+    else:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as e:
+            raise ValueError(f"cannot clear the model folder: {e.strerror or e}") from None
+    shared.model_dir = None
+
+
+def checked_dir(value) -> Path:
+    """The absolute, existing, writable folder value names; created when it is missing. ValueError otherwise."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("dir: a folder path")
+    path = Path(os.path.expanduser(value.strip()))
+    if not path.is_absolute():
+        raise ValueError("dir: an absolute path")
+    if path.exists() and not path.is_dir():
+        raise ValueError(f"dir: {path} is not a folder")
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise ValueError(f"dir: cannot create {path}: {e.strerror or e}") from None
+    path = path.resolve()
+    if not os.access(path, os.W_OK | os.X_OK):
+        raise ValueError(f"dir: {path} is not writable")
+    return path
+
+
+def catalog(entries=None, base=None, docs: Path = DOCS, model_dir=None) -> dict:
+    """The models page data: every documented model with its local packs, then the packs no model claims."""
+    with open(docs, "r", encoding="utf-8") as f:
+        models = json.load(f)["models"]
+    packs = _packs(entries, base, model_dir)
+    used: set[str] = set()
+    rows = []
+    for model in models:
+        mine = [pack for pack in packs if belongs(str(model.get("id", "")), pack["file"])]
+        used.update(pack["file"] for pack in mine)
+        rows.append({**model,
+                     "downloaded": any(pack["size"] is not None for pack in mine),
+                     "configured": any(pack["registered"] and pack["size"] is not None for pack in mine),
+                     "packs": mine})
+    return {"models": rows, "local": [pack for pack in packs if pack["file"] not in used],
+            "configured": bool(entries), "dir": str(pack_dir(entries, base, model_dir)), "custom": model_dir is not None}
