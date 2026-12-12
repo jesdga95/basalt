@@ -2064,7 +2064,9 @@ basalt_gpu_test(NAME qsa_topk_parity COMMAND qsa_topk_parity --selftest)
 # artifacts, so the working directory is pinned to the source tree and a missing input is a hard error
 # INSIDE the test.  A test that passes by finding nothing to compare is the failure mode this project keeps
 # re-learning.
-add_executable(ple_parity tests/models/qwen4exp/kernels/ple_parity.cpp)
+add_executable(ple_parity
+    tests/models/qwen4exp/kernels/ple_parity.cpp
+    tests/models/qwen4exp/kernels/ple_parity_table.cpp)
 target_include_directories(ple_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(ple_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 set(PLE_FIXTURE_DIR "" CACHE PATH "Directory containing the ple_in.bin and ple_out.bin parity fixtures")
