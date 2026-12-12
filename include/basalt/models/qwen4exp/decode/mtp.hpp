@@ -105,9 +105,12 @@ public:
     /// The cumulative draft rule's threshold for the next draft() chain (default: the rule's own): the device stops the
     /// chain where the rule fails with it.
     void set_cum_th(float th) { cum_th_ = th; }
+    /// At most this many drafts in the next draft() chain (0: as many as the rule keeps), on the device as on the host.
+    void set_draft_cap(int n) { draft_cap_ = n; }
     /// The threshold the host waits by: draft() returns after the drafts this rule keeps while the device (a lower
     /// `set_cum_th`) goes on with the chain; `draft_more` collects those.  Negative: the same as set_cum_th's.
     void set_host_th(float th) { host_th_ = th; }
+    float host_th() const { return host_th_; }
     /// The cost-aware rule for the next chains in place of the cumulative threshold (nullptr: the threshold again).
     void set_rule(const DraftRule* r) { rule_ = r != nullptr ? *r : DraftRule{}; }
     /// Fire-and-forget rounds (the DMTP round): draft() launches the round and returns before it runs; the caller
@@ -249,6 +252,47 @@ public:
     const float* keep_rows(const float* R_rows, int rows, std::string& err);
     bool draft_seq(int id, const float* R_rows, int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts,
                    std::string& err, float* probs, int* n_drafts);
+    /// One slot of `draft_slots`: draft_seq's arguments, the drafts it may take (`cap`), its cumulative threshold
+    /// (set_cum_th's) and its PLE session.
+    struct SlotDraft {
+        int id = 0;
+        const float* R_rows = nullptr;
+        int T = 0;
+        const int32_t* tokens = nullptr;
+        int64_t p = 0;
+        int a = 0;
+        int cap = 0;
+        float cum_th = -1.0f;
+        SessionState* ple = nullptr;
+        int32_t* drafts = nullptr;
+        float* probs = nullptr;
+        int* n_drafts = nullptr;
+    };
+    /// Whether `draft_slots` takes slots s[0..n): two to kPassSlots distinct slots, each drafting in its own store in
+    /// place, the layer on the kernels the pass repeats, and every slot that may chain on the threshold rule within the
+    /// chain buffers.  A refusal is counted by its reason.
+    bool slots_ok(const SlotDraft* s, int n);
+    /// The drafts of slots s[0..n), with the drafts, probabilities, K/V, drafter state and published outputs that
+    /// draft_seq gives slot by slot in that order (not its timing, stream scheduling or private scratch): every slot's
+    /// first draft from one pass whose weight reads serve up to eight rows, then each further chain step in one pass
+    /// over the slots still drafting, a lone slot on its own step graphs.  Each chain runs as far as draft_rows' device
+    /// runs it (by the slot's threshold on its chain graph, by the host's on the step graphs) and the slot takes the
+    /// drafts draft_rows' host takes (by `set_host_th`'s threshold, up to the device's last).  The outputs are equal
+    /// once draft_seq's stream has completed: right after this call `draft_more` can find more of the last slot's chain
+    /// than right after draft_seq, whose device may still be running it.  A failure after the slots' host steps (in a
+    /// pass, a step, the publication or the check, an exception included) stops the drafter and fails the call, which
+    /// ends the engine run (the session's draft error); the drafter's entry points refuse later calls, its raw output
+    /// and state accessors do not.
+    /// `check` 1: the passes and then draft_seq slot by slot from the same start, compared and counted, the run going
+    /// on from draft_seq's; 2: every other checked round on the head's tier 1 (both paths, so the run goes on from the
+    /// forced tier); 3-5: a planted fault (a slot's K/V appends left out; a slot's context limit 0; a slot's first chain
+    /// step fed another slot's residual, judged on the step's hidden input against the reference step's) that the check
+    /// must count; 6: a planted failure after the first chain depth run in a pass, then a check that later calls are
+    /// refused.  5 and 6 set every slot's threshold to 0, the host's to the slots' and every cap to the chain's limit on
+    /// both paths, so every slot reaches the first chain step; a round where the fault cannot be planted is counted and
+    /// said, and a 5 round without the reference's step input or whose control differs is counted as an error, not a
+    /// catch.
+    bool draft_slots(const SlotDraft* s, int n, std::string& err, int check = 0);
     /// The K/V cells [cell0, cell0 + n) of sequence `id` from window rows, no draft (`prefill` on that sequence).
     bool catch_up(int id, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
     /// The same, later: the rows are kept and their cells are computed by the next `draft_seq` (or `flush`) of the
@@ -331,6 +375,7 @@ private:
     int max_t_ = 0;
     int device_ = -1;   ///< the device `load` ran on: the public calls switch to it (layer split)
     int max_drafts_ = 1 << 30;
+    int draft_cap_ = 0;   ///< set_draft_cap
     int64_t n_vocab_ = 0;
     uint64_t vram_ = 0;
     cudaStream_t cs_ = nullptr;
@@ -383,8 +428,41 @@ private:
     // written, and the range of st_ not yet saved to its store
     struct KvArr { void* p = nullptr; uint64_t page_bytes = 0; };
     int kv_layout(KvArr* out) const;
-    /// A store's pages: `store_ps_` bytes a page, array i at `store_off_[i]` into it (page p of the ring at p % ring)
-    uint8_t* store_at(int id, int i, int64_t page) const { return store_arena_[(size_t) id]->array(0) + (uint64_t) page * store_ps_ + store_off_[i]; }
+    /// A store's pages: `store_ps_` bytes a page, array i at `store_off_[i]` into it (page p of the ring at p % ring); a
+    /// store in place (in_place) has array i's pages `view_pb_[i]` apart in its segment of that array's range
+    uint8_t* store_at(int id, int i, int64_t page) const {
+        if (in_place(id)) return view_base(i) + (uint64_t) (view_at(id) + page) * view_pb_[i];
+        return store_arena_[(size_t) id]->array(0) + (uint64_t) page * store_ps_ + store_off_[i];
+    }
+    uint64_t store_pitch(int id, int i) const { return in_place(id) ? view_pb_[i] : store_ps_; }
+    // In place (INT8 K/V whole in VRAM, two or more slots): the working K/V (the first `view_pages_` pages) and each
+    // slot's store (`view_pages_` pages from view_at(id)) are pages of one range per array, so the draft graphs read and
+    // write a slot's store through st_'s page table (view_tabs_: the working K/V's table, then each store's) instead of a
+    // copy into the working K/V.  Every segment of the codes starts on an allocation granule.  The main store keeps its
+    // own range and goes through the working K/V.
+    KvArena* view_codes_ = nullptr;    ///< the K and V codes' ranges (segments backed by the arenas that borrow them)
+    KvArena* view_scales_ = nullptr;   ///< the K and V scales' ranges, backed whole
+    KvArena* view_work_ = nullptr;     ///< segment 0 of the codes: the working K/V's, backed whole
+    int32_t* view_tabs_ = nullptr;     ///< per segment, st_'s page table holding it
+    int32_t* view_live_ = nullptr;     ///< st_'s own page table (a copy of one of view_tabs_)
+    int64_t view_pages_ = 0;           ///< pages a segment, whole granules of the codes; 0: none in place
+    int64_t view_at(int id) const { return (int64_t) (id + 1) * view_pages_; }
+    uint64_t view_pb_[4] = {};
+    bool view_ = false;                ///< st_'s table holds store cur_ in place; the working K/V holds no sequence
+    uint64_t view_count_[4] = {};      ///< draft_seq calls: in place; through the working K/V holding the sequence, the
+                                       ///< store lacking cells the round reads, or its pages not backed for its writes
+    uint8_t* view_base(int i) const { return i < 2 ? view_codes_->array((size_t) i) : view_scales_->array((size_t) i - 2); }
+    bool in_place(int id) const { return view_pages_ > 0 && id >= 0 && id < n_stores_; }
+    /// the working K/V holds sequence `id` (its bytes there are the sequence's latest)
+    bool work_holds(int id) const { return !view_ && id == cur_; }
+    /// store `id` holds every cell below `lo`
+    bool view_holds(int id, int64_t lo) const;
+    /// ... and has cells [lo, hi) backed: reads below `hi` and writes in [lo, hi) can go to it in place
+    bool view_ok(int id, int64_t lo, int64_t hi) const;
+    /// st_'s table to store `id` in place, its working pages put back first
+    bool enter_view(int id, std::string& err);
+    /// the working K/V's written pages back to the sequence it holds
+    void spill();
     std::vector<KvArena*> store_arena_;
     /// the pages a store has backed now (a lazy store's range maps with its slot's cells); every page when all are
     int64_t store_mapped(int id) const;
@@ -500,6 +578,119 @@ private:
     float* head_logits_ = nullptr;
     float* dummy_inj_ = nullptr;
     int64_t cap_ = 0, attn_scratch_floats_ = 0;
+
+    // draft_slots: a pass takes up to kPassSlots slots and kPassRows of their window rows; its own row buffers (the
+    // layer's scratch and the experts' per-pass buffers are the drafter's, reused in turn)
+    static constexpr int kPassSlots = 32, kPassRows = 64;
+    struct PassBufs {
+        int32_t *tok = nullptr, *step = nullptr, *pos = nullptr, *out = nullptr;
+        float *Rin = nullptr, *R = nullptr, *emb = nullptr, *en = nullptr, *e2 = nullptr, *hn = nullptr, *h2 = nullptr;
+        float *mixed = nullptr, *inj = nullptr, *lo = nullptr, *rs = nullptr, *kcur = nullptr, *vcur = nullptr;
+        uint8_t* xq = nullptr;   ///< q8_1 columns of the widest input
+        // the draft rows, one a slot
+        float *inj2 = nullptr, *mixedf = nullptr, *qfull = nullptr, *qcur = nullptr;
+        float *attn = nullptr, *attn32 = nullptr, *bo = nullptr, *shared = nullptr, *y = nullptr, *sample = nullptr;
+        float *hs = nullptr, *prob = nullptr;
+        uint8_t* xqf = nullptr;
+        float* carry = nullptr;   ///< per slot of the round: its last row's final residual, the next chain step's input
+    };
+    void* pass_arena_ = nullptr;
+    bool pass_tried_ = false;      ///< pass_alloc ran (on the first round that could use the pass)
+    PassBufs pb_;
+    int32_t* neg_ids_ = nullptr;   ///< kDraftCtxRows ids -1: the context rows filled after a slot's turn, unseen by it
+    int32_t* h_pout_ = nullptr;    ///< pinned: a pass's drafts, then their probabilities
+    bool pass_alloc(std::string& err);
+    /// The drafter state a round of draft_seq calls advances (with what it stands for on the device: the context rows'
+    /// ids, st_'s page table), taken before draft_slots and put back when it fails or when the check reruns the round.
+    struct RoundState {
+        bool view = false;
+        int cur = 0, tier = 0, tier2_recent = 0;
+        int64_t dirty_lo = 0, dirty_hi = 0, n_xused = 0, rounds = 0;
+        std::vector<int64_t> store_hi, store_lo, pend_cell0;
+        std::vector<std::vector<int32_t>> pend_tok;
+        std::vector<int32_t> xlist, xpend;
+        uint64_t view_count[4] = {};
+        double ms_draft = 0, ms_prefill = 0;
+    };
+    void round_take(RoundState& r) const;
+    /// false: a device step of the put-back failed (the host state is put back regardless)
+    bool round_put(const RoundState& r);
+    /// a slot pass failed after its host steps: an error line, the drafter stopped; returns false
+    bool die(const std::string& err);
+    bool dead_ = false;   ///< a slot pass failed: no MTP store is read or written again
+    static constexpr const char* kDeadMsg = "mtp: the drafter stopped after a failed slot pass";
+    static bool round_same(const RoundState& a, const RoundState& b);
+    /// draft_slots' host steps, first-draft passes and chain passes: each slot's context limit and tier to lim[i],
+    /// tier[i], its drafts and probabilities to outs[i * kMtpChainMax + j], probs[...], the count its device makes to
+    /// nd[i] and the count its host takes to nh[i] (draft_rows' host may stop the chain before its graph does).
+    /// `fault` (check only): 3 slot 0's K/V appends left out, 4 its context limit 0, 5 its first chain step's input
+    /// residual another slot's, 6 a failure after the first chain depth.  `shadow`: the check's run, which leaves the
+    /// launch hook to the reference.
+    bool slots_run(const SlotDraft* s, int n, int32_t* outs, float* probs, int* nd, int* nh, int64_t* lim, int* tier,
+                   std::string& err, int fault, bool shadow);
+    /// slot s[i]'s chain from step j on its captured step graphs, the drafter set up as its own chain leaves it after
+    /// step j - 1 (the hidden input from its carried residual, its last draft, its store, its tier, the context rows it
+    /// sees), going on by the host's threshold (`by_host`) or the slot's; its drafts and probabilities from index j
+    /// into dr, pr, its count to nd
+    bool chain_on_steps(const SlotDraft& d, int i, int j, int cap, int tier, int64_t lim, bool by_host, int32_t* dr,
+                        float* pr, int& nd, std::string& err);
+    /// whether the passes reproduce the chains of slots s[0..n): the threshold rule, each cap within the chain buffers
+    bool chains_ok(const SlotDraft* s, int n) const;
+    /// the check's after-failure line: whether a later draft, store use, store copy and prefill of slot d are refused
+    void refusal_line(const SlotDraft& d);
+    /// whether draft j of a chain with probabilities pr[0..j] stays, by the host's threshold (`host`) or the device's
+    /// (the slot's cum_th)
+    bool keep_draft(const float* pr, int j, float cum_th, bool host) const;
+    /// draft_seq per slot, with each slot's threshold, cap and PLE session set as the session's loop sets them; with
+    /// `made`, each slot's device chain is waited for and the drafts it made counted to made[i]; with `host_mode`, slot
+    /// i drafts on the per-step graphs when host_mode[i] (cond_off_ set) and on the chain graph otherwise
+    bool slots_one_by_one(const SlotDraft* s, int n, int64_t* lim, int* tier, int* made, const uint8_t* host_mode,
+                          std::string& err);
+    /// The last slot's outputs where a reader of the drafter finds them, its device's nd[n - 1] drafts (the device
+    /// copies first, nothing else unless they land), then each slot's nh[i] drafts and PLE rows (none when `shadow`).
+    bool slots_publish(const SlotDraft* s, int n, const int32_t* outs, const float* probs, const int* nd, const int* nh,
+                       std::string& err, bool shadow);
+    /// the pass over s[0..n): slot i's head row sees the first lim[i] context rows and tier[i]'s rows; its draft and
+    /// probability to out[i], prob[i]; its draft row's final residual to pb_.carry row orig[i]
+    bool slot_pass(const SlotDraft* s, int n, const int* orig, const int64_t* lim, const int* tier, int32_t* out,
+                   float* prob, std::string& err, int fault);
+    bool slot_check(const SlotDraft* s, int n, std::string& err, int mode);
+    void slot_check_line() const;
+    /// rounds in one pass, drafts; rounds slot by slot: the layer's paths, a slot's route, a chain the passes do not
+    /// take (the cost rule, a host threshold not the device's, a cap past the chain buffers), more slots than a pass
+    /// takes
+    uint64_t pass_count_[6] = {};
+    /// rounds in passes where a slot's host took fewer drafts than its device made; the drafts not taken
+    uint64_t pass_host_[2] = {};
+    /// chain passes by slots in them: 2, 3-4, 5-8, 9+; then chains finished on the step graphs
+    uint64_t chain_count_[5] = {};
+    int pass_slots_ = kPassSlots;    ///< slots a pass takes (the check varies it)
+    /// the last slots_run: chain passes, chains on the step graphs, depths of more than one pass, a chain on the step
+    /// graphs of a slot before the last
+    int run_shape_[4] = {};
+    bool fault_planted_ = false;     ///< the last slots_run planted its fault
+    bool planted_failure_ = false;   ///< the last slot_check failed by its planted failure (fault 6), not otherwise
+    /// the check's fault 5: slot 0's own step-input projection, the one its batched step consumed, the reference
+    /// step's (read by draft_rows for store probe_id_ when probe_id_ >= 0; probe_ok_ once read)
+    std::vector<float> probe_own_, probe_used_, probe_ref_;
+    int probe_id_ = -1;
+    bool probe_ok_ = false;
+    /// checked rounds whose fault was not planted; fault 5 rounds without the reference's step input or whose control
+    /// differs
+    uint64_t check_fault_[2] = {};
+    int check_mode_ = 0;   ///< the last slot_check's mode
+    uint64_t check_short_ = 0;   ///< checked rounds where a slot's reference host took fewer drafts than its device made
+    uint64_t check_nochain_ = 0;   ///< reference chains whose device made no draft (a check error)
+    std::vector<uint8_t> run_host_;   ///< the last slots_run: per slot, its chain on the per-step graphs (the host's rule)
+    /// checked rounds, slot drafts; differing: drafts, probabilities, K/V cells, drafter state, published outputs; rounds
+    /// with a chain; planted faults, the ones caught
+    uint64_t check_count_[10] = {};
+    /// checked rounds with: chain passes, a chain on the step graphs, a depth in several passes, a chain on the step
+    /// graphs of a slot before the last
+    uint64_t check_shape_[4] = {};
+    double ms_put_back_ = 0;         ///< draft and prefill time of rounds put back
+    uint64_t check_rows_[4] = {};    ///< checked rounds by window rows: 1-4, 5-16, 17-31, 32+
+    uint64_t check_tier_[2] = {};    ///< checked slot drafts by tier
 };
 
 }  // namespace basalt::core

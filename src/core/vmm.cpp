@@ -197,10 +197,10 @@ void free_host(uint8_t* ptr, uint64_t mapped) {
     fns().address_free(p, mapped);
 }
 
-uint8_t* reserve(uint64_t bytes) {
+uint8_t* reserve(uint64_t bytes, uint64_t align) {
     const Fns& v = fns();
     CUdeviceptr va = 0;
-    if (!v.ok || v.reserve(&va, (size_t) bytes, 0, 0, 0) != CUDA_SUCCESS) return nullptr;
+    if (!v.ok || v.reserve(&va, (size_t) bytes, (size_t) align, 0, 0) != CUDA_SUCCESS) return nullptr;
     return reinterpret_cast<uint8_t*>(va);
 }
 

@@ -884,8 +884,11 @@ void mtp_take_row(float* R, int64_t R_stride, float* inj, int64_t inj_stride, fl
 
 namespace {
 // Whether the chain goes on past draft j (probability p, the earlier ones in hist): the same arithmetic, in the same
-// order, as the host's (draft_keep with the threshold at th_bits[0], or the DraftRule that follows it when on).
+// order, as the host's (draft_keep with the threshold at th_bits[0], or the DraftRule that follows it when on), and
+// not past the draft cap after the rule (0: none).
 __device__ bool mtp_chain_keep(const float* hist, float p, int j, const int32_t* th_bits) {
+    const int cap = th_bits[1 + basalt::core::kDraftRuleWords];
+    if (cap > 0 && j + 1 >= cap) return false;
     const basalt::core::DraftRule* r = (const basalt::core::DraftRule*) (th_bits + 1);
     if (r->on > 0.5f) {
         if (j >= basalt::core::kDraftRuleMax) return false;
