@@ -4,6 +4,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
@@ -127,13 +128,6 @@ void lane_workspace(int64_t N, int64_t lr, int64_t cr, int64_t wide, int64_t NT,
     need(small, lr, {wide}, B);
     need(small, N, {cr}, 1);
     need(small, cr, {N}, 1);
-}
-
-float bf16_to_f32(uint16_t h) {
-    uint32_t u = (uint32_t) h << 16;
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
 }
 
 // The models a published DMTP draft exists for; a pack of any other model does not take one.
@@ -401,7 +395,7 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
         if (!find(name, elems, off)) return nullptr;
         std::vector<float> v((size_t) elems);
         const uint16_t* src = (const uint16_t*) (host.data() + off);
-        for (int64_t i = 0; i < elems; ++i) v[(size_t) i] = bf16_to_f32(src[i]) + (plus_one ? 1.0f : 0.0f);
+        for (int64_t i = 0; i < elems; ++i) v[(size_t) i] = kernels::f32_from_bf16(src[i]) + (plus_one ? 1.0f : 0.0f);
         float* d = (float*) dev((size_t) elems * 4, ok);
         if (!ok || cudaMemcpy(d, v.data(), (size_t) elems * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "dmtp: out of device memory";

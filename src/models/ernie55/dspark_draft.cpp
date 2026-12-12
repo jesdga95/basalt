@@ -5,6 +5,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -289,7 +290,7 @@ bool ErnieDsparkDrafter::draft_end(DsparkDraft& out, const std::function<bool(co
             return false;
         }
         const uint16_t* w1_row = p_->markov_w1.data() + (size_t) prev * (size_t) rank;
-        for (int j = 0; j < rank; ++j) p_->h_me[j] = bf16_to_f32(w1_row[j]);
+        for (int j = 0; j < rank; ++j) p_->h_me[j] = kernels::f32_from_bf16(w1_row[j]);
         double tot = (double) p_->h_conf_h[i];
         for (int j = 0; j < rank; ++j) tot += (double) p_->h_conf_w_tail[j] * (double) p_->h_me[j];
         out.conf[i] = (float) (1.0 / (1.0 + std::exp(-tot)));

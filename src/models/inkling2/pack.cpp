@@ -6,14 +6,8 @@
 #include <sstream>
 
 namespace basalt::models::inkling2 {
-namespace {
-
 using core::Json;
 using namespace basalt::model::pack_json;
-
-double num_or(const Json* j, double d) { return j && j->is_number() ? j->num() : d; }
-
-}  // namespace
 
 std::vector<Visit> loop_visits(int layers, int start, int end, int passes) {
     std::vector<Visit> v;

@@ -5,6 +5,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -55,13 +56,6 @@ int num(const Json& m, const char* k, bool& ok) {
     const bool whole = v != nullptr && v->type == Json::Type::Int && v->u <= (uint64_t) INT_MAX;
     if (!whole) { ok = false; return 0; }
     return v->neg ? -(int) v->u : (int) v->u;
-}
-
-float bf16_to_f32(uint16_t h) {
-    uint32_t u = (uint32_t) h << 16;
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
 }
 
 }  // namespace
@@ -277,7 +271,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         if (!find(name, elems, off)) return nullptr;
         std::vector<float> v((size_t) elems);
         const uint16_t* src = (const uint16_t*) (host.data() + off);
-        for (int64_t i = 0; i < elems; ++i) v[(size_t) i] = bf16_to_f32(src[i]);
+        for (int64_t i = 0; i < elems; ++i) v[(size_t) i] = kernels::f32_from_bf16(src[i]);
         float* d = (float*) dev((size_t) elems * 4, ok);
         if (!ok || cudaMemcpy(d, v.data(), (size_t) elems * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "dflash2: out of device memory";
