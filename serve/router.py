@@ -31,6 +31,7 @@ from serve.engine.errors import (EngineDied, EngineStartError, EngineStuck, GpuB
 from serve.live import LiveRequests
 from serve.parking import ModelCache
 from serve.service import Outcome, available_ram_mib
+from serve.service_core import REQUESTS_SHOWN
 from serve.startup import FAILED, READY, REGISTER_WAIT_S, STARTING
 from serve.util.console import tagged
 
@@ -40,6 +41,7 @@ GUARD_BEAT_S = 2.0          # how often the RAM floor is checked while models ar
 
 
 POOL_SESSION_LIMIT = 1024
+LIVE_ORDER = ("generating", "reading", "loading", "idle", "asleep", "unloaded")   # a pool shows its busiest replica
 POOL_PREFIX_LIMIT = 16
 POOL_PREFIX_CHARS = 4096
 
@@ -321,7 +323,8 @@ class Router:
 
     def metrics(self, svc, include_slots: bool = False, *, model_queue: bool = False, combined: bool = False) -> dict:
         """Include the router queue for the console or only this model's turns for its Prometheus series. `combined`
-        (the console, /metrics without a model): with several models loaded, the generation rate is all of theirs."""
+        (the console, /metrics without a model): with several models loaded, the generation rate is all of theirs, and
+        `live.models` and `loaded_requests` give each loaded model's own run and recent requests."""
         m = svc.metrics(include_slots=True) if include_slots else svc.metrics()
         if svc in self.pools:
             replicas = [m, *(r.metrics(include_slots=True) if include_slots else r.metrics() for r in self.pools[svc][1:])]
@@ -330,8 +333,7 @@ class Router:
             m["replicas"] = [{"gpu": r.gpu_index, "state": state["state"], "queued": state["queued"],
                               "tok_s": state["tok_s"], "load": state["load"]}
                              for r, state in zip(self.pools[svc], live)]
-            states = ("generating", "reading", "loading", "idle", "asleep", "unloaded")
-            lead = min(live, key=lambda r: states.index(r["state"]))
+            lead = min(live, key=lambda r: LIVE_ORDER.index(r["state"]))
             m["live"].update(lead)
             m["live"]["slots"] = {key: sum(r["slots"][key] for r in live) for key in ("total", "active", "queue_depth")}
             # Engines number their own slots from zero. Keep that identity in shared history, and
@@ -340,10 +342,7 @@ class Router:
             if include_slots:
                 m["slots"] = [row for replica, snapshot in zip(self.pools[svc], replicas)
                               for row in self._rows_at(snapshot["slots"], offsets[replica])]
-            gpu_offset = {r.gpu_index: offset for r, offset in offsets.items()}
-            m["requests"] = [{**req, "slot": gpu_offset[req["gpu"]] + req["slot"]}
-                             if req.get("gpu") in gpu_offset and req.get("slot") is not None else req
-                             for req in m["requests"]]
+            m["requests"] = self._pool_slots(svc, m["requests"])
             m["live"]["queued"] = sum(r["queued"] for r in live)
             m["live"]["queue"] = [q for r in live for q in r["queue"]]
             rates = [r["tok_s"] for r in live if r["tok_s"] is not None]
@@ -357,6 +356,12 @@ class Router:
                 live["tok_s"] = round((live["tok_s"] or 0.0) + rate, 1)
                 if live["state"] in ("idle", "asleep", "unloaded"):
                     live["state"] = "generating"
+            with self.cv:
+                loaded = list(self.active)
+            if len(loaded) > 1:                         # the Requests table: each loaded model's own run and requests
+                m["live"] = {**m["live"], "models": [{"model": s.model, **self._run_state(s)} for s in loaded]}
+                m["loaded_requests"] = sorted((dict(r, model=s.model) for s in loaded for r in self._requests_of(s)),
+                                              key=lambda r: r["time"], reverse=True)[:REQUESTS_SHOWN]
         now = time.time()
         with self.cv:
             waiting = [{"api": None, "model": t.svc.model, "prompt_tokens": None, "waited_s": round(now - t.at, 1)}
@@ -365,6 +370,26 @@ class Router:
         m["live"]["queue"] = m["live"]["queue"] + waiting
         startup = {"startup": self.registry.status()} if self.registry is not None else {}
         return {**m, "models": self.models(), "swap": self.swap_status(), **startup, **self.extra_fields()}
+
+    def _pool_slots(self, svc, reqs) -> list:
+        """A pool's requests with their slots numbered across the pool, as its slot rows are."""
+        if svc not in self.pools:
+            return reqs
+        gpu_offset = {r.gpu_index: offset for r, offset in self._slot_offsets(svc).items()}
+        return [{**req, "slot": gpu_offset[req["gpu"]] + req["slot"]}
+                if req.get("gpu") in gpu_offset and req.get("slot") is not None else req for req in reqs]
+
+    def _requests_of(self, svc) -> list:
+        """A model's recent finished requests, newest first (a pool's replicas share them)."""
+        with svc.status_lock:
+            hist = list(svc.history)[::-1][:REQUESTS_SHOWN]
+        return self._pool_slots(svc, hist)
+
+    def _run_state(self, svc) -> dict:
+        """What a model does now; a pool's busiest replica, with the rate of every replica."""
+        runs = [r.run_state() for r in self.replicas_for(svc)]
+        rates = [r["tok_s"] for r in runs if r["tok_s"] is not None]
+        return {**min(runs, key=lambda r: LIVE_ORDER.index(r["state"])), "tok_s": round(sum(rates), 1) if rates else None}
 
     def prom_snapshot(self, svc) -> dict:
         """Prometheus snapshot for `svc`, summing engine-scoped counters across pooled replicas."""

@@ -435,6 +435,27 @@ class Combined(CoResident):
             self.assertIn(f'basalt_decode_tokens_per_second{{model_name="{name}"}} 0\n', text)
 
 
+    def test_each_loaded_model_s_run_and_requests_name_it(self):
+        self.chat("A")
+        self.chat("B")
+        shown = self.router.shown().model
+        other = "A" if shown == "B" else "B"
+        with mock.patch.object(self.svcs[other], "_tok_s", return_value=40.0):
+            self.svcs[other].status.update(busy=True, first_token=time.time(), started=time.time() - 2, generated=80)
+            try:
+                m = self.get("/metrics")[1]
+            finally:
+                self.svcs[other].status.update(busy=False, first_token=None)
+        runs = {r["model"]: (r["state"], r["tok_s"], r["generated"]) for r in m["live"]["models"]}
+        self.assertEqual(runs, {other: ("generating", 40.0, 80), shown: ("idle", None, None)})
+        self.assertEqual(m["live"]["tok_s"], 40.0)                     # the top bar keeps the combined rate
+        self.assertEqual(sorted(r["model"] for r in m["loaded_requests"]), ["A", "B"])
+        self.assertTrue(m["requests"] and all("model" not in r for r in m["requests"]))   # the shown model's own, as before
+        one = self.get(f"/metrics?model={shown}")[1]                    # one model's figures carry neither
+        self.assertNotIn("models", one["live"])
+        self.assertNotIn("loaded_requests", one)
+
+
 class OneAtATime(Base):
     """The default: one model loaded, whatever cards the models use."""
 

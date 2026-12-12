@@ -98,7 +98,9 @@ Clients wait through a swap; they do not get a 503 for it. A streamed response s
   the least recently used to the most; the rest of `/health` describes the model used last.
 - `/metrics` describes the model used last, with `live.tok_s` the generation rate of every loaded model together (as a pool's
   is its replicas'); `/metrics?model=NAME` is that model's alone. The Console's decode figure is the combined one. The
-  Prometheus series stay one per model.
+  Prometheus series stay one per model. With two or more loaded, `/metrics` adds `live.models` (each loaded model's
+  `state`, `tok_s`, `generated` and `elapsed_s`) and `loaded_requests` (their recent requests, newest first, each with
+  its `model`): the Console's Requests table shows one Running row per generating model and a Model column.
 - `POST /sleep` and `POST /wake` with `{}` take and return every loaded model's cards at once. With `{"model": NAME}` they
   sleep or wake that model alone, as `idle-sleep` does: its next request wakes it and the others keep serving (see
   [running](../running.md#one-model-post-sleep-and-post-wake-with-model-name)). `POST /v1/vram` applies the reserve to every
