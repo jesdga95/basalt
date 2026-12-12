@@ -174,6 +174,7 @@ Flow Request::restore() {
         if (in_slot && runtime_.slot0_solo() && solo_book.cvec == want_cvec)
             from = chain_or_slot(from, 0, solo_book.checks, resume, eligible);
     }
+    // Do not replace a better local or tiered match. Retain the original checkpoint and root on the new branch.
     slot_source = from.slot;
     slot_tokens = from.tokens;
     slot_ck = from.at;
@@ -350,7 +351,10 @@ Flow Request::restore() {
     }
     if (slot_source >= 0) {
         const auto t0 = Clock::now();
-        if (!runtime_.copy_from_slot(slot_source, slot_ck, runtime_.err)) {
+        const BSlot& source = runtime_.bs[(size_t) slot_source];
+        const bool copied_tail = slot_ck && slot_chain == &source.checks && !geni && ppl == nullptr && runtime_.req_imgs.empty() &&
+                      idle_tail(source, slot_source, slot_tokens, ids32, runtime_.idle_copy_limit(), eligible);
+        if (!runtime_.copy_from_slot(slot_source, copied_tail ? nullptr : slot_ck, runtime_.err)) {
             // the main session may be half written: read this prompt from the start
             basalt::log::warn("basalt batch", "restoring slot %d failed (%s); reading the prompt",
                          slot_source, runtime_.err.c_str());
@@ -396,12 +400,16 @@ Flow Request::restore() {
             } else {
                 runtime_.live = runtime_.bs[(size_t) slot_source].ids;
             }
+            if (copied_tail) {
+                runtime_.live = source.ids;
+                slot_tokens = (int64_t) source.ids.size();
+            }
             runtime_.live_imgs = slot_ck != nullptr ? slot_ck->imgs : runtime_.bs[(size_t) slot_source].imgs;
             resume = slot_tokens;
             from_live = true;
             basalt::log::info("basalt batch", "slot %d gave back %lld tokens of this conversation (%s) in "
                          "%.1f ms", slot_source, (long long) slot_tokens,
-                         slot_ck != nullptr ? "its turn checkpoint" : "all it holds",
+                         slot_ck != nullptr && !copied_tail ? "its turn checkpoint" : "all it holds",
                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
         }
     }

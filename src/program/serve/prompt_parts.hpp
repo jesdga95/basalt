@@ -161,6 +161,18 @@ auto slot_start(const std::vector<Slot>& slots, int own, bool cvec, int64_t floo
     return best;
 }
 
+/// Extend a selected checkpoint only through a finished text reply. Keep the normal path when the original suffix
+/// might use a batched prompt kernel instead of decode windows: the two computations round differently.
+/// The draft layer pairs the last committed position with the following pick, which must match too.
+template <class Slot, class Eligible>
+bool idle_tail(const Slot& sl, int b, int64_t checkpoint, const std::vector<int32_t>& ids, int64_t limit, Eligible eligible) {
+    const int64_t end = (int64_t) sl.ids.size();
+    return checkpoint > 0 && limit > 0 && (int64_t) ids.size() - 1 - checkpoint <= limit &&
+           sl.cached && !sl.active && !sl.partial && !sl.swapped && !sl.stop && sl.imgs.empty() && sl.pend.empty() &&
+           sl.p == end && end > checkpoint && sl.ids.size() < ids.size() && ids[sl.ids.size()] == sl.x &&
+           eligible(b, sl.ids, sl.imgs);
+}
+
 /// The longest checkpoint of a chain past `floor` tokens that begins the prompt (`starts(ids, imgs)`), the first of
 /// equals; null when none.
 template <class Checkpoint, class Starts>

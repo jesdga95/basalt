@@ -356,6 +356,33 @@ int run_prompt_parts_test() {
         check(turn_boundary(ink, in, in - 1, kTurn, -1, true) == -1, "nothing past the resume: no checkpoint");
     }
     {
+        using basalt::program::serve::idle_tail;
+        struct Slot {
+            bool cached = true, active = false, partial = false, swapped = false, stop = false;
+            int64_t p = 5;
+            int32_t x = 6;
+            std::vector<int32_t> ids{1, 2, 3, 4, 5}, imgs, pend;
+        } sl;
+        std::vector<int32_t> ids{1, 2, 3, 4, 5, 6, 7};
+        bool held = true;
+        auto eligible = [&](int, const auto& prefix, const auto&) { return held && std::equal(prefix.begin(), prefix.end(), ids.begin()); };
+        const auto good = [&] { return idle_tail(sl, 0, 2, ids, 4, eligible); };
+        check(good(), "an idle reply can extend its checkpoint through the short-read limit");
+        check(!idle_tail(sl, 0, 2, ids, 3, eligible), "one row past the short-read limit keeps the original checkpoint");
+        for (bool* blocked : {&sl.active, &sl.partial, &sl.swapped, &sl.stop}) {
+            *blocked = true;
+            check(!good(), "a busy, partial, swapped or stopped slot never lends its end");
+            *blocked = false;
+        }
+        sl.x = 7; check(!good(), "a different next pick cannot borrow the shifted draft state"); sl.x = 6;
+        held = false; check(!good(), "a lost draft window cannot be borrowed"); held = true;
+        sl.ids.back() = 8; check(!good(), "an earlier divergence keeps the checkpoint"); sl.ids.back() = 5;
+        sl.imgs.push_back(1); check(!good(), "media stays on checkpoint restore"); sl.imgs.clear();
+        sl.pend.push_back(1); check(!good(), "deferred reads stay on checkpoint restore"); sl.pend.clear();
+        check(!idle_tail(sl, 0, 5, ids, 4, eligible), "a tie keeps the selected checkpoint");
+        ids.resize(5); check(!good(), "the prompt needs a token beyond the committed prefix");
+    }
+    {
         // another slot's start of a prompt: a decoding slot's turn checkpoint, the cells below it unchanged
         struct FakeSlot {
             bool active = false, cached = false, cvec = true;

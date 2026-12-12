@@ -601,6 +601,37 @@ Result Session::copy_cells_from(basalt::model::ModelSession& from, int64_t posit
     return {};
 }
 
+int64_t Session::idle_copy_limit() const {
+    if (!copies_cells() || e_.multi_gpu || !e_.stages.empty() || e_.df_on || e_.dm_on || e_.peer.valid() ||
+        !e_.xpeers.empty() || !e_.batch_spec || !e_.mtp_on || e_.o.kv != "int8") return 0;
+    return e_.o.short_read;
+}
+
+Result Session::copy_idle_end(basalt::model::ModelSession& from, int64_t positions) {
+    if (idle_copy_limit() <= 0 || !can_copy_cells_from(from, positions))
+        return {Status::Error, "cannot copy this idle slot"};
+    if (auto r = copy_cells_from(from, positions); !r.ok()) return r;
+    // Reuse the checkpoint layout on both sides. Only the small state header passes through host memory.
+    basalt::core::RunningState src, dst;
+    if (auto r = from.running_state(positions, true, src); !r.ok()) return r;
+    if (auto r = running_state(positions, false, dst); !r.ok()) return r;
+    if (src.head.size() != dst.head.size() || src.regions.size() != dst.regions.size())
+        return {Status::Error, "idle slot state layout mismatch"};
+    for (size_t i = 0; i < src.regions.size(); ++i) {
+        const auto& a = src.regions[i];
+        const auto& b = dst.regions[i];
+        if (a.bytes != b.bytes || (a.bytes && (!a.dev || !b.dev))) return {Status::Error, "idle slot region mismatch"};
+    }
+    for (size_t i = 0; i < src.regions.size(); ++i) {
+        const auto& a = src.regions[i];
+        if (a.bytes && cudaMemcpyAsync(dst.regions[i].dev, a.dev, a.bytes, cudaMemcpyDeviceToDevice, nullptr) != cudaSuccess) {
+            (void) cudaStreamSynchronize(nullptr);
+            return {Status::Error, "copying idle slot state failed"};
+        }
+    }
+    return running_restored(positions, src.head.data());
+}
+
 // a layer split's later stages hold cells these do not reach
 bool Session::streams_cells() const { return e_.n_stages <= 1; }
 
