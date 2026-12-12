@@ -67,6 +67,8 @@ ALIGN = 64                      # between the tensors of `dense`
 EXPERT_RE = re.compile(r"^blk\.\d+\.ffn_(gate|up|down|gate_up)_exps\.(weight|scale|input_scale)$")
 EXPERT_ANY_RE = re.compile(r"^blk\.\d+\.ffn_(gate|up|down|gate_up)_exps\.")
 STANDARD_META_PREFIXES = frozenset({"general", "tokenizer", "split", "quantize", "imatrix"})
+# namespaces a quantizer writes to say who made the file and when; nothing in them changes what a tensor means
+PROVENANCE_META_PREFIXES = frozenset({"mradermacher"})
 KIND = {"BF16": "4", "F16": "5", "F32": "2"}
 QWEN = for_architecture("qwen4exp")
 
@@ -126,7 +128,7 @@ class SourceModel:
         check_split(self.files)
         arch_name = self.files[0].metadata.get("general.architecture")
         resolved_arch = for_architecture(arch_name).name
-        allowed_prefixes = STANDARD_META_PREFIXES | {resolved_arch} | ({arch_name} if isinstance(arch_name, str) and arch_name else set())
+        allowed_prefixes = STANDARD_META_PREFIXES | PROVENANCE_META_PREFIXES | {resolved_arch} | ({arch_name} if isinstance(arch_name, str) and arch_name else set())
         for p, g in zip(self.paths, self.files):
             unknown_keys = sorted(k for k in g.metadata if k.split(".", 1)[0] not in allowed_prefixes)
             if unknown_keys:
@@ -329,14 +331,16 @@ class Dense:
 class Experts:
     """The `experts` section and its `experts.layout`; each role is resolved by name in the shard that holds it."""
 
-    def __init__(self, model: SourceModel, layers=None):
+    def __init__(self, model: SourceModel, layers=None, roles=None):
         """`layers`: the layer ids that hold routed experts (default 0 .. the last layer with expert tensors); the
-            layout lists exactly these, by layer id."""
+            layout lists exactly these, by layer id. `roles`: the matrices of an expert in blob order (default gate, up,
+            down; an expert that is not gated is up, down)."""
         T = {n: w[1] for n, w in model.where.items()}
         exps = [n for n in T if n.startswith("blk.") and n.endswith("_exps.weight")]
         if not exps:
             raise ConvertError("the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)")
         self.model = model
+        self.roles = tuple(roles) if roles is not None else ROLES
         self.layers = list(layers) if layers is not None else list(range(1 + max(int(n.split(".")[1]) for n in exps)))
         if not self.layers:
             raise ConvertError("no layer holds routed experts")
@@ -348,7 +352,7 @@ class Experts:
         self.layout = []
         offset = 0
         for l in self.layers:
-            names = ["blk.%d.ffn_%s_exps.weight" % (l, r) for r in ROLES]
+            names = ["blk.%d.ffn_%s_exps.weight" % (l, r) for r in self.roles]
             if any(n not in T for n in names):
                 raise ConvertError("layer %d: missing %s" % (l, ", ".join(n for n in names if n not in T)))
             ts = [T[n] for n in names]
@@ -356,7 +360,7 @@ class Experts:
                 raise ConvertError("layer %d: an expert tensor is not [*, *, %d] of whole blocks" % (l, self.n_expert))
             per = [t.expected_bytes() // self.n_expert for t in ts]
             blob = sum(per)
-            self.layout.append((l, ts[0].type_id, ts[2].type_id, offset, blob, names, ts[1].type_id))
+            self.layout.append((l, ts[0].type_id, ts[-1].type_id, offset, blob, names, ts[1].type_id if len(ts) == 3 else ts[0].type_id))
             offset += blob * self.n_expert
         self.total = offset
 
@@ -375,7 +379,7 @@ class Experts:
                                for l, gt, dt, off, blob, _, ut in self.layout)).encode("utf-8")
 
     def chunks(self, group: int = 32):
-        """The blobs layer by layer, `group` experts at a time: each expert is [gate | up | down] of its slices."""
+        """The blobs layer by layer, `group` experts at a time: each expert is its roles' slices in order ([gate | up | down])."""
         for l, gt, dt, off, blob, names, _ in self.layout:
             arrays = [self.model.bytes(n).reshape(self.n_expert, -1) for n in names]
             for s in range(0, self.n_expert, group):

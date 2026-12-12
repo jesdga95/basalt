@@ -30,6 +30,24 @@ const ggml_type_traits_cpu* traits(int type) { return ggml_get_type_traits_cpu((
 
 SwiGlu glu_of(const NativeFmt& f) { return {f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu}; }
 
+// An ungated expert's up rows (in the gate rows' place) through ggml's single-token dot, then relu(u)^2.
+void gu_rows_relu2(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0, int r1) {
+    const ggml_vec_dot_t dot = traits(f.gu_type)->vec_dot;
+    const int n = (int) f.n_embd;
+    float su = 1.f;
+    if (f.tail) std::memcpy(&su, blob + f.bytes - f.tail, 4);
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* ur = blob + (size_t) r * f.gu_row;
+        for (int t = 0; t < nt; ++t) {
+            float u = 0.f;
+            dot(n, &u, 0, ur, 0, act[t], 0, 1);
+            if (f.tail) u *= su;
+            u = std::max(u, 0.f);
+            ff[t][r] = u * u;
+        }
+    }
+}
+
 // The gate/up rows through ggml's single-token dot, then the layer's SwiGLU.
 void gu_rows_ggml(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
                   int r1, float sg, float su) {
@@ -191,6 +209,15 @@ void mx8_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* h
 }
 
 }  // namespace
+
+void native_fmt_ungated(NativeFmt& f) {
+    f.relu2 = true;
+    f.up_type = f.gu_type;
+    f.up_row = f.gu_row;
+    f.up_off = 0;
+    f.down_off = f.gu_row * (size_t) f.n_ff;
+    f.bytes = f.down_off + f.d_row * (size_t) f.n_embd + f.tail;
+}
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
                 float swiglu_limit, int up_type) {
@@ -372,6 +399,10 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+    if (f.relu2) {
+        gu_rows_relu2(f, blob, act, nt, ff, r0, r1);
+        return;
+    }
     if (exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type)) {
         if (stq_pair_supported(f.gu_type)) stq_gu_rows(exl3_isa(), f, blob, (const float* const*) act, nt, ff, r0, r1);
         else exl3_gu_rows(exl3_isa(), f, blob, (const float* const*) act, nt, ff, r0, r1);

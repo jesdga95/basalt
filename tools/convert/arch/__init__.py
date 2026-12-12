@@ -40,6 +40,12 @@ class Arch:
     dspark_ok = False
     # the model's sampling defaults, for a GGUF that does not carry them (llama.cpp's general.sampling.* keys)
     sampling_kv: dict = {}
+    # the matrices of a routed expert in blob order (an expert that is not gated is up, down)
+    expert_roles = ("gate", "up", "down")
+
+    def expert_layers(self, model):
+        """The layer ids that hold routed experts; None: 0 .. the last layer with expert tensors."""
+        return None
 
     def form_of(self, name: str):
         return self.form_table.get(re.sub(r"^blk\.\d+\.", "", name))
@@ -87,5 +93,5 @@ def register(arch: Arch, *names: str) -> None:
 
 def for_architecture(name) -> Arch:
     """The rules for `general.architecture`; an architecture without its own entry is converted as Flash-Next."""
-    from . import qwen4exp, deepseek41, hy4flash, glm5next  # noqa: F401  (register themselves)
+    from . import qwen4exp, deepseek41, hy4flash, glm5next, nemotronh  # noqa: F401  (register themselves)
     return REGISTRY.get(name) or REGISTRY["qwen4exp"]

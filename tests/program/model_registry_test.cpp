@@ -69,6 +69,7 @@ int main(int argc, char** argv) {
         {"Gemma-4-12B", "gemma4", "gemma4", 48, 3840, -1, ""},              {"Inkling-2-Mini", "inkling2", "inkling2", 24, 2304, 128, ""},
         {"DeepSeek-V4.1-Flash", "deepseek41", "deepseek41", 40, 5120, 384, "fp8"}, {"Hy4-flash", "hy4flash", "hy_v4_flash", 42, 3072, 512, ""},
         {"ERNIE-5.5-Flash", "ernie55", "ernie55", 43, 4096, 512, "fp8"},       {"GLM-5.3-Flash", "glm5next", "glm5-next", 46, 4096, 288, ""},
+        {"Nemotron-3-Super-120B-A12B", "nemotronh", "nemotron_h_moe", 88, 4096, 512, "fp16"}, {"Nemotron-3-Nano-30B-A3B", "nemotronh", "nemotron_h_moe", 52, 2688, 128, "fp16"},
     };
     basalt::models::register_model_table();
     size_t n = 0;

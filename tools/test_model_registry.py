@@ -14,7 +14,7 @@ SOURCE = (ROOT / "src" / "models" / "registry_table.cpp").read_text()
 
 def registry_entries():
     table = SOURCE.split("// registry:begin", 1)[1].split("// registry:end", 1)[0]
-    return re.findall(r'^\s*\{"([^"]+)", "([a-z0-9_]+)", "([a-z0-9_-]+)", (-?\w+), (-?\w+), (-?\w+), "([a-z0-9]*)", (?:nullptr|"[a-z0-9-]+")\}', table, re.M)
+    return re.findall(r'^\s*\{"([^"]+)", "([a-z0-9_]+)", "([a-z0-9_-]+)", (-?\w+), (-?\w+), (-?\w+), "([a-z0-9]*)", (?:nullptr|"[a-z0-9_-]+")\}', table, re.M)
 
 
 class Registry(unittest.TestCase):
