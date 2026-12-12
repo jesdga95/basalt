@@ -68,7 +68,7 @@ enum { ST_ENTRY, ST_WAIT, ST_TILE0, ST_PAIR_REL = ST_TILE0 + 7, ST_PZ_REL = ST_P
 static_assert(ST_N == kMidStampPts, "stamp points");
 // the CTA's shared-memory tail: barriers, the IQ3_S grid, the layer's pointers and arguments
 struct MPerm {
-    uint64_t slot[P_SLOTS], ofull, oxbar, rbar;
+    uint64_t slot[P_SLOTS], ofull, rbar;
     uint32_t grid[512];
     const uint8_t *lwq, *lwz, *lwo, *lyq;
     float* lbo;
@@ -112,7 +112,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     if (tid == 0) tk = atomicInc(&p.cnt[2 * NCTR], (unsigned) (G - 1));   // arrival ticket; wraps, never cleared
     if (tid == 0) {
         for (int s = 0; s < P_SLOTS; ++s) mbar_init(&P.slot[s], 1);
-        mbar_init(&P.ofull, 1); mbar_init(&P.oxbar, 1); mbar_init(&P.rbar, 1);
+        mbar_init(&P.ofull, 1); mbar_init(&P.rbar, 1);
     }
     {   // the layer's arguments: one batch of independent loads, issued before any bulk copy
         constexpr int NR = (int) (sizeof(DecRecArgs) / 4);
@@ -400,11 +400,16 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         const bool oxs = FO != 0 && TM <= RXT ? oxs_fixed : P.geo.ox + T * nb32 * kQ81 <= OFF_PERM;   // x staged in smem (else read from L2 through L1)
         const uint8_t* xsm = oxs ? reinterpret_cast<const uint8_t*>(sm + P.geo.ox) : P.lyq;
         float* red = reinterpret_cast<float*>(sm + P.geo.ored);
+        if (tid == 0) spin_ge(&c[C_REC], R_HV);
+        cbar();
         if (oxs) {
-            if (tid == 0) hop_copy(&c[C_REC], R_HV, sm + P.geo.ox, P.lyq, (unsigned) (T * nb32 * kQ81), &P.oxbar);
-            MW(&P.oxbar, PB_OX);
-        } else {
-            if (tid == 0) spin_ge(&c[C_REC], R_HV);
+            // the recurrence's rows go to smem with plain loads, so the out phase waits only on the hand-off counter
+            constexpr int kXWord = 16;
+            const unsigned xbytes = (unsigned) (T * nb32 * kQ81);
+            static_assert(((O_NIN / 32) * kQ81) % kXWord == 0, "an x row is whole words");
+            uint4* const xd = reinterpret_cast<uint4*>(sm + P.geo.ox);
+            const uint4* const xs = reinterpret_cast<const uint4*>(P.lyq);
+            for (int i = tid; i < (int) (xbytes / kXWord); i += CT) xd[i] = xs[i];
             cbar();
         }
         STP(tid == 0, ST_O_REC);
