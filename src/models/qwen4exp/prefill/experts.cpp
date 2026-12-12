@@ -44,6 +44,10 @@ bool Prefill::Run::Chunk::Experts::Group::execute() {
 // expert) is released once the blob is read
 bool Prefill::Run::Chunk::Experts::Group::compute(size_t j, const uint8_t* blob_dev, int slot) {
     core::progress_beat();   // a layer is its experts: one landing is progress, so a drive-bound layer is not a stall
+    if (blob_dev == nullptr && slot < 0) {   // a resolved expert with no place: the streamed walk refuses with these words
+        err = "prefill: an expert is neither resident, streamed nor on the peer";
+        return false;
+    }
     if (mx8_l) return compute_mx8(j, blob_dev, slot);
     if (fp4_l) return compute_fp4(j, blob_dev, slot);
     if (use_mmq) return compute_mmq(j, blob_dev, slot);

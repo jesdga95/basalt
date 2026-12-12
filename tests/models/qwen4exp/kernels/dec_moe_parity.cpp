@@ -956,6 +956,18 @@ int main(int argc, char** argv) {
                 cudaFree(d_pub);
                 std::snprintf(what, sizeof what, "split route T=%d", T);
                 report(what, l, bad2, (size_t) 6);
+                // mode 1 with xq == nullptr (tile layers): plan-only single-block launch matches P
+                ck(cudaMemsetAsync(d_plan, 0xee, sizeof(K::DmPlan), s0), "memset");
+                r1.xq = nullptr;
+                K::dec_moe_route(r1, s0);
+                ck(cudaStreamSynchronize(s0), "plan-only route");
+                ck(cudaMemcpy(&P2, d_plan, sizeof P2, cudaMemcpyDeviceToHost), "plan");
+                size_t bad3 = std::memcmp(P.counts, P2.counts, sizeof P.counts) != 0;
+                for (int g = 0; g <= P.counts[0]; ++g) bad3 += P.start[g] != P2.start[g] || (g < P.counts[0] && P.ptr[g] != P2.ptr[g]);
+                for (int e = 0; e < P.counts[1]; ++e) bad3 += P.dst[e] != P2.dst[e] || P.tok[e] != P2.tok[e];
+                for (int i = 0; i < n; ++i) bad3 += P.kind[i] != P2.kind[i];
+                std::snprintf(what, sizeof what, "plan-only route T=%d", T);
+                report(what, l, bad3, (size_t) n);
             }
 
             // tail: new = grouped into parts by the device plan, then dec_moe_combine reading the tiers' rows

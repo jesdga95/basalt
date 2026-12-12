@@ -1,6 +1,15 @@
 """The docs/ tree as read-only API for the console chat's tools: a section index, a search over it and a page or
 section read. The directory is ROOT/docs, where a release archive puts it beside serve/; docs/community, docs/img and
-docs/assets are web-only and never listed."""
+docs/assets are web-only and never listed.
+
+Search is forgiving: filler words are dropped, a word matches its plural and -ing/-ed forms, and a section needs only one
+of the words. Sections that match more of the words rank first, then by BM25: a word found in most sections ("basalt")
+weighs little, a rare one a lot, a heading or file-name hit counts extra, and changelog history ranks under current pages."""
+import bisect
+import collections
+import heapq
+import math
+import os
 import re
 import threading
 from pathlib import Path
@@ -14,6 +23,27 @@ SNIPPET = 300                             # characters of each
 READ_CAP = 16000                          # characters of one read
 HEADING = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t#]*$")
 FENCE = re.compile(r"^[ \t]*(```|~~~)")
+TOKEN = re.compile(r"[\w-]+")
+STOP = frozenset("a an and are as at be can could do does for from how i in is it me my of on or should the this to "
+                 "what whats when where which who why will with you your about tell explain".split())
+_HAY = 1
+_FILE = 2
+_BONUS = (0, 6, 3, 9)                     # heading and file-name hit weights by bitmask
+
+
+def query_terms(query: str) -> list[str]:
+    """The words of a query, lower-cased and stemmed, filler words dropped (all of them kept if nothing else is left). A
+    flag like gpu-mode stays one word."""
+    words = [w for w in re.split(r"[^\w-]+", (query or "").lower()) if w.strip("-")]
+    kept = [w for w in words if w not in STOP] or words
+    return list(dict.fromkeys(_stem(w) for w in kept))
+
+
+def _stem(w: str) -> str:
+    for suf in ("ing", "ies", "es", "ed", "s"):
+        if w.endswith(suf) and len(w) - len(suf) >= 4:
+            return w[:-len(suf)]
+    return w
 
 
 class DocsError(Exception):
@@ -22,13 +52,22 @@ class DocsError(Exception):
         self.status, self.message = status, message
 
 
-def _files(base: Path) -> list[Path]:
-    out = []
-    for p in sorted(base.rglob("*.md")):
-        rel = p.relative_to(base).parts
-        if rel[0] in SKIP and len(rel) > 1 or not p.is_file():
-            continue
-        out.append(p)
+def _files(base: Path) -> list[tuple[str, str, int]]:
+    out: list[tuple[str, str, int]] = []
+
+    def walk(directory: Path | str, prefix: str, top: bool) -> None:
+        with os.scandir(directory) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for e in entries:
+            name = e.name
+            if e.is_dir(follow_symlinks=False):
+                if top and name in SKIP:
+                    continue
+                walk(e.path, f"{prefix}{name}/", False)
+            elif name.endswith(".md") and e.is_file():
+                out.append((f"{prefix}{name}", e.path, e.stat().st_mtime_ns))
+
+    walk(base, "", True)
     return out
 
 
@@ -61,45 +100,108 @@ class DocsIndex:
         self.lock = threading.Lock()
         self.stamp: tuple | None = None
         self.sections: list[dict] = []
+        self._index: tuple = ([], [], [], [], [])
 
     def available(self) -> bool:
         return self.base.is_dir()
 
-    def _load(self) -> list[dict]:
+    def _load(self) -> tuple:
         if not self.available():
             raise DocsError(503, "docs not found")
         files = _files(self.base)
-        stamp = tuple((str(p), p.stat().st_mtime_ns) for p in files)
+        stamp = tuple((path, mtime) for _, path, mtime in files)
         with self.lock:
             if stamp != self.stamp:
-                sections = []
-                for p in files:
-                    rel = p.relative_to(self.base).as_posix()
-                    title = p.stem
-                    for s in split_sections(p.read_text("utf-8", errors="replace")):
-                        if s["level"] == 1 and title == p.stem:
+                sections: list[dict] = []
+                word_counts: list[int] = []
+                changelog: list[bool] = []
+                raw_postings: dict[str, list[tuple[int, int, int]]] = collections.defaultdict(list)
+                for rel, path, _ in files:
+                    stem = Path(path).stem
+                    title = stem
+                    is_cl = rel.startswith("changelog/")
+                    file_toks = set(TOKEN.findall(rel.lower()))
+                    for s in split_sections(Path(path).read_text("utf-8", errors="replace")):
+                        if s["level"] == 1 and title == stem:
                             title = s["heading"]
                         heading = s["heading"] or title
-                        sections.append({"path": rel, "heading": heading, "body": s["body"],
-                                         "hay": heading.lower(), "text": s["body"].lower(), "file": rel.lower()})
-                self.sections, self.stamp = sections, stamp
-            return self.sections
+                        body = s["body"]
+                        idx = len(sections)
+                        sections.append({"path": rel, "heading": heading, "body": body})
+                        word_counts.append(len(body.split()) + 1)
+                        changelog.append(is_cl)
+                        text_counts = collections.Counter(TOKEN.findall(body.lower()))
+                        hay_toks = set(TOKEN.findall(heading.lower()))
+                        for tok, cnt in text_counts.items():
+                            fl = (_HAY if tok in hay_toks else 0) | (_FILE if tok in file_toks else 0)
+                            raw_postings[tok].append((idx, cnt, fl))
+                        for tok in hay_toks:
+                            if tok not in text_counts:
+                                raw_postings[tok].append((idx, 0, _HAY | (_FILE if tok in file_toks else 0)))
+                        for tok in file_toks:
+                            if tok not in text_counts and tok not in hay_toks:
+                                raw_postings[tok].append((idx, 0, _FILE))
+                n = len(sections)
+                avg = sum(word_counts) / max(n, 1)
+                norm = [1.2 * (0.7 + 0.3 * w / avg) for w in word_counts] if n else []
+                vocab = sorted(raw_postings)
+                postings = [raw_postings[t] for t in vocab]
+                self.sections = sections
+                self._index = (sections, vocab, postings, norm, changelog)
+                self.stamp = stamp
+            return self._index
 
     def search(self, query: str) -> list[dict]:
-        terms = [t for t in re.split(r"\W+", (query or "").lower()) if t]
+        terms = query_terms(query)
         if not terms:
             raise DocsError(400, "q is empty: give words to search for")
-        sections = self._load()
-        scored = []
-        for s in sections:
-            hay = f"{s['hay']}\n{s['text']}\n{s['file']}"
-            if not all(t in hay for t in terms):
+        sections, vocab, postings, norm, changelog = self._load()
+        n = len(sections)
+        if not n:
+            return []
+        n_vocab = len(vocab)
+        scores: dict[int, float] = {}
+        hits: dict[int, int] = {}
+        scores_get = scores.get
+        hits_get = hits.get
+        for t in terms:
+            lo = bisect.bisect_left(vocab, t)
+            if lo == n_vocab or not vocab[lo].startswith(t):
                 continue
-            score = sum(min(s["text"].count(t), 6) + 8 * (t in s["hay"]) + 6 * (t in s["file"]) for t in terms)
-            scored.append((-score, s["path"], s["heading"], s))
-        scored.sort(key=lambda x: x[:3])
-        return [{"path": s["path"], "heading": s["heading"], "snippet": _snippet(s["body"], terms)}
-                for *_, s in scored[:TOP]]
+            hi = bisect.bisect_left(vocab, t[:-1] + chr(ord(t[-1]) + 1), lo)
+            if hi - lo == 1:
+                plist = postings[lo]
+                df = len(plist)
+                idf_t = math.log(1 + (n - df + 0.5) / (df + 0.5))
+                for idx, text_tf, fl in plist:
+                    tf = text_tf + _BONUS[fl]
+                    hits[idx] = hits_get(idx, 0) + 1
+                    scores[idx] = scores_get(idx, 0.0) + idf_t * tf * 2.2 / (tf + norm[idx])
+            else:
+                term_text: dict[int, int] = {}
+                term_flags: dict[int, int] = {}
+                tt_get = term_text.get
+                tf_get = term_flags.get
+                for k in range(lo, hi):
+                    for idx, text_tf, fl in postings[k]:
+                        term_text[idx] = tt_get(idx, 0) + text_tf
+                        if fl:
+                            term_flags[idx] = tf_get(idx, 0) | fl
+                df = len(term_text)
+                idf_t = math.log(1 + (n - df + 0.5) / (df + 0.5))
+                for idx, text_tf in term_text.items():
+                    tf = text_tf + _BONUS[tf_get(idx, 0)]
+                    hits[idx] = hits_get(idx, 0) + 1
+                    scores[idx] = scores_get(idx, 0.0) + idf_t * tf * 2.2 / (tf + norm[idx])
+        if not hits:
+            return []
+        scored = [(-h, -(scores[idx] * 0.5 if changelog[idx] else scores[idx]),
+                   sections[idx]["path"], sections[idx]["heading"], idx)
+                  for idx, h in hits.items()]
+        top = heapq.nsmallest(TOP, scored)
+        return [{"path": sections[idx]["path"], "heading": sections[idx]["heading"],
+                 "snippet": _snippet(sections[idx]["body"], terms)}
+                for *_, idx in top]
 
     def read(self, path: str, section: str | None = None) -> dict:
         if not self.available():

@@ -1,9 +1,12 @@
 "use strict";
-/* The request monitor: recent requests read as transcripts (the prompt, the thinking, the answer), from /api/monitor. */
+/* The Requests view: recent requests read as transcripts (the prompt, the thinking, the answer), from /api/monitor. It registers with
+   shell.js, which calls start() when the view is shown and stop() when it is hidden; the poll and the key handler run only between. */
+(globalThis.BTViews ??= {}).requests = (() => {
 const $ = s => document.querySelector(s);
-const VIEWS = [["read", BTI18N.t('monitor.read')], ["tools", BTI18N.t('monitor.tools')], ["input", BTI18N.t('monitor.request')], ["response", BTI18N.t('monitor.response')]];
+const VIEWS = () => [["read", BTI18N.t('monitor.read')], ["tools", BTI18N.t('monitor.tools')], ["input", BTI18N.t('monitor.request')], ["response", BTI18N.t('monitor.response')]];
 const FOLD = 900;                      // turns longer than this many characters start folded
-let apiKey = sessionStorage.getItem("basalt.key") || "";
+const apiKey = () => BTLock.key();
+let active = false;                    // shown: the only time the poll runs
 let picked = false;                    // the newest request opens once, on a wide screen
 let records = [], capacity = 0, inFlight = 0, selected = null, detail = null, view = "read", filter = "all";
 const unfolded = new Set();            // "id:turn" of folded turns the reader opened
@@ -13,10 +16,10 @@ const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;",
 const int = n => typeof n === "number" ? BTI18N.num(Math.round(n)) : null;
 const sec = s => typeof s !== "number" ? null : s < 60 ? BTI18N.t('monitor.seconds', { n: s.toFixed(2) }) : BTI18N.t('monitor.minutesSeconds', { m: Math.floor(s / 60), s: String(Math.round(s % 60)).padStart(2, "0") });
 const ms = s => typeof s !== "number" ? null : s < 1 ? BTI18N.t('monitor.milliseconds', { n: Math.round(s * 1000) }) : BTI18N.t('monitor.seconds', { n: s.toFixed(2) });
-const clock = t => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+const clock = t => new Date(t * 1000).toLocaleTimeString(BTI18N.tag, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
 const wall = r => r.wallclock_s ?? Date.now() / 1000 - r.started_at;
 const set = (el, html) => { if (el._h !== html) { el.innerHTML = html; el._h = html; } };
-const headers = () => apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
+const headers = () => apiKey() ? { Authorization: `Bearer ${apiKey()}` } : {};
 const phone = () => matchMedia("(max-width: 760px)").matches;
 
 /* token counts under either API's names */
@@ -34,7 +37,7 @@ function counts(r) {
 
 async function get(path) {
   const r = await fetch(path, { cache: "no-store", headers: headers() });
-  if (r.status === 401) { BTLock.show(!!apiKey); throw new Error(BTI18N.t('monitor.serverNeedsApiKey')); }
+  if (r.status === 401) { BTLock.show(!!apiKey()); throw new Error(BTI18N.t('monitor.serverNeedsApiKey')); }
   const body = await r.json();
   if (!r.ok) throw new Error(body.error?.message ?? `HTTP ${r.status}`);
   BTLock.hide();
@@ -155,7 +158,7 @@ function toolsView(d) {
   const tools = d.tools || [];
   if (!tools.length) return `<p class="mon-note">${esc(BTI18N.t('monitor.tools.noneOffered'))}</p>`;
   return `<div class="mon-tools">${tools.map(t => `<section><h3>${esc(t.name)}</h3>${t.description ? `<p>${esc(t.description)}</p>` : ""}
-    ${t.params.length ? `<dl>${t.params.map(p => `<div><dt>${esc(p.name)}</dt><dd><span>${esc([p.type, p.required ? esc(BTI18N.t('monitor.tools.required')) : esc(BTI18N.t('monitor.tools.optional'))].filter(Boolean).join(" · "))}</span>${p.description ? esc(p.description) : ""}</dd></div>`).join("")}</dl>` : `<p class="none">${esc(BTI18N.t('monitor.tools.noParameters'))}</p>`}</section>`).join("")}</div>`;
+    ${t.params.length ? `<dl>${t.params.map(p => `<div><dt>${esc(p.name)}</dt><dd><span>${esc([p.type, p.required ? BTI18N.t('monitor.tools.required') : BTI18N.t('monitor.tools.optional')].filter(Boolean).join(" · "))}</span>${p.description ? esc(p.description) : ""}</dd></div>`).join("")}</dl>` : `<p class="none">${esc(BTI18N.t('monitor.tools.noParameters'))}</p>`}</section>`).join("")}</div>`;
 }
 
 function rawView(d) {
@@ -203,34 +206,47 @@ function drawDetail() {
   if (!d) { set($("#empty"), records.length && !phone() ? esc(BTI18N.t('monitor.detail.pickARequest')) : ""); return; }
   set($("#d-kick"), [`<b>POST ${esc(d.path)}</b>`, esc(d.model), `${new Date(d.started_at * 1000).toLocaleDateString(BTI18N.tag, { day: "numeric", month: "short" })} ${clock(d.started_at)}`,
     `<span class="state" data-s="${esc(d.state)}">${esc(BTI18N.stateLabel(d.state))}</span>`].map(s => `<span>${s}</span>`).join(""));
-  set($("#mtabs"), VIEWS.map(([k, label]) => `<button type="button" role="tab" data-t="${k}" aria-selected="${k === view}">${esc(label)}${k === "tools" && d.tools?.length ? ` (${d.tools.length})` : ""}</button>`).join(""));
+  set($("#mtabs"), VIEWS().map(([k, label]) => `<button type="button" role="tab" data-t="${k}" aria-selected="${k === view}">${esc(label)}${k === "tools" && d.tools?.length ? ` (${d.tools.length})` : ""}</button>`).join(""));
   set($("#d-body"), view === "read" ? readView(d) : view === "tools" ? toolsView(d) : rawView(d));
   set($("#d-colo"), esc(colophon(d)));
   set($("#d-side"), side(d));
 }
 
+let footErr = null, footDrawn = false;   // footDrawn: until a poll has answered the footer says "Connecting", from the static markup
 function drawFoot(err) {
+  footErr = err || null; footDrawn = true;
   $("#foot").textContent = err ? err.message : BTI18N.t(inFlight ? 'monitor.footer.lineInFlight' : 'monitor.footer.line', { n: records.length, total: capacity, inFlight });
 }
 
 /* ---------- data ---------- */
+let pullSeq = 0;
 async function pull(id) {
-  try { detail = await get(`api/monitor?id=${encodeURIComponent(id)}`); } catch (err) { detail = null; selected = null; }
-  if (detail && detail.id !== selected) return;          // the reader moved on while this was in flight
+  const mine = ++pullSeq;
+  try {
+    const d = await get(`api/monitor?id=${encodeURIComponent(id)}`);
+    if (!active || id !== selected || mine !== pullSeq) return;
+    detail = d;
+  } catch (err) {
+    if (!active || id !== selected || mine !== pullSeq) return;
+    detail = null; selected = null;
+  }
   drawDetail(); drawList();
 }
 
-let timer = 0;
+let timer = 0, round = 0;              // round: a poll started before a stop or a newer poll drops its result
 async function refresh() {
   clearTimeout(timer);
+  const mine = ++round;
   try {
     const m = await get("api/monitor");
+    if (!active || mine !== round) return;
     records = m.requests; capacity = m.capacity; inFlight = m.in_flight;
     if (selected && !records.some(r => r.id === selected)) { selected = null; detail = null; }
     if (!picked && records.length) { picked = true; if (!phone()) selected = records[0].id; }
     drawList(); drawFoot();
     if (selected && (!detail || live(detail))) await pull(selected); else drawDetail();
-  } catch (err) { drawFoot(err); }
+    if (!active || mine !== round) return;
+  } catch (err) { if (!active || mine !== round) return; drawFoot(err); }
   timer = setTimeout(refresh, records.some(live) ? 700 : 2000);
 }
 
@@ -273,27 +289,48 @@ $("#copy").addEventListener("click", e => { if (detail) copy(e.currentTarget, co
 $("#clear").addEventListener("click", async () => {
   try {
     const r = await fetch("api/monitor/clear", { method: "POST", headers: { ...headers(), "Content-Type": "application/json" }, body: "{}" });
-    if (r.status === 401) { BTLock.show(!!apiKey); return; }
+    if (r.status === 401) { BTLock.show(!!apiKey()); return; }
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
   } catch (err) { drawFoot(err); return; }
-  records = []; selected = null; detail = null; unfolded.clear();
+  records = []; selected = null; detail = null; ++pullSeq; unfolded.clear();
   $("#read").classList.remove("open");
   drawList(); drawDetail(); refresh();                 // requests still running come straight back
 });
 $("#back").addEventListener("click", () => $("#read").classList.remove("open"));
-BTLock.init(key => { apiKey = key; sessionStorage.setItem("basalt.key", apiKey); refresh(); reconnect(); });
-document.addEventListener("keydown", e => {
-  if (e.target.matches("input")) { if (e.key === "Escape") e.target.blur(); return; }
+// the list's keys are for the page itself: a key typed in a field (the search, the chat's message) or inside a dialog is left alone
+const onKey = e => {
+  if (e.target?.closest?.("input, textarea, select, [contenteditable], .top, #chat, .chat-drawer, dialog, [role=\"dialog\"], .scrim")) {
+    if (e.target.id === "search" && e.key === "Escape") e.target.blur();
+    return;
+  }
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === "j" || e.key === "ArrowDown") { e.preventDefault(); move(1); }
   else if (e.key === "k" || e.key === "ArrowUp") { e.preventDefault(); move(-1); }
-  else if (/^[1-4]$/.test(e.key)) { view = VIEWS[+e.key - 1][0]; drawDetail(); }
+  else if (/^[1-4]$/.test(e.key)) { view = VIEWS()[+e.key - 1][0]; drawDetail(); }
   else if (e.key === "c" && detail) copy($("#copy"), copyable(detail) || "");
   else if (e.key === "/") { e.preventDefault(); $("#search").focus(); }
   else if (e.key === "Escape") $("#read").classList.remove("open");
+};
+
+/* ---- a language switch: the list, the open request and the footer redraw from the records held ---- */
+BTI18N.onChange(() => {
+  const read = $("#read"), top = read.scrollTop, list = $("#rows").scrollTop;
+  drawList(); drawDetail(); if (footDrawn) drawFoot(footErr);
+  read.scrollTop = top; $("#rows").scrollTop = list;
 });
 
-BTBar.init($("#top"), "requests");
-const reconnect = BTBar.follow();
-drawDetail();
-refresh();
+/* ---- the shell's calls ---- */
+function start() {
+  active = true;
+  document.addEventListener("keydown", onKey);
+  drawDetail(); refresh();
+}
+function stop() {
+  active = false;
+  ++pullSeq;
+  document.removeEventListener("keydown", onKey);
+  clearTimeout(timer);
+}
+function unlocked() { refresh(); }
+return { start, stop, unlocked };
+})();

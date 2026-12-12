@@ -18,7 +18,6 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/program/expert_spill.hpp"
-#include "basalt/program/probe_rates.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -72,6 +71,9 @@ struct ExpertTierSpec {
     int diag_tier_ram = -1, diag_tier_vram = -1;   ///< fixed experts per layer (-1: sized from free memory)
     bool diag_tier_frozen = false;
     int vram_reserve_mib = 0, peer_reserve_mib = 600;
+    /// Optional extra peer VRAM held free beside `peer_reserve_mib` for model-specific peer prefill buffers (capped at
+    /// 10% of each peer card's free VRAM so small cards never lose their decode tier). 0: none.
+    uint64_t peer_prefill_reserve_bytes = 0;
     int expert_cache = 0;
     uint64_t resident_budget = 0;
     int pool_workers = 0;
@@ -319,6 +321,17 @@ public:
     }
     /// Every second card, in block order (for work each card does once, such as loading kernel modules).
     const std::vector<std::unique_ptr<core::PeerExperts>>& peers() const { return peers_; }
+    /// Index into `peers()` for `layer`, or -1 without peers.
+    int peer_card_index(int layer) const { return peers_.empty() ? -1 : layer_card_[(size_t) layer]; }
+    /// Measured PCIe/SM rates for `layer`'s peer card, or null when no peer owns `layer`.
+    const prefill::ShareRates* share_rates_for(int layer) const {
+        return (size_t) layer < rates_.size() ? &rates_[(size_t) layer] : nullptr;
+    }
+    /// Peer-card VRAM reserve in bytes (`peer_reserve_mib`).
+    uint64_t peer_reserve_bytes() const { return (uint64_t) s_.peer_reserve_mib << 20; }
+    /// Number of peer homes per layer (0 without peers) and whether v8 compact per-expert peer slots are active.
+    int peer_homes() const { return homes_.peer; }
+    bool peer_compact() const { return peer_compact_; }
     /// The first second card's share of a prompt chunk's experts; null without a second card.
     prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }
     /// The share of `layer`'s prompt experts, opened on peer_for(layer)'s card; null without a second card.
@@ -379,8 +392,6 @@ public:
     void expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint32_t>& lookups);
     /// The server's expert map of this tier alone (core::expert_map_build over expert_pairs).
     void expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed);
-    /// What `PROBE rates` measures: this tier's pool, RAM blobs, formats and second card.
-    void probe_env(program::ProbeEnv& env);
 
 private:
     bool plan_ext(std::string& err);
@@ -584,6 +595,12 @@ private:
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took
     std::vector<std::unique_ptr<core::PeerExperts>> peers_;   ///< [card] the second cards, each holding blocks_'s layers
     std::vector<std::unique_ptr<prefill::PeerShare>> shares_; ///< [card] the prompt share on the same card
+    std::vector<uint64_t> peer_init_room_;                    ///< [card] free peer VRAM before open_slots
+    bool peer_compact_ = false;                               ///< true when peer slots use exact v8 per-expert sizes
+    uint64_t peer_prefill_keep(uint64_t room) const {
+        if (s_.peer_prefill_reserve_bytes == 0) return 0;
+        return std::min<uint64_t>(s_.peer_prefill_reserve_bytes, room / 10);
+    }
     core::policy::PeerBlocks blocks_;             ///< card c holds the second-card homes of layers [lo[c], hi[c])
     std::vector<int> layer_card_;           ///< [layer] its card in peers_ / shares_
     std::vector<prefill::ShareRates> rates_;    ///< [layer]

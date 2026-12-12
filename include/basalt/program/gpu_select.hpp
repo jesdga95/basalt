@@ -1,6 +1,6 @@
 // include/basalt/program/gpu_select.hpp - which GPUs a run uses and what each one does.
 //
-// Three settings mean the same in the server, the engine, basalt-bench and basalt-probe:
+// Three settings mean the same in the server, the engine and basalt-bench:
 //   gpu         unset: the first visible card alone (one warning names the others when there are any);
 //               A,B,...: exactly these cards, in this order, the first is the main card; all: every visible card, in order;
 //   gpu-mode    peer, split or tensor: what the cards do together. Required with two or more cards, refused with one;
@@ -73,7 +73,7 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
 /// What a model runs: the most cards each mode takes, 0 = the model does not run it.
 struct GpuModes {
     int peer = 0, split = 0, tensor = 0;
-    bool peer_ada = false;          ///< its peers' kernels are among those a -DPEER_ADA=ON build compiles for sm_89
+    bool peer_ada = false;          ///< its peers' kernels are among those -DPEER_ADA=ON / -DPEER_AMPERE=ON compile for an older card
 };
 
 /// Empty when `model` runs the choice's mode on that many cards of `visible`; else the refusal naming the model and the
@@ -99,7 +99,7 @@ std::string gpu_plan_json(const std::vector<GpuCard>& visible, const GpuChoice& 
                           const std::string& model_name = {}, const std::string& lossy = {},
                           const std::string& community_kv = {});
 
-/// For a launcher (basalt-bench, basalt-probe): resolves the three settings ("" = unset), prints its lines under `label`,
+/// For a launcher (basalt-bench): resolves the three settings ("" = unset), prints its lines under `label`,
 /// narrows the environment the engine inherits, and returns the engine's `gpu` value in `engine_value` and the chosen cards
 /// in `used`. False with `err` set when the settings cannot run. The model's own limits are the engine's to check.
 bool select_gpus(const std::string& text, const std::string& mode_text, const std::string& share_text, const char* label,

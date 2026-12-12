@@ -866,6 +866,7 @@ FUNC_START = "<function="
 _QUOTED_OPEN = re.compile(r"<function=[^<>\s]+>\s*(?:<parameter=|</function>)")
 _DQUOTE = re.compile(r'(?<!\\)(?:\\\\)*"')        # a double quote behind an even run of backslashes
 _QUOTE_OPENERS = (" ", "\t", "(", "[", "{", ":")      # a quote right after one of these opens a quotation
+_APOSTROPHE = re.compile(r"(?<=\w)'(?=\w)")           # the apostrophe INSIDE a word ("it's", "don't")
 
 
 def _tail(text: str, tag: str) -> str:
@@ -1474,7 +1475,8 @@ def ends_in_a_quote(parser) -> bool:
     `!` or `?`, or a double quote after other text or alone on its line that pairs the answer's unescaped double
     quotes. After a space, a tab, `(`, `[`, `{`, `:`, `=` or `,` the line's own count decides, whatever came before.
     From the parser's `line` and `dquotes` (a parser without a `line` never ends in a quote). A turn-end marker coming
-    inside the quote is the text the model writes about, not the end of its turn."""
+    inside the quote is the text the model writes about, not the end of its turn. An apostrophe inside a word is no
+    quote at all: `It's called 'strata'` ends after the pair of quotes, not inside a third one."""
     line = getattr(parser, "line", "")
     if not line or line[-1] not in ('"', "'", "`"):
         return False
@@ -1487,7 +1489,11 @@ def ends_in_a_quote(parser) -> bool:
     if (quote == '"' and before not in (*_QUOTE_OPENERS, "=", ",")
             and (getattr(parser, "dquotes", 0) + len(_DQUOTE.findall(line))) % 2 == 0):
         return False                                          # it closes a quote an earlier line opened
-    return line.count(quote) % 2 == 1
+    # an apostrophe inside a word is no quote: "it's called 'strata'" holds ONE pair of quotes and an apostrophe, so
+    # the line does not end inside a quote, and a turn-end marker there ends the turn.  Single quotes after a word
+    # ("print(f'", "James'") still open one, as the line's own count says.
+    counted = _APOSTROPHE.sub("", line) if quote == "'" else line
+    return counted.count(quote) % 2 == 1
 
 
 class OutputParser(CodeTracker):
