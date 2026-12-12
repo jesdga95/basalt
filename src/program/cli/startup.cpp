@@ -89,7 +89,7 @@ void pack_tokens(const model::ModelAdapter& adapter, CommonOptions& o) {
                 return (int64_t) v.u64();
         return -1;
     };
-    const model::TokenNames names = adapter.token_names();
+    const model::TokenNames names = adapter.token_names(file);
     if (o.eos_ids.empty())
         for (const std::string& name : names.eos)
             if (const int64_t id = id_of(name); id >= 0) o.eos_ids.push_back(id);

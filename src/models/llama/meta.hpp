@@ -1,7 +1,7 @@
-// src/models/llama/meta.hpp - what a plain-llama pack's metadata says about the model: free of the
+// src/models/llama/meta.hpp - what a plain-llama pack's metadata and vocabulary say about the model: free of the
 // runtime, so a CPU test can check it without linking the model. Plain llama (LlamaForCausalLM: Nanbeige4.3-33B and
 // Llama-3.1) carries the llama.* keys and nothing of the Qwen3.5 family's: no ssm.*, no full_attention_interval, no
-// rope.dimension_sections.
+// rope.dimension_sections. Its vocabulary tells which chat dialect the pack writes (vocab_is_llama3).
 #pragma once
 
 #include "basalt/artifact/gguf_reader.hpp"
@@ -86,6 +86,21 @@ inline dense::Geometry geometry(const GgufFile& g, std::string& err) {
     o.kinds.assign((size_t) o.n_layers, dense::Mixer::Attention);
     if (err.empty()) err = o.check();
     return o;
+}
+
+/// Whether a pack's vocabulary (`tokenizer/vocab.json`) is Llama-3's own: `<|eot_id|>` is a control token Llama-3
+/// alone names, so a vocabulary that holds it writes Llama-3's chat markup, not the ChatML of the Metaspace family
+/// (Nanbeige4.3-33B). The adapter's pack-aware `tool_form()` and `token_names()` ask with this one rule.
+inline bool vocab_is_llama3(std::string_view vocab) {
+    return vocab.find("<|eot_id|>") != std::string_view::npos;
+}
+
+/// Llama-3's turn tokens: a reply ends at `<|eot_id|>`, at `<|eom_id|>` when a tool call closes the message, and at
+/// `<|end_of_text|>` in a base pack (the checkpoint's generation_config names all three); a turn opens with
+/// `<|start_header_id|>` and the role word right after it, as the ChatML family does, so the reply- and system-role
+/// words carry over. The model is text-only, so it asks for no image or video pad.
+inline model::TokenNames llama3_token_names() {
+    return {{"<|eot_id|>", "<|eom_id|>", "<|end_of_text|>"}, "<|start_header_id|>", "", "", "assistant", "system"};
 }
 
 }  // namespace basalt::models::llama
