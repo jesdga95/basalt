@@ -16,6 +16,10 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
   pack's E4M3 `hc_fp8` rows through the drafter's own FP8 read, which gives each token the same bits at any window
   width; a pack with BF16 hc matrices takes its BF16 read. Only the drafts depend on these cells: the target verifies
   every draft, so the output is unchanged.
+- **Idle slot reuse:** with single-card INT8 KV and MTP batch drafting, a matching checkpoint can also supply the
+  committed text that follows it from its idle slot. This requires the same next pick and a valid draft window. When
+  the original suffix exceeds `--short-read`, the restore still starts at the checkpoint: replaying those rows in a
+  batched prompt can round differently from the decode windows that produced the reply.
 - **Batching:** every slot's tokens are bitwise its tokens alone (`tools/batch_identity.py` at 2, 8, 16 and 64 slots).
 
 ## Where each stage rounds
