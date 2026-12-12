@@ -116,8 +116,14 @@ bool Engine::start(const std::string& engine_bin, const std::vector<std::string>
         }
     }
     follower.stop(false);
-    err = "the engine exited before READY" + engine_failure(log_path);
-    reap();
+    const int status = reap();
+    const std::string log_error = engine_failure(log_path);
+    err = "the engine exited before READY";
+    if (!log_error.empty()) err += log_error;
+    else {
+        const std::string diagnostic = basalt::platform::child_exit_diagnostic(status);
+        if (!diagnostic.empty()) err += ": " + diagnostic;
+    }
     return false;
 }
 
@@ -342,10 +348,11 @@ std::string community_refusal(const std::vector<std::string>& extra, const std::
            " would make the row incomparable";
 }
 
-void Engine::reap() {
+int Engine::reap() {
     // wait for it, up to the time a normal exit needs, then let go whether or not it ended
-    (void) basalt::platform::child_wait(child_.child, 10000);
+    const int status = basalt::platform::child_wait(child_.child, 10000);
     finish_reap();
+    return status;
 }
 
 void Engine::finish_reap() {

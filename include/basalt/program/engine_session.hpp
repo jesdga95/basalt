@@ -49,7 +49,7 @@ public:
 private:
     bool write_all(const std::string& s);
     bool read_line(std::string& line);
-    void reap();
+    int reap();
     void finish_reap();
     basalt::platform::PipedChild child_;
     std::string buf_, log_path_;
