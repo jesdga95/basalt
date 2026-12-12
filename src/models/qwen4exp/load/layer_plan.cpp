@@ -108,6 +108,11 @@ int layer_plan(Context& context) {
         });
         for (const std::string& n : hc8_names) skip.insert(n);
     }
+    if (basalt::core::hc_fp8_loaded()) {
+        for (const auto& kv : basalt::core::hc_fp8_all()) {
+            skip.insert(kv.first);
+        }
+    }
     uint64_t pool_bytes = 0;
     if (!basalt::core::WeightTable::pool_bytes(pack_files, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
         return fatal_start_error(err);
