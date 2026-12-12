@@ -12,6 +12,7 @@ The call grammar follows the Gemma 4 tool parsers of vLLM (Apache-2.0) and llama
 from __future__ import annotations
 
 import json
+from json.encoder import encode_basestring as _encode_json_str
 import re
 
 from serve import frontend
@@ -134,6 +135,7 @@ class Gemma4Parser:
         self.args: dict = {}
         self.first = True               # no argument written yet
         self.key = ""
+        self._str_chunks: list[str] = []
 
     # ------------------------------------------------------------------ helpers
     def _args(self, out: list, piece: str) -> None:
@@ -149,6 +151,9 @@ class Gemma4Parser:
 
     def _close(self, out: list) -> None:
         """The call's arguments closed into valid JSON; no "tool_call" follows."""
+        if self.sub == "string":
+            self.args[self.key] = "".join(self._str_chunks)
+            self._str_chunks.clear()
         if self.call is not None:
             self._args(out, "}")
             self.call = None
@@ -204,6 +209,7 @@ class Gemma4Parser:
     def _begin(self, out: list, name: str) -> None:
         self.call = ToolCall(name=name, arguments={})
         self.args, self.first = {}, True
+        self._str_chunks.clear()
         if self.stream_tools:
             out.append(Event("tool_start", call=self.call))
         self._args(out, "{")
@@ -267,9 +273,10 @@ class Gemma4Parser:
             return True
         if sub == "value":
             if self.buf.startswith(QUOTE):
-                self._args(out, ("" if self.first else ",") + json.dumps(self.key, ensure_ascii=False) + ':"')
+                self._args(out, ("" if self.first else ",") + _encode_json_str(self.key) + ':"')
                 self.first = False
-                self.buf, self.sub, self.args[self.key] = self.buf[len(QUOTE):], "string", ""
+                self.buf, self.sub = self.buf[len(QUOTE):], "string"
+                self._str_chunks.clear()
                 return True
             if QUOTE.startswith(self.buf):
                 return False
@@ -287,11 +294,19 @@ class Gemma4Parser:
             end = self.buf.find(QUOTE)
             keep = 0 if end >= 0 else frontend.hold_back(self.buf, (QUOTE,))
             text = self.buf[:end] if end >= 0 else self.buf[:len(self.buf) - keep]
-            self.args[self.key] += text
-            self._args(out, json.dumps(text, ensure_ascii=False)[1:-1] + ('"' if end >= 0 else ""))
+            if text:
+                self._str_chunks.append(text)
+            if self.stream_tools:
+                if text:
+                    out.append(Event("tool_args", _encode_json_str(text)[1:-1] + ('"' if end >= 0 else ""),
+                                     call=self.call))
+                elif end >= 0:
+                    out.append(Event("tool_args", '"', call=self.call))
             if end < 0:
                 self.buf = self.buf[len(self.buf) - keep:]
                 return False
+            self.args[self.key] = "".join(self._str_chunks)
+            self._str_chunks.clear()
             self.buf, self.sub = self.buf[end + len(QUOTE):], "after"
             return True
         if sub == "after":
@@ -341,8 +356,11 @@ class Gemma4Parser:
         if self.state == "call":
             if self.call is not None:
                 if self.sub == "string":
-                    self.args[self.key] += self.buf
-                    self._args(out, json.dumps(self.buf, ensure_ascii=False)[1:-1] + '"')
+                    if self.buf:
+                        self._str_chunks.append(self.buf)
+                    self.args[self.key] = "".join(self._str_chunks)
+                    self._str_chunks.clear()
+                    self._args(out, _encode_json_str(self.buf)[1:-1] + '"')
                 self._args(out, "}")
                 self.call = None
             elif self.sub == "name" and self.buf.strip():
