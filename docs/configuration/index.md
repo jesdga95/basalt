@@ -74,6 +74,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `cors-origin` | server | string, repeatable | none | Let web pages from this origin call `/v1/*`. |
 | `fit-max-tokens` | entry | switch | off | Clamp `max_tokens` to the remaining context instead of a 400. |
 | `open` | server | switch | off | Open the web page when ready. |
+| `web-monitor` | server | `on` or `off` | `on` | `off` hides the Requests page (the API monitor) from the web UI: its top bar link, `/api-monitor` and `/api/monitor` stop answering, so request payloads never leave the server. |
 | `lazy` | server | switch | off | Start unloaded; load on the first request. Drops a sidecar encoder. |
 | `idle-unload` | entry | seconds | off | Unload after this long idle. Frees VRAM for other programs. |
 | `idle-sleep` | entry | seconds | off | Sleep after this long idle: VRAM freed, RAM kept, wake in seconds. Linux only. [running](../running.md#sleep---idle-sleep) |

@@ -586,6 +586,7 @@ def main() -> int:
         fail(f"--max-payload-mib {a.max_payload_mib} must be at least 1")
     shared.max_payload = a.max_payload_mib << 20
     shared.health_loading_503 = a.health_loading == "503"
+    shared.web_monitor = a.web_monitor != "off"
     if a.api_key_file:
         if a.api_key:
             print("[server] error: give --api-key or --api-key-file, not both", file=sys.stderr)
@@ -617,6 +618,8 @@ def main() -> int:
         print(tagged("cors", ",".join(shared.cors_origins)), flush=True)
         if "*" in shared.cors_origins and not shared.api_key:
             print(tagged("warning", "any web page can use the model (--api-key KEY)"), flush=True)
+    if not shared.web_monitor:
+        print(tagged("web", "Requests page hidden (--web-monitor off)"), flush=True)
     if image_sources.url_hosts or image_sources.dirs or image_sources.remote_only:
         print(tagged("images", f"from other machines{' and this one' if image_sources.remote_only else ''}: "
                                f"url-hosts={','.join(a.image_url_host) or '-'} "

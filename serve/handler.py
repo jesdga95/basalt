@@ -534,7 +534,13 @@ def make_handler(target: Service | Router):
                 self.wfile.write(body)
                 return
             if path in ("", "/api-monitor"):                # one shell serves both views; it is inert without the data, so it needs no key
+                if path == "/api-monitor" and not shared.web_monitor:
+                    return self._json(404, {"error": {"message": "not found"}})
                 body = (ROOT / "serve" / "web" / "index.html").read_bytes()
+                if not shared.web_monitor:                  # the page hides the Requests link before its scripts run
+                    body = body.replace(b'<script src="web/i18n-en.js"></script>',
+                                        b'<script>window.BT_WEB_MONITOR = false;</script>\n'
+                                        b'<script src="web/i18n-en.js"></script>', 1)
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
@@ -542,6 +548,8 @@ def make_handler(target: Service | Router):
                 self.wfile.write(body)
                 return
             if path == "/api/monitor":
+                if not shared.web_monitor:
+                    return self._json(404, {"error": {"message": "not found"}})
                 if not self._authorized():
                     return
                 q = parse_qs(urlsplit(self.path).query)
@@ -670,9 +678,11 @@ def make_handler(target: Service | Router):
 
         @starting_guard
         def do_POST(self):
+            path = request_path(self.path)   # clients post /v1/messages?beta=true
+            if path == "/api/monitor/clear" and not shared.web_monitor:
+                return self._json(404, {"error": {"message": "not found"}})
             if not self._authorized():
                 return
-            path = request_path(self.path)   # clients post /v1/messages?beta=true
             if (path.startswith("/v1/") or path in ("/tokenize", "/detokenize")) and self._foreign_page():
                 return
             # own page and JSON only before reading any body: a form POST from any site must not control the server

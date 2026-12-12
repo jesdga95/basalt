@@ -7,7 +7,7 @@ const vm = require("node:vm");
 
 const web = f => fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8");
 
-function boot(url) {
+function boot(url, hidden = false) {
   const log = [], listeners = {}, els = {};
   const mkEl = id => ({ id, hidden: id.startsWith("view-requests") || id.startsWith("foot-requests"), focused: 0, focus() { this.focused++; log.push("focus " + id); } });
   const loc = { href: "", pathname: "" };
@@ -23,7 +23,7 @@ function boot(url) {
   const ctx = {
     document: doc, location: loc, console,
     history: { pushState(_s, _t, href) { setUrl(href); log.push("push " + loc.pathname); } },
-    window: { addEventListener: (t, f) => { listeners[t] = f; } },
+    window: { addEventListener: (t, f) => { listeners[t] = f; }, ...(hidden ? { BT_WEB_MONITOR: false } : {}) },
     BTViews: { console: view("console"), requests: view("requests") },
     BTI18N: { t: k => k === "static.monitor.basaltRequests" ? "Basalt requests" : k, onChange(fn) { ctx.onLang = fn; } },
     BTBar: { page: null, init(_el, p) { this.page = p; log.push("bar " + p); }, setPage(p) { this.page = p; }, follow(cb) { ctx.onState = cb; return () => log.push("reconnect"); } },
@@ -43,6 +43,14 @@ function boot(url) {
 const { BTShell } = boot("/").ctx;
 for (const [p, v] of [["/", "console"], ["/api-monitor", "requests"], ["/api-monitor/", "requests"], ["/proxy/api-monitor", "requests"], ["/other", "console"], ["/api-monitor-x", "console"]])
   assert.equal(BTShell.viewOf(p), v, p);
+
+// with --web-monitor off the server hides the Requests page: its path falls back to the Console, and that view never starts
+{
+  const t = boot("/api-monitor", true);
+  assert.equal(t.n.console.start, 1); assert.equal(t.n.requests.start, 0);
+  assert.equal(t.ctx.BTBar.page, "console");
+  assert.equal(t.doc.title, "Basalt");
+}
 
 // a cold load of each URL starts exactly its view and hides the other
 for (const [url, shown, hidden] of [["/", "console", "requests"], ["/api-monitor", "requests", "console"]]) {
