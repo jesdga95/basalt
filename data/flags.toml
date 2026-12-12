@@ -489,6 +489,12 @@ script.doc = {type = "string, repeatable", default = "a short greeting", text = 
 port.flag = {type = "int", default = 8080}
 port.help = "the TCP port to listen on (default 8080)"
 port.doc = {type = "integer", default = "`8080`", text = "TCP port."}
+web-host.flag = {default = "127.0.0.1"}
+web-host.help = "the address the web page listens on when --web-port differs from --port: the page stays on this PC while --host/--port serves the API"
+web-host.doc = {type = "address", default = "`127.0.0.1`", text = "The address the page listens on when `web-port` differs from `port`."}
+web-port.flag = {type = "int"}
+web-port.help = "when this differs from --port, the page and the API listen on two ports: the page on --web-host/--web-port, the client APIs (/v1, Anthropic, Kobold) on --host/--port. Omitted or equal to --port: one socket as today"
+web-port.doc = {type = "integer", default = "`port`'s value", text = "When this differs from `port`, the page and the API listen on two ports: the page on `web-host`/`web-port`, the client APIs (`/v1/*`, Anthropic, Kobold) on `host`/`port`. The page is given the API origin, and both listeners require `api-key`. Omitted or equal to `port`: one socket as today."}
 gpu.flag = {scope = "entry"}
 gpu.help = "the GPUs to use, as nvidia-smi numbers them: a number (0), a list whose first is the main card (0,1), or all (default: GPU 0 alone)"
 gpu.doc = {type = "`\"0\"`, `\"0,1\"`, `\"all\"`", default = "GPU 0 alone", text = "Cards, numbered as `nvidia-smi`. The first is the main card; `all` is every visible card in order. Unset with more cards visible: one warning at start. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md)"}

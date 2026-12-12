@@ -19,6 +19,8 @@
     "host": {"type": ["string", "number"], "description": "Listen address. `0.0.0.0` serves the network; never without `api-key`."},
     "script": {"anyOf": [{"type": ["string", "number"]}, {"type": "array", "items": {"type": ["string", "number"]}}], "description": "The mock engine's answers, in turn; the last one repeats."},
     "port": {"type": ["string", "number"], "description": "TCP port."},
+    "web-host": {"type": ["string", "number"], "description": "The address the page listens on when `web-port` differs from `port`."},
+    "web-port": {"type": ["string", "number"], "description": "When this differs from `port`, the page and the API listen on two ports: the page on `web-host`/`web-port`, the client APIs (`/v1/*`, Anthropic, Kobold) on `host`/`port`. The page is given the API origin, and both listeners require `api-key`. Omitted or equal to `port`: one socket as today."},
     "tokenizer": {"type": ["string", "number"], "description": "The mock engine's tokenizer (a byte tokenizer if absent)."},
     "open": {"type": "boolean", "description": "Open the web page when ready."},
     "more-samplers": {"enum": ["on", "off"], "description": "`on`: a request may set `tfs`, `typical`, `top_a`, `xtc_*`, `dynatemp_*` and `smoothing_*` (they need `top_k` 1 to 64); off: such a request gets a 400. [sampling](sampling.md#the-optional-samplers-and-raw-grammars)"},
