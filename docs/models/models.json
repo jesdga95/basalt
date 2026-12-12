@@ -11,6 +11,7 @@
     {"id": "Gemma-4-26B-A4B", "name": "Gemma 4 26B A4B", "type": "moe", "maxContext": 262144, "input": ["text", "image"], "maxGpus": 1, "expertsInRam": true, "pack": "https://huggingface.co/jesdga/Gemma-4-Basalt", "guide": "gemma4.md"},
     {"id": "Gemma-4-31B", "name": "Gemma 4 31B", "type": "dense", "maxContext": 262144, "input": ["text", "image"], "maxGpus": 1, "expertsInRam": false, "pack": "https://huggingface.co/jesdga/Gemma-4-Basalt", "guide": "gemma4.md"},
     {"id": "Gemma-4-12B", "name": "Gemma 4 12B", "type": "dense", "maxContext": 262144, "input": ["text"], "maxGpus": 1, "expertsInRam": false, "pack": "https://huggingface.co/jesdga/Gemma-4-Basalt", "guide": "gemma4.md"},
-    {"id": "GLM-5.3-Flash", "name": "GLM-5.3-Flash", "type": "moe", "maxContext": 1048576, "input": ["text"], "maxGpus": 2, "expertsInRam": true, "pack": null, "guide": "glm-5-3-flash.md"}
+    {"id": "GLM-5.3-Flash", "name": "GLM-5.3-Flash", "type": "moe", "maxContext": 1048576, "input": ["text"], "maxGpus": 2, "expertsInRam": true, "pack": null, "guide": "glm-5-3-flash.md"},
+    {"id": "Nanbeige4.3-33B", "name": "Nanbeige4.3-33B", "type": "dense", "maxContext": 524288, "input": ["text"], "maxGpus": 1, "expertsInRam": false, "pack": null, "guide": "nanbeige43-33b.md"}
   ]
 }
