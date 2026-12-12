@@ -535,9 +535,9 @@ target_include_directories(model_deepseek41 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/s
 target_link_libraries(model_deepseek41 PUBLIC model tokenizer serve_shared deepseek41_kernels deepseek41_attn deepseek41_vision expert_tier tiers mmq peer_share kernels core ${_gpu_runtime_target})
 endif()
 
-if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE)
-# The shared dense stack (hybrid GDN / gated attention layers, dense FFN) and the model built on it; qwen35 is its
-# only model, so the stack is built with it
+if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE OR BASALT_MODEL_LLAMA)
+# The shared dense stack (hybrid GDN / gated attention layers, dense FFN) and the models built on it; qwen35 and llama
+# are its models, so the stack is built with them
 add_library(dense STATIC src/dense/model.cpp src/dense/forward.cpp src/dense/session.cpp src/dense/stage.cpp)
 target_include_directories(dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(dense PUBLIC model kernels window_gemm mmq prefill_fp4 prefill_fp8 core warnings ${_gpu_runtime_target})
@@ -578,6 +578,15 @@ if(BUILD_TESTING)
   target_link_libraries(qwen35_split_plan_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen35_split_plan_test COMMAND qwen35_split_plan_test)
 endif()
+endif()
+
+if(BASALT_MODEL_LLAMA)
+# Plain llama (LlamaForCausalLM dense: Nanbeige4.3-33B): the shared dense stack qwen35 built, every layer a standard
+# grouped-query attention layer with 128-wide ungated heads and a dense SwiGLU FFN. One card; no drafter weights yet
+# (the adapter's drafter detection stays for the packs that carry MTP or DFlash layers).
+add_library(model_llama STATIC src/models/llama/adapter.cpp)
+target_include_directories(model_llama PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
+target_link_libraries(model_llama PUBLIC model tokenizer dense core ${_gpu_runtime_target})
 endif()
 
 if(BASALT_MODEL_GLM5NEXT)
@@ -1288,8 +1297,7 @@ if(BUILD_TESTING)
   # built from the tokenizer sources with the standard library range checks on, so an out-of-range index aborts the test
   add_executable(tokenizer_test tests/program/tokenizer_test.cpp src/program/tokenizer/bpe.cpp
                  src/program/tokenizer/pretok_qwen35.cpp src/program/tokenizer/pretok_glm4.cpp
-                 src/program/tokenizer/pretok_llama.cpp
-                 src/program/tokenizer/unicode_flags.cpp)
+                 src/program/tokenizer/pretok_llama.cpp src/program/tokenizer/unicode_flags.cpp)
   if(BASALT_MODEL_DEEPSEEK41)
     target_sources(tokenizer_test PRIVATE src/models/deepseek41/tokenizer/pretok_joyai.cpp)
     target_compile_definitions(tokenizer_test PRIVATE BASALT_MODEL_DEEPSEEK41)

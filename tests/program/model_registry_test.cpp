@@ -69,6 +69,7 @@ int main(int argc, char** argv) {
         {"Gemma-4-12B", "gemma4", "gemma4", 48, 3840, -1, ""},              {"Inkling-2-Mini", "inkling2", "inkling2", 24, 2304, 128, ""},
         {"DeepSeek-V4.1-Flash", "deepseek41", "deepseek41", 40, 5120, 384, "fp8"}, {"Hy4-flash", "hy4flash", "hy_v4_flash", 42, 3072, 512, ""},
         {"ERNIE-5.5-Flash", "ernie55", "ernie55", 43, 4096, 512, "fp8"},       {"GLM-5.3-Flash", "glm5next", "glm5-next", 46, 4096, 288, ""},
+        {"Nanbeige4.3-33B", "llama", "llama", 52, 7168, -1, ""},
     };
     basalt::models::register_model_table();
     size_t n = 0;
@@ -86,6 +87,9 @@ int main(int argc, char** argv) {
     check(identify("gemma4", "gemma4", 48, 3840, 128).model == "Unknown", "Gemma 4 12B with experts is Unknown");
     check(identify("glm5-next", "glm5-next", 46, 4096, 288).model == "GLM-5.3-Flash" && identify("glm5next", "glm5-next", 46, 4096, 288).known,
           "GLM-5.3-Flash under both architecture names");
+    check(!identify("llama", "llama", 52, 7168, 512).known, "llama shape with experts is Unknown");
+    check(identify("llama", "llama", 53, 7168, -1).model == "Unknown", "llama with another layer count is Unknown");
+    check(identify("qwen35", "qwen35", 52, 7168, -1).model == "Unknown", "Nanbeige's shape under the qwen35 architecture is Unknown");
     check(identify("nonesuch", "nonesuch", 1, 1, 1).model == "Unknown" && identify_pack_meta(parse("{}"), "").model == "Unknown", "unknown architecture and empty meta");
     check(identify("qwen4exp", "qwen4exp", 41, 2048, 256).quant == "Unknown", "no format recorded is Unknown");
 
