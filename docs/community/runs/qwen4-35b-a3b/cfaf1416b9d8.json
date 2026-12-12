@@ -1,0 +1,35 @@
+{
+  "submitter": "VincedoubleO",
+  "date": "2026-12-10",
+  "commit": "c696074aa1",
+  "engine_version": "0.7.2",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Laptop GPU",
+      "vram_gib": 8,
+      "power_w": 115,
+      "pcie": "5.0 x8"
+    }
+  ],
+  "ram_gib": 63,
+  "cpu": "Intel Core Ultra 9 275HX, 24 cores",
+  "ram_gbps": 78.0,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 2668.6,
+  "prefill_64k_tps": 2551.4,
+  "decode_tps": 203.3,
+  "decode_conv_tps": 123.5,
+  "decode_struct_tps": 257.2,
+  "decode_prose_tps": 109.3,
+  "accept_conv_pct": 68.1,
+  "accept_struct_pct": 94.3,
+  "accept_prose_pct": 60.0,
+  "draft_len_conv": 2.5,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.4,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

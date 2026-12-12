@@ -1541,7 +1541,7 @@ public:
     }
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
         if (!refresh_tally()) return false;
-        map_.take(tally_h_, total, homes, routed);
+        map_.take(tally_h_, g_.n_expert, total, homes, routed);
         return true;
     }
     std::string info_words() const override {

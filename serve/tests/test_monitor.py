@@ -277,6 +277,255 @@ class MonitorTest(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_stream_truncation_boundaries_output_and_reasoning(self):
+        from unittest.mock import patch
+
+        # Exhaustive boundary checks (CHARS - 1, CHARS, CHARS + 1) across ASCII, CJK, and emoji
+        for limit in (32, CHARS):
+            with patch("serve.monitor.CHARS", limit):
+                for unit in ("a", "汉", "😀"):
+                    for field, key in (("output", "content"), ("reasoning", "reasoning_content")):
+                        # Build chunks that land on limit - 1, then +1 to limit, then empty, then +1 over limit
+                        mon = _monitor()
+                        rec = mon.begin("/v1/chat/completions", {"model": "test-model", "stream": True, "messages": []})
+                        step = 7 if limit == 32 else 4093
+                        base_len = limit - 1
+                        chunks = [unit * step] * (base_len // step)
+                        if base_len % step:
+                            chunks.append(unit * (base_len % step))
+                        for chunk in chunks:
+                            mon._eat(rec, "openai", {"choices": [{"delta": {key: chunk}}]})
+
+                        d_under = mon.snapshot(rec["id"])
+                        self.assertEqual(d_under[field], unit * (limit - 1))
+                        self.assertFalse(d_under[field + "_truncated"])
+
+                        mon._eat(rec, "openai", {"choices": [{"delta": {key: unit}}]})
+                        d_exact = mon.snapshot(rec["id"])
+                        self.assertEqual(d_exact[field], unit * limit)
+                        self.assertFalse(d_exact[field + "_truncated"])
+
+                        # Empty delta at exact limit must not mark truncated
+                        mon._eat(rec, "openai", {"choices": [{"delta": {key: ""}}]})
+                        self.assertFalse(mon.snapshot(rec["id"])[field + "_truncated"])
+
+                        # One more character tips over the limit and stops appending
+                        mon._eat(rec, "openai", {"choices": [{"delta": {key: unit}}]})
+                        mon._eat(rec, "openai", {"choices": [{"delta": {key: unit * 5}}]})
+                        d_over = mon.snapshot(rec["id"])
+                        self.assertEqual(d_over[field], unit * limit)
+                        self.assertTrue(d_over[field + "_truncated"])
+
+                        mon.finish()
+                        self.assertIsNone(rec["_bufs"])
+                        self.assertEqual(rec[field], unit * limit)
+                        self.assertTrue(rec[field + "_truncated"])
+                        d_final = mon.snapshot(rec["id"])
+                        s_final = mon.snapshot()["requests"][0]
+                        self.assertFalse(any(k.startswith("_") for k in d_final))
+                        self.assertFalse(any(k.startswith("_") for k in s_final))
+                        self.assertEqual(d_final[field], unit * limit)
+                        self.assertTrue(d_final[field + "_truncated"])
+
+        # Multi-character chunk straddling the exact boundary
+        with patch("serve.monitor.CHARS", 10):
+            mon = _monitor()
+            rec = mon.begin("/v1/chat/completions", {"model": "test-model", "stream": True, "messages": []})
+            list(mon.capture(iter([
+                {"choices": [{"delta": {"content": "你好世界你好世界", "reasoning_content": "😀🚀🔥✨😀🚀🔥✨"}}]},
+                {"choices": [{"delta": {"content": "甲乙丙丁", "reasoning_content": "🎉🎊🎈🎁"}}]},
+                {"choices": [{"delta": {"content": "戊己", "reasoning_content": "🌟"}}]},
+            ]), "openai"))
+            self.assertEqual(rec["output"], "你好世界你好世界甲乙")
+            self.assertTrue(rec["output_truncated"])
+            self.assertEqual(rec["reasoning"], "😀🚀🔥✨😀🚀🔥✨🎉🎊")
+            self.assertTrue(rec["reasoning_truncated"])
+            mon.finish()
+
+    def test_tool_call_arguments_truncation_incremental_and_whole(self):
+        from unittest.mock import patch
+
+        with patch("serve.monitor.CHARS", 16):
+            for unit in ("x", "中", "🚀"):
+                # Incremental streaming across CHARS - 1, CHARS, CHARS + 1
+                mon = _monitor()
+                rec = mon.begin("/v1/chat/completions", {"model": "test-model", "stream": True, "messages": []})
+                part = lambda args, **kw: {"choices": [{"delta": {"tool_calls": [
+                    {"index": 0, **kw, "function": {"arguments": args, **({"name": "fn"} if "id" in kw else {})}}
+                ]}}]}
+                mon._eat(rec, "openai", part(unit * 10, id="c0"))
+                mon._eat(rec, "openai", part(unit * 5))
+                d1 = mon.snapshot(rec["id"])
+                self.assertEqual(d1["tool_calls"], [{"id": "c0", "name": "fn", "arguments": unit * 15}])
+                self.assertFalse(d1["tool_calls_truncated"])
+
+                mon._eat(rec, "openai", part(unit))
+                d2 = mon.snapshot(rec["id"])
+                self.assertEqual(d2["tool_calls"], [{"id": "c0", "name": "fn", "arguments": unit * 16}])
+                self.assertFalse(d2["tool_calls_truncated"])
+
+                # Empty fragment at exact CHARS must not set truncated
+                mon._eat(rec, "openai", part(""))
+                self.assertFalse(mon.snapshot(rec["id"])["tool_calls_truncated"])
+
+                # Exceeding CHARS caps arguments and sets truncated
+                mon._eat(rec, "openai", part(unit * 3))
+                d3 = mon.snapshot(rec["id"])
+                self.assertEqual(d3["tool_calls"], [{"id": "c0", "name": "fn", "arguments": unit * 16}])
+                self.assertTrue(d3["tool_calls_truncated"])
+                mon.finish()
+                self.assertEqual(rec["tool_calls"], [{"id": "c0", "name": "fn", "arguments": unit * 16}])
+
+            # whole=True via Responses output_item.done at CHARS - 1, CHARS, CHARS + 1
+            for count, expected_cut in ((15, False), (16, False), (17, True)):
+                mon = _monitor()
+                rec = mon.begin("/v1/responses", {"model": "test-model", "stream": True, "input": "hi"})
+                payload = "你" * count
+                list(mon.capture(iter([
+                    {"type": "response.output_item.added", "output_index": 0,
+                     "item": {"type": "function_call", "call_id": "fc1", "name": "run"}},
+                    {"type": "response.function_call_arguments.delta", "output_index": 0, "delta": "ab"},
+                    {"type": "response.output_item.done", "output_index": 0,
+                     "item": {"type": "function_call", "call_id": "fc1", "name": "run", "arguments": payload}},
+                ]), "responses"))
+                self.assertEqual(rec["tool_calls"], [{"id": "fc1", "name": "run", "arguments": payload[:16]}])
+                self.assertEqual(rec["tool_calls_truncated"], expected_cut)
+                mon.finish()
+
+            # whole=True shorter replacement preserves earlier truncation flag and resets buffer length
+            mon = _monitor()
+            rec = mon.begin("/v1/responses", {"model": "test-model", "stream": True, "input": "hi"})
+            mon._eat(rec, "responses", {"type": "response.output_item.added", "output_index": 0,
+                                        "item": {"type": "function_call", "call_id": "fc2", "name": "run"}})
+            mon._eat(rec, "responses", {"type": "response.function_call_arguments.delta", "output_index": 0,
+                                        "delta": "😀" * 20})
+            self.assertTrue(mon.snapshot(rec["id"])["tool_calls_truncated"])
+            mon._eat(rec, "responses", {"type": "response.output_item.done", "output_index": 0,
+                                        "item": {"type": "function_call", "call_id": "fc2", "name": "run",
+                                                 "arguments": "ok"}})
+            d_done = mon.snapshot(rec["id"])
+            self.assertEqual(d_done["tool_calls"], [{"id": "fc2", "name": "run", "arguments": "ok"}])
+            self.assertTrue(d_done["tool_calls_truncated"])
+            mon._eat(rec, "responses", {"type": "response.function_call_arguments.delta", "output_index": 0,
+                                        "delta": "!"})
+            self.assertEqual(mon.snapshot(rec["id"])["tool_calls"][0]["arguments"], "ok!")
+            mon.finish()
+
+    def test_detail_and_summary_return_detached_copies(self):
+        mon = _monitor()
+        rec = mon.begin("/v1/chat/completions", {"model": "test-model", "stream": True, "messages": []})
+        mon._eat(rec, "openai", {"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "call_1", "type": "function", "function": {"name": "search", "arguments": '{"q": "a'}}
+        ]}}], "usage": {"completion_tokens": 1}, "timings": {"generated": 1, "decode_ms": 50.0}})
+
+        before_detail = mon.snapshot(rec["id"])
+        before_summary = mon.snapshot()["requests"][0]
+        self.assertEqual(before_detail["tool_calls"], [{"id": "call_1", "name": "search", "arguments": '{"q": "a'}])
+
+        # Subsequent _call() updates slot 0 and adds slot 1
+        mon._eat(rec, "openai", {"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"arguments": 'b"}'}},
+            {"index": 1, "id": "call_2", "type": "function", "function": {"name": "fetch", "arguments": "{}"}},
+        ]}}]})
+
+        # Previously returned detail must be completely unchanged
+        self.assertEqual(before_detail["tool_calls"], [{"id": "call_1", "name": "search", "arguments": '{"q": "a'}])
+
+        # Mutating returned snapshots must not leak back into the monitor's stored record
+        before_detail["tool_calls"][0]["arguments"] = "mutated"
+        before_detail["tool_calls"].append({"id": "fake", "name": "fake", "arguments": ""})
+        before_detail["usage"]["completion_tokens"] = 999
+        before_detail["timings"]["generated"] = 999
+        before_summary["usage"]["completion_tokens"] = 888
+        before_summary["timings"]["generated"] = 888
+
+        after_detail = mon.snapshot(rec["id"])
+        self.assertEqual(after_detail["tool_calls"], [
+            {"id": "call_1", "name": "search", "arguments": '{"q": "ab"}'},
+            {"id": "call_2", "name": "fetch", "arguments": "{}"},
+        ])
+        self.assertEqual(after_detail["usage"], {"completion_tokens": 1})
+        self.assertEqual(after_detail["timings"]["generated"], 1)
+        mon.finish()
+
+    def test_concurrent_snapshot_clear_eat_and_call_are_thread_safe(self):
+        import sys
+        import threading
+
+        mon = _monitor()
+        stop = threading.Event()
+        errors: list[BaseException] = []
+        active_ids: list[str] = []
+        ids_lock = threading.Lock()
+        prev_interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-5)
+        try:
+            def producer(worker_idx: int) -> None:
+                try:
+                    for i in range(40):
+                        rec = mon.begin("/v1/chat/completions",
+                                        {"model": "test-model", "stream": True,
+                                         "messages": [{"role": "user", "content": f"w{worker_idx}-{i}"}]})
+                        with ids_lock:
+                            active_ids.append(rec["id"])
+                            if len(active_ids) > 16:
+                                del active_ids[:-16]
+                        for step in range(25):
+                            mon._eat(rec, "openai", {"choices": [{"delta": {
+                                "reasoning_content": "思",
+                                "content": f"t{step} ",
+                                "tool_calls": [
+                                    {"index": 0, "id": f"c_{worker_idx}_{i}", "type": "function",
+                                     "function": {"name": "calc", "arguments": f"{step},"}},
+                                ],
+                            }}]})
+                        with mon.lock:
+                            mon._call(rec, 1, f"w_{worker_idx}_{i}", "done", '{"ok":true}', whole=True)
+                        mon.finish()
+                except BaseException as exc:
+                    errors.append(exc)
+
+            def reader() -> None:
+                try:
+                    while not stop.is_set():
+                        snap = mon.snapshot()
+                        encoded = json.dumps(snap, ensure_ascii=False)
+                        self.assertIn("requests", encoded)
+                        for item in snap["requests"]:
+                            self.assertFalse(any(k.startswith("_") for k in item))
+                        with ids_lock:
+                            ids = list(active_ids)
+                        for rid in ids[-4:]:
+                            det = mon.snapshot(rid)
+                            if det is not None:
+                                json.dumps(det, ensure_ascii=False)
+                                self.assertFalse(any(k.startswith("_") for k in det))
+                                for call in det["tool_calls"]:
+                                    self.assertEqual(set(call.keys()), {"id", "name", "arguments"})
+                except BaseException as exc:
+                    errors.append(exc)
+
+            def clearer() -> None:
+                try:
+                    while not stop.is_set():
+                        mon.clear()
+                except BaseException as exc:
+                    errors.append(exc)
+
+            producers = [threading.Thread(target=producer, args=(i,)) for i in range(3)]
+            readers = [threading.Thread(target=reader) for _ in range(2)]
+            cleaner = threading.Thread(target=clearer)
+            for t in (*readers, cleaner, *producers):
+                t.start()
+            for t in producers:
+                t.join(timeout=30)
+            stop.set()
+            for t in (*readers, cleaner):
+                t.join(timeout=10)
+        finally:
+            sys.setswitchinterval(prev_interval)
+        self.assertEqual(errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()
