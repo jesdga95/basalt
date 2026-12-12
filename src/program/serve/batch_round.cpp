@@ -1154,7 +1154,8 @@ bool Runtime::batch_round() {
                           gpolicy.describe().c_str(), spolicy.describe().c_str());
     if (dcost_on && n_act > 1 && ++dc_rounds_ % 256 == 0)
         basalt::log::info("basalt batch", "draft cost: %s", dcost.describe().c_str());
-    int round_tokens = 0;
+    int round_tokens = 0, round_fin = 0;
+    const bool full_windows = slot_session(act[0]).full_draft_windows();
     double round_win_ms = 0.0, round_draft_ms = 0.0;
     int round_win_rows = 0;
     const auto group_busy_reading = [&](const std::vector<size_t>& group) {
@@ -1224,18 +1225,30 @@ bool Runtime::batch_round() {
             if (!slot_window_accept(act[i], wins[i])) return false;
             kept.push_back(wins[i].kept);
             if (!wins[i].reading) round_tokens += wins[i].kept;
+            if (wins[i].fin != nullptr) ++round_fin;
+        }
+        // full draft windows: a slot that drafts asks for the drafts the next round's window can take, its share at the
+        // slots that did not finish (a ceiling: admissions and the round's split can leave it less)
+        const int n_next = std::max(1, n_act - round_fin);
+        const int next_most = std::min(full_window_rows(slot_session(act[0]).round_rows(n_next), n_next),
+                                       slot_session(act[0]).max_window()) - 1;
+        for (const size_t i : group) {
             // bound drafted tokens to what a slot's share of the batch window can verify next round; a confident round's
             // slots draft the most the rule may take, or, when every slot's least drafts pass the cap, the even share
             // batch_confident_shares leaves each
             if (confident && wins[i].want > 0)
                 wins[i].want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;
             else wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
+            // (with no draft row next round the slot keeps this round's ask: its chain still advances its draft K/V)
+            if (wins[i].want > 0 && full_windows && !dcost_on && next_most > 0) wins[i].want = next_most;
             if (wins[i].want > 0) {
                 const BSlot& sl = bs[(size_t) act[i]];
                 ds.push_back(&slot_session(act[i]));
                 anchors.push_back(sl.x);
                 dpos.push_back(sl.p);
-                dn.push_back(wins[i].want);
+                // the drafts its chain may make: the ask, or under the cost planner (which can give one slot its whole
+                // window) the most a window takes
+                dn.push_back(full_windows && dcost_on ? slot_session(act[i]).max_window() - 1 : wins[i].want);
             }
         }
         const Clock::time_point kept0 = Clock::now();
