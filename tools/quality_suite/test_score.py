@@ -1,6 +1,7 @@
 """Tests for tools/quality_suite: the scorer's KLD, top-1 and PPL on a toy reference with known values, the Basalt rows
 reader, the role masks (Gemma 4, Qwen4) and the smoke slice. CPU only; vLLM is not needed."""
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -299,3 +300,86 @@ class RolesTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LlamaRolesTest(unittest.TestCase):
+    """common.llama_roles on a stub tokenizer: assistant spans only, tool call scored, ipython turn not, BOS 0."""
+
+    class Tok:
+        """Only what common.llama_roles uses: decode([id]) for the newline test after a role header."""
+
+        TEXT = {9: "\n\n", 10: "\n", 1: "<|start_header_id|>", 2: "<|end_header_id|>", 3: "<|eot_id|>",
+                4: "<|eom_id|>", 7: "<|begin_of_text|>"}
+
+        def decode(self, ids):
+            return "".join(self.TEXT.get(i, "x") for i in ids)
+
+    S = {"<|start_header_id|>": 1, "<|end_header_id|>": 2, "<|eot_id|>": 3, "<|eom_id|>": 4, "<|python_tag|>": 5,
+         "<|end_of_text|>": 6, "<|begin_of_text|>": 7}
+    A, NL, NLS = 50, 9, 10
+
+    def test_assistant_spans_and_the_tool_turn(self):
+        ids = [7,                                        # BOS
+               1, 60, 2, self.NL, 61, 3, self.NL,                  # system turn
+               1, 62, 2, self.NL, 63, 3, self.NL,                  # user turn
+               1, self.A, 2, self.NL, 70, 71, 3, self.NL,          # assistant: the custom-tool call JSON and its <|eot_id|>
+               1, 64, 2, self.NL, 72, 3, self.NL,                  # the ipython turn the harness feeds
+               1, self.A, 2, self.NL, 80, 81, 3, self.NL]          # the second answer and the end of turn
+        roles = common.llama_roles(ids, self.S, self.A, self.Tok()).tolist()
+        self.assertEqual(roles[0], 0)                                  # BOS is none
+        self.assertTrue(all(r == 2 for r in roles[1:15]), "system and user turns are not generated text")
+        self.assertEqual(roles[15:19], [2, 2, 2, 2])                    # the assistant header and its newline
+        self.assertEqual(roles[19:22], [1, 1, 1])                       # the call body and the <|eot_id|> that ends it
+        self.assertEqual(roles[22], 2)                                  # the newline after the end token
+        self.assertTrue(all(r == 2 for r in roles[23:30]), "the ipython turn is not generated text")
+        self.assertEqual(roles[30:34], [2, 2, 2, 2])                    # the next assistant header
+        self.assertEqual(roles[34:37], [1, 1, 1])                       # the answer and its end
+
+    def test_end_of_message_ends_an_ipython_mode_turn(self):
+        """A built-in-tool call ends on <|eom_id|>, which hands over to the ipython turn: the span must stop there."""
+        ids = [1, self.A, 2, self.NL, 5, 70, 71, 4, 1, 64, 2, self.NL, 72, 3, self.NL, 1, self.A, 2, self.NL, 80, 3, self.NL]
+        roles = common.llama_roles(ids, self.S, self.A, self.Tok()).tolist()
+        self.assertEqual(roles[4:8], [1, 1, 1, 1])                       # the call and the <|eom_id|> that ends it
+        self.assertTrue(all(r == 2 for r in roles[8:15]), "the ipython turn is fed, not written")
+        self.assertEqual(roles[19:21], [1, 1])                           # the follow-up answer and its end
+
+    def test_tool_tag_is_a_control_token(self):
+        """The tag a generated call opens with is a vocabulary control token, so the grammar can trigger on it."""
+        self.assertEqual(self.S["<|python_tag|>"], 5)
+
+
+class FamilyTest(unittest.TestCase):
+    """common.chat_family for a `model_type: llama` checkpoint: it is Llama-3's family only when its own chat template
+    writes Llama-3's turns. A ChatML checkpoint (Nanbeige4.3-33B shares the model type) is refused, not guessed: a
+    silent misclassification would score a chat the model never saw."""
+
+    LLAMA3_TPL = "{{ '<|start_header_id|>' + message['role'] + '<|end_header_id|>\\n\\'\\' + content + '<|eot_id|>' }}"
+    CHATML_TPL = "{{ '<|im_start|>' + message['role'] + '\\n' + content + '<|im_end|>\\n' }}"
+
+    def checkpoint(self, template=None, model_type="llama"):
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, "config.json"), "w") as f:
+            json.dump({"model_type": model_type}, f)
+        if template is not None:
+            with open(os.path.join(d, "chat_template.jinja"), "w") as f:
+                f.write(template)
+        return d
+
+    def test_llama3_template_makes_it_the_llama_family(self):
+        self.assertEqual(common.chat_family(self.checkpoint(self.LLAMA3_TPL)), "llama")
+
+    def test_a_chatml_checkpoint_is_refused_not_guessed(self):
+        for template, why in ((self.CHATML_TPL, "ChatML"), (None, "no template")):
+            with self.assertRaises(SystemExit) as got:
+                common.chat_family(self.checkpoint(template))
+            self.assertTrue(got.exception.args, f"{why}: a refusal must say why")
+
+    def test_the_template_may_live_in_tokenizer_config(self):
+        d = self.checkpoint(None)
+        with open(os.path.join(d, "tokenizer_config.json"), "w") as f:
+            json.dump({"chat_template": self.LLAMA3_TPL}, f)
+        self.assertEqual(common.chat_family(d), "llama")
+
+    def test_an_unknown_model_type_is_still_refused(self):
+        with self.assertRaises(SystemExit):
+            common.chat_family(self.checkpoint(self.LLAMA3_TPL, model_type="nanbeige4"))
