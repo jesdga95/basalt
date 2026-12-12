@@ -426,7 +426,7 @@ SAMPLING_KEYS = {
     "temperature": (float, lambda v: _num(v) and v >= 0, "a number >= 0 (0 = greedy)"),
     "top_p": (float, lambda v: _num(v) and 0 < v <= 1, "0 < top_p <= 1"),
     "min_p": (float, lambda v: _num(v) and 0 <= v <= 1, "0 <= min_p <= 1"),
-    "top_k": (int, lambda v: _whole(v) and v >= -1, "an integer >= 0 (0 or -1 = off: every token)"),
+    "top_k": (int, lambda v: _whole(v) and v >= -1, "an integer >= -1 (0 or -1 = off: every token)"),
     "presence_penalty": (float, _num, "a number"),
     "frequency_penalty": (float, _num, "a number"),
     "repetition_penalty": (float, lambda v: _num(v) and v > 0, "a number > 0 (1 = off)"),

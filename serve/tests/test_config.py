@@ -443,6 +443,11 @@ class SamplingOptions(unittest.TestCase):
         with self.assertRaises(SystemExit):
             parse([], {"server": {"top_k": -5}})
 
+    def test_top_k_minus_one_is_off_and_the_message_says_so(self):
+        self.assertEqual(parse(["--top-k", "-1"])[0].sampling_launch, {"top_k": -1})
+        with self.assertRaisesRegex(SystemExit, r"sampling\.top_k=-2: expected an integer >= -1 \(0 or -1 = off"):
+            sampling_defaults_from_config({"sampling": {"top_k": -2}})
+
     def test_values_the_engine_honours(self):
         a = parse(["--top-k", "0", "--seed", "0", "--presence-penalty", "-0.5", "--penalty-last-n", "4096"])[0]
         self.assertEqual(a.sampling_launch, {"top_k": 0, "seed": 0, "presence_penalty": -0.5, "penalty_last_n": 4096})
