@@ -25,9 +25,9 @@
 #            label    the name the server's start line shows the engine flag under
 #            command  read by `basalt` before any model is opened
 #            short    a second, one-letter spelling; section: bench: the part of the usage text the flag stands in
-#            action   server: switch, append (default_none: the list starts as none), const (stores `const`), on-off
-#                     (--name and --no-name), optional (the value may be left out: `const` is the option alone)
-#            dest     server: the attribute the value is stored under; hidden: left out of --help
+#            action   server: switch, append (default_none: the list starts as none), on-off (--name and --no-name),
+#                     optional (the value may be left out: `const` is the option alone)
+#            hidden   server: left out of --help
 #            path     a file path, read relative to the config file; max: the largest value ({max} in the help)
 #   help     the text beside `--name VALUE` in --help; "\n" starts a line under the text's first. A list of
 #            {usage, text, pad} writes blocks under other usages. {default}, {min}, {max}: the entry's own facts.

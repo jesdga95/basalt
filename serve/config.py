@@ -685,7 +685,7 @@ def video_tokens(text: str) -> int:
 CONVERTERS = {"int": int, "float": float, "lower": str.lower, "running-count": running_count, "kv-pool": kv_pool_setting,
               "vision": vision_setting, "image-url-host": image_url_host, "budget": budget_count, "answer-room": answer_room,
               "cost": cost_rate, "video-tokens": video_tokens}
-ACTIONS = {"switch": "store_true", "append": "append", "const": "store_const", "on-off": argparse.BooleanOptionalAction}
+ACTIONS = {"switch": "store_true", "append": "append", "on-off": argparse.BooleanOptionalAction}
 
 
 def parser_arguments(key: str, entry: dict) -> dict:
@@ -705,8 +705,6 @@ def parser_arguments(key: str, entry: dict) -> dict:
         kw["metavar"] = flag["value"]
     if "choices" in flag:
         kw["choices"] = tuple(flag["choices"])
-    if "dest" in flag:
-        kw["dest"] = flag["dest"]
     if "default" in flag:
         default = flag["default"]
         kw["default"] = str(ROOT / default[len("{root}/"):]) if isinstance(default, str) and default.startswith("{root}/") else default
