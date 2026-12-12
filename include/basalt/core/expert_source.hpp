@@ -85,6 +85,10 @@ int64_t choose_resident_keep_from(const std::vector<uint64_t>& slot_bytes, uint6
 int64_t choose_resident_room(const std::vector<uint64_t>& slot_bytes, uint64_t base_bytes, uint64_t budget,
                              int64_t lend_from, uint64_t spare_bytes, bool& spares_fit);
 
+/// The free places a pack may fund from its own bytes.  The soft mode is sized to what fits, so the complement already
+/// does not fit the room: its pack takes the room whole and the places get only what the packed experts leave.
+inline uint64_t pack_spare_bytes(bool soft, uint64_t spare_bytes) { return soft ? 0 : spare_bytes; }
+
 /// A RAM budget's room for the prompt path's lend region and the free places after the complement: the budget itself
 /// when it holds every expert of the complement (`complement_bytes`), so nothing is left to the files; otherwise 0,
 /// and the budget keeps the hottest experts it holds with no lend region.
