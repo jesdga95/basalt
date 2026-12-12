@@ -87,6 +87,15 @@ and to `tools/convert/exl3.py`'s checksums): passes.
 | EXL3 3.68 bpw | 0.06239 | 0.01338 | 0.7550 | 91.95% | 3.3154 |
 | NVFP4-DQ8 | 0.05580 | 0.01207 | 0.6404 | 92.15% | 3.2886 |
 
+### GLM-5.3-Flash packs
+
+Wikitext KLD gate, 100 chunks, `--t 3`, against the BF16 base file (BF16 PPL 3.2260 over the same chunks), engine `49dbbe091`. The NVFP4 pack ran in peer mode on cards 2,0 (`CUDA_DEVICE_ORDER=PCI_BUS_ID`); repeated 20-chunk runs moved its mean KLD between 0.1175 and 0.1211, so the last digits carry peer-tier cache-residency noise. EXL3 experts refuse peer mode and the model refuses split, so the EXL3 pack ran on card 2 alone (500 W) over the RAM expert tier.
+
+| Pack | Mean KLD | Median KLD | KLD p99 | Top-1 agreement | PPL |
+|---|---:|---:|---:|---:|---:|
+| NVFP4 | 0.12361 | 0.03101 | 1.4590 | 88.11% | 3.4359 |
+| EXL3 3.0 bpw | 0.16750 | 0.04181 | 1.9672 | 86.58% | 3.5587 |
+
 ### Speed
 
 `basalt-bench -t conv,struct,prose --seed 1` and `-p 16384` at a 396 W power limit, so each pack places its expert

@@ -66,6 +66,7 @@ class Glm5Next(Arch):
     side_sections = False     # no hc8, no --mtp-source: the drafter is the GGUF's last block
     mmproj_only = True        # `--mmproj` adds llama.cpp's glm5v projector GGUF (the side file of the release) as vision/mmproj
     projector_type = "glm5v"
+    projector_aliases = ("glm5next",)
     sampling_kv = {}          # the GGUF carries general.sampling.temp and general.sampling.top_p
 
     def mtp_layers(self, kv):
@@ -88,6 +89,11 @@ class Glm5Next(Arch):
     def check(self, kv, own):
         """The invariants the GGUF's own metadata can prove; the tensors each layer kind needs are checked in `meta_extra`,
         the first hook that sees them, so a source of the wrong shape is refused rather than converted into a bad pack."""
+        if kv.get("general.architecture") == "glm5next":
+            kv["general.architecture"] = "glm5-next"
+            for k in list(kv):
+                if k.startswith("glm5next."):
+                    kv[P + k[len("glm5next."):]] = kv.pop(k)
         from model_sections import ConvertError
         n = int(kv[P + "block_count"])
         kinds = kv.get(P + "attention.head_count_kv")
@@ -146,4 +152,4 @@ class Glm5Next(Arch):
         }
 
 
-register(Glm5Next(), "glm5-next")
+register(Glm5Next(), "glm5-next", "glm5next")

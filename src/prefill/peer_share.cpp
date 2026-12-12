@@ -171,8 +171,12 @@ struct PeerShare::Impl {
             p.dst = gu + d.n_ff;
         }
         ctx->run(p, ps);
-        L.act(gu, h, l, ps);
-        mmq::quantize(h, nullptr, hq, L.d_type, d.n_ff, d.n_ff, l.rows, ps);
+        if (L.act_quant) {
+            L.act_quant(gu, hq, l, ps);
+        } else {
+            L.act(gu, h, l, ps);
+            mmq::quantize(h, nullptr, hq, L.d_type, d.n_ff, d.n_ff, l.rows, ps);
+        }
         cudaStreamWaitEvent(ps, ev_out[b], 0);   // the last rows out of this buffer have left
         mmq::Product q = p;
         q.w = l.stage + L.down_off + L.d_stride * (size_t) l.q0;
