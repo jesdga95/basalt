@@ -158,6 +158,25 @@ inline float f16_round(float x) {
 #endif
 }
 
+/// Whether this CPU, and the OS saving its AVX state, can run AVX2 with FMA and F16C.
+inline bool cpu_has_avx2() {
+#if !defined(BASALT_ARCH_X86)
+    return false;
+#else
+    // Leaf 1: FMA (ECX bit 12), OSXSAVE (27), AVX (28), F16C (29); XCR0 saves XMM and YMM (0x6).
+    // Leaf 7 subleaf 0: AVX2 (EBX bit 5) — everything MSVC /arch:AVX2 and GNU -mavx2 -mfma -mf16c may emit.
+    unsigned r[4];
+    cpuid(0, 0, r);
+    if (r[0] < 7u) return false;
+    cpuid(1, 0, r);
+    const unsigned ecx1 = r[2];
+    if (!((ecx1 >> 12) & 1u) || !((ecx1 >> 27) & 1u) || !((ecx1 >> 28) & 1u) || !((ecx1 >> 29) & 1u)) return false;
+    if ((xgetbv0() & 0x6) != 0x6) return false;
+    cpuid(7, 0, r);
+    return ((r[1] >> 5) & 1u) != 0;
+#endif
+}
+
 /// Whether this CPU, and the OS saving its AVX-512 state, can run AVX512_BF16 with AVX512F/BW/VL and FMA.
 inline bool cpu_has_avx512_bf16() {
 #if !defined(BASALT_ARCH_X86)

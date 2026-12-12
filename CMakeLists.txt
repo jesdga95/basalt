@@ -1361,6 +1361,7 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME vision_preprocess_test COMMAND vision_preprocess_test)
   # the image grid and canvas against the reference processor's sizes and Pillow's pixels (host only)
   add_executable(vision_resize_test tests/vision/preprocess_test.cpp)
+  target_include_directories(vision_resize_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/vision)
   target_link_libraries(vision_resize_test PRIVATE vision_core warnings)
   basalt_cpu_test(NAME vision_resize_test COMMAND vision_resize_test)
   # the CPU vision encoder GEMM (bf16 and fp32 weights): bit-exact 8-lane reference, edge shapes, and invariants
