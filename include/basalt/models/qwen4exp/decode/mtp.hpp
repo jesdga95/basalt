@@ -44,8 +44,8 @@ class NativeHead;
 struct ConversationKv;
 struct ConversationKvSource;
 
-/// The longest draft chain (the drafter's `max_t`): a verify window holds at most kVerifyMaxT rows, a chain may run on
-/// past it so a window launched ahead has drafts.
+/// The longest draft chain: a draft carries a whole verify window's rows (kVerifySegMaxT at most), and the chain may
+/// run on past the window so a window launched ahead has drafts.
 constexpr int kMtpChainMax = 16;
 
 /// The drafter's files: the `mtp/...` sections of a .basalt.
