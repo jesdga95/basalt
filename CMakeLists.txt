@@ -2481,7 +2481,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   basalt_cpu_test(NAME pinned_shared_test COMMAND pinned_shared_test)
 endif()
 
-add_executable(loader_test tests/core/loader_test.cpp)
+add_executable(loader_test
+  tests/core/loader_test.cpp
+  tests/core/loader_test_device.cpp)
 target_link_libraries(loader_test PRIVATE core ${_gpu_runtime_target})
 basalt_embed_manifest(loader_test)
 basalt_cpu_test(NAME loader_test COMMAND loader_test)
