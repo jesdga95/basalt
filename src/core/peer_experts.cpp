@@ -127,7 +127,10 @@ void PeerExperts::close() {
         if (fetch_) cudaStreamDestroy(fetch_);
     }
     scratch_base_ = nullptr;
+    scratch_total_bytes_ = 0;
+    scratch_off_ = 0;
     scratch_.clear();
+    scratch_ptr_.clear();
     scratch_used_ = 0;
     fetch_ = nullptr;
     fetch_ev_ = nullptr;
@@ -612,6 +615,7 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
     if (armed_ && !raise(0, nullptr, nullptr, err)) return false;
     if (queued_ && !idle(err)) return false;   // the last share has read its plan and its scratch slots
     scratch_used_ = 0;
+    scratch_off_ = 0;
     fetched_groups_ = fetched_rows_ = 0;
     const int64_t cap = n_tok * k;
     if (cap <= 0 || cap > g_cap) { err = "peer experts: window too large"; return false; }
@@ -707,15 +711,30 @@ bool PeerExperts::open_scratch(int n, uint64_t bytes, std::string& err) {
                     ck(cudaMalloc(&d_fplan_, sizeof(Meta)), "fetched plan", err);
     if (!ok) return false;   // no slot to fetch into; close() frees what was taken
     scratch_bytes_ = stride;
-    scratch_.assign((size_t) n, -1);
+    scratch_total_bytes_ = stride * (uint64_t) n;
+    scratch_off_ = 0;
+    // Flat packing fits more experts into the same buffer than the old stride-per-slot scheme; the metadata vectors
+    // keep room for every fetch that can fit, capped so Meta::ptr[kMetaMax] never overflows.
+    const int cap = std::min<int>((int) kMetaMax, std::max<int>(n, 2 * n));
+    scratch_.assign((size_t) cap, -1);
+    scratch_ptr_.assign((size_t) cap, nullptr);
     return true;
 }
 
+bool PeerExperts::scratch_fits(uint64_t bytes) const {
+    const uint64_t aligned = (bytes + 255ull) & ~uint64_t(255u);
+    return scratch_base_ != nullptr && scratch_used_ < (int) scratch_.size() &&
+           aligned > 0 && scratch_off_ + aligned <= scratch_total_bytes_;
+}
+
 const uint8_t* PeerExperts::fetch(int64_t expert, const uint8_t* src, uint64_t bytes) {
-    if (scratch_used_ >= (int) scratch_.size() || bytes > scratch_bytes_) return nullptr;
+    if (!scratch_fits(bytes)) return nullptr;
+    const uint64_t aligned = (bytes + 255ull) & ~uint64_t(255u);
     const int s = scratch_used_++;
     scratch_[(size_t) s] = expert;
-    uint8_t* dst = scratch_base_ + (uint64_t) s * scratch_bytes_;
+    uint8_t* dst = scratch_base_ + scratch_off_;
+    scratch_off_ += aligned;
+    scratch_ptr_[(size_t) s] = dst;
     On on(device_);
     cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, fetch_);
     cudaEventRecord(fetch_ev_, fetch_);
@@ -748,7 +767,7 @@ bool PeerExperts::plan_fetched(const int32_t* ids, int64_t n, const int32_t* kin
             fplan_experts_.clear();
             return false;
         }
-        m.ptr[groups] = (unsigned long long) (scratch_base_ + (uint64_t) s * scratch_bytes_);
+        m.ptr[groups] = (unsigned long long) scratch_ptr_[(size_t) s];
         m.start[groups] = rows;
         fplan_experts_.push_back(ids[i]);
         for (int64_t j = i; j < n; ++j)
@@ -1102,11 +1121,11 @@ bool PeerExperts::sleep(std::string& err) {
 }
 
 bool PeerExperts::wake(std::string& err, std::function<bool(const void*, uint64_t)> ready) {
-    if (asleep_.empty()) return true;
     {
         On on(device_);
         if (!cache_.grow(std::numeric_limits<int64_t>::max(), err)) return false;   // every segment, the last one too
     }
+    if (asleep_.empty()) return true;   // a sleep that lent nothing left the cache shrunk; the grow above put its size back
     if (!ready) return give_back(asleep_, err);
     // every source and destination looked up here: the thread only copies
     struct Copy { const uint8_t* src; uint8_t* dst; uint64_t bytes; };

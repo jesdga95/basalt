@@ -12,7 +12,7 @@ const codes = fs.readdirSync(webDir)
   .filter(Boolean)
   .map(m => m[1])
   .sort();
-assert.deepEqual(codes, ["en", "es", "it", "ru", "zh"]);
+assert.deepEqual(codes, ["en", "es", "it", "ru", "tr", "zh"]);
 
 const locales = {};
 for (const code of codes) {
@@ -32,7 +32,7 @@ for (const [key, value] of Object.entries(en.strings)) {
 
 // Other locales have exactly the English keys, no empty values, and the same {placeholders} per key.
 const placeholders = v => [...v.matchAll(/\{(\w+)\}/g)].map(m => m[1]).sort();
-for (const code of ["es", "it", "ru", "zh"]) {
+for (const code of ["es", "it", "ru", "tr", "zh"]) {
   const dict = locales[code];
   for (const part of ["strings", "states"]) {
     assert.deepEqual(Object.keys(dict[part]).sort(), Object.keys(en[part]).sort(), `${code}.${part} keys differ from en`);
@@ -47,6 +47,16 @@ for (const code of ["es", "it", "ru", "zh"]) {
   }
   for (const [key, value] of Object.entries(dict.states)) assert.ok(value.length > 0, `${code}.states.${key} is empty`);
 }
+
+// The monitor names each speaker through roles.*: every role the APIs carry has a label in every dictionary,
+// and the transcript renders it through them rather than printing the raw role.
+const roleKeys = ["user", "assistant", "system", "developer", "tool", "prompt", "message", "messages"];
+for (const code of codes) {
+  for (const r of roleKeys) assert.ok(`roles.${r}` in locales[code].strings, `${code}: roles.${r} is missing`);
+}
+const monitorSrc = fs.readFileSync(path.join(webDir, "monitor.js"), "utf8");
+assert.ok(/esc\(roleLabel\(role\)\)/.test(monitorSrc), "monitor.js must render the role through roleLabel");
+for (const r of roleKeys) assert.ok(monitorSrc.includes(`roles.${r}`), `monitor.js does not map the ${r} role`);
 
 // Every key the code and pages reference must exist in the dictionary.
 const referenced = new Set();
@@ -124,7 +134,7 @@ assert.equal(ctx2.titleEl.attrs.title, "Pricing and totals");
 for (const f of ["index.html"]) {
   const src = fs.readFileSync(path.join(webDir, f), "utf8");
   const at = c => src.indexOf(`<script src="web/${c}.js"></script>`);
-  assert.ok(at("i18n-en") >= 0 && at("i18n-es") > at("i18n-en") && at("i18n-it") > at("i18n-es") && at("i18n-ru") > at("i18n-it") && at("i18n-zh") > at("i18n-ru") && at("i18n") > at("i18n-zh"), `${f}: dictionary scripts must precede i18n.js`);
+  assert.ok(at("i18n-en") >= 0 && at("i18n-es") > at("i18n-en") && at("i18n-it") > at("i18n-es") && at("i18n-ru") > at("i18n-it") && at("i18n-tr") > at("i18n-ru") && at("i18n-zh") > at("i18n-tr") && at("i18n") > at("i18n-zh"), `${f}: dictionary scripts must precede i18n.js`);
   assert.ok(src.includes('<header class="top" id="top">'), `${f}: the top bar (topbar.js fills it, language menu included) is missing`);
   assert.ok(!src.includes("<select"), `${f}: the language list is the "..." menu, not a native select`);
   assert.ok(src.indexOf('<script defer src="web/topbar.js"></script>') > at("i18n"), `${f}: topbar.js must follow the loader`);
@@ -136,6 +146,9 @@ for (const [opts, lang, tag] of [
   [{ stored: "it", language: "en-US" }, "it", "it-IT"],
   [{ stored: "ru", language: "en-US" }, "ru", "ru-RU"],
   [{ stored: "zh", language: "en-US" }, "zh", "zh-CN"],
+  [{ stored: "tr", language: "en-US" }, "tr", "tr-TR"],
+  [{ language: "tr-TR" }, "tr", "tr-TR"],
+  [{ language: "tr" }, "tr", "tr-TR"],
   [{ language: "zh-CN" }, "zh", "zh-CN"],
   [{ language: "zh" }, "zh", "zh-CN"],
   [{ stored: "en", language: "es-ES" }, "en", "en-US"],
@@ -176,6 +189,13 @@ assert.equal(italian.BTI18N.t("totals.tip", { generating: "G", reading: "R", reu
   "Dal S: P token di prompt (U riutilizzati), R in lettura, G in generazione");
 assert.equal(italian.BTI18N.stateLabel("queued"), "In coda");
 assert.equal(italian.titleEl.attrs.title, "Prezzi e totali");
+const turkish = loadLoader({ language: "tr-TR" });
+assert.equal(turkish.BTI18N.t("totals.tip", { generating: "G", reading: "R", reused: "U", prompt: "P", since: "S" }),
+  "S tarihinden beri: P prompt token (U yeniden kullanıldı), R okuma, G üretim");
+assert.equal(turkish.BTI18N.stateLabel("queued"), "Kuyrukta");
+assert.equal(turkish.titleEl.attrs.title, "Fiyatlandırma ve toplamlar");
+assert.equal(turkish.BTI18N.t("roles.user"), "Kullanıcı");
+assert.equal(turkish.BTI18N.t("roles.assistant"), "Asistan");
 
 console.log("Web i18n dictionaries and loader: passed");
 

@@ -11,6 +11,13 @@ let picked = false;                    // the newest request opens once, on a wi
 let records = [], capacity = 0, inFlight = 0, selected = null, detail = null, view = "read", filter = "all";
 const unfolded = new Set();            // "id:turn" of folded turns the reader opened
 
+/* the transcript's role in the gutter: the client's own name for the speaker, in the reader's language */
+const ROLE_KEYS = {
+  user: 'roles.user', assistant: 'roles.assistant', system: 'roles.system', developer: 'roles.developer',
+  tool: 'roles.tool', prompt: 'roles.prompt', message: 'roles.message', messages: 'roles.messages',
+};
+const roleLabel = role => (ROLE_KEYS[role] ? BTI18N.t(ROLE_KEYS[role]) : role);
+
 const live = r => r.state === "queued" || r.state === "generating";
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const int = n => typeof n === "number" ? BTI18N.num(Math.round(n)) : null;
@@ -120,7 +127,7 @@ function turns(d) {
 
 function turn(role, text, key, opts = {}) {
   const fold = !opts.keep && text.length > FOLD && !unfolded.has(key);
-  return `<div class="mon-turn"><div class="role${opts.cls ? " " + opts.cls : ""}">${esc(role)}${opts.sub ? `<small>${esc(opts.sub)}</small>` : ""}</div>
+  return `<div class="mon-turn"><div class="role${opts.cls ? " " + opts.cls : ""}">${esc(roleLabel(role))}${opts.sub ? `<small>${esc(opts.sub)}</small>` : ""}</div>
     <div><div class="txt${fold ? " fold" : ""}">${esc(text)}${opts.caret ? '<span class="mon-caret"></span>' : ""}</div>
     ${fold ? `<button type="button" class="more" data-open="${key}">${esc(BTI18N.t('monitor.read.showAllChars', { n: int(text.length) }))}</button>` : ""}</div></div>`;
 }

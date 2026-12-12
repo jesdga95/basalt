@@ -6,8 +6,8 @@
 // head: the CTA walks the union of their selected 4-cell blocks once, each block carrying a byte of membership per
 // cell (a bit per query), so K and V are staged once for the eight queries and every MMA column is a query head
 // (QK = K * Q^T, PV = V^T * P). The union is built in ascending block order with a bitmap (deterministic) in place of
-// NInfer's hash table. A tile whose union passes the cap (ULIMIT blocks, or less) takes NInfer's split-D kernel instead,
-// per query.
+// NInfer's hash table. A tile whose union passes the cap (ULIMIT blocks, or less), or whose last query reads more than
+// UDEPTH cells, takes NInfer's split-D kernel instead, per query.
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/log.hpp"
@@ -30,6 +30,9 @@ constexpr int UWIN = 32768;           // blocks per bitmap window
 constexpr int UWORDS = UWIN / 32;
 constexpr int ULIMIT = 2048;          // the default cap: a wider union walks mostly masked keys (split-D instead)
 constexpr int UCAP = ULIMIT;          // blocks a tile's union holds: the largest cap
+// the deepest context (cells, the tile's last query's) a tile walks its union at: deeper unions are wide enough that
+// split-D is cheaper per tile, and a call with few union tiles leaves the card idle behind their serial walks
+constexpr int UDEPTH = 32768;
 constexpr int UFALLBACK = -1;         // UnionTile::count of a tile left to the split-D kernel
 
 struct UnionBlock {
@@ -138,6 +141,15 @@ __global__ void __launch_bounds__(256) union_kernel(const int32_t* __restrict__ 
     const int n = q < n_q ? __ldg(steps + (size_t) q * kStepCount + kStepWidth) : 0;
     const int32_t* my = ids + (size_t) q * cap;
     UnionTile& tile = tiles[blockIdx.x];
+    // a deep tile takes split-D before its union is built: the choice depends on the tile's last query alone
+    const int last = min(n_q, (int) (blockIdx.x + 1) * UQ) - 1;
+    if (__ldg(steps + (size_t) last * kStepCount + kStepNKv) > UDEPTH) {   // uniform across the block
+        if (t == 0) {
+            tile.count = UFALLBACK;
+            tile.live = 0u;
+        }
+        return;
+    }
     int hi = n > 0 ? __ldg(my + n - 1) >> 2 : -1;
     if (lane == 0) wmax[w] = hi;
     __syncthreads();
