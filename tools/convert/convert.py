@@ -1113,7 +1113,8 @@ def convert(a) -> None:
         if fn is None:
             print("note: pack_vision.py (vision_sections) not found; only vision/mmproj is written")
         else:
-            vision_extra = list(fn(str(mmproj), [str(p) for p in model.paths]))
+            vision_extra = list(fn(str(mmproj), [str(p) for p in model.paths],
+                                   fix_types=getattr(arch, "vision_projector_types", False)))
 
     if out.parent and not out.parent.exists():
         die(f"{out.parent} does not exist")
@@ -1219,9 +1220,10 @@ def convert(a) -> None:
                 job.hc8()
             written = {e[0] for e in w.entries}
             if vision and base is None:
-                job.file("vision/mmproj", mmproj)
+                if not any(e[0] == "vision/mmproj" for e in vision_extra):
+                    job.file("vision/mmproj", mmproj)
                 for name, data, src, off, size in vision_extra:
-                    if name in written or name == "vision/mmproj":
+                    if name in written:
                         print(f"note: vision section {name} already written, skipped")
                         continue
                     if data is not None:

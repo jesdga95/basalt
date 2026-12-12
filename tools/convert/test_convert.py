@@ -255,7 +255,7 @@ class ConvertTest(unittest.TestCase):
     def test_vision_sections(self):
         src = self.t / "extra.bin"
         src.write_bytes(b"0123456789")
-        self.vision = lambda mm, nat: [("vision/a", b"inline", None, 0, 6), ("vision/b", None, str(src), 2, 5)]
+        self.vision = lambda mm, nat, **kw: [("vision/a", b"inline", None, 0, 6), ("vision/b", None, str(src), 2, 5)]
         convert.convert(self.args())
         m = self.model()
         self.assertEqual(m.read("vision/a"), b"inline")
