@@ -156,6 +156,7 @@ class ServiceCore:
     on_loaded = None                                    # called after each weights load or wake this service ran
     external_sleep = False                              # only an explicit wake may take the GPU back
     card = None                                         # the console's model-menu facts: cards, KV type, slots
+    vision_card = None                                  # the card of a numbered vision sidecar, beside the engine's
     boot_error = None                                   # the start-up load's failure, for the requests queued behind it
     start_tries = None                                  # tries of a load other than the start-up's (None: the engine's)
 

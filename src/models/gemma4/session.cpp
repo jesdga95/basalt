@@ -163,6 +163,12 @@ bool Session::init(std::string& err) {
         else if (ok) pinned_.push_back(ds_.lp_h);
     }
     pick_ = (int32_t*) alloc(4 * 32, ok);
+    draws_.init((int) g_.n_vocab, [this](size_t bytes) {
+        bool took = true;
+        void* p = alloc(bytes, took);
+        if (!took) cudaGetLastError();
+        return p;
+    });
     lp_ = (float*) alloc((bk::row_logprobs_scratch_floats(kRows, g_.n_vocab) + (size_t) kRows * bk::kLogprobStride) * 4, ok);
     if (ok && cudaMallocHost((void**) &pick_h_, 4 * 32) != cudaSuccess) ok = false;
     else if (ok) pinned_.push_back(pick_h_);

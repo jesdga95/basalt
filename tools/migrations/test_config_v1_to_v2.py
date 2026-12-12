@@ -31,12 +31,12 @@ class Migration(unittest.TestCase):
             "version": 2,
             "engine": {"conversation-cache-disk-mib": 32768, "idle-sleep": 300, "pool-workers": 8, "vram-reserve-mib": 500},
             "models": [{"alias": "Name", "gpu": "auto", "kv": "int8", "max-context": 262144, "model": "m.basalt",
-                        "slot-full-context": True, "vision": "dynamic"}],
+                        "vision": "dynamic"}],
             "server": {"host": "0.0.0.0", "port": 8080}})
 
     def test_names_are_normalized(self):
         new = migrate.migrated({"v": 1, "server": {"model": "m", "--slot_full_context": True}, "engine": {"--max_context": 8192}})
-        self.assertEqual(new["models"], [{"model": "m", "slot-full-context": True, "max-context": 8192}])
+        self.assertEqual(new["models"], [{"model": "m", "max-context": 8192}])
         self.assertNotIn("v", new)
 
     def test_a_single_model_file_marked_version_2(self):
@@ -91,6 +91,23 @@ class Migration(unittest.TestCase):
             bad.write_text("{")
             self.assertEqual(self.run_it(str(bad))[0], 2)
             self.assertEqual(self.run_it(str(Path(d) / "none.json"))[0], 2)
+
+    def test_slot_full_context_is_left_out(self):
+        # every slot reaches the whole max-context from the KV pool: v2 has no key for it, and the server would hand
+        # it to the engine as a flag that does not exist
+        for section in ("server", "engine"):
+            for value in (True, False):
+                old = {"server": {"model": "m.basalt"}, "engine": {"max-context": 8192}}
+                old[section]["slot-full-context"] = value
+                new = migrate.migrated(old)
+                self.assertEqual(new["models"], [{"model": "m.basalt", "max-context": 8192}])
+                self.assertNotIn("engine", new)
+                with tempfile.TemporaryDirectory() as d:
+                    out = Path(d) / "v2.json"
+                    out.write_text(json.dumps(new))
+                    cfg = load_config_file(str(out), build_parser())
+                    words = cfg.models[0].argv + cfg.models[0].shared_words + cfg.models[0].own_words
+                    self.assertNotIn("--slot-full-context", words)
 
     def test_entry_keys_cover_all_serve_model_options(self):
         missing = (ENTRY_OPTIONS | MODEL_OPTIONS) - migrate.MODEL_OPTIONS

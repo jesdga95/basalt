@@ -29,13 +29,17 @@ bool cells_copy(uint8_t* host, uint8_t* dev, size_t at, size_t n, size_t row, in
     return n == 0 || one(host, addr(at), n);
 }
 
-bool SharedKvPool::hold_floor(uint64_t bytes, std::string& err) {
+bool SharedKvPool::open_reservoir(std::string& err) {
     const uint64_t gran = vmm::supported() ? vmm::granularity() : 0;
     if (gran == 0) {
         err = "the KV floor needs the driver's virtual memory management, which this card lacks";
         return false;
     }
-    return reservoir.hold(bytes, gran, vmm_page_source(), err);
+    return reservoir.active() || reservoir.open(gran, vmm_page_source());
+}
+
+bool SharedKvPool::hold_floor(uint64_t bytes, std::string& err) {
+    return open_reservoir(err) && reservoir.hold(bytes, reservoir.granule(), vmm_page_source(), err);
 }
 
 bool hold_kv_floor(SharedKvPool& shared, int64_t floor, const KvFloorPlan& plan, uint64_t budget, const std::string& label,
@@ -44,27 +48,25 @@ bool hold_kv_floor(SharedKvPool& shared, int64_t floor, const KvFloorPlan& plan,
     if (floor == 0 || floor_bytes == 0) return true;
     size_t free_b = 0, total_b = 0;
     gpu_mem_info(&free_b, &total_b);
-    const uint64_t room = kv_floor_room(budget, free_b, after);
+    // pages the reservoir already has (a model that opened it and backed cells while loading) are part of the floor
+    const uint64_t room = kv_floor_room(budget, (uint64_t) free_b + shared.reservoir.owned_bytes(), after);
     shared.floor_asked = floor;
-    shared.floor_card = {label,
-                         room < budget ? "the card leaves it, beside the " + std::to_string(after >> 20) + " MiB the expert tier and its staging need at least,"
-                                       : "the KV pool has",
-                         plan, room};
+    shared.floor_card = {label, plan, room};
     if (floor_bytes > room) {
         if (defer) return true;   // check_kv_floors refuses it, with the slots' buffers counted
         err = kv_floor_refusal(floor, {shared.floor_card});
-        shared.floor_card.plan.conv = nullptr;
+        shared.floor_card.plan.conv = shared.floor_card.plan.first = nullptr;
         return false;
     }
     shared.floor_one_conv = plan.conv ? plan.conv(plan.context) : 0;
-    if (!defer) shared.floor_card.plan.conv = nullptr;   // the plan reads the start's state: check_kv_floors alone uses it
+    if (!defer) shared.floor_card.plan.conv = shared.floor_card.plan.first = nullptr;   // the plan reads the start's state: check_kv_floors alone uses it
     std::string why;
     if (!shared.hold_floor(floor_bytes, why)) {
-        err = label + ": --kv-pool " + kv_floor_text(floor) + ": the card could not give the " + std::to_string(floor_bytes >> 20) +
-              " MiB of KV held from start (" + why + ")";
+        err = card_prefix(label) + "--kv-pool " + kv_floor_text(floor) + ": the card could not give the " +
+              std::to_string(floor_bytes >> 20) + " MiB of KV held from start (" + why + ")";
         return false;
     }
-    basalt::log::info("basalt kv", "%s: --kv-pool %s: %.2f GiB of KV held from start%s", label.c_str(), kv_floor_text(floor).c_str(),
+    basalt::log::info("basalt kv", "%s--kv-pool %s: %.2f GiB of KV held from start%s", card_prefix(label).c_str(), kv_floor_text(floor).c_str(),
                       (double) floor_bytes / 1073741824.0, floor == kKvFloorFull ? ", never trimmed" : ", elastic above it");
     return true;
 }
@@ -77,15 +79,12 @@ bool check_kv_floors(const std::vector<KvFloorCheck>& cards, std::string& err) {
         floor = c.shared->floor_asked;
         KvFloorCard k = c.shared->floor_card;
         const uint64_t budget = c.shared->pool.budget(), left = budget > c.unmapped ? budget - c.unmapped : 0;
-        if (left < k.room) {
-            k.room = left;
-            k.why = "the KV pool keeps, once the slots' own buffers are placed,";
-        }
+        k.room = std::min(k.room, left);
         rooms.push_back(std::move(k));
     }
     err = kv_floor_refusal(floor, rooms);
     for (const KvFloorCheck& c : cards)
-        if (c.shared) c.shared->floor_card.plan.conv = nullptr;   // its captures live only through the start
+        if (c.shared) c.shared->floor_card.plan.conv = c.shared->floor_card.plan.first = nullptr;   // its captures live only through the start
     return err.empty();
 }
 

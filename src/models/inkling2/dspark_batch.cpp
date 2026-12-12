@@ -1,5 +1,6 @@
 // src/models/inkling2/dspark_batch.cpp - the DSpark drafter's multi-session batch and its flags.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/device_take.hpp"
 #include "models/inkling2/dspark.hpp"
 #include "models/inkling2/dspark_internal.hpp"
 #include "models/inkling2/dflash2.hpp"
@@ -46,13 +47,8 @@ DsparkBatch::~DsparkBatch() {
 }
 
 void* DsparkBatch::dev(size_t bytes, bool& ok) {
-    void* p = nullptr;
-    if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
-        ok = false;
-        return nullptr;
-    }
-    cudaMemset(p, 0, std::max<size_t>(bytes, 16));
-    allocs_.push_back(p);
+    void* const p = core::device_take(allocs_, bytes, ok);
+    if (p) cudaMemset(p, 0, std::max<size_t>(bytes, 16));
     return p;
 }
 
@@ -355,22 +351,6 @@ model::Result DsparkBatch::take(int slot, int pending, int32_t* ids, float* conf
 }
 
 // ---- flags ----------------------------------------------------------------------------------------------------------------
-
-bool dspark_parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o) {
-    if (a == "--spec") {
-        o.spec = std::atoi(args.next("--spec"));
-        o.spec_given = true;
-    } else if (a == "--suffix-draft") {
-        o.suffix_draft = std::atoi(args.next("--suffix-draft"));
-    } else if (a == "--draft-log") {
-        core::diagnostics().draft_log = args.next("--draft-log");
-    } else if (a == "--draft-vocab") {
-        dflash2_vocab_file() = args.next("--draft-vocab");
-    } else {
-        return false;
-    }
-    return true;
-}
 
 void dspark_finish_flags(program::CommonOptions& o) {
     core::ModelFile file;

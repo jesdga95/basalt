@@ -7,37 +7,8 @@
 #include <sstream>
 
 namespace basalt::models::hy4flash {
-namespace {
-
 using core::Json;
 using namespace basalt::model::pack_json;
-
-double num_or(const Json* j, double d) { return j && j->is_number() ? j->num() : d; }
-
-// The meta parser keeps only the head of long arrays; the Engram token map (one entry per vocabulary id) is read from
-// the raw text.
-bool read_int_array(const std::string& text, const char* key, std::vector<int32_t>& out) {
-    const std::string needle = std::string("\"") + key + "\"";
-    size_t p = text.find(needle);
-    if (p == std::string::npos) return false;
-    p = text.find('[', p);
-    if (p == std::string::npos) return false;
-    ++p;
-    out.clear();
-    const char* s = text.c_str();
-    while (p < text.size()) {
-        while (p < text.size() && (s[p] == ' ' || s[p] == ',' || s[p] == '\n')) ++p;
-        if (p >= text.size() || s[p] == ']') break;
-        char* end = nullptr;
-        const long long v = std::strtoll(s + p, &end, 10);
-        if (end == s + p) return false;
-        out.push_back((int32_t) v);
-        p = (size_t) (end - s);
-    }
-    return !out.empty();
-}
-
-}  // namespace
 
 bool open_pack(const std::string& path, Pack& p, std::string& err) {
     if (!p.file.open(path, err) || !p.file.load_meta(err)) return false;
@@ -234,7 +205,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         }
         std::vector<uint8_t> raw;
         if (!p.file.read("meta", raw, err)) return false;
-        if (!read_int_array(std::string(raw.begin(), raw.end()), "hy_v4_flash.engram.token_map", e.token_map) ||
+        if (!int_array(std::string(raw.begin(), raw.end()), "hy_v4_flash.engram.token_map", e.token_map) ||
             e.pad_token_id < 0 || (size_t) e.pad_token_id >= e.token_map.size()) {
             err = path + ": the Engram token map is missing";
             return false;

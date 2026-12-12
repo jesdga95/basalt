@@ -1,6 +1,7 @@
 // src/models/qwen4exp/decode/dmtp.cpp - the DMTP drafter's runtime: bind, mix, commit, draft and capture.
 #include "basalt/models/qwen4exp/decode/dmtp.hpp"
 
+#include "basalt/core/device_take.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
@@ -56,13 +57,8 @@ DmtpDrafter::~DmtpDrafter() {
 }
 
 void* DmtpDrafter::dev(size_t bytes, bool& ok) {
-    void* p = nullptr;
-    if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
-        ok = false;
-        (void) cudaGetLastError();
-        return nullptr;
-    }
-    allocs_.push_back(p);
+    void* const p = core::device_take(allocs_, bytes, ok);
+    if (!p) (void) cudaGetLastError();
     return p;
 }
 
