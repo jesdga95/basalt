@@ -261,6 +261,107 @@ void unit_tests() {
         check(SuffixDrafter::fill_tokens(9) == 8 && SuffixDrafter::fill_tokens(16) == SuffixDrafter::LONG_ORDER,
               "a wider window asks for at most LONG_ORDER");
         check(SuffixDrafter::fill_tokens(4) == 3 && SuffixDrafter::fill_tokens(2) == 1, "a narrow window asks for its own room");
+    {   // the cursor reads on from the position it found, one accepted token at a time
+        SuffixDrafter d;
+        std::vector<int32_t> doc;
+        for (int i = 0; i < 24; ++i) doc.push_back(100 + i);          // the source
+        d.append(doc.data(), doc.size());
+        for (int i = 0; i < 8; ++i) d.append(100 + i);                // quoting it
+        int32_t out[8] = {};
+        const int n1 = d.propose(8, out);
+        check(n1 == 8 && out[0] == 108 && out[7] == 115, "the quote is answered from the source");
+        d.append(out, (size_t) n1);                                   // every token accepted
+        const int n2 = d.propose(8, out);
+        check(n2 == 8 && out[0] == 116 && out[7] == 123, "the cursor reads on from the same source");
+    }
+    {   // propose is idempotent: serve calls it twice in a round with no append in between
+        SuffixDrafter d;
+        const std::vector<int32_t> doc = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+        d.append(doc.data(), doc.size());
+        const int32_t again[] = {10, 11, 12};
+        d.append(again, 3);
+        int32_t out1[8] = {}, out2[8] = {};
+        const int n1 = d.propose(6, out1);
+        const int n2 = d.propose(6, out2);
+        check(n1 == n2 && n1 > 0 && d.last_match() > 0 &&
+              std::memcmp(out1, out2, (size_t) n1 * sizeof(int32_t)) == 0,
+              "propose twice without an append returns the same proposals");
+    }
+    {   // one token off the source clears the cursor; the next proposal is the search answer
+        SuffixDrafter d;
+        SuffixDrafter fresh;
+        std::vector<int32_t> doc;
+        for (int i = 0; i < 24; ++i) doc.push_back(100 + i);
+        d.append(doc.data(), doc.size());
+        for (int i = 0; i < 8; ++i) d.append(100 + i);
+        int32_t out[8] = {};
+        d.propose(8, out);
+        d.append(108); d.append(109);
+        d.append(999);                                                // off the source
+        for (int i = 0; i < 8; ++i) d.append(100 + i);                // quoting again
+        fresh.append(doc.data(), doc.size());
+        const int32_t tail2[] = {100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 999,
+                                 100, 101, 102, 103, 104, 105, 106, 107};
+        fresh.append(tail2, 19);
+        int32_t fo[8] = {};
+        const int nf = fresh.propose(8, fo);
+        const int n = d.propose(8, out);
+        check(n == 8 && n == nf && out[0] == 108 && d.last_match() == 8 &&
+              std::memcmp(out, fo, (size_t) nf * sizeof(int32_t)) == 0 &&
+              d.last_match() == fresh.last_match(),
+              "a divergent token clears the cursor and the search answers");
+    }
+    {   // last_match is the matched suffix length, not the number of proposals
+        SuffixDrafter d;
+        std::vector<int32_t> doc;
+        for (int i = 0; i < 64; ++i) doc.push_back(7000 + i);
+        d.append(doc.data(), doc.size());
+        for (int i = 0; i < 12; ++i) d.append(7000 + i);              // quoting twelve
+        int32_t out[20] = {};
+        const int n = d.propose(20, out);
+        check(n == 20 && d.last_match() == 12, "last_match is the matched suffix, not the proposal length");
+        d.append(out, (size_t) n);
+        int32_t narrow[4] = {};
+        const int nn = d.propose(4, narrow);
+        check(nn == 4 && d.last_match() == 32, "last_match stays the matched suffix on a narrow proposal");
+    }
+    {   // periodic text: the cursor keeps the quote going round after round
+        SuffixDrafter d;
+        const std::vector<int32_t> doc = {1, 2, 3, 1, 2, 3, 1, 2, 3};
+        d.append(doc.data(), doc.size());
+        int32_t out[6] = {};
+        const int n1 = d.propose(3, out);
+        check(n1 == 3 && out[0] == 1 && out[1] == 2 && out[2] == 3, "periodic continuation");
+        d.append(out, (size_t) n1);
+        const int n2 = d.propose(3, out);
+        check(n2 == 3 && out[0] == 1 && out[1] == 2 && out[2] == 3, "the cursor keeps the periodic quote going");
+        d.append(out, (size_t) n2);
+        const int n3 = d.propose(3, out);
+        check(n3 == 3 && out[0] == 1 && out[1] == 2 && out[2] == 3, "and keeps going after another full round");
+    }
+    {   // a slot carrying a live cursor into a different admission starts fresh
+        const std::vector<int32_t> live1 = {10, 11, 12, 13, 14, 15, 16, 10, 11, 12, 13};
+        SuffixDrafter slot(3, 64, 4096);
+        slot.sync(live1.data(), live1.size());
+        int32_t out[4] = {};
+        check(slot.propose(3, out) == 3 && out[0] == 14, "the first conversation seeds the cursor");
+        const std::vector<int32_t> live2 = {90, 91, 92, 93, 94, 95, 90, 91, 92, 93};
+        const int32_t pick2 = 94;
+        SuffixDrafter prepared(3, 64, 4096);
+        prepared.sync(live2.data(), live2.size());
+        prepared.append(pick2);
+        SuffixDrafter reference(3, 64, 4096);
+        reference.sync(live2.data(), live2.size());
+        reference.append(pick2);
+        check(slot.sync_and_append(live2.data(), live2.size(), pick2, &prepared),
+              "a different admission reuses the slot");
+        int32_t sa[4] = {}, sb[4] = {};
+        const int na = slot.propose(3, sa);
+        const int nb = reference.propose(3, sb);
+        check(na == nb && na == 3 && std::memcmp(sa, sb, 3 * sizeof(int32_t)) == 0 &&
+              slot.last_match() == reference.last_match(),
+              "a stale cursor does not survive admission");
+    }
         std::vector<int32_t> doc;   // a 16-token stretch quoted once more: a 16-token match behind the tail
         for (int i = 0; i < 32; ++i) doc.push_back(7000 + i);
         for (int i = 0; i < 16; ++i) doc.push_back(7000 + i);
