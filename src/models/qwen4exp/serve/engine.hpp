@@ -679,7 +679,13 @@ private:
     basalt::kernels::SamplerParams solo_sp_{};
     int64_t solo_drawn_pos_ = -1;
     int32_t solo_drawn_anchor_ = -1;
-    int solo_drawn_n_ = 0;
+    int solo_drawn_n_ = 0, solo_drawn_slot_ = -1;
+    uint64_t df_settle_failed_gen_ = 0;
+    void clear_solo_proposal() {
+        solo_n_ = solo_drawn_n_ = 0;
+        solo_drawn_slot_ = solo_drawn_anchor_ = -1;
+        solo_drawn_pos_ = -1;
+    }
     basalt::core::DraftCumAdapt solo_cum_{draft_table()};
     // --exp mtp_rule=1: the cost-aware draft rule (DraftRule) for the solo windows' chains and windows
     bool solo_rule_on_ = false;

@@ -7,7 +7,6 @@ import io
 import json
 import os
 import re
-import socket
 import subprocess
 import sys
 import tempfile
@@ -42,6 +41,7 @@ from serve.config import (  # noqa: E402
 )
 from serve.engine.flags import flag_value  # noqa: E402
 from serve.security import exposed_without_key  # noqa: E402
+from serve.tests.support import free_port  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TMP = tempfile.TemporaryDirectory()
@@ -542,21 +542,41 @@ class SlotContext(unittest.TestCase):
         self.assertIn("--slot-full-context", file_words)
 
     def test_kv_pool_setting(self):
-        """On by default (no engine word); --no-kv-pool or "kv-pool": false asks the engine for --kv-pool off, and the
-        context stays per slot as given; the engine refuses it with one slot."""
+        """On by default (no engine word); --no-kv-pool, "kv-pool": false and --kv-pool off are the old word for full and go to
+        the engine as off; full and a count of tokens (300000, 300k, 1M) go through as given and are validated here."""
         _, _, file_words, cli_words = parse(["--max-running", "4", "--max-context", "65536"])
         self.assertNotIn("--kv-pool", file_words + cli_words)
         a, _, file_words, cli_words = parse(["--max-running", "4", "--max-context", "65536", "--no-kv-pool"])
-        self.assertFalse(a.kv_pool)
+        self.assertEqual(a.kv_pool, "off")
         self.assertEqual(flag_value(cli_words, "--kv-pool"), "off")
         self.assertEqual(flag_value(cli_words, "--max-running"), "4")
         self.assertEqual(flag_value(cli_words, "--max-context"), "65536")
-        (a, _, file_words, _), = model_settings(build_parser(), ["--config", conf({"models": [{"model": "a.basalt", "max-running": 2, "kv-pool": False}]})])
-        self.assertFalse(a.kv_pool)
-        self.assertEqual(flag_value(file_words, "--kv-pool"), "off")
+        for given in ("full", "300000", "300k", "1M"):
+            a, _, _, cli_words = parse(["--kv-pool", given])
+            self.assertEqual(a.kv_pool, given)
+            self.assertEqual(flag_value(cli_words, "--kv-pool"), given)
+        a, _, file_words, cli_words = parse(["--kv-pool", "on"])
+        self.assertNotIn("--kv-pool", file_words + cli_words)
+        for bad in ("0", "-5", "12x", "fulll", "1.5M", ""):
+            with self.assertRaises(SystemExit):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    parse(["--kv-pool", bad])
+        for given, word in ((False, "off"), (True, "on"), ("full", "full"), (300000, "300000"), ("300k", "300k"), ("1M", "1M")):
+            (a, _, file_words, _), = model_settings(build_parser(), ["--config", conf({"models": [{"model": "a.basalt", "max-running": 2, "kv-pool": given}]})])
+            self.assertEqual(a.kv_pool, word)
+            self.assertEqual(flag_value(file_words, "--kv-pool"), None if word == "on" else word)
+        for bad in ("fulll", 0, -3, 1.5, [1], None):
+            with self.assertRaises(ValueError):
+                model_settings(build_parser(), ["--config", conf({"models": [{"model": "a.basalt", "kv-pool": bad}]})])
+        # the command line wins over the file: on beats the entry's full
+        (a, _, file_words, cli_words), = model_settings(build_parser(), ["--config", conf({"models": [{"model": "a.basalt", "kv-pool": "full"}]}), "--kv-pool", "on"])
+        self.assertEqual(a.kv_pool, "on")
+        self.assertNotIn("--kv-pool", file_words + cli_words)
         from serve.config import slots_text
-        self.assertEqual(slots_text(4, 65536, True), "slots 4 \u00d7 up to 65536 ctx")
-        self.assertEqual(slots_text(4, 65536, False), "slots 4 \u00d7 65536 ctx")
+        self.assertEqual(slots_text(4, 65536, "on"), "slots 4 \u00d7 up to 65536 ctx")
+        self.assertEqual(slots_text(4, 65536, "300000"), "slots 4 \u00d7 up to 65536 ctx")
+        self.assertEqual(slots_text(4, 65536, "full"), "slots 4 \u00d7 65536 ctx")
+        self.assertEqual(slots_text(4, 65536, "off"), "slots 4 \u00d7 65536 ctx")
 
     def test_answer_room_setting(self):
         """auto by default; auto or a whole number of tokens by the command line or the config; anything else is refused."""
@@ -676,12 +696,6 @@ class ApiKey(unittest.TestCase):
         self.assertTrue(exposed_without_key("0.0.0.0", ""))
         self.assertFalse(exposed_without_key("0.0.0.0", "k"))
         self.assertFalse(exposed_without_key("127.0.0.1", ""))
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 class Startup(unittest.TestCase):

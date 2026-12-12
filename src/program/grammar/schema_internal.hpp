@@ -16,6 +16,20 @@
 
 namespace basalt::program::grammar {
 
+/// Splits str at every occurrence of delimiter (an empty str gives one empty part).
+inline std::vector<std::string> split(const std::string& str, const std::string& delimiter) {
+    std::vector<std::string> parts;
+    size_t start = 0;
+    size_t end = str.find(delimiter);
+    while (end != std::string::npos) {
+        parts.push_back(str.substr(start, end - start));
+        start = end + delimiter.length();
+        end = str.find(delimiter, start);
+    }
+    parts.push_back(str.substr(start));
+    return parts;
+}
+
 /// Unescapes one RFC 6901 JSON Pointer reference token (~1 -> /, ~0 -> ~) in a single left-to-right pass.
 inline bool json_pointer_unescape(std::string_view token, std::string& out) {
     out.clear();

@@ -1,6 +1,6 @@
 // route_window_parity - the verify window's batched routing against the per-token calls, bit for bit.
 //
-// `moe_route_window` replaces n per-token (projection + top-k) pairs by one multi-column BF16 projection and one
+// The verify window's routing replaces n per-token (projection + top-k) pairs by one multi-column BF16 projection and one
 // n-token top-k.  Speculative decoding is exact only if a token's route does not depend on how many tokens share
 // its window, so both batched kernels must equal their one-token forms exactly - this checks that on random data
 // shaped like the router (2560 -> 256, top-10) and like the shared-expert gate (2560 -> 1).
