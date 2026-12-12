@@ -595,7 +595,7 @@ public:
     virtual int max_slots() const = 0;
     /// Whether a served start with these flags backs its slots from the model's KV pool (continuous.md): it then runs every
     /// request in a slot, --max-running of them (vLLM's max_num_seqs, 1 when unset). False: a start whose sessions hold
-    /// their own cells (--kv-pool off, --kv-resident, a layer split), which serves one request at a time in its solo
+    /// their own cells (--kv-resident, a layer split), which serves one request at a time in its solo
     /// session unless --max-running asks for more slots.
     virtual bool pooled_slots(const program::CommonOptions& o) const {
         (void) o;

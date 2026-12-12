@@ -20,7 +20,7 @@ OWN_FORMS = {
     "answer-room": {"type": ["string", "integer"]},
     "gpu": {"anyOf": [SCALAR, {"type": "array", "items": {"type": "number"}}]},
     "gpu-share": {"anyOf": [SCALAR, {"type": "array", "items": {"type": "number"}}]},
-    "kv-pool": {"type": ["boolean", "string", "integer"]},
+    "kv-pool": {"anyOf": [{"const": True}, {"type": ["string", "integer"]}]},
 }
 
 

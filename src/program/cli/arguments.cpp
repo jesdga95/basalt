@@ -135,10 +135,8 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::more_samplers: o.more_samplers = text == "on"; break;
     case Flag::kv_pool: {
         const std::string value = args.next(row.name);
-        bool was_off = false;
         std::string why;
-        if (!basalt::core::parse_kv_floor(value, o.kv_floor, was_off, why)) { basalt::log::error("basalt", "--kv-pool: %s", why.c_str()); return 2; }
-        if (was_off) basalt::log::info("basalt", "--kv-pool off now means --kv-pool full: the KV for every slot's whole context is allocated at start and held");
+        if (!basalt::core::parse_kv_floor(value, o.kv_floor, why)) { basalt::log::error("basalt", "--kv-pool: %s", why.c_str()); return 2; }
         break;
     }
     case Flag::gap_warnings: {
