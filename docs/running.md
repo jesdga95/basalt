@@ -24,8 +24,10 @@ pool could need, `--max-running` x `--max-context`, all allocated at start and n
 KV, and the process's VRAM stays flat. `--max-context` still caps every conversation, whatever N is. A start whose floor does not fit is
 refused with the numbers and the largest N that does (with that N the start runs). A floor held from start is VRAM the expert tier does not get:
 a small one fits the room the tier leaves for prompts and caches and changes nothing else, a larger one makes the tier smaller (the
-start log says by how much). `--no-kv-pool` (config `"kv-pool": false`) is the old word for `full`. Qwen4 does
-not take `full` or N yet.
+start log says by how much). `--no-kv-pool` (config `"kv-pool": false`) is the old word for `full`. Qwen4 and
+Qwen3.8-Flash-Next hold the floor at the end of the start, once the expert cache is placed: a floor that fits the VRAM left free
+beside the cache changes nothing else, a larger one takes the cache's last slots, as the conversations it stands for would (the
+start log says how many), and one that does not fit is refused there.
 
 A request's tokens are the same alone and batched (greedy) when every routed expert is computed on one side: all on the GPU
 (Qwen4-35B-A3B resident) or all on the CPU. With experts split between VRAM and RAM (an expert cache, the CPU pool, the PCIe

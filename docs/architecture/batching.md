@@ -133,6 +133,20 @@ slots as without one; a larger one sizes the tier from the rest less and keeps t
 which. Without a floor the reservoir holds nothing and every page is mapped and released as before. The cells and bits are
 those of the elastic pool, whatever the floor.
 
+qwen4exp's elastic KV has no pool budget: a grow takes the card's free memory above the reserve and the window graphs'
+headroom, then the expert cache's tail down to the slots a prompt chunk needs (`Engine::kv_fit_side`). Its `core::KvArena` is
+the layout of a layer's pool arrays over `ElasticArray` ranges, and with a floor the arenas of a card take their pages from that
+card's `KvReservoir` (`KvArena::set_card_reservoir`, opened before the first session backs a cell). The floor is held at the end
+of the start (`Engine::hold_pool_floor`, from `Session::prepare`), when its room is exactly what the card can still give
+(`pool_floor_room.hpp`: the pages its sessions hold, the free memory, and the cache's tail in the whole segments a shrink gives
+back), so the count a refusal names starts. The cache is sized as without a floor: a floor that fits the free memory leaves the
+placement as it is, a larger one takes the cache's tail (`graph_room_side`), as a conversation of that size would. While serving, a grow counts the floor's free
+pages before any device memory (`kv_fresh_bytes`), and so do the ceiling and the reproducible budget. An idle conversation
+does not leave VRAM for a read's buffers while every page out is inside the floor (`park_frees_vram`): its cells would go back
+to the floor, not to the card. A start whose sessions
+hold their whole K/V anyway (KV streaming, `--vram-elastic`, a dense pack, a context the base cells cover) says the floor is
+held already.
+
 ### Adding batching to a model
 
 1. Split the session's allocations: per-slot state in the session, the forward scratch in one object the sessions share.

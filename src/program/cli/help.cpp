@@ -180,7 +180,7 @@ void usage() {
                  "                       or 1M; k is x1000, M is x1000000). full: the floor is --max-running x --max-context, all\n"
                  "                       allocated at start and never trimmed. A start whose floor does not fit is refused with\n"
                  "                       the largest N that does. --max-context still caps each conversation. off is the old\n"
-                 "                       spelling of full. Not yet supported on Qwen4\n"
+                 "                       spelling of full\n"
                  "  --mtp-max-t M        cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"

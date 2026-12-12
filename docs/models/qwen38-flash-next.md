@@ -49,7 +49,9 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
   cache reaches the slots a prompt chunk needs, past which a request is refused. The cells come from the VRAM free above the
   reserve (with slots, above the window graphs' room too), then from the expert cache's tail. The server's `kv` line states
   the same ceiling in GiB and tokens ([the console log](../running.md#the-console-log)), and `/v1/status` gives its current value as
-  `context.elastic_kv_ceiling` (null without elastic KV), so a client can compact a conversation first.
+  `context.elastic_kv_ceiling` (null without elastic KV), so a client can compact a conversation first. `--kv-pool N` or
+  `full` holds the KV of N tokens (or of every slot's whole context) from the end of the start: those cells take no VRAM
+  when a request backs them and give none back, and the ceiling counts them ([running](../running.md#concurrent-requests)).
 
 ## Long prompts
 
