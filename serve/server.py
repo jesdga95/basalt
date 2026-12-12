@@ -30,7 +30,7 @@ faulthandler.enable()   # a segfault leaves a Python traceback on stderr, before
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # also runnable as a script
-from serve import ROOT, service  # noqa: E402
+from serve import ROOT, service, upgrade  # noqa: E402
 from serve.config import (build_parser, check_engine_flags,  # noqa: E402
                           engine_flags_of, grammar_words, model_line, model_settings, more_samplers_on, settings_view,
                           sampling_defaults_from_config, sampling_items, shared_line, slots_text,
@@ -619,6 +619,10 @@ def main() -> int:
     shared = Shared(logs)
     shared.image_sources = image_sources
     shared.settings_view = settings_view(a.config, sys.argv[1:])
+    # the console updates this install from a GitHub release: the check, the download and the swap live in
+    # serve/upgrade.py; this process only ends into exec_self() once the new files are in place
+    restart_into = False
+    shared.upgrade = upgrade.Manager(ROOT, engine_bin=None if a.mock_engine else engine_bin)
     used_argv = settings[0][1]
     if any(x == "--api-key" and i + 1 < len(used_argv) and not used_argv[i + 1].strip() or x.strip() == "--api-key="
            for i, x in enumerate(used_argv)):
@@ -860,6 +864,10 @@ def main() -> int:
                 time.sleep(2)
                 rc = 1
                 raise KeyboardInterrupt
+            if shared.upgrade.restart_requested():      # the release is in place: end cleanly, then run it
+                rc = 0
+                restart_into = True
+                raise KeyboardInterrupt
     except KeyboardInterrupt:
         stopped.set()
         if not rc:
@@ -881,6 +889,8 @@ def main() -> int:
         if lifeline.reap():
             print("[server] an engine was still running and was ended", file=sys.stderr, flush=True)
         print("[server] stopped", flush=True)
+    if restart_into:
+        upgrade.exec_self()                        # the same command, over the new files
     return rc
 
 
