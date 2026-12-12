@@ -1067,7 +1067,8 @@ class ClientShapes(unittest.TestCase):
                 raise BrokenPipeError("the encoder is gone")
 
         v = Vision.__new__(Vision)
-        v.dir, v.lock, v.cache, v.cache_bytes, v.pinned = Path(tempfile.mkdtemp(prefix="basalt-vision-test-")), threading.Lock(), {}, 0, {}
+        v._init_workdir("basalt-vision")
+        v.lock, v.cache, v.cache_bytes, v.pinned = threading.Lock(), {}, 0, {}
         v.proc = mock.Mock(stdin=Gone())
         with self.assertRaisesRegex(ValueError, "the vision encoder stopped"):
             v.encode([b"png"])
@@ -2608,7 +2609,7 @@ class WebApp(unittest.TestCase):
             self.assertIn(icon, body)
         for path, want in (("/web/app.js", "javascript"), ("/web/app.css", "text/css"), ("/web/mark.svg", "image/svg+xml"),
                            ("/web/favicon.svg", "image/svg+xml"), ("/web/favicon-32.png", "image/png"),
-                           ("/web/apple-touch-icon.png", "image/png"),
+                           ("/web/apple-touch-icon.png", "image/png"), ("/web/salty-card-wave.webp", "image/webp"),
                            ("/fonts/geist-latin-wght.woff2", "font/woff2"),
                            ("/fonts/geist-mono-latin-wght.woff2", "font/woff2")):
             with self.subTest(path=path):

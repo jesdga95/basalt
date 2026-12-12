@@ -12,6 +12,7 @@
 
 #include "basalt/artifact/dequant.hpp"
 #include "models/deepseek41/engram_rows.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -233,6 +234,16 @@ public:
         if (split_share_[0] || split_share_[1]) return;
         const size_t slot = m_.prompt_host().slot;
         if (slot == 0) return;
+        // EXL3/STQ layers run their own prompt path instead of MMQ PeerShare; skip unused staging.
+        bool all_exl3 = !m_.pack().experts.empty();
+        for (const ExpertLayer& e : m_.pack().experts) {
+            bool exl3 = kernels::cpu::exl3_supported(e.gu_type) || kernels::cpu::stq_pair_supported(e.gu_type);
+            if (!exl3)
+                for (int t : e.expert_gu_type)
+                    if (kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t)) { exl3 = true; break; }
+            if (!exl3) { all_exl3 = false; break; }
+        }
+        if (all_exl3) return;
         const double macs = 3.0 * (double) g_.n_embd * (double) g_.n_ff_exp;
         const core::DeviceRates r[2] = {core::device_rates(dev_[0]), core::device_rates(dev_[1])};
         prefill::ShareRates rates[2]{};

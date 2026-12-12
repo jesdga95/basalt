@@ -4,6 +4,7 @@
 #include "context.hpp"
 
 #include "basalt/artifact/dequant.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
@@ -25,6 +26,7 @@ int split_plan(Context& context) {
     // card of gpu, each earlier card the block before it.  Probed before the RAM copy, so the probes' buffers come and go
     // while the RAM is still free.
     std::vector<std::unique_ptr<PromptStage>> pstages;
+    std::string off_arch;   // an older tier card's reason, held while `off` points into it
     if (split_want) {
         const char* off = o.peer_exclusive ? "the tier's experts have no RAM copy (--peer-exclusive)"
                         : !o.resident_cpu_experts ? "no RAM copy of the experts" : nullptr;
@@ -33,6 +35,19 @@ int split_plan(Context& context) {
             auto st = std::make_unique<PromptStage>();
             st->dev = o.peer_devices[j];
             st->tier_at = j;
+            // the prompt path's kernels are compiled for this build's own architecture only (kv_stream.cu and the
+            // rest of the prefill stack are not in the peer sources of CMakeLists.txt): -DPEER_ADA=ON and
+            // -DPEER_AMPERE=ON widen the expert kernels, not these. An older tier card takes the experts and no
+            // prompt layers, or its first chunk dies on "no kernel image is available for execution on the device".
+            int ccx = 0, ccy = 0;
+            if (cudaDeviceGetAttribute(&ccx, cudaDevAttrComputeCapabilityMajor, st->dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&ccy, cudaDevAttrComputeCapabilityMinor, st->dev) == cudaSuccess &&
+                !basalt::core::cuda_cc_is_ours(ccx, ccy)) {
+                off_arch = "CUDA" + std::to_string(st->dev) + " is sm_" + std::to_string(ccx) + std::to_string(ccy) +
+                           ", and the prompt path runs on " + basalt::core::cuda_cc_name() + " only";
+                off = off_arch.c_str();
+                break;
+            }
             const basalt::core::OnDevice on(st->dev);
             st->link_gbps = link_gbps(o.reproducible);
             if (!basalt::kernels::cvec_replicate(err)) {   // this stage applies the vector on its card

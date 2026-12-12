@@ -1,0 +1,41 @@
+{
+  "submitter": "pompistyl-byte",
+  "date": "2026-12-11",
+  "commit": "fc721dec25",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "5.0 x16"
+    },
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "4.0 x4"
+    }
+  ],
+  "ram_gib": 61,
+  "cpu": "AMD Ryzen 9 9950X3D, 16 cores",
+  "ram_gbps": 68.7,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 12827.7,
+  "prefill_64k_tps": 16708.6,
+  "decode_tps": 538.8,
+  "decode_conv_tps": 253.8,
+  "decode_struct_tps": 766.8,
+  "decode_prose_tps": 268.6,
+  "accept_conv_pct": 62.8,
+  "accept_struct_pct": 93.9,
+  "accept_prose_pct": 61.3,
+  "draft_len_conv": 2.2,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 66661 --kv int8"
+}

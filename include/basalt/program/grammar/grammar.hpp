@@ -186,7 +186,12 @@ private:
     bool feed(const std::string_view& bytes, int32_t& set_id, Utf8& u) const;
     bool advance(int32_t& set_id, Utf8& u, std::string_view bytes, int32_t token_id) const;
     int32_t root_set() const;
+    int32_t word_root_set() const;
     bool fire(size_t from, bool by_token, int32_t token_id, std::string_view bytes);
+    static uint32_t find_trie_node(const Vocab& v, std::string_view prefix);
+    template <bool ClearOnPrune>
+    void walk_range(const Vocab& v, uint32_t start_node, int32_t root_set_id, const Utf8& u,
+                    std::vector<uint32_t>& out) const;
     void walk(const Vocab& v, int32_t root_set_id, const Utf8& u, std::vector<uint32_t>& out) const;
 
     std::shared_ptr<const Grammar> g_;

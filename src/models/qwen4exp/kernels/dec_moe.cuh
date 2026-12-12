@@ -7,11 +7,14 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 
+#include <type_traits>
+
 namespace basalt::kernels {
 namespace {
 
 constexpr int kDmThreads = 256;
-static_assert(kVerifyDmMaxT * 10 <= kDmCap, "a window of the tail's rows fits its entry tables");
+static_assert(kVerifySegMaxT <= kDmMixMaxT, "a solo window (the mixer split's) fits the recurrence block's rows");
+static_assert(kVerifyDmMaxRows * 8 <= kDmCap, "a window of the tail's rows fits its entry tables (8 routed experts a row)");
 
 __device__ __forceinline__ unsigned long long dm_clock() {
     unsigned long long t;
@@ -260,6 +263,30 @@ __device__ void dm_ring_head(const DmRouteArgs& a, const int32_t* res0, const in
     }
 }
 
+__device__ __forceinline__ uint32_t pack_half2(float lo, float hi) {
+    const __half2 p = __floats2half2_rn(lo, hi);
+    return *reinterpret_cast<const uint32_t*>(&p);
+}
+
+// The ring's f16 rows into mapped memory: row r of x [n_tok][n_embd] fp32 as the pairs (v_j, v_{j+8}) of each 16-value group
+// (xt::xh_pos's layout), rounded to nearest. A thread an eighth of a group: its four pairs, 16 bytes out.
+__device__ __forceinline__ void dm_xh_rows(const float* x, uint4* dst, int n_tok, int n_embd, int tid, int nt) {
+    const int n = n_tok * (n_embd / 16) * 2;
+    for (int i = tid; i < n; i += nt) {
+        const int g = i >> 1, q = i & 1;
+        const float4 lo = __ldcg((const float4*) (x + (size_t) g * 16 + 4 * q));
+        const float4 hi = __ldcg((const float4*) (x + (size_t) g * 16 + 8 + 4 * q));
+        const __half2 p0 = __floats2half2_rn(lo.x, hi.x), p1 = __floats2half2_rn(lo.y, hi.y);
+        const __half2 p2 = __floats2half2_rn(lo.z, hi.z), p3 = __floats2half2_rn(lo.w, hi.w);
+        uint4 o;
+        o.x = *reinterpret_cast<const uint32_t*>(&p0);
+        o.y = *reinterpret_cast<const uint32_t*>(&p1);
+        o.z = *reinterpret_cast<const uint32_t*>(&p2);
+        o.w = *reinterpret_cast<const uint32_t*>(&p3);
+        dst[i] = o;
+    }
+}
+
 // DEC_GLUE & 2: dm_route_kernel's mode 2 (with kinds) in one block, the mapped q8_1 rows copied from `xq` (the
 // same q8_1_store bits); called after the block's pdl_wait
 __device__ void dm_glue_ring(const DmRouteArgs& a, const void* xq, int tid) {
@@ -272,8 +299,10 @@ __device__ void dm_glue_ring(const DmRouteArgs& a, const void* xq, int tid) {
     dm_ring_head(a, a.res0, a.res1, tid, r_ids, r_kind, r_pf, r_cnt);
     int npeers = r_cnt[1];
     for (int q = 0; q < a.n_x; ++q) npeers += r_cnt[3 + q];
-    if (npeers > 0 || a.rows) {   // the q8_1 rows, 16 bytes at a time (a row is n_embd / 32 blocks of 36 bytes)
-        for (int i = tid; i < n16; i += blockDim.x) ((uint4*) a.xq_m)[i] = __ldcg((const uint4*) xq + i);
+    if (npeers > 0 || a.rows) {
+        if (a.xh) dm_xh_rows(a.x, (uint4*) a.xh_m, a.n_tok, a.n_embd, tid, blockDim.x);
+        else   // the q8_1 rows, 16 bytes at a time (a row is n_embd / 32 blocks of 36 bytes)
+            for (int i = tid; i < n16; i += blockDim.x) ((uint4*) a.xq_m)[i] = __ldcg((const uint4*) xq + i);
     }
     if (r_cnt[0] > 0) {
         const int n4 = a.n_tok * a.n_embd / 4;
@@ -333,11 +362,13 @@ __device__ void dm_glue_ring_pub(const DmRouteArgs& a, const void* xq, int tid, 
     __syncthreads();
     const int n4 = a.n_tok * (a.n_embd / 4);   // the FFN input rows the CPU pool reads, 16 bytes at a time
     for (int i = tid; i < n4; i += blockDim.x) ((float4*) a.x_m)[i] = __ldcg((const float4*) a.x + i);
+    if (a.xh) dm_xh_rows(a.x, (uint4*) a.xh_m, a.n_tok, a.n_embd, tid, blockDim.x);   // the peers' f16 rows, with the router running
     if (tid == 0)
         while (dm_ld_acquire(a.pub_ctr) < a.pub_target) __nanosleep(32);
     __syncthreads();
     const int n16 = a.n_tok * (a.n_embd / 32) * 36 / 16;   // the q8_1 rows, 16 bytes at a time
-    for (int i = tid; i < n16; i += blockDim.x) ((uint4*) a.xq_m)[i] = __ldcg((const uint4*) xq + i);
+    if (!a.xh)
+        for (int i = tid; i < n16; i += blockDim.x) ((uint4*) a.xq_m)[i] = __ldcg((const uint4*) xq + i);
     if (tid == 0) {
         while (dm_ld_acquire(a.pub_ctr + 1) == 0u) __nanosleep(32);
         if (reset) {
@@ -900,19 +931,29 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
     }
 }
 
-constexpr int kDmMaxEnt = kVerifyDmMaxT;   // entries of one group: at most one per token
+constexpr int kDmTileEnt = 12;            // entries of one group the down phase holds at a time (a group has at most one per token; more run as tiles)
 constexpr int kDmSpan = 64;               // down rows per work item
+
+constexpr int kDmTileEnt8 = 8;   // entries of one expert an item of the tensor-core experts takes (dm_tile_experts)
 
 struct DmShared {
     alignas(16) uint32_t grid[2048];                       // the format's codebook grid (stage_iq_grid)
-    alignas(16) block_q8_1 hq[kDmMaxEnt * 20];             // one group's SwiGLU rows (20 q8_1 blocks: n_ff 640; n_ff 512 uses 16)
-    alignas(16) float out[kDmMaxEnt * kDmSpan];            // one item's rows per entry
+    alignas(16) block_q8_1 hq[kDmTileEnt * 20];             // one group's SwiGLU rows (20 q8_1 blocks: n_ff 640; n_ff 512 uses 16)
+    alignas(16) float out[kDmTileEnt * kDmSpan];            // one item's rows per entry
     int32_t ids[kDmCap], kind[kDmCap], first[kDmCap], cnt[kDmCap], gstart[kDmCap], gidx[kDmCap], pos[kDmCap];
     int32_t start[kDmCap + 1], tok[kDmCap], dst[kDmCap];
     unsigned long long gptr[kDmCap];
     int32_t ng, ne;
+    int32_t ntile;                                         // the tensor-core experts' tiles (dm_tile_experts)
     int32_t stop;                                          // this block left its ring (the window aborted)
 };
+
+// The tensor-core experts' tiles over sm's groups (a group's entries in tiles of kDmTileEnt8).
+__device__ __forceinline__ int dm_tile_count(const DmShared& sm) {
+    int t = 0;
+    for (int g = 0; g < sm.ng; ++g) t += (sm.start[g + 1] - sm.start[g] + kDmTileEnt8 - 1) / kDmTileEnt8;
+    return t;
+}
 
 // The peer's waits inside a window: the abort word (device), the record (mapped), the host's doorbell (its release:
 // UINT32_MAX) and what a record names.
@@ -1048,12 +1089,12 @@ __device__ __forceinline__ void dm_experts_down(DmShared& sm, const NativeExpert
     const int ng = gu.ng, nrb = gu.nrb;
     constexpr int R = dm_down_rows<TD>(), SUB = kDmSpan / R;
     const int nsp = (int) ((L.n_embd + kDmSpan - 1) / kDmSpan);
-    int g_staged = -1;
+    int g_waited = -1, g_staged = -1, t_staged = -1;
     for (int it = b; it < ng * nsp; it += nb) {
         const int g = it / nsp, sp = it - g * nsp;
         const int e0 = sm.start[g], e1 = sm.start[g + 1];
         __syncthreads();                         // the previous item's reads of hq and out are done
-        if (g != g_staged) {
+        if (g != g_waited) {
             if (tid == 0) {
                 if (watch == nullptr) {
                     while (*(volatile unsigned int*) (done + g) < (unsigned int) nrb) __nanosleep(20);
@@ -1064,21 +1105,31 @@ __device__ __forceinline__ void dm_experts_down(DmShared& sm, const NativeExpert
             }
             __syncthreads();
             if (sm.stop) return;
-            dm_swiglu_q8(gate, up, e0, e1, (int) L.n_ff, sm.hq, tid);
-            g_staged = g;
-            __syncthreads();
+            g_waited = g;
         }
-        for (int sb = 0; sb < SUB; ++sb)
-            dm_down_item<TD>((const uint8_t*) sm.gptr[g] + L.down_off + (size_t) ((sp * SUB + sb) * R) * L.d_row, e0, e1,
-                             sm.hq, L, sp * SUB + sb, sm.out + sb * R, tid, kDmSpan, sm.gptr[g]);
-        __syncthreads();
-        constexpr int q = kDmSpan / 4;           // kDmSpan floats per entry, 16 bytes per thread
-        const int nq = (e1 - e0) * q;
-        for (int i = tid; i < nq; i += kDmThreads) {
-            const int e = i / q, c = i - e * q;
-            const int r0 = sp * kDmSpan + c * 4;
-            if (r0 < L.n_embd)
-                *(float4*) (out + (size_t) sm.dst[e0 + e] * L.n_embd + r0) = *(const float4*) &sm.out[e * kDmSpan + c * 4];
+        // a group of more entries than hq holds runs as tiles of kDmTileEnt entries: every entry's rows are its own dot
+        // products, so a tile's rows are the group's bit for bit
+        for (int t0 = e0; t0 < e1; t0 += kDmTileEnt) {
+            const int t1 = min(t0 + kDmTileEnt, e1);
+            if (g != g_staged || t0 != t_staged) {
+                if (t0 != e0) __syncthreads();   // the previous tile's reads of hq and out are done
+                dm_swiglu_q8(gate, up, t0, t1, (int) L.n_ff, sm.hq, tid);
+                g_staged = g;
+                t_staged = t0;
+                __syncthreads();
+            }
+            for (int sb = 0; sb < SUB; ++sb)
+                dm_down_item<TD>((const uint8_t*) sm.gptr[g] + L.down_off + (size_t) ((sp * SUB + sb) * R) * L.d_row, t0, t1,
+                                 sm.hq, L, sp * SUB + sb, sm.out + sb * R, tid, kDmSpan, sm.gptr[g]);
+            __syncthreads();
+            constexpr int q = kDmSpan / 4;           // kDmSpan floats per entry, 16 bytes per thread
+            const int nq = (t1 - t0) * q;
+            for (int i = tid; i < nq; i += kDmThreads) {
+                const int e = i / q, c = i - e * q;
+                const int r0 = sp * kDmSpan + c * 4;
+                if (r0 < L.n_embd)
+                    *(float4*) (out + (size_t) sm.dst[t0 + e] * L.n_embd + r0) = *(const float4*) &sm.out[e * kDmSpan + c * 4];
+            }
         }
     }
 }
@@ -1091,14 +1142,14 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
     dm_experts_down<TD>(sm, L, gate, up, out, done, b, nb, gu, watch);
 }
 
-#define DM_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(40) X(12) X(13) X(14) X(8)
-#define DM_D_FMTS(X) X(20) X(42) X(40) X(7) X(6) X(8) X(14) X(13)
+#define DM_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(40) X(46) X(12) X(13) X(14) X(8)
+#define DM_D_FMTS(X) X(20) X(42) X(40) X(46) X(7) X(6) X(8) X(14) X(13)
 #define DM_PAIRS(X) \
     X(16, 20) X(17, 20) X(18, 20) X(21, 20) X(22, 20) X(23, 20) X(29, 20) X(42, 20) \
     X(16, 42) X(17, 42) X(18, 42) X(21, 42) X(22, 42) X(23, 42) X(29, 42) X(42, 42) \
     X(16, 6) X(17, 6) X(18, 6) X(21, 6) X(22, 6) X(23, 6) X(29, 6) X(42, 6) \
     X(22, 7) X(18, 7) X(21, 7) \
-    X(40, 40) X(12, 7) X(12, 8) X(13, 8) X(14, 8) X(8, 8) X(21, 8) X(23, 8) \
+    X(40, 40) X(46, 46) X(12, 7) X(12, 8) X(13, 8) X(14, 8) X(8, 8) X(21, 8) X(23, 8) \
     X(12, 14) X(13, 14) X(14, 14) X(12, 13) X(23, 13)   // IQ3_S / IQ4_XS gate/up, Q8_0 down; Q4_K / Q5_K / Q6_K gate/up, Q6_K down; Q4_K, IQ4_XS gate/up, Q5_K down
 // the mixed gate/up layers (GU_MIX) as (gate, up, down)
 #define DM_MIX(X) X(22, 16, 42)
@@ -1212,7 +1263,8 @@ __device__ __forceinline__ unsigned int dm_ld(const unsigned int* p) { return *(
 // them in the L2.  Each part is skipped or cut short once the doorbell is in (kDmWarmGo).  Writes nothing the rings
 // read.  Not inlined: the rings' expert loop keeps its own register allocation.  `a` is taken by value: a reference to
 // the kernel parameter makes ptxas build a local copy that the non-inlined callee reads through an unset base.
-__device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const block_q8_1* xq, int n_tok, int layer,
+template<bool XH>
+__device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const uint8_t* rows, int n_tok, int layer,
                                      uint32_t next, float* logits, unsigned long long* list, unsigned int ring_arrivals) {
     __shared__ int32_t s_last, s_go;   // block-uniform decisions (go moves while the block reads it)
     __shared__ unsigned int s_n;
@@ -1236,11 +1288,31 @@ __device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const block_q8_
         int8_t* sx = (int8_t*) sm.grid;
         float* sd = (float*) (sx + (size_t) pt * a.n_embd);
         for (int i = tid; i < pt * nblk; i += kDmThreads) {
-            const int* xb = (const int*) (xq + i);   // tokens' rows back to back, nblk blocks each
-            sd[i] = __half2float(__ushort_as_half((unsigned short) (__ldcg(xb) & 0xffff)));
-            int* d = (int*) (sx + (size_t) i * 32);
+            if constexpr (XH) {   // f16 rows (pairs at xh_pos): the block's 32 values to int8 with one scale, in value order
+                const uint32_t* xw = (const uint32_t*) rows + (size_t) i * 16;   // 16 words: two groups of eight pairs
+                float v[32];
+                float amax = 0.0f;
 #pragma unroll
-            for (int j = 0; j < 8; ++j) d[j] = __ldcg(xb + 1 + j);
+                for (int w16 = 0; w16 < 16; ++w16) {
+                    const uint32_t wv = __ldcg(xw + w16);
+                    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&wv));
+                    const int gi = w16 >> 3, j = w16 & 7;
+                    v[gi * 16 + j] = f.x;
+                    v[gi * 16 + j + 8] = f.y;
+                    amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+                }
+                const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+                sd[i] = amax / 127.0f;
+                int8_t* q = sx + (size_t) i * 32;
+#pragma unroll
+                for (int j = 0; j < 32; ++j) q[j] = (int8_t) __float2int_rn(v[j] * inv);
+            } else {
+                const int* xb = (const int*) ((const block_q8_1*) rows + i);   // tokens' rows back to back, nblk blocks each
+                sd[i] = __half2float(__ushort_as_half((unsigned short) (__ldcg(xb) & 0xffff)));
+                int* d = (int*) (sx + (size_t) i * 32);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) d[j] = __ldcg(xb + 1 + j);
+            }
         }
         __syncthreads();
         const int8_t* rq = a.rq + (size_t) l1 * ne * a.n_embd;
@@ -1367,14 +1439,14 @@ template<int TY>
 __device__ __forceinline__ void dm_mix_rows_t(const uint8_t* w, size_t rb, int rows, int n_in, const block_q8_1* x, int xs,
                                               int nt, float* out, int ld, int gw, int nw, int lane) {
     const int nbk = n_in / Fmt<TY>::qk;
-    int off[kVerifyDmMaxT];
+    int off[kDmMixMaxT];
 #pragma unroll
-    for (int c = 0; c < kVerifyDmMaxT; ++c) off[c] = min(c, nt - 1) * xs;
+    for (int c = 0; c < kDmMixMaxT; ++c) off[c] = min(c, nt - 1) * xs;
     for (int r = gw; r < rows; r += nw) {
-        float s[kVerifyDmMaxT];
-        row_dot_multi<TY, kVerifyDmMaxT>(w + (size_t) r * rb, x, off, nt, nbk, lane, s);
+        float s[kDmMixMaxT];
+        row_dot_multi<TY, kDmMixMaxT>(w + (size_t) r * rb, x, off, nt, nbk, lane, s);
 #pragma unroll
-        for (int c = 0; c < kVerifyDmMaxT; ++c)
+        for (int c = 0; c < kDmMixMaxT; ++c)
             if (c < nt && lane == c) out[(size_t) c * ld + r] = s[c];
     }
 }
@@ -1398,16 +1470,16 @@ __device__ __forceinline__ void dm_mix_rows_m_t(const uint8_t* w, size_t rb, int
                                                 int xs, int nt, float* out, int ld, float (*sp)[kDmThreads / 32]) {
     constexpr int WB = kDmThreads / 32;
     const int nbk = n_in / Fmt<TY>::qk, lane = threadIdx.x & 31, wi = threadIdx.x / 32;
-    int off[kVerifyDmMaxT];
+    int off[kDmMixMaxT];
 #pragma unroll
-    for (int c = 0; c < kVerifyDmMaxT; ++c) off[c] = min(c, nt - 1) * xs;
+    for (int c = 0; c < kDmMixMaxT; ++c) off[c] = min(c, nt - 1) * xs;
     for (int r0 = blockIdx.x * WB; r0 < rows; r0 += gridDim.x * WB) {
         const int r = r0 + wi;
         if (r < rows) {
-            float s[kVerifyDmMaxT];
-            row_dot_multi<TY, kVerifyDmMaxT>(w + (size_t) r * rb, x, off, nt, nbk, lane, s);
+            float s[kDmMixMaxT];
+            row_dot_multi<TY, kDmMixMaxT>(w + (size_t) r * rb, x, off, nt, nbk, lane, s);
 #pragma unroll
-            for (int c = 0; c < kVerifyDmMaxT; ++c)
+            for (int c = 0; c < kDmMixMaxT; ++c)
                 if (c < nt && lane == c) sp[c][wi] = s[c];
         }
         __syncthreads();
@@ -1469,8 +1541,8 @@ constexpr int kDmTmaCap = 128;   // static shared-memory budget keeps TMA tables
 struct DmTmaShared {
     alignas(128) uint8_t stage[kTmaStages][kTmaStage];
     alignas(8) unsigned long long bar[kTmaStages];
-    alignas(16) block_q8_1 hq[kDmMaxEnt * 20];
-    alignas(16) float out[kDmMaxEnt * kTmaDownRows];
+    alignas(16) block_q8_1 hq[kDmTileEnt * 20];
+    alignas(16) float out[kDmTileEnt * kTmaDownRows];
     int32_t start[kDmTmaCap + 1], tok[kDmTmaCap], dst[kDmTmaCap];
     unsigned long long gptr[kDmTmaCap];
 };

@@ -21,7 +21,7 @@ from serve.service import Service
 from serve.util.text import ByteTokenizer
 
 TEMPLATE = Path(__file__).resolve().parents[1] / "chat_template.jinja"
-APP_JS = (TEMPLATE.parent / "web" / "app.js").read_text(encoding="utf-8")
+TOPBAR_JS = (TEMPLATE.parent / "web" / "topbar.js").read_text(encoding="utf-8")
 MSGS = [{"role": "user", "content": "hi"}]
 ROUTES = {"/v1/chat/completions": {"messages": MSGS, "max_tokens": 64},
           "/v1/messages": {"messages": MSGS, "max_tokens": 64},
@@ -166,6 +166,29 @@ class PoolRouting(Base):
         replica.share_model_state(primary)
         return Router(list(self.svcs.values()), pools={primary: [primary, replica]})
 
+    def test_pool_monitor_includes_both_replicas_slots(self):
+        primary = self.svcs["A"]
+        first, second = self.router.pools[primary]
+        for replica in (first, second):
+            replica.engine.batch = 2
+            replica.engine.up = True
+            replica.engine.queue_depth = lambda: 0
+            replica.engine.slot_view = lambda: None
+        self.router.current = primary
+        snap = self.router.metrics(primary, include_slots=True)
+        self.assertEqual(snap["live"]["slots"], {"total": 4, "active": 0, "queue_depth": 0})
+        self.assertEqual([r["id"] for r in snap["slots"]], [0, 1, 2, 3])
+        self.assertEqual(self.get("/slots")[1], snap["slots"])
+        self.assertEqual(self.get("/props?model=A")[1]["total_slots"], 4)
+        self.assertEqual(len(self.router.telemetry_extra()["slot_tok_s"]), 4)
+        self.assertNotIn("slots", self.router.metrics(primary))
+
+        # A stopped primary has no rows. The live replica keeps its own pair of display numbers.
+        first.engine.up = False
+        snap = self.router.metrics(primary, include_slots=True)
+        self.assertEqual([r["id"] for r in snap["slots"]], [2, 3])
+        self.assertEqual(self.get("/slots")[1], snap["slots"])
+
     def test_pool_concurrency_and_swap(self):
         replies = {}
         self.engines["A"].release.clear()
@@ -180,6 +203,7 @@ class PoolRouting(Base):
         status, metrics, _ = self.get("/metrics?model=A")
         self.assertEqual(status, 200)
         self.assertEqual([r["gpu"] for r in metrics["replicas"]], [0, 1])
+        self.assertEqual(metrics["live"]["slots"], {"total": 2, "active": 2, "queue_depth": 0})
         other = self.chat_later("B", replies, "other")
         self.wait_until(lambda: self.queued() == ["B"])
         self.assertEqual(self.post("/v1/unload", {"model": "A"})[0], 409)
@@ -194,7 +218,9 @@ class PoolRouting(Base):
         self.assertIn("GPU one.", replies["second"][1])
         self.assertEqual(self.order(), [("start", "A"), ("start", "A replica"),
                                         ("end", "A"), ("end", "A replica"), ("start", "B")])
-        self.assertEqual(self.get("/metrics?model=A")[1]["totals"]["requests"], 2)
+        metrics = self.get("/metrics?model=A")[1]
+        self.assertEqual(metrics["totals"]["requests"], 2)
+        self.assertEqual({(r["gpu"], r["slot"]) for r in metrics["requests"]}, {(0, 0), (1, 1)})
 
     def test_session_follows_its_replica_and_spreads_when_full(self):
         primary = self.svcs["A"]
@@ -744,7 +770,7 @@ class Preload(Base):
         self.wait_until(lambda: ("start", "A") in self.events)
         later = {}
         t = self.chat_later("A", later)
-        self.wait_until(lambda: self.queued() == ["A"])
+        self.wait_until(lambda: self.queued() == ["A", "A"])   # the preload's turn stays queued while A loads
         self.engines["A"].gate.set()
         t.join(10)
         self.assertEqual(later["A"][0], 200)
@@ -765,8 +791,8 @@ class Page(Base):
         return {m["id"]: m for m in self.get("/metrics")[1]["models"]}[name]["status"]["value"]
 
     def test_the_page_posts_routes_and_reads_values_the_server_has(self):
-        picker, unload = (APP_JS.split(f"function {f}")[1].split("\n}\n")[0] for f in ("drawModels", "unloadView"))
-        self.assertEqual(set(re.findall(r'control\("([^"]+)"', APP_JS)), {"v1/load", "v1/unload"})
+        picker, unload = (TOPBAR_JS.split(f"function {f}")[1].split("\n  }\n")[0] for f in ("modelPop", "unloadView"))
+        self.assertEqual(set(re.findall(r'control\("([^"]+)"', TOPBAR_JS)), {"v1/load", "v1/unload"})
         self.engines["B"].fail = "boom"
         self.assertEqual(self.post("/v1/load", {"model": "B"})[0], 503)
         seen = {self.status("A"), self.status("B")}             # unloaded, failed
@@ -775,7 +801,7 @@ class Page(Base):
             self.assertEqual(status, 200, body)
             self.assertEqual(self.status("A"), after, path)
             seen.add(after)
-        posts = set(re.findall(r'\bv === "(\w+)"', picker)) | set(re.findall(r'status\.value === "(\w+)"', unload))
+        posts = set(re.findall(r'\bst === "(\w+)"', picker)) | set(re.findall(r'status\.value === "(\w+)"', unload))
         self.assertEqual(posts, seen)                           # the values a row loads at and the button unloads at
 
 

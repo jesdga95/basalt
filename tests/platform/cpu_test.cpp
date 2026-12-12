@@ -107,8 +107,8 @@ int main() {
         check(all.p_cores > 0 && all.e_cores > 0, "a hybrid processor has cores of both classes");
         check(all.p_cores + all.e_cores == (int) all.worker_cores.size(), "and the two classes add up to its cores");
     }
-    // An x86 kernel names a hybrid processor's classes in its two hybrid PMUs' CPU lists (it has no cpu_capacity):
-    // where this process may run on CPUs of both lists, the topology must say hybrid.
+    // An x86 kernel names a hybrid processor's classes in its two hybrid PMUs' CPU lists, whatever cpu_capacity it
+    // publishes: where this process may run on CPUs of both lists, the topology must say hybrid.
     {
         const auto listed = [](const char* path, const std::vector<int>& cpus) {
             std::FILE* f = std::fopen(path, "r");

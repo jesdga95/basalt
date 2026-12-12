@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 #include "basalt/log.hpp"
 
 namespace basalt::kernels {
@@ -760,36 +761,54 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_seg_kernel(QsaS
     }
 }
 
-// The four heads' dot products summed across the warp with the xor butterfly's pairing (16, 8, 4, 2, 1), but transposed so
-// that each exchange moves only the values the partner keeps: the sums are the butterfly's bit for bit (an add commutes).
-// Lane 0 returns the relu-sum over the heads in head order.
-__device__ __forceinline__ float heads_score(float a0, float a1, float a2, float a3, int lane) {
-    const bool hi = (lane & 16) != 0, b = (lane & 8) != 0;
-    const float r0 = __shfl_xor_sync(0xffffffffu, hi ? a0 : a2, 16);
-    const float r1 = __shfl_xor_sync(0xffffffffu, hi ? a1 : a3, 16);
-    const float e0 = (hi ? a2 : a0) + r0, e1 = (hi ? a3 : a1) + r1;
-    const float r2 = __shfl_xor_sync(0xffffffffu, b ? e0 : e1, 8);
-    float f = (b ? e1 : e0) + r2;
-    f += __shfl_xor_sync(0xffffffffu, f, 4);
-    f += __shfl_xor_sync(0xffffffffu, f, 2);
-    f += __shfl_xor_sync(0xffffffffu, f, 1);
-    const float r = f > 0.0f ? f : 0.0f;
-    const float g1 = __shfl_sync(0xffffffffu, r, 8), g2 = __shfl_sync(0xffffffffu, r, 16),
-                g3 = __shfl_sync(0xffffffffu, r, 24);
-    return ((r + g1) + g2) + g3;
-}
+// The xor butterfly's sums (pairing O = 16, 8, 4, 2, 1) of the C values a lane holds, transposed: while C > 1 the lane
+// with bit O set keeps the upper half and sends the lower one, so an exchange moves only what the partner keeps; at C = 1
+// it is the plain butterfly. Every partial sum is the butterfly's bit for bit (an add commutes). Of C0 starting values,
+// lane l ends with the total of value (l / (32 / C0)) % C0 in x[0].
+template <int C, int O>
+struct XorTree {
+    static __device__ __forceinline__ void run(float* x, int lane) {
+        if constexpr (C > 1) {
+            const bool up = (lane & O) != 0;
+#pragma unroll
+            for (int j = 0; j < C / 2; ++j) {
+                const float r = __shfl_xor_sync(0xffffffffu, up ? x[j] : x[j + C / 2], O);
+                x[j] = (up ? x[j + C / 2] : x[j]) + r;
+            }
+        } else {
+            x[0] += __shfl_xor_sync(0xffffffffu, x[0], O);
+        }
+        XorTree<(C > 1 ? C / 2 : 1), O / 2>::run(x, lane);
+    }
+};
+template <int C>
+struct XorTree<C, 0> {
+    static __device__ __forceinline__ void run(float*, int) {}
+};
 
-// Block scores with the queries in registers (a lane holds its four dims of every head and query), so a CTA stages
-// nothing and needs no barrier, and the next block's key row is loaded before the current one is scored. Per (block,
-// query) the sums are block_scores_kernel's bit for bit. NQ is the register capacity: CTA row y takes the call's queries
-// [y NQ, y NQ + NQ), so a launch of gridDim.y rows scores up to gridDim.y NQ queries.
-template <int NQ>
-__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rg_kernel(const float* __restrict__ pooled, int64_t ps,
-                                                                           const float* __restrict__ dead,
-                                                                           const float* __restrict__ q_idx,
-                                                                           const int32_t* __restrict__ steps, int nq,
-                                                                           int64_t max_blocks, float* __restrict__ out,
-                                                                           int skip_identity) {
+__device__ __forceinline__ void cp_async16(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
+}
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+template <int N>
+__device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory"); }
+
+// Block scores with the queries in registers (a lane holds its four dims of every head and query), a warp per key
+// block: the dot products of all NQ queries go through one transposed butterfly (XorTree) with no branch between the
+// queries, so their shuffles overlap. D = 0 loads the next block's key row into registers; D > 0 keeps D rows in flight a
+// lane through shared memory (cp.async), for a launch whose CTAs share the SMs' key reads with another CTA row. Per
+// (block, query) the sums are block_scores_kernel's bit for bit. CTA row y takes the call's queries [y NQ, y NQ + NQ),
+// so a launch of gridDim.y rows scores up to gridDim.y NQ queries.
+template <int NQ, int D>
+__global__ void __launch_bounds__(SCORE_WARPS * 32, 2) block_scores_rg_kernel(const float* __restrict__ pooled, int64_t ps,
+                                                                              const float* __restrict__ dead,
+                                                                              const float* __restrict__ q_idx,
+                                                                              const int32_t* __restrict__ steps, int nq,
+                                                                              int64_t max_blocks, float* __restrict__ out,
+                                                                              int skip_identity) {
+    constexpr int V = NQ * IDX_HEADS;   // values a lane reduces a block
+    constexpr int STEP = 32 / V;        // lanes between consecutive values after the reduction
+    __shared__ __align__(16) float4 ring[(D > 0 ? D : 1) * SCORE_WARPS * 32];
     pdl_launch_dependents();
     pdl_wait();
     if (skip_identity) {
@@ -805,47 +824,80 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rg_kernel(const
         out += (size_t) q0 * max_blocks;
         nq = nq - q0 < NQ ? nq - q0 : NQ;
     }
-    int64_t top = 0;
+    int64_t top = 0, low = INT64_MAX;   // the largest and the smallest n_bid
     for (int q = 0; q < nq; ++q) {
         const int64_t nb = steps[q * kStepCount + kStepNBid];
         top = nb > top ? nb : top;
+        low = nb < low ? nb : low;
     }
     const int lane = threadIdx.x & 31;
     const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
     int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5);
     const int64_t lim = top < max_blocks - 1 ? top : max_blocks - 1;
     if (b > lim) return;
-    float4 kp = *reinterpret_cast<const float4*>(pooled + b * ps + lane * 4);
-    int64_t nbid[NQ], nkv[NQ];
     float4 qr[NQ][IDX_HEADS];
 #pragma unroll
     for (int qi = 0; qi < NQ; ++qi) {
         const int qc = qi < nq ? qi : nq - 1;
-        nbid[qi] = qi < nq ? steps[qc * kStepCount + kStepNBid] : -1;
-        nkv[qi] = steps[qc * kStepCount + kStepNKv];
 #pragma unroll
         for (int h = 0; h < IDX_HEADS; ++h)
             qr[qi][h] = *reinterpret_cast<const float4*>(q_idx + (qc * IDX_HEADS + h) * IDX_DIM + lane * 4);
     }
-    const float4 kd = *reinterpret_cast<const float4*>(dead + lane * 4);
-    for (; b <= lim; b += wstride) {
-        const float4 cur = kp;
-        if (b + wstride <= lim) kp = *reinterpret_cast<const float4*>(pooled + (b + wstride) * ps + lane * 4);
+    // after the reduction lane mine * 4 STEP holds query mine's head 0: it writes that query's score
+    const int mine = lane / (4 * STEP);
+    const bool writer = lane % (4 * STEP) == 0 && mine < nq;
+    const int64_t my_nbid = writer ? steps[mine * kStepCount + kStepNBid] : -1;
+    const bool my_tail = writer && steps[mine * kStepCount + kStepNKv] % R != 0;
+    // block b's scores against key row `key`; with `tail` (block `low` on) a query whose n_bid is b reads the dead row
+    const auto score_as = [&](const float4 key, auto tail) {
+        float x[V];
 #pragma unroll
         for (int qi = 0; qi < NQ; ++qi) {
-            if (b > nbid[qi]) continue;
-            const float4 k4 = (b == nbid[qi]) ? kd : cur;
-            float dd[IDX_HEADS];
+            float4 k4 = key;
+            if constexpr (decltype(tail)::value) {
+                if (qi < nq && b == steps[qi * kStepCount + kStepNBid]) k4 = *reinterpret_cast<const float4*>(dead + lane * 4);
+            }
 #pragma unroll
             for (int h = 0; h < IDX_HEADS; ++h) {
                 const float4 q4 = qr[qi][h];
-                dd[h] = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+                x[qi * IDX_HEADS + h] = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
             }
-            float score = heads_score(dd[0], dd[1], dd[2], dd[3], lane);
-            if (lane == 0) {
-                if (b == nbid[qi] && nkv[qi] % R != 0) score += 1e9f;
-                out[qi * max_blocks + b] = score;
-            }
+        }
+        XorTree<V, 16>::run(x, lane);
+        const float r = x[0] > 0.0f ? x[0] : 0.0f;
+        const float g1 = __shfl_down_sync(0xffffffffu, r, STEP), g2 = __shfl_down_sync(0xffffffffu, r, 2 * STEP),
+                    g3 = __shfl_down_sync(0xffffffffu, r, 3 * STEP);
+        float sc = ((r + g1) + g2) + g3;
+        if (writer && b <= my_nbid) {
+            if (b == my_nbid && my_tail) sc += 1e9f;
+            out[(size_t) mine * max_blocks + b] = sc;
+        }
+    };
+    const auto score = [&](const float4 key) {
+        if (b < low) score_as(key, std::false_type{});
+        else score_as(key, std::true_type{});
+    };
+    if constexpr (D > 0) {
+        float4* my = ring + threadIdx.x;   // slot i at my[i * SCORE_WARPS * 32]
+#pragma unroll
+        for (int i = 0; i < D; ++i) {
+            if (b + i * wstride <= lim) cp_async16(my + i * SCORE_WARPS * 32, pooled + (b + i * wstride) * ps + lane * 4);
+            cp_async_commit();
+        }
+        for (int slot = 0; b <= lim; b += wstride, slot = slot + 1 == D ? 0 : slot + 1) {
+            cp_async_wait<D - 1>();   // this block's row has landed
+            score(my[slot * SCORE_WARPS * 32]);
+            // the slot is refilled after the score's store, which waits for the row read from it
+            if (b + D * wstride <= lim) cp_async16(my + slot * SCORE_WARPS * 32, pooled + (b + D * wstride) * ps + lane * 4);
+            cp_async_commit();
+        }
+        cp_async_wait<0>();
+    } else {
+        float4 kp = *reinterpret_cast<const float4*>(pooled + b * ps + lane * 4);
+        for (; b <= lim; b += wstride) {
+            const float4 cur = kp;
+            if (b + wstride <= lim) kp = *reinterpret_cast<const float4*>(pooled + (b + wstride) * ps + lane * 4);
+            score(cur);
         }
     }
 }
@@ -1174,17 +1226,17 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
             grid_of[dev].store(gx, std::memory_order_release);
         }
         const dim3 g((unsigned) gx);
-        if (nq <= 2)
-            launch_pdl(block_scores_rg_kernel<2>, g, dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, pooled, pooled_stride, dead, q_idx,
-                       steps, (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
-        else if (nq <= 4)
-            launch_pdl(block_scores_rg_kernel<4>, g, dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, pooled, pooled_stride, dead, q_idx,
-                       steps, (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
-        else {   // rows of four queries side by side, the grid's CTAs split between them; a later row's key reads
-                 // mostly hit L2
+        const auto go = [&](auto kernel, dim3 grid) {
+            launch_pdl(kernel, grid, dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, pooled, pooled_stride, dead, q_idx, steps,
+                       (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
+        };
+        if (nq == 1) go(block_scores_rg_kernel<1, 0>, g);
+        else if (nq <= 2) go(block_scores_rg_kernel<2, 0>, g);
+        else if (nq <= 4) go(block_scores_rg_kernel<4, 0>, g);
+        else {   // rows of four queries side by side, the grid's CTAs split between them, reading the same key rows: each
+                 // lane keeps four rows in flight
             const unsigned rows = (unsigned) ((nq + 3) / 4);
-            launch_pdl(block_scores_rg_kernel<4>, dim3(g.x / rows > 0 ? g.x / rows : 1u, rows), dim3(SCORE_WARPS * 32), 0,
-                       (cudaStream_t) stream, pooled, pooled_stride, dead, q_idx, steps, (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
+            go(block_scores_rg_kernel<4, 4>, dim3(g.x / rows > 0 ? g.x / rows : 1u, rows));
         }
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores rg: %s", cudaGetErrorString(e)); std::exit(1); }

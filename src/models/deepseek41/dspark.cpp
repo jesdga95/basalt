@@ -14,7 +14,6 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
@@ -121,8 +120,7 @@ struct DsparkDrafter::Impl {
           *moe_d = nullptr, *logits = nullptr, *col = nullptr, *w1p = nullptr, *dconf = nullptr, *hcout = nullptr,
           *feat = nullptr, *mainx = nullptr, *mainxn = nullptr;
     void *xq = nullptr, *xq2 = nullptr, *sh_q1 = nullptr, *sh_q2 = nullptr, *moe_hq = nullptr, *am_ws = nullptr,
-         *am_ws_batch = nullptr, *sample_ws = nullptr, *vhead_scratch = nullptr, *own_vproxy = nullptr;
-    bool own_vproxy_packed = false;
+         *am_ws_batch = nullptr, *sample_ws = nullptr;
     int32_t *ids = nullptr, *dmeta = nullptr, *dpos = nullptr, *dstart = nullptr, *dn = nullptr, *dlim = nullptr,
             *dsel = nullptr, *dlive = nullptr, *dtok = nullptr, *dpos1 = nullptr, *d_q_ids = nullptr;
     int32_t *dmeta_b = nullptr, *dpos_b = nullptr, *dsel_b = nullptr, *dlive_b = nullptr, *dtok_b = nullptr;
@@ -430,13 +428,6 @@ struct DsparkDrafter::Impl {
 
         // scratch
         const size_t V = (size_t) main.geo().n_vocab;
-        if (device != head_dev && head.type == 14 && kernels::q6k_vhead_supported(kN, (int) V, 1)) {
-            const size_t pb = kernels::q6k_vproxy_bytes(kN, (int64_t) V);
-            if (pb > 0 && !alloc(&own_vproxy, pb)) {
-                own_vproxy = nullptr;
-                cudaGetLastError();
-            }
-        }
         float tab[kRopePairs];
         rope_freq_table(RopeParams{}, tab);
         if (!upload(tab, sizeof(tab), (void**) &freq)) return false;
@@ -475,7 +466,6 @@ struct DsparkDrafter::Impl {
              alloc(&moe_hq, kernels::native_q8_1_bytes(cap_rows * kUsed * kFF, 1)) &&
              alloc(&am_ws, argmax_workspace_bytes()) &&
              alloc(&sample_ws, (size_t) batch_cap * dspark_sample_workspace_bytes()) &&
-             alloc(&vhead_scratch, kernels::q6k_vhead_scratch_bytes()) &&
              buf(d_draw_meta, (size_t) batch_cap) && buf(d_q_ids, (size_t) cap_rows * kDsparkQMax) &&
              buf(d_q_p, (size_t) cap_rows * kDsparkQMax) && buf(ids, (size_t) cap_rows * kUsed) &&
              buf(dmeta, kMetaInts) && buf(dpos1, kInjectRows) && buf(x_mask, (size_t) 4 * (kT - 1) * kN) &&
@@ -685,16 +675,7 @@ struct DsparkDrafter::Impl {
     void run_head(int n, bool draw_stochastic) {
         const size_t V = (size_t) main.geo().n_vocab;
         kernels::native_quantize_q8_1(normed, xq, kN, n, st);
-        // Only read main.head_vproxy() when this drafter lives on the head card; otherwise use own_vproxy or fall back
-        // to exact native_mmvq. Draft-only logits are verified against exact target logits (and lossless rejection
-        // sampling holds for any valid proposal distribution), so approximate tail logits beneath the Markov bias
-        // cannot affect target correctness.
-        const void* vp = device == main.card_device(main.head_card()) ? main.head_vproxy() : own_vproxy;
-        if (vp && vhead_scratch && head.type == 14 && kernels::q6k_vhead_supported(kN, (int) V, n)) {
-            kernels::q6k_vhead(vp, head.p, xq, logits, kN, (int) V, n, vhead_scratch, st);
-        } else {
-            kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, n, st);
-        }
+        kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, n, st);
         const int32_t* tok0 = dtok;   // [0] = anchor, [i + 1] = the token of row i
         for (int i = 0; i < n; ++i) {
             float* wi = w1p + (size_t) i * kMarkovR;
@@ -837,17 +818,7 @@ struct DsparkDrafter::Impl {
             head_in = cur;
         }
         kernels::native_quantize_q8_1(head_in, xq, kN, total_n, st);
-        const void* vp = device == main.card_device(main.head_card()) ? main.head_vproxy() : own_vproxy;
-        if (vp && vhead_scratch && head.type == 14 && kernels::q6k_vhead_supported(kN, (int) V, 1)) {
-            const size_t xrow = kernels::native_q8_1_bytes(kN, 1);
-            for (int c = 0; c < total_n; c += 8) {
-                const int nc = std::min(8, total_n - c);
-                kernels::q6k_vhead(vp, head.p, (const char*) xq + (size_t) c * xrow, logits + (size_t) c * V, kN,
-                                   (int) V, nc, vhead_scratch, st);
-            }
-        } else {
-            kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, total_n, st);
-        }
+        kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, total_n, st);
         for (int i = 0; i < n; ++i) {
             float* wi = w1p + (size_t) i * S * kMarkovR;
             dspark_markov_gather_batch(w1, dtok_b, kT + 1, i, S, wi, st);
@@ -1124,10 +1095,6 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
                 return false;
             }
         }
-        if (d.own_vproxy && !d.own_vproxy_packed) {
-            kernels::q6k_vproxy_pack(d.head.p, kN, (int64_t) d.main.geo().n_vocab, d.own_vproxy, d.st);
-            d.own_vproxy_packed = true;
-        }
         cudaEventRecord(d.ev0, d.st);
         if (!d.launch(d.g_body, [&] { d.run_body(); }, err)) return false;
         cudaEventRecord(d.ev_body, d.st);
@@ -1193,10 +1160,6 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
         }
     }
     try {
-        if (d.own_vproxy && !d.own_vproxy_packed) {
-            kernels::q6k_vproxy_pack(d.head.p, kN, (int64_t) d.main.geo().n_vocab, d.own_vproxy, d.st);
-            d.own_vproxy_packed = true;
-        }
         for (int base = 0; base < count; ) {
             const int S = std::min(d.batch_cap, count - base);
             if (S == 1) {

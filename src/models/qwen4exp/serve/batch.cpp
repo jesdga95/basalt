@@ -330,7 +330,7 @@ bool Engine::slot_windows_s1(WinArgs& w, std::string& e) {
 void Engine::measure_link(int c) {
     const std::vector<int32_t>& fg = drive.d.fetch_groups;
     basalt::core::Verifier& cv = *chain(c).v0;
-    if (o.reproducible || fg.empty() || chain(c).rows <= (cv.dm_rows() > 0 ? cv.dm_rows() : basalt::kernels::kVerifyDmMaxT)) return;   // only the host-planned windows copy inline
+    if (o.reproducible || fg.empty() || chain(c).rows <= (cv.dm_rows() > 0 ? cv.dm_rows() : basalt::kernels::kVerifyHostPlanRows)) return;   // only the host-planned windows copy inline
     std::vector<unsigned long long> st;
     if (!cv.link_stamps(st)) return;
     const auto& lay = basalt::kernels::cpu::expert_layout();

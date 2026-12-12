@@ -58,7 +58,7 @@ class Migration(unittest.TestCase):
     def test_the_server_reads_what_it_writes_and_refuses_the_input(self):
         with tempfile.TemporaryDirectory() as d:
             src = Path(d) / "old.json"
-            src.write_text(json.dumps(OLD))
+            src.write_text("// single model\n" + json.dumps(OLD) + " // end")
             before = src.read_bytes()
             code, printed, _ = self.run_it(str(src))
             self.assertEqual(code, 0)

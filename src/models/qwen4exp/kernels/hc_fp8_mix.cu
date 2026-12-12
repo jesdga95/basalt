@@ -98,17 +98,52 @@ __device__ __forceinline__ void block8(const Inputs& o, int t, int d, float (&b)
     }
 }
 
+// The block output of token t at features d, d + 1 when it is the routed experts' combine, as block8 forms it: every
+// pick's loads issued together (at most kMaxParts picks).
+constexpr int kMaxParts = 16;
+__device__ __forceinline__ float2 parts2(const Inputs& o, int t, int d) {
+    const float* p = o.c_parts + (std::int64_t) t * o.c_k * G::kWidth + d;
+    const float* w = o.c_w + t * o.c_k;
+    float2 x[kMaxParts];
+    float wj[kMaxParts];
+#pragma unroll
+    for (int j = 0; j < kMaxParts; ++j)
+        if (j < o.c_k) {
+            x[j] = load_vec<float2>(p + (std::int64_t) j * G::kWidth);
+            wj[j] = w[j];
+        }
+    float2 sh{};
+    if (o.c_shared != nullptr) sh = load_vec<float2>(o.c_shared + (std::int64_t) t * G::kWidth + d);
+    float2 b{x[0].x * wj[0], x[0].y * wj[0]};
+#pragma unroll
+    for (int j = 1; j < kMaxParts; ++j)
+        if (j < o.c_k) {
+            b.x = fmaf(x[j].x, wj[j], b.x);
+            b.y = fmaf(x[j].y, wj[j], b.y);
+        }
+    if (o.c_shared != nullptr) {
+        b.x += sh.x;
+        b.y += sh.y;
+    }
+    return b;
+}
+
 // combine_pack: eight values of residual row `row` (token t, stream row % 4) at feature d, updated; `dest` takes them
-// (null: none).  Adds their squares to sum.
+// (null: none).  Adds their squares to sum.  `formed`: the token's block output row, formed already (Mode::Parts).
 template <Mode M>
 __device__ __forceinline__ void combine8(const Inputs& o, int t, std::int64_t row, int d, float (&v)[8], float& sum,
-                                         float* dest) {
+                                         float* dest, const float* formed = nullptr) {
     const float* in = o.R + row * G::kWidth + d;
     const float4 lo = load_vec<float4>(in), hi = load_vec<float4>(in + 4);
     v[0] = lo.x; v[1] = lo.y; v[2] = lo.z; v[3] = lo.w; v[4] = hi.x; v[5] = hi.y; v[6] = hi.z; v[7] = hi.w;
     if constexpr (M != Mode::None) {
         float b[8];
-        block8<M>(o, t, d, b);
+        if (formed != nullptr) {
+            const float4 blo = load_vec<float4>(formed + d), bhi = load_vec<float4>(formed + d + 4);
+            b[0] = blo.x; b[1] = blo.y; b[2] = blo.z; b[3] = blo.w; b[4] = bhi.x; b[5] = bhi.y; b[6] = bhi.z; b[7] = bhi.w;
+        } else {
+            block8<M>(o, t, d, b);
+        }
         const float gate = gate_of(o, (int) row);
 #pragma unroll
         for (int i = 0; i < 8; ++i) v[i] = fmaf(b[i], gate, v[i]);
@@ -686,13 +721,23 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
     if (tid == 0) trigger_dependents();
     wait_for_dependencies();
     const bool writer = lane == (int) blockIdx.x;
+    // The routed experts' combine once a feature (the four stream groups read the same block output), every pick's
+    // loads in flight together; the stream groups read it from shared memory.
+    __shared__ __align__(16) float formed[M == Mode::Parts ? Columns : 1][M == Mode::Parts ? G::kWidth : 4];
+    if constexpr (M == Mode::Parts) {
+        static_assert(G::kWidth == 2 * 1024);
+#pragma unroll
+        for (int t = 0; t < Columns; ++t) *reinterpret_cast<float2*>(&formed[t][2 * tid]) = parts2(o, t, 2 * tid);
+        __syncthreads();
+    }
     // The window's tokens run each phase together (every token's loads in flight at once, three barriers for the whole
     // window); a token's arithmetic is the same chain whatever the window's width.
     float v[Columns][8], sum[Columns];
 #pragma unroll
     for (int t = 0; t < Columns; ++t) {
         sum[t] = 0;
-        combine8<M>(o, t, t * 4 + s, i * 8, v[t], sum[t], staged != nullptr && writer ? staged : nullptr);
+        combine8<M>(o, t, t * 4 + s, i * 8, v[t], sum[t], staged != nullptr && writer ? staged : nullptr,
+                    M == Mode::Parts ? formed[t] : nullptr);
         // block_reduce_sum<256> over the stream's group
         sum[t] = warp_reduce_sum(sum[t]);
         if (lane == 0) sums[t][s][i / 32] = sum[t];
@@ -1000,6 +1045,7 @@ bool prepare_read(const HcFusedArgs& a, Read& r, Mode& mode) {
         r.up = u->second;
     }
     if (a.T < 1 || a.T > kMaxColumns || a.n_embd != G::kWidth || (a.apply && a.inj_prev == nullptr) ||
+        (a.c_parts != nullptr && (a.c_k < 1 || a.c_k > kMaxParts)) ||
         (a.w_inject != nullptr && a.inject_out == nullptr)) {
         basalt::log::error("basalt", "hc read: invalid read (%d tokens at width %d)", a.T, a.n_embd);
         std::abort();

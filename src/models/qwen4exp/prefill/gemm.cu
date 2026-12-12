@@ -23,7 +23,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <future>
 #include <map>
 #include <set>
 #include <memory>
@@ -213,6 +212,13 @@ cublasHandle_t g_prepared[16] = {};
 constexpr int64_t PIN_T = 512;
 const int64_t PIN_PROBE[] = {1, 7, 37, 64, 128, 300, 511, PIN_T, 700, 1024, 2048, 4096};
 
+struct PinnedWidth {
+    cublasLtMatrixLayout_t b = nullptr;
+    cublasLtMatrixLayout_t c = nullptr;
+    bool ok = false;
+    size_t need_ws = 0;
+};
+
 struct Pinned {
     bool tried = false;
     bool ok = false;                  // an algorithm valid at every probed width, split-K 1
@@ -221,7 +227,7 @@ struct Pinned {
     cublasLtMatrixLayout_t a = nullptr;   // W: K x N
     cublasLtMatmulAlgo_t algo{};
     bool warned = false;              // a width rejected the pinned algorithm and took cublasGemmEx: said once
-    std::map<int64_t, std::pair<cublasLtMatrixLayout_t, cublasLtMatrixLayout_t>> bc;   // T -> (X, Y)
+    std::map<std::pair<int, int64_t>, PinnedWidth> bc;   // (device, T) -> (X, Y, algo_check)
 };
 
 std::mutex g_pin_mu;
@@ -294,19 +300,23 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
     return p;
 }
 
-// (X, Y) layouts of one width of a shape, made once.
-std::pair<cublasLtMatrixLayout_t, cublasLtMatrixLayout_t> pinned_layouts(Pinned& p, int type, int64_t N, int64_t K, int64_t T,
-                                                                        int64_t ldy) {
+// (X, Y) layouts and algo check of one (device, width) of a shape, made once.
+PinnedWidth pinned_layouts(Pinned& p, cublasLtHandle_t lt, int device, int type, int64_t N, int64_t K, int64_t T,
+                           int64_t ldy) {
     std::lock_guard<std::mutex> lk(g_pin_mu);
-    if (const auto it = p.bc.find(T); it != p.bc.end()) return it->second;
+    const auto key = std::make_pair(device, T);
+    if (const auto it = p.bc.find(key); it != p.bc.end()) return it->second;
     cublasLtMatrixLayout_t b = nullptr, c = nullptr;
     if (cublasLtMatrixLayoutCreate(&b, (cudaDataType_t) type, (uint64_t) K, (uint64_t) T, K) != CUBLAS_STATUS_SUCCESS ||
         cublasLtMatrixLayoutCreate(&c, CUDA_R_32F, (uint64_t) N, (uint64_t) T, ldy) != CUBLAS_STATUS_SUCCESS) {
         if (b != nullptr) cublasLtMatrixLayoutDestroy(b);
         if (c != nullptr) cublasLtMatrixLayoutDestroy(c);
-        return {nullptr, nullptr};
+        return {};
     }
-    return p.bc.emplace(T, std::make_pair(b, c)).first->second;
+    cublasLtMatmulHeuristicResult_t chk{};
+    const bool ok = cublasLtMatmulAlgoCheck(lt, p.op, p.a, b, c, c, &p.algo, &chk) == CUBLAS_STATUS_SUCCESS &&
+                    chk.state == CUBLAS_STATUS_SUCCESS;
+    return p.bc.emplace(key, PinnedWidth{b, c, ok, ok ? chk.workspaceSize : 0}).first->second;
 }
 
 // The pinned algorithm was valid at every probed width but not at this one: cublasGemmEx runs the chunk, so its bits can
@@ -406,45 +416,42 @@ void Gemm::warm_ple_products(int64_t rows) {
         return true;
     };
     ple_warm_gate().try_schedule(dev, rows, E, HD, query_free, [dev, rows, E, HD](const detail::PleWarmPlan& plan) {
-        return std::async(std::launch::async, [dev, rows, E, HD, plan] {
-            if (cudaSetDevice(dev) != cudaSuccess) {
-                (void) cudaGetLastError();
-                return;
-            }
-            size_t free_b = 0, total_b = 0;
-            if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess ||
-                !detail::ple_warm_fits(free_b, plan.need_bytes)) {
-                (void) cudaGetLastError();
-                return;
-            }
-            cublasHandle_t h = nullptr;
-            cudaStream_t st = nullptr;
-            uint8_t* tmp = nullptr;
-            if (cublasCreate(&h) == CUBLAS_STATUS_SUCCESS &&
-                cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess &&
-                cudaMalloc((void**) &tmp, plan.alloc_bytes) == cudaSuccess) {
-                void *W = tmp, *X = tmp + plan.wb, *ws = tmp + plan.wb + plan.xb + plan.yb;
-                float* Y = (float*) (tmp + plan.wb + plan.xb);
-                const float alpha = 1.0f, beta = 0.0f;
-                cudaMemsetAsync(tmp, 0, plan.wb + plan.xb, st);
-                cublasSetStream(h, st);
-                cublasSetWorkspace(h, ws, plan.wsb);
-                for (const int64_t n : {HD, E})
-                    cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n, (int) rows, (int) E, &alpha, W, CUDA_R_16BF,
-                                 (int) E, X, CUDA_R_16BF, (int) E, &beta, Y, CUDA_R_32F, (int) n,
-                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-                cudaStreamSynchronize(st);
-            }
-            if (h != nullptr) cublasDestroy(h);
-            if (st != nullptr) cudaStreamDestroy(st);
-            if (tmp != nullptr) cudaFree(tmp);
+        if (cudaSetDevice(dev) != cudaSuccess) {
             (void) cudaGetLastError();
-        });
+            return;
+        }
+        size_t free_b = 0, total_b = 0;
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess ||
+            !detail::ple_warm_fits(free_b, plan.need_bytes)) {
+            (void) cudaGetLastError();
+            return;
+        }
+        cublasHandle_t h = nullptr;
+        cudaStream_t st = nullptr;
+        uint8_t* tmp = nullptr;
+        if (cublasCreate(&h) == CUBLAS_STATUS_SUCCESS &&
+            cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess &&
+            cudaMalloc((void**) &tmp, plan.alloc_bytes) == cudaSuccess) {
+            void *W = tmp, *X = tmp + plan.wb, *ws = tmp + plan.wb + plan.xb + plan.yb;
+            float* Y = (float*) (tmp + plan.wb + plan.xb);
+            const float alpha = 1.0f, beta = 0.0f;
+            cudaMemsetAsync(tmp, 0, plan.wb + plan.xb, st);
+            cublasSetStream(h, st);
+            cublasSetWorkspace(h, ws, plan.wsb);
+            for (const int64_t n : {HD, E})
+                cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n, (int) rows, (int) E, &alpha, W, CUDA_R_16BF,
+                             (int) E, X, CUDA_R_16BF, (int) E, &beta, Y, CUDA_R_32F, (int) n,
+                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            cudaStreamSynchronize(st);
+        }
+        if (h != nullptr) cublasDestroy(h);
+        if (st != nullptr) cudaStreamDestroy(st);
+        if (tmp != nullptr) cudaFree(tmp);
+        (void) cudaGetLastError();
     });
 }
 
 Gemm::~Gemm() {
-    ple_warm_gate().drain();
     const core::OnDevice od(device_);
     if (handle_) cublasDestroy((cublasHandle_t) handle_);
     if (lt_) cublasLtDestroy((cublasLtHandle_t) lt_);
@@ -545,12 +552,9 @@ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int
         // unless the diagnostic asks it to read with the main card's bits, as before.
         Pinned& p = pinned(type, N, K, ldy, ws_bytes_);
         if (p.ok && p.need_ws <= ws_bytes_) {
-            const auto bc = pinned_layouts(p, type, N, K, T, ldy);
-            cublasLtMatmulHeuristicResult_t chk{};
-            if (bc.first != nullptr &&
-                cublasLtMatmulAlgoCheck((cublasLtHandle_t) lt_, p.op, p.a, bc.first, bc.second, bc.second, &p.algo, &chk) ==
-                    CUBLAS_STATUS_SUCCESS) {
-                ck(cublasLtMatmul((cublasLtHandle_t) lt_, p.op, &alpha, W, p.a, X, bc.first, &beta, Y, bc.second, Y, bc.second,
+            const PinnedWidth w = pinned_layouts(p, (cublasLtHandle_t) lt_, device_, type, N, K, T, ldy);
+            if (w.b != nullptr && w.ok && w.need_ws <= ws_bytes_) {
+                ck(cublasLtMatmul((cublasLtHandle_t) lt_, p.op, &alpha, W, p.a, X, w.b, &beta, Y, w.c, Y, w.c,
                                   &p.algo, workspace_, ws_bytes_, (cudaStream_t) stream_),
                    "cublasLtMatmul");
                 return;
