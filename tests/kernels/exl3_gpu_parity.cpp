@@ -711,6 +711,104 @@ int pair_v8_grouped_check(cudaStream_t s) {
     std::printf("PAIR1 v8 bundled multi-rate (%d groups, %zu gu / %zu down buckets) vs separate: %s\n",
                 kG, gu_b.size(), d_b.size(), exact ? "BIT-EXACT ok" : "DIFFER FAIL");
 
+    // Band-pair cp.async v8 path: static + dynamic fallback rates (KIND=1 & KIND=2), NARROW (nc=1..4),
+    // 1-pass WIDE (nc=5..8), multi-chunk e+=8 (nc=9..10), and NWARP=4/5/8 (including b0==b1 edge warps).
+    bool exact_bp = true;
+    for (int geom = 0; geom < 2; ++geom) {
+        const int gH = geom == 0 ? H : 1024, gFF = geom == 0 ? FF : 384;
+        constexpr int kBGN = 24, kMix[16] = {24, 26, 28, 32, 34, 40, 42, 44, 46, 48, 50, 52, 54, 56, 62, 64};
+        std::vector<k::NativeExpertLayout> blays(kBGN);
+        std::vector<uint8_t*> bblobs(kBGN, nullptr);
+        std::vector<unsigned long long> bptr(kBGN);
+        std::vector<int32_t> bstart(kBGN + 1), bdst, btok, bgui(kBGN), bdi(kBGN);
+        std::vector<uint32_t> bvo(kBGN), bdo(kBGN);
+        std::vector<k::Exl3RateBucket> bgub, bdb;
+        const size_t bvec = cpu::exl3_vec_bytes(gH, gFF);
+        int bne = 0;
+        std::vector<int> bgu_t(kBGN), bd_t(kBGN);
+        for (int g = 0; g < kBGN; ++g) {
+            cpu::NativeFmt bf;
+            if (!fmt_pair_of(kMix[g % 16], bf, kMix[(g + 5) % 16])) return 1;
+            blays[g] = k::exl3_expert_layout(bf.gu_type, bf.d_type, gH, gFF);
+            bgu_t[g] = bf.gu_type; bd_t[g] = bf.d_type;
+            std::vector<uint8_t> hb(blays[g].bytes);
+            const size_t tr = blays[g].bytes - bvec;
+            for (size_t i = 0; i < tr; ++i) hb[i] = (uint8_t) rng();
+            uint8_t* vp = hb.data() + tr;
+            const int vn[6] = {gH, gFF, gH, gFF, gFF, gH};
+            std::uniform_real_distribution<float> su(0.004f, 0.02f), sv(0.6f, 1.6f);
+            for (int m = 0; m < 6; ++m)
+                for (int i = 0; i < vn[m]; ++i, vp += 2)
+                    put_f16(vp, ((rng() & 1) ? -1.f : 1.f) * (m % 2 ? sv(rng) : su(rng)));
+            CK(cudaMalloc(&bblobs[g], blays[g].bytes));
+            CK(cudaMemcpy(bblobs[g], hb.data(), blays[g].bytes, cudaMemcpyHostToDevice));
+            bptr[g] = (unsigned long long) bblobs[g]; bstart[g] = bne;
+            bvo[g] = (uint32_t) (blays[g].bytes - bvec); bdo[g] = (uint32_t) blays[g].down_off;
+            const int cnt = g == 0 ? 8 : g == 2 ? 6 : g == 7 ? 5 : g == 10 ? 7 : g == 13 ? 9 : g == 14 ? 10 : (1 + (g % 4));
+            for (int j = 0; j < cnt; ++j) { bdst.push_back(bne); btok.push_back(j % kT); ++bne; }
+        }
+        bstart[kBGN] = bne;
+        bool bdg[kBGN] = {}, bdd[kBGN] = {};
+        for (int g0 = 0, gp = 0, dp = 0; g0 < kBGN; ++g0) {
+            if (!bdg[g0]) {
+                const int off = gp;
+                for (int g = g0; g < kBGN; ++g) if (!bdg[g] && bgu_t[g] == bgu_t[g0]) { bdg[g] = true; bgui[gp++] = g; }
+                bgub.push_back({bgu_t[g0], off, gp - off, blays[g0].up_off});
+            }
+            if (!bdd[g0]) {
+                const int off = dp;
+                for (int g = g0; g < kBGN; ++g) if (!bdd[g] && bd_t[g] == bd_t[g0]) { bdd[g] = true; bdi[dp++] = g; }
+                bdb.push_back({bd_t[g0], off, dp - off, 0});
+            }
+        }
+        float *bd_x = nullptr, *bd_ref = nullptr, *bd_v8 = nullptr;
+        void* bd_scr = nullptr;
+        unsigned long long* bd_ptr = nullptr;
+        int32_t *bd_st = nullptr, *bd_ng = nullptr, *bd_dst = nullptr, *bd_tok = nullptr, *bd_gui = nullptr, *bd_di = nullptr;
+        uint32_t *bd_vo = nullptr, *bd_do = nullptr;
+        CK(cudaMalloc(&bd_x, (size_t) kT * gH * 4)); CK(cudaMalloc(&bd_ref, (size_t) bne * gH * 4));
+        CK(cudaMalloc(&bd_v8, (size_t) bne * gH * 4)); CK(cudaMalloc(&bd_scr, k::exl3_expert_scratch_bytes(bne, gH, gFF)));
+        CK(cudaMalloc(&bd_ptr, kBGN * sizeof(unsigned long long))); CK(cudaMalloc(&bd_st, (kBGN + 1) * 4));
+        CK(cudaMalloc(&bd_ng, 4)); CK(cudaMalloc(&bd_dst, (size_t) bne * 4)); CK(cudaMalloc(&bd_tok, (size_t) bne * 4));
+        CK(cudaMalloc(&bd_vo, kBGN * 4)); CK(cudaMalloc(&bd_do, kBGN * 4));
+        CK(cudaMalloc(&bd_gui, kBGN * 4)); CK(cudaMalloc(&bd_di, kBGN * 4));
+        std::vector<float> bx((size_t) kT * gH), hbr((size_t) bne * gH), hbv((size_t) bne * gH);
+        for (float& v : bx) v = std::uniform_real_distribution<float>(-1.f, 1.f)(rng);
+        CK(cudaMemcpy(bd_x, bx.data(), bx.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemset(bd_ref, 0, hbr.size() * 4)); CK(cudaMemset(bd_v8, 0, hbv.size() * 4));
+        for (int g = 0; g < kBGN; ++g) {
+            const int cnt = bstart[g + 1] - bstart[g];
+            const int32_t st1[2] = {0, cnt}, ng1 = 1;
+            CK(cudaMemcpy(bd_ptr, &bptr[g], sizeof(unsigned long long), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(bd_st, st1, 8, cudaMemcpyHostToDevice)); CK(cudaMemcpy(bd_ng, &ng1, 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(bd_dst, bdst.data() + bstart[g], (size_t) cnt * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(bd_tok, btok.data() + bstart[g], (size_t) cnt * 4, cudaMemcpyHostToDevice));
+            k::exl3_expert_grouped(blays[g], bd_ptr, bd_st, bd_ng, bd_dst, bd_tok, 1, cnt, bd_x, bd_scr, bd_ref, s, 1, kLim);
+        }
+        const int32_t bng = kBGN;
+        CK(cudaMemcpy(bd_ptr, bptr.data(), kBGN * sizeof(unsigned long long), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(bd_st, bstart.data(), (kBGN + 1) * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(bd_ng, &bng, 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(bd_dst, bdst.data(), (size_t) bne * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(bd_tok, btok.data(), (size_t) bne * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(bd_vo, bvo.data(), kBGN * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(bd_do, bdo.data(), kBGN * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(bd_gui, bgui.data(), kBGN * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(bd_di, bdi.data(), kBGN * 4, cudaMemcpyHostToDevice));
+        k::exl3_expert_grouped_v8(gH, gFF, bd_ptr, bd_st, bd_ng, bd_dst, bd_tok, bd_vo, bd_do, bd_gui, bgub.data(),
+                                  (int) bgub.size(), bd_di, bdb.data(), (int) bdb.size(), bne, bd_x, bd_scr, bd_v8, s, kLim);
+        CK(cudaMemcpyAsync(hbr.data(), bd_ref, hbr.size() * 4, cudaMemcpyDeviceToHost, s));
+        CK(cudaMemcpyAsync(hbv.data(), bd_v8, hbv.size() * 4, cudaMemcpyDeviceToHost, s));
+        CK(cudaStreamSynchronize(s));
+        const bool ok_b = std::memcmp(hbr.data(), hbv.data(), hbr.size() * 4) == 0;
+        exact_bp = exact_bp && ok_b;
+        std::printf("PAIR1 v8 band-pair cp.async (%dx%d, %d groups, nc=1..10) vs separate: %s\n",
+                    gH, gFF, kBGN, ok_b ? "BIT-EXACT ok" : "DIFFER FAIL");
+        for (auto* p : bblobs) cudaFree(p);
+        cudaFree(bd_x); cudaFree(bd_ref); cudaFree(bd_v8); cudaFree(bd_scr); cudaFree(bd_ptr); cudaFree(bd_st);
+        cudaFree(bd_ng); cudaFree(bd_dst); cudaFree(bd_tok); cudaFree(bd_vo); cudaFree(bd_do); cudaFree(bd_gui); cudaFree(bd_di);
+    }
+
     // Device-planned v8 dispatch (`exl3_expert_grouped_v8_dev`): CUDA-graph-compatible, zero host buckets
     std::vector<k::Exl3ExpertDesc> h_descs(kG);
     for (int g = 0; g < kG; ++g)
@@ -744,7 +842,7 @@ int pair_v8_grouped_check(cudaStream_t s) {
     cudaFree(d_x); cudaFree(d_out_ref); cudaFree(d_out_v8); cudaFree(d_scr);
     cudaFree(d_ptr); cudaFree(d_start); cudaFree(d_ng); cudaFree(d_dst); cudaFree(d_tok);
     cudaFree(d_vo); cudaFree(d_do); cudaFree(d_gui); cudaFree(d_di);
-    return (exact && exact_dev) ? 0 : 1;
+    return (exact && exact_bp && exact_dev) ? 0 : 1;
 }
 
 // Mixed-rate device-planned v8 decode benchmark (`exl3_expert_grouped_v8_dev` with PDL):
