@@ -2460,6 +2460,7 @@ add_executable(grammar_tests
   tests/program/grammar_lazy_test.cpp
   tests/program/grammar_guard_test.cpp
   tests/program/grammar_schema_test.cpp
+  tests/program/grammar_schema_forms_test.cpp
   tests/program/grammar_llama_parser_test.cpp
   tests/program/grammar_llama_state_test.cpp
   tests/program/grammar_llama_accept_test.cpp
