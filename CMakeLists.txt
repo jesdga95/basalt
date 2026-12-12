@@ -484,7 +484,9 @@ if(BUILD_TESTING)
   target_include_directories(inkling2_dflash2_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(inkling2_dflash2_parity PRIVATE inkling2_kernels kernels window_gemm prefill_fp4 ${_gpu_runtime_target})
   basalt_gpu_test(NAME inkling2_dflash2_parity COMMAND inkling2_dflash2_parity)
-  add_executable(inkling2_prompt_parity src/models/inkling2/kernels/prompt_parity.cpp)
+  add_executable(inkling2_prompt_parity src/models/inkling2/kernels/prompt_parity.cpp
+                 src/models/inkling2/kernels/prompt_parity_attention.cpp
+                 src/models/inkling2/kernels/prompt_parity_experts.cpp)
   target_include_directories(inkling2_prompt_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(inkling2_prompt_parity PRIVATE inkling2_kernels kernels mmq prefill_q8 window_gemm prefill_fp4 ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME inkling2_prompt_parity COMMAND inkling2_prompt_parity)
