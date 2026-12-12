@@ -175,7 +175,15 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
                     });
             }
             bytes = image.bytes();
+            const size_t locked_before = conversations->locked_bytes(), skipped_before = conversations->lock_skipped_bytes();
             conversations->put_slot(std::move(image), bs.size());
+            const size_t locked_got = conversations->locked_bytes() - locked_before;
+            const size_t skipped = conversations->lock_skipped_bytes() - skipped_before;
+            if (skipped)
+                basalt::log::warn("basalt serve", "KV pool: %s's parked conversation page-locked %llu MiB of the %llu MiB asked; %llu MiB skipped (the lock cap or the OS refused it)",
+                                  who.c_str(), (unsigned long long) (locked_got >> 20),
+                                  (unsigned long long) ((locked_got + skipped) >> 20),
+                                  (unsigned long long) (skipped >> 20));
             for (auto& sc : conversations->take_spilled())
                 if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec)) disk.put(std::move(sc), disk_queue_cap());
         } else {
