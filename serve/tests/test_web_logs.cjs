@@ -75,7 +75,7 @@ const page = () => ["topbar.js", "lock.js", "app.js"].map(f => { const src = fs.
     stateLabel: s => en.states[s] || ((s || "idle").charAt(0).toUpperCase() + (s || "idle").slice(1)),
     num: (v, d) => v.toLocaleString("en-US", { minimumFractionDigits: d || 0, maximumFractionDigits: d || 0 }),
     date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
-    tag: "en-US", lang: "en",
+    tag: "en-US", lang: "en", onChange() {}, apply() {},
   };
 }
 vm.runInNewContext(page() + `

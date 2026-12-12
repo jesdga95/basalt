@@ -216,11 +216,29 @@ class Router:
             return {"from": s["from"], "to": s["svc"].model, "phase": s["phase"],
                     "elapsed_s": round(time.time() - s["since"], 1), "waiting": len(self.queue)}
 
+    def _slot_offsets(self, svc):
+        offsets = {}
+        start = 0
+        for replica in self.replicas_for(svc):
+            offsets[replica] = start
+            start += self._replica_slots(replica)
+        return offsets
+
+    @staticmethod
+    def _rows_at(rows, offset):
+        return [{**row, "id": offset + row["id"]} for row in rows]
+
+    def slot_rows(self, svc):
+        if svc not in self.pools:
+            return svc.slot_table()[0] if svc.loaded() else []
+        return [row for replica, offset in self._slot_offsets(svc).items() if replica.loaded()
+                for row in self._rows_at(replica.slot_table()[0], offset)]
+
     def metrics(self, svc, include_slots: bool = False, *, model_queue: bool = False) -> dict:
         """Include the router queue for the console or only this model's turns for its Prometheus series."""
         m = svc.metrics(include_slots=True) if include_slots else svc.metrics()
         if svc in self.pools:
-            replicas = [m, *(r.metrics() for r in self.pools[svc][1:])]
+            replicas = [m, *(r.metrics(include_slots=True) if include_slots else r.metrics() for r in self.pools[svc][1:])]
             live = [r["live"] for r in replicas]
             m = {**m, "live": dict(m["live"])}
             m["replicas"] = [{"gpu": r.gpu_index, "state": state["state"], "queued": state["queued"],
@@ -229,6 +247,17 @@ class Router:
             states = ("generating", "reading", "loading", "idle", "asleep", "unloaded")
             lead = min(live, key=lambda r: states.index(r["state"]))
             m["live"].update(lead)
+            m["live"]["slots"] = {key: sum(r["slots"][key] for r in live) for key in ("total", "active", "queue_depth")}
+            # Engines number their own slots from zero. Keep that identity in shared history, and
+            # give rows and request cards one set of display numbers across the pool.
+            offsets = self._slot_offsets(svc)
+            if include_slots:
+                m["slots"] = [row for replica, snapshot in zip(self.pools[svc], replicas)
+                              for row in self._rows_at(snapshot["slots"], offsets[replica])]
+            gpu_offset = {r.gpu_index: offset for r, offset in offsets.items()}
+            m["requests"] = [{**req, "slot": gpu_offset[req["gpu"]] + req["slot"]}
+                             if req.get("gpu") in gpu_offset and req.get("slot") is not None else req
+                             for req in m["requests"]]
             m["live"]["queued"] = sum(r["queued"] for r in live)
             m["live"]["queue"] = [q for r in live for q in r["queue"]]
             rates = [r["tok_s"] for r in live if r["tok_s"] is not None]
@@ -486,9 +515,17 @@ class Router:
         if current is None or current.stopped():
             from serve.util.telemetry import Telemetry
             cards = list(dict.fromkeys(i for svc in self.engines for i in (getattr(svc, "gpu_indices", None) or [0])))
-            sampler = Telemetry(extra=lambda: self.shown().telemetry_extra(), gpu_indices=cards)
+            sampler = Telemetry(extra=self.telemetry_extra, gpu_indices=cards)
             for svc in [*self.engines, self.shared]:
                 svc.telemetry = sampler
+
+    def telemetry_extra(self) -> dict:
+        shown = self.shown()
+        sample = shown.telemetry_extra()
+        if shown in self.pools:
+            sample["slot_tok_s"] = [*sample["slot_tok_s"],
+                                    *(r["tok_s"] for replica in self.pools[shown][1:] for r in replica.slot_table()[0])]
+        return sample
 
     def stop_telemetry(self) -> None:
         sampler = getattr(self.shared, "telemetry", None)

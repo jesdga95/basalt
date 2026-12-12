@@ -110,7 +110,7 @@ other slots' work and must not be summed across slots.
 | `--hardware` | | Measure CPU, RAM and each GPU's link, then exit. |
 | `--community`, `--submitter NAME`, `--community-dir DIR` | bench | | The community preset and its row, which names the model ([community runs](../community.md)). |
 
-`basalt-device` (in the build folder): `--list-devices`, `--link-rates`, `--selftest`.
+`basalt-device` (the build folder, or an unpacked release's `bin/`): `--list-devices`, `--link-rates`, `--selftest`.
 
 ## Experiment keys (`--exp`)
 

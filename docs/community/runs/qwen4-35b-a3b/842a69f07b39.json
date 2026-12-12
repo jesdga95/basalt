@@ -1,0 +1,37 @@
+{
+  "submitter": "C4AdL",
+  "date": "2026-12-11",
+  "commit": "fc721dec25",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 600,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.1
+    }
+  ],
+  "ram_gib": 123,
+  "cpu": "AMD Ryzen 9 9950X3D, 16 cores",
+  "ram_gbps": 68.6,
+  "os": "Linux",
+  "quant": "MXFP8",
+  "kv": "int8",
+  "prefill_16k_tps": 20213.3,
+  "prefill_64k_tps": 24581.9,
+  "decode_tps": 720.1,
+  "decode_conv_tps": 453.0,
+  "decode_struct_tps": 918.5,
+  "decode_prose_tps": 396.5,
+  "accept_conv_pct": 63.1,
+  "accept_struct_pct": 93.3,
+  "accept_prose_pct": 60.4,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Pack: Qwen4-35B-A3B-MXFP8.basalt. Single RTX 5090, 123 GiB DDR5."
+}

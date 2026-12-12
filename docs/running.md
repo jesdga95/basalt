@@ -35,6 +35,10 @@ prefix moves the conversation it displaces to RAM, one at a time, if free RAM st
 `--conversation-cache-min-free-mib` (default 2560) and `--ram-reserve-mib`. The conversation's
 next turn resumes from it.
 
+A park the RAM tier has no room for sheds parked conversations first, the ones the eviction policy picks, until its own physical-RAM
+check passes; it is refused only when even an empty tier leaves too little free. The same shed serves an idle slot's conversation
+leaving VRAM. A conversation written to the disk tier is preferred over shedding a park in RAM.
+
 With neither conversation tier enabled, Qwen4 can feed full host K/V allocations from the old park into its replacement
 and prepare missing allocations during decode or idle time. The spare storage is bounded by the live image's
 need and the park's free-RAM floor. Idle without a live image drops the spare storage; the RAM guard can also

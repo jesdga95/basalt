@@ -69,6 +69,52 @@ assert.ok(!("stats" in on[2]) && on[2].content === "");
 const half = chatMessages(withTools.slice(0, 3).concat({ role: "user", content: "next" }), true);
 assert.deepEqual(half.map(m => m.role), ["system", "user", "user"]);
 assert.deepEqual(chatMessages([{ role: "tool", tool_call_id: "x", content: "o" }, { role: "assistant", content: "a" }], true).map(m => m.role), ["system", "assistant"]);
+// Bug 4: multi-round history where round 1 succeeded and round 2 was stopped mid-tool must NOT emit orphaned tool results
+{
+  const twoRoundPartial = [
+    { role: "user", content: "diagnose" },
+    { role: "assistant", content: "", tool_calls: [call("c1", "live_state", {})] },
+    { role: "tool", tool_call_id: "c1", content: "state" },
+    { role: "assistant", content: "", tool_calls: [call("c2", "search_docs", { query: "kv" }), call("c3", "read_doc", { path: "kv.md" })] },
+    { role: "tool", tool_call_id: "c2", content: "hits" },
+    { role: "user", content: "try again" },
+  ];
+  const sent = chatMessages(twoRoundPartial, true);
+  assert.deepEqual(sent.map(m => m.role), ["system", "user", "assistant", "tool", "user"], "partial round 2 tool result is not orphaned onto round 1");
+  assert.equal(sent[3].tool_call_id, "c1");
+
+  const twoRoundPartialWithText = [
+    ...twoRoundPartial.slice(0, 3),
+    { role: "assistant", content: "Checking docs...", tool_calls: [call("c2", "search_docs", {}), call("c3", "read_doc", {})] },
+    { role: "tool", tool_call_id: "c2", content: "hits" },
+    { role: "user", content: "next" },
+  ];
+  const sentText = chatMessages(twoRoundPartialWithText, true);
+  assert.deepEqual(sentText.map(m => m.role), ["system", "user", "assistant", "tool", "assistant", "user"]);
+  assert.equal(sentText[4].content, "Checking docs...");
+
+  const threeRoundRecovery = [
+    ...twoRoundPartial.slice(0, 5),
+    { role: "assistant", content: "", tool_calls: [call("c4", "live_state", {})] },
+    { role: "tool", tool_call_id: "c4", content: "state2" },
+    { role: "assistant", content: "all set" },
+  ];
+  const sentRec = chatMessages(threeRoundRecovery, true);
+  assert.deepEqual(sentRec.map(m => [m.role, m.tool_call_id || null]), [
+    ["system", null], ["user", null], ["assistant", null], ["tool", "c1"], ["assistant", null], ["tool", "c4"], ["assistant", null],
+  ]);
+
+  // duplicate tool result for the same tool_call_id is dropped
+  const dup = [
+    { role: "user", content: "q" },
+    { role: "assistant", content: "", tool_calls: [call("c1", "live_state", {})] },
+    { role: "tool", tool_call_id: "c1", content: "first" },
+    { role: "tool", tool_call_id: "c1", content: "dup" },
+  ];
+  const sentDup = chatMessages(dup, true);
+  assert.deepEqual(sentDup.map(m => m.role), ["system", "user", "assistant", "tool"]);
+  assert.equal(sentDup[3].content, "first");
+}
 assert.equal(chatTokens("abcdefgh"), 2);
 assert.equal(chatClip("x".repeat(30), 10), "x".repeat(10) + "...");
 
@@ -152,6 +198,304 @@ for (const empty of [null, undefined, {}, { engine: {} }, { engine: { model: "m"
 assert.ok(!chatSnapshotInput(state, "{not json", "t").bench && !chatSnapshotInput(state, null, "t").bench);
 assert.equal(chatSnapshot({}), "Live server state");
 assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, usedMib: NaN }], tiers: { vram: NaN, peer: null }, lastPrompt: {}, bench: { rows: { conv: null } } })));
+
+/* ---- Bug 5 (BTLock.key() in private mode) & Perf 6 (completed-turn Markdown cache) ---- */
+{
+  const vm = require("node:vm");
+  const webDir = path.join(__dirname, "../web");
+  const chatSrc = fs.readFileSync(path.join(webDir, "chat.js"), "utf8");
+  const markedSrc = fs.readFileSync(path.join(webDir, "marked.js"), "utf8");
+  const enSrc = fs.readFileSync(path.join(webDir, "i18n-en.js"), "utf8");
+  const enCtx = { window: {} };
+  vm.runInNewContext(enSrc, enCtx);
+  const enDict = enCtx.window.BASALT_LOCALES.en;
+
+  const makeI18n = (lang = "en", tag = "en-US", suffix = "") => ({
+    lang,
+    tag,
+    onChange() {}, apply() {},
+    t: (k, p) => {
+      let s = (enDict.strings[k] || k) + suffix;
+      if (p) s = s.replace(/\{(\w+)\}/g, (m, x) => (p[x] != null ? p[x] : m));
+      return s;
+    },
+    num: (v, d) => v.toLocaleString(tag, { minimumFractionDigits: d || 0, maximumFractionDigits: d || 0 }),
+  });
+
+  function bootChat({ initialMsgs = [], btLock, sessionStorage, onFetch } = {}) {
+    const makeNode = (tag = "div") => {
+      const classes = new Set(), attrs = {}, listeners = {};
+      return {
+        tagName: tag.toUpperCase(), id: "", children: [], dataset: {}, style: {}, value: "", textContent: "",
+        title: "", hidden: false, inert: false, disabled: false, scrollTop: 0, scrollHeight: 500, clientHeight: 500,
+        parentElement: null, _innerHTML: "",
+        get innerHTML() { return this._innerHTML; },
+        set innerHTML(v) {
+          this._innerHTML = String(v);
+          if (this.tagName === "TEMPLATE") {
+            const c = makeNode("div"); c._outerHTML = this._innerHTML;
+            this.content = { firstElementChild: c };
+          }
+        },
+        classList: {
+          add: (...cs) => cs.forEach(c => classes.add(c)),
+          remove: (...cs) => cs.forEach(c => classes.delete(c)),
+          contains: c => classes.has(c),
+          toggle: (c, f) => { const on = f === undefined ? !classes.has(c) : !!f; on ? classes.add(c) : classes.delete(c); return on; },
+        },
+        setAttribute(k, v) { attrs[k] = String(v); },
+        getAttribute(k) { return attrs[k] ?? null; },
+        hasAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k); },
+        addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+        dispatch(type, e) { for (const fn of listeners[type] || []) fn(e); },
+        focus() {},
+        append(...xs) { xs.forEach(x => this.appendChild(x)); },
+        appendChild(x) { x.parentElement = this; this.children.push(x); return x; },
+        get lastElementChild() { return this.children[this.children.length - 1] || null; },
+        replaceWith(x) {
+          if (!this.parentElement) return;
+          const a = this.parentElement.children, idx = a.indexOf(this);
+          if (idx >= 0) { x.parentElement = this.parentElement; a[idx] = x; this.parentElement = null; }
+        },
+        remove() {
+          if (!this.parentElement) return;
+          const a = this.parentElement.children, idx = a.indexOf(this);
+          if (idx >= 0) a.splice(idx, 1);
+          this.parentElement = null;
+        },
+        querySelector(sel) { return this._sub && this._sub[sel] ? this._sub[sel] : null; },
+      };
+    };
+    let aside = null;
+    const body = makeNode("body");
+    const document = {
+      readyState: "complete",
+      body,
+      createElement(tag) {
+        const n = makeNode(tag);
+        if (tag === "aside") {
+          aside = n;
+          n._sub = {
+            ".clog": makeNode("div"),
+            "textarea": makeNode("textarea"),
+            "[data-think]": makeNode("button"),
+            "[data-send]": makeNode("button"),
+            "[data-ctx]": makeNode("button"),
+            ".cx": makeNode("span"),
+            ".mdl": makeNode("span"),
+            ".cu": makeNode("span"),
+            ".buddy": makeNode("div"),
+          };
+          n._sub[".buddy"]._sub = { ".bub": makeNode("div") };
+        }
+        return n;
+      },
+      addEventListener() {},
+    };
+    const store = new Map([["basalt.chat", JSON.stringify({ msgs: initialMsgs, think: true, ctx: false, open: false, draft: "" })]]);
+    const rafs = [];
+    let rafId = 0, parseCount = 0;
+    const ctx = {
+      document, console, TextDecoder, TextEncoder, AbortController,
+      performance: { now: () => 50 },
+      setTimeout: () => 1, clearTimeout() {},
+      requestAnimationFrame(fn) { const id = ++rafId; rafs.push({ id, fn }); return id; },
+      cancelAnimationFrame(id) { for (let i = rafs.length - 1; i >= 0; i--) if (rafs[i].id === id) rafs.splice(i, 1); },
+      sessionStorage: sessionStorage || { getItem: k => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)) },
+      BTI18N: makeI18n(),
+      BTBar: { model: () => "qwen", snapshot: () => ({ engine: { max_context: 8192 } }), refresh() {}, copy: async () => true },
+      fetch: onFetch || (async () => ({ ok: true, status: 200, json: async () => ({ results: [] }) })),
+    };
+    if (btLock !== undefined) ctx.BTLock = btLock;
+    vm.runInNewContext(markedSrc, ctx);
+    const OrigMarked = ctx.marked.Marked;
+    ctx.marked = {
+      ...ctx.marked,
+      Marked: class extends OrigMarked {
+        constructor(...args) {
+          super(...args);
+          const origParse = this.parse.bind(this);
+          this.parse = (...pArgs) => { parseCount++; return origParse(...pArgs); };
+        }
+      },
+    };
+    vm.runInNewContext(chatSrc + "\nglobalThis.BTChat = BTChat;", ctx);
+    const flushRaf = () => { while (rafs.length) rafs.shift().fn(); };
+    const click = (attrs, dataset = {}) => {
+      const btn = { dataset, hasAttribute: k => attrs.includes(k), closest: () => btn };
+      aside.dispatch("click", { target: btn });
+    };
+    return {
+      ctx, aside, log: aside.querySelector(".clog"), ta: aside.querySelector("textarea"),
+      flushRaf, click,
+      getParseCount: () => parseCount, resetParseCount: () => { parseCount = 0; },
+      html: () => aside.querySelector(".clog").children.map(c => c._outerHTML),
+    };
+  }
+
+  // Bug 5a: private browsing (sessionStorage throws) reads API key from BTLock.key()
+  {
+    const seenAuth = [];
+    const throwingStorage = { getItem() { throw new Error("SecurityError"); }, setItem() { throw new Error("SecurityError"); } };
+    const enc = new TextEncoder();
+    const h = bootChat({
+      btLock: { key: () => "private-chat-key" },
+      sessionStorage: throwingStorage,
+      onFetch: async (url, opts) => {
+        seenAuth.push([url, opts.headers.Authorization || null]);
+        if (url.startsWith("api/docs/search")) return { ok: true, status: 200, json: async () => ({ results: [] }) };
+        let sent = false;
+        return {
+          ok: true, status: 200,
+          body: {
+            getReader: () => ({
+              async read() {
+                if (sent) return { value: undefined, done: true };
+                sent = true;
+                return { value: enc.encode('data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'), done: false };
+              },
+            }),
+          },
+        };
+      },
+    });
+    h.ctx.BTChat.toggle();
+    h.ta.value = "hello";
+    h.click(["data-send"]);
+    await new Promise(r => setImmediate(r));
+    assert.ok(seenAuth.some(([u, a]) => u.startsWith("api/docs/search") && a === "Bearer private-chat-key"), "probeDocs sends BTLock key");
+    assert.ok(seenAuth.some(([u, a]) => u === "v1/chat/completions" && a === "Bearer private-chat-key"), "chat completion sends BTLock key");
+  }
+
+  // Bug 5b: minimal harness without BTLock falls back to sessionStorage.getItem("basalt.key")
+  {
+    const seenAuth = [];
+    const h = bootChat({
+      btLock: undefined,
+      sessionStorage: { getItem: k => (k === "basalt.key" ? "stored-chat-key" : null), setItem() {} },
+      onFetch: async (url, opts) => {
+        seenAuth.push([url, opts.headers.Authorization || null]);
+        return { ok: true, status: 200, json: async () => ({ results: [] }) };
+      },
+    });
+    await new Promise(r => setImmediate(r));
+    assert.ok(seenAuth.some(([u, a]) => u.startsWith("api/docs/search") && a === "Bearer stored-chat-key"), "fallback reads sessionStorage key");
+  }
+
+  // Perf 6: completed turns are cached across streaming frames and invalidated on toggles, edits, retries, locale changes, and clears
+  {
+    const enc = new TextEncoder();
+    const queue = [];
+    let waiter = null, closed = false;
+    const pushSSE = s => {
+      const item = { value: enc.encode(s), done: false };
+      if (waiter) { const w = waiter; waiter = null; w(item); } else queue.push(item);
+    };
+    const closeSSE = () => {
+      closed = true;
+      if (waiter) { const w = waiter; waiter = null; w({ value: undefined, done: true }); }
+    };
+    const history = [
+      { role: "user", content: "Question **1**" },
+      { role: "assistant", content: "Answer **1**", reasoning: "Think *1*", open: false, stats: { tokens: 10, rate: 100, ttft: 20 } },
+      { role: "user", content: "Question **2**" },
+      { role: "assistant", content: "", wopen: false, tool_calls: [call("c1", "live_state", {})] },
+      { role: "tool", tool_call_id: "c1", content: "Live state ok", open: false },
+      { role: "assistant", content: "Answer **2**", stats: { tokens: 15, rate: 110, ttft: 25 } },
+    ];
+    const h = bootChat({
+      initialMsgs: history,
+      btLock: { key: () => "" },
+      onFetch: async url => {
+        if (url.startsWith("api/docs/search")) return { ok: true, status: 200, json: async () => ({ results: [] }) };
+        return {
+          ok: true, status: 200,
+          body: {
+            getReader: () => ({
+              read() {
+                if (queue.length) return Promise.resolve(queue.shift());
+                if (closed) return Promise.resolve({ value: undefined, done: true });
+                return new Promise(res => { waiter = res; });
+              },
+            }),
+          },
+        };
+      },
+    });
+
+    // Initial open renders all 4 completed turns
+    h.ctx.BTChat.toggle();
+    h.flushRaf();
+    assert.equal(h.html().length, 4);
+    assert.equal(h.getParseCount(), 4, "initial render parses 4 markdown bodies (2 user + 2 assistant)");
+
+    // Start streaming turn 5+6 (new user + live assistant)
+    h.ta.value = "Question **3**";
+    h.click(["data-send"]);
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    h.flushRaf();
+
+    // Stream 5 chunks: only the 1 live turn should call marked.parse on each frame!
+    h.resetParseCount();
+    for (let c = 0; c < 5; c++) {
+      pushSSE(`data: ${JSON.stringify({ choices: [{ delta: { content: `chunk_${c} ` } }] })}\n\n`);
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+      h.flushRaf();
+    }
+    assert.equal(h.getParseCount(), 5, "streaming 5 frames parses ONLY the live turn (5 calls, 0 historical re-parses)");
+    assert.ok(h.html()[5].includes("chunk_4"), "live turn updated");
+
+    // Finish stream
+    pushSSE('data: {"usage":{"completion_tokens":5},"timings":{"predicted_per_second":120,"prompt_ms":30},"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');
+    pushSSE("data: [DONE]\n\n");
+    closeSSE();
+    await new Promise(r => setImmediate(r));
+    h.flushRaf();
+    assert.ok(h.html()[5].includes("120.0"), "completed turn includes stats line");
+
+    // Toggle thinking open on turn 1 -> ONLY turn 1 re-parses (body + think = 2 calls), other 5 turns hit cache
+    h.resetParseCount();
+    h.click([], { th: "1" });
+    h.flushRaf();
+    assert.equal(h.getParseCount(), 2, "toggling thinking re-parses only the toggled turn");
+    assert.ok(h.html()[1].includes("<em>1</em>"), "thinking markdown rendered when opened");
+
+    // Toggle working and tool disclosure on turn 3 -> updates DOM cleanly
+    h.resetParseCount();
+    h.click([], { wk: "3" });
+    h.flushRaf();
+    assert.equal(h.getParseCount(), 1, "toggling working re-parses only the toggled turn");
+    assert.ok(h.html()[3].includes('class="wk open"'));
+    h.click([], { tl: "4" });
+    h.flushRaf();
+    assert.ok(h.html()[3].includes("Live state ok"));
+
+    // In-place content edit invalidates cached turn
+    h.ctx.BTChat.state().msgs[0].content = "Edited **prompt**";
+    h.click([], { th: "1" }); // trigger draw(false)
+    h.flushRaf();
+    assert.ok(h.html()[0].includes("Edited <strong>prompt</strong>"), "edited user turn invalidates cache");
+
+    // Retry (replacing last assistant turn) invalidates cached turn
+    const msgs = h.ctx.BTChat.state().msgs;
+    msgs[msgs.length - 1] = { role: "assistant", content: "Retried **answer**", stats: { tokens: 2, rate: 50, ttft: 10 } };
+    h.click([], { th: "1" });
+    h.flushRaf();
+    assert.ok(h.html()[5].includes("Retried <strong>answer</strong>"), "retried turn renders fresh HTML");
+
+    // Locale change invalidates all cached turns
+    h.ctx.BTI18N = makeI18n("es", "es-ES", " [ES]");
+    h.click([], { th: "1" });
+    h.flushRaf();
+    assert.ok(h.html()[1].includes("[ES]"), "locale change invalidates cached turns");
+
+    // Clear chat resets log to empty placeholder
+    h.click(["data-new"]);
+    h.flushRaf();
+    assert.equal(h.html().length, 1);
+    assert.ok(h.html()[0].includes('class="nil"'), "newChat renders empty state");
+  }
+}
 
 console.log("ok");
 })().catch(e => { console.error(e); process.exit(1); });

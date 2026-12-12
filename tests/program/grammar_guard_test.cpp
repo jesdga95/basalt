@@ -1249,6 +1249,82 @@ int run_grammar_guard_test() {
         set_tool_form(saved_tf);
         set_reply_form(saved_rf);
     }
+    {   // Byte-decode LUT parity: all 256 byte-level BPE code points plus non-alphabet Unicode pass-through
+        std::string vjson = "{", tjson = "[";
+        uint32_t next_cp = 256;
+        auto append_utf8_json = [](std::string& dst, uint32_t cp) {
+            std::string tmp;
+            if (cp < 0x80u) {
+                tmp += (char) cp;
+            } else if (cp < 0x800u) {
+                tmp += (char) (0xC0u | (cp >> 6));
+                tmp += (char) (0x80u | (cp & 0x3Fu));
+            } else if (cp < 0x10000u) {
+                tmp += (char) (0xE0u | (cp >> 12));
+                tmp += (char) (0x80u | ((cp >> 6) & 0x3Fu));
+                tmp += (char) (0x80u | (cp & 0x3Fu));
+            } else {
+                tmp += (char) (0xF0u | (cp >> 18));
+                tmp += (char) (0x80u | ((cp >> 12) & 0x3Fu));
+                tmp += (char) (0x80u | ((cp >> 6) & 0x3Fu));
+                tmp += (char) (0x80u | (cp & 0x3Fu));
+            }
+            for (unsigned char c : tmp) {
+                if (c == '"' || c == '\\') { dst += '\\'; dst += (char) c; }
+                else dst += (char) c;
+            }
+        };
+        for (int b = 0; b < 256; ++b) {
+            const bool plain = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+            const uint32_t cp = plain ? (uint32_t) b : next_cp++;
+            if (b > 0) { vjson += ","; tjson += ","; }
+            vjson += "\"";
+            append_utf8_json(vjson, cp);
+            vjson += "\":" + std::to_string(b);
+            tjson += "1";
+        }
+        // Non-alphabet code points (>= 324 or unmapped) keep their literal UTF-8 encoding
+        const uint32_t extras[] = {0x0144u, 0x4E2Du, 0xFF5Cu, 0x1F600u};
+        const char* extra_utf8[] = {"\xC5\x84", "\xE4\xB8\xAD", "\xEF\xBD\x9C", "\xF0\x9F\x98\x80"};
+        for (size_t k = 0; k < 4; ++k) {
+            vjson += ",\"";
+            append_utf8_json(vjson, extras[k]);
+            vjson += "\":" + std::to_string(256 + k);
+            tjson += ",1";
+        }
+        vjson += "}";
+        tjson += "]";
+        std::vector<std::string> decoded;
+        PackVocab bpv;
+        std::string berr;
+        CHECK(decode_pack_bytes(vjson, tjson, 260, {}, decoded, bpv, berr));
+        for (int b = 0; b < 256; ++b) {
+            CHECK(decoded[(size_t) b].size() == 1 && (unsigned char) decoded[(size_t) b][0] == (unsigned char) b);
+        }
+        for (size_t k = 0; k < 4; ++k) CHECK(decoded[256 + k] == extra_utf8[k]);
+    }
+    {   // Guard lazy word-trigger redraw mask across partial boundary overlap in tail_
+        const ToolForm saved_tf = tool_form();
+        const ReplyForm saved_rf = reply_form();
+        set_test_tool_form();
+        set_reply_form(ReplyForm());
+        std::vector<std::string> toks = {
+            "<tool_", "call>bad", "call>\n", "<tool_call>bad", "<tool_call>\n", "hello", ""
+        };
+        PackVocab lpv;
+        lpv.vocab = std::make_shared<const Vocab>(toks, std::vector<int32_t>{6});
+        Guard g(lpv);
+        std::string lerr;
+        CHECK(g.begin(kTools, nullptr, 0, lerr) && g.on());
+        const int32_t seq[] = {5, 0, 1};   // "hello", "<tool_", "call>bad" -> refused at row 2
+        CHECK(g.scan(seq, 3, 0) == 2);
+        Draws d{{2}, {}, {}};
+        int32_t tok = -1;
+        CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 2);
+        CHECK(!d.allows(1) && d.allows(2) && !d.allows(3) && d.allows(4) && d.allows(5));
+        set_tool_form(saved_tf);
+        set_reply_form(saved_rf);
+    }
     if (g_fail == 0) std::printf("grammar_guard_test: ok\n");
     return g_fail == 0 ? 0 : 1;
 }

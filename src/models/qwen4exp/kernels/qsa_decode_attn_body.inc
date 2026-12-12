@@ -36,7 +36,8 @@ __device__ __forceinline__ void load8_f16(const QsaAttnPools& p, bool value, lon
 __device__ __forceinline__ void load8_q8(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
     const int8_t* codes = (value ? p.v_q : p.k_q) + row * HD + d0;
     const uint16_t sbits = (value ? p.v_scale : p.k_scale)[row * (HD / KV_Q8_GROUP) + d0 / KV_Q8_GROUP];
-    const float sc = __half2float(__ushort_as_half(sbits));
+    const float sc0 = __half2float(__ushort_as_half(sbits));
+    const float sc = isfinite(sc0) ? sc0 : 0.0f;   // a group saved before the write clamp holds inf: inf * 0 is a NaN
     const uint2 raw = *reinterpret_cast<const uint2*>(codes);
 #pragma unroll
     for (int j = 0; j < 8; ++j) out[j] = (float) packed_s8(j < 4 ? raw.x : raw.y, j & 3) * sc;
@@ -204,8 +205,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
         if constexpr (KV_MODE == 0) {
             v = __half2float(__ushort_as_half(p.v_pool[srow[c] * HD + t]));
         } else if constexpr (KV_MODE == 1) {
-            const float sc = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
-            v = (float) p.v_q[srow[c] * HD + t] * sc;
+            const float sc0 = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
+            v = (float) p.v_q[srow[c] * HD + t] * (isfinite(sc0) ? sc0 : 0.0f);   // a pre-clamp inf scale: 0, not NaN
         } else if constexpr (KV_MODE == 7) {   // k8v5: V from its Q5_1 blocks, rotated
             constexpr int bytes_per_head = (HD / K8V5_BLOCK) * sizeof(block_q5_1_kv);
             const block_q5_1_kv* blk =

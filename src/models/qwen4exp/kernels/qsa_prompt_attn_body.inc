@@ -312,7 +312,8 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 const long long r = S.row[c];
                 float a = 0.0f, b = 0.0f;
                 if (r >= 0) {   // K as int8, V dequantized to fp16 (scale 1)
-                    a = __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g]));
+                    const float s = __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g]));
+                    a = isfinite(s) ? s : 0.0f;   // a group saved before the write clamp holds inf: inf * 0 is a NaN
                     b = 1.0f;
                 }
                 S.ks[c][g] = a;

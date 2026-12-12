@@ -519,7 +519,7 @@ def make_handler(target: Service | Router):
             if path.startswith("/web/"):
                 name = path[len("/web/"):]
                 types = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
-                         ".svg": "image/svg+xml", ".png": "image/png"}
+                         ".svg": "image/svg+xml", ".png": "image/png", ".webp": "image/webp"}
                 f = ROOT / "serve" / "web" / name
                 ext = os.path.splitext(name)[1]
                 if "/" in name or "\\" in name or ext not in types or not f.is_file():
@@ -652,9 +652,7 @@ def make_handler(target: Service | Router):
                     self._props()
             elif path == "/slots":
                 if self._authorized():
-                    shown = router.shown()
-                    loaded = not hasattr(shown.engine, "alive") or shown.engine.alive()
-                    self._json(200, shown.slot_table()[0] if loaded else [])
+                    self._json(200, router.slot_rows(router.shown()))
             elif path == "/v1/status":
                 if self._authorized():
                     status = router.shown().v1_status() if router.services else {"service": "basalt"}
@@ -942,7 +940,8 @@ def make_handler(target: Service | Router):
                                "presence_penalty", "frequency_penalty", "penalty_last_n")}
             params["n_predict"] = -1
             props = {"default_generation_settings": {"n_ctx": svc.engine.max_context, "params": params},
-                     "total_slots": svc.slot_stats()["total"], "model_alias": svc.model, "chat_template": svc.template.source,
+                     "total_slots": sum(r.slot_stats()["total"] for r in router.replicas_for(svc)),
+                     "model_alias": svc.model, "chat_template": svc.template.source,
                      "modalities": {"vision": svc.vision is not None, "video": svc.video_on()},
                      "models_autoload": hasattr(svc.engine, "restart"),
                      "is_sleeping": not svc.loaded(), "chat_template_caps": dict(svc.dialect.caps)}

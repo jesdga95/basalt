@@ -664,6 +664,25 @@ struct GrammarState::Arena {
     };
     static constexpr size_t kMaskCache = 32;
     std::vector<MaskEntry> masks;
+    struct WordCache {
+        struct WordInfo {
+            int32_t after_set = 0;
+            Utf8 after_utf8;
+            std::vector<uint32_t> suffix_node;
+        };
+        struct TokenCheck {
+            int32_t id = 0;
+            bool ok = false;
+        };
+        uint64_t vocab = 0;
+        uint64_t used = 0;
+        std::vector<uint32_t> base_mask;
+        std::vector<WordInfo> words;
+        std::vector<TokenCheck> token_checks;
+        std::vector<int32_t> non_empty_end_ids;
+    };
+    static constexpr size_t kWordCache = 4;
+    std::vector<WordCache> word_caches;
     uint64_t tick = 0;
 
     explicit Arena(const Grammar* gr) : g(gr), n_cls(gr ? (std::max)(1u, gr->class_count()) : 1u) {
@@ -677,6 +696,7 @@ struct GrammarState::Arena {
         set_flags.push_back(0);
         if (max_flat_sets > 0) set_trans.assign(n_cls, 0);
         masks.reserve(kMaskCache);
+        word_caches.reserve(kWordCache);
     }
 
     const Element& el(uint32_t i) const { return g->elements()[i]; }
@@ -700,7 +720,8 @@ struct GrammarState::Arena {
         return id;
     }
 
-    int32_t intern_set(std::vector<uint32_t>&& s) {
+    template <typename Vec>
+    int32_t intern_set_impl(Vec&& s) {
         if (s.empty()) return 0;
         const uint64_t h = hash_u32_vec(s);
         auto& bucket = set_buckets[h];
@@ -716,12 +737,15 @@ struct GrammarState::Arena {
         for (uint32_t st : s) {
             if (st != 0 && is_token(nodes[st].elem)) { fl |= 1u; break; }
         }
-        sets.push_back(std::move(s));
+        sets.push_back(std::forward<Vec>(s));
         set_flags.push_back(fl);
         if (sets.size() <= max_flat_sets) set_trans.resize(sets.size() * n_cls, -1);
         bucket.push_back(id);
         return id;
     }
+
+    int32_t intern_set(const std::vector<uint32_t>& s) { return intern_set_impl(s); }
+    int32_t intern_set(std::vector<uint32_t>&& s) { return intern_set_impl(std::move(s)); }
 
     // The interned stack set (each stack ending at a character/token element, or empty) a stack expands into.
     int32_t closure_id(uint32_t s) {
@@ -876,18 +900,28 @@ struct GrammarState::Arena {
         if (st.size() == 1) {
             next_id = step_cls(st[0], cls);
         } else {
-            merge_scratch.clear();
+            int32_t single = 0;
+            bool multi = false;
             for (uint32_t s : st) {
                 const int32_t sub = step_cls(s, cls);
                 if (sub == 0) continue;
+                if (!multi) {
+                    if (single == 0 || single == sub) {
+                        single = sub;
+                        continue;
+                    }
+                    merge_scratch = sets[(size_t) single];
+                    multi = true;
+                }
                 const std::vector<uint32_t>& r = sets[(size_t) sub];
                 merge_scratch.insert(merge_scratch.end(), r.begin(), r.end());
             }
-            if (!merge_scratch.empty()) {
+            if (!multi) {
+                next_id = single;
+            } else {
                 std::sort(merge_scratch.begin(), merge_scratch.end());
                 merge_scratch.erase(std::unique(merge_scratch.begin(), merge_scratch.end()), merge_scratch.end());
-                std::vector<uint32_t> tmp(merge_scratch);
-                next_id = intern_set(std::move(tmp));
+                next_id = intern_set(merge_scratch);
             }
         }
         if (flat) set_trans[(size_t) set_id * n_cls + cls] = next_id;
@@ -1242,6 +1276,18 @@ int32_t GrammarState::root_set() const {
     return a.intern_set(std::move(out));
 }
 
+int32_t GrammarState::word_root_set() const {
+    const int32_t r = root_set();
+    if (r == 0) return 0;
+    Arena& a = *arena_;
+    if (!a.set_has_token(r)) return r;
+    std::vector<uint32_t> text;
+    for (uint32_t s : a.sets[(size_t) r]) {
+        if (s == 0 || !a.is_token(a.nodes[s].elem)) text.push_back(s);
+    }
+    return text.empty() ? 0 : a.intern_set(std::move(text));
+}
+
 void GrammarState::reset() {
     active_ = !triggers_.lazy();
     utf8_ = Utf8{};
@@ -1431,141 +1477,558 @@ bool GrammarState::allows(std::string_view bytes, int32_t token_id) const {
     return copy.accept(bytes, token_id);
 }
 
-void GrammarState::walk(const Vocab& v, int32_t root_set_id, const Utf8& u, std::vector<uint32_t>& out) const {
+uint32_t GrammarState::find_trie_node(const Vocab& v, std::string_view prefix) {
+    if (v.nodes_.size() <= 1 || prefix.empty()) return 0;
+    const Vocab::Node* nodes = v.nodes_.data();
+    uint32_t cur = 0;
+    for (unsigned char target : prefix) {
+        const uint32_t end = nodes[cur].skip;
+        uint32_t child = 0;
+        for (uint32_t c = cur + 1; c < end; c = nodes[c].skip) {
+            const unsigned char b = (unsigned char) (nodes[c].depth_byte & 0xFFu);
+            if (b == target) {
+                child = c;
+                break;
+            }
+            if (b > target) break;
+        }
+        if (child == 0) return 0;
+        cur = child;
+    }
+    return cur;
+}
+
+template <bool ClearOnPrune>
+void GrammarState::walk_range(const Vocab& v, uint32_t start_node, int32_t root_set_id, const Utf8& u,
+                              std::vector<uint32_t>& out) const {
     const size_t n_nodes = v.nodes_.size();
-    if (n_nodes <= 1) return;
+    if (start_node >= n_nodes) return;
+    const Vocab::Node* nodes = v.nodes_.data();
+    const int32_t* next_tok = v.next_token_.data();
+    const uint32_t end_node = nodes[start_node].skip;
+    uint32_t* out_data = out.data();
+
+    auto clear_range = [&](uint32_t from_idx, uint32_t to_idx) {
+        if constexpr (ClearOnPrune) {
+            for (uint32_t j = from_idx; j < to_idx; ++j) {
+                for (int32_t t = nodes[j].first_token; t >= 0; t = next_tok[(size_t) t])
+                    out_data[(size_t) t >> 5] &= ~(1u << ((uint32_t) t & 31u));
+            }
+        } else {
+            (void) from_idx;
+            (void) to_idx;
+        }
+    };
+
+    if (root_set_id == 0) {
+        clear_range(start_node, end_node);
+        return;
+    }
+    if constexpr (ClearOnPrune) {
+        for (int32_t t = nodes[start_node].first_token; t >= 0; t = next_tok[(size_t) t])
+            out_data[(size_t) t >> 5] |= 1u << ((uint32_t) t & 31u);
+    }
+    if (start_node + 1 >= end_node) return;
+
     Arena& a = *arena_;
     const Grammar& g = *g_;
     const uint16_t* ascii_cls = g.ascii_classes();
-    const Vocab::Node* nodes = v.nodes_.data();
-    const int32_t* next_tok = v.next_token_.data();
     const size_t depth_cap = (size_t) v.max_depth_ + 1;
-    int32_t stack_set_buf[256];
-    Utf8 stack_u_buf[256];
-    std::vector<int32_t> heap_set;
-    std::vector<Utf8> heap_u;
-    int32_t* set_stk = stack_set_buf;
-    Utf8* u_stk = stack_u_buf;
+
+    // 16-byte per-depth stack frame: packs UTF-8 state (value << 2 | n_remain; 0 when between code points) alongside
+    // the stack-set id and its cached flat transition row pointer so every node reads one cache line.
+    struct Frame {
+        const int32_t* row;
+        int32_t set_id;
+        uint32_t u_packed;
+    };
+    Frame stack_buf[256];
+    std::vector<Frame> heap_buf;
+    Frame* stk = stack_buf;
     if (depth_cap > 256) {
-        heap_set.resize(depth_cap);
-        heap_u.resize(depth_cap);
-        set_stk = heap_set.data();
-        u_stk = heap_u.data();
+        heap_buf.resize(depth_cap);
+        stk = heap_buf.data();
     }
-    set_stk[0] = root_set_id;
-    u_stk[0] = u;
+
+    // Sentinel row of -1s used when max_flat > 0 and a set_id overflows the flat table, keeping row pointers non-null.
+    static const int32_t kMissRow[256] = {
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    };
+
+    const uint32_t d_start = nodes[start_node].depth_byte >> 8;
     const uint32_t n_cls = a.n_cls;
     const size_t max_flat = a.max_flat_sets;
     const bool wide_uniform = g.wide_uniform();
     const uint32_t wide_cls = g.wide_base();
-    auto step_cls_fast = [&](int32_t s, uint32_t cls) -> int32_t {
-        if ((size_t) s < max_flat) {
-            const int32_t cached = a.set_trans[(size_t) s * n_cls + cls];
-            if (cached >= 0) return cached;
-        }
-        return a.set_step_cls(s, cls);
+    const int32_t* trans_base = a.set_trans.data();
+
+    auto row_of = [&](int32_t s) -> const int32_t* {
+        if ((size_t) s < max_flat) return trans_base + (size_t) s * n_cls;
+        return max_flat > 0 ? kMissRow : nullptr;
     };
-    uint32_t* out_data = out.data();
-    for (uint32_t i = 1; i < n_nodes;) {
+    auto step_cls_slow = [&](int32_t s, uint32_t cls, uint32_t max_d) -> int32_t {
+        const int32_t res = a.set_step_cls(s, cls);
+        const int32_t* new_base = a.set_trans.data();
+        if (new_base != trans_base) {
+            trans_base = new_base;
+            for (uint32_t k = d_start; k <= max_d; ++k) stk[k].row = row_of(stk[k].set_id);
+        }
+        return res;
+    };
+
+    const uint32_t init_u = u.n_remain > 0 ? ((u.value << 2) | (uint32_t) u.n_remain) : 0u;
+    stk[d_start] = {row_of(root_set_id), root_set_id, init_u};
+
+    // Fast path: flat transition table (n_cls <= 256) and uniform non-ASCII equivalence class.
+    // Valid multi-byte UTF-8 continuation states:
+    //   0: between code points
+    //   1: 1 byte left [80..BF] -> 0      2: 2 bytes left [80..BF] -> 1
+    //   3: E0 2nd byte [A0..BF] -> 1      4: ED 2nd byte [80..9F] -> 1
+    //   5: F0 2nd byte [90..BF] -> 2      6: F1..F3 2nd  [80..BF] -> 2
+    //   7: F4 2nd byte [80..8F] -> 2
+    if (wide_uniform && max_flat > 0) {
+        static constexpr uint8_t kUtf8Lead[128] = {
+            0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,  // 80..9F
+            0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,  // A0..BF
+            0,0,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,  // C0..DF
+            3,2,2,2,2,2,2,2, 2,2,2,2,2,4,2,2, 5,6,6,6,7,0,0,0, 0,0,0,0,0,0,0,0,  // E0..FF
+        };
+        static constexpr uint8_t kUtf8Lo[8]   = {0, 0x80, 0x80, 0xA0, 0x80, 0x90, 0x80, 0x80};
+        static constexpr uint8_t kUtf8Span[8] = {0, 0x3F, 0x3F, 0x1F, 0x1F, 0x2F, 0x3F, 0x0F};
+        static constexpr uint8_t kUtf8Next[8] = {0, 0, 1, 1, 1, 2, 2, 2};
+
+        uint32_t init_st = 0;
+        if (u.n_remain == 1) init_st = 1;
+        else if (u.n_remain == 2) init_st = (u.value == 0) ? 3u : (u.value == 0x0D ? 4u : 2u);
+        else if (u.n_remain == 3) init_st = (u.value == 0) ? 5u : (u.value == 4 ? 7u : 6u);
+        stk[d_start].u_packed = init_st;
+
+        if (init_st != 0) {
+            int32_t wnext = stk[d_start].row[wide_cls];
+            if (wnext < 0) wnext = step_cls_slow(root_set_id, wide_cls, d_start);
+            if (wnext == 0) {
+                clear_range(start_node + 1, end_node);
+                return;
+            }
+            stk[d_start].set_id = wnext;
+            stk[d_start].row = row_of(wnext);
+        }
+        for (uint32_t i = start_node + 1; i < end_node;) {
+            const Vocab::Node& nd = nodes[i];
+            const uint32_t d = nd.depth_byte >> 8;
+            const unsigned char b = (unsigned char) (nd.depth_byte & 0xFFu);
+            Frame pf = stk[d - 1];
+            int32_t next_set = pf.set_id;
+            const int32_t* next_row = pf.row;
+            uint32_t nu_st = 0;
+            if (pf.u_packed == 0 && b < 0x80) {
+                const uint32_t cls = ascii_cls[b];
+                next_set = pf.row[cls];
+                if (next_set <= 0) {
+                    if (next_set == 0 || (next_set = step_cls_slow(pf.set_id, cls, d - 1)) == 0) {
+                        clear_range(i, nd.skip);
+                        i = nd.skip;
+                        continue;
+                    }
+                    next_row = stk[d - 1].row;
+                }
+                if (next_set != pf.set_id) next_row = row_of(next_set);
+            } else if (pf.u_packed == 0) {
+                nu_st = kUtf8Lead[b - 0x80];
+                if (nu_st == 0) {
+                    clear_range(i, nd.skip);
+                    i = nd.skip;
+                    continue;
+                }
+                next_set = pf.row[wide_cls];
+                if (next_set <= 0) {
+                    if (next_set == 0 || (next_set = step_cls_slow(pf.set_id, wide_cls, d - 1)) == 0) {
+                        clear_range(i, nd.skip);
+                        i = nd.skip;
+                        continue;
+                    }
+                    next_row = stk[d - 1].row;
+                }
+                if (next_set != pf.set_id) next_row = row_of(next_set);
+            } else {
+                const uint32_t st = pf.u_packed;
+                if ((uint32_t) b - (uint32_t) kUtf8Lo[st] > (uint32_t) kUtf8Span[st]) {
+                    clear_range(i, nd.skip);
+                    i = nd.skip;
+                    continue;
+                }
+                nu_st = kUtf8Next[st];
+            }
+            for (int32_t t = nd.first_token; t >= 0; t = next_tok[(size_t) t])
+                out_data[(size_t) t >> 5] |= 1u << ((uint32_t) t & 31u);
+            stk[d] = {next_row, next_set, nu_st};
+            ++i;
+        }
+        return;
+    }
+
+    // General path: non-uniform non-ASCII character classes or overflow class count (> 256).
+    if (wide_uniform && u.n_remain > 0) {
+        const int32_t* root_row = stk[d_start].row;
+        int32_t wnext = root_row ? root_row[wide_cls] : -1;
+        if (wnext < 0) wnext = step_cls_slow(root_set_id, wide_cls, d_start);
+        if (wnext == 0) {
+            clear_range(start_node + 1, end_node);
+            return;
+        }
+        stk[d_start].set_id = wnext;
+        stk[d_start].row = row_of(wnext);
+    }
+
+    for (uint32_t i = start_node + 1; i < end_node;) {
         const Vocab::Node& nd = nodes[i];
         const uint32_t d = nd.depth_byte >> 8;
         const unsigned char b = (unsigned char) (nd.depth_byte & 0xFFu);
-        const int32_t parent_set = set_stk[d - 1];
-        Utf8 nu = u_stk[d - 1];
-        int32_t next_set = parent_set;
-        if (nu.n_remain == 0 && b < 0x80) {
-            next_set = step_cls_fast(parent_set, ascii_cls[b]);
-            if (next_set == 0) {
-                i = nd.skip;
-                continue;
+        const Frame pf = stk[d - 1];
+        int32_t next_set = pf.set_id;
+        uint32_t nu_packed = 0;
+        if (pf.u_packed == 0 && b < 0x80) {
+            const uint32_t cls = ascii_cls[b];
+            next_set = pf.row ? pf.row[cls] : -1;
+            if (next_set <= 0) {
+                if (next_set == 0 || (next_set = step_cls_slow(pf.set_id, cls, d - 1)) == 0) {
+                    clear_range(i, nd.skip);
+                    i = nd.skip;
+                    continue;
+                }
             }
         } else if (wide_uniform) {
-            if (nu.n_remain == 0) {
-                if (b < 0xC2 || b > 0xF4 || step_cls_fast(parent_set, wide_cls) == 0) {
+            if (pf.u_packed == 0) {
+                if (b < 0xC2 || b > 0xF4) {
+                    clear_range(i, nd.skip);
                     i = nd.skip;
                     continue;
                 }
-                if (b <= 0xDF) nu = {(uint32_t) (b & 0x1F), 1};
-                else if (b <= 0xEF) nu = {(uint32_t) (b & 0x0F), 2};
-                else nu = {(uint32_t) (b & 0x07), 3};
+                next_set = pf.row ? pf.row[wide_cls] : -1;
+                if (next_set <= 0) {
+                    if (next_set == 0 || (next_set = step_cls_slow(pf.set_id, wide_cls, d - 1)) == 0) {
+                        clear_range(i, nd.skip);
+                        i = nd.skip;
+                        continue;
+                    }
+                }
+                if (b <= 0xDF) nu_packed = ((uint32_t) (b & 0x1F) << 2) | 1u;
+                else if (b <= 0xEF) nu_packed = ((uint32_t) (b & 0x0F) << 2) | 2u;
+                else nu_packed = ((uint32_t) (b & 0x07) << 2) | 3u;
             } else {
-                if ((b & 0xC0) != 0x80) { i = nd.skip; continue; }
-                if (nu.n_remain == 2 && ((nu.value == 0 && b < 0xA0) || (nu.value == 0x0D && b >= 0xA0))) {
+                if ((b & 0xC0) != 0x80) { clear_range(i, nd.skip); i = nd.skip; continue; }
+                uint32_t val = pf.u_packed >> 2;
+                uint32_t rem = pf.u_packed & 3u;
+                if (rem == 2 && ((val == 0 && b < 0xA0) || (val == 0x0D && b >= 0xA0))) {
+                    clear_range(i, nd.skip);
                     i = nd.skip;
                     continue;
                 }
-                if (nu.n_remain == 3 && ((nu.value == 0 && b < 0x90) || (nu.value == 4 && b >= 0x90))) {
+                if (rem == 3 && ((val == 0 && b < 0x90) || (val == 4 && b >= 0x90))) {
+                    clear_range(i, nd.skip);
                     i = nd.skip;
                     continue;
                 }
-                nu.value = (nu.value << 6) | (b & 0x3F);
-                if (--nu.n_remain == 0) {
-                    if (nu.value > 0x10FFFF || (nu.value >= 0xD800 && nu.value <= 0xDFFF)) { i = nd.skip; continue; }
-                    next_set = step_cls_fast(parent_set, wide_cls);
-                    if (next_set == 0) { i = nd.skip; continue; }
-                } else if (step_cls_fast(parent_set, wide_cls) == 0) {
-                    i = nd.skip;
-                    continue;
+                val = (val << 6) | (b & 0x3F);
+                if (--rem == 0) {
+                    if (val > 0x10FFFF || (val >= 0xD800 && val <= 0xDFFF)) {
+                        clear_range(i, nd.skip);
+                        i = nd.skip;
+                        continue;
+                    }
+                    nu_packed = 0;
+                } else {
+                    nu_packed = (val << 2) | rem;
                 }
             }
         } else {
             uint32_t cp = 0;
             bool complete = false;
-            if (nu.n_remain == 0) {
-                if (b >= 0xC2 && b <= 0xDF) nu = {(uint32_t) (b & 0x1F), 1};
-                else if (b >= 0xE0 && b <= 0xEF) nu = {(uint32_t) (b & 0x0F), 2};
-                else if (b >= 0xF0 && b <= 0xF4) nu = {(uint32_t) (b & 0x07), 3};
-                else { i = nd.skip; continue; }
+            if (pf.u_packed == 0) {
+                if (b >= 0xC2 && b <= 0xDF) nu_packed = ((uint32_t) (b & 0x1F) << 2) | 1u;
+                else if (b >= 0xE0 && b <= 0xEF) nu_packed = ((uint32_t) (b & 0x0F) << 2) | 2u;
+                else if (b >= 0xF0 && b <= 0xF4) nu_packed = ((uint32_t) (b & 0x07) << 2) | 3u;
+                else { clear_range(i, nd.skip); i = nd.skip; continue; }
             } else {
-                if ((b & 0xC0) != 0x80) { i = nd.skip; continue; }
-                if (nu.n_remain == 2 && ((nu.value == 0 && b < 0xA0) || (nu.value == 0x0D && b >= 0xA0))) {
+                if ((b & 0xC0) != 0x80) { clear_range(i, nd.skip); i = nd.skip; continue; }
+                uint32_t val = pf.u_packed >> 2;
+                uint32_t rem = pf.u_packed & 3u;
+                if (rem == 2 && ((val == 0 && b < 0xA0) || (val == 0x0D && b >= 0xA0))) {
+                    clear_range(i, nd.skip);
                     i = nd.skip;
                     continue;
                 }
-                if (nu.n_remain == 3 && ((nu.value == 0 && b < 0x90) || (nu.value == 4 && b >= 0x90))) {
+                if (rem == 3 && ((val == 0 && b < 0x90) || (val == 4 && b >= 0x90))) {
+                    clear_range(i, nd.skip);
                     i = nd.skip;
                     continue;
                 }
-                nu.value = (nu.value << 6) | (b & 0x3F);
-                if (--nu.n_remain == 0) {
-                    cp = nu.value;
-                    if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) { i = nd.skip; continue; }
+                val = (val << 6) | (b & 0x3F);
+                if (--rem == 0) {
+                    cp = val;
+                    if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+                        clear_range(i, nd.skip);
+                        i = nd.skip;
+                        continue;
+                    }
                     complete = true;
+                    nu_packed = 0;
+                } else {
+                    nu_packed = (val << 2) | rem;
                 }
             }
             if (complete) {
-                next_set = step_cls_fast(parent_set, g.char_class(cp));
-                if (next_set == 0) { i = nd.skip; continue; }
-            } else if (!a.partial_ok_set(parent_set, nu.value, nu.n_remain)) {
+                const uint32_t cls = g.char_class(cp);
+                next_set = pf.row ? pf.row[cls] : -1;
+                if (next_set <= 0) {
+                    if (next_set == 0 || (next_set = step_cls_slow(pf.set_id, cls, d - 1)) == 0) {
+                        clear_range(i, nd.skip);
+                        i = nd.skip;
+                        continue;
+                    }
+                }
+            } else if (!a.partial_ok_set(pf.set_id, nu_packed >> 2, (int) (nu_packed & 3u))) {
+                clear_range(i, nd.skip);
                 i = nd.skip;
                 continue;
             }
         }
         for (int32_t t = nd.first_token; t >= 0; t = next_tok[(size_t) t])
             out_data[(size_t) t >> 5] |= 1u << ((uint32_t) t & 31u);
-        set_stk[d] = next_set;
-        u_stk[d] = nu;
+        const int32_t* next_row = (next_set == pf.set_id) ? stk[d - 1].row : row_of(next_set);
+        stk[d] = {next_row, next_set, nu_packed};
         ++i;
     }
+}
+
+void GrammarState::walk(const Vocab& v, int32_t root_set_id, const Utf8& u, std::vector<uint32_t>& out) const {
+    walk_range<false>(v, 0, root_set_id, u, out);
 }
 
 const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<uint32_t>& scratch, bool use_cache) const {
     const size_t n = vocab.size();
     const size_t n_words = bitmask_words(n);
     if (!active_ || !g_) {
+        if (!g_ || !triggers_.lazy()) {
+            scratch.assign(n_words, ~0u);
+            if ((n & 31u) != 0u) scratch.back() &= (1u << (unsigned) (n & 31u)) - 1u;
+            return scratch.data();
+        }
+        const bool has_words = std::any_of(triggers_.words.begin(), triggers_.words.end(),
+                                           [](const std::string& w) { return !w.empty(); });
+        if (has_words && !patterns_) {
+            Arena& a = *arena_;
+            Arena::WordCache* wc = nullptr;
+            for (Arena::WordCache& c : a.word_caches) {
+                if (c.vocab == vocab.id()) {
+                    c.used = ++a.tick;
+                    wc = &c;
+                    break;
+                }
+            }
+            if (!wc) {
+                if (a.word_caches.size() < Arena::kWordCache) {
+                    a.word_caches.emplace_back();
+                    wc = &a.word_caches.back();
+                } else {
+                    auto oldest = std::min_element(
+                        a.word_caches.begin(), a.word_caches.end(),
+                        [](const Arena::WordCache& x, const Arena::WordCache& y) { return x.used < y.used; });
+                    *oldest = Arena::WordCache{};
+                    wc = &*oldest;
+                }
+                wc->vocab = vocab.id();
+                wc->used = ++a.tick;
+                wc->base_mask.assign(n_words, ~0u);
+                if ((n & 31u) != 0u) wc->base_mask.back() &= (1u << (unsigned) (n & 31u)) - 1u;
+
+                const int32_t rset = root_set();
+                const int32_t wrset = word_root_set();
+                auto is_trigger_tok = [&](int32_t id) {
+                    return !triggers_.tokens.empty() &&
+                           std::find(triggers_.tokens.begin(), triggers_.tokens.end(), id) != triggers_.tokens.end();
+                };
+
+                size_t min_word_len = SIZE_MAX;
+                wc->words.resize(triggers_.words.size());
+                for (size_t wi = 0; wi < triggers_.words.size(); ++wi) {
+                    const std::string& w = triggers_.words[wi];
+                    if (w.empty()) continue;
+                    if (w.size() < min_word_len) min_word_len = w.size();
+                    Arena::WordCache::WordInfo& info = wc->words[wi];
+                    int32_t st = wrset;
+                    Utf8 u;
+                    if (st != 0 && feed(w, st, u)) {
+                        info.after_set = st;
+                        info.after_utf8 = u;
+                    }
+                    info.suffix_node.assign(w.size(), 0u);
+                    for (size_t k = 1; k < w.size(); ++k)
+                        info.suffix_node[k] = find_trie_node(vocab, std::string_view(w).substr(k));
+                }
+
+                // Mask out tokens whose own bytes contain a trigger word and fail the grammar immediately.
+                for (size_t id = 0; id < n; ++id) {
+                    if (is_trigger_tok((int32_t) id)) continue;
+                    const std::string& b = vocab.bytes((int32_t) id);
+                    if (b.size() < min_word_len) continue;
+                    size_t min_q = std::string::npos;
+                    for (const std::string& w : triggers_.words) {
+                        if (w.empty() || b.size() < w.size()) continue;
+                        const size_t q = b.find(w);
+                        if (q != std::string::npos && q < min_q) min_q = q;
+                    }
+                    if (min_q == std::string::npos) continue;
+                    int32_t st = wrset;
+                    Utf8 u;
+                    if (st == 0 || !feed(std::string_view(b).substr(min_q), st, u))
+                        wc->base_mask[id >> 5] &= ~(1u << (unsigned) (id & 31u));
+                }
+
+                for (int32_t t : triggers_.tokens) {
+                    if (t < 0 || (size_t) t >= n) continue;
+                    int32_t st = rset;
+                    Utf8 u;
+                    const bool ok = advance(st, u, vocab.bytes(t), t);
+                    wc->token_checks.push_back({t, ok});
+                    const uint32_t bit = 1u << (unsigned) ((uint32_t) t & 31u);
+                    if (ok) wc->base_mask[(size_t) t >> 5] |= bit;
+                    else wc->base_mask[(size_t) t >> 5] &= ~bit;
+                }
+
+                // Vocab omits end_ids from its trie, so track any end_id with non-empty text for boundary checks.
+                for (int32_t e : vocab.end_ids()) {
+                    if (e < 0 || (size_t) e >= n || is_trigger_tok(e)) continue;
+                    if (!vocab.bytes(e).empty()) wc->non_empty_end_ids.push_back(e);
+                }
+            }
+
+            // Collect active boundary overlaps where a suffix of tail_ matches a proper prefix of a trigger word.
+            struct Overlap {
+                size_t p;
+                uint32_t sub_root;
+                int32_t after_set;
+                Utf8 after_utf8;
+            };
+            Overlap stack_ov[16];
+            size_t n_ov = 0;
+            std::vector<Overlap> heap_ov;
+            const size_t prev_tail = tail_.size();
+            bool has_any_boundary = false;
+            if (prev_tail > 0) {
+                for (size_t wi = 0; wi < triggers_.words.size(); ++wi) {
+                    const std::string& w = triggers_.words[wi];
+                    if (w.size() <= 1) continue;
+                    const size_t max_k = (std::min)(prev_tail, w.size() - 1);
+                    const Arena::WordCache::WordInfo& info = wc->words[wi];
+                    for (size_t k = 1; k <= max_k; ++k) {
+                        if (tail_.compare(prev_tail - k, k, w, 0, k) != 0) continue;
+                        has_any_boundary = true;
+                        const uint32_t sub_root = info.suffix_node[k];
+                        if (sub_root == 0) continue;
+                        const Overlap ov{prev_tail - k, sub_root, info.after_set, info.after_utf8};
+                        if (n_ov < 16) {
+                            stack_ov[n_ov++] = ov;
+                        } else {
+                            if (heap_ov.empty()) heap_ov.assign(stack_ov, stack_ov + 16);
+                            heap_ov.push_back(ov);
+                            ++n_ov;
+                        }
+                    }
+                }
+            }
+
+            const bool need_end_check = has_any_boundary && !wc->non_empty_end_ids.empty();
+            if (n_ov == 0 && !need_end_check) {
+                if (use_cache) return wc->base_mask.data();
+                scratch = wc->base_mask;
+                return scratch.data();
+            }
+
+            scratch = wc->base_mask;
+            if (n_ov > 0) {
+                Overlap* ovs = heap_ov.empty() ? stack_ov : heap_ov.data();
+                if (n_ov > 1) {
+                    std::sort(ovs, ovs + n_ov, [](const Overlap& x, const Overlap& y) {
+                        return x.p != y.p ? x.p < y.p : x.sub_root < y.sub_root;
+                    });
+                    const Vocab::Node* nodes = vocab.nodes_.data();
+                    size_t kept = 0;
+                    for (size_t i = 0; i < n_ov; ++i) {
+                        bool dominated = false;
+                        for (size_t j = 0; j < kept; ++j) {
+                            if (ovs[j].sub_root <= ovs[i].sub_root &&
+                                ovs[i].sub_root < nodes[ovs[j].sub_root].skip) {
+                                dominated = true;
+                                break;
+                            }
+                        }
+                        if (!dominated) ovs[kept++] = ovs[i];
+                    }
+                    n_ov = kept;
+                }
+                // Walk from largest to smallest trigger start offset so the earliest match wins on nested prefixes.
+                for (size_t i = n_ov; i-- > 0;)
+                    walk_range<true>(vocab, ovs[i].sub_root, ovs[i].after_set, ovs[i].after_utf8, scratch);
+            }
+
+            if (need_end_check) {
+                const int32_t wrset = word_root_set();
+                std::string buf = tail_;
+                for (int32_t id : wc->non_empty_end_ids) {
+                    const std::string& b = vocab.bytes(id);
+                    buf.resize(prev_tail);
+                    buf.append(b.data(), b.size());
+                    size_t from = std::string::npos;
+                    for (const std::string& w : triggers_.words) {
+                        if (w.empty()) continue;
+                        const size_t lo = prev_tail >= w.size() ? prev_tail - w.size() + 1 : 0;
+                        const size_t p = buf.find(w, lo);
+                        if (p != std::string::npos) from = (std::min)(from, p);
+                    }
+                    if (from == std::string::npos) continue;
+                    int32_t st = wrset;
+                    Utf8 u;
+                    const bool ok = st != 0 && feed(std::string_view(buf).substr(from), st, u);
+                    const uint32_t bit = 1u << (unsigned) ((uint32_t) id & 31u);
+                    if (ok) scratch[(size_t) id >> 5] |= bit;
+                    else scratch[(size_t) id >> 5] &= ~bit;
+                }
+            }
+
+            for (const Arena::WordCache::TokenCheck& tc : wc->token_checks) {
+                const uint32_t bit = 1u << (unsigned) ((uint32_t) tc.id & 31u);
+                if (tc.ok) scratch[(size_t) tc.id >> 5] |= bit;
+                else scratch[(size_t) tc.id >> 5] &= ~bit;
+            }
+            return scratch.data();
+        }
         scratch.assign(n_words, ~0u);
         if ((n & 31u) != 0u) scratch.back() &= (1u << (unsigned) (n & 31u)) - 1u;
-        if (!g_ || !triggers_.lazy()) return scratch.data();
+        const int32_t rset = root_set();
         for (int32_t t : triggers_.tokens) {
             if (t < 0 || (size_t) t >= n) continue;
-            int32_t st = root_set();
+            int32_t st = rset;
             Utf8 u;
             if (!advance(st, u, vocab.bytes(t), t))
                 scratch[(size_t) t >> 5] &= ~(1u << ((uint32_t) t & 31u));
         }
-        const bool has_words = std::any_of(triggers_.words.begin(), triggers_.words.end(),
-                                           [](const std::string& w) { return !w.empty(); });
-        if (!has_words && !patterns_) return scratch.data();
+        if (!patterns_) return scratch.data();
         std::string buf = tail_;
         const size_t prev_tail = buf.size();
         for (size_t id = 0; id < n; ++id) {
@@ -1584,36 +2047,30 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
                 const size_t p = buf.find(w, lo);
                 if (p != std::string::npos) from = (std::min)(from, p);
             }
-            if (patterns_) {
-                for (size_t i = 0; i < patterns_->src.size(); ++i) {
-                    const size_t mb = patterns_->max_bytes[i];
-                    const size_t lo = mb > 0 && prev_tail >= mb - 1 ? prev_tail - (mb - 1) : 0;
-                    const size_t p = patterns_->find(i, buf, lo);
-                    if (p != std::string::npos) {
-                        from = (std::min)(from, p);
-                        break;
-                    }
+            for (size_t i = 0; i < patterns_->src.size(); ++i) {
+                const size_t mb = patterns_->max_bytes[i];
+                const size_t lo = mb > 0 && prev_tail >= mb - 1 ? prev_tail - (mb - 1) : 0;
+                const size_t p = patterns_->find(i, buf, lo);
+                if (p != std::string::npos) {
+                    from = (std::min)(from, p);
+                    break;
                 }
             }
             if (from == std::string::npos) continue;
-            int32_t st = root_set();
+            int32_t st = rset;
             Utf8 u;
             bool ok = true;
-            if (patterns_) {
-                for (const Piece& pc : pieces_) {
-                    if (pc.end <= from) continue;
-                    const size_t beg = (std::max)(pc.begin, from);
-                    if (!advance(st, u, std::string_view(buf).substr(beg, pc.end - beg), pc.token)) {
-                        ok = false;
-                        break;
-                    }
+            for (const Piece& pc : pieces_) {
+                if (pc.end <= from) continue;
+                const size_t beg = (std::max)(pc.begin, from);
+                if (!advance(st, u, std::string_view(buf).substr(beg, pc.end - beg), pc.token)) {
+                    ok = false;
+                    break;
                 }
-                if (ok) {
-                    const size_t beg = (std::max)(prev_tail, from);
-                    if (!advance(st, u, std::string_view(buf).substr(beg, buf.size() - beg), (int32_t) id)) ok = false;
-                }
-            } else if (!advance(st, u, std::string_view(buf).substr(from), -1)) {
-                ok = false;
+            }
+            if (ok) {
+                const size_t beg = (std::max)(prev_tail, from);
+                if (!advance(st, u, std::string_view(buf).substr(beg, buf.size() - beg), (int32_t) id)) ok = false;
             }
             if (!ok) scratch[id >> 5] &= ~(1u << (unsigned) (id & 31u));
         }

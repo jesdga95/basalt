@@ -154,6 +154,10 @@ public:
     bool wake_wait(std::string& err);
     bool asleep() const { return !asleep_.empty(); }
 
+    /// Sets per-expert STQ/EXL3 v8 types for `layer` (empty vectors for a uniform STQ/EXL3 layer) and grows
+    /// the peer scratch buffer for EXL3/STQ grouped dispatch if needed (before `room()` is queried).
+    bool set_stq_layer(int64_t layer, std::vector<int> gu_types, std::vector<int> d_types, std::string& err);
+
     /// Starts the peer's share of one layer: the entries i with kind[i] == 2 (x: n_tok rows of n_embd floats).
     /// multi-GPU: with `out` (pinned, portable host rows) the peer writes its rows straight into
     /// out[entry] with a scatter kernel (no D2H copy + host memcpy in finish).
@@ -252,10 +256,12 @@ private:
     void* h_meta_ = nullptr; void* d_meta_ = nullptr; // groups: ptr | start | dst | tok | count
     uint8_t* d_q8_ = nullptr;                         ///< activation rows: q8_1 blocks, or the tiles' f16 / bf16 rows
     void* d_scratch_ = nullptr;
+    size_t d_scratch_bytes_ = 0;
     std::vector<int32_t> row_of_;                     ///< compact row -> original entry
     int64_t launched_rows_ = 0;
     bool launched_direct_ = false;
     int64_t n_embd_ = 0;                              ///< activation width of the launched shares
+    int64_t n_ff_ = 0;                                ///< expert intermediate width of the launched shares
     float* rows_map_ = nullptr;                       ///< open_plain's rows as this card addresses them
     void* meta_map_ = nullptr;                        ///< open_plain: the plan staging as this card addresses it
     const float* x_host_ = nullptr;                   ///< open_plain: the last activations armed, and as this card
@@ -264,9 +270,24 @@ private:
     uint32_t* go_map_ = nullptr;                      ///< ... as this card addresses it
     uint32_t go_seq_ = 0;                             ///< the value the last share was armed with
     bool armed_ = false;                              ///< a share waits for its plan
+    bool armed_stq_ = false;                          ///< the armed share runs the STQ/EXL3 v8 float-activation path
+    int64_t armed_layer_ = 0;                         ///< the layer passed to the last raise (for run_fetched)
     bool queued_ = false;                             ///< a share was armed since the stream was last seen idle
     int64_t armed_tok_ = 0, armed_k_ = 0;
     kernels::NativeExpertLayout armed_L_{};           ///< the armed share's kernels, which its fetched entries run too
+    std::vector<int32_t> plan_experts_;               ///< [group] expert id for h_meta_
+    std::vector<int32_t> fplan_experts_;              ///< [group] expert id for h_fplan_
+    std::vector<std::vector<int>> stq_gu_types_;      ///< [layer][expert] per-expert STQ gate/up type (empty = uniform)
+    std::vector<std::vector<int>> stq_d_types_;       ///< [layer][expert] per-expert STQ down type (empty = uniform)
+    std::vector<uint8_t> stq_layer_;                  ///< [layer] 1 if `layer` runs EXL3/STQ dispatch
+    bool has_stq_layers_ = false;
+    bool is_stq_layer(int64_t layer) const {
+        return layer >= 0 && (size_t) layer < stq_layer_.size() && stq_layer_[(size_t) layer] != 0;
+    }
+    bool ensure_stq_scratch(std::string& err);
+    bool launch_stq_v8(int64_t layer, void* h_meta, const void* meta_map, void* d_meta,
+                       const std::vector<int32_t>& experts, int groups, int rows, cudaStream_t s, std::string& err,
+                       float* out_override = nullptr);
     uint8_t* scratch_base_ = nullptr;                 ///< open_scratch: the scratch slots, `scratch_bytes_` apart
     uint64_t scratch_bytes_ = 0;
     std::vector<int64_t> scratch_;                    ///< [scratch slot] the expert fetched into it, or -1

@@ -12,6 +12,7 @@
 //   4. int8, fp16 and NVFP4 KV: the gated entry (`qsa_prompt_attn_gated`) is bitwise the unfused sequence - for
 //      NVFP4 rotate q, the warp kernel on the rotated copy, rotate the output back, `gate_attn` - and for NVFP4
 //      both sides are timed;
+//   5. int8: the union prompt kernel reads a group stored with an inf scale as zero - every output value finite;
 // then times both over a prompt chunk (the old one in batches of 32, as src/models/qwen4exp/prefill/qsa.cpp calls it).
 // NVFP4 KV runs once per case on the v3 warp kernel with int8/fp16's thresholds (vs FP64 <= 1.5e-3 x scale,
 // new vs old <= 2e-3 x scale). It takes batch independence bitwise and prints its output hash; the other
@@ -385,6 +386,45 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
         }
         cudaFree((void*) d_qf); cudaFree(d_a); cudaFree(d_b); cudaFree(d_qr); cudaFree(d_at);
     }
+    // 5. int8: the union prompt kernel (the fast path for the 16-query-head shapes) must read a group stored with
+    //    an inf scale as zero, not as 0 * inf = NaN. The union takes 16 query heads over 2 KV heads and refuses
+    //    other geometries, so the check runs on that shape (the default shapes are Flash-Next's, 24 heads).
+    //    Poison one selected cell's K and V scales, run the union kernel, and require every output value finite.
+    bool union_ok = true;
+    if (fmt == 1) {
+        k::QsaShapes us = s;
+        us.n_head = 16;
+        std::vector<float> uq((size_t) nq * us.n_head * HD);
+        for (auto& x : uq) x = nd(rng) * 2.0f;
+        const float* d_uq = up(uq);
+        const int32_t cell = ids[0];   // query 0's first selected cell: in tile 0's union, KV head 0
+        const int64_t row = ((int64_t) table[cell / PS] * NKV + 0) * PS + cell % PS;
+        const uint16_t inf_scale = 0x7C00;
+        ck(cudaMemcpy((char*) pl.k_scale + row * 4 * 2, &inf_scale, 2, cudaMemcpyHostToDevice), "poison k scale");
+        ck(cudaMemcpy((char*) pl.v_scale + row * 4 * 2, &inf_scale, 2, cudaMemcpyHostToDevice), "poison v scale");
+        float* d_union = nullptr;
+        ck(cudaMalloc(&d_union, (size_t) nq * us.n_head * HD * 4), "malloc");
+        void* d_uscratch = nullptr;
+        const uint64_t uscratch = k::qsa_prompt_union_scratch_bytes(nq);
+        ck(cudaMalloc(&d_uscratch, uscratch), "malloc");
+        if (!k::qsa_prompt_attn_union(d_uq, pl, d_ids, d_steps, cap, us, d_union, nullptr, nullptr, nq, d_uscratch,
+                                      uscratch, nullptr)) {
+            std::fprintf(stderr, "qsa_prompt_attn_union refused the pools\n");
+            std::exit(2);
+        }
+        ck(cudaDeviceSynchronize(), "union");
+        std::vector<float> un((size_t) nq * us.n_head * HD);
+        ck(cudaMemcpy(un.data(), d_union, un.size() * 4, cudaMemcpyDeviceToHost), "down");
+        long badu = 0;
+        for (float f : un) badu += std::isfinite(f) ? 0 : 1;
+        if (badu) {
+            std::printf("  the union kernel read %ld non-finite value(s) from a poisoned group\n", badu);
+            union_ok = false;
+        }
+        cudaFree((void*) d_uq);
+        cudaFree(d_union);
+        cudaFree(d_uscratch);
+    }
     const bool tc_bounds = fmt != 2;   // int8, fp16 and NVFP4 take the tensor-core bounds, q4_0 the looser 4-bit ones
     const bool ok1 = tc_bounds ? err_new <= 1.5e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale);
     const bool ok2 = (tc_bounds ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same && gate_same;
@@ -406,7 +446,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
     cudaFree((void*) pl.k_q); cudaFree((void*) pl.v_q); cudaFree((void*) pl.k_scale); cudaFree((void*) pl.v_scale);
     cudaFree((void*) pl.k_pool); cudaFree((void*) pl.v_pool); cudaFree((void*) pl.page_table);
     cudaFree((void*) pl.k_q4); cudaFree((void*) pl.v_q4);
-    return ok1 && ok2 && okf ? 0 : 1;
+    return ok1 && ok2 && okf && union_ok ? 0 : 1;
 }
 }  // namespace
 

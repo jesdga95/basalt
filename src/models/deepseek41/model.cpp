@@ -287,6 +287,18 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         s.fetch_scratch = (int) std::clamp<uint64_t>((80ull << 20) / max_layer_blob, 6ull, 12ull);
     s.ring_pieces = prefillp::kRingPieces;
     s.share_max_tokens = prefillp::kMaxChunk;
+    // EXL3/STQ packs skip MMQ PeerShare and instead run parallel STQ peer prefill when a peer card has headroom.
+    bool has_stq_layer = false;
+    for (const auto& tl : s.layers) {
+        if (kernels::cpu::exl3_supported(tl.gu_type) || kernels::cpu::stq_pair_supported(tl.gu_type)) {
+            has_stq_layer = true;
+            break;
+        }
+        for (int t : tl.expert_gu_type)
+            if (kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t)) { has_stq_layer = true; break; }
+        if (has_stq_layer) break;
+    }
+    if (has_stq_layer && s.share_max_tokens > 0) s.peer_prefill_reserve_bytes = 448ull << 20;
     // the image encoder's cuBLAS handle takes host memory when created, so it opens before the RAM tier reads the free
     // memory, with the prompt path's buffers: the first card's tier opens them once - PromptHost::open is not
     // idempotent, a second call would overwrite its pointers and leak the first allocation - and the second card's

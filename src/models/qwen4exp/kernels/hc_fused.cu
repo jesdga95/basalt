@@ -505,8 +505,7 @@ constexpr int CN_XQOFF = CN_XOFF + MAXT * CN_W * 4;  // the down item's q8_1 x a
 constexpr int CN_XDOFF = CN_XQOFF + MAXT * CN_W;     // each block's d as the q8_1 block holds it (f16), in f32 [T][CN_XB]
 constexpr int CN_DWOFF = CN_XDOFF + MAXT * CN_XB * 4;   // then the int8-row scales of the item's rows
 static_assert(CN_DWOFF + CN_RG * 4 <= SMEM, "the q8_1 x and the row scales fit");
-// QM (the int8-row form): also x's q8_1 blocks, 1: split in shared memory (codes at CN_XQOFF, d at CN_XDOFF), 2: blocks
-// at qg[k * qstride + j]; every block's codes and d are hc_q8_1_store_i8's (its amax over the block's 8 threads).
+// QM: 1 = int8-row q8_1 split in shared memory, 2 = int8-row q8_1 blocks at xq.qg, 3 = float x stored to a.xn.
 struct CnXq {
     HcQ81* qg = nullptr;
     int qstride = 0;
@@ -549,8 +548,10 @@ __device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* p
                 sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
                 xv = make_float4(v.x * g[j].x, v.y * g[j].y, v.z * g[j].z, v.w * g[j].w);
                 X[k * (CN_W / 4) + (e4 & 1) * (CN_W / 8) + (e4 >> 1)] = xv;
+                if constexpr (QM == 3)
+                    *reinterpret_cast<float4*>(a.xn + (size_t) k * D + hs * CN_W + 4 * e4) = xv;
             }
-            if constexpr (QM != 0) {   // block e4 / 8: lanes 8 m .. 8 m + 7 (whole blocks a warp: CN_W / 4 a multiple of 8)
+            if constexpr (QM == 1 || QM == 2) {   // block e4 / 8: lanes 8 m .. 8 m + 7 (whole blocks a warp: CN_W / 4 a multiple of 8)
                 if (THREADS * j < CN_W / 4) {   // a warp-uniform test: the warps past the half-stream's float4 skip it
                     float amax = fmaxf(fmaxf(fabsf(xv.x), fabsf(xv.y)), fmaxf(fabsf(xv.z), fabsf(xv.w)));
                     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
@@ -1022,7 +1023,7 @@ __device__ void hc_router_rows(const HcFusedArgs& a, const uint16_t* wsm, int e0
                 const int m = r * 16 + (lane >> 1), e = m / TG, q = m - e * TG;
                 if ((lane & 1) == 0 && m < NV && e < ne && k0 + q < T) {
                     a.logits[(size_t) (k0 + q) * NE + e0 + e] = sum;
-                    st_tagged(lg64 + (size_t) (k0 + q) * NE + e0 + e, sum, tag);
+                    if (lg64 != nullptr) st_tagged(lg64 + (size_t) (k0 + q) * NE + e0 + e, sum, tag);
                 } else if ((lane & 1) == 0 && m < NV && e == ne && sh && k0 + q < T) {
                     a.gate_sh[k0 + q] = __fdividef(1.0f, 1.0f + __expf(-sum));
                 }
@@ -1642,6 +1643,297 @@ using WideXFn = void (*)(HcLaunch, WideArgs, int);
 constexpr WideXFn kWideX[MAXT] = {hc_wide_x_kernel<1>, hc_wide_x_kernel<2>, hc_wide_x_kernel<3>, hc_wide_x_kernel<4>,
                                    hc_wide_x_kernel<5>, hc_wide_x_kernel<6>, hc_wide_x_kernel<7>, hc_wide_x_kernel<8>};
 
+// ---------------------------------------------------------------- a wide window in the 8-bit copy form (hc8)
+// More tokens than a tile without int8-row copies: the same stage split over the whole window, matching cn_x, cn_dot,
+// cn_lo, hc_up_main_mma8<..., false>, hc_router_rows and hc_top10 bit for bit.
+template <int T>
+__global__ void __launch_bounds__(THREADS, 1) hc_wide_x_hc8_kernel(const __grid_constant__ HcLaunch L, WideArgs W, int t0) {
+    extern __shared__ __align__(128) char smem[];
+    __shared__ __align__(8) uint64_t dbars[WARPS];
+    __shared__ float s_ssp[MAXT * WARPS];
+    const int hs = blockIdx.x, tid = threadIdx.x;
+    t0 += blockIdx.y * T;
+    HcFusedArgs a = L.a;
+    a.R += (size_t) t0 * D;
+    a.xn += (size_t) t0 * D;
+    if (a.apply) {
+        a.bo_prev += (size_t) t0 * N;
+        a.inj_prev += (size_t) t0 * HC;
+    }
+    const CUtensorMap* const tms = reinterpret_cast<const CUtensorMap*>(L.tm);
+    const int di = CN_G * CN_HS + hs;   // the half-stream's w_inject item
+    if (tid == 0)
+        for (int p = 0; p < WARPS; ++p) mbar_init(&dbars[p], 1);
+    __syncthreads();
+    const bool inj = cn_issue(a, di, tid, smem, dbars, tms);   // (constant weights, ahead of the wait)
+    pdl_wait();
+    if (W.x_early) pdl_launch_dependents();
+    cn_x<T, 3>(a, hs, tid, smem, s_ssp, W.cns + (size_t) t0 * CN_HS, true);
+    if (inj) cn_dot<T>(cn_rows(a, di), tid, smem, dbars, 0, W.cnp + (size_t) t0 * CN_HS * CN_ROWS);
+}
+constexpr WideXFn kWideX8[MAXT] = {hc_wide_x_hc8_kernel<1>, hc_wide_x_hc8_kernel<2>, hc_wide_x_hc8_kernel<3>, hc_wide_x_hc8_kernel<4>,
+                                    hc_wide_x_hc8_kernel<5>, hc_wide_x_hc8_kernel<6>, hc_wide_x_hc8_kernel<7>, hc_wide_x_hc8_kernel<8>};
+
+// w_down over half-stream blockIdx.y for rows [16 blockIdx.x, +16) and tokens [BT blockIdx.z, +BT): each warp holds two
+// rows' int8 weights and fp16 scales in registers (preloaded before pdl_wait) and sweeps sub-tiles of 8 tokens staged
+// in shared memory, executing cn_dot's exact dot8ff + fmaf + warp_sum16 order.
+constexpr int HC8_DOWN_BT = 32;
+__global__ void __launch_bounds__(THREADS) hc_wide_down_hc8_kernel(const int8_t* __restrict__ q_down,
+                                                                   const uint16_t* __restrict__ s_down,
+                                                                   const float* __restrict__ xn, WideArgs W, int T) {
+    constexpr int NQ = CN_W / 256;   // 4 (N=2048) or 5 (N=2560)
+    __shared__ float4 sx[8][2][CN_W / 8];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int hs = blockIdx.y, r0 = blockIdx.x * 16 + 2 * warp;
+    const int t_cta = blockIdx.z * HC8_DOWN_BT;
+    const int t_end = min(t_cta + HC8_DOWN_BT, T);
+    uint2 wq[2][NQ];
+    float sc[2][NQ];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int row = r0 + r;
+        const int8_t* const qr = q_down + (size_t) row * D + hs * CN_W;
+        const uint16_t* const sr = s_down + (size_t) row * (D / G8) + hs * (CN_W / G8);
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) {
+            const int j = lane + 32 * q;
+            wq[r][q] = __ldg(reinterpret_cast<const uint2*>(qr + 8 * j));
+            sc[r][q] = h2f(__ldg(sr + (j >> 2)));
+        }
+    }
+    pdl_wait();
+    for (int k0 = t_cta; k0 < t_end; k0 += 8) {
+        const int n_sub = min(8, t_end - k0);
+        for (int idx = tid; idx < 8 * (CN_W / 4); idx += THREADS) {
+            const int k = idx / (CN_W / 4), e4 = idx - k * (CN_W / 4);
+            sx[k][e4 & 1][e4 >> 1] =
+                k < n_sub ? *reinterpret_cast<const float4*>(xn + (size_t) (k0 + k) * D + hs * CN_W + 4 * e4)
+                          : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        __syncthreads();
+        float acc[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) {
+            const int j = lane + 32 * q;
+            const float4 w00 = i8x4_f(wq[0][q].x), w01 = i8x4_f(wq[0][q].y);
+            const float4 w10 = i8x4_f(wq[1][q].x), w11 = i8x4_f(wq[1][q].y);
+            const float s0 = sc[0][q], s1 = sc[1][q];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float4 x0 = sx[k][0][j], x1 = sx[k][1][j];
+                acc[k] = fmaf(s0, dot8ff(w00, w01, x0, x1), acc[k]);
+                acc[8 + k] = fmaf(s1, dot8ff(w10, w11, x0, x1), acc[8 + k]);
+            }
+        }
+        const float sum = warp_sum16(acc, lane);
+        if ((lane & 1) == 0) {
+            const int m = lane >> 1, r = m >> 3, k = m & 7;
+            if (k < n_sub) W.cnp[((size_t) (k0 + k) * CN_HS + hs) * CN_ROWS + r0 + r] = sum;
+        }
+        __syncthreads();
+    }
+    pdl_launch_dependents();
+}
+
+// token blockIdx.x: cn_lo's rs, lo and inject for any LR (256 or 320).
+__global__ void __launch_bounds__(THREADS) hc_wide_lo_hc8_kernel(const __grid_constant__ HcLaunch L, WideArgs W) {
+    __shared__ float rs_s[HC];
+    pdl_wait();
+    pdl_launch_dependents();
+    const HcFusedArgs& a = L.a;
+    const int k = blockIdx.x, tid = threadIdx.x;
+    const float* cnp = W.cnp + (size_t) k * CN_HS * CN_ROWS;
+    if (tid < HC) {
+        const float s = W.cns[k * CN_HS + 2 * tid] + W.cns[k * CN_HS + 2 * tid + 1];
+        rs_s[tid] = rsqrtf(s / (float) N + a.eps);
+    }
+    __syncthreads();
+    for (int row = tid; row < LR; row += THREADS) {
+        float v = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) v = fmaf(rs_s[c], cnp[(2 * c) * CN_ROWS + row] + cnp[(2 * c + 1) * CN_ROWS + row], v);
+        const float x = v / (float) HC;
+        a.lo[(size_t) k * LR + row] = x / (1.0f + __expf(-x));
+    }
+    if (tid < HC) {
+        a.rs[k * HC + tid] = rs_s[tid];
+        if (a.inject_out != nullptr && a.q_inject != nullptr) {
+            float u = 0.0f;
+#pragma unroll
+            for (int c = 0; c < HC; ++c)
+                u = fmaf(rs_s[c], cnp[(2 * c) * CN_ROWS + LR + tid] + cnp[(2 * c + 1) * CN_ROWS + LR + tid], u);
+            a.inject_out[k * HC + tid] = u;
+        }
+    }
+}
+
+// Up projection (8-bit copy w_up on f16 tensor cores via split_f16) fused with the mix epilogue: tokens [8 NT by, +8 NT)
+// and columns [32 bx, +32).  Reproduces hc_up_main_mma8<..., false> bit for bit.
+template <int NT>
+__global__ void __launch_bounds__(THREADS) hc_wide_upmix_hc8_kernel(const __grid_constant__ HcLaunch L) {
+    constexpr int LO_F4 = LR / 4;
+    constexpr int LO_STR = LO_F4 + 1;
+    __shared__ uint4 s_lo[8 * NT][LO_STR];
+    __shared__ float mx[8 * NT][32];
+    const HcFusedArgs& a = L.a;
+    const int T = a.T;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t4 = lane & 3;
+    const int n0 = blockIdx.y * 8 * NT, d0 = blockIdx.x * 32;
+    const int rowA = (g & 3) * N + d0 + 4 * warp + (g >> 2);
+    const int rowB = ((g + 8) & 3) * N + d0 + 4 * warp + ((g + 8) >> 2);
+    const int8_t* const wa = a.q_up + (size_t) rowA * LR + 4 * t4;
+    const int8_t* const wb = a.q_up + (size_t) rowB * LR + 4 * t4;
+    uint32_t aw[NG8][4];
+    uint16_t scA[NG8], scB[NG8];
+#pragma unroll
+    for (int s = 0; s < NG8; ++s) {   // constant weights, ahead of pdl_wait
+        aw[s][0] = __ldg(reinterpret_cast<const uint32_t*>(wa + 32 * s));
+        aw[s][1] = __ldg(reinterpret_cast<const uint32_t*>(wb + 32 * s));
+        aw[s][2] = __ldg(reinterpret_cast<const uint32_t*>(wa + 32 * s + 16));
+        aw[s][3] = __ldg(reinterpret_cast<const uint32_t*>(wb + 32 * s + 16));
+        scA[s] = __ldg(a.s_up + (size_t) rowA * SU8 + s);
+        scB[s] = __ldg(a.s_up + (size_t) rowB * SU8 + s);
+    }
+    pdl_wait();
+    pdl_launch_dependents();
+    for (int idx = tid; idx < 8 * NT * LO_F4; idx += THREADS) {
+        const int tl = idx / LO_F4, j4 = idx - tl * LO_F4;
+        const int k = n0 + tl;
+        const float4 x = k < T ? *reinterpret_cast<const float4*>(a.lo + (size_t) k * LR + 4 * j4)
+                               : make_float4(0.f, 0.f, 0.f, 0.f);
+        uint32_t h0, l0, h1, l1;
+        split_f16(x.x, x.y, h0, l0);
+        split_f16(x.z, x.w, h1, l1);
+        s_lo[tl][j4] = make_uint4(h0, h1, l0, l1);
+    }
+    __syncthreads();
+    float acc[NT][4];
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[nt][j] = 0.0f;
+#pragma unroll
+    for (int s = 0; s < NG8; ++s) {
+        const uint32_t af0[4] = {i8x2_h2<false>(aw[s][0]), i8x2_h2<false>(aw[s][1]), i8x2_h2<true>(aw[s][0]),
+                                 i8x2_h2<true>(aw[s][1])};
+        const uint32_t af1[4] = {i8x2_h2<false>(aw[s][2]), i8x2_h2<false>(aw[s][3]), i8x2_h2<true>(aw[s][2]),
+                                 i8x2_h2<true>(aw[s][3])};
+        const float s0 = h2f(scA[s]), s1 = h2f(scB[s]);
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            float gh[4] = {0.f, 0.f, 0.f, 0.f}, gl[4] = {0.f, 0.f, 0.f, 0.f};
+            const uint4 b0 = s_lo[8 * nt + g][8 * s + t4];
+            mma_f16(gh, af0, b0.x, b0.y);
+            mma_f16(gl, af0, b0.z, b0.w);
+            const uint4 b1 = s_lo[8 * nt + g][8 * s + 4 + t4];
+            mma_f16(gh, af1, b1.x, b1.y);
+            mma_f16(gl, af1, b1.z, b1.w);
+            acc[nt][0] = fmaf(s0, gh[0] + gl[0], acc[nt][0]);
+            acc[nt][1] = fmaf(s0, gh[1] + gl[1], acc[nt][1]);
+            acc[nt][2] = fmaf(s1, gh[2] + gl[2], acc[nt][2]);
+            acc[nt][3] = fmaf(s1, gh[3] + gl[3], acc[nt][3]);
+        }
+    }
+    const int c = g & 3, q = g >> 2;
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+        float lg[4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+#pragma unroll
+            for (int cc = 0; cc < 4; ++cc) {
+                const float x = __shfl_sync(0xffffffffu, acc[nt][r], (4 * q + cc) * 4 + t4);
+                if (c == r) lg[cc] = x;
+            }
+        const int tl = 8 * nt + 2 * t4 + (c & 1), k = n0 + tl, dl = 4 * warp + 2 * (c >> 1) + q, d = d0 + dl;
+        float m = 0.0f;
+        if (k < T) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int cc = 0; cc < HC; ++cc) {
+                const int i = cc * N + d;
+                float rv = a.R[(size_t) k * D + i];
+                if (a.apply) rv = fmaf(bo_at<false>(a, k, d), 2.0f * sigmoidf_(a.inj_prev[k * HC + cc] / (float) HC), rv);
+                const float px = rv * a.w_norm[i];
+                const float x = px * a.rs[k * HC + cc];
+                sum = __fadd_rn(sum, __fmul_rn(x, sigmoidf_(lg[cc])));
+                if (a.apply) a.R_out[(size_t) k * D + i] = rv;
+            }
+            m = sum / (float) HC;
+            a.mixed[(size_t) k * N + d] = m;
+        }
+        mx[tl][dl] = m;
+    }
+    __syncthreads();
+    if (a.xq != nullptr && a.w_router == nullptr) {
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            const int kt = n0 + 8 * nt + warp;
+            if (kt < T)
+                hc_q8_1_store_native(mx[8 * nt + warp][lane], static_cast<HcQ81*>(a.xq), kt * (N / 32) + d0 / 32, lane);
+        }
+    }
+}
+
+#ifndef HC_FUSED_VARIANT
+// Wide router rows + optional xq/xq_sh quantization: reuses hc_router_rows<T> verbatim.
+template <int T>
+__global__ void __launch_bounds__(THREADS) hc_wide_router_kernel(const __grid_constant__ HcLaunch L, int base_t0) {
+    __shared__ __align__(128) uint16_t wsm[RT_MAX_ROWS * N];
+    __shared__ float partials[32 * WARPS];
+    __shared__ __align__(8) uint64_t bar;
+    const int tid = threadIdx.x, r = blockIdx.x;
+    const int e0 = r * NE / NRT, e1 = (r + 1) * NE / NRT;
+    const int t0 = base_t0 + blockIdx.y * T;
+    HcFusedArgs a = L.a;
+    const bool sh = r == 0 && a.w_gate_sh != nullptr;
+    if (tid == 0) {
+        mbar_init(&bar, 1);
+        const unsigned bytes = (unsigned) (e1 - e0) * N * 2;
+        mbar_expect_tx(&bar, bytes + (sh ? N * 2 : 0));
+        bulk_g2s(wsm, a.w_router + (size_t) e0 * N, bytes, &bar);
+        if (sh) bulk_g2s(wsm + (size_t) (e1 - e0) * N, a.w_gate_sh, N * 2, &bar);
+    }
+    pdl_wait();
+    pdl_launch_dependents();
+    if (tid == 0) mbar_wait(&bar, 0);
+    __syncthreads();
+    a.mixed += (size_t) t0 * N;
+    a.logits += (size_t) t0 * NE;
+    if (a.gate_sh != nullptr) a.gate_sh += t0;
+    hc_router_rows<T>(a, wsm, e0, e1, tid, partials, nullptr, 0, sh);
+    const int nq = T * (N / 32), q0 = r * nq / NRT, q1 = (r + 1) * nq / NRT;
+    if (a.xq != nullptr) {
+        HcQ81* const dst = static_cast<HcQ81*>(a.xq) + (size_t) t0 * (N / 32);
+        for (int q = q0 + (tid >> 5); q < q1; q += WARPS)
+            hc_q8_1_store(__ldcg(a.mixed + (size_t) q * 32 + (tid & 31)), dst, q, tid & 31);
+    }
+    if (a.xq_sh != nullptr) {
+        HcQ81* const dst = static_cast<HcQ81*>(a.xq_sh) + (size_t) t0 * (N / 32);
+        for (int q = q0 + (tid >> 5); q < q1; q += WARPS)
+            hc_q8_1_store_native(__ldcg(a.mixed + (size_t) q * 32 + (tid & 31)), dst, q, tid & 31);
+    }
+}
+using WideRouterFn = void (*)(HcLaunch, int);
+constexpr WideRouterFn kWideRouter[MAXT] = {hc_wide_router_kernel<1>, hc_wide_router_kernel<2>, hc_wide_router_kernel<3>,
+                                            hc_wide_router_kernel<4>, hc_wide_router_kernel<5>, hc_wide_router_kernel<6>,
+                                            hc_wide_router_kernel<7>, hc_wide_router_kernel<8>};
+
+__global__ void __launch_bounds__(THREADS) hc_wide_top10_kernel(const __grid_constant__ HcLaunch L) {
+    __shared__ uint32_t cand_sm[WARPS * CAND_WORDS];
+    pdl_wait();
+    pdl_launch_dependents();
+    const HcFusedArgs& a = L.a;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int k = blockIdx.x * WARPS + warp;
+    if (k < a.T)
+        hc_top10<false>(a.logits + (size_t) k * NE, a.ids + (size_t) k * KT, a.weights + (size_t) k * KT, lane,
+                        cand_sm + warp * CAND_WORDS, nullptr, 0, nullptr, 0);
+}
+#endif
+
 struct DevInfo {
     std::atomic<bool> checked{false};
     bool ok = false;
@@ -1693,6 +1985,7 @@ const DevInfo& dev_info() {
                 for (int f = 0; f < 4 && d.ok; ++f)
                     d.ok = cudaFuncSetAttribute(kKernels[f >> 1][f & 1][t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
                 d.ok = d.ok && cudaFuncSetAttribute(kWideX[t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
+                d.ok = d.ok && cudaFuncSetAttribute(kWideX8[t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
             }
             cudaGetLastError();
             d.checked.store(true, std::memory_order_release);
@@ -2113,6 +2406,79 @@ static void hc_fused_read_wide(const HcFusedArgs& a, void* stream) {
     }
 }
 
+// A wide window in the 8-bit copy form (hc8): the stages as kernels over the whole window, matching hc_fused_read_tile
+// bit for bit.
+static void hc_fused_read_wide_hc8(const HcFusedArgs& a, void* stream) {
+    const DevInfo& d = dev_info();
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (!d.ok || a.T > kHcMaxWindow || !a.R || !a.R_out || !a.w_norm || !a.w_down || !a.w_up || !a.lo || !a.rs ||
+        !a.mixed || !a.xn || (a.w_inject && !a.inject_out) || (a.apply && (!a.bo_prev || !a.inj_prev)) ||
+        (a.w_router && (!a.logits || !a.ids || !a.weights)) || (a.apply && a.inj_prev == a.inject_out) ||
+        (a.w_gate_sh && (!a.w_router || !a.gate_sh || (reinterpret_cast<uintptr_t>(a.w_gate_sh) & 15u) != 0)) ||
+        (a.xq_sh && !a.w_router)) {
+        basalt::log::error("basalt", "hc_fused_read: invalid arguments for a wide 8-bit read");
+        std::exit(1);
+    }
+    HcLaunch L{};
+    L.a = a;
+    HcFusedArgs& h = L.a;
+    {
+        bool q8 = false;
+        if (h.q_down == nullptr) {
+            q8 = hc8_lookup(a.w_down, &h.q_down, &h.s_down) && hc8_lookup(a.w_up, &h.q_up, &h.s_up) &&
+                 (a.w_inject == nullptr || hc8_lookup(a.w_inject, &h.q_inject, &h.s_inject));
+        } else {
+            q8 = h.q_up != nullptr && h.s_down != nullptr && h.s_up != nullptr &&
+                 (a.w_inject == nullptr || (h.q_inject != nullptr && h.s_inject != nullptr));
+        }
+        if (!q8) {
+            basalt::log::error("basalt", "hc_fused_read: the matrices need their 8-bit copies (hc8_prepare)");
+            std::exit(1);
+        }
+        if (a.w_inject == nullptr) h.q_inject = nullptr;
+    }
+    CUtensorMap maps[6];
+    if (!cn_maps(h, maps)) {
+        basalt::log::error("basalt", "hc_fused_read: the tensor maps of the 8-bit matrices failed");
+        std::exit(1);
+    }
+    std::memcpy(L.tm, maps, sizeof L.tm);
+    char* base = d.wide + (size_t) g_wide_slot * kWideSlotBytes;
+    g_wide_slot = (g_wide_slot + 1) % kWideSlots;
+    WideArgs W{};
+    W.cnp = reinterpret_cast<float*>(base + kWideXq);
+    W.cns = reinterpret_cast<float*>(base + kWideXq + kWideCnp);
+    const int T = a.T;
+    W.x_early = T <= 32 || T > 64;
+    const int waves = (CN_HS * ((T + MAXT - 1) / MAXT) + d.sms - 1) / d.sms;
+    const int tiles = std::max(1, waves * d.sms / CN_HS);
+    const int XT = std::max(1, std::min(MAXT, (T + tiles - 1) / tiles));
+    const int full = T / XT, rest = T - full * XT;
+    if (full > 0) launch_pdl(kWideX8[XT - 1], dim3(CN_HS, (unsigned) full), dim3(THREADS), (size_t) SMEM, s, L, W, 0);
+    if (rest > 0) launch_pdl(kWideX8[rest - 1], dim3(CN_HS, 1), dim3(THREADS), (size_t) SMEM, s, L, W, full * XT);
+    launch_pdl(hc_wide_down_hc8_kernel, dim3(LR / 16, CN_HS, (unsigned) ((T + HC8_DOWN_BT - 1) / HC8_DOWN_BT)),
+               dim3(THREADS), (size_t) 0, s, h.q_down, h.s_down, h.xn, W, T);
+    launch_pdl(hc_wide_lo_hc8_kernel, dim3((unsigned) T), dim3(THREADS), (size_t) 0, s, L, W);
+    if (T <= 16) {
+        launch_pdl(hc_wide_upmix_hc8_kernel<1>, dim3(N / 32, (unsigned) ((T + 7) / 8)), dim3(THREADS), (size_t) 0, s, L);
+    } else {
+        launch_pdl(hc_wide_upmix_hc8_kernel<2>, dim3(N / 32, (unsigned) ((T + 15) / 16)), dim3(THREADS), (size_t) 0, s, L);
+    }
+#ifndef HC_FUSED_VARIANT
+    if (h.w_router != nullptr) {
+        const int rfull = T / MAXT, rrest = T - rfull * MAXT;
+        if (rfull > 0) launch_pdl(kWideRouter[MAXT - 1], dim3(NRT, (unsigned) rfull), dim3(THREADS), (size_t) 0, s, L, 0);
+        if (rrest > 0) launch_pdl(kWideRouter[rrest - 1], dim3(NRT, 1), dim3(THREADS), (size_t) 0, s, L, rfull * MAXT);
+        launch_pdl(hc_wide_top10_kernel, dim3((unsigned) ((T + WARPS - 1) / WARPS)), dim3(THREADS), (size_t) 0, s, L);
+    }
+#endif
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "hc_fused_read (wide hc8): %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
 // A window of more tokens than a tile (MAXT: the tokens' x rows share one CTA's shared memory) runs as one read per tile
 // of MAXT tokens, each with its own counter set; every token's outputs are independent of the tile it is in.  The tiles
 // run side by side: a tile's CTAs take the SMs the previous tile's leave (programmatic launch), and each tile waits on
@@ -2149,6 +2515,10 @@ void HC_FUSED_READ(const HcFusedArgs& a, void* stream) {
     }
     if (LR == THREADS && a.i8_down != nullptr && a.i8_up != nullptr && a.w_router == nullptr && a.pub_ctr == nullptr) {
         hc_fused_read_wide(a, stream);
+        return;
+    }
+    if (a.i8_down == nullptr && a.i8_up == nullptr && a.pub_ctr == nullptr && a.T <= kHcMaxWindow) {
+        hc_fused_read_wide_hc8(a, stream);
         return;
     }
     if (a.T > kHcMaxWindow || a.pub_ctr != nullptr) {

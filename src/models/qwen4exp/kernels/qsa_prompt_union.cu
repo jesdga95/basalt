@@ -362,7 +362,9 @@ __global__ void __launch_bounds__(256, 1)
             for (int i = t; i < N * 32; i += 256) {
                 const int row = i / 32, d = (i % 32) * 8;
                 const uint2 packed = *reinterpret_cast<const uint2*>(s.c.codes + row * 256 + d);
-                const __half sc = __ushort_as_half(s.c.scales[row * 4 + d / 64]);
+                // a group saved before the write clamp holds inf: inf * 0 is a NaN, so the scale reads as 0
+                const __half sc0 = __ushort_as_half(s.c.scales[row * 4 + d / 64]);
+                const __half sc = (__hisinf(sc0) || __hisnan(sc0)) ? __ushort_as_half(0) : sc0;
                 const __half2 sc2 = __halves2half2(sc, sc);
                 unsigned out[4];
 #pragma unroll
@@ -667,7 +669,9 @@ __global__ void __launch_bounds__(256, 2)
             for (int j = 0; j < 8; ++j) {
                 const int row = first_key + j * 2 + (lane >> 4), d = half * 128 + (lane & 15) * 8;
                 const uint2 packed = *reinterpret_cast<const uint2*>(s.c.codes + row * 256 + d);
-                const __half sc = __ushort_as_half(s.c.scales[row * 4 + d / 64]);
+                // a group saved before the write clamp holds inf: inf * 0 is a NaN, so the scale reads as 0
+                const __half sc0 = __ushort_as_half(s.c.scales[row * 4 + d / 64]);
+                const __half sc = (__hisinf(sc0) || __hisnan(sc0)) ? __ushort_as_half(0) : sc0;
                 const __half2 sc2 = __halves2half2(sc, sc);
                 unsigned out[4];
 #pragma unroll

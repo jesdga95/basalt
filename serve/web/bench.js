@@ -68,7 +68,7 @@ const BTBench = (typeof document === "undefined") ? null : (function () {
   const ICON_CLOSE = `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>`;
   let host = null, getRig = null, run = null, returnTo = null, tick = 0;
 
-  const key = () => { try { return sessionStorage.getItem("basalt.key") || ""; } catch (_) { return ""; } };
+  const key = () => { if (typeof BTLock !== "undefined" && BTLock) return BTLock.key() || ""; try { return sessionStorage.getItem("basalt.key") || ""; } catch (_) { return ""; } };
   const saved = () => { try { return JSON.parse(sessionStorage.getItem(KEY) || "null"); } catch (_) { return null; } };
   const save = r => { try { sessionStorage.setItem(KEY, JSON.stringify(r)); } catch (_) { /* private mode: the card still shows */ } };
   const fmt = (v, d = 0) => v == null ? "-" : v.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -86,7 +86,7 @@ const BTBench = (typeof document === "undefined") ? null : (function () {
     const phase = run && run.active ? t("bench.measuring") : "";
     const act = run && run.active ? `<button type="button" class="btn q" id="bn-cancel">${esc(t("bench.cancel"))}</button>`
       : `<button type="button" class="btn" id="bn-run"${r ? "" : ' aria-disabled="true"'}>${esc(t("bench.run"))}</button>`;
-    const msg = run && run.msg ? run.msg : !r ? t("bench.noModel") : run && run.active ? phase : "";
+    const msg = run && run.msg ? t(run.msg.key, run.msg.params) : !r ? t("bench.noModel") : run && run.active ? phase : "";
     return `<div class="bnp" role="dialog" aria-modal="true" aria-label="${esc(t("topbar.bench"))}" tabindex="-1">`
       + `<div class="bh"><h2>${esc(t("bench.title"))}</h2><button type="button" class="xb" id="bn-close" aria-label="${esc(t("topbar.close"))}">${ICON_CLOSE}</button></div>`
       + `<dl class="bm"><dt>${esc(t("bench.model"))}</dt><dd>${esc(rig.model || "-")}</dd><dt>${esc(t("bench.gpu"))}</dt><dd>${esc(rig.gpu || "-")}</dd></dl>`
@@ -121,7 +121,7 @@ const BTBench = (typeof document === "undefined") ? null : (function () {
     if (!run || !run.active) return;
     run.active = false; run.ctl.abort();
     for (const id of BENCH_ORDER) run.rows[id] = { state: "pending" };
-    run.msg = quiet === true ? "" : t("bench.cancelled");
+    run.msg = quiet === true ? null : { key: "bench.cancelled" };
     if (quiet !== true) draw();
   }
 
@@ -138,7 +138,7 @@ const BTBench = (typeof document === "undefined") ? null : (function () {
   async function start() {
     const rig = getRig();
     if (!rig.ready) return;
-    if (rig.busy) { run = { active: false, rows: Object.fromEntries(BENCH_ORDER.map(i => [i, { state: "pending" }])), msg: t("bench.waitIdle") }; draw(); return; }
+    if (rig.busy) { run = { active: false, rows: Object.fromEntries(BENCH_ORDER.map(i => [i, { state: "pending" }])), msg: { key: "bench.waitIdle" } }; draw(); return; }
     const me = run = { active: true, ctl: new AbortController(), msg: "", rows: {} };
     const results = {};
     try {
@@ -153,7 +153,7 @@ const BTBench = (typeof document === "undefined") ? null : (function () {
       if (run !== me || !me.active) return;       // cancelled or closed
       me.active = false;
       for (const id of BENCH_ORDER) me.rows[id] = { state: "pending" };
-      me.msg = t("bench.failed", { msg: e.message });
+      me.msg = { key: "bench.failed", params: { msg: e.message } };
       draw(); return;
     }
     me.active = false;
@@ -180,5 +180,7 @@ const BTBench = (typeof document === "undefined") ? null : (function () {
     draw();
     tick = setInterval(tickRows, 200);
   }
+  // a language switch: the panel redraws from its state (rows, message, focus); the result card is share.js's
+  BTI18N.onChange(() => draw());
   return { open, close };
 })();

@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "../load/split_budget.hpp"
 #include "admission.hpp"
 #include "engine.hpp"
 
@@ -76,11 +77,16 @@ int64_t Engine::read_kv_vram_room(int side, int64_t reserve) const {
     return kv_vram_room(side, (int64_t) free_b, reserve);
 }
 
-// the expert cache never shrinks below the slots the prompt path's smallest loan needs (a 256-token chunk, and
-// the 128 slots a loan leaves), so the next prompt can always be read
+// the smallest chunk a prompt loan is planned for: 256 tokens, or an explicit --prefill below that
+int64_t Engine::min_loan_chunk() const {
+    return o.prefill_auto ? 256 : generate::explicit_loan_floor(chunk_full > 0 ? chunk_full : o.prefill_chunk);
+}
+
+// the expert cache never shrinks below the slots the prompt path's smallest loan needs (a chunk of min_loan_chunk(),
+// and the 128 slots a loan leaves), so the next prompt can always be read
 int64_t Engine::cache_floor_slots() {
     if (pf_parts.empty() || pf_parts[0].first < 0) return 0;
-    return lend_floor_slots(pf_parts[0], 256, xcache);
+    return lend_floor_slots(pf_parts[0], min_loan_chunk(), xcache);
 }
 
 // the slots `cache` keeps for a prompt part `p` lending for a chunk of `chunk` tokens: the slots the chunk's buffers
@@ -109,7 +115,7 @@ int64_t Engine::cache_floor_slots_side(const KvSide& sd) {
     if (!part) return cache_floor_slots();
     if (part->first < 0) return 0;
     const basalt::core::OnDevice on(part->dev);
-    return lend_floor_slots(*part, 256, *sd.cache);
+    return lend_floor_slots(*part, min_loan_chunk(), *sd.cache);
 }
 
 // The elastic KV's sides.  Side 0 is CUDA0's cache over the layers before the first stage (no device switch: the callers
