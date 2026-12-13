@@ -634,23 +634,27 @@ int main(int argc, char** argv) {
             for (auto& v : slot) v = (int32_t) (r3() % (unsigned) (wmax * Kk));
             float *d_D, *d_w2, *d_sg;
             int32_t* d_slot;
-            uint16_t *d_sh, *d_bo;
+            uint16_t* d_bo;
             check(cudaMalloc(&d_D, Dm.size() * 4), "lc D"); check(cudaMalloc(&d_w2, wt.size() * 4), "lc w");
             check(cudaMalloc(&d_sg, sg.size() * 4), "lc sg"); check(cudaMalloc(&d_slot, slot.size() * 4), "lc slot");
-            check(cudaMalloc(&d_sh, (size_t) wmax * ne * 2), "lc sh"); check(cudaMalloc(&d_bo, (size_t) wmax * ne * 2), "lc bo");
+            check(cudaMalloc(&d_bo, (size_t) wmax * ne * 2), "lc bo");
             check(cudaMemcpy(d_D, Dm.data(), Dm.size() * 4, cudaMemcpyHostToDevice), "lc cD");
             check(cudaMemcpy(d_w2, wt.data(), wt.size() * 4, cudaMemcpyHostToDevice), "lc cw");
             check(cudaMemcpy(d_sg, sg.data(), sg.size() * 4, cudaMemcpyHostToDevice), "lc csg");
             check(cudaMemcpy(d_slot, slot.data(), slot.size() * 4, cudaMemcpyDeviceToHost), "lc cslot");
             std::vector<uint16_t> bo1((size_t) ne);
-            basalt::prefill::r_narrow(d_out, ne, st);   // the width-1 FP32 rows -> BF16 in their first half
-            basalt::prefill::moe_combine(d_D, d_slot, d_w2, d_sh, d_sg, d_bo, (int64_t) 1, Kk, st);
+            // r_narrow takes the uint16 handle of the first half of the FP32 allocation, as the prompt
+            // path's BF16 buffers do (shared_expert.cpp); the FP32 rows are its first half
+            basalt::prefill::r_narrow((uint16_t*) d_out, ne, st);   // the width-1 FP32 rows -> BF16 in their first half
+            // the narrow's BF16 rows land in the first half of the allocation, exactly where the
+            // prompt path's `m.shared` handle points after the narrow: combine reads them there
+            basalt::prefill::moe_combine(d_D, d_slot, d_w2, (const uint16_t*) d_out, d_sg, d_bo, (int64_t) 1, Kk, st);
             check(cudaStreamSynchronize(st), "lc sync1");
             check(cudaMemcpy(bo1.data(), d_bo, bo1.size() * 2, cudaMemcpyDeviceToHost), "lc cbo");
             for (const int w : {2, 321}) {
                 check(cudaMemset(d_bo, 0, (size_t) w * ne * 2), "lc zerobo");
-                basalt::prefill::r_narrow(d_out, (int64_t) w * ne, st);   // the width-w rows, same buffer, same rounding
-                basalt::prefill::moe_combine(d_D, d_slot, d_w2, d_sh, d_sg, d_bo, (int64_t) w, Kk, st);
+                basalt::prefill::r_narrow((uint16_t*) d_out, (int64_t) w * ne, st);   // the width-w rows, same buffer, same rounding
+                basalt::prefill::moe_combine(d_D, d_slot, d_w2, (const uint16_t*) d_out, d_sg, d_bo, (int64_t) w, Kk, st);
                 check(cudaStreamSynchronize(st), "lc sync");
                 std::vector<uint16_t> bo2((size_t) w * ne);
                 check(cudaMemcpy(bo2.data(), d_bo, bo2.size() * 2, cudaMemcpyDeviceToHost), "lc cbo2");
@@ -662,7 +666,7 @@ int main(int argc, char** argv) {
                 if (!ok) ++fails;
             }
             cudaStreamDestroy(st);
-            cudaFree(d_D); cudaFree(d_w2); cudaFree(d_sg); cudaFree(d_slot); cudaFree(d_sh); cudaFree(d_bo);
+            cudaFree(d_D); cudaFree(d_w2); cudaFree(d_sg); cudaFree(d_slot); cudaFree(d_bo);
             cudaFree(d_wg); cudaFree(d_wu); cudaFree(d_wd); cudaFree(d_q); cudaFree(d_x); cudaFree(d_gi);
             cudaFree(d_gate); cudaFree(d_up); cudaFree(d_g); cudaFree(d_out); cudaFree(d_tmp);
             for (int i = 0; i < 3; ++i) { cudaFree(d_a[i]); cudaFree(d_b[i]); }
