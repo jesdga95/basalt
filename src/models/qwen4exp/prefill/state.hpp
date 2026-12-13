@@ -64,8 +64,7 @@ struct Prefill::Impl {
     float *R_anchor = nullptr, *R_mprev = nullptr, *lora_tmp = nullptr;
     uint8_t* sh_q8 = nullptr;   // the shared-expert LoRA route's q8_1 activation plane (native_q8_1_bytes(N, T))
     basalt::kernels::LoopScratch loop_sc;
-    // the adaptive gate's kept outputs and syndromes, and the 1x cache's two state snapshots
-    float *gate_r0 = nullptr, *gate_r1 = nullptr, *gate_syn = nullptr;
+    // the 1x cache's two state snapshots (the adaptive gate lives in the decode window, not here)
     uint8_t* state_img = nullptr;
     uint64_t state_img_gdn = 0, state_img_qsa = 0;
     int64_t loop_rows = 0;
