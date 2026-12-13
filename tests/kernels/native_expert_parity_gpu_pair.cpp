@@ -10,6 +10,13 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
     const float limit = f.swiglu_limit;
 
     // (a) the float reference
+    float scales[4] = {1.f, 1.f, 1.f, 0.f};
+    if (f.gu_type == GGML_TYPE_NVFP4 || f.d_type == GGML_TYPE_NVFP4) {
+        if (f.tail != sizeof(scales)) return 1;
+        std::memcpy(scales, blob.data() + blob.size() - sizeof(scales), sizeof(scales));
+        if (f.gu_type != GGML_TYPE_NVFP4) scales[0] = scales[1] = 1.f;
+        if (f.d_type != GGML_TYPE_NVFP4) scales[2] = 1.f;
+    }
     const auto* tg = ggml_get_type_traits((ggml_type) f.gu_type);
     const auto* td = ggml_get_type_traits((ggml_type) f.d_type);
     std::vector<float> G((size_t) FF * H), U((size_t) FF * H), D((size_t) H * FF);
@@ -45,6 +52,8 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
         for (int64_t r = 0; r < FF; ++r) {
             double g = 0, u = 0;
             for (int64_t i = 0; i < H; ++i) { g += (double) G[r * H + i] * x[k * H + i]; u += (double) U[r * H + i] * x[k * H + i]; }
+            g *= scales[0];
+            u *= scales[1];
             h0[r] = (float) (g / (1.0 + std::exp(-g)) * u);
             if (limit > 0.f) {   // native_expert_grouped_clamped: gate capped above, up clamped to +-limit
                 g = (std::min)(g, (double) limit);
@@ -58,8 +67,8 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
                 o += (double) D[r * FF + i] * h[i];
                 o0 += (double) D[r * FF + i] * h0[i];
             }
-            ref[k * H + r] = (float) o;
-            ref0[k * H + r] = (float) o0;
+            ref[k * H + r] = (float) (o * scales[2]);
+            ref0[k * H + r] = (float) (o0 * scales[2]);
         }
     }
     // (b) the CPU
@@ -286,6 +295,7 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
     // (c) the GPU: one group holding the NT entries
     {
         const auto L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, H, FF, limit);
+        if (L.bytes != blob.size()) return 1;
         void *dblob, *dx, *dxq, *dscr;
         float* dout;
         unsigned long long* dptr;
@@ -449,7 +459,12 @@ std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed) {
     };
     fill(blob.data(), f.up_off, f.gu_type, FF, H, f.gu_row, (uint16_t) 0x2C00);
     fill(blob.data() + f.up_off, f.down_off - f.up_off, f.gu_type, FF, H, f.gu_row, (uint16_t) 0x2A00);
-    fill(blob.data() + f.down_off, f.bytes - f.down_off, f.d_type, H, f.n_ffk, f.d_row, (uint16_t) 0x2800);
+    fill(blob.data() + f.down_off, f.bytes - f.tail - f.down_off, f.d_type, H, f.n_ffk, f.d_row, (uint16_t) 0x2800);
+    if (f.tail == cpu::kNvfp4Tail) {
+        // Distinct non-unit scales catch a swapped offset or a scale applied to Q8_0.
+        const float scales[4] = {0.5f, 1.5f, 0.75f, 0.f};
+        std::memcpy(blob.data() + f.bytes - f.tail, scales, sizeof(scales));
+    }
     return blob;
 }
 
