@@ -113,6 +113,7 @@ protected:
     bool in_live{};
     basalt::core::ConversationStore::Match on_disk{};
     bool from_disk{};
+    bool room_admitted_{};
     Clock::time_point restore_t0{};
     int64_t read_from{};
 

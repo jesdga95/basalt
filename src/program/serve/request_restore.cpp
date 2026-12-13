@@ -187,6 +187,11 @@ Flow Request::restore() {
     on_disk = runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec)
                        : basalt::core::ConversationStore::Match{};
     from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
+    const bool will_copy_slot = slot_source >= 0 && !from_disk && parked.tokens <= std::max(resume, slot_tokens);
+    if (!room_admitted_ && !will_copy_slot) {
+        if (const Flow flow = admit_room(); flow != Flow::proceed) return flow;
+        room_admitted_ = true;
+    }
     incoming_lent = false;
     if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) {
         incoming_lent = runtime_.conversations->shares_start_only(parked);
@@ -406,6 +411,10 @@ Flow Request::restore() {
         }
     }
     runtime_.park_keep = -1;
+    if (!room_admitted_) {
+        if (const Flow flow = admit_room(); flow != Flow::proceed) return flow;
+        room_admitted_ = true;
+    }
     // already set when a disk tier was read: that read is part of what the restore's time covers
     if (restore_t0.time_since_epoch().count() == 0) restore_t0 = Clock::now();
     if (incoming) {
