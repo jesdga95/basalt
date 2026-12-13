@@ -572,7 +572,8 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
             bounced = true;
         }
         // batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
-        const bool batched = rt_.mtp_on && !rt_.multi_gpu && rt_.sp.draft_kv(rt_.mtp, R_rows, nxt.data(), T, p0, ce);
+        const bool batched = rt_.mtp_on && !rt_.multi_gpu &&
+            rt_.sp.draft_kv(rt_.mtp, rt_.mtp.main_store(), rt_.mtp.first_needed(), R_rows, nxt.data(), T, p0, ce);
         if (!ce.empty()) return false;
         if (rt_.mtp_on && !batched && !bounced) {
             // The drafter stages offset + cell (the base table's convention), while its prefill graphs bake the
