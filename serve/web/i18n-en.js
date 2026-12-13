@@ -292,6 +292,7 @@ window.BASALT_LOCALES.en = {
   "topbar.factVision": "vision",
   "topbar.address": "Address",
   "topbar.copyAddress": "Copy address",
+  "topbar.copyModelTitle": "Copy model name",
   "topbar.language": "Language",
   "topbar.sleepModel": "Sleep",
   "topbar.wakeModel": "Wake up",

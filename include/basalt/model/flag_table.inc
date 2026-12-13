@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 0ee6d999d43dddf7f2172159da9b64edc51e8f58b0784b50a830a58dd531d291
+// table sha256 111a49ad2a8779bc66f0e975b318d898a649eaa5e9167890420f97698a86a159
 // models sha256 27409313a9addd8fc6878fe9d43672ffdec8bb84d9696dfe6da0c7adc59bfab1
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -101,7 +101,7 @@ BASALT_FLAG(ple_delay_us, "--ple-delay-us", F64, false, false, 0x1, 0x0, 0, "", 
 BASALT_FLAG(ple_inflight, "--ple-inflight", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(ple_io, "--ple-io", String, false, false, 0x13, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(ple_row_cache, "--ple-row-cache", I64, false, false, 0x1, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(pool_affinity, "--pool-affinity", Choice, true, false, 0x0, 0x0, 0, "auto|p-cores|pcores|all", "unknown --pool-affinity value '{value}' (expected auto, p-cores, or all)", "basalt generate")
+BASALT_FLAG(pool_affinity, "--pool-affinity", Choice, true, false, 0x0, 0x0, 0, "auto|p-cores|all", "unknown --pool-affinity value '{value}' (expected auto, p-cores, or all)", "basalt generate")
 BASALT_FLAG(pool_workers, "--pool-workers", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(ppl_base, "--ppl-base", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(ppl_out, "--ppl-out", String, true, false, 0x0, 0x0, 0, "", "", "basalt")

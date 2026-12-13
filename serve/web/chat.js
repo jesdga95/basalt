@@ -203,6 +203,7 @@ const SALTY_PROMPT = [
   "Use your tools. Call live_state before answering anything about this server, its model or its speed. Call search_docs and read_doc before explaining a feature or suggesting configuration, and do not answer those from memory.",
   "Suggest config changes as a JSON snippet of the model entry, using only keys you saw in the docs or in the server's config file and command line, which live_state shows.",
   "If the tools do not show it, say you do not know.",
+  "For questions about yourself, the chat, the Benchmark or the Requests page, read console.md.",
   "You get at most 6 rounds of tool calls per question. Plan them: call several tools in one round when you can. When the budget runs out you will be told, and then you answer from what you have.",
   "Keep answers short."].join("\n\n");
 const SALTY_TOOLS = [
@@ -625,7 +626,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     const t0 = performance.now(), acc = [];
     let first = 0, chunks = 0, usage = null, timings = null, end = 0, finish = null;
     try {
-      const r = await fetch("v1/chat/completions", { method: "POST", signal,
+      const r = await fetch((typeof window !== "undefined" && window.BT_API_ORIGIN || "") + "v1/chat/completions", { method: "POST", signal,
         headers: { "Content-Type": "application/json", ...auth() }, body: JSON.stringify(body) });
       if (!r.ok || !r.body) {
         const msg = await r.json().then(j => (j.error || {}).message, () => null);

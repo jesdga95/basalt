@@ -46,9 +46,9 @@ def engine_flags_of(engine_bin: str) -> set[str] | None:
 
 
 def server_options(ap: argparse.ArgumentParser) -> dict:
-    """{name: action} of the server's own options (names without the dashes), apart from --config and --help."""
-    return {o[2:]: act for act in ap._actions for o in act.option_strings
-            if o.startswith("--") and o[2:] not in ("help", "config")}
+    """{name: action} of the server's own options under their names in the flag table (a switch's --no- form is not one),
+    apart from --config."""
+    return {o[2:]: act for act in ap._actions for o in act.option_strings if o[2:] in SERVER_FLAGS and o[2:] != "config"}
 
 
 def grammar_words(known: set[str] | None) -> list[str]:
@@ -141,11 +141,11 @@ def option_words(where: str, key, value, act, here: Path) -> list[str]:
         if not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in value):
             raise ValueError(f"{where}.{key}: a number, a list of numbers or a string")
         return [flag, ",".join(str(x) for x in value)]
-    if name == "kv-pool":                              # true/false as always, or "full", or a count of tokens (300000, "300k", "1M")
-        if isinstance(value, bool):
-            return [flag, "on" if value else "off"]
-        if isinstance(value, float) or not isinstance(value, (str, int)):
-            raise ValueError(f'{where}.{key}: true, false, "full" or a count of tokens (300000, "300k", "1M"), not {value!r}')
+    if name == "kv-pool":                              # true, "full" or a count of tokens (300000, "300k", "1M")
+        if value is True:
+            return [flag, "on"]
+        if isinstance(value, (bool, float)) or not isinstance(value, (str, int)):
+            raise ValueError(f'{where}.{key}: true, "full" or a count of tokens (300000, "300k", "1M"), not {value!r}')
         try:
             return [flag, kv_pool_setting(str(value))]
         except argparse.ArgumentTypeError as e:
@@ -364,7 +364,7 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
     # the engine takes it as its flag (a model of one slot has none and refuses it)
     if a.max_running:
         (cli_words if a_cli.max_running else file_words).extend(["--max-running", str(a.max_running)])
-    if a.kv_pool != "on":   # a floor of KV held from start (full: every slot's whole context; off: the old word for full)
+    if a.kv_pool != "on":   # a floor of KV held from start (full: every slot's whole context)
         (cli_words if a_cli.kv_pool != "on" else file_words).extend(["--kv-pool", a.kv_pool])
     return a, file_argv + cli, file_words, cli_words
 
@@ -423,7 +423,7 @@ def start_items(file_words: list[str], cli_words: list[str], grammar: tuple[bool
 
 def slots_text(slots: int, per_slot: int, kv_pool: str) -> str:
     """The startup slot line: the slots and the context each one can reach (the KV pool) or holds (--kv-pool full)."""
-    return f"slots {slots} \u00d7 {'' if kv_pool in ('full', 'off') else 'up to '}{per_slot} ctx"
+    return f"slots {slots} \u00d7 {'' if kv_pool == 'full' else 'up to '}{per_slot} ctx"
 
 
 def with_spec(items: list[str], spec) -> list[str]:
@@ -617,9 +617,9 @@ KV_POOL_TOKENS = re.compile(r"[1-9][0-9]{0,11}[kKM]?")
 
 
 def kv_pool_setting(text: str) -> str:
-    """argparse type: on, off (the old word for full), full, or a count of tokens: a whole number, with k (x1000) or M (x1000000)."""
+    """argparse type: on, full, or a count of tokens: a whole number, with k (x1000) or M (x1000000)."""
     t = text.strip()
-    if t in ("on", "off", "full") or KV_POOL_TOKENS.fullmatch(t):
+    if t in ("on", "full") or KV_POOL_TOKENS.fullmatch(t):
         return t
     raise argparse.ArgumentTypeError(f"expected on, full or a count of tokens (300000, 300k, 1M; k is x1000, M is x1000000), not {text!r}")
 
@@ -685,7 +685,7 @@ def video_tokens(text: str) -> int:
 CONVERTERS = {"int": int, "float": float, "lower": str.lower, "running-count": running_count, "kv-pool": kv_pool_setting,
               "vision": vision_setting, "image-url-host": image_url_host, "budget": budget_count, "answer-room": answer_room,
               "cost": cost_rate, "video-tokens": video_tokens}
-ACTIONS = {"switch": "store_true", "append": "append", "const": "store_const", "on-off": argparse.BooleanOptionalAction}
+ACTIONS = {"switch": "store_true", "append": "append", "on-off": argparse.BooleanOptionalAction}
 
 
 def parser_arguments(key: str, entry: dict) -> dict:
@@ -705,8 +705,6 @@ def parser_arguments(key: str, entry: dict) -> dict:
         kw["metavar"] = flag["value"]
     if "choices" in flag:
         kw["choices"] = tuple(flag["choices"])
-    if "dest" in flag:
-        kw["dest"] = flag["dest"]
     if "default" in flag:
         default = flag["default"]
         kw["default"] = str(ROOT / default[len("{root}/"):]) if isinstance(default, str) and default.startswith("{root}/") else default

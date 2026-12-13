@@ -118,7 +118,7 @@ would send some back, idle conversations park the same way and `kv_room_take` pu
 start also gives the pool the cells past its prompt and first window. Nothing parks between backs: an idle conversation
 stays in VRAM until a back asks for its room, as vLLM's cached blocks go only when a new block needs them.
 
-With `--kv-pool full|N` (the server's `kv-pool` entry key; `off` and `--no-kv-pool` are the old words for `full`) a floor of the
+With `--kv-pool full|N` (the server's `kv-pool` entry key) a floor of the
 pool is held from start. One `core::KvReservoir` per card sits under `SharedKvPool`: `PooledKv::back` and `trim` pass it to
 `ElasticArray`, which takes a granule-sized physical page from the reservoir's free pages first and creates a new one only above the
 floor, and gives pages back to the floor until it is whole and to the driver above it. The model sizes the floor from its sessions'
