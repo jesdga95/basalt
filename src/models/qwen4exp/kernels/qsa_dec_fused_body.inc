@@ -58,33 +58,35 @@ __device__ __forceinline__ void rope_row(float* row, int pos, int d, const RopeA
     __syncthreads();
 }
 
-// kv_q8.cu's kv_append_q8_kernel for one row of one KV head: thread d holds value d; groups of 64 are warp pairs
+// kv_q8.cu's kv_append_q8_kernel for one row of one KV head: thread d holds value d; groups of 64 are warp pairs.
+// The same finite-scale arithmetic as that kernel (q8_1_finite + q8_group_quant), so a huge value cannot store an
+// inf scale here either; this file runs with fast math, so the division keeps its pinned form.
 __device__ __forceinline__ void append_q8_row(float x, int d, long long pos, int h, int n_kv_heads, int page_size,
                                               const int32_t* table, int8_t* codes, uint16_t* scales, int8_t* host_codes,
                                               uint16_t* host_scales, float* wmax) {
     const int groups = HD / KV_Q8_GROUP, g = d / KV_Q8_GROUP, t = d % KV_Q8_GROUP;
-    float a = abs_ieee(x);
+    const float xq = basalt::kernels::q8_1_finite(x);
+    float a = abs_ieee(xq);
     for (int o = 16; o > 0; o >>= 1) a = max_ieee(a, __shfl_xor_sync(0xffffffffu, a, o));
     if ((d & 31) == 0) wmax[d >> 5] = a;
     __syncthreads();
     const float amax = max_ieee(wmax[2 * g], wmax[2 * g + 1]);
-    const uint16_t sbits = f16_from_f32(div_ieee(amax, 127.0f));
-    const float sf = f32_from_f16(sbits);
+    const basalt::kernels::q8_group gs = basalt::kernels::q8_group_quant(amax);
     int q = 0;
-    if (sf > 0.0f) {
-        q = __float2int_rn(div_ieee(x, sf));
-        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    if (gs.sf > 0.0f) {
+        q = __float2int_rn(div_ieee(xq, gs.sf));
+        q = q < -gs.qcap ? -gs.qcap : (q > gs.qcap ? gs.qcap : q);
     }
     const long long page = (long long) table[pos / page_size];
     if (page >= 0) {
         const long long row = (page * n_kv_heads + h) * page_size + (pos % page_size);
         codes[row * HD + g * KV_Q8_GROUP + t] = (int8_t) q;
-        if (t == 0) scales[row * groups + g] = sbits;
+        if (t == 0) scales[row * groups + g] = gs.sbits;
     }
     if (host_codes != nullptr) {
         const long long row = ((pos / page_size) * n_kv_heads + h) * page_size + (pos % page_size);
         host_codes[row * HD + g * KV_Q8_GROUP + t] = (int8_t) q;
-        if (t == 0) host_scales[row * groups + g] = sbits;
+        if (t == 0) host_scales[row * groups + g] = gs.sbits;
     }
     __syncthreads();
 }
@@ -196,39 +198,20 @@ __device__ __forceinline__ void fwht_row(float (&value)[N], float* scratch, int 
     }
 }
 
-// kv_q4.cu's q4_group for one 32-value group (one warp: lane = element within the group), packed straight into the
-// pool. The codes are quantized against the UNROUNDED scale and only the stored fp16 scale is rounded, exactly as
-// that kernel does; ties in |x| resolve to the larger value, so every lane agrees on the scale.
-__device__ __forceinline__ void append_q4_row(float x, int d, long long pos, int h, int n_kv_heads, int page_size,
-                                              const int32_t* table, uint8_t* pool, uint8_t* host_pool, bool fp4) {
+// Pack one NVFP4 group into the shared 144-byte row layout.
+__device__ __forceinline__ void append_fp4_row(float x, int d, long long pos, int h, int n_kv_heads, int page_size,
+                                               const int32_t* table, uint8_t* pool, uint8_t* host_pool) {
     const int lane = d & 31, b = d >> 5;
     uint8_t byte;
     uint16_t sbits;
-    if (fp4) {
-        const float amax = kv4_amax16(x);
-        const uint32_t sc_byte = kv4_group_scale(amax);
-        const float s = kv4_e4m3_value(sc_byte);
-        const uint32_t qc = kv4_group_code(x, s);
-        const uint32_t qhi = __shfl_down_sync(0xffffffffu, qc, 16);
-        byte = (uint8_t) (qc | (qhi << 4));
-        const uint32_t d1 = __shfl_down_sync(0xffffffffu, sc_byte, 16);
-        sbits = (uint16_t) (sc_byte | (d1 << 8));
-    } else {
-        float amax = abs_ieee(x), mval = x;
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            const float a = __shfl_xor_sync(0xffffffffu, amax, o);
-            const float v = __shfl_xor_sync(0xffffffffu, mval, o);
-            if (a > amax || (a == amax && v > mval)) { amax = a; mval = v; }
-        }
-        const float scale = div_ieee(mval, -8.0f);
-        const float inv = scale != 0.0f ? div_ieee(1.0f, scale) : 0.0f;
-        int q = __float2int_rz(__fmaf_rn(x, inv, 8.5f));
-        q = q < 0 ? 0 : (q > 15 ? 15 : q);
-        const int qhi = __shfl_down_sync(0xffffffffu, q, 16);
-        byte = (uint8_t) (q | (qhi << 4));
-        sbits = f16_from_f32(scale);
-    }
+    const float amax = kv4_amax16(x);
+    const uint32_t sc_byte = kv4_group_scale(amax);
+    const float s = kv4_e4m3_value(sc_byte);
+    const uint32_t qc = kv4_group_code(x, s);
+    const uint32_t qhi = __shfl_down_sync(0xffffffffu, qc, 16);
+    byte = (uint8_t) (qc | (qhi << 4));
+    const uint32_t d1 = __shfl_down_sync(0xffffffffu, sc_byte, 16);
+    sbits = (uint16_t) (sc_byte | (d1 << 8));
     constexpr int blocks = HD / QK4_0;
     constexpr int bytes = blocks * (int) sizeof(block_q4_0);
     const long long page = (long long) table[pos / page_size];
@@ -286,8 +269,8 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
             float kv[] = {y, v};
             fwht_row(kv, row, d);
             kp[d] = kv[0];
-            append_q4_row(kv[0], d, pos, h, n_kv, page_size, a.page_table, a.k_q4, a.host.k_q4, a.kv_fp4);
-            append_q4_row(kv[1], d, pos, h, n_kv, page_size, a.page_table, a.v_q4, a.host.v_q4, a.kv_fp4);
+            append_fp4_row(kv[0], d, pos, h, n_kv, page_size, a.page_table, a.k_q4, a.host.k_q4);
+            append_fp4_row(kv[1], d, pos, h, n_kv, page_size, a.page_table, a.v_q4, a.host.v_q4);
         } else if (KV8) {
             kp[d] = y;
             append_q8_row(y, d, pos, h, n_kv, page_size, a.page_table, a.k_q, a.k_scale, a.host.k_q,
@@ -295,18 +278,19 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
             append_q8_row(v, d, pos, h, n_kv, page_size, a.page_table, a.v_q, a.v_scale, a.host.v_q,
                           a.host.v_scale, sums);
         } else {
-            // qsa.cu's kv_append_kernel, per row: [page][kv_head][page_size][head_dim]
+            // qsa.cu's kv_append_kernel, per row: [page][kv_head][page_size][head_dim]. The value is held to the
+            // finite half range, as the INT8 append and the prefill append hold it: past fp16's max it would store inf.
             kp[d] = y;
             const long long page = (long long) __ldg(a.page_table + pos / page_size);
             if (page >= 0) {
                 const long long rowp = (page * n_kv + h) * page_size + (pos % page_size);
-                a.k_pool[rowp * HD + d] = f16_from_f32(y);
-                a.v_pool[rowp * HD + d] = f16_from_f32(v);
+                a.k_pool[rowp * HD + d] = f16_from_f32(basalt::kernels::q8_1_finite(y));
+                a.v_pool[rowp * HD + d] = f16_from_f32(basalt::kernels::q8_1_finite(v));
             }
             if (a.host.k_pool != nullptr) {
                 const long long rowp = ((pos / page_size) * n_kv + h) * page_size + (pos % page_size);
-                a.host.k_pool[rowp * HD + d] = f16_from_f32(y);
-                a.host.v_pool[rowp * HD + d] = f16_from_f32(v);
+                a.host.k_pool[rowp * HD + d] = f16_from_f32(basalt::kernels::q8_1_finite(y));
+                a.host.v_pool[rowp * HD + d] = f16_from_f32(basalt::kernels::q8_1_finite(v));
             }
         }
         return;

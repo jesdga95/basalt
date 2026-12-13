@@ -483,6 +483,8 @@ public:
     /// the idle slots' conversations among them (put_slot) and their bytes
     size_t slot_size() const { return slot_count_; }
     size_t slot_bytes() const { return slot_bytes_; }
+    /// First-tier reclaimable bytes, excluding idle slot images and retained K/V.
+    size_t evictable_bytes() const { return bytes_ - slot_bytes_; }
     size_t evictions() const { return evictions_; }
     ConversationSegmentPool& segment_pool() { return segment_pool_; }
     const ConversationSegmentPool& segment_pool() const { return segment_pool_; }
