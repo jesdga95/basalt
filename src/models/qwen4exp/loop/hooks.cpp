@@ -64,7 +64,7 @@ int64_t loop_extra_qsa(const ModelGeometry& g, const LoopAdapter* a, int64_t lb,
     return a != nullptr ? loop_extra_qsa(g, a->config(), lb, le) : 0;
 }
 
-std::vector<LoopStep> loop_steps(const ModelGeometry& g, const LoopAdapter* a, int64_t lb, int64_t le) {
+std::vector<LoopStep> loop_steps(const ModelGeometry& g, const LoopAdapter* a, int64_t lb, int64_t le, bool with_gate) {
     const model::loop::Config off;
     const model::loop::Config& c = a != nullptr ? a->config() : off;
     const std::vector<model::loop::Visit> visits = model::loop::schedule(c, lb, le);
@@ -73,7 +73,7 @@ std::vector<LoopStep> loop_steps(const ModelGeometry& g, const LoopAdapter* a, i
     const int64_t end = le < 0 || le > g.n_layers ? g.n_layers : le;
     const int64_t g_end = gdn_ordinal(g, end), q_end = qsa_ordinal(g, end);
     const int64_t CL = c.core_len();
-    const bool gate = c.on() && c.adaptive;
+    const bool gate = c.on() && c.adaptive && with_gate;
     const bool cache = c.on() && c.cache_1x;
     std::vector<LoopStep> steps;
     steps.reserve(visits.size());

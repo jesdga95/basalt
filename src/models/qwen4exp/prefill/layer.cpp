@@ -325,19 +325,6 @@ bool Prefill::Run::Chunk::layer(size_t step) {
             r_narrow(m.Rb, T * D, m.cs);
         }
         if (half == 1 && cur->save_mprev && !loop_keep(m.R_mprev)) return false;
-        if (half == 1 && cur->gate_save_p0) {
-            basalt::kernels::loop_gate_syndrome(m.R, m.gate_syn, (int) T, (int) N, (int) HC, m.cs);
-        }
-        if (half == 1 && cur->gate_save_p1) {
-            basalt::kernels::loop_gate_syndrome(m.R, m.gate_syn + T, (int) T, (int) N, (int) HC, m.cs);
-        }
-        if (half == 1 && cur->gate_select && ss.loop != nullptr) {
-            const basalt::model::loop::Config& lc = ss.loop->config();
-            r_widen(m.Rb, T * D, m.cs);
-            basalt::kernels::loop_gate_select(m.R, m.gate_r0, m.gate_r1, m.gate_syn, lc.tau_p1, lc.tau_p2, (int) T,
-                                              (int) D, lc.passes, m.cs);
-            r_narrow(m.Rb, T * D, m.cs);
-        }
     }
     if (cache_1x && cur->state_save_post && !state_image(true, 1)) return false;
     if (cache_1x && cur->state_restore_post && !state_image(false, 1)) return false;

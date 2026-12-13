@@ -510,11 +510,6 @@ bool Prefill::carve(size_t T, void* alloc) {
         // exact width - the plane can never be wider than one kernel call.
         if (sh_staging) m.sh_q8 = o.take<uint8_t>(basalt::kernels::native_q8_1_bytes(
                 (int) N, (int) std::min<size_t>(T, (size_t) basalt::kernels::kSharedMultiRows)), ok);
-        if (lc.adaptive) {
-            m.gate_r0 = o.take<float>(T * D, ok);
-            m.gate_r1 = o.take<float>(T * D, ok);
-            m.gate_syn = o.take<float>(2 * T, ok);
-        }
         if (lc.cache_1x) {
             const auto im = basalt::kernels::loop_state_image_bytes(g, ss, lc, ss.layer_lo, ss.layer_hi, (int64_t) T);
             m.state_img_gdn = im.gdn;
@@ -758,7 +753,6 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
         // chunk routinely runs wider than 256, which is what under-ran the plane at 321 rows.
         if (sh_staging) o.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N,
                                         (int) std::min<size_t>(T, (size_t) basalt::kernels::kSharedMultiRows)), ok);
-        if (lc.adaptive) { f(T * D); f(T * D); f(2 * T); }
         if (lc.cache_1x) {
             const auto im = basalt::kernels::loop_state_image_bytes(g, ss, lc, ss.layer_lo, ss.layer_hi, (int64_t) T);
             o.take<uint8_t>((size_t) (2 * (im.gdn + im.qsa)), ok);

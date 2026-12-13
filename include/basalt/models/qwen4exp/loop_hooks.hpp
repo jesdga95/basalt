@@ -60,8 +60,9 @@ int64_t loop_extra_gdn(const ModelGeometry& g, const LoopAdapter* a, int64_t lb,
 int64_t loop_extra_qsa(const ModelGeometry& g, const LoopAdapter* a, int64_t lb, int64_t le);
 int64_t loop_extra_gdn(const ModelGeometry& g, const model::loop::Config& c, int64_t lb, int64_t le);
 int64_t loop_extra_qsa(const ModelGeometry& g, const model::loop::Config& c, int64_t lb, int64_t le);
-/// The stage's visits in order, with their state slots.
-std::vector<LoopStep> loop_steps(const ModelGeometry& g, const LoopAdapter* a, int64_t lb, int64_t le);
+/// The stage's visits in order, with their state slots. `with_gate` off for prefill: the adaptive gate reads the decode
+/// window's pass outputs and is not applied to prompt tokens (the source tree's prefill path has no gate either).
+std::vector<LoopStep> loop_steps(const ModelGeometry& g, const LoopAdapter* a, int64_t lb, int64_t le, bool with_gate = true);
 
 inline const kernels::LoopLora* loop_lora(const LoopAdapter* a, const LoopStep& s, int target) {
     return a != nullptr ? a->lora(s, target) : nullptr;
