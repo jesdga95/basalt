@@ -5,6 +5,7 @@
 #include "../serve/session_engine.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/progress.hpp"
@@ -13,6 +14,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_check.hpp"
 #include "basalt/model/gpu_check.hpp"
+#include "basalt/model/session_check.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/process.hpp"
 #include "basalt/program/options.hpp"
@@ -491,6 +493,13 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
             if (!r.ok()) return fatal_start_error(r.message);
             std::printf("%s", bc.summary().c_str());
             if (bc.failed()) return 1;
+            basalt::model::SessionCopyCheck copy;
+            const basalt::model::Result cr = basalt::model::check_session_copy(
+                ss.data(), (int) ss.size(), prompt, (int) std::max<int64_t>(o.max_new, 4), started.model->desc().n_vocab,
+                {basalt::core::running_copy_out, basalt::core::running_copy_in}, copy);
+            std::printf("%s", copy.report.c_str());
+            if (!cr.ok()) return fatal_start_error(cr.message);
+            std::printf("%s", copy.summary().c_str());
             // a prompt read beside decode windows: neither changes the other's bits (a model whose grid chunks read between the
             // rounds, not beside them, has no such step)
             if (ss.size() < 3 || ss[0]->prefill_window_rows() <= 0 || ss[0]->prefill_beside_rows() > ss[0]->prefill_window_rows()) return 0;

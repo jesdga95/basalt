@@ -183,7 +183,7 @@ void exercise(model::Started& started, int n, bool image, bool drafts, int64_t c
             made[1] += probe_drafts(dst, token, n + row, desc.n_vocab);
         }
         double delta = 0;
-        require(test::same_decode(src, dst, token, n + row, 1, desc.n_vocab, err, true, &delta), "continuation", err);
+        require(model::same_continuation(src, dst, token, n + row, 1, desc.n_vocab, err, true, &delta), "continuation", err);
         max_logprob_delta = std::max(max_logprob_delta, delta);
         ids.push_back(token);
         require(src.copy_logits(0, logits.data()), "read continuation anchor");
@@ -208,7 +208,7 @@ void exercise(model::Started& started, int n, bool image, bool drafts, int64_t c
     require(dst.copy_cells_from(src, end), "copy completed batch cells");
     restore(dst, after_batch, ids);
     double batch_delta = 0;
-    require(test::same_decode(src, dst, token, end, 1, desc.n_vocab, err, true, &batch_delta), "batch continuation", err);
+    require(model::same_continuation(src, dst, token, end, 1, desc.n_vocab, err, true, &batch_delta), "batch continuation", err);
     max_logprob_delta = std::max(max_logprob_delta, batch_delta);
     require(max_logprob_delta == 0, "copied log probabilities differ");
     std::printf("PASS %s positions=%d image=%d: checkpoint and cells identical; 25 greedy/logit rows and batch continuation identical; max |d_logprob|=%.17g (full log-softmax reference)\n",

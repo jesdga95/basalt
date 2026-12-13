@@ -883,12 +883,12 @@ int main() {
                 check(basalt::test::same_drafts(*sess, *copy, picked[0], count + 1, ce),
                       "the copied persistent drafter latents produce identical drafts and confidence bits");
                 double max_delta = 0;
-                check(basalt::test::same_decode(*sess, *copy, picked[0], count + 1, 8, vocab, ce, true, &max_delta) && max_delta == 0,
+                check(basalt::model::same_continuation(*sess, *copy, picked[0], count + 1, 8, vocab, ce, true, &max_delta) && max_delta == 0,
                       "copied continuation tokens, logits and full log-softmax probabilities are identical");
                 check(copy->can_copy_cells_from(*sess, count) && copy->copy_cells_from(*sess, count).ok() &&
                       restore_at(*sess) && restore_at(*copy) && basalt::test::same_drafts(*sess, *copy, 0, count, ce),
                       "an earlier checkpoint recovers its own predecessor after both sessions advanced");
-                check(basalt::test::same_decode(*sess, *copy, 0, count, 8, vocab, ce, true, &max_delta) && max_delta == 0,
+                check(basalt::model::same_continuation(*sess, *copy, 0, count, 8, vocab, ce, true, &max_delta) && max_delta == 0,
                       "the earlier copied checkpoint continues with identical tokens, logits and probabilities");
             }
         }

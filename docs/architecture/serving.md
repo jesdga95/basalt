@@ -59,6 +59,12 @@ restores rings, recurrences, position metadata and draft context, followed by to
 of owner, geometry, devices, valid extents and mode. A shared copy plan drains both owners, backs the destination before
 writing, and drains every queued transfer before returning. Host-authoritative streamed cells use the RAM path.
 
+The existing `--diag-batch-check` also checks native session copies. One source reads the prompt; every other slot copies
+its current checkpoint and then the same checkpoint after the source continues. Each copy must reproduce the running
+checkpoint, greedy picks, full float logits and native logprob bits. Outputs are read before the next session can replace
+shared head buffers. The report names both cases and the maximum logprob difference; an unavailable native logprob hook
+fails this phase. A mode without positional copies reports that the phase did not run.
+
 If a source cannot copy directly, the enabled RAM tier can capture its active checkpoint once and share that image.
 Parallel restores return borrowed RAM images, including deepest-checkpoint and live matches. The return uses the usual
 byte budget and slot accounting; an existing image replaces the loan only if it covers every restorable boundary.
