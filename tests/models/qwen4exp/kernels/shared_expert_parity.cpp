@@ -37,6 +37,8 @@ namespace {
 void check(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
         std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));
+        std::fflush(stderr);   // MSVC abort()/__fastfail does NOT flush stdio: without this the
+                               // message of a failing check never reaches the ctest log
         std::exit(1);
     }
 }
@@ -83,6 +85,10 @@ float s2_weight(const std::vector<uint8_t>& codes, const std::vector<float>& sca
 }  // namespace
 
 int main(int argc, char** argv) {
+    // MSVC abort()/__fastfail does NOT flush stdio: with the default block-buffered stdout every printf
+    // line this test has already written is lost when a kernel runs off its buffers, which is how a
+    // device-side overrun reads as 'no output at all, exit 0xc0000409'
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool selftest = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--selftest") selftest = true;
@@ -625,48 +631,57 @@ int main(int argc, char** argv) {
             }
             // the prompt path's chain on top: r_narrow of the FP32 rows, then the combine over them
             // (shared_expert.cpp); the width-1 run is the reference for every width
-            const int Kk = 2;
-            std::vector<float> Dm((size_t) wmax * Kk * ne), wt((size_t) wmax * Kk), sg(wmax);
+            // `moe_combine` is shape-bound: its kernel indexes `constexpr int N = Q4_SHAPE.embd` (the
+            // entry point takes only T and k), so with the MoE shape active it reads and writes T * 2048
+            // elements. A fixture built on this test's 256-wide `ne` under-allocates by 8x and the
+            // kernel runs off the end of its buffers. Same for `shared`: the narrowed rows are N wide.
+            const int Kk = 8;   // a pick count moe_combine has a built kernel for (10, 8, dyn)
+            const int NN = (int) basalt::models::qwen4exp::active_shape().embd;   // 2048 for kMoe
+            std::vector<float> Dm((size_t) wmax * Kk * NN), wt((size_t) wmax * Kk), sg(wmax);
+            std::vector<float> rowf((size_t) wmax * NN);   // the down projection's FP32 rows, N wide
             for (auto& v : Dm) v = gn(r3);
             for (auto& v : wt) v = gn(r3);
             for (auto& v : sg) v = 0.5f + gn(r3);
+            for (auto& v : rowf) v = gn(r3);
             std::vector<int32_t> slot((size_t) wmax * Kk);
             for (auto& v : slot) v = (int32_t) (r3() % (unsigned) (wmax * Kk));
-            float *d_D, *d_w2, *d_sg;
+            float *d_D, *d_w2, *d_sg, *d_row;
             int32_t* d_slot;
             uint16_t* d_bo;
             check(cudaMalloc(&d_D, Dm.size() * 4), "lc D"); check(cudaMalloc(&d_w2, wt.size() * 4), "lc w");
             check(cudaMalloc(&d_sg, sg.size() * 4), "lc sg"); check(cudaMalloc(&d_slot, slot.size() * 4), "lc slot");
-            check(cudaMalloc(&d_bo, (size_t) wmax * ne * 2), "lc bo");
+            check(cudaMalloc(&d_row, rowf.size() * 4), "lc row");
+            check(cudaMalloc(&d_bo, (size_t) wmax * NN * 2), "lc bo");
             check(cudaMemcpy(d_D, Dm.data(), Dm.size() * 4, cudaMemcpyHostToDevice), "lc cD");
             check(cudaMemcpy(d_w2, wt.data(), wt.size() * 4, cudaMemcpyHostToDevice), "lc cw");
             check(cudaMemcpy(d_sg, sg.data(), sg.size() * 4, cudaMemcpyHostToDevice), "lc csg");
-            check(cudaMemcpy(d_slot, slot.data(), slot.size() * 4, cudaMemcpyDeviceToHost), "lc cslot");
-            std::vector<uint16_t> bo1((size_t) ne);
+            check(cudaMemcpy(d_slot, slot.data(), slot.size() * 4, cudaMemcpyHostToDevice), "lc cslot");
+            check(cudaMemcpy(d_row, rowf.data(), rowf.size() * 4, cudaMemcpyHostToDevice), "lc crow");
+            std::vector<uint16_t> bo1((size_t) NN);
             // r_narrow takes the uint16 handle of the first half of the FP32 allocation, as the prompt
             // path's BF16 buffers do (shared_expert.cpp); the FP32 rows are its first half
-            basalt::prefill::r_narrow((uint16_t*) d_out, ne, st);   // the width-1 FP32 rows -> BF16 in their first half
+            basalt::prefill::r_narrow((uint16_t*) d_row, NN, st);   // the width-1 FP32 rows -> BF16 in their first half
             // the narrow's BF16 rows land in the first half of the allocation, exactly where the
             // prompt path's `m.shared` handle points after the narrow: combine reads them there
-            basalt::prefill::moe_combine(d_D, d_slot, d_w2, (const uint16_t*) d_out, d_sg, d_bo, (int64_t) 1, Kk, st);
+            basalt::prefill::moe_combine(d_D, d_slot, d_w2, (const uint16_t*) d_row, d_sg, d_bo, (int64_t) 1, Kk, st);
             check(cudaStreamSynchronize(st), "lc sync1");
             check(cudaMemcpy(bo1.data(), d_bo, bo1.size() * 2, cudaMemcpyDeviceToHost), "lc cbo");
             for (const int w : {2, 321}) {
-                check(cudaMemset(d_bo, 0, (size_t) w * ne * 2), "lc zerobo");
-                basalt::prefill::r_narrow((uint16_t*) d_out, (int64_t) w * ne, st);   // the width-w rows, same buffer, same rounding
-                basalt::prefill::moe_combine(d_D, d_slot, d_w2, (const uint16_t*) d_out, d_sg, d_bo, (int64_t) w, Kk, st);
+                check(cudaMemset(d_bo, 0, (size_t) w * NN * 2), "lc zerobo");
+                basalt::prefill::r_narrow((uint16_t*) d_row, (int64_t) w * NN, st);   // the width-w rows, same buffer, same rounding
+                basalt::prefill::moe_combine(d_D, d_slot, d_w2, (const uint16_t*) d_row, d_sg, d_bo, (int64_t) w, Kk, st);
                 check(cudaStreamSynchronize(st), "lc sync");
-                std::vector<uint16_t> bo2((size_t) w * ne);
+                std::vector<uint16_t> bo2((size_t) w * NN);
                 check(cudaMemcpy(bo2.data(), d_bo, bo2.size() * 2, cudaMemcpyDeviceToHost), "lc cbo2");
                 int diff = 0;
-                for (int i = 0; i < ne; ++i) diff += std::memcmp(&bo2[(size_t) i], &bo1[(size_t) i], 2) != 0;
+                for (int i = 0; i < NN; ++i) diff += std::memcmp(&bo2[(size_t) i], &bo1[(size_t) i], 2) != 0;   // token 0's row
                 const bool ok = diff == 0;
-                std::printf("  n_embd %5d n_ff %5d width %4d: %d of %d BF16 combine outputs differ %s\n", ne, nf, w,
-                            diff, w * ne, ok ? "ok" : "*** FAIL ***");
+                std::printf("  shape embd %5d width %4d picks %2d: %d of %d BF16 combine outputs differ %s\n", NN, w, Kk,
+                            diff, NN, ok ? "ok" : "*** FAIL ***");
                 if (!ok) ++fails;
             }
             cudaStreamDestroy(st);
-            cudaFree(d_D); cudaFree(d_w2); cudaFree(d_sg); cudaFree(d_slot); cudaFree(d_bo);
+            cudaFree(d_D); cudaFree(d_w2); cudaFree(d_sg); cudaFree(d_slot); cudaFree(d_row); cudaFree(d_bo);
             cudaFree(d_wg); cudaFree(d_wu); cudaFree(d_wd); cudaFree(d_q); cudaFree(d_x); cudaFree(d_gi);
             cudaFree(d_gate); cudaFree(d_up); cudaFree(d_g); cudaFree(d_out); cudaFree(d_tmp);
             for (int i = 0; i < 3; ++i) { cudaFree(d_a[i]); cudaFree(d_b[i]); }
