@@ -558,10 +558,18 @@ int main(int argc, char** argv) {
             const std::vector<uint8_t> wg = q6k(ne, nf), wu = q6k(ne, nf), wd = q6k(nf, ne);
             std::printf("  CHK weights built wg=%zu wu=%zu wd=%zu\n", wg.size(), wu.size(), wd.size());
             const int wmax = 321;   // past kSharedMultiRows: the kernel's own row split
+            // Every row must be the SAME token: the sweep's point is that rows 1..w-1 come out bitwise
+            // equal to the one-token reference, and independent draws per row made that comparison
+            // meaningless (it counted 2048 of 4097, 320 of 321 rows as differing - correctly so).
             std::vector<float> xall((size_t) wmax * ne);
             for (auto& v : xall) v = gn(r3);
-            std::vector<uint16_t> gi((size_t) ne);
-            for (auto& v : gi) v = basalt::kernels::bf16_from_f32(0.05f * gn(r3));
+            for (int t = 1; t < wmax; ++t)
+                std::memcpy(&xall[(size_t) t * ne], &xall[0], (size_t) ne * 4);
+            // gate_inp_bf16 is x's shape: shared_expert.cpp passes wgi->data, T rows of N uint16s
+            std::vector<uint16_t> gi((size_t) wmax * ne);
+            for (int i = 0; i < ne; ++i) gi[i] = basalt::kernels::bf16_from_f32(0.05f * gn(r3));
+            for (int t = 1; t < wmax; ++t)
+                std::memcpy(&gi[(size_t) t * ne], &gi[0], (size_t) ne * 2);
             std::printf("  CHK x gi built x=%zu gi=%zu\n", xall.size(), gi.size());
             // the three pairs: a is [rank, in], b is [out, rank] (kernels::LoopLora's shape)
             auto pair_vec = [&](int in, int out) {
@@ -684,9 +692,12 @@ int main(int argc, char** argv) {
             check(cudaMemcpy(d_sg, sg.data(), sg.size() * 4, cudaMemcpyHostToDevice), "lc csg");
             check(cudaMemcpy(d_slot, slot.data(), slot.size() * 4, cudaMemcpyHostToDevice), "lc cslot");
             check(cudaMemcpy(d_row, rowf.data(), rowf.size() * 4, cudaMemcpyHostToDevice), "lc crow");
+            // r_narrow reads reinterpret_cast<const float*>(R)[i] (byte 4i) and writes R[i] (byte 2i),
+            // so it narrows the FP32 rows into the front half of the same allocation - and in doing so
+            // clobbers the floats below its own count. Every narrow must therefore be preceded by a
+            // fresh upload of the rows it is about to read, or the second sweep converts garbage.
             std::vector<uint16_t> bo1((size_t) NN);
-            // r_narrow takes the uint16 handle of the first half of the FP32 allocation, as the prompt
-            // path's BF16 buffers do (shared_expert.cpp); the FP32 rows are its first half
+            check(cudaMemcpy(d_row, rowf.data(), (size_t) NN * 4, cudaMemcpyHostToDevice), "lc crow1");
             basalt::prefill::r_narrow((uint16_t*) d_row, NN, st);   // the width-1 FP32 rows -> BF16 in their first half
             // the narrow's BF16 rows land in the first half of the allocation, exactly where the
             // prompt path's `m.shared` handle points after the narrow: combine reads them there
@@ -695,6 +706,7 @@ int main(int argc, char** argv) {
             check(cudaMemcpy(bo1.data(), d_bo, bo1.size() * 2, cudaMemcpyDeviceToHost), "lc cbo");
             for (const int w : {2, 321}) {
                 check(cudaMemset(d_bo, 0, (size_t) w * NN * 2), "lc zerobo");
+                check(cudaMemcpy(d_row, rowf.data(), (size_t) w * NN * 4, cudaMemcpyHostToDevice), "lc crow2");
                 basalt::prefill::r_narrow((uint16_t*) d_row, (int64_t) w * NN, st);   // the width-w rows, same buffer, same rounding
                 basalt::prefill::moe_combine(d_D, d_slot, d_w2, (const uint16_t*) d_row, d_sg, d_bo, (int64_t) w, Kk, st);
                 check(cudaStreamSynchronize(st), "lc sync");
