@@ -134,4 +134,5 @@ read it:
 
 Keys: `j`/`k` or the arrows step through the list, the number keys pick the view, `c` copies it, `/` filters by id, path or model.
 All, Active and Errors filter the list. The server keeps each model's recent requests in memory until it restarts, long
-fields cut; Clear all empties it.
+fields cut; Clear all empties it. A server run with [`private`](configuration/private.md) keeps none: the top bar has no
+Requests, and `/api-monitor` answers 404.

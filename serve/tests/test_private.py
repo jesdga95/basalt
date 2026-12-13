@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -17,7 +18,7 @@ from serve.config import build_parser, parse_settings
 from serve.engine.image_source import ImageSources
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate, Event, ToolCall
-from serve.handler import Server, serve
+from serve.handler import Server, api_origin_script, serve
 from serve.service import Service
 from serve.util.text import ByteTokenizer
 
@@ -194,6 +195,45 @@ class PrivateTopBarTest(unittest.TestCase):
             self.assertIn('data-view="console"', html)
 
 
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class PrivateSplitPortsTest(unittest.TestCase):
+    """--private with --web-port: the page on its own listener still tells the top bar, and neither listener has a
+    monitor."""
+
+    @classmethod
+    def setUpClass(cls):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok"), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        svc.api_key, svc.private = KEY, True
+        api_port, web_port = free_port(), free_port()
+        cls.httpd = serve(svc, host="127.0.0.1", port=api_port, web_host="127.0.0.1", web_port=web_port)
+        cls.api = SimpleNamespace(base=f"http://127.0.0.1:{api_port}")
+        cls.web = SimpleNamespace(base=f"http://127.0.0.1:{web_port}")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def test_the_page_carries_both_the_mark_and_the_api_origin(self):
+        code, body = Run.call(self.web, "/")
+        self.assertEqual(code, 200)
+        self.assertIn('<html data-requests="off" lang="en"', body)
+        self.assertIn(api_origin_script(None, int(self.api.base.rsplit(":", 1)[1])).decode() + "<script", body)
+
+    def test_the_monitor_is_off_on_the_web_listener(self):
+        for path, data in (("/api/monitor", None), ("/api-monitor", None), ("/api/monitor/clear", b"{}")):
+            code, body = Run.call(self.web, path, data)
+            self.assertEqual(code, 404, path)
+            self.assertIn("--private", json.loads(body)["error"]["message"], path)
+            self.assertEqual(Run.call(self.api, path, data)[0], 404, path)
+
+
 class PrivateNotesTest(unittest.TestCase):
     def service(self, private: bool) -> Service:
         tok = ByteTokenizer()
@@ -275,6 +315,7 @@ class PrivateSettingTest(unittest.TestCase):
         self.assertIn("--private", build_parser().format_help())
         self.assertIn("| `private` | server | switch | off |", (ROOT / "docs/configuration/index.md").read_text())
         self.assertIn("--private", (ROOT / "docs/configuration/private.md").read_text())
+        self.assertIn("(configuration/private.md)", (ROOT / "docs/console.md").read_text())
 
 
 if __name__ == "__main__":
