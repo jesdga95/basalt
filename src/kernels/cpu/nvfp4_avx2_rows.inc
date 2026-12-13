@@ -14,6 +14,21 @@
 namespace basalt::kernels::cpu {
 namespace {
 
+// UE4M3 scale as ggml's dot decodes it (nvfp4_scale in ggml_cpu_dots.c), one entry per 7-bit code.  Built at compile
+// time: this file is compiled with vector extensions, and a static constructor here would run before the CPU is checked.
+struct ScaleLut {
+    float v[128];
+    constexpr ScaleLut() : v{} {
+        for (uint32_t x = 0; x < 128; ++x) {
+            const uint32_t e = x >> 3, m = x & 7;
+            if (x == 0 || x == 0x7F) v[x] = 0.0f;
+            else if (e == 0) v[x] = (float) m * (1.0f / 1024.0f);
+            else v[x] = std::bit_cast<float>((uint32_t) (((e + 119) << 23) | (m << 20)));
+        }
+    }
+};
+constexpr ScaleLut kLut{};
+
 constexpr int kMaxN = 16384;
 constexpr int kMaxT = 8;
 // Signed byte dots need no separate sign and magnitude vectors: share a third token's activations across gate/up.
@@ -42,23 +57,6 @@ inline float hsum8(__m256 x) {
     return _mm_cvtss_f32(res);
 }
 
-#if !BASALT_NVFP4_VNNI_INT8
-// Magnitude lookup matching |kvalues_fp4[i]| so aa/ab shuffle in parallel with wa/wb (no dependent vpsignb).
-static constexpr int8_t kabs_fp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, 1, 2, 3, 4, 6, 8, 12};
-#endif
-
-// Bit-exact branchless SIMD UE4M3 -> FP32 decode for all 4 sub-block scales (identical to ScaleLut across 0..127).
-inline __m128 decode_ue4m3_x4(const uint8_t d[4]) {
-    uint32_t raw;
-    std::memcpy(&raw, d, 4);
-    const __m128i v = _mm_and_si128(_mm_cvtepu8_epi32(_mm_cvtsi32_si128((int) raw)), _mm_set1_epi32(0x7F));
-    const __m128i norm_i = _mm_add_epi32(_mm_slli_epi32(v, 20), _mm_set1_epi32(119 << 23));
-    const __m128 sub = _mm_mul_ps(_mm_cvtepi32_ps(v), _mm_set1_ps(1.0f / 1024.0f));
-    const __m128 is_sub = _mm_castsi128_ps(_mm_cmplt_epi32(v, _mm_set1_epi32(8)));
-    const __m128 is_nan = _mm_castsi128_ps(_mm_cmpeq_epi32(v, _mm_set1_epi32(0x7F)));
-    return _mm_andnot_ps(is_nan, _mm_blendv_ps(_mm_castsi128_ps(norm_i), sub, is_sub));
-}
-
 // One decoded weight block: sub-blocks (0, 2) and (1, 3) and the matching scales.
 struct Blk {
 #if !BASALT_NVFP4_VNNI_INT8
@@ -68,11 +66,15 @@ struct Blk {
     __m256 sa, sb;
 };
 
-inline Blk decode(const block_nvfp4* x, __m256i values,
 #if !BASALT_NVFP4_VNNI_INT8
-                  __m256i abs_vals,
+// Magnitude lookup matching |kvalues_fp4[i]| so aa/ab shuffle in parallel with wa/wb (no dependent vpsignb).
+static constexpr int8_t kabs_fp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, 1, 2, 3, 4, 6, 8, 12};
 #endif
-                  __m256i m4b) {
+
+template <bool UseAbsLut>
+inline Blk decode(const block_nvfp4* x) {
+    const __m256i values = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kvalues_fp4));
+    const __m256i m4b = _mm256_set1_epi8(0x0f);
     const __m256i q = _mm256_loadu_si256((const __m256i*) x->qs);
     const __m256i lo = _mm256_and_si256(q, m4b);
     const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4b);
@@ -82,12 +84,19 @@ inline Blk decode(const block_nvfp4* x, __m256i values,
     b.wa = _mm256_shuffle_epi8(values, ia);
     b.wb = _mm256_shuffle_epi8(values, ib);
 #if !BASALT_NVFP4_VNNI_INT8
-    b.aa = _mm256_shuffle_epi8(abs_vals, ia);
-    b.ab = _mm256_shuffle_epi8(abs_vals, ib);
+    if constexpr (UseAbsLut) {
+        const __m256i abs_vals = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kabs_fp4));
+        b.aa = _mm256_shuffle_epi8(abs_vals, ia);
+        b.ab = _mm256_shuffle_epi8(abs_vals, ib);
+    } else {
+        b.aa = _mm256_sign_epi8(b.wa, b.wa);
+        b.ab = _mm256_sign_epi8(b.wb, b.wb);
+    }
 #endif
-    const __m128 sc = decode_ue4m3_x4(x->d);
-    b.sa = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_shuffle_ps(sc, sc, 0x00)), _mm_shuffle_ps(sc, sc, 0xAA), 1);
-    b.sb = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_shuffle_ps(sc, sc, 0x55)), _mm_shuffle_ps(sc, sc, 0xFF), 1);
+    const float s0 = kLut.v[x->d[0] & 0x7F], s1 = kLut.v[x->d[1] & 0x7F], s2 = kLut.v[x->d[2] & 0x7F],
+                s3 = kLut.v[x->d[3] & 0x7F];
+    b.sa = _mm256_setr_ps(s0, s0, s0, s0, s2, s2, s2, s2);
+    b.sb = _mm256_setr_ps(s1, s1, s1, s1, s3, s3, s3, s3);
     return b;
 }
 
@@ -109,11 +118,6 @@ inline void prep_tokens(const block_q8_0* const* y, int nb, TokBlk* tb) {
 // R rows (each its own block pointer) against NT tokens: res[k][t].
 template <int R, int NT>
 inline void rows_dot(const block_nvfp4* const* w, int nb, const TokBlk* tb, float (*res)[kMaxT]) {
-    const __m256i values = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kvalues_fp4));
-#if !BASALT_NVFP4_VNNI_INT8
-    const __m256i abs_vals = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kabs_fp4));
-#endif
-    const __m256i m4b = _mm256_set1_epi8(0x0f);
 #if !BASALT_NVFP4_VNNI_INT8 && !BASALT_NVFP4_VNNI
     const __m256i ones = _mm256_set1_epi16(1);
 #endif
@@ -122,14 +126,7 @@ inline void rows_dot(const block_nvfp4* const* w, int nb, const TokBlk* tb, floa
         for (int t = 0; t < NT; ++t) acc1[k][t] = acc2[k][t] = _mm256_setzero_ps();
     for (int ib = 0; ib < nb; ++ib) {
         Blk b[R];
-        for (int k = 0; k < R; ++k) {
-            if (ib + 4 < nb) _mm_prefetch((const char*) (w[k] + ib + 4), _MM_HINT_T0);
-#if !BASALT_NVFP4_VNNI_INT8
-            b[k] = decode(w[k] + ib, values, abs_vals, m4b);
-#else
-            b[k] = decode(w[k] + ib, values, m4b);
-#endif
-        }
+        for (int k = 0; k < R; ++k) b[k] = decode<(NT >= 2)>(w[k] + ib);
         const TokBlk* tk = tb + (size_t) ib * NT;
         for (int t = 0; t < NT; ++t) {
             const __m256i ya = tk[t].ya;
