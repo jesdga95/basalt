@@ -2,7 +2,6 @@
 #include "run.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
-#include "basalt/core/diag.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
@@ -34,15 +33,10 @@ static bool qsa_reads_fp16_only(const core::LayerView& v) {
     return true;
 }
 
-static bool tp_sliced_enabled() {
-    static const bool on = basalt::core::exp_flag("tp_ar_sliced", 1.0) != 0.0;
-    return on;
-}
-
 // The norm or attention epilogue already wrote the int8 plane. Finish every output
 // slice before the next hc read reuses those bytes, so the whole chunk must fit.
 bool Prefill::Run::Chunk::defer_output(const core::WeightRef* wo) {
-    if (!m.tp_sync || !tp_sliced_enabled() || !wo->i8 || wo->ne1 != N || wo->ne0 != ZV ||
+    if (!m.tp_sync || !wo->i8 || wo->ne1 != N || wo->ne0 != ZV ||
         !basalt::kernels::tp_sliced_fits(*m.tp_sync, (int) T, (int) N) ||
         basalt::kernels::tp_sliced_count((int) T) < 2) return false;
     sliced_out = wo;
@@ -170,12 +164,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         // still to run, tp_comb); the sum of the two is rounded to BF16 once, the one card's rounding of the product
         const Impl::TpComb tcb = m.tp_comb;
         m.tp_comb = Impl::TpComb{};
-        if (m.tp_sync != nullptr && !tp_sliced_enabled()) {
-            if (tcb.k > 0)
-                tp_moe_combine32(tcb.Dm, tcb.Dm16, m.slot_dev, m.w, m.tp_sh32, m.sg, m.tp_bo32, T, tcb.k, m.cs);
-            basalt::kernels::tp_allreduce_f32(m.tp_bo32, m.tp_bo32, (int) (T * N), *m.tp_sync, m.cs);
-            to_bf16(m.tp_bo32, m.bo, T * N, m.cs);
-        } else if (m.tp_sync != nullptr) {
+        if (m.tp_sync != nullptr) {
             // The sum arrives in row slices, and the write (with the next half's read, and with FP8 hc matrices its
             // down product and up-mix too) runs on each slice as it lands, under the copies of the slices after it.
             // All of it is row by row, so the bits are the unsliced path's.

@@ -238,9 +238,8 @@ int Engine::init_prompt() {
         // First by arithmetic: a prompt path without a loan allocates its buffers, so the chunk must leave headroom
         // on that device (a chunk that fits to the last MiB leaves the GEMM library nothing: its GEMMs would then
         // fail to launch).  `bytes_needed` is the same count `init` makes.
-        const int64_t kHeadroom = tp.active
-            ? ((int64_t) basalt::core::exp_flag("tp_pf_headroom", 384.0) << 20)
-            : (512ll << 20);
+        // (tensor mode's GEMMs run on half-width products, so their library scratch is smaller)
+        const int64_t kHeadroom = tp.active ? (384ll << 20) : (512ll << 20);
         auto own_fits = [&](int64_t c, int& dev_out, int64_t& need_out, int64_t& free_out) -> bool {
             for (size_t i = 0; i <= stages.size(); ++i) {
                 const bool loan = i == 0 ? borrow != nullptr : (i < pf_parts.size() && pf_parts[i].first >= 0);

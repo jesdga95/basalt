@@ -3,7 +3,6 @@
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
 #include "basalt/kernels/pdl.hpp"
-#include "basalt/core/diag.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "tp_sync.cuh"
@@ -446,11 +445,8 @@ bool tp_sliced_fits(const TpSync& sync, int rows, int row_elems) {
 int tp_sliced_count(int rows) {
     // slices of more than 256 rows: the hc down product (fp8_a8_gemm_f32, fp8_gemm.cu) takes one schedule for every
     // token count above 256, and the token tiling leaves each output's k reduction alone, so its rows come out as an
-    // unsliced call's
-    static const int forced = (int) basalt::core::exp_flag("tp_ar_slices", 0.0);
-    // (2048-row slices by default, at most 4: 6 and 8 measured slower; tp_ar_slices sets the count, up to kMaxSlices)
-    const int n = forced > 0 ? forced : rows / 2048;
-    return std::max(1, std::min({n, forced > 0 ? TpSync::kMaxSlices : 4, TpSync::kMaxSlices, rows / 257}));
+    // unsliced call's.  Slices of 2048 rows, at most four.
+    return std::max(1, std::min({rows / 2048, 4, rows / 257}));
 }
 
 void tp_sliced_rows(const TpSliced& p, int s, int& r0, int& nr) {

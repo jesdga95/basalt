@@ -236,8 +236,7 @@ int vision(Context& context) {
         return 1;
     }
 
-    const bool tp_async = basalt::core::exp_flag("tp_commit_async", 1.0) != 0.0;
-    basalt::core::Verifier::set_commit_async(!multi_gpu && (!tp_on || tp_async));   // see Verifier::set_commit_async
+    basalt::core::Verifier::set_commit_async(!multi_gpu);   // see Verifier::set_commit_async
 
     context.ple_table = &ple_table;
     context.vis_enc = &vis_enc;
