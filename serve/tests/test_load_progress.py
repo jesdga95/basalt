@@ -642,6 +642,27 @@ class LoadProgress(unittest.TestCase):
         narrate_start(str(log), 0, done2, out=plain)
         self.assertIn("past the weights' total", plain.getvalue())
 
+    def test_two_tail_lines_keep_their_order(self):
+        """Two tail lines in one start: the copy line, held until the bars settle, and the warm line after it.
+        Both print below the settled bar, in the order the engine said them."""
+        from serve.engine.progress import narrate_start
+        from serve.util.console import tagged
+        d = tempfile.mkdtemp()
+        log = Path(d) / "engine.log"
+        log.write_text("basalt load: total 4096\nbasalt load: copy 4096000000\n"
+                       "basalt load: weights 4096 4096\nbasalt load: warm\n", encoding="utf-8")
+        done, out = threading.Event(), Tty()
+        t = threading.Thread(target=narrate_start, args=(str(log), 0, done), kwargs={"out": out})
+        t.start()
+        time.sleep(0.6)
+        done.set()
+        t.join(5)
+        text = out.getvalue()
+        self.assertIn(tagged("copy", "4.10 GB more from the file, past the weights' total"), text)
+        self.assertLess(text.rindex("loading model weights"), text.index("past the weights' total"))
+        self.assertLess(text.index("past the weights' total"), text.index("warming the prompt path"))
+        self.assertLess(text.index("warming the prompt path"), text.index("[server] loaded"))
+
     def test_an_engine_without_a_total_counts_bytes(self):
         from serve.engine.progress import narrate_start
         d = tempfile.mkdtemp()
