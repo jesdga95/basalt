@@ -406,7 +406,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     attn_scratch_floats_ = (int64_t) basalt::kernels::qsa_decode_attn_scratch_floats(cap_, s);
 
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
-    const uint64_t C = (uint64_t) g.ssm_conv_channels, ZV = (uint64_t) g.ssm_value_dim, HV = (uint64_t) g.ssm_v_heads;
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
     const uint64_t IQ = (uint64_t) g.idx_q_heads, ID = (uint64_t) g.idx_key_dim;
     // the looped adapter's extra passes run on state slots after the base ones
@@ -416,14 +415,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     step_layer_.clear();
     for (const LoopStep& st : steps_) step_layer_.push_back(st.layer);
     const uint64_t nG = (uint64_t) (g.n_gdn_layers() + loop_extra_gdn(g, lp_, lb_, le_));
-    const uint64_t nQ = (uint64_t) (g.n_qsa_layers() + loop_extra_qsa(g, lp_, lb_, le_));
     const uint64_t LT = loop_ ? T : 0;
     lora_rank_ = loop_ ? lp_->max_rank() : 0;
-    const basalt::kernels::LoopScratchFloats lsf = basalt::kernels::loop_scratch_floats((int64_t) LT, (int64_t) HC, (int64_t) N, lora_rank_);
-    const uint64_t HS = (uint64_t) basalt::kernels::NG_HIST * basalt::kernels::ple_hc_dim();
-    const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
-    const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD),
-                                                g.dense() ? (uint64_t) g.n_ff : 0);   // a dense feed-forward's down projection reads its width
     // ---- mapped staging
     bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
               mapped(T * basalt::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&
