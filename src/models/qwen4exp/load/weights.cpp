@@ -194,9 +194,14 @@ int weights(Context& context) {
     // GDN arena weights across Rank 0 and Rank 1, and switch `g` to the per-rank sharded geometry.
     if (tp_on) {
         auto& tp = *context.tp;
-        // Initialize Rank 1 context with spin scheduling + mapped host memory
-        cudaInitDevice(tp.dev, cudaDeviceScheduleSpin | cudaDeviceMapHost, 0);
-        cudaGetLastError();
+        // rank 1's context spins on its waits and maps host memory, as rank 0's (an already created context keeps its
+        // flags: mapped host memory is always on with unified addressing)
+        const cudaError_t init = cudaInitDevice(tp.dev, cudaDeviceScheduleSpin | cudaDeviceMapHost, 0);
+        (void) cudaGetLastError();
+        if (init != cudaSuccess && init != cudaErrorSetOnActiveProcess) {
+            basalt::log::error("basalt generate", "gpu-mode tensor: CUDA%d could not start: %s", tp.dev, cudaGetErrorString(init));
+            return 1;
+        }
         if (!basalt::kernels::tp_link_choose(0, tp.dev, o.tensor_link, tp.link, err)) {
             basalt::log::error("basalt generate", "%s", err.c_str());
             return 1;
@@ -205,11 +210,29 @@ int weights(Context& context) {
         // workspace on two different cards
         basalt::kernels::wgemm::plan_device(0);
         if (tp.link == basalt::kernels::TpLink::P2P) {
-            int tried = 0;
-            (void) basalt::core::enable_peer_access(2, tried);
+            for (const auto& [a, b] : {std::pair<int, int>{0, tp.dev}, std::pair<int, int>{tp.dev, 0}}) {
+                const basalt::core::OnDevice on(a);
+                const cudaError_t pe = cudaDeviceEnablePeerAccess(b, 0);
+                (void) cudaGetLastError();
+                if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) {
+                    basalt::log::error("basalt generate", "gpu-mode tensor: CUDA%d could not open CUDA%d's memory: %s", a, b,
+                                       cudaGetErrorString(pe));
+                    return 1;
+                }
+            }
         }
-        basalt::log::info("basalt generate", "gpu-mode tensor: GPU 0 and GPU %d link over %s%s", tp.dev,
-                          basalt::kernels::tp_link_name(tp.link), o.tensor_link.empty() ? "" : " (--diag-tensor-link)");
+        {
+            // the start line names both cards; with two different ones, the one with less memory bandwidth sets the
+            // pace of every step (each waits for the other at every all-reduce)
+            const auto& c0 = o.gpus.cards[0];
+            const auto& c1 = o.gpus.cards[1];
+            std::string pace;
+            if (c0.info.name != c1.info.name && c0.info.mem_gbps > 0 && c1.info.mem_gbps > 0)
+                pace = ", paced by " + (c0.info.mem_gbps < c1.info.mem_gbps ? c0 : c1).label;
+            basalt::log::info("basalt generate", "gpu-mode tensor: %s and %s link over %s%s%s", c0.label.c_str(),
+                              c1.label.c_str(), basalt::kernels::tp_link_name(tp.link),
+                              o.tensor_link.empty() ? "" : " (--diag-tensor-link)", pace.c_str());
+        }
         {
             const basalt::core::OnDevice on1(tp.dev);
             if (cudaMalloc(&tp.arena, pool_bytes) != cudaSuccess ||

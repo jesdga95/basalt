@@ -183,6 +183,16 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             return fatal_start_error("gpu-mode tensor requires a pack with dense_i8 and hc_fp8 (e.g. Qwen4-35B-A3B-NVFP4)");
         tp.active = true;
         tp.dev = o.gpus.cards[1].device;
+        // both halves run the main card's kernels: any two cards of the build's architecture
+        for (const int d : {0, tp.dev}) {
+            int major = 0, minor = 0;
+            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess ||
+                !basalt::core::cuda_cc_is_ours(major, minor))
+                return fatal_start_error("gpu-mode tensor: CUDA" + std::to_string(d) + " is sm_" +
+                                         std::to_string(major * 10 + minor) + ", the build's kernels are " +
+                                         basalt::core::cuda_cc_name() + " only");
+        }
         // TP=2 holds 100% of experts across the 2 GPUs (50% each): adaptive swaps are not needed
         o.adapt_every = 0;
         o.adapt_swaps = 0;
