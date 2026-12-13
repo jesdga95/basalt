@@ -160,13 +160,11 @@ int main(int argc, char** argv) {
             community_model = asked == 0 ? basalt::program::plan_field(answer, "model") : std::string();
             community_arch = basalt::program::plan_field(answer, "arch");
             const std::string adapter_kv = basalt::program::plan_field(answer, "community_kv");
-            if (asked != 0) community_plan_err = plan_complaint(plan_log);   // read it before the probes below reuse the log
-            // the cache format users run, when the engine accepts one of the flags for this model
-            std::string unused;
-            if (engine_plan(engine_bin, probe_args(abs_model, {"--kv", "int8"}), plan_log, unused) == 0) community_kv = "int8";
-            // else the format the model's adapter names for community rows; a model that names none runs its default
-            else if (!adapter_kv.empty() &&
-                     engine_plan(engine_bin, probe_args(abs_model, {"--kv", adapter_kv}), plan_log, unused) == 0) community_kv = adapter_kv;
+            if (asked != 0) community_plan_err = plan_complaint(plan_log);   // read it before the log is removed
+            // the cache format users run: int8 when the model's list has it
+            if (basalt::program::plan_takes_kv(answer, "int8")) community_kv = "int8";
+            // else the format the model's registry entry names for community rows; a model that names none runs its default
+            else if (!adapter_kv.empty() && basalt::program::plan_takes_kv(answer, adapter_kv)) community_kv = adapter_kv;
         }
         std::error_code rm_ec;
         fs::remove(plan_log, rm_ec);

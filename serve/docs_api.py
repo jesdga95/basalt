@@ -3,8 +3,8 @@ section read. The directory is ROOT/docs, where a release archive puts it beside
 docs/assets are web-only and never listed.
 
 Search is forgiving: filler words are dropped, a word matches its plural and -ing/-ed forms, and a section needs only one
-of the words. Sections that match more of the words rank first, then by BM25: a word found in most sections ("basalt")
-weighs little, a rare one a lot, a heading or file-name hit counts extra, and changelog history ranks under current pages."""
+of the words. Sections rank by BM25: a word found in most sections ("basalt") weighs little, a rare one a lot, a heading
+or file-name hit counts extra, and changelog, architecture, precision and ci pages rank after every other hit."""
 import bisect
 import collections
 import heapq
@@ -18,7 +18,8 @@ from serve import ROOT
 
 DOCS = ROOT / "docs"
 SKIP = {"community", "img", "assets"}
-TOP = 5                                   # sections a search returns
+TOP = 8                                   # sections a search returns
+LOW = ("changelog/", "architecture/", "precision/", "ci/")   # pages that rank after all others
 SNIPPET = 300                             # characters of each
 READ_CAP = 16000                          # characters of one read
 HEADING = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t#]*$")
@@ -161,9 +162,7 @@ class DocsIndex:
             return []
         n_vocab = len(vocab)
         scores: dict[int, float] = {}
-        hits: dict[int, int] = {}
         scores_get = scores.get
-        hits_get = hits.get
         for t in terms:
             lo = bisect.bisect_left(vocab, t)
             if lo == n_vocab or not vocab[lo].startswith(t):
@@ -175,7 +174,6 @@ class DocsIndex:
                 idf_t = math.log(1 + (n - df + 0.5) / (df + 0.5))
                 for idx, text_tf, fl in plist:
                     tf = text_tf + _BONUS[fl]
-                    hits[idx] = hits_get(idx, 0) + 1
                     scores[idx] = scores_get(idx, 0.0) + idf_t * tf * 2.2 / (tf + norm[idx])
             else:
                 term_text: dict[int, int] = {}
@@ -191,13 +189,12 @@ class DocsIndex:
                 idf_t = math.log(1 + (n - df + 0.5) / (df + 0.5))
                 for idx, text_tf in term_text.items():
                     tf = text_tf + _BONUS[tf_get(idx, 0)]
-                    hits[idx] = hits_get(idx, 0) + 1
                     scores[idx] = scores_get(idx, 0.0) + idf_t * tf * 2.2 / (tf + norm[idx])
-        if not hits:
+        if not scores:
             return []
-        scored = [(-h, -(scores[idx] * 0.5 if changelog[idx] else scores[idx]),
+        scored = [(sections[idx]["path"].startswith(LOW), -(score * 0.5 if changelog[idx] else score),
                    sections[idx]["path"], sections[idx]["heading"], idx)
-                  for idx, h in hits.items()]
+                  for idx, score in scores.items()]
         top = heapq.nsmallest(TOP, scored)
         return [{"path": sections[idx]["path"], "heading": sections[idx]["heading"],
                  "snippet": _snippet(sections[idx]["body"], terms)}
