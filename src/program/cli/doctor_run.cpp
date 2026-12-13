@@ -52,6 +52,17 @@ bool says(const std::vector<std::string>& args, const char* word) {
 
 }  // namespace
 
+namespace {
+
+void add_ram(MachineReport& r) {
+    r.ram_total_mib = basalt::platform::total_physical_memory() >> 20;
+    r.ram_available_mib = basalt::platform::process_memory().avail_mib;
+    r.findings.push_back(check_ram(r.ram_total_mib, r.ram_available_mib));
+    r.findings.back().id = "ram";
+}
+
+}  // namespace
+
 MachineReport machine_report() {
     MachineReport r;
     int driver = 0;
@@ -72,6 +83,7 @@ MachineReport machine_report() {
         r.cublas_path = lib.path.empty() ? lib.file : lib.path;
         r.cublas_version = std::to_string(lib.major) + "." + std::to_string(lib.minor) + "." + std::to_string(lib.patch);
     }
+    add_ram(r);
     return r;
 }
 
@@ -81,10 +93,16 @@ bool run_checks(const char* tag, const std::string& exe, const std::string& root
     std::vector<Finding> found;
     // the server's mock engine needs no GPU, driver or cuBLAS
     if (!says(sa.args, "--mock-engine")) found = machine_findings();
+    else {
+        MachineReport r;
+        add_ram(r);
+        found = r.findings;
+    }
     for (const std::string& p : sa.problems) found.push_back({true, p});
     bool ok = true;
     for (const Finding& f : found) {
         if (f.problem) basalt::log::error(tag, "%s", f.text.c_str());
+        else if (f.warn) { if (!quiet) basalt::log::warn(tag, "%s", f.text.c_str()); }
         else if (!quiet) basalt::log::info(tag, "%s", f.text.c_str());
         ok = ok && !f.problem;
     }
@@ -117,13 +135,7 @@ int doctor_json(const std::string& exe, const std::string& root, const ServerArg
     MachineReport r;
     r.queried = !says(sa.args, "--mock-engine");   // the mock engine needs no GPU, driver or cuBLAS
     if (r.queried) r = machine_report();
-    {
-        const basalt::platform::ProcessMemory pm = basalt::platform::process_memory();
-        r.ram_total_mib = basalt::platform::total_physical_memory() >> 20;
-        r.ram_available_mib = pm.avail_mib;
-        r.findings.push_back(check_ram(r.ram_total_mib, r.ram_available_mib));
-        r.findings.back().id = "ram";
-    }
+    else add_ram(r);
     for (const std::string& p : sa.problems) r.findings.push_back({true, p, false, "arguments"});
     std::vector<std::string> py = {sa.python, "-m", "serve.doctor", "--tag", "basalt doctor", "--json",
                                    "--machine", machine_json(r), "--engine-bin", exe};

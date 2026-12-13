@@ -124,12 +124,6 @@ def settings_checks(argv: list[str]) -> list[Check]:
     return checks
 
 
-def settings_problems(argv: list[str]) -> tuple[list[str], list[str]]:
-    """(problems, passes) for the model files the settings name and the port, read the way the server reads them."""
-    checks = settings_checks(argv)
-    return [t for _, ok, t in checks if not ok], [t for _, ok, t in checks if ok]
-
-
 def model_dirs(argv: list[str]) -> list[Path]:
     """The folders the settings' model files are in; empty when they name none or cannot be read."""
     from serve.config import build_parser, model_settings
@@ -157,30 +151,38 @@ def disk_report(folder: Path) -> tuple[dict, Check]:
     return {"path": str(folder), "free_bytes": usage.free, "total_bytes": usage.total}, ("disk", True, text)
 
 
-def json_report(machine: dict, argv: list[str], models_dir: str | None) -> dict:
-    """The report: `machine` (what the binary found) plus this module's checks. Statuses are ok, warn and fail."""
-    checks = [dict(c) for c in machine.get("checks", [])]
+def python_checks(argv: list[str], models_dir: str | None) -> tuple[list[dict], dict | None]:
+    """This module's checks as {"id", "status" (ok, warn or fail), "message"}, and the disk report (None when no folder is
+    known): the interpreter and packages, then the settings and the disk, which need them."""
+    checks: list[dict] = []
 
     def add(id_: str, ok: bool, text: str, warn: bool = False) -> None:
         checks.append({"id": id_, "status": "fail" if not ok else "warn" if warn else "ok", "message": text})
 
     problems = environment_problems()
-    py = {"version": ".".join(str(v) for v in sys.version_info[:3]), "executable": sys.executable}
     for line in problems:
         add("python", False, line)
     disk = None
     if not problems:
-        add("python", True, f"Python {py['version']} ({py['executable']}) with the packages uv.lock pins")
+        add("python", True, f"Python {sys.version.split()[0]} ({sys.executable}) with the packages uv.lock pins")
         try:
             for id_, ok, text in settings_checks(argv):
                 add(id_, ok, text)
         except SystemExit:                          # argparse has printed what is wrong with the arguments
-            add("arguments", False, "the server arguments are not valid: `bin/basalt serve --help` lists them")
+            add("arguments", False, "the server arguments are not valid (the line above says why): `bin/basalt serve --help` lists them")
         folders = [Path(models_dir)] if models_dir else model_dirs(argv)
         if folders:
             disk, (id_, ok, text) = disk_report(folders[0])
             add(id_, ok, text, warn=ok and disk["free_bytes"] < DISK_WARN_BYTES)
-    return {"schema": 1, "ok": all(c["status"] != "fail" for c in checks), "python": py,
+    return checks, disk
+
+
+def json_report(machine: dict, argv: list[str], models_dir: str | None) -> dict:
+    """The report: `machine` (what the binary found) plus this module's checks."""
+    checks, disk = python_checks(argv, models_dir)
+    checks = [dict(c) for c in machine.get("checks", [])] + checks
+    return {"schema": 1, "ok": all(c["status"] != "fail" for c in checks),
+            "python": {"version": ".".join(str(v) for v in sys.version_info[:3]), "executable": sys.executable},
             "driver": machine.get("driver"), "gpus": machine.get("gpus"), "cuda": machine.get("cuda"),
             "ram": machine.get("ram"), "disk": disk, "checks": checks}
 
@@ -210,22 +212,13 @@ def main(argv: list[str]) -> int:
         report = json_report(json.loads(machine or "{}"), rest, models_dir)
         print(json.dumps(report, indent=2))
         return 0 if report["ok"] else PROBLEMS
-    problems = environment_problems()
-    passes = []
-    if not problems:
-        passes.append(f"Python {sys.version.split()[0]} ({sys.executable}) with the packages uv.lock pins")
-        try:
-            more, ok = settings_problems(rest)
-        except SystemExit:                          # argparse has printed what is wrong with the arguments
-            more, ok = ["the server arguments are not valid (the line above says why): `bin/basalt serve --help` lists them"], []
-        problems += more
-        passes += ok
-    if not quiet:
-        for line in passes:
-            print(f"{tag}: {line}", file=sys.stderr)
-    for line in problems:
-        print(f"{tag}: error: {line}", file=sys.stderr)
-    return PROBLEMS if problems else 0
+    checks, _disk = python_checks(rest, models_dir)
+    for c in checks:
+        if c["status"] == "fail":
+            print(f"{tag}: error: {c['message']}", file=sys.stderr)
+        elif not quiet:
+            print(f"{tag}: {'warning: ' if c['status'] == 'warn' else ''}{c['message']}", file=sys.stderr)
+    return PROBLEMS if any(c["status"] == "fail" for c in checks) else 0
 
 
 if __name__ == "__main__":

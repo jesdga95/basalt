@@ -165,10 +165,21 @@ class JsonReport(Settings):
         self.assertEqual(code, 0)
         self.assertEqual({c["id"]: c["status"] for c in doc["checks"]}["disk"], "warn")
 
-    def test_text_mode_is_unchanged(self):
-        code, lines = run(self.args("--model", str(self.model), "--port", str(free_port())))
+    def test_text_and_json_say_the_same(self):
+        args = ("--model", str(self.model), "--port", str(free_port()))
+        _, doc, _ = self.report(*args)
+        code, lines = run(self.args(*args))
         self.assertEqual(code, 0)
-        self.assertEqual(len(lines), 3, lines)
+        self.assertEqual([c["message"] for c in doc["checks"] if c["id"] != "ram"],
+                         [line.removeprefix("basalt doctor: ") for line in lines])
+
+    def test_a_warning_is_a_warning_line_and_no_failure(self):
+        from unittest import mock
+        usage = mock.Mock(free=doctor.DISK_WARN_BYTES - 1, total=1 << 40)
+        with mock.patch.object(doctor.shutil, "disk_usage", return_value=usage):
+            code, lines = run(self.args("--model", str(self.model), "--port", str(free_port())))
+        self.assertEqual(code, 0)
+        self.assertTrue(lines[-1].startswith("basalt doctor: warning: disk: "), lines)
 
 
 if __name__ == "__main__":
