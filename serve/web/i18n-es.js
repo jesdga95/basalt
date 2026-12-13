@@ -88,7 +88,7 @@ window.BASALT_LOCALES.es = {
   "requests.timeGenerating": "Tiempo generando",
   "requests.averageDecode": "Decode medio",
   "requests.averageRead": "Lectura media",
-  "requests.uptime": "Tiempo activo",
+  "requests.countingSince": "Recuento desde",
   "requests.queue": "Cola",
   "requests.recentRequests": "Peticiones recientes",
   "hardware.load": "Carga",
