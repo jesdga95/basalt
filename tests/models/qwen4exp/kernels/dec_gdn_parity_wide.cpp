@@ -108,11 +108,13 @@ bool parity_wide(cudaStream_t s, bool timing) {
     const double dense_error = max_err(dense_y.data(), tree_y.data(), tree_y.size());
     std::printf("tree dense geometry versus narrow max relative error %.9g\n", dense_error);
     ok = ok && std::isfinite(dense_error) && dense_error < 1e-5;
+    // the split kernels hold kSegMaxT rows: the split run is at SplitW rows against the cluster run's first SplitW
+    constexpr int SplitW = W < basalt::kernels::kSegMaxT ? W : basalt::kernels::kSegMaxT;
     tree_split = true;
-    rec(L.state, 0, W, h1, g1, b1, y1);
+    rec(L.state, 0, SplitW, h1, g1, b1, y1);
     CK(cudaStreamSynchronize(s));
-    const auto split_y = down(y1, (size_t) W * ZV);
-    const double split_error = max_err(split_y.data(), dense_y.data(), dense_y.size());
+    const auto split_y = down(y1, (size_t) SplitW * ZV);
+    const double split_error = max_err(split_y.data(), dense_y.data(), split_y.size());
     std::printf("tree split versus cluster max relative error %.9g\n", split_error);
     ok = ok && std::isfinite(split_error) && split_error < 1e-5;
     if (timing) {
@@ -124,10 +126,11 @@ bool parity_wide(cudaStream_t s, bool timing) {
             CK(cudaStreamSynchronize(s));
             for (int split = 0; split < 2; ++split) {
                 tree_split = split != 0;
+                const int tw = tree_split ? SplitW : W;
                 cudaGraph_t graph;
                 cudaGraphExec_t exec;
                 CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
-                rec(L.state, 0, W, h1, g1, b1, y1);
+                rec(L.state, 0, tw, h1, g1, b1, y1);
                 CK(cudaStreamEndCapture(s, &graph));
                 CK(cudaGraphInstantiate(&exec, graph, 0));
                 for (int i = 0; i < 5; ++i) CK(cudaGraphLaunch(exec, s));
@@ -138,7 +141,7 @@ bool parity_wide(cudaStream_t s, bool timing) {
                 float ms;
                 CK(cudaEventElapsedTime(&ms, begin, end));
                 const double bytes = SF * 4.0 + HV * DenseH * 4.0 + W * (DenseH + C + ZV * 2 + C + HV * 2) * 4.0;
-                std::printf("tree T=%d H=%d %s %s cache-warm %.2f us, %.1f effective GB/s\n", W, DenseH,
+                std::printf("tree T=%d H=%d %s %s cache-warm %.2f us, %.1f effective GB/s\n", tw, DenseH,
                             chain ? "chain" : "binary", split ? "split+norm" : "cluster", ms * 10.0, bytes / (ms * 10.0) / 1e3);
                 CK(cudaGraphExecDestroy(exec)); CK(cudaGraphDestroy(graph));
             }
@@ -177,18 +180,19 @@ bool parity_wide(cudaStream_t s, bool timing) {
     CK(cudaFree(d_wa)); CK(cudaFree(d_wb)); CK(cudaFree(d_wide_x));
     CK(cudaFree(tree_parent));
     tree_parent = nullptr;
-    // a segment of W rows beside one of 5, against each alone
+    // a segment of SegW rows beside one of 5, against each alone (rec_seg_kernel holds kSegMaxT rows)
     {
+        constexpr int SegW = W < basalt::kernels::kSegMaxT ? W : basalt::kernels::kSegMaxT;
         float* s2 = upload(st0);
-        std::vector<SegRow> rows(W + 5);
-        for (int j = 0; j < W; ++j) rows[j] = SegRow{L.state, 0, j, W, W, 0, 100 + j, nullptr};
-        for (int j = 0; j < 5; ++j) rows[W + j] = SegRow{s2, W, j, 5, 5, 1, 100 + j, nullptr};
+        std::vector<SegRow> rows(SegW + 5);
+        for (int j = 0; j < SegW; ++j) rows[j] = SegRow{L.state, 0, j, SegW, SegW, 0, 100 + j, nullptr};
+        for (int j = 0; j < 5; ++j) rows[SegW + j] = SegRow{s2, SegW, j, 5, 5, 1, 100 + j, nullptr};
         SegRow* d_rows = upload(rows);
-        float *hs = fbuf((size_t) (W + 5) * C), *gs = fbuf((size_t) (W + 5) * HV), *bs = fbuf((size_t) (W + 5) * HV),
-              *ys = fbuf((size_t) (W + 5) * ZV), *qkv2 = nullptr, *z2 = nullptr, *x2 = nullptr;
-        // the 5-row segment reads rows W.. of its inputs: the first five rows again
-        std::vector<float> q2(qkv.begin(), qkv.begin() + (size_t) W * C),
-                           zz(z.begin(), z.begin() + (size_t) W * ZV), xx(x.begin(), x.begin() + (size_t) W * N);
+        float *hs = fbuf((size_t) (SegW + 5) * C), *gs = fbuf((size_t) (SegW + 5) * HV), *bs = fbuf((size_t) (SegW + 5) * HV),
+              *ys = fbuf((size_t) (SegW + 5) * ZV), *qkv2 = nullptr, *z2 = nullptr, *x2 = nullptr;
+        // the 5-row segment reads rows SegW.. of its inputs: the first five rows again
+        std::vector<float> q2(qkv.begin(), qkv.begin() + (size_t) SegW * C),
+                           zz(z.begin(), z.begin() + (size_t) SegW * ZV), xx(x.begin(), x.begin() + (size_t) SegW * N);
         q2.insert(q2.end(), qkv.begin(), qkv.begin() + (size_t) 5 * C);
         zz.insert(zz.end(), z.begin(), z.begin() + (size_t) 5 * ZV);
         xx.insert(xx.end(), x.begin(), x.begin() + (size_t) 5 * N);
@@ -198,11 +202,11 @@ bool parity_wide(cudaStream_t s, bool timing) {
         a.qkv = qkv2; a.conv_w = L.conv_w; a.x = x2; a.w_alpha = L.wa; a.w_beta = L.wb; a.dt = L.dt; a.ssm_a = L.ssm_a;
         a.z = z2; a.gamma = L.gamma; a.h = hs; a.gate = gs; a.beta = bs; a.y = ys; a.yq = yq; a.C = C; a.n_embd = N;
         a.h_k = HK; a.h_v = HV; a.eps = EPS;
-        dec_gdn_rec_seg(a, d_rows, 0, W + 5, std::min(W, basalt::kernels::kSegMaxT), s);   // a segment holds kSegMaxT rows
+        dec_gdn_rec_seg(a, d_rows, 0, SegW + 5, SegW, s);   // a segment holds kSegMaxT rows
         rec(L.state, 0, 5, h1, g1, b1, y1);   // the 5-row segment alone (same state and inputs as rows 0..4)
         CK(cudaStreamSynchronize(s));
-        d += cmp_f("seg wide h", h, hs, (size_t) W * C, ma) + cmp_f("seg wide y", y, ys, (size_t) W * ZV, ma);
-        d += cmp_f("seg 5 h", h1, hs + (size_t) W * C, (size_t) 5 * C, ma) + cmp_f("seg 5 y", y1, ys + (size_t) W * ZV, (size_t) 5 * ZV, ma);
+        d += cmp_f("seg wide h", h, hs, (size_t) SegW * C, ma) + cmp_f("seg wide y", y, ys, (size_t) SegW * ZV, ma);
+        d += cmp_f("seg 5 h", h1, hs + (size_t) SegW * C, (size_t) 5 * C, ma) + cmp_f("seg 5 y", y1, ys + (size_t) SegW * ZV, (size_t) 5 * ZV, ma);
         for (void* p : {(void*) s2, (void*) d_rows, (void*) hs, (void*) gs, (void*) bs, (void*) ys, (void*) qkv2, (void*) z2, (void*) x2})
             CK(cudaFree(p));
     }
