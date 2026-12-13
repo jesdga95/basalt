@@ -153,7 +153,7 @@
     "conversation-cache-min-tokens": {"type": ["string", "number"], "description": "Park only conversations of at least this many tokens."},
     "conversation-cache-disk-min-tokens": {"type": ["string", "number"], "description": "Store on disk only conversations of at least this many tokens; RAM parking is unchanged."},
     "conversation-cache-disk-mib": {"type": ["string", "number"], "description": "Disk budget for parked conversations. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib)"},
-    "conversation-cache-disk-queue-mib": {"type": ["string", "number"], "description": "Most RAM the conversations on their way to the disk hold at one time; a conversation larger than this is not stored. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib)"},
+    "conversation-cache-disk-queue-mib": {"type": ["string", "number"], "description": "RAM limit for queued snapshots, including the one being written. Direct writes from a session bypass this limit. Set `conversation-cache-disk-mib` to 0 to disable disk caching. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib)"},
     "conversation-cache-eviction": {"enum": ["lru", "value"], "description": "Which parked conversation leaves the RAM cache first under pressure: the oldest, or the one whose reuse saves the least prompt reading per MiB kept."},
     "conversation-cache-dir": {"type": ["string", "number"], "description": "Another folder for the disk tier."},
     "vram-elastic": {"type": "boolean", "description": "Flash-Next only. Hold the expert cache in segments so `POST /v1/vram` can lend VRAM between requests ([queued while a request runs](../running.md#lending-vram-post-v1vram))."},

@@ -228,13 +228,14 @@ they were made with, and checked by hash; a bad file is deleted. The folder is c
 write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
 A model that goes to sleep writes its conversations first.
 
-A conversation is whole in RAM on its way to the disk, from its copy off the card until its files are written, and again when it is
-read back. `--conversation-cache-disk-queue-mib` (default 4096, about 350K tokens of Qwen4-35B-A3B with int8 KV) is the most RAM the conversations on their way to the disk hold at
-one time; one larger than that is not stored. Raise it for a longer context (a million tokens of Qwen4-35B-A3B with int8 KV are about
-12 GiB), or lower it to keep that RAM free. It is a ceiling, not a reservation: a conversation is copied only while that much RAM is
-free above `conversation-cache-min-free-mib`, and the RAM is given back once the files are written. A conversation larger than the
-whole budget is not stored either. The log says so when the queue or the budget (it names the setting), the RAM or the volume keeps a
-conversation off the disk.
+The disk budget and the write queue have separate limits. `--conversation-cache-disk-queue-mib` (default 4096)
+caps the RAM held by all queued snapshots, including the one being written. A whole snapshot must fit in the
+queue and in free RAM above the guard. The writer releases that RAM after the write. For example, a million
+Qwen4-35B-A3B tokens with int8 KV take about 12 GiB. A queue of 16384 MiB can hold one such snapshot if enough
+RAM and disk space are available. The limit reserves no memory.
+
+Zero disables queueing. A supported session can still write directly under memory pressure as described below.
+To disable disk caching, set `--conversation-cache-disk-mib 0`. Check the log for the limit that prevented a save.
 
 Qwen3.8-Flash-Next writes a conversation whose whole image free RAM does not admit to the disk tier from the session a few MiB at a
 time, and reads one that does not fit whole in free RAM with its K/V going from the files straight into the session: neither needs RAM
