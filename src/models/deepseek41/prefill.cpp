@@ -1,6 +1,6 @@
 // src/models/deepseek41/prefill.cpp - the DeepSeek-V4.1 layer loop over a chunk of prompt tokens.
 //
-// Same per-layer sequence as the single-token loop (session.cpp), with every elementwise, mixing, norm, router and
+// Same per-layer sequence as the single-token loop (session_step.cpp), with every elementwise, mixing, norm, router and
 // Engram step taken over T tokens at once. Attention and the experts go through the LayerOps batch entries, which
 // keep the causal order inside the chunk. With gpu-mode split the layers divide over two cards: a layer and its
 // buffers stand on the card that runs it, and the chunk crosses the cut through staging the hand-off orders around.

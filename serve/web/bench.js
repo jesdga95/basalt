@@ -127,7 +127,7 @@ const BTBench = (typeof document === "undefined") ? null : (function () {
 
   async function post(id, model, nonce, ctl) {
     const t0 = performance.now(), k = key();
-    const r = await fetch("v1/chat/completions", { method: "POST", signal: ctl.signal,
+    const r = await fetch((typeof window !== "undefined" && window.BT_API_ORIGIN || "") + "v1/chat/completions", { method: "POST", signal: ctl.signal,
       headers: { "Content-Type": "application/json", ...(k ? { Authorization: `Bearer ${k}` } : {}) }, body: JSON.stringify(benchBody(id, model, nonce)) });
     const j = await r.json().catch(() => null);
     if (!r.ok || !j) throw new Error(j && j.error && j.error.message || `HTTP ${r.status}`);

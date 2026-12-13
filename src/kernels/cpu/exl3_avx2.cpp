@@ -2,32 +2,22 @@
 // arithmetic; this file computes the same integers and the same float chain as the scalar kernel.
 // Compiled for AVX2 only and reached behind cpu_avx2_ok(), so nothing here can fault on an older CPU.
 //
-// Per block of 128 inputs (8 tiles) and group of 32 steps, a tile's 16 inputs against outputs g and g + 8.
-// Eight states come from a 16-byte read of the tile in place, broadcast to both lanes, with a vpshufb, a
-// variable shift and a mask; one read serves a whole group at K <= 3 and a chunk at K <= 6 (Tables::share),
-// and group 0 reads the tile's last word stitched to its first bytes.  The byte sum of state * 0x83DCD12D is a
-// vpmaddubsw and a vpmaddwd against ones; four state vectors pack to the 32 int16 weights in the activation's
-// slot order, as two registers: the low 128-bit lane of each belongs to output g, the high lane to
-// output g + 8.  One token skips the vpmaddwd against ones and the pack: the vpmaddubsw pairs meet the
-// activation with each value doubled.  The - 510 of the weight comes off the block's sums once, as 510 times
-// its activation sum.
+// The row kernel lives in exl3_avx2_rows.inc, compiled here as rows_avx2_base (AVX2) and in exl3_avx2_vnni.cpp as
+// rows_avx2_vnni (AVX-VNNI); rows_avx2 dispatches between them at run time behind cpu_avxvnni_ok().
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/log.hpp"
 
 #include <cmath>
 #include <cstdlib>
 #include <immintrin.h>
 
+#define BASALT_EXL3_VNNI 0
+#define BASALT_EXL3_EXPORT(name) name##_base
+#include "exl3_avx2_rows.inc"
+
 namespace basalt::kernels::cpu::exl3_detail {
 namespace {
-#include "exl3_avx2_tables.hpp"
-
-// bytesum(state * mul1) of 8 states, as int32 (the - 510 of the weight is taken from the block's sums once)
-inline __m256i weights8(__m256i st) {
-    const __m256i x = _mm256_mullo_epi32(st, _mm256_set1_epi32((int) kExl3Mul1));
-    const __m256i s16 = _mm256_maddubs_epi16(x, _mm256_set1_epi8(1));
-    return _mm256_madd_epi16(s16, _mm256_set1_epi16(1));
-}
 
 // hadamard128's butterflies on one block of 128 floats in sixteen registers: the same additions and
 // subtractions in the same order, then the same scale
@@ -63,21 +53,6 @@ inline float max8(__m256 m) {
 inline int32_t sum4(__m128i v) {
     v = _mm_add_epi32(v, _mm_shuffle_epi32(v, 0x4E));
     return _mm_cvtsi128_si32(_mm_add_epi32(v, _mm_shuffle_epi32(v, 0xB1)));
-}
-
-// The 16 sums of a block from its eight groups' accumulators: the low 128-bit lane of acc[g] is output g's, the
-// high lane output g + 8's.  Integer adds, so any order gives the same sums.
-inline void reduce8(const __m256i (&acc)[8], __m256i& lo, __m256i& hi) {
-    __m256i q[2];
-    for (int h = 0; h < 2; ++h) {
-        const __m256i* x = acc + 4 * h;
-        const __m256i b01 = _mm256_add_epi32(_mm256_unpacklo_epi32(x[0], x[1]), _mm256_unpackhi_epi32(x[0], x[1]));
-        const __m256i b23 = _mm256_add_epi32(_mm256_unpacklo_epi32(x[2], x[3]), _mm256_unpackhi_epi32(x[2], x[3]));
-        // lane j: groups 4 h .. 4 h + 3 summed over lane j
-        q[h] = _mm256_add_epi32(_mm256_unpacklo_epi64(b01, b23), _mm256_unpackhi_epi64(b01, b23));
-    }
-    lo = _mm256_permute2x128_si256(q[0], q[1], 0x20);   // outputs 0 .. 7
-    hi = _mm256_permute2x128_si256(q[0], q[1], 0x31);   // outputs 8 .. 15
 }
 
 }  // namespace
@@ -152,134 +127,10 @@ void finish_avx2(float* v, const uint8_t* svh_f16, int r0, int r1) {
     }
 }
 
-namespace {
-
-template<int NT, int SH>
-void rows_nt(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, float* const* out, int r0, int r1) {
-    const Tables& tb = tables(k2);
-    const int kt_n = n_in / 16;
-    const size_t tile = (size_t) 16 * k2;
-    for (int band = r0 / 16; band < r1 / 16; ++band) {
-        const uint8_t* wb = w + (size_t) band * kt_n * tile;
-        __m256 facc[NT][2];
-        for (int t = 0; t < NT; ++t) facc[t][0] = facc[t][1] = _mm256_setzero_ps();
-        for (int b = 0; b < kt_n / 8; ++b) {
-            const uint8_t* bp = wb + (size_t) 8 * b * tile;
-            __m256i blk[NT][8];
-            for (int g = 0; g < 8; ++g) {
-                const Chunk& lo = tb.c[2 * g];
-                const Chunk& hi = tb.c[2 * g + 1];
-                __m256i acc[NT];
-                for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_si256();
-                for (int i = 0; i < 8; ++i) {
-                    __m256i st[4];
-                    states32<SH>(bp + (size_t) i * tile, tile, g == 0, lo, hi, st);
-                    const __m256i w0 = _mm256_packs_epi32(weights8(st[0]), weights8(st[1]));
-                    const __m256i w1 = _mm256_packs_epi32(weights8(st[2]), weights8(st[3]));
-                    for (int t = 0; t < NT; ++t) {
-                        const int16_t* qp = a[t]->qp[8 * b + i];
-                        const __m256i p0 = _mm256_madd_epi16(w0, _mm256_load_si256((const __m256i*) qp));
-                        const __m256i p1 = _mm256_madd_epi16(w1, _mm256_load_si256((const __m256i*) (qp + 16)));
-                        acc[t] = _mm256_add_epi32(acc[t], _mm256_add_epi32(p0, p1));
-                    }
-                }
-                for (int t = 0; t < NT; ++t) blk[t][g] = acc[t];
-            }
-            for (int t = 0; t < NT; ++t) {
-                // the sums hold sum S q with the int32 wrap (S up to 1020); the weight's - 510 is 510 sum q, and the
-                // exact sum of (S - 510) q fits in int32, so the wrapped difference is exact
-                __m256i s0, s1;
-                reduce8(blk[t], s0, s1);
-                const __m256 d = _mm256_set1_ps(a[t]->d[b]);
-                const __m256i c510 = _mm256_set1_epi32((int) ((uint32_t) a[t]->qs[b] * 510u));
-                facc[t][0] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(s0, c510)), d, facc[t][0]);
-                facc[t][1] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(s1, c510)), d, facc[t][1]);
-            }
-        }
-        for (int t = 0; t < NT; ++t) {
-            const __m256 kinv = _mm256_set1_ps(kExl3KInv), off = _mm256_set1_ps(a[t]->off);
-            _mm256_storeu_ps(out[t] + 16 * band, _mm256_fmadd_ps(facc[t][0], kinv, off));
-            _mm256_storeu_ps(out[t] + 16 * band + 8, _mm256_fmadd_ps(facc[t][1], kinv, off));
-        }
-    }
-}
-
-// One token: the byte-pair sums of 8 states go to vpmaddwd against the activation with each value in both words of
-// its dword, so S q per dword without the vpmaddwd against ones and the pack.  The same integers in the same lanes as
-// rows_nt, so the same sums.
-template<int SH>
-void rows_nt1(int k2, const uint8_t* w, int n_in, const Exl3Act* a, float* out, int r0, int r1) {
-    const Tables& tb = tables(k2);
-    const int kt_n = n_in / 16;
-    const size_t tile = (size_t) 16 * k2;
-    const __m256i ones8 = _mm256_set1_epi8(1);
-    for (int band = r0 / 16; band < r1 / 16; ++band) {
-        const uint8_t* wb = w + (size_t) band * kt_n * tile;
-        __m256 facc0 = _mm256_setzero_ps(), facc1 = _mm256_setzero_ps();
-        for (int b = 0; b < kt_n / 8; ++b) {
-            const uint8_t* bp = wb + (size_t) 8 * b * tile;
-            // per tile, the activation for states8(lo, 0), (hi, 0), (lo, 1), (hi, 1): qp's halves, each word doubled
-            __m256i qd[8][4];
-            for (int i = 0; i < 8; ++i) {
-                const __m256i q0 = _mm256_load_si256((const __m256i*) a->qp[8 * b + i]);
-                const __m256i q1 = _mm256_load_si256((const __m256i*) (a->qp[8 * b + i] + 16));
-                qd[i][0] = _mm256_unpacklo_epi16(q0, q0);
-                qd[i][1] = _mm256_unpackhi_epi16(q0, q0);
-                qd[i][2] = _mm256_unpacklo_epi16(q1, q1);
-                qd[i][3] = _mm256_unpackhi_epi16(q1, q1);
-            }
-            const auto dot = [&](__m256i st, __m256i q) {
-                const __m256i x = _mm256_mullo_epi32(st, _mm256_set1_epi32((int) kExl3Mul1));
-                return _mm256_madd_epi16(_mm256_maddubs_epi16(x, ones8), q);
-            };
-            __m256i blk[8];
-            for (int g = 0; g < 8; ++g) {
-                const Chunk& lo = tb.c[2 * g];
-                const Chunk& hi = tb.c[2 * g + 1];
-                __m256i acc = _mm256_setzero_si256();
-                for (int i = 0; i < 8; ++i) {
-                    __m256i st[4];
-                    states32<SH>(bp + (size_t) i * tile, tile, g == 0, lo, hi, st);
-                    const __m256i p0 = _mm256_add_epi32(dot(st[0], qd[i][0]), dot(st[1], qd[i][1]));
-                    const __m256i p1 = _mm256_add_epi32(dot(st[2], qd[i][2]), dot(st[3], qd[i][3]));
-                    acc = _mm256_add_epi32(acc, _mm256_add_epi32(p0, p1));
-                }
-                blk[g] = acc;
-            }
-            __m256i s0, s1;
-            reduce8(blk, s0, s1);
-            const __m256 d = _mm256_set1_ps(a->d[b]);
-            const __m256i c510 = _mm256_set1_epi32((int) ((uint32_t) a->qs[b] * 510u));
-            facc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(s0, c510)), d, facc0);
-            facc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(s1, c510)), d, facc1);
-        }
-        const __m256 kinv = _mm256_set1_ps(kExl3KInv), off = _mm256_set1_ps(a->off);
-        _mm256_storeu_ps(out + 16 * band, _mm256_fmadd_ps(facc0, kinv, off));
-        _mm256_storeu_ps(out + 16 * band + 8, _mm256_fmadd_ps(facc1, kinv, off));
-    }
-}
-
-template<int SH>
-void rows_sh(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1) {
-    switch (nt) {
-        case 1: rows_nt1<SH>(k2, w, n_in, a[0], out[0], r0, r1); break;
-        case 2: rows_nt<2, SH>(k2, w, n_in, a, out, r0, r1); break;
-        case 3: rows_nt<3, SH>(k2, w, n_in, a, out, r0, r1); break;
-        case 4: rows_nt<4, SH>(k2, w, n_in, a, out, r0, r1); break;
-        case 5: rows_nt<5, SH>(k2, w, n_in, a, out, r0, r1); break;
-        case 6: rows_nt<6, SH>(k2, w, n_in, a, out, r0, r1); break;
-        case 7: rows_nt<7, SH>(k2, w, n_in, a, out, r0, r1); break;
-        default: rows_nt<8, SH>(k2, w, n_in, a, out, r0, r1); break;
-    }
-}
-
-}  // namespace
-
 void rows_avx2(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1) {
-    const int sh = tables(k2).share;
-    if (sh == 4) rows_sh<4>(k2, w, n_in, a, nt, out, r0, r1);
-    else if (sh == 2) rows_sh<2>(k2, w, n_in, a, nt, out, r0, r1);
-    else rows_sh<1>(k2, w, n_in, a, nt, out, r0, r1);
+    static const bool vnni = cpu_avxvnni_ok();
+    if (vnni) rows_avx2_vnni(k2, w, n_in, a, nt, out, r0, r1);
+    else rows_avx2_base(k2, w, n_in, a, nt, out, r0, r1);
 }
 
 }  // namespace basalt::kernels::cpu::exl3_detail

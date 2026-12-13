@@ -241,20 +241,4 @@ bool MtpDrafter::draft_from(const float* R_rows, int T, const int32_t* tokens, i
     return draft_rows(T, tokens, p, a, drafts, err, probs, n_drafts);
 }
 
-bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
-                             float* probs, int* n_drafts) {
-    const OnDevice on_device(device_);
-    // row 0 is the real pair; rows 1.. repeat it and only write cells the next round overwrites
-    const int64_t HCN = g_->hc * g_->n_embd;
-    for (int t = 0; t < T; ++t)
-        if (basalt::core::device_copy((void*) (window_R_ + (size_t) t * HCN), R_row, (size_t) HCN * sizeof(float),
-                       cudaMemcpyDeviceToDevice) != cudaSuccess) {
-            err = "mtp: staging the first residual failed";
-            return false;
-        }
-    std::vector<int32_t> toks((size_t) T, token);
-    return draft_rows(T, toks.data(), cell, 0, drafts, err, probs, n_drafts);
-}
-
-
 }  // namespace basalt::core
