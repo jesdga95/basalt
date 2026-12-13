@@ -8,10 +8,12 @@
 // commit.  At each settle (a state boundary) the settled live state is compared with the shadow's.
 #pragma once
 
+#include "basalt/core/lazy_wait.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/models/qwen4exp/decode/fold_book.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 
+#include <array>
 #include <map>
 #include <string>
 #include <vector>
@@ -36,6 +38,9 @@ struct Verifier::GdnFold {
     bool fail_stage = false;   // the next staging fails after its ticket died (fold_fail_next_stage)
     uint64_t windows = 0, folded = 0, stashed = 0, settles = 0, settled = 0;
     std::map<std::string, uint64_t> settle_why;
+    // the host's wait for a window, slept through for most of what the last ones took (core/gpu_wait.hpp): by its
+    // tokens (a solo window) and by its rows (a batch window, the last entry for every wider one); kept while parked
+    std::array<LazyWait, 65> lazy_solo{}, lazy_batch{};
     // check mode
     static constexpr int kShadow = kFoldShadow;
     int sample[kShadow] = {-1, -1};
@@ -112,3 +117,14 @@ struct Verifier::GdnFold {
 //   Check mode's counts for a sampled slot (slot -1: both): window comparisons, differing words; boundary
 //   comparisons, differing words.  False when the slot is not sampled or the counts cannot be read.
 //   bool fold_counts(int slot, uint64_t c[4], std::string& err);
+//
+// With the fold, a window's wait is slept through for most of its foretold length (GdnFold::lazy_solo / lazy_batch);
+// without the fold the same sleep was measured to gain nothing, so it comes with the fold.
+namespace basalt::core {
+/// The estimate a window's wait sleeps with: by `n` tokens or rows in `t`, of the fold `f` (live or parked); nullptr
+/// without a fold (a plain wait).
+template <class Fold>   // Verifier::GdnFold, private: deduced, never named here
+inline LazyWait* fold_lazy(Fold* f, std::array<LazyWait, 65> Fold::*t, int n) {
+    return f == nullptr ? nullptr : &(f->*t)[(size_t) (n < 0 ? 0 : n > 64 ? 64 : n)];
+}
+}  // namespace basalt::core

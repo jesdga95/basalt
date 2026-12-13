@@ -799,7 +799,7 @@ bool Dflash2Drafter::take_batch(uint64_t gen, int i, cudaStream_t s, int32_t* id
     }
     if (!batch_synced_) {
         scratch_in_flight_ = false;
-        batch_failed_ = !draft_ok(cudaStreamSynchronize(s), err);
+        batch_failed_ = !draft_ok(stream_sync(s, lazy_ ? &lazy_batch_ : nullptr), err);
         if (batch_failed_) return false;
         batch_synced_ = true;
     }
@@ -813,7 +813,7 @@ bool Dflash2Drafter::take_batch(uint64_t gen, int i, cudaStream_t s, int32_t* id
 bool Dflash2Drafter::take(cudaStream_t s, int32_t* ids, float* conf, int max_n, int& out_n, std::string& err) {
     out_n = 0;
     scratch_in_flight_ = false;
-    if (!draft_ok(cudaStreamSynchronize(s), err)) return false;
+    if (!draft_ok(stream_sync(s, lazy_ ? &lazy_draft_ : nullptr), err)) return false;
     const int n = std::min(drafts(), max_n);
     std::copy(h_ids_, h_ids_ + n, ids);
     std::copy(h_conf_, h_conf_ + n, conf);

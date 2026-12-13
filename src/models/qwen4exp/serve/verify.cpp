@@ -234,6 +234,7 @@ int Engine::init_verify() {
             basalt::log::error("basalt serve", "%s", err.c_str());
             return 1;
         }
+        if (df_on) dflash2.set_lazy_waits(true);   // the verifier's window waits sleep with the fold (gdn_fold.hpp)
     }
     if (pipe_batch_on && o.batch > 0 && !turns) {   // chain B's slot windows: the same slot sessions on each stage
         for (size_t k = 0; k < 2; ++k) {

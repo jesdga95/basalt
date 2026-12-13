@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "basalt/core/gpu_wait.hpp"
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
 #include "gdn_fold.hpp"
@@ -262,7 +263,8 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
     const bool tail_sample = le_ >= g.n_layers;
     if (tail_sample && !sample_rows(R, err, false)) return false;
     progress_at("verify batch: waiting for the GPU to finish the window", R);
-    const cudaError_t se = cudaStreamSynchronize(cs_);
+    GdnFold* const lf = fold_ != nullptr ? fold_ : fold_parked_;   // with the fold, the wait sleeps first (gdn_fold.hpp)
+    const cudaError_t se = basalt::core::stream_sync(cs_, fold_lazy(lf, &GdnFold::lazy_batch, R));
     ms_stage_run += ms_since(run0);
     const bool dm_ok = !dm || dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;

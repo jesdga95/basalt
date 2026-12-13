@@ -27,6 +27,7 @@
 
 #include "basalt/kernels/q8_mma.hpp"
 
+#include "basalt/core/gpu_wait.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -150,6 +151,9 @@ public:
         draw.q_ids = draw.temperature > 0.0f ? ids + off : nullptr;
         draw.q_p = draw.temperature > 0.0f ? p + off : nullptr;
     }
+    /// The waits in take and take_batch sleep through most of what the last ones took (core/gpu_wait.hpp): set with
+    /// the verifier's GDN fold.
+    void set_lazy_waits(bool on) { lazy_ = on; }
     /// The last draft's tokens and chances (block - 1 of them, at most max_n); syncs `s`.
     bool take(cudaStream_t s, int32_t* ids, float* conf, int max_n, int& out_n, std::string& err);
     static bool batch_plan_valid(const int* sess, int count) {
@@ -282,6 +286,9 @@ private:
         bool tried = false;
     };
     std::vector<BatchGraph> batch_graphs_;
+    bool lazy_ = false;   // set_lazy_waits
+    LazyWait lazy_draft_{};
+    LazyWait lazy_batch_{};
 };
 
 }  // namespace basalt::core
