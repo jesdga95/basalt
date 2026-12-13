@@ -1,5 +1,5 @@
 // tests/models/qwen4exp/kernels/qsa_dec_attn_parity.cpp - qsa_dec_attn against qsa_decode_attn_batch (+ native_qsa_gate_apply), bitwise,
-// on random Q4_0, NVFP4, INT8 and FP16 pools through a permuted page table with masked pages.
+// on random NVFP4, INT8 and FP16 pools through a permuted page table with masked pages.
 //   qsa_dec_attn_parity [iters]
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
@@ -75,25 +75,6 @@ int main(int argc, char** argv) {
         }
     }
     const int q4_blocks = D / k::QK4_0;
-    std::mt19937 q4_rng(13);
-    std::vector<k::block_q4_0> q4[2];
-    uint8_t* q4_pool[2];
-    for (int plane = 0; plane < 2; ++plane) {
-        q4[plane].resize(rows * q4_blocks);
-        for (auto& b : q4[plane]) {
-            b.d = f16((q4_rng() & 1 ? 1.0f : -1.0f) * ud(q4_rng));
-            for (auto& code : b.qs) code = (uint8_t) q4_rng();
-        }
-        auto* pool = dalloc<k::block_q4_0>(q4[plane].size());
-        up(pool, q4[plane]);
-        q4_pool[plane] = reinterpret_cast<uint8_t*>(pool);
-    }
-    auto dequant_q4 = [&](int plane, size_t row, int d) {
-        const auto& b = q4[plane][row * q4_blocks + d / k::QK4_0];
-        const int i = d % k::QK4_0;
-        const int code = (b.qs[i % (k::QK4_0 / 2)] >> (i < k::QK4_0 / 2 ? 0 : 4)) & 15;
-        return (double) (code - 8) * __half2float(__ushort_as_half(b.d));
-    };
     // NVFP4 (mode 6): the same 18-byte slots, two E4M3 group scales and E2M1 nibbles, laid down by the encoder the
     // append kernels use so the pools hold what a real run would.
     std::mt19937 fp4_rng(17);
@@ -142,7 +123,6 @@ int main(int argc, char** argv) {
         k::QsaAttnPools a;
         a.page_table = p.table;
         if (mode == 1) { a.k_q = p.kq; a.v_q = p.vq; a.k_scale = p.ks; a.v_scale = p.vs; }
-        else if (mode == 5) { a.k_q4 = q4_pool[0]; a.v_q4 = q4_pool[1]; }
         else if (mode == 6) { a.k_q4 = fp4_pool[0]; a.v_q4 = fp4_pool[1]; a.kv_fp4 = true; }
         else { a.k_pool = p.kp; a.v_pool = p.vp; }
         return a;
@@ -201,10 +181,10 @@ int main(int argc, char** argv) {
         if (bad || gbad) ++g_fail;
         std::printf("%-34s mode %d cap %5d nq %d: %s (attn %zu / gated %zu of %zu differ, max |d| %.3g)\n", label, mode, cap,
                     n_q, bad || gbad ? "FAIL" : "bitwise", bad, gbad, n, maxd);
-        if (mode == 5 || mode == 6) {
+        if (mode == 6) {
             const auto hq = down(q, n);
             auto deq = [&](int plane, size_t row, int d) {
-                return mode == 6 ? dequant_fp4(plane, row, d) : dequant_q4(plane, row, d);
+                return dequant_fp4(plane, row, d);
             };
             double max_ref = 0.0, max_error = 0.0, rel_l2 = 0.0, ref_l2 = 0.0;
             size_t batch_diff = 0;
@@ -254,7 +234,7 @@ int main(int argc, char** argv) {
             const bool ok = batch_diff == 0 && max_error <= 1e-5 * std::max(max_ref, 1e-6);
             if (!ok) ++g_fail;
             std::printf("   %s CPU: max abs %.3g | relative L2 %.3g | solo vs batched %zu differ | %s\n",
-                        mode == 6 ? "NVFP4" : "Q4_0", max_error, std::sqrt(rel_l2 / std::max(ref_l2, 1e-30)), batch_diff,
+                        "NVFP4", max_error, std::sqrt(rel_l2 / std::max(ref_l2, 1e-30)), batch_diff,
                         ok ? "ok" : "FAIL");
         }
         if (bench) {
@@ -264,7 +244,7 @@ int main(int argc, char** argv) {
             double bytes = 0;
             for (int i = 0; i < n_q; ++i)
                 bytes += (double) w[i] * H * (mode == 1 ? (2.0 * D + 2.0 * (D / 64) * 2) :
-                         (mode == 5 || mode == 6) ? 2.0 * k::kv_q4_bytes_per_head(D) : 4.0 * D) + 4.0 * w[i];
+                         mode == 6 ? 2.0 * k::kv_q4_bytes_per_head(D) : 4.0 * D) + 4.0 * w[i];
             float ms_ref = 0, ms_new = 0;
             for (int rep = 0; rep < 2; ++rep) {
                 cudaEventRecord(e0, st);
@@ -309,10 +289,6 @@ int main(int argc, char** argv) {
         run_case(mode, 4096, 1, {4096}, false, true, true, "draft window 4096");
         run_case(mode, 4096, 1, {1250}, false, true, true, "draft window, 1250 cells");
     }
-    run_case(5, cap, 1, {1}, false, true, false, "first cell");
-    run_case(5, cap, 3, {63, 64, 65}, false, true, true, "chunk edges");
-    run_case(5, cap, 5, {cap, 1700, 900, 300, 2000}, true, false, true, "masked pages");
-    run_case(5, cap, 8, {cap, cap, cap, cap, cap, cap, cap, cap}, false, false, true, "T=8 full");
     run_case(6, cap, 1, {1}, false, true, false, "first cell");
     run_case(6, cap, 3, {63, 64, 65}, false, true, true, "chunk edges");
     run_case(6, cap, 5, {cap, 1700, 900, 300, 2000}, true, false, true, "masked pages");

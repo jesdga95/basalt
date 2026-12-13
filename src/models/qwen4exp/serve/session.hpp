@@ -57,7 +57,8 @@ public:
     basalt::model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
-    int64_t kv_bytes() const override;
+    std::vector<CardKv> kv_by_card() const override;
+    std::vector<CardKv> kv_unmapped_by_card() const override;
     uint64_t kv_room_wanted(int64_t positions) override;
     uint64_t prompt_room_wanted(int64_t tokens) override;
     void kv_room_take() override;
@@ -150,7 +151,16 @@ private:
     basalt::kernels::SamplerParams last_sp_{};
     int64_t drawn_pos_ = -1;
     int32_t drawn_anchor_ = -1;
-    int drawn_idx_ = -1;
+    uint64_t take_gen_ = 0;
+    bool drawn_pending_ = false, drawn_valid_ = false;
+    int drawn_n_ = 0;
+    void clear_drawn() {
+        take_i_ = -1;
+        take_gen_ = 0;
+        drawn_pending_ = drawn_valid_ = false;
+        drawn_pos_ = drawn_anchor_ = -1;
+        drawn_n_ = 0;
+    }
     bool solo_now() const { return e_.solo() || solo_win_; }
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)
