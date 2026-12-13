@@ -155,8 +155,11 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
                                      basalt::platform::ram_reserve()});
     const bool keep = o.conversation_cache_min_tokens <= 0 || tokens >= o.conversation_cache_min_tokens;
     const size_t warm_credit = park_warm_credit(tokens, active_slot());
-    bool to_ram = keep && capture_admit(est - std::min(est, warm_credit) + park_prefault_inflight_bytes(), floor);
-    if (keep && !to_ram) {
+    // --conversation-cache-park-mode stream: the disk tier takes the park, so no RAM is asked for its image. A pool
+    // slot's park is outside the RAM tier's byte budget, so only the mode keeps it out of RAM here.
+    const bool stream_park = park_prefers_stream();
+    bool to_ram = keep && !stream_park && capture_admit(est - std::min(est, warm_credit) + park_prefault_inflight_bytes(), floor);
+    if (keep && !stream_park && !to_ram) {
         shed_park_pool();
         to_ram = capture_admit_shedding(est + park_prefault_inflight_bytes(), floor);
     }

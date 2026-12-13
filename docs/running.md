@@ -236,15 +236,19 @@ A model that goes to sleep writes its conversations first.
 
 A conversation is whole in RAM on its way to the disk, from its copy off the card until its files are written, and again when it is
 read back. `--conversation-cache-disk-queue-mib` (default 4096, about 350K tokens of Qwen4-35B-A3B with int8 KV) is the most RAM the conversations on their way to the disk hold at
-one time; one larger than that is not stored. Raise it for a longer context (a million tokens of Qwen4-35B-A3B with int8 KV are about
+one time; one larger than that is not stored that way, and a park of a conversation the RAM tier could never hold goes out from the
+session instead (below). Raise it for a longer context (a million tokens of Qwen4-35B-A3B with int8 KV are about
 12 GiB), or lower it to keep that RAM free. It is a ceiling, not a reservation: a conversation is copied only while that much RAM is
 free above `conversation-cache-min-free-mib`, and the RAM is given back once the files are written. A conversation larger than the
 whole budget is not stored either. The log says so when the queue or the budget (it names the setting), the RAM or the volume keeps a
 conversation off the disk.
 
-Qwen3.8-Flash-Next writes a conversation whose whole image free RAM does not admit to the disk tier from the session a few MiB at a
-time, and reads one that does not fit whole in free RAM with its K/V going from the files straight into the session: neither needs RAM
-for the whole conversation, only for the write buffer or the running states (a layer split copies whole images as before). Such a write
+Qwen3.8-Flash-Next writes a conversation whose whole image free RAM does not admit, or whose image is more than the RAM tier's whole
+budget could ever hold, to the disk tier from the session a few MiB at a time, and reads one that does not fit whole in free RAM with
+its K/V going from the files straight into the session: neither needs RAM for the whole conversation, only for the write buffer or the
+running states (a layer split copies whole images as before). `--conversation-cache-park-mode` chooses the route: `auto` (the default)
+is those two cases, `stream` takes it for every park the disk tier will accept so the RAM tier keeps only what streaming cannot, and
+`image` keeps the whole-image route whatever RAM can hold. Such a write
 holds no image in the writer's queue, so the queue's cap above does not apply to it; the budget does. Batch slots decode between the
 pieces of such a write made for a request (its park, or an idle conversation that leaves VRAM for its room), unless a layer of it is
 read where their windows write (the draft layer's K/V of a server without batch drafting); every slot waits for one made for a slot's

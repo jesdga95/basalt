@@ -114,9 +114,12 @@ bool SessionRuntime::park_idle_slot(int b) {
     const uint64_t floor = std::max({(uint64_t) o.conversation_cache_min_free_mib << 20,
                                      disk.enabled() ? disk_floor : 0, basalt::platform::ram_reserve()});
     const bool keep = has_conv && (o.conversation_cache_min_tokens <= 0 || positions >= o.conversation_cache_min_tokens);
-    bool to_ram = keep && conversations->enabled() && capture_admit(
+    // --conversation-cache-park-mode stream: the disk tier takes the park, so no RAM is asked for its image. An
+    // idle slot's park is outside the RAM tier's byte budget, so only the mode keeps it out of RAM here.
+    const bool stream_park = park_prefers_stream();
+    bool to_ram = keep && !stream_park && conversations->enabled() && capture_admit(
         cell_est - std::min(cell_est, warm_credit) + park_prefault_inflight_bytes(), floor);
-    if (keep && conversations->enabled() && !to_ram) {
+    if (keep && !stream_park && conversations->enabled() && !to_ram) {
         shed_park_pool();
         to_ram = capture_admit_shedding(cell_est + park_prefault_inflight_bytes(), floor);
     }

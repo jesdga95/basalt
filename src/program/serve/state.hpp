@@ -344,6 +344,25 @@ public:
     static constexpr int64_t kDiskStaleTokens = 4096;   // a stored copy this close to the chain's end is kept
     // the RAM the images on their way to the disk hold at one time (conversation_queue_takes)
     uint64_t disk_queue_cap() const { return (uint64_t) o.conversation_cache_disk_queue_mib << 20; }
+    using ParkMode = basalt::program::CommonOptions::ConversationParkMode;
+    // --conversation-cache-park-mode: whether the disk tier takes parks even where RAM could hold one.
+    bool park_prefers_stream() const { return o.conversation_cache_park_mode == ParkMode::Stream; }
+    /// whether a park leaves the card written from the session instead of as a whole image held in RAM:
+    /// the RAM tier could never hold it, RAM cannot admit its image, or the mode says the disk tier takes parks.
+    bool park_streams(bool over_tier, bool ram_admits) const {
+        if (o.conversation_cache_park_mode == ParkMode::Image) return false;
+        if (park_prefers_stream()) return true;
+        return over_tier || !ram_admits;
+    }
+    /// what the boot line says the mode is.
+    const char* park_mode_text() const {
+        switch (o.conversation_cache_park_mode) {
+            case ParkMode::Stream: return "from the session";
+            case ParkMode::Image: return "as whole images";
+            case ParkMode::Auto: break;
+        }
+        return "auto";
+    }
     uint64_t disk_floor{};
     bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec);
     int64_t pp_total{};
