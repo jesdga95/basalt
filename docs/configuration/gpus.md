@@ -193,7 +193,7 @@ expert's rows and half the drafter on each, summed across the cards after each h
   `--drafter dmtp` is refused.
 - **Prompts:** each card reads every prompt token through its half of the weights. After each half layer each card sends
   the other the FP32 half of its partial the other sums and gets back the BF16 sums of that half, in row slices that
-  overlap the next work: three bytes an element each way. Over host memory the copy engines move both, so the link
+  overlap the next work: three bytes an element each way. The copy engines move both on either link, so the link
   does not hold the cards' SMs.
 - **A failed sum:** a sum that waits past the timeout for the other card fails its window or prompt read (its requests
   get an error), and the link is reset before the next one. The engine ends only when a card does not finish its work
