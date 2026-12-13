@@ -13,6 +13,7 @@
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/ngram/ple_reader.hpp"
+#include "basalt/platform/file.hpp"
 
 #include <cerrno>
 #include <cmath>
@@ -259,9 +260,10 @@ std::string register_safetensors_ple(const std::string& path) {
         head.resize(n);
         if (std::fread(head.data(), 1, n, f) != n) head.clear();
     }
-    std::fseek(f, 0, SEEK_END);
-    const uint64_t size = (uint64_t) std::ftell(f);
+    uint64_t size = 0;
+    const bool sized = basalt::platform::file_size(path, size);   // ftell is 32-bit on Windows x64; a 41 GB table needs the platform wrapper
     std::fclose(f);
+    if (!sized) return path + ": cannot determine the file size";
     if (head.empty()) return path + ": not a safetensors file";
     // entries: "NAME":{"dtype":"BF16","shape":[R,W],"data_offsets":[B,E]}
     struct Shard { uint64_t rows, width, begin, end; };
