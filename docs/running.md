@@ -137,7 +137,8 @@ view, not a transaction across all engine and router state; `/metrics`, `/slots`
 for external clients. Each SSE endpoint permits up to eight concurrent clients. The Logs tab receives live console
 lines from `/api/logs/stream`, reconnects from its last cursor, and reports server restarts or lines lost from the
 bounded buffer. Both log endpoints require the API key when one is configured; the page sends it in the Authorization
-header. The top of the page always shows:
+header. The chat, Salty, the Benchmark, the Share card and the Requests page are on [the web console](console.md). The top of
+the page always shows:
 
 
 - Decode and prefill: the live rate with a 60 s chart; when idle, the last request's decode and the last prompt read of at least 512
@@ -151,10 +152,13 @@ header. The top of the page always shows:
 - With no model loaded, a slow field of basalt columns on its own (8 frames a second, paused while the tab is hidden, one still
   frame under reduced motion).
 
-Under it, four tabs (keys `1` to `4`, `L` for the logs, or `#tab=req|slots|hw|logs` in the address):
+Under it, the tabs (the number keys in order, `L` for the logs, or `#tab=req|stats|slots|hw|logs` in the address):
 
-- Requests: the queue, the recent requests, tokens per request, the last request, the best since the server started, the
-  conversation cache (`conversation`: `parked`, `bytes`, `evictions`, `refused`, `restored`, `restored_ms`) and the totals (`totals`).
+- Requests: the queue (each waiting request's API, prompt tokens and wait) and the recent requests, one row each: time, id,
+  the model (several loaded) and slot (several slots), endpoint, duration, prompt tokens, the share from cache, prefill rate,
+  time to first token, output tokens and rate, and with a drafter or routed experts, drafting and where the experts were served.
+- Stats: tokens per request, the last request, the best since the server started, the conversation cache (`conversation`:
+  `parked`, `bytes`, `evictions`, `refused`, `restored`, `restored_ms`) and the totals (`totals`).
 - Slots: a card per slot with its current request, or for an idle slot its last one, its context and its drafting; past four
   slots, compact rows. With no model loaded the cards stay, empty.
 - Hardware: each card's load, power, temperature, VRAM and PCIe traffic, and the CPU, RAM, disk reads, experts in VRAM, driver and
@@ -194,7 +198,7 @@ no line when it parks (DeepSeek) shows them after its first restore, without evi
 can be published (a tunnel, `--host 0.0.0.0`) while the page stays on this PC. The page's port serves the page, `/web/*`,
 the fonts, `/api-monitor`, `/status`, the page's data (`/api/state/stream`, `/api/logs`, `/api/monitor`, the chat's docs routes) and
 the model controls (`/load`, `/unload`, `/sleep`, `/wake`, `/v1/load`, `/v1/unload`, `/models/load`, `/models/unload`,
-`/v1/vram`, `/v1/trace`, `/api/pricing`, `/api/totals-reset`). `--port` serves everything else: `/v1/*`, the Anthropic
+`/v1/vram`, `/v1/trace`, `/v1/cache/clear`, `/api/pricing`, `/api/totals-reset`). `--port` serves everything else: `/v1/*`, the Anthropic
 paths, Kobold, the tokenizer routes, `/metrics`, `/props`, `/slots`. Each answers 404 for the other's routes;
 `/health` and `/api/health` answer on both. `--api-key` guards both as on one port: the page loads without it, its data
 needs it. The chat, Salty and the Benchmark call `--port` at the host the browser opened the page by (or at `--host` when
@@ -312,6 +316,25 @@ The dump works also while a request decodes; it needs no gap between requests. A
 and `504` when it did not answer in time. `basalt serve --debug` turns the recorder on for every model; `--trace-dir`
 says where the dumps go, and `--trace-gap-ms` lets a long decode gap dump it on its own
 ([diagnostics](configuration/diagnostics.md)).
+
+## Emptying the conversation cache: `POST /v1/cache/clear`
+
+The [conversation cache](configuration/index.md#conversation-cache) keeps parked conversations in RAM (`--conversation-cache-mib`)
+and, with `--conversation-cache-dir`, on disk (`--conversation-cache-disk-mib`), so a returning chat does not read its prompt
+again. `POST /v1/cache/clear` with a JSON body (`{}`, `Content-Type: application/json`) empties both tiers of every loaded model
+without stopping the engine, and answers the totals and each model's figures:
+
+```bash
+curl -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8080/v1/cache/clear
+# {"status": "ok", "conversations": 3, "ram_mib": 120, "disk_conversations": 2, "disk_mib": 900, "models": [...]}
+```
+
+Nothing is written to disk on the way. The engine empties the cache between requests, so a request in flight is not touched and
+runs to its end first (between two batch windows when slots decode): the call waits for it. A conversation that left the cache is
+read again by the turn that would have resumed it. What the cache does not hold stays: a slot's own conversation, kept in VRAM for its
+next turn, and the checkpoints of the live conversation. Files of other settings in the same `--conversation-cache-dir` stay too.
+`409` says the model is not loaded or asleep, or has no cache; `503` that the engine cannot be asked and `504` that it did not answer in
+time (it then clears when it reaches the command).
 
 ## Memory floors
 

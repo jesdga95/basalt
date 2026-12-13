@@ -155,7 +155,14 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     return true;
 }
 
+const model::KvFormats& kv_formats() {
+    static const model::KvFormats formats = {{"fp16"}, {"int8"}, {"nvfp4"}, {"k8v4"}, {"k8v5", true}};
+    return formats;
+}
+
 std::optional<int> finish_flags(Options& o) {
+    if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt generate")) return code;
+    if (o.kv.empty()) o.kv = model::kv_default(kv_formats());
     if (o.diag_gpu_check) {
         basalt::log::error("basalt generate", "--diag-gpu-check does not run in Qwen3.8-Flash-Next's serving engine; tools/gpu_identity.py compares its greedy tokens");
         return 2;
