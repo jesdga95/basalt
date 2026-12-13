@@ -751,12 +751,10 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
         }
         if (extra) {
             const std::string ep = make_extra_param();
-            if (form.param_sep.empty()) {
-                if (!opt_items.empty()) body += "(" + c.add_rule(fn_id + "-opt", join(opt_items, " | ")) + ")* ";
-                body += "(" + ep + ")* ";
-            } else {
-                opt_items.push_back(ep);
-            }
+            // The optional parameters and the undeclared ones in any order, as with a separator: the undeclared name
+            // excludes the declared names, so an optional parameter after an undeclared one had no rule left.
+            opt_items.push_back(ep);
+            if (form.param_sep.empty()) body += "(" + c.add_rule(fn_id + "-opt", join(opt_items, " | ")) + ")* ";
         } else if (!opt_items.empty() && form.param_sep.empty()) {
             body += "(" + c.add_rule(fn_id + "-opt", join(opt_items, " | ")) + ")* ";
         }
