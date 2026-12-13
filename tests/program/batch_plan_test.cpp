@@ -482,14 +482,20 @@ int run_batch_plan_test() {
         basalt::program::serve::SpecPolicy settled;
         check(sim(settled, 0.28, 0.35, 8, 2560) < 2560 / 32 / 2, "SpecPolicy: retries of an arm clearly behind back off");
         basalt::program::serve::SpecPolicy cold;
-        for (int i = 0; i < 4; ++i) {
+        check(cold.draft(8), "SpecPolicy: first round starts on arm 0");
+        cold.observe(100, 100.0 / 0.60);
+        for (int i = 0; i < 3; ++i) {
             check(cold.draft(8), "SpecPolicy: discarded cold rounds stay on arm 0 without consuming samples");
-            cold.discard();
+            check(cold.discard(), "SpecPolicy: up to 3 consecutive cold rounds are discarded");
         }
+        check(cold.draft(8), "SpecPolicy: fourth cold round stays on arm 0");
+        check(!cold.discard(), "SpecPolicy: persistent cold rounds stop discarding after cap so thrash is observed");
+        cold.observe(100, 100.0 / 0.60);
         check(sim(cold, 0.60, 0.50, 8, 256) > 256 * 3 / 4,
               "SpecPolicy: cold-capture discards do not poison arm 0 against arm 1");
-        // Symmetric A-B-A warmup: arm 0 starting slow on a cold expert cache before warming up still beats arm 1
+        // Configured full-draft policy: symmetric A-B-A warmup keeps arm 0 from being locked out by a cold first run
         basalt::program::serve::SpecPolicy warm_cache;
+        warm_cache.configure(0.35, 0.03, true);
         int warm_drafted = 0;
         for (int i = 0; i < 256; ++i) {
             const bool d = warm_cache.draft(8);
@@ -499,10 +505,15 @@ int run_batch_plan_test() {
         }
         check(warm_drafted > 256 * 3 / 4,
               "SpecPolicy: symmetric A-B-A re-check prevents a cold-cache first run from locking out arm 0");
-        // Near-tie stays on arm 0 (hysteresis margin avoids noise flips)
+        // Configured hysteresis margin: near-tie stays on arm 0 (avoids noise flips)
         basalt::program::serve::SpecPolicy near_tie;
+        near_tie.configure(0.35, 0.03, true);
         check(sim(near_tie, 0.50, 0.505, 8, 256) > 256 * 3 / 4,
-              "SpecPolicy: near-tie within hysteresis margin keeps drafting");
+              "SpecPolicy: configured near-tie within hysteresis margin keeps drafting");
+        // Default unconfigured SpecPolicy keeps zero switch margin (switches when arm 1 is faster)
+        basalt::program::serve::SpecPolicy default_tie;
+        check(sim(default_tie, 0.50, 0.51, 8, 256) < 256 / 4,
+              "SpecPolicy: default unconfigured policy preserves zero hysteresis margin for other models");
     }
 
     {   // DraftCost: MoE unique-expert cost model prunes low-confidence drafts down to 1 row/slot without a floor
@@ -545,22 +556,6 @@ int run_batch_plan_test() {
         // All-junk slots take 0 draft rows (no kSpecMin floor)
         const Joint junk = {{0.05, 0.02, 0.01}, {0.04, 0.01, 0.005}, {0.03, 0.01, 0.005}, {0.02, 0.01, 0.002}};
         check(dc.shares(junk, 6, 64) == Rows({1, 1, 1, 1}), "DraftCost: all low-confidence slots prune to 1 row each");
-        // When drafter pass cost exceeds marginal gain at high concurrency, m = 0 (no drafter) beats drafting
-        basalt::program::serve::DraftCost expensive_draft;
-        expensive_draft.set_experts(256, 8);
-        const auto spill_ms = [&](int r) { return 4.0 + 0.05 * r + 0.25 * expensive_draft.uniq(r); };
-        for (int i = 0; i < 40; ++i) {
-            const int r = 4 + (i % 8) * 4;
-            expensive_draft.observe(r, spill_ms(r));
-        }
-        expensive_draft.observe_draft(6.0);
-        const Joint mid8(8, {0.55, 0.30, 0.16});
-        check(expensive_draft.ready() && expensive_draft.shares(mid8, 6, 32) == Rows(8, 1),
-              "DraftCost: m = 0 omits drafter cost and beats mediocre drafting at C=8");
-        int skipped = 0;
-        for (int r = 0; r < 64; ++r) skipped += expensive_draft.skip_draft(8, true);
-        check(skipped == 62 && !expensive_draft.skip_draft(8, false) && !expensive_draft.skip_draft(1, true),
-              "DraftCost: skip_draft skips drafter passes on zero-draft rounds and re-probes periodically");
         // Dense model (0 experts): uniq(R) == 0, NNLS converges without NaN or div-by-zero
         basalt::program::serve::DraftCost dense;
         dense.set_experts(0, 0);
