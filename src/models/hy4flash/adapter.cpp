@@ -126,11 +126,10 @@ public:
 
     // --kv (the sparse layers' latent rows, fp16 by default, fp8 or f32), --ple-io (Engram table reads) and, DFLY HOOK, --spec and its companions as DeepSeek's
 
+    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"f32"}}; }
+
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        if (!o.kv.empty() && o.kv != "fp16" && o.kv != "fp8" && o.kv != "f32") {
-            basalt::log::error("basalt hy4flash", "--kv %s: the latent caches are fp16 (the default), fp8 or f32", o.kv.c_str());
-            return 2;
-        }
+        if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt hy4flash")) return code;
         if (o.ple_io != "direct" && o.ple_io != "ram") {
             basalt::log::error("basalt hy4flash", "--ple-io %s: direct (the default) or ram", o.ple_io.c_str());
             return 2;
