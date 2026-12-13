@@ -583,20 +583,24 @@ int main(int argc, char** argv) {
             void *d_wg, *d_wu, *d_wd, *d_q;
             float *d_x, *d_gate, *d_up, *d_g, *d_out, *d_tmp;
             uint16_t* d_gi;
-            check(cudaMalloc(&d_wg, wg.size()), "lx wg"); check(cudaMalloc(&d_wu, wu.size()), "lx wu");
-            check(cudaMalloc(&d_wd, wd.size()), "lx wd");
-            check(cudaMalloc(&d_q, basalt::kernels::native_q8_1_bytes(ne, wmax)), "lx q");
-            check(cudaMalloc(&d_x, xall.size() * 4), "lx x"); check(cudaMalloc(&d_gi, gi.size() * 2), "lx gi");
-            check(cudaMalloc(&d_gate, (size_t) wmax * nf * 4), "lx gate"); check(cudaMalloc(&d_up, (size_t) wmax * nf * 4), "lx up");
-            check(cudaMalloc(&d_g, (size_t) wmax * 4), "lx g"); check(cudaMalloc(&d_out, (size_t) wmax * ne * 4), "lx out");
-            check(cudaMalloc(&d_tmp, (size_t) wmax * rank * 4), "lx tmp");
-            check(cudaMemcpy(d_wg, wg.data(), wg.size(), cudaMemcpyHostToDevice), "lx cwg");
-            check(cudaMemcpy(d_wu, wu.data(), wu.size(), cudaMemcpyHostToDevice), "lx cwu");
-            check(cudaMemcpy(d_wd, wd.data(), wd.size(), cudaMemcpyHostToDevice), "lx cwd");
-            check(cudaMemcpy(d_x, xall.data(), xall.size() * 4, cudaMemcpyHostToDevice), "lx cx");
-            check(cudaMemcpy(d_gi, gi.data(), gi.size() * 2, cudaMemcpyHostToDevice), "lx cgi");
+            check(cudaMalloc(&d_wg, wg.size()), "lx wg"); std::printf("  CHK a1 wg\n");
+            check(cudaMalloc(&d_wu, wu.size()), "lx wu"); std::printf("  CHK a2 wu\n");
+            check(cudaMalloc(&d_wd, wd.size()), "lx wd"); std::printf("  CHK a3 wd\n");
+            check(cudaMalloc(&d_q, basalt::kernels::native_q8_1_bytes(ne, wmax)), "lx q"); std::printf("  CHK a4 q\n");
+            check(cudaMalloc(&d_x, xall.size() * 4), "lx x"); std::printf("  CHK a5 x\n");
+            check(cudaMalloc(&d_gi, gi.size() * 2), "lx gi"); std::printf("  CHK a6 gi\n");
+            check(cudaMalloc(&d_gate, (size_t) wmax * nf * 4), "lx gate"); std::printf("  CHK a7 gate\n");
+            check(cudaMalloc(&d_up, (size_t) wmax * nf * 4), "lx up"); std::printf("  CHK a8 up\n");
+            check(cudaMalloc(&d_g, (size_t) wmax * 4), "lx g"); std::printf("  CHK a9 g\n");
+            check(cudaMalloc(&d_out, (size_t) wmax * ne * 4), "lx out"); std::printf("  CHK a10 out\n");
+            check(cudaMalloc(&d_tmp, (size_t) wmax * rank * 4), "lx tmp"); std::printf("  CHK a11 tmp\n");
+            check(cudaMemcpy(d_wg, wg.data(), wg.size(), cudaMemcpyHostToDevice), "lx cwg"); std::printf("  CHK c1 wg\n");
+            check(cudaMemcpy(d_wu, wu.data(), wu.size(), cudaMemcpyHostToDevice), "lx cwu"); std::printf("  CHK c2 wu\n");
+            check(cudaMemcpy(d_wd, wd.data(), wd.size(), cudaMemcpyHostToDevice), "lx cwd"); std::printf("  CHK c3 wd\n");
+            check(cudaMemcpy(d_x, xall.data(), xall.size() * 4, cudaMemcpyHostToDevice), "lx cx"); std::printf("  CHK c4 x\n");
+            check(cudaMemcpy(d_gi, gi.data(), gi.size() * 2, cudaMemcpyHostToDevice), "lx cgi"); std::printf("  CHK c5 gi\n");
             cudaStream_t st;
-            check(cudaStreamCreate(&st), "lx stream");
+            check(cudaStreamCreate(&st), "lx stream"); std::printf("  CHK stream created\n");
             std::printf("  CHK allocs done tmp=%llu q=%llu gate=%llu out=%llu x=%llu\n",
                         (unsigned long long) ((size_t) wmax * rank * 4),
                         (unsigned long long) basalt::kernels::native_q8_1_bytes(ne, wmax),
