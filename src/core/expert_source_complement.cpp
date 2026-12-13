@@ -1,5 +1,6 @@
 // src/core/expert_source_complement.cpp - the file-backed source: planning, pinning and releasing the RAM complement.
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/resident_blocks.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -53,7 +54,7 @@ bool FileExpertSource::plan_cache_complement(
     LoadPlan& load_plan, const ExpertCache& cache, std::string& err, bool pin,
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
     uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank,
-    bool allow_empty) {
+    bool allow_empty, bool reclaimable) {
     err.clear();
     headroom_bytes = std::max(headroom_bytes, platform::ram_reserve());   // never lock into the reserve
     const bool budgeted = budget_bytes > 0;   // (a budget clamped to a room of 0 still ranks: it keeps none)
@@ -192,7 +193,8 @@ bool FileExpertSource::plan_cache_complement(
         // budget may reach into the total RAM, not only the free reading.
         uint64_t max_spare_blob = 0;
         for (const auto& [b, n] : spare_sizes) max_spare_blob = std::max(max_spare_blob, stride(b));
-        const uint64_t pack_room = forced_budget ? budget_room : ram_tier_room(budget_physical, headroom_bytes, pin);
+        const uint64_t room = forced_budget ? budget_room : ram_tier_room(budget_physical, headroom_bytes, pin);
+        const uint64_t pack_room = reclaimable ? std::min(budget_bytes, room) : room;
         const uint64_t pack_bytes = ram_tier_pack_bytes(budget_bytes, pack_room, spare_bytes, max_spare_blob);
         if (rank != nullptr)
             for (const auto& pr : *rank) {
@@ -279,8 +281,8 @@ bool FileExpertSource::plan_cache_complement(
         }
     }
 
-    const uint64_t spare_at = bytes;
-    if (bytes == 0 || bytes + spare_bytes > budget) {   // no room: an evicted expert has nowhere to go
+    uint64_t spare_at = bytes;
+    if (bytes == 0 || bytes + spare_bytes > budget || (reclaimable && budgeted && bytes + spare_bytes > budget_bytes)) {
         if (spares_want_ > 0 && bytes > 0)
             basalt::log::warn("basalt", "FileExpertSource: the adaptive swaps have no free place: the %.2f GiB of experts "
                                         "leave no room in the RAM budget for the %.2f GiB of places",
@@ -295,6 +297,14 @@ bool FileExpertSource::plan_cache_complement(
         basalt::platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
     }
 
+    // Keep swap space at offset zero. Reclaimable experts follow it in profile order,
+    // using the same offset namespace and ownership as subsequent top-ups.
+    const bool blocks = reclaimable && budgeted && pin && !lend && spare_at != 0;
+    const uint64_t ranked_bytes = spare_at;
+    if (blocks) {
+        bytes -= spare_at;
+        spare_at = 0;
+    }
     // The copy is allocated here and given its pages by the reads that fill it; it is pinned once they have landed
     // (pin_landed_complement), so the RAM it holds grows with the pass instead of being held for the whole of it.
     RamAllocation allocation;
@@ -342,7 +352,8 @@ bool FileExpertSource::plan_cache_complement(
             const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
             if (offsets[index] == kNoComplement) continue;
             const uint64_t blob_bytes = blob_bytes_at(layer, expert);
-            if (offsets[index] > bytes || blob_bytes > bytes - offsets[index] || mapped_blob(layer, expert) == nullptr) {
+            const uint64_t extent = blocks ? ranked_bytes : bytes;
+            if (offsets[index] > extent || blob_bytes > extent - offsets[index] || mapped_blob(layer, expert) == nullptr) {
                 err = "FileExpertSource: invalid blob bounds while building the cache complement";
                 release();
                 return false;
@@ -351,11 +362,46 @@ bool FileExpertSource::plan_cache_complement(
     std::vector<uint64_t> bounds;   // where a registration the driver refuses whole may be cut: blob starts
     if (register_arena && !allocation.allocation_pinned()) {
         std::vector<uint64_t> starts;
-        for (uint64_t off : offsets) if (off != kNoComplement) starts.push_back(off);
+        if (!blocks) for (uint64_t off : offsets) if (off != kNoComplement) starts.push_back(off);
         uint64_t at = spare_at;
         for (const auto& [blob, count] : spare_sizes)
             for (int64_t i = 0; i < count; ++i, at += stride(blob)) starts.push_back(at);
         bounds = ram_pin_slices(std::move(starts), ram_padded(bytes), alignment, 1ull << 30);
+    }
+    if (blocks) {
+        std::vector<uint64_t> starts;
+        for (const auto off : offsets) if (off != kNoComplement) starts.push_back(off);
+        std::sort(starts.begin(), starts.end());
+        starts.push_back(ranked_bytes);
+        homes_next_ = bytes;
+        size_t first = 0;
+        while (first + 1 < starts.size()) {
+            const size_t end = resident_blocks::next_boundary(starts, first);
+            const uint64_t span = starts[end] - starts[first];
+            const uint64_t avail = platform::pinnable_memory();
+            if (!avail || span > ram_tier_room(avail, headroom_bytes + bytes, true)) break;
+            detail::HomeRegion r;
+            r.base = homes_next_;
+            r.bytes = span;
+            r.elastic_top_up = true;
+            r.pinned = true;
+            void* alias = nullptr;
+            if (cudaHostAlloc(&r.arena, (size_t) span, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostGetDevicePointer(&alias, r.arena, 0) != cudaSuccess || !alias) {
+                if (r.arena) (void) cudaFreeHost(r.arena);
+                (void) cudaGetLastError();
+                break;
+            }
+            r.device = (const uint8_t*) alias;
+            homes_.push_back(r);
+            homes_next_ += span;
+            first = end;
+        }
+        for (auto& off : offsets) if (off != kNoComplement)
+            off = off < starts[first] ? bytes + off : kNoComplement;
+        basalt::log::info("basalt", "AutoRAM: %zu reclaimable startup blocks, %llu MiB pinned, %llu MiB swap space, %llu MiB left on file",
+                          homes_.size(), (unsigned long long)(starts[first] >> 20), (unsigned long long)(bytes >> 20),
+                          (unsigned long long)((ranked_bytes - starts[first]) >> 20));
     }
     // Experts are read straight into the arena with unbuffered reads, so the file cache neither copies them nor
     // evicts anything; ranges that are not block-aligned, or a file system without unbuffered reads, take the mapped copy.
@@ -371,7 +417,12 @@ bool FileExpertSource::plan_cache_complement(
             it.file = load_file;
             it.off = file_off_ + blob_off_at(layer, expert);
             it.bytes = blob_bytes_at(layer, expert);
-            it.host = (uint8_t*) host + offsets[index];
+            if (blocks) {
+                const int k = detail::home_region_find(homes_, offsets[index], it.bytes);
+                if (k < 0) { err = "AutoRAM: expert crosses a block boundary"; release(); return false; }
+                const auto& r = homes_[(size_t) k];
+                it.host = (uint8_t*) r.arena + (offsets[index] - r.base);
+            } else it.host = (uint8_t*) host + offsets[index];
             it.count = on_gpu[index] ? 0 : it.bytes;
             read_bytes += it.bytes;
             load_plan.add(it);

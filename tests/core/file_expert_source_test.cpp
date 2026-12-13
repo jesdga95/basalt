@@ -1,4 +1,6 @@
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/loader.hpp"
+#include "basalt/core/resident_blocks.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -776,6 +778,62 @@ void test_arena_v8_mixed_layout() {
     arena.close();
 }
 
+void test_resident_retreat() {
+    using namespace basalt::core;
+    using namespace basalt::kernels::cpu;
+    namespace rb = basalt::core::resident_blocks;
+    constexpr uint64_t MiB = 1ull << 20;
+    const auto target = rb::retreat(753 * MiB, 1536 * MiB, 7ull << 30);
+    require(target == 1295 * MiB, "753 MiB pressure target");
+    require(rb::can_finish_chunk(753 * MiB, 768 * MiB, target, 10) &&
+            !rb::can_finish_chunk(753 * MiB, 768 * MiB, target, 4000) &&
+            !rb::can_finish_chunk(300 * MiB, 768 * MiB, target, 10), "bounded prefill grace");
+    for (auto cap : {11ull << 30, 12ull << 30}) {
+        require(rb::growth(3000 * MiB, 1536 * MiB, cap, cap - MiB) == MiB, "budget overshoot");
+        require(!rb::growth(2500 * MiB, 1536 * MiB, cap, 0), "grew in dead band");
+    }
+    const std::vector<uint64_t> starts{0, 150*MiB, 255*MiB, 258*MiB};
+    require(rb::next_boundary(starts, 0) == 2 && rb::next_boundary(starts, 2) == 3, "split a blob");
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) {
+        (void) cudaGetLastError();
+        std::cout << "AutoRAM CUDA roundtrip skipped: no device\n";
+        return;
+    }
+    TempDirectory dir;
+    std::string err;
+    NativeFmt fmt;
+    require(native_fmt(GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, 2048, 512, fmt, err), err);
+    const auto bytes = (uint64_t)fmt.bytes;
+    require(expert_layout_load_text("0 14 14 0 " + std::to_string(bytes) + "\n", 1, 4, err, 2048, 512), err);
+    create_experts(dir.path, bytes * 4, {{0,'A'}, {bytes,'B'}, {2*bytes-1,'Z'}, {2*bytes,'C'}, {3*bytes,'D'}});
+    FileExpertSource src;
+    require(src.open(FileRange((dir.path / "experts.bin").string()), 1, 4, err), err);
+    ExpertCache cache;
+    require(cache.open(1, 1, 4, (int64_t)bytes, err), err);
+    require(cache.admit(0,0) == 0 && cache.fill_slot(0,src.blob(0,0),nullptr,err,(int64_t)bytes),err);
+    const std::vector<std::pair<int32_t,int32_t>> rank{{0,1},{0,2},{0,3}};
+    const auto* mapped = src.blob(0,1);
+    const std::vector<uint8_t> expected(mapped, mapped+bytes);
+    LoadPlan plan;
+    Loader loader;
+    require(src.plan_cache_complement(plan,cache,err,true,{},-1,0,2*bytes,&rank,true,true),err);
+    require(loader.run(plan,err) && src.finish_complement(loader.unbuffered(),err),err);
+    const auto held = src.elastic_top_up_bytes();
+    require(held && src.resident_bytes()==held && src.device_alias(0,1) && src.pinned(0,1), "startup pin");
+    require(!std::memcmp(src.blob(0,1),expected.data(),bytes),"incorrect startup bytes");
+    require(src.shed_top_up(target)==held && !src.resident_bytes(),"initial release");
+    require(!src.pinned(0,1) && !src.device_alias(0,1) && src.blob(0,1)==mapped &&
+            !std::memcmp(mapped,expected.data(),bytes),"bad file fallback");
+    int64_t count = 0;
+    for (int i=0; i<3; ++i) {
+        require(src.top_up(rank,[](int32_t,int32_t e){return e==0;},true,count,bytes)==bytes && count==1,"refill");
+        require(src.device_alias(0,1) && !std::memcmp(src.blob(0,1),expected.data(),bytes),"bad refill");
+        require(src.shed_top_up(1)==bytes && src.blob(0,1)==mapped,"repeat release");
+    }
+    std::cout << "AutoRAM CUDA startup, mapped fallback and 3 refill cycles: PASS\n";
+}
+
 void test_v8_spare_best_fit() {
     if constexpr (!basalt::platform::kX86) return;
     int devices = 0;
@@ -890,6 +948,7 @@ int main() {
         test_v8_mixed_layout();
         test_arena_v8_mixed_layout();
         test_v8_spare_best_fit();
+        test_resident_retreat();
         std::cout << "file_expert_source_test: PASS\n";
         return 0;
     } catch (const std::exception& error) {

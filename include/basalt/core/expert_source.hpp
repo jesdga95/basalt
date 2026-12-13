@@ -102,6 +102,7 @@ struct HomeRegion {
     const uint8_t* device = nullptr;   ///< the mapped device alias when page-locked through the driver
     uint64_t locked = 0;               ///< bytes held in the working set (a malloc'd region)
     bool pinned = false;
+    bool elastic_top_up = false;        ///< a profile-ranked region that can be returned to the mapped-file tier
 };
 /// The region holding the `bytes` at `off`, or -1.
 int home_region_find(const std::vector<HomeRegion>& regions, uint64_t off, uint64_t bytes);
@@ -277,7 +278,8 @@ public:
         LoadPlan& reads, const ExpertCache& cache, std::string& err, bool pin = true,
         const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs = {}, int64_t lend_from_slot = -1,
         uint64_t headroom_bytes = 8ull << 30, uint64_t budget_bytes = 0,
-        const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr, bool allow_empty = false);
+        const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr, bool allow_empty = false,
+        bool reclaimable = false);
     bool finish_complement(bool unbuffered, std::string& err);
     /// The bytes of a planned copy its step registers with the driver once its reads have landed (0 when there is none
     /// or it is registered): a tier sized before then leaves their mapping free (pin_mapping_bytes).
@@ -286,8 +288,15 @@ public:
 
     bool mapped() const { return base_ != nullptr; }
     int64_t blobs() const { return blobs_; }
-    uint64_t pinned_bytes() const { return complement_pinned_ ? complement_pin_limit_ : 0; }
-    uint64_t resident_bytes() const { return complement_bytes_; }
+    uint64_t pinned_bytes() const {
+        uint64_t bytes = complement_pinned_ ? complement_pin_limit_ : 0;
+        for (const auto& r : homes_) if (r.elastic_top_up && r.pinned) bytes += r.bytes;
+        return bytes;
+    }
+    uint64_t resident_bytes() const { return complement_bytes_ + elastic_top_up_bytes(); }
+    uint64_t elastic_top_up_bytes() const;
+    /// Caller must drain all host readers, GPU transfers and swaps before detaching regions.
+    uint64_t shed_top_up(uint64_t target);
     bool complement_pinned() const { return complement_pinned_; }
     bool complement_allocation_pinned() const { return complement_allocation_.allocation_pinned(); }
     bool complement_ready() const { return complement_ready_; }
@@ -348,7 +357,8 @@ public:
     /// less the file cache's floor (set_file_cache) while experts stay in the file.
     /// `skip(l, e)` names experts a GPU holds.  Returns the bytes added (0: nothing done); `count` gets the experts.
     uint64_t top_up(const std::vector<std::pair<int32_t, int32_t>>& rank,
-                    const std::function<bool(int32_t, int32_t)>& skip, bool pin, int64_t& count);
+                    const std::function<bool(int32_t, int32_t)>& skip, bool pin, int64_t& count,
+                    uint64_t max_bytes = ~0ull);
     // ---- RAM homes for the experts a shrinking VRAM cache gives up (--vram-elastic in the resident mode).  The
     // caller asks for homes (`homes_take`: one region, refused with `err` when the RAM budget cannot hold it), copies
     // each expert from its slot into `dst[k]`, waits for the copies, and calls `homes_commit`: the experts are then
