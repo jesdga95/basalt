@@ -70,56 +70,21 @@ int cache_size(Context& context) {
     const bool tp_on = context.tp != nullptr && context.tp->active;
     if (tp_on) {
         auto& tp = *context.tp;
-        const bool want_moe_tp = basalt::kernels::cpu::expert_layout_can_tp2_moe() &&
-                                 basalt::core::exp_flag("tp_moe_ep", 0.0) == 0.0;
-        if (want_moe_tp) {
-            if (!basalt::kernels::cpu::expert_layout_halve_ff(err)) return fatal_start_error(err);
-            tp.moe_tp = true;
-            g.n_ff = tp.g_full.n_ff / 2;
-            expert_total_bytes = basalt::kernels::cpu::expert_layout().total;
-            std::vector<std::pair<int32_t, int32_t>> all_pairs;
-            all_pairs.reserve((size_t) (g.n_layers * g.n_expert));
-            for (int64_t l = 0; l < g.n_layers; ++l)
-                for (int64_t e = 0; e < g.n_expert; ++e)
-                    all_pairs.emplace_back((int32_t) l, (int32_t) e);
-            profile = all_pairs;
-            tp.profile = std::move(all_pairs);
-            basalt::log::info("basalt generate", "TP=2 MoE tensor-parallel: n_ff %lld -> %lld/GPU, %zu half-experts/GPU (%.2f GiB/GPU)",
-                              (long long) tp.g_full.n_ff, (long long) g.n_ff, profile.size(),
-                              (double) expert_total_bytes / 1073741824.0);
-        } else {
-            // EP=2 expert partition: per-layer snake-interleave (0,3 -> rank 0; 1,2 -> rank 1) in profile frequency order
-            // so both ranks hold 50% of experts per layer (5,120 each = 8.44 GiB/GPU) with balanced hotness and zero overlap.
-            std::vector<std::vector<int32_t>> by_layer((size_t) g.n_layers);
-            std::vector<uint8_t> seen((size_t) (g.n_layers * g.n_expert), 0);
-            for (const auto& pr : profile) {
-                if (pr.first >= 0 && pr.first < g.n_layers && pr.second >= 0 && pr.second < g.n_expert) {
-                    const size_t idx = (size_t) (pr.first * g.n_expert + pr.second);
-                    if (!seen[idx]) {
-                        seen[idx] = 1;
-                        by_layer[(size_t) pr.first].push_back(pr.second);
-                    }
-                }
-            }
-            for (int64_t l = 0; l < g.n_layers; ++l)
-                for (int64_t e = 0; e < g.n_expert; ++e)
-                    if (!seen[(size_t) (l * g.n_expert + e)]) by_layer[(size_t) l].push_back((int32_t) e);
-            std::vector<std::pair<int32_t, int32_t>> p0, p1;
-            p0.reserve((size_t) (g.n_layers * g.n_expert / 2));
-            p1.reserve((size_t) (g.n_layers * g.n_expert / 2));
-            for (int64_t l = 0; l < g.n_layers; ++l) {
-                const auto& vec = by_layer[(size_t) l];
-                for (size_t i = 0; i < vec.size(); ++i) {
-                    const int m = (int) (i & 3);
-                    if (m == 0 || m == 3) p0.emplace_back((int32_t) l, vec[i]);
-                    else p1.emplace_back((int32_t) l, vec[i]);
-                }
-            }
-            profile.swap(p0);
-            tp.profile.swap(p1);
-            basalt::log::info("basalt generate", "TP=2 EP=2 partition: rank 0 %zu experts, rank 1 %zu experts (snake-interleaved per layer)",
-                              profile.size(), tp.profile.size());
-        }
+        // every expert is split in two along its ff rows, each card keeping its half of all of them
+        if (!basalt::kernels::cpu::expert_layout_halve_ff(err))
+            return fatal_start_error("gpu-mode tensor: " + err);
+        g.n_ff = tp.g_full.n_ff / 2;
+        expert_total_bytes = basalt::kernels::cpu::expert_layout().total;
+        std::vector<std::pair<int32_t, int32_t>> all_pairs;
+        all_pairs.reserve((size_t) (g.n_layers * g.n_expert));
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            for (int64_t e = 0; e < g.n_expert; ++e)
+                all_pairs.emplace_back((int32_t) l, (int32_t) e);
+        profile = all_pairs;
+        tp.profile = std::move(all_pairs);
+        basalt::log::info("basalt generate", "TP=2 MoE tensor-parallel: n_ff %lld -> %lld/GPU, %zu half-experts/GPU (%.2f GiB/GPU)",
+                          (long long) tp.g_full.n_ff, (long long) g.n_ff, profile.size(),
+                          (double) expert_total_bytes / 1073741824.0);
     }
     // what the peer's prompt buffers take on its card: they are allocated after its tier is filled, so the tier leaves them
     // free.  A peer takes the rows of the routed-only chunks up to kPeerSlowRows (kPeerNoFp4Rows for an NVFP4 pack on a
@@ -241,7 +206,7 @@ int cache_size(Context& context) {
         // most rows that leave them all resident, else up to the device-planned MoE tail's cap on partial-resident cards
         int64_t graph_floor = 0;   // the graph room the slots' first use needs whatever the start captures
         {
-            const uint64_t card0_experts = tp_on ? (context.tp->moe_tp ? expert_total_bytes : (expert_total_bytes + 1) / 2) : expert_total_bytes;
+            const uint64_t card0_experts = expert_total_bytes;
             const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
             const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b + first_b;
             const int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu,

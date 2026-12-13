@@ -299,13 +299,8 @@ int token_path(Context& context) {
                 basalt::log::error("basalt generate", "TP=2 rank 1 residency table failed");
                 return 1;
             }
-            if (tp.moe_tp)
-                basalt::log::info("basalt generate", "TP=2 MoE residency: rank 0 %lld + rank 1 %lld half-experts (100%% resident on both GPUs, 0 misses)",
-                                  (long long) resident, (long long) res1);
-            else
-                basalt::log::info("basalt generate", "TP=2 EP=2 residency: rank 0 %lld + rank 1 %lld = %lld / %lld experts (0 misses)",
-                                  (long long) resident, (long long) res1, (long long) (resident + res1),
-                                  (long long) (g.n_layers * g.n_expert));
+            basalt::log::info("basalt generate", "TP=2 MoE residency: rank 0 %lld + rank 1 %lld half-experts (100%% resident on both GPUs, 0 misses)",
+                              (long long) resident, (long long) res1);
         }
         thits.cache_base = drive.d.cache_base;
         thits.blob = drive.d.cache_blob;

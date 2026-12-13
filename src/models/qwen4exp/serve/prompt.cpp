@@ -47,13 +47,13 @@ int Engine::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: failed 
     }
     if (tp.active) {
         const basalt::core::OnDevice on_tp(tp.dev);
-        tp.sp.set_tp(&tp.pf_sync[1], tp.moe_tp ? nullptr : tp.d_res);
+        tp.sp.set_tp(&tp.pf_sync[1]);
         if (!tp.sp.init(tp.wt, g, tp.ss, srcp, &tp.cache, tp.host_res.data(), o.prefill_chunk, (void*) tp.stream,
                         err, nullptr, 0)) {
             err = "TP=2 rank 1 prompt path: " + err;
             return err.find("do not fit") != std::string::npos ? 2 : 1;
         }
-        sp.set_tp(&tp.pf_sync[0], tp.moe_tp ? nullptr : d_res);
+        sp.set_tp(&tp.pf_sync[0]);
     }
     if (multi_gpu) sp.set_stage(0, split_at[0], &stages[0]->sp);
     if (!multi_gpu && !tp.active && o.batch <= 0 && !o.no_pool) { sp.set_cpu_pool(&pool); sp.set_cpu_share(o.prefill_cpu_share); }   // the pool is idle while a prompt is read

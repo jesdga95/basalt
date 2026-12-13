@@ -176,12 +176,12 @@ int Engine::init_verify() {
         vh1.n_slots = tp.cache.slots();
         tp.ver.set_route_tail_skip(o.route.tail_skip);
         tp.ver.set_route_prior(o.route.prior);
-        tp.ver.set_tp_rank1(&tp.dec_sync[1], tp.head_w, tp.head_logits, tp.head_r0, tp.head_r1, tp.moe_tp);
+        tp.ver.set_tp_rank1(&tp.dec_sync[1], tp.head_w, tp.head_logits, tp.head_r0, tp.head_r1);
         if (!tp.ver.init(tp.wt, g, tp.ss, vh1, nullptr, basalt::models::qwen4exp::window_rows(o), err)) {
             basalt::log::error("basalt serve", "TP=2 rank 1 verify init: %s", err.c_str());
             return 1;
         }
-        ver.set_tp_rank0(&tp.ver, &tp.dec_sync[0], tp.head_r0, tp.head_r1, tp.moe_tp);
+        ver.set_tp_rank0(&tp.ver, &tp.dec_sync[0], tp.head_r0, tp.head_r1);
     }
     if (peer.valid()) ver.set_peer(&peer);   // the window drives the peer tier itself
     for (const auto& xpe : xpeers)

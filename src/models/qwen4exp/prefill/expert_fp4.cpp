@@ -23,8 +23,6 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
     const Fp4FusedPtrs fp = fp4_fused_ptrs(m.Xq, m.Hq, m.GU, m.T, E);
     if (m.mixed32_ok) fp4::quantize_tokens(m.mixed, T, N, N, fp.a4x, fp.gsx, m.cs);
     else fp4::quantize_tokens_f16(m.mixed_h, T, N, N, fp.a4x, fp.gsx, m.cs);
-    if (m.tp_sync != nullptr && m.tp_d_res != nullptr)
-        basalt::kernels::tp_mask_nonresident_ids(m.ids, m.tp_d_res + (size_t) l * (size_t) E, T * K, E, m.cs);
     fused::group(m.ids, T * K, (int) K, E, fp.grp, m.slot_dev, m.src_dev, m.cs);
     // Tables layout in moe_fused.cu: cnt[E] at offset 0, off[E + 1] immediately after at offset E.
     const int32_t* off_dev = reinterpret_cast<const int32_t*>(fp.grp) + E;

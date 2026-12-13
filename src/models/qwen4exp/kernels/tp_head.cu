@@ -376,15 +376,6 @@ tp_head_finish_kernel(float* __restrict__ head_logits, int32_t* __restrict__ m_o
 }
 
 __global__ void __launch_bounds__(256)
-tp_mask_nonresident_ids_kernel(int32_t* __restrict__ ids, const int32_t* __restrict__ res_layer,
-                               int64_t n, int n_expert) {
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
-        const int32_t e = ids[i];
-        if (e < 0 || e >= n_expert || res_layer[e] < 0) ids[i] = -1;
-    }
-}
-
-__global__ void __launch_bounds__(256)
 tp_gather_i8_rows_kernel(const uint8_t* __restrict__ src_planes, const float* __restrict__ src_scales,
                          const int32_t* __restrict__ row_ids, int n_rows, int hidden_vec,
                          uint8_t* __restrict__ dst_planes, float* __restrict__ dst_scales) {
@@ -516,13 +507,6 @@ void tp_head_finish(float* head_logits, int32_t* m_out, const float* r1_rows, co
         head_logits, m_out, r1_rows, sync.my_head_topk, sync.head_r0_arg, sync.head_row_arr, keep_d,
         r0, n_vocab,
         sync.head_epoch, sync.head_sig, sync.head_arrive, sync.d_abort, sync.d_timeout);
-}
-
-void tp_mask_nonresident_ids(int32_t* ids, const int32_t* res_layer, int64_t n, int n_expert, void* stream) {
-    if (n <= 0) return;
-    cudaStream_t cs = static_cast<cudaStream_t>(stream);
-    const int blocks = static_cast<int>((n + 255) / 256);
-    tp_mask_nonresident_ids_kernel<<<blocks, 256, 0, cs>>>(ids, res_layer, n, n_expert);
 }
 
 void tp_gather_i8_rows(const uint8_t* src_planes, const float* src_scales, const int32_t* row_ids,

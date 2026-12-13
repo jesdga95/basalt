@@ -77,9 +77,8 @@ void Prefill::set_session(core::SessionState& ss) {
     impl_->ss = &ss;
 }
 
-void Prefill::set_tp(const kernels::TpSync* sync, const int32_t* d_res) {
+void Prefill::set_tp(const kernels::TpSync* sync) {
     impl_->tp_sync = sync;
-    impl_->tp_d_res = d_res;
 }
 
 void Prefill::set_tp_ple_share(TpPleShare* share) {

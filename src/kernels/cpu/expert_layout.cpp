@@ -349,7 +349,7 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
     return true;
 }
 
-bool expert_layout_can_tp2_moe() {
+static bool can_halve_ff() {
     if (!g_layout.native || g_layout.fmt.empty()) return false;
     for (const auto& f : g_layout.fmt) {
         if (f.gu_type != 40 || f.up_type != 40 || f.d_type != 40) return false;
@@ -360,8 +360,8 @@ bool expert_layout_can_tp2_moe() {
 }
 
 bool expert_layout_halve_ff(std::string& err) {
-    if (!expert_layout_can_tp2_moe()) {
-        err = "expert_layout_halve_ff: layout is not uniform NVFP4 2048x512";
+    if (!can_halve_ff()) {
+        err = "the experts are not all NVFP4 2048 x 512, the only experts it splits";
         return false;
     }
     ExpertLayout L = g_layout;

@@ -126,7 +126,7 @@ int cache_fill(Context& context) {
         const auto free_ram = basalt::core::conversation_available_memory();
         if (free_ram) {
             uint64_t cache_bytes_now = 0;
-            const bool tp_moe = (context.tp != nullptr && context.tp->active && context.tp->moe_tp);
+            const bool tp_moe = context.tp != nullptr && context.tp->active;
     if (!tp_moe && !profile.empty() && srcp != nullptr) {
                 const int64_t n = xcache.per_layer_admission()
                                       ? (int64_t) profile.size()
@@ -159,7 +159,7 @@ int cache_fill(Context& context) {
             }
         }
     }
-    const bool tp_moe = (context.tp != nullptr && context.tp->active && context.tp->moe_tp);
+    const bool tp_moe = context.tp != nullptr && context.tp->active;
     if (!tp_moe && !profile.empty() && srcp != nullptr) {
         // per layer, a full layer skips only its own pairs - each layer takes its hottest experts until its range is
         // full
@@ -472,7 +472,7 @@ int cache_fill(Context& context) {
             basalt::log::error("basalt generate", "TP=2 rank 1 expert cache: %s", err.c_str());
             return 1;
         }
-        if (tp.moe_tp) {
+        {
             // TP=2 tensor-parallel MoE: admit all 10,240 experts on both ranks, then slice each full NVFP4 blob once on CPU
             // and stream the two halves asynchronously over PCIe to GPU 0 and GPU 1 in sequential file order.
             const int64_t n_exp = (int64_t) profile.size();
@@ -679,37 +679,6 @@ int cache_fill(Context& context) {
                               "slot 0 verified on both ranks; free VRAM CUDA0 %.2f GiB, CUDA%d %.2f GiB",
                               (long long) n_exp, xcache.gib(), load_s, (double) (2 * lay.total) / 1e9 / std::max(load_s, 1e-6),
                               (double) fb0 / 1073741824.0, tp.dev, (double) fb1 / 1073741824.0);
-        } else {
-            std::vector<std::pair<int32_t, int32_t>> tp_pairs;
-            std::vector<int32_t> tp_slots;
-            tp_pairs.reserve(tp.profile.size());
-            tp_slots.reserve(tp.profile.size());
-            for (const auto& pr : tp.profile) {
-                const int32_t slot = tp.cache.admit(pr.first, pr.second);
-                if (slot == basalt::core::kNotResident) break;
-                tp_pairs.push_back(pr);
-                tp_slots.push_back(slot);
-                cache_fill_bytes += lay.blob_bytes(pr.first);
-            }
-            if ((int64_t) tp_pairs.size() < (int64_t) tp.profile.size() ||
-                !basalt::core::plan_cache_slots(*context.reads, *srcp, tp.cache, tp.dev, tp_pairs.data(), tp_slots.data(),
-                                                (int64_t) tp_pairs.size(), err)) {
-                basalt::log::error("basalt generate", "TP=2 rank 1 profile fill failed: %s", err.c_str());
-                return 1;
-            }
-            context.after->push_back([&tp, srcp](std::string& e) {
-                const basalt::core::OnDevice on(tp.dev);
-                if (tp.cache.verify_slot(tp.cache.slot_of(tp.profile[0].first, tp.profile[0].second),
-                                         srcp->blob(tp.profile[0].first, tp.profile[0].second), e,
-                                         (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(tp.profile[0].first)))
-                    return true;
-                e = "TP=2 rank 1 expert cache: " + e;
-                return false;
-            });
-            size_t fb = 0, tb = 0;
-            basalt::core::gpu_mem_info(&fb, &tb);
-            basalt::log::info("basalt generate", "TP=2 rank 1 (CUDA%d): expert cache %lld slots (%.2f GiB), %.2f GiB free",
-                              tp.dev, (long long) tp.cache.slots(), tp.cache.gib(), (double) fb / 1073741824.0);
         }
     }
 

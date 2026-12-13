@@ -650,7 +650,7 @@ bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, 
     sync_dims(g);
     kernels::TpSync sync;
     Prefill p;
-    if (tp) p.set_tp(&sync, nullptr);
+    if (tp) p.set_tp(&sync);
     Impl& m = *p.impl_;
     m.g = &g;
     m.ss = &ss;

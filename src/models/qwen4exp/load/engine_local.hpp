@@ -183,7 +183,6 @@ struct GpuStage {
 /// Keeps `stages` empty so layer-split, peer, and 1-GPU paths stay untouched.
 struct TpPeer {
     bool active = false;
-    bool moe_tp = false;                                 ///< true: TP=2 inside every MoE expert (n_ff/2 per GPU, all experts resident)
     int dev = 1;
     basalt::core::ModelGeometry g_full;                  ///< unsharded model geometry (before TP=2 sharding)
     basalt::core::WeightTable wt;

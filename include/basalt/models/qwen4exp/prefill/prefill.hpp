@@ -134,9 +134,8 @@ public:
     /// next runs; the buffers and the layer range stay.
     void set_session(core::SessionState& ss);
 
-    /// 2-GPU Tensor Parallelism: enable direct-P2P BF16 all-reduce after each attention and MoE half,
-    /// and EP=2 partial residency using `d_res` [n_layers * n_expert].
-    void set_tp(const kernels::TpSync* sync, const int32_t* d_res);
+    /// Tensor mode: this rank's half of every layer, its FP32 partials summed with the other rank's over `sync`.
+    void set_tp(const kernels::TpSync* sync);
     /// Share Rank 0's gathered PLE host rows with Rank 1 so TP=2 never double-reads the PLE table from SSD.
     void set_tp_ple_share(TpPleShare* share);
 

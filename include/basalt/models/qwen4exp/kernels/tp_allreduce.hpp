@@ -154,7 +154,5 @@ void tp_dflash2_push_lp(const float* local_lp, const int32_t* row_ids, float* pe
 void tp_dflash2_merge_lp(float* lp, const float* r1_lp,
                          int columns, int block, int per, int stride, int top_k, const TpSync& sync, void* stream);
 
-/// Replaces non-resident routed expert IDs (where res_layer[id] < 0) with -1 in-place (for prefill EP=2).
-void tp_mask_nonresident_ids(int32_t* ids, const int32_t* res_layer, int64_t n, int n_expert, void* stream);
 
 }  // namespace basalt::kernels

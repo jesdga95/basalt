@@ -250,12 +250,9 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
     } else if (v_.tp_sync_ != nullptr) {
         try {
-            if (v_.tp_moe_tp_) {
+            {
                 PdlScope pc(pdl);
                 native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, N, K, n, cs);
-            } else {
-                native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, N, K, n, cs,
-                                         v_.ids_, v_.hits_.d_res + l * g.n_expert);
             }
             PdlScope ptp(pdl);
             tp_allreduce_f32(v_.bo_, v_.bo_, n * (int) N, *v_.tp_sync_, cs);

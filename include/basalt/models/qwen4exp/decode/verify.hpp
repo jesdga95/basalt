@@ -313,22 +313,20 @@ public:
     /// and `final_R_all` are the last stage's.
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
     /// 2-GPU Tensor Parallelism: configure Rank 0 (paired with Rank 1's Verifier) or Rank 1 before init().
-    void set_tp_rank0(Verifier* peer, const basalt::kernels::TpSync* sync, int r0, int r1, bool moe_tp = false) {
+    void set_tp_rank0(Verifier* peer, const basalt::kernels::TpSync* sync, int r0, int r1) {
         tp_peer_ = peer;
         tp_sync_ = sync;
         tp_rank_ = 0;
         tp_r0_ = r0;
         tp_r1_ = r1;
-        tp_moe_tp_ = moe_tp;
     }
-    void set_tp_rank1(const basalt::kernels::TpSync* sync, const void* head_w, float* head_logits, int r0, int r1, bool moe_tp = false) {
+    void set_tp_rank1(const basalt::kernels::TpSync* sync, const void* head_w, float* head_logits, int r0, int r1) {
         tp_sync_ = sync;
         tp_rank_ = 1;
         tp_head_w_ = head_w;
         tp_head_logits_ = head_logits;
         tp_r0_ = r0;
         tp_r1_ = r1;
-        tp_moe_tp_ = moe_tp;
     }
     /// Rank 1: where its logits rows land for rank 0, row t at peer_logits[t * ld] (rank 0's head_logits_ + r0 with
     /// ld n_vocab over P2P; mapped host rows with ld r1 over host memory).  Rank 0: `r1_rows`, those host rows (null
@@ -970,7 +968,6 @@ private:
     int tp_peer_ld_ = 0;
     const float* tp_r1_rows_ = nullptr;
     int tp_r0_ = 0, tp_r1_ = 0;
-    bool tp_moe_tp_ = false;
 };
 
 static_assert(Verifier::batch_graph_bucket(1, 256) == 1 && Verifier::batch_graph_bucket(32, 256) == 32);
