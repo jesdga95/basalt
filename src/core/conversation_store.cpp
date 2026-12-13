@@ -355,6 +355,23 @@ void ConversationStore::evict_locked() {
     }
 }
 
+ConversationStore::Cleared ConversationStore::clear() {
+    Cleared out;
+    if (!open_) return out;
+    std::lock_guard<std::mutex> lk(mu_);
+    const uint64_t before = counted_bytes_locked();
+    for (size_t i = entries_.size(); i-- > 0;) {
+        if (!entries_[i]->mine) continue;
+        drop_locked(i);
+        ++out.conversations;
+    }
+    gc_locked(0);
+    unlink_unread_locked();
+    const uint64_t after = counted_bytes_locked();
+    out.bytes = before > after ? before - after : 0;
+    return out;
+}
+
 void ConversationStore::flush(const std::function<void()>& waiting) {
     std::unique_lock<std::mutex> lk(mu_);
     while (!idle_.wait_for(lk, std::chrono::seconds(1), [&] { return queue_.empty() && !busy_; })) {

@@ -693,6 +693,27 @@ class Router:
         """POST /v1/trace: the shown model's flight recorder dump."""
         return self.shown().trace()
 
+    def clear_cache(self) -> dict:
+        """POST /v1/cache/clear: every loaded model's engine empties its conversation cache. The totals are over the
+        models that answered; `models` has each one's figures, or the reason it did not answer."""
+        active = self.shown()
+        with self.cv:
+            others = [s for s in self.active if s is not active] if len(self.active) > 1 else []
+        rows, totals = [], {"conversations": 0, "ram_mib": 0, "disk_conversations": 0, "disk_mib": 0}
+        for svc in (active, *others):
+            for r in self.replicas_for(svc):
+                try:
+                    got = r.clear_cache()
+                except (ValueError, EngineDied, TimeoutError) as e:
+                    if r is active and not others:
+                        raise
+                    rows.append({"model": r.model, "status": "error", "error": str(e)})
+                    continue
+                rows.append({"model": r.model, "status": "ok", **got})
+                for k in totals:
+                    totals[k] += int(got.get(k) or 0)
+        return {"status": "ok", **totals, "models": rows}
+
     def start_telemetry(self) -> None:
         """One hardware sampler over the cards of every model; the speeds are the shown model's."""
         current = getattr(self.shared, "telemetry", None)
