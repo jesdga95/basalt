@@ -71,7 +71,11 @@ add_library(vision_cuda STATIC
   ${VISION_ROOT}/src/vision/encoder_region.cpp
   ${VISION_ROOT}/src/vision/vision_kernels.cu)
 target_include_directories(vision_cuda PUBLIC ${VISION_ROOT}/include ${VISION_ROOT}/src/vision)
-target_link_libraries(vision_cuda PUBLIC vision_core CUDA::cudart CUDA::cublas)
+# the root project has made cublas_library already; on its own this configuration makes it here
+if(NOT TARGET cublas_library)
+  include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/cublas.cmake)
+endif()
+target_link_libraries(vision_cuda PUBLIC vision_core CUDA::cudart_static cublas_library)
 
 add_executable(basalt-vision vision.cpp)
 target_compile_definitions(basalt-vision PRIVATE BASALT_VISION_CUDA)

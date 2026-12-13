@@ -120,9 +120,9 @@ void PromptRead::free_own(PfPart& p) {
 // with several stages every stage's copies go out first (each card on its own link), then each is waited
 // for - the same copies into the same slots, so the same cache; one stage: refill_one exactly.
 bool PromptRead::refill(std::string& e) {
-    int64_t n_lent = 0, n_parts = 0;
+    int64_t n_parts = 0;
     for (PfPart& p : rt_.pf_parts)
-        if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
+        if (!p.lent.empty()) ++n_parts;
     if (n_parts > 1) {
         for (PfPart& p : rt_.pf_parts)
             if (!p.lent.empty() && !refill_issue(p, e)) return false;
@@ -281,6 +281,9 @@ uint64_t Engine::read_room_wanted(int64_t tokens) {
     if (tokens <= 0 || pf_parts.size() != 1 || !stages.empty() || pf_parts[0].first < 0) return 0;
     static const bool keep_loan = basalt::core::exp_flag("beside_loan", 0) == 1;
     if (keep_loan) return 0;
+    // with a KV floor held (--kv-pool full|N) and no page out above it, an idle conversation's cells go back to the floor,
+    // not to the card: none leaves VRAM for this read's buffers
+    if (!park_frees_vram(0)) return 0;
     PfPart& p = pf_parts[0];
     const basalt::core::OnDevice on(p.dev);
     const int64_t want = serve_loans::one_card_chunks(tokens, read_cap(), true, o.prefill_auto_fit).first;

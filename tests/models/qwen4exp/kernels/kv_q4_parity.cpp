@@ -1,4 +1,4 @@
-// tests/models/qwen4exp/kernels/kv_q4_parity.cpp - Parity test for Q4_0 KV cache with orthonormal Walsh-Hadamard rotation.
+// tests/models/qwen4exp/kernels/kv_q4_parity.cpp - Parity test for the Q4_0 block helper used by K8V4 V.
 // Validates:
 // 1. FWHT 256 CUDA kernel vs exact mathematical orthonormal Walsh-Hadamard transform.
 //    (H * H * x == x, H is symmetric and orthonormal with scale 1/sqrt(256) = 1/16).
@@ -181,7 +181,7 @@ int main() {
     // -------------------------------------------------------------
     // Test 3: Q4_0 Paged KV Append & Gather against Host Reference
     // -------------------------------------------------------------
-    std::printf("[3/4] Verifying Q4_0 KV append and gather against host reference...\n");
+    std::printf("[3/4] Verifying Q4_0 block append and gather against host reference...\n");
     k::QsaShapes s = k::qsa_real_shapes();
     s.page_size = 64;
     const int H = (int) s.n_head_kv; // 2
