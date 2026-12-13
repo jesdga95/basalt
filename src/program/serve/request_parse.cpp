@@ -188,7 +188,8 @@ Flow Request::parse() {
 
     if (geni && endp != nullptr) {
         while (*endp == ' ') ++endp;
-        char* gap = std::strchr(endp, ' ');
+        // the path may contain spaces; the ids after it are one comma-separated token, so the last space separates them
+        char* gap = std::strrchr(endp, ' ');
         if (gap != nullptr) { emb_path.assign(endp, (size_t) (gap - endp)); endp = gap; }
     }
 
