@@ -539,6 +539,7 @@ int main(int argc, char** argv) {
     {
         std::printf("\nshared-expert LoRA route: widths vs the one-token call, bitwise\n");
         basalt::models::qwen4exp::active_shape_index_ref() = basalt::models::qwen4exp::kMoeShape;   // r_narrow dispatch
+        std::printf("  CHK shape pinned embd %d\n", (int) basalt::models::qwen4exp::active_shape().embd);
         const int rank = 8;
         for (const auto& shape : {std::make_pair(2048, 512), std::make_pair(1024, 1024)}) {
             const int ne = shape.first, nf = shape.second;
@@ -555,11 +556,13 @@ int main(int argc, char** argv) {
                 return w;
             };
             const std::vector<uint8_t> wg = q6k(ne, nf), wu = q6k(ne, nf), wd = q6k(nf, ne);
+            std::printf("  CHK weights built wg=%zu wu=%zu wd=%zu\n", wg.size(), wu.size(), wd.size());
             const int wmax = 321;   // past kSharedMultiRows: the kernel's own row split
             std::vector<float> xall((size_t) wmax * ne);
             for (auto& v : xall) v = gn(r3);
             std::vector<uint16_t> gi((size_t) ne);
             for (auto& v : gi) v = basalt::kernels::bf16_from_f32(0.05f * gn(r3));
+            std::printf("  CHK x gi built x=%zu gi=%zu\n", xall.size(), gi.size());
             // the three pairs: a is [rank, in], b is [out, rank] (kernels::LoopLora's shape)
             auto pair_vec = [&](int in, int out) {
                 std::vector<float> a((size_t) rank * in), b((size_t) out * rank);
@@ -568,6 +571,7 @@ int main(int argc, char** argv) {
                 return std::make_pair(a, b);
             };
             const auto pg = pair_vec(ne, nf), pu = pair_vec(ne, nf), pd = pair_vec(nf, ne);
+            std::printf("  CHK pairs built a=%zu b=%zu\n", pg.first.size(), pg.second.size());
             float *d_a[3], *d_b[3];
             for (int i = 0; i < 3; ++i) {
                 const std::pair<std::vector<float>, std::vector<float>>& p = i == 0 ? pg : i == 1 ? pu : pd;
@@ -575,6 +579,7 @@ int main(int argc, char** argv) {
                 check(cudaMemcpy(d_a[i], p.first.data(), p.first.size() * 4, cudaMemcpyHostToDevice), "lora ca");
                 check(cudaMemcpy(d_b[i], p.second.data(), p.second.size() * 4, cudaMemcpyHostToDevice), "lora cb");
             }
+            std::printf("  CHK lora uploaded\n");
             void *d_wg, *d_wu, *d_wd, *d_q;
             float *d_x, *d_gate, *d_up, *d_g, *d_out, *d_tmp;
             uint16_t* d_gi;
