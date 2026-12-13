@@ -220,12 +220,13 @@ const char* tp_link_name(TpLink link) { return link == TpLink::P2P ? "P2P" : "ho
 // (my_epoch, arrive_cnt, local_ready, head_epoch, head_arrive, rank 0's head scratch) in its own VRAM.  The mailboxes
 // and flags a rank's peer writes (my_sig, head_sig, my_recv_f32, my_recv_sl, rank 0's my_head_topk): with P2P in the rank's own
 // VRAM, the peer writing through peer access; with host memory in one mapped pinned region both cards address.
+// dev0 == dev1 puts both ranks on one card (the parity test runs the P2P layout that way on a pair without peer access).
 bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_t sliced_elems, TpLink link,
                    std::string& err) {
     pair[0] = TpSync{};
     pair[1] = TpSync{};
-    if (dev0 < 0 || dev1 < 0 || dev0 == dev1) {
-        err = "tp_sync_alloc: requires two distinct CUDA devices";
+    if (dev0 < 0 || dev1 < 0) {
+        err = "tp_sync_alloc: requires two CUDA devices";
         return false;
     }
     const bool host = link == TpLink::Host;
@@ -260,7 +261,7 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
     bool ok = true;
     for (int r = 0; r < 2 && ok; ++r) {
         const basalt::core::OnDevice on(devs[r]);
-        if (!host) {
+        if (!host && dev0 != dev1) {
             const cudaError_t pe = cudaDeviceEnablePeerAccess(devs[1 - r], 0);
             if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) {
                 err = std::string("tp_sync_alloc: cudaDeviceEnablePeerAccess failed: ") + cudaGetErrorString(pe);
