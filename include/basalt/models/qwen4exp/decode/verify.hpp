@@ -29,6 +29,7 @@
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "basalt/models/qwen4exp/decode/verify_types.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adaptive.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
@@ -809,6 +810,9 @@ private:
     std::vector<LoopStep> steps_;       std::vector<int64_t> step_layer_;   // null when off: its visits,
     float *R_anchor_ = nullptr, *R_mprev_ = nullptr, *ab_ = nullptr, *lora_tmp_ = nullptr;   // their layers,
     basalt::kernels::LoopScratch loop_sc_;   int lora_rank_ = 0;   // kept residuals, a/b rows, scratch
+    // the adaptive gate: the pass-0/pass-1 outputs, the syndromes, and the 1x cache's two state snapshots
+    float *gate_r0_ = nullptr, *gate_r1_ = nullptr, *gate_syn_ = nullptr;
+    uint8_t* state_img_ = nullptr;   uint64_t state_img_gdn_ = 0, state_img_qsa_ = 0;
     int32_t* sel_ = nullptr;
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *hit_out_ = nullptr;
     int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr;

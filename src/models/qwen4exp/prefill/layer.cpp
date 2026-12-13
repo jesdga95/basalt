@@ -6,6 +6,7 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adaptive.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
@@ -48,6 +49,23 @@ bool Prefill::Run::Chunk::layer(size_t step) {
     step_i = step;
     cur = &steps[step];
     const int64_t l = cur->layer;
+    const bool cache_1x = ss.loop != nullptr && ss.loop->config().cache_1x && m.state_img != nullptr;
+    auto state_image = [&](bool capture, int which) -> bool {
+        const size_t half = (size_t) (m.state_img_gdn + m.state_img_qsa);
+        uint8_t* gdn = m.state_img + (size_t) which * half;
+        uint8_t* qsa = gdn + m.state_img_gdn;
+        const basalt::model::loop::Config& lc = ss.loop->config();
+        std::string e;
+        const bool ok = capture
+                            ? basalt::kernels::loop_state_capture(ss, g, lc, ss.layer_lo, ss.layer_hi, p0, nullptr, 0, (int) T,
+                                                                  m.T, gdn, qsa, m.cs, e)
+                            : basalt::kernels::loop_state_restore(ss, g, lc, ss.layer_lo, ss.layer_hi, p0, nullptr, 0, (int) T,
+                                                                  m.T, gdn, qsa, m.cs, e);
+        if (!ok) err = e;
+        return ok;
+    };
+    if (cache_1x && cur->state_save_pre && !state_image(true, 0)) return false;
+    if (cache_1x && cur->state_restore_pre && !state_image(false, 0)) return false;
     bool lr = false;
     for (int target = 0; target < core::kLoopTargets; ++target)
         lr = lr || core::loop_lora(ss.loop, *cur, target) != nullptr;
@@ -307,7 +325,22 @@ bool Prefill::Run::Chunk::layer(size_t step) {
             r_narrow(m.Rb, T * D, m.cs);
         }
         if (half == 1 && cur->save_mprev && !loop_keep(m.R_mprev)) return false;
+        if (half == 1 && cur->gate_save_p0) {
+            basalt::kernels::loop_gate_syndrome(m.R, m.gate_syn, (int) T, (int) N, (int) HC, m.cs);
+        }
+        if (half == 1 && cur->gate_save_p1) {
+            basalt::kernels::loop_gate_syndrome(m.R, m.gate_syn + T, (int) T, (int) N, (int) HC, m.cs);
+        }
+        if (half == 1 && cur->gate_select && ss.loop != nullptr) {
+            const basalt::model::loop::Config& lc = ss.loop->config();
+            r_widen(m.Rb, T * D, m.cs);
+            basalt::kernels::loop_gate_select(m.R, m.gate_r0, m.gate_r1, m.gate_syn, lc.tau_p1, lc.tau_p2, (int) T,
+                                              (int) D, lc.passes, m.cs);
+            r_narrow(m.Rb, T * D, m.cs);
+        }
     }
+    if (cache_1x && cur->state_save_post && !state_image(true, 1)) return false;
+    if (cache_1x && cur->state_restore_post && !state_image(false, 1)) return false;
     // the block drafter's tap of the last layer: the chunk's final hc read over its last rows (the mix entering the
     // final norm), what the drafter's context rows hold at their positions
     // (the model's last layer, not this stage's: a prompt split's first stage ends at LE < n_layers, #2082)

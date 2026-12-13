@@ -268,6 +268,24 @@ loop-adapter.doc = {type = "file or directory", default = "off", text = "A loope
 loop-passes.flag = {value = "[N]", form = "optional", type = "custom"}
 loop-passes.help = "core passes per token: 1 = the base model, bit for bit, 2.. = the looped one, up to\nthe checkpoint's max_trained_passes.  Alone, the checkpoint's num_passes.  Needs\n--loop-adapter"
 loop-passes.doc = {type = "integer", default = "the checkpoint's `num_passes`", text = "Core passes per token: `1` is the base model bit for bit, `2` and above run the looped adapter's per-pass LoRAs, up to the checkpoint's `max_trained_passes`. Needs `loop-adapter`; the prompt runs once either way, so prefill is not repeated."}
+loop-adaptive.flag = {models = ["qwen4exp"]}
+loop-adaptive.help = "per-token early exit by the 4-stream Hyper-Connection syndrome: a token takes the\nfirst pass when its syndrome is at most --loop-tau-p1, the second when at most\n--loop-tau-p2, else the full depth.  Needs --loop-adapter.  Default off"
+loop-adaptive.doc = {type = "switch", default = "off", text = "Qwen4-35B-A3B only. Per-token early exit: 1, 2 or the full pass count from the Hyper-Connection syndrome; the other passes' state is discarded (see `loop-cache-1x`). Needs `loop-adapter`."}
+loop-cache-1x.flag = {models = ["qwen4exp"]}
+loop-cache-1x.help = "one core state set: the passes after the first reuse the pass-0 slots, whose state is\nsnapshotted and restored; the pass-0 anchor is what the cache keeps.  Needs\n--loop-adapter.  Default off"
+loop-cache-1x.doc = {type = "switch", default = "off", text = "Qwen4-35B-A3B only. Extra passes reuse the pass-0 GDN/QSA state slots with a snapshot/restore; the recurrent state the sequence keeps is pass 0's. Saves the extra passes' state memory. Needs `loop-adapter`."}
+loop-tau-p1.flag = {value = "F", type = "custom", models = ["qwen4exp"]}
+loop-tau-p1.help = "the first syndrome threshold for one pass (default 2.536153; the NVFP4 pack\ncalibrates 2.467120).  Needs --loop-adaptive"
+loop-tau-p1.doc = {type = "number", default = "2.536153", text = "The first Hyper-Connection syndrome threshold: a token at or below it takes one pass. Needs `loop-adaptive`."}
+loop-tau-p2.flag = {value = "F", type = "custom", models = ["qwen4exp"]}
+loop-tau-p2.help = "the second syndrome threshold for two passes (default 2.607781; the NVFP4 pack\ncalibrates 2.466530).  Needs --loop-adaptive"
+loop-tau-p2.doc = {type = "number", default = "2.607781", text = "The second Hyper-Connection syndrome threshold: a token above the first and at or below it takes two passes. Needs `loop-adaptive`."}
+loop-cal-dump.flag = {value = "FILE", type = "custom", models = ["qwen4exp"], by_hand = true}
+loop-cal-dump.help = "write the syndromes the gate collected to FILE, to re-tune the thresholds"
+loop-cal-dump.doc = {type = "file", default = "off", text = "Write the collected gate syndromes (at most 20,000 tokens) to a file, for calibration."}
+loop-stats.flag = {value = "FILE", type = "custom", models = ["qwen4exp"], by_hand = true}
+loop-stats.help = "write the gate's token/pass distribution to FILE"
+loop-stats.doc = {type = "file", default = "off", text = "Write the gate's tokens and passes distribution to a file."}
 grammar.flag = {value = "on|off", type = "choice", choices = ["on", "off"], default = "off", error = "--grammar: on or off"}
 grammar.help = "--serve: enforce a request's \"grammar\" (tool-call, JSON-schema or JSON-object\ngrammar) on the sampled tokens; the vocabulary comes from the pack.  Default off"
 script-filter.flag = {value = "M", type = "choice", choices = ["auto", "ban-cjk", "ban-latin", "off"], default = "off", error = "--script-filter: auto, ban-cjk, ban-latin or off"}

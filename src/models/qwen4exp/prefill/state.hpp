@@ -88,6 +88,10 @@ struct Prefill::Impl {
                                 // (native_q8_1_bytes(N, min(T, kernels::kSharedMultiRows)); shared_expert_multi
                                 // reuses this plane across its 320-row calls, so 320 rows is the whole need)
     basalt::kernels::LoopScratch loop_sc;
+    // the adaptive gate's kept outputs and syndromes, and the 1x cache's two state snapshots
+    float *gate_r0 = nullptr, *gate_r1 = nullptr, *gate_syn = nullptr;
+    uint8_t* state_img = nullptr;
+    uint64_t state_img_gdn = 0, state_img_qsa = 0;
     int64_t loop_rows = 0;
     // GDN
     uint16_t *qkv = nullptr, *z = nullptr, *y = nullptr;   // BF16: the recurrence's input rows and its output before the norm

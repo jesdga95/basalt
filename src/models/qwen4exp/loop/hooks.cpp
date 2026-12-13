@@ -47,11 +47,13 @@ bool loop_runs(const LoopAdapter* a, int64_t lb, int64_t le) {
 }
 
 int64_t loop_extra_gdn(const ModelGeometry& g, const model::loop::Config& c, int64_t lb, int64_t le) {
-    return model::loop::runs(c, lb, le) ? (c.passes - 1) * (c.core_len() - core_qsa(g, c)) : 0;
+    if (!model::loop::runs(c, lb, le) || c.cache_1x) return 0;
+    return (c.passes - 1) * (c.core_len() - core_qsa(g, c));
 }
 
 int64_t loop_extra_qsa(const ModelGeometry& g, const model::loop::Config& c, int64_t lb, int64_t le) {
-    return model::loop::runs(c, lb, le) ? (c.passes - 1) * core_qsa(g, c) : 0;
+    if (!model::loop::runs(c, lb, le) || c.cache_1x) return 0;
+    return (c.passes - 1) * core_qsa(g, c);
 }
 
 int64_t loop_extra_gdn(const ModelGeometry& g, const LoopAdapter* a, int64_t lb, int64_t le) {
@@ -70,19 +72,39 @@ std::vector<LoopStep> loop_steps(const ModelGeometry& g, const LoopAdapter* a, i
     // the extra slots follow the stage's own base ones (a stage's carve is its range's slots, then its extras)
     const int64_t end = le < 0 || le > g.n_layers ? g.n_layers : le;
     const int64_t g_end = gdn_ordinal(g, end), q_end = qsa_ordinal(g, end);
+    const int64_t CL = c.core_len();
+    const bool gate = c.on() && c.adaptive;
+    const bool cache = c.on() && c.cache_1x;
     std::vector<LoopStep> steps;
     steps.reserve(visits.size());
     for (const model::loop::Visit& v : visits) {
         LoopStep s;
         static_cast<model::loop::Visit&>(s) = v;
         const bool qsa = is_qsa_layer(g, v.layer);
-        if (v.pass == 0) {
+        if (v.pass == 0 || cache) {
             if (qsa) s.qsa_slot = qsa_ordinal(g, v.layer);
             else s.gdn_slot = gdn_ordinal(g, v.layer);
         } else if (qsa) {
             s.qsa_slot = q_end + (v.pass - 1) * cq + (qsa_ordinal(g, v.layer) - qsa_ordinal(g, c.core_lb));
         } else {
             s.gdn_slot = g_end + (v.pass - 1) * cg + (gdn_ordinal(g, v.layer) - gdn_ordinal(g, c.core_lb));
+        }
+        if (c.on() && v.core >= 0) {
+            const bool first = v.core == 0, last = v.core == CL - 1;
+            if (gate) {
+                if (v.pass == 0 && last) s.gate_save_p0 = true;
+                if (v.pass == 1 && v.pass != c.passes - 1 && last) s.gate_save_p1 = true;
+                if (v.pass == c.passes - 1 && last) {
+                    s.gate_select = true;
+                    s.materialize = true;   // R whole: the per-token pick reads and writes FP32 rows
+                }
+            }
+            if (cache) {
+                if (v.pass == 0 && first) s.state_save_pre = true;
+                if (v.pass == 0 && last) s.state_save_post = true;
+                if (v.pass >= 1 && first) s.state_restore_pre = true;
+                if (v.pass == c.passes - 1 && last) s.state_restore_post = true;
+            }
         }
         steps.push_back(s);
     }

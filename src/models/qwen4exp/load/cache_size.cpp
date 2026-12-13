@@ -10,6 +10,7 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adaptive.hpp"
 #include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "window_rows.hpp"
 #include "late_bytes.hpp"
@@ -28,6 +29,15 @@ int64_t loop_late_bytes(const Options& o, const basalt::core::ModelGeometry& g, 
     const int64_t nQ = basalt::core::loop_extra_qsa(g, c, 0, g.n_layers);
     int64_t b = T * (2 * nG * g.ssm_conv_channels + 2 * nG * g.ssm_v_heads + nQ * g.idx_key_dim + 4 * g.hc_dim() + g.hc +
                      (1 + basalt::core::kLoopTargets) * rank) * (int64_t) sizeof(float);
+    // The adaptive gear's kept pass outputs, their syndromes and, with the 1x cache, the second state image.
+    if (c.adaptive) b += T * (2 * g.hc_dim() + 2) * (int64_t) sizeof(float);
+    if (c.cache_1x) {
+        const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+        int64_t core_gdn = 0;
+        for (int64_t l = c.core_lb; l < c.core_le; ++l) core_gdn += ((l % I) == (I - 1)) ? 0 : 1;
+        b += 2 * core_gdn * ((int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+                             (int64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1)) * (int64_t) sizeof(float);
+    }
     if (o.prompt_cache > 0 && one_card)
         b += nG * ((g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size) + g.ssm_conv_channels * (g.ssm_d_conv - 1)) *
              (int64_t) sizeof(float);

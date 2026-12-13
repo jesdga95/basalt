@@ -151,8 +151,10 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         basalt::core::device_copy(d_ple_slots_, ph.data(), (size_t) S * sizeof(float*), cudaMemcpyHostToDevice);
         d_qslots_.assign((size_t) nQ, nullptr);
         QsaSegSlot* dev = (QsaSegSlot*) ((uint8_t*) d + at.qslots);   // main's scratch offset table
+        std::vector<char> qseen((size_t) nQ, 0);
         for (const auto& visit : steps_) {   // the looped adapter's visits, plain layers without one
-            if (visit.qsa_slot < 0) continue;
+            if (visit.qsa_slot < 0 || (size_t) visit.qsa_slot >= qseen.size() || qseen[(size_t) visit.qsa_slot]) continue;
+            qseen[(size_t) visit.qsa_slot] = 1;
             const int64_t qi = visit.qsa_slot;
             std::vector<QsaSegSlot> hs((size_t) S);
             for (int64_t i = 0; i < S; ++i) {
