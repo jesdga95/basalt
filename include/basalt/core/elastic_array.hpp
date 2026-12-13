@@ -5,7 +5,9 @@
 #include "basalt/core/kv_reservoir.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace basalt::core {
@@ -33,6 +35,16 @@ public:
     /// Nothing is released when the device cannot be confirmed idle or the array's backing is uncertain.
     /// With an active `reservoir` the pages go back to it (the floor first, the driver above it).
     void trim(uint64_t bytes, KvReservoir* reservoir = nullptr);
+    /// Maps all complete physical granules of `src` strictly inside `[0, prefix_bytes)` read-only at the same offsets in
+    /// this array (zero new physical VRAM and zero copy). Both arrays must be VMM-backed on the same device with matching
+    /// granularity, and the device must be idle before calling. Returns the byte length `[0, returned)` now shared
+    /// (a multiple of `granule()`, 0 when sharing is inapplicable).
+    uint64_t share_prefix_from(ElasticArray& src, uint64_t prefix_bytes, std::string& err);
+    /// Ensures every backed extent overlapping `[offset, backed())` is privately writable (copy-on-write): extents with
+    /// sole ownership simply flip back to read-write; shared extents are replaced by fresh private pages, preserving
+    /// `[extent.off, offset)` on a boundary granule. O(1) no-op when `offset >= read_only_end()`.
+    bool privatize_from(uint64_t offset, uint64_t keep_free, std::string& err, void* stream = nullptr,
+                        KvReservoir* reservoir = nullptr);
     /// False once a new extent's map, clear or release could not be confirmed: the array is not grown or trimmed again.
     bool usable() const { return !unusable_; }
     /// The last ensure failed only because the device lacked the memory (nothing was mapped).
@@ -40,17 +52,29 @@ public:
     uint8_t* data() const { return base_; }
     uint64_t backed() const { return backed_; }
     uint64_t capacity() const { return reserved_; }
+    uint64_t granule() const { return gran_; }
+    uint64_t read_only_end() const { return read_only_end_; }
+    /// Bytes backed by physical pages currently shared with at least one other ElasticArray.
+    uint64_t shared_bytes() const;
+    /// Physical bytes mapped by this array that are not yet recorded in `seen` (adds their handles to `seen`).
+    uint64_t unique_bytes(std::unordered_set<unsigned long long>& seen) const;
+    /// Whether `[0, bytes)` shares every physical granule identically with `other` (aligned to `granule()`).
+    uint64_t shared_prefix_with(const ElasticArray& other, uint64_t max_bytes) const;
     /// The array is one whole allocation (no virtual memory management): backed and zeroed from open, never trimmed.
     bool plain() const { return plain_; }
 
 private:
-    bool ensure_paged(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir& reservoir);
+    struct Page;
+    bool ensure_granules(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir* reservoir);
+    std::shared_ptr<Page> alloc_page(KvReservoir* reservoir, bool* oom);
+    void recompute_read_only_end();
     struct Extent {
-        uint64_t off, bytes;
-        unsigned long long handle;
+        uint64_t off = 0, bytes = 0;
+        std::shared_ptr<Page> page;
+        bool read_only = false;
     };
     uint8_t* base_ = nullptr;
-    uint64_t reserved_ = 0, backed_ = 0, gran_ = 0, step_ = 0;
+    uint64_t reserved_ = 0, backed_ = 0, gran_ = 0, step_ = 0, read_only_end_ = 0;
     int device_ = -1;
     bool unusable_ = false;   // a map, clear or release could not be confirmed: the range's backing is not known
     bool out_of_memory_ = false;
