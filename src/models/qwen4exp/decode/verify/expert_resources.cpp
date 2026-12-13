@@ -99,7 +99,10 @@ bool Verifier::dm_init(std::string& err) {
     }
     DecMoe* d = new DecMoe;
     dm_ = d;
-    dm_rows_ = std::min(std::min(max_t_, rows), (int) kDmMixMaxT);   // the mixer split keeps kDmMixMaxT shared rows
+    // the tail holds every row of the windows this verifier takes (max_t_), up to its own cap; a window of more rows
+    // than the tail holds stays host-planned (stage_batch), and the mixer split stays whole on CUDA0 instead of
+    // cutting its rows below kDmMixMaxT (gs_init)
+    dm_rows_ = std::min(max_t_, rows);
     const int64_t LE = g.n_layers * g.n_expert, N = g.n_embd, T = dm_rows_, K = ss_->k;
     d->rings = le_ - lb_;
     d->x_stride = (size_t) (T * N);
