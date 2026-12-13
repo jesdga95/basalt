@@ -12,6 +12,13 @@
 
 namespace basalt::platform {
 
+/// Prefer submitting peer work after routing to avoid GPU waits during host submission.
+#if defined(_WIN32)
+inline constexpr bool kPreferPeerHostJoin = true;
+#else
+inline constexpr bool kPreferPeerHostJoin = false;
+#endif
+
 /// This process's id.
 int64_t process_id();
 

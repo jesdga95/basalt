@@ -285,6 +285,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::diag_teacher: o.diag_teacher = true; break;
     case Flag::diag_rows: o.diag_rows = (int) v.number; break;
     case Flag::diag_drafter_gpu: o.drafter_device = (int) v.number; break;
+    case Flag::diag_peer_host_join: diag.peer_host_join = text == "true"; break;
     case Flag::diag_tree_verify: diag.exp["dense-tree-check"] = 1.0; break;
     case Flag::no_prompt_skip: o.no_prompt_skip = true; break;
     case Flag::rope_scaling: o.rope.type = text; break;

@@ -49,6 +49,8 @@ def server_value(key: str, flag: dict) -> dict:
 def engine_value(flag: dict) -> dict:
     """A switch is true or false; a value is a string or a number; several values are a list of that many; a list form
     is one value or a list of nonnegative integers."""
+    if flag.get("choices") == ["true", "false"]:
+        return {"anyOf": [{"type": "boolean"}, {"enum": flag["choices"]}]}
     if "value" not in flag:
         return {"type": "boolean"}
     if flag.get("form") == "two":

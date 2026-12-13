@@ -26,7 +26,7 @@ bool Session::join_body(std::string& err) {
         std::atomic_thread_fence(std::memory_order_release);   // the rows before the word
         *(volatile uint32_t*) ((pd.words ? pd.words : h_words_) + 1) = pd.word;
     }
-    if (pd.reading) tier.mark_gap(st);
+    if (pd.reading && !peer_host_join_) tier.mark_gap(st);
     return ok;
 }
 

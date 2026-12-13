@@ -95,6 +95,9 @@ def engine_words(key: str, value) -> list[str]:
     name = str(key).strip().lower().replace("_", "-").removeprefix("--")
     flag = "--" + name
     if isinstance(value, bool):
+        # A true/false choice needs an explicit false even when the platform default is true.
+        if flag_table.facts(ENGINE_FLAGS.get(name, {})).get("choices") == ["true", "false"]:
+            return [flag, "true" if value else "false"]
         return [flag] if value else []
     if name in ENGINE_COMMA_LISTS and isinstance(value, list):
         if not value or not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in value):

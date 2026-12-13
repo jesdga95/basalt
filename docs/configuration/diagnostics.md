@@ -80,6 +80,7 @@ pass; the server's queue is not counted.
 | `--diag-logits FILE` | CLI | Write each decoded row's logits (f32) to FILE: the prompt's last token and, with `--diag-serial-prompt`, every prompt token; with more than one row a window, no drafting. |
 | `--diag-serial-prompt` | CLI | Run the prompt one token a step through the decode path. |
 | `--diag-rows N` | CLI | Hy4-flash and ERNIE-5.5-Flash: read the prompt in windows of exactly N rows. |
+| `--diag-peer-host-join` | CLI, serve | Hy4 Flash with multiple GPUs in peer mode. Defaults to true on Windows and false on Linux. Launch peer experts after routing and wait for CPU and peer rows before queuing the weighted sum. Set to false to compare the original GPU waits. Single-GPU and layer-split runs are unchanged. |
 | `--diag-tree-verify` | CLI | Qwen3.8-27B: also run each plain verify window as a chain-shaped tree window and compare the two. |
 | `--diag-teacher` | CLI | DeepSeek with `--spec-oracle`: teacher-forces the file's tokens and counts differing picks. |
 | `--diag-tier-frozen` | CLI, serve | Expert tier: no bus fetches and no promotions, so which experts run on the card never changes after load. A repeatability knob for reproducing or bisecting a run, not a way to fit more or go faster. One flag for every model. |

@@ -426,6 +426,9 @@ diag-tier-ram.flag = {value = "N", type = "int", default = -1}
 diag-tier-ram.doc = {binary = "CLI, serve", default = "off", text = "Hold N experts per layer in the RAM tier, and at most N per layer in the VRAM tier, whatever fits. For reproducing and bisecting placements."}
 diag-tier-vram.flag = {value = "N", type = "int", default = -1}
 diag-tier-vram.doc_in = "diag-tier-ram"
+diag-peer-host-join.flag = {models = ["hy4flash"], value = "true|false", type = "choice", choices = ["true", "false"], error = "--diag-peer-host-join expects true or false"}
+diag-peer-host-join.help = "Hy4 peer mode: launch after routing and join before the decode sum (Windows: true, Linux: false)"
+diag-peer-host-join.doc = {binary = "CLI, serve", default = "Windows true, Linux false", text = "Hy4 Flash with multiple GPUs in peer mode. Defaults to true on Windows and false on Linux. Launch peer experts after routing and wait for CPU and peer rows before queuing the weighted sum. Set to false to compare the original GPU waits. Single-GPU and layer-split runs are unchanged."}
 diag-tree-verify.flag = {models = ["qwen35", "qwen35moe"]}
 diag-tree-verify.doc = {binary = "CLI", text = "Qwen3.8-27B: also run each plain verify window as a chain-shaped tree window and compare the two."}
 image.flag = {value = "FILE", type = "string"}

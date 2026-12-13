@@ -1,12 +1,14 @@
 // include/basalt/core/diag.hpp - the engine's diagnostic switches, set from the command line before any work starts.
 #pragma once
 
+#include "basalt/platform/system.hpp"
 #include <map>
 #include <string>
 
 namespace basalt::core {
 
 struct Diag {
+    bool peer_host_join = platform::kPreferPeerHostJoin;
     bool profile = false;      ///< --profile: per-stage GPU stamps of the verify window (turns PDL off; not for A/B)
     bool wait_stats = false;   ///< --wait-stats: the MoE tail's wait counters, one report per 200 windows
     bool decode_timing = false;   ///< --decode-timing: the per-request decode timing line

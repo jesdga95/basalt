@@ -276,7 +276,7 @@ bool PeerExperts::preload_kernels(std::string& err) {
 }
 
 bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
-                      std::string& err) {
+                      std::string& err, bool defer_launch) {
     if (armed_ && !raise(0, nullptr, nullptr, err)) return false;
     if (queued_ && !idle(err)) return false;   // the last share has read its plan and its scratch slots
     scratch_used_ = 0;
@@ -323,28 +323,43 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
             basalt::kernels::native_grouped_set_dependents(dep_prev);
         }
         basalt::kernels::scatter_rows_f32(d_out_, rows_map_, dm->out_row, 1, n_embd_, s, none);
+        if (defer_launch && !ck(cudaStreamSynchronize(s), "warm peer kernels", err)) return false;
         loaded_.push_back(L);
     }
-    // x (pinned, portable, mapped) and the plan are read where they are by the quantize launch, so the share never
-    // waits behind a slot copy on the card's copy engines; the grouped kernels and the scatter read the counts
-    basalt::kernels::wait_word(go_map_, ++go_seq_, s);
+    armed_ = true;
+    armed_tok_ = n_tok;
+    armed_k_ = k;
+    armed_L_ = L;
+    armed_grid_groups_ = grid_groups;
+    defer_launch_ = defer_launch;
+    if (!defer_launch_) {
+        basalt::kernels::wait_word(go_map_, ++go_seq_, s);
+        launch_armed(true);
+    }
+    return true;
+}
+
+// The caller has selected the peer device. Fetched-only shares need the activation conversion too.
+void PeerExperts::launch_armed(bool resident) {
+    const auto& L = armed_L_;
+    const int64_t n_tok = armed_tok_, cap = n_tok * armed_k_, grid_groups = armed_grid_groups_;
+    const cudaStream_t s = stream_;
+    Meta* dm = (Meta*) d_meta_;
+    queued_ = true;
     if (tile_layer(L)) {
         basalt::kernels::PdlScope peer_plain(false);
         basalt::kernels::moe::rows_xh(L, x_map_, (int) n_tok, (uint16_t*) d_q8_, meta_map_, d_meta_, kBaseMetaWords, s);
+        if (!resident) return;
         tile_experts(L, (int) n_expert_, dm, (int) cap, d_q8_, d_scratch_, d_out_, s);
     } else {
         basalt::kernels::quantize_q8_1_rows_copy(x_map_, n_tok, n_embd_, d_q8_, meta_map_, d_meta_, kBaseMetaWords, s);
+        if (!resident) return;
         const bool dep_prev = basalt::kernels::native_grouped_set_dependents(false);   // plain launches: dependents never complete on this stream while the graph runs
         basalt::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, cap, cap, d_q8_, d_scratch_,
                                                d_out_, s, std::min(cap, std::max<int64_t>(1, grid_groups)));
         basalt::kernels::native_grouped_set_dependents(dep_prev);
     }
     basalt::kernels::scatter_rows_f32(d_out_, rows_map_, dm->out_row, cap, n_embd_, s, dm->count + 1);
-    armed_ = queued_ = true;
-    armed_tok_ = n_tok;
-    armed_k_ = k;
-    armed_L_ = L;
-    return true;
 }
 
 bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err) {
@@ -364,6 +379,13 @@ bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, 
         queued_ = true;
         if (groups > 0 && !launch_stq_v8(layer, h_meta_, meta_map_, d_meta_, plan_experts_, groups, rows, stream_, err))
             return false;
+        return true;
+    }
+    if (defer_launch_) {
+        if (!ok || (groups == 0 && fetched_rows_ == 0)) return ok;
+        On on(device_);
+        std::atomic_thread_fence(std::memory_order_release);
+        launch_armed(groups > 0);
         return true;
     }
     std::atomic_thread_fence(std::memory_order_release);   // the plan before the word

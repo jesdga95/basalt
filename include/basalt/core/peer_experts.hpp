@@ -85,9 +85,9 @@ public:
     /// `grid_groups` of them side by side, and the scatter of the rows into open_plain's rows, each reading the plan's
     /// counts on the card.  `raise` writes the plan, entry t * k + j computing ids[t * k + j] of `layer` over row t
     /// where kind says so (kind null: nothing to do), then the word.  An armed share is raised before the card is
-    /// waited for (finish, close).
+    /// waited for (finish, close). With defer_launch, raise queues the kernels after planning, without a GPU wait.
     bool arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
-             std::string& err);
+             std::string& err, bool defer_launch = false);
     bool preload_kernels(std::string& err);  // load launch() kernels on this device while no window runs
     bool raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err);
     /// open_plain: `n` scratch slots of `bytes` each, for experts the card computes for one share without holding them.
@@ -276,7 +276,8 @@ private:
     bool armed_stq_ = false;                          ///< the armed share runs the STQ/EXL3 v8 float-activation path
     int64_t armed_layer_ = 0;                         ///< the layer passed to the last raise (for run_fetched)
     bool queued_ = false;                             ///< a share was armed since the stream was last seen idle
-    int64_t armed_tok_ = 0, armed_k_ = 0;
+    int64_t armed_tok_ = 0, armed_k_ = 0, armed_grid_groups_ = 0;
+    bool defer_launch_ = false;
     kernels::NativeExpertLayout armed_L_{};           ///< the armed share's kernels, which its fetched entries run too
     std::vector<int32_t> plan_experts_;               ///< [group] expert id for h_meta_
     std::vector<int32_t> fplan_experts_;              ///< [group] expert id for h_fplan_
@@ -309,6 +310,7 @@ private:
     /// The layouts whose kernels have run on this card: the first share of a layout runs them with an empty plan first
     std::vector<kernels::NativeExpertLayout> loaded_;
     /// Spins until the stream has run what was queued.
+    void launch_armed(bool resident);
     bool idle(std::string& err);
     /// The plan of a share in h_meta_ (and row_of_): its groups and entries, or false when an entry is not resident.
     bool plan(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t k, const int32_t* kind, int& groups, int& rows,

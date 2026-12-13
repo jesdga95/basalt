@@ -582,12 +582,12 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     // router's ids; background promotion pieces for other layers are pumped behind mark_gap() after the sum so
     // copy_stream_ uses the inter-layer attention/head gap instead of contending with this layer's fetch_stream_.
     tier_->pump(tl, 0);
-    // the second card's share goes out while the head runs: its kernels wait on the card for the plan
+    // In host-join mode the peer launches from raise() once routing has produced the plan.
     core::PeerExperts* peer = tier_->peer_for(tl);
     if (peer) {
         kernels::NativeExpertLayout limited = lay;
         limited.swiglu_limit = g_.clamp_exp[(size_t) l];
-        if (!peer->arm(limited, h_x_, G, K, core::policy::peer_groups(G), err)) return false;
+        if (!peer->arm(limited, h_x_, G, K, core::policy::peer_groups(G), err, peer_host_join_)) return false;
         pd.peer = peer;
     }
     if (!await_ids(err)) return false;
@@ -644,7 +644,8 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
         pd.reading = pd.reading || lk.reading[i];
         on_peer = on_peer || lk.peer[i];
     }
-    if (pd.cpu || pd.reading || on_peer) pd.word = ++sc_->join_seq;   // the weighted sum waits for the host's rows
+    // A host join needs neither the GPU wait word nor the read-ahead tied to it.
+    if (!peer_host_join_ && (pd.cpu || pd.reading || on_peer)) pd.word = ++sc_->join_seq;
     // a promotion only queues its copies (they go out at a later pump), so it is decided now and the copies start behind
     // this layer's sum; experts still being read from the file are decided once they landed
     if (pd.cpu && !pd.reading) tier_->promote(tl, lk);
@@ -695,16 +696,16 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     }
     // the second card's fetched experts run once their copies land, long after these launches
     if (peer && !peer->run_fetched(err)) return false;
+    if (peer_host_join_ && !join_moe(err)) return false;
     if (pd.word) wait_word_mark(d_words_ + 1, pd.word, ra_mark_, st);
     const float* const* rows = (const float* const*) ((uint8_t*) ex_plan_ + offsetof(Put, rows));
     weighted_sum_window(rows, rw_ + (size_t) g0 * K, G, K, L, lat_out_ + (size_t) g0 * L, st);
-    if (!pd.reading) {
-        tier_->mark_gap(st);   // the promotions' copies start behind the sum, using the next layer's attention/head gap
-        tier_->pump(-1, 2 + G);
-    }
+    // With a host join, even file reads finish before the sum is queued.
+    if (!pd.reading || peer_host_join_) tier_->mark_gap(st);
+    if (!pd.reading) tier_->pump(-1, 2 + G);
     // the rows land and the word is written on the joiner thread, while this thread queues the next layer's work: the
     // card goes on as soon as the CPU's and the second card's rows are in, not once the next launches are out
-    if (use_joiner_ && pd.word && !pd.reading) {
+    if (pd.word && !pd.reading) {
         if (!joiner_.joinable()) joiner_ = std::thread([this] { joiner_loop(); });
         {
             std::lock_guard<std::mutex> g(jm_);
