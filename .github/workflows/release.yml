@@ -91,6 +91,21 @@ jobs:
       - name: Package
         run: python tools/package_release.py --tag "$TAG" --platform "${{ matrix.platform }}" --out dist
 
+      # the toolkit this archive was built with, for release.json
+      - name: Toolkit sidecar
+        env:
+          CUDA: ${{ matrix.cuda_version || env.CUDA_VERSION }}
+        run: |
+          mkdir meta
+          printf '{"cuda_version": "%s"}\n' "$CUDA" > "meta/${{ matrix.platform }}.json"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: meta-${{ matrix.platform }}
+          path: meta/*
+          if-no-files-found: error
+          retention-days: 7
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: archive-${{ matrix.platform }}
@@ -115,11 +130,16 @@ jobs:
           pattern: archive-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: meta-*
+          path: meta
+          merge-multiple: true
       # release.json lists the archives (name, size, SHA-256), the commit, the CUDA toolkit and the lowest driver; release.json.minisig
       # is its minisign signature (docs/release-manifest.md). The signing key is the secret BASALT_SIGN_KEY, the contents of a
       # minisign secret key file made without a password. Without it a v* tag fails here, so no release goes out unsigned; any other
       # ref (a test run on a branch) skips the signature and publishes no manifest.
-      # TODO(Jay): add the secret BASALT_SIGN_KEY, and pin the matching public key in docs/release-manifest.md.
+      # TODO: add the secret BASALT_SIGN_KEY, and pin the matching public key in docs/release-manifest.md.
       - name: Manifest
         env:
           SIGN_KEY: ${{ secrets.BASALT_SIGN_KEY }}
@@ -129,9 +149,7 @@ jobs:
             echo "BASALT_SIGN_KEY is not set; no manifest for $TAG"; exit 0
           fi
           commit=$(git rev-parse HEAD)
-          # the toolchain version of each archive's build: the Windows on Arm row builds against its own toolkit (the matrix above)
-          python tools/release_manifest.py --tag "$TAG" --commit "$commit" --assets dist --out release.json \
-            --cuda "$CUDA_VERSION" --cuda-for windows-arm64=13.5.0 --min-driver 580
+          python tools/release_manifest.py --tag "$TAG" --commit "$commit" --assets dist --meta meta --out release.json
           sudo apt-get install -y minisign
           printf '%s\n' "$SIGN_KEY" > "$RUNNER_TEMP/sign.key"
           minisign -S -s "$RUNNER_TEMP/sign.key" -m release.json -x release.json.minisig -t "basalt $TAG"

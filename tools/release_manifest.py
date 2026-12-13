@@ -2,11 +2,11 @@
 """Writes release.json, the manifest of a release: the version, tag and commit, the CUDA toolkit and the lowest NVIDIA driver
 release it needs, and the name, size and SHA-256 of every archive attached to the release.
 
-    python tools/release_manifest.py --tag v0.7.4 --commit SHA --assets DIR --out release.json
-        [--cuda 13.0.2] [--cuda-for PLATFORM=VERSION ...] [--min-driver 580]
+    python tools/release_manifest.py --tag v0.7.4 --commit SHA --assets DIR --meta DIR --out release.json
 
-Every file in DIR is an asset; the manifest and its signature are written elsewhere. The format is described in
-docs/release-manifest.md.
+Every file in --assets is an asset; the manifest and its signature are written elsewhere. --meta holds one
+`<platform>.json` per archive, written by that archive's build job: {"cuda_version": "13.0.2"}, the toolkit it was built
+with. The lowest driver is the number in data/min-driver.txt. The format is described in docs/release-manifest.md.
 """
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ def sha256_of(path: Path) -> str:
     return h.hexdigest()
 
 
-def manifest(tag: str, commit: str, assets: Path, cuda: str, cuda_for: dict[str, str], min_driver: int) -> dict:
+def manifest(tag: str, commit: str, assets: Path, meta: Path, min_driver: int) -> dict:
     m = TAG.fullmatch(tag)
     if not m:
         raise ValueError(f"tag {tag!r} is not v<major>.<minor>.<patch>")
@@ -44,13 +44,15 @@ def manifest(tag: str, commit: str, assets: Path, cuda: str, cuda_for: dict[str,
         if not a:
             raise ValueError(f"{p.name} is not a release archive (basalt-<tag>-<platform>.tar.gz or .zip)")
         platform = a["platform"]
+        sidecar = meta / f"{platform}.json"
+        if not sidecar.is_file():
+            raise ValueError(f"{sidecar} is missing: the build of {p.name} wrote no toolkit version")
+        cuda = json.loads(sidecar.read_text(encoding="utf-8")).get("cuda_version")
+        if not isinstance(cuda, str) or not cuda:
+            raise ValueError(f"{sidecar} has no cuda_version")
         out.append({"name": p.name, "platform": platform, "size": p.stat().st_size, "sha256": sha256_of(p),
-                    "cuda_version": cuda_for.get(platform, cuda)})
-    unused = set(cuda_for) - {a["platform"] for a in out}
-    if unused:
-        raise ValueError("--cuda-for names platforms with no archive: " + ", ".join(sorted(unused)))
-    return {"schema": 1, "version": m[1], "tag": tag, "commit": commit, "cuda_version": cuda,
-            "min_driver": min_driver, "assets": out}
+                    "cuda_version": cuda})
+    return {"schema": 1, "version": m[1], "tag": tag, "commit": commit, "min_driver": min_driver, "assets": out}
 
 
 def main() -> int:
@@ -59,15 +61,13 @@ def main() -> int:
     ap.add_argument("--commit", required=True)
     ap.add_argument("--assets", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
-    ap.add_argument("--cuda", required=True, help="the CUDA toolkit the archives are built with")
-    ap.add_argument("--cuda-for", action="append", default=[], metavar="PLATFORM=VERSION",
-                    help="a platform built with another toolkit")
-    ap.add_argument("--min-driver", required=True, type=int, help="the lowest NVIDIA driver release (580)")
+    ap.add_argument("--meta", required=True, type=Path, help="the folder of <platform>.json build sidecars")
+    ap.add_argument("--min-driver-file", type=Path, default=Path(__file__).resolve().parents[1] / "data" / "min-driver.txt",
+                    help="the file holding the lowest NVIDIA driver release")
     a = ap.parse_args()
     try:
-        cuda_for = dict(w.split("=", 1) for w in a.cuda_for)
-        doc = manifest(a.tag, a.commit, a.assets, a.cuda, cuda_for, a.min_driver)
-    except ValueError as e:
+        doc = manifest(a.tag, a.commit, a.assets, a.meta, int(a.min_driver_file.read_text().strip()))
+    except (ValueError, OSError) as e:
         sys.exit(f"release_manifest: {e}")
     a.out.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
     print(a.out)
