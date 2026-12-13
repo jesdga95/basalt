@@ -8,7 +8,6 @@ grammar: it answers at once and never opens a thinking block. Without any gramma
 {"kind": "text", "calls": <tools offered>, "think": false}."""
 from __future__ import annotations
 
-import copy
 import json
 
 from serve.frontend import tool_choice_of
@@ -16,20 +15,40 @@ from serve.frontend import tool_choice_of
 REQUEST_KEY = "_grammar"        # in the request dict handed to the engine
 GPROMPT_KEY = "_gprompt"        # token count of the original prompt when generated/forced tokens follow it
 
+_MISSING = object()
+
 
 def _strict(value) -> bool:
     """True when a tool list (any API shape, namespaces included) or a schema spec has strict: true."""
     if isinstance(value, dict):
-        return value.get("strict") is True or _strict(value.get("function")) or _strict(value.get("tools"))
+        if value.get("strict") is True:
+            return True
+        fn = value.get("function")
+        if fn is not None and _strict(fn):
+            return True
+        nested = value.get("tools")
+        return nested is not None and _strict(nested)
     if isinstance(value, list):
-        return any(_strict(v) for v in value)
+        for v in value:
+            if _strict(v):
+                return True
     return False
 
 
 def _as_function(tool: dict) -> dict:
-    """A tool in the OpenAI function-object shape."""
-    return tool if tool.get("type") == "function" and isinstance(tool.get("function"), dict) \
-        else {"type": "function", "function": tool}
+    """A tool in the OpenAI function-object shape, opening non-strict parameters without mutating `tool`."""
+    wrapped = tool.get("type") == "function" and isinstance((fn := tool.get("function")), dict)
+    if not wrapped:
+        fn = tool
+    if not fn.get("strict"):
+        params = fn.get("parameters", _MISSING)
+        if params is _MISSING:
+            fn = {**fn, "parameters": {"additionalProperties": True}}
+            return {**tool, "function": fn} if wrapped else {"type": "function", "function": fn}
+        if isinstance(params, dict) and "additionalProperties" not in params:
+            fn = {**fn, "parameters": {**params, "additionalProperties": True}}
+            return {**tool, "function": fn} if wrapped else {"type": "function", "function": fn}
+    return tool if wrapped else {"type": "function", "function": fn}
 
 
 def grammar_spec(enabled: bool, tools, tool_choice, raw_tools, response_format) -> dict | None:
@@ -47,22 +66,17 @@ def grammar_spec(enabled: bool, tools, tool_choice, raw_tools, response_format) 
         answer = {"kind": "json_object"}
     if not tools:
         return answer
-    calls = [copy.deepcopy(_as_function(t)) for t in tools]
-    for call in calls:
-        fn = call["function"]
-        if not fn.get("strict"):
-            params = fn.setdefault("parameters", {})
-            if isinstance(params, dict) and "additionalProperties" not in params:
-                params["additionalProperties"] = True
     kind_tc, forced_name = tool_choice_of(tool_choice)
-    if answer and kind_tc == "auto":
+    use_answer = bool(answer and kind_tc == "auto")
+    if not use_answer and not enabled and not _strict(raw_tools):
+        return None
+    calls = [_as_function(t) for t in tools]
+    if use_answer:
         return dict(answer, tools=calls)
-    if enabled or _strict(raw_tools):
-        tc = "auto" if tool_choice is None else tool_choice
-        if kind_tc == "named" and isinstance(tool_choice, dict) and tool_choice.get("namespace"):
-            tc = {"type": "function", "function": {"name": forced_name}}
-        return {"kind": "tools", "tools": calls, "tool_choice": tc}
-    return None
+    tc = "auto" if tool_choice is None else tool_choice
+    if kind_tc == "named" and isinstance(tool_choice, dict) and tool_choice.get("namespace"):
+        tc = {"type": "function", "function": {"name": forced_name}}
+    return {"kind": "tools", "tools": calls, "tool_choice": tc}
 
 
 def unenforced(enabled: bool, response_format) -> bool:
