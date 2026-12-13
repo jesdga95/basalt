@@ -304,9 +304,9 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
                     ++bad;
                 }
                 // the plain grouped launch (no programmatic dependents) must match the dependent one bit for bit
-                k::native_grouped_set_dependents(false);
+                const bool dep_prev = k::native_grouped_set_dependents(false);
                 const auto plain = S.result(false, gy, junk, s);
-                (void) k::native_grouped_set_dependents(true);
+                k::native_grouped_set_dependents(dep_prev);
                 size_t pdiff = 0;
                 for (size_t i = 0; i < ref.size(); ++i) pdiff += got[i] != plain[i];
                 if (pdiff) {

@@ -165,5 +165,14 @@ inline bool pdl_will_launch(const void* func) {
 #endif
 }
 
+/// Consumes one plain allowance of the scope, as launch_pdl's plain branch does; true when one was consumed.
+inline bool pdl_consume_plain() {
+#if defined(PDL_LAUNCH)
+    PdlState& ps = pdl_state();
+    if (ps.on && ps.plain > 0) { --ps.plain; return true; }
+#endif
+    return false;
+}
+
 }  // namespace basalt::kernels
 #endif

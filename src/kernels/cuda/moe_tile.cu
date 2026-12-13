@@ -15,6 +15,8 @@
 #include <cuda_runtime.h>
 
 #include <cstdlib>
+#include <utility>
+#include <vector>
 
 namespace basalt::kernels::moe {
 namespace {
@@ -117,19 +119,19 @@ template<typename KT, typename KF, typename... Args>
 void launch_tile(KT kt, KF kf, dim3 grid, dim3 block, size_t smem, cudaStream_t s, Args... args) {
     const bool pdl = pdl_will_launch((const void*) kt);
     const void* kern = pdl ? (const void*) kt : (const void*) kf;
-    static thread_local int set_dev = -1;
-    static thread_local const void* set_kern = nullptr;
+    static thread_local std::vector<std::pair<const void*, int>> set_kerns;
     int dev = 0;
     cudaGetDevice(&dev);
-    if (set_dev != dev || set_kern != kern) {
-        cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-        set_dev = dev;
-        set_kern = kern;
-    }
+    bool set_done = false;
+    for (const auto& kd : set_kerns) set_done = set_done || (kd.first == kern && kd.second == dev);
+    if (!set_done && cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) == cudaSuccess)
+        set_kerns.emplace_back(kern, dev);
     if (pdl)
         launch_pdl(kt, grid, block, smem, s, args...);
-    else
+    else {
+        (void) pdl_consume_plain();   // the plain launch takes one plain allowance, as launch_pdl's plain branch does
         kf<<<grid, block, smem, s>>>(args...);
+    }
 }
 
 template<class C>
