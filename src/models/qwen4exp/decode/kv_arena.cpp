@@ -193,4 +193,127 @@ uint64_t KvArena::unmap_bytes(int64_t cells) const {
     return b;
 }
 
+uint64_t KvArena::share_prefix_from(KvArena& src, int64_t prefix_cells, std::string& err) {
+    err.clear();
+    if (this == &src || flat_ || src.flat_ || ring_ || src.ring_ || arrays_.size() != src.arrays_.size() ||
+        page_cells_ <= 0 || page_cells_ != src.page_cells_ || gran_ == 0 || gran_ != src.gran_ || prefix_cells <= 0)
+        return 0;
+    const int64_t immutable_pages = std::min<int64_t>(pages_, prefix_cells / page_cells_);
+    if (immutable_pages <= 0) return 0;
+    uint64_t total_shared = 0;
+    for (size_t i = 0; i < arrays_.size(); ++i) {
+        Array& a = arrays_[i];
+        Array& sa = src.arrays_[i];
+        if (!a.contents.empty() || !sa.contents.empty() || a.page_bytes != sa.page_bytes ||
+            a.tail_bytes != sa.tail_bytes || a.page_bytes == 0)
+            continue;
+        const uint64_t immutable_bytes = (uint64_t) immutable_pages * a.page_bytes;
+        std::string why;
+        const uint64_t shared = a.range->share_prefix_from(*sa.range, immutable_bytes, why);
+        if (!why.empty()) {
+            err = "sharing KV prefix pages failed: " + why;
+            recount();
+            return 0;
+        }
+        // Any pre-existing read-only extents past `shared` in `this` must become writable before tail copy/writes.
+        if (!a.range->privatize_from(shared, 0, why, nullptr, reservoir_)) {
+            err = "privatizing KV tail past shared prefix failed: " + why;
+            recount();
+            return 0;
+        }
+        if (shared > 0) {
+            const uint64_t backed = a.range->backed();
+            a.extents.clear();
+            for (uint64_t off = 0; off < backed; off += gran_) a.extents.push_back({off, std::min(gran_, backed - off)});
+            total_shared += shared;
+        }
+    }
+    recount();
+    return total_shared;
+}
+
+bool KvArena::privatize_from(int64_t cells, std::string& err) {
+    if (flat_ || ring_ || page_cells_ <= 0) return true;
+    const int64_t pages = cells > 0 ? std::min<int64_t>(pages_, cells / page_cells_) : 0;
+    for (Array& a : arrays_) {
+        if (!a.contents.empty() || a.range->read_only_end() == 0) continue;
+        const uint64_t byte_off = (uint64_t) pages * a.page_bytes;
+        if (byte_off >= a.range->read_only_end()) continue;
+        std::string why;
+        if (!a.range->privatize_from(byte_off, 0, why, nullptr, reservoir_)) {
+            err = "privatizing shared KV prefix failed: " + why;
+            return false;
+        }
+    }
+    return true;
+}
+
+bool KvArena::has_read_only() const {
+    if (flat_) return false;
+    for (const Array& a : arrays_)
+        if (a.range && a.range->read_only_end() > 0) return true;
+    return false;
+}
+
+bool KvArena::needs_privatize(int64_t cells) const {
+    if (flat_ || ring_ || page_cells_ <= 0) return false;
+    const int64_t pages = cells > 0 ? std::min<int64_t>(pages_, cells / page_cells_) : 0;
+    for (const Array& a : arrays_) {
+        if (!a.contents.empty() || !a.range || a.range->read_only_end() == 0) continue;
+        if ((uint64_t) pages * a.page_bytes < a.range->read_only_end()) return true;
+    }
+    return false;
+}
+
+uint64_t KvArena::shared_bytes() const {
+    if (flat_) return 0;
+    uint64_t b = 0;
+    for (const Array& a : arrays_)
+        if (a.range) b += a.range->shared_bytes();
+    return b;
+}
+
+int64_t KvArena::shared_cells() const {
+    if (flat_ || ring_ || arrays_.empty() || page_cells_ <= 0) return 0;
+    int64_t pages = pages_;
+    bool any = false;
+    for (const Array& a : arrays_) {
+        if (!a.contents.empty() || !a.range || a.page_bytes == 0) continue;
+        any = true;
+        const uint64_t ro = a.range->read_only_end();
+        pages = std::min<int64_t>(pages, (int64_t) ((ro > a.tail_bytes ? ro - a.tail_bytes : 0) / a.page_bytes));
+    }
+    return any ? std::max<int64_t>(pages * page_cells_ - margin_, 0) : 0;
+}
+
+uint64_t KvArena::unique_mapped_bytes(std::unordered_set<unsigned long long>& seen) const {
+    if (flat_) return mapped_bytes();
+    uint64_t b = 0;
+    for (const Array& a : arrays_)
+        if (a.range) b += a.range->unique_bytes(seen);
+    return b;
+}
+
+uint64_t KvArena::shared_prefix_for_ptr(const KvArena& other, const void* ptr, const void* other_ptr,
+                                        uint64_t& ptr_offset) const {
+    ptr_offset = 0;
+    if (flat_ || other.flat_ || ptr == nullptr || other_ptr == nullptr || arrays_.size() != other.arrays_.size())
+        return 0;
+    const auto p = reinterpret_cast<uintptr_t>(ptr);
+    const auto op = reinterpret_cast<uintptr_t>(other_ptr);
+    for (size_t i = 0; i < arrays_.size(); ++i) {
+        const Array& a = arrays_[i];
+        const Array& oa = other.arrays_[i];
+        if (!a.range || !oa.range || !a.range->data() || !oa.range->data()) continue;
+        const auto base = reinterpret_cast<uintptr_t>(a.range->data());
+        if (p < base || p >= base + a.reserved) continue;
+        const uint64_t off = (uint64_t) (p - base);
+        const auto obase = reinterpret_cast<uintptr_t>(oa.range->data());
+        if (op < obase || op >= obase + oa.reserved || (uint64_t) (op - obase) != off) return 0;
+        ptr_offset = off;
+        return a.range->shared_prefix_with(*oa.range, a.range->backed());
+    }
+    return 0;
+}
+
 }  // namespace basalt::core

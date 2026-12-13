@@ -143,7 +143,13 @@ back), so the count a refusal names starts. The cache is sized as without a floo
 placement as it is, a larger one takes the cache's tail (`graph_room_side`), as a conversation of that size would. While serving, a grow counts the floor's free
 pages before any device memory (`kv_fresh_bytes`), and so do the ceiling and the reproducible budget. An idle conversation
 does not leave VRAM for a read's buffers while every page out is inside the floor (`park_frees_vram`): its cells would go back
-to the floor, not to the card. A start whose sessions
+to the floor, not to the card. When one slot copies a shared prompt prefix from another (`Engine::slot_copy_cells`), complete
+immutable VMM granules strictly below the prefix boundary are multi-mapped read-only (`CU_MEM_ACCESS_FLAGS_PROT_READ`) into
+the destination's virtual range (`ElasticArray::share_prefix_from` / `KvArena::share_prefix_from`) with zero copy and zero
+extra physical VRAM; empty batch slots defer KV backing until `restore()` checks for a live slot prefix so no temporary
+private VRAM is allocated for the shared span, `conversation_kv_copy` copies only the remaining partial-granule tail, and any
+subsequent rewind or reset into the shared range privatizes affected granules copy-on-write (flipping sole-owner granules back
+to read-write in place). A start whose sessions
 hold their whole K/V anyway (KV streaming, `--vram-elastic`, a dense pack, a context the base cells cover) says the floor is
 held already.
 

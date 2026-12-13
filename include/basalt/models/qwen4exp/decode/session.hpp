@@ -23,6 +23,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace basalt::core {
@@ -124,6 +125,16 @@ uint64_t session_kv_grow_bytes(const SessionState& s, int64_t cells);
 uint64_t session_kv_bytes_for(const SessionState& s, int64_t cells);
 /// The VRAM backing the session's elastic KV now (0 when it is not elastic).
 uint64_t session_kv_mapped_bytes(const SessionState& s);
+/// Unique physical VRAM bytes backed by `s` not yet counted in `seen` (deduplicates shared COW prefix granules).
+uint64_t session_kv_unique_mapped_bytes(const SessionState& s, std::unordered_set<unsigned long long>& seen);
+uint64_t session_kv_shared_bytes(const SessionState& s);
+int64_t session_kv_shared_cells(const SessionState& s);
+bool session_kv_has_read_only(const SessionState& s);
+bool session_kv_needs_privatize(const SessionState& s, int64_t cells);
+/// Shares immutable complete physical prefix granules of `src` strictly below `prefix_cells` read-only into `dst`.
+uint64_t session_kv_share_prefix(SessionState& dst, SessionState& src, int64_t prefix_cells, std::string& err);
+/// Ensures all backed elastic KV granules overlapping `[cells, max_cells)` are privately writable (copy-on-write).
+bool session_kv_privatize_from(SessionState& s, int64_t cells, std::string& err);
 bool session_kv_map(SessionState& s, int64_t cells, std::string& err);
 bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err);
 /// The bytes `session_kv_unmap(s, cells)` would release, over the same arenas.
