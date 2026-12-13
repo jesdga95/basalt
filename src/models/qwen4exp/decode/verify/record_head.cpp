@@ -85,8 +85,8 @@ bool Verifier::WindowRecorder::head() {
             }
         if (taps_last && v_.df_taps_event() != nullptr && cs == v_.cs_)
             cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
-        static const bool tp_topk_flag = basalt::core::exp_flag("tp_head_topk", 1.0) != 0.0;
-        const bool tp_topk_on = tp_topk_flag && T <= TpSync::kHeadMaxT && v_.head_keep_d_ != nullptr;
+        // the head merge at the sampler's keep level (rank 1 sends its picks, or all its logits)
+        const bool tp_topk_on = T <= TpSync::kHeadMaxT && v_.head_keep_d_ != nullptr;
         if (v_.tp_sync_ != nullptr && v_.tp_rank_ == 1 && v_.tp_head_w_ != nullptr) {
             try {
                 w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);

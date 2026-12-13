@@ -497,9 +497,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         void* q8_tmp[2] = {nullptr, nullptr};
         size_t q8_cap[2] = {0, 0};
         std::vector<uint8_t> col_buf;
-        static const int df_fp4 = (int) basalt::core::exp_flag("dflash2_nvfp4", 2.0);
-        auto upload_mat = [&](const std::string& name, int64_t full_rows, int64_t full_K, Slice sl, bool on_rank1,
-                              bool try_nvfp4 = false) -> Mat {
+        auto upload_mat = [&](const std::string& name, int64_t full_rows, int64_t full_K, Slice sl, bool on_rank1) -> Mat {
             Mat m;
             uint64_t off = 0;
             std::string type;
@@ -537,7 +535,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
                 m.fmt = wg::Format::Nvfp4;
                 return m;
             }
-            // Q8_0 -> sliced compact Q8_0 -> NVFP4_PLANES (when enabled) or wg::q8_planes on target device
+            // Q8_0 -> sliced compact Q8_0 -> wg::q8_planes on the target device (the stored codes, regrouped)
             const int64_t out_rows = (sl == Slice::Row0 || sl == Slice::Row1) ? full_rows / 2 : full_rows;
             const int64_t out_K = (sl == Slice::Col0 || sl == Slice::Col1) ? full_K / 2 : full_K;
             const size_t nb = (size_t) (out_rows * out_K) / 32 * 34;
@@ -563,17 +561,6 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
                 err = "dflash2 TP=2: upload failed (" + name + ")";
                 return m;
             }
-            if (try_nvfp4 && kernels::nvfp4p::fits(out_rows, out_K)) {
-                const size_t fp4_b = kernels::nvfp4p::bytes(out_rows, out_K);
-                void* dst = on_rank1 ? tp_dev(fp4_b, ok) : dev(fp4_b, ok);
-                float* sc = (float*) (on_rank1 ? tp_dev(sizeof(float), ok) : dev(sizeof(float), ok));
-                if (!ok) { err = "dflash2 TP=2: out of device memory (" + name + ")"; return m; }
-                kernels::nvfp4p::from_q8(q8_tmp[ri], out_rows, out_K, dst, sc, nullptr);
-                m.w = (const uint8_t*) dst;
-                m.scale = sc;
-                m.fmt = wg::Format::Nvfp4;
-                return m;
-            }
             void* dst = on_rank1 ? tp_dev(nb, ok) : dev(nb, ok);
             if (!ok) { err = "dflash2 TP=2: out of device memory (" + name + ")"; return m; }
             wg::q8_planes(q8_tmp[ri], out_rows, out_K, dst, nullptr);
@@ -593,11 +580,9 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         tp_.norm = upload_f32("norm.weight", N, true);
         sel_h_ = upload_mat("candidate_selector.hidden_projection.weight", c_.rank, N, Slice::Full, false);
         // Replicated fc + hidden_norm on both ranks
-        const bool fp4_fc = df_fp4 >= 2;
-        const bool fp4_layers = df_fp4 >= 1;
-        fc_ = upload_mat("fc.weight", N, N * NT, Slice::Full, false, fp4_fc);
+        fc_ = upload_mat("fc.weight", N, N * NT, Slice::Full, false);
         hidden_norm_ = upload_f32("hidden_norm.weight", N, false);
-        tp_.fc = upload_mat("fc.weight", N, N * NT, Slice::Full, true, fp4_fc);
+        tp_.fc = upload_mat("fc.weight", N, N * NT, Slice::Full, true);
         tp_.hidden_norm = upload_f32("hidden_norm.weight", N, true);
 
         // Sharded drafter layers on Rank 0 and Rank 1
@@ -607,20 +592,20 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
             const std::string p = "layers." + std::to_string(l) + ".";
             Layer& D0 = L_[(size_t) l];
             Layer& D1 = tp_.L[(size_t) l];
-            D0.q = upload_mat(p + "self_attn.q_proj.weight", AQ_full, N, Slice::Row0, false, fp4_layers);
-            D1.q = upload_mat(p + "self_attn.q_proj.weight", AQ_full, N, Slice::Row1, true, fp4_layers);
-            D0.k = upload_mat(p + "self_attn.k_proj.weight", KV_full, N, Slice::Row0, false, fp4_layers);
-            D1.k = upload_mat(p + "self_attn.k_proj.weight", KV_full, N, Slice::Row1, true, fp4_layers);
-            D0.v = upload_mat(p + "self_attn.v_proj.weight", KV_full, N, Slice::Row0, false, fp4_layers);
-            D1.v = upload_mat(p + "self_attn.v_proj.weight", KV_full, N, Slice::Row1, true, fp4_layers);
-            D0.o = upload_mat(p + "self_attn.o_proj.weight", N, AQ_full, Slice::Col0, false, fp4_layers);
-            D1.o = upload_mat(p + "self_attn.o_proj.weight", N, AQ_full, Slice::Col1, true, fp4_layers);
-            D0.gate = upload_mat(p + "mlp.gate_proj.weight", c_.ff, N, Slice::Row0, false, fp4_layers);
-            D1.gate = upload_mat(p + "mlp.gate_proj.weight", c_.ff, N, Slice::Row1, true, fp4_layers);
-            D0.up = upload_mat(p + "mlp.up_proj.weight", c_.ff, N, Slice::Row0, false, fp4_layers);
-            D1.up = upload_mat(p + "mlp.up_proj.weight", c_.ff, N, Slice::Row1, true, fp4_layers);
-            D0.down = upload_mat(p + "mlp.down_proj.weight", N, c_.ff, Slice::Col0, false, fp4_layers);
-            D1.down = upload_mat(p + "mlp.down_proj.weight", N, c_.ff, Slice::Col1, true, fp4_layers);
+            D0.q = upload_mat(p + "self_attn.q_proj.weight", AQ_full, N, Slice::Row0, false);
+            D1.q = upload_mat(p + "self_attn.q_proj.weight", AQ_full, N, Slice::Row1, true);
+            D0.k = upload_mat(p + "self_attn.k_proj.weight", KV_full, N, Slice::Row0, false);
+            D1.k = upload_mat(p + "self_attn.k_proj.weight", KV_full, N, Slice::Row1, true);
+            D0.v = upload_mat(p + "self_attn.v_proj.weight", KV_full, N, Slice::Row0, false);
+            D1.v = upload_mat(p + "self_attn.v_proj.weight", KV_full, N, Slice::Row1, true);
+            D0.o = upload_mat(p + "self_attn.o_proj.weight", N, AQ_full, Slice::Col0, false);
+            D1.o = upload_mat(p + "self_attn.o_proj.weight", N, AQ_full, Slice::Col1, true);
+            D0.gate = upload_mat(p + "mlp.gate_proj.weight", c_.ff, N, Slice::Row0, false);
+            D1.gate = upload_mat(p + "mlp.gate_proj.weight", c_.ff, N, Slice::Row1, true);
+            D0.up = upload_mat(p + "mlp.up_proj.weight", c_.ff, N, Slice::Row0, false);
+            D1.up = upload_mat(p + "mlp.up_proj.weight", c_.ff, N, Slice::Row1, true);
+            D0.down = upload_mat(p + "mlp.down_proj.weight", N, c_.ff, Slice::Col0, false);
+            D1.down = upload_mat(p + "mlp.down_proj.weight", N, c_.ff, Slice::Col1, true);
             D0.conv_a = upload_mat(p + "attention_conv.kernel_projection.weight", 4LL * groups, N, Slice::Full, false);
             D1.conv_a = upload_mat(p + "attention_conv.kernel_projection.weight", 4LL * groups, N, Slice::Full, true);
             D0.conv_f = upload_mat(p + "mlp_conv.kernel_projection.weight", 4LL * groups, N, Slice::Full, false);

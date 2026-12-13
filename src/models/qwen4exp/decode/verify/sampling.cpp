@@ -60,8 +60,7 @@ int Verifier::head_keep() const {
 }
 
 void Verifier::set_head_keep(int keep) {
-    static const bool tp_topk_on = basalt::core::exp_flag("tp_head_topk", 1.0) != 0.0;
-    const bool tp_head = tp_sync_ != nullptr && tp_topk_on && le_ >= g_->n_layers;
+    const bool tp_head = tp_sync_ != nullptr && le_ >= g_->n_layers;
     // the window records the two-stage head only where it ends the model, without the head split
     const bool on = head_keep_d_ != nullptr && le_ >= g_->n_layers && (hs_rows_ == 0 || hs_two_ || tp_head);
     head_screened_ = on && keep > 0;

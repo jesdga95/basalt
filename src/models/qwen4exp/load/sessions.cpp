@@ -674,7 +674,7 @@ int sessions(Context& context) {
     if (!o.dflash2.empty() && o.spec >= 2) {
         const basalt::core::OnDevice on_df(last_st ? last_st->dev : -1);
         const basalt::core::ModelGeometry& df_g = tp_on ? context.tp->g_full : g;
-        const int df_tp_dev = (tp_on && basalt::core::exp_flag("tp_dflash2", 1.0) != 0.0) ? context.tp->dev : -1;
+        const int df_tp_dev = tp_on ? context.tp->dev : -1;   // tensor mode: the drafter is split as the target is
         if (!dflash2.load(srcs.dflash2, srcs.mtp_draft_vocab, model_file.meta(), df_g, std::max(o.batch, 1),
                           basalt::models::qwen4exp::window_rows(o), err, df_tp_dev,
                           tp_on ? context.tp->link : basalt::kernels::TpLink::P2P)) {
@@ -755,10 +755,9 @@ int sessions(Context& context) {
                 basalt::log::error("basalt generate", "TP=2 requires an int8 LM head (head_i8)");
                 return 1;
             }
-            // Split vocab on a 128-row boundary (default 54/46 so Rank 1's P2P logit push overlaps Rank 0's tail):
-            // Rank 0 keeps full head_i8 (for DFlash 2) and computes [0, r0), Rank 1 loads [r0, n_vocab).
-            const int pct = std::clamp((int) basalt::core::exp_flag("tp_head_pct", 50.0), 30, 70);
-            tp.head_r0 = (int) ((((n_vocab * pct) / 100) / 128) * 128);
+            // the vocab split in two halves on a 128-row boundary: rank 0 keeps the full head_i8 (for DFlash 2) and
+            // computes [0, r0), rank 1 loads [r0, n_vocab)
+            tp.head_r0 = (int) (((n_vocab / 2) / 128) * 128);
             tp.head_r1 = (int) n_vocab - tp.head_r0;
             const uint64_t slice_bytes = basalt::kernels::w8a8_plane_bytes(tp.head_r1, (int) g.n_embd);
             const int max_t = std::max(basalt::kernels::verify_window_rows(o.batch, o.spec), 64);

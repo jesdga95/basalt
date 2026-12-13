@@ -321,8 +321,9 @@ bool Dflash2Drafter::draft_block(int sess, int32_t anchor, int64_t pos, cudaStre
         // a window keeps drafts (scored tokens), then the anchor: the one kept token the rows may lack
         if (!send_vocab(&anchor, 1, s, err)) return false;
     }
-    static const bool graph_on = basalt::core::exp_flag("dflash2_graph", 1) != 0;
-    if (graph_on && !draft_graph_off_ && draft_warmed_ && pos_ok && ensure_draft_graph(sess, s)) {
+    // tensor mode replays the draft as one graph a rank, so neither rank's host work sits between the two ranks'
+    // launches; one card keeps its launches
+    if (tp_on_ && !draft_graph_off_ && draft_warmed_ && pos_ok && ensure_draft_graph(sess, s)) {
         if (tp_on_) {
             const OnDevice on1(tp_.dev);
             const cudaError_t le1 = cudaGraphLaunch(tp_.draft_graphs[(size_t) sess], tp_.draft_s);

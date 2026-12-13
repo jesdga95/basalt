@@ -190,11 +190,10 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
     const int B = c_.block;
     if (head->i8p() != nullptr && n_embd_ == kernels::head_topk::kHidden && c_.top_k <= kernels::head_topk::kTop) {
         // the int8 rows' 16 best per column, no logits: over the draft vocabulary's rows and the context rows when the pack
-        // lists one, else over every row.  Under TP=2 with dflash2_tp_head=1, split the listed vocabulary 50/50 across ranks.
+        // lists one, else over every row.  In tensor mode a listed vocabulary is split in two halves across the ranks.
         i8_planes_ = static_cast<const uint8_t*>(head->i8p());
         i8_scales_ = reinterpret_cast<const float*>(i8_planes_ + (((size_t) n_vocab * (size_t) n_embd_ + 15) & ~(size_t) 15));
-        static const bool tp_head_flag = basalt::core::exp_flag("dflash2_tp_head", 1.0) != 0.0;
-        const bool want_tp_head = tp_on_ && tp_head_flag && tp_.norm != nullptr &&
+        const bool want_tp_head = tp_on_ && tp_.norm != nullptr &&
                                   dflash2_head_mode(vocab_.empty() ? 0 : vocab_.size()) == Dflash2Head::Listed;
         bool split_done = false;
         int64_t scored = n_vocab;
