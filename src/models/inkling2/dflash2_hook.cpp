@@ -366,8 +366,10 @@ model::Result Dflash2Hook::draft_begin(int32_t anchor, int64_t pos, int n, void*
     pending_ = 0;
     batch_owner_ = nullptr;
     batch_slot_ = -1;
+    draft_stream_ = nullptr;
     n = std::min(n, kDf2Drafts);
     if (n < 1 || pos < 1 || pos - 1 >= hi_ || pos - 1 < lo_ || pos + kDf2Block > backed_cells()) return {};
+    draft_stream_ = stream;
 
     const Dflash2Geometry& d = w_->geo;
     const auto& s = w_->shared_scr_;
@@ -399,7 +401,7 @@ model::Result Dflash2Hook::draft_begin(int32_t anchor, int64_t pos, int n, void*
     return {};
 }
 
-model::Result Dflash2Hook::draft_end(int32_t* ids, float* conf, int max_n, int& n, void* stream) {
+model::Result Dflash2Hook::draft_end(int32_t* ids, float* conf, int max_n, int& n, void*) {
     n = 0;
     if (!w_) return {model::Status::NotImplemented, "inkling2: the pack has no drafter"};
     if (pending_ == 0) return {};
@@ -411,8 +413,9 @@ model::Result Dflash2Hook::draft_end(int32_t* ids, float* conf, int max_n, int& 
         pending_ = 0;
         return owner->take(slot, pend, ids, conf, max_n, n);
     }
-    if (cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess)
+    if (cudaStreamSynchronize((cudaStream_t) draft_stream_) != cudaSuccess)
         return {model::Status::Error, std::string("inkling2: dflash2 drafter: ") + cudaGetErrorString(cudaGetLastError())};
+    draft_stream_ = nullptr;
     const int lim = std::min(pending_, max_n);
     // the drafts end at the first id that is no token
     for (int i = 0; i < lim && ids_h_[i] >= 0 && ids_h_[i] < w_->n_vocab; ++i) {
@@ -508,6 +511,7 @@ bool Dflash2Hook::running_restored(int64_t pos, const uint8_t* head) {
     pending_ = 0;
     batch_owner_ = nullptr;
     batch_slot_ = -1;
+    draft_stream_ = nullptr;
     if (!head) {
         lo_ = hi_ = pos;
         return false;
@@ -538,8 +542,21 @@ bool Dflash2Hook::restore_cells(size_t kv_size, size_t at, int64_t positions, vo
     pending_ = 0;
     batch_owner_ = nullptr;
     batch_slot_ = -1;
+    draft_stream_ = nullptr;
     lo_ = hi_ = positions;   // empty until running_restored mounts the matching ring window
     return true;
+}
+
+bool Dflash2Hook::cells_plan(const Dflash2Hook& from, int64_t positions, core::CellCopyPlan& plan, int device) const {
+    if (&from == this || w_ != from.w_ || context_ != from.context_ || ring_ != from.ring_ ||
+        cache_.size() != from.cache_.size() || positions < 0 || positions > context_ ||
+        positions > from.backed_cells() || !usable() || !from.usable()) return false;
+    for (size_t l = 0; l < cache_.size(); ++l)
+        if (cache_[l].cap != from.cache_[l].cap) return false;
+    for (const Dflash2Hook* h : {this, &from})
+        if (h->pending_ > 0)
+            plan.add_stream(device, (cudaStream_t) (h->batch_owner_ ? h->batch_owner_->pending_stream() : h->draft_stream_));
+    return true;   // every positional cell is in the checkpoint's sliding-window rings
 }
 
 // ---- multi-session batched DFlash 2 commit & draft -------------------------------------------------------------------
@@ -691,6 +708,7 @@ model::Result Dflash2Batch::draft(Dflash2Hook* const* hooks, const int32_t* anch
         Dflash2Hook& hk = *hooks[i];
         hk.pending_ = 0;
         hk.batch_owner_ = nullptr;
+        hk.draft_stream_ = nullptr;
         hk.batch_slot_ = -1;
         const int ni = std::min(n[i], kDf2Drafts);
         const int64_t pi = pos[i];
