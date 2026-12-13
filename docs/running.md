@@ -152,7 +152,7 @@ the page always shows:
 - With no model loaded, a slow field of basalt columns on its own (8 frames a second, paused while the tab is hidden, one still
   frame under reduced motion).
 
-Under it, five tabs (keys `1` to `5`, `L` for the logs, or `#tab=req|stats|slots|hw|logs` in the address):
+Under it, the tabs (the number keys in order, `L` for the logs, or `#tab=req|stats|slots|hw|logs` in the address):
 
 - Requests: the queue (each waiting request's API, prompt tokens and wait) and the recent requests, one row each: time, id,
   the model (several loaded) and slot (several slots), endpoint, duration, prompt tokens, the share from cache, prefill rate,

@@ -2,7 +2,8 @@
 
 The server's address opens the console. The live numbers and the tabs are on [the stats page](running.md#the-stats-page);
 this page covers the rest: the top bar, the chat, Salty, the Benchmark, the Share card, pricing and totals and the Requests
-page.
+page. With `--web-port`, the console and the Requests page answer on the page's own port, not the API's
+([its own port](running.md#the-page-on-its-own-port---web-port)).
 
 ## The top bar
 
@@ -13,8 +14,8 @@ and the `...` menu.
   unload) and a sleep icon ([start-up](running.md#start-up)). Each row has a facts line, the context, the cards and an icon
   for image or video input, with the KV type and slots in its tooltip; click the name to copy it. Unload and Sleep are off, with
   the reason, while the model has a request running or queued. With several loaded, the control counts them.
-- **`...`:** the server's address, with a copy button, and the language: English, Spanish, Italian, Russian, Turkish or
-  Chinese. The choice changes every label, the chat's included, and nothing the model reads.
+- **`...`:** the server's address, with a copy button, and the language, one of the console's languages. The choice
+  changes every label, the chat's included, and nothing the model reads.
 - **The API key:** a server started with `api-key` shows a lock screen until the key is pasted; the console keeps it for the
   browser tab and sends it in the `Authorization` header, never in the address.
 
@@ -32,7 +33,7 @@ fresh.
   thinking folds into a Thinking row above the answer.
 - **Salty on or off:** the console's assistant (below). Off, a request carries no system message and no tools, only the
   conversation's user and assistant text.
-- **The context meter:** `~used / context`, an estimate at four characters a token of the conversation, the draft and, with
+- **The context meter:** `~used / context`, a rough estimate from the characters of the conversation, the draft and, with
   Salty on, his prompt and tools.
 - **Several models loaded:** the header is a menu of them. The chat talks to the one picked while it stays loaded, else the
   first one loaded and awake; an asleep model wakes for the request, and a model parked in RAM is not offered.
@@ -52,9 +53,9 @@ He runs on the loaded model itself, so he is as good as that model is at calling
   decode and prefill, the last prompt and its cache hit, and where the last request's expert lookups were served (VRAM, a
   peer card, CPU and RAM, the SSD); the last Benchmark run in this tab; and the `--config` file as written and the command line,
   with secrets left out (`GET /api/salty/config`).
-- **`search_docs`:** the top five sections of `docs/` for a query, each with a short snippet (`GET /api/docs/search?q=`). A
+- **`search_docs`:** the best-matching sections of `docs/` for a query, each with a short snippet (`GET /api/docs/search?q=`). A
   section needs one of the words; one that matches more of them, or matches in its heading or file name, ranks first.
-- **`read_doc`:** one page, or the section under one heading (`GET /api/docs/read?path=&section=`), up to 16,000 characters.
+- **`read_doc`:** one page, or the section under one heading (`GET /api/docs/read?path=&section=`); a long one is cut.
 
 His prompt has him check `live_state` before he answers about this server, its model or its speed, and search the docs before
 he explains a feature or suggests a setting, never from memory. A config change comes as a JSON snippet of the model entry,
@@ -64,8 +65,8 @@ does not know.
 What he does not do: change settings, load or unload a model, read the console log, or see other requests' text. He reads;
 the change is yours to make.
 
-He gets at most six rounds of tool calls per question, and calls several tools in a round when he can. After the sixth round
-the request offers no tools and asks him to answer from what he has; one that still calls a tool ends with "Salty stopped
+He gets a fixed number of rounds of tool calls per question, and calls several tools in a round when he can. After the last
+round the request offers no tools and asks him to answer from what he has; one that still calls a tool ends with "Salty stopped
 after too many tool calls". His tool calls fold into a Worked row above the answer, each with its argument and, opened, its
 result.
 
@@ -75,14 +76,14 @@ waits at the foot of the drawer with a tip; click him for the next one.
 
 ## Benchmark
 
-Share, then Benchmark, measures the loaded model's decode and prefill speed: four fixed prompts, run once, with thinking off.
+Share, then Benchmark, measures the loaded model's decode and prefill speed: fixed prompts, run once, with thinking off.
 
 | Fixture | Prompt | Output |
 | --- | --- | --- |
-| Conversation | explain B-trees against LSM trees | up to 1,200 tokens, temperature 0.6 |
-| Structured JSON | a 200-object JSON array | up to 8,192 tokens, temperature 0 |
-| Prose | an essay on the Odyssey | up to 1,200 tokens, temperature 0.6 |
-| Prefill (16K) | about 16.7K tokens of fixed filler and one question | 32 tokens; reports the prompt read rate |
+| Conversation | a technical explanation | decode rate, sampled |
+| Structured JSON | a long JSON array | decode rate, greedy |
+| Prose | an essay | decode rate, sampled |
+| Prefill | a long fixed prompt and one question | the prompt read rate; the reply is a few tokens |
 
 The order is fixed: the drafter's proposal width carries over from one request to the next, so a single fixture or another
 order does not compare. The prefill prompt starts with a fresh nonce, so the prompt cache never serves it. The run needs an
@@ -94,13 +95,13 @@ It is one pass, a quick look at this machine. A number to publish comes from `ba
 
 ## Share card
 
-Share in the top bar draws a share card, a 1200 × 630 PNG to post, of two kinds:
+Share in the top bar draws a share card, a PNG to post, of two kinds:
 
 - **Best this session:** the best decode and best prefill since the server started, with the model, cards, CPU and engine
   build. It needs a loaded model with a measured speed.
-- **Bench:** the Benchmark's four results, with Run again.
+- **Bench:** the Benchmark's results, with Run again.
 
-Switch style flips a card to Salty's look, a trading card in one of six poses. Copy image needs HTTPS or `localhost`;
+Switch style flips a card to Salty's look, a trading card in one of his poses. Copy image needs HTTPS or `localhost`;
 Download works anywhere. The card is always in English, whatever the console's language.
 
 ## Pricing and totals
@@ -131,6 +132,6 @@ read it:
 - **Request:** the body as it arrived.
 - **Response:** the JSON body the server replied with; a streamed reply has none, its text is under Read.
 
-Keys: `j`/`k` or the arrows step through the list, `1` to `4` pick the view, `c` copies it, `/` filters by id, path or model.
-All, Active and Errors filter the list. The server keeps the last 100 requests of each model in memory until it restarts,
-each field cut at 131,072 characters; Clear all empties it.
+Keys: `j`/`k` or the arrows step through the list, the number keys pick the view, `c` copies it, `/` filters by id, path or model.
+All, Active and Errors filter the list. The server keeps each model's recent requests in memory until it restarts, long
+fields cut; Clear all empties it.
