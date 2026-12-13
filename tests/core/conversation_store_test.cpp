@@ -334,6 +334,7 @@ int main() {
     kv_left_in_files(dir + "-kv", id);
     written_from_source(dir + "-source", id);
     the_writers_are_told_apart(dir + "-tellers", id);
+    cleared_store(dir + "-cleared", id);
     failed_write_keeps_stored(dir + "-failed", id);
     index_before_name(dir + "-index", id);
     stale_match(dir + "-stale", id);

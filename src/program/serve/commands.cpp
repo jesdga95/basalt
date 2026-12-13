@@ -251,6 +251,10 @@ Flow Runtime::dispatch() {
         stats_tick(true);   // the cards' expert slots moved
         return Flow::next;
     }
+    if (line == "CACHE CLEAR") {   // between requests and windows: nothing in flight holds a parked conversation
+        clear_conversation_cache();
+        return Flow::next;
+    }
     if (line == "TRACE") {   // a flight-recorder dump on request, at any time (the reader thread set the state)
         // only an idle engine waits here: a wait while slots decode would make every active slot's gap as long
         // as the dump write, and its rounds run on this thread; gaps_flush after a later window answers instead.
