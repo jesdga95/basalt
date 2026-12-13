@@ -39,8 +39,8 @@ int enable_peer_access(int n, int& tried) {
 // only ever slows a copy: nothing makes a correctly timed copy faster than the link carries.  So 1 GiB is copied as four
 // bursts of 256 MiB, timed one by one, and the fastest is the link's figure.  One round is not enough on a link that is
 // still stepping up from a low-power state: at the low speed a whole round is over before the link reaches its top speed,
-// and the low figure then sizes the whole session.  Rounds repeat until a round's
-// best stops rising by more than a tenth over the best so far, three rounds at most.
+// and the low figure then sizes the whole session.  Rounds repeat while a round's
+// best moves by more than a tenth either way (rising: still stepping up; falling: a disturbed copy), three rounds at most.
 double probe_h2d_gbps(std::string* samples) {
     constexpr size_t kBytes = 256ull << 20;
     constexpr int kBursts = 4;
@@ -75,32 +75,35 @@ double probe_h2d_gbps(std::string* samples) {
         for (int b = 0; b < kBursts && ok; ++b) {
             ok = cudaMemcpyAsync(d, h, kBytes, cudaMemcpyHostToDevice) == cudaSuccess &&
                  cudaEventRecord(ev[b + 1]) == cudaSuccess;
-            queued = queued || ok;
         }
         if (ok) ok = cudaEventSynchronize(ev[kBursts]) == cudaSuccess;
         double round_best = -1.0;
+        std::string round_samples;
         for (int b = 0; b < kBursts && ok; ++b) {
             ok = cudaEventElapsedTime(&ms[b], ev[b], ev[b + 1]) == cudaSuccess;
             if (!ok) break;
             const double s = ms[b] > 0.01f ? (double) kBytes / (ms[b] * 1e-3) / 1e9 : -1.0;
+            if (s < 0.0) continue;
             round_best = std::max(round_best, s);
-            if (samples != nullptr) {
-                char buf[32];
-                std::snprintf(buf, sizeof(buf), "%s%.1f", samples->empty() ? "" : " ", s);
-                *samples += buf;
-            }
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), " %.1f", s);
+            round_samples += buf;
         }
-        if (!ok) break;
+        if (!ok || round_best < 0.0) { ok = false; break; }   // a failed or unread round fails the probe
+        if (samples != nullptr) {
+            if (samples->empty()) *samples += round_samples.substr(1);
+            else { *samples += " |"; *samples += round_samples; }
+        }
         const double before = bw;
         bw = std::max(bw, round_best);
-        if (before > 0.0 && round_best <= before * 1.10) break;   // the link has stopped stepping up
+        if (before > 0.0 && round_best >= before * 0.90 && round_best <= before * 1.10) break;   // the link has stopped moving
     }
     if (queued && !ok) (void) cudaStreamSynchronize(nullptr);
     for (int i = 0; i < n_ev; ++i) cudaEventDestroy(ev[i]);
     if (!ok) (void) cudaGetLastError();
     cudaFree(d);
     cudaFreeHost(h);
-    return bw;
+    return ok ? bw : -1.0;
 }
 
 uint64_t card_free_bytes(int device) {
