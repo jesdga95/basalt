@@ -141,6 +141,9 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .pp .mi.md button.tx:hover .nm .ci, .pp .mi.md button.tx:focus-visible .nm .ci { opacity: 1; }
 .pp .mi.md button.tx.ok .nm .ci { opacity: 1; color: var(--ok); }
 .pp .mi.md .fx.cp { color: var(--ok); }
+.pp .mi.md .fxw { position: relative; display: flex; }
+.pp .mi.md .fxw .fx.gone { visibility: hidden; }
+.pp .mi.md .fxw .fx.cp { position: absolute; left: 0; top: 0; bottom: 0; }
 .pp .mi.md .fx { display: flex; flex-wrap: nowrap; align-items: center; font: 400 var(--fs-label)/1 var(--font-mono); color: var(--fg-3); white-space: nowrap; }
 .pp .mi.md .fx > span + span { margin-left: 8px; padding-left: 8px; border-left: 1px solid var(--line); }
 .pp .mi.md .fx b { font-weight: 400; color: var(--fg-2); }

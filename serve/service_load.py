@@ -72,6 +72,8 @@ class ServiceLoad:
             self._ensure_loaded()
             if self.on_loaded is not None:
                 self.on_loaded()
+            # A cold load can outlast the idle timeout. Refresh it before releasing the fifo.
+            self.last_request_at = time.time()
         except (EngineDied, EngineStuck, GpuBusy) as e:
             if self.booting:                            # the requests queued behind it get this, not a second try
                 self.boot_error = e if isinstance(e, EngineStartError) else EngineStartError(str(e))

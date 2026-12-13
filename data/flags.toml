@@ -489,6 +489,12 @@ script.doc = {type = "string, repeatable", default = "a short greeting", text = 
 port.flag = {type = "int", default = 8080}
 port.help = "the TCP port to listen on (default 8080)"
 port.doc = {type = "integer", default = "`8080`", text = "TCP port."}
+web-host.flag = {}
+web-host.help = "the address the page listens on, with --web-port (default 127.0.0.1: this PC only)"
+web-host.doc = {type = "address", default = "`127.0.0.1`", text = "The page's listen address. Needs `web-port`."}
+web-port.flag = {type = "int"}
+web-port.help = "give the page a port of its own: the page, its data, /status and the model controls listen on --web-host/--web-port, the client APIs (/v1, Anthropic, Kobold, /metrics) on --host/--port, and each port answers 404 for the other's routes (/health answers on both). Must differ from --port. Omitted: one port serves everything"
+web-port.doc = {type = "integer, not `port`", default = "none (one port)", text = "The page's own port. The page, its data, `/status` and the model controls listen on `web-host`/`web-port` and the client APIs (`/v1/*`, Anthropic, Kobold, `/metrics`) on `host`/`port`; each answers 404 for the other's routes, `/health` answers on both, and `api-key` guards both. Omitted: one port serves everything. [running](../running.md#the-page-on-its-own-port---web-port)"}
 gpu.flag = {scope = "entry"}
 gpu.help = "the GPUs to use, as nvidia-smi numbers them: a number (0), a list whose first is the main card (0,1), or all (default: GPU 0 alone)"
 gpu.doc = {type = "`\"0\"`, `\"0,1\"`, `\"all\"`", default = "GPU 0 alone", text = "Cards, numbered as `nvidia-smi`. The first is the main card; `all` is every visible card in order. Unset with more cards visible: one warning at start. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md)"}
