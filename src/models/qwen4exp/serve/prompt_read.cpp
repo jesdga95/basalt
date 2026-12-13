@@ -658,7 +658,10 @@ bool PromptRead::finish(const std::vector<uint32_t>& hist, std::string& e, bool 
             if (p.lent.empty()) continue;
             // a -1 part is CUDA0, whose number startup captured: the thread may sit on a stage's device
             const basalt::core::OnDevice on(p.dev >= 0 ? p.dev : rt_.home_dev());
-            basalt::log::info("basalt batch", "draining the device before a stopped or split read's loan goes back");
+            // an ordinary split read's drain is steady-state traffic and stays quiet; an unfinished read's is
+            // named - the line is the witness that the device was drained before the loan went back
+            if (!rt_.loan_part_complete_)
+                basalt::log::info("basalt batch", "draining the device before a stopped or failed read's loan goes back");
             const cudaError_t s = cudaDeviceSynchronize();
             if (s != cudaSuccess) {
                 e = std::string("the read's own work, before the loan return: ") + cudaGetErrorString(s);
