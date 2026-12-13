@@ -59,19 +59,25 @@ struct TpSync {
 
     void* dma_bar = nullptr;        ///< the prompt pair's shared 2-rank host rendezvous (the sliced all-reduce's events)
 
-    // the sliced prompt all-reduce (tp_sliced_*): this rank's sends run on their own copy stream, so the caller's
-    // per-slice work overlaps the copies still in flight; the receive area is my_recv_sl / peer_recv_sl, flat,
-    // apart from the all-reduce inboxes so a peer ahead by an all-reduce never writes into a slice still being read
-    float* my_recv_sl = nullptr;            ///< [sl_elems] FP32, written by the peer's sends
+    // the sliced prompt all-reduce (tp_sliced_*): a reduce-scatter of FP32 halves, then an all-gather of the BF16
+    // sums.  This rank's FP32 sends run on their own copy stream, so the caller's per-slice work overlaps the copies
+    // still in flight; the receive areas are flat [rows][row_elems], apart from the all-reduce inboxes so a peer
+    // ahead by an all-reduce never writes into a slice still being read
+    float* my_recv_sl = nullptr;            ///< [sl_elems] FP32: the peer's partial of this rank's columns
     float* peer_recv_sl = nullptr;          ///< the peer's my_recv_sl
+    uint16_t* my_recv_ag = nullptr;         ///< [sl_elems] BF16: the peer's sums of its columns
+    uint16_t* peer_recv_ag = nullptr;       ///< the peer's my_recv_ag
     int64_t sl_elems = 0;
     static constexpr int kMaxSlices = 8;
     mutable uint64_t sl_epoch = 0;          ///< host epoch of the sliced all-reduces
     void* sl_copy = nullptr;                ///< local cudaStream_t of this rank's sends
+    void* sl_sum = nullptr;                 ///< local cudaStream_t of this rank's sums
     void* sl_in_ev[kMaxSlices] = {};        ///< local: slice s of the partial is written (recorded on the caller's stream)
     void* sl_sent_ev[kMaxSlices] = {};      ///< local: slice s of this rank's partial has landed in the peer's area
     void* peer_sl_sent_ev[kMaxSlices] = {}; ///< the peer's sl_sent_ev
-    void* sl_used_ev = nullptr;             ///< local: this rank no longer reads its receive area
+    void* sl_sum_ev[kMaxSlices] = {};       ///< local: slice s's sums of this rank's columns have landed in the peer's area
+    void* peer_sl_sum_ev[kMaxSlices] = {};  ///< the peer's sl_sum_ev
+    void* sl_used_ev = nullptr;             ///< local: this rank no longer reads its receive areas
     void* peer_sl_used_ev = nullptr;        ///< the peer's sl_used_ev
 
     bool valid() const { return dev >= 0 && my_epoch != nullptr && my_sig != nullptr && peer_sig != nullptr; }
@@ -99,28 +105,34 @@ void tp_allreduce_f32(const float* in_local, float* out, int n_elems, const TpSy
 
 /// The prompt path's all-reduce in row slices, so the caller's per-row work on the slices already summed runs while
 /// the later slices are still on the link (both ranks call the same sequence, from their own host threads).  The
-/// partials are FP32 and their sum is rounded to BF16 once, the one card's rounding of the whole product:
-///   tp_sliced_begin   the FP32 partial `in_local` [rows][row_elems] is complete on `stream`: its slices go to the
-///                     peer on this rank's copy stream.  With `produce`, the partial is written here instead:
+/// partials are FP32 and their sum is rounded to BF16 once, the one card's rounding of the whole product.  Rank r
+/// sums columns [r h, (r + 1) h) of every row (h = row_elems / 2): it sends the peer the FP32 half of its partial the
+/// peer sums, then the BF16 sums of its own half (3 bytes an element each way instead of 4):
+///   tp_sliced_begin   the FP32 partial `in_local` [rows][row_elems] is complete on `stream`: its slices' halves go
+///                     to the peer on this rank's copy stream.  With `produce`, the partial is written here instead:
 ///                     produce(r0, nr) queues slice [r0, r0 + nr)'s rows on `stream`, slice by slice, and each slice's
 ///                     send starts as its rows are written
-///   tp_sliced_slice   `stream` waits for the peer's slice s, then the slice's sum, rounded to BF16, lands in
-///                     `out16` (the slice's rows of a [rows][row_elems] BF16 area); returns them
+///                     (`out16`, a [rows][row_elems] BF16 area, takes the sums); on this rank's sum stream, as the
+///                     peer's half of each slice lands, this rank's columns are summed, rounded to BF16 and written
+///                     into `out16` and into the peer's receive area
+///   tp_sliced_slice   `stream` waits for both ranks' sums of slice s and copies the peer's columns into `out16`;
+///                     returns the slice's rows
 ///   tp_sliced_end     after the caller's last read: the receive area is free for the peer's next send, and the next
 ///                     write of `in_local` on `stream` waits for this rank's sends
 /// The sum is rank 0's partial plus rank 1's on both ranks.  `in_local` is not written.  tp_sliced_fits says whether
 /// the receive area holds `rows` rows; tp_sliced_count is the slice count the begin call uses for them.
 struct TpSliced {
     const float* in = nullptr;
+    uint16_t* out16 = nullptr;
     int rows = 0, row_elems = 0, slices = 0;
     bool live = false;   ///< false when the sync was aborted: the slices return the partial rows unsummed
 };
 bool tp_sliced_fits(const TpSync& sync, int rows, int row_elems);
 int tp_sliced_count(int rows);
 void tp_sliced_rows(const TpSliced& p, int s, int& r0, int& nr);
-TpSliced tp_sliced_begin(const float* in_local, int rows, int row_elems, const TpSync& sync, void* stream,
-                         const std::function<void(int r0, int nr)>& produce = nullptr);
-const uint16_t* tp_sliced_slice(const TpSliced& p, int s, uint16_t* out16, const TpSync& sync, void* stream);
+TpSliced tp_sliced_begin(const float* in_local, uint16_t* out16, int rows, int row_elems, const TpSync& sync,
+                         void* stream, const std::function<void(int r0, int nr)>& produce = nullptr);
+const uint16_t* tp_sliced_slice(const TpSliced& p, int s, const TpSync& sync, void* stream);
 void tp_sliced_end(const TpSliced& p, const TpSync& sync, void* stream);
 
 /// Rank 1 pushes [T x r1] FP32 logits into Rank 0's peer_logits_dst[t * ld_dst + 0..r1-1] and signals peer_head_sig.

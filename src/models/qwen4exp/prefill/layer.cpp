@@ -218,13 +218,13 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                                      m.tp_bo32 + r * N, nr, tcb.k, m.cs);
                 };
                 const basalt::kernels::TpSliced p = basalt::kernels::tp_sliced_begin(
-                    m.tp_bo32 + a * N, rows, (int) N, ts, m.cs,
+                    m.tp_bo32 + a * N, m.bo + a * N, rows, (int) N, ts, m.cs,
                     (sliced_out || tcb.k > 0) ? std::function<void(int, int)>(produce) : std::function<void(int, int)>());
                 for (int s = 0; s < p.slices; ++s) {
                     int r0 = 0, nr = 0;
                     basalt::kernels::tp_sliced_rows(p, s, r0, nr);
                     const int64_t r = a + r0;
-                    const uint16_t* sum = basalt::kernels::tp_sliced_slice(p, s, m.bo + a * N, ts, m.cs);
+                    const uint16_t* sum = basalt::kernels::tp_sliced_slice(p, s, ts, m.cs);
                     if (!fuse) {
                         gr_write(m.Rb + r * D, sum, m.inj + r * HC, nr, m.cs);
                         continue;
