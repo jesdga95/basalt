@@ -595,14 +595,7 @@ public:
         if (ids.empty()) return std::nullopt;
         for (size_t i = entries_.size(); i-- > 0;) {
             const auto& e = entries_[i];
-            if (e.from_slot || e.cvec != cvec || e.live.ids.size() < ids.size()) continue;
-            const auto live_key = [&](const ConversationCheckpoint& c) { return c.ids == ids && c.imgs == images; };
-            if (!live_key(e.live) && !std::any_of(e.checkpoints.begin(), e.checkpoints.end(), live_key)) continue;
-            if (std::all_of(checkpoints.begin(), checkpoints.end(), [&](const ConversationCheckpoint& wanted) {
-                    return std::any_of(e.checkpoints.begin(), e.checkpoints.end(), [&](const ConversationCheckpoint& c) {
-                        return c.source == wanted.source && c.ids == wanted.ids && c.imgs == wanted.imgs;
-                    });
-                })) return i;
+            if (!e.from_slot && covers(e, ids, images, checkpoints, cvec)) return i;
         }
         return std::nullopt;
     }
@@ -628,11 +621,33 @@ public:
         return false;
     }
 
+    // Parallel receivers may all continue the same deepest checkpoint or live image.
+    // A lone receiver keeps the existing exchange and untiered parking policy.
+    bool keep_after_restore(const Match& m, size_t receivers) const {
+        return m.tokens > 0 && m.index < entries_.size() &&
+               (receivers > 1 || shares_start_only(m));
+    }
+
     SavedConversation take(size_t index) {
         SavedConversation out = std::move(entries_.at(index));
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
         forget(out);
         return out;
+    }
+
+    // A restore may park a newer turn while its incoming image is outside the
+    // cache. Returning the loan must not resurrect that superseded turn.
+    bool put_back(SavedConversation&& image, size_t keep, size_t recycle_limit = 0) {
+        for (const auto& newer : entries_)
+            if (covers(newer, image.live.ids, image.live.imgs, image.checkpoints, image.cvec)) {
+                ++superseded_;
+                return true;
+            }
+        // Returning an old snapshot is not a new turn: it must not evict a
+        // displaced branch merely because both hold the same shallow root.
+        if (!image.from_slot) return insert_budgeted(std::move(image), 0);
+        insert_slot(std::move(image), keep, recycle_limit);
+        return keep != 0;
     }
 
     // Release the old one-slot park before allocating its replacement.
@@ -672,6 +687,11 @@ public:
     /// `max-running=1`) keep waiting conversations parked; the longest parked leaves first (to disk when spilling).
     void put_slot(SavedConversation&& image, size_t keep, size_t recycle_limit = 0) {
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, recycle_limit);
+        insert_slot(std::move(image), keep, recycle_limit);
+    }
+
+private:
+    void insert_slot(SavedConversation&& image, size_t keep, size_t recycle_limit) {
         const size_t limit = keep == 0 ? 0 : (enabled() ? std::max(keep, slots_) : keep);
         const size_t n = image.bytes();
         while (slot_count_ > 0 &&
@@ -690,6 +710,7 @@ public:
         lock_image(entries_.back(), true);
     }
 
+public:
     /// The caller's own PHYSICAL-RAM admission of a snapshot `need` it knows
     /// and the cache does not: shed the oldest parked conversations, the
     /// budgeted ones first and then the idle slots' (a shared KV pool parks
@@ -729,19 +750,10 @@ public:
     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
                            size_t recycle_limit = 0, bool keep_newest = false) {
-        auto held = [&](const ConversationCheckpoint& c) {
-            if (c.ids == ids && c.imgs == images) return true;
-            for (const auto& k : checkpoints)
-                if (k.ids == c.ids && k.imgs == c.imgs) return true;
-            return false;
-        };
         size_t dropped = 0;
         for (size_t i = 0; i + size_t(keep_newest) < entries_.size();) {
             const auto& e = entries_[i];
-            const ConversationCheckpoint* deepest = nullptr;
-            for (const auto& c : e.checkpoints)
-                if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
-            if (e.cvec == cvec && deepest && !deepest->ids.empty() && held(*deepest)) {
+            if (supersedes(e, ids, images, checkpoints, cvec)) {
                 SavedConversation gone = std::move(entries_[i]);
                 entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
                 forget(gone);
@@ -777,6 +789,12 @@ public:
         const size_t n = image.bytes();
         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
+        return insert_budgeted(std::move(image), held);
+    }
+
+private:
+    bool insert_budgeted(SavedConversation&& image, size_t held) {
+        const size_t n = image.bytes();
         if (!make_room(n, held)) return false;
         image.from_slot = false;
         image.parked_at = image.last_hit = conversation_monotonic_ns();   // a re-park after take() keeps `hits`
@@ -786,7 +804,31 @@ public:
         return true;
     }
 
-private:
+    static bool covers(const SavedConversation& image, const std::vector<int32_t>& ids,
+                       const std::vector<ConversationImageKey>& images,
+                       const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) {
+        if (image.cvec != cvec || image.live.ids.size() < ids.size()) return false;
+        const auto live_key = [&](const ConversationCheckpoint& c) { return c.ids == ids && c.imgs == images; };
+        if (!live_key(image.live) && !std::any_of(image.checkpoints.begin(), image.checkpoints.end(), live_key)) return false;
+        return std::all_of(checkpoints.begin(), checkpoints.end(), [&](const ConversationCheckpoint& wanted) {
+            return std::any_of(image.checkpoints.begin(), image.checkpoints.end(), [&](const ConversationCheckpoint& c) {
+                return c.source == wanted.source && c.ids == wanted.ids && c.imgs == wanted.imgs;
+            });
+        });
+    }
+    static bool supersedes(const SavedConversation& older, const std::vector<int32_t>& ids,
+                           const std::vector<ConversationImageKey>& images,
+                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) {
+        if (older.cvec != cvec) return false;
+        const ConversationCheckpoint* deepest = nullptr;
+        for (const auto& c : older.checkpoints)
+            if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
+        if (!deepest || deepest->ids.empty()) return false;
+        if (deepest->ids == ids && deepest->imgs == images) return true;
+        return std::any_of(checkpoints.begin(), checkpoints.end(), [&](const auto& c) {
+            return c.ids == deepest->ids && c.imgs == deepest->imgs;
+        });
+    }
     size_t budgeted_bytes() const { return bytes_ - slot_bytes_ + reuse_.bytes(); }
     std::shared_ptr<std::atomic<size_t>> prefault_reserved_;
     /// Every K/V range of an image, segment by segment: the buffers a restore copies back into the device.
@@ -814,7 +856,12 @@ private:
                 const size_t ask = std::min(n, cap - locked_);
                 const size_t got = range_lock_->lock(p, ask);
                 if (got == 0) return;
-                locked_ranges_[p] = got;
+                try {
+                    locked_ranges_[p] = got;
+                } catch (const std::bad_alloc&) {
+                    range_lock_->unlock(p, got);
+                    throw;
+                }
                 locked_ += got;
             });
             return;
