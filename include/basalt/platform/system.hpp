@@ -33,6 +33,13 @@ void prefer_oom_victim();
 /// such knob.
 bool keep_full_speed();
 
+/// Gives this process its own row in Windows' battery usage (Settings > System > Power & battery), named by the
+/// program's version block. Windows lists a process there only if it has a visible top-level window, and adds the
+/// energy of a windowless one to "System". The window is 1x1, cloaked (never drawn) and a tool window (no taskbar
+/// button, not in Alt+Tab); a thread of its own keeps its messages answered until the process ends. False where the
+/// window could not be made and on every other OS, where there is nothing to do.
+bool show_in_battery_usage();
+
 /// Whether the GPU driver pages device memory out to system memory when a card is full, so that an allocation past
 /// the end succeeds and the work using it stalls, instead of failing the allocation.
 bool gpu_memory_pages();
