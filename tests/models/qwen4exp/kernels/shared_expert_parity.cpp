@@ -580,13 +580,19 @@ int main(int argc, char** argv) {
                 check(cudaMemcpy(d_b[i], p.second.data(), p.second.size() * 4, cudaMemcpyHostToDevice), "lora cb");
             }
             std::printf("  CHK lora uploaded\n");
+            // `native_q8_1_bytes` validates its column count against MAX_QUANT_NCOLS = 320 (it throws
+            // std::invalid_argument, not a CUDA error), and 320 is the same ceiling as kSharedMultiRows:
+            // shared_expert_multi serves a wider window by calls of 320 rows and advances its q8_1 plane
+            // by t0 * (n_embd/32) * 36 bytes. So the plane for 321 tokens is two legal calls' worth, and
+            // asking for one 321-row call aborts the process before any kernel runs.
+            const size_t q_bytes = basalt::kernels::native_q8_1_bytes(ne, 320) * ((size_t) (wmax + 319) / 320);
             void *d_wg, *d_wu, *d_wd, *d_q;
             float *d_x, *d_gate, *d_up, *d_g, *d_out, *d_tmp;
             uint16_t* d_gi;
             check(cudaMalloc(&d_wg, wg.size()), "lx wg"); std::printf("  CHK a1 wg\n");
             check(cudaMalloc(&d_wu, wu.size()), "lx wu"); std::printf("  CHK a2 wu\n");
             check(cudaMalloc(&d_wd, wd.size()), "lx wd"); std::printf("  CHK a3 wd\n");
-            check(cudaMalloc(&d_q, basalt::kernels::native_q8_1_bytes(ne, wmax)), "lx q"); std::printf("  CHK a4 q\n");
+            check(cudaMalloc(&d_q, q_bytes), "lx q"); std::printf("  CHK a4 q\n");
             check(cudaMalloc(&d_x, xall.size() * 4), "lx x"); std::printf("  CHK a5 x\n");
             check(cudaMalloc(&d_gi, gi.size() * 2), "lx gi"); std::printf("  CHK a6 gi\n");
             check(cudaMalloc(&d_gate, (size_t) wmax * nf * 4), "lx gate"); std::printf("  CHK a7 gate\n");
@@ -603,7 +609,7 @@ int main(int argc, char** argv) {
             check(cudaStreamCreate(&st), "lx stream"); std::printf("  CHK stream created\n");
             std::printf("  CHK allocs done tmp=%llu q=%llu gate=%llu out=%llu x=%llu\n",
                         (unsigned long long) ((size_t) wmax * rank * 4),
-                        (unsigned long long) basalt::kernels::native_q8_1_bytes(ne, wmax),
+                        (unsigned long long) q_bytes,
                         (unsigned long long) ((size_t) wmax * nf * 4),
                         (unsigned long long) ((size_t) wmax * ne * 4),
                         (unsigned long long) xall.size() * 4);
