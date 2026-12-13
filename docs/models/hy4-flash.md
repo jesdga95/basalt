@@ -44,9 +44,9 @@ by row) and the DFly2 drafter stay as the hybrid packs keep them. Published on
 [Hugging Face](https://huggingface.co/florian862-art/Hy4-flash-STQ-Basalt)
 ([precision](../precision/hy4-flash.md#stq-trellis-pair1-v8-pack)):
 
-| Pack | Routed experts avg bpw | Disk | Placement (measured, 2× 16 GB) | System RAM |
+| Pack | Routed experts avg bpw | Disk | Loaded RAM / VRAM | System RAM |
 |---|---:|---:|---|---|
-| `Hy4-Flash-STQ-4.000bpw-FullLDLQ.basalt` | 4.000 (69.55 GiB experts) | 138.59 GiB | `split`: 5,945 VRAM slots + 71.2 GiB RAM; `peer`: 5,740 VRAM slots (1,476 + 4,264) + 56.8 GiB RAM | 128 GB (0 % disk spill) |
+| `Hy4-Flash-STQ-4.000bpw-FullLDLQ.basalt` | 4.000 (69.55 GiB experts) | 138.59 GiB | 77.1 GiB total (1-GPU: 1,476 VRAM slots; `split`: 5,945 slots; `peer`: 5,740 slots, 56.8 GiB RAM) | 96 to 128 GB (0 % disk spill) |
 
 SHA-256: `661502dec5796a5e90532a8a0bc8903ca27c797ce164b37eb0a08daad54906f0`
 
