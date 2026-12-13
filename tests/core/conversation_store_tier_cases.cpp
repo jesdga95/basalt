@@ -134,6 +134,30 @@ void ram_tier_to_store(const std::string& dir, uint64_t id) {
     remove_dir(dir);
 }
 
+// put_room() names the check that would refuse an image and counts nothing: a store that is not open, an image over
+// the budget, one over the RAM a write may hold, one behind a queue that is already full, and room.
+void put_room_names_the_check(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> xi;
+    const SavedConversation x = shaped(kShapes[0], xi);
+    const uint64_t bytes = SavedConversation(x).bytes();
+    Store closed;
+    CHECK(closed.put_room(bytes, 1ull << 30) == ConversationStore::PutRoom::Closed);
+    Store st;
+    CHECK(st.open(dir, id, 1ull << 30, err));
+    CHECK(st.put_room((1ull << 30) + 1, 1ull << 30) == ConversationStore::PutRoom::Budget);
+    CHECK(st.put_room(bytes, bytes - 1) == ConversationStore::PutRoom::QueueCap);
+    CHECK(st.put_room(bytes, 1ull << 30) == ConversationStore::PutRoom::Ok);
+    // One image before a queue whose RAM is exactly its own fills it: the same question says so, and asking it still
+    // counts no refusal.  (The writer has not reached it yet, as in the reads that expect the queued image.)
+    const uint64_t refused = st.stats().refused_budget + st.stats().refused_volume + st.stats().refused_queue;
+    CHECK(st.put(SavedConversation(x), bytes));
+    CHECK(st.put_room(bytes, bytes) == ConversationStore::PutRoom::QueueFull);
+    CHECK(st.stats().refused_budget + st.stats().refused_volume + st.stats().refused_queue == refused);
+    st.flush();
+    remove_dir(dir);
+}
+
 // A read with the K/V left in its files, or in the queued image: the same bytes through the sink as a whole read, at
 // the live end and at every checkpoint.  The files read once; a sink that refuses leaves the conversation stored, a
 // block that fails its hash drops it; a conversation dropped while such a read holds its files keeps them until then.

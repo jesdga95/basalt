@@ -280,7 +280,18 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
         warm_credit = 0;
         disk_estimate = estimate;
     }
-    if (to_disk && !disk.fits(disk_estimate, disk_queue_cap())) return true;   // no copy off the card that the writer drops
+    // no copy off the card that the writer drops: the check it fails is named, with the backlog behind it, because a
+    // park that reaches neither tier is gone and the one line that says so is worth its bytes
+    if (to_disk && !disk.fits(disk_estimate, disk_queue_cap())) {
+        basalt::log::warn("basalt serve", "conversation cache: the outgoing conversation of %zu tokens (%llu MiB) is "
+                          "not written to disk: %s; %llu MiB wait for the writer, whose queue holds %lld MiB, and "
+                          "%.1f GiB are free in %s", live.size(), (unsigned long long) (disk_estimate >> 20),
+                          basalt::core::ConversationStore::room_text(disk.put_room(disk_estimate, disk_queue_cap())),
+                          (unsigned long long) (disk.queued_bytes() >> 20),
+                          (long long) o.conversation_cache_disk_queue_mib,
+                          (double) disk.volume_free() / 1073741824.0, o.conversation_cache_dir.c_str());
+        return true;
+    }
     if (to_disk && !disk.takes(disk_estimate, disk_queue_cap())) {
         basalt::log::warn("basalt serve", "conversation cache: the outgoing conversation of %zu tokens (%llu MiB) is "
                           "not written to disk: %llu MiB still wait for the writer, whose queue holds %lld MiB "
