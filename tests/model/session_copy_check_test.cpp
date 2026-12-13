@@ -50,6 +50,7 @@ public:
     Engine& engine() { return engine_; }
     int prefills = 0, ends = 0;
     int64_t position = 0;
+    int32_t last_pick = -1;
 
     bool copies_cells() const override { return engine_.supported; }
     Result prepare() override {
@@ -134,6 +135,7 @@ public:
         int32_t pick = (int32_t) (std::max_element(engine_.logits.begin(), engine_.logits.end()) - engine_.logits.begin());
         if (fault(Fault::Pick)) pick = (pick + 1) % kVocab;
         *r.next_token = pick;
+        last_pick = pick;
         pending_token_ = r.tokens[0];
         pending_ = true;
         logits_read_ = probabilities_read_ = false;
@@ -223,6 +225,16 @@ struct Fixture {
         for (int i = 0; i < 64; ++i) prompt.push_back((i * 7 + 3) % kVocab);
     }
     Result run() { return check_session_copy(sessions.data(), (int) sessions.size(), prompt, 4, kVocab, transfers, output); }
+    void read_prompt() {
+        for (const auto& session : owners) {
+            PrefillRequest request;
+            request.tokens = prompt.data();
+            request.n_tokens = 63;
+            request.rows_after = 0;
+            check(session->prefill_chunk(request).ok(), "prepare continuation fixture");
+            session->end_prompt();
+        }
+    }
 };
 
 void successful_copy() {
@@ -307,14 +319,7 @@ void logits_only() {
         Fixture f(2);
         f.engine.fault = Fault::MissingProbabilities;
         f.engine.fault_slot = missing == 2 ? -1 : missing;
-        for (const auto& session : f.owners) {
-            PrefillRequest request;
-            request.tokens = f.prompt.data();
-            request.n_tokens = 63;
-            request.rows_after = 0;
-            check(session->prefill_chunk(request).ok(), "prepare explicit logits-only fixture");
-            session->end_prompt();
-        }
+        f.read_prompt();
         std::string error;
         double delta = -1;
         const bool result = same_continuation(*f.sessions[0], *f.sessions[1], f.prompt.back(), 63, 4, kVocab, error, true, &delta);
@@ -329,6 +334,27 @@ void logits_only() {
     check(!same_continuation(*f.sessions[0], *f.sessions[0], 0, 0, 1, kVocab, error), "self-comparison is rejected");
     check(!same_continuation(*f.sessions[0], *f.sessions[1], 0, INT64_MAX, 1, kVocab, error), "position overflow is rejected");
 }
+
+void captured_anchor() {
+    Fixture f(2);
+    f.read_prompt();
+    std::string error;
+    int32_t next = -1;
+    check(same_continuation(*f.sessions[0], *f.sessions[1], f.prompt.back(), 63, 4, kVocab, error, false, nullptr, &next),
+          "continuation returns its final captured greedy token");
+    check(next == f.owners[0]->last_pick && next == f.owners[1]->last_pick && next >= 0,
+          "captured anchor is the last compared row's greedy token");
+    float logits[kVocab];
+    check(!f.sessions[0]->copy_logits(0, logits).ok() && !f.sessions[1]->copy_logits(0, logits).ok(),
+          "the captured token remains usable after shared head buffers are invalidated");
+    check(f.engine.native_rows == 8 && f.engine.commits == 8, "capturing the anchor adds no decode or late head read");
+    Fixture bad(2);
+    bad.read_prompt();
+    bad.engine.fault = Fault::ProbabilityBit;
+    next = -7;
+    check(!same_continuation(*bad.sessions[0], *bad.sessions[1], bad.prompt.back(), 63, 1, kVocab, error, false, nullptr, &next) && next == -7,
+          "a failed parity comparison publishes no next anchor");
+}
 }  // namespace
 
 int main() {
@@ -336,6 +362,7 @@ int main() {
     failures_propagate();
     validation();
     logits_only();
+    captured_anchor();
     std::printf("session_copy_check_test: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

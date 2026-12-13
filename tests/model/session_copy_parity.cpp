@@ -174,7 +174,6 @@ void exercise(model::Started& started, int n, bool image, bool drafts, int64_t c
     restore(src, checkpoint, ids);
     double max_logprob_delta = 0;
     std::string err;
-    std::vector<float> logits((size_t) desc.n_vocab);
     int32_t token = 0;
     int made[2]{};
     for (int row = 0; row < 24; ++row) {
@@ -183,11 +182,11 @@ void exercise(model::Started& started, int n, bool image, bool drafts, int64_t c
             made[1] += probe_drafts(dst, token, n + row, desc.n_vocab);
         }
         double delta = 0;
-        require(model::same_continuation(src, dst, token, n + row, 1, desc.n_vocab, err, true, &delta), "continuation", err);
+        int32_t next = -1;
+        require(model::same_continuation(src, dst, token, n + row, 1, desc.n_vocab, err, true, &delta, &next), "continuation", err);
         max_logprob_delta = std::max(max_logprob_delta, delta);
         ids.push_back(token);
-        require(src.copy_logits(0, logits.data()), "read continuation anchor");
-        token = (int32_t) (std::max_element(logits.begin(), logits.end()) - logits.begin());
+        token = next;
     }
     require(!drafts || (made[0] > 0 && made[1] > 0), "the requested drafter produced no restored drafts");
     model::ModelSession* both[] = {&src, &dst};

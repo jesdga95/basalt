@@ -9,7 +9,7 @@
 namespace basalt::model {
 
 bool same_continuation(ModelSession& a, ModelSession& b, int32_t token, int64_t pos, int rows, int64_t vocab,
-                       std::string& error, bool allow_logits_only, double* max_logprob_delta) {
+                       std::string& error, bool allow_logits_only, double* max_logprob_delta, int32_t* next_token) {
     if (max_logprob_delta) *max_logprob_delta = 0;
     if (&a == &b || vocab <= 0 || vocab > INT32_MAX || token < 0 || token >= vocab || pos < 0 || rows <= 0 ||
         pos > INT64_MAX - rows) {
@@ -88,6 +88,7 @@ bool same_continuation(ModelSession& a, ModelSession& b, int32_t token, int64_t 
         }
         token = next[0];
     }
+    if (next_token) *next_token = token;
     return true;
 }
 
