@@ -39,11 +39,10 @@ public:
         return has_drafter(o.model) ? default_spec() : 0;
     }
 
+    model::KvFormats kv_formats() const override { return {{"fp16"}, {"int8"}, {"nvfp4"}, {"k8v5", true}}; }
+
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        if (!o.kv.empty() && o.kv != "fp16" && o.kv != "int8" && o.kv != "nvfp4" && o.kv != "k8v5") {
-            basalt::log::error("basalt qwen35", "--kv %s: fp16 (the default), int8, nvfp4 or k8v5", o.kv.c_str());
-            return 2;
-        }
+        if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt qwen35")) return code;
         if ((o.kv == "nvfp4" || o.kv == "k8v5") && o.kv_resident > 0) {
             basalt::log::error("basalt qwen35", "--kv %s keeps every cell on the card: leave --kv-resident off", o.kv.c_str());
             return 2;

@@ -69,6 +69,7 @@ OWN_PAGE_ROUTES = {
     "/api/totals-reset": "totals can be reset",
     "/v1/vram": "the VRAM reserve can be changed",
     "/v1/trace": "a trace dump can be written",
+    "/v1/cache/clear": "the conversation cache can be emptied",
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 TURN_POLL_S = 0.5                           # how soon a request waiting for its turn notices its client left
@@ -91,7 +92,7 @@ WEB_PATHS = frozenset({
     "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
     "/load", "/unload", "/sleep", "/wake", "/models/load", "/models/unload",
-    "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace",
+    "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
 })
 WEB_PREFIXES = ("/web/", "/fonts/")
 BOTH_PATHS = frozenset({"/health", "/api/health"})
@@ -689,6 +690,16 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if path == "/v1/trace":                      # a flight recorder dump (--trace-ring), also mid-decode
                     try:
                         self._json(200, router.trace())
+                    except TimeoutError as e:
+                        self._json(504, {"error": {"type": "server_error", "message": str(e)}})
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    except ValueError as e:
+                        self._json(409, {"error": {"type": "server_error", "message": str(e)}})
+                    return
+                if path == "/v1/cache/clear":                # empty the conversation cache's RAM and disk tiers
+                    try:
+                        self._json(200, router.clear_cache())
                     except TimeoutError as e:
                         self._json(504, {"error": {"type": "server_error", "message": str(e)}})
                     except EngineDied as e:

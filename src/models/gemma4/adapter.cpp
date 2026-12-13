@@ -72,12 +72,10 @@ public:
     int max_slots() const override { return kMaxSlots; }
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // one architecture for every size: the pack's experts and layer count name it
-    // --kv: attention caches as fp16 (default) or fp8; --spec, --suffix-draft, --draft-log: the drafter's windows
+    // --kv: the attention caches; --spec, --suffix-draft, --draft-log: the drafter's windows
+    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}}; }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        if (!o.kv.empty() && o.kv != "fp16" && o.kv != "fp8") {
-            basalt::log::error("basalt gemma4", "--kv %s: the attention caches are fp16 (the default) or fp8", o.kv.c_str());
-            return 2;
-        }
+        if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt gemma4")) return code;
         // the pack's assistant drafter offers its own draft count plus the anchor unless --spec caps it
         core::ModelFile file;
         std::string err;

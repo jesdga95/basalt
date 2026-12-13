@@ -274,6 +274,24 @@ void Runtime::start_guard() {
     }
 }
 
+void Runtime::clear_conversation_cache() {
+    finish_park_prefault(false);   // no job fills a block of the pool while it is emptied
+    size_t parked = 0, ram_bytes = 0;
+    if (conversations) {
+        parked = conversations->size();
+        ram_bytes = conversations->clear();
+        (void) conversations->take_spilled();   // what leaves is not written to the disk tier
+        conversations->segment_pool().clear();
+    }
+    const basalt::core::ConversationStore::Cleared gone = disk.clear();
+    basalt::log::info("basalt serve", "conversation cache cleared: %zu parked conversations (%zu MiB) and %zu on disk "
+                      "(%llu MiB)", parked, ram_bytes >> 20, gone.conversations, (unsigned long long) (gone.bytes >> 20));
+    std::printf("CACHE conversations=%zu ram_mib=%zu disk_conversations=%zu disk_mib=%llu\n", parked, ram_bytes >> 20,
+                gone.conversations, (unsigned long long) (gone.bytes >> 20));
+    std::fflush(stdout);
+    report_conversations();
+}
+
 void Runtime::shed_if_low() {
     if (basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok) {
         park_shed_drop_.reset();

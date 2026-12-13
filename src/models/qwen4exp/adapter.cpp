@@ -35,6 +35,8 @@ public:
         return run_engine(static_cast<Options&>(o), cards);
     }
 
+    model::KvFormats kv_formats() const override { return qwen4exp::kv_formats(); }
+
     int max_slots() const override { return kernels::kMaxBatchSlots; }   // a round of more slots runs several batch windows
     // The slots are state slots while the K/V backs from the elastic KV (the expert cache's tail gives way to cells as a
     // conversation grows): every slot costs its recurrent state and its first cells, and the cache is sized for one
