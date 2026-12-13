@@ -22,8 +22,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_kernel(const fl
     const int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5);
     if (b > n_bid || b >= max_blocks) return;
     const int lane = threadIdx.x & 31;
-    const float* key = (b == n_bid) ? dead : pooled + b * ps;
-    const float4 k4 = *reinterpret_cast<const float4*>(key + lane * 4);
+    const float4 k4 = read_key(pooled, ps, dead, b, n_bid, lane);
     const float* q = q_idx + qi * IDX_HEADS * IDX_DIM + lane * 4;
     float score = 0.0f;
 #pragma unroll
@@ -300,6 +299,7 @@ __device__ __forceinline__ void mma_bf16(float* c, const uint32_t* a, uint32_t b
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
+template <typename Key4>
 __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* __restrict__ pooled, int64_t ps,
                                                                 const float* __restrict__ q_idx,
                                                                 const int32_t* __restrict__ steps, int64_t nq,
@@ -339,14 +339,14 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
     // keys converted to BF16 as they are staged (NInfer stages BF16 keys): the next stage's rows load into registers
     // under this stage's MMAs, then go to the other buffer
     uint16_t* ksm = reinterpret_cast<uint16_t*>(bsm);
-    constexpr int PF = BF_NB * IDX_DIM / 4 / 256;   // float4 a thread a stage
-    float4 pf[PF];
+    constexpr int PF = BF_NB * IDX_DIM / 4 / 256;   // groups of four dims per thread per stage
+    Key4 pf[PF];
     auto load = [&](int64_t b0) {
 #pragma unroll
         for (int i = 0; i < PF; ++i) {
-            const int e = i * 256 + t, row = e / (IDX_DIM / 4), c = (e % (IDX_DIM / 4)) * 4;
-            pf[i] = b0 + row < hi ? __ldg(reinterpret_cast<const float4*>(pooled + (b0 + row) * ps + c))
-                                  : make_float4(0.f, 0.f, 0.f, 0.f);
+            const int e = i * 256 + t, row = e / (IDX_DIM / 4), group = e % (IDX_DIM / 4);
+            pf[i] = b0 + row < hi ? __ldg(reinterpret_cast<const Key4*>(pooled + (b0 + row) * ps) + group)
+                                  : Key4{};
         }
     };
     auto store = [&](int buf) {
@@ -354,7 +354,8 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
 #pragma unroll
         for (int i = 0; i < PF; ++i) {
             const int e = i * 256 + t, row = e / (IDX_DIM / 4), c = (e % (IDX_DIM / 4)) * 4;
-            *reinterpret_cast<uint2*>(dst + row * BF_KS + c) = make_uint2(bf2(pf[i].x, pf[i].y), bf2(pf[i].z, pf[i].w));
+            const float4 k = key_dims(pf[i]);
+            *reinterpret_cast<uint2*>(dst + row * BF_KS + c) = make_uint2(bf2(k.x, k.y), bf2(k.z, k.w));
         }
     };
     load(first);

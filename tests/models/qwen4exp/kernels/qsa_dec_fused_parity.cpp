@@ -3,6 +3,7 @@
 // 1..8 rows at every block phase, with and without a rotary offset, then measures the separate and fused stages.
 //   qsa_dec_fused_parity [iters] [split] [nvfp4]
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
@@ -52,6 +53,79 @@ template <typename T> size_t ndiff(const T* a, const T* b, size_t n) {
     return c;
 }
 template <typename T> void cpy(T* dst, const T* src, size_t n) { ck(cudaMemcpy(dst, src, n * sizeof(T), cudaMemcpyDeviceToDevice), "cpy"); }
+
+// Cross the first partial block and the final capacity boundary, including a window
+// completing two blocks. Only committed rows and the spare may touch the packed pool.
+void check_packed_index(const k::QsaShapes& s, const k::RopeScaling& sc, const float* gamma, cudaStream_t cs) {
+    constexpr int cells = 32, D = 128, stride = D / 2, rows = cells / 4 + 1, tail = 3 * D;
+    constexpr int guarded = (rows + 2) * D;
+    auto make_index = [&](int words) {
+        auto* pool = dalloc<float>((rows + 2) * words);
+        ck(cudaMemset(pool, 0xa5, (rows + 2) * words * sizeof(float)), "index guards");
+        return k::QsaIndexerBuffers{dalloc<float>(tail), dalloc<float>(D), pool + words, words, dalloc<int32_t>(1)};
+    };
+    auto ref = make_index(D), single = make_index(stride), batch = make_index(stride);
+    auto fused = make_index(stride), commit = make_index(stride);
+    auto* snap = dalloc<float>(tail);
+    std::vector<float> keys(cells * D);
+    std::mt19937 rng(92);
+    std::normal_distribution<float> nd(0.f, 2.f);
+    for (float& v : keys) v = nd(rng);
+    std::vector<int32_t> positions(cells), steps(cells * k::kStepCount);
+    for (int t = 0; t < cells; ++t) {
+        positions[t] = t;
+        k::qsa_step_fill(steps.data() + t * k::kStepCount, t, s);
+    }
+    auto* raw = dalloc<float>(keys.size());
+    auto* pos = dalloc<int32_t>(positions.size());
+    auto* step = dalloc<int32_t>(steps.size());
+    up(raw, keys); up(pos, positions); up(step, steps);
+    int p = 0;
+    for (int n : {1, 2, 1, 8, 7, 5, 8}) {
+        for (int t = p; t < p + n; ++t) {
+            for (const auto& b : {ref, single})
+                k::native_qsa_indexer_append(raw + t * D, pos + t, 0, gamma, 1e-6f, b, s, cells, sc, cs);
+        }
+        k::native_qsa_indexer_append_batch(raw + p * D, n, p, 0, gamma, 1e-6f, batch, s, cells, sc, cs);
+        k::QsaDecKvPost a;
+        a.part = 2; a.steps = step + p * k::kStepCount; a.idx_raw = raw + p * D; a.idx_k_norm = gamma;
+        a.tail = fused.tail; a.dead = fused.dead; a.pooled = fused.pooled; a.pooled_stride = stride;
+        a.block_pos = fused.block_pos; a.max_cells = cells; a.tail_snap = snap;
+        k::qsa_dec_kv_post(a, n, s, sc, cs);
+        k::QsaCommitLayers c;
+        c.layer[0] = {raw + p * D, snap, gamma, commit.tail, commit.dead, commit.pooled, commit.block_pos, cells, stride};
+        c.pos = pos + p; c.n_layers = 1; c.n_tok = n; c.epsilon = 1e-6f;
+        k::native_qsa_indexer_commit_layers(c, s, sc, cs);
+        ck(cudaStreamSynchronize(cs), "packed index");
+        p += n;
+        const auto fp32 = down(ref.pooled, (p / 4 + 1) * D);
+        std::vector<uint16_t> expected(guarded, 0xa5a5);
+        std::transform(fp32.begin(), fp32.end(), expected.begin() + D, k::f16_from_f32);
+        const auto rt = down(ref.tail, tail), rd = down(ref.dead, D);
+        const auto rp = down(ref.block_pos, 1);
+        auto compare = [&](const char* name, const k::QsaIndexerBuffers& b) {
+            const auto bits = down(reinterpret_cast<const uint16_t*>(b.pooled - stride), guarded);
+            const size_t diff = ndiff(bits.data(), expected.data(), guarded) +
+                                ndiff(down(b.tail, tail).data(), rt.data(), tail) +
+                                ndiff(down(b.dead, D).data(), rd.data(), D) + (down(b.block_pos, 1) != rp);
+            if (diff) {
+                std::fprintf(stderr, "packed index %s after %d cells: %zu differ\n", name, p, diff);
+                ++g_fail;
+            }
+        };
+        compare("single", single); compare("batch", batch); compare("fused", fused); compare("commit", commit);
+        float* spare = commit.pooled + (p / 4) * stride;
+        ck(cudaMemsetAsync(spare, 0xa5, stride * sizeof(float), cs), "invalidate spare");
+        ck(k::qsa_restore_spare(spare, commit.dead, D, stride, cs), "restore spare");
+        ck(cudaStreamSynchronize(cs), "restored index");
+        compare("restore", commit);
+    }
+    for (const auto& b : {ref, single, batch, fused, commit}) {
+        cudaFree(b.tail); cudaFree(b.dead); cudaFree(b.pooled - b.pooled_stride); cudaFree(b.block_pos);
+    }
+    cudaFree(snap); cudaFree(raw); cudaFree(pos); cudaFree(step);
+    std::printf("packed FP16 index: %d cells, single/batch/fused/commit/restore with guard rows checked\n", p);
+}
 
 // one QSA layer's cache and indexer state, twice (reference, fused)
 struct State {
@@ -303,6 +377,7 @@ int main(int argc, char** argv) {
     if (bad) ++g_fail;
     std::printf("%s: %d windows, %lld cells: %s\n", !q4 ? "int8" : "NVFP4", windows, (long long) p,
                 bad ? "FAIL" : "bitwise");
+    check_packed_index(s, sc, iknorm, cs);
     // microbench: a window of n rows at a block-completing position
     for (int n : {1, 2, 3, 4, 8}) {
         float ms[2] = {0, 0};
