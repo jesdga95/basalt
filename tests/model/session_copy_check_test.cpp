@@ -34,6 +34,9 @@ struct Engine {
     Fault fault = Fault::None;
     int fault_slot = 1;
     bool supported = true;
+    bool lazy_shared_scratch = false;
+    Session* scratch_owner = nullptr;
+    int32_t scratch_token = -1;
     std::array<float, kVocab> logits{};
     Session* head = nullptr;
     int operations = 0, native_rows = 0, commits = 0, transfers = 0;
@@ -67,6 +70,7 @@ public:
         if (fault(Fault::Prefill)) return failed("prefill");
         if (r.pos != 0 || r.rows_after != 0 || r.n_tokens < 1) return failed("unexpected prompt boundary");
         pending_ = false;
+        lazy_pending_ = false;
         engine_.head = nullptr;
         cells_.assign(r.tokens, r.tokens + r.n_tokens);
         history_ = cells_;
@@ -96,6 +100,9 @@ public:
     Result running_state(int64_t pos, bool saving, core::RunningState& state) override {
         ++engine_.operations;
         if (fault(saving ? Fault::SaveState : Fault::RestoreState)) return failed("running state");
+        if (saving && lazy_pending_) {
+            if (Result r = settle_lazy(); !r.ok()) return r;
+        }
         if (saving && (pos != position || pending_)) return failed("checkpoint before commit");
         state.head.resize(sizeof position + (fault(Fault::Shape) && !saving ? 1 : 0));
         if (saving) std::memcpy(state.head.data(), &position, sizeof position);
@@ -110,6 +117,7 @@ public:
         if (position != pos) return failed("wrong checkpoint position");
         if (fault(Fault::RestoredBytes)) state_ ^= 1;
         pending_ = false;
+        lazy_pending_ = false;
         return {};
     }
     Result set_history(const int32_t* tokens, int64_t n) override {
@@ -121,8 +129,15 @@ public:
     Result decode_window(const DecodeRequest& r) override {
         ++engine_.operations;
         if (fault(Fault::Decode)) return failed("decode");
+        if (lazy_pending_) {
+            if (Result s = settle_lazy(); !s.ok()) return s;
+        }
         if (r.pos != position || r.n_tokens != 1 || pending_ || (int64_t) history_.size() != position)
             return failed("decode before commit or history restore");
+        if (engine_.lazy_shared_scratch) {
+            engine_.scratch_owner = this;
+            engine_.scratch_token = r.tokens[0];
+        }
         uint64_t key = mix(state_, (uint64_t) r.tokens[0]);
         for (int64_t p = 0; p < position; ++p) key = mix(key, (uint64_t) cells_[(size_t) p]);
         for (int v = 0; v < kVocab; ++v) engine_.logits[(size_t) v] = (float) ((key >> (v % 8)) % 97 + (uint64_t) v) / 64;
@@ -172,6 +187,14 @@ public:
         if (fault(Fault::Kept)) return failed("kept");
         if (n != 1 || sessions[0] != this || kept[0] != 1 || !pending_ || !logits_read_ || !probabilities_read_)
             return failed("outputs not consumed before commit");
+        if (engine_.lazy_shared_scratch && slot_ > 0) {
+            lazy_pending_ = true;
+            ++position;
+            ++engine_.commits;
+            pending_ = false;
+            engine_.head = nullptr;
+            return {};
+        }
         cells_.resize((size_t) position + 1);
         cells_[(size_t) position] = pending_token_;
         history_.push_back(pending_token_);
@@ -179,16 +202,27 @@ public:
         ++position;
         ++engine_.commits;
         pending_ = false;
+        lazy_pending_ = false;
         engine_.head = nullptr;
         return {};
     }
 
 private:
+    Result settle_lazy() {
+        if (engine_.scratch_owner != this) return failed("shared scratch clobbered before lazy settle");
+        const int64_t at = position - 1;
+        cells_.resize((size_t) position);
+        cells_[(size_t) at] = engine_.scratch_token;
+        history_.push_back(engine_.scratch_token);
+        state_ = mix(state_, (uint64_t) engine_.scratch_token);
+        lazy_pending_ = false;
+        return {};
+    }
     Engine& engine_;
     int slot_;
     uint64_t state_ = 11;
     std::vector<int32_t> cells_, history_;
-    bool pending_ = false, logits_read_ = false, probabilities_read_ = false;
+    bool pending_ = false, lazy_pending_ = false, logits_read_ = false, probabilities_read_ = false;
     int32_t pending_token_ = 0;
 };
 
@@ -355,6 +389,31 @@ void captured_anchor() {
     check(!same_continuation(*bad.sessions[0], *bad.sessions[1], bad.prompt.back(), 63, 1, kVocab, error, false, nullptr, &next) && next == -7,
           "a failed parity comparison publishes no next anchor");
 }
+
+void lazy_shared_scratch() {
+    Fixture f;
+    f.engine.lazy_shared_scratch = true;
+    const Result result = f.run();
+    check(result.ok(), result.message.c_str());
+    check(f.output.copies == 10 && f.output.rows == 40 && f.output.max_logprob_delta == 0,
+          "sequential continuation preserves lazy per-model scratch commits across slots");
+    Fixture seq(2);
+    seq.engine.lazy_shared_scratch = true;
+    seq.read_prompt();
+    std::vector<int32_t> played;
+    int hooks[2]{};
+    std::string error;
+    int32_t next = -1;
+    const auto before = [&](ModelSession& s, int32_t, int64_t, std::string&) {
+        ++hooks[&s == seq.sessions[1] ? 1 : 0];
+        return true;
+    };
+    check(same_continuation(*seq.sessions[0], *seq.sessions[1], seq.prompt.back(), 63, 4, kVocab, error, false, nullptr,
+                            &next, before, &played),
+          "before_row hook and played tokens run sequentially per session");
+    check(hooks[0] == 4 && hooks[1] == 4 && played.size() == 4 && played.front() == seq.prompt.back() && next >= 0,
+          "before_row runs once per row on each session and records all played inputs");
+}
 }  // namespace
 
 int main() {
@@ -363,6 +422,7 @@ int main() {
     validation();
     logits_only();
     captured_anchor();
+    lazy_shared_scratch();
     std::printf("session_copy_check_test: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
