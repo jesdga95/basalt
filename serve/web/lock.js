@@ -12,7 +12,8 @@ const BTLock = (function () {
   const key = () => { if (typed !== null) return typed; try { return sessionStorage.getItem("basalt.key") || ""; } catch (_) { return ""; } };
   const keep = k => { typed = k; try { sessionStorage.setItem("basalt.key", k); } catch (_) { /* private mode: kept for this page only */ } };
 
-  function build() {
+  // what the panel holds besides its words: the typed key, whether it shows, and where the focus is
+  function build(saved) {
     const [pre, post] = t("lock.hint", { flag: "\u0001" }).split("\u0001");
     host.innerHTML = `<div class="lk"><canvas aria-hidden="true"></canvas><form autocomplete="off">`
       + `<div class="k">${LOCK}<span>${esc(t("lock.label"))}</span></div><h1>${esc(t("lock.title"))}</h1>`
@@ -23,11 +24,12 @@ const BTLock = (function () {
       + `<div class="note" role="alert">${refused ? esc(t("lock.refused")) : ""}</div></form></div>`
       + `<footer class="foot">${esc(location.host)}</footer>`;
     const input = host.querySelector("#key"), eye = host.querySelector("#lk-eye");
-    eye.onclick = () => {
-      const on = input.type === "password"; input.type = on ? "text" : "password";
+    const reveal = on => {
+      input.type = on ? "text" : "password";
       eye.innerHTML = on ? EYE_OFF : EYE; eye.setAttribute("aria-label", t(on ? "lock.hide" : "lock.show")); eye.title = t(on ? "lock.hide" : "lock.show");
-      input.focus();
     };
+    eye.onclick = () => { reveal(input.type === "password"); input.focus(); };
+    if (saved) { input.value = saved.value; reveal(saved.shown); }
     input.oninput = () => { host.querySelector(".inp").classList.remove("bad"); host.querySelector(".note").textContent = ""; };
     host.querySelector("form").onsubmit = e => {
       e.preventDefault();
@@ -35,7 +37,7 @@ const BTLock = (function () {
       if (k) { keep(k); if (onKey) onKey(k); }
     };
     lockTerrain(host.querySelector("canvas"));
-    input.focus();
+    if (!saved || saved.focus) input.focus();
   }
 
   function init(handler) {
@@ -45,6 +47,12 @@ const BTLock = (function () {
       resize = setTimeout(() => { if (shown) lockTerrain(host.querySelector("canvas")); }, 150);
     });
   }
+  // a language switch while the panel is up: the same panel in the new words, with the typed key and the focus kept
+  BTI18N.onChange(() => {
+    if (!shown) return;
+    const input = host.querySelector("#key");
+    build({ value: input.value, shown: input.type === "text", focus: host.contains(document.activeElement) });
+  });
   function show(wasRefused) {
     refused = !!wasRefused;
     if (shown) {   // a refused key on the open panel: keep the terrain and what was typed
