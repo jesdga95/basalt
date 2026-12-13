@@ -610,13 +610,6 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         basalt::log::info("basalt loader", "the cards' share is read (%.2f GiB in %.1f s); RAM next",
                           (double) device_bytes / 1073741824.0,
                           std::chrono::duration<double>(std::chrono::steady_clock::now() - run_t0).count());
-        // the pass's tail: the bytes the bar does not count, still to be read from the files (an expert copy made
-        // past the total).  Announced once, when the cards' share ends and the uncounted reads follow
-        std::vector<uint32_t> queued;
-        queued.reserve(rounds[0].size() - device_tasks);
-        for (size_t ti = device_tasks; ti < rounds[0].size(); ++ti) queued.push_back(rounds[0][ti].item);
-        const uint64_t tail = uncounted_tail_bytes(items, queued);
-        if (tail > 0) LoadProgress::copy(tail);
     };
     // the bar's label in the device sweep: the first card in that order whose share is not yet placed
     std::vector<std::pair<int, size_t>> card_left;   // (card, its tasks not yet placed), in the sweep's order
@@ -657,7 +650,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         std::lock_guard<std::mutex> lk(card_mu);
         card_label();
     }
-    if (device_tasks == 0 && !rounds[0].empty()) device_done();   // no cards' share queued: the hand-off is at once
+    if (device_tasks == 0 && !rounds[0].empty()) host_label(0);
     // Round 0's workers: most read the cards' share first, in the sweep's order, and RAM once it is all taken.  When
     // the plan queued RAM reads among its card reads (a tier whose experts go to RAM and to a card layer by layer), a few
     // workers (kRamFirst, of a pool at least twice that) read those from the start: RAM reads land in fresh pages and
@@ -814,6 +807,10 @@ bool place_start(Loader& loader, const LoadPlan& plan, std::string& err) {
     int main_card = 0;
     if (cudaGetDevice(&main_card) != cudaSuccess) main_card = 0;
     LoadProgress::shares(plan.counted_by_target(main_card));
+    // the pass's tail: the bytes the bar does not count, read in the same pass past the total.  Announced once, per
+    // announced start, before the pass; a load outside an announcement (an expert top-up) says nothing
+    const uint64_t tail = uncounted_tail_bytes(plan.items());
+    if (tail > 0) LoadProgress::copy(tail);
     const bool ok = loader.run(plan, err);
     loader.release_staging();
     return ok;

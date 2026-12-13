@@ -25,7 +25,8 @@
 //                                              less than its context takes: how far it grows is the session's INFO
 //                                              word at READY (core::kv_room_word).
 //   basalt load: copy <bytes>                  a tail the bar does not count, read in the same pass past the total
-//                                              (the experts' RAM copy): once, when the cards' share ends
+//                                              (the experts' RAM copy): once per announced start, before its first
+//                                              byte; a load outside an announcement (an expert top-up) says nothing
 //   basalt load: warm                          the start is about to run its warm-up paths: one line before the
 //                                              first, after every weight has landed
 //
@@ -122,7 +123,7 @@ public:
     static void planning() { basalt::log::info("basalt load", "planning"); }
     /// The start runs its warm-up paths: one line before the first, after the last weight has landed.
     static void warm() { basalt::log::info("basalt load", "warm"); }
-    /// The pass has a tail the bar does not count: `bytes` it still reads in the same pass, past the announced total.
+    /// The announced start has a tail the bar does not count: `bytes` it reads in the same pass, past the total.
     static void copy(uint64_t bytes) { basalt::log::info("basalt load", "copy %llu", (unsigned long long) bytes); }
     /// The load is over: the final line, done == total.
     static void complete() {

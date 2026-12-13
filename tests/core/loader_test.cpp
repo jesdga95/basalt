@@ -609,6 +609,55 @@ void descriptor(const TestFile& f) {
     basalt::platform::close_fd(fd);
 }
 
+// The copy line is the announced start's own: place_start says it once for a plan with an uncounted tail, and a
+// host-only run outside an announcement (an expert top-up's shape) says nothing.  The lines go to stderr, read back
+// from a file here; the scenario runs last, so the redirect needs no restoring.
+void announced_tail(const TestFile& f) {
+    const std::string path = (std::filesystem::current_path() / "loader_test_copy.txt").string();
+    if (std::freopen(path.c_str(), "w", stderr) == nullptr) { check(false, "freopen for the copy lines"); return; }
+    {
+        LoadPlan start;
+        const int file = start.file(f.path);
+        std::vector<uint8_t> dst(f.bytes.size() / 2);
+        LoadItem it;
+        it.file = file;
+        it.off = 0;
+        it.bytes = f.bytes.size() / 2;
+        it.host = dst.data();
+        it.count = 0;   // counted elsewhere: the bar sees none of it
+        start.add(it);
+        Loader loader(2);
+        std::string err;
+        check(place_start(loader, start, err), "the announced start runs");
+    }
+    {
+        LoadPlan top;   // the top-up's shape: host-only, nothing counted
+        const int file = top.file(f.path);
+        std::vector<uint8_t> dst(4096);
+        LoadItem it;
+        it.file = file;
+        it.off = 0;
+        it.bytes = 4096;
+        it.host = dst.data();
+        it.count = 0;
+        top.add(it);
+        Loader loader(2);
+        std::string err;
+        check(loader.run(top, err), "the top-up runs");
+    }
+    int copies = 0;
+    unsigned long long tail_bytes = 0;
+    std::ifstream in(path);
+    std::string line;
+    while (std::getline(in, line)) {
+        unsigned long long a = 0;
+        if (std::sscanf(line.c_str(), "basalt load: copy %llu", &a) == 1) { ++copies; tail_bytes = a; }
+    }
+    check(copies == 1, "the announced start says the tail once, the top-up never");
+    check(tail_bytes == f.bytes.size() / 2, "the tail is the start's uncounted bytes");
+    std::remove(path.c_str());
+}
+
 }  // namespace loader_test
 
 using namespace loader_test;
@@ -634,6 +683,7 @@ int main() {
     device(f);
     pinned_fallback(f);
     cards_first(f);
+    announced_tail(f);
     std::printf("loader_test: %s\n", fails ? "FAIL" : "ok");
     return fails ? 1 : 0;
 }
