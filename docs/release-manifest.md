@@ -36,12 +36,11 @@ published unsigned; any other ref skips signing and attaches no manifest.
 Verify with the public key:
 
 ```
-minisign -Vm release.json -P <public key>
+minisign -Vm release.json -P RWRhA2IaIZdjqpYwsI09d0kn79OedZqql6BE0BIpxuM49IRvLdET+a65
 ```
 
 The public key is pinned here and in the programs that verify:
 
-    TODO: create the key pair, store the secret key as the repository secret BASALT_SIGN_KEY, and paste the public key (the line
-    starting RW) here.
+    RWRhA2IaIZdjqpYwsI09d0kn79OedZqql6BE0BIpxuM49IRvLdET+a65
 
 A key is replaced by a new release of the programs that pin it; an old release stays verifiable with the key it was signed with.
