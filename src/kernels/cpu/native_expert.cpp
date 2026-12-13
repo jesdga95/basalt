@@ -129,11 +129,11 @@ void gu_rows_iq_exact_256(const NativeFmt& f, const uint8_t* blob, const void* c
                           int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
     const SwiGlu glu = glu_of(f);
-    constexpr int kTile = 64, kTok = 6;
+    constexpr int kTile = 64, kTok = 8;
     float ub[kTok][kTile];
     for (int t0 = 0; t0 < nt;) {
         const int rem = nt - t0;
-        const int m = rem >= 7 ? 4 : rem;
+        const int m = rem > kTok ? kTok : rem;
         for (int a = r0; a < r1; a += kTile) {
             const int b = a + kTile < r1 ? a + kTile : r1;
             float* up[kTok];
