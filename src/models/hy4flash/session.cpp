@@ -19,6 +19,7 @@ Session::~Session() {
         jcv_.notify_one();
         joiner_.join();
     }
+    close_stq_peers();   // the peer's worker thread and buffers end before the card's streams and events go
     for (int c = 0; c < (split_ ? 2 : 1); ++c) {   // the card-bound products, each on its own card: the chunk buffers
         set_card(c);                              // and ring, the slot state and graphs, the streams and events
         if (copy_) cudaStreamSynchronize(copy_);

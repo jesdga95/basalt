@@ -165,6 +165,8 @@ void Session::ring_close() {
 
 // The main card's experts of tier layer `tl` packed into its slot, on the copy stream once the layer that used the slot is done.
 bool Session::ring_copy(int tl) {
+    // an EXL3/STQ layer's experts run staged or fused on their own path (moe_prompt_stq): the ring never copies them
+    if (layer_is_exl3(m_.pack().experts[(size_t) (tl + tier_lo_c_)])) return true;
     const int slot = tl & 1;
     const ExpertLayer& el = m_.pack().experts[(size_t) (tl + tier_lo_c_)];
     uint8_t* base = ring_ + (size_t) slot * (size_t) ring_cap_ * stride_;
@@ -535,9 +537,10 @@ std::vector<uint8_t> Session::plan_away(int tl, const std::vector<int32_t>& by_o
 // A ringed chunk of R rows routes to every expert: the plan takes an even share of the rows each, before the routing, so the ring
 // copy leaves the second card's experts out.
 void Session::prepare_away(int tl, int R) {
-    prefill::PeerShare* share = tier_ ? tier_->share_for(tl) : nullptr;
     if (away_.size() != (size_t) tier_n_c_) away_.assign((size_t) tier_n_c_, {});
     away_[(size_t) tl].clear();
+    if (layer_is_exl3(m_.pack().experts[(size_t) (tl + tier_lo_c_)])) return;   // an STQ layer does not ring (ring_ready)
+    prefill::PeerShare* share = tier_ ? tier_->share_for(tl) : nullptr;
     if (!share) return;
     away_[(size_t) tl] = away_of(tl, std::vector<int64_t>((size_t) g_.n_expert, std::max<int64_t>(1, (int64_t) R * g_.n_used / g_.n_expert)), R);
 }

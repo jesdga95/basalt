@@ -104,6 +104,13 @@ bool Session::moe(int l, int R, std::string& err, bool fuse_tail) {
     const bool exl3 = layer_is_exl3(el);
     kernels::NativeExpertLayout lay =
         exl3 ? kernels::NativeExpertLayout{} : kernels::native_expert_layout(el.gu_type, el.d_type, L, g_.n_ff_exp);
+    if (exl3) {   // the layer's own rates and shape, so the second card's arm() dispatches the same kernels
+        lay.gu_type = el.gu_type;
+        lay.up_type = el.gu_type;
+        lay.d_type = el.d_type;
+        lay.n_embd = L;
+        lay.n_ff = g_.n_ff_exp;
+    }
     if (!exl3 && !el.has_per_expert() && lay.bytes != el.blob_bytes) {
         err = "layer " + std::to_string(l) + "'s expert blob size does not match the layout";
         return false;
@@ -254,8 +261,15 @@ bool Session::layer_replayed(int l, int64_t pos0, int R, const bk::HcPlainArgs& 
     const int tl = l - tier_lo_c_;
     const ExpertLayer& el = m_.pack().experts[(size_t) l];
     const bool exl3 = layer_is_exl3(el);
-    const kernels::NativeExpertLayout lay =
+    kernels::NativeExpertLayout lay =
         exl3 ? kernels::NativeExpertLayout{} : kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_latent, g_.n_ff_exp);
+    if (exl3) {   // the layer's own rates and shape, so the second card's arm() dispatches the same kernels
+        lay.gu_type = el.gu_type;
+        lay.up_type = el.gu_type;
+        lay.d_type = el.d_type;
+        lay.n_embd = g_.n_latent;
+        lay.n_ff = g_.n_ff_exp;
+    }
     if (!exl3 && !el.has_per_expert() && lay.bytes != el.blob_bytes) {
         err = "layer " + std::to_string(l) + "'s expert blob size does not match the layout";
         return false;
@@ -319,8 +333,15 @@ bool Session::layer_batched(int l, int64_t pos0, int R, const bk::HcPlainArgs& h
     const int tl = l - tier_lo_c_;
     const ExpertLayer& el = m_.pack().experts[(size_t) l];
     const bool exl3 = layer_is_exl3(el);
-    const kernels::NativeExpertLayout lay =
+    kernels::NativeExpertLayout lay =
         exl3 ? kernels::NativeExpertLayout{} : kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_latent, g_.n_ff_exp);
+    if (exl3) {   // the layer's own rates and shape, so the second card's arm() dispatches the same kernels
+        lay.gu_type = el.gu_type;
+        lay.up_type = el.gu_type;
+        lay.d_type = el.d_type;
+        lay.n_embd = g_.n_latent;
+        lay.n_ff = g_.n_ff_exp;
+    }
     if (!exl3 && !el.has_per_expert() && lay.bytes != el.blob_bytes) {
         err = "layer " + std::to_string(l) + "'s expert blob size does not match the layout";
         return false;

@@ -45,6 +45,7 @@
 #include "basalt/log.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/platform/compiler.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
 #include "models/hy4flash/context_policy.hpp"
@@ -52,6 +53,7 @@
 #include "models/hy4flash/engram.hpp"
 #include "models/hy4flash/model.hpp"
 #include "models/hy4flash/session_bufs.hpp"
+#include "models/hy4flash/stq_peer_prefill.hpp"
 #include "models/hy4flash/vision_encoder.hpp"   // [vision]
 
 #include <cuda_runtime.h>
@@ -96,6 +98,12 @@ public:
     void release_prompt();
     void release_prompt_card();
     void end_prompt() override;
+    // The second card's STQ prefill workers (--gpu-mode peer, chunks of 64 rows or more): stq_peer_for(tl) is the
+    // worker that computes tier layer tl's peer experts, or null without one; open_stq_peers opens them once the
+    // prompt's buffers are open, close_stq_peers ends them before the buffers go.
+    StqPeerPrefill* stq_peer_for(int tl) const;
+    void open_stq_peers(int rows);
+    void close_stq_peers();
 
     // The decode tier hits of the turn so far: the first kEarlyTokens tokens after a prompt and the rest, logged when the next
     // prompt starts (a turn that starts cold shows a low first share).
@@ -614,6 +622,10 @@ private:
     StqFusedPlan *stq_fused_plan_ = nullptr, *h_stq_fused_plan_ = nullptr;
     cudaStream_t stq_dq_stream_ = nullptr;
     cudaEvent_t stq_dq_done_[2] = {nullptr, nullptr}, stq_dq_free_[2] = {nullptr, nullptr};
+    uint16_t* stq_x_f16_ = nullptr;   // the chunk's latent rows in FP16 (the prompt's buffers, adopt)
+    int32_t* stq_tok_h_[2] = {nullptr, nullptr};   // the prompt's pinned staging of the launches' token rows (adopt)
+    uint32_t* stq_v8_h_[2] = {nullptr, nullptr};   // the prompt's pinned staging of the v8 plans (adopt)
+    int64_t stq_v8_max_rows_ = 0;   // the largest Phase-1 batch rows whose scratch fits gu (adopt)
     float *h_x_ = nullptr, *d_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr, *h_e_ = nullptr, *h_evalid_ = nullptr;
     float *d_e_ = nullptr, *d_evalid_ = nullptr;
     uint8_t *eraw_ = nullptr, *h_eraw_ = nullptr, *d_eraw_ = nullptr;
@@ -670,6 +682,8 @@ private:
         }
     } pend_;
     std::shared_ptr<core::ExpertTier> tier_;
+    // the second card's STQ prefill workers (--gpu-mode peer), indexed by peer card (open_stq_peers)
+    std::vector<std::unique_ptr<StqPeerPrefill>> stq_peers_;
     std::vector<uint8_t*> cache_;   // a sparse layer's rows in the --kv format, a window layer's fp16
     std::vector<float*> ival_, igate_;
     std::vector<uint16_t*> ipool_;   // fp16 pooled keys

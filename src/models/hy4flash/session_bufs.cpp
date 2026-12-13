@@ -299,6 +299,20 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
             b.h_w_dn[i] = (const void**) pin((int64_t) g_.n_expert * (int64_t) (sizeof(void*) / 4));
         }
     }
+    // the STQ prompt path: the chunk's latent rows in FP16 (its GEMMs gather from them), the per-parity pinned
+    // staging of the launches' token rows and of the v8 plans (the streams read them asynchronously), and the
+    // largest Phase-1 batch rows whose grouped-kernel scratch fits gu -- zero extra VRAM, DeepSeek's rule
+    const bool stq_prompt = m_.has_stq_layers() && R > kMaxWindow;
+    int64_t stq_v8_max = 0;
+    if (stq_prompt) {
+        int64_t lo = 0, hi = std::min<int64_t>((int64_t) R * g_.n_used, 65535);
+        while (lo < hi) {
+            const int64_t mid = (lo + hi + 1) / 2;
+            if (bk::exl3_expert_scratch_bytes(mid, g_.n_latent, g_.n_ff_exp) <= b.gu_bytes) lo = mid;
+            else hi = mid - 1;
+        }
+        stq_v8_max = lo;
+    }
     const int64_t engram_in = m_.pack().engram.present
                                   ? (int64_t) m_.pack().engram.n_cols() * m_.pack().engram.row_values : 0;
     const int64_t max_q8_in = std::max<int64_t>(
@@ -329,6 +343,7 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
         if (xq_xn_b > 0) f((int64_t) ((xq_xn_b + 3) / 4));
         if (q8_sc_b > 0) f((int64_t) ((q8_sc_b + 3) / 4));
         if (prompt_mmq) f((int64_t) ((basalt::prefill::mmq::q8_bytes(R, g_.n_latent) + 3) / 4));
+        if (stq_prompt) f((int64_t) ((((size_t) R * g_.n_latent * 2) + 3) / 4));
         b = Bufs();
         return true;
     }
@@ -366,6 +381,21 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
             b.xq_lat = ql;
         }
     }
+    if (ok && stq_prompt) {
+        void* q = nullptr;
+        if (cudaMalloc(&q, (size_t) R * (size_t) g_.n_latent * sizeof(uint16_t)) != cudaSuccess) ok = false;
+        else {
+            b.dev.push_back(q);
+            b.stq_x_f16 = (uint16_t*) q;
+        }
+        const int64_t n_pairs = (int64_t) R * g_.n_used;
+        const int64_t v8_words = std::max<int64_t>(kMaxV8Words, (int64_t) 8 * g_.n_expert + 32);
+        for (int i = 0; ok && i < 2; ++i) {
+            b.stq_tok_h[i] = (int32_t*) pin(n_pairs);
+            b.stq_v8_h[i] = (uint32_t*) pin(v8_words);
+        }
+        b.stq_v8_max_rows = stq_v8_max;
+    }
     if (!ok) {
         b.release();
         cudaGetLastError();   // a smaller try must not find this failed allocation as the last error of its first launch
@@ -401,6 +431,11 @@ void Session::use(const Bufs& b) {
         h_w_gu_[i] = b.h_w_gu[i]; h_w_dn_[i] = b.h_w_dn[i];
     }
     gu_bytes_ = b.gu_bytes; h_bytes_ = b.h_bytes; pair_rows_bytes_ = b.pair_rows_bytes;
+    stq_x_f16_ = b.stq_x_f16; stq_v8_max_rows_ = b.stq_v8_max_rows;
+    for (int i = 0; i < 2; ++i) {
+        stq_tok_h_[i] = b.stq_tok_h[i];
+        stq_v8_h_[i] = b.stq_v8_h[i];
+    }
     fp4_bounds_ = b.fp4_bounds; fp4_tile_off_ = b.fp4_tile_off; fp4_blk_off_ = b.fp4_blk_off;
     fp4_tok_ = b.fp4_tok; fp4_dst_ = b.fp4_dst; fp4_exp_ = b.fp4_exp;
     fp4_sort_scr_ = b.fp4_sort_scr; fp4_gsx_ = b.fp4_gsx; fp4_gsh_ = b.fp4_gsh;

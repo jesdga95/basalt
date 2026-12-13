@@ -3,6 +3,7 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "models/hy4flash/pack.hpp"
+#include "models/hy4flash/stq_peer_prefill.hpp"
 
 #include <cstdio>
 #include <string>
@@ -154,6 +155,38 @@ int main() {
         check(basalt::kernels::cpu::native_fmt(212, 212, 1536, 1536, f4, err, 10.0f) && f4.bytes == kBlobRate64 &&
                   f4.swiglu_limit == 10.0f,
               "PAIR1: rate 64 (4.000 bpw) at the hand-computed size with clamp");
+    }
+
+    // The STQ peer prefill split planner: symmetric dual-GPU rate balancing at Hy4's 1536-wide latent.
+    {
+        const double link = 40e9, rows = 400000.0;
+        std::vector<StqPeerItem> peer_heavy(60, {200, 4000000});
+        std::vector<StqPeerItem> ram_empty;
+        const StqPeerSplit s_pull =
+            plan_stq_peer_split(link, link, rows, rows, 4096, 1536, 24, true, 1000.0, 0.0, peer_heavy, ram_empty);
+        check(s_pull.pull_from_peer > 0 && s_pull.pull_from_peer < peer_heavy.size(),
+              "split: peer-heavy pulls the largest peer experts to the card");
+        check(s_pull.give_from_ram == 0 && s_pull.peer_f16_ok, "split: peer-heavy gives no RAM experts");
+
+        std::vector<StqPeerItem> peer_light(10, {100, 4000000});
+        std::vector<StqPeerItem> ram_heavy(120, {100, 4000000});
+        const StqPeerSplit s_give =
+            plan_stq_peer_split(link, link, rows, rows, 4096, 1536, 24, true, 2000.0, 0.0, peer_light, ram_heavy);
+        check(s_give.give_from_ram > 0 && s_give.give_from_ram < ram_heavy.size(),
+              "split: main-heavy hands RAM experts to the peer");
+        check(s_give.pull_from_peer == 0, "split: main-heavy pulls no peer experts");
+
+        // an asymmetric weak peer (a quarter of the compute) takes strictly fewer RAM experts than a symmetric one
+        const StqPeerSplit s_asym =
+            plan_stq_peer_split(link, link, rows, rows * 0.25, 4096, 1536, 24, true, 2000.0, 0.0, peer_light,
+                                ram_heavy);
+        check(s_asym.give_from_ram < s_give.give_from_ram,
+              "split: a weak peer takes fewer RAM experts than a symmetric peer");
+        // zero or unmeasured rates return a safe no-op split
+        const StqPeerSplit s_zero =
+            plan_stq_peer_split(0.0, link, rows, rows, 4096, 1536, 24, false, 2000.0, 0.0, peer_light, ram_heavy);
+        check(s_zero.pull_from_peer == 0 && s_zero.give_from_ram == 0 && !s_zero.peer_f16_ok,
+              "split: a zero rate returns a safe empty split");
     }
     return failures ? 1 : 0;
 }
