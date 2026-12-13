@@ -20,7 +20,9 @@
 #include "models/glm5next/session.hpp"
 
 #include "basalt/core/loader.hpp"
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "../../common/session_copy.hpp"
 
 #include <cuda_runtime.h>
 
@@ -215,6 +217,7 @@ int main() {
             dr.logits = again.data();
             dr.next_token = &next2;
             check(second_sessions[0]->decode_window(dr).ok(), "the fresh session runs the same window");
+            check(!sess->can_copy_cells_from(*second_sessions[0], 1), "cells from another loaded model are refused");
             check(all_finite(again), "the second run's logits are finite");
             check(std::memcmp(first.data(), again.data(), first.size() * sizeof(float)) == 0,
                   "a fresh session gives the same logits for the same window");
@@ -804,6 +807,92 @@ int main() {
             check(rel < 1e-5 && argmax(st_vram) == argmax(rg_vram),
                   "PromptMoe staged and ring paths agree on T=16 logits");
         }
+    }
+
+    // The public start currently owns one slot; a second same-model session exercises the copy contract directly.
+    {
+        std::string ce;
+        auto copy = basalt::models::glm5next::make_session_impl(model, sess->caches().dims(), sess->context(), 1, ce);
+        check(copy != nullptr, "a second session of the loaded model allocates");
+        const int count = (int) std::min<uint64_t>(17, sess->context() / 2);
+        std::vector<int32_t> tokens((size_t) count);
+        for (int i = 0; i < count; ++i) tokens[(size_t) i] = i % vocab;
+        basalt::model::PrefillRequest p;
+        p.tokens = tokens.data();
+        p.n_tokens = p.total_tokens = count;
+        bool ready = copy && count >= 2 && sess->prefill_chunk(p).ok();
+        sess->end_prompt();
+        p.n_tokens = p.total_tokens = std::min(3, count);
+        ready = ready && copy->prefill_chunk(p).ok();
+        if (copy) copy->end_prompt();
+        check(ready, "copy source and occupied destination prefill");
+        if (ready) {
+            basalt::core::RunningState state;
+            ready = sess->running_state(count, true, state).ok();
+            std::vector<uint8_t> bytes(state.bytes());
+            if (!state.head.empty()) std::memcpy(bytes.data(), state.head.data(), state.head.size());
+            ready = ready && basalt::core::running_copy_out(state, bytes.data(), ce);
+            check(ready, "the source checkpoint saves before copying");
+            check(!copy->can_copy_cells_from(*copy, count) && !copy->can_copy_cells_from(*sess, -1) &&
+                  !copy->can_copy_cells_from(*sess, count + 1) &&
+                  !copy->can_copy_cells_from(*sess, (int64_t) sess->context() + 1), "invalid copy owners and extents are refused");
+            std::vector<basalt::core::ConversationKv> beyond;
+            check(!sess->save_cells(beyond, count + 1).ok(), "RAM snapshots cannot read mapped but uncomputed cells");
+            ready = ready && copy->can_copy_cells_from(*sess, count) && copy->copy_cells_from(*sess, count).ok();
+            basalt::core::RunningState to;
+            ready = ready && copy->running_state(count, false, to).ok() && to.bytes() == bytes.size() &&
+                    basalt::core::running_copy_in(to, bytes.data(), ce) && copy->running_restored(count, bytes.data()).ok();
+            check(ready, "positional and running state copy into an occupied session");
+            if (ready) {
+                std::vector<basalt::core::ConversationKv> a, b;
+                check(sess->save_cells(a, count).ok() && copy->save_cells(b, count).ok() && basalt::test::same_cells(a, b),
+                      "target and drafter latents and pooled keys copy bit for bit");
+                basalt::core::RunningState after;
+                bool same_state = copy->running_state(count, true, after).ok();
+                std::vector<uint8_t> copied(after.bytes());
+                if (!after.head.empty()) std::memcpy(copied.data(), after.head.data(), after.head.size());
+                same_state = same_state && basalt::core::running_copy_out(after, copied.data(), ce);
+                check(same_state && copied == bytes, "copied recurrent and pending-pool checkpoint bytes are identical");
+                check(basalt::test::same_drafts(*sess, *copy, 0, count, ce),
+                      "the copied predecessor hidden supports an immediate identical draft");
+                const auto restore_at = [&](basalt::model::ModelSession& target) {
+                    basalt::core::RunningState restored;
+                    return target.running_state(count, false, restored).ok() && restored.bytes() == bytes.size() &&
+                           basalt::core::running_copy_in(restored, bytes.data(), ce) &&
+                           target.running_restored(count, bytes.data()).ok();
+                };
+                std::vector<uint8_t> bad = bytes;
+                bad[0] = 0;
+                check(!copy->running_restored(count, bad.data()).ok(), "an invalid drafter checkpoint is refused");
+                check(copy->restore_cells(a, count).ok() && restore_at(*copy) &&
+                      basalt::test::same_drafts(*sess, *copy, 0, count, ce),
+                      "RAM cells and the saved predecessor restore the immediate draft exactly");
+                int32_t anchor = 0, picked[2]{};
+                basalt::model::ModelSession* both[] = {sess, copy.get()};
+                for (int i = 0; i < 2; ++i) {
+                    basalt::model::DecodeRequest d;
+                    d.tokens = &anchor;
+                    d.n_tokens = 1;
+                    d.pos = count;
+                    d.next_token = picked + i;
+                    check(both[i]->decode_window(d).ok(), "the copied prefix runs its first verifier row");
+                    const int kept = 1;
+                    check(both[i]->decode_kept(both + i, &kept, 1).ok(), "the verifier row commits");
+                }
+                check(picked[0] == picked[1], "copied prefix picks the same first token");
+                check(basalt::test::same_drafts(*sess, *copy, picked[0], count + 1, ce),
+                      "the copied persistent drafter latents produce identical drafts and confidence bits");
+                double max_delta = 0;
+                check(basalt::test::same_decode(*sess, *copy, picked[0], count + 1, 8, vocab, ce, true, &max_delta) && max_delta == 0,
+                      "copied continuation tokens, logits and full log-softmax probabilities are identical");
+                check(copy->can_copy_cells_from(*sess, count) && copy->copy_cells_from(*sess, count).ok() &&
+                      restore_at(*sess) && restore_at(*copy) && basalt::test::same_drafts(*sess, *copy, 0, count, ce),
+                      "an earlier checkpoint recovers its own predecessor after both sessions advanced");
+                check(basalt::test::same_decode(*sess, *copy, 0, count, 8, vocab, ce, true, &max_delta) && max_delta == 0,
+                      "the earlier copied checkpoint continues with identical tokens, logits and probabilities");
+            }
+        }
+        if (!ce.empty()) std::printf("  session copy: %s\n", ce.c_str());
     }
 
     if (g_failures != 0) {
