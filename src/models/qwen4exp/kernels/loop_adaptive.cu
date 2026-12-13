@@ -369,7 +369,6 @@ bool loop_state_copy(const core::SessionState& ss, const core::ModelGeometry& g,
         a.page_size = std::max<int64_t>(s.page_size, 1);
         const QsaSnapLayout lay = snap_layout(st, g);
         uint64_t arr_off = 0;
-        const uint64_t mul = st.kv_mode == 0 && st.page_mul > 1 && st.kv_group != nullptr ? (uint64_t) st.page_mul : 1;
         for (int i = 0; i < lay.n; ++i) {
             LoopQsaSnapEntry& e = a.e[a.n++];
             e.page_bytes = lay.page[i];
@@ -377,7 +376,7 @@ bool loop_state_copy(const core::SessionState& ss, const core::ModelGeometry& g,
                 e.src = (const uint8_t*) lay.rd[i];
                 e.dst = qimg + arr_off;
                 e.src_kind = st.kv_mode == 0 ? kSnapTable : kSnapBlock;
-                e.src_stride = (st.kv_mode == 0 ? lay.page[i] * mul : lay.page[i]);
+                e.src_stride = lay.page[i];   // page_mul is in the identity table's entries, not in the stride
                 e.dst_kind = kSnapDense;
                 e.dst_stride = lay.page[i];
             } else {
@@ -386,7 +385,7 @@ bool loop_state_copy(const core::SessionState& ss, const core::ModelGeometry& g,
                 e.src_stride = lay.page[i];
                 e.dst_kind = st.kv_mode == 0 ? kSnapTable : kSnapBlock;
                 e.dst = (uint8_t*) lay.wr[i];
-                e.dst_stride = (st.kv_mode == 0 ? lay.page[i] * mul : lay.page[i]);
+                e.dst_stride = lay.page[i];
                 if (st.kv_mode != 0 && lay.wr[i] != nullptr && a.n < 8) {   // the resident slot is stale too
                     LoopQsaSnapEntry& sl = a.e[a.n++];
                     sl.page_bytes = lay.page[i];
@@ -395,7 +394,7 @@ bool loop_state_copy(const core::SessionState& ss, const core::ModelGeometry& g,
                     sl.src_stride = lay.page[i];
                     sl.dst = (uint8_t*) lay.wr[i];
                     sl.dst_kind = kSnapTable;
-                    sl.dst_stride = lay.page[i] * mul;
+                    sl.dst_stride = lay.page[i];
                 }
             }
             arr_off += (uint64_t) max_slots * lay.page[i];
