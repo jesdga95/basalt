@@ -40,9 +40,9 @@ fresh.
 
 ## Salty
 
-Salty is the assistant built into the console, a small ninja who reads the running server and these docs before he answers.
-His greeting calls him a Hexpert: an expert in hexes, the spells of his card poses, and in hexagons, the shape basalt columns
-cool into. Ask him why a model is slow, which settings fit your cards, which KV type buys a longer context, or what a flag does.
+Salty is the assistant built into the console: a little basalt wizard, a hexagonal stone with lava in its cracks, a
+rune-banded hat and a crystal staff, who reads the running server and these docs before he answers.
+His greeting calls him a Hexpert: a wizard's expert in hexes, and in hexagons, the shape basalt columns cool into. Ask him why a model is slow, which settings fit your cards, which KV type buys a longer context, or what a flag does.
 
 He runs on the loaded model itself, so he is as good as that model is at calling tools. He has three, all read-only:
 
