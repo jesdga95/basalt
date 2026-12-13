@@ -2,6 +2,7 @@
 #pragma once
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/cell_copy.hpp"
 #include "internal.hpp"
 
 #include "basalt/core/conversation_cache.hpp"
@@ -92,6 +93,7 @@ protected:
     bool batch_forward(const model::BatchView& v, std::string& err) override;
     void batch_take(const model::BatchView& v, int i) override;
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override;
+    bool batch_end(std::optional<cudaError_t> synced) override;
 
 public:
     int prefill_window_rows() const override { return m_.split || m_.prompt_split ? 0 : kChunk; }
@@ -105,12 +107,12 @@ public:
     void images_done() override { m_.vision_detach(); }
     Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid) override;
 
-    // The running state for the shared checkpoint transfer: the head {rope_delta, pos, tail_cell, valid} on the host,
+    // The running state for the shared checkpoint transfer: the positions, tail coordinates and ring extent on the host,
     // then the regions the engine moves itself: the GDN state, the drafter's waiting row, and the block drafter's
     // context rings per layer (K, V) whole as they lie. A ring holds cell c at slot c % capacity, so a restore at the
     // same position finds every cell where it was; `valid` says how many cells below the position are this
     // conversation's.
-    static constexpr size_t kHeadBytes = 4 * sizeof(int64_t);
+    static constexpr size_t kHeadBytes = 8 * sizeof(int64_t);
     size_t block_ring_bytes() const { return (size_t) st_.dctx_cap * m_.w.dflash.n_kv * m_.w.dflash.head_dim * sizeof(uint16_t); }
     size_t running_bytes() const override;
     // session_state.cpp
@@ -138,6 +140,9 @@ public:
     size_t cells_bytes(int64_t positions) const override;
     Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    bool copies_cells() const override { return true; }
+    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
+    Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
     Result set_logit_bias(const float* bias) override;
     // session_decode.cpp
     Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
@@ -148,6 +153,7 @@ public:
     int64_t disk_min_tokens() const override { return 4096; }
 
 private:
+    bool cells_plan(const Session& from, int64_t positions, core::CellCopyPlan& plan) const;
     // Every card after the one that holds layer 0: its model, its session, and the device that session lives on.
     // False when the chain is longer than 8 cards.
     template <class Fn>
@@ -196,6 +202,8 @@ private:
     bool wide_ = false;            // the last settled window kept most of a block (block - 2 rows or more)
     int64_t pend_pos_ = 0;
     int pend_T_ = 0;
+    int64_t cells_valid_ = 0;      // contiguous computed cells; backing may extend beyond the completed work
+    std::vector<Session*> batch_cells_;
     kernels::SamplerParams sampling_{};
     core::HeadDraws draws_;        // the request's bias and the requests on the last window's head rows
     int history_len_ = 0;
