@@ -219,6 +219,7 @@ Flow Request::complete() {
                 sl.pend.assign(ids32.begin() + defer_read + 1, ids32.begin() + n);
                 if (turn_at > defer_read) sl.pend_check = turn_at;
                 sl.pend_anchor = sl.pend_check >= 0 && turn_anchor;
+                sl.pend_limit = slot_source >= 0 || incoming_lent || !shared_at.empty();
             }
             sl.produced = batch_first ? 0 : 1;
             sl.drawn0 = reply_drawn();
