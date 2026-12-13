@@ -89,6 +89,35 @@ class StreamedCall(unittest.TestCase):
         self.check("count", "null", None)
 
 
+BARE = {"name": "log_visit", "parameters": {"type": "object", "properties": {
+    "day": {"anyOf": [{"type": "number"}, {"type": "string"}]},
+}}}
+
+
+class BareTypeUnion(unittest.TestCase):
+    """A union of bare types is written raw, like the type list it spells; JSON is decoded, other text stays text."""
+    def check(self, value, want):
+        body = f"<function=log_visit>\n<parameter=day>\n{value}\n</parameter>\n</function>"
+        self.assertEqual(parse_tool_call(body, BARE).arguments, {"day": want}, value)
+        text = "<tool_call>\n" + body + "\n</tool_call>"
+        for step in (1, 7, len(text)):
+            p = OutputParser(thinking=False, tools=[BARE], stream_tools=True)
+            events = []
+            for i in range(0, len(text), step):
+                events += p.feed(text[i:i + step])
+            events += p.finish()
+            streamed = "".join(e.text for e in events if e.kind == "tool_args")
+            self.assertEqual(json.loads(streamed), {"day": want}, (value, step))
+
+    def test_raw_date_stays_text(self):
+        self.check("2026-12-10", "2026-12-10")
+
+    def test_json_values_decode(self):
+        self.check("2026", 2026)
+        self.check("1.5", 1.5)
+        self.check('"2026-12-10"', "2026-12-10")
+
+
 UNION = {"name": "automation", "parameters": {"type": "object", "properties": {},
     "oneOf": [{"$ref": "#/$defs/view"}, {"$ref": "#/$defs/write"}],
     "$defs": {
