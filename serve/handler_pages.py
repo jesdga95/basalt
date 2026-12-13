@@ -108,7 +108,8 @@ def page_routes(router, shared):
             return True
 
         def _logs(self):
-            """GET /api/logs?after=<id>&limit=<n>: the newest lines after that id, and the newest id."""
+            """GET /api/logs?after=<id>&limit=<n>: the newest lines after that id, and the newest id.
+            With level=<info|warn|err>, only that level's lines: the newest `limit` of them in the buffer."""
             query = parse_qs(urlsplit(self.path).query)
 
             def number(name, default):
@@ -119,8 +120,12 @@ def page_routes(router, shared):
             after = number("after", None) if "after" in query else None
             limit = min(number("limit", LOG_FIRST_LINES), LOG_MAX_LINES) if after is None else \
                 min(number("limit", LOG_MAX_LINES), LOG_MAX_LINES)
-            lines, last = shared.logs.since(after or 0, limit)
-            self._json(200, {"lines": lines, "last": last})
+            level = (query.get("level", [""])[0]).lower()
+            if level in ("info", "warn", "err"):
+                lines, last = shared.logs.level_lines(level, after or 0, limit)
+            else:
+                lines, last = shared.logs.since(after or 0, limit)
+            self._json(200, {"lines": lines, "last": last, "levels": shared.logs.levels()})
 
         def _sse(self):
             if self.sse_open:

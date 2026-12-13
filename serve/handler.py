@@ -1,6 +1,7 @@
 """The HTTP server and its request handler: routes, authentication, CORS and streaming."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -165,7 +166,19 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if v:
                     return v
             v = req.get("session_id") if isinstance(req, dict) else None
-            return v if isinstance(v, str) and v else None
+            if isinstance(v, str) and v:
+                return v
+            messages = req.get("messages") if isinstance(req, dict) else None
+            if isinstance(messages, list) and len(messages) > 1:
+                for m in messages:
+                    if not isinstance(m, dict) or m.get("role") != "user":
+                        continue
+                    content = m.get("content")
+                    text = content if isinstance(content, str) else json.dumps(content, sort_keys=True, ensure_ascii=False)
+                    if isinstance(text, str) and text:
+                        return "chat:" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+                    break
+            return None
 
         def _pin_session(self) -> bool:
             """Per-request opt-in (`x-session-conversations: 1`): keep this session pinned to a single slot."""

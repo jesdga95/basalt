@@ -123,7 +123,7 @@ class ServiceStatus:
             cons = console.slot(i, by_slot[i][0].get("started") if i in by_slot else last_start.get(i)) \
                 if console is not None else {"accept_pos": None, "accept_hist": None, "hit": None}
             row = {"id": i, "n_ctx": self.engine.max_context, "is_processing": i in by_slot, "state": "idle",
-                   "api": None, "model": None, "tok_s": 0.0, "generated": 0, "max_tokens": None, "prompt_tokens": 0,
+                   "api": None, "model": None, "request_id": None, "tok_s": 0.0, "generated": 0, "max_tokens": None, "prompt_tokens": 0,
                    "prefill_done": 0, "reused": None, "ttft_s": None, "draft_len": None,
                    "ctx_used": held.get("ctx", 0), "drafts_offered": held.get("offered"),
                    "drafts_accepted": held.get("accepted"),       # draft counts are the slot's last finished request's
@@ -147,6 +147,7 @@ class ServiceStatus:
                            else None,
                            draft_len=round(win_tokens / windows, 2) if windows else None,
                            started=st.get("started"), path=st.get("path"), prompt_ms=st.get("prompt_ms"),
+                           request_id=st.get("rid"),      # this running request's id, as its X-Request-Id header
                            # a running request's own drafts (the engine's XSLOT counts), none before its first window
                            drafts_offered=row.get("drafts_offered") if console is None or "drafts_offered" in cons else None,
                            drafts_accepted=row.get("drafts_accepted") if console is None or "drafts_accepted" in cons else None)
@@ -224,9 +225,27 @@ class ServiceStatus:
         with self.status_lock:
             self._drop_stale_best()
             best = {k: dict(v) for k, v in self.best.items()}
+        # the 85th percentiles over the same gates as best's: numbers dragged around by requests too short
+        # to reach steady speed would not be comparable to the best standing beside them
+        dec = sorted(r["decode_tok_s"] for r in hist if (r["output_tokens"] or 0) >= BEST_MIN_OUT and r.get("decode_tok_s"))
+        pre = sorted(((r["prompt_tokens"] or 0) - (r["reused"] or 0)) * 1000 / r["prompt_ms"]
+                     for r in hist if (r["prompt_tokens"] or 0) - (r["reused"] or 0) >= BEST_MIN_READ and r.get("prompt_ms"))
+
+        def nearest_rank(v):                                    # the 85th percentile of a sorted rate list
+            return v[(len(v) * 85 + 99) // 100 - 1]
+
+        p85 = {k: {"tok_s": round(nearest_rank(v), 1), "n": len(v), "min_tokens": gate}
+               for k, v, gate in (("decode", dec, BEST_MIN_OUT), ("prefill", pre, BEST_MIN_READ)) if v}
+        # the whole per-request rate series (every kept finish, no gates, since the engine started):
+        # what the click-the-big-number distribution modal plots (Leon 11-25)
+        rates = {"decode": sorted(r["decode_tok_s"] for r in hist if r.get("decode_tok_s")),
+                 "prefill": sorted(round(((r["prompt_tokens"] or 0) - (r["reused"] or 0)) * 1000 / r["prompt_ms"], 1)
+                                   for r in hist
+                                   if (r["prompt_tokens"] or 0) - (r["reused"] or 0) > 0 and r.get("prompt_ms"))}
         console = getattr(self.engine, "console", None)
         return {**({"slots": rows if self.loaded() else []} if include_slots else {}),
-                "engine": engine, "live": live, "requests": hist[::-1][:REQUESTS_SHOWN], "best": best,
+                "engine": engine, "live": live, "requests": hist[::-1][:REQUESTS_SHOWN], "best": best, "p85": p85,
+                "rates": rates,
                 "experts_map": console.expert_map() if console is not None else None,
                 "gaps": console.gaps() if console is not None else None,
                 "totals": totals, "conversation": dict(getattr(self.engine, "conversation", None) or {}),

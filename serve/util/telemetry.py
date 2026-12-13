@@ -253,6 +253,18 @@ class _CpuRamFallback:
         except (OSError, KeyError, ValueError, IndexError):
             return None, None
 
+    KERNEL_KEYS = ("SUnreclaim", "KernelStack", "PageTables", "SecPageTables", "VmallocUsed", "Percpu")
+
+    @staticmethod
+    def kernel():
+        """The kernel's own bytes (unreclaimable slab, stacks, page tables, vmalloc, per-cpu), or None."""
+        try:
+            with open("/proc/meminfo", encoding="ascii", errors="replace") as fp:
+                info = dict(line.split(":", 1) for line in fp if ":" in line)
+            return sum(int(info[k].split()[0]) * 1024 for k in _CpuRamFallback.KERNEL_KEYS if k in info) or None
+        except (OSError, KeyError, ValueError, IndexError):
+            return None
+
 
 # ------------------------------------------------------------------------------------------------ the sampler
 GPU_KEYS = ("util", "mem_used", "mem_total", "temp", "power", "power_limit", "pcie_gen", "pcie_gen_max", "pcie_width",
@@ -273,6 +285,7 @@ class Telemetry:
         self.extra = extra
         self.lock = threading.Lock()
         self.now: dict = {"gpus": [], "cpu": None, "cpu_cores": None, "ram_used": None, "ram_total": None, "ram_cached": None,
+                          "ram_kernel": None,
                           "disk_read_mb": None}       # a sample's keys, before the first sample
         self.hist = {k: collections.deque(maxlen=HISTORY) for k in SERIES}
         self.slot_hist = collections.deque(maxlen=HISTORY)     # per sample: each slot's tok/s
@@ -330,7 +343,7 @@ class Telemetry:
                 r = {}
             s["gpus"].append({"index": i, **{k: r.get(k) for k in GPU_KEYS}})
         s["cpu"] = s["ram_used"] = s["ram_total"] = None
-        s["cpu_cores"] = s["ram_cached"] = None
+        s["cpu_cores"] = s["ram_cached"] = s["ram_kernel"] = None
         if self.ps:
             try:
                 s["cpu"] = self.ps.cpu_percent(interval=None)
@@ -343,6 +356,7 @@ class Telemetry:
         else:
             s["cpu"] = self.fallback.cpu()
             s["ram_used"], s["ram_total"] = self.fallback.ram()
+        s["ram_kernel"] = self.fallback.kernel()   # the kernel's own footprint, both sampler paths
         s["disk_read_mb"] = self._disk()
         if self.extra:
             try:

@@ -93,6 +93,7 @@ class ServiceRaw:
                     with self.status_lock:
                         st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids), generated=0,
                                   started=time.time(), first_token=None, tool=None, tail="", max_tokens=max_new,
+                                  rid=live.id if live is not None else None,   # the id the client sees (X-Request-Id)
                                   slot=None, reused=None, thread=threading.get_ident(), api="completions",
                                   model=self.model)
                         if par:

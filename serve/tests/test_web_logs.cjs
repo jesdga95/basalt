@@ -43,6 +43,7 @@ function makeEl(tag = "div") {
       return null;
     },
     querySelectorAll() { return []; },
+    closest(sel) { if (sel.startsWith(".") && classes.has(sel.slice(1))) return this; return this.parentElement ? this.parentElement.closest(sel) : null; },
     addEventListener() {}, setAttribute() {}, removeAttribute() {}, hasAttribute: () => false,
   };
 }

@@ -12,7 +12,7 @@ std::vector<SessionRuntime::CardFacts> SessionRuntime::card_facts() {
     std::vector<CardFacts> out;
     std::vector<int> devices;
     for (const basalt::model::ModelSession::CardExperts& c : sessions_[0]->experts_by_card()) {
-        out.push_back({c.device, c.slots, 0.0, c.bytes, 0});
+        out.push_back({c.device, c.slots, 0.0, c.bytes, 0, c.weights_bytes});
         devices.push_back(c.device);
     }
     // every KV byte a card holds: its sessions' pages and a KV floor's that none maps

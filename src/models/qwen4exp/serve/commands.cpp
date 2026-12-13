@@ -24,11 +24,16 @@ int64_t Engine::gpu_slots() const {
 std::vector<basalt::model::ModelSession::CardExperts> Engine::cards_experts() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
-    std::vector<basalt::model::ModelSession::CardExperts> out{{dev, (int64_t) xcache.slots(), (uint64_t) xcache.mapped_bytes()}};
-    for (const auto& st : stages) out.push_back({st->dev, (int64_t) st->cache.slots(), (uint64_t) st->cache.mapped_bytes()});
-    if (peer.valid()) out.push_back({peer.device(), (int64_t) peer.cache().slots(), (uint64_t) peer.cache().mapped_bytes()});
+    std::vector<basalt::model::ModelSession::CardExperts> out{
+        {dev, (int64_t) xcache.slots(), (uint64_t) xcache.mapped_bytes(),
+         cuda0_fixed_bytes ? (int64_t) cuda0_fixed_bytes : -1}};
+    for (const auto& st : stages)
+        out.push_back({st->dev, (int64_t) st->cache.slots(), (uint64_t) st->cache.mapped_bytes(), -1});
+    if (peer.valid())
+        out.push_back({peer.device(), (int64_t) peer.cache().slots(), (uint64_t) peer.cache().mapped_bytes(), 0});
     for (const auto& xpe : xpeers)
-        if (xpe->valid()) out.push_back({xpe->device(), (int64_t) xpe->cache().slots(), (uint64_t) xpe->cache().mapped_bytes()});
+        if (xpe->valid())
+            out.push_back({xpe->device(), (int64_t) xpe->cache().slots(), (uint64_t) xpe->cache().mapped_bytes(), 0});
     return out;
 }
 

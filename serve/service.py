@@ -310,6 +310,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                   generated=0, started=time.time(), first_token=None, tool=None, tail="",
                                   path=path, prompt_ms=None, decode_ms=None, decoded=None, passes=None, windows=None,
                                   window_tokens=None,
+                                  rid=live.id if live is not None else None,   # the id the client sees (X-Request-Id)
                                   max_tokens=max_new, slot=None, reused=None, thread=threading.get_ident(),
                                   api="anthropic" if path == "/v1/messages" else "openai",
                                   model=getattr(self.request_ctx, "model", None) or self.model)
@@ -595,10 +596,12 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                 drained = True
                         except EngineDied as e:
                             finish = "error"
+                            st["err_msg"] = f"engine died: {e}"
                             self._say_died(e)
                             raise
                         except ValueError as e:             # the engine's ERR line
                             finish = "error"
+                            st["err_msg"] = str(e)
                             print(f"[server] error: engine reported {e}", flush=True)
                             raise
                         except GeneratorExit:               # the client went away
@@ -609,6 +612,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                 gen.close()             # STOP and drain to this request's DONE under the fifo
                             except EngineSilent as e:   # the STOP was never acknowledged
                                 finish = "error"
+                                st["err_msg"] = f"engine went silent: its STOP was never acknowledged ({e})"
                                 self._say_died(e)
                                 if not leaving and not cancel.is_set():
                                     raise
@@ -633,6 +637,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                    "waited for room; the conversation is kept, so asking again continues it"
                                    if run_last.get("finish") == "room" else
                                    "the grammar allowed no token to continue the reply; the engine log has the state")
+                            st["err_msg"] = err
                             print(f"[server] error: engine reported {err}", flush=True)
                             raise EngineError(err)
                         if reused0 is None and isinstance(run_last, dict) and run_last is not engine_last0 \
@@ -809,11 +814,14 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                         quoted = False                  # one continuation per marker, not one per pass
                     if cancel.is_set():
                         finish = "cancel"
+                        st["err_msg"] = st.get("err_msg") or "cancelled by the client"
                     elif finish == "length" and n < max_new and self.stopping.is_set():
                         finish = "error"                # the engine's QUIT ended the reply short of its cap
+                        st["err_msg"] = "the server is stopping"
                         raise EngineDied("the server is stopping")
                 except GeneratorExit:                  # client disconnected
                     finish = "disconnect"
+                    st["err_msg"] = "client disconnected before the reply ended"
                     raise
                 finally:
                     # settle status and history under the fifo, before the next request sets its own
@@ -862,6 +870,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                 **({"gpu": self.pool_gpu} if self.pool_gpu is not None else {}),
                                 "id": f"r_{account.requests_done:04d}", "path": path, "slot": self._slot_of(st),
                                 "time": started, "duration_s": round(now_done - started, 1), "finish": finish,
+                                "error_msg": (st.get("err_msg") if finish != "stop" else None),
                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
                                 "prompt_ms": last.get("prompt_ms"),
                                 "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
