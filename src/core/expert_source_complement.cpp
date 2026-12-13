@@ -116,10 +116,9 @@ bool FileExpertSource::plan_cache_complement(
     uint64_t budget_room = 0;       // the room a forced budget was sized to reach (total RAM capped by a container)
     bool forced_budget = false;
     if (budget_bytes == 0 && pin) {
-        // A page-locked complement is bounded by what the machine will really pin, budget or not.  Free RAM times the
-        // driver's tracking is not that bound: on a 126 GiB Windows box a 64.37 GiB pin was accepted and then left the
-        // allocations that follow (a peer card's streams) to fail.  Half the machine is the ceiling pinned memory is
-        // meant to stay under, and every Windows box this ships to has the same page-lock ceiling.
+        // A page-locked complement is bounded by what the machine will really pin, budget or not: free RAM is not
+        // that bound, and an oversized pin leaves the allocations that follow to fail.  The complement takes at
+        // most 45% of total RAM, which stays under the page-lock ceiling on every platform.
         uint64_t physical = 0;
         if (available_memory_bytes(physical, pin)) {
             uint64_t room = ram_tier_room(physical, headroom_bytes, pin);
@@ -189,8 +188,8 @@ bool FileExpertSource::plan_cache_complement(
 
     uint64_t lend_cap = std::numeric_limits<uint64_t>::max();   // the RAM the lend region and the spares may fill up to
     // A page-locked complement carries no lend region: the pin is one arena the system must lock whole, and a lend
-    // region sized from the budget folds the prompt path's spare into it (a 42 GiB expert set became a 62-64 GiB pin
-    // here and left a peer card's streams to fail).  The mapped files serve that path instead.
+    // region sized from the budget would grow it past the allocations that follow.  The mapped files serve that
+    // path instead.
     const uint64_t lend_room = (what_fits || pin) ? 0 : detail::budget_lend_room(budget_bytes, bytes + spare_bytes);
     if (lend_room > 0) {
         // the budget holds every expert of the complement and the free places for the adaptive swaps: none is left to
