@@ -73,8 +73,14 @@ inline size_t unspell_pure_prefix(const char* s, size_t n, char* dst, size_t& ou
 bool unspell(std::string_view key, std::string& out, const ByteAlphabet& alpha) {
     const size_t n = key.size();
     size_t i = 0;
-    if (n <= 256) {
-        char buf[256];
+    if (n <= 32) {
+        char buf[32] = {};
+        size_t out_n = 0;
+        i = unspell_pure_prefix(key.data(), n, buf, out_n, alpha);
+        out.assign(buf, out_n);
+        if (i == n) return true;
+    } else if (n <= 256) {
+        char buf[256] = {};
         size_t out_n = 0;
         i = unspell_pure_prefix(key.data(), n, buf, out_n, alpha);
         out.assign(buf, out_n);
