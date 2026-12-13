@@ -10,12 +10,32 @@
 
 #include <cuda_fp16.h>
 
+#include <cstdint>
+
+#include "basalt/kernels/f16_bits.hpp"
+
 namespace basalt::kernels {
 
 constexpr float kHalfMax = 65504.0f;
 
 __device__ __forceinline__ float q8_1_finite(const float v) {
     return fabsf(v) > kHalfMax ? copysignf(kHalfMax, v) : v;
+}
+
+/// The INT8 KV group's quantization arithmetic, shared by every writer (kv_q8.cu's append, the prefill append and the
+/// fused decode writer): the scale is held to the finite half range, and the code cap keeps every dequantized value a
+/// reader forms inside it. __fdiv_rn pins the two divisions, so the bits are the same in a fast-math translation unit.
+struct q8_group {
+    uint16_t sbits;   // the group's scale as fp16 bits
+    float sf;         // the stored scale as f32: quantize against it
+    int qcap;         // the largest code whose dequantized value stays finite
+};
+
+__device__ __forceinline__ q8_group q8_group_quant(const float amax) {
+    const uint16_t sbits = amax > 0.0f ? f16_from_f32(fminf(__fdiv_rn(amax, 127.0f), kHalfMax)) : 0;
+    const float sf = f32_from_f16(sbits);
+    const int qcap = sf > 0.0f ? (int) fminf(127.0f, floorf(__fdiv_rn(kHalfMax, sf))) : 0;
+    return {sbits, sf, qcap};
 }
 
 /// The block's quantized value of `xi` for the (finite) scale `d`; `amax` = 0 is an all-zero block.

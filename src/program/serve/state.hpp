@@ -116,7 +116,6 @@ public:
     static constexpr int kPenaltyWindowCap = 4096;
     // ---- what a model answers: one call per batch window at most, the rest per command or per request
     virtual bool next_batch_window() = 0;
-    virtual void probe_command(const std::string& line, std::string& e) = 0;
     virtual bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr) = 0;
     /// SLEEP (`down`) or WAKE: the model gives its VRAM back, or takes it again. `reply` gets the VRAM line that
     /// answers the command; it is not written here, so the caller can send it as the last thing a SLEEP does.
@@ -130,7 +129,8 @@ public:
     bool capture_admit(uint64_t need, uint64_t floor, basalt::core::Admission* verdict = nullptr);
     /// capture_admit, and when RAM is short (not when it cannot be told) the cached conversations are shed, each pass
     /// rechecking physical RAM and handing the evicted parks of a spilling cache to the disk tier, until it fits.
-    bool capture_admit_shedding(uint64_t need, uint64_t floor);
+    /// `verdict` gets the check that decided, as capture_admit's.
+    bool capture_admit_shedding(uint64_t need, uint64_t floor, basalt::core::Admission* verdict = nullptr);
     uint64_t untiered_park_floor() const;
     size_t park_recycle_limit(std::optional<size_t> full_segments = std::nullopt);
     size_t park_prefault_segments(int64_t positions);
@@ -149,8 +149,10 @@ public:
     void refuse_parking(const basalt::core::Admission& why, const char* what, size_t tokens, uint64_t snapshot_bytes);
     /// A capture was admitted: an episode of refusals ends, with one summary line.
     void parking_admitted();
-    /// capture_admit, then refuse_parking or parking_admitted by its verdict.
-    bool admit_parking(uint64_t need, uint64_t floor, const char* what, size_t tokens, uint64_t snapshot_bytes);
+    /// capture_admit, then refuse_parking or parking_admitted by its verdict. With `shed`, a refusal by physical RAM
+    /// sheds parked conversations first, as capture_admit_shedding does, and refuses only if that frees too little.
+    bool admit_parking(uint64_t need, uint64_t floor, const char* what, size_t tokens, uint64_t snapshot_bytes,
+                       bool shed = false);
     virtual bool park_current(size_t held, int64_t kept) = 0;
     virtual bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) = 0;
     /// Waits for the checkpoint save still on its way to the host, if any; a save that failed drops its checkpoint.  Every
@@ -190,9 +192,15 @@ public:
     virtual LookupCounts lookup_counts() { return {}; }
     /// Whether a request in a slot may carry a logit bias (the model applies each slot's own to its windows).
     virtual bool slot_logit_bias() { return false; }
-    /// The expert map's sample: the pairs of all, each one's home and its lookups since the last call. False for a model
+    /// The expert map's sample: the 576 cells over all pairs, each one's home and its lookups since the last call. False for a model
     /// without routed experts. The first call starts the counting.
     virtual bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
+        (void) total; (void) homes; (void) routed;
+        return false;
+    }
+    /// A dense model's weights as the map: `total` bytes of its layers in `kExpertMapCells` equal slices, each one's home
+    /// (where most of its bytes live), the counts all 0 (core/expert_map.hpp). False for a model with experts.
+    virtual bool weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
         (void) total; (void) homes; (void) routed;
         return false;
     }

@@ -12,6 +12,7 @@
 
 #include "../load/engine_local.hpp"   // biggest_chunk
 #include "../load/pin_plan.hpp"       // lend_slots_most
+#include "../load/split_budget.hpp"   // explicit_loan_floor
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -69,7 +70,8 @@ int64_t plan_lend(int64_t& chunk, const basalt::core::ExpertCache& xc, const bas
         if (c > 0) { chunk = c; return slots_for(c); }
         return 0;
     }
-    for (int64_t c = chunk; c >= 256; c /= 2) {
+    const int64_t floor_c = generate::explicit_loan_floor(chunk);
+    for (int64_t c = chunk; c >= floor_c; c /= 2) {
         const int64_t k = slots_for(c);
         if (k <= generate::lend_slots_most(xc.slots(), 100)) { chunk = c; return k; }
     }

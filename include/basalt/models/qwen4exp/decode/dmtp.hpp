@@ -211,7 +211,7 @@ private:
     void* hq_ = nullptr;
     void *screen_ = nullptr, *screen_scr_ = nullptr;   // the head's 2-bit copy and its scratch (a Q8_0 head)
     void* topk_scr_ = nullptr;   // head_i8 top-k scratch
-    const int8_t* i8_codes_ = nullptr;
+    const uint8_t* i8_planes_ = nullptr;   // the int8 head as bit planes (NativeHead::i8p)
     const float* i8_scales_ = nullptr;
     FileRange vocab_;
     Dflash2VocabMap vocab_map_;
