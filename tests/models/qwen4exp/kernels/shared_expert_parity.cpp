@@ -592,6 +592,12 @@ int main(int argc, char** argv) {
             check(cudaMemcpy(d_gi, gi.data(), gi.size() * 2, cudaMemcpyHostToDevice), "lx cgi");
             cudaStream_t st;
             check(cudaStreamCreate(&st), "lx stream");
+            std::printf("  CHK allocs done tmp=%llu q=%llu gate=%llu out=%llu x=%llu\n",
+                        (unsigned long long) ((size_t) wmax * rank * 4),
+                        (unsigned long long) basalt::kernels::native_q8_1_bytes(ne, wmax),
+                        (unsigned long long) ((size_t) wmax * nf * 4),
+                        (unsigned long long) ((size_t) wmax * ne * 4),
+                        (unsigned long long) xall.size() * 4);
             basalt::kernels::NativeSharedWeights nw;
             nw.gate_type = nw.up_type = nw.down_type = 14;
             nw.gate_data = d_wg; nw.up_data = d_wu; nw.down_data = d_wd; nw.q8_1 = d_q;
@@ -604,18 +610,24 @@ int main(int argc, char** argv) {
             try {
                 basalt::kernels::shared_expert_multi(1, d_x, nw, d_gi, d_gate, d_up, d_g, d_out, ne, nf, st, nullptr, &sl);
             } catch (const std::exception& e) { std::fprintf(stderr, "shared_expert_multi lora n=1: %s\n", e.what()); return 1; }
+            std::printf("  CHK ref call returned\n");
             check(cudaStreamSynchronize(st), "lx sync1");
+            std::printf("  CHK ref sync done\n");
             std::vector<float> ref_out((size_t) ne), ref_g(1);
             check(cudaMemcpy(ref_out.data(), d_out, ref_out.size() * 4, cudaMemcpyDeviceToHost), "lx co");
             check(cudaMemcpy(ref_g.data(), d_g, 4, cudaMemcpyDeviceToHost), "lx cg");
+            std::printf("  CHK ref copies done, ref[0]=%.6g g[0]=%.6g\n", ref_out[0], ref_g[0]);
             int fails = 0;
             for (const int w : {2, 7, 320, 321}) {
                 check(cudaMemset(d_out, 0, (size_t) w * ne * 4), "lx zero");
                 check(cudaMemset(d_g, 0, (size_t) w * 4), "lx zerog");
+                std::printf("  CHK width %4d calling\n", w);
                 try {
                     basalt::kernels::shared_expert_multi(w, d_x, nw, d_gi, d_gate, d_up, d_g, d_out, ne, nf, st, nullptr, &sl);
                 } catch (const std::exception& e) { std::fprintf(stderr, "shared_expert_multi lora n=%d: %s\n", w, e.what()); return 1; }
+                std::printf("  CHK width %4d call returned\n", w);
                 check(cudaStreamSynchronize(st), "lx sync");
+                std::printf("  CHK width %4d synced\n", w);
                 std::vector<float> got((size_t) w * ne), g(w);
                 check(cudaMemcpy(got.data(), d_out, got.size() * 4, cudaMemcpyDeviceToHost), "lx cg2");
                 check(cudaMemcpy(g.data(), d_g, (size_t) w * 4, cudaMemcpyDeviceToHost), "lx cg3");
