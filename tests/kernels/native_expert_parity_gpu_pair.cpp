@@ -319,12 +319,12 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
         cudaMemcpy(dn, &one, 4, cudaMemcpyHostToDevice);
         cudaMemcpy(ddst, idx, NT * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(dtok, idx, NT * 4, cudaMemcpyHostToDevice);
-        auto gpu_run = [&](float* out) {   // the limited layer goes through the clamped kernel, as the model does
-            if (limit > 0.f) basalt::kernels::native_expert_grouped_clamped(L, limit, dptr, dstart, dn, ddst, dtok, 1, NT, dxq, dscr, out, s);
-            else             basalt::kernels::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, 1, NT, dxq, dscr, out, s);
+        auto gpu_run = [&](float* out, int width) {   // the limited layer goes through the clamped kernel, as the model does
+            if (limit > 0.f) basalt::kernels::native_expert_grouped_clamped(L, limit, dptr, dstart, dn, ddst, dtok, 1, width, dxq, dscr, out, s);
+            else             basalt::kernels::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, 1, width, dxq, dscr, out, s);
         };
         basalt::kernels::quantize_q8_1_rows((const float*) dx, NT, H, dxq, s);
-        gpu_run(dout);
+        gpu_run(dout, NT);
         cudaStreamSynchronize(s);
         cudaMemcpy(got_g.data(), dout, got_g.size() * 4, cudaMemcpyDeviceToHost);
         {   // the kernels that decode a weight part once for the NT entries, bitwise vs the per-entry ones (
@@ -332,12 +332,32 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             std::vector<float> old_g(got_g.size());
             const bool was = basalt::kernels::iq_old_kernels();
             basalt::kernels::iq_set_old_kernels(!was);
-            gpu_run(dout);
+            gpu_run(dout, NT);
             basalt::kernels::iq_set_old_kernels(was);
             cudaStreamSynchronize(s);
             cudaMemcpy(old_g.data(), dout, old_g.size() * 4, cudaMemcpyDeviceToHost);
             const bool same = std::memcmp(old_g.data(), got_g.data(), got_g.size() * 4) == 0;
             std::printf("          gpu decode-once vs per-entry kernels: %s\n", same ? "bitwise equal" : "MISMATCH");
+            if (!same) ++failures;
+        }
+        if (f.tail && f.gu_type != f.d_type) {
+            // Compare each row in isolation and in reverse routing order with its original batch position.
+            std::vector<float> actual(got_g.size());
+            auto check_order = [&](const int32_t* tokens, int width) {
+                cudaMemcpy(dstart + 1, &width, sizeof(width), cudaMemcpyHostToDevice);
+                cudaMemcpy(dtok, tokens, width * sizeof(*tokens), cudaMemcpyHostToDevice);
+                cudaMemsetAsync(dout, 0, got_g.size() * sizeof(float), s);
+                gpu_run(dout, width);
+                cudaStreamSynchronize(s);
+                cudaMemcpy(actual.data(), dout, width * H * sizeof(float), cudaMemcpyDeviceToHost);
+                for (int r = 0; r < width; ++r)
+                    if (std::memcmp(actual.data() + r * H, got_g.data() + tokens[r] * H, H * sizeof(float))) return false;
+                return true;
+            };
+            const int32_t reversed[NT] = {2, 1, 0};
+            bool same = check_order(reversed, NT);
+            for (int i = 0; i < NT; ++i) same &= check_order(idx + i, 1);
+            std::printf("          gpu single rows and reversed routing: %s\n", same ? "bitwise equal" : "MISMATCH");
             if (!same) ++failures;
         }
         {   // (d) the GPU dequantizers (prompt path: iq_dequant_f32/_f16; embedding: iq_embed_rows) against to_float
