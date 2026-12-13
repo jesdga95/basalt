@@ -161,6 +161,13 @@ int doctor_json(const std::string& exe, const std::string& root, const ServerArg
 int doctor_subcommand(int argc, char** argv) {
     ServerArgs sa;
     if (!read_server_args(argc, argv, sa)) return 2;
+    // --models-dir is read by serve/doctor.py alone, and the working directory changes below: its path is made absolute here
+    for (size_t i = 0; i + 1 < sa.args.size(); ++i) {
+        if (sa.args[i] != "--models-dir") continue;
+        std::string real;
+        if (basalt::platform::absolute_path(sa.args[i + 1], real)) sa.args[i + 1] = real;
+        else sa.problems.push_back("the path '" + sa.args[i + 1] + "' (--models-dir) cannot be made absolute: give the path of a folder");
+    }
     const std::string exe = basalt::platform::module_path();
     const std::string root = basalt::platform::install_root();
     if (exe.empty() || root.empty()) {
