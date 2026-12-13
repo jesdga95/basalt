@@ -1,0 +1,36 @@
+{
+  "submitter": "angristan",
+  "date": "2026-12-12",
+  "commit": "fc721dec25",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 400,
+      "pcie": "5.0 x16"
+    }
+  ],
+  "ram_gib": 62,
+  "cpu": "AMD Ryzen 7 9800X3D, 8 cores",
+  "ram_gbps": 63.7,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 13459.2,
+  "prefill_64k_tps": 19115.4,
+  "decode_tps": 631.7,
+  "decode_conv_tps": 365.0,
+  "decode_struct_tps": 853.0,
+  "decode_prose_tps": 317.0,
+  "accept_conv_pct": 64.5,
+  "accept_struct_pct": 93.5,
+  "accept_prose_pct": 61.6,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "RTX 5080 at 400 W with +375 MHz core and +1000 MHz memory (+2000 in nvidia_oc) offsets. Best of 4 runs: decode 615.5, 631.7, 628.1, 620.1 t/s."
+}
