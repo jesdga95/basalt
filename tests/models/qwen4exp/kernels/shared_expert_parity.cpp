@@ -17,6 +17,7 @@
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/quantize_act.hpp"
 #include "basalt/models/qwen4exp/kernels/s_gemv.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
@@ -642,13 +643,13 @@ int main(int argc, char** argv) {
             check(cudaMemcpy(d_sg, sg.data(), sg.size() * 4, cudaMemcpyHostToDevice), "lc csg");
             check(cudaMemcpy(d_slot, slot.data(), slot.size() * 4, cudaMemcpyDeviceToHost), "lc cslot");
             std::vector<uint16_t> bo1((size_t) ne);
-            r_narrow(d_out, ne, st);   // the width-1 FP32 rows -> BF16 in their first half
+            basalt::prefill::r_narrow(d_out, ne, st);   // the width-1 FP32 rows -> BF16 in their first half
             basalt::prefill::moe_combine(d_D, d_slot, d_w2, d_sh, d_sg, d_bo, (int64_t) 1, Kk, st);
             check(cudaStreamSynchronize(st), "lc sync1");
             check(cudaMemcpy(bo1.data(), d_bo, bo1.size() * 2, cudaMemcpyDeviceToHost), "lc cbo");
             for (const int w : {2, 321}) {
                 check(cudaMemset(d_bo, 0, (size_t) w * ne * 2), "lc zerobo");
-                r_narrow(d_out, (int64_t) w * ne, st);   // the width-w rows, same buffer, same rounding
+                basalt::prefill::r_narrow(d_out, (int64_t) w * ne, st);   // the width-w rows, same buffer, same rounding
                 basalt::prefill::moe_combine(d_D, d_slot, d_w2, d_sh, d_sg, d_bo, (int64_t) w, Kk, st);
                 check(cudaStreamSynchronize(st), "lc sync");
                 std::vector<uint16_t> bo2((size_t) w * ne);
