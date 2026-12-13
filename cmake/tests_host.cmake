@@ -358,7 +358,8 @@ basalt_cpu_test(NAME loader_test COMMAND loader_test)
 add_executable(load_progress_tests
   tests/core/load_progress_suite_main.cpp
   tests/core/load_progress_test.cpp
-  tests/core/load_progress_two_starts_test.cpp)
+  tests/core/load_progress_two_starts_test.cpp
+  tests/core/load_progress_tail_test.cpp)
 target_link_libraries(load_progress_tests PRIVATE platform warnings)
 target_include_directories(load_progress_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 basalt_cpu_test(NAME load_progress_tests COMMAND load_progress_tests)

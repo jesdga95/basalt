@@ -16,6 +16,7 @@
 // copy streams are made before the start sizes anything (prepare).
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -63,6 +64,21 @@ struct LoadItem {
     const char* part = nullptr;      ///< a part of the start's total of its own, by this name (a string that outlives
                                      ///< the plan), instead of its destination's: `n-gram table`
 };
+
+/// The bytes a set of queued items still reads past what the bar counts — `bytes - min(count, bytes)` each —
+/// summed once per item, however many tasks queue it: `queued` are the indices of the items the tasks name, in
+/// order.  A pass's uncounted tail.
+inline uint64_t uncounted_tail_bytes(const std::vector<LoadItem>& items, const std::vector<uint32_t>& queued) {
+    uint64_t tail = 0;
+    std::vector<char> seen(items.size(), 0);
+    for (const uint32_t ii : queued) {
+        if (seen[ii]) continue;
+        seen[ii] = 1;
+        const LoadItem& it = items[ii];
+        tail += it.bytes - std::min(it.count, it.bytes);
+    }
+    return tail;
+}
 
 /// An ordered list of items over a set of files.
 class LoadPlan {

@@ -612,15 +612,10 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                           std::chrono::duration<double>(std::chrono::steady_clock::now() - run_t0).count());
         // the pass's tail: the bytes the bar does not count, still to be read from the files (an expert copy made
         // past the total).  Announced once, when the cards' share ends and the uncounted reads follow
-        uint64_t tail = 0;
-        std::vector<char> seen(items.size(), 0);
-        for (size_t ti = device_tasks; ti < rounds[0].size(); ++ti) {
-            const size_t ii = rounds[0][ti].item;
-            if (seen[ii]) continue;
-            seen[ii] = 1;
-            const LoadItem& it = items[ii];
-            tail += it.bytes - std::min(it.count, it.bytes);
-        }
+        std::vector<uint32_t> queued;
+        queued.reserve(rounds[0].size() - device_tasks);
+        for (size_t ti = device_tasks; ti < rounds[0].size(); ++ti) queued.push_back(rounds[0][ti].item);
+        const uint64_t tail = uncounted_tail_bytes(items, queued);
         if (tail > 0) LoadProgress::copy(tail);
     };
     // the bar's label in the device sweep: the first card in that order whose share is not yet placed
@@ -662,7 +657,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         std::lock_guard<std::mutex> lk(card_mu);
         card_label();
     }
-    if (device_tasks == 0 && !rounds[0].empty()) host_label(0);
+    if (device_tasks == 0 && !rounds[0].empty()) device_done();   // no cards' share queued: the hand-off is at once
     // Round 0's workers: most read the cards' share first, in the sweep's order, and RAM once it is all taken.  When
     // the plan queued RAM reads among its card reads (a tier whose experts go to RAM and to a card layer by layer), a few
     // workers (kRamFirst, of a pool at least twice that) read those from the start: RAM reads land in fresh pages and
