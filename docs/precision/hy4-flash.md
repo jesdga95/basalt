@@ -159,18 +159,19 @@ directly from `tencent/Hy4-flash`'s BF16 weights with Hessian-calibrated STQ-Tre
 average, activation-error compensation), keeping the Q8_0 / BF16 dense trunk, the E4M3 Engram table and the DFly2 drafter
 as published. SHA-256 `661502dec5796a5e90532a8a0bc8903ca27c797ce164b37eb0a08daad54906f0`.
 
-Measured against the BF16 reference over the 100-chunk wikitext gate on 2× RTX 5070 Ti 16 GB, `--gpu-mode split`,
-`--kv fp8`, DFly2 on:
+Measured against the BF16 reference (`hy4flash-bf16-base.kld`) on 2× RTX 5070 Ti 16 GB, `--kv fp8`, DFly2 on:
 
-| Pack | Mean KLD | Median KLD | Top-1 | PPL (BF16 18.42) |
-|---|---:|---:|---:|---:|
-| STQ `4.000 bpw` | 0.1741 | 0.0241 | 87.05% | 19.66 |
+| Pack / Mode | Chunks | Mean KLD | Median KLD | Top-1 | PPL (BF16) |
+|---|---:|---:|---:|---:|---:|
+| STQ `4.000 bpw` (`split`) | 100 | 0.1741 | 0.0241 | 87.05% | 19.66 (18.42) |
+| STQ `4.000 bpw` (`peer`) | 20 | 0.1830 | 0.0228 | 88.10% | 19.38 (17.60) |
 
-Live `--vision` and a 26K-token needle-in-a-haystack pass with it (0 loops). The prompt path's arithmetic: experts of 24
-rows or fewer run fused over the compressed blob (fp32 activations, fp32 sums); larger experts dequantize to FP16 and run
-the gate/up GEMM, the clamped SwiGLU (limit 10) and the down GEMM in FP16 with fp32 sums; a `peer` chunk may take the
-activations in FP16 for the second card's copies. Fresh single-GPU, `split` and `peer` throughput on this build:
-`[Phase 2]`.
+Live `--vision dynamic`, continuous batching (`--max-running 2`), and a 26K-token needle-in-a-haystack pass (0 loops)
+all pass. The prompt path's arithmetic: experts of 24 rows or fewer run fused over the compressed blob (fp32 activations,
+fp32 sums); larger experts dequantize to FP16 and run the gate/up GEMM, the clamped SwiGLU (limit 10) and the down GEMM in
+FP16 with fp32 sums; a `peer` chunk may take the activations in FP16 for the second card's copies. Throughput on 2× RTX
+5070 Ti 16 GB (`-p 8192 -t conv,struct,prose --seed 1 --kv fp8`): single-GPU `1,431.1` / `33.9` / `52.0` / `33.3` tok/s,
+`split` `1,464.7` / `59.5` / `115.3` / `61.1` tok/s, `peer` `1,518.0` / `43.0` / `59.8` / `44.2` tok/s.
 
 ## Lossy routing flags
 

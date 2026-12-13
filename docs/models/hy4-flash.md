@@ -234,8 +234,15 @@ Serve `bench.sh` (the second pass of a server), RTX 5090 at 400 W with an RTX 50
 
 ### STQ `4.000 bpw` pack
 
-2× RTX 5070 Ti 16 GB at 300 W, `--gpu-mode split`, `--kv fp8`, DFly2 on, 100-chunk wikitext gate against the BF16
-reference: mean KLD 0.1741 (median 0.0241), top-1 87.05%, PPL 19.66 (BF16 18.42); live `--vision` and a 26K-token
-needle pass ([precision](../precision/hy4-flash.md#stq-trellis-pair1-v8-pack)). An earlier build of this STQ support
-measured 1,265.5 tok/s at `pp8192` and 58.4 / 102.5 / 61.9 tok/s decode (conversation, struct, prose) on the same
-machine. Fresh single-GPU, `split` and `peer` numbers on this build: `[Phase 2]`.
+`basalt-bench` (`-p 8192 -t conv,struct,prose --seed 1 --kv fp8 --max-context 16384`, DFly2 on, 2× RTX 5070 Ti 16 GB at
+300 W):
+
+| Mode | VRAM slots (GPU 0 + peer) | RAM tier | `pp8192` | `conv` | `struct` | `prose` |
+|---|---:|---:|---:|---:|---:|---:|
+| Single GPU | 1,476 | 71.2 GiB | 1,431.1 tok/s | 33.9 tok/s | 52.0 tok/s | 33.3 tok/s |
+| 2-GPU `split` | 5,945 | 71.2 GiB | 1,464.7 tok/s | **59.5 tok/s** | **115.3 tok/s** | **61.1 tok/s** |
+| 2-GPU `peer` | 5,740 (1,476 + 4,264) | 56.8 GiB | **1,518.0 tok/s** | 43.0 tok/s | 59.8 tok/s | 44.2 tok/s |
+
+100-chunk wikitext gate (`split`): mean KLD 0.1741 (median 0.0241), top-1 87.05%, PPL 19.66 (BF16 18.42); 20-chunk gate
+(`peer`): mean KLD 0.1830 (median 0.0228), top-1 88.10%, PPL 19.38 (BF16 17.60); verified with `--vision dynamic`,
+continuous batching (`--max-running 2`), and a 26K-token needle pass ([precision](../precision/hy4-flash.md#stq-trellis-pair1-v8-pack)).

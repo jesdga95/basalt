@@ -549,7 +549,7 @@ void f32_to_f16(const float* x, uint16_t* dst, int64_t total, void* stream) {
 
 void gather_f16_to_f16(const uint16_t* x_f16, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream) {
     if (rows <= 0 || n <= 0) return;
-    if ((n & 7) == 0 && (((uintptr_t) x_f16 & 15) == 0) && (((uintptr_t) dst & 15) == 0)) {
+    if ((n & 7) == 0 && rows <= 65535 && (((uintptr_t) x_f16 & 15) == 0) && (((uintptr_t) dst & 15) == 0)) {
         const int n8 = n >> 3;
         k_gather_f16_to_f16_vec8_kernel<<<dim3((unsigned) ((n8 + 255) / 256), (unsigned) rows), 256, 0,
                                           (cudaStream_t) stream>>>((const uint4*) x_f16, tok, (uint4*) dst, rows, n8);
