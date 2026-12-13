@@ -7,8 +7,10 @@ namespace basalt::model {
 
 /// Read each row's native outputs before another session can overwrite shared head buffers. A caller allowing a
 /// missing native logprob hook still requires exact logits and compares the full vocabulary's double log-softmax.
+/// On success, `next_token` receives the captured greedy token after the last compared row.
 bool same_continuation(ModelSession& a, ModelSession& b, int32_t token, int64_t pos, int rows, int64_t vocab,
-                       std::string& error, bool allow_logits_only = false, double* max_logprob_delta = nullptr);
+                       std::string& error, bool allow_logits_only = false, double* max_logprob_delta = nullptr,
+                       int32_t* next_token = nullptr);
 
 /// The existing running-state transfers; host tests provide synchronous transfers of their own state regions.
 struct SessionCheckTransfers {
