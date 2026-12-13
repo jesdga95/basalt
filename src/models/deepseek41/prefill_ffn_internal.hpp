@@ -17,6 +17,7 @@
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -24,6 +25,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/peer_share.hpp"
+#include "models/deepseek41/loop_adapter.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/ops.hpp"
@@ -93,7 +95,7 @@ using namespace prefill_ffn_detail;
 class PrefillFfnImpl final : public PrefillFfn {
 public:
     PrefillFfnImpl(const DsModel& m, LayerOps& ops, int cap, int card)
-        : m_(m), g_(m.geo()), ops_(ops), cap_(cap), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)) {}
+        : m_(m), g_(m.geo()), ops_(ops), cap_(cap), card_(card), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)) {}
     // prefill_ffn.cpp
     ~PrefillFfnImpl() override;
     bool init(std::string& err);
@@ -102,6 +104,7 @@ public:
     bool routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                 std::string& err) override;
     bool shared(int il, int T, const float* x, float* out, void* stream, std::string& err) override;
+    void set_loop_lora(bool active) override { loop_lora_ = active; }
     void set_split_share(prefill::PeerShare* share, const prefill::ShareRates& rates) override;
     bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) override;
 private:
@@ -211,8 +214,9 @@ private:
     cudaEvent_t ids_ev_in_ = nullptr, ids_ev_out_ = nullptr;
     int ids_staged_layer_ = -1, ids_staged_tokens_ = 0;
     uint64_t launch_ = 0;
-    bool ahead_ = false, ahead_primed_ = false, ahead_ready_ = false;
+    bool ahead_ = false, ahead_primed_ = false, ahead_ready_ = false, ahead_started_ = false;
     int run_layers_ = 0;
+    std::vector<int> ahead_sched_;                  // [step] tier-relative layer indices in execution order (loop-aware)
     std::vector<int> layer_tokens_;                 // [layer] the chunk's tokens through it
     std::vector<std::vector<uint8_t>> on_peer_;     // [layer][expert] the second card computes it in a long chunk
     int64_t issued_ = 0, consumed_ = 0;
@@ -232,8 +236,11 @@ private:
     std::vector<std::vector<int>> pf_list_;
     std::vector<int64_t> pf_base_;             // [layer] the ring order's first piece of the layer
     int cap_;
+    const int card_;
     const int device_;    // the card this runs on (the main device with one card)
     const int tier_lo_;   // the global layer its tier's layer 0 covers: a tier call's index is il - tier_lo_
+    bool loop_lora_ = false;
+    float* lora_sc_ = nullptr;
     int64_t max_rows_ = 0;               // (token, slot) rows one launch handles
     size_t slot_ = 0;
     std::vector<void*> dev_, pinned_;

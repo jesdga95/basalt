@@ -24,6 +24,8 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     if (pos > kv_valid_) return {model::Status::Error, "deepseek41: cannot restore running state past valid KV cells"};
     for (int c = 0; c < nc_; ++c) op_[(size_t) c]->turn_restored();
     whole_from_ = 0;
+    if (think_end_pos_ >= 0 && pos <= think_end_pos_) think_end_pos_ = -1;
+    if (pos < gen_pos0_) gen_pos0_ = pos;
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
     feat_n_ = 0;
     staged_ = false;
@@ -157,6 +159,8 @@ void Session::kv_trim(int64_t positions) {
     if ((int64_t) hist_.size() > keep) {
         hist_.resize((size_t) keep);
         if (keep < whole_from_) whole_from_ = 0;
+        if (keep < gen_pos0_) gen_pos0_ = keep;
+        if (think_end_pos_ >= 0 && keep <= think_end_pos_) think_end_pos_ = -1;
         feat_n_ = 0;
         staged_ = false;
         last_drawn_.drawn = false;

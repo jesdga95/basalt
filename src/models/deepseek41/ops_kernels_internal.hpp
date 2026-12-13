@@ -18,6 +18,7 @@
 #include "models/deepseek41/attn_batch.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "models/deepseek41/layer_ops.hpp"
+#include "models/deepseek41/loop_adapter.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 #include "models/deepseek41/ops.hpp"
@@ -113,6 +114,7 @@ struct CardScratch {
     int32_t *ids = nullptr, *idn = nullptr, *cand = nullptr, *cand_n = nullptr, *wpos = nullptr;
     float *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr;
     void *sh_q1 = nullptr, *sh_q2 = nullptr;
+    float *lora_sc = nullptr, *lora_sc_br = nullptr;
     // the experts' staging, made with the card's tier
     bool experts = false;
     bool has_exl3 = false, has_gguf = false, has_v8 = false;
@@ -203,6 +205,11 @@ public:
         return shared_impl(il, T, x, out, stream, err);
     }
     bool graph_capable() const override { return true; }
+    void set_loop_state(int pass, bool lora_active) override {
+        loop_pass_ = pass;
+        loop_lora_ = lora_active;
+        if (batch_) batch_->set_loop_state(pass, lora_active);
+    }
     bool ensure_positions(int64_t positions, std::string& err) override;
     bool kv_pool_short() const override { return pool_short_; }
     uint64_t kv_floor_bytes(int64_t positions) const override;
@@ -249,7 +256,11 @@ public:
     // What the card's expert tier leaves free beside its slots.
     core::ExpertTier::Reserve tier_reserve() const {
         const prefillp::Dims d = m_.prompt_dims();
-        const uint64_t mod_room = d.stq_dq_bytes > 0 ? kStqModuleRoom : kModuleRoom;
+        uint64_t mod_room = d.stq_dq_bytes > 0 ? kStqModuleRoom : kModuleRoom;
+        if (m_.loop_active() && card_ == m_.head_card()) {
+            const uint64_t extra_passes = (uint64_t) std::max(1, m_.loop_adapter()->passes() - 1);
+            mod_room += (uint64_t) std::clamp(m_.sessions(), 1, 8) * extra_passes * (32ull << 20);
+        }
         core::ExpertTier::Reserve r;
         // the caches of one full-context conversation grow into the reserve beside the copies (the slots' caches beside it
         // come from the KV pool as they grow, the tier giving its copies way); a prompt borrows the copies; a card of a
@@ -301,6 +312,15 @@ public:
     bool shared_impl(int il, int T, const float* x, float* out, void* stream, std::string& err);
 
 private:
+    uint8_t* active_ring(int il) const {
+        if (loop_pass_ >= 1 && (size_t) loop_pass_ < pass_ring_.size() &&
+            (size_t) il < pass_ring_[(size_t) loop_pass_].size() && pass_ring_[(size_t) loop_pass_][(size_t) il])
+            return pass_ring_[(size_t) loop_pass_][(size_t) il];
+        return ring_[(size_t) il];
+    }
+    const DsLayerLoRA* active_lora(int il) const {
+        return loop_lora_ && m_.loop_adapter() ? m_.loop_adapter()->lora_for(il) : nullptr;
+    }
     /// The rows layer `il`'s caches hold for `positions` positions.
     int64_t rows_of(int il, int64_t positions) const { return (int64_t) ctxp::cache_rows(positions, g_.compress_ratio[(size_t) il]); }
     /// What `to` queues from now on runs after what `from` has queued so far (a branch's fork or join).
@@ -318,6 +338,10 @@ private:
     std::unique_ptr<AttnBatch> batch_;
     std::vector<void*> allocs_;
     std::vector<uint8_t*> ring_, comp_kv_, comp_ik_;
+    std::vector<std::vector<uint8_t*>> pass_ring_;   // [pass][layer] extra SWA rings for loop passes >= 1
+    int loop_pass_ = 0;
+    bool loop_lora_ = false;
+    float *lora_sc_ = nullptr, *lora_sc_br_ = nullptr;
     std::vector<core::PooledKv> pk_;   // [layer] a kv-source layer's comp_kv_ and comp_ik_, counted in rows
     core::PooledKv fixed_;             // the conversation's rings, compressor state and positions (and the session's add_fixed)
     std::shared_ptr<CardScratch> sc_;  // the card's scratch every session's ops share

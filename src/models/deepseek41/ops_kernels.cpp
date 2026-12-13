@@ -28,13 +28,19 @@ bool KernelOps::init(uint64_t extra_fixed, std::string& err) {
             err = "deepseek41: cannot create the attention's events";
             return false;
         }
-    // the conversation's region: every own layer's ring, the kv-source layers' compressor state, the positions and the
-    // session's own bytes, carved from one fixed region of the pool (a region maps whole allocation granules)
+    // the conversation's region: every own layer's ring (plus per-pass loop rings), the kv-source layers' compressor
+    // state, the positions and the session's own bytes, carved from one fixed region of the pool (a region maps whole
+    // allocation granules; idle slots hold nothing)
     const auto aligned = [](uint64_t b) { return (b + 255) & ~(uint64_t) 255; };
+    const DsLoopAdapter* la = (m_.loop_active() && card_ == m_.head_card()) ? m_.loop_adapter() : nullptr;
+    const int loop_passes = la ? la->passes() : 1;
+    const uint64_t ring_b = (uint64_t) kWindowSlots * win_row_bytes(fmt_);
     uint64_t fixed_b = aligned((uint64_t) nl * kPosStride * 4) + aligned(extra_fixed);
     for (int il = 0; il < nl; ++il) {
         if (m_.card_of(il) != card_) continue;
-        fixed_b += aligned((uint64_t) kWindowSlots * win_row_bytes(fmt_));
+        fixed_b += aligned(ring_b);
+        if (la && loop_passes >= 2 && il >= la->core_start() && il < la->core_end())
+            fixed_b += (uint64_t) (loop_passes - 1) * aligned(ring_b);
         if (g_.compress_ratio[(size_t) il] && kv_source(il) == il)
             fixed_b += 2 * aligned((uint64_t) g_.compress_ratio[(size_t) il] * kLatent * 4) + aligned(compress_workspace_bytes());
     }
@@ -48,6 +54,7 @@ bool KernelOps::init(uint64_t extra_fixed, std::string& err) {
     dpos_ = (int32_t*) carve((uint64_t) nl * kPosStride * 4);
     extra_ = extra_fixed ? carve(extra_fixed) : nullptr;
     ring_.assign((size_t) nl, nullptr);
+    if (la && loop_passes >= 2) pass_ring_.assign((size_t) loop_passes, std::vector<uint8_t*>((size_t) nl, nullptr));
     comp_kv_.assign((size_t) nl, nullptr);
     comp_ik_.assign((size_t) nl, nullptr);
     pk_.resize((size_t) nl);
@@ -56,8 +63,11 @@ bool KernelOps::init(uint64_t extra_fixed, std::string& err) {
     cws_l_.assign((size_t) nl, nullptr);
     for (int il = 0; il < nl; ++il) {
         if (m_.card_of(il) != card_) continue;   // a card allocates only the layers it runs (and its streams above)
-        // the ring and the compressor's state live with the conversation (fixed regions of the pool)
-        ring_[il] = carve((uint64_t) kWindowSlots * win_row_bytes(fmt_));
+        // the ring (and extra loop-pass rings) and the compressor's state live with the conversation (fixed regions of the pool)
+        ring_[il] = carve(ring_b);
+        if (la && loop_passes >= 2 && il >= la->core_start() && il < la->core_end()) {
+            for (int p = 1; p < loop_passes; ++p) pass_ring_[(size_t) p][(size_t) il] = carve(ring_b);
+        }
         if (g_.compress_ratio[(size_t) il] && kv_source(il) == il) {
             const int ratio = g_.compress_ratio[(size_t) il];
             // the caches reserve the address range of the whole context and are backed from the model's KV pool as
@@ -110,6 +120,12 @@ bool KernelOps::shared_scratch() {
             !c->alloc((void**) &c->sh_h, (size_t) nf * R * 4) || !c->alloc(&c->sh_q1, kernels::native_q8_1_bytes(kAttnEmbd, R)) ||
             !c->alloc(&c->sh_q2, kernels::native_q8_1_bytes(nf, R)))
             return false;
+        if (m_.loop_active() && card_ == m_.head_card()) {
+            const int r = std::max(m_.loop_adapter()->lora_rank(), 1);
+            if (!c->alloc((void**) &c->lora_sc, (size_t) R * kAttnGroups * (size_t) r * sizeof(float)) ||
+                !c->alloc((void**) &c->lora_sc_br, (size_t) R * (size_t) r * sizeof(float)))
+                return false;
+        }
         cudaMemset(c->ids, 0xff, (size_t) R * kTopK * 4);
         w = c;
     }
@@ -132,6 +148,8 @@ bool KernelOps::shared_scratch() {
     sh_h_ = sc_->sh_h;
     sh_q1_ = sc_->sh_q1;
     sh_q2_ = sc_->sh_q2;
+    lora_sc_ = sc_->lora_sc;
+    lora_sc_br_ = sc_->lora_sc_br;
     return true;
 }
 
@@ -206,6 +224,9 @@ size_t KernelOps::turn_bytes() const {
         if (ring_[il]) total += ring_b;
         if (st_kv_[il]) total += 2 * (size_t) g_.compress_ratio[il] * kLatent * 4;
     }
+    for (size_t p = 1; p < pass_ring_.size(); ++p)
+        for (uint8_t* r : pass_ring_[p])
+            if (r) total += ring_b;
     return total;
 }
 
@@ -219,6 +240,9 @@ void KernelOps::turn_regions(std::vector<core::DeviceRegion>& out) const {
             out.push_back({st_sc_[il], n});
         }
     }
+    for (size_t p = 1; p < pass_ring_.size(); ++p)
+        for (uint8_t* r : pass_ring_[p])
+            if (r) out.push_back({r, ring_b});
 }
 
 void KernelOps::reset() {
@@ -244,6 +268,7 @@ bool KernelOps::open_batch(int max_tokens, std::string& err) {
     batch_.reset();
     AttnCaches c;
     c.ring = &ring_;
+    c.pass_ring = pass_ring_.empty() ? nullptr : &pass_ring_;
     c.comp_kv = &comp_kv_;
     c.comp_ik = &comp_ik_;
     c.st_kv = &st_kv_;
@@ -253,6 +278,7 @@ bool KernelOps::open_batch(int max_tokens, std::string& err) {
     c.freq[1] = freq_[1];
     c.rope = rope_;
     batch_ = make_attn_batch(m_, c, max_tokens, ctx_, err);
+    if (batch_) batch_->set_loop_state(loop_pass_, loop_lora_);
     return batch_ != nullptr;
 }
 

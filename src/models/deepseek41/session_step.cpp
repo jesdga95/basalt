@@ -90,7 +90,7 @@ void Session::drop_row0() {
 
 // The layer's work up to the router and the expert inputs' copy to the host, optionally behind the previous
 // layer's tail. Everything here is capturable: positions are read from device memory.
-bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool with_prev_tail, int T) {
+bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool with_prev_tail, int T, bool allow_tap) {
     const size_t n = (size_t) g_.n_embd;
     if (with_prev_tail && !enqueue_tail(il - 1, pos, st, T)) return false;
     if (with_prev_tail && engram_ahead(il)) {
@@ -104,7 +104,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
             engram_apply(ekv_[k], (const float*) gw->ptr, nullptr, T, ea, x_, st);
         }
     }
-    if (drafter_) {
+    if (drafter_ && allow_tap) {
         const int slot = drafter_->feature_slot(il);
         if (slot >= 0) dspark_hc_mean(x_, T, (int) n, dfeat_ + (size_t) slot * n, drafter_->feature_floats(), st);
     }
@@ -195,7 +195,66 @@ bool Session::enqueue_tail(int il, int64_t pos, void* st, int T) {
 bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T) {
     const size_t lossy = lossy_ ? (size_t) g_.n_layers * 2 * kMaxWindow : 0;
     return run_graph(head_g_[lossy + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)],
-                     [&]() { return enqueue_head(il, pos, token, stream_, with_prev_tail, T); });
+                     [&]() { return enqueue_head(il, pos, token, stream_, with_prev_tail, T, true); });
+}
+
+bool Session::run_loop_head(int p, int il, int64_t pos, int32_t token, bool with_prev_tail, int T, bool allow_tap) {
+    const DsLoopAdapter& la = *m_.loop_adapter();
+    const size_t np = (size_t) la.passes(), cl = (size_t) la.core_len();
+    const size_t lossy = lossy_ ? (size_t) kMaxWindow * np * cl * 2 : 0;
+    const size_t idx =
+        lossy + ((((size_t) graph_row(T) * np + (size_t) p) * cl + (size_t) (il - la.core_start())) * 2 +
+                 (with_prev_tail ? 1 : 0));
+    return run_graph(loop_head_g_[idx],
+                     [&]() { return enqueue_head(il, pos, token, stream_, with_prev_tail, T, allow_tap); });
+}
+
+bool Session::run_loop_tail(int p, int il, int64_t pos, int T) {
+    const DsLoopAdapter& la = *m_.loop_adapter();
+    const size_t np = (size_t) la.passes(), cl = (size_t) la.core_len();
+    const size_t idx = ((size_t) graph_row(T) * np + (size_t) p) * cl + (size_t) (il - la.core_start());
+    return run_graph(loop_tail_g_[idx], [&]() { return enqueue_tail(il, pos, stream_, T); });
+}
+
+void Session::note_decode_tokens(const int32_t* tokens, int T, int64_t pos) {
+    if (!m_.loop_active()) return;
+    const int32_t te = m_.loop_adapter()->think_end_id();
+    if (te < 0) return;
+    if (think_end_pos_ >= 0 && pos <= think_end_pos_) think_end_pos_ = -1;
+    if (think_end_pos_ < 0) {
+        for (int t = 0; t < T; ++t) {
+            if (pos + t >= gen_pos0_ && tokens[t] == te) {
+                think_end_pos_ = pos + t;
+                break;
+            }
+        }
+    }
+}
+
+bool Session::apply_loop_cd_rows(float* x_rows, const float* prev_rows, int T, int64_t pos, cudaStream_t st) {
+    const DsLoopAdapter& la = *m_.loop_adapter();
+    const size_t n = (size_t) g_.n_embd;
+    const auto row_omega = [&](int t) {
+        const int64_t p = pos + t;
+        const int64_t gen = std::max<int64_t>(0, p - gen_pos0_);
+        const bool after_think = think_end_pos_ >= 0 && p >= think_end_pos_;
+        return la.effective_cd_omega(gen, after_think);
+    };
+    const float w0 = row_omega(0);
+    bool uniform = true;
+    for (int t = 1; t < T; ++t)
+        if (row_omega(t) != w0) { uniform = false; break; }
+    if (uniform) {
+        if (w0 == 0.0f) return true;
+        return ds41_loop_cd(x_rows, prev_rows, w0, T, kHcMult, (int) n, x_rows, st);
+    }
+    for (int t = 0; t < T; ++t) {
+        const float wt = row_omega(t);
+        if (wt == 0.0f) continue;
+        const size_t off = (size_t) t * kHcMult * n;
+        if (!ds41_loop_cd(x_rows + off, prev_rows + off, wt, 1, kHcMult, (int) n, x_rows + off, st)) return false;
+    }
+    return true;
 }
 
 // Feeds a short prompt or tail through decode windows without lending the VRAM expert tier.
@@ -233,7 +292,12 @@ void Session::sync_rewind(int64_t pos) {
     if (pos == 0) {
         whole_from_ = 0;
         kv_valid_ = 0;
+        gen_pos0_ = 0;
+        think_end_pos_ = -1;
         has_sampling_ = false;
+    } else {
+        if (think_end_pos_ >= 0 && pos <= think_end_pos_) think_end_pos_ = -1;
+        if (pos < gen_pos0_) gen_pos0_ = pos;
     }
     if (prefill_ && (pos == 0 || (int64_t) hist_.size() > pos)) prefill_->cancel_ahead();
     for (int c = 0; c < nc_; ++c) {   // the window bookkeeping runs on the card whose caches it commits
@@ -309,7 +373,8 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     const auto engram_rows = [&](size_t k) { return engram_rows_of(k, T, err); };
     const auto engram_project = [&](size_t k, int il, void* s) { return engram_project_of(il, T, s, erow_d_[k], eq8_[k], ekv_[k]); };
 
-    for (int il = 0; il < g_.n_layers; ++il) {
+    const int prelude_end = m_.loop_active() ? m_.loop_adapter()->core_start() : g_.n_layers;
+    for (int il = 0; il < prelude_end; ++il) {
         const int card_run = m_.card_of(il);   // the card current runs this layer
         if (split_ && il == xcut_) {   // the window crosses to the head card: its last tail, the rows, the taps
             if (tail_pending) {
@@ -395,6 +460,113 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
             if (T == 1 ? !ops_->routed_and_shared_staged(il, normed_, ids_, rw_, ffn_sum_, sh_out_, st, err_)
                        : !ops_->routed_shared_window(il, T, rw_, ffn_sum_, sh_out_, st, err_))
                 return false;
+        }
+    }
+    if (m_.loop_active()) {
+        const DsLoopAdapter& la = *m_.loop_adapter();
+        const int cs = la.core_start(), ce = la.core_end(), n_passes = la.passes();
+        if (tail_pending) {
+            if (!run_tail(cs - 1, pos, T)) return false;
+            tail_pending = false;
+        }
+        if (split_ && cs == xcut_) {
+            if (!hand_off_rows(T)) return false;
+            if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_on(head_));
+            set_card(head_);
+            st = stream_;
+            ops_->begin_token(pos, T);
+            if (drafter_ && drafter_card_ == head_ && !carry_feature_slots(*this, T, 0, head_)) return false;
+        }
+        DS_CUDA(cudaMemcpyAsync(loop_anchor_, x_, (size_t) T * kHcMult * n * sizeof(float),
+                                cudaMemcpyDeviceToDevice, stream_));
+        DS_CUDA(cudaMemcpyAsync(loop_anchor_pre_, coef_f_[(cs - 1) & 1], (size_t) T * kHcCoef * sizeof(float),
+                                cudaMemcpyDeviceToDevice, stream_));
+        struct SoloLoopReset {
+            LayerOps* op;
+            ~SoloLoopReset() { op->set_loop_state(0, false); }
+        } solo_loop_reset{ops_};
+        const auto wait_feat_first = [&](int il) -> bool {
+            if (drafter_ && il == feat_first_on_[(size_t) head_]) {
+                if (head_ == drafter_card_) drafter_->after_staging(stream_);
+                else if (split_) DS_CUDA(cudaStreamWaitEvent(stream_, feat_xfer_ev_on(drafter_card_), 0));
+            }
+            return true;
+        };
+        const auto stage_drafter_if_last = [&](int il) -> bool {
+            if (!drafter_ || il != feat_last_) return true;
+            const bool crossed = split_ && drafter_card_ == 0 && head_ == 1;
+            if (crossed) {
+                drafter_->after_staging(stream_on(drafter_card_));
+                if (!carry_feature_slots(*this, T, 1, 0)) return false;
+            }
+            if (head_ == drafter_card_ || crossed) {
+                ToCard dc(*this, drafter_card_);
+                std::string se;
+                DS_CUDA(cudaEventRecord(feat_ev_, stream_));
+                staged_ = drafter_->stage(dwin_, pos, T, dfeat_, feat_ev_, se);
+                if (!se.empty()) return fail(se);
+            }
+            return true;
+        };
+        const auto run_routed = [&](int il) -> bool {
+            if (fused_) {
+                return T == 1 ? ops_->routed_and_shared_staged(il, normed_, ids_, rw_, ffn_sum_, sh_out_, st, err_)
+                              : ops_->routed_shared_window(il, T, rw_, ffn_sum_, sh_out_, st, err_);
+            }
+            return ops_->routed_experts_staged(il, normed_, ids_, rw_, moe_out_, st, err_);
+        };
+        for (int p = 0; p < n_passes; ++p) {
+            if (p >= 1) {
+                if (loop_prev_ && p == n_passes - 1)
+                    DS_CUDA(cudaMemcpyAsync(loop_prev_, x_, (size_t) T * kHcMult * n * sizeof(float),
+                                            cudaMemcpyDeviceToDevice, stream_));
+                const DsEntryWeights* ew = la.entry_for_pass(p);
+                if (!ew || !ds41_entry_apply(loop_anchor_, x_, ew->gs, ew->gm, ew->a, ew->b, ew->rank, ew->is_zero,
+                                             T, kHcMult, (int) n, x_, loop_entry_sc_, stream_))
+                    return fail("deepseek41: decode loop entry_apply failed");
+                DS_CUDA(cudaMemcpyAsync(coef_f_[(cs - 1) & 1], loop_anchor_pre_,
+                                        (size_t) T * kHcCoef * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+            }
+            ops_->set_loop_state(p, (p >= 1) || la.control());
+            const bool last_pass = (p == n_passes - 1);
+            bool core_tail = false;
+            for (int il = cs; il < ce; ++il) {
+                if (last_pass && !wait_feat_first(il)) return false;
+                if (!graphs) {
+                    if (!enqueue_head(il, pos, token, st, false, T, last_pass)) return false;
+                    if (last_pass && !stage_drafter_if_last(il)) return false;
+                    if (!run_routed(il)) return false;
+                    if (!enqueue_tail(il, pos, st, T)) return false;
+                } else {
+                    if (!run_loop_head(p, il, pos, token, core_tail, T, last_pass)) return false;
+                    core_tail = true;
+                    if (last_pass && !stage_drafter_if_last(il)) return false;
+                    if (!run_routed(il)) return false;
+                }
+            }
+            if (core_tail && !run_loop_tail(p, ce - 1, pos, T)) return false;
+        }
+        ops_->set_loop_state(0, false);
+        if (loop_prev_ && la.cd_active()) {
+            note_decode_tokens(tokens, T, pos);
+            if (!apply_loop_cd_rows(x_, loop_prev_, T, pos, stream_))
+                return fail("deepseek41: decode loop_cd failed");
+        }
+        ops_->set_loop_state(0, (n_passes > 1) || la.control());
+        tail_pending = false;
+        for (int il = ce; il < g_.n_layers; ++il) {
+            if (!wait_feat_first(il)) return false;
+            if (!graphs) {
+                if (!enqueue_head(il, pos, token, st, false, T, true)) return false;
+                if (!stage_drafter_if_last(il)) return false;
+                if (!run_routed(il)) return false;
+                if (!enqueue_tail(il, pos, st, T)) return false;
+            } else {
+                if (!run_head(il, pos, token, tail_pending, T)) return false;
+                tail_pending = true;
+                if (!stage_drafter_if_last(il)) return false;
+                if (!run_routed(il)) return false;
+            }
         }
     }
     if (tail_pending && !run_tail(g_.n_layers - 1, pos, T)) return false;

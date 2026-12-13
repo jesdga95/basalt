@@ -20,6 +20,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
@@ -83,9 +84,13 @@ public:
 
 
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
-        if (row.id != model::Flag::draft_experts) return false;
-        o.draft_experts = (int) value.number;
-        return true;
+        switch (row.id) {
+            case model::Flag::draft_experts: o.draft_experts = (int) value.number; return true;
+            case model::Flag::loop_adapter: o.loop_adapter = value.text ? value.text : ""; return true;
+            case model::Flag::loop_passes: o.loop_passes = (int) value.number; return true;
+            case model::Flag::loop_cd_omega: o.loop_cd_omega = (float) value.real; return true;
+            default: return false;
+        }
     }
 
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"fp16"}}; }
@@ -103,6 +108,17 @@ public:
         if (o.draft_experts < 0 || o.draft_experts > 128 || o.draft_experts % 32 != 0) {
             basalt::log::error("basalt deepseek41", "--draft-experts %d: 32, 64, 96 or 128, or 0 for all", o.draft_experts);
             return 2;
+        }
+        if (!o.loop_adapter.empty()) {
+            if (o.loop_passes == 0) o.loop_passes = 2;
+            if (o.loop_passes < 1 || o.loop_passes > 16) {
+                basalt::log::error("basalt deepseek41", "--loop-passes %d: expected 1..16", o.loop_passes);
+                return 2;
+            }
+            if (!std::isfinite(o.loop_cd_omega)) {
+                basalt::log::error("basalt deepseek41", "--loop-cd-omega must be finite");
+                return 2;
+            }
         }
         core::ModelFile file;
         std::string err;

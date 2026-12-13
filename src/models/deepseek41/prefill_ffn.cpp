@@ -106,6 +106,10 @@ bool PrefillFfnImpl::init(std::string& err) {
         ok = ok && cudaStreamCreateWithFlags(&dq_st_, cudaStreamNonBlocking) == cudaSuccess &&
              cublasCreate(&blas_) == CUBLAS_STATUS_SUCCESS;
     }
+    if (ok && m_.loop_active() && card_ == m_.head_card()) {
+        const int r = std::max(m_.loop_adapter()->lora_rank(), 1);
+        ok = dev(lora_sc_, (size_t) kSharedRows * (size_t) r * sizeof(float));
+    }
     ok = ok && pin(h_ids_, E * 4);
     for (int i = 0; i < 2; ++i) {
         ok = ok && pin(h_tok_[i], E * 4) && pin(h_map_[i], E * 4) && pin(h_bnd_[i], bnd_cap * 4) &&
@@ -197,6 +201,19 @@ void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
     }
     run_layers_ = (int) tokens.size();
     layer_tokens_ = tokens;
+    ahead_started_ = false;
+    ahead_sched_.clear();
+    const int n_end = tier_lo_ + run_layers_;
+    if (m_.loop_active() && card_ == m_.head_card() && n_end > m_.loop_adapter()->core_start()) {
+        const DsLoopAdapter& la = *m_.loop_adapter();
+        const int cs = la.core_start(), ce = std::min(la.core_end(), n_end), np = la.passes();
+        for (int il = tier_lo_; il < cs; ++il) ahead_sched_.push_back(il - tier_lo_);
+        for (int p = 0; p < np; ++p)
+            for (int il = cs; il < ce; ++il) ahead_sched_.push_back(il - tier_lo_);
+        for (int il = ce; il < n_end; ++il) ahead_sched_.push_back(il - tier_lo_);
+    } else {
+        for (int l = 0; l < run_layers_; ++l) ahead_sched_.push_back(l);
+    }
 }
 
 void PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* stream) {
@@ -209,15 +226,16 @@ void PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
     cudaEventRecord(ids_ev_out_, ids_st_);
     ids_staged_layer_ = il;
     ids_staged_tokens_ = T;
-    if (il == tier_lo_) {
+    if (!ahead_started_) {
+        ahead_started_ = true;
         stop_prefetch();
         ahead_ = false;
         ahead_primed_ = true;
-        if (!has_stq_ && tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs) {
+        if (!has_stq_ && tier_ && !ahead_sched_.empty() && (int64_t) T * g_.n_used >= prefillp::kAheadPairs) {
             ahead_ = start_ahead();
             if (ahead_) {
                 const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
-                const int64_t target = std::min<int64_t>(prefillp::kAheadSlots, (int64_t) run_layers_ * G);
+                const int64_t target = std::min<int64_t>(prefillp::kAheadSlots, (int64_t) ahead_sched_.size() * G);
                 std::string ignored;
                 while (issued_ < target) {
                     if (!issue_next(ignored)) break;
@@ -249,10 +267,11 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         err = "deepseek41: layer " + std::to_string(il) + " expert blob size does not match the layout";
         return false;
     }
-    if (il == tier_lo_ && !ahead_primed_) {   // this card's first layer of the chunk: the read-ahead starts over
+    if (!ahead_started_ && !ahead_primed_) {   // this card's first layer of the chunk: the read-ahead starts over
+        ahead_started_ = true;
         stop_prefetch();
         ahead_ = false;
-        if (tier_ && (int64_t) T * K >= prefillp::kAheadPairs) ahead_ = start_ahead();
+        if (tier_ && !ahead_sched_.empty() && (int64_t) T * K >= prefillp::kAheadPairs) ahead_ = start_ahead();
     }
     ahead_primed_ = false;
     if (ahead_) return routed_ahead(il, T, x, ids, w, out, st, err);
@@ -432,17 +451,43 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
     }
     float* sg = gu_;
     float* su = gu_ + (size_t) kSharedRows * nf;
+    const DsLayerLoRA* ll = (loop_lora_ && m_.loop_adapter()) ? m_.loop_adapter()->lora_for(il) : nullptr;
     // the three dense products over sub-chunks of kSharedRows tokens
     for (int t0 = 0; t0 < T; t0 += kSharedRows) {
         const int nc = std::min(kSharedRows, T - t0);
+        const float* xt = x + (size_t) t0 * n;
+        float* ot = out + (size_t) t0 * n;
         const int32_t b[2] = {0, nc};
         put_words(b, sbnd_, 2, stream);
-        mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, gt->type, n, n, nc, stream);
+        mmq::quantize(xt, nullptr, xq1_, gt->type, n, n, nc, stream);
         dense(gt, nf, n, xq1_, nc, sg, stream);
-        if (up->type != gt->type) mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, up->type, n, n, nc, stream);
+        if (ll && ll->sh_w1.valid() &&
+            !ds41_lora_add(xt, n, sg, nf, ll->sh_w1.a, ll->sh_w1.b_eff, ll->sh_w1.in_dim, ll->sh_w1.out_dim,
+                           ll->sh_w1.rank, nc, lora_sc_, stream)) {
+            err = "deepseek41: prefill sh_w1 lora launch failed";
+            return false;
+        }
+        if (up->type != gt->type) mmq::quantize(xt, nullptr, xq1_, up->type, n, n, nc, stream);
         dense(up, nf, n, xq1_, nc, su, stream);
-        mmq::swiglu_clamped_quantize(sg, su, xq2_, dn->type, nc, nf, g_.clamp_shexp[(size_t) il], stream);
-        dense(dn, n, nf, xq2_, nc, out + (size_t) t0 * n, stream);
+        if (ll && ll->sh_w3.valid() &&
+            !ds41_lora_add(xt, n, su, nf, ll->sh_w3.a, ll->sh_w3.b_eff, ll->sh_w3.in_dim, ll->sh_w3.out_dim,
+                           ll->sh_w3.rank, nc, lora_sc_, stream)) {
+            err = "deepseek41: prefill sh_w3 lora launch failed";
+            return false;
+        }
+        if (ll && ll->sh_w2.valid()) {
+            kernels::swiglu_clamped(sg, su, g_.clamp_shexp[(size_t) il], sg, 1, nf * nc, nf * nc, stream);
+            mmq::quantize(sg, nullptr, xq2_, dn->type, nf, nf, nc, stream);
+            dense(dn, n, nf, xq2_, nc, ot, stream);
+            if (!ds41_lora_add(sg, nf, ot, n, ll->sh_w2.a, ll->sh_w2.b_eff, ll->sh_w2.in_dim, ll->sh_w2.out_dim,
+                               ll->sh_w2.rank, nc, lora_sc_, stream)) {
+                err = "deepseek41: prefill sh_w2 lora launch failed";
+                return false;
+            }
+        } else {
+            mmq::swiglu_clamped_quantize(sg, su, xq2_, dn->type, nc, nf, g_.clamp_shexp[(size_t) il], stream);
+            dense(dn, n, nf, xq2_, nc, ot, stream);
+        }
     }
     return true;
 }
