@@ -291,6 +291,10 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         return false;
     }
     for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap /= 2) {
+        // A larger size that did not fit leaves its allocation error in this thread; the next
+        // attempt's first launch check (PrefillFfn::init -> mmq::iota) would read it as its own
+        // and end the engine. Clear it before this attempt allocates and launches.
+        cudaGetLastError();
         std::string e;
         LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
         void* sts[2] = {stream_on(0), stream_on(head_)};
