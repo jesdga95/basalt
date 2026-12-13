@@ -70,12 +70,16 @@ jobs:
         with:
           python-version: "3.12"
 
+      # the archive ships pyproject.toml and uv.lock, not an environment: the user's `uv sync` makes it;
+      # nor the build machine's CUDA folder as a RUNPATH: the user's loader finds cuBLAS
       - name: Configure
         run: >
           cmake -S . -B build -G Ninja
           -DCMAKE_BUILD_TYPE=Release
           -DBUILD_TESTING=OFF
           -DBASALT_MODELS=all
+          -DBASALT_PYTHON_ENV=OFF
+          -DBASALT_CUDA_RUNPATH=OFF
           -DCMAKE_CUDA_ARCHITECTURES=${{ matrix.cuda_arch }}
           -DCMAKE_C_COMPILER_LAUNCHER=ccache
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache

@@ -30,9 +30,8 @@ int resident_load(Context& context) {
     auto& peer_only = *context.peer_only;
     auto& peer_only_bytes = *context.peer_only_bytes;
 
-    // ---- the resident RAM mode (--resident-experts / --resident-cpu-experts): the experts the GPU cache does not
-    // hold are copied from the experts section into RAM once, so no decode or prompt step reads the file (the plain mmap
-    // mode reads them through the OS file cache, which a small-RAM PC keeps giving back to the SSD).  Built here,
+    // ---- the resident RAM mode (--resident-experts / --resident-cpu-experts): copy as many experts outside the GPU
+    // cache into RAM as fit.  Decode, prompts and adaptive swaps can read the rest from the file.  Built here,
     // after the prompt path's lend plan is known: the slots it may lend (the cache's last ones) have their experts
     // streamed during a prompt and copied back after it, so those are kept in RAM too as far as RAM allows.  The
     // bytes are the file's bytes and the placement is the same, so the answers are the plain mmap mode's; the
@@ -141,8 +140,7 @@ int resident_load(Context& context) {
                              (double) src.resident_bytes() / 1073741824.0,
                              src.complement_pinned() ? "page-locked" : src.locked_bytes() > 0 ? "locked" : "pageable",
                              (long long) xcache.resident(),
-                             o.adapt_every > 0 && o.adapt_swaps > 0 ? "exchange them with the GPU cache (no file reads)"
-                                                                    : "off");
+                             o.adapt_every > 0 && o.adapt_swaps > 0 ? "on" : "off");
                 measure_pinned_share();   // the loans sized from here on see the pinned complement
                 auto_lend_pct = lend_pct_for_share();
                 if (o.prefill_auto)
