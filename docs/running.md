@@ -137,7 +137,8 @@ view, not a transaction across all engine and router state; `/metrics`, `/slots`
 for external clients. Each SSE endpoint permits up to eight concurrent clients. The Logs tab receives live console
 lines from `/api/logs/stream`, reconnects from its last cursor, and reports server restarts or lines lost from the
 bounded buffer. Both log endpoints require the API key when one is configured; the page sends it in the Authorization
-header. The top of the page always shows:
+header. The chat, Salty, the Benchmark, the Share card and the Requests page are on [the web console](console.md). The top of
+the page always shows:
 
 
 - Decode and prefill: the live rate with a 60 s chart; when idle, the last request's decode and the last prompt read of at least 512
