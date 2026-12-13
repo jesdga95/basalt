@@ -1,0 +1,357 @@
+// src/models/hy4flash/session_prompt.cpp - Session prompt path: open and release, chunks, images, embeddings, and the turn report.
+#include "models/hy4flash/session_internal.hpp"
+
+namespace basalt::models::hy4flash {
+
+// A prompt of `total` rows and the row buffers of a chunk (up to kMaxChunk rows). A short prompt (below kRingRows: an agent
+// turn's new messages) keeps the card's expert slots, which its experts are staged from card to card, and makes its buffers
+// beside them: first in what the tier left free, then in the slots beside the base arena (shrink: the base keeps its
+// experts). A long prompt routes to every expert anyway: the tier lends all its slots for the chunk buffers and the ring.
+// With a split the second card opens with the first's row count (forced_rows): the chunk must run on both cards whole.
+bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_rows) {
+    const double to = now_ms();
+    struct L2 { double t; ~L2() { basalt::log::info("basalt hy4flash", "open_prompt %.0f ms", now_ms() - t); } } l2{to};
+    // Decode promotions must land before prompt staging calls tier_->locate(): until then, an evicted VRAM home
+    // holds neither its device slot nor its RAM slot and falls through to file reads.
+    if (tier_) tier_->settle();
+    if (big_.rows) {
+        use(big_);
+        return true;
+    }
+    const int floor_R = forced_rows;   // the row count this card must take, or 0: choose one
+    cudaStreamSynchronize(stream_);
+    n_peer_rows_ = n_cpu_rows_ = n_stage_dev_ = n_stage_bus_ = n_stage_peer_ = n_cpu_exp_ = 0;
+    t_cpu_run_ms_ = 0;
+    n_stage_file_ = 0;
+    t_file_ms_ = 0;
+    t_cpu_wait_ms_ = t_peer_wait_ms_ = t_gpu_wait_ms_ = 0;
+    t_pre_ms_ = t_moe_ms_ = t_build_ms_ = t_issue_ms_ = t_att_ms_ = t_ffn_ms_ = 0;
+    t_eng_ms_ = 0;
+    t_eng_read_ms_ = t_eng_norm_ms_ = 0;
+    t_ring_ms_ = 0;
+    if (tier_ && total < kRingRows) {
+        int want = floor_R ? floor_R : std::max(kMaxWindow, std::min(total, kShortChunk));
+        if (!floor_R && max_rows > 0) want = std::min(want, max_rows);
+        std::string e;
+        // Try the full short chunk first (free VRAM, then spare slots beside the base arena). With partial_lend()
+        // available, fall through to a small bounded lend instead of halving R into tiny chunks that re-stream
+        // the RAM experts many times over PCIe.
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass == 1) tier_->shrink();
+            if (make_bufs(big_, want, e)) {
+                use(big_);
+                lent_ = false;
+                return true;
+            }
+        }
+        if (!tier_->partial_lend()) {
+            for (int R = floor_R ? want : want / 2; R >= (floor_R ? want : std::min(want, 2 * kMaxWindow)); R /= 2)
+                if (make_bufs(big_, R, e)) {
+                    use(big_);
+                    lent_ = false;
+                    return true;
+                }
+        }
+    }
+    lent_ = true;
+    int want = kMaxWindow;
+    if (total < kRingRows) {
+        want = std::max(kMaxWindow, total);
+    } else {
+        // 32k chunks at up to 128k tokens; above that the attention inside a chunk is the cost, and above
+        // 262,144 per slot a ~15k-row chunk faults in the NVFP4 moe-down launch (8k there).
+        const int cap = m_.context() > 262144 ? 8192 : (total > 131072 ? 16384 : kMaxChunk);
+        while (want < total && want < cap) want *= 2;
+        want = std::min(want, cap);
+    }
+    if (floor_R) want = floor_R;   // with a split: the chunk runs on both cards whole, so this card takes the other's size
+    else if (max_rows > 0) want = std::min(want, max_rows);
+    // When every expert is already on the main card and MMQ reads them zero-copy (no read-past padding), keep the expert
+    // tier intact and skip the expert ring: zero D2D copies, zero lending, and zero post-prompt restore.
+    if (tier_ && tier_->all_on_main() && all_layers_zero_copy()) {
+        for (int R = want; R >= (floor_R ? want : std::min(want, 8192)); R /= 2) {
+            std::string e;
+            if (make_bufs(big_, R, e)) {
+                use(big_);
+                lent_ = false;
+                return true;
+            }
+        }
+    }
+    const bool ringed = total >= kRingRows && tier_ && !ring_;
+    const int rcap = ringed ? ring_target_cap(want) : 0;
+    // a bounded lend: the tier gives up only the slots the chunk's buffers and the ring need, and the rest keep their experts
+    // (the ring stages those card to card, and the first turn after the prompt finds them); all of them when that is not enough
+    if (tier_ && tier_->partial_lend()) {
+        Bufs probe;
+        uint64_t need = 0;
+        std::string e;
+        make_bufs(probe, want, e, &need);
+        if (ringed) need += expert_ring_bytes(rcap);
+        if ((tier_->lend(need) && make_bufs(big_, want, e)) ||
+            (tier_->lend(need + kExpertLendSegment) && make_bufs(big_, want, e))) {
+            if (!ringed || ring_open(rcap, false) ||
+                (tier_->lend(expert_ring_bytes(rcap) + kExpertLendSegment) && ring_open(rcap, false))) {
+                use(big_);
+                return true;
+            }
+            big_.release();
+        }
+    }
+    if (tier_) tier_->lend_all();
+    // Prefer a large ringed chunk (>= 8192 rows) over an unringed larger chunk, without shrinking to tiny chunks
+    // whose repeated ring copies cost more than per-layer staging.
+    const int min_ring_chunk = std::max(floor_R ? floor_R : kRingRows, 8192);
+    if (ringed && want >= min_ring_chunk) {
+        for (int R = want; R >= min_ring_chunk; R /= 2) {
+            std::string e;
+            if (!make_bufs(big_, R, e)) continue;
+            if (ring_open(ring_target_cap(R), false)) {
+                use(big_);
+                return true;
+            }
+            big_.release();
+        }
+    }
+    for (int R = want; R >= (floor_R ? floor_R : kMaxWindow); R /= 2)
+        if (make_bufs(big_, R, err)) {
+            use(big_);
+            if (ringed && !ring_open(ring_target_cap(R), true))
+                basalt::log::info("basalt hy4flash", "cannot open the expert ring (%.1f GB): the prompt stages its experts per layer",
+                                  (double) expert_ring_bytes(ring_target_cap(R)) / 1e9);
+            return true;
+        }
+    if (tier_) {
+        std::string e;
+        tier_->reclaim(e);
+        tier_->grow();
+    }
+    lent_ = false;
+    return false;
+}
+
+// The prompt's buffers go back; the tier takes its slots again, with the experts they held (most recently used first), so
+// the turn's first tokens find the card as the last turn left it rather than refilling it a promotion at a time.
+bool Session::open_prompt_both(int total, std::string& err) {
+    if (!split_) {
+        set_card(0);
+        return open_prompt(total, err);
+    }
+    // Open the tighter card first (smallest free VRAM + lendable tier bytes) so it picks a chunk width the other
+    // card can match on the first pass; if the second card still cannot fit that width, release and halve down to
+    // kMaxWindow so both cards agree on a chunk that fits both.
+    uint64_t avail[2] = {0, 0};
+    for (int c = 0; c < 2; ++c) {
+        set_card(c);
+        size_t free_b = 0, total_b = 0;
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) avail[c] += free_b;
+        if (tier_)
+            for (const auto& sc : tier_->slots_by_card()) avail[c] += (uint64_t) sc.bytes;
+    }
+    const int first = avail[1] < avail[0] ? 1 : 0;
+    const int second = 1 - first;
+    int cap = 0;
+    for (;;) {
+        set_card(first);
+        if (!open_prompt(total, err, /*forced_rows=*/0, cap)) {
+            set_card(0);
+            return false;
+        }
+        const int chosen = rows_;
+        set_card(second);
+        std::string e2;
+        const bool ok = open_prompt(total, e2, chosen);
+        set_card(0);
+        if (ok) return true;
+        release_prompt();   // closes what either card opened
+        if (chosen <= kMaxWindow) {
+            err = e2.empty() ? ("card " + std::to_string(second) + " cannot take the " + std::to_string(chosen) +
+                                "-row chunk: the split is unbalanced")
+                             : e2;
+            return false;
+        }
+        cap = std::max(kMaxWindow, chosen / 2);
+    }
+}
+
+void Session::release_prompt() {
+    for (int c = 0; c < (split_ ? 2 : 1); ++c) {
+        set_card(c);
+        release_prompt_card();
+    }
+    set_card(0);
+}
+
+void Session::release_prompt_card() {
+    if (!big_.rows) return;
+    ring_join();
+    if (ids_st_) cudaStreamSynchronize(ids_st_);
+    cudaStreamSynchronize(stream_);
+    basalt::log::info("basalt hy4flash", "prompt time: %.0f ms queued ahead of the MoE (attention, dense), "
+                      "%.0f ms in the MoE (%.0f ms sorting the pairs, %.0f ms issuing the launches), "
+                      "%.0f ms in the Engram's host step (%.0f ms waiting for rows, %.0f ms normalizing); "
+                      "host time in attention() %.0f ms, in ffn() %.0f ms, issuing the ring copies %.0f ms; "
+                      "expert rows on the second card %lld, on the CPU %lld",
+                      t_pre_ms_, t_moe_ms_, t_build_ms_, t_issue_ms_, t_eng_ms_, t_eng_read_ms_, t_eng_norm_ms_,
+                      t_att_ms_, t_ffn_ms_, t_ring_ms_.load(), (long long) n_peer_rows_, (long long) n_cpu_rows_);
+    basalt::log::info("basalt hy4flash", "prompt experts: staged from the card %lld, from RAM over the bus %lld, from the second card %lld, on the CPU %lld (its thread %.0f ms, waited for %.0f ms), second card's share waited for %.0f ms, the stream after the launches %.0f ms",
+                      (long long) n_stage_dev_, (long long) n_stage_bus_, (long long) n_stage_peer_, (long long) n_cpu_exp_, t_cpu_run_ms_.load(), t_cpu_wait_ms_, t_peer_wait_ms_, t_gpu_wait_ms_);
+    if (n_stage_file_ > 0)
+        basalt::log::info("basalt hy4flash", "prompt experts read from the pack: %lld in %.0f ms", (long long) n_stage_file_.load(), t_file_ms_.load());
+    use(sc_->dec);
+    ring_close();
+    big_.release();
+    if (tier_) {
+        std::string e;
+        if (lent_ && !tier_->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt hy4flash", "the expert tier stays small: %s", e.c_str());
+        tier_->grow();   // the slots beside the base arena, if a short prompt took them
+    }
+    lent_ = false;
+}
+
+void Session::end_prompt() {
+    const core::OnDevice on(m_.device());
+    release_prompt();
+}
+
+model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
+    const core::OnDevice on(m_.device());
+    std::string err;
+    struct EndCall { Session& s; ~EndCall() { s.set_card(0); } } end_call{*this};   // the engine is served from card 0
+    if (!ensure_slot_active(err)) return {model::Status::Error, "hy4flash: " + err};
+    lossy_ = nullptr;                       // prompts route as the model does: a decode window's lossy flags end with it
+    if (split_) cs_[1].lossy = nullptr;     // ... on both cards, or card 1's layers would keep routing lossy
+    dfly_.invalidate();   // DFLY HOOK
+    if (!big_.rows) {   // a prompt starts
+        turn_report();
+        if (tier_) tier_->forget_use();
+        if (split_ && cs_[1].tier) { set_card(1); tier_->forget_use(); set_card(0); }
+    }
+    if (!big_.rows) {   // a prompt starts: the caches take their positions before open_prompt sizes the chunk buffers
+        const int64_t need = std::min<int64_t>(m_.context(), r.pos + std::max(r.total_tokens, r.n_tokens));
+        if (need > backed_ && !ensure_positions(need, err))
+            return {grow_failed_ ? model::Status::Refused : model::Status::Error, "hy4flash: " + err};
+    }
+    if (!open_prompt_both(std::max(r.total_tokens, r.n_tokens), err)) return {model::Status::Error, "hy4flash: " + err};
+    if (tier_) { turn_h0_ = tier_->hits(); turn_l0_ = tier_->lookups(); }
+    const int chunk = m_.diag_rows() > 0 ? std::min(rows_, m_.diag_rows()) : rows_;
+    struct NextDrain {
+        Session* s;
+        ~NextDrain() {
+            s->drain_next_engram();
+            s->next_chunk_pos0_ = 0;
+            s->next_chunk_R_ = 0;
+            s->next_chunk_toks_ = nullptr;
+        }
+    } next_drain{this};
+    struct LiveGuard {
+        const std::function<void(int)>*& live;
+        int& t0;
+        int& n;
+        ~LiveGuard() { live = nullptr; t0 = 0; n = 0; }
+    } live_guard{prefill_live_, prefill_t0_, prefill_n_};
+    prefill_live_ = r.live ? &r.live : nullptr;
+    for (int t0 = 0; t0 < r.n_tokens; t0 += chunk) {
+        if (r.stop && r.stop()) break;
+        const int n = std::min(chunk, r.n_tokens - t0);
+        prefill_t0_ = t0;
+        prefill_n_ = n;
+        if (t0 + chunk < r.n_tokens) {
+            next_chunk_pos0_ = r.pos + t0 + chunk;
+            next_chunk_R_ = std::min(chunk, r.n_tokens - (t0 + chunk));
+            next_chunk_toks_ = r.tokens + t0 + chunk;
+        } else {
+            next_chunk_pos0_ = 0;
+            next_chunk_R_ = 0;
+            next_chunk_toks_ = nullptr;
+        }
+        if (!run_rows(r.tokens + t0, n, r.pos + t0, 0, err)) {
+            if (split_) { cudaStreamSynchronize(cs_[0].stream); cudaStreamSynchronize(cs_[1].stream); }   // the prompt ends here: leave no part running
+            return {grow_failed_ ? model::Status::Refused : model::Status::Error, "hy4flash: " + err};
+        }
+        core::progress_beat();
+        if (r.progress) {
+            // a split: hand_off already synced card 0's part, and card 1 runs one chunk behind by design - waiting
+            // for it here would stop the pipeline, and this call only reports how far the read has got
+            if (!split_) cudaStreamSynchronize(stream_);
+            r.progress(t0 + n);
+        }
+    }
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "hy4flash: the prompt failed"};
+    if (!r.more) release_prompt();
+    return {};
+}
+
+// ---- [vision] images (vision.hpp, vision_encoder.hpp) ------------------------------------------------------------------
+// The Engram of an image row: llama.cpp's hy-v4-flash treats an embedding position as a token that cannot be hashed, so its own
+// contribution is masked (valid 0) and, to the rows after it, it is a padded history entry. The history therefore holds -1 for
+// an image row, which engram_ids reads as "no n-gram" on both counts.
+model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
+    const core::OnDevice on(m_.device());
+    ImageEncoder& enc = m_.encoder();
+    if (!enc.staged()) return {model::Status::NotImplemented, "hy4flash: started without --vision"};
+    vision::Image img;
+    ImagePlan plan;
+    std::string err;
+    if (!vision::decode_image(data, bytes, img, err) || !plan_image(img.w, img.h, plan, err)) return {model::Status::Error, "hy4flash: " + err};
+    // the encoder's region goes where a short prompt's buffers go (open_prompt): in what the tier left free, then in the
+    // slots beside the base arena, then in the fewest base slots that make room for it (a bounded lend), and only then in
+    // the room of every slot the tier lends; images_done gives them back with their experts
+    for (int step = 0; enc.needs_region(plan); ++step) {
+        if (enc.reserve(plan, err)) break;
+        if (!tier_ || step == 2) return {model::Status::Error, "hy4flash: " + err};
+        cudaStreamSynchronize(stream_);
+        if (step == 0) tier_->shrink();
+        else {
+            if (!tier_->partial_lend() || !tier_->lend(enc.region_bytes(plan))) tier_->lend_all();
+            vis_lent_ = true;
+        }
+        vis_shrunk_ = true;
+    }
+    if (!enc.encode(img, plan, rows, n_rows, grid, err)) return {model::Status::Error, "hy4flash: " + err};
+    if (n_rows <= 0 || rows.size() != (size_t) n_rows * (size_t) g_.n_embd)
+        return {model::Status::Error, "hy4flash: the projector's rows are not the model's width"};
+    return {};
+}
+
+void Session::images_done() {
+    const core::OnDevice on(m_.device());
+    m_.encoder().release();
+    if (!vis_shrunk_) return;
+    std::string e;
+    if (vis_lent_ && !tier_->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt hy4flash", "the expert tier stays small: %s", e.c_str());
+    tier_->grow();
+    vis_lent_ = vis_shrunk_ = false;
+}
+
+// The rows of a picture block (newline rows included) at positions pos..: chunks of the row pass with the rows as the embeddings.
+model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid) {
+    const core::OnDevice on(m_.device());
+    if (pos < 0 || n_rows <= 0 || rows == nullptr || grid.nx <= 0 || grid.ny <= 0 || (int64_t) grid.nx * grid.ny != n_rows)
+        return {model::Status::Error, "hy4flash: an image block needs its grid"};
+    struct EndCall { Session& s; ~EndCall() { s.set_card(0); } } end_call{*this};   // the engine is served from card 0
+    lossy_ = nullptr;                       // a row pass routes as the model does, like a prompt
+    if (split_) cs_[1].lossy = nullptr;
+    dfly_.invalidate();   // DFLY HOOK
+    sync_rope(pos);
+    img_start_ = rope_.next();
+    img_nx_ = grid.nx;
+    std::string err;
+    if (!ensure_slot_active(err)) return {model::Status::Error, "hy4flash: " + err};
+    if (!open_prompt_both(n_rows, err)) return {model::Status::Error, "hy4flash: " + err};
+    const std::vector<int32_t> dead((size_t) rows_, -1);
+    for (int at = 0; at < n_rows; at += rows_) {
+        const int n = std::min(rows_, n_rows - at);
+        emb_rows_ = rows + (size_t) at * (size_t) g_.n_embd;
+        img_j_ = at;
+        const bool ok = run_rows(dead.data(), n, pos + at, 0, err);
+        emb_rows_ = nullptr;
+        core::progress_beat();
+        if (!ok && grow_failed_) return {model::Status::Refused, "hy4flash: " + err};
+        if (!ok) return {model::Status::Error, "hy4flash: " + err};
+    }
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "hy4flash: the image rows failed"};
+    return {};
+}
+
+}  // namespace basalt::models::hy4flash

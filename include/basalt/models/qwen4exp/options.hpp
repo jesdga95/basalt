@@ -21,9 +21,9 @@ struct Options : CommonOptions {
     /// The VRAM the start's plan left free beside the reserve for what the first requests allocate (cache_size); 0 when
     /// the expert cache's size was given.
     int64_t first_request_bytes = 0;
-    int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
-    int ple_inflight = 256;   // the prompt path reads a chunk's rows at once, so the SSD stays busy
-    double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
+    int64_t ple_row_cache = model::flag_default::ple_row_cache;   ///< bounded row cache (rows of 90 B); 0 disables
+    int ple_inflight = model::flag_default::ple_inflight;   // the prompt path reads a chunk's rows at once, so the SSD stays busy
+    double ple_delay_us = model::flag_default::ple_delay_us;   ///< fault injection: every row read completes no earlier than this
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
     /// bf16 projections and the stream mean) recompute cheaply in Python, and only the large GEMV does not.
@@ -52,14 +52,14 @@ struct Options : CommonOptions {
     uint64_t resident_headroom = 8ull << 30;
     bool resident_soft = false;
     bool resident_cpu_explicit = false;   // --resident-cpu-experts given by itself (not only implied)
-    int peer_adapt_swaps = -1;
+    int peer_adapt_swaps = model::flag_default::peer_adapt_swaps;
     /// The peer's experts are held only on the peer, not also in the RAM complement (needs --resident-experts).
     bool peer_exclusive = false;
     /// --serve (opt-in): where to save what the adaptive tier learned, as a profile (the resident experts first,
     /// then the routing counted since the start; the format of data/profiles); on QUIT and every
     /// `expert_profile_save_min` minutes between requests.  Empty (the default): nothing is counted or written.
     std::string expert_profile_save;
-    double expert_profile_save_min = 10.0;
+    double expert_profile_save_min = model::flag_default::expert_profile_save_every;
     /// Capture each layer as THREE graphs and time them from outside the capture, which is the only
     /// valid way to get a per-stage table on the real graph.  Prints and exits; it is a measurement, not a run.
     bool gpu_stages = false;
@@ -67,7 +67,7 @@ struct Options : CommonOptions {
     /// Opt-in: the expert cache in physical segments (CUDA virtual memory management), so the serve loop's
     /// `VRAM <reserve_mib>` command can give part of it back to other programs and take it again.  Off: one cudaMalloc.
     bool vram_elastic = false;
-    int64_t vram_segment_mib = 512;
+    int64_t vram_segment_mib = model::flag_default::vram_segment_mib;
     /// Batched prompt processing in chunks of this many tokens (0 = the token path).
     int64_t prefill_chunk = 0;
     /// `--prefill auto`: the largest chunk (up to 8192) whose buffers the expert cache can lend.  Every expert a chunk
@@ -81,7 +81,7 @@ struct Options : CommonOptions {
     /// Validation: batch only positions [0, P) and run the rest of the prompt through the token path (teacher-forced),
     /// so the logits of positions >= P - which depend on the batched state - can be scored against the oracle at many
     /// positions.  0 = the whole prompt but the last position.
-    int64_t prefill_until = 0;
+    int64_t prefill_until = model::flag_default::prefill_until;
     /// After every processed position, append the residual after the last layer (hc x n_embd floats, the MTP draft
     /// head's input) to this file.  Token path only.
     std::string dump_final_r;
@@ -93,14 +93,14 @@ struct Options : CommonOptions {
     /// between the tool-call tags, so tool calls are sampled exactly.
     int64_t relax_special_from = 248044;
     int64_t relax_call_open = 248058, relax_call_close = 248059;
-    int spec_corrupt = 0;         // --spec-corrupt N > 0 replaces every Nth draft with a wrong token
+    int spec_corrupt = model::flag_default::spec_corrupt;   // --spec-corrupt N > 0 replaces every Nth draft with a wrong token
     /// Names the model's draft layer when it has one (the file); empty means no drafter.
     std::string mtp;
     std::string dflash2;          ///< the pack whose `dflash2` section is the drafter (set instead of `mtp`)
     std::string dmtp;             ///< the pack whose `dmtp` section drafts T2..T7 behind the MTP's T1 (set beside `mtp`)
     std::string drafter;          ///< --drafter: mtp, dflash2 or dmtp (empty: the dmtp drafter on one card when the pack has it, else the block drafter, else the MTP)
     std::string dmtp_weights = "nvfp4";   ///< --dmtp-weights (A/B): bf16 or nvfp4, the DMTP drafter's projections
-    int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)
+    int64_t mtp_window = model::flag_default::mtp_window;   ///< the draft layer attends to the last N cells (0 = every cell)
     /// The finite draft window with the prompt split's 64-cell slack; zero when there is no finite window.
     int64_t prompt_split_finite_draft_rows() const {
         return !mtp.empty() && mtp_window > 0 ? mtp_window + 64 : 0;
@@ -110,12 +110,13 @@ struct Options : CommonOptions {
     double pcie_frac = -1.0;
     /// Every `adapt_every` rounds, swap up to `adapt_swaps` of the most-routed missing experts into the VRAM tier in
     /// place of the least-routed resident ones (decayed counts).  0 = static residency.
-    int adapt_every = 4;
+    int adapt_every = model::flag_default::adapt_every;
     bool adapt_every_given = false;   // --adapt-every on the command line
     bool peer_exclusive_given = false;   // --peer-exclusive on the command line
-    float adapt_decay = 0.7f;   ///< the usage counts are multiplied by this after each adaptation (--adapt-decay)
+    float adapt_decay = (float) model::flag_default::adapt_decay;   ///< the usage counts are multiplied by this after each adaptation (--adapt-decay)
     bool adapt_decay_set = false;
-    double prefill_cpu_share = 0.6;   ///< the share of the streamed prompt experts the CPU computes (--prefill-cpu-share)
+    /// the share of the streamed prompt experts the CPU computes (--prefill-cpu-share)
+    double prefill_cpu_share = model::flag_default::prefill_cpu_share;
     /// --diag-fixed-experts: every expert row runs the same way whatever the cards hold: a prompt's on the GPU (the
     /// missed experts read over PCIe, no CPU share), a window's on the CPU pool (the windows see no expert in VRAM), so
     /// placements that differ (a split and its reference on one card) compute the same rows
@@ -126,12 +127,12 @@ struct Options : CommonOptions {
     std::vector<int> peer_devices;
     /// The most experts one adaptive round swaps into the main card's tier; a saturated pipeline (see `kSatBoost`) may
     /// swap `kSatBoost` times as many.
-    int adapt_swaps = 96;
+    int adapt_swaps = model::flag_default::adapt_swaps;
     bool adapt_swaps_given = false;   // --adapt-swaps on the command line
     /// --serve: a text part of the prompt of at most N tokens (a chat message, the assistant header, a short tool
     /// result) goes through the verify windows, S tokens at a time, instead of the batched prompt path (0 = always
     /// the batched path)
-    int64_t short_read = 64;
+    int64_t short_read = model::flag_default::short_read;
     /// A control vector on the residual stream (basalt/kernels/cvec.hpp), with llama.cpp's flags: the
     /// `experimental-speed-projection` profile passes `--control-vector-scaled FILE:1.0 --control-vector-layer-range
     /// 4 44 --cvec-mode project --cvec-dir per-layer`.  None by default; --serve switches a loaded one per request.
@@ -140,7 +141,7 @@ struct Options : CommonOptions {
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
-    int64_t prompt_cache_every = 16384;
+    int64_t prompt_cache_every = model::flag_default::prompt_cache_every;
 };
 
 /// The verifier's window rows (Options::window_rows once decided).
