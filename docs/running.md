@@ -154,7 +154,9 @@ the page always shows:
 
 Under it, five tabs (keys `1` to `5`, `L` for the logs, or `#tab=req|stats|slots|hw|logs` in the address):
 
-- Requests: the queue and the recent requests, the full width.
+- Requests: the queue (each waiting request's API, prompt tokens and wait) and the recent requests, one row each: time, id,
+  the model (several loaded) and slot (several slots), endpoint, duration, prompt tokens, the share from cache, prefill rate,
+  time to first token, output tokens and rate, and with a drafter or routed experts, drafting and where the experts were served.
 - Stats: tokens per request, the last request, the best since the server started, the conversation cache (`conversation`:
   `parked`, `bytes`, `evictions`, `refused`, `restored`, `restored_ms`) and the totals (`totals`).
 - Slots: a card per slot with its current request, or for an idle slot its last one, its context and its drafting; past four
