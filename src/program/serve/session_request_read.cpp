@@ -337,7 +337,9 @@ Flow SessionRequest::read_to(int64_t to) {
         if (image && at < to && can_yield && n - 1 - at > kWindowReadMax && yield_requested()) return park_prompt(0);
     }
     if (part_checkpoint(to) &&
-        !rt_.checkpoint_at(to, to == root_at ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd, ids)) {
+        !rt_.checkpoint_at(to, to == root_at ? ConvCheckpoint::kRoot :
+            to == turn_at || to == media_at || to == media_prefix_at ? ConvCheckpoint::kTurnEnd :
+            ConvCheckpoint::kPeriodic, ids)) {
         std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }

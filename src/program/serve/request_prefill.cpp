@@ -88,13 +88,28 @@ Flow Request::read_prompt() {
         if (end > std::max(resume, root_at) && end < last) media_at = end;
     }
     limit_parts();
+    shared_at = runtime_.shared_prompt_cuts(ids32);
+    // A checkpoint cannot split projected rows. Keep its boundary before that block.
+    for (int64_t& cut : shared_at) {
+        for (const auto& image : runtime_.req_imgs) {
+            int64_t end = image.start;
+            while (end < n && (ids[(size_t) end] == runtime_.o.image_pad_id ||
+                   (runtime_.o.video_pad_id >= 0 && ids[(size_t) end] == runtime_.o.video_pad_id))) ++end;
+            if (cut > image.start && cut < end) cut = image.start;
+        }
+    }
+    std::sort(shared_at.begin(), shared_at.end());
+    shared_at.erase(std::unique(shared_at.begin(), shared_at.end()), shared_at.end());
     at = read_from;
     // the last window of the last windowed part carries the last prompt token too: the first generated
     // token is sampled from it, and the draft layer takes its rows like any accepted window
     fold_p0 = n - 1;
     defer_read = -1;
     prompt_parts_begin();
-    for (const int64_t to : {root_at, media_prefix_at, media_at, turn_at, n - 1}) {
+    std::vector<int64_t> parts{root_at, media_prefix_at, media_at, turn_at, n - 1};
+    parts.insert(parts.end(), shared_at.begin(), shared_at.end());
+    std::sort(parts.begin(), parts.end());
+    for (const int64_t to : parts) {
         if (to <= at) continue;
         const Flow flow = read_to(to);
         if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled

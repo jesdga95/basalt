@@ -400,7 +400,8 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
         std::vector<uint64_t> stamps;
         stamps.reserve(checks.size());
         for (const ConvCheckpoint& k : checks) stamps.push_back(k.used);
-        const size_t victim = basalt::program::conv_cache::eviction_victim(stamps.data(), stamps.size(), o.prompt_cache);
+        const size_t victim = basalt::program::conv_cache::eviction_victim(
+            stamps.data(), stamps.size(), o.prompt_cache, checkpoint_root(checks), checkpoint_anchor(checks));
         if (ckd_inflight(checks[victim].state_a.data())) {
             ckd_finish();   // a failed save drops its own checkpoint: look again
             continue;
@@ -427,7 +428,7 @@ bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvChec
     // each card's part on its own device
     const std::vector<basalt::core::SaveSegment> seg{{c.state_a.data() + rs.head.size(), rs.regions}};
     // every caller drains the pending save first (ckd_finish), so nothing but this checkpoint's own part is in flight here
-    if (!ckd.save(seg, (cudaStream_t) rs.stream, c.state_a.data(), err)) return false;
+    if (!rs.regions.empty() && !ckd.save(seg, (cudaStream_t) rs.stream, c.state_a.data(), err)) return false;
     // a later card's part can fail while an earlier one is still on its way into these bytes, and the caller destroys
     // `c` (it is in no chain yet, so ckd_finish must not run here): let every part keyed to them land first
     const void* key = c.state_a.data();
@@ -542,9 +543,11 @@ void Runtime::trim_check_pool() {
         if (solo_out != nullptr) chains.push_back(&solo_out->checks);
         for (BSlot& s : bs) chains.push_back(&s.checks);
         std::vector<std::vector<uint64_t>> stamps(chains.size());
+        std::vector<size_t> roots;
         size_t held = 0;
         uint64_t held_bytes = 0;
         for (size_t i = 0; i < chains.size(); ++i) {
+            roots.push_back(checkpoint_root(*chains[i]));
             for (const ConvCheckpoint& k : *chains[i]) {
                 stamps[i].push_back(k.used);
                 held_bytes += state_bytes(k);
@@ -553,7 +556,7 @@ void Runtime::trim_check_pool() {
         }
         const size_t most = basalt::program::conv_cache::pool_most(o.prompt_cache, o.batch);
         if (held <= most && (check_bytes == 0 || held_bytes <= check_pool * check_bytes)) return;
-        const auto [chain, at] = basalt::program::conv_cache::pool_victim(stamps);
+        const auto [chain, at] = basalt::program::conv_cache::pool_victim(stamps, roots);
         std::vector<ConvCheckpoint>& ch = *chains[chain];
         if (ckd_inflight(ch[at].state_a.data())) {
             ckd_finish();   // a failed save drops its own checkpoint: look again

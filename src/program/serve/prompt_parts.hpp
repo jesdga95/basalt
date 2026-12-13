@@ -12,6 +12,34 @@
 
 namespace basalt::program::serve {
 
+/// A declared system boundary remains the root even when an earlier shared-prefix anchor exists.
+/// Checkpoints without source metadata retain the shortest-prefix policy.
+template <class Checkpoint>
+size_t checkpoint_root(const std::vector<Checkpoint>& checks) {
+    size_t root = checks.size();
+    bool declared = false;
+    for (size_t i = 0; i < checks.size(); ++i) {
+        bool semantic = false;
+        if constexpr (requires { checks[i].source; Checkpoint::kRoot; })
+            semantic = checks[i].source == Checkpoint::kRoot;
+        if (root == checks.size() || (semantic && !declared) ||
+            (semantic == declared && (semantic ? checks[i].ids.size() > checks[root].ids.size()
+                                              : checks[i].ids.size() < checks[root].ids.size()))) {
+            root = i;
+            declared = semantic;
+        }
+    }
+    return root;
+}
+
+template <class Checkpoint>
+size_t checkpoint_anchor(const std::vector<Checkpoint>& checks) {
+    size_t anchor = checks.size();
+    for (size_t i = 0; i < checks.size(); ++i)
+        if (anchor == checks.size() || checks[i].ids.size() < checks[anchor].ids.size()) anchor = i;
+    return anchor;
+}
+
 /// The last complete part of a stopped prompt. The session may have advanced past it, so its running state
 /// must be mounted before its tokens can become a live conversation again.
 template <class Checkpoint>
@@ -86,12 +114,10 @@ int64_t media_prefix_boundary(const std::vector<ImageKey>& imgs, int64_t floor, 
 /// The oldest non-root checkpoint, leaving retained media boundaries in place while turn ends rotate.
 template <class Checkpoint>
 size_t slot_checkpoint_victim(const std::vector<Checkpoint>& checks, int64_t media_a = -1, int64_t media_b = -1) {
-    size_t root = 0;
-    for (size_t i = 1; i < checks.size(); ++i)
-        if (checks[i].ids.size() < checks[root].ids.size()) root = i;
+    const size_t root = checkpoint_root(checks), anchor = checkpoint_anchor(checks);
     size_t oldest = checks.size();
     for (size_t i = 0; i < checks.size(); ++i)
-        if (i != root && (int64_t) checks[i].ids.size() != media_a && (int64_t) checks[i].ids.size() != media_b &&
+        if (i != root && i != anchor && (int64_t) checks[i].ids.size() != media_a && (int64_t) checks[i].ids.size() != media_b &&
             (oldest == checks.size() || checks[i].ids.size() < checks[oldest].ids.size())) oldest = i;
     return oldest;
 }
@@ -117,8 +143,11 @@ void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<
     std::stable_sort(on.begin(), on.end(),
                      [&](size_t a, size_t b) { return checks[a].ids.size() < checks[b].ids.size(); });
     constexpr size_t most = basalt::program::conv_cache::kSlotCheckpoints;
-    std::vector<size_t> keep{on.front()};   // the root, then the longest ones
-    for (size_t k = on.size() > most ? on.size() - (most - 1) : 1; k < on.size(); ++k) keep.push_back(on[k]);
+    std::vector<size_t> keep{on.front()};
+    const size_t root = checkpoint_root(checks);
+    if (std::find(on.begin(), on.end(), root) != on.end() && root != on.front()) keep.push_back(root);
+    for (auto k = on.rbegin(); k != on.rend() && keep.size() < most; ++k)
+        if (std::find(keep.begin(), keep.end(), *k) == keep.end()) keep.push_back(*k);
     // Optional media anchors share the existing checkpoint pool; pressure may evict them as usual.
     for (const size_t i : on)
         if (((int64_t) checks[i].ids.size() == media_a || (int64_t) checks[i].ids.size() == media_b) &&
@@ -235,11 +264,13 @@ size_t slot_root_checkpoint(const std::vector<Checkpoint>& checks, const Checkpo
                             const std::vector<int32_t>& resumed, const std::vector<ImgKey>& resumed_imgs,
                             ImgsBelow imgs_below, IdsEqual ids_equal) {
     size_t root = checks.size();
+    const size_t declared = checkpoint_root(checks);
     for (size_t i = 0; i < checks.size(); ++i) {
         const Checkpoint& c = checks[i];
         if (&c == from || c.ids.empty() || c.ids.size() >= resumed.size()) continue;
         if (!ids_equal(c.ids.data(), c.ids.size(), resumed.data())) continue;
         if (c.imgs != imgs_below(resumed_imgs, (int64_t) c.ids.size())) continue;
+        if (i == declared) return i;
         if (root == checks.size() || c.ids.size() < checks[root].ids.size()) root = i;
     }
     return root;

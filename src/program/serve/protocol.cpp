@@ -441,6 +441,14 @@ int Runtime::init_protocol() {
                 take_prompt_ids(l);
                 continue;
             }
+            if (l.rfind("PHEAD ", 0) == 0) {
+                prompt_heads(l);
+                continue;
+            }
+            if (l.rfind("PFREE ", 0) == 0) {
+                prompt_command(l);
+                continue;
+            }
             if (l.rfind("GENT ", 0) == 0 || l.rfind("SGENT ", 0) == 0 || l.rfind("BGENT ", 0) == 0 ||
                 l.rfind("PROMPT ", 0) == 0) {
                 const bool prompt = l.rfind("PROMPT ", 0) == 0;

@@ -8,7 +8,7 @@ namespace basalt::program::serve {
 class Request {
 public:
     explicit Request(Runtime& runtime) : runtime_(runtime) {}
-    virtual ~Request() = default;
+    virtual ~Request();
     Flow execute();
 
 protected:
@@ -101,7 +101,8 @@ protected:
     int own_slot{};
     basalt::core::ConversationCache::Match parked{};
     std::optional<basalt::core::SavedConversation> incoming{};
-    bool incoming_lent{};   ///< `incoming` is another conversation that shares this prompt's start: it goes back to the cache
+    bool incoming_lent{};   ///< the incoming RAM image remains available to other requests
+    void return_incoming();
     /// The incoming image's K/V while a disk read has left it in its files (see disk_kv_in_files).
     std::unique_ptr<basalt::core::ConversationKvRead> incoming_kv{};
     /// The incoming image goes, with what holds its K/V.
@@ -148,8 +149,12 @@ protected:
     int64_t root_at{};
     int64_t media_at{};
     int64_t media_prefix_at{};
+    std::vector<int64_t> shared_at;
     /// Whether the read stops at `to` with a conversation checkpoint: the root, either edge of the last picture, the turn.
-    bool part_checkpoint(int64_t to) const { return to == turn_at || to == root_at || to == media_at || to == media_prefix_at; }
+    bool part_checkpoint(int64_t to) const {
+        return to == turn_at || to == root_at || to == media_at || to == media_prefix_at ||
+               std::binary_search(shared_at.begin(), shared_at.end(), to);
+    }
     int64_t at{};
     int64_t fold_p0{};
     /// A batch admission's short prompt part that its slot reads in the batch windows (BSlot::pend): its first position,

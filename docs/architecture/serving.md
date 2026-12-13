@@ -28,13 +28,52 @@ The protocol text and error paths are shared contracts with the Python server an
 change preserves those contracts and is checked against a frozen engine with fixed expert placement, including batch
 slots, cancellation and conversation restoration.
 
+## Shared prompt admission
+
+An engine with several slots and at least two prompt checkpoints advertises `INFO prefix_min=N`.
+The minimum is the larger of the configured root boundary and its default. Shorter prompts retain ordinary admission.
+`PHEAD` compares immutable held token arrays on the input thread, independently of the model's control lines.
+`PFREE` also runs there: freeing a handle precedes the next hold even while the model reads a prompt.
+
+The Python scheduler records pending prefixes in handle order. A request waits only for an earlier compatible request
+with a longer reusable prefix than any already ready one. Compatibility includes the session and pinning boundary,
+control-vector and thinking keys, and the immutable media bytes. A request at most half its leader's length keeps the
+ordinary shorter-prompt yield priority. Waiting followers own no control lock, busy slot or admission ticket, emit
+keepalive heartbeats, and wake on cancellation, failure, readiness or a new engine generation. A yielded leader keeps
+its prefix claim while unrelated work runs. The first output token marks readiness; deferred prompt windows can still
+be pending at admission. Restarting registers fresh leaders before acquiring control again.
+
+Held-prompt permits use the engine's existing handle-table bound. They last until the owning process receives `PFREE`,
+including retries and restarts. A request waiting for a permit remains cancellable without holding control or a slot.
+
+Long prompt reads keep an early sharing anchor and the exact common boundaries of prompts already held when the read
+starts. These consume the existing checkpoint count and pool; the final turn keeps a place. A declared
+system root remains pinned even when a sharing anchor precedes it. With three slot checkpoints, a distinct anchor
+uses the previous turn's place; without one, the root and latest two turns remain. A two-checkpoint request budget
+prioritizes the system root and latest turn. Boundaries never split an
+image. A late arrival may therefore reuse a shorter checkpoint than its full common prefix, but never an approximate
+token or media match. Checkpoint eviction and insufficient memory remain ordinary cache misses.
+
+Session adapters copy positional cells through `ModelSession::copy_cells_from`; the matching running checkpoint then
+restores rings, recurrences, position metadata and draft context, followed by token history. Eligibility is a pure check
+of owner, geometry, devices, valid extents and mode. A shared copy plan drains both owners, backs the destination before
+writing, and drains every queued transfer before returning. Host-authoritative streamed cells use the RAM path.
+
+If a source cannot copy directly, the enabled RAM tier can capture its active checkpoint once and share that image.
+Parallel restores return borrowed RAM images, including deepest-checkpoint and live matches. The return uses the usual
+byte budget and slot accounting; an existing image replaces the loan only if it covers every restorable boundary.
+Returning a loan preserves displaced branches sharing only a shallow root. New captures still remove superseded turns.
+Borrowed buffers never become a receiver's retained capture buffers. A sole slot keeps its existing
+exchange policy. Disk readers retain their existing ownership and lifetime, and incompatible running-state layouts are
+discarded before use.
+
 A prompt with multiple media blocks also checkpoints immediately before the final block, alongside the existing
 checkpoint after it. Changing that block can resume from the earlier boundary; changing only the following question
 can resume from the later one. Image keys include both content and token position. The checkpoint uses the model's
 ordinary running-state save/restore, while positional KV cells below it remain unchanged.
 A batch slot may retain this one extra media boundary through turn rotation. It shares the existing checkpoint pool
 and count limit; neither reservation grows. Pool pressure can evict it, and restoration then uses a shorter valid prefix.
-Text-only slot retention is unchanged. An image block is never split by either boundary.
+Media boundaries do not change text-only retention. An image block is never split by either boundary.
 
 `ModelSession::prefill_yieldable()` opts an adapter into cooperative prompt reads. `PrefillRequest::yield`
 asks for a return before another chunk is queued. The adapter fills its committed token count only after all queued
@@ -46,7 +85,7 @@ to completion before a yield, including a checkpoint that ends at its boundary. 
 keys for committed rows, and the chunk partition is reused only when all image keys and token IDs match.
 Batch slots retain the checkpoint at the final media block's end alongside the root and recent turn ends, so a
 changed text suffix can reuse the projected rows. This anchor shares the ordinary checkpoint pool and may be evicted
-under pressure. Text-only requests retain their existing checkpoint policy.
+under pressure. Text-only requests use the shared-prefix policy above.
 `INFO prefill_yield_media=1` allows the Python scheduler to request a yield for a prompt with embeddings.
 A resumed image admission can yield again if the first turn went to the image encoder.
 Before the parked read continues, newly admitted slots with zero or one output token get a turn of up to sixteen tokens, so framing tokens

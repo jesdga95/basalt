@@ -125,10 +125,10 @@ public:
     bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override;
     bool copy_to_slot(int b, const std::vector<int32_t>&, std::string& e) override;
     bool slots_share_cells() const override { return false; }
-    bool slots_copy_checkpoints() const override { return sessions_[0]->copies_cells(); }
-    bool slot_copy_possible(int b, int64_t positions) override {
-        return !bs[(size_t) b].swapped && session().can_copy_cells_from(*sessions_[(size_t) b], positions);
+    bool slots_copy_checkpoints() const override {
+        return sessions_[0]->copies_cells() || (conversations && conversations->enabled());
     }
+    bool slot_copy_possible(int b, int64_t positions) override;
     int64_t slot_context(int) const override { return o.max_context; }
     bool slot0_solo() const override { return o.batch > 0; }
     bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt);

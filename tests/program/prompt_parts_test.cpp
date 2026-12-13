@@ -110,6 +110,25 @@ int run_prompt_parts_test() {
         std::vector<int32_t> ids;
         std::vector<int32_t> imgs;
     };
+    {
+        struct Tagged {
+            enum Source { kTurnEnd, kPeriodic, kRoot };
+            std::vector<int32_t> ids;
+            std::vector<int32_t> imgs;
+            Source source;
+        };
+        std::vector<Tagged> checks{{{1}, {}, Tagged::kPeriodic}, {{1, 2}, {}, Tagged::kRoot},
+                                  {{1, 2, 3}, {}, Tagged::kTurnEnd}, {{1, 2, 3, 4}, {}, Tagged::kTurnEnd}};
+        check(basalt::program::serve::checkpoint_root(checks) == 1,
+              "an earlier sharing anchor does not replace the declared system root");
+        check(basalt::program::serve::slot_checkpoint_victim(checks) == 2,
+              "slot turn rotation keeps both the system root and its earlier shared anchor");
+        std::vector<Tagged> kept;
+        basalt::program::serve::select_slot_checkpoints(checks, std::vector<int32_t>{1, 2, 3, 4},
+            [](const int32_t* a, size_t n, const int32_t* b) { return std::equal(a, a + n, b); }, kept);
+        check(kept.size() == 3 && kept[0].ids.size() == 1 && kept[1].source == Tagged::kRoot && kept[2].ids.size() == 4,
+              "sharing uses the existing three slot checkpoints without displacing the system root");
+    }
     auto eq = [](const int32_t* a, size_t n_ids, const int32_t* b) {
         return std::equal(a, a + n_ids, b);
     };

@@ -92,4 +92,51 @@ void Runtime::prompt_command(const std::string& cmd) {
     std::fflush(stdout);
 }
 
+void Runtime::prompt_heads(const std::string& cmd) {
+    std::istringstream input(cmd);
+    std::string name, own_word, others, extra;
+    input >> name >> own_word >> others;
+    auto number = [](const std::string& word, uint64_t& value) {
+        if (word.empty() || word.find_first_not_of("0123456789") != std::string::npos) return false;
+        char* end = nullptr;
+        errno = 0;
+        value = std::strtoull(word.c_str(), &end, 10);
+        return errno == 0 && end == word.c_str() + word.size() && value != 0;
+    };
+    uint64_t handle = 0;
+    std::vector<uint64_t> candidates;
+    bool valid = name == "PHEAD" && number(own_word, handle) && !(input >> extra);
+    for (size_t at = 0; valid && at < others.size();) {
+        const size_t comma = others.find(',', at);
+        uint64_t candidate = 0;
+        valid = number(others.substr(at, comma == std::string::npos ? comma : comma - at), candidate) &&
+                candidates.size() < prompts_cap();
+        if (!valid) break;
+        candidates.push_back(candidate);
+        if (comma == std::string::npos) break;
+        at = comma + 1;
+        if (at == others.size()) valid = false;
+    }
+    if (!valid) {
+        std::printf("PHEAD ERR bad request: expected a prompt handle and a bounded list of handles\n");
+        std::fflush(stdout);
+        return;
+    }
+    std::string reply = "PHEAD " + std::to_string(handle);
+    {
+        std::lock_guard<std::mutex> lock(gent_mu);
+        const auto own = prompts.find(handle);
+        for (const uint64_t candidate : candidates) {
+            const auto other = prompts.find(candidate);
+            int64_t shared = 0;
+            if (own != prompts.end() && other != prompts.end() && handle != candidate)
+                shared = shared_start(own->second.ids.data(), (int64_t) own->second.ids.size(),
+                                      other->second.ids.data(), (int64_t) other->second.ids.size());
+            reply += " " + std::to_string(candidate) + ":" + std::to_string(shared);
+        }
+    }
+    std::printf("%s\n", reply.c_str());
+    std::fflush(stdout);
+}
+
 }  // namespace basalt::program::serve

@@ -379,17 +379,6 @@ bool SessionRuntime::park_untiered() {
     return true;
 }
 
-// a checkpoint of slot `b`: its cells into this session, then its running state; a slot's own end is not copied
-bool SessionRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) {
-    if (at == nullptr) { e = "this model's slots copy only a checkpoint"; return false; }
-    ckd_finish();
-    const int64_t pos = (int64_t) at->ids.size();
-    basalt::model::Result r = session().copy_cells_from(*sessions_[(size_t) b], pos);
-    if (r.ok()) r = restore_running_from(at->state_a, pos);
-    if (!r.ok()) { e = r.message; return false; }
-    return true;
-}
-
 // slot 0 is the solo session, the only way a request reaches this with its state elsewhere
 bool SessionRuntime::copy_to_slot(int b, const std::vector<int32_t>&, std::string& e) {
     if (b == 0) return true;

@@ -78,7 +78,7 @@ class RestartRaces(unittest.TestCase):
         e._send = sent.append
         e.alive = lambda: True
         e.eos_ids = lambda: set()
-        e._hold_prompt = lambda ids, emb: (1, len(ids))
+        e._hold_prompt = lambda ids, emb, expected_gen=None: (1, len(ids), e.gen)
         e._meet = lambda handle, born: [0, 0]
 
         calls = [0]
@@ -156,7 +156,7 @@ class RestartRaces(unittest.TestCase):
         e._send = sent.append
         e.alive = lambda: True
         e.eos_ids = lambda: set()
-        e._hold_prompt = lambda ids, emb: (1, len(ids))
+        e._hold_prompt = lambda ids, emb, expected_gen=None: (1, len(ids), e.gen)
 
         def fake_meet(handle, born):
             meet_calls[0] += 1

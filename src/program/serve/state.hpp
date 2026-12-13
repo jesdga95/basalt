@@ -385,7 +385,15 @@ public:
     uint64_t hold_prompt(HeldPrompt&& p);
     /// PROMPTI [img] <id,id,...>, from the input thread: held and answered.
     void take_prompt_ids(const std::string& line);
-    /// PMATCH <handle> | PFREE <handle>, from the main loop.
+    /// PHEAD <handle> <other,...>: exact starts shared by immutable held prompts, answered by the input thread.
+    void prompt_heads(const std::string& line);
+    /// Long starts shared by held prompts, considered before the request reads past their boundaries.
+    std::vector<int64_t> shared_prompt_cuts(const std::vector<int32_t>& ids);
+    int64_t prefix_min() const {
+        return o.batch > 1 && o.prompt_cache > 1
+            ? std::max(o.prompt_cache_root, basalt::model::flag_default::prompt_cache_root) : 0;
+    }
+    /// PMATCH <handle> from the main loop; PFREE <handle> from the input thread.
     void prompt_command(const std::string& line);
     std::atomic<bool> stop_req{};
     std::atomic<bool> stdin_lost{};
