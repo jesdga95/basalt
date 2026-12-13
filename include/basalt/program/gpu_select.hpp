@@ -73,7 +73,7 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
 /// What a model runs: the most cards each mode takes, 0 = the model does not run it.
 struct GpuModes {
     int peer = 0, split = 0, tensor = 0;
-    bool peer_ada = false;          ///< its peers' kernels are among those a -DPEER_ADA=ON build compiles for sm_89
+    bool peer_ada = false;          ///< its peers' kernels are among those -DPEER_ADA=ON / -DPEER_AMPERE=ON compile for an older card
 };
 
 /// Empty when `model` runs the choice's mode on that many cards of `visible`; else the refusal naming the model and the

@@ -1,0 +1,421 @@
+"""The engine's control channel: VRAM, sleep and wake, traces, image and video encoding, and control lines."""
+from __future__ import annotations
+
+import queue
+import subprocess
+import threading
+import time
+
+from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
+from serve.engine import suspend
+from serve.engine.errors import EngineDied, EngineSilent, WakeBlocked
+from serve.util import vram
+from serve.engine.process_lines import request_err
+
+
+_WAKE = object()
+
+
+class WakeEvent(threading.Event):
+    """A threading.Event that notifies registered callbacks when set so waiters wake without polling."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._cb_lock = threading.Lock()
+        self._callbacks: list = []
+
+    def add_callback(self, fn) -> None:
+        with self._cb_lock:
+            already = self.is_set()
+            if not already:
+                self._callbacks.append(fn)
+        if already:
+            fn()
+
+    def remove_callback(self, fn) -> None:
+        with self._cb_lock:
+            try:
+                self._callbacks.remove(fn)
+            except ValueError:
+                pass
+
+    def set(self) -> None:
+        with self._cb_lock:
+            super().set()
+            cbs = list(self._callbacks)
+            self._callbacks.clear()
+        for fn in cbs:
+            try:
+                fn()
+            except Exception:
+                pass
+
+
+def _attach_wake(ev, q: queue.Queue):
+    """If `ev` supports callbacks, push _WAKE to `q` when `ev` is set; returns a detach callable."""
+    if ev is None or not hasattr(ev, "add_callback"):
+        return lambda: None
+    cb = lambda: q.put(_WAKE)
+    ev.add_callback(cb)
+    return lambda: ev.remove_callback(cb)
+
+
+# While a prompt is read the allowance grows: before the first PP line by the chunk's tokens at PP_FLOOR_TOK_S,
+# afterwards a chunk may take PP_SLACK x the previous one's time.
+PP_CHUNK_MAX = 32768
+PP_FLOOR_TOK_S = 50.0
+PP_SLACK = 3.0
+
+
+class EngineControl:
+    """ProcessEngine's control commands and the wait for their answers."""
+
+    def vram(self, reserve_mib: int | None, timeout: float = 120.0) -> dict:
+        """Resize the expert cache to leave `reserve_mib` free (None: the starting reserve); returns the engine's
+        figures. Caller holds the service FIFO. ValueError carries the engine's refusal."""
+        return self._vram_command("VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}"), timeout)
+
+    def can_sleep(self) -> bool:
+        return suspend.available()
+
+    def sleep(self, ram_check=None, timeout: float = 120.0) -> dict:
+        """SLEEP: the engine gives its expert cache's VRAM back (its experts stay in RAM), then the driver moves the
+        rest of its GPU state to host memory and releases the VRAM. `ram_check()`, asked once the cache is down, says
+        why the rest would not fit in RAM (None: it fits). Caller holds the service FIFO and the control lines.
+        ValueError: not asleep (the engine is as it was)."""
+        with self.sleep_lock:
+            out = self._vram_command("SLEEP", timeout)
+            why = ram_check() if ram_check is not None else None
+            held = None
+            if why is None:
+                held = vram.process_by_gpu(self.proc.pid)   # what the driver is about to move out of VRAM, per card
+                why = suspend.suspend(self.proc.pid)
+            if why is not None:
+                self._vram_command("WAKE", timeout)
+                raise why if isinstance(why, ValueError) else ValueError(why)    # a RamShort keeps its numbers
+            self.parked = held
+            self.asleep = True
+            return out
+
+    def wake(self, timeout: float = 120.0, vram_check=None) -> dict:
+        """The driver puts the GPU state back, then WAKE refills the expert cache from RAM. `vram_check(parked)`,
+        asked first, says why the VRAM the state needs is not free (None: it is); WakeBlocked then, the engine untouched
+        and still asleep. EngineDied when the GPU state or the caches cannot come back: the engine is ended here, its
+        death note the failed wake, so the caller's load starts it again at once."""
+        with self.sleep_lock:
+            why = vram_check(self.parked) if vram_check is not None else None
+            if why is not None:
+                raise WakeBlocked(why)
+            t = time.time()
+            why = suspend.resume(self.proc.pid)
+            self.restore_s = time.time() - t
+            if why is None:
+                self.asleep = False
+                try:
+                    return self._vram_command("WAKE", timeout)
+                except ValueError as e:                 # its caches could not come back: start it again
+                    why = str(e)
+            self.asleep = False
+            self.silent_note = f"waking the model failed ({why})"
+            self.ended = True
+            self._kill_silent(self.proc)
+            raise EngineDied(why)
+
+    def eos_ids(self) -> set[int]:
+        """The ids the engine ends a reply on (INFO eos_ids=a,b)."""
+        return {int(i) for i in str(self.info.get("eos_ids") or "").split(",") if i}
+
+    def _vram_command(self, command: str, timeout: float) -> dict:
+        """Send a VRAM, SLEEP or WAKE command and read its VRAM line."""
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        what = command.split()[0]
+        try:
+            self._send(command)
+        except EngineDied:
+            self._retire(f"the {what} command failed")
+            raise
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0.1, deadline - time.monotonic()))
+            except queue.Empty:
+                self._retire(f"the {what} command timed out")
+                raise EngineDied(f"the engine did not answer the {what} command") from None
+            if line is _WAKE:
+                continue
+            if line is None:
+                raise EngineDied("the engine ended")
+            line = line.strip()
+            if line.startswith("ERR"):
+                raise ValueError(line[4:].strip() or f"the engine refused the {what} command")
+            if line.startswith("VRAM "):
+                out = {}
+                for kv in line.split()[1:]:
+                    k, _, v = kv.partition("=")
+                    out[k] = int(v) if v.lstrip("-").isdigit() else v
+                self.info.update({k: out[k] for k in ("expert_slots", "vram_free_mib") if k in out})
+                self.info["vram"] = out
+                return out
+            if time.monotonic() > deadline:
+                self._retire(f"the {what} command timed out")
+                raise EngineDied(f"the engine did not answer the {what} command")
+
+    def trace(self, timeout: float = 15.0) -> dict:
+        """TRACE: a flight recorder dump (--trace-ring), {"path": the file}. Asked any time, also while a request
+        decodes: the line goes over stdin like STOP and the pump takes the answer to trace_q, so neither the
+        service FIFO nor the control lines are waited for. One at a time. The engine's refusal (the recorder is
+        off, a dump is being written, the dump did not finish) comes back as its ValueError; TimeoutError when
+        it did not answer in time. Stale answers are drained before the send, but an earlier call that timed out
+        can still have its dump finish during this one: the engine drops a TRACE while one is outstanding, so this
+        call then returns that earlier dump's path - a fresh dump all the same."""
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        with self.trace_lock:
+            q = self.trace_q   # one queue serves the whole call: the None a restart's old pump puts reaches this
+                               # waiter through the queue it took before the send (EngineDied, not a timeout)
+            while True:                                   # an earlier call's late answer is not this one's
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+            self._send("TRACE")
+            deadline = time.monotonic() + timeout
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("the engine did not answer the TRACE command")
+                try:
+                    line = q.get(timeout=left)
+                except queue.Empty:
+                    raise TimeoutError("the engine did not answer the TRACE command") from None
+                if line is None:
+                    raise EngineDied("the engine ended")
+                line = line.strip()
+                if line.startswith("TRACE ERR"):
+                    raise ValueError(line[len("TRACE ERR"):].strip() or "the engine refused the trace dump")
+                if line.startswith("TRACE path="):
+                    return {"path": line[len("TRACE path="):]}
+
+    ENC_TIMEOUT_S = 300.0
+
+    def encode_images(self, jobs: list, timeout: float | None = None, *, register: bool = False) -> list[str]:
+        """ENC: the engine's in-process image encoder reads each (image file, output file) of `jobs` and answers one
+        `OK <n> <nx> <ny> <ms>` line per image. Caller holds the service FIFO; with batch slots the control lines are
+        taken here too (a decoding slot pauses for the encode). ValueError carries the engine's refusal."""
+        return self._encode(("ENCM " if register else "ENC ") + " ".join(f"{img} {out}" for img, out in jobs), len(jobs), "image", timeout)
+
+    def encode_video(self, video, out, words: str = "", timeout: float | None = None) -> str:
+        """ENCV: the engine's in-process encoder reads the video file and writes one record per group to `out`; its
+        `OK <groups> <nx> <ny> <ms> <time,...>` line. As encode_images otherwise."""
+        return self._encode(f"ENCV {video} {out} {words}".rstrip(), 1, "video", timeout)[0]
+
+    def _retire(self, why: str) -> None:
+        """End the engine after an encode timeout: a late reply leaves the command stream unsafe to
+        reuse, so the next request restarts a fresh one; the child is stopped now, not left holding
+        the VRAM the restart needs."""
+        self.ended = True
+        proc = self.proc
+        if proc is not None and proc.poll() is None and not self.silent_note:   # a live child: retirement is the cause
+            self.silent_note = why + "; the engine was retired"
+            try:
+                proc.kill()
+                proc.wait(timeout=20)                   # restart()/close() handles one still exiting
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    def _encode(self, command: str, replies: int, what: str, timeout: float | None) -> list[str]:
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        timeout = self.ENC_TIMEOUT_S if timeout is None else timeout
+        have_ctl = False
+        if self.batch:
+            turn = self._take_control(threading.Event(), 1)
+            try:
+                while True:
+                    next(turn)
+            except StopIteration:
+                have_ctl = True
+        try:
+            self._send(command)
+            deadline = time.monotonic() + timeout
+            got: list[str] = []
+            while len(got) < replies:
+                try:
+                    line = self.lines.get(timeout=max(0.1, deadline - time.monotonic()))
+                except queue.Empty:
+                    self._retire(f"the {what} command timed out")
+                    raise EngineDied(f"the engine did not answer the {what} command") from None
+                if line is _WAKE:
+                    continue
+                if line is None:
+                    raise EngineDied("the engine ended")
+                line = line.strip()
+                if line.startswith("ENC ERR"):
+                    raise ValueError(f"the {what} could not be read: " + (line[8:].strip() or "the engine refused it"))
+                if line.startswith("ENC OK "):
+                    got.append(line[4:])
+                elif time.monotonic() > deadline:
+                    self._retire(f"the {what} command timed out")
+                    raise EngineDied(f"the engine did not answer the {what} command")
+            return got
+        finally:
+            if have_ctl:
+                self._release_control()
+
+    def _wlock(self) -> threading.Lock:
+        """The lock serializing writes, flushes and closes on `self.proc.stdin` (also for bare test instances)."""
+        lock = self.__dict__.get("wlock")
+        if lock is None:
+            lock = self.__dict__.setdefault("wlock", threading.Lock())
+        return lock
+
+    def _send(self, text: str, *, target=None):
+        try:
+            proc, lock = (self.proc, self._wlock()) if target is None else target
+            with lock:
+                proc.stdin.write(text + "\n")
+                proc.stdin.flush()
+        except (OSError, ValueError, AttributeError):    # the pipe is gone
+            raise self._died() from None
+
+    def _batch_timeout(self, proc, what: str) -> EngineDied:
+        """Retire the process whose reply timed out, even if another request is restarting the engine."""
+        with self.slot_cv:
+            if self.proc is not proc or not self.alive():
+                return EngineDied("the engine ended while the server waited for its reply")
+            self._mark_silent()
+        self._kill_silent(proc)
+        return EngineSilent(f"{what}; the server ended the engine")
+
+    def _control(self, cancel, on_token, stop_when=None, idle=None, stop_soon=None, prompt_len=0):
+        """Read the control lines of a GEN/BGEN, yielding None as heartbeat and False per token (on_token gets the id).
+        Ends at DONE (solo) or BADM; `stop_when()` true sends STOP once, and so does `stop_soon` once set (checked
+        as well whenever the consumer comes back). `idle()` runs whenever no line came for 0.5 s: a prompt read
+        beside the slots' windows sends no progress line."""
+        stopped = False
+        proc, lines = getattr(self, "proc", None), self.lines
+        silence = float(self.silence_s or 0)
+        allow = silence + min(prompt_len, PP_CHUNK_MAX) / PP_FLOOR_TOK_S if silence else 0.0
+        heard = beat = time.monotonic()
+        read_to = 0
+        lp = None                                        # the P line of the next T line (logprobs)
+        detach_cancel = _attach_wake(cancel, lines)
+        detach_stop = _attach_wake(stop_soon, lines)
+        try:
+            while True:
+                if not stopped and stop_soon is not None and stop_soon.is_set() and self._ctl_mode == "solo":
+                    self._send("STOP")
+                    stopped = True
+                if cancel.is_set() and not stopped:
+                    self._send("STOP")
+                    stopped = True
+                try:
+                    # polls the cancel event every 0.5 s when cancel is a plain Event; WakeEvent wakes at once
+                    last = max(heard, getattr(self, "batch_progress", 0.0))
+                    wait = 0.5 if not allow else max(0.0, min(0.5, last + allow - time.monotonic()))
+                    line = lines.get(timeout=wait)
+                except queue.Empty:
+                    if allow and time.monotonic() >= max(heard, getattr(self, "batch_progress", 0.0)) + allow:
+                        self._ctl_erred = True
+                        raise self._batch_timeout(proc, "the engine stopped answering a batch admission or solo run")
+                    if cancel.is_set() and not stopped:
+                        self._send("STOP")
+                        stopped = True
+                    if idle is not None:
+                        idle()
+                    if time.monotonic() - beat >= 10.0:
+                        beat = time.monotonic()
+                        yield None
+                    continue
+                if line is _WAKE:
+                    continue
+                heard = beat = time.monotonic()
+                if line is None:
+                    raise self._died()
+                if line.startswith("P "):
+                    lp = logprob_line(line.split()[1:])
+                    continue
+                if line.startswith("T "):
+                    allow = silence
+                    on_token(logprob_token(int(line[2:]), lp))
+                    lp = None
+                    if not stopped and (cancel.is_set() or (stop_when is not None and stop_when())):
+                        self._send("STOP")
+                        stopped = True
+                    yield False                              # a token (not a heartbeat)
+                elif line.startswith("PP "):
+                    f = line.split()
+                    if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
+                        self._note_read(f)
+                        self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
+                        rate, chunk = self.prefill_tok_s_mean or 0.0, int(f[1]) - read_to
+                        read_to = int(f[1])
+                        if silence and rate > 0 and chunk > 0:
+                            allow = max(silence, PP_SLACK * chunk / rate)
+                    if not stopped and cancel.is_set():
+                        # stop during the prompt read, not after the first token
+                        self._send("STOP")
+                        stopped = True
+                    yield None
+                elif line.startswith("PL "):
+                    self._note_live(line)
+                    if not stopped and cancel.is_set():
+                        self._send("STOP")
+                        stopped = True
+                    yield None
+                elif line.startswith("RESUME "):
+                    self._note_resume(line)
+                    f = line.split()
+                    if len(f) > 1 and f[1].isdigit():
+                        read_to = int(f[1])
+                elif line.startswith("DONE"):
+                    self._parse_done(line)
+                    self._last_done = line
+                elif line.startswith("BWAIT "):             # no KV room for the admission now: nothing ran
+                    self._ctl_result = ("wait",)
+                    return
+                elif line.startswith("BADM "):
+                    f = line.split()
+                    # BADM <slot> 1: continues, the admission's token already sent; 2: continues, no token yet (the slot's
+                    # first window makes it); 0: done
+                    self._ctl_result = ("badm", len(f) >= 3 and f[2] in ("1", "2"), len(f) >= 3 and f[2] == "2")
+                    return
+                elif line.startswith("YIELDED "):            # <slot> <tokens read> after BYIELD
+                    f = line.split()
+                    if len(f) >= 3 and f[1].lstrip("-").isdigit() and f[2].isdigit():
+                        self._yielded = (int(f[1]), int(f[2]))
+                elif line.startswith("ERR"):
+                    self._ctl_erred = True                   # the engine refused it and is idle: no DONE follows
+                    raise request_err(line[4:].strip())
+                if line.startswith("DONE") and self._ctl_mode == "solo":
+                    self._ctl_result = ("done", None)
+                    return
+        finally:
+            detach_cancel()
+            detach_stop()
+
+    def _drain_control(self, until: str | tuple[str, ...], born: int | None = None):
+        """Drain through the reply, retiring the child if the control stream goes quiet before its terminator."""
+        proc, lines = self.proc, self.lines
+        silence = float(self.silence_s or 0)
+        heard = time.monotonic()
+        while True:
+            if born is not None and (self.gen != born or not self.alive()):
+                return None
+            try:
+                wait = 1.0 if not silence else max(0.0, min(1.0, heard + silence - time.monotonic()))
+                line = lines.get(timeout=wait)
+            except queue.Empty:
+                if silence and time.monotonic() >= heard + silence:
+                    raise self._batch_timeout(proc, f"the engine stopped answering while waiting for {until}")
+                continue
+            if line is _WAKE:
+                continue
+            if line is None:
+                return None
+            heard = time.monotonic()
+            if line.startswith("DONE"):
+                self._parse_done(line)
+            if line.startswith(until) or line.startswith("ERR"):
+                return line

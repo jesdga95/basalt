@@ -4,6 +4,8 @@
 // the community refusal of engine flags. CPU only.
 #include "basalt/program/engine_session.hpp"
 
+#include "basalt/platform/system.hpp"
+
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -24,6 +26,8 @@ void check(bool ok, const std::string& what, const std::string& got = "") {
 // The stand-in: `--serve ok` logs a warning and an error line, then serves; `--serve die` logs an error line and exits;
 // `--serve lossy` starts as an engine with --route-tail-skip 7 does.
 int stand_in(const std::string& mode) {
+    if (mode == "silent") return 42;
+    if (mode == "missing-dll") basalt::platform::hard_exit(static_cast<int>(0xC0000135u));
     if (mode == "lossy") {
         std::fprintf(stderr, "basalt: warning: lossy flags enabled, these flags will affect the accuracy of the served model\n");
         std::fprintf(stderr, "basalt: warning: --route-tail-skip 7 drops low-ranked missed experts\n");
@@ -84,6 +88,25 @@ int main(int argc, char** argv) {
         std::filesystem::remove(log);
     }
     {
+        const std::string log = dir + "/engine_session_test_silent.log";
+        basalt::program::Engine e;
+        std::string err;
+        check(!e.start(self, {"silent"}, log, err), "a silent exit before READY fails the start");
+        check(read_all(log).empty(), "the silent exit leaves no engine log");
+        check(err.find("exit status 42") != std::string::npos, "the silent exit reports the child status", err);
+        std::filesystem::remove(log);
+    }
+    if (basalt::platform::host_os_name() == "Windows") {
+        const std::string log = dir + "/engine_session_test_missing_dll.log";
+        basalt::program::Engine e;
+        std::string err;
+        check(!e.start(self, {"missing-dll"}, log, err), "a missing DLL status before READY fails the start");
+        check(read_all(log).empty(), "the missing DLL status leaves no engine log");
+        check(err.find("0xC0000135") != std::string::npos, "the full loader status reaches the parent", err);
+        check(err.find("required DLL") != std::string::npos, "the reason points to the missing runtime dependency", err);
+        std::filesystem::remove(log);
+    }
+    {
         const std::string log = dir + "/engine_session_test_lossy.log";
         basalt::program::Engine e;
         std::string err;
@@ -105,6 +128,16 @@ int main(int argc, char** argv) {
         const std::string got = basalt::program::default_engine(bench, built);
         check(got == (top / "bin" / "basalt.exe").string(), "the engine beside the program, with its suffix", got);
         check(basalt::program::default_engine("", built) == built, "a program that cannot name itself: the build's");
+        // the same rule for another program beside it: basalt-bench finds basalt-device for its hardware measurements
+        const std::string dev_built = "/build/bin/basalt-device";
+        check(basalt::program::default_beside(bench, "basalt-device", dev_built) == dev_built,
+              "no device beside the program: the build's");
+        std::ofstream((top / "bin" / "basalt-device.exe").string()) << "x";
+        fs::permissions(top / "bin" / "basalt-device.exe", fs::perms::owner_all);
+        const std::string dev_got = basalt::program::default_beside(bench, "basalt-device", dev_built);
+        check(dev_got == (top / "bin" / "basalt-device.exe").string(), "the device beside the program, with its suffix", dev_got);
+        check(basalt::program::default_beside("", "basalt-device", dev_built) == dev_built,
+              "a program that cannot name itself: the build's device");
         check(basalt::program::default_fixtures(top.string(), "/build/data/bench") == "/build/data/bench",
               "no data/bench in the install: the build's fixtures");
         fs::create_directories(top / "data" / "bench");
