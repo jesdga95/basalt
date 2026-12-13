@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
+import itertools
 import json
 import os
 import subprocess
@@ -42,6 +43,7 @@ from serve import flag_table  # noqa: E402
 from serve.engine.flags import flag_value  # noqa: E402
 from serve.security import exposed_without_key  # noqa: E402
 from serve.tests.support import free_port  # noqa: E402
+from tools.flags.table import built_in_models  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TMP = tempfile.TemporaryDirectory()
@@ -81,6 +83,39 @@ def parse(cli: list[str], cfg=None):
 def engine_parser_flags() -> dict:
     """{flag: takes a value} for every flag the engine's table (data/flags.toml) declares."""
     return {flag_table.spelling(key): flag_table.takes_value(entry) for key, entry in flag_table.load()["engine"].items()}
+
+
+def engine_flags_for_models(models: set[str]) -> set[str]:
+    """The long flags `basalt --list-flags` emits when built with `models`."""
+    out = set()
+    for key, entry in flag_table.load()["engine"].items():
+        facts = flag_table.facts(entry)
+        if facts.get("command"):
+            accepts = True
+        elif "models" in facts:
+            accepts = bool(models & set(facts["models"]))
+        else:
+            accepts = bool(models - set(facts.get("except", [])))
+        if accepts:
+            out.add(flag_table.spelling(key))
+    return out
+
+
+def built_flag_mismatch(listed: set[str]) -> tuple[set[str], set[str]] | None:
+    """None when `listed` matches a non-empty subset of built-in models; else (missing, extra) for the closest subset."""
+    models = built_in_models(ROOT)
+    best: tuple[int, set[str], set[str]] | None = None
+    for size in range(1, len(models) + 1):
+        for subset in itertools.combinations(models, size):
+            expected = engine_flags_for_models(set(subset))
+            if listed == expected:
+                return None
+            missing, extra = expected - listed, listed - expected
+            score = len(missing) + len(extra)
+            if best is None or score < best[0]:
+                best = (score, missing, extra)
+    declared = set(engine_parser_flags())
+    return (best[1], best[2]) if best else (declared - listed, listed - declared)
 
 
 class ConfigFile(unittest.TestCase):
@@ -677,8 +712,19 @@ class EveryOption(unittest.TestCase):
         engine_bin = ROOT / "bin/basalt"
         if not engine_bin.exists():
             self.skipTest("no built bin/basalt")
-        missing = set(engine_parser_flags()) - (engine_flags_of(str(engine_bin)) or set())
-        self.assertEqual(missing, set())
+        listed = engine_flags_of(str(engine_bin)) or set()
+        self.assertIsNone(built_flag_mismatch(listed))
+
+    def test_built_flag_mismatch_supports_partial_model_builds(self):
+        all_models = set(built_in_models(ROOT))
+        qwen4 = engine_flags_for_models({"qwen4exp"})
+        ernie = engine_flags_for_models({"ernie55"})
+        self.assertIsNone(built_flag_mismatch(engine_flags_for_models(all_models)))
+        self.assertIsNone(built_flag_mismatch(qwen4))
+        self.assertIsNone(built_flag_mismatch(ernie))
+        self.assertNotIn("--max-running", ernie)
+        self.assertEqual(built_flag_mismatch(qwen4 - {"--kv"}), ({"--kv"}, set()))
+        self.assertEqual(built_flag_mismatch(qwen4 | {"--no-such-flag"}), (set(), {"--no-such-flag"}))
 
 
 class ApiKey(unittest.TestCase):
