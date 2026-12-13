@@ -115,7 +115,8 @@ bool FileExpertSource::plan_cache_complement(
     uint64_t budget_physical = 0;   // the RAM reading a budget was sized from (0: no budget)
     uint64_t budget_room = 0;       // the room a forced budget was sized to reach (total RAM capped by a container)
     bool forced_budget = false;
-    if (budget_bytes == 0 && pin) {
+    bool synthesized_budget = false;   // a budget derived here, not supplied by the caller
+    if (budget_bytes == 0 && pin && rank != nullptr && !rank->empty()) {
         // A page-locked complement is bounded by what the machine will really pin, budget or not: free RAM is not
         // that bound, and an oversized pin leaves the allocations that follow to fail.  The complement takes at
         // most 45% of total RAM, which stays under the page-lock ceiling on every platform.
@@ -125,14 +126,16 @@ bool FileExpertSource::plan_cache_complement(
             const uint64_t total = basalt::platform::total_physical_memory();
             if (total > 0) room = std::min(room, total * 45 / 100);
             budget_bytes = room;
+            synthesized_budget = true;
+            budget_physical = physical;
             budgeted = true;   // ranks and packs to that room, as a --resident-budget-gib start does
         }
     }
     if (budget_bytes > 0) {
         // CS-T: a RAM budget.  The complement's experts in `rank` order (the expert profile, hottest first) while
         // they fit, the rest left on the mapped files; clamped to what the RAM has room for.
-        uint64_t physical = 0;
-        if (!available_memory_bytes(physical, pin)) {
+        uint64_t physical = budget_physical;
+        if (physical == 0 && !available_memory_bytes(physical, pin)) {
             err = "FileExpertSource: cannot determine available RAM for --resident-budget-gib";
             return false;
         }
@@ -221,7 +224,7 @@ bool FileExpertSource::plan_cache_complement(
                 at += b;
                 ++held;
             }
-        if (what_fits && held == 0) {
+        if ((what_fits || synthesized_budget) && held == 0) {
             if (!allow_empty) {   // nothing to keep - the caller's plain mmap fallback, not an empty copy
                 err = "FileExpertSource: the RAM has no room for any expert of the complement";
                 return false;
@@ -263,7 +266,7 @@ bool FileExpertSource::plan_cache_complement(
                 budget = bytes;
             }
         }
-        const uint64_t required_spares = budget_bytes == 0 ? spare_bytes : 0;
+        const uint64_t required_spares = (budget_bytes == 0 || synthesized_budget) ? spare_bytes : 0;
         if (bytes > budget || required_spares > budget - bytes) {
             char message[320];
             std::snprintf(message, sizeof message,
