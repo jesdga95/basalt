@@ -34,7 +34,7 @@ bool read_server_args(int argc, char** argv, ServerArgs& out) {
             const size_t n = std::strlen(flag);
             return a.size() > n && a.compare(0, n, flag) == 0 && a[n] == '=' ? a.c_str() + n + 1 : nullptr;
         };
-        const bool takes_value = a == "--python" || a == "--model" || a == "--config";
+        const bool takes_value = a == "--python" || a == "--model" || a == "--config" || a == "--models-dir";
         if (takes_value && i + 1 >= argc) {
             basalt::log::error(tag.c_str(), "%s needs a value", a.c_str());
             return false;
@@ -44,6 +44,7 @@ bool read_server_args(int argc, char** argv, ServerArgs& out) {
         else if (a == "--python") out.python = value();
         else if (a == "--model") { path_arg("--model", value()); have_model = true; }
         else if (a == "--config") path_arg("--config", value());
+        else if (a == "--models-dir") path_arg("--models-dir", value());   // only `basalt doctor --json` reads it
         // only the first argument can be MODEL.basalt; a later bare word is the value of the option before it
         else if (i == 2 && !have_model && !a.empty() && a[0] != '-') { path_arg("--model", a); have_model = true; }
         else out.args.push_back(a);
