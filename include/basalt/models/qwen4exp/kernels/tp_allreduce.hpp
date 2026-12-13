@@ -72,11 +72,13 @@ struct TpSync {
     mutable uint64_t sl_epoch = 0;          ///< host epoch of the sliced all-reduces
     void* sl_copy = nullptr;                ///< local cudaStream_t of this rank's sends
     void* sl_sum = nullptr;                 ///< local cudaStream_t of this rank's sums
+    void* sl_ag = nullptr;                  ///< local cudaStream_t of the copies of the peer's sums into `out16`
     void* sl_in_ev[kMaxSlices] = {};        ///< local: slice s of the partial is written (recorded on the caller's stream)
     void* sl_sent_ev[kMaxSlices] = {};      ///< local: slice s of this rank's partial has landed in the peer's area
     void* peer_sl_sent_ev[kMaxSlices] = {}; ///< the peer's sl_sent_ev
     void* sl_sum_ev[kMaxSlices] = {};       ///< local: slice s's sums of this rank's columns have landed in the peer's area
     void* peer_sl_sum_ev[kMaxSlices] = {};  ///< the peer's sl_sum_ev
+    void* sl_ag_ev[kMaxSlices] = {};        ///< local: slice s of `out16` holds both ranks' sums
     void* sl_used_ev = nullptr;             ///< local: this rank no longer reads its receive areas
     void* peer_sl_used_ev = nullptr;        ///< the peer's sl_used_ev
 
@@ -120,9 +122,9 @@ void tp_allreduce_f32(const float* in_local, float* out, int n_elems, const TpSy
 ///                     send starts as its rows are written
 ///                     (`out16`, a [rows][row_elems] BF16 area, takes the sums); on this rank's sum stream, as the
 ///                     peer's half of each slice lands, this rank's columns are summed, rounded to BF16 and written
-///                     into `out16` and into the peer's receive area
-///   tp_sliced_slice   `stream` waits for both ranks' sums of slice s and copies the peer's columns into `out16`;
-///                     returns the slice's rows
+///                     into `out16` and into the peer's receive area; on this rank's all-gather stream the peer's
+///                     sums of each slice are copied into `out16` as they land
+///   tp_sliced_slice   `stream` waits until slice s of `out16` holds both ranks' sums; returns the slice's rows
 ///   tp_sliced_end     after the caller's last read: the receive area is free for the peer's next send, and the next
 ///                     write of `in_local` on `stream` waits for this rank's sends
 /// The sum is rank 0's partial plus rank 1's on both ranks.  `in_local` is not written.  tp_sliced_fits says whether
