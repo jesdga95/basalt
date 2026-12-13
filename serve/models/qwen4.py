@@ -18,6 +18,11 @@ QWEN4_PROTOCOL = "qwen4"        # the value of the pack's CHAT_PROTOCOL_KEY
 MARKED = ("<think>", "</think>", "<tool_call>", "</tool_call>")
 MARK = {tag: frontend.LITERAL_TAGS[tag] for tag in MARKED}
 TAG_OF = {mark: tag for tag, mark in MARK.items()}
+# Precompute raw and JSON-escaped forms once; every mark is a non-ASCII private-use code point whose JSON escape starts
+# with \u, so plain ASCII tokens without \u need no replacement scan.
+_MARK_PAIRS = tuple((mark, json.dumps(mark)[1:-1], tag) for mark, tag in TAG_OF.items())
+_MARK_RAW = tuple((mark, tag) for mark, _, tag in _MARK_PAIRS)
+_MARK_ESCAPED = tuple((escaped, tag) for _, escaped, tag in _MARK_PAIRS)
 
 
 class Qwen4Template:
@@ -61,17 +66,28 @@ class Qwen4Template:
 def _as_text(v):
     """`v` (a string, or the JSON of one, or a call's arguments) with each mark back as its tag's text."""
     if isinstance(v, str):
-        for mark, tag in TAG_OF.items():
+        if v.isascii():
+            if "\\u" not in v:
+                return v
+            for escaped, tag in _MARK_ESCAPED:
+                if escaped in v:
+                    v = v.replace(escaped, tag)
+            return v
+        if "\\u" not in v:
+            for mark, tag in _MARK_RAW:
+                if mark in v:
+                    v = v.replace(mark, tag)
+            return v
+        for mark, escaped, tag in _MARK_PAIRS:
             if mark in v:
                 v = v.replace(mark, tag)
-            escaped = json.dumps(mark)[1:-1]
             if escaped in v:
                 v = v.replace(escaped, tag)
         return v
     if isinstance(v, dict):
-        return {_as_text(k): _as_text(x) for k, x in v.items()}
+        return {_as_text(k): _as_text(x) for k, x in v.items()} if v else {}
     if isinstance(v, list):
-        return [_as_text(x) for x in v]
+        return [_as_text(x) for x in v] if v else []
     return v
 
 
