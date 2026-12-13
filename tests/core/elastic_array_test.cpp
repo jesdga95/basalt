@@ -1,8 +1,9 @@
 // core::ElasticArray: growing by steps keeps every byte already backed at its address, zeroes the new bytes, and `growth`
-// names exactly what a grow maps; a trim followed by a grow zeroes again; a grow that fails part way gives back what it
-// mapped. Needs a CUDA device; skips (77) without one.
+// names exactly what a grow maps; a trim followed by a grow zeroes again; a grow or a session's back that fails part way
+// gives back what it mapped. Needs a CUDA device; skips (77) without one.
 #include "basalt/core/elastic_array.hpp"
 #include "basalt/core/kv_reservoir.hpp"
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/vmm.hpp"
 
 #include <cuda_runtime.h>
@@ -130,6 +131,26 @@ int main() {
         check(d.ensure(gran * 5, 0, err, nullptr, &res) && d.backed() == gran * 5, "the grow succeeds once the pages come");
         d.trim(0, &res);
         check(res.owned_pages() == 0, "a trim releases them");
+    }
+    {   // a session's back that maps its first cache and fails on its second gives the first one's pages back, so nothing
+        // stays pinned that a trim could not reach; pages_growth counts from nothing, growth from what is backed
+        basalt::core::SharedKvPool shared;
+        constexpr uint64_t kBudget = 1ull << 40;
+        shared.pool.set_budget(kBudget);
+        check(shared.reservoir.open(gran, scarce), "open the pool's reservoir");
+        basalt::core::PooledKv pk;
+        check(pk.add(gran, 64, err) != nullptr && pk.add(gran, 64, err) != nullptr, "two caches of a granule a position");
+        left = 4;
+        bool refused = false;
+        check(!pk.back(4, shared, nullptr, refused, err) && refused, "the second cache cannot be mapped");
+        check(pk.backed() == 0 && pk.backing() == 0, "the first cache gave its pages back");
+        check(shared.pool.free() == kBudget && shared.reservoir.owned_pages() == 0, "the pool and the reservoir count nothing");
+        left = 1 << 20;
+        check(pk.back(4, shared, nullptr, refused, err) && pk.backing() == 8 * gran, "the back succeeds once the pages come");
+        check(pk.pages_growth(4) == 8 * gran && pk.pages_growth(6) == 12 * gran, "pages_growth counts from nothing");
+        check(pk.growth(6) == 4 * gran, "growth counts from what is backed");
+        pk.trim(0, shared);
+        check(pk.backing() == 0 && shared.pool.free() == kBudget && shared.reservoir.owned_pages() == 0, "trim(0) gives everything back");
     }
     check(cudaGetLastError() == cudaSuccess, "no sticky error");
     std::printf(fails == 0 ? "elastic_array_test: ok\n" : "elastic_array_test: %d failures\n", fails);
