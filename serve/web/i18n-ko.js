@@ -329,7 +329,7 @@ window.BASALT_LOCALES.ko = {
   "experts.shownLine": "칸당 익스퍼트 {per}개 · 빛: 평소보다 바쁨",
   "experts.weightsMapTitle": "가중치를 위 행부터 레이어별로 576조각으로 나눈 지도이며, 각 조각은 위치에 따라 색이 다릅니다. 요청을 처리하는 동안 패스가 한 행씩 내려가며, 디코드가 빠를수록 빨라지고 가중치를 RAM에서 가져오는 구간에서는 느려집니다.",
   "experts.splitTitle": "각 칸은 마지막 요청의 익스퍼트 조회 1/{cells}이며, 위치별로 색칠됩니다.",
-  "experts.ssdLine": "SSD의 익스퍼트 {n}개 ({gib} GiB) · 여유 RAM {gib} GiB",
+  "experts.ssdLine": "SSD의 익스퍼트 {n}개 ({gib} GiB) · RAM {gib} GiB를 확보하세요",
   "experts.weightsInRam": "RAM의 가중치 {gib} GiB",
   "experts.weightsOnSsd": "SSD의 가중치 {gib} GiB",
   "experts.weightsSplitTitle": "각 칸은 가중치 바이트의 1/{cells}이며, 위치별로 색칠됩니다.",
