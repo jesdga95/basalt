@@ -186,3 +186,20 @@ Reproduce (the base is [basalt-kld-bases](https://huggingface.co/datasets/jesdga
 basalt-bench --model DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt --gpu 0,1 --kld 100 --kld-base dsv41-bf16-base.kld -- --route-prior 0.1
 basalt-bench --model DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt --gpu 0,1 -t conv,struct,prose --seed 1 -- --route-prior 0.1
 ```
+
+## Recurrent loop adapter
+
+Opt-in (`--loop-adapter PATH`, off by default). When `--loop-adapter` is omitted, or passed with `--loop-passes 1` on a non-control
+adapter, the base forward path runs unchanged with zero VRAM upload and bitwise-identical output.
+
+With `--loop-passes >= 2`, the adapter weights (`HCWorkspaceEntry` gates/projections and core/coda LoRA factors) are stored and
+accumulated in FP32 on the head card:
+
+- `HCWorkspaceEntry`, dense LoRA deltas (`wq_a`, `wq_b`, `wkv`, `wo_b`, `sh_w1`, `sh_w3`, `sh_w2`), grouped `wo_a` LoRA deltas,
+  and ratio-preserving `LoopCD-Hidden` (`--loop-cd-omega`) match their FP32 CPU reference kernels to within `1e-4` across unit
+  tests (`ds41_loop_adapter_test`).
+- Each recurrent pass maintains its own SWA KV ring (`pass_ring_`), isolated per pass and included in turn checkpoints; active
+  adapter identity, pass count, and `LoopCD-Hidden` weight are hashed into `ModelDesc::state_identity` so disk conversation
+  caches never alias across stock and looped runs.
+- Prefill prompt skip scales `far_below` by the effective layer count `n_layers + (passes - 1) * core_len`, and the MMQ
+  read-ahead prefetcher follows the looped layer execution schedule.

@@ -267,3 +267,6 @@ A split or a peer's prompt stage keeps it on every card: each stage applies the 
 | `control-vector-layer-range` | engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
 | `cvec-mode` | engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
 | `cvec-dir` | engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
+| `loop-adapter` | engine | path | off | DeepSeek only. Recurrent core loop adapter directory or `loop.json` (opt-in). |
+| `loop-passes` | engine | integer | 2 (when `loop-adapter` is set) | DeepSeek only. Passes over the recurrent core (`1`..`trained_passes`; values above `trained_passes` are refused). |
+| `loop-cd-omega` | engine | float | `0.0` (off) | DeepSeek only. Optional ratio-preserving LoopCD-Hidden weight on the final core pass; decays linearly from 6000 to 14000 generated tokens and zeroes after `</think>`. |

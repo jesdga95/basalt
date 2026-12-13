@@ -41,6 +41,14 @@ void Session::free_card(int c) {
     for (cudaGraphExec_t e : tail_g_)
         if (e) cudaGraphExecDestroy(e);
     tail_g_.clear();
+    if (c == head_) {
+        for (cudaGraphExec_t e : loop_head_g_)
+            if (e) cudaGraphExecDestroy(e);
+        loop_head_g_.clear();
+        for (cudaGraphExec_t e : loop_tail_g_)
+            if (e) cudaGraphExecDestroy(e);
+        loop_tail_g_.clear();
+    }
     for (cudaEvent_t e : mix_ev_)
         if (e) cudaEventDestroy(e);
     if (mix_st_) cudaStreamDestroy(mix_st_);
@@ -187,6 +195,13 @@ bool Session::init_card(int card, std::string& err) {
             uint8_t* ws = nullptr;
             ok = ok && w->buf(ws, argmax_workspace_bytes()) && cudaMemset(ws, 0, argmax_workspace_bytes()) == cudaSuccess;
             w->am_ws = ws;
+            if (ok && m_.loop_active()) {
+                const DsLoopAdapter& la = *m_.loop_adapter();
+                const size_t entry_f = 3 * 4 * n + 4 + 4 * (size_t) std::max(la.entry_rank(), 1);
+                ok = w->buf(w->loop_anchor, 4 * n * B) && w->buf(w->loop_anchor_pre, kHcCoef * B) &&
+                     w->buf(w->loop_entry_sc, entry_f * B);
+                if (ok && la.cd_active()) ok = w->buf(w->loop_prev, 4 * n * B);
+            }
         }
         for (size_t k = 0; ok && k < en.layers.size(); ++k) {   // a segment's Engram rows at a time (at most W)
             float* kv = nullptr;
@@ -228,6 +243,16 @@ bool Session::init_card(int card, std::string& err) {
         lp_buf_ = wr.lp_buf;
         am_dev_ = wr.am_dev;
         am_ws_ = wr.am_ws;
+        loop_anchor_ = wr.loop_anchor;
+        loop_prev_ = wr.loop_prev;
+        loop_anchor_pre_ = wr.loop_anchor_pre;
+        loop_entry_sc_ = wr.loop_entry_sc;
+        if (m_.loop_active()) {
+            const DsLoopAdapter& la = *m_.loop_adapter();
+            const size_t np = (size_t) la.passes(), cl = (size_t) la.core_len();
+            loop_head_g_.assign((size_t) 2 * kMaxWindow * np * cl * 2, nullptr);
+            loop_tail_g_.assign((size_t) kMaxWindow * np * cl, nullptr);
+        }
     }
     for (size_t k = 0; ok && k < en.layers.size(); ++k) {
         float* d = nullptr;

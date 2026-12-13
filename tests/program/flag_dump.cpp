@@ -78,6 +78,7 @@ void dump_common(const CommonOptions& o) {
     put("diag_gpu_ref", o.diag_gpu_ref); put("images", o.images); put("image_at", o.image_at);
     put("image_pad_given", o.image_pad_given); put("image_pad_id", o.image_pad_id); put("video_pad_id", o.video_pad_id);
     put("serve", o.serve); put("generates", o.generates); put("vision", o.vision);
+    put("loop_adapter", o.loop_adapter); put("loop_passes", o.loop_passes); put("loop_cd_omega", o.loop_cd_omega);
     put("vision_in_engine", o.vision_in_engine); put("prompt_cache", o.prompt_cache); put("checkpoint_pool_mib", o.checkpoint_pool_mib);
     put("conversation_cache_prefault_mib", o.conversation_cache_prefault_mib); put("conversation_cache_mib", o.conversation_cache_mib); put("conversation_cache_slots", o.conversation_cache_slots);
     put("conversation_cache_min_free_mib", o.conversation_cache_min_free_mib); put("conversation_cache_min_tokens", o.conversation_cache_min_tokens); put("conversation_cache_disk_min_tokens", o.conversation_cache_disk_min_tokens);

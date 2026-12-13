@@ -229,9 +229,8 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
     std::string err;
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router on this card's stream
     const int32_t* wpos[2] = {nullptr, nullptr};
-    for (int il = il_lo; il < il_hi; ++il) {
-        const bool expand = il > 0 && !(split_ && il == xcut_);   // the previous layer's expansion into x_, on its own card
-        if (allow_cross_stage && split_ && il == xcut_) {   // card 0's part ends here: its last expansion lands on card 0, then the rows cross
+    const auto run_batch_layer = [&](int il, bool expand, bool allow_tap, bool first_pass = true) -> bool {
+        if (allow_cross_stage && split_ && il == xcut_ && card_ != head_) {   // card 0's part ends here: its last expansion lands on card 0, then the rows cross
             hc_post(ffn_sum_, x2_, coef_f_[(xcut_ - 1) & 1], kHcCoef, R, (int) n, x_, st);
             if (!hand_off_rows(R)) return false;
             if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_on(head_));   // the last staging has read the head's rows
@@ -259,7 +258,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                 engram_apply(s->ekv_on(k, (int) card), (const float*) gw->ptr, nullptr, rows(i), ea, x_ + row0(i) * kHcMult * n, st);
             }
         }
-        if (drafter_) {
+        if (drafter_ && allow_tap) {
             // the batch's first taps on this card's rows wait for the last staging to have read them, and for the
             // last window's taps to have crossed the cut
             if (il == feat_first_on_[(size_t) card]) {
@@ -323,8 +322,8 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         ops_->stage_ids(R, ids_, st);
         DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
         if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;
-        if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(v.reqs[0].pos, R);
-        if (drafter_ && il == feat_last_) {
+        if (il == 0 || (split_ && il == xcut_ && first_pass)) ops_->begin_token(v.reqs[0].pos, R);
+        if (drafter_ && allow_tap && il == feat_last_) {
             // every target row is in the sessions' feature rows: the drafter stages one session's beside the window (it
             // holds one staging); the others' go in when they next draft (inject), as a window that could not stage
             Session* s = seg(v.n - 1);
@@ -345,7 +344,81 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             }
         }
         if (!ops_->routed_shared_window(il, R, rw_, ffn_sum_, sh_out_, st, err_)) return false;
+        return true;
+    };
+
+    if (!m_.loop_active() || il_hi <= m_.loop_adapter()->core_start()) {
+        for (int il = il_lo; il < il_hi; ++il) {
+            const bool expand = il > 0 && !(split_ && il == xcut_);
+            if (!run_batch_layer(il, expand, true)) return false;
+        }
+        return true;
     }
+
+    const DsLoopAdapter& la = *m_.loop_adapter();
+    const int cs = la.core_start(), ce = la.core_end(), n_passes = la.passes();
+    for (int il = il_lo; il < cs; ++il) {
+        const bool expand = il > 0 && !(split_ && il == xcut_);
+        if (!run_batch_layer(il, expand, true)) return false;
+    }
+    if (split_ && cs == xcut_) {
+        if (allow_cross_stage) {
+            hc_post(ffn_sum_, x2_, coef_f_[(xcut_ - 1) & 1], kHcCoef, R, (int) n, x_, st);
+            if (!hand_off_rows(R)) return false;
+            if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_on(head_));
+            set_card(head_);
+            st = stream_;
+            if (lossy_) lossy_->publish_held(stream_);
+            if (drafter_ && drafter_card_ == head_)
+                for (int i = 0; i < v.n; ++i)
+                    if (!carry_feature_slots(*seg(i), rows(i), 0, head_)) return false;
+        }
+    } else {
+        // Materialize prelude's last layer expansion into x_ before saving anchor.
+        hc_post(ffn_sum_, x2_, coef_f_[(cs - 1) & 1], kHcCoef, R, (int) n, x_, st);
+    }
+    DS_CUDA(cudaMemcpyAsync(loop_anchor_, x_, (size_t) R * kHcMult * n * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+    DS_CUDA(cudaMemcpyAsync(loop_anchor_pre_, coef_f_[(cs - 1) & 1], (size_t) R * kHcCoef * sizeof(float),
+                            cudaMemcpyDeviceToDevice, stream_));
+    const auto set_batch_loop = [&](int pass, bool lora_on) {
+        ops_->set_loop_state(pass, lora_on);
+        for (int i = 0; i < v.n; ++i) seg(i)->op_[(size_t) head_]->set_loop_state(pass, lora_on);
+    };
+    struct BatchLoopReset {
+        decltype(set_batch_loop)& fn;
+        ~BatchLoopReset() { fn(0, false); }
+    } batch_loop_reset{set_batch_loop};
+
+    for (int p = 0; p < n_passes; ++p) {
+        if (p >= 1) {
+            if (loop_prev_ && p == n_passes - 1)
+                DS_CUDA(cudaMemcpyAsync(loop_prev_, x_, (size_t) R * kHcMult * n * sizeof(float),
+                                        cudaMemcpyDeviceToDevice, stream_));
+            const DsEntryWeights* ew = la.entry_for_pass(p);
+            if (!ew || !ds41_entry_apply(loop_anchor_, x_, ew->gs, ew->gm, ew->a, ew->b, ew->rank, ew->is_zero,
+                                         R, kHcMult, (int) n, x_, loop_entry_sc_, stream_))
+                return fail("deepseek41: batch loop entry_apply failed");
+            DS_CUDA(cudaMemcpyAsync(coef_f_[(cs - 1) & 1], loop_anchor_pre_, (size_t) R * kHcCoef * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, stream_));
+        }
+        set_batch_loop(p, (p >= 1) || la.control());
+        const bool last_pass = (p == n_passes - 1);
+        for (int il = cs; il < ce; ++il)
+            if (!run_batch_layer(il, il > cs, last_pass, p == 0)) return false;
+        hc_post(ffn_sum_, x2_, coef_f_[(ce - 1) & 1], kHcCoef, R, (int) n, x_, st);
+    }
+    set_batch_loop(0, false);
+    if (loop_prev_ && la.cd_active()) {
+        for (int i = 0; i < v.n; ++i) {
+            seg(i)->note_decode_tokens(v.reqs[i].tokens, rows(i), v.reqs[i].pos);
+            const size_t off = (size_t) row0(i) * kHcMult * n;
+            if (!seg(i)->apply_loop_cd_rows(x_ + off, loop_prev_ + off, rows(i), v.reqs[i].pos, stream_))
+                return fail("deepseek41: batch loop_cd failed");
+        }
+    }
+    set_batch_loop(0, (n_passes > 1) || la.control());
+    for (int il = ce; il < il_hi; ++il)
+        if (!run_batch_layer(il, il > ce, true)) return false;
     return true;
 }
 
@@ -358,7 +431,8 @@ bool Session::batch_layers(const model::BatchView& v) {
     set_card(0);
     if (!batch_layers_range(v, 0, g_.n_layers, /*allow_cross_stage=*/true)) return false;
     void* st = stream_;
-    hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
+    if (!m_.loop_active() || m_.loop_adapter()->core_end() < g_.n_layers)
+        hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
     hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
     rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
     dense_f32(*m_.tensor("output.weight"), normed_, q8_, blogits_, (int) n, g_.n_vocab, R, st);
@@ -386,7 +460,8 @@ bool Session::batch_layers_stage1(const model::BatchView& v) {
     if (!hand_off_in(R)) return false;
     if (!batch_layers_range(v, xcut_, g_.n_layers, /*allow_cross_stage=*/false)) return false;
     void* st = stream_;
-    hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
+    if (!m_.loop_active() || m_.loop_adapter()->core_end() < g_.n_layers)
+        hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
     hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
     rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
     dense_f32(*m_.tensor("output.weight"), normed_, q8_, blogits_, (int) n, g_.n_vocab, R, st);

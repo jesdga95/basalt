@@ -88,17 +88,23 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     };
     const auto dpos = [&](int i) { return seg[i]->dpos_ + il * kPosStride; };   // pos, window start, rows, visible rows
 
+    const DsLayerLoRA* ll = active_lora(il);
+
     // window latents, beside the query path: one product over every row, each segment's rows into its ring
     kernels::native_quantize_q8_1(x, xq_, kAttnEmbd, R, stream);
     if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
     kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
+    if (ll && ll->wkv.valid() &&
+        !ds41_lora_add(x, kAttnEmbd, kvraw_, kLatent, ll->wkv.a, ll->wkv.b_eff, ll->wkv.in_dim, ll->wkv.out_dim,
+                       ll->wkv.rank, R, lora_sc_br_, br_[0]))
+        return failed("wkv lora");
     if (n_segs == 1) {
         kv_window(kvraw_, (const float*) kvn->ptr, dpos(0), nr[0], g_.rms_eps, freq_[kind], nullptr,
-                  seg[0]->ring_[il], fmt_, br_[0]);
+                  seg[0]->active_ring(il), fmt_, br_[0]);
     } else {
         KvWindowBatch kb;
         for (int i = 0; i < n_segs; ++i) {
-            kb.ring[i] = seg[i]->ring_[il];
+            kb.ring[i] = seg[i]->active_ring(il);
             for (int t = 0; t < nr[i]; ++t) kb.row_seg[row0[i] + t] = (uint8_t) i;
         }
         kv_window_batch(kvraw_, (const float*) kvn->ptr, qpos, R, g_.rms_eps, freq_[kind], kb, fmt_, br_[0]);
@@ -151,7 +157,15 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
 
     // query path; its latent is also the indexer's input
     QPathWeights qw{qa->ptr, qa->type, (const float*) qan->ptr, qb->ptr, qb->type, g_.rms_eps};
-    q_latent(xq_, qw, R, qr_, xq2_, stream);
+    if (ll && ll->wq_a.valid()) {
+        kernels::native_mmvq(qw.wq_a_type, qw.wq_a, xq_, qr_, kAttnEmbd, kAttnQRank, R, stream);
+        if (!ds41_lora_add(x, kAttnEmbd, qr_, kAttnQRank, ll->wq_a.a, ll->wq_a.b_eff, ll->wq_a.in_dim,
+                           ll->wq_a.out_dim, ll->wq_a.rank, R, lora_sc_, stream))
+            return failed("wq_a lora");
+        q_norm_q8_1(qr_, qw.q_norm, qw.rms_eps, R, xq2_, stream);
+    } else {
+        q_latent(xq_, qw, R, qr_, xq2_, stream);
+    }
     if (indexing) {
         // the selection waits for the latent, the head weights and the layer's index keys; each later segment's
         // head weights follow the last selection on the same branch (one workspace)
@@ -161,7 +175,15 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
             indexer_rank(ia, qr_ + (size_t) row0[i] * kAttnQRank, dpos(i), nr[i], iws_, br_[1]);
         }
     }
-    q_heads(qw, R, qpos, rope_[kind], xq2_, q_, stream);
+    if (ll && ll->wq_b.valid()) {
+        kernels::native_mmvq(qw.wq_b_type, qw.wq_b, xq2_, q_, kAttnQRank, kAttnHeads * kAttnHeadDim, R, stream);
+        if (!ds41_lora_add(qr_, kAttnQRank, q_, kAttnHeads * kAttnHeadDim, ll->wq_b.a, ll->wq_b.b_eff,
+                           ll->wq_b.in_dim, ll->wq_b.out_dim, ll->wq_b.rank, R, lora_sc_, stream))
+            return failed("wq_b lora");
+        rope_rows(q_, R * kAttnHeads, kAttnHeadDim, kAttnHeads, qpos, rope_[kind], false, stream);
+    } else {
+        q_heads(qw, R, qpos, rope_[kind], xq2_, q_, stream);
+    }
     if (!after(br_[0], ms, br_ev_[4]) || ((compressing || indexing) && !after(br_[1], ms, br_ev_[5])))
         return failed("attention branch");
     const int sel = ratio ? kTopK : 0;
@@ -170,7 +192,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         MqaArgs a;
         a.n_tokens = nr[0];
         a.q = q_;
-        a.win = seg[0]->ring_[il];
+        a.win = seg[0]->active_ring(il);
         a.win_type = fmt_ == CacheFormat::Fp8 ? LatentType::Fp8 : LatentType::F16;
         a.win_cap = kWindowSlots;
         a.win_start = dp + kMaxT;
@@ -204,7 +226,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         ba.out = attn_;
         const int kv_src = ratio ? kv_source(il) : -1;
         for (int i = 0; i < n_segs; ++i) {
-            ba.seg[i].win = seg[i]->ring_[il];
+            ba.seg[i].win = seg[i]->active_ring(il);
             ba.seg[i].comp = ratio ? seg[i]->comp_kv_[kv_src] : nullptr;
             ba.seg[i].dpos = dpos(i);
             for (int t = 0; t < nr[i]; ++t) {
@@ -216,7 +238,20 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     }
 
     AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
-    attn_out(attn_, ow, R, xq_, oa_, out, stream);
+    if (ll && (ll->wo_a.valid() || ll->wo_b.valid())) {
+        attn_wo_a(attn_, ow, R, xq_, oa_, stream);
+        if (ll->wo_a.valid() &&
+            !ds41_grouped_wo_a_lora_add(attn_, oa_, ll->wo_a.a, ll->wo_a.b_eff, ll->wo_a.n_groups,
+                                        ll->wo_a.group_in, ll->wo_a.group_out, ll->wo_a.rank, R, lora_sc_, stream))
+            return failed("wo_a lora");
+        attn_wo_b(oa_, ow, R, xq_, out, stream);
+        if (ll->wo_b.valid() &&
+            !ds41_lora_add(oa_, kAttnGroups * kAttnOutRank, out, kAttnEmbd, ll->wo_b.a, ll->wo_b.b_eff,
+                           ll->wo_b.in_dim, ll->wo_b.out_dim, ll->wo_b.rank, R, lora_sc_, stream))
+            return failed("wo_b lora");
+    } else {
+        attn_out(attn_, ow, R, xq_, oa_, out, stream);
+    }
     return true;
 }
 

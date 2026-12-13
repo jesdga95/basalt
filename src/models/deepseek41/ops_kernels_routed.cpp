@@ -584,12 +584,31 @@ bool KernelOps::shared_impl(int il, int T, const float* x, float* out, void* str
         return false;
     }
     const int nf = g_.n_ff_exp * std::max(g_.n_shared, 1);
+    const DsLayerLoRA* ll = active_lora(il);
     kernels::native_quantize_q8_1(x, sh_q1_, kAttnEmbd, T, stream);
     kernels::native_mmvq(gt->type, gt->ptr, sh_q1_, sh_g_, kAttnEmbd, nf, T, stream);
+    if (ll && ll->sh_w1.valid() &&
+        !ds41_lora_add(x, kAttnEmbd, sh_g_, nf, ll->sh_w1.a, ll->sh_w1.b_eff, ll->sh_w1.in_dim, ll->sh_w1.out_dim,
+                       ll->sh_w1.rank, T, lora_sc_, stream)) {
+        err = "deepseek41: sh_w1 lora launch failed";
+        return false;
+    }
     kernels::native_mmvq(up->type, up->ptr, sh_q1_, sh_u_, kAttnEmbd, nf, T, stream);
+    if (ll && ll->sh_w3.valid() &&
+        !ds41_lora_add(x, kAttnEmbd, sh_u_, nf, ll->sh_w3.a, ll->sh_w3.b_eff, ll->sh_w3.in_dim, ll->sh_w3.out_dim,
+                       ll->sh_w3.rank, T, lora_sc_, stream)) {
+        err = "deepseek41: sh_w3 lora launch failed";
+        return false;
+    }
     kernels::swiglu_clamped(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_h_, 1, nf * T, nf * T, stream);
     kernels::native_quantize_q8_1(sh_h_, sh_q2_, nf, T, stream);
     kernels::native_mmvq(dn->type, dn->ptr, sh_q2_, out, nf, kAttnEmbd, T, stream);
+    if (ll && ll->sh_w2.valid() &&
+        !ds41_lora_add(sh_h_, nf, out, kAttnEmbd, ll->sh_w2.a, ll->sh_w2.b_eff, ll->sh_w2.in_dim, ll->sh_w2.out_dim,
+                       ll->sh_w2.rank, T, lora_sc_, stream)) {
+        err = "deepseek41: sh_w2 lora launch failed";
+        return false;
+    }
     return true;
 }
 

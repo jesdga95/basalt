@@ -80,11 +80,57 @@ inline int choose_drafter_card(const uint64_t room[2], const uint64_t base_no_dr
     return min_slots(0) > min_slots(1) ? 0 : 1;
 }
 
-/// Sums each layer's mean routed-expert blob size onto its split card for `choose_drafter_card`.
-inline void mean_expert_slot_bytes(const std::vector<uint64_t>& layer_avg_blob, int cut, uint64_t out[2]) {
+/// The 40 MoE layers' decode routing demand: damped 0.5 + 0.5 * ratio and mean-normalized to 1.000. Early layers
+/// (0-2), the midpoint layers (19, 23), and the final layers (37-39) receive more main-card copies than quiet valleys
+/// (6-10, 24-29).
+inline constexpr float kLayerSlotWeights[40] = {
+    1.259f, 1.213f, 1.133f, 1.030f, 1.083f, 1.019f, 0.905f, 0.902f,
+    0.927f, 0.878f, 0.889f, 0.946f, 0.992f, 1.065f, 0.921f, 1.098f,
+    0.911f, 0.966f, 0.964f, 1.248f, 0.962f, 0.986f, 0.958f, 1.186f,
+    0.885f, 0.868f, 0.892f, 1.036f, 0.874f, 0.899f, 0.962f, 0.949f,
+    0.956f, 0.980f, 1.012f, 0.989f, 1.017f, 1.070f, 1.076f, 1.096f,
+};
+
+/// Per-layer VRAM expert-slot weights for the slice `[lo, lo + n)` of a DeepSeek-V4.1 pack, composing the 40x384
+/// decode routing demand table (`kLayerSlotWeights`) with the `loop_passes` visit multiplier on `[loop_core_start,
+/// loop_core_end)` when looping is active (`loop_passes >= 2`).  Returns an empty vector only for non-40x384 packs
+/// with no looped core overlap (uniform tiering).
+inline std::vector<float> layer_slot_weights(int n_layers, int n_expert, int lo, int n, int loop_core_start,
+                                             int loop_core_end, int loop_passes) {
+    std::vector<float> out;
+    if (n <= 0 || lo < 0) return out;
+    if (n_layers == 40 && n_expert == 384 && lo + n <= 40)
+        out.assign(kLayerSlotWeights + lo, kLayerSlotWeights + lo + n);
+    if (loop_passes >= 2 && loop_core_end > loop_core_start) {
+        const int ov_lo = std::max(lo, loop_core_start);
+        const int ov_hi = std::min(lo + n, loop_core_end);
+        if (ov_lo < ov_hi) {
+            if (out.empty()) out.assign((size_t) n, 1.0f);
+            const float w_core = (float) loop_passes;
+            for (int il = ov_lo; il < ov_hi; ++il) out[(size_t) (il - lo)] *= w_core;
+        }
+    }
+    return out;
+}
+
+/// Effective routed-expert bytes per slot across each card's layers for `choose_drafter_card`: sums each layer's mean
+/// expert blob size, weighted by `loop_passes` inside `[loop_core_start, loop_core_end)` when `loop_passes >= 2` to
+/// mirror the VRAM expert tier's `layer_weights`.
+inline void weighted_expert_slot_bytes(const std::vector<uint64_t>& layer_avg_blob, int cut,
+                                       int loop_core_start, int loop_core_end, int loop_passes,
+                                       uint64_t out[2]) {
     out[0] = 0;
     out[1] = 0;
-    for (int l = 0; l < (int) layer_avg_blob.size(); ++l) out[l >= cut] += layer_avg_blob[(size_t) l];
+    const uint64_t core_mult = loop_passes >= 2 ? (uint64_t) loop_passes : 1ull;
+    for (int l = 0; l < (int) layer_avg_blob.size(); ++l) {
+        const uint64_t mult = (core_mult > 1 && l >= loop_core_start && l < loop_core_end) ? core_mult : 1ull;
+        out[l >= cut] += layer_avg_blob[(size_t) l] * mult;
+    }
+}
+
+/// Sums each layer's mean routed-expert blob size onto its split card for `choose_drafter_card`.
+inline void mean_expert_slot_bytes(const std::vector<uint64_t>& layer_avg_blob, int cut, uint64_t out[2]) {
+    weighted_expert_slot_bytes(layer_avg_blob, cut, 0, 0, 1, out);
 }
 
 /// Device bytes of the compressed latents and index keys of every kv-source layer at `positions`.

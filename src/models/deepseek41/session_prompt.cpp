@@ -16,6 +16,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         reopen_plan_ = 0;
     }
     in_prompt_ = r.more;
+    gen_pos0_ = r.pos + r.n_tokens;
+    think_end_pos_ = -1;
     if (r.n_tokens > 1 && std::max(r.total_tokens, r.n_tokens) > prefillp::kStepPrompt) {
         std::string err;
         const int batched = r.n_tokens;
@@ -113,6 +115,8 @@ size_t Session::running_bytes() const {
 void Session::end_prompt() {
     in_prompt_ = false;
     reopen_plan_ = 0;
+    gen_pos0_ = (int64_t) hist_.size();
+    think_end_pos_ = -1;
     last_drawn_.drawn = false;
     has_sampling_ = false;
     if (prefill_) {

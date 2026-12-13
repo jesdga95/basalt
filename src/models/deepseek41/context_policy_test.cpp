@@ -4,6 +4,7 @@
 
 #include "basalt/program/options.hpp"
 
+#include <cmath>
 #include <cstdio>
 
 using namespace basalt::models::deepseek41::ctxp;
@@ -116,6 +117,98 @@ int main() {
         CHECK(run_avg(31000, 15000, 3900, 4450, heavy_upper) == 0);
         CHECK(run_avg(15000, 31000, 3900, 4450, heavy_upper) == 1);
         CHECK(run_avg(15000, 15000, 3900, 4450, heavy_upper, /*same=*/true) == 1);
+    }
+
+    // weighted_expert_slot_bytes + choose_drafter_card across symmetric/asymmetric multi-GPU profiles (Stock T=1 & Looped T=2):
+    // Realistic 40-layer DeepSeek-V4.1 split at cut=20, loop core [24, 36), dh=3461 MiB (3.38 GiB), d0=3983 MiB (3.89 GiB)
+    {
+        const auto run_profile = [&](uint64_t r0_mib, uint64_t r1_mib, uint64_t b0_mib, uint64_t b1_mib,
+                                     const std::vector<uint64_t>& avg_mib, int loop_passes, bool same = false) {
+            std::vector<uint64_t> avg_b(avg_mib.size());
+            for (size_t i = 0; i < avg_mib.size(); ++i) avg_b[i] = avg_mib[i] * M;
+            uint64_t eslot[2] = {0, 0};
+            weighted_expert_slot_bytes(avg_b, 20, 24, 36, loop_passes, eslot);
+            const uint64_t room[2] = {r0_mib * M, r1_mib * M};
+            const uint64_t base[2] = {b0_mib * M, b1_mib * M};
+            return choose_drafter_card(room, base, eslot, 3461ull * M, 3983ull * M, same);
+        };
+        std::vector<uint64_t> full_loop_coda(40, 8);
+        for (int l = 24; l < 40; ++l) full_loop_coda[(size_t) l] = 13;
+        std::vector<uint64_t> stq_175(40, 8);
+        for (int l = 20; l < 40; ++l) stq_175[(size_t) l] = 9;
+        std::vector<uint64_t> ud_iq2(40, 10);
+
+        {
+            uint64_t w1[2] = {0, 0}, w2[2] = {0, 0}, w0[2] = {0, 0};
+            weighted_expert_slot_bytes(ud_iq2, 20, 24, 36, 1, w1);
+            weighted_expert_slot_bytes(ud_iq2, 20, 24, 36, 0, w0);
+            weighted_expert_slot_bytes(ud_iq2, 20, 24, 36, 2, w2);
+            CHECK(w1[0] == 200 && w1[1] == 200);
+            CHECK(w0[0] == 200 && w0[1] == 200);
+            CHECK(w2[0] == 200 && w2[1] == 320);   // 8*10 + 12*2*10 = 320
+        }
+
+        // 2x 16 GB symmetric (~15000 MiB free each)
+        CHECK(run_profile(15000, 15000, 3900, 4450, full_loop_coda, 0) == 0);
+        CHECK(run_profile(15000, 15000, 3900, 5000, full_loop_coda, 2) == 0);
+        CHECK(run_profile(15000, 15000, 3900, 4450, stq_175, 0) == 0);
+        CHECK(run_profile(15000, 15000, 3900, 5000, stq_175, 2) == 0);
+        CHECK(run_profile(15000, 15000, 3900, 4450, ud_iq2, 0) == 1);
+        CHECK(run_profile(15000, 15000, 3900, 5000, ud_iq2, 2) == 0);
+
+        // 2x 32 GB symmetric (~31000 MiB free each)
+        CHECK(run_profile(31000, 31000, 3900, 4450, full_loop_coda, 0) == 0);
+        CHECK(run_profile(31000, 31000, 3900, 5000, full_loop_coda, 2) == 0);
+        CHECK(run_profile(31000, 31000, 3900, 4450, stq_175, 0) == 0);
+        CHECK(run_profile(31000, 31000, 3900, 5000, stq_175, 2) == 0);
+        CHECK(run_profile(31000, 31000, 3900, 5000, ud_iq2, 2) == 0);
+
+        // Asymmetric Multi-GPU: 32+16 puts drafter on big card 0; 16+32 keeps drafter on big card 1
+        CHECK(run_profile(31000, 15000, 3900, 4450, full_loop_coda, 0) == 0);
+        CHECK(run_profile(31000, 15000, 3900, 5000, stq_175, 2) == 0);
+        CHECK(run_profile(15000, 31000, 3900, 4450, full_loop_coda, 0) == 1);
+        CHECK(run_profile(15000, 31000, 3900, 5000, stq_175, 2) == 1);
+        CHECK(run_profile(15000, 31000, 3900, 5000, ud_iq2, 2) == 1);
+
+        // Single-GPU / --diag-gpu-same safety guard preserved
+        CHECK(run_profile(15000, 15000, 3900, 5000, stq_175, 2, /*same=*/true) == 1);
+    }
+
+    // layer_slot_weights: composes 40x384 routing demand (kLayerSlotWeights) with loop core pass multiplier (never overwrites).
+    {
+        // Stock T=1 on 40x384: split cards and 1-GPU/peer match kLayerSlotWeights bit-for-bit.
+        const auto w_c0_stock = layer_slot_weights(40, 384, 0, 20, 0, 0, 1);
+        const auto w_c1_stock = layer_slot_weights(40, 384, 20, 20, 0, 0, 1);
+        const auto w_all_stock = layer_slot_weights(40, 384, 0, 40, 0, 0, 1);
+        CHECK(w_c0_stock.size() == 20 && w_c1_stock.size() == 20 && w_all_stock.size() == 40);
+        for (int i = 0; i < 20; ++i) CHECK(w_c0_stock[(size_t) i] == kLayerSlotWeights[i]);
+        for (int i = 0; i < 20; ++i) CHECK(w_c1_stock[(size_t) i] == kLayerSlotWeights[20 + i]);
+        for (int i = 0; i < 40; ++i) CHECK(w_all_stock[(size_t) i] == kLayerSlotWeights[i]);
+
+        // Looped T=2 on split head card [20, 40) with core [24, 36): L20..23 & L36..39 keep base, L24..35 get 2x base.
+        const auto w_c1_t2 = layer_slot_weights(40, 384, 20, 20, 24, 36, 2);
+        CHECK(w_c1_t2.size() == 20);
+        for (int il = 20; il < 40; ++il) {
+            const float expected = kLayerSlotWeights[il] * (il >= 24 && il < 36 ? 2.0f : 1.0f);
+            CHECK(std::fabs(w_c1_t2[(size_t) (il - 20)] - expected) < 1e-6f);
+        }
+        // Split lower card [0, 20) does not overlap core [24, 36): unchanged.
+        const auto w_c0_t2 = layer_slot_weights(40, 384, 0, 20, 24, 36, 2);
+        CHECK(w_c0_t2 == w_c0_stock);
+
+        // 1-GPU / peer mode [0, 40) with T=3: core [24, 36) gets 3x base.
+        const auto w_all_t3 = layer_slot_weights(40, 384, 0, 40, 24, 36, 3);
+        CHECK(w_all_t3.size() == 40);
+        for (int il = 0; il < 40; ++il) {
+            const float expected = kLayerSlotWeights[il] * (il >= 24 && il < 36 ? 3.0f : 1.0f);
+            CHECK(std::fabs(w_all_t3[(size_t) il] - expected) < 1e-5f);
+        }
+
+        // Non-40x384 pack: empty when stock, uniform 1.0f with core multiplied when looped.
+        CHECK(layer_slot_weights(16, 64, 0, 16, 0, 0, 1).empty());
+        const auto w_small_t2 = layer_slot_weights(16, 64, 0, 16, 8, 12, 2);
+        CHECK(w_small_t2.size() == 16);
+        for (int il = 0; il < 16; ++il) CHECK(w_small_t2[(size_t) il] == (il >= 8 && il < 12 ? 2.0f : 1.0f));
     }
 
     // the shared default and an explicit value are honoured from kMinContext up to the model's maximum

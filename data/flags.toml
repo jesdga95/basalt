@@ -269,6 +269,15 @@ cvec-mode.doc = {type = "`add`, `project`", default = "`add`", text = "Flash-Nex
 cvec-dir.flag = {value = "per-layer|single:L", type = "custom", default = "per-layer", models = ["qwen4exp"]}
 cvec-dir.help = "each layer's own direction (default) or layer L's everywhere (project)"
 cvec-dir.doc = {type = "`per-layer`, `single:L`", default = "`per-layer`", text = "Flash-Next only. Each layer's own direction, or layer L's everywhere."}
+loop-adapter.flag = {value = "PATH", type = "string", models = ["deepseek41"]}
+loop-adapter.help = "recurrent core loop adapter directory or loop.json (opt-in)"
+loop-adapter.doc = {type = "path", default = "off", text = "DeepSeek only. Recurrent core loop adapter directory or `loop.json` (opt-in)."}
+loop-passes.flag = {value = "N", type = "int", default = 0, models = ["deepseek41"]}
+loop-passes.help = "passes over the recurrent core when --loop-adapter is loaded (default 2, range 1..trained_passes)"
+loop-passes.doc = {type = "integer", default = "2 (when `loop-adapter` is set)", text = "DeepSeek only. Passes over the recurrent core (`1`..`trained_passes`; values above `trained_passes` are refused)."}
+loop-cd-omega.flag = {value = "F", type = "f64", default = 0.0, models = ["deepseek41"]}
+loop-cd-omega.help = "optional ratio-preserving LoopCD-Hidden weight on the final core pass (default 0.0)"
+loop-cd-omega.doc = {type = "float", default = "`0.0` (off)", text = "DeepSeek only. Optional ratio-preserving LoopCD-Hidden weight on the final core pass; decays linearly from 6000 to 14000 generated tokens and zeroes after `</think>`."}
 prefill.flag = {value = "CHUNK", type = "custom", default = "auto", models = ["qwen4exp"]}
 prefill.help = "batched prompt processing in chunks of CHUNK tokens (default auto); auto = the fewest\nequal chunks of at most 16384 tokens (32768 for packs whose expert blobs\nexceed 1.5 MiB, such as NVFP4), within\nwhat the expert cache can lend (with --resident-experts the lent slots the\nRAM copy backs, else 8192); auto:N (8192, 16384, 32768 or 65536; another N is\nrounded down to one of them, at least 8192) sets the ceiling"
 prefill.doc = {type = "`auto`, `auto:N` (N = 8192, 16384, 32768 or 65536; another N rounds down to one of them, at least 8192), or tokens", default = "`auto`", text = "Flash-Next only. Prompt chunk size."}

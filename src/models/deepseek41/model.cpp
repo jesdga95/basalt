@@ -23,6 +23,7 @@
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
+#include "models/deepseek41/loop_adapter.hpp"
 #include "models/deepseek41/session.hpp"
 
 #include <cuda_runtime.h>
@@ -44,15 +45,6 @@ constexpr int kClaimsPerRow = 128;
 constexpr int kVictimHalfLife = 256;
 // how many more lookups an admitted miss needs over its victim before promoting (core::ExpertTierSpec::admit_margin)
 constexpr int kAdmitMargin = 2;
-// The 40 MoE layers' decode routing demand: damped 0.5 + 0.5 * ratio and mean-normalized to 1.000. Early layers (0-2),
-// the midpoint layers (19, 23), and the final layers (37-39) receive more main-card copies than quiet valleys (6-10, 24-29).
-constexpr float kLayerSlotWeights[40] = {
-    1.259f, 1.213f, 1.133f, 1.030f, 1.083f, 1.019f, 0.905f, 0.902f,
-    0.927f, 0.878f, 0.889f, 0.946f, 0.992f, 1.065f, 0.921f, 1.098f,
-    0.911f, 0.966f, 0.964f, 1.248f, 0.962f, 0.986f, 0.958f, 1.186f,
-    0.885f, 0.868f, 0.892f, 1.036f, 0.874f, 0.899f, 0.962f, 0.949f,
-    0.956f, 0.980f, 1.012f, 0.989f, 1.017f, 1.070f, 1.076f, 1.096f,
-};
 
 // ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)
 
@@ -116,7 +108,10 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
 
 }  // namespace
 
+DsModel::DsModel() = default;
+
 DsModel::~DsModel() {
+    loop_adapter_.reset();
     for (auto& [name, t] : dev_) {
         if (!t.ptr) continue;
         core::OnDevice here(t.device);
@@ -283,8 +278,12 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
     s.lend_segment = 128ull << 20;
-    if (g.n_layers == 40 && s.n_expert == 384 && lo >= 0 && n > 0 && lo + n <= 40)
-        s.layer_weights.assign(kLayerSlotWeights + lo, kLayerSlotWeights + lo + n);
+    const bool loop_on_card = loop_active() && card == head_card() && loop_adapter_->passes() >= 2;
+    s.layer_weights = ctxp::layer_slot_weights(
+        g.n_layers, s.n_expert, lo, n,
+        loop_on_card ? loop_adapter_->core_start() : 0,
+        loop_on_card ? loop_adapter_->core_end() : 0,
+        loop_on_card ? loop_adapter_->passes() : 1);
     // Non-evicting flat byte-packed PCIe fetch scratch (~80 MiB/bank, 2 double-buffered banks allocated in attach()
     // strictly from post-slot headroom so permanent VRAM slots per layer are never reduced).
     uint64_t max_layer_blob = 0;
@@ -358,8 +357,18 @@ prefillp::Dims DsModel::prompt_dims() const {
     }
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_);
     d.attn_token_bytes = attn_batch_token_bytes();
+    if (loop_active()) {
+        const uint64_t n = (uint64_t) g.n_embd;
+        const bool need_prev = loop_adapter_->cd_active();
+        // anchor [4, n], optional LoopCD prev [4, n], anchor pre_lag [hc_coef]; entry_apply runs in 1024-token sub-chunks
+        const uint64_t entry_f = 3ull * 4ull * n + 4ull + 4ull * (uint64_t) std::max(loop_adapter_->entry_rank(), 1);
+        d.loop_extra_fixed_bytes = 4ull * 1024ull * entry_f;
+        d.loop_extra_token_bytes = 4ull * ((need_prev ? 8ull : 4ull) * n + (uint64_t) d.hc_coef);
+    }
     return d;
 }
+
+bool DsModel::loop_active() const { return loop_adapter_ && loop_adapter_->active(); }
 
 bool DsModel::resolve_context(int64_t requested, std::string& err) {
     const Geometry& g = pack_.geo;
@@ -505,6 +514,7 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
         } else
             basalt::log::warn("basalt deepseek41", "the drafter's bytes cannot be counted: %s", derr.c_str());
     }
+    head_side += loop_plan_bytes_;
     s.fixed = {kSplitPromptFloor + ws_bytes + card0_side, kSplitPromptFloor + ws_bytes + head_side};
     split_room_.clear();
     uint64_t room_total = 0;
@@ -615,7 +625,8 @@ bool DsModel::split_place(const model::SplitCut& cut, const std::vector<int>& de
             el.has_per_expert() ? (el.total_bytes(g.n_expert) / (uint64_t) el.expert_bytes.size()) : el.blob_bytes;
     }
     uint64_t expert_slot_bytes[2] = {0, 0};
-    ctxp::mean_expert_slot_bytes(layer_avg_blob, cut_l, expert_slot_bytes);
+    ctxp::weighted_expert_slot_bytes(layer_avg_blob, cut_l, loop_plan_core_start_, loop_plan_core_end_,
+                                     loop_plan_passes_, expert_slot_bytes);
     const uint64_t room[2] = {split_room_.size() > 0 ? split_room_[0] : 0,
                               split_room_.size() > 1 ? split_room_[1] : 0};
     if (forced_card0)
@@ -739,12 +750,87 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     split_spec_ = {};
     tier_lo_ = {0, 0};
     tier_n_ = {g.n_layers, g.n_layers};
+    loop_adapter_.reset();
+    loop_plan_bytes_ = 0;
+    loop_plan_core_start_ = 0;
+    loop_plan_core_end_ = 0;
+    loop_plan_passes_ = 0;
+    std::unique_ptr<DsLoopBundleHost> loop_host;
+    int loop_run_passes = req.loop_passes > 0 ? req.loop_passes : 2;
+    if (!req.loop_adapter.empty()) {
+        loop_host = std::make_unique<DsLoopBundleHost>();
+        if (!ds41_loop_parse_host(req.loop_adapter, g.n_layers, *loop_host, err))
+            return {model::Status::Error, "deepseek41: " + err};
+        if (loop_run_passes > loop_host->passes)
+            return {model::Status::Error, "deepseek41: --loop-passes " + std::to_string(loop_run_passes) +
+                                              " exceeds adapter trained passes " + std::to_string(loop_host->passes)};
+        if (loop_host->hidden != g.n_embd || loop_host->hc_mult != 4)
+            return {model::Status::Error, "deepseek41: loop adapter geometry mismatch (hidden=" +
+                                              std::to_string(loop_host->hidden) + ", hc_mult=" +
+                                              std::to_string(loop_host->hc_mult) + ")"};
+        if (loop_host->core_start <= 0 || loop_host->core_end > g.n_layers || loop_host->core_start >= loop_host->core_end)
+            return {model::Status::Error, "deepseek41: loop adapter core range out of bounds"};
+        for (int il = loop_host->core_start; il < loop_host->core_end; ++il) {
+            if (ctxp::owns_cache(il, g.compress_ratio[(size_t) il]))
+                return {model::Status::Error, "deepseek41: loop adapter core [" + std::to_string(loop_host->core_start) + "," +
+                                                  std::to_string(loop_host->core_end) + ") contains kv-source layer " +
+                                                  std::to_string(il)};
+        }
+        for (int el : pack_.engram.layers) {
+            if (el >= loop_host->core_start)
+                return {model::Status::Error, "deepseek41: loop adapter core_start " + std::to_string(loop_host->core_start) +
+                                                  " is at or below Engram layer " + std::to_string(el)};
+        }
+        if (loop_run_passes >= 2 || loop_host->control) {
+            const uint64_t extra_rings = (uint64_t) std::max(0, loop_run_passes - 1) *
+                                         (uint64_t) (loop_host->core_end - loop_host->core_start) *
+                                         (uint64_t) kWindowSlots * (uint64_t) win_row_bytes(fmt);
+            const uint64_t n_e = (uint64_t) g.n_embd;
+            const uint64_t entry_f = 3ull * 4ull * n_e + 4ull + 4ull * (uint64_t) std::max(loop_host->entry_rank, 1);
+            const uint64_t scratch_b = 4ull * (uint64_t) kMaxRows *
+                                       (8ull * n_e + 24ull + entry_f + (uint64_t) (kAttnGroups + 1) * (uint64_t) std::max(loop_host->lora_rank, 1));
+            loop_plan_bytes_ = ds41_loop_host_weight_bytes(*loop_host) + extra_rings + scratch_b;
+            loop_plan_core_start_ = loop_host->core_start;
+            loop_plan_core_end_ = loop_host->core_end;
+            loop_plan_passes_ = loop_run_passes;
+        }
+    }
     // gpu-mode split: the layer split cut before any tensor is placed, so every allocation below knows its card
     req_ = &req;
     const bool split_ok = split_open(req.gpus, err);
     req_ = nullptr;   // the request is the caller's: only the hooks above read it, through this pointer
     if (!split_ok) return {model::Status::Error, "deepseek41: " + err};
+    if (loop_host && (card_of(loop_host->core_start) != head_card() || card_of(g.n_layers - 1) != head_card()))
+        return {model::Status::Error, "deepseek41: loop adapter core [" + std::to_string(loop_host->core_start) + "," +
+                                          std::to_string(loop_host->core_end) + ") straddles split cut " +
+                                          std::to_string(cut_)};
     if (!load(reads, req.ple_io == "ram", err)) return {model::Status::Error, "deepseek41: " + err};
+    if (loop_host && (loop_run_passes >= 2 || loop_host->control)) {
+        core::OnDevice here(card_device(head_card()));
+        loop_adapter_ = std::make_unique<DsLoopAdapter>();
+        std::string summary;
+        DsLoopRuntimeCfg lcfg;
+        lcfg.cd_omega = req.loop_cd_omega;
+        lcfg.cd_decay_start = 6000;
+        lcfg.cd_decay_end = 14000;
+        lcfg.cd_min_omega = 0.0f;
+        lcfg.cd_answer_omega = 0.0f;
+        lcfg.think_end_id = req.loop_think_end_id;
+        if (!loop_adapter_->upload(*loop_host, loop_run_passes, lcfg, g.n_layers, summary, err))
+            return {model::Status::Error, "deepseek41: " + err};
+        desc_.state_identity =
+            loop_adapter_->active() ? ds41_loop_state_identity(*loop_host, loop_adapter_->passes(), lcfg) : std::string{};
+        basalt::log::info("basalt deepseek41", "loop adapter loaded on CUDA%d: %s", card_device(head_card()), summary.c_str());
+        loop_host.reset();
+    } else {
+        if (loop_host) {
+            basalt::log::info("basalt deepseek41",
+                              "loop adapter validated (T=%d, trained=%d, base path active; 0 MiB VRAM)",
+                              loop_run_passes, loop_host->passes);
+            loop_host.reset();
+        }
+        desc_.state_identity.clear();
+    }
     if (!resolve_context(req.max_context, err)) return {model::Status::Error, err};
     // the first session (the drafter takes its memory with it), then the KV pool and the expert tier, sized from what it
     // leaves, opened by the first session; what those share queues its reads in the start's plan. The slots beside it are

@@ -258,19 +258,21 @@ void PrefillFfnImpl::plan_peer() {
 // the pinned ring. Piece `seq` of that order sits in ring slot seq % ring_pieces_; a slot is read again once the copy
 // out of it is done. The card's layers, in its order: l is the tier's index too.
 bool PrefillFfnImpl::start_ahead() {
-    const int nl = run_layers_;
+    const int ns = (int) ahead_sched_.size();
+    if (ns <= 0) return false;
     plan_peer();
-    pf_idx_.assign((size_t) nl, std::vector<int32_t>((size_t) g_.n_expert, -1));
-    pf_list_.assign((size_t) nl, {});
-    pf_base_.assign((size_t) nl + 1, 0);
-    for (int l = 0; l < nl; ++l) {
+    pf_idx_.assign((size_t) ns, std::vector<int32_t>((size_t) g_.n_expert, -1));
+    pf_list_.assign((size_t) ns, {});
+    pf_base_.assign((size_t) ns + 1, 0);
+    for (int s = 0; s < ns; ++s) {
+        const int l = ahead_sched_[(size_t) s];
         for (int e = 0; e < g_.n_expert; ++e) {
             const core::ExpertTier::Source src = tier_->locate(l, e);
             if (src.dev || src.pinned || src.peer) continue;
-            pf_idx_[(size_t) l][(size_t) e] = (int32_t) pf_list_[(size_t) l].size();
-            pf_list_[(size_t) l].push_back(e);
+            pf_idx_[(size_t) s][(size_t) e] = (int32_t) pf_list_[(size_t) s].size();
+            pf_list_[(size_t) s].push_back(e);
         }
-        pf_base_[(size_t) l + 1] = pf_base_[(size_t) l] + (int64_t) pf_list_[(size_t) l].size();
+        pf_base_[(size_t) s + 1] = pf_base_[(size_t) s] + (int64_t) pf_list_[(size_t) s].size();
     }
     pf_on_ = false;
     const PromptHost& host = m_.prompt_host();
@@ -288,9 +290,9 @@ bool PrefillFfnImpl::start_ahead() {
     issued_ = consumed_ = 0;
     if (pf_base_.back() > 0) {
         pf_on_ = true;
-        pf_th_ = std::thread([this] { prefetch_loop(run_layers_); });
+        pf_th_ = std::thread([this, ns] { prefetch_loop(ns); });
     }
-    prepare_peer(tier_lo_);
+    prepare_peer(tier_lo_ + ahead_sched_[0]);
     return true;
 }
 
@@ -357,7 +359,8 @@ bool PrefillFfnImpl::ahead_buffers() {
 bool PrefillFfnImpl::issue_next(std::string& err) {
     namespace mmq = basalt::prefill::mmq;
     const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
-    const int l = (int) (issued_ / G), g = (int) (issued_ % G);   // the card's layer, in its order
+    const int s = (int) (issued_ / G), g = (int) (issued_ % G);   // scheduled execution step (loop-aware)
+    const int l = ahead_sched_[(size_t) s];
     Stage& D = dstage_[issued_ % prefillp::kAheadSlots];
     const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + l)];
     const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
@@ -366,7 +369,7 @@ bool PrefillFfnImpl::issue_next(std::string& err) {
     int64_t last = -1;   // the group's last ring piece
     if (pf_on_)
         for (int q = 0; q < kStageExperts && g * kStageExperts + q < g_.n_expert; ++q)
-            if (const int32_t i = pf_idx_[(size_t) l][(size_t) (g * kStageExperts + q)]; i >= 0) last = pf_base_[(size_t) l] + i;
+            if (const int32_t i = pf_idx_[(size_t) s][(size_t) (g * kStageExperts + q)]; i >= 0) last = pf_base_[(size_t) s] + i;
     if (last >= 0 && !wait_ready(last, err)) return false;
     cudaEventSynchronize(D.copied);
     cudaStreamWaitEvent(copy_, D.done, 0);
@@ -394,7 +397,7 @@ bool PrefillFfnImpl::issue_next(std::string& err) {
             D.h_w_gu[q] = dst;
             D.h_w_dn[q] = dst + L.down_off;
         } else {
-            const int64_t seq = pf_base_[(size_t) l] + pf_idx_[(size_t) l][(size_t) e];
+            const int64_t seq = pf_base_[(size_t) s] + pf_idx_[(size_t) s][(size_t) e];
             cudaMemcpyAsync(dst, ring_ + (size_t) (seq % ring_pieces_) * slot_, el.blob_bytes, cudaMemcpyHostToDevice, copy_);
             D.h_w_gu[q] = dst;
             D.h_w_dn[q] = dst + L.down_off;
@@ -442,7 +445,12 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
         cudaStreamSynchronize(st);
         basalt::core::device_copy(h_ids_, ids, (size_t) T * K * 4, cudaMemcpyDeviceToHost);
     }
-    const int buf = il & 1;
+    const int step_s = (int) (consumed_ / G);
+    if (step_s >= (int) ahead_sched_.size() || ahead_sched_[(size_t) step_s] != il - tier_lo_) {
+        err = "deepseek41: prefill ahead schedule desynchronized at layer " + std::to_string(il);
+        return false;
+    }
+    const int buf = step_s & 1;
     cudaEventSynchronize(h_done_[buf]);
     int32_t* const map_h = h_map_[buf];
     int32_t* const tok_h = h_tok_[buf];
@@ -475,7 +483,7 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
     if (tok_n > 0) cudaMemcpyAsync(tok_all_, tok_h, (size_t) tok_n * 4, cudaMemcpyHostToDevice, st);
     int64_t end = 0;
     if (!peer.empty() && !start_peer(il, T, x, by, peer, (int64_t) tok_n, end, map_h, st, err)) return false;
-    if (il + 1 - tier_lo_ < run_layers_) prepare_peer(il + 1);
+    if (step_s + 1 < (int) ahead_sched_.size()) prepare_peer(tier_lo_ + ahead_sched_[(size_t) (step_s + 1)]);
 
     const bool zero_copy = mmq::read_past_bytes(el.gu_type, g_.n_embd) == 0 &&
                            mmq::read_past_bytes(el.d_type, g_.n_ff_exp) == 0;
@@ -555,15 +563,15 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
         }
         cudaEventRecord(D.done, st);
         ++consumed_;
-        while (issued_ < std::min<int64_t>(consumed_ + prefillp::kAheadSlots, (int64_t) run_layers_ * G))
+        while (issued_ < std::min<int64_t>(consumed_ + prefillp::kAheadSlots, (int64_t) ahead_sched_.size() * G))
             if (!issue_next(err)) return false;
     }
     if (!peer.empty() && !active_share(il - tier_lo_)->join(st, err)) return false;
     cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(h_done_[buf], st);
     weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st);
-    if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1) {   // the pinned ring is shared: this card leaves no
-        stop_prefetch();                                       // read of it queued for the other card's turn
+    if (m_.cards() > 1 && step_s == (int) ahead_sched_.size() - 1) {   // the pinned ring is shared: this card leaves no
+        stop_prefetch();                                              // read of it queued for the other card's turn
         cudaStreamSynchronize(copy_);
     }
     return true;
@@ -581,12 +589,13 @@ void PrefillFfnImpl::stop_prefetch() {
     pf_on_ = false;
 }
 
-void PrefillFfnImpl::prefetch_loop(int nl) {
-    for (int l = 0; l < nl; ++l) {
+void PrefillFfnImpl::prefetch_loop(int ns) {
+    for (int s = 0; s < ns; ++s) {
+        const int l = ahead_sched_[(size_t) s];
         const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + l)];
-        const std::vector<int>& list = pf_list_[(size_t) l];
+        const std::vector<int>& list = pf_list_[(size_t) s];
         for (size_t i0 = 0; i0 < list.size();) {
-            const int64_t s0 = pf_base_[(size_t) l] + (int64_t) i0;
+            const int64_t s0 = pf_base_[(size_t) s] + (int64_t) i0;
             int64_t room = 0;
             {
                 std::unique_lock<std::mutex> lk(pf_mu_);
@@ -595,7 +604,7 @@ void PrefillFfnImpl::prefetch_loop(int nl) {
                 room = pf_released_ + ring_pieces_ - s0;
             }
             const size_t i1 = std::min(list.size(), i0 + (size_t) room);
-            auto at = [&](size_t i) { return ring_ + (size_t) ((pf_base_[(size_t) l] + (int64_t) i) % ring_pieces_) * slot_; };
+            auto at = [&](size_t i) { return ring_ + (size_t) ((pf_base_[(size_t) s] + (int64_t) i) % ring_pieces_) * slot_; };
             std::atomic<bool> ok{true};
             std::atomic<size_t> next{i0};
             auto worker = [&] {
@@ -610,7 +619,7 @@ void PrefillFfnImpl::prefetch_loop(int nl) {
             for (std::thread& t : th) t.join();
             std::lock_guard<std::mutex> lk(pf_mu_);
             if (!ok) pf_failed_ = true;
-            pf_ready_ = pf_base_[(size_t) l] + (int64_t) i1;
+            pf_ready_ = pf_base_[(size_t) s] + (int64_t) i1;
             pf_cv_.notify_all();
             i0 = i1;
         }

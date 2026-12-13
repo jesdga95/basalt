@@ -185,6 +185,23 @@ every MoE model: [quality](../precision/quality.md#lossy-routing-flags); what th
 [precision](../precision/deepseek41.md#lossy-routing-flags). Without them, output still depends on which experts are resident, so a
 different RAM tier size can change the text ([precision](../precision/deepseek41.md#experts-and-placement)).
 
+## Recurrent loop adapter
+
+Opt-in (`--loop-adapter PATH`, off by default). Loads a `sushi-dsv41-loop-v1` adapter directory (or its `loop.json`) that runs a
+contiguous core of non-cache-owning layers (`core_layers`, such as layers 24 to 35) for `--loop-passes` passes (default `2`,
+range `1..trained_passes`), mixing the entry hidden state into each pass with per-pass gates (`entry_embed`, `gate_linear`),
+per-pass SWA KV rings, and optional LoRA deltas on the core and coda layers. In split mode the core layers must sit on one card,
+and core layers receive `passes`x weight in the VRAM expert tier (composed multiplicatively with the 40-layer routing demand table).
+With `--loop-passes 1` on a non-control adapter, the checkpoint is validated and the base path runs directly with zero VRAM upload.
+
+### Parameters
+
+- `--loop-adapter PATH`: adapter directory or `loop.json` (validated against the model's layer count, cache-owning layers, and Engram layers).
+- `--loop-passes N`: passes over the core (`default 2`, range `1..trained_passes`; values above the adapter's trained passes are refused).
+- `--loop-cd-omega F`: ratio-preserving hidden-state contrastive weight (`LoopCD-Hidden`) applied to the final core pass
+  (`default 0.0`, off). When non-zero, `omega` decays linearly from `6000` to `14000` generated tokens down to `0.0`
+  and zeroes once `</think>` is emitted (resolved from the pack vocabulary).
+
 ## Limits
 
 - **Two-card idle sleep** (peer mode) happens only when the GPU state fits in free RAM with 8 GiB to spare. On 121 GiB of RAM, two cards held
