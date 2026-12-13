@@ -1,4 +1,6 @@
 #include "common.hpp"
+#include "gdn_fold.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -162,7 +164,9 @@ bool Verifier::capture_commit_gdn_batch(int R, std::string& err) {
     ga.C = (int) C; ga.h_k = (int) g.ssm_k_heads; ga.h_v = (int) HV; ga.n_rows = (int) std::min<int64_t>(R, segf_cap_);
     ga.single_in_place = batch_gdn_in_place(g.n_embd) ? 1 : 0;
     for (int64_t l = lb_; l < le_; ++l) ga.n_layers += is_qsa_layer(g, l) ? 0 : 1;
+    ga.conv_only = fold_ != nullptr ? 1 : 0;   // the fold: the kept rows wait in P (gdn_fold.cpp)
     gdn_commit_layers_seg(ga, cs_, kCommitSegBlocks);
+    if (fold_ != nullptr) fold_record_commit(R, cs_);
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (ce != cudaSuccess) {
@@ -195,6 +199,32 @@ bool Verifier::evict_batch_graph(int keep) {
     if (c != commit_bm_.end()) { if (c->second != nullptr) cudaGraphExecDestroy(c->second); commit_bm_.erase(c); }
     bm_used_.erase(victim);
     basalt::log::info("basalt verify", "the device is full: the %d-row batch window's graphs are given up for the %d-row one's", victim, keep);
+    return true;
+}
+
+// Every batch graph goes (the fold's park and its return both need it: the graphs that captured the fold cannot
+// come back with it, and the ones captured without it cannot stay).  The streams idle first; nothing else is touched.
+bool Verifier::drop_batch_graphs(std::string& err) {
+    const OnDevice on_device(device_);
+    for (cudaStream_t s : {cs_, cm_}) {
+        if (const cudaError_t ce = cudaStreamSynchronize(s); ce != cudaSuccess) {
+            err = std::string("verify: dropping the batch graphs: ") + cudaGetErrorString(ce);
+            return false;
+        }
+    }
+    for (auto& kv : exec_bm_)
+        if (kv.second != nullptr) cudaGraphExecDestroy(kv.second);
+    for (auto& kv : commit_bm_)
+        if (kv.second != nullptr) cudaGraphExecDestroy(kv.second);
+    for (auto& kv : commit_gm_)
+        if (kv.second != nullptr) cudaGraphExecDestroy(kv.second);
+    exec_bm_.clear();
+    commit_bm_.clear();
+    commit_gm_.clear();
+    bm_used_.clear();
+    last_t_ = 0;
+    last_cap_ = 0;
+    last_batch_ = false;
     return true;
 }
 

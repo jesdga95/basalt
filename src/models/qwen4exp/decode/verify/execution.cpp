@@ -1,6 +1,8 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/gpu_wait.hpp"
 #include "common.hpp"
+#include "gdn_fold.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
@@ -412,7 +414,9 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     // then releases every verifier's GPU waits (release_live_verifiers) before it ends the engine, so no spin kernel
     // outlives the process - which could leave the GPU in a lost state.  The wait itself stays a blocking sync: polling
     // with cudaStreamQuery here would cost decode time (a core calling the driver beside the expert workers).
-    const cudaError_t se = cudaStreamSynchronize(cs_);
+    // With the GDN fold it sleeps through most of the wait a window of T tokens has taken so far, then waits the same way.
+    GdnFold* const lf = fold_ != nullptr ? fold_ : fold_parked_;
+    const cudaError_t se = basalt::core::stream_sync(cs_, fold_lazy(lf, &GdnFold::lazy_solo, T));
     gm.mark(-1);
     const bool dm_ok = dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;

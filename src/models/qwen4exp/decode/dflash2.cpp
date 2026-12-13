@@ -315,12 +315,55 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
     rope.rot = c_.head_dim;
     rope.theta = c_.theta;
     const int per = kv_layers(ln, T);
+    // The window's rows 0 .. T - 1 as segments in row order: each slot's kept rows (seg_slot = the slot) and the rows
+    // between them no slot keeps (-1, written to the junk ring), so a layer's ring writes for every slot are one launch
+    // (the same bits as a launch a slot). Rows two slots share fall back to the launch a slot.
+    kernels::PrepSegs ps;
+    int seg_slot[kernels::kWindowSegsMax];
+    bool segs = junk_kv_ != nullptr && count > 1;
+    if (segs) {
+        int ord[kernels::kWindowSegsMax];
+        int m = 0;
+        for (int i = 0; i < count && segs; ++i)
+            if (n[i] > 0) {
+                if (m < kernels::kWindowSegsMax) ord[m++] = i;
+                else segs = false;
+            }
+        std::sort(ord, ord + m, [&](int a, int b) { return row0[a] < row0[b]; });
+        int at = 0;
+        const auto add = [&](int r0, int slot, int64_t cell) {
+            if (ps.n >= kernels::kWindowSegsMax) { segs = false; return; }
+            ps.row0[ps.n] = r0;
+            ps.cell_host[ps.n] = cell;
+            seg_slot[ps.n++] = slot;
+        };
+        for (int k = 0; k < m && segs; ++k) {
+            const int i = ord[k];
+            if (row0[i] < at) { segs = false; break; }
+            if (row0[i] > at) add(at, -1, 0);
+            add(row0[i], i, pos[i]);
+            at = row0[i] + n[i];
+        }
+        if (segs && at < T) add(at, -1, 0);
+        segs = segs && ps.n > 0;
+        if (segs) ps.row0[ps.n] = T;
+    }
     for (int l = 0; l < c_.layers; ++l) {
         const Layer& D = L_[(size_t) l];
         const int l0 = l - l % per;
         if (l == l0) kv_project(ln, T, l0, std::min(c_.layers, l0 + per), s);
         const float* kb = ln.kb + (size_t) (l - l0) * T * KV;
         const float* vb = ln.vb + (size_t) (l - l0) * T * KV;
+        if (segs) {
+            for (int k = 0; k < ps.n; ++k) {
+                const int i = seg_slot[k];
+                ps.kc[k] = i >= 0 ? rings_[(size_t) sess[i]][(size_t) l].k : junk_kv_;
+                ps.vc[k] = i >= 0 ? rings_[(size_t) sess[i]][(size_t) l].v : junk_kv_ + (size_t) cap_ * KV;
+            }
+            kernels::attn_qk_prepare_segs(nullptr, kb, vb, nullptr, D.k_norm, c_.eps, rope, ln.pos3, 0, c_.n_kv, nullptr, ps, s,
+                                          c_.head_dim, false, cap_);
+            continue;
+        }
         for (int i = 0; i < count; ++i) {
             if (n[i] <= 0) continue;
             const Ring& rg = rings_[(size_t) sess[i]][(size_t) l];
@@ -756,7 +799,7 @@ bool Dflash2Drafter::take_batch(uint64_t gen, int i, cudaStream_t s, int32_t* id
     }
     if (!batch_synced_) {
         scratch_in_flight_ = false;
-        batch_failed_ = !draft_ok(cudaStreamSynchronize(s), err);
+        batch_failed_ = !draft_ok(stream_sync(s, lazy_ ? &lazy_batch_ : nullptr), err);
         if (batch_failed_) return false;
         batch_synced_ = true;
     }
@@ -770,7 +813,7 @@ bool Dflash2Drafter::take_batch(uint64_t gen, int i, cudaStream_t s, int32_t* id
 bool Dflash2Drafter::take(cudaStream_t s, int32_t* ids, float* conf, int max_n, int& out_n, std::string& err) {
     out_n = 0;
     scratch_in_flight_ = false;
-    if (!draft_ok(cudaStreamSynchronize(s), err)) return false;
+    if (!draft_ok(stream_sync(s, lazy_ ? &lazy_draft_ : nullptr), err)) return false;
     const int n = std::min(drafts(), max_n);
     std::copy(h_ids_, h_ids_ + n, ids);
     std::copy(h_conf_, h_conf_ + n, conf);

@@ -279,6 +279,9 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
             " can be lent";
         return false;
     }
+    // --exp gdn_fold: off while the picture is worked on (its pending rows settle, the fold's graphs go); the
+    // encoder's work ending (Session::images_done) brings it back
+    if (ver.fold_on() && (!commit_settle(e) || !ver.fold_suspend(e))) return false;
     const int32_t first = (int32_t) (p.cache->slots() - k);
     for (int64_t l = p.lb; l < p.le; ++l)
         for (int64_t ex = 0; ex < g.n_expert; ++ex) {
@@ -327,6 +330,15 @@ void Engine::vis_detach() {
     res_upload();
 }
 
+// --exp gdn_fold: the fold comes back once the picture's encoder work ended (Session::images_done): the commit
+// stream lands, then the graphs captured without the fold go and the parked fold takes its place
+bool Engine::vis_fold_back(std::string& e) {
+    if (!ver.fold_parked()) return true;
+    if (!commit_settle(e) || !ver.wait_commit(e) || !ver.fold_resume(e)) return false;
+    basalt::log::info("basalt serve", "gdn fold: on after the picture's encoder work ended");
+    return true;
+}
+
 bool Engine::vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e) {
     if (!vis_attach(std::max<int64_t>((int64_t) (sz.w / 16) * (sz.h / 16) / 4, 1), e)) return false;
     if (!vis_enc.encode(patches, sz, rows)) {
@@ -362,12 +374,26 @@ Result Session::encode_patches(const std::vector<float>& patches, int w, int h, 
     return {};
 }
 
-void Session::images_done() { e_.vis_detach(); }
+void Session::images_done() {
+    e_.vis_detach();
+    std::string e;
+    if (!e_.vis_fold_back(e))
+        basalt::log::error("basalt serve", "gdn fold: stays off, it could not come back: %s", e.c_str());
+}
 
 Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid) {
+    std::string err;
+    // the fold's pending rows of this slot go into its state before the picture's rows read into it, as a text
+    // prompt's read does; a zero at position 0 takes the slot to a new generation the session must adopt
+    if (e_.ver.fold_on()) {
+        if (!e_.commit_settle(err)) return {Status::Error, err};
+        if (pos > 0 && !e_.gdn_current(b_, "picture", true, err)) return {Status::Error, err};
+    }
     clear_drawn();
     reading_ = true;
-    return e_.slot_embeddings(b_, rows, n_rows, pos, grid);
+    const Result res = e_.slot_embeddings(b_, rows, n_rows, pos, grid);
+    if (res.ok() && pos == 0 && e_.ver.fold_on()) bind_gen();
+    return res;
 }
 
 }  // namespace basalt::models::qwen4exp::serve

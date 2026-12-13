@@ -163,6 +163,13 @@ bool Engine::vram_reserve(int64_t mib, int64_t& slots_now, std::string& e) {
 }
 
 Engine::~Engine() {
+    std::string fe;
+    if (!vis_fold_back(fe)) basalt::log::error("basalt serve", "gdn fold: stays off, it could not come back: %s", fe.c_str());
+    if (ver.fold_on()) {
+        const std::string fs = ver.fold_summary();
+        if (ver.fold_check_failed()) basalt::log::error("basalt batch", "gdn fold: %s", fs.c_str());
+        else basalt::log::info("basalt batch", "gdn fold: %s", fs.c_str());
+    }
     if (loan_return_.worker.joinable()) loan_return_.worker.join();
     ba_join();
     {

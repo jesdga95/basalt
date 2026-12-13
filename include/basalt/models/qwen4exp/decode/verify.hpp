@@ -404,11 +404,34 @@ public:
                            PoolMultiFn pool, void* user, int32_t* out, std::string& err);
     /// Keep the first n_keep[s] (1..lens[s]) rows of segment s: its slot's state advances by those tokens only and
     /// is exactly what a solo commit of that many leaves.
-    bool commit_slots(const int* n_keep, std::string& err);
+    /// With the GDN fold on, `keep` names the window: its ticket and its slots as their sessions hold them.
+    struct FoldKeep { uint64_t ticket = 0; const int* slots = nullptr; const uint32_t* gens = nullptr; int n = 0; };
+    bool commit_slots(const int* n_keep, std::string& err, const FoldKeep* keep = nullptr);
     /// The same in two halves: `begin` stages the counts and launches the commit graph, `end` waits for it.  What
     /// does not read the committed state (the draft layer from the window's rows) can run between them.
-    bool commit_slots_begin(const int* n_keep, std::string& err);
+    bool commit_slots_begin(const int* n_keep, std::string& err, const FoldKeep* keep = nullptr);
     bool commit_slots_end(std::string& err);
+
+    // ---- the GDN fold (--exp gdn_fold): what each entry point does is in src/models/qwen4exp/decode/verify/gdn_fold.hpp
+    bool fold_init(int mode, std::string& err);
+    bool fold_on() const { return fold_ != nullptr; }
+    bool fold_parked() const { return fold_parked_ != nullptr; }
+    bool fold_suspend(std::string& err), fold_resume(std::string& err);
+    uint64_t fold_ticket() const;
+    uint32_t fold_gen(int slot) const;
+    bool fold_settle(const int* slots, int n, const char* why, bool writes, std::string& err);
+    bool fold_restore_begin(int slot, std::string& err), fold_restored(int slot, std::string& err);
+    bool fold_release(int slot, std::string& err);
+    void fold_zeroed(int slot, bool ok);
+    bool fold_zero_check(int slot, std::string& err);
+    void fold_revoke_window();
+    std::string fold_summary();
+    bool fold_check_failed() const;
+    int fold_pending(int slot) const;
+    bool fold_current(int slot) const;
+    bool fold_digest(int slot, uint64_t d[3], std::string& err);
+    void fold_fail_next_stage();
+    bool fold_counts(int slot, uint64_t c[4], std::string& err);
     /// A slot's sampling (temperature / top_p / top_k / min_p / seed / penalties, the histories by set_batch_history):
     /// its row is drawn again on the last stage with Philox(seed, position), as a solo window draws it.  Greedy by
     /// default.  Set on the first stage, it reaches the last.
@@ -580,6 +603,30 @@ private:
     bool pdl_off_ = false;                 ///< ... a window failed to capture with it: the later ones go without
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
+    struct GdnFold;
+    GdnFold* fold_ = nullptr;   // --exp gdn_fold (fold_init)
+    GdnFold* fold_parked_ = nullptr;   // the fold while it is off for an image (fold_suspend / fold_resume)
+    bool drop_batch_graphs(std::string& err);
+    void fold_free();
+    float* fold_gdn_base(int slot) const;
+    bool fold_confirm_commit(std::string& err);
+    void fold_commit_end(bool ok);
+    bool fold_stage(const int* slots, const int* lens, int S, std::string& err);   // stage_batch's fold half
+    void fold_launched(const int* slots, int S);   // the staged lengths
+    void fold_window_end(bool ok);
+    bool fold_window_read(std::string& err);
+    bool fold_window_check(std::string& err);
+    std::string fold_verdict() const;
+    bool fold_keep(const int* n_keep, const FoldKeep* keep, std::string& err);
+    void fold_commit_launched(const int* n_keep, bool ok);
+    bool fold_boundary_check(int slot, std::string& err);
+    bool fold_poll(std::string& err);
+    bool fold_check_ok(std::string& err) const;
+    void fold_note(int i, const uint64_t before[4], int at, const char* where);
+    void fold_record_inputs(int T, cudaStream_t cs);
+    void fold_record_layer(int64_t gi, const basalt::kernels::DecRecArgs& ra, int n, cudaStream_t cs);
+    void fold_record_commit(int R, cudaStream_t cs);
+    static uint64_t fold_bytes(const ModelGeometry& g, int slots, int max_t, int mode);
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
     /// One window graph per (hand-off base, row count, doorbell variant) and one commit graph per row count.  Which
