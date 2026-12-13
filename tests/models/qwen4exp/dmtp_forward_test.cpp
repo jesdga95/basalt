@@ -106,7 +106,8 @@ int main(int argc, char** argv) {
     ModelGeometry g;
     g.n_embd = e->i64();
     g.n_layers = b->i64();
-    g.hc = hc->i64();
+    const Json* target_hc = kv->get("qwen4exp.hyper_connection.count");
+    g.hc = target_hc ? target_hc->i64() : hc->i64();
     if (g.n_embd != c.n_embd) return fail("the case is " + std::to_string(c.n_embd) + " wide, the pack " + std::to_string(g.n_embd));
     const ModelFile::Section* sec = mf.find("dmtp");
     if (sec == nullptr) return fail("the pack has no dmtp section");

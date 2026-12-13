@@ -71,6 +71,16 @@ On when the pack has the MTP drafter. `--spec N` sets the window (default 8: the
 plain decoding's ([precision](../precision/qwen38-flash-next.md#drafting-does-not-change-output)). Structured output drafts best
 and prose least.
 
+For DMTP, use a pack with native MTP and the matching
+[Next-120B draft](https://huggingface.co/Piggy12/Qwen3.8-next-120b-dmtp), not the Qwen4-35B-A3B draft.
+Append it to a copy of the pack, then select it explicitly:
+
+    python tools/convert/convert.py --dmtp DRAFT_DIRECTORY --into COPY.basalt --undo-dir UNDO_DIRECTORY
+    basalt serve COPY.basalt --drafter dmtp --spec 8
+
+The native MTP proposes T1. The block drafter conditions on the T1 embedding and MTP hidden state and
+proposes six more tokens. The target verifies all seven; the standard eight-row window includes the anchor.
+
 ## Parallel slots
 
 Slots come from the elastic KV: one request runs at a time unless `--max-running N` asks for up to 64

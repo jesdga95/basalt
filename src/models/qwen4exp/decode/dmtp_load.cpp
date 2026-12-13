@@ -81,6 +81,8 @@ struct Shape { int64_t rows, K; };
 std::vector<Shape> layer_shapes(const DmtpConfig& c, int64_t N) {
     const int64_t AQ = (int64_t) c.n_head * c.head_dim, KV = (int64_t) c.n_kv * c.head_dim,
                    conv = 4 * (N / c.conv_group), wide = (int64_t) c.hc * N, lr = c.hc_lowrank;
+    if (c.flash_next)
+        return {{AQ, N}, {KV, N}, {KV, N}, {N, AQ}, {c.ff, N}, {c.ff, N}, {N, c.ff}, {conv, N}, {conv, N}};
     return {{2 * AQ, N}, {KV, N}, {KV, N}, {N, AQ}, {c.ff, N}, {c.ff, N}, {N, c.ff}, {conv, N}, {conv, N},
             {lr, wide}, {wide, lr}, {lr, wide}, {wide, lr}};
 }
@@ -114,11 +116,15 @@ void lane_workspace(int64_t N, int64_t lr, int64_t cr, int64_t wide, int64_t NT,
     need(small, N * NT, {N}, R);
     need(big, N, {KV, KV}, R);
     need(small, N, {4 * groups}, B);
-    need(big, N, {2 * AQ, KV, KV}, B);
+    need(big, N, {lr ? 2 * AQ : AQ, KV, KV}, B);
     need(big, AQ, {N}, B);
     need(big, N, {ff, ff}, B, big == wg::Format::Nvfp4 ? wg::Epilogue::SwiGLU : wg::Epilogue::Store);
     need(big, ff, {N}, B);
     need(wg::Format::Bf16, N, {rank}, B);
+    if (lr == 0) {   // Flash-Next: [RMS(E(T1)), RMS(h_mtp)] in one projection, no HC mixers
+        need(small, 2 * N, {N}, 1);
+        return;
+    }
     if (small == wg::Format::Bf16) {   // a mixer's read: its down and the inject rows in one call
         need(wg::Format::Bf16, wide, {lr, hc}, B);
     } else {   // the inject rows stay BF16: the two products run apart
@@ -131,7 +137,9 @@ void lane_workspace(int64_t N, int64_t lr, int64_t cr, int64_t wide, int64_t NT,
 }
 
 // The models a published DMTP draft exists for; a pack of any other model does not take one.
-const char* const draft_models[] = {"Qwen4-35B-A3B"};
+bool flash_model(const std::string& name) {
+    return name == "Qwen3.8-Flash-Next" || name == "Qwen3.8-Flash-Next GSQ-RCO" || name == "Qwen3.8-Next-120B";
+}
 
 // The pack's model, read from the GGUF metadata's general.name; a trailing parenthesized part (the
 // projector's tag) is not the model's name, and an unnamed pack reads as empty.
@@ -151,9 +159,8 @@ std::string pack_model(const Json& meta) {
 bool DmtpConfig::from_meta(const Json& meta, const ModelGeometry& g, uint64_t section_bytes, DmtpConfig& c, std::string& err) {
     const std::string model = pack_model(meta);
     if (model.empty()) { err = "dmtp: the pack does not name its model, so no dmtp draft exists for it"; return false; }
-    bool listed = false;
-    for (const char* m : draft_models) if (model == m) { listed = true; break; }
-    if (!listed) { err = "dmtp: " + model + " has no dmtp draft"; return false; }
+    c.flash_next = flash_model(model);
+    if (!c.flash_next && model != "Qwen4-35B-A3B") { err = "dmtp: " + model + " has no dmtp draft"; return false; }
     const Json* d = meta.get("dmtp");
     if (d == nullptr || !d->is_object()) { err = "dmtp: the pack has no meta.dmtp"; return false; }
     bool ok = true;
@@ -180,7 +187,8 @@ bool DmtpConfig::from_meta(const Json& meta, const ModelGeometry& g, uint64_t se
     if (!ok || !real(*d, "rope_theta", c.theta) || !real(*d, "eps", c.eps) || !real(*d, "clip_mlp", c.clip) ||
         !flag(*d, "causal", causal) || t == nullptr || !t->is_array() || f == nullptr || !f->is_array() || sr == nullptr ||
         !sr->is_array() || sr->count != 2 || sr->items.size() < 2 || cond == nullptr || !cond->is_object() ||
-        !text(*d, "mask_mode", "consecutive") || !text(*cond, "type", "frozen_t1_lowrank_rmsnorm") || !real(*cond, "eps", c.cond_eps)) {
+        !text(*d, "mask_mode", c.flash_next ? "shared" : "consecutive") ||
+        !text(*cond, "type", c.flash_next ? "t1_fusion" : "frozen_t1_lowrank_rmsnorm") || !real(*cond, "eps", c.cond_eps)) {
         err = "dmtp: meta.dmtp lacks a setting the engine runs";
         return false;
     }
@@ -194,6 +202,21 @@ bool DmtpConfig::from_meta(const Json& meta, const ModelGeometry& g, uint64_t se
     if (!layer_list(*t, g.n_layers, c.targets, err, "target layer")) return false;
     if (!layer_list(*f, c.layers, c.full_layers, err, "full-attention layer")) return false;
     const int64_t N = g.n_embd;
+    if (c.flash_next) {
+        // The published Next-120B draft has no HC layers of its own. Constrain the layout before any sizing,
+        // including the layer order consumed by fc and the trained two-anchor conditioning.
+        if (N != 2560 || g.n_layers != 48 || g.hc != 4 || c.block != 8 || c.layers != 5 || c.head_dim != 128 ||
+            c.n_kv != 8 || c.n_head != 32 || c.conv_group != 16 || c.ff != 7680 || c.hc != 1 || c.hc_lowrank != 0 ||
+            c.cond_rank != 0 || c.rotary != 128 || c.theta != 10000.0f || c.eps != 1e-6f || c.cond_eps != 1e-6f ||
+            c.clip != 0 || c.top_k != 16 || c.rank != 256 || c.window != 2048 || c.mask_id != 248077 || c.causal ||
+            c.t1_slot != 1 || c.scored_first != 1 || c.scored_last != 6 || !c.full_layers.empty() ||
+            c.targets != std::vector<int>{5, 15, 25, 35, 45} || !text(*d, "target_hidden_source", "layer_output_mean") ||
+            section_bytes < 616177920ull * 2) {
+            err = "dmtp: the draft does not match the Flash-Next target or T1 fusion layout";
+            return false;
+        }
+        return true;
+    }
     if (c.block != 8 || c.layers < 1 || c.head_dim != 256 || c.n_kv < 1 || c.n_head % c.n_kv != 0 ||
         c.n_head / c.n_kv > kernels::kGqaMaxGroup || c.conv_group < 1 || N % c.conv_group != 0 || N % 256 != 0 || g.hc < 1 ||
         c.hc != g.hc || c.hc_lowrank < 1 || c.cond_rank < 1 || c.rotary < 2 || c.rotary % 2 != 0 || c.rotary > c.head_dim ||
@@ -221,7 +244,7 @@ uint64_t DmtpDrafter::plan_bytes(const DmtpConfig& c, const ModelGeometry& g, in
     const uint64_t ring_cells = (uint64_t) std::max<int64_t>(0, sliding) * (uint64_t) cap + (uint64_t) full * (uint64_t) cells;
     const uint64_t rings = (uint64_t) sessions * 2 * ring_cells * KV * 2;
     const uint64_t taps = (uint64_t) kTapRows * c.targets.size() * N * (4 + 2);
-    const uint64_t scratch = kernels::gqa_decode_scratch_floats(cells + 64, c.block, c.n_head) * 4;
+    const uint64_t scratch = kernels::gqa_decode_scratch_floats(cells + 64, c.block, c.n_head, c.head_dim) * 4;
     if (wf != DmtpWeights::Bf16) {   // the rounded projections in place of their BF16
         const wg::Format big = wg::Format::Nvfp4, small = wg::Format::Q8;
         const int64_t NT = (int64_t) c.targets.size(), wide = (int64_t) c.hc * N, lr = c.hc_lowrank, cr = c.cond_rank;
@@ -231,13 +254,18 @@ uint64_t DmtpDrafter::plan_bytes(const DmtpConfig& c, const ModelGeometry& g, in
             bf += (uint64_t) c.layers * sh[(size_t) i].rows * sh[(size_t) i].K * 2;
             rounded += (uint64_t) c.layers * mat_bytes(i < kBigMats ? big : small, sh[(size_t) i].rows, sh[(size_t) i].K);
         }
-        for (const Shape& s2 : {Shape{lr, wide}, Shape{wide, lr}}) {   // the final mixer
-            bf += (uint64_t) s2.rows * s2.K * 2;
-            rounded += mat_bytes(small, s2.rows, s2.K);
-        }
-        for (const Shape& s2 : {Shape{cr, N}, Shape{N, cr}}) {   // the conditioner
-            bf += (uint64_t) s2.rows * s2.K * 2;
-            rounded += mat_bytes(small, s2.rows, s2.K);
+        if (c.flash_next) {
+            bf += (uint64_t) N * 2 * N * 2;
+            rounded += mat_bytes(small, N, 2 * N);
+        } else {
+            for (const Shape& s2 : {Shape{lr, wide}, Shape{wide, lr}}) {   // the final mixer
+                bf += (uint64_t) s2.rows * s2.K * 2;
+                rounded += mat_bytes(small, s2.rows, s2.K);
+            }
+            for (const Shape& s2 : {Shape{cr, N}, Shape{N, cr}}) {   // the conditioner
+                bf += (uint64_t) s2.rows * s2.K * 2;
+                rounded += mat_bytes(small, s2.rows, s2.K);
+            }
         }
         section_bytes = section_bytes - std::min(section_bytes, bf) + rounded;
     }
@@ -254,7 +282,7 @@ uint64_t DmtpDrafter::plan_bytes(const DmtpConfig& c, const ModelGeometry& g, in
         const uint64_t ws0 = (p0 + t0) * 4, ws1 = (p1 + t1) * 4;
         uint64_t staging = q8_bytes(N, N * (int64_t) c.targets.size());
         for (const Shape& sh : layer_shapes(c, N)) staging = std::max(staging, q8_bytes(sh.rows, sh.K));
-        staging = std::max(staging, q8_bytes(c.cond_rank, N));
+        staging = std::max(staging, q8_bytes(c.flash_next ? 2 * N : c.cond_rank, N));
         rounded_ws = 2 * (ws1 > ws0 ? ws1 - ws0 : 0) + wg::act_bytes(c.ff) + staging;
     }
     uint64_t screen = 0;
@@ -311,7 +339,15 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
     bool ok = true;
     // BF16: the section's bytes, as they are, to the device; rounded: each tensor on its own
     if (wf == DmtpWeights::Bf16) {
-        w_ = (uint8_t*) dev(section.bytes, ok);
+        // A safetensors header is padded to eight bytes. Align the tensor data (not the header) for BF16 loads.
+        uint64_t offset = 0;
+        if (!dflash2_span(tens->get("fc.weight"), (uint64_t) N * N * NT * 2, section.bytes, offset)) {
+            err = "dmtp: missing or invalid fc.weight";
+            return false;
+        }
+        const size_t pad = (16 - offset % 16) % 16;
+        w_ = (uint8_t*) dev(section.bytes + pad, ok);
+        if (w_) w_ += pad;
         if (!ok || cudaMemcpy(w_, host.data(), section.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "dmtp: the weights do not fit on the device";
             return false;
@@ -329,6 +365,10 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
         Mat m;
         if (!find(name, elems, off)) return m;
         if (w_ != nullptr) {
+            if ((uintptr_t) (w_ + off) % 16 != 0) {
+                err = "dmtp: misaligned BF16 tensor " + name;
+                return m;
+            }
             m.w = w_ + off;
             return m;
         }
@@ -357,7 +397,7 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
         if (q8d == nullptr) {   // sized for the largest projection
             uint64_t most = q8_bytes(N, N * NT);
             for (const Shape& sh : layer_shapes(c_, N)) most = std::max(most, q8_bytes(sh.rows, sh.K));
-            most = std::max(most, q8_bytes(cr, N));
+            most = std::max(most, q8_bytes(c_.flash_next ? 2 * N : cr, N));
             if (cudaMalloc(&q8d, most) != cudaSuccess) {
                 q8d = nullptr;
                 (void) cudaGetLastError();
@@ -435,11 +475,18 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
         return m;
     };
     fc_ = mat(small_, "fc.weight", N, N * NT);
-    hidden_norm_ = f32("hidden_norm.weight", N, true);   // zero-centered: norm_pack takes the offset folded
-    final_ = mixer("hc_mixer.");
-    cond_norm_ = f32("mtp_prefix_conditioner.norm.weight", N, false);
-    cond_down_ = mat(small_, "mtp_prefix_conditioner.down_proj.weight", cr, N);
-    cond_up_ = mat(small_, "mtp_prefix_conditioner.proj.weight", N, cr);
+    hidden_norm_ = f32("hidden_norm.weight", N, !c_.flash_next);
+    if (c_.flash_next) {
+        final_norm_ = f32("norm.weight", N, false);
+        cond_emb_norm_ = f32("mtp_prefix_conditioner.norm1.weight", N, false);
+        cond_norm_ = f32("mtp_prefix_conditioner.norm2.weight", N, false);
+        cond_fc_ = mat(small_, "mtp_prefix_conditioner.linear_fc.weight", N, 2 * N);
+    } else {
+        final_ = mixer("hc_mixer.");
+        cond_norm_ = f32("mtp_prefix_conditioner.norm.weight", N, false);
+        cond_down_ = mat(small_, "mtp_prefix_conditioner.down_proj.weight", cr, N);
+        cond_up_ = mat(small_, "mtp_prefix_conditioner.proj.weight", N, cr);
+    }
     sel_h_ = bf("candidate_selector.hidden_projection.weight", (int64_t) c_.rank * N);
     const uint16_t *pred = nullptr, *succ = nullptr;
     {   // the codebooks: [vocab][rank] each, the vocabulary checked at bind
@@ -454,7 +501,7 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
         const std::string p = "layers." + std::to_string(l) + ".";
         Layer& D = L_[(size_t) l];
         D.full = std::find(c_.full_layers.begin(), c_.full_layers.end(), l) != c_.full_layers.end();
-        D.q = q_gate(p);
+        D.q = c_.flash_next ? mat(big_, p + "self_attn.q_proj.weight", AQ, N) : q_gate(p);
         D.k = mat(big_, p + "self_attn.k_proj.weight", KV, N);
         D.v = mat(big_, p + "self_attn.v_proj.weight", KV, N);
         D.o = mat(big_, p + "self_attn.o_proj.weight", N, AQ);
@@ -463,12 +510,17 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
         D.down = mat(big_, p + "mlp.down_proj.weight", N, c_.ff);
         D.conv_a = mat(small_, p + "attention_conv.kernel_projection.weight", 4LL * groups, N);
         D.conv_f = mat(small_, p + "mlp_conv.kernel_projection.weight", 4LL * groups, N);
-        D.mix_a = mixer(p + "attn_hc.");
-        D.mix_m = mixer(p + "mlp_hc.");
-        D.inject_a = bf(p + "attn_hc.block_inject_weight.weight", hc * wide);   // the combine kernel reads it: BF16
-        D.inject_m = bf(p + "mlp_hc.block_inject_weight.weight", hc * wide);
-        D.q_norm = f32(p + "self_attn.q_norm.weight", HD, true);   // Gemma norms: the offset folded for attn_qk_prepare
-        D.k_norm = f32(p + "self_attn.k_norm.weight", HD, true);
+        if (c_.flash_next) {
+            D.attn_norm = f32(p + "input_layernorm.weight", N, false);
+            D.post_norm = f32(p + "post_attention_layernorm.weight", N, false);
+        } else {
+            D.mix_a = mixer(p + "attn_hc.");
+            D.mix_m = mixer(p + "mlp_hc.");
+            D.inject_a = bf(p + "attn_hc.block_inject_weight.weight", hc * wide);
+            D.inject_m = bf(p + "mlp_hc.block_inject_weight.weight", hc * wide);
+        }
+        D.q_norm = f32(p + "self_attn.q_norm.weight", HD, !c_.flash_next);
+        D.k_norm = f32(p + "self_attn.k_norm.weight", HD, !c_.flash_next);
         D.base_a = f32(p + "attention_conv.base_kernel", 4 * N, false);
         D.base_f = f32(p + "mlp_conv.base_kernel", 4 * N, false);
     }
@@ -508,12 +560,15 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
     emb_ = (float*) dev((size_t) B * N * 4, ok);
     mask_x_ = (float*) dev((size_t) (B - 2) * N * 4, ok);
     delta_ = (float*) dev((size_t) N * 4, ok);
-    hn_ = (float*) dev((size_t) N * 4, ok);
-    cd_ = (float*) dev((size_t) cr * 4, ok);    x_ = (float*) dev((size_t) B * wide * 4, ok);
-    xhat_ = (float*) dev((size_t) B * wide * 4, ok);
-    mixw_ = (float*) dev((size_t) B * wide * 4, ok);
-    z_ = (float*) dev((size_t) B * lr * 4, ok);
-    gate_ = (float*) dev((size_t) B * lr * 4, ok);
+    hn_ = (float*) dev((size_t) (c_.flash_next ? 2 : 1) * N * 4, ok);
+    x_ = (float*) dev((size_t) B * wide * 4, ok);
+    if (!c_.flash_next) {
+        cd_ = (float*) dev((size_t) cr * 4, ok);
+        xhat_ = (float*) dev((size_t) B * wide * 4, ok);
+        mixw_ = (float*) dev((size_t) B * wide * 4, ok);
+        z_ = (float*) dev((size_t) B * lr * 4, ok);
+        gate_ = (float*) dev((size_t) B * lr * 4, ok);
+    }
     mixed_ = (float*) dev((size_t) B * N * 4, ok);
     inject_ = (float*) dev((size_t) B * hc * 4, ok);
     bh_ = (float*) dev((size_t) B * N * 4, ok);
@@ -531,7 +586,7 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
     pos3_ = (int32_t*) dev((size_t) (B * 3 + 1) * 4, ok);   // the rows' positions, then the block's cell0
     t1p_ = (float*) dev(16, ok);   // the round's T1 chance, landed from the MTP's staging
     att_cells_ = ctx_cells + 64;
-    att_scr_ = (float*) dev(kernels::gqa_decode_scratch_floats(att_cells_, B, c_.n_head) * 4, ok);
+    att_scr_ = (float*) dev(kernels::gqa_decode_scratch_floats(att_cells_, B, c_.n_head, c_.head_dim) * 4, ok);
     selh_ = (float*) dev((size_t) B * c_.rank * 4, ok);
     hq_ = dev((size_t) B * N * 2 + 4096, ok);
     lp_ = (float*) dev((size_t) B * kernels::kLogprobStride * 4, ok);

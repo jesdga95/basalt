@@ -190,8 +190,8 @@ int Engine::init_verify() {
         sp.set_dflash2_taps(dflash2.taps(1), dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets);
     }
     if (dm_on) {   // the DMTP drafter's taps take the same wiring (the two block drafters never load together)
-        ver.set_dmtp_taps(dmtp.taps(0), dmtp.tap_ld(), dmtp.config().targets);
-        sp.set_dmtp_taps(dmtp.taps(1), dmtp.tap_ld(), basalt::core::DmtpDrafter::kTapRows, dmtp.config().targets);
+        ver.set_dmtp_taps(dmtp.taps(0), dmtp.tap_ld(), dmtp.config().targets, dmtp.config().flash_next);
+        sp.set_dmtp_taps(dmtp.taps(1), dmtp.tap_ld(), basalt::core::DmtpDrafter::kTapRows, dmtp.config().targets, dmtp.config().flash_next);
         if (!basalt::core::diagnostics().exp_case.empty()) dmtp.set_case_dump(basalt::core::diagnostics().exp_case);
         basalt::log::info("basalt serve", "dmtp drafter: MTP first token + DFlash2 block, %d proposals, windows of %d rows",
                           1 + dmtp.drafts(), o.spec);

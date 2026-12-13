@@ -1,4 +1,5 @@
 #include "basalt/kernels/fp8_gemm.hpp"
+#include "basalt/models/qwen4exp/kernels/dmtp_ops.hpp"
 #include "run.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
@@ -106,7 +107,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         // the attention half reads only the BF16 and FP16 images of the mixed rows; the block drafter's taps of layer
         // l - 1 are this layer's block input, so at their layer the fp32 rows too
         int tap = -1;
-        for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
+        for (size_t k = 0; !owner.df_mean_ && half == 0 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
             if (owner.df_layers_[k] + 1 == l) tap = (int) k;
         // the FP32 rows: the taps, and the BF16 path's FFN half; the int8 path's FFN half reads mixed_h (m.mixed32())
         float* mixed32 = tap < 0 ? nullptr : m.mixed;
@@ -173,6 +174,15 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
             r_narrow(m.Rb, T * D, m.cs);
         }
+    }
+    if (owner.df_mean_ && owner.df_taps_ != nullptr) {
+        // The final half has written the completed layer into the BF16 residual, including a fused next read.
+        for (size_t k = 0; k < owner.df_layers_.size(); ++k)
+            if (owner.df_layers_[k] == l) {
+                const int64_t nt = owner.dflash2_tap_rows(T);
+                basalt::kernels::dmtp_mean_tap(m.Rb + (T - nt) * D, nt, N, owner.df_taps_ + k * N, owner.df_ld_, m.cs);
+            }
+        return true;
     }
     // the block drafter's tap of the last layer: the chunk's final hc read over its last rows (the mix entering the
     // final norm), what the drafter's context rows hold at their positions

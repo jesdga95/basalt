@@ -18,7 +18,8 @@ from dfly_attach import read_header
 SECTION = "dmtp"
 ROTARY_FACTOR = 0.25
 # the models a published DMTP draft exists for; a pack of any other model does not take one
-DMTP_MODELS = ("Qwen4-35B-A3B",)
+FLASH_MODELS = ("Qwen3.8-Flash-Next", "Qwen3.8-Flash-Next GSQ-RCO", "Qwen3.8-Next-120B")
+DMTP_MODELS = ("Qwen4-35B-A3B", *FLASH_MODELS)
 CONV_KERNEL = 2
 CONV_PROJ_ROWS = 512
 
@@ -75,8 +76,100 @@ def shapes(hidden: int, vocab: int, layers: int, heads: int, kv_heads: int, head
     return s
 
 
+def tensor_table(path: Path, want: dict[str, list[int]]) -> dict:
+    head, base = read_header(path)
+    tensors = {}
+    for name, t in head.items():
+        if name not in want:
+            die(f"{path}: {name} is not a tensor the engine reads")
+        if t["dtype"] != "BF16":
+            die(f"{path}: {name} is {t['dtype']}; the engine reads the drafter's BF16 tensors")
+        lo, hi = t["data_offsets"]
+        if t["shape"] != want[name]:
+            die(f"{path}: {name} is {t['shape']}, expected {want[name]}")
+        if hi - lo != math.prod(t["shape"]) * 2:
+            die(f"{path}: {name} has {hi - lo} bytes, expected {math.prod(t['shape']) * 2} for BF16 {t['shape']}")
+        tensors[name] = {"shape": t["shape"], "offset": base + lo, "bytes": hi - lo}
+    if missing := sorted(want.keys() - tensors.keys()):
+        die(f"{path} lacks drafter tensors: {', '.join(missing[:6])}{' ...' if len(missing) > 6 else ''}")
+    return tensors
+
+
+def flash_shapes() -> dict[str, list[int]]:
+    """The Next-120B draft uses a plain DFlash2 backbone, not the target's HC layers."""
+    h = 2560
+    s = {
+        "fc.weight": [h, 5 * h], "hidden_norm.weight": [h], "norm.weight": [h],
+        "mtp_prefix_conditioner.norm1.weight": [h], "mtp_prefix_conditioner.norm2.weight": [h],
+        "mtp_prefix_conditioner.linear_fc.weight": [h, 2 * h],
+        "candidate_selector.hidden_projection.weight": [256, h],
+        "candidate_selector.predecessor_codebook": [248320, 256],
+        "candidate_selector.successor_codebook": [248320, 256],
+    }
+    for i in range(5):
+        p = f"layers.{i}."
+        for sub in ("attention", "mlp"):
+            s[p + sub + "_conv.base_kernel"] = [2, 2, h]
+            s[p + sub + "_conv.kernel_projection.weight"] = [4 * (h // 16), h]
+        for name in ("input_layernorm", "post_attention_layernorm"):
+            s[p + name + ".weight"] = [h]
+        for name, shape in (("q_proj", [4096, h]), ("k_proj", [1024, h]), ("v_proj", [1024, h]),
+                            ("o_proj", [h, 4096]), ("q_norm", [128]), ("k_norm", [128])):
+            s[p + "self_attn." + name + ".weight"] = shape
+        for name in ("gate", "up", "down"):
+            s[p + "mlp." + name + "_proj.weight"] = [h, 7680] if name == "down" else [7680, h]
+    return s
+
+
+def flash_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int) -> dict:
+    """Piggy12/Qwen3.8-next-120b-dmtp: dual-anchor T1 FC residual, shared masks."""
+    if (hidden, vocab, n_layers) != (2560, 248320, 48):
+        die("the Flash-Next DMTP draft needs the 48-layer, 2560-wide target with 248320 tokens")
+    dc = cfg.get("dflash_config")
+    if not isinstance(dc, dict):
+        die("config.json has no dflash_config")
+    target_layers = [5, 15, 25, 35, 45]
+    for obj, fields in (
+        (cfg, {"hidden_size": hidden, "vocab_size": vocab, "num_target_layers": n_layers,
+               "num_hidden_layers": 5, "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128,
+               "intermediate_size": 7680, "rms_norm_eps": 1e-6, "rope_theta": 10000, "partial_rotary_factor": 1,
+               "layer_types": ["sliding_attention"] * 5, "is_causal": False, "hidden_act": "silu",
+               "attention_bias": False, "block_size": 8, "rope_scaling": None}),
+        (dc, {"target_layer_ids": target_layers, "target_hidden_source": "layer_output_mean", "target_hc_count": 4,
+              "fc_in_features": 12800, "full_attention_layer_ids": [], "swa_window_size": 2048, "use_hc": False,
+              "use_attn_output_gate": False, "has_final_layernorm": True, "conv_kernel_size": 2, "conv_group_size": 16,
+              "selector_rank": 256, "selector_top_k": 16, "block_size": 8, "mask_mode": "shared", "mask_token_id": 248077,
+              "mtp_t1_fusion": True, "mtp_t1_residual": True, "mtp_t1_input_slot": 1, "mtp_drop_anchor": False,
+              "mtp_fusion_norm_zero_centered_gamma": False, "known_prefix_tokens": 2,
+              "mtp_prefix_concat_order": ["T1_embedding", "mtp_t1_hidden"], "scored_query_slots": list(range(1, 8)),
+              "input_layout": ["A", "T1"] + ["MASK"] * 6, "target_context_end_offset": 0,
+              "mtp_proposal_token_count": 1, "dflash_proposal_token_count": 7, "total_proposal_token_count": 8,
+              "context_kv_boundary": "strictly_before_old_anchor", "mtp_hidden_index_relative_to_old_anchor": -1,
+              "conv_base_kernel_identity_folded": True, "rope_is_neox_style": True, "qk_layernorm": True,
+              "use_pre_fc_norm": False, "use_final_hc_mixer": False, "mtp_prefix": True}),
+    ):
+        for key, expected in fields.items():
+            if obj.get(key) != expected:
+                die(f"Flash-Next DMTP: {key} must be {expected!r}")
+    gamma = dc.get("zero_centered_gamma")
+    if not isinstance(gamma, dict) or any(gamma.get(k) is not False for k in ("hidden_norm", "block_norms")):
+        die("Flash-Next DMTP: expected plain RMSNorm")
+    # The export lists all seven possible query slots. The eight-row verifier holds A, T1 and six continuations.
+    return {
+        "section": SECTION, "format": "safetensors", "bytes": path.stat().st_size, "layers": 5,
+        "block": 8, "mask_token_id": dc["mask_token_id"], "mask_mode": "shared", "target_layers": target_layers,
+        "target_hidden_source": dc["target_hidden_source"], "window": 2048, "causal": False, "full_attention_layers": [],
+        "heads": 32, "kv_heads": 8, "head_dim": 128, "rotary": 128, "ff": 7680, "rope_theta": 10000.0, "eps": 1e-6,
+        "conv_group": 16, "rank": 256, "top_k": 16, "clip_mlp": 0.0, "hc": 1, "hc_lowrank": 0,
+        "scored_rows": [1, 6], "t1_slot": 1, "conditioner": {"type": "t1_fusion", "rank": 0, "eps": 1e-6},
+        "tensors": tensor_table(path, flash_shapes()),
+    }
+
+
 def dmtp_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int) -> dict:
     """meta.dmtp for the drafter's file and config, checked against the target's widths."""
+    if cfg.get("architectures") == ["Qwen4DMTPT1DraftModel"]:
+        return flash_record(path, cfg, hidden, vocab, n_layers)
     if cfg.get("architectures") != ["DFlash2DraftModel"]:
         die(f"{path.parent}: config.json is not a DFlash2DraftModel's")
     dc = cfg.get("dflash_config")
@@ -145,23 +238,9 @@ def dmtp_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int) -
         die("dflash_config.total_proposal_token_count is below its mtp and dflash counts")
     if not 0 <= mask < vocab:
         die(f"dflash_config.mask_token_id is {mask}, outside the {vocab}-token vocabulary")
-    head, base = read_header(path)
     want = shapes(H, vocab, layers, heads, kv_heads, head_dim, ff, int(need(dc, "hc_count", "dflash_config")), int(need(dc, "hc_lowrank", "dflash_config")),
                   int(need(dc, "selector_rank", "dflash_config")), len(targets))
-    tensors = {}
-    for name, t in head.items():
-        if name not in want:
-            die(f"{path}: {name} is not a tensor the engine reads")
-        if t["dtype"] != "BF16":
-            die(f"{path}: {name} is {t['dtype']}; the engine reads the drafter's BF16 tensors")
-        lo, hi = t["data_offsets"]
-        if t["shape"] != want[name]:
-            die(f"{path}: {name} is {t['shape']}, expected {want[name]}")
-        if hi - lo != math.prod(t["shape"]) * 2:
-            die(f"{path}: {name} has {hi - lo} bytes, expected {math.prod(t['shape']) * 2} for BF16 {t['shape']}")
-        tensors[name] = {"shape": t["shape"], "offset": base + lo, "bytes": hi - lo}
-    if missing := sorted(want.keys() - tensors.keys()):
-        die(f"{path} lacks drafter tensors: {', '.join(missing[:6])}{' ...' if len(missing) > 6 else ''}")
+    tensors = tensor_table(path, want)
     for k in ("swa_window_size", "conv_group_size", "selector_top_k", "clip_mlp_output", "mtp_t1_residual_rank", "mtp_t1_residual_eps"):
         need(dc, k, "dflash_config")
     return {
@@ -187,6 +266,9 @@ def add_dmtp(a, source_record=None) -> None:
         die(f"missing input: {pack}")
     d = Path(a.dmtp)
     src, cfg_path = d / "model.safetensors", d / "config.json"
+    shard = d / "model-00001-of-00001.safetensors"
+    if not src.is_file() and shard.is_file():
+        src = shard
     if not src.is_file() or not cfg_path.is_file():
         die(f"{d}: expected model.safetensors and config.json")
     m = ModelFile(str(pack))
@@ -197,10 +279,17 @@ def add_dmtp(a, source_record=None) -> None:
     name = kv.get("general.name") or meta.get("name") or ""
     if name.split(" (")[0] not in DMTP_MODELS:
         die(f"{pack} is {name or 'a pack that does not name its model'}, a model no dmtp draft exists for")
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    flash = name.split(" (")[0] in FLASH_MODELS
+    if flash != (cfg.get("architectures") == ["Qwen4DMTPT1DraftModel"]):
+        die("the DMTP checkpoint does not match the pack model")
+    if flash and (kv.get("qwen4exp.hyper_connection.count") != 4 or
+                  not {"mtp/dense", "mtp/dense.index", "mtp/experts"}.issubset(m.names())):
+        die("Flash-Next DMTP needs four target HC streams and a native MTP section")
     if SECTION in m.names() or meta.get(SECTION):
         die(f"{pack} has a dmtp drafter already")
     vocab = len(kv["tokenizer.ggml.tokens"]) if isinstance(kv.get("tokenizer.ggml.tokens"), list) else int(kv.get("qwen4exp.vocab_size", 0))
-    meta[SECTION] = dmtp_record(src, json.loads(cfg_path.read_text()), int(kv["qwen4exp.embedding_length"]), vocab,
+    meta[SECTION] = dmtp_record(src, cfg, int(kv["qwen4exp.embedding_length"]), vocab,
                                 int(kv["qwen4exp.block_count"]))
     if source_record is not None:
         meta.setdefault("sources", []).append(source_record(src))

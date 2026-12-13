@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "basalt/models/qwen4exp/kernels/dmtp_ops.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -241,9 +242,14 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // the block drafter's taps of layer l - 1: layer l's block input (the hc read's mixed rows), what the drafter was
     // trained on
     for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)
-        if (v_.df_layers_[k] + 1 == l)
-            cudaMemcpy2DAsync(v_.df_taps_ + k * N, (size_t) v_.df_ld_ * sizeof(float), v_.mixed_, (size_t) N * sizeof(float),
-                              (size_t) N * sizeof(float), (size_t) n, cudaMemcpyDeviceToDevice, cs);
+        if (v_.df_layers_[k] + 1 == l) {
+            // The previous FFN write is folded into this read. Its output is now in R, before this layer's update.
+            if (v_.df_mean_)
+                dmtp_mean_tap(Rt(0), n, N, v_.df_taps_ + k * N, v_.df_ld_, cs);
+            else
+                cudaMemcpy2DAsync(v_.df_taps_ + k * N, (size_t) v_.df_ld_ * sizeof(float), v_.mixed_, (size_t) N * sizeof(float),
+                                  (size_t) N * sizeof(float), (size_t) n, cudaMemcpyDeviceToDevice, cs);
+        }
     if (gs_ring) {
         if (!read_q8) native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);
         const int64_t r = l - v_.lb_;
