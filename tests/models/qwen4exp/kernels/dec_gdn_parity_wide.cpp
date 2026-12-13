@@ -180,6 +180,66 @@ bool parity_wide(cudaStream_t s, bool timing) {
     CK(cudaFree(d_wa)); CK(cudaFree(d_wb)); CK(cudaFree(d_wide_x));
     CK(cudaFree(tree_parent));
     tree_parent = nullptr;
+    // N = 2048 (Qwen4-35B-A3B): rec_tree32_kernel<8> across the 16/17 boundary, and its microbench line
+    {
+        constexpr int A3bH = 2048;
+        std::mt19937 rng_a(23);
+        std::vector<uint16_t> wa3((size_t) HV * A3bH), wb3(wa3.size());
+        for (auto& v : wa3) v = (uint16_t) (rng_a() & 0x3c00u);   // bf16 magnitudes, as make_layer's
+        for (auto& v : wb3) v = (uint16_t) (rng_a() & 0x3c00u);
+        std::vector<float> x3((size_t) StorageW * A3bH);
+        for (auto& v : x3) v = ((float) (rng_a() & 0xffffu) / 65535.f - 0.5f) * 2.f;
+        auto *d_wa3 = upload(wa3), *d_wb3 = upload(wb3);
+        float* d_x3 = upload(x3);
+        float *h3 = fbuf((size_t) StorageW * C), *g3 = fbuf((size_t) StorageW * HV), *b3 = fbuf((size_t) StorageW * HV),
+              *y3 = fbuf((size_t) StorageW * ZV);
+        const uint16_t* const wa0 = wa, * const wb0 = wb;
+        float* const rx0 = rec_x;
+        const int ew0 = embed_width;
+        wa = d_wa3; wb = d_wb3; rec_x = d_x3; embed_width = A3bH;
+        rec(L.state, 0, W, h3, g3, b3, y3);
+        CK(cudaStreamSynchronize(s));
+        for (int T = 1; T < W; ++T) {
+            rec(L.state, 0, T, h1, g1, b1, y1);
+            CK(cudaStreamSynchronize(s));
+            d += cmp_f("a3b h", h3, h1, (size_t) T * C, ma) + cmp_f("a3b gate", g3, g1, (size_t) T * HV, ma) +
+                 cmp_f("a3b beta", b3, b1, (size_t) T * HV, ma) + cmp_f("a3b y", y3, y1, (size_t) T * ZV, ma);
+        }
+        if (timing) {
+            cudaEvent_t begin, end;
+            CK(cudaEventCreate(&begin)); CK(cudaEventCreate(&end));
+            for (int width : {A3bH, ew0}) {   // the A3B width and the narrow (2560) one
+                wa = width == A3bH ? d_wa3 : wa0;
+                wb = width == A3bH ? d_wb3 : wb0;
+                rec_x = width == A3bH ? d_x3 : rx0;
+                embed_width = width;
+                for (int T : {8, 16, 17, W}) {
+                    cudaGraph_t graph;
+                    cudaGraphExec_t exec;
+                    CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+                    rec(L.state, 0, T, h1, g1, b1, y1);
+                    CK(cudaStreamEndCapture(s, &graph));
+                    CK(cudaGraphInstantiate(&exec, graph, 0));
+                    for (int i = 0; i < 5; ++i) CK(cudaGraphLaunch(exec, s));
+                    CK(cudaEventRecord(begin, s));
+                    for (int i = 0; i < 100; ++i) CK(cudaGraphLaunch(exec, s));
+                    CK(cudaEventRecord(end, s));
+                    CK(cudaEventSynchronize(end));
+                    float ms;
+                    CK(cudaEventElapsedTime(&ms, begin, end));
+                    const double bytes = SF * 4.0 + HV * width * 4.0 + T * (width + C + ZV * 2 + C + HV * 2) * 4.0;
+                    std::printf("tree T=%d H=%d cluster cache-warm %.2f us, %.1f effective GB/s\n", T, width, ms * 10.0,
+                                bytes / (ms * 10.0) / 1e3);
+                    CK(cudaGraphExecDestroy(exec)); CK(cudaGraphDestroy(graph));
+                }
+            }
+            wa = d_wa3; wb = d_wb3; rec_x = d_x3; embed_width = A3bH;
+            CK(cudaEventDestroy(begin)); CK(cudaEventDestroy(end));
+        }
+        wa = wa0; wb = wb0; rec_x = rx0; embed_width = ew0;
+        for (void* p : {(void*) d_wa3, (void*) d_wb3, (void*) d_x3, (void*) h3, (void*) g3, (void*) b3, (void*) y3})
+            CK(cudaFree(p));
+    }
     // a segment of SegW rows beside one of 5, against each alone (rec_seg_kernel holds kSegMaxT rows)
     {
         constexpr int SegW = W < basalt::kernels::kSegMaxT ? W : basalt::kernels::kSegMaxT;
