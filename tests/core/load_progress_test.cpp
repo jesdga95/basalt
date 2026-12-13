@@ -1,8 +1,8 @@
 // The startup bar: the total is printed once before any byte and never changes; done climbs to it and no further; a
 // start that places more or less than it announced is reported once as a warning; bytes placed outside a start (no total
 // announced) are not counted.  Each destination's share is announced with done 0 before any byte, climbs to its own
-// total and no further, and ends once with done == total; the shares sum to the total.  The lines go to stderr, read
-// back from a file here.
+// total and no further, and ends once with done == total; the shares sum to the total.  The tail's copy line and the
+// warm-up line go once each.  The lines go to stderr, read back from a file here.
 #include "basalt/core/load_progress.hpp"
 
 #include <cstdio>
@@ -35,6 +35,8 @@ int run_load_progress_test() {
     const int want_warnings = 0;
 #endif
     LoadProgress::complete();
+    LoadProgress::copy(7);
+    LoadProgress::warm();
     std::fflush(stderr);
     // let go of the file before reading and removing it (Windows cannot remove a file stderr still holds)
     const std::string after = path + ".after";
@@ -46,7 +48,8 @@ int run_load_progress_test() {
     std::error_code ec;
     std::filesystem::remove(path, ec);
     std::filesystem::remove(after, ec);   // still held on Windows: an empty file stays
-    int totals = 0, warnings = 0, fails = 0;
+    int totals = 0, warnings = 0, warms = 0, copies = 0, fails = 0;
+    unsigned long long copy_bytes = 0;
     long long last_done = -1;
     bool total_first = false;
     std::map<std::string, std::vector<std::pair<unsigned long long, unsigned long long>>> shares;
@@ -68,6 +71,11 @@ int run_load_progress_test() {
             last_done = (long long) a;
         } else if (l.find("basalt load: warning: placed more than the announced total") == 0) {
             ++warnings;
+        } else if (l == "basalt load: warm") {
+            ++warms;
+        } else if (std::sscanf(l.c_str(), "basalt load: copy %llu", &a) == 1) {
+            ++copies;
+            copy_bytes = a;
         }
     }
     std::FILE* out = stdout;
@@ -98,6 +106,8 @@ int run_load_progress_test() {
     if (totals != 1 || !total_first) { std::fprintf(out, "FAIL the total once, before any weights line, unchanged\n"); ++fails; }
     if (warnings != want_warnings) { std::fprintf(out, "FAIL one warning for the miscount (%d)\n", warnings); ++fails; }
     if (last_done != 100) { std::fprintf(out, "FAIL the last line at the total (%lld)\n", last_done); ++fails; }
+    if (warms != 1) { std::fprintf(out, "FAIL the warm-up line once (%d)\n", warms); ++fails; }
+    if (copies != 1 || copy_bytes != 7) { std::fprintf(out, "FAIL the copy line once, with its bytes (%d, %llu)\n", copies, copy_bytes); ++fails; }
     std::fprintf(out, "load_progress_test: %s\n", fails ? "FAIL" : "ok");
     return fails ? 1 : 0;
 }

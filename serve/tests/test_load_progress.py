@@ -595,6 +595,53 @@ class LoadProgress(unittest.TestCase):
         self.assertIn("[server] planning weight allocation", text)
         self.assertLess(text.index("planning weight allocation"), text.index("loading model weights"))
 
+    def test_the_warm_line_is_said_below_the_settled_bar(self):
+        from serve.engine.progress import load_warm, narrate_start
+        self.assertTrue(load_warm("basalt load: warm"))
+        self.assertFalse(load_warm("basalt load: warm 1 2"))
+        self.assertFalse(load_warm("basalt load: planning"))
+        d = tempfile.mkdtemp()
+        log = Path(d) / "engine.log"
+        log.write_text("basalt load: total 4096\nbasalt load: weights 4096 4096\nbasalt load: warm\n", encoding="utf-8")
+        done, out = threading.Event(), Tty()
+        t = threading.Thread(target=narrate_start, args=(str(log), 0, done), kwargs={"out": out})
+        t.start()
+        time.sleep(0.6)
+        done.set()
+        t.join(5)
+        text = out.getvalue()
+        self.assertIn("[server] warming the prompt path (two internal prompts)", text)
+        self.assertLess(text.rindex("loading model weights"), text.index("warming the prompt path"))
+        self.assertLess(text.index("warming the prompt path"), text.index("[server] loaded"))
+
+    def test_the_copy_line_is_said_below_the_settled_bar(self):
+        """The engine's tail line can land before the last weights line does; it is held until the bars settle,
+        then prints below them, never above the load it follows."""
+        from serve.engine.progress import load_copy, narrate_start
+        from serve.util.console import tagged
+        self.assertEqual(load_copy("basalt load: copy 18120000000"), 18120000000)
+        self.assertIsNone(load_copy("basalt load: copy ten"))
+        self.assertIsNone(load_copy("basalt load: weights 1 2"))
+        d = tempfile.mkdtemp()
+        log = Path(d) / "engine.log"
+        log.write_text("basalt load: total 4096\nbasalt load: copy 18120000000\nbasalt load: weights 4096 4096\n",
+                       encoding="utf-8")
+        done, out = threading.Event(), Tty()
+        t = threading.Thread(target=narrate_start, args=(str(log), 0, done), kwargs={"out": out})
+        t.start()
+        time.sleep(0.6)
+        done.set()
+        t.join(5)
+        text = out.getvalue()
+        self.assertIn(tagged("copy", "18.12 GB more from the file, past the weights' total"), text)
+        self.assertLess(text.rindex("loading model weights"), text.index("past the weights' total"))
+        # off a terminal there is no bar to settle around: the line goes as it arrives
+        plain = io.StringIO()
+        done2 = threading.Event()
+        done2.set()
+        narrate_start(str(log), 0, done2, out=plain)
+        self.assertIn("past the weights' total", plain.getvalue())
+
     def test_an_engine_without_a_total_counts_bytes(self):
         from serve.engine.progress import narrate_start
         d = tempfile.mkdtemp()

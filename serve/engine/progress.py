@@ -98,6 +98,8 @@ class LoadBars:
         self.shown: list[str] = []                     # the rows on screen
         self.kv: list[tuple[str, int, int, str]] = []       # (target, bytes, tokens, kind): backed, not loaded
         self.kv_room: dict[str, tuple[int, int]] = {}       # target: (more bytes, tokens), where the state grows
+        self.frozen = False                                 # the bars ended as they stand (settle): nothing redraws them
+        self.held: list[str] = []                           # tail lines waiting for the bars to settle
 
     def key(self, target: str) -> str:
         """A part's name in a console line: `cuda<N>` as nvidia-smi numbers it, any other as the engine names it."""
@@ -322,7 +324,7 @@ class LoadBars:
             self.drawn = 0
 
     def _draw(self):
-        if self.tty:
+        if self.tty and not self.frozen:
             rows = self._fitted()
             for r in rows:
                 self.out.write("\x1b[2K" + r + "\n")
@@ -336,6 +338,39 @@ class LoadBars:
             self._erase()
             self.out.write(text + "\n")
             self._draw()
+
+    def settle(self) -> None:
+        """The bars end as they stand: their rows are written out once and stop being redrawn, so the lines the
+        engine says after the last counted byte print below them."""
+        with self.lock:
+            if self.frozen or not self.tty:
+                return
+            self._erase()
+            for r in self._fitted():
+                self.out.write(r + "\n")
+            self.frozen = True
+            self.drawn = 0
+            for text in self.held:
+                self.out.write(text + "\n")
+            self.held.clear()
+            self.out.flush()
+
+    def _complete(self) -> bool:
+        """The weights bar has reached the total it was announced at."""
+        want = self.total or self.rows.get(self.WEIGHTS, {}).get("plan", 0)
+        return want > 0 and self.done() >= want
+
+    def tail_line(self, text: str) -> None:
+        """A line about the load's tail, after the last counted byte: held until the bars settle, then printed
+        below them; off a terminal, straight away."""
+        with self.lock:
+            if self.frozen or not self.tty:
+                self.say(text)
+            elif self._complete():
+                self.settle()   # the bar is at its total: it ends as it stands, the line goes below it
+                self.say(text)
+            else:
+                self.held.append(text)
 
     def set_kv(self, target: str, nbytes: int, tokens: int, kind: str = "") -> None:
         self.kv.append((target, nbytes, tokens, kind))
@@ -399,11 +434,16 @@ class LoadBars:
             self._sample(t, before, time.monotonic())
             self._erase()
             self._draw()
+            if target == self.WEIGHTS and self.tty and self.held and self._complete():
+                self.settle()   # a tail line waits below the bar's last state
 
     def finish(self) -> None:
         """The engine is up: replace the bars with the result line."""
         with self.lock:
             self._erase()
+            for text in self.held:   # a tail line the bars never settled on: it goes before the result
+                self.out.write(text + "\n")
+            self.held.clear()
             done = self.done()
             want = self.total or self.rows.get(self.WEIGHTS, {}).get("plan", 0)
             if done > 0 and done >= want:                  # a failed start is reported elsewhere
@@ -458,6 +498,19 @@ def load_kv(line: str):
 def load_planning(line: str) -> bool:
     """Whether an engine line is `basalt load: planning`: the start is deciding where everything goes."""
     return line.split() == ["basalt", "load:", "planning"]
+
+
+def load_warm(line: str) -> bool:
+    """Whether an engine line is `basalt load: warm`: the start is about to run its warm-up paths."""
+    return line.split() == ["basalt", "load:", "warm"]
+
+
+def load_copy(line: str):
+    """(bytes) from an engine `basalt load: copy <bytes>` line, else None: a tail the bar does not count, read in
+    the same pass past the total."""
+    parts = line.split()
+    if len(parts) == 4 and parts[:3] == ["basalt", "load:", "copy"] and parts[3].isdigit():
+        return int(parts[3])
 
 
 # a part of the start's total, as the engine names it: a destination (`cuda0`, `ram`) or words (`n-gram table`)
@@ -550,6 +603,12 @@ def narrate_start(log_path: str, offset: int, done: threading.Event, heartbeat=2
             for line in map(unstamp, chunk[:cut].decode("utf-8", "replace").splitlines()):
                 if load_planning(line):
                     bars.say("[server] planning weight allocation")
+                    last = time.time()
+                elif load_warm(line):
+                    bars.tail_line("[server] warming the prompt path (two internal prompts)")
+                    last = time.time()
+                elif (c := load_copy(line)) is not None:
+                    bars.tail_line(tagged("copy", f"{c / 1e9:.2f} GB more from the file, past the weights' total"))
                     last = time.time()
                 elif (stages := load_stages(line)) is not None:
                     bars.set_stages(stages)

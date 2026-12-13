@@ -610,6 +610,18 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         basalt::log::info("basalt loader", "the cards' share is read (%.2f GiB in %.1f s); RAM next",
                           (double) device_bytes / 1073741824.0,
                           std::chrono::duration<double>(std::chrono::steady_clock::now() - run_t0).count());
+        // the pass's tail: the bytes the bar does not count, still to be read from the files (an expert copy made
+        // past the total).  Announced once, when the cards' share ends and the uncounted reads follow
+        uint64_t tail = 0;
+        std::vector<char> seen(items.size(), 0);
+        for (size_t ti = device_tasks; ti < rounds[0].size(); ++ti) {
+            const size_t ii = rounds[0][ti].item;
+            if (seen[ii]) continue;
+            seen[ii] = 1;
+            const LoadItem& it = items[ii];
+            tail += it.bytes - std::min(it.count, it.bytes);
+        }
+        if (tail > 0) LoadProgress::copy(tail);
     };
     // the bar's label in the device sweep: the first card in that order whose share is not yet placed
     std::vector<std::pair<int, size_t>> card_left;   // (card, its tasks not yet placed), in the sweep's order

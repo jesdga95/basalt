@@ -24,6 +24,10 @@
 //                                              the draft layer's K/V.  A state that grows with its conversations backs
 //                                              less than its context takes: how far it grows is the session's INFO
 //                                              word at READY (core::kv_room_word).
+//   basalt load: copy <bytes>                  a tail the bar does not count, read in the same pass past the total
+//                                              (the experts' RAM copy): once, when the cards' share ends
+//   basalt load: warm                          the start is about to run its warm-up paths: one line before the
+//                                              first, after every weight has landed
 //
 // A start plans everything first and places it in one pass (place_start in loader.hpp): the total is what that pass
 // places, announced once before its first byte, and never changes.  The loader counts every item it places; the one
@@ -116,6 +120,10 @@ public:
     }
     /// The start begins planning: the first line, before the total.
     static void planning() { basalt::log::info("basalt load", "planning"); }
+    /// The start runs its warm-up paths: one line before the first, after the last weight has landed.
+    static void warm() { basalt::log::info("basalt load", "warm"); }
+    /// The pass has a tail the bar does not count: `bytes` it still reads in the same pass, past the announced total.
+    static void copy(uint64_t bytes) { basalt::log::info("basalt load", "copy %llu", (unsigned long long) bytes); }
     /// The load is over: the final line, done == total.
     static void complete() {
         std::lock_guard<std::mutex> lk(weights_mu());
