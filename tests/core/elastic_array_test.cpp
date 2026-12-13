@@ -68,6 +68,7 @@ int main() {
         want.resize(a.backed(), (uint8_t) k);
         check(cudaMemcpy(base + before, want.data() + before, step, cudaMemcpyHostToDevice) == cudaSuccess, "write the new step");
     }
+    check(a.span(step + 1) == 2 * step && a.growth(step + 1) == 0 && a.span(0) == 0, "span counts from nothing, growth from what is backed");
     // trim: whole steps past `bytes` go, the range stays; a grow again gives zeroed bytes at the same addresses
     a.trim(step * 3);
     want.resize(step * 3);

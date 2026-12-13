@@ -209,7 +209,7 @@ uint64_t PooledKv::growth(int64_t positions) const {
 
 uint64_t PooledKv::pages_growth(int64_t positions) const {
     uint64_t n = 0;
-    for (size_t i = 0; i < arrays_.size(); ++i) n += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
+    for (size_t i = 0; i < arrays_.size(); ++i) n += arrays_[i]->span(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
     return n;
 }
 
