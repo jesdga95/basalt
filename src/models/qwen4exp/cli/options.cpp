@@ -167,7 +167,8 @@ std::optional<int> validate_kv_disk(const Options& o, bool split_mode) {
 
 std::optional<int> lookup_window(const CommonOptions& o) {
     if (o.suffix_draft <= 0 || o.spec < 2 || o.mtp_max_t != 0) return std::nullopt;
-    return std::min(o.spec, basalt::kernels::kVerifySegMaxT - 2) + 2;
+    return std::min(o.spec + 2, o.spec > basalt::kernels::kGlueMaxT ? basalt::kernels::kVerifySegMaxT
+                                                                    : basalt::kernels::kGlueMaxT);
 }
 
 bool normalize_speculation_options(Options& o) {
