@@ -527,7 +527,9 @@ void Session::kv_trim(int64_t positions) {
 
 std::string Session::kv_pool_line() const { return e_.kv_line(b_); }
 
-int64_t Session::kv_bytes() const { return e_.slot_kv_bytes(b_); }
+std::vector<Session::CardKv> Session::kv_by_card() const { return e_.slot_kv_by_card(b_); }
+
+std::vector<Session::CardKv> Session::kv_unmapped_by_card() const { return e_.kv_unmapped_by_card(); }
 
 uint64_t Session::kv_room_wanted(int64_t positions) { return e_.slot_room_wanted(b_, positions); }
 

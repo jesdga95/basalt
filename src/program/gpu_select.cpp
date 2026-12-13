@@ -228,9 +228,12 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
         return c;
     };
     // the main card runs the model's own kernels: this build's compute capability only
-    if (known && !gpu_main_supported(visible[(size_t) c.cards[0]]))
-        return refuse("gpu " + shown + ": " + gpu_label(visible, c.cards[0]) + " is " + arch_name(visible[(size_t) c.cards[0]]) +
-                      "; the main card must be " + core::cuda_cc_name());
+    if (known && !gpu_main_supported(visible[(size_t) c.cards[0]])) {
+        const GpuCard& g = visible[(size_t) c.cards[0]];
+        const std::string hint = core::cuda_cc_package_hint(g.cc_major, g.cc_minor, core::kCudaCC);
+        return refuse("gpu " + shown + ": " + gpu_label(visible, c.cards[0]) + " is " +
+                      (hint.empty() ? arch_name(g) + "; the main card must be " + core::cuda_cc_name() : hint));
+    }
     // what the settings say about the number of cards
     const size_t count = c.cards.size();
     const std::string mode_text = gpu_mode_name(mode);

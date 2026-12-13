@@ -11,7 +11,6 @@ MtpDrafter::~MtpDrafter() {
     if (cs2_) cudaStreamSynchronize(cs2_);
     if (cs3_) cudaStreamSynchronize(cs3_);
     if (ev_done_) cudaEventDestroy(ev_done_);
-    for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);
     if (pf_dev_) cudaFree(pf_dev_);
     for (KvArena* a : store_arena_) delete a;
