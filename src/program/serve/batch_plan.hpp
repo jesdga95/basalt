@@ -293,7 +293,7 @@ public:
         return out;
     }
 private:
-    static constexpr double kRate = 0.15, kClear = 0.05;
+    static constexpr double kRate = 0.35, kClear = 0.05;
     static constexpr int kMinSamples = 3, kProbeRounds = 2;
     static constexpr int64_t kRefreshEvery = 24, kBackoffMax = 16;
     double value_[kClasses][kArms + 1] = {};
@@ -336,6 +336,7 @@ public:
                                                                                        : kRefreshRuns;
                 due_[key_] = runs_[key_] + wait_[key_];
                 retry_ = false;
+                retry_seen_ = 0;
             }
             if (key != key_) key_ = key;
             run_ = 0;
@@ -344,13 +345,22 @@ public:
         }
         return arm_ == 0;
     }
+    /// Drops the current round from the run count (e.g. a cold graph-capture round) so cold latency never poisons an arm.
+    void discard() {
+        if (key_ < 0 || run_ <= 0) return;
+        --run_;
+    }
     /// The round gave `tokens` tokens in `ms`.
     void observe(int tokens, double ms) {
-        if (key_ < 0 || run_ == 0 || tokens < 1 || ms <= 0.0) return;
+        if (key_ < 0 || run_ <= 0 || tokens < 1 || ms <= 0.0) return;
         const double v = (double) tokens / ms;
         double& val = value_[key_][arm_];
         int& n = n_[key_][arm_];
-        val = n == 0 ? v : val + kRate * (v - val);
+        if (retry_) {
+            val = ++retry_seen_ == 1 ? v : val + (v - val) / (double) retry_seen_;
+        } else {
+            val = n == 0 ? v : val + kRate * (v - val);
+        }
         if (n < 1 << 20) ++n;
     }
     /// The tokens a ms (x1) of arm 0 and arm 1 for the classes measured; empty before any.
@@ -365,18 +375,28 @@ public:
         return out;
     }
 private:
-    static constexpr double kRate = 0.15, kClear = 0.05;
+    static constexpr double kRate = 0.35, kClear = 0.05, kSwitchMargin = 0.03;
     int pick(int key) {
         if (n_[key][0] < kMinSamples) return 0;
         if (n_[key][1] < kMinSamples) return 1;
-        const int best = value_[key][1] > value_[key][0] ? 1 : 0;
+        // Symmetric A-B-A warmup: re-measure arm 0 right after arm 1 so an initially cold adaptive expert cache
+        // warmed during arm 0's first run cannot bias arm 1 ahead of arm 0.
+        if (!rechecked_[key]) {
+            rechecked_[key] = true;
+            n_[key][0] = 0;
+            value_[key][0] = 0.0;
+            return 0;
+        }
+        const int best = value_[key][1] > value_[key][0] * (1.0 + kSwitchMargin) ? 1 : 0;
         if (runs_[key] < due_[key]) return best;
         retry_ = true;
+        retry_seen_ = 0;
         return 1 - best;
     }
     double value_[GroupPolicy::kClasses][2] = {};
     int n_[GroupPolicy::kClasses][2] = {};
-    int key_ = -1, arm_ = 0, run_ = 0;
+    bool rechecked_[GroupPolicy::kClasses] = {};
+    int key_ = -1, arm_ = 0, run_ = 0, retry_seen_ = 0;
     int64_t runs_[GroupPolicy::kClasses] = {};   ///< the class's runs, its next retry and the wait before the one after
     int64_t due_[GroupPolicy::kClasses], wait_[GroupPolicy::kClasses];
     bool retry_ = false;
@@ -444,7 +464,8 @@ public:
         if (!ok_) {
             if (rounds_ % 4 == 0 && room > 0) take = (int) (rng() % (uint32_t) (room + 1));
         } else {
-            double tok = n, best = n / (predict(n) + draft_ms_);
+            // Zero verified drafts (m = 0) skips the drafter pass, so draft_ms_ applies only for m >= 1.
+            double tok = n, best = n / predict(n);
             take = 0;
             for (int m = 1; m <= room; ++m) {
                 tok += marg[(size_t) m - 1].first;
@@ -457,6 +478,20 @@ public:
         }
         for (int m = 0; m < take; ++m) ++out[(size_t) marg[(size_t) m].second];
         return out;
+    }
+    /// Whether a round at `slots` concurrency that chose zero draft rows should skip launching the drafter pass:
+    /// skips while calibrated, re-probing every `kSkipProbe` rounds or whenever concurrency changes.
+    bool skip_draft(int slots, bool zero_drafts) {
+        if (!ok_ || slots < 2 || !zero_drafts) {
+            skip_n_ = 0;
+            skip_runs_ = 0;
+            return false;
+        }
+        if (slots != skip_n_) {
+            skip_n_ = slots;
+            skip_runs_ = 0;
+        }
+        return (++skip_runs_ % kSkipProbe) != 0;
     }
     std::string describe() const {
         char b[160];
@@ -497,11 +532,12 @@ private:
         for (int i = 0; i < 3; ++i) p_[i] = p[i];
         ok_ = true;
     }
-    static constexpr int64_t kMinWindows = 24;
+    static constexpr int64_t kMinWindows = 24, kSkipProbe = 32;
     int e_ = 0, k_ = 0;
     double m_[3][3] = {}, v_[3] = {}, p_[3] = {}, w_ = 0.0;
     double draft_ms_ = 0.0;
-    int64_t n_ = 0, nd_ = 0, rounds_ = 0;
+    int64_t n_ = 0, nd_ = 0, rounds_ = 0, skip_runs_ = 0;
+    int skip_n_ = 0;
     bool ok_ = false;
     uint32_t seed_ = 12345u;
 };
