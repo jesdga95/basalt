@@ -167,8 +167,10 @@ void Session::kv_trim(int64_t positions) {
 std::string Session::kv_pool_line() const {
     char line[200];
     const core::KvPool& p = m_.kv_pool(0).pool;
+    uint64_t backed = 0;
+    for (const CardKv& c : kv_by_card()) backed += c.bytes;
     std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
-                  (double) p.budget() / 1048576.0, (double) kv_bytes() / 1048576.0);
+                  (double) p.budget() / 1048576.0, (double) backed / 1048576.0);
     return line;
 }
 
@@ -199,11 +201,18 @@ void Session::kv_room_take() {
     }
 }
 
-int64_t Session::kv_bytes() const {
-    uint64_t n = 0;
+std::vector<Session::CardKv> Session::kv_by_card() const {
+    std::vector<CardKv> out;
     for (int c = 0; c < nc_; ++c)
-        if (op_[(size_t) c]) n += op_[(size_t) c]->kv_backing();
-    return (int64_t) n;
+        if (op_[(size_t) c]) out.push_back({m_.card_device(c), op_[(size_t) c]->kv_backing()});
+    return out;
+}
+
+std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
+    std::vector<CardKv> out;
+    for (int c = 0; c < m_.cards(); ++c)
+        if (const uint64_t held = m_.kv_pool(c).reservoir.free_bytes(); held > 0) out.push_back({m_.card_device(c), held});
+    return out;
 }
 
 }  // namespace basalt::models::deepseek41

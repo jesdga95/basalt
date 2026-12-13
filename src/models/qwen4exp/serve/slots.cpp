@@ -8,6 +8,8 @@
 #include "session.hpp"
 #include "slot_read.hpp"
 
+#include <vector>
+
 namespace basalt::models::qwen4exp::serve {
 
 using basalt::model::Result;
@@ -194,10 +196,15 @@ int64_t Engine::room_above_reserve(int side) const {
     return std::max<int64_t>(0, read_kv_vram_room(side, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom()));
 }
 
-int64_t Engine::slot_kv_bytes(int b) {
-    // CUDA0's share only, as upstream: kv_bytes() is read per card, and a stage's KV would land on CUDA0's row
-    basalt::core::SessionState& u = slot_state(b);
-    return (int64_t) (basalt::core::session_kv_mapped_bytes(u) + basalt::core::session_kv_bytes_for(u, 0));
+std::vector<basalt::model::ModelSession::CardKv> Engine::slot_kv_by_card(int b) {
+    // each side's share on its own card: CUDA0's and a layer split's later stages'
+    std::vector<basalt::model::ModelSession::CardKv> out;
+    for (size_t k = 0; k <= stages.size(); ++k) {
+        basalt::core::SessionState& u = stage_state(k, b);
+        out.push_back({k == 0 ? home_dev() : stages[k - 1]->dev,
+                       basalt::core::session_kv_mapped_bytes(u) + basalt::core::session_kv_bytes_for(u, 0)});
+    }
+    return out;
 }
 
 std::string Engine::kv_line(int b) {

@@ -723,7 +723,9 @@ private:
     uint64_t slot_room_wanted(int b, int64_t positions);
     uint64_t read_room_wanted(int64_t tokens);   ///< prompt_read.cpp: what a read of `tokens` lacks for buffers of its own
     int64_t room_above_reserve(int side = 0) const;   ///< side's free device memory past the reserve and the window graphs' room
-    int64_t slot_kv_bytes(int b);
+    std::vector<basalt::model::ModelSession::CardKv> slot_kv_by_card(int b);
+    /// each card's KV floor pages no session maps (its reservoir's free pages)
+    std::vector<basalt::model::ModelSession::CardKv> kv_unmapped_by_card();
     std::string kv_line(int b);
     size_t running_bytes(int b);
     bool slot_running_state(int b, int64_t pos, bool save, basalt::core::RunningState& s, std::string& e);

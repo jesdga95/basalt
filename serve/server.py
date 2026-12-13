@@ -11,7 +11,6 @@ context are rejected with a 400, never truncated.
 """
 from __future__ import annotations
 
-import copy
 import faulthandler
 import json
 import math
@@ -33,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # also runnable as a script
 from serve import ROOT, service  # noqa: E402
 from serve.config import (build_parser, check_engine_flags,  # noqa: E402
-                          engine_flags_of, grammar_words, model_line, model_settings, more_samplers_on, read_config,
+                          engine_flags_of, grammar_words, model_line, model_settings, more_samplers_on, settings_view,
                           sampling_defaults_from_config, sampling_items, shared_line, slots_text,
                           start_items, with_spec)
 from serve.engine import process as engine_process  # noqa: E402
@@ -49,7 +48,7 @@ from serve.engine.vision import (EngineVision, Vision, check_gpu, child_env, eng
 from serve.models import dialect_for  # noqa: E402
 from serve.handler import Server, serve  # noqa: E402
 from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_from_file, api_key_of,  # noqa: E402
-                            exposed_without_key, lan_addresses, origins_of)
+                            exposed_without_key, lan_addresses, origins_of, url_host)
 from serve.router import Router  # noqa: E402
 from serve.startup import Registry, Shared  # noqa: E402
 from serve.service import Service, meminfo_mib  # noqa: E402
@@ -94,14 +93,6 @@ def grammar_entry(on: bool, cli: list[str], used: list[str]) -> tuple[bool, str]
     names = ("--grammar", "--no-grammar")
     origin = "cli" if any(w in names for w in cli) else "config" if any(w in names for w in used) else ""
     return (on, origin) if origin else None
-
-
-def url_host(host: str) -> str:
-    """Format a bind host for an http:// URL: map wildcard addresses to loopback and bracket IPv6 literals."""
-    here = "127.0.0.1" if host in ("0.0.0.0", "", "::") else host
-    if ":" in here and not (here.startswith("[") and here.endswith("]")):
-        return f"[{here}]"
-    return here
 
 
 def open_when_ready(svc, url, now=False, opener=None):
@@ -464,8 +455,9 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.gpu_indices = gpus_in_play(cfg, engine_args(cfg) if not a.mock_engine else [])   # the cards /metrics reads
     svc.gpu_index = svc.gpu_indices[0]
     svc.vision_card = vision_card(cfg["vision"].get("mode")) if cfg.get("vision") else None   # a numbered sidecar's card
-    # what the console's model menu shows: the cards and whether it reads video, and in its tooltip the KV type and slots
-    svc.card = {k: v for k, v in {"gpus": len(svc.gpu_indices),
+    # what the console's model menu shows: the cards and whether it reads video, and in its tooltip the KV type and slots;
+    # the cards' nvidia-smi numbers name them for the chat's Salty
+    svc.card = {k: v for k, v in {"gpus": len(svc.gpu_indices), "gpu_ids": list(svc.gpu_indices),
                                   "kv": flag_value(engine_args(cfg), "--kv") if not a.mock_engine else None,
                                   "slots": a.max_running or None,
                                   "video": vision is not None and bool(dialect.video_pad)}.items() if v}   # reads video, known before a load
@@ -602,8 +594,7 @@ def main() -> int:
         fail(str(e))
     shared = Shared(logs)
     shared.image_sources = image_sources
-    if a.config:
-        shared.config_entries = copy.deepcopy(read_config(a.config)["models"])
+    shared.settings_view = settings_view(a.config, sys.argv[1:])
     used_argv = settings[0][1]
     if any(x == "--api-key" and i + 1 < len(used_argv) and not used_argv[i + 1].strip() or x.strip() == "--api-key="
            for i, x in enumerate(used_argv)):
@@ -638,6 +629,17 @@ def main() -> int:
         Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
     except OSError:
         fail(f"port {a.port} is in use (--port N)")
+    if a.web_host is not None and a.web_port is None:
+        fail("--web-host needs --web-port N")
+    if a.web_port == a.port:
+        fail("--web-port must differ from --port")
+    split = a.web_port is not None
+    web_host = a.web_host or "127.0.0.1"                # the page stays on this PC unless --web-host says otherwise
+    if split:
+        try:                                             # fail fast if the web port is taken
+            Server((web_host, a.web_port), BaseHTTPRequestHandler).server_close()
+        except OSError:
+            fail(f"port {a.web_port} is in use (--web-port N)")
     if shared.allowed_hosts:
         print(tagged("warning", "Host check off, any name is accepted (--allowed-host *)") if "*" in shared.allowed_hosts
               else tagged("hosts", ",".join(shared.allowed_hosts)), flush=True)
@@ -655,20 +657,22 @@ def main() -> int:
                          for m, _, file_engine, cli_engine in settings])
     router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
                     queue_timeout=a.queue_timeout)
-    httpd = serve(router, host=a.host, port=a.port)
-    here = url_host(a.host)
+    httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port)
+    page_host, page_port = (web_host, a.web_port) if split else (a.host, a.port)
+    here, page = url_host(a.host), f"http://{url_host(page_host)}:{page_port}/"
     # the one place the addresses and the APIs are printed: the server listens before the models are checked
-    print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  stats http://{here}:{a.port}/"
+    print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  stats {page}"
                  + (" api-key=on" if shared.api_key else "")), flush=True)
-    if a.host not in LOOPBACK_NAMES:
-        # reachable from other devices: print the addresses
+    # reachable from other devices: print the addresses
+    listeners = [(a.host, a.port, "/v1")] + ([(web_host, a.web_port, "/")] if split else [])
+    for host, port, path in [x for x in listeners if x[0] not in LOOPBACK_NAMES]:
         ips = lan_addresses()
         for ip in ips:
-            print(tagged("network", f"http://{url_host(ip)}:{a.port}/v1"), flush=True)
+            print(tagged("network", f"http://{url_host(ip)}:{port}{path}"), flush=True)
         if not ips:
-            print(tagged("network", f"port={a.port}"), flush=True)
-        if exposed_without_key(a.host, shared.api_key):
-            print(tagged("warning", "no api key, open to the network (--api-key KEY)"), flush=True)
+            print(tagged("network", f"port={port}"), flush=True)
+    if any(exposed_without_key(host, shared.api_key) for host, _, _ in listeners):
+        print(tagged("warning", "no api key, open to the network (--api-key KEY)"), flush=True)
 
     def announcer(s: Service, m):
         first_load, said_video = [True], [False]
@@ -795,7 +799,7 @@ def main() -> int:
             else:
                 first.start_load()                      # the page and the API are up; requests wait for the load
         if a.open:
-            open_when_ready(router.front, f"http://{here}:{a.port}/", now=bool(a.mock_engine or a.lazy))
+            open_when_ready(router.front, page, now=bool(a.mock_engine or a.lazy))
 
     def refuse(index: int, why: str) -> None:
         name = registry.slots[index].name

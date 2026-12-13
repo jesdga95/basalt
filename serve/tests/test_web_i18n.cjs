@@ -12,7 +12,7 @@ const codes = fs.readdirSync(webDir)
   .filter(Boolean)
   .map(m => m[1])
   .sort();
-assert.deepEqual(codes, ["en", "es", "it", "ru", "tr", "zh"]);
+assert.deepEqual(codes, ["en", "es", "it", "ko", "ru", "tr", "zh"]);
 
 const locales = {};
 for (const code of codes) {
@@ -32,7 +32,7 @@ for (const [key, value] of Object.entries(en.strings)) {
 
 // Other locales have exactly the English keys, no empty values, and the same {placeholders} per key.
 const placeholders = v => [...v.matchAll(/\{(\w+)\}/g)].map(m => m[1]).sort();
-for (const code of ["es", "it", "ru", "tr", "zh"]) {
+for (const code of ["es", "it", "ko", "ru", "tr", "zh"]) {
   const dict = locales[code];
   for (const part of ["strings", "states"]) {
     assert.deepEqual(Object.keys(dict[part]).sort(), Object.keys(en[part]).sort(), `${code}.${part} keys differ from en`);
@@ -134,7 +134,7 @@ assert.equal(ctx2.titleEl.attrs.title, "Pricing and totals");
 for (const f of ["index.html"]) {
   const src = fs.readFileSync(path.join(webDir, f), "utf8");
   const at = c => src.indexOf(`<script src="web/${c}.js"></script>`);
-  assert.ok(at("i18n-en") >= 0 && at("i18n-es") > at("i18n-en") && at("i18n-it") > at("i18n-es") && at("i18n-ru") > at("i18n-it") && at("i18n-tr") > at("i18n-ru") && at("i18n-zh") > at("i18n-tr") && at("i18n") > at("i18n-zh"), `${f}: dictionary scripts must precede i18n.js`);
+  assert.ok(at("i18n-en") >= 0 && at("i18n-es") > at("i18n-en") && at("i18n-it") > at("i18n-es") && at("i18n-ko") > at("i18n-it") && at("i18n-ru") > at("i18n-ko") && at("i18n-tr") > at("i18n-ru") && at("i18n-zh") > at("i18n-tr") && at("i18n") > at("i18n-zh"), `${f}: dictionary scripts must precede i18n.js`);
   assert.ok(src.includes('<header class="top" id="top">'), `${f}: the top bar (topbar.js fills it, language menu included) is missing`);
   assert.ok(!src.includes("<select"), `${f}: the language list is the "..." menu, not a native select`);
   assert.ok(src.indexOf('<script defer src="web/topbar.js"></script>') > at("i18n"), `${f}: topbar.js must follow the loader`);
@@ -144,6 +144,7 @@ for (const f of ["index.html"]) {
 for (const [opts, lang, tag] of [
   [{ stored: "es", language: "en-US" }, "es", "es-ES"],
   [{ stored: "it", language: "en-US" }, "it", "it-IT"],
+  [{ stored: "ko", language: "en-US" }, "ko", "ko-KR"],
   [{ stored: "ru", language: "en-US" }, "ru", "ru-RU"],
   [{ stored: "zh", language: "en-US" }, "zh", "zh-CN"],
   [{ stored: "tr", language: "en-US" }, "tr", "tr-TR"],
@@ -157,6 +158,8 @@ for (const [opts, lang, tag] of [
   [{ language: "it-IT" }, "it", "it-IT"],
   [{ language: "it-CH" }, "it", "it-IT"],
   [{ language: "it" }, "it", "it-IT"],
+  [{ language: "ko-KR" }, "ko", "ko-KR"],
+  [{ language: "ko" }, "ko", "ko-KR"],
   [{ language: "ru-RU" }, "ru", "ru-RU"],
   [{ language: "ru" }, "ru", "ru-RU"],
   [{ language: "en-GB" }, "en", "en-US"],
@@ -196,6 +199,13 @@ assert.equal(turkish.BTI18N.stateLabel("queued"), "Kuyrukta");
 assert.equal(turkish.titleEl.attrs.title, "Fiyatlandırma ve toplamlar");
 assert.equal(turkish.BTI18N.t("roles.user"), "Kullanıcı");
 assert.equal(turkish.BTI18N.t("roles.assistant"), "Asistan");
+const korean = loadLoader({ language: "ko-KR" });
+assert.equal(korean.BTI18N.t("totals.tip", { generating: "G", reading: "R", reused: "U", prompt: "P", since: "S" }),
+  "S부터: 프롬프트 P 토큰 (캐시 재사용 U), 읽기 R, 생성 G");
+assert.equal(korean.BTI18N.stateLabel("queued"), "대기 중");
+assert.equal(korean.titleEl.attrs.title, "가격 및 누계");
+assert.equal(korean.BTI18N.t("roles.user"), "사용자");
+assert.equal(korean.BTI18N.t("roles.assistant"), "어시스턴트");
 
 console.log("Web i18n dictionaries and loader: passed");
 

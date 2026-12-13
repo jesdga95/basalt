@@ -363,15 +363,29 @@ ErnieSession::ExpertCounts ErnieSession::expert_counts() const { return core::ti
 
 std::vector<ErnieSession::CardExperts> ErnieSession::experts_by_card() const { return core::tier_cards(tiers()); }
 
-int64_t ErnieSession::kv_bytes() const {
-    int64_t tot = kv_bytes_;
+// each layer's KV on the card that runs it: the HCA caches and compressor state whole, the DSA caches as backed
+std::vector<ErnieSession::CardKv> ErnieSession::kv_by_card() const {
+    std::vector<CardKv> out;
+    for (int c = 0; c < nc_; ++c) out.push_back({m_.card_device(c), 0});
     for (int l = 0; l < g_.n_layers; ++l) {
-        if (!g_.is_dsa(l)) continue;
+        uint64_t& n = out[(size_t) std::min(m_.card_of(l), nc_ - 1)].bytes;
+        if (!g_.is_dsa(l)) {
+            const auto& s = hca_[(size_t) l];
+            n += s.win_bytes + s.comp_bytes + 2 * s.state_bytes;
+            continue;
+        }
         const auto& s = dsa_[(size_t) l];
-        if (s.kv_ea) tot += (int64_t) s.kv_ea->backed();
-        if (s.idx_ea) tot += (int64_t) s.idx_ea->backed();
+        if (s.kv_ea) n += s.kv_ea->backed();
+        if (s.idx_ea) n += s.idx_ea->backed();
     }
-    return tot;
+    return out;
+}
+
+std::vector<ErnieSession::CardKv> ErnieSession::kv_unmapped_by_card() const {
+    std::vector<CardKv> out;
+    for (int c = 0; c < m_.cards(); ++c)
+        if (const uint64_t held = m_.kv_hold(c).reservoir.free_bytes(); held > 0) out.push_back({m_.card_device(c), held});
+    return out;
 }
 
 // The two cards' tiers cover the MoE layers in one contiguous range each, so their maps join in order.

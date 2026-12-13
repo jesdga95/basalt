@@ -6,6 +6,9 @@
 #include "engine.hpp"
 #include "pool_floor_room.hpp"
 
+#include <cstdint>
+#include <vector>
+
 namespace basalt::models::qwen4exp::serve {
 
 int64_t Engine::pool_floor_free(int side) const {
@@ -14,6 +17,13 @@ int64_t Engine::pool_floor_free(int side) const {
 
 int64_t Engine::kv_fresh_bytes(const KvSide& sd, const basalt::core::SessionState& s, int64_t cells) const {
     return std::max<int64_t>(0, (int64_t) basalt::core::session_kv_grow_bytes(s, cells) - pool_floor_free(sd.idx));
+}
+
+std::vector<basalt::model::ModelSession::CardKv> Engine::kv_unmapped_by_card() {
+    std::vector<basalt::model::ModelSession::CardKv> out;
+    for (int k = 0; k <= (int) stages.size(); ++k)
+        if (const int64_t held = pool_floor_free(k); held > 0) out.push_back({k == 0 ? home_dev() : stages[(size_t) k - 1]->dev, (uint64_t) held});
+    return out;
 }
 
 bool Engine::park_frees_vram(int side) const {

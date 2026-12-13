@@ -14,14 +14,11 @@ namespace basalt::core {
 
 constexpr int64_t kKvFloorFull = -1;   ///< the floor is everything the pool could need: --max-running x --max-context
 
-/// A --kv-pool value: "on" -> 0 (elastic, no floor), "full" and "off" -> kKvFloorFull, a token count (a plain integer or
-/// one with a k or M suffix, x1000 and x1000000) -> that count. `off` is the old spelling of full: `was_off` says so.
-/// False with `err` for anything else.
-inline bool parse_kv_floor(const std::string& v, int64_t& floor, bool& was_off, std::string& err) {
-    was_off = false;
+/// A --kv-pool value: "on" -> 0 (elastic, no floor), "full" -> kKvFloorFull, a token count (a plain integer or one with a
+/// k or M suffix, x1000 and x1000000) -> that count. False with `err` for anything else.
+inline bool parse_kv_floor(const std::string& v, int64_t& floor, std::string& err) {
     if (v == "on") return floor = 0, true;
     if (v == "full") return floor = kKvFloorFull, true;
-    if (v == "off") return floor = kKvFloorFull, was_off = true;
     uint64_t mult = 1;
     std::string digits = v;
     if (!digits.empty() && (digits.back() == 'k' || digits.back() == 'K' || digits.back() == 'M')) {
@@ -34,7 +31,7 @@ inline bool parse_kv_floor(const std::string& v, int64_t& floor, bool& was_off, 
         const uint64_t n = std::stoull(digits) * mult;
         if (n > 0 && n < (1ull << 50)) return floor = (int64_t) n, true;
     }
-    err = "on, off, full or a count of tokens (300000, 300k, 1M: k is x1000, M is x1000000)";
+    err = "on, full or a count of tokens (300000, 300k, 1M: k is x1000, M is x1000000)";
     return false;
 }
 
