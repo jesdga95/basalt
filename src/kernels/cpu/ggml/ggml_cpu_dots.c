@@ -1974,7 +1974,10 @@ void ggml_vec_dot_mxfp8_q8_0_scalar(int n, float * GGML_RESTRICT s, const void *
                 d2 += k_mxfp8_e4m3[q[j + 2]] * (float) a[j + 2];
                 d3 += k_mxfp8_e4m3[q[j + 3]] * (float) a[j + 3];
             }
-            sumf += GGML_CPU_FP16_TO_FP32(yb->d) * mxfp8_ue8m0_to_fp32(x[ib].d[sb]) * ((d0 + d1) + (d2 + d3));
+            const float scale = GGML_CPU_FP16_TO_FP32(yb->d) * mxfp8_ue8m0_to_fp32(x[ib].d[sb]);
+            // Prevent FP contraction from fusing scale * sum into sumf, matching the vector rows' separate mul and add.
+            volatile float term = scale * ((d0 + d1) + (d2 + d3));
+            sumf += term;
         }
     }
     *s = sumf;
