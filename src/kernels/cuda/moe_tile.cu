@@ -66,6 +66,8 @@ using GateUpMid = xt::TmaCfg<kHidden, 4, 16, 2, false, 512>;
 constexpr int kMidGateUp = 1024;
 using Down = xt::TmaCfg<kFf, 4, 8, 2, false, 256, 4>;
 using DownWide = xt::TmaCfg<kFf, 8, 16, 2>;
+using Down256 = xt::TmaCfg<256, 4, 8, 2, false, 256, 4>;
+using DownWide256 = xt::TmaCfg<256, 8, 16, 2>;
 constexpr int kWideDown = 1024;
 
 // MXFP8 (expert_tile.cuh's kernels; rows twice NVFP4's bytes): below kMxNarrow pairs 64 weight rows an item by 8 entries
@@ -126,13 +128,13 @@ template<class C>
 void mx_gate_up_one(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h, cudaStream_t s) {
     auto* kern = xt::gate_up_kernel<xt::kMxfp8, kHidden, C>;
     set_smem<C>((const void*) kern);
-    const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * kFf / C::ROWS);
+    const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * e.ff / C::ROWS);
     launch_pdl(kern, dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), xh, h);
 }
 
-template<class C>
+template<int K, class C>
 void mx_down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
-    auto* kern = xt::down_kernel<xt::kMxfp8, kFf, C, NoFinish>;
+    auto* kern = xt::down_kernel<xt::kMxfp8, K, C, NoFinish>;
     set_smem<C>((const void*) kern);
     const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (kHidden / C::ROWS);
     launch_pdl(kern, dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), h, y, NoFinish{},
@@ -157,7 +159,7 @@ int grid_of(const void* kern, int items) {
 }
 
 template<class C>
-int gate_up_items(const Experts& e, const TilePlan& p) { return xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * kFf / C::ROWS); }
+int gate_up_items(const Experts& e, const TilePlan& p) { return xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * e.ff / C::ROWS); }
 
 template<class C>
 void gate_up_one(const Experts& e, const TilePlan& p, const void* xh, uint16_t* h, cudaStream_t s) {
@@ -167,9 +169,9 @@ void gate_up_one(const Experts& e, const TilePlan& p, const void* xh, uint16_t* 
 }
 
 void check_shape(const Experts& e, const TilePlan& p, const char* what) {
-    if (e.hidden != kHidden || e.ff != kFf || e.n_expert > xt::kMaxGroups || p.pairs > kPlanMaxPairs ||
+    if (e.hidden != kHidden || (e.ff != kFf && e.ff != 256) || e.n_expert > xt::kMaxGroups || p.pairs > kPlanMaxPairs ||
         (e.type != xt::kNvfp4 && e.type != xt::kMxfp8)) {
-        basalt::log::error("basalt", "%s: type %d, hidden %d, width %d, %d experts, %d pairs (built for NVFP4 / MXFP8 %d x %d, "
+        basalt::log::error("basalt", "%s: type %d, hidden %d, width %d, %d experts, %d pairs (built for NVFP4 / MXFP8 %d x %d/256, "
                            "%d experts)", what, e.type, e.hidden, e.ff, e.n_expert, p.pairs, kHidden, kFf, xt::kMaxGroups);
         std::abort();
     }
@@ -204,9 +206,9 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
 }
 
 namespace {
-template<class C>
+template<int K, class C>
 void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
-    auto* kern = xt::down_tma<kFf, C>;
+    auto* kern = xt::down_tma<K, C>;
     const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (kHidden / C::ROWS);
     launch_pdl(kern, dim3((unsigned) grid_of<C>((const void*) kern, items)), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p),
                layout_of(e), h, y);
@@ -218,15 +220,27 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
     check_shape(e, p, "moe down_tile");
     if (e.type == xt::kMxfp8) {
         const cudaStream_t s = (cudaStream_t) stream;
-        if (p.pairs < kMxNarrow) mx_down_one<MxNarrow<kFf>>(e, p, h, y, s);
-        else if (p.pairs < kMxMid) mx_down_one<MxSmall<kFf>>(e, p, h, y, s);
-        else if (p.pairs < kMxWide) mx_down_one<MxMid<kFf>>(e, p, h, y, s);
-        else mx_down_one<MxWide<kFf>>(e, p, h, y, s);
+        if (e.ff == 256) {
+            if (p.pairs < kMxNarrow) mx_down_one<256, MxNarrow<256>>(e, p, h, y, s);
+            else if (p.pairs < kMxMid) mx_down_one<256, MxSmall<256>>(e, p, h, y, s);
+            else if (p.pairs < kMxWide) mx_down_one<256, MxMid<256>>(e, p, h, y, s);
+            else mx_down_one<256, MxWide<256>>(e, p, h, y, s);
+        } else {
+            if (p.pairs < kMxNarrow) mx_down_one<kFf, MxNarrow<kFf>>(e, p, h, y, s);
+            else if (p.pairs < kMxMid) mx_down_one<kFf, MxSmall<kFf>>(e, p, h, y, s);
+            else if (p.pairs < kMxWide) mx_down_one<kFf, MxMid<kFf>>(e, p, h, y, s);
+            else mx_down_one<kFf, MxWide<kFf>>(e, p, h, y, s);
+        }
         check("moe down_tile");
         return;
     }
-    if (p.pairs < kWideDown) down_one<Down>(e, p, h, y, (cudaStream_t) stream);
-    else down_one<DownWide>(e, p, h, y, (cudaStream_t) stream);
+    if (e.ff == 256) {
+        if (p.pairs < kWideDown) down_one<256, Down256>(e, p, h, y, (cudaStream_t) stream);
+        else down_one<256, DownWide256>(e, p, h, y, (cudaStream_t) stream);
+    } else {
+        if (p.pairs < kWideDown) down_one<kFf, Down>(e, p, h, y, (cudaStream_t) stream);
+        else down_one<kFf, DownWide>(e, p, h, y, (cudaStream_t) stream);
+    }
     check("moe down_tile");
 }
 

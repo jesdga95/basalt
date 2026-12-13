@@ -1,3 +1,4 @@
+#include "basalt/core/diag.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -66,6 +67,25 @@ int cache_size(Context& context) {
         basalt::log::error("basalt generate", "%s", err.c_str());
         return 1;
     }
+    const bool tp_on = context.tp != nullptr && context.tp->active;
+    if (tp_on) {
+        auto& tp = *context.tp;
+        // every expert is split in two along its ff rows, each card keeping its half of all of them
+        if (!basalt::kernels::cpu::expert_layout_halve_ff(err))
+            return fatal_start_error("gpu-mode tensor: " + err);
+        g.n_ff = tp.g_full.n_ff / 2;
+        expert_total_bytes = basalt::kernels::cpu::expert_layout().total;
+        std::vector<std::pair<int32_t, int32_t>> all_pairs;
+        all_pairs.reserve((size_t) (g.n_layers * g.n_expert));
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            for (int64_t e = 0; e < g.n_expert; ++e)
+                all_pairs.emplace_back((int32_t) l, (int32_t) e);
+        profile = all_pairs;
+        tp.profile = std::move(all_pairs);
+        basalt::log::info("basalt generate", "TP=2 MoE tensor-parallel: n_ff %lld -> %lld/GPU, %zu half-experts/GPU (%.2f GiB/GPU)",
+                          (long long) tp.g_full.n_ff, (long long) g.n_ff, profile.size(),
+                          (double) expert_total_bytes / 1073741824.0);
+    }
     // what the peer's prompt buffers take on its card: they are allocated after its tier is filled, so the tier leaves them
     // free.  A peer takes the rows of the routed-only chunks up to kPeerSlowRows (kPeerNoFp4Rows for an NVFP4 pack on a
     // card without FP4 tensor cores), no streamed chunk.
@@ -125,7 +145,9 @@ int cache_size(Context& context) {
         // The batched prompt path's chunk buffers are allocated later, so they are reserved here - an over-subscribed
         // allocation can page to system memory and crawl.  With borrowing - the default with a profile - the prompt
         // path lends cache slots instead (`pf_borrow`, hoisted above so both cache-size branches read the same one).
-        const int64_t prefill_mib = (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
+        // Under TP=2, experts are permanently VRAM-resident (no borrowing) and init_prompt picks the exact prefill chunk
+        // that fits in the remaining free VRAM on both ranks, so do not charge the pre-auto ceiling (65536) here.
+        const int64_t prefill_mib = (!tp_on && o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
         // the draft layer's head and logits, and the block drafter's head buffers, are allocated when they bind, after
         // this
         const basalt::core::NativeHead& draft_head = multi_gpu ? mtp_head : native_head;
@@ -182,11 +204,13 @@ int cache_size(Context& context) {
         }
         // the batch windows' rows: every slot's whole draft window when every expert still fits beside them, else the
         // most rows that leave them all resident, else up to the device-planned MoE tail's cap on partial-resident cards
+        int64_t graph_floor = 0;   // the graph room the slots' first use needs whatever the start captures
         {
+            const uint64_t card0_experts = expert_total_bytes;
             const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
             const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b + first_b;
             const int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu,
-                                              (int64_t) free_b - fixed, (int64_t) expert_total_bytes, window_b);
+                                              (int64_t) free_b - fixed, (int64_t) card0_experts, window_b);
             o.window_rows = rows;
             context.window_arena_planned = (uint64_t) arena_b(rows);
             late_b += window_b(rows);
@@ -194,7 +218,7 @@ int cache_size(Context& context) {
             // is left beside every expert, up to ~22 MiB a count; never a slot of the expert cache
             constexpr int64_t kGraphBytesPerCount = 22ll << 20;
             const int64_t counts = basalt::core::Verifier::batch_graph_count(rows);
-            const int64_t left = (int64_t) free_b - fixed - window_b(rows) - (int64_t) expert_total_bytes;
+            const int64_t left = (int64_t) free_b - fixed - window_b(rows) - (int64_t) card0_experts;
             o.window_graph_bytes = batch_windows ? std::max<int64_t>(0, std::min<int64_t>(left, counts * kGraphBytesPerCount)) : 0;
             late_b += o.window_graph_bytes;
             // A cache with the elastic KV's tail gives a later allocation its room (Engine::graph_room).  Any other
@@ -202,6 +226,7 @@ int cache_size(Context& context) {
             // counts the start did not capture, and the other slots' drafter rings
             if (o.serve && o.batch >= 2 && kv_floor <= 0) {
                 const int64_t reserve = counts * kBatchGraphReservePerCount;
+                if (slot_windows) graph_floor = reserve;
                 if (slot_windows && reserve > o.window_graph_bytes) first_b += reserve - o.window_graph_bytes;
                 if (batch_windows && *context.df_on) {
                     const uint64_t gran = std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
@@ -216,7 +241,7 @@ int cache_size(Context& context) {
         // server locks after this (pin_plan.hpp): the RAM copy of the experts and the checkpoint pool
         if (o.serve) {
             PinFacts pf;
-            pf.experts_in_ram = o.resident_cpu_experts;
+            pf.experts_in_ram = !tp_on && o.resident_cpu_experts;
             pf.pin = o.resident_pin;
             pf.expert_bytes = expert_total_bytes;
             pf.cache_room = (uint64_t) std::max<int64_t>((int64_t) free_b - base_b, 0);
@@ -237,6 +262,15 @@ int cache_size(Context& context) {
                 uint64_t bytes = 0;
                 std::vector<uint64_t> parts;
                 checkpoint_parts(g, ss, stages, bytes, parts);
+                if (tp_on) {
+                    bytes += basalt::core::conversation_checkpoint_bytes(context.tp->ss, g);
+                    basalt::core::ConversationStateSizes z;
+                    std::string ze;
+                    const bool known = basalt::core::conversation_session_sizes(g, context.tp->ss, z, ze);
+                    parts.push_back(known && z.gdn >= basalt::core::CheckpointBytes::allocator_type::kMinBytes
+                                        ? (uint64_t) z.gdn
+                                        : 0);
+                }
                 // the load reserves the solo chain's blocks before the RAM copy plans; the serve start tops the pool up to the
                 // slots' count after it, in running states of its own size (the first card's session with its head, on a
                 // layer split too), and those blocks are mapped too
@@ -275,6 +309,17 @@ int cache_size(Context& context) {
         if (multi_gpu && *context.pipe_batch_want && slots < (int64_t) (*context.split_at)[0] * g.n_expert) {
             chain_b_off(context, 0);
             reserve -= (int64_t) *context.kPairMib0 << 20;
+            slots = ((int64_t) free_b - reserve) / blob;
+        }
+        // tensor mode holds every expert: the batch windows' graphs took what was left beside them before the first
+        // requests' rings and the page-locked mapping were counted, so they give back what the experts are short, down
+        // to the room the slots' first use needs anyway
+        if (tp_on && !profile.empty() && slots < (int64_t) profile.size() && o.window_graph_bytes > graph_floor) {
+            const int64_t short_b = (int64_t) profile.size() * blob - ((int64_t) free_b - reserve);
+            const int64_t give = std::min<int64_t>(short_b, o.window_graph_bytes - graph_floor);
+            o.window_graph_bytes -= give;
+            late_b -= give;
+            reserve -= give;
             slots = ((int64_t) free_b - reserve) / blob;
         }
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
@@ -353,7 +398,9 @@ int cache_size(Context& context) {
         // slots instead and `prefill_mib` is 0, so only the reserve is checked)
         size_t free_b = 0, total_b = 0;
         basalt::core::gpu_mem_info(&free_b, &total_b);
-        const int64_t prefill_mib = (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
+        // Under TP=2, experts are permanently VRAM-resident (no borrowing) and init_prompt picks the exact prefill chunk
+        // that fits in the remaining free VRAM on both ranks, so do not charge the pre-auto ceiling (65536) here.
+        const int64_t prefill_mib = (!tp_on && o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
         int64_t reserve = ((int64_t) o.vram_reserve_mib + prefill_mib) << 20;
         int64_t fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) cache_slot_bytes, 0);
         if (*context.pipe_batch_want && std::min<int64_t>(o.expert_cache, fit) < (int64_t) (*context.split_at)[0] * g.n_expert) {

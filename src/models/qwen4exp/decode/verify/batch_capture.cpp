@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
@@ -14,6 +15,16 @@
 
 namespace basalt::core {
 using namespace verify_detail;
+
+bool Verifier::capture_batch_rows(int R, std::string& err) {
+    {
+        const OnDevice on_device(device_);
+        if (!refresh_ar(err)) return false;
+        if (!capture_batch(R, err) || !capture_commit_batch(R, err)) return false;
+    }
+    if (tp_peer_ != nullptr && !tp_peer_->capture_batch_rows(R, err)) return false;
+    return true;
+}
 
 bool Verifier::capture_batch(int R, std::string& err) {
     const uint64_t key = bkey(R);

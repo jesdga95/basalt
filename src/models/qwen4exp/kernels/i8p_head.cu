@@ -469,6 +469,23 @@ void i8p_head(const void* planes, int n_in, int n_out, const void* x_key, int nc
     check("i8p_head");
 }
 
+void i8p_head_slice(const void* planes, int n_in, int n_out, int n_rows, const void* x_key, int ncols, float* y,
+                    int ld_y, void* stream) {
+    need(i8p_supported(n_in) && n_out > 0 && n_rows > 0 && n_rows <= n_out && ld_y >= n_rows && ncols >= 1 && planes && y,
+         "i8p_head_slice", n_in, n_rows, ncols);
+    const Act x = act_of(x_key, n_in, ncols);
+    const float* sw = row_scales(planes, n_out);
+    if (ncols <= kCols)
+        launch_cols((const uint8_t*) planes, sw, x, y, n_rows, ld_y, nullptr, ncols, nullptr, nullptr,
+                    (cudaStream_t) stream);
+    else {
+        const basalt::prefill::i8::Segment seg{planes, n_rows, y, ld_y, sw, true};
+        basalt::prefill::i8::gemm_segmented(&seg, 1, n_in, w8a8_act(x_key, n_in, ncols), ncols,
+                                            basalt::prefill::i8::Epilogue::Store, stream);
+    }
+    check("i8p_head_slice");
+}
+
 void i8p_head_rows(const void* planes, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_key, int ncols,
                    float* y, void* stream) {
     need(i8p_supported(n_in) && n_out > 0 && n_rows > 0 && ncols >= 1 && ncols <= kCols && planes && ids && y,
