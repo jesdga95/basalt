@@ -5,6 +5,7 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -20,6 +21,13 @@ Result ModelAdapter::start(const LoadRequest& req, Started& out) const {
     // its copy streams on the main card (the current device) before the plan sizes anything there; a tier card's come with
     // its experts, after its slots are sized
     if (!loader.prepare({-1}, err)) return {Status::Error, std::string(arch()) + ": " + err};
+    if constexpr (platform::kBoundHostRegistration) {
+        // Pre-allocate pinned file-read staging before m->plan() consumes the adapter's shared-memory budget.
+        if (std::string stage_err; !loader.preallocate_staging(stage_err)) {
+            basalt::log::warn("basalt loader", "preallocating pinned file read staging declined (%s); will allocate on demand",
+                              stage_err.c_str());
+        }
+    }
     core::LoadPlan reads;
     std::vector<std::unique_ptr<ModelSession>> sessions;
     // destroyed before the model and the sessions: a start that left GPU work unconfirmed ends here, before their CUDA

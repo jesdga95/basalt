@@ -193,6 +193,19 @@ int main() {
             roundtrip(p, chunk + 1, cards);
             vmm::free_host(p, mapped);
         }
+        if (host_vmm) {
+            RamAllocation local_span;
+            require(local_span.allocate(chunk + 1, true, true, /*all_devices=*/false) && local_span.allocation_pinned(),
+                    "single-device host VMM allocation");
+            std::memset(local_span.data(), 0x5c, chunk + 1);
+            roundtrip(local_span.data(), chunk + 1, 1);
+            uint64_t mapped = 0;
+            uint8_t* p = vmm::alloc_host(chunk + 1, mapped, /*all_devices=*/false);
+            require(p && mapped >= chunk + 1 && mapped % vmm::host_granularity() == 0, "single-device host mapping");
+            std::memset(p, 0x3a, chunk + 1);
+            roundtrip(p, chunk + 1, 1);
+            vmm::free_host(p, mapped);
+        }
         uint64_t mapped = 99;
         require(vmm::alloc_host(0, mapped) == nullptr && mapped == 0, "empty host mapping");
         require(vmm::alloc_host(~uint64_t(0), mapped) == nullptr && mapped == 0, "host mapping overflow");
