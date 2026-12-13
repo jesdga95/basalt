@@ -51,8 +51,8 @@ be pending at admission. Restarting registers fresh leaders before acquiring con
 Held-prompt permits use the engine's existing handle-table bound. They last until the owning process receives `PFREE`,
 including retries and restarts. A request waiting for a permit remains cancellable without holding control or a slot.
 
-Long prompt reads keep an early sharing anchor and the exact common boundaries of prompts already held when the read
-starts. These consume the existing checkpoint count and pool; the final turn keeps a place. A declared
+Long prompt reads keep the exact common boundaries of other prompts already held when the read starts, leaving lone requests
+unsplit so ordinary prompt chunking stays unchanged. These consume the existing checkpoint count and pool; the final turn keeps a place. A declared
 system root remains pinned even when a sharing anchor precedes it. With three slot checkpoints, a distinct anchor
 uses the previous turn's place; without one, the root and latest two turns remain. A two-checkpoint request budget
 prioritizes the system root and latest turn. Boundaries never split an
