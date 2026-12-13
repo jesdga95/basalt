@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include "models/glm5next/pack.hpp"
+#include "basalt/core/checkpoint_regions.hpp"
 
 namespace basalt::prefill::mmq {
 class Context;
@@ -74,12 +75,14 @@ public:
     /// The draft token after `anchor`, the token at position `pos`, and its probability under the drafter's head.
     bool draft(int32_t anchor, int64_t pos, int32_t& id, float& conf, std::string& err);
     /// Whether a draft can follow position `pos`: the last window left the hidden of the position before it.
-    bool draft_ready(int64_t pos) const { return drafts_ && s_ && mtp_keep_row(pos - 1) >= 0; }
+    bool draft_ready(int64_t pos) const { return drafts_ && mtp_keep_row(pos - 1) >= 0; }
     /// Brings the KDA caches to position `pos` for a checkpoint: where the last window left them, or one row into a
     /// drafted window (its first row's saved state goes back). False when they are at neither.
     bool settle_at(int64_t pos, std::string& err);
-    /// The caches were written back for a conversation at `pos`: the rollback and the drafter's kept rows are not its.
-    void restored(int64_t pos);
+    /// The predecessor hidden and its selected cells complete the first drafter latent after a restore.
+    static size_t checkpoint_bytes(const Geometry& g, uint64_t context);
+    bool running_state(int64_t pos, bool save, core::RunningState& state, std::string& err);
+    bool restored(int64_t pos, const uint8_t* head, std::string& err);
 
     /// What the pass has taken on the card for the weight copies it keeps: the fp32 rows of the packed weights it
     /// multiplies as rows, the padded copies the wide-window product makes, and the one big weight it reuses a slot
