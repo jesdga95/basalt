@@ -4,11 +4,24 @@
 #include "engine.hpp"
 #include "../cli/kv_batch.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/log.hpp"
+#include "basalt/platform/process.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
 basalt::core::Verifier & Engine::stage_ver(int st) {
     return st == 0 ? ver : split_same ? ver_same : stages[(size_t) st - 1]->ver;
+}
+
+void Engine::tp_recover(bool prompt) {
+    if (!tp.active || !tp.sync_ready) return;
+    constexpr int kDrainMs = 5000;
+    std::string e;
+    if (prompt ? basalt::kernels::tp_sync_recover(tp.pf_sync, kDrainMs, e)
+               : basalt::kernels::tp_sync_recover(tp.dec_sync, kDrainMs, e) && dflash2.tp_recover(kDrainMs, e))
+        return;
+    basalt::log::error("basalt tensor", "%s; exiting", e.c_str());
+    basalt::platform::hard_exit(1);
 }
 
 int Engine::pcie_num_of(double f) { return std::max(0, std::min(256, (int) (f * 256.0 + 0.5))); }

@@ -10,6 +10,9 @@
 //   count and slice count (so a row's bits do not depend on the call's rows or its place in them).
 // - stress: 2,000 back-to-back all-reduces of mixed sizes with random spin delays on either rank before each one,
 //   decode and prompt calls interleaved.
+// - abort and reset: the host raises the abort word while rank 0 waits alone in a decode all-reduce, and while its
+//   host thread waits alone in a sliced one; a decode all-reduce rank 1 never joins times out on its own.  Each time
+//   the pair reports the failure, tp_sync_recover resets it, and 100 all-reduces of mixed sizes are correct after.
 // The two links must give the same bits (both are checked against the same reference).
 //
 // --bench: per link, µs per decode all-reduce at T 1 and 9 (graph replays) and GB/s of the sliced all-reduce at 8,192
@@ -142,6 +145,8 @@ void check_f32(Pair& p, Dev d[2], int rows, uint32_t seed, long long delay0 = 0,
         d[r].ensure(r, n);
         CK(cudaSetDevice(r));
         CK(cudaMemcpy(d[r].in, h[r].data(), n * 4, cudaMemcpyHostToDevice));
+        CK(cudaDeviceSynchronize());   // a copy from pageable memory may return before it lands; the kernels run on
+                                       // a non-blocking stream
     }
     both([&](int r) {
         const long long dl = r == 0 ? delay0 : delay1;
@@ -173,6 +178,7 @@ void check_sliced(Pair& p, Dev d[2], int rows, bool produce, uint32_t seed, std:
         CK(cudaSetDevice(r));
         CK(cudaMemset(d[r].out16, 0xff, n * 2));
         if (!produce) CK(cudaMemcpy(d[r].in, h[r].data(), n * 4, cudaMemcpyHostToDevice));
+        CK(cudaDeviceSynchronize());
     }
     both([&](int r) {
         const long long dl = r == 0 ? delay0 : delay1;
@@ -231,11 +237,47 @@ void run_link(TpLink link, bool bench) {
             const int rows = 257 + (int) (rng() % 8000);
             check_sliced(p, d, rows, rng() & 1, (uint32_t) i, nullptr, on0 ? dl : 0, on0 ? 0 : dl);
         } else {
-            const int rows = 1 + (int) (rng() % 96);
+            const int rows = 1 + (int) (rng() % 128);
             check_f32(p, d, rows, (uint32_t) i, on0 ? dl : 0, on0 ? 0 : dl);
         }
     }
     std::printf("%s: stress %s\n", tp_link_name(link), fails == f1 ? "ok" : "FAILED");
+    const int f2 = fails;
+    for (int mode = 0; mode < 3; ++mode) {   // 0: host abort (decode), 1: host abort (sliced), 2: decode timeout
+        d[0].ensure(0, (size_t) 64 * N);
+        CK(cudaSetDevice(0));
+        const auto t0 = std::chrono::steady_clock::now();
+        std::thread raiser;
+        if (mode < 2) raiser = std::thread([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            tp_sync_abort(p.dec[0]);
+            tp_sync_abort(p.pf[0]);
+        });
+        if (mode == 1) {
+            const TpSliced t = tp_sliced_begin(d[0].in, d[0].out16, 300, N, p.pf[0], p.s[0]);
+            if (t.live) fail("sliced begin alone did not see the abort", tp_link_name(link), 0, 0);
+        } else {
+            tp_allreduce_f32(d[0].in, d[0].out, 9 * N, p.dec[0], p.s[0]);
+        }
+        CK(cudaStreamSynchronize(p.s[0]));
+        if (raiser.joinable()) raiser.join();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        TpSync* pair = mode == 1 ? p.pf : p.dec;
+        if (!tp_sync_timed_out(pair[0]) || !tp_sync_timed_out(pair[1])) fail("the failure is not reported", tp_link_name(link), mode, 0);
+        std::string e;
+        if (!tp_sync_recover(p.dec, 5000, e) || !tp_sync_recover(p.pf, 5000, e)) {
+            fail("recover", tp_link_name(link), mode, 0);
+            std::printf("    %s\n", e.c_str());
+        }
+        if (tp_sync_timed_out(pair[0])) fail("still failed after recover", tp_link_name(link), mode, 0);
+        std::printf("%s: %s ended after %.0f ms, reset\n", tp_link_name(link),
+                    mode == 0 ? "host abort (decode)" : mode == 1 ? "host abort (sliced)" : "lone decode all-reduce", ms);
+        for (int i = 0; i < 100; ++i) {
+            if (i % 10 == 0) check_sliced(p, d, 257 + i * 80, i & 1, 900u + (uint32_t) i);
+            else check_f32(p, d, 1 + i % 64, 500u + (uint32_t) i);
+        }
+    }
+    std::printf("%s: abort and reset %s\n", tp_link_name(link), fails == f2 ? "ok" : "FAILED");
     if (bench) {
         for (int rows : {1, 9}) {
             const int n = rows * N;

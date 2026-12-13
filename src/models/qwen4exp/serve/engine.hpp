@@ -605,6 +605,10 @@ private:
     cudaStream_t df_stream() const { return (last_st != nullptr ? last_st->ver : ver).stream(); }
     /// Land any open pipelined stage-1 work and wait for commits on all verifier chains.
     bool wait_all_commits(std::string& e);
+    /// Tensor mode, before a window (`prompt` false: the windows' and the drafter's links) or a prompt read (the prompt
+    /// link): a link whose all-reduce timed out in an earlier one (that one failed its requests) is reset; when the
+    /// cards do not finish their work after it, the engine ends.
+    void tp_recover(bool prompt);
     /// The batch windows' bucketed graphs captured at the start (Verifier::batch_graph_bucket: 1..32, step 8 to 64,
     /// step 16 past 64), while the VRAM left stays above the reserve.
     bool batch_graphs_warm = false;

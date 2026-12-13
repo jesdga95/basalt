@@ -613,6 +613,7 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
 // the whole part on the main card, in the prompt path's own chunks
 bool PromptRead::read_part(int64_t a0, int64_t b0, std::string& e) {
     if (rt_.tp.active) {
+        rt_.tp_recover(true);
         // Run Rank 0 and Rank 1 concurrently over the FULL prompt [a0, b0) so async next-chunk PLE prefetching
         // overlaps GPU compute, while synchronizing cancellation at every chunk boundary via `TpChunkBarrier`
         // and sharing Rank 0's gathered PLE rows with Rank 1 via `TpPleShare` (zero duplicate SSD reads).

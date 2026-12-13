@@ -470,7 +470,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     const bool dm_ok = dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;
     if (tp_sync_ != nullptr && basalt::kernels::tp_sync_timed_out(*tp_sync_)) {
-        err = "verify (tp2): P2P all-reduce watchdog timed out";
+        err = "tensor mode: an all-reduce between the cards timed out in this window; the link resets before the next one";
         return false;
     }
     if (hs_two_ && head_screened_ && basalt::kernels::q80p_vhead_link_failed(hs_link_)) {

@@ -112,6 +112,8 @@ public:
     bool on() const { return loaded_; }
     int device() const { return device_; }
     bool tp_on() const { return tp_on_; }
+    /// Tensor mode: resets the drafter's link after a failed draft (kernels::tp_sync_recover).
+    bool tp_recover(int wait_ms, std::string& err) { return !tp_sync_ready_ || kernels::tp_sync_recover(tp_sync_, wait_ms, err); }
     float* tp_taps(int lane) const { return tp_.lane[lane].taps; }
     const Dflash2Config& config() const { return c_; }
     int drafts() const { return c_.block - 1; }

@@ -251,7 +251,7 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         ms_stage_run += ms_since(run0);
         if (!window_intact(err)) return false;
         if (basalt::kernels::tp_sync_timed_out(*tp_sync_) || basalt::kernels::tp_sync_timed_out(*tp_peer_->tp_sync_)) {
-            err = "verify batch (tp2): P2P all-reduce watchdog timed out";
+            err = "tensor mode: an all-reduce between the cards timed out in this window; the link resets before the next one";
             return false;
         }
         if (se0 != cudaSuccess) { err = std::string("verify batch (tp2 rank 0): ") + cudaGetErrorString(se0); return false; }

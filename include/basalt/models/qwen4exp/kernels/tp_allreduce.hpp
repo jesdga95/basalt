@@ -95,8 +95,14 @@ void tp_sync_free(TpSync pair[2]);
 /// Signals the host-mapped abort flag so any spinning GPU wait exits cleanly.
 void tp_sync_abort(const TpSync& sync);
 
-/// True if either rank's watchdog tripped.
+/// True if a wait of the pair timed out or the abort word is up: the window that ran it failed.
 bool tp_sync_timed_out(const TpSync& sync);
+
+/// After a failed window: raises the abort word (so no wait of the pair still spins), waits up to `wait_ms` for both
+/// cards to finish their work, then zeroes the pair's counters, flags and host epochs and clears the abort and timeout
+/// words, so the next all-reduce starts as the first did.  Nothing to do (true) when the pair did not fail.  False with
+/// `err` when a card did not finish in time or reports an error: the cards no longer agree, and the engine ends.
+bool tp_sync_recover(TpSync pair[2], int wait_ms, std::string& err);
 
 /// Deterministic 2-GPU FP32 All-Reduce (`out = rank0_in + rank1_in`, in-place safe). n_elems must be divisible by 4;
 /// more than the inbox holds goes in inbox-sized pieces.

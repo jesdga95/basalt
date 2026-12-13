@@ -229,6 +229,7 @@ Result Engine::solo_window(int b, const basalt::model::DecodeRequest& r) {
         });
     }
     const auto s_t0 = basalt::core::diagnostics().profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    tp_recover(false);
     const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
     ver.set_taps_hook(nullptr);
     if (basalt::core::diagnostics().profile) {

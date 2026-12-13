@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -415,7 +416,79 @@ void tp_sync_abort(const TpSync& sync) {
 }
 
 bool tp_sync_timed_out(const TpSync& sync) {
-    return sync.h_timeout != nullptr && *reinterpret_cast<const volatile uint32_t*>(sync.h_timeout) != 0u;
+    return (sync.h_timeout != nullptr && *reinterpret_cast<const volatile uint32_t*>(sync.h_timeout) != 0u) ||
+           (sync.h_abort != nullptr && *reinterpret_cast<const volatile uint32_t*>(sync.h_abort) != 0u);
+}
+
+bool tp_sync_recover(TpSync pair[2], int wait_ms, std::string& err) {
+    if (!tp_sync_timed_out(pair[0]) && !tp_sync_timed_out(pair[1])) return true;
+    tp_sync_abort(pair[0]);
+    // both cards drain on a thread of their own, so a card that never finishes cannot hold the caller
+    struct Drain {
+        std::atomic<int> done{0};
+        cudaError_t e[2] = {cudaSuccess, cudaSuccess};
+        int dev[2];
+    };
+    auto* d = new Drain;   // left to the thread if it outlives the wait
+    d->dev[0] = pair[0].dev;
+    d->dev[1] = pair[1].dev;
+    std::thread([d] {
+        for (int r = 0; r < 2; ++r) {
+            const basalt::core::OnDevice on(d->dev[r]);
+            d->e[r] = cudaDeviceSynchronize();
+        }
+        if (d->done.exchange(1) == 2) delete d;
+    }).detach();
+    const auto t0 = std::chrono::steady_clock::now();
+    while (d->done.load() == 0 &&
+           std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(wait_ms))
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (d->done.exchange(2) == 0) {
+        err = "the cards did not finish within " + std::to_string(wait_ms) + " ms after an all-reduce timed out";
+        return false;
+    }
+    const cudaError_t e0 = d->e[0], e1 = d->e[1];
+    delete d;
+    if (e0 != cudaSuccess || e1 != cudaSuccess) {
+        err = std::string("a card failed after an all-reduce timed out: ") +
+              cudaGetErrorString(e0 != cudaSuccess ? e0 : e1);
+        return false;
+    }
+    bool ok = true;
+    for (int r = 0; r < 2; ++r) {
+        TpSync& s = pair[r];
+        const basalt::core::OnDevice on(s.dev);
+        auto zero = [&](void* p, size_t b) { if (p != nullptr) ok = ok && cudaMemset(p, 0, b) == cudaSuccess; };
+        zero(s.my_epoch, sizeof(uint64_t));
+        zero(s.arrive_cnt, sizeof(uint32_t));
+        zero(s.local_ready, sizeof(uint64_t));
+        zero(s.head_epoch, sizeof(uint64_t));
+        zero(s.head_arrive, sizeof(uint32_t));
+        zero(s.head_row_arr, (size_t) TpSync::kHeadMaxT * sizeof(uint32_t));
+        zero(s.my_head_topk, s.my_head_topk != nullptr && s.rank == 0
+                                 ? (size_t) TpSync::kSlots * TpSync::kHeadMaxT * TpSync::kHeadSub * TpSync::kHeadMaxK *
+                                       sizeof(uint64_t) : 0);
+        zero(s.my_sig, sizeof(uint64_t));
+        zero(s.head_sig, sizeof(uint64_t));
+        ok = ok && cudaDeviceSynchronize() == cudaSuccess;
+        s.sl_epoch = 0;
+    }
+    if (auto* bar = static_cast<TpDmaBarrier*>(pair[0].dma_bar)) {
+        for (int r = 0; r < 2; ++r) {
+            bar->sent[r] = 0;
+            bar->posted[r] = 0;
+            bar->summed[r] = 0;
+        }
+    }
+    if (!ok) {
+        err = std::string("the link's counters could not be reset: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    *reinterpret_cast<volatile uint32_t*>(pair[0].h_timeout) = 0u;
+    *reinterpret_cast<volatile uint32_t*>(pair[0].h_abort) = 0u;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    return true;
 }
 
 void tp_allreduce_f32(const float* in_local, float* out, int n_elems, const TpSync& sync, void* stream) {

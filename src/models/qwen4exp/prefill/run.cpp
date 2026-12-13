@@ -68,7 +68,7 @@ bool Prefill::Run::finish() {
         return false;
     }
     if (m.tp_sync != nullptr && basalt::kernels::tp_sync_timed_out(*m.tp_sync)) {
-        err = "prefill (tp2): P2P all-reduce watchdog timed out";
+        err = "tensor mode: an all-reduce between the cards timed out in this prompt; the link resets before the next one";
         return false;
     }
     // an expert copy that failed on the copy stream surfaces here, not in the next request
