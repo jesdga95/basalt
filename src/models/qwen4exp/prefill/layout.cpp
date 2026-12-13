@@ -385,7 +385,10 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused, b
     // the shared expert's rows: BF16, or the FP32 span the LoRA route narrows into them
     if (sh_lora) a.take<float>(T * N, ok); else a.take<uint16_t>(T * N, ok);
     a.take<float>(T, ok);
-    if (sh_lora) a.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N, (int) T), ok);   // its activation plane
+    // its activation plane, for one looped chunk's rows exactly as take_stage does: native_q8_1_bytes
+    // throws above its 320-column ceiling, and this function's T is the whole staging pool
+    if (sh_lora) a.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N,
+                                    (int) std::min<size_t>(T, (size_t) kLoopRows)), ok);
     if (mp.any || mp.mx8_any) {
         a.take<uint8_t>(mb.xq, ok);
         a.take<float>(mb.h, ok);
@@ -425,8 +428,10 @@ bool Prefill::carve(size_t T, void* alloc) {
         if (sc != nullptr) m.loop_sc = basalt::kernels::loop_scratch_at(sc, m.loop_rows, HC, N, rank);
         m.lora_tmp = o.take<float>(T * (size_t) rank, ok);
         // the shared-expert LoRA route's q8_1 activation plane (shared_expert.cpp): x's rows, then the
-        // SwiGLU's rows of the same call, sized for the widest input (N) and the whole chunk
-        if (sh_staging) m.sh_q8 = o.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N, (int) T), ok);
+        // SwiGLU's rows of the same call, sized for the widest input (N) and one looped chunk. It must
+        // be m.loop_rows, not T: native_q8_1_bytes validates its column count against 320 and throws
+        // above it, and the staging pool's T is routinely larger than that.
+        if (sh_staging) m.sh_q8 = o.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N, (int) m.loop_rows), ok);
     }
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
