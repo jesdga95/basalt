@@ -79,6 +79,12 @@ public:
     bool vram_command(const std::string& cmd, std::string& e, bool, std::string* reply) override;
     void sleep_command(bool down, std::string& e, std::string& reply) override;
     void between_requests(const std::string&) override {}
+    bool wants_ram_ticks() const override {
+        return sessions_.size() == 1 && sessions_[0]->wants_ram_ticks();
+    }
+    void maintain_ram(bool idle) override {
+        if (sessions_.size() == 1) sessions_[0]->maintain_ram(idle);
+    }
     Flow run_request() override;
     void enc_command(const std::string& cmd) override;
     MediaCache<Block> media_cache;

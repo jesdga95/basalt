@@ -735,6 +735,19 @@ Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
     return {};
 }
 
+bool Session::wants_ram_ticks() const {
+    return b_ == 0 && e_.o.resident_budget && e_.o.resident_pin && e_.o.batch <= 1 &&
+           !e_.o.vram_elastic && e_.stages.empty() && !e_.peer.valid() && e_.srcp == &e_.src && e_.src.complement_ready();
+}
+
+void Session::maintain_ram(bool idle) {
+    if (!wants_ram_ticks() || e_.slots_running_ > 1) return;
+    e_.reading_claims.reclaim_if_no_read([&] {
+        if (idle) e_.init_memory();
+        else e_.retreat_resident("decode/admission", false);
+    });
+}
+
 Session::ExpertCounts Session::expert_counts() const {
     const basalt::program::serve::LookupCounts c = e_.lookup_counts_now();
     ExpertCounts o;

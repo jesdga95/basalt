@@ -224,10 +224,16 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
         for (int32_t e = 0; e < (int32_t) n_expert_; ++e)
             if (complement_offsets_[(size_t) l * (size_t) n_expert_ + (size_t) e] == kNoComplement && !skip(l, e))
                 want += blob_bytes_at(l, e);
-    const uint64_t reserve = plan_reserve(basalt::platform::ram_reserve());
+    // Bounded idle refills happen after startup buffers have been allocated.
+    const uint64_t guard = basalt::platform::ram_reserve();
+    const bool idle_refill = max_bytes != ~0ull && guard != 0;
+    const uint64_t reserve = idle_refill ? guard : plan_reserve(guard);
     const uint64_t keep = file_cache_keep(avail, reserve, pin, want, file_cache_);
-    const uint64_t room =
-        ram_tier_room(avail, reserve + (pin ? pinned_cache_keep(keep, hm.available - hm.pinnable) : keep), pin);
+    const uint64_t cache = pin ? pinned_cache_keep(keep, hm.available - hm.pinnable) : keep;
+    const uint64_t margin = idle_refill ? std::min<uint64_t>(cache, 1ull << 30) : cache;
+    uint64_t room = ram_tier_room(avail, reserve + margin, pin);
+    if (idle_refill)
+        room = std::min(room, ram_tier_room(hm.available, guard + (1ull << 30), pin));
     // hottest first, as many as fit
     std::vector<std::pair<int32_t, int32_t>> pick;
     std::vector<uint64_t> at;

@@ -785,10 +785,14 @@ void test_resident_retreat() {
     constexpr uint64_t MiB = 1ull << 20;
     const auto target = rb::retreat(753 * MiB, 1536 * MiB, 7ull << 30);
     require(target == 1295 * MiB, "753 MiB pressure target");
+    require(!rb::retreat(0, 1536 * MiB, rb::block), "unknown memory triggered eviction");
+    require(rb::retreat(753 * MiB, 1536 * MiB, rb::block) == rb::block, "release exceeded holdings");
     require(rb::can_finish_chunk(753 * MiB, 768 * MiB, target, 10) &&
             !rb::can_finish_chunk(753 * MiB, 768 * MiB, target, 4000) &&
             !rb::can_finish_chunk(300 * MiB, 768 * MiB, target, 10), "bounded prefill grace");
     for (auto cap : {11ull << 30, 12ull << 30}) {
+        require(!rb::growth(3000 * MiB, 1536 * MiB, cap, cap), "grew beyond budget");
+        require(rb::growth(2560 * MiB, 1536 * MiB, cap, cap - rb::block) == rb::block, "refill threshold");
         require(rb::growth(3000 * MiB, 1536 * MiB, cap, cap - MiB) == MiB, "budget overshoot");
         require(!rb::growth(2500 * MiB, 1536 * MiB, cap, 0), "grew in dead band");
     }

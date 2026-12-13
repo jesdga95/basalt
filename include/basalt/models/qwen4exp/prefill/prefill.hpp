@@ -196,6 +196,8 @@ public:
 
     /// Checked before every chunk: true stops the prompt early (`run` returns false with err "cancelled").
     std::function<bool()> should_stop;
+    /// Before the first chunk and after each completed chunk, with the copy issuer joined.
+    std::function<void()> resident_boundary;
     /// Layer split, a first stage with `set_keep_last`: checked at each chunk's end (the position reached) before the
     /// chunk is handed on; true keeps that chunk as the last one and ends the run there.
     std::function<bool(int64_t done)> keep_here;

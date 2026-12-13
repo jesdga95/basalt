@@ -223,7 +223,12 @@ Flow Runtime::dispatch() {
             prefault_during_idle();
             if (!parking) break;
         }
-        if (!got && next_idle_line(-1) < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+        while (!got) {
+            const int r = next_idle_line(!asleep && wants_ram_ticks() ? 1000 : -1);
+            if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+            if (r > 0 || try_next_line(line)) break;
+            maintain_ram(true);
+        }
     }
     finish_park_prefault(true);
     // the slots: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
@@ -349,6 +354,7 @@ Flow Runtime::dispatch() {
         line = std::string(bimg ? "GENI 1" : "GEN 1") + rest;
     }
     between_requests(line);
+    if (!asleep && line.starts_with("GEN")) maintain_ram(false);
     if (line == "QUIT") return Flow::quit;
     // the watchdog watches a request from here until this iteration ends, whichever way it ends
     const BusyScope busy_scope("request");

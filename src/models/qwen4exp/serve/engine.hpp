@@ -228,6 +228,8 @@ private:
     } loan_return_;
     struct LoanEvents;
     bool loan_return_ready_ = false;
+    bool initial_memory_ready_ = false;
+    Clock::time_point last_ram_top_up_{};
     bool loan_part_complete_ = false;   // the batched read and its side consumers drained
     bool begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist);
     void copy_loan_batches(const std::vector<const uint8_t*>& blobs);
@@ -769,6 +771,8 @@ private:
     int init_verify();
     int init_tiers();
     int init_memory();
+    uint64_t retreat_resident(const char* phase, bool in_prompt);
+    bool drain_resident_users();
     int capture_windows();
 };
 

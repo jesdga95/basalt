@@ -631,4 +631,8 @@ void ram_guard_pause(bool paused) {
     if (g_guard_paused.exchange(false) && g_guard_on.load()) guard_judge(available_memory());
 }
 
+void ram_guard_refresh() {
+    if (g_guard_on.load() && !g_guard_paused.load()) guard_judge(available_memory());
+}
+
 }  // namespace basalt::platform

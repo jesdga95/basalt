@@ -46,12 +46,17 @@ bool Prefill::Run::execute() {
                 if (rows > 0 && rows != 4096 && rows != 16384 && rows != 32768) basalt::prefill::Gemm::warm_ple_products(rows);
         }
     }
+    if (owner.resident_boundary) owner.resident_boundary();
     for (int64_t c0 = 0; c0 < n; c0 += chunk_len(c0)) {
         if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
-        Chunk chunk(*this, c0);
-        if (!chunk.execute()) return false;
-        const int flow = chunk.finish();
+        int flow;
+        {
+            Chunk chunk(*this, c0);
+            if (!chunk.execute()) return false;
+            flow = chunk.finish();
+        }   // IssuerJoin must retire host reads before any resident region can be released.
         if (flow < 0) return false;
+        if (owner.resident_boundary) owner.resident_boundary();
         if (flow > 0) break;
     }
     return finish();

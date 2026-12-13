@@ -63,6 +63,9 @@ int resident_load(Context& context) {
         // host buffer the engine takes later is allocated or held by now, so the copy takes what is above that, less
         // the driver's tracking of its own pages.
         src.set_file_cache(*context.file_cache);
+        const bool reclaimable = o.serve && o.resident_budget && o.resident_pin && srcp == &src &&
+                                 stages.empty() && !peer.valid() && !o.vram_elastic && o.batch <= 1 && reserve;
+        uint64_t load_budget = o.resident_budget;
         {
             const uint64_t gpu_held = std::min(expert_total_bytes, cache_fill_bytes + peer_only_bytes);
             const uint64_t complement = expert_total_bytes - gpu_held;
@@ -79,7 +82,10 @@ int resident_load(Context& context) {
             const uint64_t room_avail = basalt::core::ram_tier_room(avail, resident_headroom, o.resident_pin);
             const uint64_t room_total = basalt::core::ram_tier_room(physical, resident_headroom, o.resident_pin);
             const uint64_t requested = o.resident_budget > 0 ? std::min(o.resident_budget, complement) : 0;
-            const uint64_t copy = o.resident_budget > 0 ? requested : std::min({auto_resident_bytes, complement, room_avail});
+            // The configured budget is a ceiling. Leave room for warm-up and grow after the engine is idle.
+            if (reclaimable) load_budget = std::min(load_budget, room_avail);
+            const uint64_t copy = o.resident_budget > 0 ? std::min(requested, load_budget)
+                                                        : std::min({auto_resident_bytes, complement, room_avail});
             const uint64_t file_bytes = complement - std::min(copy, room_total);
             if (o.resident_budget > 0 && requested > room_avail) {
                 constexpr double kGiB = 1073741824.0;
@@ -100,11 +106,13 @@ int resident_load(Context& context) {
         std::vector<std::pair<int32_t, int32_t>> gpu_only = peer_only;
         gpu_only.insert(gpu_only.end(), stage_held.begin(), stage_held.end());
         const auto& rank = stages.empty() ? profile : profile_all;
+        // Zero normally requests the entire complement. Keep an empty mapped source eligible for later refills.
+        if (reclaimable && !load_budget) load_budget = basalt::core::FileExpertSource::kResidentWhatFits;
         if (o.serve) basalt::platform::stop_memory_watchdog();
         bool resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, lend_from,
-                                                     resident_headroom, o.resident_budget, &rank);
+                                                     resident_headroom, load_budget, &rank, reclaimable, reclaimable);
         std::string whole_err;
-        if (!resident_ok && o.resident_soft) {
+        if (!resident_ok && o.resident_soft && !reclaimable) {
             whole_err = err;
             resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, -1, resident_headroom,
                                                     basalt::core::FileExpertSource::kResidentWhatFits, &rank, o.serve);
@@ -115,7 +123,7 @@ int resident_load(Context& context) {
             else
                 err = whole_err + "; " + err;
         }
-        if (o.serve) basalt::platform::start_memory_watchdog(o.resident_budget > 0 ? 0 : (1ull << 30));
+        if (o.serve) basalt::platform::start_memory_watchdog(o.resident_budget && !reclaimable ? 0 : (1ull << 30));
         if (resident_ok && o.prefill_auto_fit && lend_from >= 0) {
             // A lent slot whose expert the complement holds is refilled from RAM; the others are read from the file.
             // Allow the backed slots plus a fixed amount of file reading per prompt.  Those reads are evictable page

@@ -121,6 +121,8 @@ public:
     /// answers the command; it is not written here, so the caller can send it as the last thing a SLEEP does.
     virtual void sleep_command(bool down, std::string& e, std::string& reply) = 0;
     virtual void between_requests(const std::string& line) = 0;
+    virtual bool wants_ram_ticks() const { return false; }
+    virtual void maintain_ram(bool idle) { (void) idle; }
     virtual Flow run_request() = 0;
     virtual void solo_draft_back(bool) {}
     /// Whether a capture or a read of `need` bytes of RAM may go ahead: only while the RAM guard reads its level as ok,

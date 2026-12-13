@@ -4,6 +4,7 @@
 #include "engine.hpp"
 
 #include "basalt/core/host_plan.hpp"
+#include "basalt/core/resident_blocks.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -251,23 +252,80 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
     return true;
 }
 
+bool Engine::drain_resident_users() {
+    std::string error;
+    if (!finish_loan_return(true, error) || !ver.wait_commit(error)) return false;
+    for (const auto& p : pf_parts) if (!p.lent.empty()) return false;
+    apply_pending(true);
+    return pending.empty() && pending_spare.empty() && xq_drain();
+}
+
+// Only the engine thread may detach homes. A prompt retains its VRAM loan
+// across chunks, but the previous chunk's copy issuer must already be joined.
+uint64_t Engine::retreat_resident(const char* phase, bool in_prompt) {
+    if (!o.resident_budget || srcp != &src || !src.complement_ready() || !stages.empty() || peer.valid() ||
+        o.vram_elastic || o.batch > 1 || ba_job || !src.elastic_top_up_bytes()) return 0;
+    const auto reserve = basalt::platform::ram_reserve();
+    const auto wanted = [&](uint64_t free) {
+        return basalt::core::resident_blocks::retreat(free, reserve, src.elastic_top_up_bytes());
+    };
+    if (!wanted(basalt::platform::available_memory())) return 0;
+    if (in_prompt) {
+        if (loan_return_.state.active() || !pending.empty() || !pending_spare.empty() || xq_stage != 0) return 0;
+    } else if (!drain_resident_users()) return 0;
+    if (cudaDeviceSynchronize() != cudaSuccess) return 0;
+    const auto target = wanted(basalt::platform::available_memory());
+    if (!target) return 0;
+    const auto freed = src.shed_top_up(target);
+    if (freed) {
+        last_ram_top_up_ = Clock::now();
+        basalt::platform::watch_resident_ram(true, src.resident_bytes());
+        basalt::platform::ram_guard_refresh();
+        basalt::log::info("basalt serve", "RAM -> file: %llu MiB (%s), resident %llu MiB",
+                          (unsigned long long)(freed >> 20), phase, (unsigned long long)(src.resident_bytes() >> 20));
+    }
+    return freed;
+}
+
 int Engine::init_memory() {
+    const bool idle = initial_memory_ready_;
+    initial_memory_ready_ = true;
     // the load's own buffers and the RAM held for buffers nothing made are gone: RAM still free keeps the next-hottest
     // experts the copy left out
-    if (const uint64_t held = basalt::core::host_plan_release(); held > 0)
+    if (const uint64_t held = idle ? 0 : basalt::core::host_plan_release(); held > 0)
         basalt::log::info("basalt serve", "RAM: %.2f GiB held for host buffers not made, given back",
                           (double) held / 1073741824.0);
     if (g.dense()) return 0;   // no experts: no RAM copy to top up, no tiers to report
-    if (srcp == &src && src.complement_ready() && o.resident_budget == 0) {
+    uint64_t limit = ~0ull;
+    if (idle) {
+        if (!o.resident_budget || !o.resident_pin || srcp != &src || !src.complement_ready() ||
+            !stages.empty() || peer.valid() || o.vram_elastic || o.batch > 1 || ba_job) return 0;
+        const auto free_now = basalt::platform::available_memory();
+        const auto reserve = basalt::platform::ram_reserve();
+        if (!free_now || !reserve) return 0;
+        if (free_now < reserve + basalt::core::resident_blocks::block) {
+            retreat_resident("idle", false);
+            return 0;
+        }
+        limit = basalt::core::resident_blocks::growth(free_now, reserve, o.resident_budget, src.resident_bytes());
+        const auto now = Clock::now();
+        const auto cooldown = std::chrono::seconds(free_now >= reserve + (2ull << 30) ? 1 : 3);
+        if (!limit || now - last_ram_top_up_ < cooldown) return 0;
+        last_ram_top_up_ = now;
+        if (!drain_resident_users() || cudaDeviceSynchronize() != cudaSuccess) return 0;
+    }
+    if (srcp == &src && src.complement_ready() && (idle || !o.resident_budget)) {
         int64_t n_top = 0;
         const uint64_t add = src.top_up(stages.empty() ? profile : profile_all, [&](int32_t l, int32_t e) {
             return host_res[(size_t) l * g.n_expert + (size_t) e] >= 0 || (peer.valid() && peer.has(l, e));
-        }, o.resident_pin, n_top);
+        }, o.resident_pin, n_top, limit);
+        if (idle && !add) return 0;
         if (add > 0) {
-            basalt::platform::watch_resident_ram(true, src.resident_bytes() + add);
+            const auto total = src.resident_bytes() + (idle ? 0 : add);
+            basalt::platform::watch_resident_ram(true, total);
             basalt::log::info("basalt generate", "RAM top-up: +%.2f GiB, %lld experts (total %.2f GiB)",
                          (double) add / 1073741824.0, (long long) n_top,
-                         (double) (src.resident_bytes() + add) / 1073741824.0);
+                         (double) total / 1073741824.0);
         }
     }
     report_expert_tiers();
