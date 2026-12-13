@@ -7,9 +7,11 @@
 #include "basalt/model/batch_rows.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/ram_table.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "models/hy4flash/dfly.hpp"   // DFLY HOOK
 #include "models/hy4flash/pack.hpp"
@@ -28,6 +30,11 @@ struct DevTensor {
     int type = 0;
     uint64_t bytes = 0;
     int device = 0;
+    bool q8_planes = false;   ///< Q8_0 repacked to wgemm::q8_planes (int8 codes [n_out][n_in], fp16 scales [n_out][n_in/32])
+    void* q8_planes_base = nullptr;            ///< shared packed allocation when paired (owned by the q8_planes_row0 == 0 slice)
+    const uint16_t* q8_planes_scales = nullptr;///< slice's fp16 scale plane inside q8_planes_base (null when standalone)
+    int q8_planes_row0 = 0;                    ///< row offset inside q8_planes_base
+    int q8_planes_total = 0;                   ///< total rows in q8_planes_base (0 when standalone)
     std::vector<uint64_t> shape;
 };
 
@@ -84,13 +91,15 @@ public:
     SharedTier& shared_tier(int card = 0) const { return shared_tier_[(size_t) card]; }
     /// What every session's batch windows share (model/batch_driver.hpp).
     model::BatchShared& batch_shared() const { return batch_; }
-    /// The forward scratch every session shares (session.cpp's Scratch, allocated by the first session): row buffers, expert
+    /// The forward scratch every session shares (session_bufs.hpp's Scratch, allocated by the first session): row buffers, expert
     /// staging and workspaces. Sessions hold only their conversation's state. One per card of a layer split.
     std::shared_ptr<void>& forward_scratch(int card = 0) const { return scratch_[(size_t) card]; }
     const model::LoadRequest& flags() const { return flags_; }
     const std::string& path() const { return path_; }
     /// The pack, opened read-only through the file cache.
     int fd() const { return fd_; }
+    /// What --vram-reserve-mib comes to here (the default spare follows the card count; a split's cut is known only later).
+    program::VramReserve vram_reserve() const;
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
     /// Rows of the sessions' batch windows (model::batch_window_rows): every session's window side by side, at most kBatchRows.
     int batch_rows() const { return window_rows(sessions()); }
@@ -149,6 +158,7 @@ private:
     std::vector<uint8_t> embd_;
     uint32_t embd_type_ = 0;
     std::string diag_dump_;
+    core::RamTable engram_ram_;   // --ple-io ram: the table whole in memory, which the reader below reads
     std::unique_ptr<ngram::PleReader> engram_;
     int device_ = 0, fd_ = -1;
     int cut_ = 0, second_ = -1;               ///< the split: card 1's first layer and its CUDA device (-1: no split)

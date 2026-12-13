@@ -87,6 +87,10 @@ public:
         df_rows_ = rows;
         df_layers_ = std::move(layers);
     }
+    /// The DMTP drafter's taps: the same rows for its target layers, in place of the dflash2 drafter's.
+    void set_dmtp_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
+        set_dflash2_taps(taps, ld, rows, std::move(layers));
+    }
     /// The rows of a chunk of T the taps hold (its last ones).
     int64_t dflash2_tap_rows(int64_t T) const { return df_taps_ != nullptr ? std::min(T, df_rows_) : 0; }
     /// Points the prompt path at another session's state (a view of `ss` with a batch slot's state fields) for the
@@ -103,6 +107,9 @@ public:
     /// layer's host sync.  With a second card (kStreamAllMinPeer) the chunks below it keep the peer's share.
     static constexpr int64_t kStreamAllMinDefault = 2048;
     static constexpr int64_t kStreamAllMinPeer = 6144;
+    /// One card on a slow link raises the size with the link's time per pass (load/helpers' stream_all_min_for_gbps),
+    /// at most this: the largest chunk `auto` reads when experts stream from RAM stays streamed.
+    static constexpr int64_t kStreamAllMinCap = 16384;
     static void set_stream_all_min(int64_t tokens);
 
     /// The streamed ring's depth for the layouts made from now on (`relayout`, `bytes_needed`, `ring_slots_for`); at

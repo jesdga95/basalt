@@ -20,6 +20,7 @@ struct Diag {
     bool zero_doorbell = false;   ///< --force-zero-doorbell: every window on the zero-doorbell graph (a scheduling test)
     bool main_card_bits = false;   ///< --diag-main-card-bits: a stage on another card computes the main card's bits (its cuBLAS algorithms, the SM count its kernels plan by): the bitwise A/B of a peer or a split against one card
     std::map<std::string, double> exp;   ///< --exp NAME=V: short-lived experiment gates, removed when they resolve
+    std::string exp_case;   ///< --exp <name>=PATH: path argument for an experiment gate
 };
 
 inline Diag& diagnostics() {

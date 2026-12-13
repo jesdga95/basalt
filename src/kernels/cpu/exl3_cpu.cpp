@@ -13,6 +13,7 @@
 // The weight is the codebook's affine form before its rounding to fp16 (within 2^-10 of the fp16 value).
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/swiglu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/log.hpp"
 
@@ -197,11 +198,34 @@ void exl3_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3A
             }
             int16_t* qp = a.qp[8 * b + kt];
             for (int s = 0; s < 32; ++s) qp[s] = q[kExl3Slot[s]];
+            std::memcpy(a.qi + 16 * (8 * b + kt), q, 32);
         }
         a.qs[b] = qs;
         sum = std::fma((float) qs, a.d[b], sum);
     }
     a.off = sum * kExl3Offset;
+}
+
+void stq_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
+    if (isa != Exl3Isa::scalar) {
+        exl3_detail::prep_stq_avx2(x, suh_f16, n, a);
+        return;
+    }
+    alignas(64) float v[kExl3MaxN];
+    for (int i = 0; i < n; ++i) v[i] = x[i] * f16(suh_f16, i);
+    hadamard128(v, n);
+    for (int b = 0; b < n / kExl3Had; ++b) {
+        const float* vb = v + b * kExl3Had;
+        float amax = 0.0f;
+        for (int i = 0; i < kExl3Had; ++i) {
+            const float m = std::fabs(vb[i]);
+            if (m > amax) amax = m;
+        }
+        const bool live = amax >= kExl3MinAmax;
+        const float inv = live ? 16384.0f / amax : 0.0f;
+        a.d[b] = live ? amax / 16384.0f : 0.0f;
+        for (int i = 0; i < kExl3Had; ++i) a.qi[b * kExl3Had + i] = (int16_t) std::lrintf(vb[i] * inv);
+    }
 }
 
 void exl3_finish(Exl3Isa isa, float* v, const uint8_t* svh_f16, int r0, int r1) {
@@ -259,11 +283,9 @@ void gu_group(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float*
         exl3_rows(isa, f.gu_type, blob + (m ? f.up_off : 0), ne, ap, nt, vp, r0, r1);
         for (int t = 0; t < nt; ++t) exl3_finish(isa, s.v[m][t], svh[m], r0, r1);
     }
+    const SwiGlu glu{f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu};
     for (int t = 0; t < nt; ++t)
-        for (int r = r0; r < r1; ++r) {
-            const float g = s.v[0][t][r], u = s.v[1][t][r];
-            ff[t][r] = (g / (1.f + std::exp(-g))) * u;   // native_gu_rows' SwiGLU expression
-        }
+        for (int r = r0; r < r1; ++r) ff[t][r] = swiglu(glu, s.v[0][t][r], s.v[1][t][r]);
 }
 
 void down_group(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* h, int nt,
@@ -313,19 +335,44 @@ void exl3_gu_rows_raw(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, cons
     }
 }
 
+void exl3_gu_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* g_act,
+                          const Exl3Act* const* u_act, int nt, float* const* g_out, float* const* u_out, int r0, int r1) {
+    r0 = up16(r0);
+    r1 = up16(r1);
+    if (r0 >= r1) return;
+    const int ne = (int) f.n_embd;
+    for (int t0 = 0; t0 < nt; t0 += kExl3MaxTokens) {
+        const int n = std::min(nt - t0, kExl3MaxTokens);
+        exl3_rows(isa, f.gu_type, blob, ne, g_act + t0, n, g_out + t0, r0, r1);
+        exl3_rows(isa, f.gu_type, blob + f.up_off, ne, u_act + t0, n, u_out + t0, r0, r1);
+    }
+}
+
+void exl3_down_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* d_act, int nt,
+                            float* const* out, int r0, int r1) {
+    r0 = up128(r0);
+    r1 = up128(r1);
+    if (r0 >= r1) return;
+    const int ne = (int) f.n_embd, nf = (int) f.n_ff;
+    const uint8_t* svh_d = blob + f.bytes - f.tail + 4 * (ne + nf) + 2 * nf;
+    for (int t0 = 0; t0 < nt; t0 += kExl3MaxTokens) {
+        const int n = std::min(nt - t0, kExl3MaxTokens);
+        exl3_rows(isa, f.d_type, blob + f.down_off, nf, d_act + t0, n, out + t0, r0, r1);
+        for (int t = 0; t < n; ++t) exl3_finish(isa, out[t0 + t], svh_d, r0, r1);
+    }
+}
+
 void exl3_gu_finish_swiglu(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt,
                            float* const* g_buf, float* const* u_buf, float* const* ff) {
     const int ne = (int) f.n_embd, nf = (int) f.n_ff;
     const uint8_t* vec = blob + f.bytes - f.tail;
     const uint8_t* svh_g = vec + 2 * ne;
     const uint8_t* svh_u = vec + 2 * (2 * ne + nf);
+    const SwiGlu glu{f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu};
     for (int t = 0; t < nt; ++t) {
         exl3_finish(isa, g_buf[t], svh_g, 0, nf);
         exl3_finish(isa, u_buf[t], svh_u, 0, nf);
-        for (int r = 0; r < nf; ++r) {
-            const float g = g_buf[t][r], u = u_buf[t][r];
-            ff[t][r] = (g / (1.f + std::exp(-g))) * u;
-        }
+        for (int r = 0; r < nf; ++r) ff[t][r] = swiglu(glu, g_buf[t][r], u_buf[t][r]);
     }
 }
 

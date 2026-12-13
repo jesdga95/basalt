@@ -115,7 +115,15 @@ DeviceRates device_rates(int ordinal) {
     if (by_bus(bus.c_str(), &h) == 0) {
         // per lane and direction, after line encoding: 8b/10b to generation 2, 128b/130b from generation 3 on
         static constexpr double kLaneBytes[] = {0, 0.25e9, 0.5e9, 0.985e9, 1.969e9, 3.938e9, 7.877e9};
-        if (gen && width && gen(h, &g) == 0 && width(h, &w) == 0 && g >= 1 && g <= 6) r.link_bytes = kLaneBytes[g] * w;
+        // an integrated GPU hangs off no PCIe link, yet its driver answers generation 1 at width x1, both with
+        // NVML_SUCCESS: a plan built on that 0.25 GB/s "link" is worse off than on nothing, which is what a card
+        // NVML cannot open leaves as unknown.
+        int integrated = 0;
+        const bool asked = cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, ordinal) == cudaSuccess;
+        if (!asked) cudaGetLastError();   // a probe that failed leaves its code for whatever reads the last error next
+        const bool on_link = !asked || integrated == 0;
+        if (on_link && gen && width && gen(h, &g) == 0 && width(h, &w) == 0 && g >= 1 && g <= 6)
+            r.link_bytes = kLaneBytes[g] * w;
         if (clk && clk(h, 1 /* NVML_CLOCK_SM */, &mhz) == 0) r.sm_hz = (double) sms * mhz * 1e6;
     }
     if (shut) shut();
@@ -267,6 +275,8 @@ DeviceInfo device_info(int ordinal) {
     // The binary holds code for one compute capability only; a card of another compute capability is refused here rather than failing
     // at its first kernel launch.
     if (!cuda_cc_is_ours(d.cc_major, d.cc_minor)) {
+        const std::string hint = cuda_cc_package_hint(d.cc_major, d.cc_minor, kCudaCC);
+        if (!hint.empty()) throw CudaError("device " + d.name + " is " + hint, -1);
         throw CudaError("device " + d.name + " reports compute capability " + std::to_string(d.cc_major) + "." +
                             std::to_string(d.cc_minor) + "; this build needs an NVIDIA GPU of compute capability " +
                             cuda_cc_dotted(),

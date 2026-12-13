@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import socket
 import sys
 import tempfile
 import types
@@ -18,11 +17,13 @@ from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.handler import serve  # noqa: E402
 from serve.service import Service  # noqa: E402
+from serve.tests.support import free_port  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 FN = {"name": "get_weather", "description": "weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}
 TOOL = {"type": "function", "function": FN}
+TOOL_ADDITIONAL = {"type": "function", "function": {**FN, "parameters": {**FN["parameters"], "additionalProperties": True}}}
 STRICT_TOOL = {"type": "function", "function": {**FN, "strict": True}}
 SCHEMA = {"type": "object", "properties": {"a": {"type": "integer"}}}
 
@@ -133,7 +134,7 @@ class GrammarOff(Fixture, unittest.TestCase):
 
     def test_strict_json_format_with_plain_tools(self):
         g = self.chat(tools=[TOOL], response_format=self.json_schema(strict=True))
-        self.assertEqual(g, {"kind": "json_schema", "schema": SCHEMA, "tools": [TOOL]})
+        self.assertEqual(g, {"kind": "json_schema", "schema": SCHEMA, "tools": [TOOL_ADDITIONAL]})
 
     def test_responses_strict_schema(self):
         g = self.sent("/v1/responses", {"model": "basalt", "input": "hi", "text": {"format": {"type": "json_schema", "name": "s",
@@ -146,7 +147,16 @@ class GrammarOn(Fixture, unittest.TestCase):
 
     def test_tools(self):
         g = self.chat(tools=[TOOL])
-        self.assertEqual(g, {"kind": "tools", "tools": [TOOL], "tool_choice": "auto"})
+        self.assertEqual(g, {"kind": "tools", "tools": [TOOL_ADDITIONAL], "tool_choice": "auto"})
+
+    def test_tools_strict_keeps_closed(self):
+        g = self.chat(tools=[STRICT_TOOL])
+        self.assertEqual(g, {"kind": "tools", "tools": [STRICT_TOOL], "tool_choice": "auto"})
+
+    def test_tools_with_existing_additional_properties_kept(self):
+        closed = {"type": "function", "function": {**FN, "parameters": {**FN["parameters"], "additionalProperties": False}}}
+        g = self.chat(tools=[closed])
+        self.assertEqual(g["tools"], [closed])
 
     def test_tool_choice_none_offers_no_tools(self):
         self.assertIsNone(self.chat(tools=[TOOL], tool_choice="none"))
@@ -163,16 +173,16 @@ class GrammarOn(Fixture, unittest.TestCase):
 
     def test_anthropic_tools(self):
         g = self.sent("/v1/messages", {"model": "basalt", "max_tokens": 50, "messages": [{"role": "user", "content": "hi"}],
-                                       "tools": [{"name": "get_weather", "description": "weather",
-                                                  "input_schema": FN["parameters"]}], "tool_choice": {"type": "any"}})
-        self.assertEqual(g, {"kind": "tools", "tools": [TOOL], "tool_choice": {"type": "any"}})
+                                        "tools": [{"name": "get_weather", "description": "weather",
+                                                   "input_schema": FN["parameters"]}], "tool_choice": {"type": "any"}})
+        self.assertEqual(g, {"kind": "tools", "tools": [TOOL_ADDITIONAL], "tool_choice": {"type": "any"}})
 
     def test_responses_tools(self):
         g = self.sent("/v1/responses", {"model": "basalt", "input": "hi", "tools": [{"type": "function", "name": "get_weather",
                                                                    "description": "weather",
                                                                    "parameters": FN["parameters"]}]})
         self.assertEqual(g["kind"], "tools")
-        self.assertEqual(g["tools"], [TOOL])
+        self.assertEqual(g["tools"], [TOOL_ADDITIONAL])
 
     def test_responses_json_object(self):
         self.assertEqual(self.sent("/v1/responses", {"model": "basalt", "input": "hi", "text": {"format": {"type": "json_object"}}}),
@@ -205,10 +215,10 @@ class GrammarOn(Fixture, unittest.TestCase):
 
 
     def test_json_format_with_tools(self):
-        want = {"kind": "json_schema", "schema": SCHEMA, "tools": [TOOL]}
+        want = {"kind": "json_schema", "schema": SCHEMA, "tools": [TOOL_ADDITIONAL]}
         self.assertEqual(self.chat(tools=[TOOL], response_format=self.json_schema()), want)
         self.assertEqual(self.chat(tools=[TOOL], tool_choice="auto", response_format={"type": "json_object"}),
-                         {"kind": "json_object", "tools": [TOOL]})
+                         {"kind": "json_object", "tools": [TOOL_ADDITIONAL]})
         self.assertEqual(self.sent("/v1/responses", {"model": "basalt", "input": "hi", "tools": [
             {"type": "function", **FN}], "text": {"format": {"type": "json_schema", "name": "s", "schema": SCHEMA,
                                                              "strict": True}}}), want)
@@ -218,7 +228,7 @@ class GrammarOn(Fixture, unittest.TestCase):
 
     def test_json_format_with_a_forced_call_is_the_call(self):
         g = self.chat(tools=[TOOL], tool_choice="required", response_format=self.json_schema())
-        self.assertEqual(g, {"kind": "tools", "tools": [TOOL], "tool_choice": "required"})
+        self.assertEqual(g, {"kind": "tools", "tools": [TOOL_ADDITIONAL], "tool_choice": "required"})
 
     def test_json_format_with_tool_choice_none_is_the_format(self):
         g = self.chat(tools=[TOOL], tool_choice="none", response_format=self.json_schema())
@@ -351,12 +361,6 @@ class Wire(unittest.TestCase):
                 p = Path(d) / "c.json"
                 p.write_text(json.dumps({"models": [{"model": "m.basalt", "grammar": value}]}))
                 self.assertEqual(model_settings(build_parser(), ["--config", str(p)] + cli)[0][0].grammar, want)
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 ONE_CARD = {"devices": "0", "cards": [{"smi": 0}], "notes": [], "warning": "", "error": ""}

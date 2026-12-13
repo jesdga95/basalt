@@ -199,6 +199,12 @@ __device__ __forceinline__ void cta_mbarrier_arrive_expect_tx(std::uint64_t* bar
                  : "memory");
 }
 
+// A consumer's generic-proxy reads of a stage, ordered before the producer's async-proxy refill of it: the empty arrive
+// alone orders them only against generic writes, so a late shared read could see the next tile.
+__device__ __forceinline__ void cta_fence_reads_before_refill() {
+    asm volatile("fence.proxy.async.shared::cta;" : : : "memory");
+}
+
 __device__ __forceinline__ void cta_mbarrier_fence_init() {
     asm volatile("fence.mbarrier_init.release.cluster;" : : : "memory");
 }

@@ -37,6 +37,19 @@ int main() {
 
     const uint64_t need = 100ull << 20;
     expect(plan_spill(L, E, stride, gran, rank, need, -1, p, err), "a need the experts cover");
+    {
+        const uint64_t prior_device = p.device;
+        const int64_t prior_spilled = p.spilled;
+        const uint64_t deficit = 3ull << 20, pool = 32ull << 20;
+        const uint64_t retry_need = retry_spill_need(p.full, p.device, deficit, pool);
+        SpillPlan retry;
+        expect(plan_spill(L, E, stride, gran, rank, retry_need, -1, retry, err), "a changed startup budget can replan");
+        expect(retry.device + deficit + vmm_margin(pool) <= prior_device && retry.spilled > prior_spilled,
+               "retry gives back the measured deficit and mapping margin, including shared staging");
+        const uint64_t impossible = retry_spill_need(p.full, p.device, p.device, pool);
+        expect(!plan_spill(L, E, stride, gran, rank, impossible, -1, retry, err),
+               "an impossible changed budget remains a refusal");
+    }
     expect(p.any() && p.full >= p.device + need, "the bytes freed cover the need");
     expect(p.n_spill[3] > 0 && p.n_spill[0] == 0, "the coldest (last ranked) layer gives up first");
     for (int l = 0; l < L; ++l) {

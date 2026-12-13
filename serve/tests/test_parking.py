@@ -15,7 +15,7 @@ from serve.engine.errors import EngineStuck
 from serve.frontend import ChatTemplate
 from serve.parking import ModelCache
 from serve.router import Router
-from serve.service import Service
+from serve.service import RamShort, Service
 from serve.tests.test_router import Base, SwapEngine, TEMPLATE
 from serve.util.text import ByteTokenizer
 
@@ -178,6 +178,13 @@ class Parking(Base):
         self.assertEqual(self.events.count(("end", "A")), 1)
         self.assertIn("not parked: A: RAM: 100 MiB free, ended", self.out.getvalue())
 
+    def test_a_floor_refusal_names_the_floor(self):
+        self.REFUSE = {"A": RamShort(100, 3000, self.FLOOR, floor=True)}
+        self.chat("A")
+        self.chat("B")
+        self.assertIn("not parked: A: RAM: 100 MiB free, 3000 MiB of GPU state to hold and the 3072 MiB floor to keep, ended",
+                      self.out.getvalue())
+
     def test_low_ram_ends_the_least_recently_used_parked_model(self):
         for name in ("A", "B", "C"):
             self.chat(name)
@@ -336,6 +343,20 @@ class Parking(Base):
         self.engines["C"].close.assert_not_called()
         self.assertEqual(self.parked(), [])
         self.assertIs(self.router.current, self.svcs["B"])
+
+
+class FloorRefusal(unittest.TestCase):
+    """Service.park_refusal itself: below the RAM floor the refusal names the floor, not only the margin."""
+
+    def test_a_refusal_below_the_floor_names_the_floor(self):
+        svc = Service.__new__(Service)
+        with mock.patch.object(Service, "_sleep_fits", return_value=None), \
+                mock.patch.object(Service, "_gpu_state_mib", return_value=3000), \
+                mock.patch("serve.service.available_ram_mib", return_value=100):
+            why = svc.park_refusal(3072)
+        self.assertIsInstance(why, RamShort)
+        self.assertEqual(why.fields, {"ram_free_mib": 100, "state_mib": 3000, "keep_mib": 3072})
+        self.assertIn("MiB floor", str(why))
 
 
 class Off(Base):

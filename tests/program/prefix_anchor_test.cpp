@@ -74,6 +74,17 @@ int run_prefix_anchor_test() {
         splice_held(held.data(), m, prompt.data(), (int64_t) prompt.size(), out);
         check(out == Ids({10, 1, 2, 6, 7, 4}), "the held ids replace the prompt's tokens of the same bytes");
     }
+    {   // a reply respelled a turn back, then the template's markers (ids without bytes) and the next turn
+        const Ids held = {10, 1, 2, 13, 14, 11, 6, 2}, prompt = {10, 3, 13, 14, 11, 6, 2, 13, 14, 6};
+        const HeldMeet m = meet(prompt, held);
+        check(m.held == 8 && m.resume == 7 && m.respelled(), "an earlier respelled reply stays respelled past the turn markers");
+        Ids out;
+        splice_held(held.data(), m, prompt.data(), (int64_t) prompt.size(), out);
+        check(out == Ids({10, 1, 2, 13, 14, 11, 6, 2, 13, 14, 6}), "the held ids, then the prompt from the boundary");
+        check(meet({10, 3, 14, 13, 11, 6, 2, 4}, held).held == 0, "markers in another order: the prompt is as it is");
+        check(meet({10, 3, 13, 11, 6, 2, 4}, held).held == 0, "a marker the prompt lacks: the prompt is as it is");
+        check(meet({10, 1, 6, 13, 14, 11, 6, 2, 4}, held).held == 0, "other bytes before a marker: the prompt is as it is");
+    }
     check(meet({10, 11, 3, 4}, {10, 11, 1, 6}).held == 0, "other bytes: the prompt is as it is");
     check(meet({10, 11, 3, 4}, {10, 11, 1}).held == 0, "a prompt token across the held ids' end: the prompt is as it is");
     {

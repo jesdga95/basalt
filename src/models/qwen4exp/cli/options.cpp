@@ -81,15 +81,14 @@ std::optional<int> prepare_input_options(Options& o) {
         return 2;
     }
     if (o.kv.empty()) o.kv = "fp16";
-    if (o.kv == "q4") o.kv = "q4_0";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "nvfp4" && o.kv != "k8v4" && o.kv != "k8v5") {
-        basalt::log::error("basalt generate", "--kv must be fp16, int8, q4_0, nvfp4, k8v4 or k8v5");
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "nvfp4" && o.kv != "k8v4" && o.kv != "k8v5") {
+        basalt::log::error("basalt generate", "--kv must be fp16, int8, nvfp4, k8v4 or k8v5");
         return 2;
     }
     return std::nullopt;
 }
 
-std::optional<int> validate_generation_options(const Options& o, bool multi_gpu, int min_vram_reserve_mib) {
+std::optional<int> validate_generation_options(const Options& o, bool multi_gpu) {
     // positions, cells and pooled-block indices are cast to int32 on the device path.
     if (o.max_context > 2147483647LL - 8) {
         basalt::log::error("basalt generate", "--max-context must be below 2^31");
@@ -109,11 +108,6 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu,
     }
     if (!(o.prefill_cpu_share >= 0.0 && o.prefill_cpu_share <= 1.0)) {
         basalt::log::error("basalt generate", "--prefill-cpu-share must be a number from 0 to 1");
-        return 2;
-    }
-    if (o.vram_reserve_given && o.vram_reserve_mib < min_vram_reserve_mib) {
-        basalt::log::error("basalt", "--vram-reserve-mib %d leaves less VRAM free than the engine needs once "
-                             "everything is loaded; the smallest safe value is %d", o.vram_reserve_mib, min_vram_reserve_mib);
         return 2;
     }
     if (o.peer_exclusive && (o.peer_device < 1 || !o.resident_cpu_experts || !o.serve)) {

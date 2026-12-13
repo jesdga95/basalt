@@ -2,19 +2,22 @@
 // BF16 token embeddings to host RAM, output head BF16->Q8_0 on GPU 0, and MXFP4 routed experts via core::ExpertTier.
 #include "models/ernie55/model.hpp"
 
+#include "basalt/models/vram_reserve.hpp"
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/log.hpp"
+#include "basalt/model/pack_json.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <cstring>
 #include <iterator>
 #include <numeric>
 #include <string_view>
@@ -49,24 +52,8 @@ constexpr float kLayerSlotWeights[42] = {
 // what a card holds for the forward's row buffers and state whatever its layers (the prompt path halves its chunk until
 // the buffers fit, so this is the floor a run needs, not what it spends)
 constexpr uint64_t kSplitPromptFloor = 1ull << 30;
-// the HCA window ring's capacity (session.cpp's kHcaWinCap)
+// the HCA window ring's capacity (session_internal.hpp's kHcaWinCap)
 constexpr int kSplitHcaWinCap = 256;
-
-inline float bf16_to_f32(uint16_t u) {
-    uint32_t bits = (uint32_t) u << 16;
-    float f = 0.0f;
-    std::memcpy(&f, &bits, 4);
-    return f;
-}
-
-/// The layer `name` belongs to ("blk.<l>.*"), -1 for a global tensor.
-int tensor_layer(const std::string& name) {
-    if (name.compare(0, 4, "blk.") != 0) return -1;
-    size_t i = 4;
-    int l = 0;
-    while (i < name.size() && name[i] >= '0' && name[i] <= '9') l = l * 10 + (name[i++] - '0');
-    return i < name.size() && name[i] == '.' && i > 4 ? l : -1;
-}
 
 /// The device bytes `name` takes as it loads (the tensor loop's own roundings: the Q8_0 head, the BF16 routers).
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
@@ -105,7 +92,7 @@ bool ErnieModel::embedding_row(int32_t token, float* out) const {
     const int64_t n = geo().n_embd;
     if (token < 0 || (int64_t) token >= geo().n_vocab) return false;
     const uint16_t* row = embd_ + (size_t) token * (size_t) n;
-    for (int64_t i = 0; i < n; ++i) out[i] = bf16_to_f32(row[i]);
+    for (int64_t i = 0; i < n; ++i) out[i] = kernels::f32_from_bf16(row[i]);
     return true;
 }
 
@@ -204,8 +191,7 @@ model::SplitSpec ErnieModel::split_spec(const model::GpuCards& c) const {
     const Geometry& g = pack_.geo;
     const int64_t want = req_->max_context > 0 ? req_->max_context : kDefaultContext;
     const uint64_t sessions = (uint64_t) std::max(req_->sessions, 1);   // every session runs its own caches
-    const int64_t dsa_base = std::min<int64_t>(
-        want, sessions > 1 ? core::kElasticKvBaseBatch : core::kElasticKvBase);
+    const int64_t dsa_base = ctxp::dsa_base_positions(want, (int) sessions, req_->kv_floor);
     const bool fp8 = cache_fp8();
     const uint64_t hca_row = layout::hca_row_bytes(fp8, g.hca_head_dim);
     const uint64_t dsa_row = layout::dsa_row_bytes(fp8, g.mla_kv_lora, g.mla_qk_rope);
@@ -216,7 +202,7 @@ model::SplitSpec ErnieModel::split_spec(const model::GpuCards& c) const {
     for (int l = 0; l < g.n_layers; ++l) {
         uint64_t bytes = 0;
         for (const auto& [name, t] : pack_.tensors)
-            if (tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t);
+            if (model::pack_json::tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t);
         uint64_t cache_bytes = 0;
         if (g.is_dsa(l))   // elastic MLA-DSA caches: back dsa_base positions at start; more come from the expert tier on demand
             cache_bytes = (uint64_t) dsa_base * (dsa_row + idx_row);
@@ -229,7 +215,7 @@ model::SplitSpec ErnieModel::split_spec(const model::GpuCards& c) const {
     // buffers' floor on both
     uint64_t head_side = 0;
     for (const auto& [name, t] : pack_.tensors)
-        if (tensor_layer(name) < 0 && name != "token_embd.weight")   // the embeddings ride in host RAM
+        if (model::pack_json::tensor_layer(name) < 0 && name != "token_embd.weight")   // the embeddings ride in host RAM
             head_side += tensor_dev_bytes(name, t);
     if (req_ && req_->spec >= 2 && pack_.dspark.present)   // the drafter rides with the head: count it before plan_load
                                                           // (plan_load's own gate: --spec-oracle keeps draft off and loads it)
@@ -412,7 +398,7 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
             d.bytes = t.bytes / 2;
         }
         // the card of a split runs the tensor's layer (the global tensors and the head ride with the head card)
-        const int tl = tensor_layer(name);
+        const int tl = model::pack_json::tensor_layer(name);
         d.device = card_device(tl >= 0 ? card_of(tl) : head_card());
         core::OnDevice here(d.device);
         const uint64_t past =
@@ -446,8 +432,7 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
                    // there the main model's expert tier wants every byte)
             const int64_t est_ctx = req.max_context > 0 ? req.max_context : kDefaultContext;
             const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
-            const int64_t dsa_base = std::min<int64_t>(
-                est_ctx, n_sess > 1 ? core::kElasticKvBaseBatch : core::kElasticKvBase);
+            const int64_t dsa_base = ctxp::dsa_base_positions(est_ctx, (int) n_sess, req.kv_floor);
             const bool fp8 = cache_fp8();
             const uint64_t hca_row = layout::hca_row_bytes(fp8, g.hca_head_dim);
             const int win_cap = std::max(g.window, kSplitHcaWinCap);
@@ -500,7 +485,7 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
                     if (card_of(l) == c) (g.is_dsa(l) ? dsa : hca) += 1;
                 size_t free_b = 0, total_b = 0;
                 core::OnDevice here(card_device(c));
-                cudaMemGetInfo(&free_b, &total_b);
+                basalt::core::gpu_mem_info(&free_b, &total_b);
                 const ctxp::Plan p = ctxp::plan_context(
                     want, g.context_length, free_b / n_sessions, hca, dsa, hca_ratio,
                     g.hca_head_dim, g.mla_kv_lora, g.mla_qk_rope, g.idx_dim, cache_fmt_, (int) n_sessions);
@@ -511,7 +496,7 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
             ctx_ = least;
         } else {
             size_t free_b = 0, total_b = 0;
-            cudaMemGetInfo(&free_b, &total_b);
+            basalt::core::gpu_mem_info(&free_b, &total_b);
             const int n_sessions = std::max(req.sessions, 1);
             const ctxp::Plan p = ctxp::plan_context(
                 req.max_context > 0 ? req.max_context : kDefaultContext, g.context_length,
@@ -527,6 +512,11 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
                       cache_fp8() ? "fp8" : "fp16", g.num_hca_layers(), g.num_dsa_layers());
 
     flags_ = req;
+    {
+        const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kErnie55Reserve.mib, 0);
+        program::log_vram_reserve("basalt ernie55", reserve);
+        flags_.vram_reserve_mib = reserve.mib;
+    }
     path_ = path;
     gpus_ = req.gpus;
     planning_ = &reads;

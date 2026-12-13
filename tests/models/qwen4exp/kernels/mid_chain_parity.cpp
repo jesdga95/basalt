@@ -180,7 +180,7 @@ static int a3b_bench() {
         K::MidChainArgs a;
         a.T = T; a.xq = xq; a.wq = l.wq; a.wz = l.wz; a.wo = l.wo; a.type_q = a.type_z = a.type_o = 14;
         a.rec = l.rec; a.bo = bo; a.ord = ord;
-        a.out = K::mid_chain_out_exact(14, l.wo);
+        a.out = K::mid_chain_out_exact(14, l.wo, ZV, N);
         return a;
     };
     if (!K::mid_chain_supported(margs(ls[0], 1, 0))) { std::printf("a3b bench: the mid chain does not take this shape\n"); return 1; }
@@ -349,7 +349,7 @@ static int a3b_parity() {
             K::MidChainArgs a;
             a.ctas = grid; a.T = T; a.xq = xq; a.wq = l.wq; a.wz = l.wz; a.wo = l.wo; a.type_q = a.type_z = a.type_o = l.ty;
             a.rec = l.rec; a.bo = bo;
-            a.out = K::mid_chain_out_exact(l.ty, l.wo);
+            a.out = K::mid_chain_out_exact(l.ty, l.wo, ZV, NO);
             return a;
         };
         const bool out = margs(1, 0).out;
@@ -509,7 +509,7 @@ int main(int argc, char** argv) {
         a.rec_flags = std::getenv("MCP_RECFLAGS") != nullptr;
         a.T = T; a.xq = b.xq1; a.wq = w.wq; a.wz = w.wz; a.wo = w.wo; a.type_q = w.tq; a.type_z = w.tz; a.type_o = w.to;
         a.rec = w.rec; a.rec.yq = alias ? b.xq1 : b.yq; a.bo = b.bo2;
-        a.out = K::mid_chain_out_exact(w.to, w.wo);
+        a.out = K::mid_chain_out_exact(w.to, w.wo, ZV, N);
         return a;
     };
     auto reset = [&] {

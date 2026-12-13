@@ -109,6 +109,34 @@ class UnitPrometheus(unittest.TestCase):
         del m["conversation"]
         self.assertNotIn("parking_refused", render_prometheus([(m, p)]))
 
+    def test_the_disk_tier_figures(self):
+        p = PromStats().snapshot()
+        conv = {"parked": 0, "bytes": 0, "evictions": 0, "refused": 0,
+                "disk_files": 7, "disk_bytes": 3082856832, "disk_counted": 16647847936, "disk_budget": 68719476736,
+                "disk_written": 11, "disk_written_bytes": 24117248000, "disk_whole_bytes": 26018865152,
+                "disk_read_bytes": 4692988416, "disk_restored": 9, "disk_evicted": 2, "disk_dropped": 1,
+                "disk_streamed": 6, "disk_streamed_bytes": 17179869184, "disk_kv_in_files": 5,
+                "disk_refused_budget": 0, "disk_refused_volume": 3, "disk_refused_queue": 0}
+        m = {"engine": {"model": "M", "max_context": 4096}, "live": {"state": "idle"}, "totals": {},
+             "conversation": dict(conv)}
+        text = render_prometheus([(m, p)])
+        assert_valid_prometheus(self, text)
+        self.assertIn('basalt_conversation_disk_conversations{model_name="M"} 7', text)
+        self.assertIn('basalt_conversation_disk_bytes{model_name="M"} 3082856832', text)
+        self.assertIn('basalt_conversation_disk_counted_bytes{model_name="M"} 16647847936', text)
+        self.assertIn('basalt_conversation_disk_budget_bytes{model_name="M"} 68719476736', text)
+        self.assertIn('basalt_conversation_disk_writes_total{model_name="M"} 11', text)
+        self.assertIn('basalt_conversation_disk_written_bytes_total{model_name="M"} 24117248000', text)
+        self.assertIn('basalt_conversation_disk_streamed_writes_total{model_name="M"} 6', text)
+        self.assertIn('basalt_conversation_disk_streamed_written_bytes_total{model_name="M"} 17179869184', text)
+        self.assertIn('basalt_conversation_disk_kv_in_files_reads_total{model_name="M"} 5', text)
+        self.assertIn('basalt_conversation_disk_refusals_total{model_name="M",gate="volume"} 3', text)
+        self.assertIn('basalt_conversation_disk_refusals_total{model_name="M",gate="budget"} 0', text)
+        self.assertEqual(len(re.findall(r"^basalt_conversation_disk_refusals_total\{", text, re.M)), 3)
+        # no disk tier: none of these lines
+        m["conversation"] = {k: v for k, v in conv.items() if not k.startswith("disk_")}
+        self.assertNotIn("basalt_conversation_disk", render_prometheus([(m, p)]))
+
     def test_the_decode_gap_metrics(self):
         p = PromStats().snapshot()
         m = {"engine": {"model": "M", "max_context": 4096}, "live": {"state": "idle"}, "totals": {},

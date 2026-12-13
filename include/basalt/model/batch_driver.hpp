@@ -49,8 +49,13 @@ struct BatchView {
 /// What every session of one model shares for its batch windows: the graphs by composition. A model keeps one beside its
 /// shared forward scratch; sessions that return the same one batch together.
 struct BatchShared {
+    /// The graphs kept: kGraphsPerSlot a slot, up to kGraphs (what a start charges for them is graph_cap(slots) x a graph's bytes).
     static constexpr size_t kGraphs = 128;
+    static constexpr size_t kGraphsPerSlot = 16;
     static constexpr size_t kSeen = 256;
+    static constexpr size_t graph_cap(int slots) { return std::min<size_t>(kGraphs, kGraphsPerSlot * (size_t) (slots > 1 ? slots : 1)); }
+    /// The start's slot count: every model sets it where it makes its sessions (before the first window).
+    void set_slots(int slots) { graphs.set_cap(graph_cap(slots)); }
     GraphLru<core::CapturedGraph> graphs{kGraphs};
     /// `seen` values: a composition's windows so far ran direct once; or its graph found no device memory.
     static constexpr uint8_t kSeenOnce = 1, kGraphless = 2;
@@ -78,7 +83,7 @@ public:
         }
         BatchWindow w;
         std::string err;
-        if (!w.build(reqs, n, batch_rows(), batch_context(), err)) return {Status::Error, who + ": " + err};
+        if (!w.build(reqs, n, batch_capacity(), batch_context(), err)) return {Status::Error, who + ": " + err};
         const cudaStream_t st = batch_stream();
         // every session readies first (what each queues on its own stream runs side by side), then the shared scratch and
         // the caches are the leader's stream's: whatever another session queued has run
@@ -211,7 +216,7 @@ public:
             return {Status::NotImplemented, who + ": session not ready for split pipeline"};
         BatchWindow w;
         std::string err;
-        if (!w.build(reqs, n, batch_rows(), batch_context(), err)) return {Status::Error, who + ": " + err};
+        if (!w.build(reqs, n, batch_capacity(), batch_context(), err)) return {Status::Error, who + ": " + err};
         const cudaStream_t st0 = batch_stream_stage0();
         for (int i = 0; i < n; ++i)
             if (!ss[(size_t) i]->batch_reserve_stage0(reqs[i], err)) return {Status::Refused, who + ": " + err};

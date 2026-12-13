@@ -394,6 +394,8 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         const int g = lane >> 2, t = lane & 3, nb32 = O_NIN / 32;
         const int ors = P.geo.ors, osb = sb_bytes(P.geo.to);
         constexpr int RC = o_rc(TM);
+        // a Q8_0 row that fits in smem is added as every other type's: dense_tc's one-tile order
+        constexpr bool Q8_SPLIT2 = FO == 8 && O_NIN > 512 * O_Q8_SMEM_CH;
         constexpr bool oxs_fixed = FO != 0 && TM <= RXT && make_geo(23, 23, FO, RC).ox + TM * (O_NIN / 32) * kQ81 <= OFF_PERM;
         const bool oxs = FO != 0 && TM <= RXT ? oxs_fixed : P.geo.ox + T * nb32 * kQ81 <= OFF_PERM;   // x staged in smem (else read from L2 through L1)
         const uint8_t* xsm = oxs ? reinterpret_cast<const uint8_t*>(sm + P.geo.ox) : P.lyq;
@@ -412,9 +414,9 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         MW(&P.ofull, PB_OW);
         STP(tid == 0, ST_OFULL);
         const uint8_t* slot = reinterpret_cast<const uint8_t*>(sm);
-        if constexpr (FO == 8) {
-            // Q8_0: the warp order of the one-kernel projection it replaces (dense_tc's 1024-value chunks over two warp
-            // groups): warp 4 * ks + hb adds its half super-block of the 512-value chunks 2 j + ks in order
+        if constexpr (Q8_SPLIT2) {
+            // Q8_0 rows past the smem part: the warp order of the one-kernel projection it replaces (dense_tc's 1024-value
+            // chunks over two warp groups): warp 4 * ks + hb adds its half super-block of the 512-value chunks 2 j + ks in order
             if (wp < 8) {
                 const int hb = wp & 3, ks = wp >> 2, sbi = hb >> 1, n = hb & 1;
                 const uint8_t* rowA = slot + g * ors + sbi * osb;
@@ -526,7 +528,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                 constexpr int WS = 16 * RC;
                 const float* rr2 = red + row * RC + col;
                 float bov;
-                if constexpr (FO == 8) {   // ((hb0 + hb1) + hb2) + hb3 per warp group, then the groups
+                if constexpr (Q8_SPLIT2) {   // ((hb0 + hb1) + hb2) + hb3 per warp group, then the groups
                     bov = (((rr2[0] + rr2[WS]) + rr2[2 * WS]) + rr2[3 * WS]) + (((rr2[4 * WS] + rr2[5 * WS]) + rr2[6 * WS]) + rr2[7 * WS]);
                 } else {
                     float h[4];
@@ -684,9 +686,10 @@ int mid_chain_ring_slots(int type_q, int type_z, int type_o) { return make_geo(t
 #endif
 
 #ifndef MID_VARIANT
-// the out phase adds a row as dense_tc_one does (Q8_0: as the two-warp-group 1024-value chunks)
-bool mid_chain_out_exact(int type_o, const void* wo) {
-    return dense_tc_layout(type_o, O_NIN, O_NOUT, wo) == (type_o == 8 ? DenseTcLayout::split2 : DenseTcLayout::one);
+// the out phase adds a row as dense_tc_one does (a Q8_0 row too long for the tile's smem part: as the two-warp-group
+// 1024-value chunks)
+bool mid_chain_out_exact(int type_o, const void* wo, int n_in, int n_out) {
+    return dense_tc_layout(type_o, n_in, n_out, wo) == (type_o == 8 && n_in > 512 * O_Q8_SMEM_CH ? DenseTcLayout::split2 : DenseTcLayout::one);
 }
 #endif
 

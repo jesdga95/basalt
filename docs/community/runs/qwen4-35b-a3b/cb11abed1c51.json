@@ -1,0 +1,35 @@
+{
+  "submitter": "Kraanialepsy",
+  "date": "2026-12-10",
+  "commit": "c696074aa1",
+  "engine_version": "0.7.2",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 250,
+      "pcie": "4.0 x8"
+    }
+  ],
+  "ram_gib": 64,
+  "cpu": "11th Gen Intel Core i9-11900F, 8 cores",
+  "ram_gbps": 40.6,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 6689.1,
+  "prefill_64k_tps": 10242.5,
+  "decode_tps": 324.5,
+  "decode_conv_tps": 181.7,
+  "decode_struct_tps": 461.0,
+  "decode_prose_tps": 159.2,
+  "accept_conv_pct": 69.0,
+  "accept_struct_pct": 94.6,
+  "accept_prose_pct": 59.3,
+  "draft_len_conv": 2.7,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.6,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

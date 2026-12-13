@@ -125,6 +125,10 @@ python3 tools/quality_suite/basalt_score.py --pack PACK.basalt --ref ref.safeten
 python3 tools/quality_suite/score.py ref.safetensors --basalt DIR/conv_*.txt [--smoke]
 ```
 
+`basalt_score.py` skips conversations longer than its `--max-context` (default 5,120 tokens). `score.py` reads the conversation
+from each file's name, `conv_N.txt`, so it scores the conversations that ran. With `--smoke`, the files must be exactly the smoke
+slice. In a paired comparison, both builds must cover the same conversations, so score both with the same `--max-context`.
+
 The scorer checks each scored row's target token against the reference. If repeated tokens make the position convention ambiguous,
 pass `--basalt-position source` for the position before the target or `--basalt-position target` for the target's position.
 

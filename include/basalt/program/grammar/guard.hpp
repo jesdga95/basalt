@@ -33,11 +33,16 @@ struct PackVocab {
 /// 0 to n_vocab - 1; an id without an entry has no text. `end_ids` are the tokens that finish generation. The thinking
 /// tokens are reply_form()'s: the default form's are added tokens, a reply of blocks' may be control tokens, and its
 /// block end joins the end tokens (the answer block ends only where the grammar can).
+bool decode_pack_bytes(std::string_view vocab_json, std::string_view types_json, size_t n_vocab,
+                       const std::vector<int32_t>& end_ids, std::vector<std::string>& bytes_out,
+                       PackVocab& markers_out, std::string& err);
+
 bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, size_t n_vocab,
                      const std::vector<int32_t>& end_ids, PackVocab& out, std::string& err);
 
-/// Draws the refused row again with `bias` (n_vocab floats, added to the logits) and returns the token; false on a failure.
-using DrawFn = std::function<bool(const std::vector<float>& bias, int32_t& token)>;
+/// Draws the refused row again under the grammar's packed allow bitmask (`GrammarState::bitmask_words(n_vocab)` words;
+/// bit `id & 31` of word `id >> 5` is 1 iff `id` is allowed) and returns the token; false on a failure.
+using DrawFn = std::function<bool(const uint32_t* allow_mask, size_t n_words, int32_t& token)>;
 /// Reads the refused row's logits (n_vocab floats); false on a failure.
 using LogitsFn = std::function<bool(std::vector<float>& logits)>;
 
@@ -65,10 +70,11 @@ public:
     /// advanced over every row from `first` before it. Rows before `first` are not generated (a window's prompt
     /// tokens) and are skipped. Pass `count_window = false` when continuing the scan of the same window after redraw().
     int scan(const int32_t* out, int rows, int first, bool count_window = true);
-    /// After a miss from scan(): draws the row again under the grammar's mask (bias[id] = user_bias[id] where the
-    /// grammar allows id, else -inf; `user_bias` may be empty). A draw that is still refused is drawn once more under a
-    /// mask built without the cache, then the token is the highest logit (plus user_bias) the grammar accepts. On
-    /// drawn and fallback `token` is fed to the grammar; on dead the guard turns itself off and `token` is untouched.
+    /// After a miss from scan(): draws the row again under the grammar's packed bitmask (`user_bias` may be empty; when
+    /// non-empty, allowed tokens whose user_bias is -inf or NaN are ruled out). A draw that is still refused is drawn
+    /// once more under a mask built without the cache, then the token is the highest logit (plus user_bias) the grammar
+    /// accepts. On drawn and fallback `token` is fed to the grammar; on dead the guard turns itself off and `token` is
+    /// untouched.
     Redraw redraw(const std::vector<float>& user_bias, const DrawFn& draw, const LogitsFn& logits, int32_t& token);
 
     /// Result of refining a window's speculative drafts against the current grammar state.
@@ -102,7 +108,7 @@ private:
     // a reply of blocks, outside a thinking block: where it is before (and after) the answer
     enum class Phase { answer, between, opened, done };   // in the answer; a block may open; after a header; answered
 
-    // Mutable parse state of the request (small and cheap to copy for speculative lookahead, separate from mask/bias buffers).
+    // Mutable parse state of the request (small and cheap to copy for speculative lookahead, separate from mask buffer).
     struct State {
         GrammarState st;
         bool thinking = false;
@@ -118,14 +124,13 @@ private:
     int propose_from(State& cur, int max_add, int32_t* out) const;
     void build_first_mask();
     bool opens_block(int32_t token) const;
-    bool mask_bias(const std::vector<float>& user_bias, bool use_cache, std::vector<float>& bias);
+    bool mask_bits(const std::vector<float>& user_bias, bool use_cache, const uint32_t*& bits, size_t& n_words);
     std::string describe() const;
     bool is_end(int32_t token) const;   // a token that ends the reply (not the block end)
 
     PackVocab pv_;
     State state_;
-    std::vector<uint8_t> mask_;
-    std::vector<float> bias_;
+    std::vector<uint32_t> mask_bits_;
     bool on_ = false;
     bool ban_think_ = false;     // a reply of blocks that may not think, outside a grammar of blocks: no thinking block opens
     bool has_grammar_ = false;

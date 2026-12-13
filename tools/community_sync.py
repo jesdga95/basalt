@@ -1,63 +1,44 @@
 #!/usr/bin/env python3
-"""Mirror the community run files into the Cloudflare D1 table the landing page reads (stdlib only).
+"""Publish the community run files as the snapshot the landing page serves (stdlib only).
 
     community_sync.py [DIR]       DIR is docs/community by default
 
-Rebuilds the table from scratch on every run, so there is no drift and no diff logic. It reads three settings from the
-environment and fails without them: CLOUDFLARE_D1_TOKEN (a token with D1 edit permission), CLOUDFLARE_ACCOUNT_ID and
-COMMUNITY_D1_ID (the database's id). Nothing it prints holds the token.
+Validates the run files, builds the whole answer of the landing page's /api/runs, {"preset", "runs"} with the runs
+ordered by date and then id, and writes it as one object (SNAPSHOT_KEY in the R2 bucket SNAPSHOT_BUCKET), which the
+landing Worker serves. It is rebuilt from the files on every run, so there is no drift and no diff logic. An object put
+replaces the old one whole, so a reader gets one snapshot or the other, and R2 objects have no practical size limit.
 
-Schema, made here when missing (a change of the row format never needs a migration: `data` is the row's JSON):
-    runs(gen INTEGER, id TEXT, model TEXT, data TEXT, PRIMARY KEY (gen, id))
-    meta(key TEXT PRIMARY KEY, value TEXT)           'gen': the generation readers use, 'preset': the table's preset
-
-No reader sees a half-filled table. The REST endpoint does not say whether the statements of one request run in a
-transaction (only a Worker's db.batch() is documented as one), and a table rename cannot replace an existing table in one
-statement, so the swap is one statement that is atomic on its own: the rows of a new generation are inserted under
-gen N+1, which nothing reads, and then meta.gen is updated from N to N+1 in a single UPDATE. Readers select
-`WHERE gen = (SELECT value FROM meta WHERE key = 'gen')`, one statement, so they see the old table or the new one. The
-generation before the live one is deleted at the start of the next run, so a reader that picked the live one just before
-a flip still finds its rows.
+It writes through R2's S3-compatible API, the one a bucket-scoped R2 token works with, signing the request itself (AWS
+Signature Version 4). It reads three settings from the environment and fails without them: R2_ACCESS_KEY_ID and
+R2_SECRET_ACCESS_KEY (the S3 credentials of an R2 token with Object Read & Write on the SNAPSHOT_BUCKET bucket) and
+CLOUDFLARE_ACCOUNT_ID. Nothing it prints holds the secret.
 """
+import datetime
+import hashlib
+import hmac
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_benchmarks as cb  # noqa: E402
 
-API = "https://api.cloudflare.com/client/v4/accounts/{account}/d1/database/{database}/query"
-ENV = ("CLOUDFLARE_D1_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "COMMUNITY_D1_ID")
-
-# D1 limits (https://developers.cloudflare.com/d1/platform/limits/): at most 100 bound parameters per query, 100,000
-# bytes per SQL statement, 2,000,000 bytes per row, 30 seconds per query and per whole batch. The REST API documents no
-# limit on the statements of one batch request, so a request carries a modest number of them and a bounded body.
-PARAMS_PER_QUERY = 100
-COLUMNS = 3                                   # id, model, data are bound; the generation is written into the SQL
-ROWS_PER_STATEMENT = PARAMS_PER_QUERY // COLUMNS
-STATEMENT_BYTES = 90_000                      # under the 100,000 byte statement limit, counting the bound values too to be safe
-STATEMENTS_PER_REQUEST = 20
-REQUEST_BYTES = 4_000_000                     # bound values per request, far under any request size limit and the 30 s
+R2_HOST = "{account}.r2.cloudflarestorage.com"
+SNAPSHOT_BUCKET = "basalt-community"          # the landing Worker's R2 binding points at this bucket and key
+SNAPSHOT_KEY = "runs.json"
+ENV = ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "CLOUDFLARE_ACCOUNT_ID")
 RETRIES = 4
-
-SCHEMA = (
-    "CREATE TABLE IF NOT EXISTS runs (gen INTEGER NOT NULL, id TEXT NOT NULL, model TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (gen, id))",
-    "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
-)
-READ_GEN = "SELECT value FROM meta WHERE key = 'gen'"
-# What the landing Worker runs to read the live generation, and the preset beside it (tests run both against SQLite).
-READER_SQL = ("SELECT data FROM runs WHERE gen = (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'gen')",
-              "SELECT value FROM meta WHERE key = 'preset'")
-UPSERT_META = "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value"
 
 
 def stored_row(row):
-    """The row as the table stores it: the registry's label for a pack it could not identify is "Unknown", and a run file from
-    before that wrote it in lower case."""
+    """The row as the snapshot holds it: the registry's label for a pack it could not identify is "Unknown", and a run
+    file from before that wrote it in lower case."""
     return {**row, "quant": "Unknown"} if row.get("quant") == "unknown" else row
 
 
@@ -68,122 +49,88 @@ def run_rows(runs):
             for rel, row in runs]
 
 
-def insert_statements(gen, rows):
-    """Multi-row INSERTs of the rows under generation `gen`: [(sql, params)]. A statement holds at most
-    ROWS_PER_STATEMENT rows (the bound-parameter limit) and, counting its bound values too, STATEMENT_BYTES. The
-    generation is an integer written into the SQL; everything else is bound."""
-    if not isinstance(gen, int) or isinstance(gen, bool):
-        raise TypeError("gen must be an integer")
-    out, chunk, size = [], [], 0
+def snapshot(preset, rows):
+    """The bytes the landing Worker serves for /api/runs: {"preset", "runs"}, the runs ordered by date and then id. Each
+    run is its stored JSON, unchanged."""
+    ordered = sorted(rows, key=lambda r: (json.loads(r[2]).get("date") or "", r[0]))
+    return ('{"preset":' + json.dumps(preset, ensure_ascii=False) + ',"runs":[' + ",".join(r[2] for r in ordered) + "]}").encode("utf-8")
 
-    def flush():
-        sql = f"INSERT OR REPLACE INTO runs (gen, id, model, data) VALUES " + ", ".join(f"({gen}, ?, ?, ?)" for _ in chunk)
-        out.append((sql, [v for r in chunk for v in r]))
 
-    for r in rows:
-        n = sum(len(v.encode("utf-8")) for v in r) + 40
-        if n > STATEMENT_BYTES:
-            raise ValueError(f"run {r[0]} is {n} bytes, over the statement limit")
-        if chunk and (len(chunk) >= ROWS_PER_STATEMENT or size + n > STATEMENT_BYTES):
-            flush()
-            chunk, size = [], 0
-        chunk.append(r)
-        size += n
-    if chunk:
-        flush()
+def _hmac(key, msg):
+    return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+
+def sigv4_headers(method, host, path, headers, body, access_key, secret_key, now, region="auto", service="s3"):
+    """The request's headers with x-amz-date, x-amz-content-sha256 and the AWS Signature Version 4 Authorization added.
+    `path` is already URI-encoded; there is no query string. Every header given is signed."""
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    day = amz_date[:8]
+    out = {**headers, "host": host, "x-amz-date": amz_date, "x-amz-content-sha256": hashlib.sha256(body).hexdigest()}
+    canon = {k.lower(): " ".join(str(v).split()) for k, v in out.items()}
+    names = sorted(canon)
+    signed = ";".join(names)
+    request = "\n".join([method, path, "", "".join(f"{k}:{canon[k]}\n" for k in names), signed, canon["x-amz-content-sha256"]])
+    scope = f"{day}/{region}/{service}/aws4_request"
+    to_sign = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(request.encode("utf-8")).hexdigest()])
+    key = _hmac(_hmac(_hmac(_hmac(("AWS4" + secret_key).encode("utf-8"), day), region), service), "aws4_request")
+    signature = hmac.new(key, to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+    out["Authorization"] = f"AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed}, Signature={signature}"
+    del out["host"]   # urllib sends it from the URL; it is signed all the same
     return out
 
 
-def batches(statements):
-    """Groups of statements for one request: at most STATEMENTS_PER_REQUEST and REQUEST_BYTES of bound values."""
-    group, size = [], 0
-    for sql, params in statements:
-        n = len(sql) + sum(len(p.encode("utf-8")) for p in params)
-        if group and (len(group) >= STATEMENTS_PER_REQUEST or size + n > REQUEST_BYTES):
-            yield group
-            group, size = [], 0
-        group.append((sql, params))
-        size += n
-    if group:
-        yield group
+class R2:
+    """Object writes through R2's S3 API, retried on 429, 5xx and network errors."""
 
-
-class D1:
-    """The one POST endpoint of the D1 REST API: {"sql", "params"} for a query, {"batch": [...]} for several."""
-
-    def __init__(self, account, database, token, opener=None, sleep=time.sleep):
-        self.url = API.format(account=account, database=database)
-        self.token = token
+    def __init__(self, account, access_key, secret_key, opener=None, sleep=time.sleep, clock=None):
+        self.host = R2_HOST.format(account=account)
+        self.access_key, self.secret_key = access_key, secret_key
         self.opener, self.sleep = opener or urllib.request.urlopen, sleep
+        self.clock = clock or (lambda: datetime.datetime.now(datetime.timezone.utc))
 
-    def post(self, body):
-        """The `result` list of a successful call. The 429 and 5xx answers are retried; anything else raises RuntimeError
-        with Cloudflare's own error messages (never the request's headers)."""
-        data = json.dumps(body, allow_nan=False).encode("utf-8")
+    def put(self, bucket, key, body, content_type="application/json; charset=utf-8"):
+        """Anything but success raises RuntimeError with R2's own error code and message (never the request's headers)."""
+        path = "/" + urllib.parse.quote(bucket, safe="") + "/" + urllib.parse.quote(key, safe="/")
         for attempt in range(RETRIES + 1):
-            req = urllib.request.Request(self.url, data=data, method="POST",
-                                         headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json"})
+            headers = sigv4_headers("PUT", self.host, path, {"content-type": content_type}, body, self.access_key, self.secret_key,
+                                    self.clock())
+            req = urllib.request.Request(f"https://{self.host}{path}", data=body, method="PUT", headers=headers)
             try:
                 with self.opener(req, timeout=60) as resp:
-                    answer = json.load(resp)
+                    resp.read()
+                return
             except urllib.error.HTTPError as e:
                 try:
-                    answer = json.load(e)
-                except ValueError:
-                    answer = {}
+                    detail = self.errors(e.read())
+                except (OSError, ValueError):
+                    detail = "no error message"
                 finally:
                     e.close()
                 if e.code in (429, 500, 502, 503, 504) and attempt < RETRIES:
                     self.sleep(2 ** attempt)
                     continue
-                raise RuntimeError(f"D1 answered HTTP {e.code}: {self.errors(answer)}") from None
+                raise RuntimeError(f"R2 answered HTTP {e.code}: {detail}") from None
             except (urllib.error.URLError, TimeoutError, OSError) as e:
                 if attempt < RETRIES:
                     self.sleep(2 ** attempt)
                     continue
-                raise RuntimeError(f"D1 request failed: {getattr(e, 'reason', e)}") from None
-            if not answer.get("success"):
-                raise RuntimeError(f"D1 refused the request: {self.errors(answer)}")
-            result = answer.get("result") or []
-            for r in result:
-                if r.get("success") is False:
-                    raise RuntimeError(f"D1 refused a statement: {self.errors(answer)}")
-            return result
-        raise RuntimeError("D1 request failed")
+                raise RuntimeError(f"R2 request failed: {getattr(e, 'reason', e)}") from None
+        raise RuntimeError("R2 request failed")
 
     @staticmethod
-    def errors(answer):
-        msgs = [str(e.get("message", e)) if isinstance(e, dict) else str(e) for e in answer.get("errors") or []]
-        return "; ".join(msgs) or "no error message"
-
-    def query(self, sql, params=()):
-        return self.post({"sql": sql, "params": list(params)})
-
-    def batch(self, statements):
-        return self.post({"batch": [{"sql": s, "params": list(p)} for s, p in statements]})
+    def errors(body):
+        """The Code and Message of an S3 XML error body."""
+        text = body.decode("utf-8", "replace") if isinstance(body, bytes) else str(body)
+        parts = [m.group(1).strip() for tag in ("Code", "Message") for m in [re.search(f"<{tag}>(.*?)</{tag}>", text, re.S)] if m]
+        return ": ".join(parts) or "no error message"
 
 
-def live_generation(result):
-    rows = result[0].get("results") if result else None
-    return int(rows[0]["value"]) if rows else 0
-
-
-def sync(db, preset, rows, log=print):
-    """Rebuild the table. Returns the new generation."""
-    db.batch([(s, []) for s in SCHEMA])
-    old = live_generation(db.query(READ_GEN))
-    new = old + 1
-    # rows of an unfinished earlier run and of the generation before the live one; the live one stays for readers in flight
-    db.query(f"DELETE FROM runs WHERE gen <> {old}")
-    for group in batches(insert_statements(new, rows)):
-        db.batch(group)
-    got = db.query(f"SELECT COUNT(*) AS n FROM runs WHERE gen = {new}")[0]["results"][0]["n"]
-    if got != len(rows):
-        raise RuntimeError(f"generation {new} holds {got} rows, expected {len(rows)}; it was not made live")
-    db.query(UPSERT_META, ["preset", preset])
-    db.query(UPSERT_META, ["gen", str(new)])   # the flip: one statement
-    log(f"community table: generation {new} live with {len(rows)} runs (generation {old} kept until the next sync)")
-    return new
+def sync(r2, preset, rows, log=print):
+    """Write the snapshot. Returns its size in bytes."""
+    body = snapshot(preset, rows)
+    r2.put(SNAPSHOT_BUCKET, SNAPSHOT_KEY, body)
+    log(f"community snapshot: {SNAPSHOT_BUCKET}/{SNAPSHOT_KEY} written, {len(rows)} runs, {len(body)} bytes")
+    return len(body)
 
 
 def main(argv):
@@ -198,9 +145,9 @@ def main(argv):
         print("the run files are not valid; nothing was synced")
         return 1
     preset = cb.loads_strict(cb.read_text(os.path.join(root, cb.PRESET_FILE)))["preset"]
-    db = D1(os.environ["CLOUDFLARE_ACCOUNT_ID"], os.environ["COMMUNITY_D1_ID"], os.environ["CLOUDFLARE_D1_TOKEN"])
+    r2 = R2(os.environ["CLOUDFLARE_ACCOUNT_ID"], os.environ["R2_ACCESS_KEY_ID"], os.environ["R2_SECRET_ACCESS_KEY"])
     try:
-        sync(db, preset, run_rows(runs))
+        sync(r2, preset, run_rows(runs))
     except RuntimeError as e:
         print(f"sync failed: {e}")
         return 1

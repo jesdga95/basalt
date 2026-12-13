@@ -1,0 +1,37 @@
+{
+  "submitter": "postal9191",
+  "date": "2026-12-10",
+  "commit": "3ad16e701c",
+  "engine_version": "0.7.2",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 14.0
+    }
+  ],
+  "ram_gib": 48,
+  "cpu": "AMD Ryzen 7 5700X, 8 cores",
+  "ram_gbps": 31.7,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 7388.6,
+  "prefill_64k_tps": 8737.8,
+  "decode_tps": 235.0,
+  "decode_conv_tps": 142.7,
+  "decode_struct_tps": 315.5,
+  "decode_prose_tps": 121.5,
+  "accept_conv_pct": 65.7,
+  "accept_struct_pct": 92.1,
+  "accept_prose_pct": 60.3,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.6,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "abliterated community pack (johnlockejrr/Qwen4-35B-A3B-Abliterated), weights on NVMe; desktop apps held 1.9 GiB of VRAM at start"
+}

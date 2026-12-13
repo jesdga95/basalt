@@ -336,6 +336,26 @@ int main() {
         CHECK_EQ(err, "gpu-mode peer: GPU 1 (RTX 5060 Ti) would hold nothing: the main card holds every expert; use gpu 0");
     }
     {
+        // a peer beside a main card that holds every expert takes copies alone; the refusal stays for a peer with no room
+        // (the deal's order and each card's pick: tests/models/qwen4exp/load/peer_deal_test.cpp)
+        PeerSpec s;
+        s.deal = PeerDeal::Experts;
+        s.unit.assign(20, GiB);
+        s.reserve = GiB / 2;
+        std::string err;
+        PeerPlacement p = deal_peers(two(GpuMode::Peer), s, {0, 6 * GiB}, err);
+        CHECK(err.empty() && p.held[1] == 5 && p.owner[4] == 1 && p.owner[5] == -1);
+        // a room that is not a whole number of experts leaves the remainder free
+        p = deal_peers(two(GpuMode::Peer), s, {0, 6 * GiB + GiB / 2 - 1}, err);
+        CHECK(err.empty() && p.held[1] == 5);
+        // a peer with no room is refused with the room's reason, as without copies
+        p = deal_peers(two(GpuMode::Peer), s, {0, GiB / 2}, err);
+        CHECK_EQ(err, "gpu-mode peer: GPU 1 (RTX 5060 Ti) would hold nothing: no room for an expert; use gpu 0");
+        err.clear();
+        p = deal_peers(two(GpuMode::Peer), s, {0, 0}, err);
+        CHECK_EQ(err, "gpu-mode peer: GPU 1 (RTX 5060 Ti) would hold nothing: no room for an expert; use gpu 0");
+    }
+    {
         // the driver: every peer card opened, then the rooms, the deal and the placement; each card's part after; stages
         FakePeer f;
         f.rooms = {0, 50 + 3 * 1000};
