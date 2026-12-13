@@ -1,9 +1,25 @@
 # The web console
 
-The server's address opens the console. Its top bar holds the model control, the two pages (Console and Requests), Chat,
-Share and the `...` menu (address, language). The live numbers and the four tabs are on [the stats page](running.md#the-stats-page);
-this page covers the rest: the chat, Salty, the Benchmark, the Share card, pricing and totals and the Requests page. With an `api-key` the console
-asks for it once and keeps it in the browser.
+The server's address opens the console. The live numbers and the tabs are on [the stats page](running.md#the-stats-page);
+this page covers the rest: the top bar, the chat, Salty, the Benchmark, the Share card, pricing and totals and the Requests
+page.
+
+## The top bar
+
+From the left: the model control, the two pages (Console and Requests, with a count of the requests running), Chat, Share
+and the `...` menu.
+
+- **The model control** names the model and its state; its menu lists every configured model with a power icon (load or
+  unload) and a sleep icon ([start-up](running.md#start-up)). Each row has a facts line, the context, the cards and an icon
+  for image or video input, with the KV type and slots in its tooltip; click the name to copy it. Unload and Sleep are off, with
+  the reason, while the model has a request running or queued. With several loaded, the control counts them.
+- **`...`:** the server's address, with a copy button, and the language: English, Spanish, Italian, Russian, Turkish or
+  Chinese. The choice changes every label, the chat's included, and nothing the model reads.
+- **The API key:** a server started with `api-key` shows a lock screen until the key is pasted; the console keeps it for the
+  browser tab and sends it in the `Authorization` header, never in the address.
+
+The footer has the totals (below) and a heart that opens Support Basalt: the project's sponsorship links, and a community
+benchmark run as the way to help without money. It never opens by itself.
 
 ## The chat
 
