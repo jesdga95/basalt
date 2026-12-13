@@ -38,8 +38,8 @@ int enable_peer_access(int n, int& tried) {
 // A single timed burst can read a link that is still in a low-power state, or sharing DMA, far too low.  Such a disturbance
 // only ever slows a copy: nothing makes a correctly timed copy faster than the link carries.  So 1 GiB is copied as four
 // bursts of 256 MiB, timed one by one, and the fastest is the link's figure.  One round is not enough on a link that is
-// still stepping up from a low-power state: at the low speed a whole round is over before the link reaches its top speed
-// (about a second on an idle PCIe link), and the low figure then sizes the whole session.  Rounds repeat until a round's
+// still stepping up from a low-power state: at the low speed a whole round is over before the link reaches its top speed,
+// and the low figure then sizes the whole session.  Rounds repeat until a round's
 // best stops rising by more than a tenth over the best so far, three rounds at most.
 double probe_h2d_gbps(std::string* samples) {
     constexpr size_t kBytes = 256ull << 20;
