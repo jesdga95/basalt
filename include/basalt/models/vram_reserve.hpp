@@ -25,6 +25,13 @@ inline constexpr VramReserveDefault kQwen4expReserve = {
     "the graphs, the hit scratch and the head, which the expert cache auto-size leaves out of its plan",
     "700 on Flash-Next, which lowers it to 300 on a card with too few slots"};
 
+/// Qwen4-35B-A3B's shape (kA3bShape) on a driver that fails an allocation past the end of the card.
+inline constexpr VramReserveDefault kQwen4A3bReserve = {
+    "qwen4exp-a3b", 544, 544,
+    "the graphs, the hit scratch and the head beside an expert cache that already counts what loads after it, where a "
+    "full card fails an allocation; a driver that pages device memory keeps qwen4exp's",
+    "544 on Qwen4-35B-A3B (700 on Windows and WSL2, which page device memory), also lowered to 300 on a card with too few slots"};
+
 /// The reserve an unset value shrinks to on a card the default leaves too few expert slots (qwen4exp).
 inline constexpr int kQwen4expSmallCardReserveMib = 300;
 
@@ -59,7 +66,7 @@ inline constexpr VramReserveDefault kQwen35Reserve = {
 
 /// Every entry, in the order the docs row lists them.
 inline constexpr const VramReserveDefault* kVramReserveDefaults[] = {
-    &kQwen4expReserve, &kGemma4Reserve, &kInkling2Reserve, &kHy4flashReserve,
+    &kQwen4expReserve, &kQwen4A3bReserve, &kGemma4Reserve, &kInkling2Reserve, &kHy4flashReserve,
     &kGlm5nextReserve, &kDeepseek41Reserve, &kErnie55Reserve, &kQwen35Reserve};
 
 }  // namespace basalt::models

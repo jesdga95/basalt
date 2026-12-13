@@ -22,7 +22,7 @@ void mxfp4_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
 void mxfp4_256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                          int r0, int r1);
 
-/// Explicit ISA rungs (`_base`: AVX2 vpsignb+vpmaddubsw+vpmaddwd; `_vnni`: AVX-VNNI vpsignb+vpdpbusd behind cpu_avxvnni_ok).
+/// Explicit ISA rungs (`_base`: AVX2 vpmaddubsw+vpmaddwd; `_vnni`: AVX-VNNI vpdpbusd behind cpu_avxvnni_ok).
 void mxfp4_256_gu_rows_base(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
                             const void* const* act, int nt, float* const* ff, int r0, int r1);
 void mxfp4_256_gu_rows_vnni(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,

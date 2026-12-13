@@ -1,4 +1,4 @@
-"""Unit tests for community_calibrate, serve_soak, greedy_identity, ppl_gate, check_isa_isolation, and CMake invariants."""
+"""Unit tests for community_calibrate, serve_soak, greedy_identity, ppl_gate, check_pdl_order, check_isa_isolation, and CMake invariants."""
 import argparse
 import contextlib
 import io
@@ -21,6 +21,7 @@ sys.path.insert(0, str(TOOLS))
 
 import check_benchmarks as cb  # noqa: E402
 import check_isa_isolation as isa  # noqa: E402
+import check_pdl_order as pdl  # noqa: E402
 import community_calibrate as cal  # noqa: E402
 import community_gate as gate  # noqa: E402
 import greedy_identity as gi  # noqa: E402
@@ -326,6 +327,17 @@ class TestPplGate(unittest.TestCase):
             (out_dir / "engine.log").unlink()  # fails on Windows if log handle leaked
 
 
+class TestPdlRoots(unittest.TestCase):
+    def test_wide_multiply_only_pairs_the_addend(self):
+        for op in ("IMAD.WIDE.U32", "UIMAD.WIDE.U32"):
+            with self.subTest(op=op):
+                ins = [(i, f"LDC R{i}, c[0x0][{pdl.PARAM_BASE + 4*i:#x}]") for i in range(6)]
+                ins.append((6, f"{op} R8, R0, R2, R4"))
+                tracer = pdl.Tracer(ins)
+                for reg in ("R8", "R9"):
+                    self.assertEqual(tracer.before(7, reg), {"p+0", "p+8", "p+16", "p+20"})
+
+
 class TestCheckIsaIsolation(unittest.TestCase):
     def test_dedicated_avx512_matches_msvc_and_ninja_paths(self):
         for ok in (
@@ -381,9 +393,17 @@ class TestCheckIsaIsolation(unittest.TestCase):
                 self.assertEqual(isa.main(["check_isa_isolation.py", d]), 1)
 
 
+def cmake_text(path):
+    """A CMake file with each `include(${CMAKE_CURRENT_LIST_DIR}/...)` replaced by the file it names, in order."""
+    def expand(m):
+        return cmake_text(path.parent / m.group(1))
+    return re.sub(r"^\s*include\(\$\{CMAKE_CURRENT_LIST_DIR\}/([^)\s]+)\).*$", expand,
+                  path.read_text(encoding="utf-8"), flags=re.M)
+
+
 class TestCMakeInvariants(unittest.TestCase):
     def test_cmake_ordering_and_windows_settings(self):
-        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        cmake = cmake_text(ROOT / "CMakeLists.txt")
         self.assertLess(cmake.index("add_subdirectory(tools/vision)"),
                         cmake.index("basalt_gpu_test(NAME hy4_encoder_parity COMMAND hy4_encoder_parity)"))
         self.assertLess(cmake.index("find_package(Python3 3.12 COMPONENTS Interpreter QUIET)"),
