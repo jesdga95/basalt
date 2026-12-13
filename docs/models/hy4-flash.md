@@ -33,6 +33,7 @@ drafter. Precision figures: [precision](../precision/hy4-flash.md#hybrid-k-quant
 | [25L-Q5_K / 16L-Q4_K-Q5_K](https://huggingface.co/florian862-art/Hy4-flash-Hybrid-Q5_K-Q4_K-Basalt) | Q5_K / Q4_K gate+up, Q5_K down | 159.7 GiB | 91.0 GiB (98.2 tot.) | 128 to 192 GB |
 | Official [Hy4-flash-NVFP4](https://huggingface.co/jesdga/Hy4-flash-Basalt) | NVFP4 / NVFP4 | 147.8 GiB | 77.8 GiB (85.4 tot.) | 128 GB (96 GB tight) |
 | [25L-Q4_K / 16L-Q3_K](https://huggingface.co/florian862-art/Hy4-flash-Hybrid-Q4_K-Q3_K-Basalt) | Q4_K / Q3_K | 139.7 GiB | 71.0 GiB (78.2 tot.) | 96 GB (64 GB with SSD spill or 2-GPU `--peer-exclusive`) |
+| [STQ-Trellis 4.000 bpw](https://huggingface.co/florian862-art/Hy4-flash-STQ-Basalt) | STQ `PAIR1` v8 (per-expert) | 138.6 GiB | 69.6 GiB (77.1 tot.; `peer`: 56.8 GiB RAM) | 96 to 128 GB (0 % spill) |
 
 ### Community STQ packs
 
