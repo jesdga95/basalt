@@ -1,4 +1,5 @@
 #include "basalt/models/qwen4exp/loop_hooks.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adaptive.hpp"
 #include "state.hpp"
 #include "layout.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
@@ -462,6 +463,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.gemm.bind_native(m.nat, (int64_t) native_floats());
     }
     if (core::loop_runs(ss.loop, ss.layer_lo, ss.layer_hi)) {   // bytes_needed takes the same
+        const basalt::model::loop::Config& lc = ss.loop->config();
         const int rank = ss.loop->max_rank();
         m.loop_rows = (int64_t) std::min<size_t>(T, kLoopRows);
         m.R_anchor = o.take<float>(T * D, ok); m.R_mprev = o.take<float>(T * D, ok);
@@ -473,6 +475,17 @@ bool Prefill::carve(size_t T, void* alloc) {
         // be m.loop_rows, not T: native_q8_1_bytes validates its column count against 320 and throws
         // above it, and the staging pool's T is routinely larger than that.
         if (sh_staging) m.sh_q8 = o.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N, (int) m.loop_rows), ok);
+        if (lc.adaptive) {
+            m.gate_r0 = o.take<float>(T * D, ok);
+            m.gate_r1 = o.take<float>(T * D, ok);
+            m.gate_syn = o.take<float>(2 * T, ok);
+        }
+        if (lc.cache_1x) {
+            const auto im = basalt::kernels::loop_state_image_bytes(g, ss, lc, ss.layer_lo, ss.layer_hi, (int64_t) T);
+            m.state_img_gdn = im.gdn;
+            m.state_img_qsa = im.qsa;
+            m.state_img = o.take<uint8_t>((size_t) (2 * (im.gdn + im.qsa)), ok);
+        }
     }
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
@@ -679,6 +692,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     o.take<uint8_t>(act_plane_bytes(T, g.native_dense), ok);
     if (g.native_dense) f(native_floats());
     if (core::loop_runs(ss.loop, ss.layer_lo, ss.layer_hi)) {
+        const basalt::model::loop::Config& lc = ss.loop->config();
         const int rank = ss.loop->max_rank();
         f(T * D); f(T * D);
         f(basalt::kernels::loop_scratch_floats((int64_t) std::min<size_t>(T, kLoopRows), HC, N, rank).total());
@@ -688,6 +702,11 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
         // function's T is the whole staging pool
         if (sh_staging) o.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N,
                                         (int) std::min<size_t>(T, (size_t) kLoopRows)), ok);
+        if (lc.adaptive) { f(T * D); f(T * D); f(2 * T); }
+        if (lc.cache_1x) {
+            const auto im = basalt::kernels::loop_state_image_bytes(g, ss, lc, ss.layer_lo, ss.layer_hi, (int64_t) T);
+            o.take<uint8_t>((size_t) (2 * (im.gdn + im.qsa)), ok);
+        }
     }
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;

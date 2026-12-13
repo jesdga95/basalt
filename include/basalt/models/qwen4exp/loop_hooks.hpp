@@ -42,6 +42,15 @@ model::loop::ModelSpec loop_model_spec(const ModelGeometry& g);
 struct LoopStep : model::loop::Visit {
     int64_t gdn_slot = -1;
     int64_t qsa_slot = -1;
+    // adaptive gate (opt-in): the kept pass outputs, the syndromes and the final pick
+    bool gate_save_p0 = false;         ///< the last core visit of pass 0: save R and its syndrome
+    bool gate_save_p1 = false;         ///< the last core visit of pass 1: save R and its syndrome (three passes)
+    bool gate_select = false;          ///< the last core visit of the last pass: pick each token's pass output
+    // 1x cache (opt-in): snapshot/restore around the passes over the same core state slots
+    bool state_save_pre = false;       ///< before the core's pass 0
+    bool state_save_post = false;      ///< after the core's pass 0
+    bool state_restore_pre = false;    ///< before every extra pass
+    bool state_restore_post = false;   ///< after the last extra pass: the pass-0 anchor stays cached
 };
 
 /// Whether the adapter's extra passes run in the stage [lb, le).

@@ -141,6 +141,20 @@ void test_slots_and_fold() {
     check(lp::fold_gate(base, nullptr, nullptr, 2, false)[1] == -1.0f, "an unconditioned gate is its base");
 }
 
+void test_adaptive_decision() {
+    lp::Config c = config(3);
+    check(c.decide_pass(2.4f, 3.0f) == 1, "syn1 <= tau1: one pass");
+    check(c.decide_pass(c.tau_p1, 3.0f) == 1, "syn1 == tau1: one pass");
+    check(c.decide_pass(2.6f, 2.5f) == 2, "syn1 > tau1 and syn2 <= tau2: two passes");
+    check(c.decide_pass(2.6f, c.tau_p2) == 2, "syn2 == tau2: two passes");
+    check(c.decide_pass(3.0f, 3.0f) == 3, "both above: the full depth");
+    c.passes = 2;
+    check(c.decide_pass(3.0f, 0.0f) == 2, "two passes never exit on the second syndrome");
+    lp::Config d;
+    check(!d.adaptive && !d.cache_1x && d.tau_p1 == 2.536153f && d.tau_p2 == 2.607781f,
+          "the adaptive settings default off with the reference thresholds");
+}
+
 }  // namespace
 
 int main() {
@@ -148,6 +162,7 @@ int main() {
     test_one_pass();
     test_stages();
     test_slots_and_fold();
+    test_adaptive_decision();
     if (failures) return 1;
     std::printf("loop schedule: ok\n");
     return 0;

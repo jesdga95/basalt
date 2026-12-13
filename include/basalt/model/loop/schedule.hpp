@@ -30,11 +30,27 @@ struct Config {
     int n_slots = 0;                    ///< rows of every *_pass / *_rem table
     int max_slot = -1;                  ///< the slot cap (-1: none beyond n_slots)
     std::vector<int64_t> mixer_layers;  ///< physical core layers with a cross-pass mixer, increasing
-    /// The adapter's content hash and its effective pass count: what keys a conversation's saved state, so it never
-    /// restores across loop settings (0: no adapter).
+    /// Adaptive gear (opt-in; both false leaves the fixed-pass loop byte-identical).  `adaptive` picks each token's
+    /// pass count from its two Hyper-Connection syndromes; `cache_1x` keeps only the pass-0 state slots and
+    /// snapshots/restores them around the extra passes.
+    bool adaptive = false;
+    bool cache_1x = false;
+    float tau_p1 = 2.536153f;           ///< the syndrome threshold for one pass
+    float tau_p2 = 2.607781f;           ///< the syndrome threshold for two passes
+    std::string cal_dump;               ///< --loop-cal-dump: the collected syndromes
+    std::string stats_path;             ///< --loop-stats: the token/pass distribution
+    /// The adapter's content hash and its effective pass count, with the adaptive settings: what keys a
+    /// conversation's saved state, so it never restores across loop settings (0: no adapter).
     uint64_t identity = 0;
 
     bool on() const { return passes >= 2; }
+    /// The pass a token uses given its two syndromes: 1 when the first is at most `tau_p1`, 2 when the second is at
+    /// most `tau_p2`, else the full depth.
+    int decide_pass(float syn1, float syn2) const {
+        if (syn1 <= tau_p1) return 1;
+        if (passes >= 3 && syn2 <= tau_p2) return 2;
+        return passes;
+    }
     int64_t core_len() const { return core_le - core_lb; }
     bool in_core(int64_t layer) const { return layer >= core_lb && layer < core_le; }
     /// The visits of `layer` per token: T in the core, else 1.

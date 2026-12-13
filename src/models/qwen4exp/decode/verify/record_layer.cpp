@@ -47,7 +47,25 @@ static void hc_pf_next(basalt::kernels::HcFusedArgs& h, const WeightRef* wd, con
     h.pf[2] = wu->i8; h.pf_bytes[2] = ub + (size_t) wu->ne1 * 4;
 }
 
-// pre(l, group): up to the ring
+// --loop-cache-1x: the core slots' image around the passes (which 0: before pass 0, 1: after it).
+bool Verifier::WindowRecorder::state_snapshot(size_t k, bool capture, int which) {
+    using namespace basalt::kernels;
+    if (v_.state_img_ == nullptr) return true;
+    (void) k;
+    const size_t half = (size_t) (v_.state_img_gdn_ + v_.state_img_qsa_);
+    uint8_t* gdn = v_.state_img_ + (size_t) which * half;
+    uint8_t* qsa = gdn + v_.state_img_gdn_;
+    const int64_t lo = std::max<int64_t>(v_.lb_, 0), hi = v_.le_ < 0 ? g.n_layers : v_.le_;
+    const basalt::model::loop::Config& lc = v_.lp_->config();
+    std::string e;
+    const bool ok = capture ? loop_state_capture(ss, g, lc, lo, hi, 0, v_.step_, (int) kStepCount, T, v_.max_t_, gdn, qsa,
+                                                 cs, e)
+                           : loop_state_restore(ss, g, lc, lo, hi, 0, v_.step_, (int) kStepCount, T, v_.max_t_, gdn, qsa, cs, e);
+    if (!ok) err = e;
+    return ok;
+}
+
+// pre(k): up to the ring
 bool Verifier::WindowRecorder::pre(size_t k) {
     using namespace basalt::kernels;
     const int n = T;
@@ -55,6 +73,8 @@ bool Verifier::WindowRecorder::pre(size_t k) {
     const int64_t l = cur->layer;
     const bool lr = has_lora();
     stamp(l, 0);
+    if (cur->state_save_pre && !state_snapshot(k, true, 0)) return false;
+    if (cur->state_restore_pre && !state_snapshot(k, false, 0)) return false;
     const LayerView v(wt, l);
     const char* pfx[2] = {"hc_attn_", "hc_ffn_"};
     const WeightRef *wn[2], *wd[2], *wu[2], *wi[2];

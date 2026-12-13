@@ -1,9 +1,13 @@
 #include "basalt/core/load_progress.hpp"
+#include "basalt/core/conversation_store.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "models/qwen4exp/meta.hpp"
 #include "context.hpp"
+
+#include <cstdio>
+#include <cstring>
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -142,6 +146,26 @@ int model(Context& context) {
         if (!basalt::core::loop_checkpoint_read(o.loop.adapter, o.loop.passes, g, loop_ck, err)) {
             basalt::log::error("basalt generate", "%s", err.c_str());
             return 2;
+        }
+        // the adaptive gear and the 1x cache: they change what the loop computes, so they join the identity a
+        // conversation's saved state is keyed by
+        auto& lc = loop_ck.cfg;
+        lc.adaptive = o.loop.adaptive;
+        lc.cache_1x = o.loop.cache_1x;
+        lc.tau_p1 = o.loop.tau_p1;
+        lc.tau_p2 = o.loop.tau_p2;
+        lc.cal_dump = o.loop.cal_dump;
+        lc.stats_path = o.loop.stats_path;
+        if ((lc.adaptive || lc.cache_1x) && lc.passes < 2) {
+            basalt::log::error("basalt generate", "--loop-adaptive and --loop-cache-1x need two passes or more");
+            return 2;
+        }
+        if (lc.adaptive || lc.cache_1x) {
+            char extra[160];
+            std::snprintf(extra, sizeof extra, " adaptive %d cache_1x %d tau %.9g %.9g", lc.adaptive ? 1 : 0,
+                          lc.cache_1x ? 1 : 0, (double) lc.tau_p1, (double) lc.tau_p2);
+            lc.identity = basalt::core::conversation_store_hash(extra, std::strlen(extra), lc.identity);
+            if (lc.identity == 0) lc.identity = 1;
         }
         context.loop_ck = &loop_ck;
     }

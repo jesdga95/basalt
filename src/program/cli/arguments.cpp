@@ -305,7 +305,13 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         break;
     }
     case Flag::loop_adapter:
-    case Flag::loop_passes: {   // the looped adapter, the same words on every model that has loop hooks
+    case Flag::loop_passes:
+    case Flag::loop_adaptive:
+    case Flag::loop_cache_1x:
+    case Flag::loop_tau_p1:
+    case Flag::loop_tau_p2:
+    case Flag::loop_cal_dump:
+    case Flag::loop_stats: {   // the looped adapter, the same words on every model that has loop hooks
         int code = 0;
         model::loop::read_loop_flag(row.id, args, o.loop, code);
         if (code != 0) return code;

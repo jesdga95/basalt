@@ -328,6 +328,17 @@ void test_nonzero_lora() {
         }
     }
     check(seen == 3 && ck.loras.size() == 3 && ck.zero_loras == 2, "one table per extra pass and one for the coda");
+
+    // lora_alpha scales the nonzero LoRAs only: a zero-LoRA checkpoint (the published adaptive sidecar has
+    // lora_rank 0 and lora_alpha 0) reads with hooks, a nonzero LoRA without a positive alpha is refused
+    std::string a0 = metadata();
+    a0.replace(a0.find("\"lora_alpha\":4"), 14, "\"lora_alpha\":0");
+    err.clear();
+    check(read(d.single("zero_a0", tensors(), "F32", a0), 0, ck, err, s) && ck.loras.empty(),
+          "zero LoRAs read with hooks and lora_alpha 0: " + err);
+    err.clear();
+    check(!read(d.single("nz_a0", ts, "F32", a0), 0, ck, err, s) && err.find("lora_alpha must be positive") != std::string::npos,
+          "a nonzero LoRA with lora_alpha 0 is refused (err: " + err + ")");
 }
 
 void test_refusals() {

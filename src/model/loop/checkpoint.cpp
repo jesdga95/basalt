@@ -75,8 +75,10 @@ struct Tensors {
         const auto* s = shape(name);
         return s == nullptr || s->empty() ? 0 : (*s)[0];
     }
-    /// The tensor as float, read once; null with err when absent (and required) or not of `shape`.
-    const float* get(const std::string& name, const std::vector<int64_t>& want, bool required = true) {
+    /// The tensor as float, read once; null with err when absent (and required) or not of `shape`.  With `flat_ok` a
+    /// shape holding the same number of elements is taken too: the published sidecars write a gate's rows as
+    /// [passes, hc, n_embd] where this reader flattens them to [passes, hc * n_embd].
+    const float* get(const std::string& name, const std::vector<int64_t>& want, bool required = true, bool flat_ok = false) {
         const auto it = info.find(name);
         if (it == info.end()) {
             if (required) err = "loop adapter: " + name + " is missing";
@@ -85,12 +87,14 @@ struct Tensors {
         const TensorInfo& t = it->second;
         uint64_t n = 1;
         for (int64_t d : want) n *= (uint64_t) d;
+        uint64_t got = 1;
+        for (int64_t d : t.shape) got *= (uint64_t) d;
         const uint64_t size = t.dtype == "F32" ? 4 : t.dtype == "BF16" || t.dtype == "F16" ? 2 : 0;
         if (size == 0) {
             err = "loop adapter: " + name + " is " + t.dtype + "; F32, BF16 and F16 are supported";
             return nullptr;
         }
-        if (t.shape != want || t.end - t.begin != n * size) {
+        if ((t.shape != want && !(flat_ok && got == n)) || t.end - t.begin != n * size) {
             err = "loop adapter: " + name + " must be " + dims(want) + ", got " + dims(t.shape);
             return nullptr;
         }
@@ -344,7 +348,6 @@ bool read_v3_gated_workspace(const Json& js, Tensors& ts, int passes, const Mode
         return false;
     }
     if (c.coda < 0 || c.core_le + c.coda > spec.n_layers) { err = "loop adapter: coda_lora_layers runs past the model"; return false; }
-    if (alpha <= 0) { err = "loop adapter: lora_alpha must be positive"; return false; }
     if (mp < 2 || mp > 64) { err = "loop adapter: max_passes must be 2..64"; return false; }
     const Json* tm = js.get("T_max");
     // A missing T_max means the adapter was trained for its max_trained_passes (and, when that is missing too,
@@ -441,11 +444,15 @@ bool read_v3_gated_workspace(const Json& js, Tensors& ts, int passes, const Mode
         const std::string p = "workspace_entry.";
         const int64_t er = ts.dim0(p + "entry_a");
         if (er != entry_rank) { err = "loop adapter: workspace_entry.entry_a rank does not match entry_rank"; return false; }
-        const float *ns = ts.get(p + "norm_s.weight", {HCD}), *na = ts.get(p + "norm_a.weight", {HCD}),
+        const float *ns = ts.get(p + "norm_s.weight", {HCD}, true, true),
+                    *na = ts.get(p + "norm_a.weight", {HCD}, true, true),
                     *ea = ts.get(p + "entry_a", {er, 2 * HCD}), *eb = ts.get(p + "entry_b", {HCD, er}),
-                    *gsb = ts.get(p + "g_state_base", {HCD}), *gmb = ts.get(p + "g_mix_base", {HCD}),
-                    *gsp = ts.get(p + "g_state_pass", {S, HCD}), *gsr = ts.get(p + "g_state_rem", {S, HCD}),
-                    *gmp = ts.get(p + "g_mix_pass", {S, HCD}), *gmr = ts.get(p + "g_mix_rem", {S, HCD});
+                    *gsb = ts.get(p + "g_state_base", {HCD}, true, true),
+                    *gmb = ts.get(p + "g_mix_base", {HCD}, true, true),
+                    *gsp = ts.get(p + "g_state_pass", {S, HCD}, true, true),
+                    *gsr = ts.get(p + "g_state_rem", {S, HCD}, true, true),
+                    *gmp = ts.get(p + "g_mix_pass", {S, HCD}, true, true),
+                    *gmr = ts.get(p + "g_mix_rem", {S, HCD}, true, true);
         if (!ns || !na || !ea || !eb || !gsb || !gmb || !gsp || !gsr || !gmp || !gmr || !only_read(p)) return false;
         ck.norm_s = copy(ns, HCD);
         ck.norm_a = copy(na, HCD);
@@ -462,10 +469,13 @@ bool read_v3_gated_workspace(const Json& js, Tensors& ts, int passes, const Mode
         const std::string p = "core_steps." + std::to_string((long long) i) + ".mixer.";
         const int64_t mr = ts.dim0(p + "mix_a");
         if (mr != mixer_rank) { err = "loop adapter: " + p + "mix_a rank does not match mixer_rank"; return false; }
-        const float *nw = ts.get(p + "norm.weight", {HCD}), *ma = ts.get(p + "mix_a", {mr, HCD}), *mb = ts.get(p + "mix_b", {HCD, mr}),
-                    *gb = ts.get(p + "gamma", {HCD}), *db = ts.get(p + "delta_kappa", {HCD}),
-                    *gp = ts.get(p + "gamma_pass", {S, HCD}), *gr = ts.get(p + "gamma_rem", {S, HCD}),
-                    *dp = ts.get(p + "dkappa_pass", {S, HCD}), *dr = ts.get(p + "dkappa_rem", {S, HCD});
+        const float *nw = ts.get(p + "norm.weight", {HCD}, true, true), *ma = ts.get(p + "mix_a", {mr, HCD}),
+                    *mb = ts.get(p + "mix_b", {HCD, mr}), *gb = ts.get(p + "gamma", {HCD}, true, true),
+                    *db = ts.get(p + "delta_kappa", {HCD}, true, true),
+                    *gp = ts.get(p + "gamma_pass", {S, HCD}, true, true),
+                    *gr = ts.get(p + "gamma_rem", {S, HCD}, true, true),
+                    *dp = ts.get(p + "dkappa_pass", {S, HCD}, true, true),
+                    *dr = ts.get(p + "dkappa_rem", {S, HCD}, true, true);
         if (!nw || !ma || !mb || !gb || !db || !gp || !gr || !dp || !dr || !only_read(p)) return false;
         HostMixer m;
         m.core = i;
@@ -507,6 +517,8 @@ bool read_v3_gated_workspace(const Json& js, Tensors& ts, int passes, const Mode
                 err = "loop adapter: " + tp + "lora_b is nonzero, and this model applies no adapter LoRAs yet";
                 return false;
             }
+            // alpha scales the nonzero LoRAs only (fold_lora_b): a zero-LoRA checkpoint may carry 0
+            if (alpha <= 0) { err = "loop adapter: lora_alpha must be positive"; return false; }
             if (!c.on()) continue;
             const int sets = core ? (int) T - 1 : 1;
             for (int s = 0; s < sets; ++s) {

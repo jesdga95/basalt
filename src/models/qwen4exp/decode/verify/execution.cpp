@@ -457,6 +457,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     gm.mark(0);
     if (prof_on_) collect_profile();   // the window's GPU stage stamps
     gm.mark(1);
+    if (gate_syn_ != nullptr && lp_ != nullptr && lp_->config().adaptive) loop_gate_observe(lp_->config(), gate_syn_, T);
     // ---- a sampled or penalized request: the head's sampling again, host-side so its parameters are this call's
     // own (a captured kernel would replay the same draws forever).  Row t's draw is Philox(seed, pos0 + t): tied to
     // the position it samples, not to how the text was cut into windows, so a seed replays the same text whatever

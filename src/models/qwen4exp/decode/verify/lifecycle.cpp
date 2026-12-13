@@ -240,6 +240,9 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     const bool loop = loop_ && lp_ != nullptr;
     const int rank = lora_rank_;
     const uint64_t LT = loop ? T : 0;
+    const basalt::model::loop::Config* const lc = loop ? &lp_->config() : nullptr;
+    const bool gate = lc != nullptr && lc->adaptive;
+    const bool cache = lc != nullptr && lc->cache_1x;
     const uint64_t nG = (uint64_t) (g.n_gdn_layers() + loop_extra_gdn(g, lp_, lb_, le_));
     const uint64_t nQ = (uint64_t) (g.n_qsa_layers() + loop_extra_qsa(g, lp_, lb_, le_));
     const basalt::kernels::LoopScratchFloats lsf =
@@ -308,6 +311,18 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
                                       : basalt::kernels::LoopScratch{};
     ab_ = b.take<float>(LT * 2 * HV);
     lora_tmp_ = b.take<float>(LT * kLoopTargets * (uint64_t) rank);
+    if (gate) {
+        gate_r0_ = b.take<float>(T * HC * N);
+        gate_r1_ = b.take<float>(T * HC * N);
+        gate_syn_ = b.take<float>(2 * T);
+    }
+    if (cache) {
+        const int64_t lo = std::max<int64_t>(lb_, 0), hi = le_ < 0 ? g.n_layers : le_;
+        const basalt::kernels::LoopStateImage im = basalt::kernels::loop_state_image_bytes(g, *ss_, *lc, lo, hi, max_t);
+        state_img_gdn_ = im.gdn;
+        state_img_qsa_ = im.qsa;
+        state_img_ = b.take<uint8_t>(2 * (im.gdn + im.qsa));
+    }
     {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         bool need_v8 = false;

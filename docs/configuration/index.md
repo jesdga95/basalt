@@ -201,6 +201,12 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | `route-prior` | entry or engine (`[LAMBDA]`) | `true` or 0 to 16 | off | Flash-Next, Qwen4-35B-A3B, DeepSeek, Hy4-flash and ERNIE-5.5-Flash. **Changes output.** Adds LAMBDA to held experts' router scores; alone, LAMBDA is 0.5 (DeepSeek 0.1, Hy4-flash 0.01, ERNIE-5.5-Flash 0.05). Flash-Next and Qwen4-35B-A3B: needs the device MoE tail. [precision](../precision/qwen38-flash-next.md#lossy-routing-flags) |
 | `loop-adapter` | entry or engine | file or directory | off | A looped adapter: the core layers run again with per-pass LoRAs and a cross-pass mixer, through the verify windows. Models without loop hooks refuse it. Needs `loop-passes` to change the pass count. |
 | `loop-passes` | entry or engine (`[N]`) | integer | the checkpoint's `num_passes` | Core passes per token: `1` is the base model bit for bit, `2` and above run the looped adapter's per-pass LoRAs, up to the checkpoint's `max_trained_passes`. Needs `loop-adapter`; the prompt runs once either way, so prefill is not repeated. |
+| `loop-adaptive` | entry or engine | switch | off | Qwen4-35B-A3B only. Per-token early exit: 1, 2 or the full pass count from the Hyper-Connection syndrome; the other passes' state is discarded (see `loop-cache-1x`). Needs `loop-adapter`. |
+| `loop-cache-1x` | entry or engine | switch | off | Qwen4-35B-A3B only. Extra passes reuse the pass-0 GDN/QSA state slots with a snapshot/restore; the recurrent state the sequence keeps is pass 0's. Saves the extra passes' state memory. Needs `loop-adapter`. |
+| `loop-tau-p1` | entry or engine | number | 2.536153 | The first Hyper-Connection syndrome threshold: a token at or below it takes one pass. Needs `loop-adaptive`. |
+| `loop-tau-p2` | entry or engine | number | 2.607781 | The second Hyper-Connection syndrome threshold: a token above the first and at or below it takes two passes. Needs `loop-adaptive`. |
+| `loop-cal-dump` | entry or engine | file | off | Write the collected gate syndromes (at most 20,000 tokens) to a file, for calibration. |
+| `loop-stats` | entry or engine | file | off | Write the gate's tokens and passes distribution to a file. |
 
 ## Slots
 
