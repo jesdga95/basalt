@@ -610,7 +610,7 @@ class LoadProgress(unittest.TestCase):
         done.set()
         t.join(5)
         text = out.getvalue()
-        self.assertIn("[server] warming the prompt path (two internal prompts)", text)
+        self.assertIn("[server] warming the prompt path", text)
         self.assertLess(text.rindex("loading model weights"), text.index("warming the prompt path"))
         self.assertLess(text.index("warming the prompt path"), text.index("[server] loaded"))
 

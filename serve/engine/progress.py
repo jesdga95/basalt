@@ -605,7 +605,7 @@ def narrate_start(log_path: str, offset: int, done: threading.Event, heartbeat=2
                     bars.say("[server] planning weight allocation")
                     last = time.time()
                 elif load_warm(line):
-                    bars.tail_line("[server] warming the prompt path (two internal prompts)")
+                    bars.tail_line("[server] warming the prompt path")
                     last = time.time()
                 elif (c := load_copy(line)) is not None:
                     bars.tail_line(tagged("copy", f"{c / 1e9:.2f} GB more from the file, past the weights' total"))
