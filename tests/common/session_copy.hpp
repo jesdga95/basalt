@@ -2,13 +2,11 @@
 #pragma once
 
 #include "basalt/core/conversation_cache.hpp"
-#include "basalt/kernels/logprobs.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/session_check.hpp"
 
 #include <algorithm>
-#include <cmath>
 #include <cstring>
-#include <limits>
 #include <string>
 #include <vector>
 
@@ -45,66 +43,6 @@ inline bool same_drafts(model::ModelSession& a, model::ModelSession& b, int32_t 
         std::memcmp(conf[0].data(), conf[1].data(), (size_t) sizes[0] * sizeof(float)) != 0) {
         err = "copied drafts or confidences differ";
         return false;
-    }
-    return true;
-}
-
-inline bool same_decode(model::ModelSession& a, model::ModelSession& b, int32_t token, int64_t pos,
-                        int rows, int64_t vocab, std::string& err, bool allow_logits_only = false,
-                        double* max_logprob_delta = nullptr) {
-    if (vocab <= 0) { err = "no vocabulary for continuation comparison"; return false; }
-    if (max_logprob_delta) *max_logprob_delta = 0;
-    std::vector<float> logits[2] = {std::vector<float>((size_t) vocab), std::vector<float>((size_t) vocab)};
-    constexpr int top = 5;
-    float probabilities[2][kernels::kLogprobStride]{};
-    model::ModelSession* sessions[2] = {&a, &b};
-    for (int row = 0; row < rows; ++row) {
-        int32_t next[2]{};
-        bool native[2]{};
-        double denominator[2]{};
-        for (int i = 0; i < 2; ++i) {
-            model::DecodeRequest r;
-            r.tokens = &token;
-            r.n_tokens = 1;
-            r.pos = pos + row;
-            r.next_token = &next[i];
-            r.logits = logits[i].data();
-            auto result = sessions[i]->decode_window(r);
-            if (!result.ok()) { err = result.message; return false; }
-            result = sessions[i]->row_logprobs(0, 1, &next[i], top, probabilities[i]);
-            native[i] = result.ok();
-            if (!result.ok() && !(allow_logits_only && result.status == model::Status::NotImplemented)) {
-                err = result.message;
-                return false;
-            }
-            const int kept = 1;
-            result = sessions[i]->decode_kept(sessions + i, &kept, 1);
-            if (!result.ok()) { err = result.message; return false; }
-            const float high = *std::max_element(logits[i].begin(), logits[i].end());
-            if (!std::isfinite(high)) { err = "nonfinite continuation logits"; return false; }
-            double sum = 0;
-            for (const float value : logits[i]) {
-                if (std::isnan(value) || value == std::numeric_limits<float>::infinity()) {
-                    err = "nonfinite continuation logits";
-                    return false;
-                }
-                sum += std::exp((double) value - high);
-            }
-            denominator[i] = high + std::log(sum);
-        }
-        double delta = 0;
-        for (int64_t v = 0; v < vocab; ++v) {
-            const float x = logits[0][(size_t) v], y = logits[1][(size_t) v];
-            if (x == -std::numeric_limits<float>::infinity() && y == x) continue;
-            delta = std::max(delta, std::abs(((double) x - denominator[0]) - ((double) y - denominator[1])));
-        }
-        if (max_logprob_delta) *max_logprob_delta = std::max(*max_logprob_delta, delta);
-        if (next[0] != next[1] || std::memcmp(logits[0].data(), logits[1].data(), (size_t) vocab * sizeof(float)) != 0 ||
-            native[0] != native[1] || (native[0] && std::memcmp(probabilities[0], probabilities[1], (2 + 2 * top) * sizeof(float)) != 0)) {
-            err = "copied continuation tokens, logits or log probabilities differ at " + std::to_string(pos + row);
-            return false;
-        }
-        token = next[0];
     }
     return true;
 }

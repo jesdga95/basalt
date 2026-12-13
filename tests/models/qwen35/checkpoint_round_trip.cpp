@@ -91,7 +91,7 @@ void image_tail_copy(model::ModelSession& s, model::ModelSession& copy, const mo
     check(drafts, "image-tail draft IDs and confidence bits match: " + err + tag);
     check(restore(s, state, at) && restore(copy, state, at), "image checkpoints restore after draft probes" + tag);
     err.clear();
-    const bool continuation = test::same_decode(s, copy, 2027, at, 8, desc.n_vocab, err);
+    const bool continuation = model::same_continuation(s, copy, 2027, at, 8, desc.n_vocab, err);
     check(continuation, "image continuation tokens, logits and log probabilities match: " + err + tag);
 }
 
@@ -164,7 +164,7 @@ void round_trip(const model::ModelAdapter& a, const std::string& pack, bool draf
         check(test::same_drafts(*s, copy, lead.back(), at, err), "copied drafts and confidences are bit-identical: " + err + tag);
         check(restore(*s, state, at) && restore(copy, state, at), "both checkpoints restore after draft probes" + tag);
         err.clear();
-        check(test::same_decode(*s, copy, lead.back(), at, 24, started.model->desc().n_vocab, err),
+        check(model::same_continuation(*s, copy, lead.back(), at, 24, started.model->desc().n_vocab, err),
               "copied continuation tokens, logits and log probabilities are bit-identical: " + err + tag);
         check(restore(*s, state, at), "the original checkpoint restores after copy comparison" + tag);
         check(!copy.can_copy_cells_from(*s, at + 1), "rewinding invalidates later positional cells" + tag);

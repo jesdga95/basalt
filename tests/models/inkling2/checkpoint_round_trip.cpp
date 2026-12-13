@@ -192,7 +192,7 @@ void exercise_length(model::ModelSession& s, model::ModelSession& copy, int64_t 
         check(test::same_drafts(s, copy, anchor, at, err), "copied drafts and confidences are bit-identical: " + err + tag);
         check(restore_running(s, state, at) && restore_running(copy, state, at), "both checkpoints restore after draft probes" + tag);
         err.clear();
-        check(test::same_decode(s, copy, anchor, at, 24, vocab, err),
+        check(model::same_continuation(s, copy, anchor, at, 24, vocab, err),
               "copied continuation tokens, logits and log probabilities are bit-identical: " + err + tag);
         check(restore_running(s, state, at) && s.set_history(hist_a.data(), at).ok(),
               "the original checkpoint restores after copy comparison" + tag);
