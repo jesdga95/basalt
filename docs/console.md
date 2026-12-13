@@ -2,7 +2,7 @@
 
 The server's address opens the console. Its top bar holds the model control, the two pages (Console and Requests), Chat,
 Share and the `...` menu (address, language). The live numbers and the four tabs are on [the stats page](running.md#the-stats-page);
-this page covers the rest: the chat, Salty, the Benchmark, the Share card and the Requests page. With an `api-key` the console
+this page covers the rest: the chat, Salty, the Benchmark, the Share card, pricing and totals and the Requests page. With an `api-key` the console
 asks for it once and keeps it in the browser.
 
 ## The chat
@@ -86,6 +86,23 @@ Share in the top bar draws a share card, a 1200 × 630 PNG to post, of two kinds
 
 Switch style flips a card to Salty's look, a trading card in one of six poses. Copy image needs HTTPS or `localhost`;
 Download works anywhere. The card is always in English, whatever the console's language.
+
+## Pricing and totals
+
+The footer counts the work done: requests, prompt tokens and output tokens, and with prices set, what an API would have
+charged for it. Its tooltip splits the prompt tokens into new and reused (from cache) and gives the time spent reading and
+generating. A click opens Pricing and totals: type the API prices to compare against, in US dollars per million tokens
+(input, output, and optionally cache write and cache hit), and the dialog shows the dollar figure as you type. Save keeps them.
+
+The figure is new prompt tokens at the cache-write price, reused ones at the cache-hit price and output tokens at the output
+price; an empty cache price charges like input, as an API without prompt caching would. It counts this server's tokens, so it
+is what the same work would have cost at those prices, not a bill: roughly the money running it here saved against that API,
+before the cost of the hardware and its power.
+
+The counts and prices are kept in a totals file beside the config (with several models, one per model), so they survive
+a restart; with no config file and no `totals-file` they last until the server stops. Reset totals starts the count fresh and keeps the old file
+as `.prev.json`. The same prices can be set at start, where the command line wins over the saved ones, or changed with
+`POST /api/pricing`: the `cost-*` and `totals-*` [settings](configuration/index.md).
 
 ## The Requests page
 
