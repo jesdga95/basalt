@@ -88,7 +88,7 @@ window.BASALT_LOCALES.zh = {
   "requests.timeGenerating": "生成耗时",
   "requests.averageDecode": "平均解码",
   "requests.averageRead": "平均读取",
-  "requests.uptime": "运行时长",
+  "requests.countingSince": "统计起始时间",
   "requests.queue": "队列",
   "requests.recentRequests": "最近请求",
   "hardware.load": "负载",

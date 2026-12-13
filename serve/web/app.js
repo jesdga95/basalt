@@ -27,7 +27,7 @@ function sbChart(a, lo, hi, accent, limit) {
     + `</svg></div>`;
 }
 /* ---- session figures ---- */
-const uptime = () => M && M.totals && num(M.totals.since) ? dur(Date.now() - M.totals.since * 1000) : "-";
+const uptime = () => num(M?.started) && M.started > 0 ? dur(Date.now() - M.started * 1000) : "-";
 function drawTotals(t) {
   const n = t && num(t.requests) ? t : null;
   const cost = n && num(n.cost_usd) && n.cost_usd > 0 ? `<b>${usd(n.cost_usd)}</b> · ` : "";
@@ -383,12 +383,14 @@ function drawPanes() {
 
 function sessionList(t) {
   const n = t && num(t.requests) ? t : null;
+  const since = n && num(n.since) && n.since > 0
+    ? BTI18N.date(n.since * 1000, { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "-";
   return `<h3>${esc(BTI18N.t('requests.totals'))}</h3><dl class="kv">`
     + (n ? kv(esc(BTI18N.t('requests.requestsServed')), fmt(n.requests)) + kv(esc(BTI18N.t('requests.tokensWritten')), fmt(n.written)) + kv(esc(BTI18N.t('requests.promptTokens')), fmt(n.prompt)) + kv(esc(BTI18N.t('requests.reusedFromCache')), fmt(n.reused))
       + kv(esc(BTI18N.t('requests.timeReading')), esc(dur(n.prompt_ms))) + kv(esc(BTI18N.t('requests.timeGenerating')), esc(dur(n.decode_ms)))
       + kv(esc(BTI18N.t('requests.averageDecode')), n.decode_ms > 0 ? `${(n.written / (n.decode_ms / 1000)).toFixed(1)} <span class="u">tok/s</span>` : "-")
       + kv(esc(BTI18N.t('requests.averageRead')), n.prompt_ms > 0 ? `${fmt((n.prompt - n.reused) / (n.prompt_ms / 1000))} <span class="u">tok/s</span>` : "-")
-      + kv(esc(BTI18N.t('requests.uptime')), esc(uptime())) : kv(esc(BTI18N.t('requests.requestsServed')), "-")) + `</dl>`;
+      + kv(esc(BTI18N.t('requests.countingSince')), esc(since)) : kv(esc(BTI18N.t('requests.requestsServed')), "-")) + `</dl>`;
 }
 // Stats: the tokens of the recent requests, the last request with the best since the server started, and the totals
 function drawStats(live, reqs) {
