@@ -38,4 +38,8 @@ bool run_checks(const char* tag, const std::string& exe, const std::string& root
 /// when there is a problem, else 0.
 int doctor_subcommand(int argc, char** argv);
 
+/// `basalt config check FILE [--json] [--python PY]`: reads the --config file as the server does and names every setting it
+/// would refuse (serve/config_check.py); 0 when the file is fine, 1 when it has errors, 2 when it could not be checked.
+int config_subcommand(int argc, char** argv);
+
 }  // namespace basalt::program::cli
