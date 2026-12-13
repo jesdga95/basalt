@@ -402,6 +402,8 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         }
         // the experts' layout; they load once the context has said how many stay on the card
         const ExpertLayer& el = pack_.experts[(size_t) l];
+        if ((el.gu_type == GGML_TYPE_NVFP4) != (el.d_type == GGML_TYPE_NVFP4))
+            return fail("layer " + std::to_string(l) + ": prefill requires NVFP4 on all three projections or none");
         if (!basalt::kernels::native_expert_supported(el.gu_type, el.d_type, g.n_embd, g.n_ff_exp))
             return fail("layer " + std::to_string(l) + ": no grouped expert kernels for gate/up type " +
                         std::to_string(el.gu_type) + ", down type " + std::to_string(el.d_type));
