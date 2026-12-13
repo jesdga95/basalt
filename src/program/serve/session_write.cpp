@@ -242,17 +242,20 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
         shed_park_pool();
         warm_credit = 0;
     }
-    const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0);
+    // one conversation floor for every disk step: the copy that leaves RAM is what relieves the guard, and the
+    // streamed path holds one slot rather than the image, so both pay the same number (stream_floor <= whole-image)
+    const uint64_t min_free = (uint64_t) o.conversation_cache_min_free_mib << 20;
     // what the disk tier needs held in RAM is only until the writer has it, so it asks the RAM guard's floor, not the
     // RAM tier's
     const uint64_t guard = std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve());
+    const uint64_t ram_floor = std::max(min_free, guard);
     // RAM does not admit the whole image: what the disk tier takes is written from the session instead, before the
     // RAM tier makes room for an image that will not come
-    if (disk_wants && session().streams_cells() && !capture_admit(estimate, floor)) {
+    if (disk_wants && session().streams_cells() && !capture_admit(estimate, min_free)) {
         const auto t0 = Clock::now();
         std::string se;
         bool failed = false;
-        const bool stored = write_streamed(live, live_imgs, checks, cvec_cached, guard, "parking", se, true, &failed);
+        const bool stored = write_streamed(live, live_imgs, checks, cvec_cached, min_free, "parking", se, true, &failed);
         if (failed) {   // as a failed window beside a prompt read: the request ends
             err = se;
             return false;
@@ -285,24 +288,26 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
         return true;
     }
     if (!to_disk && !ram_room) return true;
-    // Try the RAM tier after dropping its optional reserve, then the disk tier's guard floor.
+    // Try the RAM tier after dropping its optional reserve; a copy on its way to the disk pays the conversation floor.
     auto capture_need = [&]() {
         return estimate - std::min(estimate, warm_credit) + park_prefault_inflight_bytes();
     };
-    if (!capture_admit(capture_need(), to_disk ? guard : floor)) {
+    if (!capture_admit(capture_need(), to_disk ? min_free : ram_floor)) {
         shed_park_pool();
         warm_credit = 0;
     }
     const size_t need = capture_need();
     // RAM short for the RAM tier: the disk tier takes it, its image held only until the writer has it (pool_park)
-    if (!to_disk && disk_wants && !capture_admit(need, floor) && disk.fits(estimate, disk_queue_cap()) &&
-        disk.takes(estimate, disk_queue_cap()) && capture_admit(need, guard))
+    if (!to_disk && disk_wants && !capture_admit(need, min_free) && disk.fits(estimate, disk_queue_cap()) &&
+        disk.takes(estimate, disk_queue_cap()) && capture_admit(need, min_free))
         to_disk = true;
     // The outgoing conversation arrives at a full RAM tier: shed the parked conversations that fit least before
     // refusing it. Without this the physical-RAM gate closes on every new park while every old one keeps its
     // space, and the request re-reads its whole prompt on the next turn (#1129, whose shed the shared park path
-    // dropped). The disk tier, where it can take the image, was already preferred above.
-    if (!admit_parking(need, to_disk ? guard : floor, "parking", live.size(), estimate, /*shed=*/!to_disk)) return true;
+    // dropped). The disk tier, where it can take the image, was already preferred above. A copy on its way to the
+    // disk leaves RAM, so the RAM guard's level does not hold it back - that write is what relieves the guard.
+    if (!admit_parking(need, to_disk ? min_free : ram_floor, "parking", live.size(), estimate,
+                       /*shed=*/!to_disk, /*leaves_ram=*/to_disk)) return true;
     basalt::core::SavedConversation image;
     if (!capture(image, live, live_imgs, checks, cvec_cached, err, nullptr, true)) {
         if (!state_refused) return false;

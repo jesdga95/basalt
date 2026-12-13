@@ -151,8 +151,8 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     const int64_t tokens = (int64_t) ids.size();
     const size_t est = session().running_bytes() + session().cells_bytes(tokens) + ids.size() * sizeof(int32_t) +
                        imgs.size() * sizeof(ImgKey);
-    const uint64_t floor = std::max({(uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0,
-                                     basalt::platform::ram_reserve()});
+    const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20,
+                                              basalt::platform::ram_reserve());
     const bool keep = o.conversation_cache_min_tokens <= 0 || tokens >= o.conversation_cache_min_tokens;
     const size_t warm_credit = park_warm_credit(tokens, active_slot());
     bool to_ram = keep && capture_admit(est - std::min(est, warm_credit) + park_prefault_inflight_bytes(), floor);

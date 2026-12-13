@@ -59,11 +59,12 @@ bool storable(const std::vector<int32_t>& ids, const std::vector<ConversationIma
 
 // The live end a reply past the last checkpoint: stored as of that checkpoint (the next turn goes on from there; a
 // reply sent back as it was is read again), whose state file then stands in for the live state.  The tokens it is
-// stored with, or 0 when the live end is stored.
-size_t stored_end(const std::vector<int32_t>& ids, const Checks& checks) {
+// stored with, or 0 when the live end is stored.  `live_slack` is how far past the checkpoint a tail may be and still
+// be stored as of it (0 keeps the live end whole).
+size_t stored_end(const std::vector<int32_t>& ids, const Checks& checks, int64_t live_slack) {
     size_t deepest = 0;
     for (const ConversationCheckpoint* c : checks) deepest = std::max(deepest, c->ids.size());
-    return deepest >= 2 && deepest < ids.size() && ids.size() - deepest <= (size_t) kLiveSlack ? deepest : 0;
+    return deepest >= 2 && deepest < ids.size() && ids.size() - deepest <= (size_t) live_slack ? deepest : 0;
 }
 
 }  // namespace
@@ -137,7 +138,7 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     }
     const Checks checks = refs_of(image.checkpoints);
     if (!storable(image.live.ids, image.live.imgs, checks)) return false;
-    if (const size_t end = stored_end(image.live.ids, checks); end > 0) {
+    if (const size_t end = stored_end(image.live.ids, checks, live_slack_); end > 0) {
         image.live.ids.resize(end);
         image.live.imgs = imgs_below(image.live.imgs, (int64_t) end);
         image.live.state_a = {};
@@ -213,7 +214,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
     }
     std::vector<int32_t> ids;
     std::vector<ConversationImageKey> imgs;
-    if (const size_t end = stored_end(*src.ids, img.checkpoints); end > 0) {
+    if (const size_t end = stored_end(*src.ids, img.checkpoints, live_slack_); end > 0) {
         ids.assign(src.ids->begin(), src.ids->begin() + (std::ptrdiff_t) end);
         imgs = imgs_below(*src.imgs, (int64_t) end);
         img.ids = &ids;

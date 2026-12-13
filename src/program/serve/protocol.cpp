@@ -134,11 +134,11 @@ void Runtime::report_conversations(long long restored, double restored_ms) {
                                                                     restored, restored_ms, disk_figures));
 }
 
-bool Runtime::capture_admit(uint64_t need, uint64_t floor, basalt::core::Admission* verdict) {
+bool Runtime::capture_admit(uint64_t need, uint64_t floor, basalt::core::Admission* verdict, bool leaves_ram) {
     uint64_t guard_floor = 0;
     const bool guard_ok = basalt::platform::ram_guard_level(nullptr, &guard_floor) == basalt::platform::RamLevel::Ok;
     const basalt::core::Admission a = basalt::core::conversation_admission(
-        guard_ok, guard_floor, basalt::core::conversation_available_memory(), need, floor);
+        guard_ok || leaves_ram, guard_floor, basalt::core::conversation_available_memory(), need, floor);
     if (verdict) *verdict = a;
     return (bool) a;
 }
@@ -209,9 +209,9 @@ void Runtime::parking_admitted() {
 }
 
 bool Runtime::admit_parking(uint64_t need, uint64_t floor, const char* what, size_t tokens, uint64_t snapshot_bytes,
-                            bool shed) {
+                            bool shed, bool leaves_ram) {
     basalt::core::Admission a;
-    if ((shed ? capture_admit_shedding(need, floor, &a) : capture_admit(need, floor, &a))) {
+    if ((shed ? capture_admit_shedding(need, floor, &a) : capture_admit(need, floor, &a, leaves_ram))) {
         parking_admitted();
         return true;
     }
