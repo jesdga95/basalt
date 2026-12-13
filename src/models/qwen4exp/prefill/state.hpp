@@ -60,6 +60,7 @@ struct Prefill::Impl {
     uint16_t* bo = nullptr;   // BF16 rows: the attention half's and the MoE half's output, read by the hyper-connection write
     // the looped adapter (loop_hooks.hpp): the kept residuals, the entry/mixer scratch of loop_rows rows, the LoRA scratch
     float *R_anchor = nullptr, *R_mprev = nullptr, *lora_tmp = nullptr;
+    uint8_t* sh_q8 = nullptr;   // the shared-expert LoRA route's q8_1 activation plane (native_q8_1_bytes(N, T))
     basalt::kernels::LoopScratch loop_sc;
     int64_t loop_rows = 0;
     // GDN

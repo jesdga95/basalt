@@ -43,6 +43,9 @@ targets, core bounds and state slots. Their tests run in `ctest`:
   per output, a decode window's block per chunk and 8 outputs, 64 x 64 tiles, and tiles with a block per 256-wide chunk
   of the inner dimension) gives the same bits, so a row's result does not depend on how many rows run with it, up to
   70000 rows in one launch.
+- `shared_expert_parity` (GPU) also pins the shared-expert LoRAs: with all three pairs live, chunk widths 2, 7, 320
+  and 321 tokens against the one-token call, bitwise on the down product's rows and the scalar gate, and the
+  prompt path's chain on top (the FP32 rows narrowed to BF16, then the combine over them) bitwise per width.
 
 `tools/greedy_identity.py` on the real pack (conv, struct and prose fixtures, 512 tokens each, default drafting):
 
