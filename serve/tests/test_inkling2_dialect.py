@@ -11,6 +11,7 @@ from serve.frontend import openai_to_messages
 from serve.models import dialect_for
 from serve.models.inkling2 import END, END_TURN, HEADER, IMAGE, IMAGE_PAD, OWN_TOKENS, TEXT, THINK, TOOL_JSON, Inkling2, Inkling2Parser
 from serve.service import Service
+from serve.tests.support import merged
 from serve.util.text import ByteTokenizer
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -46,25 +47,6 @@ def parse(text, chunk=None, tools=OFFERED):
             events += p.feed(text[i:i + chunk])
     events += p.finish()
     return events
-
-
-def merged(events):
-    """Adjacent reasoning and content events joined, tool calls as (name, arguments), streamed argument text joined."""
-    out = []
-    for e in events:
-        if e.kind in ("reasoning", "content"):
-            if out and out[-1][0] == e.kind:
-                out[-1] = (e.kind, out[-1][1] + e.text)
-            else:
-                out.append((e.kind, e.text))
-        elif e.kind == "tool_call":
-            out.append(("call", e.call.name, e.call.arguments))
-        elif e.kind == "tool_args":
-            if out and out[-1][0] == "args":
-                out[-1] = ("args", out[-1][1] + e.text)
-            else:
-                out.append(("args", e.text))
-    return out
 
 
 class Reference(unittest.TestCase):

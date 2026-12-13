@@ -3,3 +3,5 @@ tests/data/native_experts/** -text
 # the run files are checked byte for byte (tools/check_benchmarks.py), so they stay LF on every checkout
 docs/community/preset.json text eol=lf
 docs/community/runs/**/*.json text eol=lf
+# the engine build compares the table with the rows written from it by SHA-256 (cmake/flag_table.cmake)
+data/flags.toml text eol=lf

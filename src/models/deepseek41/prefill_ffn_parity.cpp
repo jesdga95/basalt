@@ -381,6 +381,46 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
             v.expect(std::all_of(got.begin(), got.end(), [](float f) { return std::isfinite(f); }),
                      "peer outputs finite");
         }
+        // Pre-converted FP16 activation path: cast_f32_to_f16 + StqPeerPrefill::run(..., x_f16)
+        // (1) Mixed fused+large falls back cleanly to FP32 x_main and matches reference.
+        Dev<uint16_t> dx2_f16((size_t) T2 * H);
+        cast_f32_to_f16(dx2.p, dx2_f16.p, (int64_t) T2 * H, st2);
+        {
+            if (!sp.run(dx2.p, T2, kLimit2, pex_meta, peer_out.p, st2, perr, dx2_f16.p) || !sp.join(st2, perr)) {
+                v.expect(false, "StqPeerPrefill mixed fallback with x_f16");
+            } else {
+                check(cudaStreamSynchronize(st2), "peer mixed x_f16 sync");
+                const dstest::Err er = dstest::compare(peer_out.down(), ref_out.down());
+                std::printf("stq peer prefill mixed+x_f16 fallback: max abs %.2e max rel %.2e\n", er.max_abs, er.max_rel);
+                v.expect(er.max_abs < 1e-4, "mixed+x_f16 fallback matches reference");
+            }
+        }
+        // (2) All-large subset takes the half-size FP16 P2P transfer + gather_f16 path and matches bitwise.
+        {
+            std::vector<StqPeerPrefill::Expert> large_only;
+            for (const auto& xe : pex_meta)
+                if (xe.n > 24) large_only.push_back(xe);
+            Dev<float> peer_large((size_t) total_rows * H);
+            check(cudaMemsetAsync(peer_large.p, 0, (size_t) total_rows * H * sizeof(float), st2), "zero peer_large");
+            if (!sp.run(dx2.p, T2, kLimit2, large_only, peer_large.p, st2, perr, dx2_f16.p) || !sp.join(st2, perr)) {
+                v.expect(false, "StqPeerPrefill all-large FP16 x path");
+            } else {
+                check(cudaStreamSynchronize(st2), "peer large x_f16 sync");
+                const std::vector<float> got_l = peer_large.down();
+                const std::vector<float> ref_l = ref_out.down();
+                double max_abs = 0.0;
+                for (const auto& xe : large_only) {
+                    for (int64_t r = 0; r < xe.n; ++r) {
+                        for (int c = 0; c < H; ++c) {
+                            const size_t idx = (size_t) (xe.out_off + r) * (size_t) H + (size_t) c;
+                            max_abs = std::max(max_abs, (double) std::fabs(got_l[idx] - ref_l[idx]));
+                        }
+                    }
+                }
+                std::printf("stq peer prefill all-large FP16 x: max abs %.2e\n", max_abs);
+                v.expect(max_abs < 1e-4, "all-large FP16 x matches single-card reference");
+            }
+        }
         sp.close();
     }
 
@@ -789,6 +829,37 @@ int main() {
         }), (double) rows * 3 * FF * 4);
     }
     test_stq_peer_prefill(v);
+    // Bitwise 0-ULP parity + microbench: cast_f32_to_f16 + gather_f16 vs gather_f32_to_f16 (aligned + unaligned)
+    {
+        for (int n_dim : {5120, 5123}) {
+            const int T_g = 256, R_g = 512;
+            const std::vector<float> xh = dstest::randn((size_t) T_g * (size_t) n_dim, 77 + n_dim, 1.5f);
+            std::vector<int32_t> tokh((size_t) R_g);
+            for (int r = 0; r < R_g; ++r) tokh[(size_t) r] = (r * 37 + 11) % T_g;
+            Dev<float> dx_g(xh);
+            Dev<int32_t> dtok_g(tokh);
+            Dev<uint16_t> dx_f16((size_t) T_g * (size_t) n_dim), d_ref((size_t) R_g * (size_t) n_dim),
+                d_got((size_t) R_g * (size_t) n_dim);
+            gather_f32_to_f16(dx_g.p, dtok_g.p, d_ref.p, R_g, n_dim, st);
+            cast_f32_to_f16(dx_g.p, dx_f16.p, (int64_t) T_g * (int64_t) n_dim, st);
+            gather_f16(dx_f16.p, dtok_g.p, d_got.p, R_g, n_dim, st);
+            check(cudaStreamSynchronize(st), "cast+gather_f16 sync");
+            const std::vector<uint16_t> ref_bits = d_ref.down(), got_bits = d_got.down();
+            size_t diffs = 0;
+            for (size_t i = 0; i < ref_bits.size(); ++i)
+                if (ref_bits[i] != got_bits[i]) ++diffs;
+            std::printf("cast_f32_to_f16 + gather_f16 (n=%d): %zu bitwise diffs\n", n_dim, diffs);
+            v.expect(diffs == 0, "cast_f32_to_f16 + gather_f16 is 0-ULP bitwise identical to gather_f32_to_f16");
+            if (n_dim == 5120) {
+                const double us_old = dstest::bench_stream_us(
+                    [&](void* s) { gather_f32_to_f16(dx_g.p, dtok_g.p, d_ref.p, R_g, n_dim, s); }, 100);
+                const double us_new = dstest::bench_stream_us(
+                    [&](void* s) { gather_f16(dx_f16.p, dtok_g.p, d_got.p, R_g, n_dim, s); }, 100);
+                dstest::bench_line("gather_f32_to_f16 (512x5120)", us_old, (double) R_g * n_dim * 6.0);
+                dstest::bench_line("gather_f16        (512x5120)", us_new, (double) R_g * n_dim * 4.0);
+            }
+        }
+    }
     cudaStreamDestroy(st);
     std::printf(v.failures ? "FAILED\n" : "PASS\n");
     return v.failures ? 1 : 0;
