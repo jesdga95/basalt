@@ -172,6 +172,11 @@ public:
         }
     }
     size_t cache_bytes(int64_t positions) const override;
+    bool cache_regions(int64_t positions, std::vector<core::DeviceRegion>& out) const override {
+        if (positions < 0 || positions > ctx_) return false;
+        each_cache(positions, [&](void* ptr, uint64_t bytes) { out.push_back({ptr, (size_t) bytes}); });
+        return true;
+    }
     bool save_cache(void* stream, int64_t positions, std::vector<core::ConversationKv>& kv, std::string& err) override;
     bool restore_cache(void* stream, const std::vector<core::ConversationKv>& kv, std::string& err) override;
     size_t turn_bytes() const override;
@@ -323,7 +328,7 @@ private:
     std::shared_ptr<CardScratch> sc_;  // the card's scratch every session's ops share
     void* extra_ = nullptr;            // the session's own bytes of fixed_ (make_kernel_ops' extra_fixed)
     int64_t backed_positions_ = 0;
-    bool pool_short_ = false;          // the last ensure_positions found the KV pool short
+    bool pool_short_ = false;          // the last ensure_positions found the KV pool or device short of room
     bool lent_here_ = false;   // ensure_positions lent the tier's slots; stage_token takes back what is left
     int ctx_ = 0;
     CacheFormat fmt_ = CacheFormat::Fp8;   // the caches' rows (--kv)

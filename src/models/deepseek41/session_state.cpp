@@ -1,5 +1,6 @@
 // src/models/deepseek41/session_state.cpp - Session state: running state, memory limits, expert counts and map, cell save and restore, KV trim and room.
 #include "models/deepseek41/session_internal.hpp"
+#include "basalt/core/cell_copy.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -21,7 +22,8 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 
 model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     if (!ops_) return {model::Status::Error, "no state yet"};
-    if (pos > kv_valid_) return {model::Status::Error, "deepseek41: cannot restore running state past valid KV cells"};
+    if (pos < 0 || pos > kv_valid_) return {model::Status::Error, "deepseek41: cannot restore running state past valid KV cells"};
+    kv_valid_ = pos;
     for (int c = 0; c < nc_; ++c) op_[(size_t) c]->turn_restored();
     whole_from_ = 0;
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
@@ -106,6 +108,62 @@ size_t Session::cells_bytes(int64_t positions) const {
     return n;
 }
 
+bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
+    const auto* src = dynamic_cast<const Session*>(&from);
+    if (!src || src == this || &src->m_ != &m_ || positions < 0 || positions > m_.context() ||
+        positions > src->kv_valid_ || !prefillp::may_save(positions, src->whole_from_) ||
+        nc_ != src->nc_ || head_ != src->head_ || split_ != src->split_) return false;
+    for (int c = 0; c < nc_; ++c) {
+        if (!op_[(size_t) c] || !src->op_[(size_t) c] || cs_[(size_t) c].dev != src->cs_[(size_t) c].dev) return false;
+        std::vector<core::DeviceRegion> dst, source;
+        if (!op_[(size_t) c]->cache_regions(positions, dst) ||
+            !src->op_[(size_t) c]->cache_regions(positions, source) || dst.size() != source.size()) return false;
+        for (size_t i = 0; i < dst.size(); ++i)
+            if (dst[i].bytes != source[i].bytes || (dst[i].bytes && (!dst[i].dev || !source[i].dev))) return false;
+    }
+    return true;
+}
+
+model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    if (!can_copy_cells_from(from, positions))
+        return {model::Status::Refused, "deepseek41: incompatible positional cache copy"};
+    auto& src = static_cast<Session&>(from);
+    core::CellCopyPlan plan;
+    for (int c = 0; c < nc_; ++c) {
+        const int dev = cs_[(size_t) c].dev;
+        std::vector<core::DeviceRegion> dst, source;
+        op_[(size_t) c]->cache_regions(positions, dst);
+        src.op_[(size_t) c]->cache_regions(positions, source);
+        for (size_t i = 0; i < dst.size(); ++i)
+            plan.contiguous(dst[i].dev, source[i].dev, dst[i].bytes, dev, stream_on(c), src.stream_on(c));
+        for (Session* owner : {this, &src}) {
+            const bool live = !owner->split_ || owner->card_ == c;
+            const auto& card = owner->cs_[(size_t) c];
+            plan.add_stream(dev, owner->stream_on(c));
+            plan.add_stream(dev, live ? owner->mix_st_ : card.mix_st);
+            plan.add_stream(dev, live ? owner->row_st_ : card.row_st);
+            plan.add_stream(dev, live ? owner->eng_st_ : card.eng_st);
+        }
+    }
+    std::string err;
+    if (!plan.valid(err) || !plan.drain(err)) return {model::Status::Error, err};
+    if (model::Result backed = kv_back(positions); !backed.ok()) return backed;
+    kv_valid_ = 0;
+    if (!plan.copy(err)) return {model::Status::Error, err};
+    kv_valid_ = positions;
+    whole_from_ = 0;
+    feat_n_ = 0;
+    staged_ = false;
+    holding_ = false;
+    held_ = {};
+    last_drawn_ = {};
+    has_sampling_ = false;
+    drop_row0();
+    if (prefill_) prefill_->cancel_ahead();
+    if (drafter_) drafter_->reset(dwin_);
+    return {};
+}
+
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (!ops_) return {model::Status::Error, "no state yet"};
     std::string e;
@@ -123,6 +181,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     if (!ops_) return {model::Status::Error, "no state yet"};
     std::string e;
     if (!ensure_positions(positions, e)) return {model::Status::Error, e};
+    kv_valid_ = 0;
     if (!op_[(size_t) 0]->restore_cache(stream_on(0), kv, e)) return {model::Status::Error, e};
     if (split_) {
         size_t n0 = 0;

@@ -88,7 +88,7 @@ public:
         (void) positions; (void) err;
         return true;
     }
-    /// The last ensure_positions failed because the model's KV pool had no room (nothing changed).
+    /// The last ensure_positions failed because the pool or device lacked room; existing cells are unchanged.
     virtual bool kv_pool_short() const { return false; }
     /// The device bytes of KV pages backing `positions` positions of this session on this card (core::PooledKv::pages_growth).
     virtual uint64_t kv_floor_bytes(int64_t positions) const { (void) positions; return 0; }
@@ -105,6 +105,11 @@ public:
     virtual size_t cache_bytes(int64_t positions) const { (void) positions; return 0; }
     virtual bool save_cache(void* stream, int64_t positions, std::vector<core::ConversationKv>& kv, std::string& err) { (void) stream; (void) positions; (void) kv; (void) err; return true; }
     virtual bool restore_cache(void* stream, const std::vector<core::ConversationKv>& kv, std::string& err) { (void) stream; (void) kv; (void) err; return true; }
+    /// Positional device regions in cache order; false when this implementation cannot copy them between slots.
+    virtual bool cache_regions(int64_t positions, std::vector<core::DeviceRegion>& out) const {
+        (void) positions; (void) out;
+        return false;
+    }
     /// The rolling attention state (window rings, compressor partial groups): its bytes and where it lives.
     virtual size_t turn_bytes() const { return 0; }
     virtual void turn_regions(std::vector<core::DeviceRegion>& out) const { (void) out; }
