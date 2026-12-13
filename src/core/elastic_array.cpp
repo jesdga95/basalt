@@ -167,7 +167,10 @@ bool ElasticArray::ensure_paged(uint64_t n, uint64_t keep_free, std::string& err
     const auto undo = [&] {   // the pages mapped so far go back; the extents past `first` are this call's
         while (extents_.size() > first) {
             const Extent& e = extents_.back();
-            if (!vmm::unmap_only(base_ + e.off, e.bytes)) unusable_ = true;
+            if (!vmm::unmap_only(base_ + e.off, e.bytes)) {   // still mapped: its record stays and its page is not given back
+                unusable_ = true;
+                return;
+            }
             res.give(e.handle);
             extents_.pop_back();
         }
