@@ -53,7 +53,7 @@ bool Verifier::WindowRecorder::inputs() {
     ple_side = ple_on && !v_.batch_rec_ && (dm || v_.ar_on()) && v_.lb_ <= 1 && v_.le_ > 1 && !v_.prof_on_ &&
                           v_.ple_s_ != nullptr && v_.ple_s2_ != nullptr && v_.ev_ple_val_ != nullptr && v_.ev_ple_fork_ != nullptr && v_.ev_ple_join_ != nullptr &&
                           ss.ple.w.key_bf16 != nullptr && ss.ple.w.value_bf16 != nullptr;
-    if (!v_.batch_rec_) v_.ple_side_[v_.ar_off_ ? 1 : 0] = ple_side;
+    if (!v_.batch_rec_) v_.ple_side_[v_.ar_off_ ? 1 : 0][(int) T] = ple_side;   // a wider solo graph must not rewrite a narrower one's
     ple_open = false;
     if (ple_side && v_.lb_ == 1 && !ple_fork()) return false;
     // ---- the async commit's remainder (a no-op when none is pending): nothing later in the window reads or writes
