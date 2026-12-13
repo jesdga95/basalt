@@ -184,5 +184,87 @@ class Settings(unittest.TestCase):
         self.assertTrue(lines[0].startswith("basalt doctor: error: --config: not valid JSON"), lines)
 
 
+class JsonReport(Settings):
+    MACHINE = {"driver": {"name": "610.57.04", "cuda": "13.3"}, "gpus": [], "cuda": {"cublas": None},
+               "ram": {"total_mib": 1, "available_mib": 1},
+               "checks": [{"id": "ram", "status": "warn", "message": "low"}]}
+
+    def report(self, *more: str) -> tuple[int, dict, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = doctor.main(self.args("--json", "--machine", json.dumps(self.MACHINE), *more))
+        return code, json.loads(out.getvalue()), err.getvalue()
+
+    def test_healthy_report_keeps_the_machines_facts_and_adds_ours(self):
+        code, doc, err = self.report("--model", str(self.model), "--port", str(free_port()))
+        self.assertEqual((code, doc["ok"], err), (0, True, ""))
+        self.assertEqual((doc["schema"], doc["driver"], doc["ram"]), (1, self.MACHINE["driver"], self.MACHINE["ram"]))
+        status = {c["id"]: c["status"] for c in doc["checks"]}
+        self.assertEqual(status, {"ram": "warn", "python": "ok", "model": "ok", "port": "ok", "disk": "ok"})
+        self.assertEqual(doc["disk"]["path"], str(self.here.resolve()))
+        self.assertGreater(doc["disk"]["free_bytes"], 0)
+
+    def test_a_problem_fails_the_report_and_the_exit_code(self):
+        code, doc, _ = self.report("--model", str(self.here / "gone.basalt"), "--port", str(free_port()))
+        self.assertEqual((code, doc["ok"]), (doctor.PROBLEMS, False))
+        self.assertEqual([c["id"] for c in doc["checks"] if c["status"] == "fail"], ["model"])
+
+    def test_split_listener_has_a_separate_json_check(self):
+        with socket.socket() as web_socket:
+            web_socket.bind(("127.0.0.1", 0))
+            web = web_socket.getsockname()[1]
+            api = free_port()
+        code, doc, err = self.report("--port", str(api), "--web-port", str(web))
+        self.assertEqual((code, doc["ok"], err), (0, True, ""))
+        checks = {c["id"]: c["status"] for c in doc["checks"]}
+        self.assertEqual((checks["port"], checks["web_port"]), ("ok", "ok"))
+
+    def test_split_listener_failures_are_reported_in_json(self):
+        with socket.socket() as web_socket:
+            web_socket.bind(("127.0.0.1", 0))
+            web_socket.listen()
+            web = web_socket.getsockname()[1]
+            api = str(free_port())
+            cases = [(["--web-port", api], "--web-port must differ from --port"),
+                     (["--web-host", "127.0.0.1"], "--web-host needs --web-port N"),
+                     (["--web-port", str(web)], f"port {web} is in use (--web-port N)")]
+            for opts, reason in cases:
+                with self.subTest(opts=opts):
+                    code, doc, err = self.report("--port", api, *opts)
+                    self.assertEqual((code, doc["ok"], err), (doctor.PROBLEMS, False, ""))
+                    self.assertEqual([c for c in doc["checks"] if c["status"] == "fail"],
+                                     [{"id": "web_port", "status": "fail", "message": reason}])
+
+    def test_models_dir_names_the_disk_before_any_model_exists(self):
+        folder = self.here / "not" / "yet"
+        code, doc, _ = self.report("--models-dir", str(folder), "--model", str(self.model), "--port", str(free_port()))
+        self.assertEqual(code, 0)
+        self.assertEqual(doc["disk"]["path"], str(folder))
+
+    def test_low_free_space_is_a_warning(self):
+        from unittest import mock
+        usage = mock.Mock(free=doctor.DISK_WARN_BYTES - 1, total=1 << 40)
+        with mock.patch.object(doctor.shutil, "disk_usage", return_value=usage):
+            code, doc, _ = self.report("--model", str(self.model), "--port", str(free_port()))
+        self.assertEqual(code, 0)
+        self.assertEqual({c["id"]: c["status"] for c in doc["checks"]}["disk"], "warn")
+
+    def test_text_and_json_say_the_same(self):
+        args = ("--model", str(self.model), "--port", str(free_port()))
+        _, doc, _ = self.report(*args)
+        code, lines = run(self.args(*args))
+        self.assertEqual(code, 0)
+        self.assertEqual([c["message"] for c in doc["checks"] if c["id"] != "ram"],
+                         [line.removeprefix("basalt doctor: ") for line in lines])
+
+    def test_a_warning_is_a_warning_line_and_no_failure(self):
+        from unittest import mock
+        usage = mock.Mock(free=doctor.DISK_WARN_BYTES - 1, total=1 << 40)
+        with mock.patch.object(doctor.shutil, "disk_usage", return_value=usage):
+            code, lines = run(self.args("--model", str(self.model), "--port", str(free_port())))
+        self.assertEqual(code, 0)
+        self.assertTrue(lines[-1].startswith("basalt doctor: warning: disk: "), lines)
+
+
 if __name__ == "__main__":
     unittest.main()
