@@ -211,11 +211,11 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         return false;
     }
     lz_pending_ = false;   // the window applies the lazy layers (lazy_on) before their GDN kernels
-    (void) cudaStreamQuery(cs_);
-    // Raise the zero-doorbell hand-off immediately after launching the graph (and before any host-side
-    // kernel launches such as early_sample / taps_hook_ / post_launch), so lazy module loads in those
-    // hooks cannot deadlock behind a GPU spinning on m_flag_.
-    if (ar_on() && tp_rank_ != 1) {
+    // tensor mode raises the zero-doorbell hand-off right after the graph's launch (before any host-side launch
+    // such as early_sample / taps_hook_ / post_launch), so a lazy module load in those hooks cannot deadlock behind a
+    // rank spinning on m_flag_
+    if (tp_sync_ != nullptr) (void) cudaStreamQuery(cs_);
+    if (tp_sync_ != nullptr && ar_on() && tp_rank_ != 1) {
         if (do_ple) {
             const Clock::time_point tp = Clock::now();
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
@@ -256,6 +256,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, probe ? m_q_ : nullptr,
                             probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
     }
+    if (tp_sync_ == nullptr) (void) cudaStreamQuery(cs_);
     if (taps_hook_) {
         const std::function<void()> f = std::move(taps_hook_);
         taps_hook_ = nullptr;
@@ -272,7 +273,20 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     fl_.biased = biased;
     fl_.early_sample = early_sample;
     fl_.probe = probe;
-    if (!ar_on()) {
+    if (ar_on()) {
+        if (tp_sync_ == nullptr) {
+            if (do_ple) {
+                const Clock::time_point tp = Clock::now();
+                if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+                    release_gpu_waits(5000);
+                    (void) peer_released();
+                    return false;
+                }
+                ms_host += ms_since(tp);
+            }
+            ar_handoff();
+        }
+    } else {
     // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the rows alone
     const bool ple_early = (ple_side_[ar_off_ ? 1 : 0] || lb_ == 1) && do_ple;
     if (ple_early) {

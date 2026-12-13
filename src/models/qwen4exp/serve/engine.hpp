@@ -701,7 +701,7 @@ private:
     int solo_n_ = 0, solo_chain_ = 0, solo_kept_ = 1;
     bool solo_early_ = false;   // the block drafter committed the window's rows from its taps (Dflash2Drafter::commit_after)
     std::string solo_early_err_;
-    bool batch_early_ = false;  // same early commit on a 1-slot batch window (layer split or TP=2)
+    bool batch_early_ = false;  // same early commit on a tensor-mode 1-slot batch window
     std::string batch_early_err_;
     bool solo_own_ = false;
     basalt::kernels::SamplerParams solo_sp_{};

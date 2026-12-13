@@ -293,16 +293,16 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
         drive.d.failed = false;
     }
     if (!finish_loan_return(!ver.loan_cpu_misses(R), e)) return false;
-    // a 1-slot window on the last stage starts DFlash 2's tap commit beside the output head
+    // tensor mode: a 1-slot window starts DFlash 2's tap commit on both ranks beside the output head
     batch_early_ = false;
     batch_early_err_.clear();
     basalt::core::Verifier* last_v = ch.v0;
     while (last_v->continues()) last_v = last_v->next_stage();
-    if (df_on && !df_early_off && n == 1 && !w.piped && last_v->df_taps_event() != nullptr) {
+    if (tp.active && df_on && !df_early_off && n == 1 && !w.piped && last_v->df_taps_event() != nullptr) {
         const int sess = slots[0];
         const int64_t p0 = pos[0];
         const cudaEvent_t ev = last_v->df_taps_event();
-        const cudaEvent_t tp_ev = (tp.active && dflash2.tp_on()) ? tp.ver.df_taps_event() : nullptr;
+        const cudaEvent_t tp_ev = dflash2.tp_on() ? tp.ver.df_taps_event() : nullptr;
         const int ver_slot = w.chain;
         last_v->set_taps_hook([this, ev, tp_ev, sess, R, p0, ver_slot] {
             batch_early_ = dflash2.commit_after(ev, sess, R, p0, df_stream(), batch_early_err_, ver_slot, tp_ev);

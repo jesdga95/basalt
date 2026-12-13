@@ -225,7 +225,7 @@ Result Session::decode_kept(basalt::model::ModelSession* const* sessions, const 
             const Session& s = *static_cast<Session*>(sessions[i]);
             sb[i] = s.b_; r0[i] = s.r0_; nn[i] = s.kept_; p0[i] = s.pos0_;
         }
-        if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, rt.df_stream(), err, kc)) return {Status::Error, err};
+        if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, ch.v0->stream(), err, kc)) return {Status::Error, err};
     }
     if (rt.dm_on) {   // the DMTP drafter's context: the same rows, all slots in one pass
         int sb[basalt::kernels::kVerifyMaxT], r0[basalt::kernels::kVerifyMaxT], nn[basalt::kernels::kVerifyMaxT];
@@ -282,7 +282,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
     });
     const int nfull = std::min(count, MR - count);
     if (rt.dm_on) {   // the MTP proposes T1 per slot, the DMTP block drafts T2..T7 behind it: proposals [T1, d1..d6]
-        const cudaStream_t st = rt.df_stream();
+        const cudaStream_t st = ch.v0->stream();
         const float* Rw = rt.mtp.keep_rows(ch.v0->final_R_all(), ch.rows, err);
         if (Rw == nullptr) return {Status::Error, err};
         const int64_t HCN = (int64_t) rt.g.hc * rt.g.n_embd;
@@ -319,7 +319,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         // Order the selected drafting slots canonically by slot id so the batch draft CUDA graph key depends
         // only on the active slot set, not their fluctuating acceptance-rate sort order.
         sort_small(ord, nfull, [&](int x1, int x2) { return ss[x1]->b_ < ss[x2]->b_; });
-        const cudaStream_t st = rt.df_stream();
+        const cudaStream_t st = ch.v0->stream();
         // every drafting slot's block in one call of the drafter (its passes)
         int sb[MR];
         int32_t an[MR];
@@ -446,7 +446,7 @@ Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const Dr
         const bool pending = std::exchange(drawn_pending_, false);
         std::string err;
         if (gen == e_.df_settle_failed_gen_ ||
-            !e_.dflash2.take_batch(gen, idx, e_.df_stream(), dr_, dp_, basalt::kernels::kVerifyMaxT, n_dr_, err) ||
+            !e_.dflash2.take_batch(gen, idx, e_.chain(chain_).v0->stream(), dr_, dp_, basalt::kernels::kVerifyMaxT, n_dr_, err) ||
             !e_.commit_settle(err)) {
             clear_drawn();
             n = n_dr_ = 0;
