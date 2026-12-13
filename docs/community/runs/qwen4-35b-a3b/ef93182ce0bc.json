@@ -1,0 +1,36 @@
+{
+  "submitter": "sudo-zancx",
+  "date": "2026-12-13",
+  "commit": "045d64164e",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070",
+      "vram_gib": 12,
+      "power_w": 250,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.9
+    }
+  ],
+  "ram_gib": 31,
+  "cpu": "AMD Ryzen 9 9900X, 12 cores",
+  "ram_gbps": 61.7,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 6694.5,
+  "prefill_64k_tps": 9311.9,
+  "decode_tps": 369.0,
+  "decode_conv_tps": 210.8,
+  "decode_struct_tps": 526.6,
+  "decode_prose_tps": 179.8,
+  "accept_conv_pct": 74.1,
+  "accept_struct_pct": 94.3,
+  "accept_prose_pct": 60.0,
+  "draft_len_conv": 2.8,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}
