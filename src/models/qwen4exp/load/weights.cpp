@@ -5,6 +5,7 @@
 #include "context.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/window_gemm.hpp"
 #include <cuda_runtime.h>
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/dmtp.hpp"
@@ -200,6 +201,9 @@ int weights(Context& context) {
             basalt::log::error("basalt generate", "%s", err.c_str());
             return 1;
         }
+        // both ranks size their window products from rank 0's SM count: the same slices, so the same bits and
+        // workspace on two different cards
+        basalt::kernels::wgemm::plan_device(0);
         if (tp.link == basalt::kernels::TpLink::P2P) {
             int tried = 0;
             (void) basalt::core::enable_peer_access(2, tried);
