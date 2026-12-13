@@ -669,7 +669,7 @@ def main():
                     help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8)")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
     ap.add_argument("--dry-run", action="store_true",
-                    help="with --gguf: print every section's offset and size and write nothing")
+                    help="with --gguf (except inkling2): print every section's offset and size without writing the output pack")
     a = ap.parse_args()
     if a.ngram_from_base and not a.exl3:
         ap.error("--ngram-from-base needs --exl3")
@@ -684,6 +684,11 @@ def main():
     if a.experts_mxfp8 and (not a.checkpoint or a.sections_from):
         ap.error("--experts-mxfp8 goes with a --checkpoint (gemma4 or Qwen4 MoE) and no --sections-from, or with --splice and a qwen4exp --checkpoint")
     a.trunk_bf16 = (a.trunk == "bf16")
+    if a.dry_run and (
+        a.mtp or a.splice or a.into or a.roll_back or a.undo_dir or a.verify
+        or (not a.gguf and not (a.requant_dense_q6k or a.exl3 or a.checkpoint))
+    ):
+        ap.error("--dry-run goes with --gguf conversion only")
     if a.mtp:
         if not a.splice or not a.checkpoint or not a.out or a.one_copy or a.ple_q or a.head_i8 or a.hc_fp8 or a.drafter \
                 or a.dense_i8 or a.into or a.undo_dir or a.roll_back or a.dspark or a.dfly or a.gguf or a.sections_from:
@@ -864,6 +869,8 @@ def main():
         return
     src_arch = source_architecture(Path(a.gguf[0]))
     if src_arch in ("inkling2_loop", "inkling2"):
+        if a.dry_run:
+            ap.error("--dry-run is not supported for inkling2 GGUF conversions")
         import inkling2_gguf as IG
         IG.build(a, Job, source_paths, export_tokenizer, fingerprint, die)
         return
