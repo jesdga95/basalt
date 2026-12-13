@@ -45,7 +45,7 @@ by row) and the DFly2 drafter stay as the hybrid packs keep them. Published on
 
 | Pack | Routed experts avg bpw | Disk | Placement (measured, 2× 16 GB) | System RAM |
 |---|---:|---:|---|---|
-| `Hy4-Flash-STQ-4.000bpw-FullLDLQ.basalt` | 4.000 (69.55 GiB experts) | 138.59 GiB | 5,945 expert slots in VRAM, 71.2 GiB expert arena in RAM | 128 GB (0 % disk spill) |
+| `Hy4-Flash-STQ-4.000bpw-FullLDLQ.basalt` | 4.000 (69.55 GiB experts) | 138.59 GiB | `split`: 5,945 VRAM slots + 71.2 GiB RAM; `peer`: 5,740 VRAM slots (1,476 + 4,264) + 56.8 GiB RAM | 128 GB (0 % disk spill) |
 
 SHA-256: `661502dec5796a5e90532a8a0bc8903ca27c797ce164b37eb0a08daad54906f0`
 
