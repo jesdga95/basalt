@@ -286,6 +286,15 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
         T = std::max(T, row0[i] + n[i]);
     }
     if (T == 0) return true;
+    if (count > kernels::kWindowSegsMax || row0[0] != 0) {
+        err = "dflash2: a commit's windows do not start at row 0 or exceed the segments of a launch";
+        return false;
+    }
+    for (int i = 0; i + 1 < count; ++i)
+        if (row0[i + 1] <= row0[i]) {
+            err = "dflash2: a commit's windows are not in row order";
+            return false;
+        }
     {
         std::lock_guard<std::mutex> guard(from_mu_);
         for (int i = 0; i < count; ++i)
@@ -322,13 +331,20 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
         if (l == l0) kv_project(ln, T, l0, std::min(c_.layers, l0 + per), s);
         const float* kb = ln.kb + (size_t) (l - l0) * T * KV;
         const float* vb = ln.vb + (size_t) (l - l0) * T * KV;
+        // every slot's rows in one launch: a segment runs from its first row to the next one's, so a window's rejected rows
+        // land in cells past the kept ones, which the next block writes before anything reads them (cap_ holds a window's rows over)
+        kernels::PrepSegs ps;
+        ps.n = count;
         for (int i = 0; i < count; ++i) {
-            if (n[i] <= 0) continue;
             const Ring& rg = rings_[(size_t) sess[i]][(size_t) l];
-            kernels::attn_qk_prepare(nullptr, kb + (size_t) row0[i] * KV, vb + (size_t) row0[i] * KV, nullptr, D.k_norm,
-                                     c_.eps, rope, ln.pos3 + (size_t) row0[i] * 3, n[i], 0, c_.n_kv, nullptr, rg.k, rg.v,
-                                     pos[i], s, c_.head_dim, false, cap_);
+            ps.row0[i] = row0[i];
+            ps.kc[i] = rg.k;
+            ps.vc[i] = rg.v;
+            ps.cell_host[i] = pos[i];
         }
+        ps.row0[count] = T;
+        kernels::attn_qk_prepare_segs(nullptr, kb, vb, nullptr, D.k_norm, c_.eps, rope, ln.pos3, 0, c_.n_kv, nullptr, ps, s,
+                                      c_.head_dim, false, cap_);
     }
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: commit failed on the device"; return false; }
     return true;
