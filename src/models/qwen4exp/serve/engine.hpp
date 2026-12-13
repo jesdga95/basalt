@@ -445,9 +445,14 @@ private:
         int segs{};
         bool commit_open{};
         bool unkept{};   ///< a staged window of this chain is not kept yet (decode_kept): its verifiers and picks are still read
+        bool win_cold{};
+        double win_cap_ms{};
+        bool draft_cold{};
+        double draft_cap_ms{};
     };
     Chain chains_[2]{};
     Chain& chain(int c) { return chains_[c & 1]; }
+    const Chain& chain(int c) const { return chains_[c & 1]; }
     int64_t stage_calls_{};
     bool stage_alt_{};   ///< the staged batch windows alternate the two chains (staged call k runs chain k%2)
     /// The chain the next staged batch window takes (batch_reserve_stage0 and batch_forward_stage0 agree on it).

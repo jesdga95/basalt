@@ -50,6 +50,12 @@ public:
     basalt::core::DecodeHostTiming::AdaptStats decode_adapt_stats() const override;
     void set_control_vector(bool on) override { basalt::kernels::cvec_set_enabled(on); }
     bool window_parts(basalt::core::WindowParts& p) const override { return e_.window_parts(p); }
+    bool window_cold() const override {
+        return solo_win_ ? e_.ver.last_window_cold() : (e_.chain(chain_).win_cold || e_.chain(chain_).draft_cold);
+    }
+    double window_capture_ms() const override {
+        return solo_win_ ? e_.ver.last_window_capture_ms() : (e_.chain(chain_).win_cap_ms + e_.chain(chain_).draft_cap_ms);
+    }
     bool slot_logit_bias() const override { return e_.turns; }
     bool split_pipeline_overlap_check() const override;
 

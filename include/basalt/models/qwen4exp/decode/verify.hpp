@@ -234,6 +234,9 @@ public:
     }
     /// The stream its windows and commits run on.
     cudaStream_t stream() const { return cs_; }
+    /// Whether the last batch window captured a graph (not steady state) and the host ms spent capturing it.
+    bool last_window_cold() const { return last_win_cold_; }
+    double last_window_capture_ms() const { return last_win_cap_ms_; }
 
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
@@ -582,6 +585,8 @@ private:
     std::vector<SessionState*> slots_;
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
+    bool last_win_cold_ = false;           ///< the last window captured a batch graph on demand
+    double last_win_cap_ms_ = 0.0;         ///< host ms spent capturing graphs in the last batch window
     /// One window graph per (hand-off base, row count, doorbell variant) and one commit graph per row count.  Which
     /// slots the rows are is data (the staged segment tables), so a membership change re-records nothing.
     std::map<uint64_t, cudaGraphExec_t> exec_bm_;

@@ -273,6 +273,8 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
     }
     const int dc = ss[0]->chain_;   // the drafting slots' window chain (one job's slots: one chain)
     Engine::Chain& ch = rt.chain(dc);
+    ch.draft_cold = false;
+    ch.draft_cap_ms = 0.0;
     const Clock::time_point d0 = Clock::now();
     std::string err;
     int ord[MR];
@@ -356,6 +358,8 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
                 }
             }
             if (!rt.dflash2.draft_batch(sb, an, ps, nd, st, err, any_draw ? dr_cfg : nullptr)) return {Status::Error, err};
+            ch.draft_cold = rt.dflash2.last_batch_cold();
+            ch.draft_cap_ms = rt.dflash2.last_batch_capture_ms();
             const uint64_t gen = rt.dflash2.launch_gen();
             // the drafts stay in the pinned buffer for draft_end to read (the first read waits for the GPU), so the
             // host's per-slot work between the windows runs while the drafter does
