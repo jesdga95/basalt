@@ -317,12 +317,20 @@ uint64_t session_kv_share_prefix(SessionState& dst, SessionState& src, int64_t p
     return shared;
 }
 
-bool session_kv_privatize_from(SessionState& s, int64_t cells, std::string& err) {
-    if (s.kv_group != nullptr && !s.kv_group->privatize_from(cells, err)) return false;
+bool session_kv_privatize_from(SessionState& s, int64_t cells, std::string& err, uint64_t keep_free) {
+    if (s.kv_group != nullptr && !s.kv_group->privatize_from(cells, err, keep_free)) return false;
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
         if (KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena)
-            if (!a->privatize_from(cells, err)) return false;
+            if (!a->privatize_from(cells, err, keep_free)) return false;
     return true;
+}
+
+uint64_t session_kv_privatize_bytes(const SessionState& s, int64_t cells) {
+    uint64_t b = 0;
+    if (s.kv_group != nullptr) b += s.kv_group->privatize_bytes(cells);
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) b += a->privatize_bytes(cells);
+    return b;
 }
 
 bool session_kv_map(SessionState& s, int64_t cells, std::string& err) {

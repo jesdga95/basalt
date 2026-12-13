@@ -147,26 +147,26 @@ int main() {
         check(read(src, gran * 3, gran * 4) == std::vector<uint8_t>(init.begin() + (ptrdiff_t) (gran * 3), init.end()),
               "COW: writing destination tail leaves source tail untouched");
 
-        // Boundary-preserving COW privatization in the middle of granule 1 (offset = gran + 4096)
+        // Full-granule COW privatization in the middle of granule 1 (offset = gran + 4096)
         const uint64_t cut = gran + 4096;
+        check(dst.privatize_bytes(cut) == gran * 2, "COW: privatize_bytes reports the 2 shared granules to clone");
         check(dst.privatize_from(cut, 0, err), "COW: privatize_from mid-granule succeeds");
+        check(dst.privatize_bytes(cut) == 0, "COW: privatize_bytes is 0 after privatizing");
         check(dst.read_only_end() == gran && dst.shared_bytes() == gran,
               "COW: granule 0 remains shared while granules 1..2 become private");
-        check(read(dst, gran, cut) == std::vector<uint8_t>(init.begin() + (ptrdiff_t) gran, init.begin() + (ptrdiff_t) cut),
-              "COW: bytes before cut on boundary granule are preserved");
-        const std::vector<uint8_t> post_cut = read(dst, cut, gran * 2);
-        bool cut_zero = !post_cut.empty();
-        for (uint8_t x : post_cut) cut_zero = cut_zero && x == 0;
-        check(cut_zero, "COW: bytes at and after cut on privatized granule are zeroed");
+        check(read(dst, gran, gran * 3) == std::vector<uint8_t>(init.begin() + (ptrdiff_t) gran, init.begin() + (ptrdiff_t) (gran * 3)),
+              "COW: entire boundary and subsequent granules stay bit-identical before mutation");
         std::vector<uint8_t> mutate(gran, 0x3C);
         check(cudaMemcpy(dst.data() + cut, mutate.data(), gran - 4096, cudaMemcpyHostToDevice) == cudaSuccess,
               "COW: privatized boundary granule is writable");
+        check(read(dst, gran, cut) == std::vector<uint8_t>(init.begin() + (ptrdiff_t) gran, init.begin() + (ptrdiff_t) cut),
+              "COW: bytes before cut on boundary granule stay intact after writing at cut");
         check(read(src, 0, gran * 4) == init, "COW: source bytes remain 100% untouched after destination COW write");
 
         // Sole-owner zero-copy RW flip after source trims granule 0
         src.trim(0);
-        check(src.backed() == 0 && dst.shared_bytes() == 0 && dst.read_only_end() == gran,
-              "COW: trimming source drops shared count to 1 while destination keeps granule 0");
+        check(src.backed() == 0 && dst.shared_bytes() == 0 && dst.read_only_end() == gran && dst.privatize_bytes(0) == 0,
+              "COW: trimming source drops shared count to 1 while destination keeps granule 0 (0 COW bytes needed)");
         const int64_t f_flip = free_mib();
         check(dst.privatize_from(0, 0, err) && dst.read_only_end() == 0,
               "COW: sole-owner privatize flips read-only page back to writable");

@@ -224,7 +224,14 @@ uint64_t KvArena::share_prefix_from(KvArena& src, int64_t prefix_cells, std::str
         if (shared > 0) {
             const uint64_t backed = a.range->backed();
             a.extents.clear();
-            for (uint64_t off = 0; off < backed; off += gran_) a.extents.push_back({off, std::min(gran_, backed - off)});
+            const int64_t step = extent_cells_ > 0 ? std::max(extent_cells_, page_cells_) : 0;
+            for (uint64_t at = 0; at < backed;) {
+                uint64_t end = backed;
+                for (int64_t c = step; c > 0 && c < max_cells(); c += step)
+                    if (need(a, c) > at) { end = std::min(end, need(a, c)); break; }
+                a.extents.push_back({at, end - at});
+                at = end;
+            }
             total_shared += shared;
         }
     }
@@ -232,7 +239,7 @@ uint64_t KvArena::share_prefix_from(KvArena& src, int64_t prefix_cells, std::str
     return total_shared;
 }
 
-bool KvArena::privatize_from(int64_t cells, std::string& err) {
+bool KvArena::privatize_from(int64_t cells, std::string& err, uint64_t keep_free) {
     if (flat_ || ring_ || page_cells_ <= 0) return true;
     const int64_t pages = cells > 0 ? std::min<int64_t>(pages_, cells / page_cells_) : 0;
     for (Array& a : arrays_) {
@@ -240,12 +247,30 @@ bool KvArena::privatize_from(int64_t cells, std::string& err) {
         const uint64_t byte_off = (uint64_t) pages * a.page_bytes;
         if (byte_off >= a.range->read_only_end()) continue;
         std::string why;
-        if (!a.range->privatize_from(byte_off, 0, why, nullptr, reservoir_)) {
-            err = "privatizing shared KV prefix failed: " + why;
+        if (!a.range->privatize_from(byte_off, keep_free, why, nullptr, reservoir_)) {
+            if (a.range->out_of_memory() || why.rfind("the VRAM reserve", 0) == 0) {
+                size_t fb = 0, tb = 0;
+                (void) basalt::core::gpu_mem_info(&fb, &tb);
+                err = std::string(kKvNoVram) + " (" + std::to_string(fb >> 20) + " MiB free; " + why + ")";
+            } else {
+                err = "privatizing shared KV prefix failed: " + why;
+            }
             return false;
         }
     }
     return true;
+}
+
+uint64_t KvArena::privatize_bytes(int64_t cells) const {
+    if (flat_ || ring_ || page_cells_ <= 0) return 0;
+    const int64_t pages = cells > 0 ? std::min<int64_t>(pages_, cells / page_cells_) : 0;
+    uint64_t b = 0;
+    for (const Array& a : arrays_) {
+        if (!a.contents.empty() || !a.range || a.range->read_only_end() == 0) continue;
+        const uint64_t byte_off = (uint64_t) pages * a.page_bytes;
+        if (byte_off < a.range->read_only_end()) b += a.range->privatize_bytes(byte_off);
+    }
+    return b;
 }
 
 bool KvArena::has_read_only() const {

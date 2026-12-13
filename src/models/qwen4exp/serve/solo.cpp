@@ -118,7 +118,7 @@ Result Engine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     if (r.n_tokens < 1 || r.n_tokens > MR) return {Status::Error, "a window of " + std::to_string(r.n_tokens) + " rows"};
     if (!df_rings(b, e)) return {kv_short ? Status::Refused : Status::Error, e};
     if (r.pos == 0 && (!commit_settle(e) || !ver.wait_commit(e) || !zero_slot(b, e, r.n_tokens))) return {Status::Error, e};
-    if (r.pos > 0 && !privatize_slot(b, r.pos, e)) return {Status::Error, e};
+    if (r.pos > 0 && !privatize_slot(b, r.pos, e)) return {kv_short ? Status::Refused : Status::Error, e};
     if (r.pos == 0 && solo_bound_ != nullptr && solo_bound_ != &ss) make_view(*solo_bound_, b);   // (zeroed: the view's PLE window too)
     if (df_on && r.sampling == nullptr) dflash2.note_prompt(r.tokens, r.n_tokens);   // folded prompt read: rare words for the draft list
     const bool rounded = std::exchange(round_ran_, false);

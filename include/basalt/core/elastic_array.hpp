@@ -41,10 +41,12 @@ public:
     /// (a multiple of `granule()`, 0 when sharing is inapplicable).
     uint64_t share_prefix_from(ElasticArray& src, uint64_t prefix_bytes, std::string& err);
     /// Ensures every backed extent overlapping `[offset, backed())` is privately writable (copy-on-write): extents with
-    /// sole ownership simply flip back to read-write; shared extents are replaced by fresh private pages, preserving
-    /// `[extent.off, offset)` on a boundary granule. O(1) no-op when `offset >= read_only_end()`.
+    /// sole ownership simply flip back to read-write; shared extents are replaced by fresh private pages copying the full
+    /// granule so every cell in a boundary-straddling page stays intact. No-op when `offset >= read_only_end()`.
     bool privatize_from(uint64_t offset, uint64_t keep_free, std::string& err, void* stream = nullptr,
                         KvReservoir* reservoir = nullptr);
+    /// Physical bytes that `privatize_from(offset)` would allocate for still-shared read-only granules (`use_count > 1`).
+    uint64_t privatize_bytes(uint64_t offset) const;
     /// False once a new extent's map, clear or release could not be confirmed: the array is not grown or trimmed again.
     bool usable() const { return !unusable_; }
     /// The last ensure failed only because the device lacked the memory (nothing was mapped).

@@ -183,7 +183,7 @@ Result Session::decode_window(const basalt::model::DecodeRequest& r) {
     if (e_.turns) return {Status::Error, "qwen4exp: the slot's solo windows could not start (no room for their graphs?)"};
     if (r.pos == 0 && !e_.commit_settle(err)) return {Status::Error, err};
     if (r.pos == 0 && !e_.zero_slot(b_, err, r.n_tokens)) return {Status::Error, err};
-    if (r.pos > 0 && !e_.privatize_slot(b_, r.pos, err)) return {Status::Error, err};
+    if (r.pos > 0 && !e_.privatize_slot(b_, r.pos, err)) return {e_.kv_short ? Status::Refused : Status::Error, err};
     if (!e_.slot_windows(&self, &r, 1, err)) return {Status::Error, err};
     if (r.row_tokens != nullptr) std::copy(e_.chain(0).out, e_.chain(0).out + r.n_tokens, r.row_tokens);
     if (r.next_token != nullptr) *r.next_token = e_.chain(0).out[r.n_tokens - 1];
@@ -553,7 +553,7 @@ Result Session::running_state(int64_t pos, bool save, basalt::core::RunningState
 Result Session::running_restored(int64_t pos, const uint8_t* head) {
     clear_drawn();
     std::string err;
-    if (!e_.slot_running_restored(b_, pos, head, err)) return {Status::Error, err};
+    if (!e_.slot_running_restored(b_, pos, head, err)) return {e_.kv_short ? Status::Refused : Status::Error, err};
     return {};
 }
 
@@ -632,7 +632,7 @@ Result Session::copy_cells_from(basalt::model::ModelSession& from, int64_t posit
     const Session* f = dynamic_cast<const Session*>(&from);
     if (f == nullptr || &f->e_ != &e_) return {Status::Error, "cells copy only from another slot of this engine"};
     std::string err;
-    if (!e_.slot_copy_cells(f->b_, b_, positions, err)) return {Status::Error, err};
+    if (!e_.slot_copy_cells(f->b_, b_, positions, err)) return {e_.kv_short ? Status::Refused : Status::Error, err};
     return {};
 }
 

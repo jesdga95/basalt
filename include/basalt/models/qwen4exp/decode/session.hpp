@@ -134,7 +134,9 @@ bool session_kv_needs_privatize(const SessionState& s, int64_t cells);
 /// Shares immutable complete physical prefix granules of `src` strictly below `prefix_cells` read-only into `dst`.
 uint64_t session_kv_share_prefix(SessionState& dst, SessionState& src, int64_t prefix_cells, std::string& err);
 /// Ensures all backed elastic KV granules overlapping `[cells, max_cells)` are privately writable (copy-on-write).
-bool session_kv_privatize_from(SessionState& s, int64_t cells, std::string& err);
+bool session_kv_privatize_from(SessionState& s, int64_t cells, std::string& err, uint64_t keep_free = 0);
+/// Physical bytes `session_kv_privatize_from(s, cells)` would allocate for still-shared granules.
+uint64_t session_kv_privatize_bytes(const SessionState& s, int64_t cells);
 bool session_kv_map(SessionState& s, int64_t cells, std::string& err);
 bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err);
 /// The bytes `session_kv_unmap(s, cells)` would release, over the same arenas.

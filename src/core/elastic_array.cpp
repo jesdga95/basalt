@@ -237,19 +237,41 @@ uint64_t ElasticArray::share_prefix_from(ElasticArray& src, uint64_t prefix_byte
         if (!se.page || se.off != (uint64_t) i * gran_ || se.bytes != gran_) return 0;
     }
     const OnDevice on_device(device_);
+    // Map the destination first (retaining replaced extents until everything succeeds) and flip the source to read-only
+    // last, so a partial failure rolls the destination back cleanly without leaving the source stuck read-only.
+    KvReservoir* const prev_reservoir = reservoir_;
     if (extents_.empty() && src.reservoir_ != nullptr) reservoir_ = src.reservoir_;
-    // Batch cuMemSetAccess across the entire contiguous shared range to avoid per-granule TLB shootdowns.
-    bool src_need_ro = false;
-    for (size_t i = 0; i < share_pages; ++i)
-        if (!src.extents_[i].read_only) { src_need_ro = true; break; }
-    if (src_need_ro) {
-        if (!vmm::set_access(src.base_, share_bytes, true)) {
-            err = "cannot mark source prefix pages read-only";
-            return 0;
+    struct Saved {
+        size_t idx = 0;
+        Extent prev;
+        bool was_new = false;
+    };
+    std::vector<Saved> modified;
+    modified.reserve(share_pages);
+    const auto rollback = [&] {
+        bool ok = true;
+        for (size_t k = modified.size(); k > 0; --k) {
+            Saved& m = modified[k - 1];
+            const uint64_t off = (uint64_t) m.idx * gran_;
+            if (!vmm::unmap_only(base_ + off, gran_)) {
+                ok = false;
+                continue;
+            }
+            if (m.was_new) {
+                extents_.pop_back();
+            } else {
+                if (!m.prev.page || !vmm::map_handle(base_ + off, gran_, m.prev.page->handle, m.prev.read_only)) {
+                    ok = false;
+                    extents_[m.idx].page.reset();
+                } else {
+                    extents_[m.idx] = std::move(m.prev);
+                }
+            }
         }
-        for (size_t i = 0; i < share_pages; ++i) src.extents_[i].read_only = true;
-        src.read_only_end_ = std::max(src.read_only_end_, share_bytes);
-    }
+        if (!ok) unusable_ = true;
+        if (extents_.empty()) reservoir_ = prev_reservoir;
+        recompute_read_only_end();
+    };
     bool dst_need_ro = false;
     for (size_t i = 0; i < share_pages; ++i) {
         const uint64_t off = (uint64_t) i * gran_;
@@ -260,37 +282,53 @@ uint64_t ElasticArray::share_prefix_from(ElasticArray& src, uint64_t prefix_byte
                 if (!de.read_only) dst_need_ro = true;
                 continue;
             }
+            Extent prev = std::move(de);
             if (!vmm::unmap_only(base_ + off, gran_)) {
+                de = std::move(prev);
+                rollback();
                 unusable_ = true;
                 err = "cannot unmap destination page for prefix sharing";
                 return 0;
             }
-            de.page.reset();
             if (!vmm::map_only(base_ + off, gran_, se.page->handle)) {
-                unusable_ = true;
+                if (!prev.page || !vmm::map_handle(base_ + off, gran_, prev.page->handle, prev.read_only)) unusable_ = true;
+                else de = std::move(prev);
+                rollback();
                 err = "cannot map shared prefix page";
                 return 0;
             }
             de = {off, gran_, se.page, true};
+            modified.push_back({i, std::move(prev), false});
             dst_need_ro = true;
         } else {
             if (!vmm::map_only(base_ + off, gran_, se.page->handle)) {
-                unusable_ = true;
+                rollback();
                 err = "cannot map shared prefix page";
                 return 0;
             }
             extents_.push_back({off, gran_, se.page, true});
+            modified.push_back({i, {}, true});
             dst_need_ro = true;
         }
     }
-    if (dst_need_ro) {
-        if (!vmm::set_access(base_, share_bytes, true)) {
-            unusable_ = true;
-            err = "cannot mark shared destination pages read-only";
+    if (dst_need_ro && !vmm::set_access(base_, share_bytes, true)) {
+        rollback();
+        err = "cannot mark shared destination pages read-only";
+        return 0;
+    }
+    bool src_need_ro = false;
+    for (size_t i = 0; i < share_pages; ++i)
+        if (!src.extents_[i].read_only) { src_need_ro = true; break; }
+    if (src_need_ro) {
+        if (!vmm::set_access(src.base_, share_bytes, true)) {
+            rollback();
+            err = "cannot mark source prefix pages read-only";
             return 0;
         }
-        for (size_t i = 0; i < share_pages; ++i) extents_[i].read_only = true;
+        for (size_t i = 0; i < share_pages; ++i) src.extents_[i].read_only = true;
+        src.read_only_end_ = std::max(src.read_only_end_, share_bytes);
     }
+    for (size_t i = 0; i < share_pages; ++i) extents_[i].read_only = true;
     backed_ = std::max(backed_, share_bytes);
     recompute_read_only_end();
     return share_bytes;
@@ -368,11 +406,9 @@ bool ElasticArray::privatize_from(uint64_t offset, uint64_t keep_free, std::stri
             err = "cannot map copy-on-write page into scratch range";
             return false;
         }
-        const uint64_t keep = offset > e.off ? offset - e.off : 0;
-        cudaError_t ce = cudaSuccess;
-        if (keep > 0) ce = cudaMemcpyAsync(tmp_va, base_ + e.off, (size_t) keep, cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
-        if (ce == cudaSuccess && keep < gran_)
-            ce = cudaMemsetAsync(tmp_va + keep, 0, (size_t) (gran_ - keep), (cudaStream_t) stream);
+        // Copy the entire granule so live cells in a boundary-straddling page (e.g. pos % page_cells != 0) stay intact.
+        const cudaError_t ce =
+            cudaMemcpyAsync(tmp_va, base_ + e.off, (size_t) gran_, cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
         const cudaError_t se = cudaStreamSynchronize((cudaStream_t) stream);
         const bool unmapped_tmp = vmm::unmap_only(tmp_va, gran_);
         if (ce != cudaSuccess || se != cudaSuccess || !unmapped_tmp) {
@@ -390,6 +426,14 @@ bool ElasticArray::privatize_from(uint64_t offset, uint64_t keep_free, std::stri
     if (!flush_flips()) return false;
     recompute_read_only_end();
     return true;
+}
+
+uint64_t ElasticArray::privatize_bytes(uint64_t offset) const {
+    if (plain_ || offset >= read_only_end_) return 0;
+    uint64_t b = 0;
+    for (const Extent& e : extents_)
+        if (e.off + e.bytes > offset && e.read_only && e.page && e.page.use_count() > 1) b += e.bytes;
+    return b;
 }
 
 uint64_t ElasticArray::shared_bytes() const {

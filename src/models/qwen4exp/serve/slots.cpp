@@ -45,8 +45,9 @@ void Engine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
 }
 
 // Ensures every backed elastic KV granule of slot `b` overlapping `[pos, max_cells)` is privately writable.
-// O(1) no-sync fast path when `pos` lies past all read-only shared prefix granules.
+// No-sync fast path when `pos` lies past all read-only shared prefix granules.
 bool Engine::privatize_slot(int b, int64_t pos, std::string& e, bool trim_tail) {
+    kv_short = false;
     bool needed = false;
     for (size_t k = 0; k <= stages.size(); ++k)
         if (basalt::core::session_kv_needs_privatize(stage_state(k, b), pos)) { needed = true; break; }
@@ -63,7 +64,17 @@ bool Engine::privatize_slot(int b, int64_t pos, std::string& e, bool trim_tail) 
                 if (basalt::core::session_kv_unmap(u, keep, te)) regrow_due_ = true;
             }
         }
-        if (!basalt::core::session_kv_privatize_from(u, pos, e)) return false;
+        const uint64_t need = basalt::core::session_kv_privatize_bytes(u, pos);
+        const int64_t fresh = std::max<int64_t>(0, (int64_t) need - pool_floor_free((int) k));
+        if (fresh > 0 && kv_floor > 0 &&
+            !graph_room_side(kv_side((int) k), (uint64_t) fresh, e, "copy-on-write KV prefix", &u, pool_headroom()))
+            return false;
+        const uint64_t keep_free = kv_floor > 0 ? ((uint64_t) o.vram_reserve_mib << 20) : 0;
+        if (!basalt::core::session_kv_privatize_from(u, pos, e, keep_free)) {
+            if (e.rfind(basalt::core::kKvNoVram, 0) == 0) kv_short = true;
+            return false;
+        }
+        if (need > 0 && kv_floor > 0) kv_ceiling_note();
     }
     return true;
 }
@@ -629,7 +640,7 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     const bool claimed = reading_claims.claim(b);
     ReadingClaims::Guard claim_guard{reading_claims, b, claimed};
     if (!finish_loan_return(true, e)) return 1;   // the new read may reuse the same slots
-    if (!privatize_slot(b, r.pos, e)) return 1;
+    if (!privatize_slot(b, r.pos, e)) return kv_short ? 2 : 1;
     if (const cudaError_t pending = cudaGetLastError(); pending != cudaSuccess)
         basalt::log::warn("basalt serve", "a CUDA error was pending before slot %d's read: %s", b, cudaGetErrorString(pending));
     basalt::core::SessionState& slot = slot_state(b);

@@ -7,6 +7,7 @@
 #include "pool_floor_room.hpp"
 
 #include <cstdint>
+#include <unordered_set>
 #include <vector>
 
 namespace basalt::models::qwen4exp::serve {
@@ -59,8 +60,9 @@ bool Engine::hold_pool_floor(std::string& e) {
         // backed beside them (a layer split's solo sessions) is held with the floor's first conversation
         const basalt::core::SessionState* first = &stage_state((size_t) k, 0);
         const basalt::core::SessionState* rest = &stage_state((size_t) k, n - 1);
+        std::unordered_set<unsigned long long> seen;
         uint64_t held = 0;
-        for (int b = 0; b < n; ++b) held += basalt::core::session_kv_mapped_bytes(stage_state((size_t) k, b));
+        for (int b = 0; b < n; ++b) held += basalt::core::session_kv_unique_mapped_bytes(stage_state((size_t) k, b), seen);
         const uint64_t out = kv_pools[(size_t) k]->reservoir.owned_bytes(), beside = out > held ? out - held : 0;
         basalt::core::KvFloorPlan plan;
         plan.slots = n;

@@ -84,10 +84,12 @@ public:
     /// same offsets in this arena (zero copy, zero new physical VRAM). Returns total bytes shared across arrays.
     uint64_t share_prefix_from(KvArena& src, int64_t prefix_cells, std::string& err);
     /// Ensures all backed granules overlapping `[cells, max_cells)` are privately writable (copy-on-write).
-    bool privatize_from(int64_t cells, std::string& err);
-    /// O(1) check whether any array currently holds read-only shared prefix granules.
+    bool privatize_from(int64_t cells, std::string& err, uint64_t keep_free = 0);
+    /// Physical bytes `privatize_from(cells)` would allocate for still-shared granules (`use_count > 1`).
+    uint64_t privatize_bytes(int64_t cells) const;
+    /// No-sync check whether any array currently holds read-only shared prefix granules.
     bool has_read_only() const;
-    /// O(1) check whether any read-only shared prefix granule overlaps `[cells, max_cells)`.
+    /// No-sync check whether any read-only shared prefix granule overlaps `[cells, max_cells)`.
     bool needs_privatize(int64_t cells) const;
     /// Total bytes backed by physical granules currently shared with at least one other arena.
     uint64_t shared_bytes() const;
