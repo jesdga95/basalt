@@ -738,6 +738,8 @@ void glue_bench(cudaStream_t s, std::mt19937& rng, int gu, int dt, int ff, int T
 
 }  // namespace
 
+constexpr int kGlueBenchRows = 12;   // the window rows the glue bench times (1 .. this)
+
 int main(int argc, char** argv) {
     bool do_bench = false, gu2 = false, do_glue = false, glue_one = false;
     int glue_t = 3, glue_pool = 22, wide = 0, wide_type = 40, wide_phase = 0;
@@ -788,10 +790,10 @@ int main(int argc, char** argv) {
         } else {   // every format pair the launches cover, every window width
             for (int gu : {16, 17, 18, 21, 22, 42})
                 for (int dt : {20, 42, 6})
-                    for (int T = 1; T <= k::kVerifyDmMaxT; ++T) glue_bench(s, rng, gu, dt, 640, T, glue_pool, 20);
-            for (int T = 1; T <= k::kVerifyDmMaxT; ++T) glue_bench(s, rng, 21, 20, 640, T, glue_pool, 20, true);   // odd ids
+                    for (int T = 1; T <= kGlueBenchRows; ++T) glue_bench(s, rng, gu, dt, 640, T, glue_pool, 20);
+            for (int T = 1; T <= kGlueBenchRows; ++T) glue_bench(s, rng, 21, 20, 640, T, glue_pool, 20, true);   // odd ids
             // a layer of IQ2_S gate with IQ2_XXS up (UD-IQ1_S)
-            for (int T = 1; T <= k::kVerifyDmMaxT; ++T) glue_bench(s, rng, 22, 42, 640, T, glue_pool, 20, T == 5, 16);
+            for (int T = 1; T <= kGlueBenchRows; ++T) glue_bench(s, rng, 22, 42, 640, T, glue_pool, 20, T == 5, 16);
             for (int T : {1, 3, 8, 12}) glue_bench(s, rng, 40, 40, 512, T, glue_pool, 20, false, -1, 2048);
         }
         std::printf("native_grouped_parity: %d failures\n", g_fail);

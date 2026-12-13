@@ -22,6 +22,11 @@ public:
         size_t end = 0;
     };
 
+    Tokenizer() {
+        for (int32_t& id : byte_id_) id = -1;
+        for (int32_t& id : spm_ascii_) id = -1;
+    }
+
     /// `vocab_json` is {"token text": id}, `merges_txt` one "left right" pair per line, best rank first, `types_json`
     /// one type per id (3 control, 4 user-defined). False with `err` on a malformed table.
     /// The rule that splits text into pieces: byte offsets of the pieces' ends. Set before encode().
@@ -82,6 +87,7 @@ private:
     };
 
     int32_t find_merge(int32_t left, int32_t right, uint32_t& rank) const;
+    void merge_scan(int32_t* sym, size_t count, std::vector<int32_t>& out) const;
     bool merge_piece(const uint8_t* p, size_t n, std::vector<int32_t>& out, std::string& err);
     bool encode_plain(std::string_view text, std::vector<int32_t>& out, std::string& err);
     void memo_grow();
@@ -90,6 +96,8 @@ private:
     std::vector<std::string> raw_;          // token id -> bytes
     std::vector<uint8_t> special_;          // 1 for control/user-defined special tokens (type 3 or 4)
     int32_t byte_id_[256];                  // byte -> its single-byte token, or -1
+    int32_t spm_ascii_[128];                // sentencepiece: ASCII byte -> single-char token (or byte fallback), or -1
+    int32_t spm_space_id_ = -1;             // sentencepiece: space (" ") token id for U+2581 normalization, or -1
     std::vector<Merge> merges_;             // open addressing, power-of-two size
     uint64_t merge_mask_ = 0;
     LiteralSet always_, all_;               // type 4 only, and types 3 and 4
@@ -111,6 +119,7 @@ private:
     std::vector<int32_t> prev_;
     std::vector<uint8_t> dead_;
     std::vector<HeapItem> heap_;
+    std::vector<Span> plain_spans_;
 };
 
 }  // namespace basalt::program

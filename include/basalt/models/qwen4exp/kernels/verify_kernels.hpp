@@ -31,14 +31,17 @@ inline constexpr int kVerifySegMaxT = 8;
 /// The most sequences (slots) a verifier keeps state for: a batch window holds at most kVerifyMaxT of their rows, so a round of
 /// more slots runs several windows (the rows of each are bitwise what they are alone).
 inline constexpr int kMaxBatchSlots = 64;
-/// Rows of a window the device-planned MoE tail (dec_moe) holds: its planners take one entry a thread of a block, kDmCap of
-/// them (kDmCap / 10 rows of the model's 10 routed experts); a batch window of more rows plans its experts on the host.
-inline constexpr int kVerifyDmMaxT = 12;
-/// The rows of a batch window whose experts the host plans (not every expert resident): the host dispatch's fixed
-/// tables (expert_dispatch.cpp's kMaxWindowRows).
+/// Rows a round fills when no device-planned tail is built (every window then plans its experts on the host: past this a
+/// slot takes one row).
+inline constexpr int kVerifyHostPlanRows = 12;
+/// The rows a round packs into one window while its experts are planned on the host (not every expert resident). The host
+/// dispatch's tables hold kVerifyMaxT rows (expert_dispatch.cpp's kMaxWindowRows): a window packed for the zero-doorbell
+/// graph still runs there when an expert leaves VRAM before it runs.
 inline constexpr int kVerifyHostMaxT = 64;
-/// Rows of a window the device-planned tail holds on one card (no peer card, whose kernel is built for kVerifyDmMaxT): its
-/// planners' kDmCap entries at the model's routed experts, at most this many (8 routed experts: kDmCap / 8).
+/// Rows of a window the device-planned MoE tail (dec_moe) holds, on one card and on a peer card alike: its planners take one
+/// entry a thread of a block, kDmCap of them, at the model's routed experts (8 routed experts: kDmCap / 8), at most this
+/// many; a batch window of more rows plans its experts on the host.  A peer's expert groups run in tiles of kDmTileEnt
+/// entries, so its window is as wide as CUDA0's.
 inline constexpr int kVerifyDmMaxRows = 32;
 /// Entries of one expert group the grouped GPU kernels take (s2_expert_grouped.cu): a plan splits an expert that more
 /// rows of a window route to into several groups of one blob.
@@ -149,9 +152,12 @@ void gpu_stamp(unsigned long long* buf, int i, void* stream);
 /// routing order, their entries ascending), no PCIe groups.  *skip = ring when it did, else 0.
 /// Without `skip` (the zero-doorbell graph) an entry whose expert is not in VRAM leaves the plan empty and sets
 /// *plan_err (mapped host memory) to 1, so the host sees it instead of a window on a stale plan.
+/// `tally` (device, optional): the layer's routed-expert counts [n_expert], one added per entry (the expert map's
+/// activity while every expert is resident and the host never sees the routing).
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
-                   long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err = nullptr);
+                   long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err = nullptr,
+                   uint32_t* tally = nullptr);
 /// wait_flag_ge that also returns when *skip == value (device memory).
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream);
 /// copy_i32_from_mapped unless *skip == value.

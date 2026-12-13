@@ -154,7 +154,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         // store per batch slot copies whole pools
         if (n_stores_ > 0) qsa_set_kv_elastic(0);
         // whole INT8 pools (no window ring) and a usable allocation granule
-        in_place = n_stores_ >= 2 && ring < 0 && qsa_kv_int8() && !qsa_kv_rotated() && basalt::core::vmm::supported() &&
+        in_place = n_stores_ >= 2 && ring < 0 && qsa_kv_int8() && !qsa_kv_q4() && basalt::core::vmm::supported() &&
                    basalt::core::vmm::granularity() > 0;
         qsa_set_kv_external(in_place);   // the pools come from the stores' ranges (below)
         sb = qsa_state_bytes(g, max_cells, false, ring);

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/kv_floor.hpp"
 #include "basalt/models/ernie55/cache_layout.hpp"
 
 #include <algorithm>
@@ -33,15 +34,23 @@ inline uint64_t bytes_per_position(int n_hca, int n_dsa, int hca_ratio, int hca_
     return hca_per_pos + dsa_bytes_per_position(n_dsa, mla_kv_lora, mla_rope, idx_dim, fmt);
 }
 
+/// The positions each session backs at start: the elastic base (kElasticKvBase solo, kElasticKvBaseBatch batch), or the floor
+/// --kv-pool full|N holds when that is more (full: the whole context), never more than the context.
+inline int64_t dsa_base_positions(int64_t asked, int sessions, int64_t kv_floor) {
+    const int64_t base = sessions > 1 ? core::kElasticKvBaseBatch : core::kElasticKvBase;
+    const int64_t held = kv_floor == core::kKvFloorFull ? asked : kv_floor;
+    return std::min<int64_t>(asked, std::max(base, held));
+}
+
 /// Startup KV bytes for one session: fixed HCA compressed rows (full context, ~1.2 MiB/layer at 262K) plus
 /// the elastic MLA-DSA caches backed up to `base` positions (kElasticKvBase solo, kElasticKvBaseBatch batch).
 inline uint64_t startup_kv_bytes(int64_t asked, int n_hca, int n_dsa, int hca_ratio, int hca_head_dim,
-                                 int mla_kv_lora, int mla_rope, int idx_dim, CacheFormat fmt, int sessions = 1) {
+                                 int mla_kv_lora, int mla_rope, int idx_dim, CacheFormat fmt, int sessions = 1,
+                                 int64_t kv_floor = 0) {
     const bool fp8 = fmt == CacheFormat::Fp8;
     const uint64_t hca_row = layout::hca_row_bytes(fp8, hca_head_dim);
     const uint64_t hca_comp = (uint64_t) n_hca * ((uint64_t) asked / (uint64_t) std::max(1, hca_ratio) + 2) * hca_row;
-    const int64_t kv_base = sessions > 1 ? core::kElasticKvBaseBatch : core::kElasticKvBase;
-    const int64_t base = std::min<int64_t>(asked, kv_base);
+    const int64_t base = dsa_base_positions(asked, sessions, kv_floor);
     return hca_comp + (uint64_t) base * dsa_bytes_per_position(n_dsa, mla_kv_lora, mla_rope, idx_dim, fmt);
 }
 

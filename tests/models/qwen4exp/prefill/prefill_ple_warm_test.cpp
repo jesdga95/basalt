@@ -2,7 +2,6 @@
 
 #include <atomic>
 #include <cstdio>
-#include <future>
 #include <limits>
 #include <thread>
 
@@ -76,9 +75,6 @@ int main() {
         };
         auto launch = [&](const PleWarmPlan&) {
             ++launches;
-            std::promise<void> pr;
-            pr.set_value();
-            return pr.get_future();
         };
         const bool first = gate.try_schedule(0, 17000, kE, kHD, q_tight, launch);
         const bool second = gate.try_schedule(0, 17000, kE, kHD, q_tight, launch);
@@ -96,46 +92,32 @@ int main() {
         };
         auto launch = [&](const PleWarmPlan&) {
             ++launches;
-            std::promise<void> pr;
-            pr.set_value();
-            return pr.get_future();
         };
         const bool first = gate.try_schedule(0, 8192, kE, kHD, q_fail, launch);
         const bool second = gate.try_schedule(0, 8192, kE, kHD, q_ok, launch);
-        gate.drain();
         check("failed query skips then recovers", !first && second && launches == 1);
     }
 
-    // 6. Single-flight guard blocks concurrent overlapping allocations and reaps completed futures.
+    // 6. The warm-up runs on the calling thread, once per shape, deduplicated per device.
     {
         PleWarmGate gate;
-        std::promise<void> release_first;
-        std::shared_future<void> barrier = release_first.get_future().share();
+        const auto caller = std::this_thread::get_id();
         std::atomic<int> launches{0};
+        std::atomic<bool> ran_off_thread{false};
         auto q_room = [](size_t& fb) {
             fb = size_t{8} << 30;
             return true;
         };
-        auto launch_blocking = [&](const PleWarmPlan&) {
+        auto launch = [&](const PleWarmPlan&) {
             ++launches;
-            return std::async(std::launch::async, [barrier] { barrier.wait(); });
+            if (std::this_thread::get_id() != caller) ran_off_thread.store(true);
         };
-        auto launch_ready = [&](const PleWarmPlan&) {
-            ++launches;
-            std::promise<void> pr;
-            pr.set_value();
-            return pr.get_future();
-        };
-        const bool s1 = gate.try_schedule(0, 22016, kE, kHD, q_room, launch_blocking);
-        const bool s1_dup = gate.try_schedule(0, 22016, kE, kHD, q_room, launch_ready);
-        const bool s2_blocked = gate.try_schedule(0, 21742, kE, kHD, q_room, launch_ready);
-        release_first.set_value();
-        gate.drain();
-        const bool s2_after = gate.try_schedule(0, 21742, kE, kHD, q_room, launch_ready);
-        const bool s2_other_dev = gate.try_schedule(1, 21742, kE, kHD, q_room, launch_ready);
-        gate.drain();
-        check("single-flight prevents overlap and reaps finished job",
-              s1 && !s1_dup && !s2_blocked && s2_after && s2_other_dev && launches.load() == 3);
+        const bool first = gate.try_schedule(0, 22016, kE, kHD, q_room, launch);
+        check("warm-up runs on the calling thread", first && launches.load() == 1 && !ran_off_thread.load());
+        const bool other_dev = gate.try_schedule(1, 22016, kE, kHD, q_room, launch);
+        check("a second device warms after the first", other_dev && launches.load() == 2);
+        const bool dup = gate.try_schedule(0, 22016, kE, kHD, q_room, launch);
+        check("a repeated shape is deduplicated", !dup && launches.load() == 2);
     }
 
     return failures != 0;

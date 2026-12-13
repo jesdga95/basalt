@@ -10,6 +10,7 @@
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/platform/compiler.hpp"
 
 #include <cstdio>
@@ -186,6 +187,43 @@ void per_expert() {
         const std::string repl = "0 " + std::to_string(t40) + " " + std::to_string(t40) + " 0 " + std::to_string(f40.bytes + 16);
         bad_max.replace(bad_max.find(needle), needle.size(), repl);
         check(!load(bad_max, 2, 3, err), "v8 layer max_blob mismatch is refused");
+
+        // Qwen4-35B-A3B geometry (2048 x 512) v8 per-expert PAIR1 layout + Exl3ExpertDesc parity across all 21 rates
+        err.clear();
+        const int t38 = c::kStqPairTypeBase + (38 - 24) / 2;
+        const int t42 = c::kStqPairTypeBase + (42 - 24) / 2;
+        const int t44 = c::kStqPairTypeBase + (44 - 24) / 2;
+        c::NativeFmt q38_40, q42_44;
+        const bool qok = c::native_fmt(t38, t40, 2048, 512, q38_40, err) &&
+                         c::native_fmt(t42, t44, 2048, 512, q42_44, err);
+        check(qok && q42_44.bytes > q38_40.bytes,
+              "Qwen4-35B-A3B (2048x512) PAIR1 native_fmt mixed rates valid" + (err.empty() ? "" : ": " + err));
+        if (qok) {
+            std::ostringstream qos;
+            const uint64_t qtot = q38_40.bytes + q42_44.bytes;
+            qos << "# experts v8: layer gu_type d_type offset max_blob_bytes up_type (n_expert 2, total " << qtot << ")\n";
+            qos << "0 " << t42 << " " << t44 << " 0 " << q42_44.bytes << " " << t42 << "\n";
+            qos << "e 0 0 " << t38 << " " << t40 << " " << t38 << " " << q38_40.bytes << "\n";
+            qos << "e 0 1 " << t42 << " " << t44 << " " << t42 << " " << q42_44.bytes << "\n";
+            const bool qload = c::expert_layout_load_text(qos.str(), 1, 2, err, 2048, 512);
+            const ExpertLayout& QL = c::expert_layout();
+            check(qload && QL.has_per_expert(0) && QL.blob_size(0, 0) == q38_40.bytes &&
+                      QL.blob_size(0, 1) == q42_44.bytes && QL.layer_total_bytes(0) == qtot,
+                  "Qwen4-35B-A3B (2048x512) v8 per-expert layout loads cleanly" + (err.empty() ? "" : ": " + err));
+        }
+        bool desc_ok = true;
+        for (int gn = c::kStqPairMinN; gn <= c::kStqPairMaxN; gn += 2) {
+            const int dn = (gn + 2 <= c::kStqPairMaxN) ? gn + 2 : gn;
+            const int gt = c::kStqPairTypeBase + (gn - 24) / 2;
+            const int dt = c::kStqPairTypeBase + (dn - 24) / 2;
+            const auto lay = basalt::kernels::exl3_expert_layout(gt, dt, 2048, 512);
+            const auto desc = basalt::kernels::exl3_expert_desc_pair1(gt, dt, 2048, 512);
+            desc_ok = desc_ok && desc.gu_n == gn && desc.d_n == dn && desc.up_off == lay.up_off &&
+                      desc.down_off == lay.down_off &&
+                      desc.vec_off == lay.bytes - c::exl3_vec_bytes(2048, 512) && desc.gu_mult != 0 &&
+                      desc.d_mult != 0;
+        }
+        check(desc_ok, "exl3_expert_desc_pair1 matches exl3_expert_layout across all 21 PAIR1 rates (2048x512)");
     }
 }
 }  // namespace

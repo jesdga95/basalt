@@ -2,6 +2,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/prefill/chunk_plan.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "../load/split_budget.hpp"
 #include "engine.hpp"
 
 namespace basalt::models::qwen4exp::serve {
@@ -24,7 +25,7 @@ uint64_t Engine::part_bytes(const PfPart& p, int32_t first) {
 
 // A layer split's prompt paths, one per stage, each handing its chunk's rows to the next.  A stage's cache is sized
 // before its prompt path's own buffers are priced, so a chunk that does not fit is tried one size smaller, down to
-// 512 tokens, instead of stopping the start.
+// 256 tokens, instead of stopping the start.
 int Engine::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: failed with "do not fit"
     for (size_t i = 0; i < stages.size(); ++i) {
         GpuStage& st = *stages[i];
@@ -103,7 +104,8 @@ int Engine::init_prompt() {
         };
         auto scan = [&](const PfPart* only) -> int64_t {
             if (!o.prefill_auto) {   // an explicit --prefill is the operator's number, and a loan of it only has to fit
-                for (int64_t c = o.prefill_chunk; c >= 256; c /= 2)
+                const int64_t floor_c = generate::explicit_loan_floor(o.prefill_chunk);
+                for (int64_t c = o.prefill_chunk; c >= floor_c; c /= 2)
                     if (fits(c, false, only)) return c;
                 return 0;
             }
@@ -161,7 +163,7 @@ int Engine::init_prompt() {
                     size_t fb = 0, tb = 0;
                     if (basalt::core::gpu_mem_info(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); continue; }
                     const uint64_t need = basalt::prefill::Prefill::bytes_needed(g, *p.ses, chunk);
-                    if ((uint64_t) fb >= need + (3ull << 29)) {
+                    if ((uint64_t) fb >= need + generate::split_own_prompt_keep(o.vram_reserve_mib)) {
                         basalt::log::info("basalt serve", "  CUDA%d keeps its own prompt buffers (%.2f GiB of "
                                              "%.2f GiB free): no loan", p.dev < 0 ? 0 : p.dev,
                                      (double) need / 1073741824.0, (double) fb / 1073741824.0);
@@ -277,9 +279,8 @@ int Engine::init_prompt() {
         }
         basalt::log::error("basalt serve", "%s", err.c_str());
         if (err.find("fit") != std::string::npos)   // say what frees VRAM
-            basalt::log::error("basalt serve", "the GPU has too little free VRAM for the prompt path: move images "
-                                 "to the CPU (--vision cpu) or off, close other programs using the GPU, use a shorter "
-                                 "context, or read prompts in smaller chunks (--prefill 512)");
+            basalt::log::error("basalt serve", "%s",
+                               generate::prompt_oom_advice(o.prefill_chunk, !stages.empty(), o.batch, o.vision_in_engine).c_str());
         return 1;
     }
     if (peer.valid() && o.peer_exclusive) sp.set_ring_peer(&peer);

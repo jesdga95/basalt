@@ -5,6 +5,7 @@
 // graph runs it (the hyper-connection reads, the K/V appends and attention into the slot's store, the shared expert).
 #include "common.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 
 namespace basalt::core {
 
@@ -86,7 +87,7 @@ bool MtpDrafter::slots_ok(const SlotDraft* s, int n) {
     const bool layer = view_pages_ > 0 && !dec_draft_hcf() && st_.kv_int8 && !st_.kv_q4 && !st_.kv_rot &&
                        basalt::kernels::qsa_dec_fused_supported(sh) &&
                        basalt::kernels::qsa_dec_attn_supported(qsa_attn_pools(st_), sh) && head_ != nullptr &&
-                       head_->i8() != nullptr && head_->type() != 13 && dvocab_ != nullptr && rows_mapped_ &&
+                       head_->i8p() != nullptr && head_->type() != 13 && dvocab_ != nullptr && rows_mapped_ &&
                        screen_ == nullptr && proxy_ == nullptr && q4_ == nullptr && diag_ == nullptr && !capture_h_ &&
                        gstamp_ == nullptr && !async_ && window_ == 0 && std::min(max_t_ - 1, max_drafts_) >= 1;
     if (!layer) { ++pass_count_[2]; return false; }
@@ -784,7 +785,7 @@ bool MtpDrafter::slot_pass(const SlotDraft* s, int n, const int* orig, const int
             for (int c0 = 0; c0 < (int) rows.size(); c0 += P) {
                 const int nc = std::min(P, (int) rows.size() - c0);
                 w8a8_quantize(xs + (size_t) c0 * N, xq_, (int) N, nc, cs);
-                w8a8_head_rows(head_->i8(), (int) N, (int) n_vocab_, dvocab_, (int) nv, xq_, nc, head_logits_, cs);
+                i8p_head_rows(head_->i8p(), (int) N, (int) n_vocab_, dvocab_, (int) nv, xq_, nc, head_logits_, cs);
                 if (n_xcap_ > 0)
                     for (int t = 0; t < nc; ++t) {
                         float* y = head_logits_ + (size_t) t * (size_t) nv + (size_t) xbase_;
