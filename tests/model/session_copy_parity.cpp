@@ -176,18 +176,21 @@ void exercise(model::Started& started, int n, bool image, bool drafts, int64_t c
     std::string err;
     int32_t token = 0;
     int made[2]{};
-    for (int row = 0; row < 24; ++row) {
-        if (drafts) {
-            made[0] += probe_drafts(src, token, n + row, desc.n_vocab);
-            made[1] += probe_drafts(dst, token, n + row, desc.n_vocab);
+    const auto before_row = [&](model::ModelSession& s, int32_t anchor, int64_t at, std::string& e) -> bool {
+        if (!drafts) return true;
+        try {
+            made[&s == &dst ? 1 : 0] += probe_drafts(s, anchor, at, desc.n_vocab);
+            return true;
+        } catch (const std::exception& ex) {
+            e = ex.what();
+            return false;
         }
-        double delta = 0;
-        int32_t next = -1;
-        require(model::same_continuation(src, dst, token, n + row, 1, desc.n_vocab, err, true, &delta, &next), "continuation", err);
-        max_logprob_delta = std::max(max_logprob_delta, delta);
-        ids.push_back(token);
-        token = next;
-    }
+    };
+    int32_t next = -1;
+    require(model::same_continuation(src, dst, token, n, 24, desc.n_vocab, err, true, &max_logprob_delta, &next,
+                                     before_row, &ids),
+            "continuation", err);
+    token = next;
     require(!drafts || (made[0] > 0 && made[1] > 0), "the requested drafter produced no restored drafts");
     model::ModelSession* both[] = {&src, &dst};
     model::DecodeRequest reqs[2];
