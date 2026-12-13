@@ -57,21 +57,8 @@ TokBlk* tok_buf() {
 
 inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
 
-// Bit-exact branchless SIMD UE4M3 -> FP32 decode for all 4 sub-block scales (identical to kLut across 0..127).
-inline __m128 decode_ue4m3_x4(const uint8_t d[4]) {
-    uint32_t raw;
-    std::memcpy(&raw, d, 4);
-    const __m128i v = _mm_and_si128(_mm_cvtepu8_epi32(_mm_cvtsi32_si128((int) raw)), _mm_set1_epi32(0x7F));
-    const __m128i norm_i = _mm_add_epi32(_mm_slli_epi32(v, 20), _mm_set1_epi32(119 << 23));
-    const __m128 sub = _mm_mul_ps(_mm_cvtepi32_ps(v), _mm_set1_ps(1.0f / 1024.0f));
-    const __m128 is_sub = _mm_castsi128_ps(_mm_cmplt_epi32(v, _mm_set1_epi32(8)));
-    const __m128 is_nan = _mm_castsi128_ps(_mm_cmpeq_epi32(v, _mm_set1_epi32(0x7F)));
-    return _mm_andnot_ps(is_nan, _mm_blendv_ps(_mm_castsi128_ps(norm_i), sub, is_sub));
-}
-
 // One decoded weight block: |w| bytes, the 64-lane negative-weight mask (codes 9..15, matching sign(kvalues_fp4)),
 // and the 16-lane fp32 scale (sub-block s on lanes 4s..4s+3).
-template <bool SimdScale>
 inline void decode(const block_nvfp4* x, const __m512i abs_vals, const __m256i m4b, const __m512i eight,
                    const __m512i lane, __m512i& aw, __mmask64& sm, __m512& ws) {
     const __m256i q = _mm256_loadu_si256((const __m256i*) x->qs);
@@ -82,13 +69,8 @@ inline void decode(const block_nvfp4* x, const __m512i abs_vals, const __m256i m
     const __m512i codes = _mm512_shuffle_i64x2(c02_13, c02_13, _MM_SHUFFLE(3, 1, 2, 0));
     aw = _mm512_shuffle_epi8(abs_vals, codes);
     sm = _mm512_cmpgt_epu8_mask(codes, eight);
-    __m128 s;
-    if constexpr (SimdScale) {
-        s = decode_ue4m3_x4(x->d);
-    } else {
-        s = _mm_setr_ps(kLut.v[x->d[0] & 0x7F], kLut.v[x->d[1] & 0x7F], kLut.v[x->d[2] & 0x7F],
-                        kLut.v[x->d[3] & 0x7F]);
-    }
+    const __m128 s = _mm_setr_ps(kLut.v[x->d[0] & 0x7F], kLut.v[x->d[1] & 0x7F], kLut.v[x->d[2] & 0x7F],
+                                 kLut.v[x->d[3] & 0x7F]);
     ws = _mm512_permutexvar_ps(lane, _mm512_castps128_ps512(s));
 }
 
@@ -122,7 +104,7 @@ inline void rows_dot(const block_nvfp4* const* w, int nb, const TokBlk* tb, floa
         __m512i aw[R];
         __mmask64 sm[R];
         __m512 ws[R];
-        for (int k = 0; k < R; ++k) decode<(NT >= 2)>(w[k] + ib, abs_vals, m4b, eight, lane, aw[k], sm[k], ws[k]);
+        for (int k = 0; k < R; ++k) decode(w[k] + ib, abs_vals, m4b, eight, lane, aw[k], sm[k], ws[k]);
         const TokBlk* tk = tb + (size_t) ib * NT;
         for (int t = 0; t < NT; ++t) {
             const __m512i a = _mm512_load_si512(&tk[t].a);
