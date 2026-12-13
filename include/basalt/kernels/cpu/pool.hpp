@@ -85,10 +85,10 @@ PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affini
 
 class ExpertPool {
 public:
-    /// `n_workers` is the worker count (at least 1); the caller sizes it (see auto_pool_workers).  Every worker's
-    /// processor mask is the set of cores the affinity names, so the pool runs where the affinity says and the OS places
-    /// the workers inside it; where the OS places no thread within a set, it places the workers.  Each worker owns one
-    /// `ExpertScratch`, so nothing in the token path allocates.
+    /// `n_workers` is the worker count (at least 1); the caller sizes it (see auto_pool_workers).  With `PCores` or
+    /// `ECores`, every worker's processor mask is restricted to that core class and the OS places the workers inside
+    /// it; `Auto` and `All` leave workers unpinned (OS placement).  Each worker owns one `ExpertScratch`, so nothing
+    /// in the token path allocates.
     ///
     /// The host thread joins the drain: `run()` claims jobs itself instead of spinning on `done_`, so the pool uses
     /// every core.

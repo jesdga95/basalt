@@ -146,17 +146,16 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     split_multi_.resize((size_t) kMaxSplitMulti);
     fused_.reset(new FusedExpert[(size_t) kMaxSplitMulti]);
     threads_.reserve((size_t) n_);
-    // The affinity names the cores the pool runs on and the OS places the workers inside them.  Left to the whole
-    // machine, a hybrid CPU's workers gather on its fast cores and drift between its two classes in the middle of a
-    // layer, so until the workers are put there the affinity only sizes the pool.  A platform that places no thread
-    // within a set keeps the OS's placement and says so when the affinity would have restricted it.
-    bool placed = true;
+    // Only explicit class restrictions (`p-cores`, `e-cores`) pin the workers to their core mask; `auto` and `all`
+    // stay unpinned so the OS places them freely (zero default-path change).  A platform that places no thread within
+    // a set keeps the OS's placement and says so when an explicit class would have restricted it.
+    bool placed = affinity == PoolAffinity::PCores || affinity == PoolAffinity::ECores;
     for (int i = 0; i < n_; ++i) {
         threads_.emplace_back([this, i] { worker(i); });
         if (placed && !topo_.worker_cores.empty() &&
             !basalt::platform::pin_thread_to_cpus(threads_[(size_t) i], topo_.worker_cores)) {
             placed = false;
-            if (topo_.is_hybrid && affinity != PoolAffinity::All)
+            if (topo_.is_hybrid)
                 basalt::log::warn("basalt", "expert pool: this OS places no worker within a core set, running on every core");
         }
     }
