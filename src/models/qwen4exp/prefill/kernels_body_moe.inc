@@ -194,21 +194,45 @@ __global__ void __launch_bounds__(256) tp_quant_rows_f16_kernel(const uint16_t* 
 }
 // TP: one rank's MoE half in FP32 (its experts' FP32 or BF16 slot rows in moe_combine's order, plus its shared
 // expert's FP32 rows), left unrounded for the all-reduce
+// eight columns a thread (BF16 slot rows: one 16-byte load a slot) or four (FP32 rows); each column's sum in the order
+// of the one-column form
 __global__ void tp_moe_combine32_kernel(const float* __restrict__ Dm, const uint16_t* __restrict__ Dm16,
                                         const int32_t* __restrict__ slot, const float* __restrict__ w,
                                         const float* __restrict__ shared, const float* __restrict__ sg,
                                         float* __restrict__ out, int64_t T, int k) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    constexpr int V = 8;
+    const int64_t i = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * V;
     if (i >= T * N) return;
     const int64_t t = i / N, d = i % N;
-    float s = 0.0f;
+    float s[V];
+#pragma unroll
+    for (int c = 0; c < V; ++c) s[c] = 0.0f;
     for (int j = 0; j < k; ++j) {
         const int32_t sl = slot[t * k + j];
         if (sl < 0) continue;
-        const float v = Dm16 != nullptr ? bfv(Dm16[(int64_t) sl * N + d]) : Dm[(int64_t) sl * N + d];
-        s = fmaf(w[t * k + j], v, s);
+        const float wj = w[t * k + j];
+        float v[V];
+        if (Dm16 != nullptr) {
+            const uint4 q = *reinterpret_cast<const uint4*>(Dm16 + (int64_t) sl * N + d);
+            const uint32_t u[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                v[2 * c] = __uint_as_float(u[c] << 16);
+                v[2 * c + 1] = __uint_as_float(u[c] & 0xffff0000u);
+            }
+        } else {
+            const float4 a = *reinterpret_cast<const float4*>(Dm + (int64_t) sl * N + d);
+            const float4 b = *reinterpret_cast<const float4*>(Dm + (int64_t) sl * N + d + 4);
+            v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w; v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+        }
+#pragma unroll
+        for (int c = 0; c < V; ++c) s[c] = fmaf(wj, v[c], s[c]);
     }
-    out[i] = s + shared[i] * sigm(sg[t]);
+    const float g = sigm(sg[t]);
+    const float4 h0 = *reinterpret_cast<const float4*>(shared + i);
+    const float4 h1 = *reinterpret_cast<const float4*>(shared + i + 4);
+    *reinterpret_cast<float4*>(out + i) = make_float4(s[0] + h0.x * g, s[1] + h0.y * g, s[2] + h0.z * g, s[3] + h0.w * g);
+    *reinterpret_cast<float4*>(out + i + 4) = make_float4(s[4] + h1.x * g, s[5] + h1.y * g, s[6] + h1.z * g, s[7] + h1.w * g);
 }
 
 }  // namespace
