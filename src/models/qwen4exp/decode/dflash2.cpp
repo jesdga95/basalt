@@ -18,6 +18,7 @@
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -476,6 +477,12 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     return true;
 }
 
+int Dflash2Drafter::batch_block(int count) const {
+    const int rows = basalt::kernels::kVerifyMaxT / std::max(1, count);
+    const int per = rows >= 2 && basalt::kernels::kVerifyMaxT % std::max(1, count) != 0 ? rows + 1 : rows;
+    return std::max(2, std::min(c_.block, 1 + per));
+}
+
 bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const int64_t* pos, int count, cudaStream_t s,
                                  std::string& err, const kernels::CandidateDraw* draws) {
     if (head_ == nullptr || !batch_plan_valid(sess, count)) {
@@ -495,7 +502,8 @@ bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const i
     scratch_stream_ = s;
     const auto t0 = std::chrono::steady_clock::now();
     if (vocab_map_.on() && !vocab_map_.send(anchor, count, s, "dflash2", err)) return false;   // every pass's anchors in one upload
-    const int pass = pass_slots();
+    blk_ = batch_block(count);
+    const int pass = pass_slots(blk_);
     for (int i0 = 0; i0 < count; i0 += pass)
         if (!draft_pass(sess + i0, anchor + i0, pos + i0, std::min(pass, count - i0), i0, s, err,
                         draws != nullptr ? draws + i0 : nullptr))
@@ -510,7 +518,7 @@ bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const i
 // when use_pos_dev is true (reading each slot's position from the uploaded device pos3 buffer).
 bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev,
                                      cudaStream_t s, std::string& err) {
-    const int B = c_.block, D1 = B - 1, RB = B * count;
+    const int B = blk_, D1 = B - 1, RB = B * count;
     const int64_t N = n_embd_, AQ = (int64_t) c_.n_head * c_.head_dim, KV = (int64_t) c_.n_kv * c_.head_dim;
     const int groups = (int) (N / c_.conv_group);
     int32_t* ht = h_meta_ + (size_t) 4 * B * out0;
@@ -630,7 +638,7 @@ bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
 // waits for the one before it on the host.
 bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const int64_t* pos, int count, int out0, cudaStream_t s,
                                 std::string& err, const kernels::CandidateDraw* draws) {
-    const int B = c_.block, D1 = B - 1, RB = B * count;
+    const int B = blk_, D1 = B - 1, RB = B * count;
     if (count < 1 || RB > rows_max_ || count > kernels::kWindowSegsMax || out0 + count > kBatchSlots) {
         err = "dflash2: a batch draft past the drafter's rows";
         return false;
@@ -657,6 +665,7 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
         std::vector<int> key;
         key.reserve((size_t) count + 1);
         key.push_back(out0);
+        key.push_back(B);
         for (int i = 0; i < count; ++i) key.push_back(sess[i]);
         BatchGraph* bg = nullptr;
         for (BatchGraph& g : batch_graphs_)
@@ -760,7 +769,7 @@ bool Dflash2Drafter::take_batch(uint64_t gen, int i, cudaStream_t s, int32_t* id
         if (batch_failed_) return false;
         batch_synced_ = true;
     }
-    const int D1 = drafts(), n = std::min(D1, max_n);
+    const int D1 = blk_ - 1, n = std::min(D1, max_n);
     std::copy(h_ids_ + (size_t) i * D1, h_ids_ + (size_t) i * D1 + n, ids);
     std::copy(h_conf_ + (size_t) i * D1, h_conf_ + (size_t) i * D1 + n, conf);
     out_n = n;
