@@ -17,6 +17,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
@@ -132,6 +133,22 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
                           : text == "ban-cjk" ? CommonOptions::ScriptFilter::ban_cjk
                                               : CommonOptions::ScriptFilter::off;
         break;
+    case Flag::drift_guard: {
+        o.drift_guard = basalt::program::DriftGuardConfig::preset_d30();
+        if (const char* nx = args.peek(); nx != nullptr && nx[0] != '\0') {
+            const bool is_word = std::strcmp(nx, "off") == 0 || std::strcmp(nx, "default") == 0 ||
+                                 std::strcmp(nx, "d30") == 0 || std::strcmp(nx, "d55") == 0;
+            const bool is_num = nx[0] >= '0' && nx[0] <= '9';
+            if (is_word || is_num) {
+                args.take();
+                if (!basalt::program::DriftGuardConfig::parse_spec(nx, o.drift_guard)) {
+                    basalt::log::error("basalt", "--drift-guard: expected off, default, d30, d55, or D_max in (0, 16]");
+                    return 2;
+                }
+            }
+        }
+        break;
+    }
     case Flag::more_samplers: o.more_samplers = text == "on"; break;
     case Flag::kv_pool: {
         const std::string value = args.next(row.name);
@@ -321,6 +338,13 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
     if (o.stall_seconds < 0) {
         basalt::log::error("basalt", "--stall-seconds %d: a count of seconds, 0 = never", o.stall_seconds);
         return 2;
+    }
+    if (o.drift_guard.enabled) {
+        char effect[160];
+        std::snprintf(effect, sizeof effect,
+                      "--drift-guard D_max=%g relaxes greedy draft acceptance under a bounded deficit ledger",
+                      (double) o.drift_guard.d_max);
+        o.lossy.push_back({"--drift-guard", effect});
     }
     if (!o.lossy.empty()) {
         basalt::log::warn("basalt", "lossy flags enabled, these flags will affect the accuracy of the served model");
