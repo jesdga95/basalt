@@ -8,9 +8,9 @@ std::vector<int64_t> Runtime::shared_prompt_cuts(const std::vector<int32_t>& ids
     const int64_t minimum = prefix_min();
     if (minimum <= 0) return {};
     if ((int64_t) ids.size() <= minimum) return {};
-    // A late arrival may share less than a known endpoint already read. One early
-    // anchor also serves those requests without a checkpoint at every chunk.
-    std::vector<int64_t> cuts{minimum};
+    // Cut only at boundaries shared with other currently held prompts, so a lone
+    // request keeps its ordinary prompt chunking unchanged.
+    std::vector<int64_t> cuts;
     std::lock_guard<std::mutex> lock(gent_mu);
     for (const auto& [handle, prompt] : prompts) {
         (void) handle;

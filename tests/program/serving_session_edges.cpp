@@ -92,8 +92,17 @@ void serving_session_edges() {
     }
     {
         Fixture fixture(true);
-        fixture.options.prompt_cache = 2;
+        fixture.options.prompt_cache = 6;
         std::vector<int32_t> leader(20000, 9);
+        fixture.hold(leader);
+        check(fixture.runtime->shared_prompt_cuts(leader).empty(),
+              "a lone long prompt keeps its ordinary chunking without an unconditional prefix cut");
+        auto single = leader;
+        single[8192] = 10;
+        fixture.hold(single);
+        check(fixture.runtime->shared_prompt_cuts(leader) == std::vector<int64_t>{8192},
+              "a concurrent follower adds only the exact shared boundary");
+        fixture.options.prompt_cache = 2;
         for (int cut = 2048; cut < 16384; cut += 2048) {
             auto follower = leader;
             follower[(size_t) cut] = 10;
@@ -116,6 +125,9 @@ void serving_session_edges() {
         chat[1] = 1;
         chat[4097] = 2;
         chat[8189] = 3;
+        auto earlier = chat;
+        earlier[2048] = 99;
+        fixture.hold(earlier);
         check(fixture.admit(0, fixture.hold(chat)) == 0, "the first system prompt is read once");
         fixture.finish();
         for (int turn = 0; turn < 6; ++turn) {
