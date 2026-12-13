@@ -532,8 +532,8 @@ public:
     void enable_default_lock();
     /// The bytes of parked K/V page-locked now.
     size_t locked_bytes() const { return locked_; }
-    /// Bytes a park asked to page-lock and did not get: the lock cap's leftover or the OS's refusal.  The image
-    /// parks either way, only slower to bring back; without this count the difference is invisible.
+    /// Bytes parks have asked to page-lock and not got since startup: the lock cap's leftover or the OS's refusal.
+    /// The image parks either way, only slower to bring back; without this count the difference is invisible.
     size_t lock_skipped_bytes() const { return skipped_; }
 
     // Retain only the restored K/V buffers, not duplicate running checkpoints.

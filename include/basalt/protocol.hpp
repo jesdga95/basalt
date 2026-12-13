@@ -64,18 +64,16 @@ struct DiskFigures {
     uint64_t written = 0, written_bytes = 0, whole_bytes = 0, read_bytes = 0, restored = 0;
     uint64_t evicted = 0, dropped = 0;
     uint64_t streamed = 0, streamed_bytes = 0, kv_in_files = 0;
-    uint64_t refused_budget = 0, refused_volume = 0, refused_queue = 0;
-};
+     uint64_t refused_budget = 0, refused_volume = 0, refused_queue = 0;
+ };
 
-
-/// `CONV parked=N bytes=N evictions=N refused=N[ restored=N restored_ms=X][ disk_*]`: the conversation cache's RAM tier and
+ /// `CONV parked=N bytes=N evictions=N refused=N[ restored=N restored_ms=X][ disk_*]`: the conversation cache's RAM tier and
 /// the parkings RAM admission refused since startup, after a park, a refusal or (with `restored` >= 0, the tokens a request
 /// got back and the ms it took) a restore; with `disk`, the disk tier's own figures since the start, kept apart from the
 /// RAM tier's because a write or a restore that went to disk is not the RAM tier's business.  The lock and the park
 /// path add their own when asked for: `locked_mib=`, `lock_skipped_mib=` and `refused_no_telemetry=`,
-/// `refused_guard=`, `refused_short=`, `not_stored=`, `yield_short=`.
-
-inline std::string conversation_line(size_t parked, size_t bytes, size_t evictions, uint64_t refused,
+ /// `refused_guard=`, `refused_short=`, `not_stored=`, `yield_short=`.
+ inline std::string conversation_line(size_t parked, size_t bytes, size_t evictions, uint64_t refused,
                                      long long restored = -1, double restored_ms = 0,
                                      const DiskFigures* disk = nullptr, long long locked_mib = -1,
                                      long long lock_skipped_mib = -1, const core::ParkFigures* park = nullptr) {
