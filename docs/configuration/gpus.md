@@ -180,14 +180,27 @@ expert's rows and half the drafter on each, summed across the cards after each h
 
 - **Needs:** two sm_120 cards, `basalt serve` or `basalt-bench` (a one-shot `basalt` run is refused), and a pack with
   `dense_i8` and `hc_fp8` rows (the published NVFP4 pack).
+- **Two different cards:** both hold the same halves, so the card with less free VRAM bounds what fits, and every step
+  waits for the slower card at each sum. The start line names both cards and, for two different ones, the card with less
+  memory bandwidth: `gpu-mode tensor: GPU 0 (RTX 5090) and GPU 1 (RTX 5060 Ti) link over host memory, paced by GPU 1
+  (RTX 5060 Ti)`. Either card may be listed first; the first card plans the window products' splits for both.
 - **Link:** with CUDA peer access both ways (`nvidia-smi topo -p2p r` shows `OK`) each card writes its sums straight into
-  the other's memory; without it (most consumer boards) they go through pinned host memory. The start says which:
-  `gpu-mode tensor: GPU 0 and GPU 1 link over P2P` (or `host memory`). `--diag-tensor-link host|p2p` picks one.
+  the other's memory; without it (most consumer boards) they go through pinned host memory. The start line says which
+  (`link over P2P` or `link over host memory`). `--diag-tensor-link host|p2p` picks one.
 - **Room:** the first card must hold its half of every expert. When it cannot, the start is refused with the count it fits and
   the settings to lower (`vram-reserve-mib`, `max-context`, `max-running`).
-- **Drafting:** DFlash 2 drafts on both cards; `--drafter dmtp` is refused.
-- **Prompts:** each card reads every prompt token through its half of the weights, so a long prompt crosses the link once per half
-  layer; the sum arrives in row slices that overlap the next work.
+- **Drafting:** DFlash 2 drafts on both cards, `--drafter mtp` on the first; greedy output is the same with drafting on or off.
+  `--drafter dmtp` is refused.
+- **Prompts:** each card reads every prompt token through its half of the weights. After each half layer each card sends
+  the other the FP32 half of its partial the other sums and gets back the BF16 sums of that half, in row slices that
+  overlap the next work: three bytes an element each way. Over host memory the copy engines move both, so the link
+  does not hold the cards' SMs.
+- **A failed sum:** a sum that waits past the timeout for the other card fails its window or prompt read (its requests
+  get an error), and the link is reset before the next one. The engine ends only when a card does not finish its work
+  within 5 s of the failure or reports a CUDA error.
+- **Rounding:** each card's half of a product stays FP32 until the sum, which adds card 0's partial first and rounds to
+  BF16 once, as one card rounds the whole product. The output is not bitwise one card's: the partials split each
+  product's sum in a different order ([precision](../precision/qwen4-35b-a3b.md#tensor-mode)).
 
 ## Two 16 GB cards
 
