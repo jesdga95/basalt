@@ -333,7 +333,7 @@ class LoadBars:
         self.out.flush()
 
     def say(self, text: str) -> None:
-        """A line printed above the bars."""
+        """A line printed now: above the live bars, or below them once they have settled."""
         with self.lock:
             self._erase()
             self.out.write(text + "\n")
