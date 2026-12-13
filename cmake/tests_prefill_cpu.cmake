@@ -196,7 +196,7 @@ if(BUILD_TESTING)
     basalt_gpu_test(NAME native_expert_parity_${_name} COMMAND native_expert_parity --synthetic ${_pair})
     set_tests_properties(native_expert_parity_${_name} PROPERTIES TIMEOUT 120)
   endforeach()
-  # Check both scale-tail layouts at the two expert geometries, including the streamed down dispatch.
+  # Check both scale-tail layouts at the two expert geometries, including the guard on streamed down.
   foreach(_pair nvfp4/q8_0 q8_0/nvfp4)
     string(REPLACE "/" "_" _name "${_pair}")
     basalt_gpu_test(NAME native_expert_parity_${_name} COMMAND native_expert_parity --synthetic
