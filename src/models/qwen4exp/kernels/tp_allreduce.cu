@@ -173,15 +173,17 @@ bool rendezvous(std::atomic<uint64_t>* flag, int rank, uint64_t ep, const uint32
 // rank's columns [c0, c0 + h), four at a time.
 template <int kThreads>
 __global__ void __launch_bounds__(kThreads)
-tp_sliced_sum_kernel(const float* __restrict__ in_local, const float* __restrict__ recv, uint16_t* __restrict__ out16,
-                     uint16_t* __restrict__ peer16, int nr, int row_elems, int c0, int h, int rank) {
+tp_sliced_sum_kernel(const float* __restrict__ in_local, const float* __restrict__ recv, int recv_pitch, int recv_c0,
+                     uint16_t* __restrict__ out16, uint16_t* __restrict__ peer16, int nr, int row_elems, int c0, int h,
+                     int rank) {
     const int hv = h >> 2;
     const int64_t n_vec = (int64_t) nr * hv;
     for (int64_t i = (int64_t) blockIdx.x * kThreads + threadIdx.x; i < n_vec; i += (int64_t) gridDim.x * kThreads) {
         const int64_t row = i / hv;
-        const int64_t at = row * row_elems + c0 + (i - row * hv) * 4;
+        const int64_t col = (i - row * hv) * 4;
+        const int64_t at = row * row_elems + c0 + col;
         const float4 a = *reinterpret_cast<const float4*>(in_local + at);
-        const float4 b = ld_cg_v4_f32(reinterpret_cast<const float4*>(recv + at));
+        const float4 b = ld_cg_v4_f32(reinterpret_cast<const float4*>(recv + row * recv_pitch + recv_c0 + col));
         const float4 r0 = rank == 0 ? a : b, r1 = rank == 0 ? b : a;
         const __nv_bfloat162 lo = __floats2bfloat162_rn(r0.x + r1.x, r0.y + r1.y);
         const __nv_bfloat162 hi = __floats2bfloat162_rn(r0.z + r1.z, r0.w + r1.w);
@@ -291,6 +293,9 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
             if (max_f32_elems > 0) s.my_recv_f32 = static_cast<float*>(dp(f32_h[r]));
             if (prompt) s.my_recv_sl = static_cast<float*>(dp(sl_h[r]));
             if (prompt) s.my_recv_ag = static_cast<uint16_t*>(dp(ag_h[r]));
+            // the sums read the peer's partial from VRAM: a kernel reading host memory holds its SMs for the link's
+            // latency, a copy holds none
+            if (prompt) ok = ok && cudaMalloc(&s.sl_stage, (size_t) sliced_elems / 2 * sizeof(float)) == cudaSuccess;
             if (head && r == 0) s.my_head_topk = static_cast<uint64_t*>(dp(topk_h));
         } else {
             ok = ok && cudaMalloc(&s.my_sig, sizeof(uint64_t)) == cudaSuccess &&
@@ -399,6 +404,7 @@ void tp_sync_free(TpSync pair[2]) {
                 if (pair[r].my_recv_ag) cudaFree(pair[r].my_recv_ag);
                 if (pair[r].my_head_topk) cudaFree(pair[r].my_head_topk);
             }
+            if (pair[r].sl_stage) cudaFree(pair[r].sl_stage);
             if (pair[r].my_epoch) cudaFree(pair[r].my_epoch);
             if (pair[r].arrive_cnt) cudaFree(pair[r].arrive_cnt);
             if (pair[r].local_ready) cudaFree(pair[r].local_ready);
@@ -607,7 +613,17 @@ TpSliced tp_sliced_begin(const float* in_local, uint16_t* out16, int rows, int r
         cudaStreamWaitEvent(ss, static_cast<cudaEvent_t>(sync.peer_sl_sent_ev[s]), 0);
         const int64_t nv = (int64_t) nr * (h >> 2);
         const int blocks = (int) std::min<int64_t>(256, (nv + 255) / 256);
-        tp_sliced_sum_kernel<256><<<blocks, 256, 0, ss>>>(in_local + off, sync.my_recv_sl + off, out16 + off,
+        const float* recv = sync.my_recv_sl + off;
+        int recv_pitch = row_elems, recv_c0 = sync.rank * h;
+        if (sync.sl_stage != nullptr) {
+            float* const st = sync.sl_stage + (size_t) r0 * (size_t) h;
+            cudaMemcpy2DAsync(st, (size_t) h * sizeof(float), recv + recv_c0, (size_t) row_elems * sizeof(float),
+                              (size_t) h * sizeof(float), (size_t) nr, cudaMemcpyDefault, ss);
+            recv = st;
+            recv_pitch = h;
+            recv_c0 = 0;
+        }
+        tp_sliced_sum_kernel<256><<<blocks, 256, 0, ss>>>(in_local + off, recv, recv_pitch, recv_c0, out16 + off,
                                                           sync.peer_recv_ag + off, nr, row_elems, sync.rank * h, h,
                                                           sync.rank);
         cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_sum_ev[s]), ss);
