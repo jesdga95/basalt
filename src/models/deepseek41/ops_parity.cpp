@@ -2,12 +2,14 @@
 // rows to mapped host memory and back) and copy_words (their ids), against the source bytes, with nothing written past
 // the end, at the decode geometry (5120-wide rows, windows of 1 to 8 rows, 6 ids per row) and short counts. Prints
 // microbench lines.
+#include "basalt/kernels/elementwise.hpp"
 #include "models/deepseek41/kernels/test_util.hpp"
 #include "models/deepseek41/ops.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -88,6 +90,62 @@ int main() {
     Dev<int32_t> dw(kMaxWords);
     dstest::bench_line("copy_words 18 to host", dstest::bench_stream_us([&](void* s) { copy_words(dw.p, dwh, 18, s); }),
                        18.0 * 4);
+
+    // weighted_sum_row_ptrs and weighted_sum_window: float4 aligned + unaligned fallback vs exact host fmaf sum.
+    for (int width : {kN, kN - 1}) {
+        constexpr int kRows = 8, kWinT = 5;
+        const std::vector<float> rows = dstest::randn((size_t) kWinT * kRows * width, 41 + width);
+        const std::vector<float> weights = dstest::randn((size_t) kWinT * kRows, 53 + width);
+        const std::vector<float> add = dstest::randn((size_t) kWinT * width, 67 + width);
+        Dev<float> d_rows(rows), d_w(weights), d_add(add), d_out((size_t) kWinT * width);
+
+        RowPtrs rp{};
+        for (int k = 0; k < kRows; ++k) rp.p[k] = d_rows.p + (size_t) k * width;
+        weighted_sum_row_ptrs(rp, d_w.p, kRows, width, d_out.p, st, d_add.p);
+        check(cudaStreamSynchronize(st), "wsum_ptrs");
+        std::vector<float> got1 = d_out.down();
+        std::vector<float> ref1((size_t) width, 0.f);
+        for (int i = 0; i < width; ++i) {
+            float s = 0.f;
+            for (int k = 0; k < kRows; ++k) s = std::fmaf(weights[(size_t) k], rows[(size_t) k * width + i], s);
+            ref1[(size_t) i] = s + add[(size_t) i];
+        }
+        bool ok1 = true;
+        for (int i = 0; i < width; ++i)
+            if (std::fabs(got1[(size_t) i] - ref1[(size_t) i]) > 1e-5f) ok1 = false;
+        v.expect(ok1, "weighted_sum_row_ptrs matches host reference");
+
+        WindowRowPtrs wrp{};
+        for (int r = 0; r < kWinT * kRows; ++r) wrp.p[r] = d_rows.p + (size_t) r * width;
+        weighted_sum_window(wrp, d_w.p, kWinT, kRows, width, d_out.p, st, d_add.p);
+        check(cudaStreamSynchronize(st), "wsum_window");
+        std::vector<float> gotw = d_out.down();
+        bool okw = true;
+        for (int t = 0; t < kWinT; ++t) {
+            for (int i = 0; i < width; ++i) {
+                float s = 0.f;
+                for (int k = 0; k < kRows; ++k)
+                    s = std::fmaf(weights[(size_t) (t * kRows + k)], rows[(size_t) (t * kRows + k) * width + i], s);
+                if (std::fabs(gotw[(size_t) t * width + i] - (s + add[(size_t) t * width + i])) > 1e-5f) okw = false;
+            }
+        }
+        std::printf("weighted_sum width=%d: ptrs=%s window=%s\n", width, ok1 ? "ok" : "FAIL", okw ? "ok" : "FAIL");
+        v.expect(okw, "weighted_sum_window matches host reference");
+    }
+
+    // put_words_u32: small (<= 256) and wide (> 256) kernel-parameter uploads.
+    for (int nw : {1, 159, 256, 400, 1500}) {
+        std::vector<uint32_t> src((size_t) nw);
+        for (int i = 0; i < nw; ++i) src[(size_t) i] = (uint32_t) (0x9e3779b9u * (uint32_t) (i + 1) ^ (uint32_t) nw);
+        Dev<uint32_t> dst((size_t) nw);
+        basalt::kernels::put_words_u32(src.data(), dst.p, nw, st);
+        check(cudaStreamSynchronize(st), "put_words_u32");
+        const std::vector<uint32_t> got = dst.down();
+        const bool ok = std::memcmp(got.data(), src.data(), src.size() * sizeof(uint32_t)) == 0;
+        std::printf("put_words_u32 %4d: %s\n", nw, ok ? "ok" : "FAIL");
+        v.expect(ok, "put_words_u32 uploads exact words");
+    }
+
     cudaFreeHost(xh);
     cudaFreeHost(wh);
     cudaStreamDestroy(st);

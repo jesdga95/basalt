@@ -8,9 +8,11 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include "basalt/log.hpp"
 
@@ -274,6 +276,16 @@ __global__ void scatter_rows_kernel(const float4* __restrict__ src, float4* dst,
     float4* d = dst + (int64_t) rows[r] * w4;
     for (int64_t i = threadIdx.x; i < w4; i += blockDim.x) d[i] = s[i];
 }
+
+template <int N>
+struct PutWordsU32 {
+    uint32_t w[N];
+};
+
+template <int N>
+__global__ void put_words_u32_kernel(const PutWordsU32<N> s, uint32_t* dst, int n) {
+    for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) dst[i] = s.w[i];
+}
 }  // namespace
 void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream,
                       const int32_t* count) {
@@ -284,6 +296,25 @@ void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t
     }
     scatter_rows_kernel<<<(unsigned) n, 128, 0, (cudaStream_t) stream>>>((const float4*) src, (float4*) dst, rows, width / 4,
                                                                          count);
+}
+void put_words_u32(const void* src, void* dst, int n_words, void* stream) {
+    if (n_words <= 0) return;
+    constexpr int kSmall = 256;
+    constexpr int kWide = 1024;
+    if (n_words <= kSmall) {
+        PutWordsU32<kSmall> s{};
+        std::memcpy(s.w, src, (size_t) n_words * sizeof(uint32_t));
+        put_words_u32_kernel<kSmall><<<1, kSmall, 0, (cudaStream_t) stream>>>(s, (uint32_t*) dst, n_words);
+        check_launch("put_words_u32");
+        return;
+    }
+    for (int w0 = 0; w0 < n_words; w0 += kWide) {
+        const int n = std::min(kWide, n_words - w0);
+        PutWordsU32<kWide> s{};
+        std::memcpy(s.w, (const uint32_t*) src + w0, (size_t) n * sizeof(uint32_t));
+        put_words_u32_kernel<kWide><<<1, kWide, 0, (cudaStream_t) stream>>>(s, (uint32_t*) dst + w0, n);
+    }
+    check_launch("put_words_u32");
 }
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
                            const int32_t* count, void* stream) {

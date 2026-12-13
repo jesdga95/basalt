@@ -8,13 +8,47 @@
 #include <cstdio>
 #include <cstring>
 #include <cuda_runtime.h>
+#include <mutex>
+#include <vector>
 
 namespace basalt::core {
 
+namespace {
+
+std::mutex g_peer_mu;
+std::vector<std::pair<int, int>> g_peer_enabled;
+
+}  // namespace
+
+bool ensure_peer_access(int from, int to) {
+    if (from < 0 || to < 0 || from == to) return false;
+    {
+        const std::lock_guard<std::mutex> lk(g_peer_mu);
+        for (const auto& p : g_peer_enabled)
+            if (p.first == from && p.second == to) return true;
+    }
+    int can = 0;
+    if (cudaDeviceCanAccessPeer(&can, from, to) != cudaSuccess || !can) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const OnDevice on(from);
+    const cudaError_t e = cudaDeviceEnablePeerAccess(to, 0);
+    if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (e == cudaErrorPeerAccessAlreadyEnabled) (void) cudaGetLastError();
+    const std::lock_guard<std::mutex> lk(g_peer_mu);
+    for (const auto& p : g_peer_enabled)
+        if (p.first == from && p.second == to) return true;
+    g_peer_enabled.emplace_back(from, to);
+    return true;
+}
+
 int enable_peer_access(int n, int& tried) {
-    int pairs = 0, prev = 0;
+    int pairs = 0;
     tried = 0;
-    cudaGetDevice(&prev);
     for (int a = 0; a < n; ++a)
         for (int b = 0; b < n; ++b) {
             int can = 0;
@@ -23,15 +57,8 @@ int enable_peer_access(int n, int& tried) {
                 continue;
             }
             ++tried;
-            if (cudaSetDevice(a) != cudaSuccess) {
-                (void) cudaGetLastError();
-                continue;
-            }
-            const cudaError_t e = cudaDeviceEnablePeerAccess(b, 0);
-            if (e == cudaSuccess || e == cudaErrorPeerAccessAlreadyEnabled) ++pairs;
-            (void) cudaGetLastError();
+            if (ensure_peer_access(a, b)) ++pairs;
         }
-    (void) cudaSetDevice(prev);
     return pairs;
 }
 

@@ -273,6 +273,8 @@ bool KernelOps::ensure_tier(std::string& err) {
             err = "deepseek41: cannot map the expert rows";
             return false;
         }
+        for (const auto& p : tier_->peers())
+            if (p) (void) p->enable_p2p_rows(dev_, ex_rows_);
         return true;
     }
     if (cudaHostAlloc((void**) &h_x_, (size_t) rows * g_.n_embd * 4, kMapped) != cudaSuccess ||
@@ -292,6 +294,8 @@ bool KernelOps::ensure_tier(std::string& err) {
         return false;
     }
     if (!t->open(r, h_rows_, *reads, err)) return false;
+    for (const auto& p : t->peers())
+        if (p) (void) p->enable_p2p_rows(dev_, ex_rows_);
     tier_ = t;
     shared = {std::move(t), h_x_, h_rows_};
     return true;

@@ -4,6 +4,11 @@
 namespace basalt::models::deepseek41 {
 
 KernelOps::~KernelOps() {
+    if (tier_) {
+        std::string e;
+        for (const auto& p : tier_->peers())
+            if (p) (void) p->prepare_for_copy_pump(e);
+    }
     core::OnDevice here(dev_);
     batch_.reset();
     for (cudaEvent_t e : br_ev_)

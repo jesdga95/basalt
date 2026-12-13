@@ -108,6 +108,8 @@ void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream);
 /// `count` (device), only r < *count: n is then the most there can be.
 void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream,
                       const int32_t* count = nullptr);
+/// Uploads `n_words` uint32_t words from host `src` to device `dst` via kernel parameters (no copy-engine or PCIe read).
+void put_words_u32(const void* src, void* dst, int n_words, void* stream);
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
                            const int32_t* count, void* stream);
 

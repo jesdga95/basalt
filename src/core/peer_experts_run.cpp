@@ -101,6 +101,7 @@ bool PeerExperts::plan(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t
 bool PeerExperts::launch_stq_v8(int64_t layer, void* h_meta, const void* meta_map, void* d_meta,
                                 const std::vector<int32_t>& experts, int groups, int rows, cudaStream_t s,
                                 std::string& err, float* out_override) {
+    (void) meta_map;
     if (groups <= 0 || rows <= 0) return true;
     if (armed_L_.gate_softcap > 0.f || armed_L_.up_softcap > 0.f || armed_L_.gelu) {
         err = "peer experts: STQ/EXL3 peer dispatch does not support GELU or SwiGLU softcaps";
@@ -111,10 +112,10 @@ bool PeerExperts::launch_stq_v8(int64_t layer, void* h_meta, const void* meta_ma
         return false;
     }
     Meta* hm = (Meta*) h_meta;
-    Meta* dm = (Meta*) d_meta;
     const bool has_layer_types = layer >= 0 && (size_t) layer < stq_gu_types_.size() && !stq_gu_types_[(size_t) layer].empty();
     const size_t vec_bytes = basalt::kernels::cpu::exl3_vec_bytes(n_embd_, n_ff_);
     int gu_t_of[kMetaMax], d_t_of[kMetaMax];
+    uint32_t vec_off[kMetaMax], dn_off[kMetaMax];
     size_t up_off_of[kMetaMax];
     for (int g = 0; g < groups; ++g) {
         int gt = armed_L_.gu_type;
@@ -134,14 +135,15 @@ bool PeerExperts::launch_stq_v8(int64_t layer, void* h_meta, const void* meta_ma
             return false;
         }
         const basalt::kernels::NativeExpertLayout lb = basalt::kernels::exl3_expert_layout(gt, dt, n_embd_, n_ff_);
-        hm->vec_off[g] = (uint32_t) (lb.bytes - vec_bytes);
-        hm->dn_off[g] = (uint32_t) lb.down_off;
+        vec_off[g] = (uint32_t) (lb.bytes - vec_bytes);
+        dn_off[g] = (uint32_t) lb.down_off;
         gu_t_of[g] = gt;
         d_t_of[g] = dt;
         up_off_of[g] = lb.up_off;
     }
     constexpr int kMaxRateBuckets = 32;
     basalt::kernels::Exl3RateBucket gu_b[kMaxRateBuckets], d_b[kMaxRateBuckets];
+    int32_t gu_idx[kMetaMax], d_idx[kMetaMax];
     int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
     uint8_t gdone[kMetaMax], ddone[kMetaMax];
     std::fill_n(gdone, groups, (uint8_t) 0);
@@ -157,7 +159,7 @@ bool PeerExperts::launch_stq_v8(int64_t layer, void* h_meta, const void* meta_ma
             for (int g = g0; g < groups; ++g)
                 if (!gdone[g] && gu_t_of[g] == t) {
                     gdone[g] = 1;
-                    hm->gu_idx[gpos++] = g;
+                    gu_idx[gpos++] = g;
                 }
             gu_b[n_gu++] = {t, off, gpos - off, up_off_of[g0]};
         }
@@ -171,29 +173,59 @@ bool PeerExperts::launch_stq_v8(int64_t layer, void* h_meta, const void* meta_ma
             for (int g = g0; g < groups; ++g)
                 if (!ddone[g] && d_t_of[g] == t) {
                     ddone[g] = 1;
-                    hm->d_idx[dpos++] = g;
+                    d_idx[dpos++] = g;
                 }
             d_b[n_d++] = {t, off, dpos - off, 0};
         }
     }
-    if (meta_map != nullptr) {
-        std::atomic_thread_fence(std::memory_order_release);
-        basalt::kernels::quantize_q8_1_rows_copy(nullptr, 0, n_embd_, nullptr, meta_map, d_meta, kFullMetaWords, s);
-    } else if (!ck(cudaMemcpyAsync(d_meta, h_meta, sizeof(Meta), cudaMemcpyHostToDevice, s), "stq plan", err)) {
+    // Pack only active words: [ptr(2*g) | start(g+1) | count(2) | dst(r) | tok(r) | out_row(r) | vec(g) | dn(g) | gui(g) | di(g)].
+    const int off_start = 2 * groups;
+    const int off_count = off_start + groups + 1;
+    const int off_dst = off_count + 2;
+    const int off_tok = off_dst + rows;
+    const int off_out_row = off_tok + rows;
+    const int off_vec = off_out_row + rows;
+    const int off_dn = off_vec + groups;
+    const int off_gui = off_dn + groups;
+    const int off_di = off_gui + groups;
+    const int total_words = off_di + groups;
+    if (total_words > kFullMetaWords) {
+        err = "peer experts: packed STQ plan exceeds staging buffer";
         return false;
     }
-    basalt::kernels::exl3_expert_grouped_v8(n_embd_, n_ff_, dm->ptr, dm->start, dm->count, dm->dst, dm->tok,
-                                            dm->vec_off, dm->dn_off, dm->gu_idx, gu_b, n_gu, dm->d_idx, d_b, n_d,
-                                            rows, d_x_, d_scratch_, d_out_, s, armed_L_.swiglu_limit);
+    packed_words_.resize((size_t) total_words);
+    uint32_t* pw = packed_words_.data();
+    std::memcpy(pw, hm->ptr, (size_t) groups * sizeof(unsigned long long));
+    std::memcpy(pw + off_start, hm->start, (size_t) (groups + 1) * sizeof(int32_t));
+    pw[off_count] = (uint32_t) groups;
+    pw[off_count + 1] = (uint32_t) rows;
+    std::memcpy(pw + off_dst, hm->dst, (size_t) rows * sizeof(int32_t));
+    std::memcpy(pw + off_tok, hm->tok, (size_t) rows * sizeof(int32_t));
+    std::memcpy(pw + off_out_row, hm->out_row, (size_t) rows * sizeof(int32_t));
+    std::memcpy(pw + off_vec, vec_off, (size_t) groups * sizeof(uint32_t));
+    std::memcpy(pw + off_dn, dn_off, (size_t) groups * sizeof(uint32_t));
+    std::memcpy(pw + off_gui, gu_idx, (size_t) groups * sizeof(int32_t));
+    std::memcpy(pw + off_di, d_idx, (size_t) groups * sizeof(int32_t));
+    basalt::kernels::put_words_u32(pw, d_meta, total_words, s);
+    auto* dp = (uint32_t*) d_meta;
+    basalt::kernels::exl3_expert_grouped_v8(n_embd_, n_ff_, (const unsigned long long*) dp,
+                                            (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_count),
+                                            (const int32_t*) (dp + off_dst), (const int32_t*) (dp + off_tok),
+                                            dp + off_vec, dp + off_dn, (const int32_t*) (dp + off_gui), gu_b, n_gu,
+                                            (const int32_t*) (dp + off_di), d_b, n_d, rows, d_x_, d_scratch_, d_out_,
+                                            s, armed_L_.swiglu_limit);
+    const int32_t* d_out_row = (const int32_t*) (dp + off_out_row);
+    const int32_t* d_row_cnt = (const int32_t*) (dp + off_count + 1);
     if (out_override != nullptr) {
         try {
-            basalt::kernels::scatter_rows_f32(d_out_, out_override, dm->out_row, rows, n_embd_, s);
+            basalt::kernels::scatter_rows_f32(d_out_, out_override, d_out_row, rows, n_embd_, s);
         } catch (const std::exception& e) {
             err = std::string("peer experts: scatter: ") + e.what();
             return false;
         }
-    } else if (rows_map_ != nullptr) {
-        basalt::kernels::scatter_rows_f32(d_out_, rows_map_, dm->out_row, rows, n_embd_, s, dm->count + 1);
+    } else if (float* dst = p2p_rows_ != nullptr ? p2p_rows_ : rows_map_; dst != nullptr) {
+        basalt::kernels::scatter_rows_f32(d_out_, dst, d_out_row, rows, n_embd_, s, d_row_cnt);
+        if (done_ev_ != nullptr && !ck(cudaEventRecord(done_ev_, s), "done event", err)) return false;
     }
     return true;
 }
@@ -210,7 +242,7 @@ bool same_kernels(const basalt::kernels::NativeExpertLayout& a, const basalt::ke
 }  // namespace
 
 bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
-                      std::string& err) {
+                      std::string& err, const float* x_dev) {
     if (armed_ && !raise(0, nullptr, nullptr, err)) return false;
     if (queued_ && !idle(err)) return false;   // the last share has read its plan and its scratch slots
     scratch_used_ = 0;
@@ -224,6 +256,9 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
         if (!ck(cudaHostGetDevicePointer((void**) &x_map_, const_cast<float*>(x), 0), "mapped activations", err)) return false;
         x_host_ = x;
     }
+    x_p2p_ = (p2p_rows_ != nullptr && x_dev != nullptr) ? x_dev : nullptr;
+    const float* x_src = x_p2p_ != nullptr ? x_p2p_ : x_map_;
+    float* scatter_dst = p2p_rows_ != nullptr ? p2p_rows_ : rows_map_;
     const bool stq = is_exl3_family(L.gu_type) || (L.gu_type <= 0 && has_stq_layers_);
     if (stq) {
         if (L.gate_softcap > 0.f || L.up_softcap > 0.f || L.gelu) {
@@ -253,21 +288,22 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
             basalt::kernels::quantize_q8_1_rows_copy(x_map_, 1, n_embd_, d_q8_, nullptr, nullptr, 0, s);
             basalt::kernels::native_expert_grouped(L, dm->ptr, none, none, dm->dst, dm->tok, 1, 1, d_q8_, d_scratch_, d_out_, s, 1);
         }
-        basalt::kernels::scatter_rows_f32(d_out_, rows_map_, dm->out_row, 1, n_embd_, s, none);
+        basalt::kernels::scatter_rows_f32(d_out_, scatter_dst, dm->out_row, 1, n_embd_, s, none);
         loaded_.push_back(L);
     }
-    // x (pinned, portable, mapped) and the plan are read where they are by the quantize launch, so the share never
+    // x (pinned, portable, mapped, or P2P VRAM) and the plan are read where they are by the quantize launch, so the share never
     // waits behind a slot copy on the card's copy engines; the grouped kernels and the scatter read the counts
     basalt::kernels::wait_word(go_map_, ++go_seq_, s);
     if (tile_layer(L)) {
-        basalt::kernels::moe::rows_xh(L, x_map_, (int) n_tok, (uint16_t*) d_q8_, meta_map_, d_meta_, kBaseMetaWords, s);
+        basalt::kernels::moe::rows_xh(L, x_src, (int) n_tok, (uint16_t*) d_q8_, meta_map_, d_meta_, kBaseMetaWords, s);
         tile_experts(L, (int) n_expert_, dm, (int) cap, d_q8_, d_scratch_, d_out_, s);
     } else {
-        basalt::kernels::quantize_q8_1_rows_copy(x_map_, n_tok, n_embd_, d_q8_, meta_map_, d_meta_, kBaseMetaWords, s);
+        basalt::kernels::quantize_q8_1_rows_copy(x_src, n_tok, n_embd_, d_q8_, meta_map_, d_meta_, kBaseMetaWords, s);
         basalt::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, cap, cap, d_q8_, d_scratch_,
                                                d_out_, s, std::min(cap, std::max<int64_t>(1, grid_groups)));
     }
-    basalt::kernels::scatter_rows_f32(d_out_, rows_map_, dm->out_row, cap, n_embd_, s, dm->count + 1);
+    basalt::kernels::scatter_rows_f32(d_out_, scatter_dst, dm->out_row, cap, n_embd_, s, dm->count + 1);
+    if (done_ev_ != nullptr && !ck(cudaEventRecord(done_ev_, s), "done event", err)) return false;
     armed_ = queued_ = true;
     armed_tok_ = n_tok;
     armed_k_ = k;
@@ -288,7 +324,7 @@ bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, 
         if (!ok) return false;
         if (groups == 0 && fetched_rows_ == 0) return true;
         On on(device_);
-        basalt::kernels::exl3_copy_rows(x_map_, d_x_, armed_tok_ * n_embd_, stream_);
+        basalt::kernels::exl3_copy_rows(x_p2p_ != nullptr ? x_p2p_ : x_map_, d_x_, armed_tok_ * n_embd_, stream_);
         queued_ = true;
         if (groups > 0 && !launch_stq_v8(layer, h_meta_, meta_map_, d_meta_, plan_experts_, groups, rows, stream_, err))
             return false;
@@ -407,7 +443,9 @@ bool PeerExperts::run_fetched(std::string& err) {
             basalt::kernels::native_expert_grouped(armed_L_, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, fetched_groups_, fetched_rows_,
                                                    d_q8_, d_scratch_, d_out_, s, fetched_groups_);
         }
-        basalt::kernels::scatter_rows_f32(d_out_, rows_map_, dm->out_row, fetched_rows_, n_embd_, s, dm->count + 1);
+        basalt::kernels::scatter_rows_f32(d_out_, p2p_rows_ != nullptr ? p2p_rows_ : rows_map_, dm->out_row,
+                                          fetched_rows_, n_embd_, s, dm->count + 1);
+        if (done_ev_ != nullptr && !ck(cudaEventRecord(done_ev_, s), "done event", err)) return false;
     }
     launched_rows_ += fetched_rows_;
     queued_ = true;

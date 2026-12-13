@@ -37,6 +37,32 @@ __global__ void k_wsum_ptrs(RowPtrs r, const float* w, int n_rows, int n, float*
     out[i] = add ? s + add[i] : s;
 }
 
+__global__ void k_wsum_ptrs_f4(RowPtrs r, const float* __restrict__ w, int n_rows, int n4,
+                               float4* __restrict__ out, const float4* __restrict__ add) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    float4 v[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+        v[k] = k < n_rows ? reinterpret_cast<const float4*>(r.p[k])[i] : make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        if (k < n_rows) {
+            const float wk = w[k];
+            s.x += wk * v[k].x;
+            s.y += wk * v[k].y;
+            s.z += wk * v[k].z;
+            s.w += wk * v[k].w;
+        }
+    }
+    if (add) {
+        const float4 a = add[i];
+        s.x += a.x; s.y += a.y; s.z += a.z; s.w += a.w;
+    }
+    out[i] = s;
+}
+
 __global__ void k_wsum_window(WindowRowPtrs r, const float* w, int n_rows, int n, float* out, const float* add) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -49,6 +75,33 @@ __global__ void k_wsum_window(WindowRowPtrs r, const float* w, int n_rows, int n
     for (int k = 0; k < 8; ++k)
         if (k < n_rows) s += w[t * n_rows + k] * v[k];
     out[(size_t) t * n + i] = add ? s + add[(size_t) t * n + i] : s;
+}
+
+__global__ void k_wsum_window_f4(WindowRowPtrs r, const float* __restrict__ w, int n_rows, int n4,
+                                 float4* __restrict__ out, const float4* __restrict__ add) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const int t = blockIdx.y;
+    float4 v[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+        v[k] = k < n_rows ? reinterpret_cast<const float4*>(r.p[t * n_rows + k])[i] : make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        if (k < n_rows) {
+            const float wk = w[t * n_rows + k];
+            s.x += wk * v[k].x;
+            s.y += wk * v[k].y;
+            s.z += wk * v[k].z;
+            s.w += wk * v[k].w;
+        }
+    }
+    if (add) {
+        const float4 a = add[(size_t) t * n4 + i];
+        s.x += a.x; s.y += a.y; s.z += a.z; s.w += a.w;
+    }
+    out[(size_t) t * n4 + i] = s;
 }
 
 __global__ void k_copy_words(const int* src, int* dst, int n) {
@@ -140,6 +193,15 @@ void argmax_index(const float* x, int n, int32_t* out, void* ws, void* stream) {
 
 void weighted_sum_window(const WindowRowPtrs& rows, const float* w, int n_tokens, int n_rows, int n, float* out,
                          void* stream, const float* add) {
+    bool aligned = (n & 3) == 0 && (((uintptr_t) out | (uintptr_t) add) & 15u) == 0;
+    for (int j = 0; aligned && j < n_tokens * n_rows; ++j)
+        aligned = ((uintptr_t) rows.p[j] & 15u) == 0;
+    if (aligned) {
+        const int n4 = n >> 2;
+        k_wsum_window_f4<<<dim3((n4 + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(
+            rows, w, n_rows, n4, reinterpret_cast<float4*>(out), reinterpret_cast<const float4*>(add));
+        return;
+    }
     k_wsum_window<<<dim3((n + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out, add);
 }
 
@@ -174,6 +236,15 @@ void copy_rows(const float* src, float* dst, int n, void* stream) {
 
 void weighted_sum_row_ptrs(const RowPtrs& rows, const float* w, int n_rows, int n, float* out, void* stream,
                            const float* add) {
+    bool aligned = (n & 3) == 0 && (((uintptr_t) out | (uintptr_t) add) & 15u) == 0;
+    for (int k = 0; aligned && k < n_rows; ++k)
+        aligned = ((uintptr_t) rows.p[k] & 15u) == 0;
+    if (aligned) {
+        const int n4 = n >> 2;
+        k_wsum_ptrs_f4<<<(n4 + 255) / 256, 256, 0, (cudaStream_t) stream>>>(
+            rows, w, n_rows, n4, reinterpret_cast<float4*>(out), reinterpret_cast<const float4*>(add));
+        return;
+    }
     k_wsum_ptrs<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out, add);
 }
 

@@ -1,5 +1,6 @@
 // src/core/peer_experts.cpp - the peer expert tier: open, close, fill, adapt, reassign, place, sleep and wake.
 #include "peer_experts_internal.hpp"
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -65,6 +66,7 @@ void PeerExperts::close() {
         if (go_) cudaFreeHost(go_);
         if (refill_ev_) cudaEventDestroy(refill_ev_);
         if (evict_ev_) cudaEventDestroy(evict_ev_);
+        if (done_ev_) cudaEventDestroy(done_ev_);
         if (stream_) cudaStreamDestroy(stream_);
         if (refill_) cudaStreamDestroy(refill_);
         for (cudaEvent_t e : marks_) cudaEventDestroy(e);
@@ -92,9 +94,13 @@ void PeerExperts::close() {
     d_scratch_bytes_ = 0;
     d_q8_ = nullptr;
     stream_ = refill_ = nullptr;
-    refill_ev_ = evict_ev_ = nullptr;
+    refill_ev_ = evict_ev_ = done_ev_ = nullptr;
     fsrc_ = nullptr;
     rows_map_ = nullptr;
+    p2p_dev_ = -1;
+    p2p_rows_ = nullptr;
+    x_p2p_ = nullptr;
+    packed_words_.clear();
     meta_map_ = nullptr;
     x_host_ = nullptr;
     x_map_ = nullptr;
@@ -233,6 +239,7 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
         ck(made ? cudaSuccess : cudaErrorMemoryAllocation, "exchange marks", err) &&
         ck(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream", err) &&
         ck(cudaStreamCreateWithFlags(&refill_, cudaStreamNonBlocking), "read stream", err) &&
+        ck(cudaEventCreateWithFlags(&done_ev_, cudaEventDisableTiming), "done event", err) &&
         ck(rows ? cudaHostGetDevicePointer((void**) &rows_map_, rows, 0) : cudaSuccess, "mapped rows", err) &&
         ck(cudaHostAlloc(&h_meta_, sizeof(Meta), cudaHostAllocPortable | cudaHostAllocMapped), "plan staging", err) &&
         ck(cudaHostGetDevicePointer(&meta_map_, h_meta_, 0), "mapped plan", err) &&
@@ -248,8 +255,26 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
         return false;
     }
     d_scratch_bytes_ = scratch;
+    packed_words_.reserve(1024);
     std::memset(go_, 0, 64);   // the word, and the empty plan a layout's first run reads
     return true;
+}
+
+bool PeerExperts::enable_p2p_rows(int main_dev, float* main_rows) {
+    if (device_ < 0 || main_dev < 0 || main_dev == device_ || main_rows == nullptr || done_ev_ == nullptr) return false;
+    if (p2p_dev_ == main_dev && p2p_rows_ == main_rows) return true;
+    if (!ensure_peer_access(device_, main_dev)) return false;
+    p2p_dev_ = main_dev;
+    p2p_rows_ = main_rows;
+    return true;
+}
+
+void PeerExperts::finish_async() {
+    if (armed_) {
+        std::string e;
+        (void) raise(0, nullptr, nullptr, e);
+    }
+    launched_rows_ = 0;
 }
 
 bool PeerExperts::ensure_stq_scratch(std::string& err) {
@@ -568,6 +593,7 @@ bool PeerExperts::copy_to(int64_t layer, int64_t expert, uint8_t* dst, cudaStrea
 
 bool PeerExperts::lend(int32_t first, std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err) {
     lent.clear();
+    if (queued_ && !idle(err)) return false;
     if (!pending_.empty() || !evicting_.empty()) { err = "peer experts: swaps are in flight"; return false; }
     if (first < 0 || first > cache_.slots()) { err = "peer experts: no such slot to lend from"; return false; }
     for (size_t i = 0; i < res_.size(); ++i)
@@ -608,6 +634,7 @@ bool PeerExperts::give_back_wait(std::vector<std::pair<int32_t, int32_t>>& lent,
 
 bool PeerExperts::place(const std::vector<std::pair<int32_t, int32_t>>& want, int64_t& moved, std::string& err) {
     moved = 0;
+    if (queued_ && !idle(err)) return false;
     if (fsrc_ != nullptr) { err = "peer experts: an exclusive tier has no RAM copy to place from"; return false; }
     if (!asleep_.empty()) { err = "peer experts: the tier is asleep"; return false; }
     apply_pending(true);

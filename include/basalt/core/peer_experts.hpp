@@ -86,9 +86,18 @@ public:
     /// counts on the card.  `raise` writes the plan, entry t * k + j computing ids[t * k + j] of `layer` over row t
     /// where kind says so (kind null: nothing to do), then the word.  An armed share is raised before the card is
     /// waited for (finish, close).
+    /// When P2P rows are enabled (enable_p2p_rows) and `x_dev` is a device activation buffer on the main card, the peer
+    /// reads `x_dev` directly over P2P instead of staging through host memory.
     bool arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
-             std::string& err);
+             std::string& err, const float* x_dev = nullptr);
     bool raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err);
+    /// Enables direct P2P output scatter into `main_rows` on `main_dev` (zero host-RAM bounce); returns true if active.
+    bool enable_p2p_rows(int main_dev, float* main_rows);
+    bool p2p_active() const { return p2p_rows_ != nullptr; }
+    cudaEvent_t done_event() const { return done_ev_; }
+    bool has_launched_work() const { return launched_rows_ > 0; }
+    /// Releases the launched share without blocking the host when the caller ordered on `done_event()` on its own stream.
+    void finish_async();
     /// open_plain: `n` scratch slots of `bytes` each, for experts the card computes for one share without holding them.
     bool open_scratch(int n, uint64_t bytes, std::string& err);
     /// Scratch slots still free for the armed share (all of them again once the next one is armed).
@@ -265,6 +274,11 @@ private:
     int64_t n_embd_ = 0;                              ///< activation width of the launched shares
     int64_t n_ff_ = 0;                                ///< expert intermediate width of the launched shares
     float* rows_map_ = nullptr;                       ///< open_plain's rows as this card addresses them
+    int p2p_dev_ = -1;                                ///< main card device id when direct P2P scatter is enabled
+    float* p2p_rows_ = nullptr;                       ///< main card VRAM rows written directly over P2P (null: use rows_map_)
+    const float* x_p2p_ = nullptr;                    ///< main card VRAM activations read over P2P for the armed share
+    cudaEvent_t done_ev_ = nullptr;                   ///< recorded on stream_ after each share's scatter completes
+    std::vector<uint32_t> packed_words_;              ///< scratch for compact STQ v8 plan packing
     void* meta_map_ = nullptr;                        ///< open_plain: the plan staging as this card addresses it
     const float* x_host_ = nullptr;                   ///< open_plain: the last activations armed, and as this card
     const float* x_map_ = nullptr;                    ///< addresses them
