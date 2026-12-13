@@ -119,7 +119,8 @@ void Session::images_done() {
     m_.encoder().release();
 }
 
-model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) {
+model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
+                                          const model::PrefillCallbacks&) {
     if (stale_ && pos > 0) return stale();
     if (m_.wedged()) return wedged();
     if (pos + n_rows > m_.context()) return {model::Status::Refused, "inkling2: the picture runs past the context"};

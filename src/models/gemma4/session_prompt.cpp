@@ -80,7 +80,8 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     return {};
 }
 
-model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) {
+model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
+                                          const model::PrefillCallbacks&) {
     if (stale_ && pos > 0) return stale();
     if (n_rows < 1 || n_rows > kChunk) return {model::Status::Error, "gemma4: a picture of more rows than a prompt chunk"};
     if (pos + n_rows > m_.context()) return {model::Status::Refused, "gemma4: the prompt runs past the context"};

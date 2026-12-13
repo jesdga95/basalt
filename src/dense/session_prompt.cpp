@@ -78,7 +78,8 @@ Result Session::encode_patches(const std::vector<float>& patches, int w, int h, 
     return {};
 }
 
-Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid) {
+Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid,
+                                   const model::PrefillCallbacks&) {
     if (n_rows == 0) return {};
     if (n_rows < 0 || pos < 0 || pos + n_rows > m_.o.max_context) return fail(m_.o.arch + ": the image passes the context");
     if (Result b = kv_back(pos + n_rows); !b.ok()) return b;
