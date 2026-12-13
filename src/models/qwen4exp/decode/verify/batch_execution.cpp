@@ -3,6 +3,7 @@
 #include "diagnostics.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -354,19 +355,7 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync) {
     for (int t = 0; t < S; ++t) {
         basalt::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
 
-        const int j = h_segb_[t].j;
-        if (sp.n_drawn > 0 && j < sp.n_drawn) {
-            sp.n_drawn = 1;
-            sp.drafts = sp.drafts + j;
-            sp.q_ids = sp.q_ids + (size_t) j * (size_t) sp.q_n;
-            sp.q_p = sp.q_p + (size_t) j * (size_t) sp.q_n;
-        } else {
-            sp.n_drawn = 0;
-            sp.drafts = nullptr;
-            sp.q_ids = nullptr;
-            sp.q_p = nullptr;
-            sp.q_n = 0;
-        }
+        bind_batch_drawn_row(sp, t, h_segb_[t].j, h_segb_[t].n, tok_);
         if (phase_.active()) { sp.temperature = phase_.think_temperature; sp.greedy = false; }
 
         const bool pen = bh_d_ != nullptr && sp.penalty_last_n > 0;

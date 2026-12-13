@@ -28,17 +28,4 @@ void image_patches(const vision::Image& src, const ImagePlan& plan, std::vector<
     vision::patchify(planar, plan.canvas, vision_geometry(), patches);
 }
 
-bool read_vision_tokens(const core::Json& meta, VisionTokens& t, std::string& err) {
-    const core::Json* c = meta.get("hf_config");
-    if (!c || !c->is_object()) { err = "the pack's meta has no hf_config (convert with --hf-dir)"; return false; }
-    auto id = [&](const char* k, int32_t& out) {
-        const core::Json* j = c->get(k);
-        if (!j || !j->is_number()) { err = std::string("hf_config has no ") + k; return false; }
-        out = (int32_t) j->num();
-        return true;
-    };
-    return id("image_start_token_id", t.image_start) && id("image_token_id", t.image_pad) &&
-           id("image_end_token_id", t.image_end) && id("image_newline_token_id", t.image_newline);
-}
-
 }  // namespace basalt::models::hy4flash

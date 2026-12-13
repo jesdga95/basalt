@@ -354,7 +354,8 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         }
         *flag = want;
         if (tail_on() && dm_->warm != nullptr && k + 1 < steps) {   // the next step's layer's warm-up
-            const int64_t nl = step_layer_[(size_t) k + 1];            CpuWarm& w = *dm_->warm;
+            const int64_t nl = step_layer_[(size_t) k + 1];
+            CpuWarm& w = *dm_->warm;
             warm_pool_->idle_stop();
             w.layer = (int) nl;
             w.n_tok = std::min(n, (int) kVerifyMaxT);
@@ -364,7 +365,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             w.arrive.store(0, std::memory_order_relaxed);
             w.ready.store(0, std::memory_order_relaxed);
             w.blob = nullptr;
-            warm_pool_->idle_start(&warm_job, &w);
+            warm_pool_->idle_start(&warm_job, &w, 2 * warm_pool_->active_workers());
         }
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);

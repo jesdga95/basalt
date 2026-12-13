@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import socket
 import sys
 import tempfile
 import types
@@ -18,6 +17,7 @@ from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.handler import serve  # noqa: E402
 from serve.service import Service  # noqa: E402
+from serve.tests.support import free_port  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -361,12 +361,6 @@ class Wire(unittest.TestCase):
                 p = Path(d) / "c.json"
                 p.write_text(json.dumps({"models": [{"model": "m.basalt", "grammar": value}]}))
                 self.assertEqual(model_settings(build_parser(), ["--config", str(p)] + cli)[0][0].grammar, want)
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 ONE_CARD = {"devices": "0", "cards": [{"smi": 0}], "notes": [], "warning": "", "error": ""}

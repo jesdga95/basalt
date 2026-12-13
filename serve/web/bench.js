@@ -68,7 +68,7 @@ const BTBench = (typeof document === "undefined") ? null : (function () {
   const ICON_CLOSE = `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>`;
   let host = null, getRig = null, run = null, returnTo = null, tick = 0;
 
-  const key = () => { try { return sessionStorage.getItem("basalt.key") || ""; } catch (_) { return ""; } };
+  const key = () => { if (typeof BTLock !== "undefined" && BTLock) return BTLock.key() || ""; try { return sessionStorage.getItem("basalt.key") || ""; } catch (_) { return ""; } };
   const saved = () => { try { return JSON.parse(sessionStorage.getItem(KEY) || "null"); } catch (_) { return null; } };
   const save = r => { try { sessionStorage.setItem(KEY, JSON.stringify(r)); } catch (_) { /* private mode: the card still shows */ } };
   const fmt = (v, d = 0) => v == null ? "-" : v.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -127,7 +127,7 @@ const BTBench = (typeof document === "undefined") ? null : (function () {
 
   async function post(id, model, nonce, ctl) {
     const t0 = performance.now(), k = key();
-    const r = await fetch("v1/chat/completions", { method: "POST", signal: ctl.signal,
+    const r = await fetch((typeof window !== "undefined" && window.BT_API_ORIGIN || "") + "v1/chat/completions", { method: "POST", signal: ctl.signal,
       headers: { "Content-Type": "application/json", ...(k ? { Authorization: `Bearer ${k}` } : {}) }, body: JSON.stringify(benchBody(id, model, nonce)) });
     const j = await r.json().catch(() => null);
     if (!r.ok || !j) throw new Error(j && j.error && j.error.message || `HTTP ${r.status}`);

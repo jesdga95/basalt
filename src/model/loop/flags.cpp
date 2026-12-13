@@ -3,10 +3,33 @@
 
 #include "basalt/log.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/model/flag_table.hpp"
 
 #include <cstdlib>
 
 namespace basalt::model::loop {
+
+void read_loop_flag(Flag flag, FlagArgs& args, LoopFlags& f, int& code) {
+    if (flag == Flag::loop_adapter) {   // the table declares a Custom flag: this reads its own value
+        f.adapter = args.next("--loop-adapter");
+        return;
+    }
+    // --loop-passes: the value is optional, a pass count when one follows (cmake/models.cmake order, as route flags)
+    f.passes = 0;
+    if (args.peek() != nullptr) {
+        char* e = nullptr;
+        const long n = std::strtol(args.peek(), &e, 10);
+        if (e != args.peek() && *e == '\0') {
+            args.take();
+            if (n < 1 || n > 64) {
+                basalt::log::error("basalt", "--loop-passes: expected a pass count of 1 or more, got '%s'", args.peek());
+                code = 2;
+                return;
+            }
+            f.passes = (int) n;
+        }
+    }
+}
 
 bool parse_loop_flag(const std::string& a, FlagArgs& args, LoopFlags& f, int& code) {
     if (a == "--loop-adapter") {

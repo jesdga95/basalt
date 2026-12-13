@@ -120,7 +120,7 @@ for (const [url, shown, hidden] of [["/", "console", "requests"], ["/api-monitor
 for (const [file, name] of [["app.js", "console"], ["monitor.js", "requests"]]) {
   const src = web(file);
   assert.ok(src.includes(`(globalThis.BTViews ??= {}).${name} = (() => {`), `${file} registers as ${name}`);
-  assert.ok(/\nreturn \{ start, stop[^}]*\};\n\}\)\(\);\s*$/.test(src), `${file} returns start and stop`);
+  assert.ok(/\r?\nreturn \{ start, stop[^}]*\};\r?\n\}\)\(\);\s*$/.test(src), `${file} returns start and stop`);
 }
 // the shell page serves both views, each with its footer, the top bar and the shell script last
 {

@@ -1,0 +1,16 @@
+{
+  "version": 9,
+  "cmakeMinimumRequired": { "major": 3, "minor": 30, "patch": 0 },
+  "include": ["cmake/presets/${hostSystemName}.json"],
+  "workflowPresets": [
+    {
+      "name": "release",
+      "displayName": "Release build",
+      "description": "Configure and build every model into bin/ and the server's Python environment into .venv",
+      "steps": [
+        { "type": "configure", "name": "release" },
+        { "type": "build", "name": "release" }
+      ]
+    }
+  ]
+}

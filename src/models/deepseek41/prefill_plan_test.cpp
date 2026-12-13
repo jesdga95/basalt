@@ -125,6 +125,36 @@ int main() {
         CHECK(plan_chunk_tokens(1000, 0, 4096, true) == 4096);
     }
 
+    // STQ peer prefill load balancing: symmetric peer-heavy pulls largest-ne experts to main;
+    // main-heavy hands smallest-ne RAM experts to peer; zero/invalid rates safely no-op.
+    {
+        const double link = 63.0e9, rows = 2.1e6;
+        const uint64_t blob = 9500000ull;
+        // 1) Peer holds 200 large experts, main has 0 VRAM / 80 RAM experts -> pulls largest-ne from peer
+        std::vector<StqPeerItem> peer_heavy(200, {300, blob});
+        for (size_t i = 0; i < 40; ++i) peer_heavy[i].rows = 800;
+        std::vector<StqPeerItem> ram_light(80, {150, blob});
+        const StqPeerSplit s1 =
+            plan_stq_peer_split(link, link, rows, rows, 16384, 5120, 24, true, 0.0, 0.0, peer_heavy, ram_light);
+        CHECK(s1.pull_from_peer > 0);
+        CHECK(s1.give_from_ram == 0);
+        // 2) Main holds 240 RAM experts, peer holds only 40 -> hands smallest-ne RAM experts to peer
+        std::vector<StqPeerItem> peer_small(40, {180, blob});
+        std::vector<StqPeerItem> ram_heavy(240, {220, blob});
+        const StqPeerSplit s2 =
+            plan_stq_peer_split(link, link, rows, rows, 16384, 5120, 24, true, 0.0, 0.0, peer_small, ram_heavy);
+        CHECK(s2.pull_from_peer == 0);
+        CHECK(s2.give_from_ram > 0 && s2.give_from_ram < ram_heavy.size());
+        // 3) Asymmetric weak peer (1/4 compute) receives fewer RAM experts than symmetric peer
+        const StqPeerSplit s3 = plan_stq_peer_split(link, link * 0.5, rows, rows * 0.25, 16384, 5120, 24, true, 0.0,
+                                                    0.0, peer_small, ram_heavy);
+        CHECK(s3.give_from_ram < s2.give_from_ram);
+        // 4) Non-positive rates safely return 0 moves
+        const StqPeerSplit s4 =
+            plan_stq_peer_split(0.0, link, rows, rows, 16384, 5120, 24, true, 0.0, 0.0, peer_small, ram_heavy);
+        CHECK(s4.pull_from_peer == 0 && s4.give_from_ram == 0);
+    }
+
     if (g_fail) return 1;
     std::printf("prefill_plan_test: ok\n");
     return 0;

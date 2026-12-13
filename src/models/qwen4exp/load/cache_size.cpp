@@ -163,9 +163,9 @@ int cache_size(Context& context) {
         // LoRA temporaries after the cache is sized, so they come out of the reserve like everything else.
         if (basalt::core::loop_runs(context.loop, 0, g.n_layers)) {
             if (prefill_mib > 0)
-                late_b += (2 * o.prefill_chunk * g.hc_dim() * (int64_t) sizeof(float)) >> 20;
+                late_b += 2 * o.prefill_chunk * g.hc_dim() * (int64_t) sizeof(float);
             if (o.serve)
-                late_b += loop_late_bytes(o, g, context.loop->config(), context.loop->max_rank(), !multi_gpu) >> 20;
+                late_b += loop_late_bytes(o, g, context.loop->config(), context.loop->max_rank(), !multi_gpu);
         }
 
         const bool batch_windows = o.serve && o.batch >= 2 && slot0_is_solo;
@@ -364,7 +364,7 @@ int cache_size(Context& context) {
             basalt::log::error("basalt generate", "no VRAM is left for the expert cache: it needs at least %lld slots "
                                  "(%lld MiB), about %lld MiB more than this card has free. To make room: a smaller "
                                  "--max-context (the session, mostly its KV cache, takes %lld MiB at %lld tokens), "
-                                 "--kv q4_0, a smaller draft vocabulary (the draft head takes "
+                                 "--kv nvfp4, a smaller draft vocabulary (the draft head takes "
                                  "%lld MiB now)%s, images on the CPU, or close other programs that use the GPU%s",
                          (long long) min_slots, (long long) ((min_slots * blob) >> 20), (long long) short_mib,
                          (long long) session_mib, (long long) o.max_context, (long long) (draft_bind >> 20),
