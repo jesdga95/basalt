@@ -73,6 +73,7 @@ model::Result ErnieSession::decode_window(const model::DecodeRequest& r) {
         if (!tier) continue;
         tier->begin_token(r.n_tokens);
     }
+    cells_valid_ = std::min(cells_valid_, r.pos);
     bool fwd = stage_rows(r.tokens, r.pos, r.n_tokens, err);
     if (fwd)   // the lossy routing's held slots land on each card ahead of its first MoE layer
         for (int c = 0; c < nc_; ++c) {
@@ -151,6 +152,7 @@ model::Result ErnieSession::decode_window(const model::DecodeRequest& r) {
     }
     if (r.next_token) *r.next_token = picks.back();
     if (r.row_tokens) std::memcpy(r.row_tokens, picks.data(), (size_t) r.n_tokens * sizeof(int32_t));
+    cells_valid_ = r.pos + r.n_tokens;
     return {};
 }
 
@@ -216,6 +218,7 @@ model::Result ErnieSession::prefill_chunk(const model::PrefillRequest& r) {
         if (r.stop && r.stop()) break;
         const int take = std::min(chunk, r.n_tokens - done);
         const bool use_prompt_moe = prompt_rows_ > 0 && take > kMaxDecodeWindow;   // every card has its buffers
+        cells_valid_ = std::min(cells_valid_, r.pos + done);
         if (!forward_rows(r.tokens + done, r.pos + done, take, /*want_logits=*/false, use_prompt_moe, err)) {
             if (!r.more) release_prompt();
             return {model::Status::Error, err};
@@ -232,6 +235,12 @@ model::Result ErnieSession::prefill_chunk(const model::PrefillRequest& r) {
         done += take;
         if (r.progress) r.progress(done);
     }
+    if (!join_moe(err)) return {model::Status::Error, err};
+    for (int c = 0; c < nc_; ++c) {
+        ToCard there{*this, c};
+        if (!ck(cudaStreamSynchronize(stream_), "prefill sync", err)) return {model::Status::Error, err};
+    }
+    cells_valid_ = r.pos + done;
     if (!r.more) release_prompt();
     return {};
 }
