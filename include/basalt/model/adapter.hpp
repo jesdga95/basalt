@@ -507,6 +507,8 @@ public:
     virtual bool reads_patches() const { return false; }
     /// A request's pictures are encoded: the encoder gives its memory back.
     virtual void images_done() {}
+    /// At a safe engine boundary, release idle encoder resources. True requests another idle tick.
+    virtual bool trim_idle_image_encoder() { return false; }
     /// Feeds `n_rows` embedding rows (from encode_image) at positions pos.. instead of token embeddings; `grid` as
     /// encode_image gave it.
     virtual Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, ImageGrid grid) {

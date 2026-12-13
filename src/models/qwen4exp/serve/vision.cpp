@@ -13,6 +13,8 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/vision_geometry.hpp"
+#include "basalt/platform/memory.hpp"
+#include "basalt/vision/mmproj.hpp"
 #include "session.hpp"
 
 #include <cstring>
@@ -242,7 +244,7 @@ Result Engine::slot_embeddings(int b, const float* rows, int n_rows, int64_t pos
 bool Engine::vis_attach(int64_t tokens, std::string& e) {
     if (!o.vision_in_engine) { e = "this engine was started without --vision"; return false; }
     if (pf_parts.empty()) { e = "the in-engine image encoder needs an expert cache"; return false; }
-    if (vis_attached_tokens >= tokens) return true;
+    if (vis_enc && vis_attached_tokens >= tokens) return true;
     if (vis_attached_tokens > 0) vis_detach();
     ba_join();
     // the encoder runs on the main card: make it current for the whole borrow, refill and table upload (the caller's
@@ -255,7 +257,18 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
     PfPart& p = pf_parts[0];
     for (const PfPart& q : pf_parts)
         if (!q.lent.empty()) { e = "a prompt's loan is still out"; return false; }
-    const int64_t k = serve_loans::cache_slots_for(*p.cache, vis_enc.arena_bytes(tokens));
+    last_image_use = std::chrono::steady_clock::now();
+    if (!vis_enc) {
+        auto encoder = std::make_unique<basalt::vision::CudaEncoder>();
+        basalt::vision::Mmproj weights;
+        if (!weights.open(model_file.range("vision/mmproj"), e) ||
+            !encoder->stage(weights, true, e) || !encoder->create(e)) return false;
+        vis_enc = std::move(encoder);
+        basalt::log::info("basalt serve", "image encoder loaded: %.1f MiB pinned in %.2f s",
+                          (double) vis_enc->weights_bytes() / 1048576.0,
+                          std::chrono::duration<double>(std::chrono::steady_clock::now() - last_image_use).count());
+    }
+    const int64_t k = serve_loans::cache_slots_for(*p.cache, vis_enc->arena_bytes(tokens));
     // The room: the main card's cache tail down to the first slot whose expert has no RAM copy to refill it from.  A
     // layer split keeps only its own layers in this cache (the others' host_res values are another cache's slot
     // numbers), so the floor is read over this card's rows alone.
@@ -290,7 +303,8 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
         }
     res_upload();
     std::string eerr;
-    if (!vis_enc.attach(p.cache->device_slot(first), part_bytes(p, first), (int) tokens, eerr)) {
+    if (!vis_enc->attach(p.cache->device_slot(first), part_bytes(p, first), (int) tokens, eerr)) {
+        vis_enc->detach();
         e = eerr.empty() ? "the encoder could not be placed" : eerr;
         vis_detach();
         return false;
@@ -305,7 +319,10 @@ void Engine::vis_detach() {
     // the refill targets the main card's cache: its own device must be current while the copies are queued
     const basalt::core::OnDevice on_main(0);
     PfPart& p = pf_parts[0];
-    if (vis_attached_tokens > 0) vis_enc.detach();
+    if (vis_attached_tokens > 0) {
+        vis_enc->detach();
+        last_image_use = std::chrono::steady_clock::now();
+    }
     vis_attached_tokens = 0;
     std::string e;
     for (const auto& [i, slot] : p.lent) {
@@ -329,8 +346,8 @@ void Engine::vis_detach() {
 
 bool Engine::vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e) {
     if (!vis_attach(std::max<int64_t>((int64_t) (sz.w / 16) * (sz.h / 16) / 4, 1), e)) return false;
-    if (!vis_enc.encode(patches, sz, rows)) {
-        e = "the vision encoder failed: " + vis_enc.last_error();
+    if (!vis_enc->encode(patches, sz, rows)) {
+        e = "the vision encoder failed: " + vis_enc->last_error();
         return false;
     }
     return true;
@@ -362,7 +379,24 @@ Result Session::encode_patches(const std::vector<float>& patches, int w, int h, 
     return {};
 }
 
-void Session::images_done() { e_.vis_detach(); }
+void Session::images_done() {
+    e_.vis_detach();
+    trim_idle_image_encoder();
+}
+
+bool Session::trim_idle_image_encoder() {
+    if (!e_.vis_enc) return false;
+    if (e_.vis_attached_tokens > 0) return true;
+    // The guard samples periodically. Also check the reserve before admitting the text request.
+    const bool low = basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Ok ||
+                     (e_.o.ram_reserve_mib > 0 &&
+                      basalt::platform::available_memory() < (uint64_t(e_.o.ram_reserve_mib) << 20));
+    if (!low && std::chrono::steady_clock::now() - e_.last_image_use < std::chrono::seconds(60)) return true;
+    const size_t bytes = e_.vis_enc->weights_bytes();
+    e_.vis_enc.reset();
+    basalt::log::info("basalt serve", "%s image encoder released: %.1f MiB pinned", low ? "low RAM:" : "idle", (double) bytes / 1048576.0);
+    return false;
+}
 
 Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid) {
     clear_drawn();

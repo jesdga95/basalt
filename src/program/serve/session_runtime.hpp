@@ -90,6 +90,7 @@ public:
     std::vector<std::pair<double, int>> idle_slots(int exclude_session, bool any) const;
     bool park_idle_slot(int b);
     void park_idle_for(int exclude_session, int64_t kv_need);
+    bool trim_idle_image_encoder() override { return sessions_[0]->trim_idle_image_encoder(); }
     bool park_idle_engine(std::string&) override;
     // a model with an elastic KV: its ceiling as an INFO line whenever it moves (the server reports it in /v1/status)
     int64_t kv_ceiling_sent_ = -1;

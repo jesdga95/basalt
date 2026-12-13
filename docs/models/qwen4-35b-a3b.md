@@ -70,6 +70,10 @@ both `<|im_end|>` and `<|endoftext|>`. Sampling defaults are the checkpoint's `g
 
 ## Images and video
 
+With dynamic vision the first image loads the encoder into pinned host memory. Its first use pays the setup cost
+and can report allocation errors. A later image reuses the encoder until it has been idle for 60 seconds.
+Memory pressure can release it sooner. Text-only sessions need no encoder allocation.
+
 Images need `--vision dynamic` (`basalt serve` starts with vision off): the encoder borrows expert-cache slots for the size of the image it reads, so it holds no
 VRAM between images. The same mode works on a layer split: the encoder takes its slots from the main card's cache and gives them back before a window reads, and the picture's rows go across both cards. Images take up to 16,384 merged tokens (the processor's `longest_edge`, 16,777,216 pixels), at least 64.
 A video takes up to 12,288 merged tokens over all its frames by default (the video processor's own budget), sampled at 2

@@ -72,7 +72,6 @@ struct Context {
     cudaStream_t& main_stream;
     void* const& main_cs;
     basalt::kernels::PleTable& ple_table;
-    basalt::vision::CudaEncoder& vis_enc;
     std::vector<std::unique_ptr<engine_local::GpuStage>>& stages;
     engine_local::GpuStage* const& last_st;
     std::function<int(int64_t)> stage_of;

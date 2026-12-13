@@ -131,6 +131,7 @@ void Runtime::trace_on_gap(const WindowRecord& rec) {
 void Runtime::stats_tick(bool force) {
     gaps_flush();   // after every solo window and every batch round, never inside one
     if (!stats.due(Clock::now(), force)) return;
+    if (!asleep) trim_idle_image_encoder();
     std::string out = stats.slot_lines();
     int64_t total = 0;
     std::vector<uint8_t> homes;
@@ -205,7 +206,8 @@ Flow Runtime::dispatch() {
         bool got = try_next_line(line), parking = true;
         if (!got && !asleep) prefault_during_idle();
         std::string pe;
-        while (!asleep && !got && (disk.enabled() || parking)) {
+        bool image_warm = !asleep && trim_idle_image_encoder();
+        while (!asleep && !got && (disk.enabled() || parking || image_warm)) {
             const int r = next_idle_line(1000);
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
             got = r == 1;
@@ -221,7 +223,8 @@ Flow Runtime::dispatch() {
             }
             if (!pe.empty()) { std::printf("ERR %s\n", pe.c_str()); return Flow::error; }
             prefault_during_idle();
-            if (!parking) break;
+            if (image_warm) image_warm = trim_idle_image_encoder();
+            if (!parking && !image_warm) break;
         }
         if (!got && next_idle_line(-1) < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
     }
