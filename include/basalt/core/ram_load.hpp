@@ -43,6 +43,9 @@ class RamAllocation {
 public:
     RamAllocation() = default;
     ~RamAllocation();
+    /// Probe with the actual tier spans before the loader publishes any pointers.
+    static bool allocate_experts(std::vector<RamAllocation>& out, const std::vector<uint64_t>& spans,
+                                 bool huge, bool all_devices, std::string& err);
     RamAllocation(RamAllocation&& other) noexcept;
     RamAllocation& operator=(RamAllocation&& other) noexcept;
     RamAllocation(const RamAllocation&) = delete;

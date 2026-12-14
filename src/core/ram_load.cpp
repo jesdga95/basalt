@@ -1,5 +1,8 @@
 // src/core/ram_load.cpp - the RAM tier's memory: allocation, pinning and registration.
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/pin_calibration.hpp"
+#include "basalt/platform/process.hpp"
+#include <cstdio>
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
@@ -342,6 +345,129 @@ HostVmmTrack g_host_vmm_shared{};
 }  // namespace
 
 RamAllocation::~RamAllocation() { reset(); }
+
+// Check every device that can access this span, restoring the caller's device on all exits.
+// A successful mapping alone does not ensure the next device allocation will succeed.
+static cudaError_t check_expert_mapping(int main, const std::vector<int>& cards, uint8_t* span, std::string& why) {
+    for (int d : cards) {
+        const char* op = "cudaSetDevice";
+        cudaError_t e = d == main ? cudaSuccess : cudaSetDevice(d);
+        size_t free = 0, total = 0;
+        void* probe = nullptr;
+        if (e == cudaSuccess) {
+            op = "cudaMemGetInfo";
+            e = cudaMemGetInfo(&free, &total);
+        }
+        if (e == cudaSuccess) {
+            op = "cudaMalloc(1 MiB)";
+            e = cudaMalloc(&probe, 1ull << 20);
+        }
+        if (e == cudaSuccess && span) {
+            op = "host VMM read";
+            e = cudaMemcpy(probe, span, 1, cudaMemcpyDefault);
+        }
+        if (probe) {
+            const auto released = cudaFree(probe);
+            if (e == cudaSuccess && released != cudaSuccess) { op = "cudaFree"; e = released; }
+        }
+        if (e != cudaSuccess) (void) cudaGetLastError();
+        if (d != main && cudaSetDevice(main) != cudaSuccess) {
+            why = "cannot restore CUDA" + std::to_string(main);
+            return cudaErrorInvalidDevice;
+        }
+        if (e != cudaSuccess) {
+            why = "CUDA" + std::to_string(d) + " " + op + ": " + cudaGetErrorString(e);
+            return e;
+        }
+    }
+    return cudaSuccess;
+}
+
+// Only the probe exits here. Do not initialize any more CUDA objects or run driver destructors after OOM.
+[[noreturn]] static void finish_pin_probe(uint64_t peak) {
+    std::printf("PIN_PEAK_BYTES %llu\n", static_cast<unsigned long long>(peak));
+    std::fflush(stdout);
+    platform::hard_exit(0);
+}
+
+bool RamAllocation::allocate_experts(std::vector<RamAllocation>& out, const std::vector<uint64_t>& spans,
+                                     bool huge, bool all_devices, std::string& err) {
+    out.clear();
+    out.resize(spans.size());
+    const uint64_t granularity = platform::kPreferHostVmm ? vmm::host_granularity() : 0;
+    const auto& pin = pin_calibration;
+    if (pin.measuring && !granularity) finish_pin_probe(0);
+    const bool managed = granularity && (pin.measuring || pin.calibrated);
+    size_t kept = 0;
+    if (managed) {
+        int main = 0, count = 0;
+        if (cudaGetDevice(&main) != cudaSuccess || main < 0 || main >= kMaxTrackedDevices ||
+            cudaGetDeviceCount(&count) != cudaSuccess) {
+            err = "cannot enumerate expert tier devices";
+            return false;
+        }
+        std::vector<int> cards{main};
+        if (all_devices)
+            for (int d = 0; d < count; ++d)
+                if (d != main && vmm::host_mappable(d)) cards.push_back(d);
+        std::string why;
+        if (check_expert_mapping(main, cards, nullptr, why) != cudaSuccess) {
+            err = "before expert pinning: " + why;
+            return false;
+        }
+        const uint64_t limit = pin.ceiling();
+        uint64_t peak = 0;
+        for (; kept < spans.size(); ++kept) {
+            if (!spans[kept]) continue;
+            // Round the remaining allowance down so alloc_host's rounding up cannot exceed it.
+            if (pin.calibrated) {
+                const uint64_t remaining = limit - peak;
+                if (spans[kept] > remaining - remaining % granularity) {
+                    break;
+                }
+            }
+            RamAllocation& a = out[kept];
+            int code = 0;
+            a.data_ = vmm::alloc_host(spans[kept], a.capacity_, all_devices, &code);
+            if (!a.data_) {
+                if (code != CUDA_ERROR_OUT_OF_MEMORY) {
+                    err = "expert host VMM allocation failed at layer " + std::to_string(kept) +
+                          " (driver code " + std::to_string(code) + ")";
+                    return false;
+                }
+                if (pin.measuring) finish_pin_probe(peak);
+                err = "expert pinning out of memory at layer " + std::to_string(kept);
+                return false;
+            }
+            a.bytes_ = spans[kept];
+            a.allocation_pinned_ = true;
+            a.vmm_shared_ = all_devices && count > 1;
+            a.vmm_device_ = a.vmm_shared_ ? -1 : main;
+            {
+                std::lock_guard<std::mutex> lk(g_host_vmm_mu);
+                auto& track = a.vmm_shared_ ? g_host_vmm_shared : g_host_vmm_dev[main];
+                track.pinned += a.capacity_;
+            }
+            *a.data_ = 0;  // the loader has not filled this span yet
+            const auto status = check_expert_mapping(main, cards, a.data_, why);
+            if (status != cudaSuccess) {
+                if (pin.measuring && status == cudaErrorMemoryAllocation) finish_pin_probe(peak);
+                err = "expert pinning failed: " + why;
+                return false;
+            }
+            peak += a.capacity_;
+        }
+        if (pin.measuring) finish_pin_probe(peak);
+    }
+    for (size_t i = kept; i < spans.size(); ++i) {
+        if (!out[i].allocate(spans[i], !managed, huge, all_devices)) {
+            err = "cannot allocate RAM expert layer " + std::to_string(i);
+            return false;
+        }
+        if (managed) out[i].vmm_capped_ = true;  // never register the pageable tail a second time
+    }
+    return true;
+}
 
 RamAllocation::RamAllocation(RamAllocation&& other) noexcept { *this = std::move(other); }
 

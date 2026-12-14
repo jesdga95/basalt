@@ -426,6 +426,14 @@ diag-tier-ram.flag = {value = "N", type = "int", default = -1}
 diag-tier-ram.doc = {binary = "CLI, serve", default = "off", text = "Hold N experts per layer in the RAM tier, and at most N per layer in the VRAM tier, whatever fits. For reproducing and bisecting placements."}
 diag-tier-vram.flag = {value = "N", type = "int", default = -1}
 diag-tier-vram.doc_in = "diag-tier-ram"
+reuse-pin-calibration.flag = {models = ["hy4flash", "ernie55", "deepseek41"], value = "true|false", type = "choice", choices = ["true", "false"], error = "--reuse-pin-calibration expects true or false"}
+reuse-pin-calibration.help = "Windows server: reuse a matching expert pin measurement (default false)"
+reuse-pin-calibration.doc = {binary = "serve", default = "false", text = "On Windows, reuse the last successful expert pin measurement for this model, engine, GPU, driver and memory configuration. Otherwise a separate process measures each start. The default reserve is 3 GiB."}
+
+pin-ram-reserve-mib.flag = {models = ["hy4flash", "ernie55", "deepseek41"], value = "N", type = "count", limit = "mib", default = 3072}
+pin-ram-reserve-mib.help = "Windows server: MiB to subtract from the measured peak for pinned expert RAM (default 3072)"
+pin-ram-reserve-mib.doc = {binary = "serve", default = "3072", text = "On Windows, subtract this many MiB from the measured peak before pinning whole expert layers. The default is 3072 MiB. Zero uses the full measured peak. A reserve at or above the peak leaves all expert layers pageable."}
+
 diag-peer-host-join.flag = {models = ["hy4flash"], value = "true|false", type = "choice", choices = ["true", "false"], error = "--diag-peer-host-join expects true or false"}
 diag-peer-host-join.help = "Hy4 peer mode: launch after routing and join before the decode sum (Windows: true, Linux: false)"
 diag-peer-host-join.doc = {binary = "CLI, serve", default = "Windows true, Linux false", text = "Hy4 Flash with multiple GPUs in peer mode. Defaults to true on Windows and false on Linux. Launch peer experts after routing and wait for CPU and peer rows before queuing the weighted sum. Set to false to compare the original GPU waits. Single-GPU and layer-split runs are unchanged."}

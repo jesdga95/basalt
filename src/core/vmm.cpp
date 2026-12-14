@@ -131,7 +131,8 @@ std::vector<CUmemAccessDesc> host_access(const CUmemLocation& host, int dev, boo
 }
 }  // namespace
 
-uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices) {
+uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices, int* driver_error) {
+    if (driver_error) *driver_error = 0;
     mapped = 0;
     const Fns& v = fns();
     CUmemAllocationProp prop{};
@@ -142,6 +143,7 @@ uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices) {
     size_t n = (bytes + g - 1) / g * g;
     CUdeviceptr p = 0;
     const auto refused = [&](const char* op, CUresult error, uint64_t off) {
+        if (driver_error) *driver_error = (int) error;
         basalt::log::warn("basalt memory", "host VMM %s at %.2f of %.2f GiB on CUDA%d failed: %s (%d)",
                           op, off / 1073741824.0, n / 1073741824.0, dev, error_name(error), (int) error);
     };

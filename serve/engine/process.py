@@ -264,6 +264,25 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
 
     def __init__(self, engine_bin: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False):
+        if not lazy and getattr(self, "calibrate_pins", False):
+            from serve.engine.pin_calibration import calibrated_start
+            if log:
+                Path(log).parent.mkdir(parents=True, exist_ok=True)
+                self._rotate_log(log)
+
+            def launch(prefix):
+                try:
+                    self._init_process(engine_bin, args, cwd, log, env, False, prefix)
+                except EngineStartError:
+                    # No old CUDA context may still own RAM while measuring again.
+                    self.close()
+                    raise
+
+            calibrated_start(engine_bin, args, cwd, env, log, ENGINE_READY_S, launch)
+        else:
+            self._init_process(engine_bin, args, cwd, log, env, lazy, ())
+
+    def _init_process(self, engine_bin, args, cwd, log, env, lazy, prefix):
         self.spawn = (engine_bin, list(args), cwd, log, env)   # to start it again
         self.model_path = flag_value(args, "--model") or ""
         self.quit_s = QUIT_DISK_S if (flag_value(args, "--conversation-cache-disk-mib") or "0") != "0" else QUIT_S
@@ -361,7 +380,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         sink = None if log else ProcessEngine.stderr_sink
         stamped = log and self.log
         try:
-            proc = lifeline.popen([engine_bin, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
+            proc = lifeline.popen([engine_bin, *prefix, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE if sink or stamped else self.log,
                                   text=True, encoding="utf-8", errors="replace", bufsize=1, env=env)
             with self.slot_cv:

@@ -264,6 +264,15 @@ class ConfigFile(unittest.TestCase):
         self.assertEqual(flag_value(second["args"], "--max-running"), "8")
         self.assertEqual(cfg["args"], ["--kv", "int8", "--max-running", "16"])   # the shared words are left as they were
 
+    def test_reuse_pin_calibration_is_opt_in(self):
+        key = "reuse-pin-calibration"
+        for value in (True, False, None):
+            p = conf({"version": 2, "engine": {} if value is None else {key: value},
+                      "models": [{"model": "a.basalt"}, {"model": "b.basalt", key: False}]})
+            (_, _, first, _), (_, _, second, _) = model_settings(build_parser(), ["--config", p])
+            self.assertEqual(flag_value(first, "--" + key), None if value is None else str(value).lower())
+            self.assertEqual(flag_value(second, "--" + key), "false")
+
     def test_peer_host_join_preserves_explicit_false(self):
         key = "diag-peer-host-join"
         for value in (True, False, None):

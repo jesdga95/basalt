@@ -1,5 +1,6 @@
 // Registration ownership, independent mapped aliases, host endpoints on every visible card and the hold of a CPU-read range.
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/pin_calibration.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/kernels/elementwise.hpp"
@@ -40,7 +41,7 @@ void roundtrip(uint8_t* host, size_t bytes, int cards) {
 }
 }
 
-int main() {
+int main(int argc, char** argv) {
     using namespace basalt::core;
     using namespace basalt::platform;
     require(ram_pin_slices({80, 0, 32, 16, 48, 64, 32}, 80, 16, 32) ==
@@ -56,6 +57,14 @@ int main() {
     int cards = 0;
     if (cudaGetDeviceCount(&cards) != cudaSuccess || cards == 0) return 77;
     ck(cudaSetDevice(0));
+    if (argc > 1 && std::strcmp(argv[1], "--internal-pin-calibration") == 0) {
+        require(argc >= 4 && std::strcmp(argv[2], "probe") == 0, "expected probe mode");
+        pin_calibration.measuring = true;
+        std::vector<RamAllocation> tier;
+        std::string err;
+        RamAllocation::allocate_experts(tier, {2ull << 20, 2ull << 20}, false, true, err);
+        require(false, "probe should exit with a measurement");
+    }
     uint64_t allowance = 0;
     std::string why;
     const bool known = host_pin_budget(allowance, why);
@@ -162,6 +171,35 @@ int main() {
         const bool host_vmm = vmm::host_granularity() > 0;
         if (!host_vmm) std::printf("host VMM unavailable; ordinary registration tested\n");
         if (host_vmm) {
+            pin_calibration = {false, true, PinCalibration::default_reserve + (16ull << 20)};
+            for (bool shared : {true, false}) {
+                std::vector<RamAllocation> tier;
+                std::string err;
+                require(RamAllocation::allocate_experts(tier, {chunk, chunk + 1}, false, shared, err),
+                        "dynamic expert tier allocation");
+                int current = -1;
+                ck(cudaGetDevice(&current));
+                require(current == 0 && tier.size() == 2, "expert tier changed the current card or span count");
+                auto pins = pin_ram_spans(tier, false);
+                for (size_t i = 0; i < tier.size(); ++i) {
+                    require(tier[i].allocation_pinned() && pins[i].registered_bytes == tier[i].capacity(),
+                            "dynamic expert pinned bytes");
+                    std::memset(tier[i].data(), 0x37, chunk);
+                    roundtrip(tier[i].data(), chunk, shared ? cards : 1);
+                    unpin_ram(tier[i].data(), pins[i]);
+                }
+            }
+            {
+                pin_calibration.peak = PinCalibration::default_reserve + chunk;
+                std::vector<RamAllocation> tier;
+                std::string err;
+                require(RamAllocation::allocate_experts(tier, {chunk, chunk}, false, true, err), "cap test");
+                require(tier[0].allocation_pinned() && tier[1].vmm_capped(), "cap did not keep one layer");
+                pin_calibration.peak = 0;
+                require(RamAllocation::allocate_experts(tier, {chunk}, false, true, err), "zero peak");
+                require(!tier[0].allocation_pinned() && tier[0].vmm_capped(), "zero limit must stay pageable");
+            }
+            pin_calibration = {};
             // One expert can straddle the boundary between two physical backing allocations.
             constexpr uint64_t boundary = 2ull << 30;
             RamAllocation spanning;

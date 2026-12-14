@@ -4,6 +4,7 @@
 
 #include "basalt/core/diag.hpp"
 #include "basalt/core/kv_floor.hpp"
+#include "basalt/core/pin_calibration.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
@@ -285,6 +286,8 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::diag_teacher: o.diag_teacher = true; break;
     case Flag::diag_rows: o.diag_rows = (int) v.number; break;
     case Flag::diag_drafter_gpu: o.drafter_device = (int) v.number; break;
+    case Flag::pin_ram_reserve_mib: core::pin_calibration.reserve = uint64_t(v.number) << 20; break;
+    case Flag::reuse_pin_calibration: break;  // The server coordinates the probe before starting the engine.
     case Flag::diag_peer_host_join: diag.peer_host_join = text == "true"; break;
     case Flag::diag_tree_verify: diag.exp["dense-tree-check"] = 1.0; break;
     case Flag::no_prompt_skip: o.no_prompt_skip = true; break;
