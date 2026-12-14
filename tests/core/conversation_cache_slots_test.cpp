@@ -548,5 +548,18 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         check(cache.locked_bytes() == 0 && g_unlocked == 2 * both,
               "clearing the tier hands back what both locked images hold");
     }
+    {   // a refused lock (0 bytes locked) stops asking for the remaining chunks of that park
+        static int zero_calls = 0;
+        static const HostRangeLock kZeroLock = {
+            [](const void*, size_t) -> size_t { ++zero_calls; return 0; },
+            fake_unlock,
+        };
+        zero_calls = 0;
+        ConversationCache cache(1 << 20, 4);
+        cache.set_lock(&kZeroLock, 1 << 20);
+        check(cache.put(kv_image({1, 2}, 64 << 10)) && cache.locked_bytes() == 0,
+              "a refused lock still parks the image pageable");
+        check(zero_calls == 1, "a refused lock stops asking after the first 0-byte refusal");
+    }
 }
 }  // namespace conversation_cache_test

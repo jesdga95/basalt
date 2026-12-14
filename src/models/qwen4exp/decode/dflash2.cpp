@@ -86,10 +86,11 @@ void Dflash2Drafter::head_logits(const void* x_q8_1, int rows, cudaStream_t s) {
         kernels::native_mmvq(head_->type(), head_->weights(), x_q8_1, logits_, (int) n_embd_, (int) n_vocab_, rows, s);
 }
 
-uint64_t Dflash2Drafter::bind_bytes(const NativeHead& head, int64_t n_vocab) const {
-    if (head.i8p() != nullptr && n_embd_ == kernels::head_topk::kHidden && c_.top_k <= kernels::head_topk::kTop)
-        return Dflash2VocabMap::plan_bytes(vocab_, n_vocab, c_.top_k, rows_max_);
-    return (uint64_t) c_.block * (uint64_t) n_vocab * 4 + kernels::row_logprobs_scratch_floats(c_.block, (int) n_vocab) * 4;
+uint64_t Dflash2Drafter::bind_bytes(const Dflash2Config& c, const FileRange& vocab, int64_t n_embd, int sessions,
+                                    const NativeHead::Form& head, int64_t n_vocab) {
+    if (head.i8 && n_embd == kernels::head_topk::kHidden && c.top_k <= kernels::head_topk::kTop)
+        return Dflash2VocabMap::plan_bytes(vocab, n_vocab, c.top_k, c.block * std::min(std::max(sessions, 1), kBatchSlots));
+    return (uint64_t) c.block * (uint64_t) n_vocab * 4 + kernels::row_logprobs_scratch_floats(c.block, (int) n_vocab) * 4;
 }
 
 bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& err) {

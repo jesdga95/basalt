@@ -133,7 +133,6 @@ public:
     const SessionState& kv_state(size_t& i) const;
     Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
-    uint64_t kv_floor_bytes(int, int64_t positions) const override { return st_.pooled.pages_growth(positions); }
     std::string kv_pool_line() const override;
     size_t cells_bytes(int64_t positions) const override;
     Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;

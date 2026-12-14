@@ -44,6 +44,7 @@
 #include "iq_kernels_launch.cuh"
 
 #ifndef IQ_DEV_ONLY   // host side: another translation unit takes only the device code above
+#include "mx_mma.cuh"
 namespace basalt::kernels {
 #include "nvfp4_grouped_mma.cuh"
 

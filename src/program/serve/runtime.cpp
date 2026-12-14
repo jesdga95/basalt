@@ -241,9 +241,6 @@ void Runtime::start_guard() {
     guard_floor = basalt::platform::ram_reserve();
     if (guard_floor > 0) basalt::platform::start_ram_guard(guard_floor);
     disk_floor = guard_floor + (1ull << 30);
-    // what a stop's error compares against, to tell the engine's own growth from other programs'
-    ready_avail = basalt::platform::available_memory();
-    ready_rss = (uint64_t) basalt::platform::process_memory().rss_mib << 20;
     shed_drop = 0;
     // Shed stale RAM right after the start when the load left the box below its floor, so the
     // RAM guard does not flag a dip that the load itself caused: parked conversations,
@@ -272,6 +269,27 @@ void Runtime::start_guard() {
         basalt::log::info("basalt serve", "RAM guard at start: free heap returned to the OS, %lld MiB free now (%+lld MiB)",
                           (long long) (after >> 20), ((long long) after - (long long) before) / (1ll << 20));
     }
+    // what a stop's error compares against, to tell the engine's own growth from other programs'
+    ready_avail = basalt::platform::available_memory();
+    ready_footprint = (uint64_t) basalt::platform::process_memory().footprint_mib << 20;
+}
+
+void Runtime::clear_conversation_cache() {
+    finish_park_prefault(false);   // no job fills a block of the pool while it is emptied
+    size_t parked = 0, ram_bytes = 0;
+    if (conversations) {
+        parked = conversations->size();
+        ram_bytes = conversations->clear();
+        (void) conversations->take_spilled();   // what leaves is not written to the disk tier
+        conversations->segment_pool().clear();
+    }
+    const basalt::core::ConversationStore::Cleared gone = disk.clear();
+    basalt::log::info("basalt serve", "conversation cache cleared: %zu parked conversations (%zu MiB) and %zu on disk "
+                      "(%llu MiB)", parked, ram_bytes >> 20, gone.conversations, (unsigned long long) (gone.bytes >> 20));
+    std::printf("CACHE conversations=%zu ram_mib=%zu disk_conversations=%zu disk_mib=%llu\n", parked, ram_bytes >> 20,
+                gone.conversations, (unsigned long long) (gone.bytes >> 20));
+    std::fflush(stdout);
+    report_conversations();
 }
 
 void Runtime::shed_if_low() {

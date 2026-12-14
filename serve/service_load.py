@@ -271,6 +271,17 @@ class ServiceLoad:
             raise ValueError("this engine cannot dump a trace")
         return self.engine.trace()
 
+    def clear_cache(self) -> dict:
+        """POST /v1/cache/clear: the running engine empties its conversation cache (RAM and disk tier). ValueError when
+        there is no engine to ask: not loaded, asleep, or one that cannot."""
+        if not self.loaded():
+            raise ValueError("the model is not loaded: the cache is emptied in the running engine")
+        if getattr(self.engine, "asleep", False) is True:
+            raise ValueError("the model is asleep: wake it first")
+        if not hasattr(self.engine, "clear_cache"):
+            raise ValueError("this engine has no conversation cache")
+        return self.engine.clear_cache()
+
     def _say_died(self, e: Exception) -> None:
         """Print the server-window line for an engine that ended mid-request."""
         note = self.engine.death_note() if hasattr(self.engine, "death_note") else ""

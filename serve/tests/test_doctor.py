@@ -1,4 +1,4 @@
-"""The Python half of `basalt doctor`: the locked packages, the model files and the port, one line per problem."""
+"""The Python half of `basalt doctor`: the locked packages, the model files and the ports, one line per problem."""
 from __future__ import annotations
 
 import contextlib
@@ -9,6 +9,7 @@ import socket
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from serve import ROOT, doctor
 import serve.server  # noqa: F401  # imported before a test captures stderr: it enables faulthandler on the real one
@@ -96,6 +97,64 @@ class Settings(unittest.TestCase):
         self.assertEqual(len(lines), 1, lines)
         self.assertRegex(lines[0], rf"^basalt doctor: error: port {port} on 127\.0\.0\.1 is not free .*--port N$")
 
+    def test_ports_out_of_range(self):
+        for flag in ("--port", "--web-port"):
+            for value in ("-1", "65536"):
+                with self.subTest(flag=flag, value=value):
+                    args = ["--port", "0"] if flag == "--web-port" else []
+                    code, lines = run(self.args("--quiet", *args, flag, value))
+                    self.assertEqual(code, doctor.PROBLEMS)
+                    self.assertEqual(lines, [f"basalt doctor: error: {flag} {value} must be between 0 and 65535"])
+
+    def test_zero_port(self):
+        self.assertEqual(run(self.args("--quiet", "--port", "0")), (0, []))
+        self.assertEqual(run(self.args("--quiet", "--port", str(free_port()), "--web-port", "0")), (0, []))
+
+    def test_ipv6_listeners(self):
+        try:
+            with socket.socket(socket.AF_INET6) as s:
+                s.bind(("::1", 0))
+                web = s.getsockname()[1]
+        except OSError as e:
+            self.skipTest(f"IPv6 loopback unavailable: {e}")
+        args = self.args("--quiet", "--host", "::1", "--port", "0", "--web-host", "::1", "--web-port", str(web))
+        self.assertEqual(run(args), (0, []))
+
+    def test_invalid_web_listener(self):
+        port = str(free_port())
+        for option, value, why in (("--web-port", port, "--web-port must differ from --port"),
+                                   ("--web-host", "127.0.0.1", "--web-host needs --web-port N")):
+            with self.subTest(option=option):
+                code, lines = run(self.args("--quiet", "--port", port, option, value))
+                self.assertEqual((code, lines), (doctor.PROBLEMS, [f"basalt doctor: error: {why}"]))
+
+    def test_busy_web_port(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            s.listen()
+            web = s.getsockname()[1]
+            code, lines = run(self.args("--quiet", "--port", str(free_port()), "--web-port", str(web)))
+        self.assertEqual(code, doctor.PROBLEMS)
+        self.assertEqual(lines, [f"basalt doctor: error: port {web} is in use (--web-port N)"])
+
+    def test_split_ports_from_config_are_released(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            web = s.getsockname()[1]
+            port = free_port()
+        cfg = self.here / "basalt_config.json"
+        cfg.write_text(json.dumps({"version": 2, "models": [{"model": self.model.name}],
+                                   "server": {"host": "localhost", "port": port, "web-port": web}}))
+        args = self.args("--config", str(cfg))
+        code, lines = run(args)
+        self.assertEqual(code, 0, lines)
+        self.assertIn(f"basalt doctor: port {port} on localhost is free", lines)
+        self.assertIn(f"basalt doctor: port {web} on 127.0.0.1 is free", lines)
+        self.assertEqual(run(["--quiet", *args]), (0, []))
+        for number in (port, web):
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", number))
+
     def test_a_config_model_that_is_missing(self):
         cfg = self.here / "basalt_config.json"
         cfg.write_text(json.dumps({"version": 2, "models": [{"model": "gone.basalt", "alias": "q"}],
@@ -124,6 +183,97 @@ class Settings(unittest.TestCase):
         code, lines = run(self.args("--quiet", "--config", str(cfg)))
         self.assertEqual(code, doctor.PROBLEMS)
         self.assertTrue(lines[0].startswith("basalt doctor: error: --config: not valid JSON"), lines)
+
+
+class JsonReport(Settings):
+    MACHINE = {"driver": {"name": "610.57.04", "cuda": "13.3"}, "gpus": [], "cuda": {"cublas": None},
+               "ram": {"total_mib": 1, "available_mib": 1},
+               "checks": [{"id": "ram", "status": "warn", "message": "low"}]}
+    HEALTHY_DISK_BYTES = 2 * doctor.DISK_WARN_BYTES
+    LOW_DISK_BYTES = doctor.DISK_WARN_BYTES - 1
+
+    @staticmethod
+    def disk_usage(free_bytes: int):
+        usage = mock.Mock(free=free_bytes, total=1 << 40)
+        return mock.patch.object(doctor.shutil, "disk_usage", return_value=usage)
+
+    def report(self, *more: str) -> tuple[int, dict, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = doctor.main(self.args("--json", "--machine", json.dumps(self.MACHINE), *more))
+        return code, json.loads(out.getvalue()), err.getvalue()
+
+    def test_healthy_report_keeps_the_machines_facts_and_adds_ours(self):
+        with self.disk_usage(self.HEALTHY_DISK_BYTES):
+            code, doc, err = self.report("--model", str(self.model), "--port", str(free_port()))
+        self.assertEqual((code, doc["ok"], err), (0, True, ""))
+        self.assertEqual((doc["schema"], doc["driver"], doc["ram"]), (1, self.MACHINE["driver"], self.MACHINE["ram"]))
+        status = {c["id"]: c["status"] for c in doc["checks"]}
+        self.assertEqual(status, {"ram": "warn", "python": "ok", "model": "ok", "port": "ok", "disk": "ok"})
+        self.assertEqual(doc["disk"]["path"], str(self.here.resolve()))
+        self.assertEqual(doc["disk"]["free_bytes"], self.HEALTHY_DISK_BYTES)
+
+    def test_a_problem_fails_the_report_and_the_exit_code(self):
+        code, doc, _ = self.report("--model", str(self.here / "gone.basalt"), "--port", str(free_port()))
+        self.assertEqual((code, doc["ok"]), (doctor.PROBLEMS, False))
+        self.assertEqual([c["id"] for c in doc["checks"] if c["status"] == "fail"], ["model"])
+
+    def test_split_listener_has_a_separate_json_check(self):
+        with socket.socket() as web_socket:
+            web_socket.bind(("127.0.0.1", 0))
+            web = web_socket.getsockname()[1]
+            api = free_port()
+        code, doc, err = self.report("--port", str(api), "--web-port", str(web))
+        self.assertEqual((code, doc["ok"], err), (0, True, ""))
+        checks = {c["id"]: c["status"] for c in doc["checks"]}
+        self.assertEqual((checks["port"], checks["web_port"]), ("ok", "ok"))
+
+    def test_split_listener_failures_are_reported_in_json(self):
+        with socket.socket() as web_socket:
+            web_socket.bind(("127.0.0.1", 0))
+            web_socket.listen()
+            web = web_socket.getsockname()[1]
+            api = str(free_port())
+            cases = [(["--web-port", api], "--web-port must differ from --port"),
+                     (["--web-host", "127.0.0.1"], "--web-host needs --web-port N"),
+                     (["--web-port", str(web)], f"port {web} is in use (--web-port N)")]
+            for opts, reason in cases:
+                with self.subTest(opts=opts):
+                    code, doc, err = self.report("--port", api, *opts)
+                    self.assertEqual((code, doc["ok"], err), (doctor.PROBLEMS, False, ""))
+                    self.assertEqual([c for c in doc["checks"] if c["status"] == "fail"],
+                                     [{"id": "web_port", "status": "fail", "message": reason}])
+
+    def test_models_dir_names_the_disk_before_any_model_exists(self):
+        folder = self.here / "not" / "yet"
+        code, doc, _ = self.report("--models-dir", str(folder), "--model", str(self.model), "--port", str(free_port()))
+        self.assertEqual(code, 0)
+        self.assertEqual(doc["disk"]["path"], str(folder))
+
+    def test_low_free_space_is_a_warning(self):
+        with self.disk_usage(self.LOW_DISK_BYTES):
+            code, doc, _ = self.report("--model", str(self.model), "--port", str(free_port()))
+        self.assertEqual(code, 0)
+        self.assertEqual({c["id"]: c["status"] for c in doc["checks"]}["disk"], "warn")
+
+    def test_text_and_json_say_the_same(self):
+        prefixes = {"ok": "basalt doctor: ", "warn": "basalt doctor: warning: "}
+        cases = ((self.HEALTHY_DISK_BYTES, "ok"), (self.LOW_DISK_BYTES, "warn"))
+        for free_bytes, status in cases:
+            with self.subTest(disk=status), self.disk_usage(free_bytes):
+                args = ("--model", str(self.model), "--port", str(free_port()))
+                report_code, doc, err = self.report(*args)
+                code, lines = run(self.args(*args))
+                self.assertEqual((report_code, code, err), (0, 0, ""))
+                checks = [check for check in doc["checks"] if check["id"] != "ram"]
+                self.assertEqual({check["id"]: check["status"] for check in checks}["disk"], status)
+                self.assertEqual([prefixes[check["status"]] + check["message"] for check in checks], lines)
+
+    def test_a_warning_is_a_warning_line_and_no_failure(self):
+        with self.disk_usage(self.LOW_DISK_BYTES):
+            code, lines = run(self.args("--model", str(self.model), "--port", str(free_port())))
+        self.assertEqual(code, 0)
+        self.assertTrue(lines[-1].startswith("basalt doctor: warning: disk: "), lines)
 
 
 if __name__ == "__main__":

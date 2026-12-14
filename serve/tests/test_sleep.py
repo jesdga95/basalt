@@ -15,7 +15,8 @@ from serve.engine.mock import MockEngine
 from serve.engine.process import ProcessEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
-from serve.service import RamShort, Service
+from serve.service_core import RamShort
+from serve.service import Service
 from serve.util.text import ByteTokenizer
 
 
@@ -95,7 +96,7 @@ class IdleSleep(unittest.TestCase):
 
     def test_stays_awake_when_the_gpu_state_would_not_fit_in_ram(self):
         with mock.patch.object(self.svc, "used_vram_mib", return_value=40000), \
-                mock.patch("serve.service.available_ram_mib", return_value=44000):
+                mock.patch("serve.service_sleep.available_ram_mib", return_value=44000):
             self.assertEqual(self.svc.sleep(), "no ram")
         self.assertEqual(self.engine.sleeps, 0)
         self.assertFalse(self.engine.asleep)
@@ -105,8 +106,8 @@ class IdleSleep(unittest.TestCase):
         with mock.patch.object(self.svc, "_sleep_fits", return_value=None):
             self.assertEqual(self.svc.sleep(), "asleep")
         self.svc.WAKE_VRAM_WAIT_S = 0.0
-        with mock.patch("serve.service.vram.free_mib", return_value=1000), \
-                mock.patch("serve.service.vram.holders", return_value="pid 7 (some-program) 25.0 GiB on GPU 0"):
+        with mock.patch("serve.service_load.vram.free_mib", return_value=1000), \
+                mock.patch("serve.service_load.vram.holders", return_value="pid 7 (some-program) 25.0 GiB on GPU 0"):
             body = {"model": self.svc.model, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}
             req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
                                          headers={"Content-Type": "application/json"})
@@ -118,15 +119,15 @@ class IdleSleep(unittest.TestCase):
         self.assertIn("GPU 0 needs 30000 MiB and has 1000 MiB free", text)
         self.assertEqual(self.engine.wakes, 0)                           # nothing was restored into a full card
         self.assertTrue(self.engine.asleep)                              # and it wakes once the memory is free
-        with mock.patch("serve.service.vram.free_mib", return_value=40000):
+        with mock.patch("serve.service_load.vram.free_mib", return_value=40000):
             self.assertIn(self.chat()["choices"][0]["finish_reason"], ("stop", "length"))
         self.assertEqual(self.engine.wakes, 1)
 
     def test_the_wake_check_is_per_card(self):
         self.svc.WAKE_VRAM_WAIT_S = 0.0
         free = {0: 1000, 1: 60000}                                       # a idle second card must not hide a full main one
-        with mock.patch("serve.service.vram.free_mib", side_effect=lambda g: free[g]), \
-                mock.patch("serve.service.vram.holders", return_value="pid 9 (x) 28.0 GiB on GPU 0"):
+        with mock.patch("serve.service_load.vram.free_mib", side_effect=lambda g: free[g]), \
+                mock.patch("serve.service_load.vram.holders", return_value="pid 9 (x) 28.0 GiB on GPU 0"):
             why = self.svc._wake_vram_check({0: 30000, 1: 5000})
             self.assertIn("GPU 0 needs 30000 MiB and has 1000 MiB free", why)
             self.assertNotIn("GPU 1", why)
@@ -136,17 +137,17 @@ class IdleSleep(unittest.TestCase):
 
     def test_an_unlisted_engine_falls_back_to_the_cards_used_memory(self):
         self.engine.proc = SimpleNamespace(pid=4242)
-        with mock.patch("serve.service.vram.process_mib", return_value=None), \
+        with mock.patch("serve.service_load.vram.process_mib", return_value=None), \
                 mock.patch.object(self.svc, "used_vram_mib", return_value=40000), \
-                mock.patch("serve.service.available_ram_mib", return_value=44000):
+                mock.patch("serve.service_sleep.available_ram_mib", return_value=44000):
             self.assertEqual(self.svc.sleep(), "no ram")                 # NVML cannot see the pid: not taken for 0 MiB
         self.assertEqual(self.engine.sleeps, 0)
 
     def test_the_ram_check_counts_the_engines_own_memory(self):
         self.engine.proc = SimpleNamespace(pid=4242)
-        with mock.patch("serve.service.vram.process_mib", return_value=20000) as own, \
+        with mock.patch("serve.service_load.vram.process_mib", return_value=20000) as own, \
                 mock.patch.object(self.svc, "used_vram_mib", return_value=90000), \
-                mock.patch("serve.service.available_ram_mib", return_value=30000):
+                mock.patch("serve.service_sleep.available_ram_mib", return_value=30000):
             self.assertEqual(self.svc.sleep(), "asleep")                 # another program's 70000 MiB are not the engine's
         own.assert_called_with(4242)
 
@@ -154,7 +155,7 @@ class IdleSleep(unittest.TestCase):
         with mock.patch.object(self.svc, "_sleep_fits", return_value=None):
             self.assertEqual(self.svc.sleep(), "asleep")
         self.svc.WAKE_VRAM_WAIT_S = 0.0
-        with mock.patch("serve.service.vram.free_mib", return_value=1000):   # a card that could not take a wake
+        with mock.patch("serve.service_load.vram.free_mib", return_value=1000):   # a card that could not take a wake
             self.assertEqual(self.svc.unload(), "unloaded")
         self.assertEqual((self.engine.wakes, self.engine.closes), (0, 1))   # close() resumes or kills it itself
 

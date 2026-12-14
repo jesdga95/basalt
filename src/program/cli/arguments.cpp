@@ -121,6 +121,11 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::gpu_mode: o.gpu_mode = text; break;
     case Flag::gpu_share: o.gpu_share = text; break;
     case Flag::gpu_plan: o.gpu_plan = true; break;
+    case Flag::plan_reclaim_mib: {
+        std::string e;
+        if (!parse_plan_reclaim(args.next(row.name), o.plan_reclaim, e)) { basalt::log::error("basalt", "--%s", e.c_str()); return 2; }
+        break;
+    }
     case Flag::diag_gpu_cut: o.diag_gpu_cut = (int) v.number; break;
     case Flag::ppl_base: o.ppl_base = text; break;
     case Flag::ppl_out: o.ppl_out = text; break;
@@ -128,9 +133,10 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::max_running: o.max_running = (int) v.number; break;   // a model of one slot has no slot flags: the table leaves it out
     case Flag::grammar: o.grammar = text == "on"; break;
     case Flag::script_filter:
-        o.script_filter = text == "auto" ? CommonOptions::ScriptFilter::auto_mode
-                          : text == "ban-cjk" ? CommonOptions::ScriptFilter::ban_cjk
-                                              : CommonOptions::ScriptFilter::off;
+        o.script_filter = text == "auto"        ? CommonOptions::ScriptFilter::auto_mode
+                          : text == "ban-cjk"   ? CommonOptions::ScriptFilter::ban_cjk
+                          : text == "ban-latin" ? CommonOptions::ScriptFilter::ban_latin
+                                                : CommonOptions::ScriptFilter::off;
         break;
     case Flag::more_samplers: o.more_samplers = text == "on"; break;
     case Flag::kv_pool: {
@@ -303,6 +309,10 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         int code = 0;
         if (!model::read_flag(*row, arch, args, value, code)) return code;
         if (const std::optional<int> done = store_flag(*row, value, a, args, o, adapter, have_tokens)) return done;
+    }
+    if (!o.plan_reclaim.empty() && !o.gpu_plan) {
+        basalt::log::error("basalt", "--plan-reclaim-mib: only with --gpu-plan");
+        return 2;
     }
     basalt::platform::set_ram_reserve((uint64_t) o.ram_reserve_mib << 20);
     if (o.serve && o.ram_reserve_mib == 0 && !o.gpu_plan)

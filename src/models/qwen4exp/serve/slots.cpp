@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/serve/kv_line.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "pool_floor_room.hpp"
 #include "prompt_read.hpp"
 #include "session.hpp"
 #include "slot_read.hpp"
@@ -72,8 +73,7 @@ bool Engine::zero_slot(int b, std::string& e) {
 // ---- the elastic KV
 
 int64_t Engine::cells_needed(const basalt::core::SessionState& u, int64_t positions) {
-    constexpr int MR = basalt::kernels::kVerifySegMaxT;   // a slot's window
-    return std::min<int64_t>(positions + 2 * MR + 64, u.max_cells);
+    return cells_for_positions(positions, u.max_cells, basalt::kernels::kVerifySegMaxT);   // a slot's window
 }
 
 // The cells a slot backs for `positions`. A pool slot backs what it needs and as many again as it holds, at least a quarter
@@ -149,8 +149,12 @@ void Engine::slot_kv_trim(int b, int64_t positions) {
         e.clear();
         basalt::core::SessionState& u = stage_state((size_t) k, b);
         const int64_t keep = positions <= 0 ? 0 : o.batch > 0 ? cells_needed(u, positions) : positions + kKvGrowCells;
-        if (!kv_release_side(kv_side(k), u, keep, e, false, positions <= 0 && b > 0))
-            basalt::log::warn("basalt serve", "elastic KV: %s", e.c_str());
+        if (!kv_release_side(kv_side(k), u, keep, e, false, positions <= 0 && b > 0)) {
+            // the string carries its own "elastic KV: " prefix when it has one; errors that never had it - an
+            // "expert loan residency:" refusal, say - keep the wrapper's context
+            if (e.rfind("elastic KV:", 0) != 0) e.insert(0, "elastic KV: ");
+            basalt::log::warn("basalt serve", "%s", e.c_str());
+        }
     }
     regrow_due_ = true;
 }
@@ -270,9 +274,13 @@ bool Engine::cards_idle(const char* what, std::string& e) {
 // the head holds the PLE hash's last two tokens; the regions: the main card's part, then each later stage's on its card
 bool Engine::slot_running_state(int b, int64_t pos, bool save, basalt::core::RunningState& s, std::string& e) {
     solo_leave(e);
+    // the last window's commit lands before a restore too, not only before a save: with a drafter decode_kept leaves it open,
+    // and on a layer split the later stages commit at the settle.  Left to the next read, the old window's last rows went
+    // into the state the checkpoint had just put back on those cards
+    if (!pipe_land(e) || !commit_settle(e)) return false;
     basalt::core::SessionState& u = slot_state(b);
-    if (save && (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) ||
-                 !cards_idle("running state", e))) return false;   // every stream is idle
+    if (save && (!ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !cards_idle("running state", e)))
+        return false;   // every stream is idle
     // the head: the PLE hash's last two tokens, the pictures' count and their rows and grids (the slot's table rows follow
     // from them)
     s.head.assign(kHeadBytes, 0);
@@ -393,6 +401,7 @@ bool Engine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& k
 
 bool Engine::slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e) {
     solo_leave(e);
+    if (!pipe_land(e) || !commit_settle(e)) return false;   // as slot_running_state: an open commit writes the indexer's rows
     size_t layers = 0;
     for (size_t k = 0; k <= stages.size(); ++k) layers += (size_t) stage_state(k, b).qsa_alloc;
     if (kv.size() != layers + (draft_cells() ? 1 : 0)) { e = "cells of another layout"; return false; }
@@ -480,6 +489,7 @@ bool Engine::slot_cells_source(int b, std::vector<basalt::core::ConversationKvSo
 bool Engine::slot_restore_cells_read(int b, const std::vector<basalt::core::ConversationKv>& shapes,
                                         basalt::core::ConversationKvRead& kv, int64_t positions, std::string& e) {
     solo_leave(e);
+    if (!pipe_land(e) || !commit_settle(e)) return false;   // as slot_restore_cells
     basalt::core::SessionState& u = slot_state(b);
     const size_t layers = (size_t) u.qsa_alloc + (draft_cells() ? 1 : 0);
     if (shapes.size() != layers || kv.layers() != layers) { e = "cells of another layout"; return false; }
@@ -526,6 +536,10 @@ void Engine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
 
 // ---- the prompt
 
+int Engine::mtp_store_for_slot(int b) const {
+    return prompt_store(batch_spec, b, mtp.main_store());
+}
+
 // Positions [r.pos, r.pos + r.n_tokens) of the slot's prompt.  `r.tokens - r.pos` is the prompt from its first token (the
 // engine reads parts of one vector).  0: read; else an error in `e` (or a stop the caller found).
 int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, Session* self) {
@@ -544,6 +558,24 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     const int64_t last = r.pos + r.total_tokens;   // the prompt's last token: its first window feeds it
     apply_pending(true);
     if (!xq_drain()) { e = "an adaptive refill failed"; return 1; }
+    // The residency invariant, log-only and one host pass per chunk (a split read re-enters slot_read per chunk):
+    // every entry is home (a slot below its card's live count) or kNotResident, each side's rows checked against
+    // its own card's live count (host_res is one table; a side holds rows [lb, le) x n_expert).  Below
+    // apply_pending/xq_drain: pending adaptive swaps publish into host_res, and the check must see what they
+    // write.  One summary line, not one per entry.
+    size_t bad = 0, first_bad = 0;
+    for (int k = 0; k <= (int) stages.size(); ++k) {
+        const KvSide sd = kv_side(k);
+        const int64_t live = sd.cache->slots();
+        for (size_t i = (size_t) (sd.lb * g.n_expert), hi = std::min<size_t>((size_t) (sd.le * g.n_expert), host_res.size()); i < hi; ++i)
+            if (host_res[i] != basalt::core::kNotResident && host_res[i] >= live) {
+                if (bad == 0) first_bad = i;
+                ++bad;
+            }
+    }
+    if (bad > 0)
+        basalt::log::warn("basalt serve", "residency: %zu entries at or past their side's live count, first is entry %zu (%d)",
+                          bad, first_bad, (int) host_res[first_bad]);
     const bool has_mixed_images = r.images != nullptr && r.n_images > 0;
     if (has_mixed_images && mrope_host.empty()) {
         e = "qwen4exp: started without --vision";
@@ -622,7 +654,7 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
         }
     } mixed_rows_guard{*this, r, has_mixed_images};
     const bool own_table = vis_rope_offset(b) != 0;
-    if (mtp_on) mtp.set_rope_offset(mtp.main_store(), vis_rope_offset(b));   // prompt-path rows use the main store. vis_set sets the slot store's offset
+    if (mtp_on) mtp.set_rope_offset(mtp.main_store(), vis_rope_offset(b));   // vis_set sets the slot store's offset
     read_no_split_ = own_table || sp.embd_rows != nullptr;
     make_view(view, b);
     sp.set_session(view);   // (it waits for the last read's warm-up of the PLE rows: the tokens below may go)
@@ -669,11 +701,11 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
         // The last batched part is done: hand its loan back before these forced verifier windows. The
         // CPU-backed path can use the cache a batch at a time as the returned slots become resident.
         // The prompt's routes stay with the read for its usage seed, so this return goes in profile order.
-        PromptRead back(*this, nullptr, nullptr, 0);
+        PromptRead back(*this, nullptr, nullptr, 0, b);
         return back.finish({}, e) && read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e);
     };
     const auto read_prompt = [&] {
-        PromptRead rd(*this, &view, ids, last);
+        PromptRead rd(*this, &view, ids, last, b);
         loan_part_complete_ = false;
         const bool ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);
         loan_part_complete_ = ok;
@@ -733,8 +765,8 @@ bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t 
             // The slot owns its draft K/V even when its short read runs alone. Only a batch window switches the PLE session.
             const bool own = !self.solo_now();
             if (own) mtp.set_ple_session(bslot_ss[0][(size_t) self.slot()].get());
-            const bool ok = batch_spec ? mtp.prefill_store(self.slot(), ver.final_R_all(), nxt.data(), T, q, e)
-                                       : mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e);
+            const bool ok = mtp.prefill_store(mtp_store_for_slot(self.slot()), ver.final_R_all(), nxt.data(), T, q, e,
+                                              batch_spec ? 0 : mtp.first_needed());
             if (own) mtp.set_ple_session(&rviews[(size_t) self.slot()]);
             if (!ok) return false;
         }
@@ -760,8 +792,30 @@ bool Engine::read_pause(std::string& e) {
 }
 
 bool Engine::read_release(const std::vector<uint32_t>& hist, bool release_own, std::string& e) {
-    PromptRead rd(*this, nullptr, nullptr, 0);
+    PromptRead rd(*this, nullptr, nullptr, 0, -1);
     const bool ok = rd.finish(hist, e, release_own);
+    // A failed serving read already ends the engine through the error path; this check is the loan-return path's
+    // own: a failed loan return with a device error still latched after every card's sync ends the engine too
+    // (the first chunk's checkpoint exits the same way, run.cpp) - the context is poisoned and the server
+    // restarts it on the next request.  A clean sync leaves the ordinary failure to its caller.
+    // cudaDeviceSynchronize covers the current device only: each stage card is synchronised under its own
+    // device, and CUDA0 - a -1 part's card, not a stage - is made current and synchronised too (the thread may
+    // sit on a stage's device, kv_drain's note), so no card a read's parts can run on is missed.
+    if (!ok) {
+        cudaError_t dev = cudaDeviceSynchronize();
+        const basalt::core::OnDevice on_home(home_dev());
+        if (dev == cudaSuccess) dev = cudaDeviceSynchronize();
+        for (auto& st : stages) {
+            if (dev != cudaSuccess) break;
+            const basalt::core::OnDevice on(st->dev);
+            dev = cudaDeviceSynchronize();
+        }
+        if (dev != cudaSuccess) {
+            basalt::log::error("basalt serve", "the loan return failed (%s) and the sync surfaces a device error: %s",
+                               e.c_str(), cudaGetErrorString(dev));
+            basalt::core::end_engine(1);
+        }
+    }
     sp.set_session(ss);
     for (auto& st : stages) st->sp.set_session(st->ss);
     if (mtp_on) mtp.set_ple_session(&ss);

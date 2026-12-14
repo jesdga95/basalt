@@ -51,6 +51,12 @@ inline bool repeat_miss(uint64_t last, uint64_t token, int window) {
     return last != 0 && token + 1 - last <= (uint64_t) window;
 }
 
+/// Which CPU lookup the SSD share counts: one whose blob has no RAM place (the CPU reads it from the mapped file), or whose
+/// RAM place a file read is filling for this very lookup (`reading`). A lookup served from a place that an earlier lookup
+/// already filled is a RAM lookup: that read was counted by the lookup that started it. The SSD lookups are a subset of
+/// the CPU's, so VRAM, second card, bus copy and CPU still add up to the routed lookups.
+inline bool file_lookup(bool in_ram_place, bool reading) { return !in_ram_place || reading; }
+
 /// How many experts of every layer each place holds.
 struct Homes {
     int main = 0;   ///< on the main card and nowhere else; 0 when its slots are only copies of the RAM tier
@@ -394,6 +400,15 @@ inline int64_t slots_beside(uint64_t free_bytes, uint64_t keep, uint64_t one_eac
 inline int64_t grow_slots(uint64_t free_bytes, uint64_t room, uint64_t floor, uint64_t one_each, int64_t per_layer, int n_expert, int64_t cap) {
     const int64_t limit = cap >= 0 && cap < n_expert ? cap : n_expert;
     return slots_beside(free_bytes, room + floor, one_each, limit - per_layer);
+}
+
+/// The bytes of a KV floor held before the tier opens that an arrangement counts free: the floor (`floor_bytes`), at most
+/// one whole-context conversation (`one_conv`) and the caches' share of the room the arrangement leaves (`caches`), never
+/// the kernel modules' part of that room (`beside` less `modules`). Prompt workspaces cannot live in a floor's pages, so
+/// room that holds workspaces alone counts none of it.
+inline uint64_t kv_floor_credit(uint64_t floor_bytes, uint64_t one_conv, uint64_t caches, uint64_t beside, uint64_t modules) {
+    const uint64_t room = beside > modules ? beside - modules : 0;
+    return std::min(std::min(floor_bytes, one_conv), std::min(caches, room));
 }
 
 /// Whether a tier of `base` + `ext` slots per layer honours an exact count of `asked` per layer (`asked` <= 0: auto,

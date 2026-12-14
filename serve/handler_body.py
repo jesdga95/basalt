@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-import select
+import selectors
 import socket
 import threading
 
@@ -41,6 +41,9 @@ def _clean_log_token(text: str, limit: int = 64) -> str:
     """Strip ASCII control characters and bound length before printing an untrusted identifier."""
     clean = re.sub(r"[\x00-\x1f\x7f]+", " ", text).strip()
     return clean[:limit] + ("..." if len(clean) > limit else "")
+
+
+_UNREAD_BACKOFF_S = 0.5                             # wait before re-peeking a socket that still holds unread bytes
 
 
 def body_reading(shared):
@@ -109,6 +112,8 @@ def body_reading(shared):
 
         def _body(self, limit: int | None = None) -> bytes:
             """The request body, chunked or by Content-Length, at most `limit` (default shared.max_payload) bytes."""
+            self._body_read = True                     # from here the body is not read again: a drain after this
+                                                       # point has nothing left to read
             limit = shared.max_payload if limit is None else min(limit, shared.max_payload)
             if self._chunked():
                 return self._read_chunked(limit)
@@ -138,15 +143,23 @@ def body_reading(shared):
 
         def _watch_client(self, cancel: threading.Event) -> None:
             """Cancel the request when its client hangs up: a readable socket with nothing to read is EOF (the
-            request is fully read, so data is not a hang-up). Uses a socketpair to wake on done/cancel without polling."""
+            request is fully read, so data is not a hang-up). Uses a selector and socketpair to wake on done/cancel
+            without polling, and backs off while unread bytes remain in the receive buffer."""
             done = self.watch_done = WakeEvent()
             sock = self.connection
 
             def watch():
-                wake_r = wake_w = None
+                if done.is_set() or cancel.is_set():
+                    return
+                sel = wake_r = wake_w = None
                 detach_done = detach_cancel = None
+                wake_ready = False
                 try:
                     wake_r, wake_w = socket.socketpair()
+                    sel = selectors.DefaultSelector()
+                    sel.register(wake_r, selectors.EVENT_READ)
+                    wake_ready = True
+                    sel.register(sock, selectors.EVENT_READ)
                     def wake():
                         try:
                             wake_w.send(b"\x00")
@@ -158,39 +171,66 @@ def body_reading(shared):
                         cancel.add_callback(wake)
                         detach_cancel = lambda: cancel.remove_callback(wake)
                     while not done.is_set() and not cancel.is_set():
-                        readable, _, _ = select.select([sock, wake_r], [], [])
-                        if wake_r in readable:
+                        events = sel.select()
+                        if any(key.fileobj is wake_r for key, _ in events):
                             return
-                        if sock in readable and sock.recv(1, socket.MSG_PEEK) == b"":
-                            cancel.set()
-                            return
-                except (ConnectionError, TimeoutError):
-                    cancel.set()
+                        if any(key.fileobj is sock for key, _ in events):
+                            try:
+                                peek = sock.recv(1, socket.MSG_PEEK)
+                            except BlockingIOError:
+                                continue
+                            if peek == b"":
+                                if not done.is_set():
+                                    cancel.set()
+                                return
+                            # Unread bytes sit in the receive buffer (trailing data or pipelined request):
+                            # keep watching wake_r while backing off so level-triggered readiness cannot busy-spin.
+                            sel.unregister(sock)
+                            if sel.select(timeout=_UNREAD_BACKOFF_S):
+                                return
+                            if done.is_set() or cancel.is_set():
+                                return
+                            sel.register(sock, selectors.EVENT_READ)
                     return
-                except (OSError, ValueError):
-                    pass
+                except (ConnectionError, TimeoutError):
+                    if not done.is_set():
+                        cancel.set()
+                    return
+                except (OSError, ValueError, TypeError):
+                    if wake_ready:
+                        return
                 finally:
                     if detach_done is not None:
                         detach_done()
                     if detach_cancel is not None:
                         detach_cancel()
+                    if sel is not None:
+                        try:
+                            sel.close()
+                        except OSError:
+                            pass
                     for s in (wake_r, wake_w):
                         if s is not None:
                             try:
                                 s.close()
                             except OSError:
                                 pass
-                # Fallback if socketpair/select is unavailable (e.g. a mock connection without a socket fd)
-                while not done.wait(0.5) and not cancel.is_set():
+                # Fallback if socketpair/selector is unavailable
+                while not cancel.is_set() and not done.wait(_UNREAD_BACKOFF_S):
                     try:
-                        readable, _, _ = select.select([sock], [], [], 0)
-                        gone = bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
+                        with selectors.DefaultSelector() as probe:
+                            probe.register(sock, selectors.EVENT_READ)
+                            readable = bool(probe.select(timeout=0))
+                        gone = readable and sock.recv(1, socket.MSG_PEEK) == b""
+                    except BlockingIOError:
+                        gone = False
                     except (ConnectionError, TimeoutError):
                         gone = True
-                    except (OSError, ValueError):
+                    except (OSError, ValueError, TypeError):
                         return
                     if gone:
-                        cancel.set()
+                        if not done.is_set():
+                            cancel.set()
                         return
 
             threading.Thread(target=watch, daemon=True, name="client-watch").start()
