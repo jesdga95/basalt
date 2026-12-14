@@ -91,7 +91,7 @@ public:
     SharedTier& shared_tier(int card = 0) const { return shared_tier_[(size_t) card]; }
     /// What every session's batch windows share (model/batch_driver.hpp).
     model::BatchShared& batch_shared() const { return batch_; }
-    /// The forward scratch every session shares (session.cpp's Scratch, allocated by the first session): row buffers, expert
+    /// The forward scratch every session shares (session_bufs.hpp's Scratch, allocated by the first session): row buffers, expert
     /// staging and workspaces. Sessions hold only their conversation's state. One per card of a layer split.
     std::shared_ptr<void>& forward_scratch(int card = 0) const { return scratch_[(size_t) card]; }
     const model::LoadRequest& flags() const { return flags_; }

@@ -28,6 +28,8 @@ import ggufq  # noqa: E402
 from arch import for_architecture  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
 from model_file import ModelWriter  # noqa: E402
+from quant_codecs import (IQ4_NL_TABLE, Q6K_BLOCK, Q6K_BYTES, _FP8_E4M3_TABLE, _IQ4_NL_LANES,  # noqa: F401
+                         _IQ4_NL_MID, _bf16_to_f32, fp8_e4m3_table, iq4_nl, q2_0, q6_k, q8_0)
 
 
 class ConvertError(Exception):
@@ -409,89 +411,6 @@ MTP_Q8 = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", 
           "mlp.shared_expert.down_proj.weight"}
 
 
-_Q2_0_FACTORS = np.linspace(0.5, 1.0, 17, dtype=np.float32)
-
-
-def q2_0(x: np.ndarray) -> np.ndarray:
-    """Float32 values in blocks of 64 -> Q2_0 blocks (fp16 d, 16 bytes of 2-bit codes, code = q + 1, four per byte).
-        The block scale minimizes squared error over {-1, 0, 1, 2} x d (the ggml reference uses d = max|w| and never the +2 level)."""
-    x = np.asarray(x, dtype=np.float32).reshape(-1, 64)
-    nb = x.shape[0]
-    if nb == 0:
-        return np.empty(0, dtype=np.uint8)
-    out = np.empty((nb, 18), dtype=np.uint8)
-    step = min(nb, 2048)
-    buf = np.empty((step, 64), dtype=np.float32)
-    d_buf = np.empty((step, 1), dtype=np.float32)
-    err_buf = np.empty((step, 1), dtype=np.float32)
-    zero, one, lo, hi = np.float32(0.0), np.float32(1.0), np.float32(-1.0), np.float32(2.0)
-    for i in range(0, nb, step):
-        j = min(i + step, nb)
-        n = j - i
-        xc, bc, dc, ec = x[i:j], buf[:n], d_buf[:n], err_buf[:n]
-        np.abs(xc, out=bc)
-        amax = bc.max(axis=1, keepdims=True)
-        best_err = np.full((n, 1), np.inf, dtype=np.float32)
-        best_d = np.zeros_like(amax)
-        for f in _Q2_0_FACTORS:                                  # scale search range: amax/2 .. amax
-            np.multiply(amax, f, out=dc)
-            inv = np.where(dc > zero, one / np.where(dc > zero, dc, one), zero)
-            np.multiply(xc, inv, out=bc)
-            np.rint(bc, out=bc)
-            np.clip(bc, lo, hi, out=bc)
-            np.multiply(bc, dc, out=bc)
-            np.subtract(bc, xc, out=bc)
-            np.square(bc, out=bc)
-            bc.sum(axis=1, keepdims=True, out=ec)
-            better = ec < best_err
-            np.copyto(best_err, ec, where=better)
-            np.copyto(best_d, dc, where=better)
-        d16 = best_d.astype(np.float16)
-        dc[:] = d16.astype(np.float32)                           # quantize against the stored (fp16) scale
-        inv = np.where(dc > zero, one / np.where(dc > zero, dc, one), zero)
-        np.multiply(xc, inv, out=bc)
-        np.rint(bc, out=bc)
-        np.clip(bc, lo, hi, out=bc)
-        np.add(bc, one, out=bc)
-        c = bc.astype(np.uint8).reshape(n, 16, 4)
-        out[i:j, :2] = d16.view(np.uint8).reshape(n, 2)
-        out[i:j, 2:] = c[:, :, 0] | (c[:, :, 1] << np.uint8(2)) | (c[:, :, 2] << np.uint8(4)) | (c[:, :, 3] << np.uint8(6))
-    return out.reshape(-1)
-
-
-def q8_0(x: np.ndarray) -> bytes:
-    """ggml's reference rounding over rows of a float32 array: blocks of 32, fp16 d = amax / 127."""
-    b = np.asarray(x, dtype=np.float32).reshape(-1, 32)
-    nb = b.shape[0]
-    if nb == 0:
-        return b""
-    out = np.empty((nb, 34), dtype=np.uint8)
-    step = min(nb, 4096)
-    v = np.empty((step, 32), dtype=np.float32)
-    a = np.empty((step, 32), dtype=np.float32)
-    zero, one, half, c127 = np.float32(0.0), np.float32(1.0), np.float32(0.5), np.float32(127.0)
-    for i in range(0, nb, step):
-        j = min(i + step, nb)
-        n = j - i
-        bc, vc, ac = b[i:j], v[:n], a[:n]
-        np.abs(bc, out=vc)
-        d = vc.max(axis=1) / c127
-        inv = np.where(d > zero, one / np.where(d > zero, d, one), zero).astype(np.float32)
-        np.multiply(bc, inv[:, None], out=vc)
-        np.abs(vc, out=ac)
-        np.add(ac, half, out=ac)
-        np.floor(ac, out=ac)
-        np.sign(vc, out=vc)
-        np.multiply(vc, ac, out=vc)
-        out[i:j, :2] = d.astype(np.float16).view(np.uint8).reshape(n, 2)
-        out[i:j, 2:] = vc.astype(np.int8).view(np.uint8)
-    return out.tobytes()
-
-
-def _bf16_to_f32(u16: np.ndarray) -> np.ndarray:
-    return (u16.astype(np.uint32) << 16).view(np.float32)
-
-
 def mtp_blob(gu: np.ndarray, dn: np.ndarray) -> bytes:
     """One expert in the engine's blob layout: gu is its (2*ff, h/64, 18) Q2_0 rows (gate 0..ff-1, up ff..2*ff-1),
         dn its (h, ff/64, 18). Gate/up rows interleave (2r = gate r, 2r+1 = up r), then the down rows; codes of all
@@ -628,30 +547,6 @@ def draft_vocab_bytes(path, n_vocab: int | None = None) -> bytes:
 PLE_DIM = 160
 
 
-def _build_fp8_e4m3_table() -> np.ndarray:
-    """All 256 E4M3 (finite-only, bias 7) codes as float32; the two NaN codes are NaN."""
-    b = np.arange(256)
-    sign = np.where(b >> 7, -1.0, 1.0)
-    e, m = (b >> 3) & 15, b & 7
-    v = np.where(e == 0, m / 8.0 * 2.0 ** -6, (1 + m / 8.0) * 2.0 ** (e.astype(np.float64) - 7))
-    v = np.where((e == 15) & (m == 7), np.nan, v)
-    return (sign * v).astype(np.float32)
-
-
-_FP8_E4M3_TABLE = _build_fp8_e4m3_table()
-
-
-def fp8_e4m3_table() -> np.ndarray:
-    """All 256 E4M3 (finite-only, bias 7) codes as float32; the two NaN codes are NaN."""
-    return _FP8_E4M3_TABLE.copy()
-
-
-# The IQ4_NL codebook: ggml's 16 fp4 values, one signed fp16 scale per 32 values (see iq4_nl).
-IQ4_NL_TABLE = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], np.float32)
-_IQ4_NL_MID = (IQ4_NL_TABLE[:-1] + IQ4_NL_TABLE[1:]) * np.float32(0.5)
-# the inverse-scale lanes iq4_nl tries: lane 0 maps the block's largest-magnitude value to +127 (clipped to +113 when
-# it is positive), lanes 1..15 map it to -134..-120, past and onto the -127 end of the codebook
-_IQ4_NL_LANES = np.concatenate([[127.0], np.arange(-134, -119)]).astype(np.float32)
 PLE_ROW_BLOCK_BYTES = {"iq4_nl": 18, "q8_0": 34}    # a row of `dim` values is dim / 32 of these (90 and 170 at 160)
 PLE_TYPES = {"iq4_nl": ("IQ4_NL", 20), "q8_0": ("Q8_0", 8)}
 # how each PLE row format is reached from a checkpoint's FP8 codes, as the pack's conversion record states it
@@ -659,53 +554,14 @@ PLE_FP8_METHOD = {"q8_0": "blocks of 32 (ggml reference rounding)",
                   "iq4_nl": "blocks of 32 (signed scale, best of 16 by weighted least squares, ggml quantize_iq4_nl)"}
 
 
-def iq4_nl(x: np.ndarray, chunk: int = 4096) -> bytes:
-    """float32 values (a multiple of 32) -> IQ4_NL blocks of 18 bytes (ggml block_iq4_nl: fp16 d, then 16 bytes of
-    nibbles low-first). Per block of 32: each of 16 inverse scales (_IQ4_NL_LANES over the signed largest-magnitude
-    value) picks the nearest codebook entries, a least-squares fit weighted by x^2 gives each its scale, the lane of
-    least weighted error wins, and the codes are picked again against its scale. The scale is signed, so the -127 end
-    of the codebook serves a block whose largest value is positive. Adapted from ggml's quantize_iq4_nl without
-    importance weights (quantize_row_iq4_nl_impl, ntry 7; ggml-quants.c, MIT, Copyright (c) 2023-2026 The ggml
-    authors). Bounded to `chunk` blocks at a time: the lanes make 16 x 32 values per block."""
-    b = np.asarray(x, dtype=np.float32).reshape(-1, 32)
-    out = np.empty((b.shape[0], 18), np.uint8)
-    rows = np.arange(min(chunk, b.shape[0]))
-    for i in range(0, b.shape[0], chunk):
-        blk = b[i:i + chunk]
-        n = blk.shape[0]
-        mx = blk[rows[:n], np.abs(blk).argmax(axis=1)]                     # the first value of the largest magnitude
-        live = np.abs(mx) >= np.float32(1e-15)
-        safe = np.where(live, mx, np.float32(1))
-        idt = np.empty((n, 16), np.float32)
-        idt[:, 0] = np.float32(1) / (-safe / IQ4_NL_TABLE[0])
-        idt[:, 1:] = _IQ4_NL_LANES[None, 1:] / safe[:, None]
-        q = IQ4_NL_TABLE[np.searchsorted(_IQ4_NL_MID, idt[:, :, None] * blk[:, None, :], side="right")]
-        wq = (blk * blk)[:, None, :] * q
-        # summed in order over the 32 values, as ggml does, so the lane comparisons round the same way
-        sqx = np.cumsum(wq * blk[:, None, :], axis=2)[:, :, -1]
-        sq2 = np.cumsum(wq * q, axis=2)[:, :, -1]
-        with np.errstate(divide="ignore", invalid="ignore"):
-            d = np.where(sq2[:, 0] > 0, sqx[:, 0] / sq2[:, 0], np.float32(0)).astype(np.float32)
-            best = d * sqx[:, 0]
-            for t in range(1, 16):
-                take = (sq2[:, t] > 0) & (sqx[:, t] * sqx[:, t] > best * sq2[:, t])
-                dt = np.where(take, sqx[:, t] / sq2[:, t], d).astype(np.float32)
-                best = np.where(take, dt * sqx[:, t], best).astype(np.float32)
-                d = dt
-            d = np.where(live, d, np.float32(0)).astype(np.float32)
-            inv = np.where(d != 0, np.float32(1) / d, np.float32(0)).astype(np.float32)
-        codes = np.searchsorted(_IQ4_NL_MID, inv[:, None] * blk, side="right").astype(np.uint8)
-        out[i:i + n, :2] = d.astype(np.float16).view(np.uint8).reshape(-1, 2)
-        out[i:i + n, 2:] = codes[:, :16] | (codes[:, 16:] << 4)
-    return out.tobytes()
-
-
 def fp8_rows_to_iq4_nl(raw: np.ndarray, scale: float) -> bytes:
     """Rows of PLE_DIM FP8 codes times the tensor's scale -> IQ4_NL rows (5 blocks of 18 bytes each)."""
-    x = fp8_e4m3_table()[raw.reshape(-1)] * np.float32(scale)
-    if not np.isfinite(x).all():
+    with np.errstate(invalid="ignore", over="ignore"):
+        lut = _FP8_E4M3_TABLE * np.float32(scale)
+    flat = raw.reshape(-1)
+    if (~np.isfinite(lut))[flat].any():
         raise ConvertError("the FP8 table holds a non-finite value")
-    return iq4_nl(x)
+    return iq4_nl(lut[flat])
 
 
 def fp8_rows_to_q8_0(raw: np.ndarray, scale: float) -> bytes:
@@ -836,58 +692,6 @@ class PleFp8:
 
 
 # ------------------------------------------------------------------ Q6_K requantization of the dense projections
-Q6K_BLOCK, Q6K_BYTES = 256, 210
-
-
-def q6_k(x: np.ndarray) -> bytes:
-    """Q6_K blocks of 256 over a float32 array (length a multiple of 256): per 16-value group the least-squares
-    scale from the signed-max starting grid, 8-bit group scales against one fp16 super-scale, values re-rounded
-    against the scales as stored. The layout is ggml block_q6_K.
-
-    Every per-group term is built by 16 explicit elementwise steps instead of a reduction over the last axis: a bulk
-    reduction can return wrong sums for these shapes, which shows up as whole 16-value groups turning to zero. The
-    elementwise form is exact and costs nothing at this width."""
-    nb = x.size // Q6K_BLOCK
-    x = np.ascontiguousarray(x, dtype=np.float32).reshape(nb, 16, 16)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        # the signed value of the largest magnitude in each group (the first of equals, as argmax takes)
-        mx = x[:, :, 0].copy()
-        for k in range(1, 16):
-            v = x[:, :, k]
-            mx = np.where(np.abs(v) > np.abs(mx), v, mx)
-        start = np.where(mx != 0, -32.0 / np.where(mx == 0, 1, mx), 0.0)
-        l = np.clip(np.rint(x * start[..., None]), -32, 31)
-        x64 = x.astype(np.float64)
-        l64 = l.astype(np.float64)
-        den = np.zeros((nb, 16))
-        num = np.zeros((nb, 16))
-        for k in range(16):
-            c, v = l64[:, :, k], x64[:, :, k]
-            den += c * c
-            num += v * c
-        scale = np.where(den > 0, num / np.where(den == 0, 1, den), 0.0)
-        smax = scale[:, 0].copy()
-        for g in range(1, 16):
-            smax = np.where(np.abs(scale[:, g]) > np.abs(smax), scale[:, g], smax)
-        d = smax / 127.0
-        d16 = d.astype(np.float16)
-        sc = np.clip(np.rint(scale / np.where(d == 0, 1, d)[..., None]), -128, 127)
-        eff = d16.astype(np.float32)[..., None] * sc
-        q = np.where(eff[..., None] != 0, np.rint(x / np.where(eff == 0, 1, eff)[..., None]), 0)
-    q = np.clip(q, -32, 31).astype(np.int32) + 32
-    q = q.reshape(nb, 2, 4, 32)
-    ql = np.empty((nb, 2, 64), np.uint8)
-    ql[..., :32] = (q[:, :, 0] & 15) | ((q[:, :, 2] & 15) << 4)
-    ql[..., 32:] = (q[:, :, 1] & 15) | ((q[:, :, 3] & 15) << 4)
-    qh = (q[:, :, 0] >> 4) | ((q[:, :, 1] >> 4) << 2) | ((q[:, :, 2] >> 4) << 4) | ((q[:, :, 3] >> 4) << 6)
-    out = np.empty((nb, Q6K_BYTES), np.uint8)
-    out[:, 0:128] = ql.reshape(nb, 128)
-    out[:, 128:192] = qh.astype(np.uint8).reshape(nb, 64)
-    out[:, 192:208] = sc.astype(np.int8).view(np.uint8).reshape(nb, 16)
-    out[:, 208:210] = d16.view(np.uint8).reshape(nb, 2)
-    return out.tobytes()
-
-
 # Q8_0 dense tensors of a pack that move to Q6_K: GGUF name pattern -> checkpoint name under `layers.N.`.
 Q6K_TARGETS = [
     (re.compile(r"blk\.(\d+)\.attn_qkv\.weight"), "linear_attn.in_proj_qkv"),

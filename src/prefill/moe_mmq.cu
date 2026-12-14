@@ -86,10 +86,15 @@ __global__ void q2_kernel(const uint8_t* __restrict__ blob, uint16_t* __restrict
         return;
     }
     const uint4 q = *(const uint4*) codes;
-    const uint16_t* qh = (const uint16_t*) &q;
     out[0] = *scale;
-#pragma unroll
-    for (int k = 0; k < 8; ++k) out[1 + k] = qh[k];
+    out[1] = (uint16_t) (q.x & 0xffffu);
+    out[2] = (uint16_t) (q.x >> 16);
+    out[3] = (uint16_t) (q.y & 0xffffu);
+    out[4] = (uint16_t) (q.y >> 16);
+    out[5] = (uint16_t) (q.z & 0xffffu);
+    out[6] = (uint16_t) (q.z >> 16);
+    out[7] = (uint16_t) (q.w & 0xffffu);
+    out[8] = (uint16_t) (q.w >> 16);
 }
 
 template <bool CAP>

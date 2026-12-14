@@ -19,7 +19,7 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
 
 ## Memory
 
-- **Context:** `--max-context`, default 8,192. The KV cache grows with it. `--kv fp16` (default), `int8` (half the VRAM), `q4_0`,
+- **Context:** `--max-context`, default 8,192. The KV cache grows with it. `--kv fp16` (default), `int8` (half the VRAM), `nvfp4`,
   `k8v4` and the experimental `k8v5` (928 bytes per cell against `int8`'s 1,056 and `k8v4`'s 816) trade precision for VRAM
   ([precision](../precision/qwen38-flash-next.md#measured-costs)).
 - **Experts:** the main card's cache holds the most routed ones, system RAM the rest, and an adaptive tier moves them as the
@@ -49,7 +49,9 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
   cache reaches the slots a prompt chunk needs, past which a request is refused. The cells come from the VRAM free above the
   reserve (with slots, above the window graphs' room too), then from the expert cache's tail. The server's `kv` line states
   the same ceiling in GiB and tokens ([the console log](../running.md#the-console-log)), and `/v1/status` gives its current value as
-  `context.elastic_kv_ceiling` (null without elastic KV), so a client can compact a conversation first.
+  `context.elastic_kv_ceiling` (null without elastic KV), so a client can compact a conversation first. `--kv-pool N` or
+  `full` holds the KV of N tokens (or of every slot's whole context) from the end of the start: those cells take no VRAM
+  when a request backs them and give none back, and the ceiling counts them ([running](../running.md#concurrent-requests)).
 
 ## Long prompts
 
@@ -74,7 +76,7 @@ and prose least.
 Slots come from the elastic KV: one request runs at a time unless `--max-running N` asks for up to 64
 ([running](../running.md#concurrent-requests)), and the batch windows are sized for N slots, so more slots leave a smaller
 expert cache. A start whose KV is not elastic (`--kv-resident`, `--vram-elastic`, a context the elastic base
-covers) gives each of its N slots the whole context. A layer split whose cards cannot hold a slot of the whole context beside one conversation runs one conversation with no slots. Every `--kv` format serves its slots: `fp16` (resident), `int8`, `k8v5`, `q4_0` and `nvfp4` (resident or streamed) run the slots' rows in shared windows, and `k8v4` and streamed `fp16` have no shared-window attention kernel, so their
+covers) gives each of its N slots the whole context. A layer split whose cards cannot hold a slot of the whole context beside one conversation runs one conversation with no slots. Every `--kv` format serves its slots: `fp16` (resident), `int8`, `k8v5` and `nvfp4` (resident or streamed) run the slots' rows in shared windows, and `k8v4` and streamed `fp16` have no shared-window attention kernel, so their
 slots take turns on the single-stream
 window (about a tenth below one stream's speed in total, not a gain from more streams). A slot backs the KV cells its conversation
 holds (its running state and as many cells again as it has, from the expert cache), an idle conversation's KV moves to RAM when
@@ -94,11 +96,14 @@ machine; frames decode on the GPU with NVDEC ([video](../running.md#video)).
 - **A call inside the thinking:** the model may write the call before its own `</think>`. A call there ends the thinking
   and is a call, as Qwen's own parsers take one: at the start of a line, outside code. A tag the thinking mentions in a
   sentence, on a line with no name behind it, or inside a code fence or an inline span stays thinking text, so a turn
-  that reads or quotes call markup keeps its thinking.
+  that reads or quotes call markup keeps its thinking. The quote test looks at the tag's own line: a quote left open on an
+  earlier line neither hides a later call nor turns one into text. A fence the thinking ended inside still pairs the answer's fence
+  lines, but it does not turn a call the model writes in its answer into text.
 - **A marker inside a quote:** a turn that writes about the end-of-turn marker ("the parser extracts `<|im_end|>`") ends
   its answer on it. Where the answer stops just inside a quote the model opened, the marker stays text and the reply goes
   on, so the answer is not cut in the middle of a sentence. A quote that closes one, as at the end of an answer wrapped
-  in quotes, opens nothing, so the marker after it ends the turn.
+  in quotes, opens nothing, so the marker after it ends the turn. An apostrophe inside a word is no quote at all:
+  `It's called 'strata'` ends after its pair of quotes, and the marker there ends the turn.
 - **Replayed thinking:** an earlier turn's thinking goes back into the prompt with its tags as text, so a call written there is
   never a marker.
 

@@ -1,0 +1,36 @@
+{
+  "submitter": "NeKon69",
+  "date": "2026-12-10",
+  "commit": "e77dcdc48e",
+  "engine_version": "0.7.2",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070",
+      "vram_gib": 12,
+      "power_w": 250,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.7
+    }
+  ],
+  "ram_gib": 31,
+  "cpu": "AMD Ryzen 5 7500F, 6 cores",
+  "ram_gbps": 62.0,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 10377.1,
+  "prefill_64k_tps": 11691.3,
+  "decode_tps": 377.4,
+  "decode_conv_tps": 237.5,
+  "decode_struct_tps": 505.1,
+  "decode_prose_tps": 195.2,
+  "accept_conv_pct": 67.0,
+  "accept_struct_pct": 95.1,
+  "accept_prose_pct": 58.7,
+  "draft_len_conv": 2.7,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.6,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

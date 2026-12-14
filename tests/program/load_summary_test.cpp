@@ -61,9 +61,9 @@ int main() {
         is(s.tick(30.0), "", "and no periodic line follows");
     }
     {   // a failure prints no ready line
-        LoadSummary s("basalt-probe", false, 0.0);
+        LoadSummary s("basalt-bench", false, 0.0);
         is(s.finish(5.0, false), "", "a failed start prints no ready line");
-        is(s.finish(5.0, true), "basalt-probe: engine ready in 5 s\n", "and the label is the caller's");
+        is(s.finish(5.0, true), "basalt-bench: engine ready in 5 s\n", "and the label is the caller's");
     }
     {   // a terminal
         LoadSummary s("basalt-bench", true, 0.0);
