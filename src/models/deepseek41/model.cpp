@@ -24,6 +24,7 @@
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/session.hpp"
+#include "models/deepseek41/stq_peer_prefill.hpp"
 
 #include <cuda_runtime.h>
 
@@ -285,16 +286,34 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.share_max_tokens = prefillp::kMaxChunk;
     // EXL3/STQ packs skip MMQ PeerShare and instead run parallel STQ peer prefill when a peer card has headroom.
     bool has_stq_layer = false;
+    uint64_t max_stq_blob = 0;
+    auto is_stq_type = [](int t) {
+        return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t);
+    };
     for (const auto& tl : s.layers) {
-        if (kernels::cpu::exl3_supported(tl.gu_type) || kernels::cpu::stq_pair_supported(tl.gu_type)) {
-            has_stq_layer = true;
-            break;
+        bool layer_stq = is_stq_type(tl.gu_type) || is_stq_type(tl.d_type);
+        if (!layer_stq) {
+            for (int t : tl.expert_gu_type)
+                if (is_stq_type(t)) { layer_stq = true; break; }
         }
-        for (int t : tl.expert_gu_type)
-            if (kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t)) { has_stq_layer = true; break; }
-        if (has_stq_layer) break;
+        if (!layer_stq) {
+            for (int t : tl.expert_d_type)
+                if (is_stq_type(t)) { layer_stq = true; break; }
+        }
+        if (!layer_stq) continue;
+        has_stq_layer = true;
+        max_stq_blob = std::max(max_stq_blob, tl.blob_bytes);
+        for (uint64_t b : tl.expert_bytes) max_stq_blob = std::max(max_stq_blob, b);
     }
-    if (has_stq_layer && s.share_max_tokens > 0) s.peer_prefill_reserve_bytes = 448ull << 20;
+    if (has_stq_layer && s.share_max_tokens > 0) {
+        StqPeerPrefill::Dims sp;
+        sp.n_embd = g.n_embd;
+        sp.n_ff = g.n_ff_exp;
+        sp.max_tokens = s.share_max_tokens;
+        sp.max_rows = (int64_t) s.share_max_tokens * g.n_used;
+        sp.max_blob_bytes = max_stq_blob;
+        s.peer_prefill_reserve_bytes = StqPeerPrefill::min_reserve_bytes(sp);
+    }
     // the image encoder's cuBLAS handle takes host memory when created, so it opens before the RAM tier reads the free
     // memory, with the prompt path's buffers: the first card's tier opens them once - PromptHost::open is not
     // idempotent, a second call would overwrite its pointers and leak the first allocation - and the second card's
