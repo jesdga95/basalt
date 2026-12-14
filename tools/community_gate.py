@@ -107,7 +107,8 @@ def check_engine_args(row, label, gate):
     if ple is not None and ple not in cb.PLE_IO:
         gate.fail(f"{label}: ple_io must be one of " + ", ".join(cb.PLE_IO))
         return
-    passed = toks[toks.index("--ple-io") + 1] if "--ple-io" in toks else None
+    at = toks.index("--ple-io") if "--ple-io" in toks else -1
+    passed = toks[at + 1] if 0 <= at < len(toks) - 1 else None
     if passed is not None or ple is not None:
         if ple != passed:
             gate.fail(f"{label}: ple_io must match the --ple-io the engine_args record")

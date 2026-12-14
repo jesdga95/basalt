@@ -155,6 +155,11 @@ int main(int argc, char** argv) {
               "the mode is written after the kv", text);
         CommunityRow back;
         check(community_parse_row(text, back, err) && back.ple_io == "ram", "the mode reads back", err);
+        r.ple_io = "direct";
+        check(community_row_text(r).find("\"ple_io\": \"direct\"") != std::string::npos &&
+                  community_parse_row(community_row_text(r), back, err) && back.ple_io == "direct",
+              "the default mode is written and reads back as given", err);
+        r.ple_io = "ram";
         check(community_same_setup(plain_row(), r) && community_same_setup(r, plain_row()),
               "a row without the mode matches the row with it");
         r.ple_io = "direct";

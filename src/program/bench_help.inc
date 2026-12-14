@@ -35,9 +35,10 @@
     "                     prefill_64k_tps = engine tokens/s of those requests; the row also records the CPU, the RAM read speed and, per GPU, the\n" \
     "                     PCIe link (maximum generation and width) and the pinned host-to-device copy speed, measured before the engine starts; decode_tps = tokens / decode time\n" \
     "                     summed over conv, struct and prose (token-weighted); the per-fixture decode speeds, acceptance and draft length and the engine\n" \
-    "                     arguments are recorded too. Needs NVML for the GPU names, VRAM and enforced power limits. Only\n" \
-    "                     --model, --submitter, --community-dir, --fixtures, --logs and --print-command may be given with it:\n" \
-    "                     any other option or engine flag would make rows incomparable and is refused\n" \
+    "                     arguments are recorded too, and with them the n-gram read mode the run passed. Needs NVML for the GPU names, VRAM and enforced power limits. Only\n" \
+    "                     --model, --submitter, --community-dir, --fixtures, --logs and --print-command may be given with it, plus\n" \
+    "                     --ple-io direct|ram after -- (the row records the mode): any other option or engine flag would make\n" \
+    "                     rows incomparable and is refused\n" \
     "  --submitter NAME   the name shown in the table, written into the row (required with --community)\n" \
     "  --community-dir DIR  the community folder the run file is written under, DIR/runs/MODEL/ID.json (default: docs/community\n" \
     "                     of the checkout this build came from); when it cannot be written the row is printed instead\n"

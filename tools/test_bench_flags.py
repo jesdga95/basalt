@@ -179,6 +179,14 @@ class BenchFlags(unittest.TestCase):
         r = subprocess.run([*base, "--", "--ple-io", "ram", "--ple-io", "direct"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 2)
         self.assertIn("direct or ram", r.stderr)
+        # the long form needs no "--": the bench routes the engine flag to the engine either way
+        r = subprocess.run([*base, "--ple-io", "ram"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        cmd = r.stdout.split()
+        self.assertEqual(cmd[cmd.index("--ple-io") + 1], "ram")
+        r = subprocess.run([*base, "--", "--ple-io"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("direct or ram", r.stderr)
 
     def test_a_card_list_needs_a_mode(self):
         r = subprocess.run([str(BENCH), "--model", "m.basalt", "--print-command", "--gpu", "0,1"], capture_output=True, text=True)

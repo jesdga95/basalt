@@ -24,7 +24,7 @@ Optional fields, recorded by `--community` from the same three decode requests (
 - `decode_conv_tps`, `decode_struct_tps`, `decode_prose_tps`: that fixture's generated tokens over its decode time. `decode_tps` stays the sum of the three fixtures' tokens over the sum of their decode times (token-weighted, not the mean of these three).
 - `accept_conv_pct`, `accept_struct_pct`, `accept_prose_pct`: draft tokens the model accepted over draft tokens it offered, in percent, and `draft_len_conv`, `draft_len_struct`, `draft_len_prose`: the mean number of draft tokens offered per decode window. Both are left out for a fixture the model did not draft in.
 - `engine_args`: the arguments the preset passed the engine, without the model path (at most 300 characters).
-- `ple_io`: the `--ple-io` mode the run passed the engine (`direct` or `ram`), on the models with an n-gram table; the preset records what was in force, so a row measured over the 4 KiB read path is told from one measured over the table in RAM. Omitted when the run passed none (older rows stay valid).
+- `ple_io`: the `--ple-io` mode the run passed the engine (`direct` or `ram`), on the models with an n-gram table; the row records the mode the run passed, so a row measured over the 4 KiB read path is told from one measured over the table in RAM. Omitted when the run passed none (older rows stay valid).
 
 The bench writes the file in the house format. After a hand edit, run `python3 tools/check_benchmarks.py --fix docs/community`; it rewrites the files in the house format and validates the folder. CI runs the same checker without `--fix` and fails on any other format. A benchmark-only pull request skips the full build.
 

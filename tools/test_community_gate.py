@@ -418,6 +418,10 @@ class PleIo(unittest.TestCase):
         errs = []
         cb.check_row(r, errs.append)
         self.assertTrue(any("ple_io" in e for e in errs), errs)
+        r = good_row(engine_args="--gpu 0 --ple-io")            # a dangling mode: an error, not a traceback
+        errs = []
+        cb.check_row(r, errs.append)
+        self.assertTrue(any("--ple-io" in e for e in errs), errs)
         r = good_row()                                   # an older row without the field
         errs = []
         cb.check_row(r, errs.append)
@@ -440,6 +444,10 @@ class PleIo(unittest.TestCase):
         self.assertEqual(g.status, "fail")
         self.assertTrue(any("ple_io" in why for why in g.reasons), g.reasons)
         r = good_row(ple_io="ram", engine_args="--gpu 0 --ple-io mmap")
+        g = run(added=[r])
+        self.assertEqual(g.status, "fail")
+        self.assertTrue(any("--ple-io" in why for why in g.reasons), g.reasons)
+        r = good_row(engine_args="--gpu 0 --ple-io")     # a dangling mode in engine_args
         g = run(added=[r])
         self.assertEqual(g.status, "fail")
         self.assertTrue(any("--ple-io" in why for why in g.reasons), g.reasons)

@@ -143,8 +143,11 @@ def check_row(r, err):
     if "ple_io" in r and r["ple_io"] not in PLE_IO:
         err("ple_io must be one of " + ", ".join(PLE_IO))
     args = r["engine_args"].split() if isinstance(r.get("engine_args"), str) else []
-    passed = args[args.index("--ple-io") + 1] if "--ple-io" in args else None
-    if passed is not None or "ple_io" in r:
+    at = args.index("--ple-io") if "--ple-io" in args else -1
+    passed = args[at + 1] if 0 <= at < len(args) - 1 else None
+    if at >= 0 and passed is None:
+        err("engine_args ends with --ple-io and no mode")
+    elif passed is not None or "ple_io" in r:
         if r.get("ple_io") != passed:
             err("ple_io must match the --ple-io the engine_args record")
     if "notes" in r and not (isinstance(r["notes"], str) and len(r["notes"]) <= 200):
