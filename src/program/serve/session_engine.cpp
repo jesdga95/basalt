@@ -115,6 +115,7 @@ int SessionRuntime::init_after_input() {
     kv_ceiling_note();
     std::printf("READY %lld stop\n", (long long) o.max_context);
     std::fflush(stdout);
+    basalt::core::progress_at("idle");
     return 0;
 }
 
@@ -179,6 +180,7 @@ void SessionRuntime::sleep_command(bool down, std::string& e, std::string& reply
 
 int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::model::ModelAdapter& adapter,
                 basalt::model::Started& started) {
+    basalt::core::progress_at("starting the session");
     std::string err;
     SessionRuntime runtime(o, file, err, started);
     const basalt::core::GpuLeftRunningExit left_running;

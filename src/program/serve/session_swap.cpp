@@ -2,6 +2,9 @@
 // batch window, and the image encoder's commands.
 #include "session_runtime.hpp"
 
+#include <cctype>
+#include <iomanip>
+
 namespace basalt::program::serve {
 
 // Slot `b` preempted: its cells to RAM and its pool pages back (swap preemption); false when they could not be saved.
@@ -89,9 +92,15 @@ void SessionRuntime::sched_note() {
             which += (which.empty() ? "" : ",") + std::to_string(b);
         }
     }
-    if (running == sched_running_ && swapped == sched_swapped_) return;
+    // a slot that resumes and another preempted in one round leave both counts as they were: the slots and the
+    // preemption count still moved, so the line goes out again
+    if (running == sched_running_ && swapped == sched_swapped_ && preempted_total_ == sched_preemptions_ &&
+        which == sched_which_)
+        return;
     sched_running_ = running;
     sched_swapped_ = swapped;
+    sched_preemptions_ = preempted_total_;
+    sched_which_ = which;
     std::printf("INFO running=%d preempted=%d preemptions=%lld preempted_slots=%s\n", running, swapped, (long long) preempted_total_,
                 which.empty() ? "-" : which.c_str());
     std::fflush(stdout);
@@ -240,8 +249,19 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         std::string word;
         in >> word;
         std::vector<std::string> words;
-        while (in >> word) words.push_back(word);
-        if (words.empty() || words.size() % 2 != 0) fail = "expected: ENC <image> <out> ...";
+        constexpr const char* usage = "expected: ENC <image> <out> ...";
+        for (;;) {
+            in >> std::ws;
+            if (in.eof()) break;
+            if (!(in >> std::quoted(word)) || word.empty()) { fail = usage; break; }
+            const int next = in.peek();
+            if (next != std::char_traits<char>::eof() && !std::isspace(static_cast<unsigned char>(next))) {
+                fail = usage;
+                break;
+            }
+            words.push_back(word);
+        }
+        if (words.empty() || words.size() % 2 != 0) fail = usage;
         for (size_t i = 0; i + 1 < words.size() && fail.empty(); i += 2) {
             std::vector<uint8_t> bytes;
             if (std::FILE* fi = basalt::platform::open_file_utf8(words[i], "rb")) {
