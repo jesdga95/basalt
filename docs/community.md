@@ -18,6 +18,7 @@ Optional fields, recorded by `--community` before the engine starts (`basalt-ben
 - `ram_gbps`: host RAM read speed in GB/s, one thread per physical core streaming a 2 GiB buffer, best of several passes.
 - per GPU, `pcie`: the link as the driver reports it, e.g. "5.0 x16": the maximum generation (the current one drops at idle) and the current width (the maximum width is the card's, not the slot's, so a slot shared between two cards reads x8).
 - per GPU, `h2d_gbps`: pinned host-to-device copy speed in GB/s, best of several 256 MiB copies.
+- per GPU, `sm_mhz` and `mem_mhz`: peak SM and memory clock rates in MHz observed across the benchmark requests (falling back to NVML's reported/max clock when idle).
 
 Optional fields, recorded by `--community` from the same three decode requests (older rows lack them; `decode_tps` keeps its meaning, so old and new rows compare):
 

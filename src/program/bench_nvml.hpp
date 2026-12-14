@@ -16,6 +16,7 @@ public:
         double effective_power_limit_w() const { return power_limit_w > 0 ? power_limit_w : power_enforced_w; }
         double vram_gib = -1;
         int sm_mhz = -1, mem_mhz = -1;
+        int max_sm_mhz = -1, max_mem_mhz = -1;
         int pcie_gen = -1, pcie_width = -1;   // the link's maximum generation and its current width: the generation drops at idle, the width does not, and the
                                           // maximum width is the card's, not the slot's
     };
@@ -33,6 +34,7 @@ public:
         plim_ = lib_.sym<int (*)(void*, unsigned*)>("nvmlDeviceGetPowerManagementLimit");
         pcon_ = lib_.sym<int (*)(void*, unsigned*, unsigned*)>("nvmlDeviceGetPowerManagementLimitConstraints");
         clk_ = lib_.sym<int (*)(void*, int, unsigned*)>("nvmlDeviceGetClockInfo");
+        maxclk_ = lib_.sym<int (*)(void*, int, unsigned*)>("nvmlDeviceGetMaxClockInfo");
         enf_ = lib_.sym<int (*)(void*, unsigned*)>("nvmlDeviceGetEnforcedPowerLimit");
         mem_ = lib_.sym<int (*)(void*, MemInfo*)>("nvmlDeviceGetMemoryInfo");
         bus_ = lib_.sym<int (*)(const char*, void**)>("nvmlDeviceGetHandleByPciBusId_v2");
@@ -91,6 +93,8 @@ private:
         unsigned c = 0;
         if (clk_ && clk_(h, 1, &c) == 0) s.sm_mhz = (int) c;    // NVML_CLOCK_SM
         if (clk_ && clk_(h, 2, &c) == 0) s.mem_mhz = (int) c;   // NVML_CLOCK_MEM
+        if (maxclk_ && maxclk_(h, 1, &c) == 0) s.max_sm_mhz = (int) c;
+        if (maxclk_ && maxclk_(h, 2, &c) == 0) s.max_mem_mhz = (int) c;
         if (maxgen_ && maxgen_(h, &c) == 0) s.pcie_gen = (int) c;
         if (maxwid_ && maxwid_(h, &c) == 0) s.pcie_width = (int) c;
         return s;
@@ -113,6 +117,7 @@ private:
     int (*plim_)(void*, unsigned*) = nullptr;
     int (*pcon_)(void*, unsigned*, unsigned*) = nullptr;
     int (*clk_)(void*, int, unsigned*) = nullptr;
+    int (*maxclk_)(void*, int, unsigned*) = nullptr;
 };
 
 // ---------------------------------------------------------------------------------------------- hardware

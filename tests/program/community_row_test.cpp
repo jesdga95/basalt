@@ -31,7 +31,7 @@ CommunityRow plain_row() {
     CommunityRow r;
     r.submitter = "tester"; r.date = "2026-10-24"; r.commit = "abc1234"; r.engine_version = BASALT_VERSION; r.preset = "community-1";
     r.model = "Qwen3.8-Flash-Next"; r.kv = "int8";
-    r.gpus = {{"RTX 5090", 32, 400, "5.0 x16", 55.3}, {"RTX 5060 Ti", 16, 180, "5.0 x8", 27.9}};
+    r.gpus = {{"RTX 5090", 32, 400, "5.0 x16", 55.3, 2910, 14001}, {"RTX 5060 Ti", 16, 180, "5.0 x8", 27.9, 2572, 14001}};
     r.cpu = "Test CPU 9, 16 cores";
     r.ram_gib = 64; r.ram_gbps = 78.2; r.os = "Linux"; r.quant = "NVFP4";
     r.prefill_16k_tps = 1234.5; r.prefill_64k_tps = 2345.6; r.decode_tps = 345.7;
@@ -126,8 +126,8 @@ int main(int argc, char** argv) {
     const std::string one =
         "{\n  \"submitter\": \"tester\",\n  \"date\": \"2026-10-24\",\n  \"commit\": \"abc1234\",\n  \"engine_version\": \"" BASALT_VERSION "\",\n"
         "  \"preset\": \"community-1\",\n  \"model\": \"Qwen3.8-Flash-Next\",\n  \"gpus\": [\n    {\n      \"name\": \"RTX 5090\",\n"
-        "      \"vram_gib\": 32,\n      \"power_w\": 400,\n      \"pcie\": \"5.0 x16\",\n      \"h2d_gbps\": 55.3\n    },\n    {\n      \"name\": \"RTX 5060 Ti\",\n"
-        "      \"vram_gib\": 16,\n      \"power_w\": 180,\n      \"pcie\": \"5.0 x8\",\n      \"h2d_gbps\": 27.9\n    }\n  ],\n  \"ram_gib\": 64,\n"
+        "      \"vram_gib\": 32,\n      \"power_w\": 400,\n      \"pcie\": \"5.0 x16\",\n      \"h2d_gbps\": 55.3,\n      \"sm_mhz\": 2910,\n      \"mem_mhz\": 14001\n    },\n    {\n      \"name\": \"RTX 5060 Ti\",\n"
+        "      \"vram_gib\": 16,\n      \"power_w\": 180,\n      \"pcie\": \"5.0 x8\",\n      \"h2d_gbps\": 27.9,\n      \"sm_mhz\": 2572,\n      \"mem_mhz\": 14001\n    }\n  ],\n  \"ram_gib\": 64,\n"
         "  \"cpu\": \"Test CPU 9, 16 cores\",\n  \"ram_gbps\": 78.2,\n"
         "  \"os\": \"Linux\",\n  \"quant\": \"NVFP4\",\n  \"kv\": \"int8\",\n  \"prefill_16k_tps\": 1234.5,\n"
         "  \"prefill_64k_tps\": 2345.6,\n  \"decode_tps\": 345.7,\n"
