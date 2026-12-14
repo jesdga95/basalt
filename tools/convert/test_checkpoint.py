@@ -434,6 +434,13 @@ class UnexpectedTensorTest(unittest.TestCase):
             C.Checkpoint(self.build(other={"lm_head.weight": ("BF16", (2,), bytes(4))}))
         ok = {"model.language_model.layers.0.ple.ple_embedding.layer_multipliers": ("I64", (1,), bytes(8))}
         C.Checkpoint(self.build(other=ok))
+        hc = {
+            "model.language_model.layers.0.attn_hyper_connection.hc_norm.weight": ("BF16", (4,), bytes(8)),
+            "model.language_model.hyper_connection_mixer.hc_norm.weight": ("BF16", (4,), bytes(8)),
+        }
+        ck = C.Checkpoint(self.build(other=hc))
+        for k in hc:
+            self.assertIn(k, ck.order)
 
 
 class CompleteSetTest(unittest.TestCase):
