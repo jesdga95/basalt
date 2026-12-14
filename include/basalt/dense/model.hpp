@@ -228,6 +228,20 @@ uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int6
 uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv = 0, int64_t kv_resident = 0);
 /// Device bytes a session's block drafter keeps (its context ring and its window rows); 0 without one.
 uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd);
+/// Device bytes one position of context takes from the KV pool: every attention layer's cell on the card, and the MTP
+/// drafter's.
+uint64_t position_bytes(const Geometry& g, const Options& o);
+/// What the KV pool leaves free beside the reserve for what the engine allocates later (the batch windows' graphs, the image
+/// encoder's per-request buffers).
+uint64_t pool_spare_bytes(const Options& o);
+/// The bytes of the Q8_0 planes copy the decode windows read of a matrix of `type` (decode_planes, decode_drafter): a
+/// Q8_0 matrix whose rows are whole 256-value groups; 0 for any other, which they read as it is.
+uint64_t q8_planes_bytes(int type, int64_t rows, int64_t cols);
+/// The rows of the MTP drafter's head (mtp_vocab): the first 65536 tokens of an F8 or NVFP4-planes head, else every row.
+int64_t mtp_head_rows(int head_type, int64_t head_rows, int64_t n_vocab);
+/// Device bytes a one-card start of `o` holds beside its weights and its sessions: the decode windows' arena, the prompt
+/// workspaces of a full chunk, the routed experts' scratch, and the prompt copies of streamed or NVFP4 cells.
+uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDrafter& bd);
 /// What a two-card layer split divides for `o` (its sessions, context and drafter): per layer its weights (`layer_weights`)
 /// and every slot's cells and state there; per card what it holds whatever its layers: the main card `main_weights` (head,
 /// norms, drafter), the shared scratch, each slot's rest and the hand-off buffers, the second card its scratch and landing

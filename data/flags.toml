@@ -83,7 +83,7 @@ gpu-mode.help = "what two or more GPUs do together, required with them: peer (th
 gpu-share.flag = {value = "A,B,..", type = "string"}
 gpu-share.help = "the cards' relative shares, one positive number per card in the order of --gpu\n(like 3,1); not with one card"
 gpu-plan.help = "print the GPU choice as one JSON line and exit (no model needed)"
-gpu-plan.doc = {binary = "engine", default = "", text = "Print the `--gpu`, `--gpu-mode` and `--gpu-share` choice as JSON and exit."}
+gpu-plan.doc = {binary = "engine", default = "", text = "Print the `--gpu`, `--gpu-mode` and `--gpu-share` choice as JSON, with what the start would place on each card and in RAM ([the memory section](gpus.md#what-fits-the-plans-memory-section)), and exit."}
 mtp-window.flag = {value = "N", type = "i64", default = 32768, models = ["qwen4exp"]}
 mtp-window.help = "the drafter attends to the last N cells (default {default}; 0 = every cell)"
 mtp-window.doc = {type = "cells", default = "32768 (`0` = all)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. The MTP drafter attends to the last N cells."}

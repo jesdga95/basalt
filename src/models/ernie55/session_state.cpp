@@ -170,7 +170,9 @@ model::Result ErnieSession::restore_cells(const std::vector<core::ConversationKv
 }
 
 // --kv-pool full|N: each card holds the pages of its DSA caches' first kv_base() positions (the floor) before they are mapped,
-// so growth above them takes new pages and a trim never gives the floor back to the driver
+// so growth above them takes new pages and a trim never gives the floor back to the driver. The floor is the model's, held
+// once per card by its first session, out of what the card has beyond the expert tier's least placement (opened next), so
+// the count a refusal names leaves the tier room to open.
 bool ErnieSession::hold_kv_floor(std::string& err) {
     if (m_.flags().kv_floor == 0) return true;
     const int64_t floor = std::min<int64_t>(m_.context(), m_.flags().kv_floor == core::kKvFloorFull ? m_.context() : m_.flags().kv_floor);
@@ -184,9 +186,10 @@ bool ErnieSession::hold_kv_floor(std::string& err) {
             return n;
         };
         ToCard here{*this, c};
-        if (bytes_at(floor) == 0) continue;
+        if (bytes_at(floor) == 0 || m_.kv_hold(c).reservoir.floor_pages() > 0) continue;
+        const uint64_t after = core::ExpertTier::least_free(m_.tier_spec(c), tier_reserve());
         if (!core::hold_kv_floor(m_.kv_hold(c), m_.flags().kv_floor, {1, m_.context(), bytes_at}, UINT64_MAX,
-                                 nc_ > 1 ? "CUDA" + std::to_string(m_.card_device(c)) : std::string(), err))
+                                 nc_ > 1 ? "CUDA" + std::to_string(m_.card_device(c)) : std::string(), err, after))
             return false;
     }
     return true;
