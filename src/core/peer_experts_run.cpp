@@ -243,6 +243,7 @@ bool PeerExperts::preload_kernels(std::string& err) {
             const basalt::kernels::moe::TilePlan w{(const unsigned long long*) none, none, none, none, none, 1};
             basalt::kernels::moe::warm_layout(L, (int) n_expert_, w, (uint16_t*) d_q8_, (uint16_t*) d_scratch_, d_out_, s);
         } else {
+            basalt::kernels::quantize_q8_1_rows_copy(d_x_, 1, n_embd_, d_q8_, nullptr, nullptr, 0, s);
             basalt::kernels::quantize_q8_1_rows(d_x_, 1, n_embd_, d_q8_, s);
             basalt::kernels::native_expert_grouped(L, (const unsigned long long*) none, none, none, none, none, 1, 1, d_q8_,
                                                    d_scratch_, d_out_, s, 1);
