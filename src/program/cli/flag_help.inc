@@ -277,7 +277,7 @@
 "                       a budget that would leave less than the RAM floor free is refused, naming\n"
 "                       the largest safe value.\n"
 "  --reuse-pin-calibration true|false  Windows server: reuse a matching expert pin measurement (default false)\n"
-"  --pin-ram-reserve-mib N  Windows server: MiB to subtract from the measured peak for pinned expert RAM (default 3072)\n"
+"  --pin-ram-reserve-mib N  Windows server: MiB to subtract from the measured peak for pinned expert RAM (default 1536, minimum effective headroom 1280 MiB)\n"
 "  --diag-peer-host-join true|false  Hy4 peer mode: launch after routing and join before the decode sum (Windows: true, Linux: false)\n"
 "  --image FILE         a picture for the one-shot prompt: its embedding block goes before the prompt\n"
 "                       token at --image-at N (every --image needs one; they rise and stay inside the prompt)\n"

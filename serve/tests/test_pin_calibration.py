@@ -8,6 +8,43 @@ from serve.engine import pin_calibration as pin
 from serve.engine.errors import EngineStartError
 
 
+class ProbePasses(unittest.TestCase):
+    def test_shorter_terminal_update_erases_previous_suffix(self):
+        with patch.object(pin.sys, "stdout") as terminal, patch("builtins.print") as output:
+            terminal.isatty.return_value = True
+            pin.probe_output(["PIN_PROGRESS 20.85 40 1234", "PIN_PROGRESS 21.00 40 1240"])
+        first, second = [call.args[0] for call in output.call_args_list[:2]]
+        self.assertEqual(len(first), len(second))
+        self.assertTrue(second.endswith("(21/40 expert layers)   "))
+
+    def test_fractional_progress_and_retry(self):
+        with patch("builtins.print") as output:
+            result = pin.probe_output(["PIN_PROGRESS 23.20 41 1234", "PIN_REFINE 23", "PIN_PEAK_BYTES 1234"])
+        self.assertEqual(result, ([1234], False, "refine-23"))
+        self.assertIn("23.2/41", output.call_args_list[0].args[0])
+
+    def test_bulk_oom_then_refine(self):
+        with patch.object(pin, "_measure_pass", side_effect=[
+            (0, "probe-small"), (100, "refine-3"), (120, None),
+        ]) as child:
+            self.assertEqual(pin.measure("basalt", [], None, None, 15, None), 120)
+            self.assertEqual([call.args[-1] for call in child.call_args_list],
+                             ["probe", "probe-small", "refine-3:100"])
+
+    def test_refine_uses_exact_peak_and_falls_back_if_it_shrank(self):
+        with patch.object(pin, "_measure_pass", side_effect=[
+            (1234, "refine-23"), (0, "probe-small"), (1190, None),
+        ]) as child:
+            self.assertEqual(pin.measure("basalt", [], None, None, 15, None), 1190)
+            self.assertEqual([call.args[-1] for call in child.call_args_list],
+                             ["probe", "refine-23:1234", "refine-0"])
+
+    def test_all_layers_fit_without_refinement(self):
+        with patch.object(pin, "_measure_pass", return_value=(100, None)) as child:
+            self.assertEqual(pin.measure("basalt", [], None, None, 15, None), 100)
+            child.assert_called_once()
+
+
 class PinCalibration(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

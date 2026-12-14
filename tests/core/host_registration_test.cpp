@@ -54,9 +54,29 @@ int main(int argc, char** argv) {
     require(ram_pin_alias({0, 32}, {a}, 40) == nullptr, "incomplete alias table accepted");
     require(pin_reserve(0) == (1ull << 30) && pin_reserve(100ull << 30) == (5ull << 30), "budget reserve");
 
+    {
+        constexpr uint64_t mib = 1ull << 20;
+        PinCalibration pin;
+        pin.calibrated = true;
+        pin.reserve = 128 * mib;
+        const std::vector<uint64_t> spans{1535 * mib, 1536 * mib, 1536 * mib};
+        pin.peak = (3072 + 946) * mib;
+        require(pin.headroom(spans, 2 * mib) == 946 * mib, "reserve counted twice");
+        require(pin.enforce_minimum(spans, 2 * mib) && pin.reserve == 1280 * mib &&
+                pin.headroom(spans, 2 * mib) == 2482 * mib, "low headroom guard");
+        pin.peak = (3072 + 1280) * mib;
+        pin.reserve = 0;
+        require(pin.enforce_minimum(spans, 2 * mib), "inclusive guard boundary");
+        pin.peak += mib;
+        pin.reserve = 0;
+        require(!pin.enforce_minimum(spans, 2 * mib) && !pin.reserve, "sufficient rounding headroom");
+        pin.peak = 512 * mib;
+        require(pin.enforce_minimum(spans, 2 * mib) && !pin.ceiling(), "peak below minimum");
+    }
     int cards = 0;
     if (cudaGetDeviceCount(&cards) != cudaSuccess || cards == 0) return 77;
     ck(cudaSetDevice(0));
+    const int peer = cards > 1 && vmm::host_mappable(1) ? 1 : -1;
     if (argc > 1 && std::strcmp(argv[1], "--internal-pin-calibration") == 0) {
         require(argc >= 4 && std::strcmp(argv[2], "probe") == 0, "expected probe mode");
         pin_calibration.measuring = true;
@@ -76,7 +96,6 @@ int main(int argc, char** argv) {
     if (cards > 1) {
         ck(cudaSetDevice(1));
         (void) host_pin_budget(allowance, why);
-    const int peer = cards > 1 && vmm::host_mappable(1) ? 1 : -1;
         ck(cudaGetDevice(&current));
         require(current == 1, "budget probe switched away from the helper card");
         ck(cudaSetDevice(0));
@@ -206,6 +225,10 @@ int main(int argc, char** argv) {
                 std::string err;
                 require(RamAllocation::allocate_experts(tier, {chunk, chunk}, false, {peer, peer}, err), "cap test");
                 require(tier[0].allocation_pinned() && tier[1].vmm_capped(), "cap did not keep one layer");
+                require(!tier[1].can_copy_on(1, RamPin{}), "pageable layer allowed a peer copy");
+                RamPin partial;
+                partial.registered_bytes = chunk - 1;
+                require(!tier[1].can_copy_on(1, partial), "partial pin allowed a swap through the tail");
                 pin_calibration.peak = 0;
                 require(RamAllocation::allocate_experts(tier, {chunk}, false, {peer}, err), "zero peak");
                 require(!tier[0].allocation_pinned() && tier[0].vmm_capped(), "zero limit must stay pageable");
@@ -225,10 +248,6 @@ int main(int argc, char** argv) {
                 ck(cudaSetDevice(d));
                 int32_t* gpu = nullptr;
                 ck(cudaMalloc(&gpu, 128));
-                require(!tier[1].can_copy_on(1, RamPin{}), "pageable layer allowed a peer copy");
-                RamPin partial;
-                partial.registered_bytes = chunk - 1;
-                require(!tier[1].can_copy_on(1, partial), "partial pin allowed a swap through the tail");
                 basalt::kernels::copy_i32_from_mapped(gpu, (const int32_t*) src, 32, nullptr);
                 int32_t back[32]{};
                 ck(cudaMemcpy(back, gpu, sizeof back, cudaMemcpyDeviceToHost));

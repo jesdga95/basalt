@@ -45,7 +45,7 @@ def identity(binary, args, env):
             files.append((str(path), stat.st_size, stat.st_mtime_ns))
         words = [arg for i, arg in enumerate(args) if arg != REUSE and (not i or args[i - 1] != REUSE)]
         devices = [(env or os.environ).get(k) for k in ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER")]
-        signature = json.dumps([1, files, words, devices, cards, ram, os.cpu_count()])
+        signature = json.dumps([2, files, words, devices, cards, ram, os.cpu_count()])
         return hashlib.sha256(signature.encode()).hexdigest(), ram
     except (ImportError, KeyError, TypeError, OSError, subprocess.SubprocessError):
         return None
@@ -76,19 +76,30 @@ def save_peak(path, key, peak):
 def probe_output(stream):
     """Show healthy spans as they arrive. Only the final PIN_PEAK_BYTES is a calibration result."""
     tty = sys.stdout.isatty()
+    previous_width = 0
     last = None
     results = []
+    next_pass = None
     ready = False
     try:
         for line in stream:
-            progress = re.fullmatch(r"PIN_PROGRESS (\d+) (\d+) (\d+)", line.strip())
+            progress = re.fullmatch(r"PIN_PROGRESS (\d+(?:\.\d+)?) (\d+) (\d+)", line.strip())
             if progress:
-                layer, total, size = map(int, progress.groups())
+                layer = float(progress[1])
+                total, size = int(progress[2]), int(progress[3])
                 now = time.monotonic()
                 if tty or last is None or now - last >= 2 or layer == total:
-                    text = f"[server] ram      Pinnable RAM discovered so far: {size / GIB:.2f} GiB ({layer}/{total} expert layers)"
-                    print(("\r" if tty else "") + text, end="" if tty else "\n", flush=True)
+                    text = f"[server] ram      Pinnable RAM discovered so far: {size / GIB:.2f} GiB ({layer:g}/{total} expert layers)"
+                    if tty:
+                        print("\r" + text.ljust(previous_width), end="", flush=True)
+                        previous_width = len(text)
+                    else:
+                        print(text, flush=True)
                     last = now
+            elif line.strip() == "PIN_RETRY_SMALL":
+                next_pass = "probe-small"
+            elif match := re.fullmatch(r"PIN_REFINE (\d{1,20})", line.strip()):
+                next_pass = "refine-" + match[1]
             elif match := re.fullmatch(r"PIN_PEAK_BYTES (\d{1,20})", line.strip()):
                 results.append(int(match[1]))
             elif re.match(r"^READY\b", line):
@@ -96,11 +107,31 @@ def probe_output(stream):
     finally:
         if tty and last is not None:
             print(flush=True)
-    return results, ready
+    return results, ready, next_pass
 
 
 def measure(binary, args, cwd, env, timeout, log):
-    command = [binary, INTERNAL, "probe", "--serve", *args]
+    mode = "probe"
+    while True:
+        peak, followup = _measure_pass(binary, args, cwd, env, timeout, log, mode)
+        if followup is None:
+            return peak
+        if mode == "probe" and followup == "probe-small":
+            print("[server] ram      Quarter-RAM probe failed. Retrying one layer at a time.", flush=True)
+        elif mode in ("probe", "probe-small") and followup.startswith("refine-"):
+            followup = f"{followup}:{peak}"
+            print(f"[server] ram      Refining from {peak / GIB:.2f} GiB in 0.2-layer steps.", flush=True)
+        elif mode.startswith("refine-") and ":" in mode and followup == "probe-small":
+            # The measured prefix no longer fits. Try once more without a bulk allocation.
+            followup = "refine-0"
+            print("[server] ram      Previous peak did not fit. Retrying in 0.2-layer steps from zero.", flush=True)
+        else:
+            raise EngineStartError("Unexpected expert pin probe retry", log)
+        mode = followup
+
+
+def _measure_pass(binary, args, cwd, env, timeout, log, mode):
+    command = [binary, INTERNAL, mode, "--serve", *args]
     try:
         with lifeline.popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace") as child:
@@ -114,12 +145,12 @@ def measure(binary, args, cwd, env, timeout, log):
                     child.kill()
                     child.wait()
                     raise
-                peaks, ready = progress.result()
+                peaks, ready, followup = progress.result()
                 diagnostics = errors.result()
             if child.returncode == 0 and len(peaks) == 1:
-                return peaks[0]
+                return peaks[0], followup
             if child.returncode == 0 and ready and not peaks:
-                return 0  # No RAM expert tier was opened.
+                return 0, None  # No RAM expert tier was opened.
             detail = diagnostics.strip().splitlines()[-1:] or [f"exit {child.returncode}, no result"]
             raise EngineStartError("Expert pin probe failed: " + detail[0], log)
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -149,7 +180,7 @@ def calibrated_start(binary, args, cwd, env, log, timeout, launch):
         cached = peak is not None
         if not cached:
             invalidate()
-            note("Measuring pinned expert RAM ... Use config: \"reuse-pin-calibration\": true to only recalculate when needed")
+            note("Measuring pinned expert RAM ... Use config: \"reuse-pin-calibration\": true to only recalculate when needed or on failure")
             peak = measure(binary, args, cwd, env, timeout, log)
             if key and peak > key[1]:
                 raise EngineStartError("Expert pin probe exceeded physical RAM", log)

@@ -18,8 +18,20 @@ int main(int argc, char** argv) {
         std::string_view(argv[3]) == "--serve") {
         auto& pin = basalt::core::pin_calibration;
         std::string_view value(argv[2]);
-        if (value == "probe") {
+        if (value == "probe" || value == "probe-small") {
             pin.measuring = true;
+            pin.bulk_start = value == "probe";
+        } else if (value.starts_with("refine-")) {
+            pin.measuring = true;
+            pin.bulk_start = false;
+            const auto end = value.data() + value.size();
+            const auto layer = std::from_chars(value.data() + 7, end, pin.refine_layer);
+            if (layer.ec != std::errc{} || pin.refine_layer == UINT64_MAX) return 2;
+            if (layer.ptr != end) {
+                if (*layer.ptr != ':') return 2;
+                const auto bytes = std::from_chars(layer.ptr + 1, end, pin.refine_start_bytes);
+                if (bytes.ec != std::errc{} || bytes.ptr != end) return 2;
+            }
         } else {
             const auto end = value.data() + value.size();
             const auto parsed = std::from_chars(value.data(), end, pin.peak);
