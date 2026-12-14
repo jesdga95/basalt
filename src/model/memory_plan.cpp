@@ -92,6 +92,63 @@ constexpr int64_t kContextStep = 1024;
 
 }  // namespace
 
+SplitCut plan_split(const GpuCards& c, const std::vector<CardRoom>& rooms, const SplitSpec& s, const SplitKv& kv, MemoryPlan& p) {
+    const SplitCut cut = split_cut(c, s);
+    if (!cut.error.empty()) {
+        p.why = cut.error;
+        return cut;
+    }
+    const int n_layers = (int) s.layer.size();
+    for (size_t i = 0; i < cut.first.size() && i < rooms.size(); ++i) {
+        CardMemory m;
+        m.device = rooms[i].device;
+        m.visible = rooms[i].visible;
+        m.role = i == 0 ? "main" : "split";
+        m.free = rooms[i].free;
+        m.total = rooms[i].total;
+        const int end = i + 1 < cut.first.size() ? cut.first[i + 1] : n_layers;
+        m.kv = i < kv.fixed.size() ? kv.fixed[i] : 0;
+        m.kv_full = i < kv.fixed_full.size() ? kv.fixed_full[i] : m.kv;
+        for (int l = cut.first[i]; l < end; ++l) {
+            const size_t k = (size_t) l;
+            m.kv += k < kv.layer.size() ? kv.layer[k] : 0;
+            m.kv_full += k < kv.layer_full.size() ? kv.layer_full[k] : 0;
+            m.kv_per_token += k < kv.layer_token.size() ? kv.layer_token[k] : 0;
+        }
+        const uint64_t need = i < cut.need.size() ? cut.need[i] : 0;
+        m.weights = need > m.kv ? need - m.kv : 0;
+        p.cards.push_back(m);
+    }
+    return cut;
+}
+
+PeerPlacement plan_peers(const GpuCards& c, const std::vector<CardRoom>& rooms, const PeerSpec& s, const std::vector<uint64_t>& keep,
+                         MemoryPlan& p) {
+    std::vector<uint64_t> room;
+    for (size_t i = 0; i < rooms.size(); ++i) {
+        const uint64_t k = i < keep.size() ? keep[i] : 0;
+        room.push_back(rooms[i].free > k ? rooms[i].free - k : 0);
+    }
+    std::string error;
+    const PeerPlacement d = deal_peers(c, s, room, error);
+    for (size_t i = 1; i < rooms.size(); ++i) {
+        CardMemory m;
+        m.device = rooms[i].device;
+        m.visible = rooms[i].visible;
+        m.role = "peer";
+        m.free = rooms[i].free;
+        m.total = rooms[i].total;
+        m.reserve = s.reserve;
+        m.runtime = i < keep.size() ? keep[i] : 0;
+        m.experts = i < d.held.size() ? d.held[i] : 0;
+        m.experts_full = m.experts;
+        m.expert_bytes = i < d.bytes.size() ? d.bytes[i] : 0;
+        p.cards.push_back(m);
+    }
+    if (!error.empty()) p.why = error;
+    return d;
+}
+
 std::string memory_null_json(const std::string& reason) { return "null,\"memory_reason\":" + quote(reason); }
 
 std::string memory_json(const ModelAdapter& adapter, MemoryAsk ask) {

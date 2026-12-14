@@ -69,7 +69,7 @@ The memory section of that answer on a 16 GB card, two of its five `largest_cont
 | `verdict` | `fits`: every byte on the cards, the whole context included. `ram`: it starts, with routed experts in RAM (at start, or once the context's KV has taken their room). `no`: the start refuses. |
 | `why` | For `no`, what is short, in the start's own words. |
 | `experts` | The model's routed experts and their bytes (0 for a dense model). |
-| `cards[]` | Each card in the start's order: `device` (the start's CUDA number, 0 the main card), `visible` (its place in the plan's `cards` list), `role` (`main`, or `peer` for a card that holds experts beside it). |
+| `cards[]` | Each card in the start's order: `device` (the start's CUDA number, 0 the main card), `visible` (its place in the plan's `cards` list), `role` (`main`, `peer` for a card that holds experts beside it, `split` for a card that runs later layers). |
 | `free`, `total` | The card's memory as read before the start. |
 | `reserve` | What the start keeps free on it: the VRAM reserve, and for a KV pool the spare it leaves beside it. |
 | `weights` | Dense weights and the copies the start makes of them: int8 and FP8 forms, the head, the drafter, the decode windows' copies. |
@@ -86,8 +86,18 @@ The memory section of that answer on a 16 GB card, two of its five `largest_cont
 | `largest_context` | For each `--kv` value the model takes: the largest context (in steps of 1024) that starts, and the largest that is `fits`. 0: none. |
 
 A model whose start sizes its memory as it allocates, without a dry run, answers `"memory": null` with `"memory_reason"` beside it.
-The dry run covers Qwen3.5/3.6/3.8 (`qwen35`, `qwen35moe`) and Gemma 4 on one card, and Qwen4 (`qwen4exp`) on one card and on one
-card beside a peer. A split across cards answers `null` too.
+The dry run covers:
+
+- Qwen4 and Flash-Next (`qwen4exp`): one card; peer with any number of peers, the experts the main card's cache leaves out and copies
+  of its coldest dealt over the peers by their free memory, as the start deals them; split over any number of cards, at the cut the
+  start picks, each card's layers, weights, KV and expert cache of its own layers.
+- Qwen3.5/3.6/3.8 (`qwen35`, `qwen35moe`): one card, and split over any number of cards at the start's cut, each card's layers,
+  weights and cells.
+- Gemma 4: one card.
+
+The other modes and models answer `null` with the reason, Qwen3.8-27B's peer mode (prompt layers on the second card) among them.
+The plan of a split is the start's cut: a card's `kv` is the cells the cut makes room for, which the start backs as conversations
+use them.
 
 ## Modes
 

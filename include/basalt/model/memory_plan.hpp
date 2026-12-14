@@ -13,6 +13,8 @@
 #include <vector>
 
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/multi_gpu.hpp"
+#include "basalt/model/peer_hooks.hpp"
 
 namespace basalt::core {
 class ModelFile;
@@ -88,6 +90,26 @@ struct MemoryPlan {
     /// Whether every expert stays on the cards with the whole context in use.
     bool fits_full() const;
 };
+
+/// gpu-mode split, KV by layer beside SplitSpec's bytes: `layer` is in SplitSpec::layer (at the cells the start backs),
+/// `layer_full` at the whole context, `layer_token` what one more position adds; `fixed` and `fixed_full` per card are in
+/// SplitSpec::fixed (a session's part outside any layer).
+struct SplitKv {
+    std::vector<uint64_t> layer, layer_full, layer_token;
+    std::vector<uint64_t> fixed, fixed_full;
+};
+
+/// gpu-mode split as the start cuts it: `s` over the cards of `c` by model::split_cut, then one CardMemory a card in
+/// `rooms` order ("main", then "split"): its layers' KV and the session part on it as kv, the rest of the cut's bytes as
+/// weights. A cut that cannot run sets p.why to the start's refusal and adds no card. Returns the cut.
+SplitCut plan_split(const GpuCards& c, const std::vector<CardRoom>& rooms, const SplitSpec& s, const SplitKv& kv, MemoryPlan& p);
+
+/// gpu-mode peer with experts dealt as the start deals them: model::deal_peers of `s` over the peers' rooms, each a card's
+/// free memory less `keep` (per card: what it holds before its experts); one CardMemory a peer ("peer"), `keep` as its
+/// runtime and the spec's reserve as its reserve, its experts at start and at the whole context. A peer that would hold
+/// nothing sets p.why to the start's refusal. Returns the deal.
+PeerPlacement plan_peers(const GpuCards& c, const std::vector<CardRoom>& rooms, const PeerSpec& s, const std::vector<uint64_t>& keep,
+                         MemoryPlan& p);
 
 /// The verdict once a planner filled the cards and host: "no" when `why` is set, "ram" when experts are off the cards at
 /// start or at the whole context, else "fits".
