@@ -553,6 +553,10 @@ public:
         basalt::program::ScriptGuard script_guard{};
         std::vector<float> bias;
         int lp_top = -1;   ///< the request's logprobs=K: a BP line ahead of the BT line for every kept pick (-1: off)
+        // a quality-gate request in the slot (ppl=K / score=N): its scored stream, fed forced in the slot's windows
+        std::unique_ptr<basalt::program::PplGate::Session> gate;
+        int gate_t = 1;        ///< its verify window rows (ppl_t)
+        bool gate_score = true;   ///< ppl_score=0: feed without scoring
         // the drafter's side of the slot: the drafts its session left for the slot's next window and their chances, its
         // prompt-lookup history and last proposal
         int32_t dr[basalt::spec::DraftPolicy::kMaxT] = {};

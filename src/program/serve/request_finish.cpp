@@ -196,6 +196,13 @@ Flow Request::complete() {
             sl.cvec = runtime_.cvec_cached;
             sl.imgs = runtime_.live_imgs;
             sl.lp_top = req_logprobs;
+            if (ppl != nullptr) {
+                sl.gate = std::move(ppl_own);
+                sl.gate_t = std::max(1, req_ppl_t);
+                sl.gate_score = req_ppl_score != 0;
+                basalt::log::info("basalt ppl", "slot %d gate at p=%lld x=%d first=%lld gate-token=%d", runtime_.admit_slot,
+                                  (long long) sl.p, (int) sl.x, (long long) sl.gate->first(), (int) sl.gate->token(sl.gate->first()));
+            }
                             sl.guard = std::move(gguard);   // the request's grammar, already past the tokens the request decoded here
                             sl.grammar_resamples = grammar_resamples;
                             sl.script_guard = script_guard;

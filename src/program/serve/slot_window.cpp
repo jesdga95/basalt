@@ -23,6 +23,27 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     BSlot& sl = bs[(size_t) b];
     basalt::model::ModelSession& s = slot_session(b);
     w.reading = !sl.pend.empty();
+    if (sl.gate) {   // a quality gate's forced rows: the gate's tokens at the slot's position, scored as they are fed
+        const int64_t remaining = sl.gate->end() - sl.p;
+        w.reading = true;
+        w.from_sfx = false;
+        w.from_grammar = false;
+        w.n_neural = 0;
+        w.match = 0;
+        w.T = (int) std::min<int64_t>({(int64_t) sl.gate_t, remaining, (int64_t) s.max_window(),
+                                       (int64_t) (slot_context(b) - sl.p)});
+        if (w.T < 1) w.T = 1;
+        w.win.assign((size_t) w.T, 0);
+        w.out.assign((size_t) w.T, -1);
+        for (int i = 0; i < w.T; ++i) w.win[(size_t) i] = sl.gate->token(sl.p + i);
+        w.history.clear();
+        w.d = {};
+        w.d.tokens = w.win.data();
+        w.d.n_tokens = w.T;
+        w.d.pos = sl.p;
+        w.d.next_token = &w.out[(size_t) w.T - 1];
+        return;
+    }
     w.headless = w.reading && s.prompt_fold_headless();
     if (w.reading) {   // forced rows as the solo request reads them (SessionRequest::read_windows): the anchor and the next ones
         const int fold_rows = s.prompt_fold_rows() > 0 ? s.prompt_fold_rows() : s.max_window();
@@ -157,6 +178,38 @@ bool Runtime::slot_window_finish(int b, SlotWin& w) {
 
 // The window's accepted drafts, grammar, logprobs and tokens; the rows it keeps (w.kept); whether drafts follow (w.want).
 bool Runtime::slot_window_accept(int b, SlotWin& w) {
+    {
+        BSlot& sl = bs[(size_t) b];
+        if (sl.gate) {   // every fed row stays; scored rows go to the gate before the position moves
+            basalt::model::ModelSession& s = slot_session(b);
+            const int T = w.T;
+            if (sl.gate_score) {
+                std::vector<float> lg((size_t) n_vocab);
+                for (int t = 0; t < T; ++t) {
+                    if (const basalt::model::Result r = s.copy_logits(t, lg.data()); !r.ok()) {
+                        std::printf("ERR %s\n", r.message.c_str());
+                        return false;
+                    }
+                    std::string gerr;
+                    if (!sl.gate->score(sl.p + t, std::vector<float>(lg), gerr)) {
+                        std::printf("ERR %s\n", gerr.c_str());
+                        return false;
+                    }
+                }
+            }
+            sl.ids.insert(sl.ids.end(), w.win.begin(), w.win.end());
+            sl.p += T;
+            sl.produced += T;
+            sl.x = sl.p < sl.gate->end() ? sl.gate->token(sl.p) : w.win.back();
+            w.kept = T;
+            w.a = 0;
+            w.line.clear();
+            w.fin = nullptr;
+            w.want = 0;
+            w.drafting = false;
+            return true;
+        }
+    }
     if (w.reading) {   // every row stays; the slot's next token is the prompt's next one
         BSlot& sl = bs[(size_t) b];
         const int T = w.T;
@@ -366,6 +419,18 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     const int T = w.T, a = w.a;
     const char* fin = w.fin;
     if (w.reading) {   // the prompt read: its turn checkpoint, as the solo request takes it
+        if (sl.gate && sl.p >= sl.gate->end()) {   // the gate's stream is fed whole: flush its rows and end the slot
+            std::string gerr;
+            const bool ok = sl.gate->finish(gerr);
+            sl.gate.reset();
+            if (!ok) {
+                std::printf("ERR %s\n", gerr.c_str());
+                return false;
+            }
+            sl.gap_armed = false;
+            end_slot(b, "length");
+            return true;
+        }
         auto& first = sl.first_token_timing;
         if (first && !first->emitted) {
             if (w.round0 >= first->last) first->mark(FirstTokenTiming::Other, w.round0);
@@ -493,6 +558,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
 
 void Runtime::end_slot(int b, const char* fin) {
     BSlot& sl = bs[(size_t) b];
+    if (sl.gate) sl.gate.reset();   // a gate stream that did not finish whole (cancelled): its scored rows are already written
     for (const std::string& l : gaps.take_lines()) basalt::log::raw_text(l);   // the last gap warning lines first
     if (const std::string sum = gaps.take_request_summary(b); !sum.empty()) basalt::log::raw_text(sum);
     // the request's expert lookups (hits, lookups, offloaded): the windows it ran in, shared ones counted for each slot
