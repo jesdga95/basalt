@@ -25,7 +25,7 @@ function boot(url) {
     history: { pushState(_s, _t, href) { setUrl(href); log.push("push " + loc.pathname); } },
     window: { addEventListener: (t, f) => { listeners[t] = f; } },
     BTViews: { console: view("console"), requests: view("requests") },
-    BTI18N: { t: k => k === "static.monitor.basaltRequests" ? "Basalt requests" : k },
+    BTI18N: { t: k => k === "static.monitor.basaltRequests" ? "Basalt requests" : k, onChange(fn) { ctx.onLang = fn; } },
     BTBar: { page: null, init(_el, p) { this.page = p; log.push("bar " + p); }, setPage(p) { this.page = p; }, follow(cb) { ctx.onState = cb; return () => log.push("reconnect"); } },
     BTLock: { init(cb) { ctx.onKey = cb; } },
   };
@@ -120,7 +120,7 @@ for (const [url, shown, hidden] of [["/", "console", "requests"], ["/api-monitor
 for (const [file, name] of [["app.js", "console"], ["monitor.js", "requests"]]) {
   const src = web(file);
   assert.ok(src.includes(`(globalThis.BTViews ??= {}).${name} = (() => {`), `${file} registers as ${name}`);
-  assert.ok(/\nreturn \{ start, stop[^}]*\};\n\}\)\(\);\s*$/.test(src), `${file} returns start and stop`);
+  assert.ok(/\r?\nreturn \{ start, stop[^}]*\};\r?\n\}\)\(\);\s*$/.test(src), `${file} returns start and stop`);
 }
 // the shell page serves both views, each with its footer, the top bar and the shell script last
 {
@@ -132,4 +132,12 @@ for (const [file, name] of [["app.js", "console"], ["monitor.js", "requests"]]) 
   const bar = web("topbar.js");
   assert.ok(bar.includes('data-view="console"') && bar.includes('data-view="requests"'));
 }
+// a language switch re-titles the page in place
+{
+  const b = boot("/api-monitor");
+  b.ctx.BTI18N.t = k => (k === "static.monitor.basaltRequests" ? "Solicitudes de Basalt" : k);
+  b.ctx.onLang("es");
+  assert.equal(b.doc.title, "Solicitudes de Basalt");
+}
+
 console.log("Web shell: passed");

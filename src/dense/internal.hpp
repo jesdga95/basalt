@@ -146,7 +146,7 @@ struct ChunkScratch {
 
 struct SessionState;
 /// A second card that holds the model's last layers and reads them for the main card: the prompt split reads a long prompt's
-/// chunks through them while the main card reads the next chunk's first layers (stage.cpp).
+/// chunks through them while the main card reads the next chunk's first layers (stage_prompt_split.cpp).
 class Stage;
 struct StageDeleter {
     void operator()(Stage* p) const;
@@ -187,7 +187,6 @@ public:
     core::SharedKvPool kv_pool;                  // with Options::kv_pool: the bytes every session's cells are backed from
     int sessions_made = 0;                       // with the KV pool only the first session keeps the one-row windows' second
                                                  // GDN buffer (batch windows commit instead), so a slot costs less
-    uint64_t last_fixed = 0;                     // with the KV pool: what a running slot takes from it at least
     std::unique_ptr<prefill::mmq::Context> mmq;        // the decode windows' MMQ products
     std::unique_ptr<prefill::mmq::Context> mmq_chunk;  // the prompt chunks' (their stream-k scratch apart from the windows')
     // a prompt chunk runs on pre_stream, at the greatest priority: decode windows of other sessions (at the lowest) run
@@ -239,6 +238,11 @@ public:
     void vision_detach();
 };
 
+/// The decode windows' forms of the weights, which make_model makes (model_planes.cpp): the block drafter's matrices, and a
+/// routed-expert model's dense matrices as Q8 planes.
+bool decode_drafter(Model& m, std::string& err);
+bool decode_planes(Model& m, std::string& err);
+
 struct SessionState;
 struct PeerStateDeleter {
     void operator()(SessionState* s) const;
@@ -248,7 +252,7 @@ struct PeerStateDeleter {
 /// planes head the first kMtpVocab rows do (the drafter's logits row keeps -inf beyond them).
 inline int64_t mtp_vocab(const Model& m) {
     const Linear& hd = m.w.head;
-    return (hd.type == kTypeF8 || hd.type == kTypeNvfp4Planes) && hd.rows > kMtpVocab ? kMtpVocab : m.g.n_vocab;
+    return mtp_head_rows(hd.type, hd.rows, m.g.n_vocab);
 }
 
 struct SessionState {

@@ -1,6 +1,8 @@
 """The console chat's read-only routes: /api/docs/search, /api/docs/read and /api/salty/config."""
 import json
+import math
 import os
+import re
 import tempfile
 import unittest
 import urllib.error
@@ -10,13 +12,57 @@ from pathlib import Path
 
 from serve import ROOT
 from serve.frontend import ChatTemplate
-from serve.docs_api import query_terms, READ_CAP, DocsError, DocsIndex, split_sections
+from serve.config import settings_view
+from serve.docs_api import LOW, SKIP, TOP, _snippet, query_terms, READ_CAP, DocsError, DocsIndex, split_sections
 from serve.handler import serve
 from serve.service import Service
 from serve.tests.test_server import CTX, RecordingEngine
 from serve.util.text import ByteTokenizer
 
 DOC = "# Title\nintro words\n\n## Alpha\nalpha body zebra\n\n### Deep\ndeep body\n\n## Beta\nbeta body\n\n```\n# not a heading\n```\n"
+
+
+def _reference_search(base: Path, query: str) -> list[dict]:
+    """Brute-force regex BM25 reference for equivalence testing."""
+    terms = query_terms(query)
+    if not terms:
+        raise DocsError(400, "q is empty: give words to search for")
+    sections = []
+    for p in sorted(base.rglob("*.md")):
+        rel_parts = p.relative_to(base).parts
+        if rel_parts[0] in SKIP and len(rel_parts) > 1 or not p.is_file():
+            continue
+        rel = p.relative_to(base).as_posix()
+        title = p.stem
+        for s in split_sections(p.read_text("utf-8", errors="replace")):
+            if s["level"] == 1 and title == p.stem:
+                title = s["heading"]
+            heading = s["heading"] or title
+            sections.append({"path": rel, "heading": heading, "body": s["body"],
+                             "hay": heading.lower(), "text": s["body"].lower(), "file": rel.lower(),
+                             "words": len(s["body"].split()) + 1})
+    n = len(sections)
+    avg = sum(s["words"] for s in sections) / max(n, 1)
+    pats = {t: re.compile(r"(?<![\w-])" + re.escape(t)) for t in terms}
+    idf = {t: math.log(1 + (n - df + 0.5) / (df + 0.5))
+           for t in terms for df in [sum(bool(pats[t].search(s["hay"]) or pats[t].search(s["text"])
+                                              or pats[t].search(s["file"])) for s in sections)]}
+    scored = []
+    for s in sections:
+        score = 0.0
+        for t in terms:
+            p = pats[t]
+            tf = len(p.findall(s["text"])) + 6 * bool(p.search(s["hay"])) + 3 * bool(p.search(s["file"]))
+            if not tf:
+                continue
+            score += idf[t] * tf * 2.2 / (tf + 1.2 * (0.7 + 0.3 * s["words"] / avg))
+        if s["path"].startswith("changelog/"):
+            score *= 0.5
+        if score:
+            scored.append((s["path"].startswith(LOW), -score, s["path"], s["heading"], s))
+    scored.sort(key=lambda x: x[:4])
+    return [{"path": s["path"], "heading": s["heading"], "snippet": _snippet(s["body"], terms)}
+            for *_, s in scored[:TOP]]
 
 
 class Sections(unittest.TestCase):
@@ -92,6 +138,80 @@ class Index(unittest.TestCase):
                 call()
             self.assertEqual((e.exception.status, e.exception.message), (503, "docs not found"))
 
+    def test_empty_docs_dir(self):
+        empty = Path(self.tmp.name) / "empty_docs"
+        (empty / "community").mkdir(parents=True)
+        (empty / "community" / "ignored.md").write_text("# Ignored\nalpha\n")
+        idx = DocsIndex(empty)
+        self.assertEqual(idx.search("alpha"), [])
+        with self.assertRaises(DocsError) as e:
+            idx.search("---")
+        self.assertEqual(e.exception.status, 400)
+
+    def test_bm25_equivalence_and_invalidation(self):
+        root = Path(self.tmp.name) / "equiv"
+        for sub in ("community", "img", "assets", "changelog", "sub/community", "sub/changelog", "dir.md"):
+            (root / sub).mkdir(parents=True)
+        (root / "community" / "skip.md").write_text("# Skip\npeer caching --gpu-mode\n")
+        (root / "img" / "skip.md").write_text("# Skip\npeer\n")
+        (root / "assets" / "skip.md").write_text("# Skip\npeer\n")
+        (root / "community.md").write_text("# Community guide\npeer guide for community runs\n")
+        (root / "sub" / "community" / "nested.md").write_text("# Nested\npeer nested community note\n")
+        (root / "dir.md" / "inside.md").write_text("# Inside\ninside directory ending with md\n")
+        (root / "cache-guide.md").write_text(
+            "# Caching Options\ncaches cacheable cached --gpu-mode ---gpu-mode disk_kv_in_files _disk_kv\n\n"
+            "## BareHeading\n\n"
+            "## Duplicate\nalpha beta\n\n"
+            "## Duplicate\nalpha gamma\n"
+        )
+        (root / "peer-mode.md").write_text("# Peer to Peer\nuse --gpu-mode peer and gpu-mode tensor with ple-io\n")
+        (root / "changelog" / "0.7.0.md").write_text("# 0.7.0\npeer caching --gpu-mode disk_kv_in_files\n")
+        (root / "sub" / "changelog" / "note.md").write_text("# Sublog\npeer caching\n")
+
+        idx = DocsIndex(root)
+        queries = [
+            "peer",
+            "gpu-mode",
+            "--gpu-mode",
+            "gpu-mode peer",
+            "ple-io",
+            "disk_kv",
+            "disk_kv_in_files",
+            "caching",
+            "caches",
+            "cach",
+            "bareheading",
+            "alpha",
+            "community",
+            "inside",
+            "what is",
+            "peer caching --gpu-mode",
+            "nonexistent_term",
+        ]
+        for q in queries:
+            with self.subTest(phase="initial", q=q):
+                self.assertEqual(idx.search(q), _reference_search(root, q))
+
+        # Add a new file
+        added = root / "added.md"
+        added.write_text("# Added\nquantum_token caching peer\n")
+        for q in ("quantum_token", "caching", "peer"):
+            with self.subTest(phase="add", q=q):
+                self.assertEqual(idx.search(q), _reference_search(root, q))
+
+        # Edit an existing file
+        added.write_text("# Added Updated\nrevised_token caching\n")
+        os.utime(added, ns=(1, added.stat().st_mtime_ns + 5_000_000_000))
+        for q in ("quantum_token", "revised_token", "caching"):
+            with self.subTest(phase="edit", q=q):
+                self.assertEqual(idx.search(q), _reference_search(root, q))
+
+        # Delete the file
+        added.unlink()
+        for q in ("revised_token", "caching", "peer"):
+            with self.subTest(phase="delete", q=q):
+                self.assertEqual(idx.search(q), _reference_search(root, q))
+
 
 class RealDocs(unittest.TestCase):
     def test_ranking(self):
@@ -105,6 +225,47 @@ class RealDocs(unittest.TestCase):
             self.assertEqual(top(q)[0][0], "about.md", q)
         self.assertTrue(all(len(x["snippet"]) <= 310 for x in INDEX.search("kv")))
         self.assertFalse(any(p.startswith(("community/", "img/", "assets/")) for q in ("peer", "kv", "run") for p, _ in top(q)))
+
+    def test_questions_find_their_section(self):
+        from serve.docs_api import INDEX
+        asked = [
+            ("Which model should I run on my card?", "models/qwen4-35b-a3b.md", "Memory and cards"),
+            ("How can I tell when the model has finished loading?", "running.md", "Start-up"),
+            ("Which KV format should I use for Qwen4-35B-A3B?", "models/qwen4-35b-a3b.md", "Settings"),
+            ("How do I turn speculative drafting off?", "configuration/index.md", "Drafting"),
+            ("What settings should I use for a low-VRAM card?", "configuration/examples.md", "A low-VRAM card"),
+            ("Is my decode speed normal or is something slow?", "models/qwen4-35b-a3b.md", "Speed"),
+        ]
+        for q, path, heading in asked:
+            with self.subTest(q=q):
+                self.assertIn((path, heading), [(x["path"], x["heading"]) for x in INDEX.search(q)])
+
+    def test_low_pages_rank_last(self):
+        from serve.docs_api import INDEX
+        hits = [x["path"].startswith(LOW) for x in INDEX.search("kv cache")]
+        self.assertEqual(hits, sorted(hits))
+
+    def test_equivalence_with_reference(self):
+        docs = ROOT / "docs"
+        idx = DocsIndex(docs)
+        queries = [
+            "peer",
+            "gpu-mode peer",
+            "--kv fp8",
+            "kv cache fp8",
+            "max-running",
+            "what is Basalt",
+            "what is",
+            "disk_kv_in_files",
+            "ple-io",
+            "changelog 0.7",
+            "caching",
+            "a",
+            "nonexistentxyzzy",
+        ]
+        for q in queries:
+            with self.subTest(q=q):
+                self.assertEqual(idx.search(q), _reference_search(docs, q))
 
 
 class Routes(unittest.TestCase):
@@ -125,7 +286,7 @@ class Routes(unittest.TestCase):
     def test_search_and_read(self):
         code, body = self.get("/api/docs/search?q=" + urllib.parse.quote("gpu-mode peer"))
         self.assertEqual(code, 200)
-        self.assertLessEqual(len(body["results"]), 5)
+        self.assertLessEqual(len(body["results"]), TOP)
         self.assertEqual(set(body["results"][0]), {"path", "heading", "snippet"})
         code, body = self.get("/api/docs/read?path=configuration/gpus.md&section=Peer%20mode")
         self.assertEqual(code, 200)
@@ -145,25 +306,30 @@ class Routes(unittest.TestCase):
         self.assertEqual(self.get("/api/docs/read?path=running.md")[0], 503)
 
     def test_config(self):
-        self.assertEqual(self.get("/api/salty/config")[0], 409)            # not started from a config file
-        entries = [{"model": "/m/other.gguf"}, {"model": "/m/x.gguf", "alias": self.svc.model, "kv": "fp8", "max-context": 4096, "api-key": "s3"}]
-        self.svc.api_key = ""
-        self.svc.config_entries = entries
-        code, body = self.get("/api/salty/config")
+        self.assertEqual(self.get("/api/salty/config")[0], 409)            # nothing recorded (a server records it at start)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "basalt.json")
+            with open(path, "w") as f:
+                f.write('{"version": 2, // a comment\n "server": {"port": 9000, "api-key": "s1"},'
+                        ' "engine": {"kv": "int8", "hf-token": "s2", "apiKey": "s3"},'
+                        ' "models": [{"model": "/m/x.gguf", "alias": "a", "max-tokens": 5, "password": "s4",'
+                        ' "nested": {"secret": "s5", "keep": [{"token": "s6", "n": 1}]}}]}')
+            self.svc.settings_view = settings_view(path, ["--config", path, "--api-key", "s7", "--host", "0.0.0.0",
+                                                          "--api-key=s8", "--hf-token", "s9", "--max-running", "4"])
+            code, body = self.get("/api/salty/config")
         self.assertEqual(code, 200)
-        self.assertEqual(body["entry"], {"model": "/m/x.gguf", "alias": self.svc.model, "kv": "fp8", "max-context": 4096})
-        self.svc.config_entries = [{"model": "/m/other.gguf"}]
-        self.assertEqual(self.get("/api/salty/config")[0], 409)
-
-    def test_unloaded_is_409(self):
-        self.svc.config_entries = [{"model": "x", "alias": self.svc.model}]
-        self.svc.loaded = lambda: False
-        code, body = self.get("/api/salty/config")
-        self.assertEqual((code, body["error"]["message"]), (409, "no model is loaded"))
+        self.assertEqual(body, {"config_path": path, "command_line": ["--config", path, "--host", "0.0.0.0", "--max-running", "4"],
+                                "config": {"version": 2, "server": {"port": 9000}, "engine": {"kv": "int8"},
+                                           "models": [{"model": "/m/x.gguf", "alias": "a", "max-tokens": 5,
+                                                       "nested": {"keep": [{"n": 1}]}}]}})
+        self.assertNotRegex(json.dumps(body), r"s[1-9]\b")
+        # no config file: the command line alone
+        self.svc.settings_view = settings_view(None, ["--model", "/m/x.gguf", "--api-key", "s1", "--kv", "int8"])
+        self.assertEqual(self.get("/api/salty/config"), (200, {"command_line": ["--model", "/m/x.gguf", "--kv", "int8"]}))
 
     def test_auth(self):
         self.svc.api_key = "secret"
-        self.svc.config_entries = [{"model": "x", "alias": self.svc.model}]
+        self.svc.settings_view = {"command_line": []}
         for p in ("/api/docs/search?q=peer", "/api/docs/read?path=running.md", "/api/salty/config"):
             with self.subTest(path=p):
                 self.assertEqual(self.get(p)[0], 401)

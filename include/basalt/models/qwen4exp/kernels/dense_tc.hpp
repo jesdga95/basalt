@@ -67,7 +67,8 @@ void w8a8_quantize(const float* x, const void* key, int n_in, int ncols, void* s
 /// The bytes of a row-scaled int8 plane of n_out rows of n_in.
 std::size_t w8a8_plane_bytes(long long n_out, int n_in);
 /// The plane w8a8_quantize last rounded for `key` (codes [ncols][n_in], then the column scales); it must hold ncols
-/// columns of n_in.
+/// columns of n_in.  The check reads the last host-side call, a graph capture's for a captured quantize: a reader
+/// outside that graph rounds the plane again first.
 const void* w8a8_act(const void* key, int n_in, int ncols);
 
 /// The 16-byte aligned `bytes` at w into L2 (bulk prefetches), as a kernel on the stream that lets the next kernel in

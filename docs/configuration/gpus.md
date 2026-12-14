@@ -15,7 +15,7 @@ in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode poo
 - Cards are numbered as `nvidia-smi` numbers them. The first card listed is the main card; `all` is every visible card in order, so
   GPU 0 is the main card. When `CUDA_VISIBLE_DEVICES` is set, the numbers count within its list.
 - The main card must be Blackwell (sm_120). A later card must be sm_120 too, except a peer card of sm_89 (Ada) in a build with
-  `-DPEER_ADA=ON` ([older peer card](#an-older-peer-card)).
+  `-DPEER_ADA=ON`, or of sm_86 (Ampere) in one with `-DPEER_AMPERE=ON` ([older peer card](#an-older-peer-card)).
 - A number past the visible cards or a card listed twice stops the start with an error.
 - **Idle cards:** with `gpu` unset and more cards visible, every model warns once at start (`GPU 1 (RTX 5060 Ti) unused; to use
   more cards set gpu (0,1 or all) and gpu-mode`), in the CLI, the server and the bench. It is a warning, not an error. Naming a
@@ -29,6 +29,65 @@ gpus: peer; RTX 5090 (nvidia-smi 0) main, share 0.80; RTX 5060 Ti (nvidia-smi 1)
 
 The start prints this line before the load and each card's part after it. `--gpu-plan` prints the choice as JSON, with the mode and
 the shares, and checks the model's modes without loading it.
+
+### What fits: the plan's memory section
+
+`--gpu-plan` also dry-runs the start's memory on the chosen cards: it opens a context on each card to read its free memory, reads
+the pack's header, metadata and small sections (`dense.index`, `experts.layout`, the tokenizer), and lays out what the start
+would place there with the same sizes the start uses. No weight is read, so the plan works on a pack that holds only those
+ranges. Pass the flags you would start with (`--max-context`, `--kv`, `--gpu`, `--gpu-mode`, `--ple-io`, `--vram-reserve-mib`,
+`--expert-cache`); the plan answers for them, and for every `--kv` value gives the largest context that starts and the largest that
+keeps every byte on the cards.
+
+```
+basalt --model pack.basalt --serve --kv int8 --max-context 262144 --gpu 1 --gpu-plan
+```
+
+The memory section of that answer on a 16 GB card, two of its five `largest_context` entries kept (bytes throughout):
+
+```json
+"memory": {
+  "kv": "int8", "context": 262144, "verdict": "ram", "why": "",
+  "experts": {"total": 10240, "bytes": 18119557120},
+  "cards": [{
+    "device": 0, "visible": 1, "role": "main", "free": 16516710400, "total": 16660430848,
+    "reserve": 570425344, "weights": 2732589056,
+    "kv": {"bytes": 123153408, "per_token": 12100, "full": 3245534208},
+    "workspace": 235979936, "runtime": 494385984, "vision": 0,
+    "experts": {"count": 6984, "full": 5219, "bytes": 12359780352, "share": 0.682},
+    "used": 15945888736
+  }],
+  "host": {"experts": 5021, "expert_bytes": 18119557120, "ple_mode": "direct", "ple": 0,
+           "pinned": 1264386048, "total": 19383943168, "available": 122246189056},
+  "largest_context": {"fp16": {"starts": 537600, "fits": 0}, "int8": {"starts": 977920, "fits": 0}}
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `kv`, `context` | The `--kv` value and context planned: the flags', or the model's defaults. |
+| `verdict` | `fits`: every byte on the cards, the whole context included. `ram`: it starts, with routed experts in RAM (at start, or once the context's KV has taken their room). `no`: the start refuses. |
+| `why` | For `no`, what is short, in the start's own words. |
+| `experts` | The model's routed experts and their bytes (0 for a dense model). |
+| `cards[]` | Each card in the start's order: `device` (the start's CUDA number, 0 the main card), `visible` (its place in the plan's `cards` list), `role` (`main`, or `peer` for a card that holds experts beside it). |
+| `free`, `total` | The card's memory as read before the start. |
+| `reserve` | What the start keeps free on it: the VRAM reserve, and for a KV pool the spare it leaves beside it. |
+| `weights` | Dense weights and the copies the start makes of them: int8 and FP8 forms, the head, the drafter, the decode windows' copies. |
+| `kv.bytes`, `kv.per_token`, `kv.full` | The KV and recurrent state the start backs, what one more position adds, and the whole context's. A KV pool backs nothing at start and grows as a conversation does; an elastic KV backs its first cells and takes the rest from the expert cache's last slots. |
+| `workspace` | The prompt and decode-window buffers held beside the caches. |
+| `runtime` | What the start allocates after it sizes the expert cache: graphs, the CUDA runtime's own memory, the mapping of page-locked RAM, what the first requests add. |
+| `vision` | The image encoder on the card. |
+| `experts.count`, `experts.full`, `experts.share` | Routed experts on the card at start, once the whole context is in use, and the share of all of them. |
+| `used` | The card's memory the start takes: `weights`, `kv.bytes`, `workspace`, `runtime`, `vision` and the experts. |
+| `host.experts` | Routed experts no card holds once the whole context is in use: the CPU reads them from RAM. |
+| `host.expert_bytes` | RAM that holds experts. The `qwen4exp` page-locked copy is sized up to the whole expert set, and the start refuses a machine whose RAM cannot hold it. |
+| `host.ple_mode`, `host.ple` | For a model with an n-gram table: `--ple-io` (`direct` reads rows from the drive, `ram` holds the table in RAM) and the RAM it takes. |
+| `host.pinned`, `host.total`, `host.available` | Other page-locked buffers (the token embedding, codebooks, the checkpoint pool), the sum, and the RAM available before the start. |
+| `largest_context` | For each `--kv` value the model takes: the largest context (in steps of 1024) that starts, and the largest that is `fits`. 0: none. |
+
+A model whose start sizes its memory as it allocates, without a dry run, answers `"memory": null` with `"memory_reason"` beside it.
+The dry run covers Qwen3.5/3.6/3.8 (`qwen35`, `qwen35moe`) and Gemma 4 on one card, and Qwen4 (`qwen4exp`) on one card and on one
+card beside a peer. A split across cards answers `null` too.
 
 ## Modes
 
@@ -182,8 +241,8 @@ and the expert tiers across both cards.
 
 ## An older peer card
 
-One older architecture can be built for the peer's kernels: sm_89 (Ada), beside an sm_120 main card, with the `-DPEER_ADA=ON` build
-flag (off by default to keep build times down). Without it, or for any other pre-Blackwell card, the card is refused at the start.
+Two older architectures can be built for the peer's kernels, each beside an sm_120 main card: sm_89 (Ada) with the
+`-DPEER_ADA=ON` build flag and sm_86 or sm_80 (Ampere) with `-DPEER_AMPERE=ON` (both off by default to keep build times down). Without it, or for any other pre-Blackwell card, the card is refused at the start.
 What such a peer does:
 
 - It holds experts and computes their rows with the standard-CUDA kernels (Q8_1/Q2_0, NVFP4 and the GGUF i-quant rows, dp4a
@@ -197,7 +256,7 @@ What such a peer does:
   experts on the FP4 tensor cores, so beside it the peer's share binds a chunk sooner: Flash-Next's peer takes NVFP4 chunks up to
   767 rows (RTX 5090 with an RTX 4080 peer: x1.36 at 512 rows; with 2,559 rows the share was x0.85 at 1,000 rows and x0.69 at 2,048).
 - Flash-Next's two-stage verify head gives the peer its share of the vocabulary (`q80p_vhead`), as on an sm_120 peer.
-- Flash-Next, GLM-5.3-Flash, DeepSeek and Hy4-flash take an sm_89 peer (DeepSeek and Hy4-flash stage their prompt-share
+- Flash-Next, GLM-5.3-Flash, DeepSeek and Hy4-flash take an sm_89 or sm_86 peer (DeepSeek and Hy4-flash stage their prompt-share
   activation there too); the 27B and Inkling refuse the card (`gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; Qwen3.8-27B runs peer on sm_120 cards`).
   Split and tensor need sm_120 cards
   (`gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on sm_120 cards`).
