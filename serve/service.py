@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Iterator
 
-from serve.engine.errors import EngineDied, EngineError, EngineSilent, ModelBusy
+from serve.engine.errors import EngineDied, EngineError, EngineSilent, KvRoomRefused, ModelBusy
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.frontend import Event, OutputParser, ends_in_a_quote, forced_call
@@ -20,8 +20,8 @@ from serve.util.text import IM_END, Detokenizer, StopMatcher, stop_strings
 from serve.engine.image_source import ImageRefused
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, Channels as LogprobChannels, entry as logprob_entry
-from serve.service_core import (KEEPALIVE_S, QUEUE_BEAT_S, QUOTE_CONTINUE_MAX, RATE_SAMPLES, RamShort, ServiceCore,
-                                WRAP_SOFT_MAX, done_line, pass_effective, prompt_tokens_seen, request_timings)
+from serve.service_core import (KEEPALIVE_S, KV_GROW_ERR, QUEUE_BEAT_S, QUOTE_CONTINUE_MAX, RATE_SAMPLES, RamShort,
+                                ServiceCore, WRAP_SOFT_MAX, done_line, pass_effective, prompt_tokens_seen, request_timings)
 from serve.service_core import (LOG_FIRST_LINES, LOG_MAX_LINES, Outcome, REASONING_CLOSE,  # noqa: F401
                                 REASONING_WRAP_UP, REQUESTS_SHOWN, spill_of)
 from serve.service_load import ServiceLoad
@@ -158,8 +158,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
         return results
 
     def _finish_request(self, st, path, *, ids, n, finish, cancel, last, before, reused0, prompt_ms0,
-                        arrived: float):
-        """Settle a finished request before the next one sets its status. Call with status_lock held."""
+                        arrived: float, admitted: float | None = None, kv_refused: str | None = None):
+        """Settle a finished request before the next one sets its status. Call with status_lock held. `admitted`: when
+        the engine began reading its prompt (None: it never did); `kv_refused`: "admit" or "grow" when the KV pool had
+        no room for it."""
         if reused0 is not None and last.get("reused") is not None:
             last["reused"] = reused0
             if prompt_ms0 is not None:
@@ -189,6 +191,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
             duration_s=now_done - arrived,
             decode_ms=last.get("decode_ms"), output_tokens=n,
             drafts_offered=last.get("drafts_offered"), drafts_accepted=last.get("drafts_accepted"),
+            queue_s=admitted - arrived if admitted is not None else None, kv_refused=kv_refused,
         )
         windows, window_tokens = st.get("windows") or 0, st.get("window_tokens") or 0
         dl = window_tokens / windows if windows else None
@@ -312,6 +315,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
         rate = collections.deque(maxlen=RATE_SAMPLES) if par else self.rate
         wait_key = object()                             # this request's entry in self.waiting
         arrived = getattr(self.request_ctx, "arrived", None) or time.time()
+        # when the engine starts reading the prompt; an engine that does not say has no queue of its own, so the
+        # request is admitted when the server hands it over
+        stamps, takes_stamps = {}, "stamps" in inspect.signature(self.engine.generate).parameters
+        kv_refused = None                               # "admit" or "grow": the KV pool had no room for it
         with self.status_lock:
             self.status["queued"] += 1
             if not par:
@@ -405,6 +412,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                         if par and self.live_reqs and list(self.live_reqs.values())[-1][0] is st:
                             self.status.update(prompt_tokens=len(ids), max_tokens=max_new, started=started)
                         self.last_request_at = started
+                    if not takes_stamps:
+                        stamps["admitted"] = started
                     before = getattr(self.engine, "last", None)
                     last_print = time.time()
                     if live is not None:
@@ -442,6 +451,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                             cap = max(1, budget - thought)
                         if pin_session:
                             more = {**more, "pin_session": True}
+                        if takes_stamps:
+                            more = {**more, "stamps": stamps}
                         # Per-phase sampling: a request may run its thinking block at `thinking_temperature` and its
                         # answer at `temperature`.  A pass that starts inside the block samples at the thinking
                         # temperature and keeps the closing tag with it (an engine that reads the reply's picks
@@ -680,6 +691,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                             raise
                         except ValueError as e:             # the engine's ERR line
                             finish = "error"
+                            if isinstance(e, KvRoomRefused):
+                                kv_refused = "admit"
                             print(f"[server] error: engine reported {e}", flush=True)
                             raise
                         except GeneratorExit:               # the client went away
@@ -715,9 +728,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                 timed_last = run_last
                         if isinstance(run_last, dict) and run_last is not engine_last0 and run_last.get("finish") in ("error", "room"):
                             finish = "error"          # the engine ended the request itself
-                            err = ("the KV pool had no room for this conversation to grow while every running request "
-                                   "waited for room; the conversation is kept, so asking again continues it"
-                                   if run_last.get("finish") == "room" else
+                            if run_last.get("finish") == "room":
+                                kv_refused = "grow"
+                            err = (KV_GROW_ERR if run_last.get("finish") == "room" else
                                    "the grammar allowed no token to continue the reply; the engine log has the state")
                             print(f"[server] error: engine reported {err}", flush=True)
                             raise EngineError(err)
@@ -917,6 +930,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                             timings = self._finish_request(
                                 st, path, ids=ids, n=n, finish=finish, cancel=cancel, last=last, before=before,
                                 reused0=reused0, prompt_ms0=prompt_ms0, arrived=arrived,
+                                admitted=stamps.get("admitted"), kv_refused=kv_refused,
                             )
                             if finish == "length" and parser.state == "reasoning":
                                 print("[server] warning: max tokens reached while thinking, no answer "

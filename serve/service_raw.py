@@ -3,15 +3,17 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import inspect
 import threading
 import time
 from pathlib import Path
 from typing import Iterator
 
-from serve.engine.errors import EngineDied, EngineError, EngineSilent
+from serve.engine.errors import EngineDied, EngineError, EngineSilent, KvRoomRefused
 from serve.prompt import PromptText
 from serve.util.text import Detokenizer, StopMatcher, stop_strings
-from serve.service_core import KEEPALIVE_S, QUEUE_BEAT_S, RATE_SAMPLES, pass_effective, done_line, prompt_tokens_seen, request_timings
+from serve.service_core import (KEEPALIVE_S, KV_GROW_ERR, QUEUE_BEAT_S, RATE_SAMPLES, done_line, pass_effective,
+                                prompt_tokens_seen, request_timings)
 
 
 class ServiceRaw:
@@ -38,6 +40,8 @@ class ServiceRaw:
         counted_last = engine_last0
         path = getattr(self.request_ctx, "path", None) or "/v1/completions"
         arrived = getattr(self.request_ctx, "arrived", None) or time.time()
+        stamps, takes_stamps = {}, "stamps" in inspect.signature(self.engine.generate).parameters   # as in run()
+        kv_refused = None
         emb = getattr(self.embeddings, "path", None)
         with self.status_lock:
             self.status["queued"] += 1
@@ -101,6 +105,9 @@ class ServiceRaw:
                             self.status.update(st)
                         self.last_request_at = time.time()
                         rate.clear()
+                    if not takes_stamps:
+                        stamps["admitted"] = st["started"]
+                    more = {"stamps": stamps} if takes_stamps else {}
                     before = getattr(self.engine, "last", None)
                     if live is not None:
                         live.state = "prompt"
@@ -111,8 +118,8 @@ class ServiceRaw:
                         cap = max_new - n
                         pass_last0 = getattr(self.engine, "last", None)
                         gen = self.engine.generate(prompt, cap, sampling, cancel, embeddings=emb,
-                                                   session=session) if emb \
-                            else self.engine.generate(prompt, cap, sampling, cancel, session=session)
+                                                   session=session, **more) if emb \
+                            else self.engine.generate(prompt, cap, sampling, cancel, session=session, **more)
                         seg = []
                         drained = False
                         try:
@@ -162,6 +169,8 @@ class ServiceRaw:
                             raise
                         except ValueError as e:
                             finish = "error"
+                            if isinstance(e, KvRoomRefused):
+                                kv_refused = "admit"
                             print(f"[server] error: engine reported {e}", flush=True)
                             raise
                         except GeneratorExit:
@@ -186,8 +195,12 @@ class ServiceRaw:
                                 st["window_tokens"] = (st.get("window_tokens") or 0) + n
                                 counted_last = run_last
                         if isinstance(run_last, dict) and run_last is not engine_last0 \
-                                and run_last.get("finish") == "error":
+                                and run_last.get("finish") in ("error", "room"):
                             finish = "error"
+                            if run_last.get("finish") == "room":
+                                kv_refused = "grow"
+                                print(f"[server] error: engine reported {KV_GROW_ERR}", flush=True)
+                                raise EngineError(KV_GROW_ERR)
                             raise EngineError("the engine ended the request itself (the grammar allowed no token?)")
                         if reused0 is None and isinstance(run_last, dict) and run_last is not engine_last0 \
                                 and run_last.get("reused") is not None:
@@ -210,6 +223,7 @@ class ServiceRaw:
                             timings = self._finish_request(
                                 st, path, ids=ids, n=n, finish=finish, cancel=cancel, last=last, before=before,
                                 reused0=reused0, prompt_ms0=prompt_ms0, arrived=arrived,
+                                admitted=stamps.get("admitted"), kv_refused=kv_refused,
                             )
                         st["busy"] = False
                         st.pop("tail", None)
