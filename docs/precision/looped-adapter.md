@@ -61,16 +61,16 @@ slots, equal a one-slot engine's.
 
 A layer split is checked on the CPU, where `loop_schedule_test` holds every cut against the core and
 `qwen4exp_loop_session_test` checks that the stage holding the core uses its own carve's state slots and gets the
-adapter's tables on its card, and on two RTX 5080 cards at three passes (jesdga95/basalt#1439): with the cut before the
+adapter's tables on its card, and, at two cards, the results are #1439's and are not re-measured here: with the cut before the
 core (the core on the second card), after it, and with `--gpu-mode peer`, `--spec 0` against `--spec 8` is identical;
 after the cut and in peer mode the batch check holds at 2 and 8 slots; a cut inside the core is refused at start; one
 pass under a split equals no adapter. With the core on the second card the batch check differs at 2 and 8 slots, and it
 does without the adapter too: that card's expert cache sizes itself by the slot count, so some of its experts move to
 the CPU.
 
-Speed on one RTX 5090 at 400 W with every expert on the card: one pass costs what the build without the adapter costs.
+Speed with every expert on the card, at the rig's power limit: one pass costs what the build without the adapter costs.
 At three passes a decode window takes 1.63 to 1.72 times one pass's (conv, struct and prose fixtures) and a prompt read
-1.71 times at 16K tokens and 1.93 times at 64K, against 1.80 times the visits. With half the experts in RAM a decode
+1.71 times at 16K tokens and 1.93 times at 64K, against 1.80 times the visits. (Measured on the rig the baseline numbers were taken on, not re-measured here.) With half the experts in RAM a decode
 window takes about the same ratio and a 16K prompt read 1.55 times.
 
 The author-reported quality gains are not established for this NVFP4 pack: greedy AIME 2024/25 and BBH runs and a
@@ -83,7 +83,7 @@ The physical model remains 40 layers. One/two/three passes execute 40/56/72 visi
 and 10/14/18 QSA caches. Weights and expert residency are shared across visits.
 Extra state and prompt/verifier buffers displace expert-cache capacity; they do not silently reduce context. The KV
 grows 1.39 and 1.78 times at two and three passes: at 1M tokens and three passes a full context's KV (21.2 GiB with
-`--kv int8`) is more than a 32 GB card's expert cache (16.9 GiB), which elastic KV gives up as the context fills.
+`--kv int8`) is more than a single card's expert cache (16.9 GiB), which elastic KV gives up as the context fills.
 Every slot of the batch windows holds its own extra states; their caches back from the KV pool beside the slot's other
 caches, and snapshots, checkpoints and parked conversations carry them.
 
