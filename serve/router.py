@@ -30,8 +30,11 @@ from serve.engine.errors import (EngineDied, EngineStartError, EngineStuck, GpuB
                                  QueueTimeout, ServerStarting)
 from serve.live import LiveRequests
 from serve.parking import ModelCache
-from serve.service import Outcome, available_ram_mib
+from serve.prometheus import Peaks, note_peaks
+from serve.service_core import Outcome
+from serve.service_sleep import available_ram_mib
 from serve.service_core import REQUESTS_SHOWN
+from serve.service_status import pool_kv
 from serve.startup import FAILED, READY, REGISTER_WAIT_S, STARTING
 from serve.util.console import tagged
 
@@ -124,6 +127,7 @@ class Router:
         self.stopping = False
         self.worker = None
         self.live = LiveRequests()                      # the running requests, for answer now
+        self.peaks = Peaks()                            # each model's high-water marks since start, for /metrics
 
     def replicas_for(self, svc):
         return self.pools.get(svc, (svc,))
@@ -336,6 +340,9 @@ class Router:
             lead = min(live, key=lambda r: LIVE_ORDER.index(r["state"]))
             m["live"].update(lead)
             m["live"]["slots"] = {key: sum(r["slots"][key] for r in live) for key in ("total", "active", "queue_depth")}
+            m["live"]["kv"] = pool_kv([r["kv"] for r in live])
+            said = [r["preempted"] for r in live if r["preempted"] is not None]
+            m["live"]["preempted"] = sum(said) if said else None
             # Engines number their own slots from zero. Keep that identity in shared history, and
             # give rows and request cards one set of display numbers across the pool.
             offsets = self._slot_offsets(svc)
@@ -407,6 +414,9 @@ class Router:
                 (sum(x[j][0] for x in acc if j < len(x)), sum(x[j][1] for x in acc if j < len(x)))
                 for j in range(n)
             ]
+        pre = [s["preemptions"] for s in snaps if isinstance(s.get("preemptions"), dict)]
+        if pre:
+            snap["preemptions"] = {"count": sum(x["count"] for x in pre), "seconds": sum(x["seconds"] for x in pre)}
         ct = [s["conversation_totals"] for s in snaps if isinstance(s.get("conversation_totals"), dict)]
         if ct:
             snap["conversation_totals"] = {
@@ -720,7 +730,7 @@ class Router:
         if current is None or current.stopped():
             from serve.util.telemetry import Telemetry
             cards = list(dict.fromkeys(i for svc in self.engines for i in (getattr(svc, "gpu_indices", None) or [0])))
-            sampler = Telemetry(extra=self.telemetry_extra, gpu_indices=cards)
+            sampler = Telemetry(extra=self.telemetry_extra, gpu_indices=cards, tick=lambda: note_peaks(self))
             for svc in [*self.engines, self.shared]:
                 svc.telemetry = sampler
 

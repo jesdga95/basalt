@@ -47,6 +47,17 @@ foreach(_t cpu_test compiler_test region_test process_pipe_test system_test file
   set_tests_properties(platform_${_t} PROPERTIES TIMEOUT 120)
 endforeach()
 
+# A mismatch between cl's /showIncludes output and Ninja's prefix silently drops header dependencies.
+# Check the actual dependency log for a header included directly by the compiler test.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND CMAKE_GENERATOR MATCHES "^Ninja")
+  basalt_cpu_test(NAME ninja_header_deps
+                  COMMAND "${CMAKE_MAKE_PROGRAM}" -t deps
+                          "$<PATH:RELATIVE_PATH,$<TARGET_OBJECTS:platform_compiler_test>,${CMAKE_BINARY_DIR}>")
+  set_tests_properties(ninja_header_deps PROPERTIES
+    FAIL_REGULAR_EXPRESSION "[(]STALE[)]"
+    PASS_REGULAR_EXPRESSION [[basalt[/\\]platform[/\\]compiler[.]hpp]])
+endif()
+
 if(Python3_Interpreter_FOUND)
   basalt_cpu_test(NAME platform_exec_interrupt_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/platform/exec_interrupt_test.py
@@ -258,6 +269,13 @@ target_include_directories(protocol_lines_test PRIVATE include)
 target_link_libraries(protocol_lines_test PRIVATE warnings)
 basalt_embed_manifest(protocol_lines_test)
 basalt_cpu_test(NAME protocol_lines_test COMMAND protocol_lines_test)
+# Runtime::slot_meets and SlotMeet::turn (CPU only)
+add_executable(slot_meets_test tests/program/slot_meets_test.cpp)
+target_include_directories(slot_meets_test PRIVATE src/program/serve include)
+target_link_libraries(slot_meets_test PRIVATE serve_shared warnings)
+basalt_embed_manifest(slot_meets_test)
+basalt_cpu_test(NAME slot_meets_test COMMAND slot_meets_test)
+set_tests_properties(slot_meets_test PROPERTIES TIMEOUT 60)
 set_tests_properties(protocol_lines_test PROPERTIES TIMEOUT 60)
 add_executable(auto_plan_test tests/program/auto_plan_test.cpp)
 target_link_libraries(auto_plan_test PRIVATE engine_session warnings)
