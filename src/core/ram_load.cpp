@@ -495,10 +495,9 @@ bool RamAllocation::allocate_experts(std::vector<RamAllocation>& out, const std:
                 else if (pin.refine_layer == UINT64_MAX) std::printf("PIN_REFINE %zu\n", layer);
                 finish_pin_probe(peak);
             };
-            // Round the remaining allowance down so alloc_host's rounding up cannot exceed it.
             if (pin.calibrated) {
                 const uint64_t remaining = limit - peak;
-                if (spans[kept] > remaining - remaining % granularity) {
+                if (!PinCalibration::fits(bytes, remaining, granularity)) {
                     basalt::log::warn("basalt memory", "Expert pin limit: %.2f GiB (= peak - %.2f GiB). "
                                       "Use config: \"pin-ram-reserve-mib\": %llu to change this.",
                                       limit / 1073741824., pin.reserve / 1073741824.,

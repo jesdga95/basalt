@@ -18,11 +18,17 @@ struct PinCalibration {
     uint64_t reserve = default_reserve;
     constexpr uint64_t ceiling() const { return peak > reserve ? peak - reserve : 0; }
 
-    // Mirror the loader's whole-layer cutoff. The unused part of the ceiling is extra headroom.
+    // A zero granularity means host VMM is unavailable. Otherwise round the allowance
+    // down so the driver's rounding up of the allocation cannot exceed it.
+    static constexpr bool fits(uint64_t bytes, uint64_t remaining, uint64_t granularity) {
+        return granularity != 0 && bytes <= remaining - remaining % granularity;
+    }
+
+    // The unused part of the ceiling is extra headroom.
     uint64_t headroom(const std::vector<uint64_t>& spans, uint64_t granularity) const {
         uint64_t remaining = ceiling();
         for (uint64_t bytes : spans) {
-            if (bytes > remaining - remaining % granularity) break;
+            if (!fits(bytes, remaining, granularity)) break;
             const uint64_t padding = bytes % granularity ? granularity - bytes % granularity : 0;
             remaining -= bytes + padding;
         }

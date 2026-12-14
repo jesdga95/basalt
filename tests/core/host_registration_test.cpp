@@ -56,6 +56,9 @@ int main(int argc, char** argv) {
 
     {
         constexpr uint64_t mib = 1ull << 20;
+        static_assert(!PinCalibration::fits(mib, 2 * mib, 0));
+        static_assert(PinCalibration::fits(2 * mib, 3 * mib, 2 * mib));
+        static_assert(!PinCalibration::fits(2 * mib + 1, 3 * mib, 2 * mib));
         PinCalibration pin;
         pin.calibrated = true;
         pin.reserve = 128 * mib;
