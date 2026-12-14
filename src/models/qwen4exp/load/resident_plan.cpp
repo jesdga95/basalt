@@ -32,7 +32,8 @@ int resident_plan(Context& context) {
         auto no_share = []() {};
         int64_t no_pct = 90;
         int64_t max_chunk = 16384;
-        int64_t ceiling = std::min<int64_t>(o.prefill_auto_max, std::max<int64_t>(8192, o.max_context));
+        int64_t ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
+        if (o.kv_ssd && o.prefill_auto_max > 0 && ceiling > o.prefill_auto_max) ceiling = o.prefill_auto_max;
         bool no_adapt = false;
         basalt::core::FileCache no_file_cache;
         int64_t no_lend = -1;
@@ -116,6 +117,7 @@ int resident_plan(Context& context) {
                                       : ex_lay.max_blob > (3u << 19) ? 65536 : (stq_dequant ? 32768 : 16384);
     int64_t auto_ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
     if (o.prefill_auto_fit && !o.resident_cpu_experts) auto_ceiling = 8192;
+    if (o.kv_ssd && o.prefill_auto_max > 0 && auto_ceiling > o.prefill_auto_max) auto_ceiling = o.prefill_auto_max;
     // The peer tiers' fill (gpu-mode peer, the shared driver over TierPeers): 0, or the start's exit code.  With
     // --peer-exclusive it is done before the RAM complement, which then leaves the peers' experts out, so they are read
     // from the file here and held only on the peers.
