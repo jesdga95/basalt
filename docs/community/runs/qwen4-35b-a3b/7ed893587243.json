@@ -31,6 +31,6 @@
   "draft_len_conv": 2.9,
   "draft_len_struct": 6.9,
   "draft_len_prose": 2.1,
-  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
   "notes": "140 W system power limit (AC adapter maximum); integrated GPU does not expose an NVML power limit."
 }
