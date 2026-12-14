@@ -638,6 +638,29 @@ class DrafterTest(unittest.TestCase):
         self.assertEqual(blobs[1][scales_at:scales_at + 2], q_gate0[0, :2].tobytes())
         self.assertEqual(blobs[1][scales_at + 2:scales_at + 4], q_up0[0, :2].tobytes())
 
+    def test_geometry_from_manifest(self):
+        # Mtp reads (ne, ff, h) from gate_up_proj's shape without mutating module globals, and tolerates missing shape
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            ne, ff, h = 3, 64, 128
+            np.zeros((ne, 2 * ff, h), dtype="<u2").tofile(p / "gu.bin")
+            np.zeros((ne, h, ff), dtype="<u2").tofile(p / "dn.bin")
+            mf = [{"name": "mtp.layers.0.mlp.experts.gate_up_proj", "shape": [ne, 2 * ff, h],
+                   "file": "gu.bin", "sha256": "0" * 64},
+                  {"name": "mtp.layers.0.mlp.experts.down_proj", "shape": [ne, h, ff],
+                   "file": "dn.bin", "sha256": "0" * 64}]
+            (p / "mtp-manifest.json").write_text(json.dumps(mf))
+            before = (S.MTP_H, S.MTP_FF, S.MTP_NE)
+            m = S.Mtp(p)
+            self.assertEqual((m.h, m.ff, m.ne), (h, ff, ne))
+            self.assertEqual((S.MTP_H, S.MTP_FF, S.MTP_NE), before)
+            self.assertEqual(len(list(m.expert_chunks())), ne)
+            # missing shape falls back to module defaults without KeyError
+            del mf[0]["shape"]
+            (p / "mtp-manifest.json").write_text(json.dumps(mf))
+            m2 = S.Mtp(p)
+            self.assertEqual((m2.h, m2.ff, m2.ne), before)
+
     def test_q2_0_is_a_valid_quantization(self):
         x = np.random.default_rng(2).standard_normal(256).astype(np.float32)
         b = S.q2_0(x).reshape(-1, 18)
