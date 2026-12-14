@@ -1,0 +1,36 @@
+{
+  "submitter": "JHaerting",
+  "date": "2026-12-14",
+  "commit": "96e05c7220",
+  "engine_version": "0.7.2",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX Spark N1X (6144-core Blackwell RTX GPU)",
+      "vram_gib": 62,
+      "power_w": 140,
+      "h2d_gbps": 131.1
+    }
+  ],
+  "ram_gib": 64,
+  "cpu": "NVIDIA RTX Spark N1X (6144-core GPU, 20-core CPU), 20 cores",
+  "ram_gbps": 114.4,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 7454.6,
+  "prefill_64k_tps": 7178.6,
+  "decode_tps": 228.9,
+  "decode_conv_tps": 142.6,
+  "decode_struct_tps": 300.1,
+  "decode_prose_tps": 111.3,
+  "accept_conv_pct": 58.8,
+  "accept_struct_pct": 92.5,
+  "accept_prose_pct": 48.1,
+  "draft_len_conv": 2.9,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.1,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+  "notes": "140 W system power limit (AC adapter maximum); integrated GPU does not expose an NVML power limit."
+}
