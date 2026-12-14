@@ -109,6 +109,8 @@ def body_reading(shared):
 
         def _body(self, limit: int | None = None) -> bytes:
             """The request body, chunked or by Content-Length, at most `limit` (default shared.max_payload) bytes."""
+            self._body_read = True                     # from here the body is not read again: a drain after this
+                                                       # point has nothing left to read
             limit = shared.max_payload if limit is None else min(limit, shared.max_payload)
             if self._chunked():
                 return self._read_chunked(limit)

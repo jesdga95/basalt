@@ -60,23 +60,6 @@ constexpr float kLayerSlotWeights[40] = {
 // the buffers fit, so this is the floor a run needs, not what it spends)
 constexpr uint64_t kSplitPromptFloor = 1ull << 30;
 
-// The drafter's weights ride with the card that runs it (context_policy.hpp's choose_drafter_card): its scratch takes
-// this much beside them whatever the session count.
-constexpr uint64_t kDrafterScratch = 1ull << 30;
-
-// The drafter's MXFP4 block geometry (dspark_kernels.hpp).
-constexpr int kMxfp4 = 39;
-constexpr uint64_t kMxfp4BlockElems = 32;
-constexpr uint64_t kMxfp4BlockBytes = 17;
-constexpr uint64_t kMxfp4Pad = 16;
-
-/// The device bytes `name` takes as it loads (the tensor loop's own roundings: the BF16 routers widen to F32).
-uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
-    if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") return 0;
-    const bool widen = t.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos;
-    return widen ? t.bytes * 2 : t.bytes;
-}
-
 /// The device bytes of the layer's window ring and compressed caches at `positions` (ops_kernels.cpp's allocations).
 uint64_t layer_cache_bytes(const Geometry& g, int il, int64_t positions, CacheFormat f) {
     uint64_t bytes = (uint64_t) kWindowSlots * (uint64_t) win_row_bytes(f);   // its window ring
@@ -90,9 +73,17 @@ uint64_t layer_cache_bytes(const Geometry& g, int il, int64_t positions, CacheFo
     return bytes;
 }
 
-/// The device bytes the drafter's weights take on its card (its scratch is kDrafterScratch beside them): the dspark
-/// section's tensors at their payload sizes, each expert matrix scaled to the kept experts when a ranking profile trims
-/// it and padded as dspark_load.cpp allocates it.
+// The drafter's MXFP4 tensor type (its block geometry: dspark_kernels.hpp).
+constexpr int kMxfp4 = 39;
+
+}  // namespace
+
+uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
+    if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") return 0;
+    const bool widen = t.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos;
+    return widen ? t.bytes * 2 : t.bytes;
+}
+
 bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string& profile_dir, uint64_t& bytes, std::string& err) {
     bytes = 0;
     if (pack.dspark.empty() || pack.dspark.bytes == 0) return true;   // the pack carries none
@@ -102,10 +93,10 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
     try {
         GgufFile g(pack.dspark.path, pack.dspark.offset, pack.dspark.bytes);
         for (const TensorInfo& t : g.tensors()) {
-            uint64_t b = t.type == kMxfp4 ? t.elements() / kMxfp4BlockElems * kMxfp4BlockBytes : tensor_payload_bytes(t);
+            uint64_t b = t.type == kMxfp4 ? t.elements() / (uint64_t) kMxfp4BlockElems * (uint64_t) kMxfp4BlockBytes : tensor_payload_bytes(t);
             if (keep > 0 && t.name.find("_exps.") != std::string::npos && !t.shape.empty() && t.shape.back() > (uint64_t) keep)
                 b = b / t.shape.back() * (uint64_t) keep;
-            bytes += b + (t.type == kMxfp4 ? kMxfp4Pad : 0);
+            bytes += b + (t.type == kMxfp4 ? (uint64_t) kMxfp4Pad : 0);
         }
     } catch (const std::exception& e) {
         err = std::string("the drafter's section: ") + e.what();
@@ -113,8 +104,6 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
     }
     return true;
 }
-
-}  // namespace
 
 DsModel::~DsModel() {
     for (auto& [name, t] : dev_) {

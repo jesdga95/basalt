@@ -809,11 +809,17 @@ private:
         if (range_lock_ == nullptr) return;
         if (on) {
             const size_t cap = cap_of_ ? cap_of_() : 0;   // what the tier may hold locked, as the machine stands
+            bool refused = false;
             each_kv_range(e, [&](const void* p, size_t n) {
-                if (locked_ >= cap) return;
+                if (refused || locked_ >= cap) return;
                 const size_t ask = std::min(n, cap - locked_);
                 const size_t got = range_lock_->lock(p, ask);
-                if (got == 0) return;
+                if (got == 0) {
+                    // The OS refused to lock any bytes; stop asking for the rest of this park so a refusal
+                    // does not repeat the failing syscall for every chunk.
+                    refused = true;
+                    return;
+                }
                 locked_ranges_[p] = got;
                 locked_ += got;
             });

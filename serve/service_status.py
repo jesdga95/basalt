@@ -204,7 +204,7 @@ class ServiceStatus:
         account = self.accounting
         with self.status_lock:
             hist = list(self.history)
-            totals = {"since": int(account.started_at), "requests": account.requests_done, **account.totals}
+            totals = {"since": int(account.totals_since), "requests": account.requests_done, **account.totals}
             from serve.totals import totals_with_cost
             totals_with_cost(totals, account.cost_input_per_million, account.cost_output_per_million,
                              account.cost_cache_write_per_million, account.cost_cache_hit_per_million)
@@ -229,7 +229,8 @@ class ServiceStatus:
                 "engine": engine, "live": live, "requests": hist[::-1][:REQUESTS_SHOWN], "best": best,
                 "experts_map": console.expert_map() if console is not None else None,
                 "gaps": console.gaps() if console is not None else None,
-                "totals": totals, "conversation": dict(getattr(self.engine, "conversation", None) or {}),
+                "started": int(self.started_at), "totals": totals,
+                "conversation": dict(getattr(self.engine, "conversation", None) or {}),
                 "hardware": hardware_view(tel["now"], tel["static"], info, cards, l3), "hardware_static": tel["static"],
                 "history": tel["history"]}
 
@@ -292,6 +293,10 @@ class ServiceStatus:
 
         busy, ctx = bool(s.get("busy")), self.engine.max_context
         images = self.vision is not None
+        info = getattr(self.engine, "info", {}) or {}
+        serving = max(1, int(getattr(self.engine, "batch", 0) or 0))
+        asked = int(info.get("batch_slots_asked") or 0)
+        requested = asked if asked > 0 else serving
         return {
             "service": "basalt", "model": self.model,
             "loaded": self.loaded(), "loading": self.loading, "load": self.load_progress(), "asleep": getattr(self.engine, "asleep", False) is True,
@@ -299,22 +304,20 @@ class ServiceStatus:
             "external_sleep": self.external_sleep,
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "grammar",
                                   "constrained_decoding": bool(self.grammar_engine), "stream_buffered": False},
-            "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
+            "engine": info.get("version"),
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
             # the cells of K/V all sessions together can hold before a request is refused (None: no elastic KV)
             "context": {"native": ctx, "max_positions": ctx,
-                        "elastic_kv_ceiling": (getattr(self.engine, "info", {}) or {}).get("elastic_kv_ceiling")},
-            "concurrency": {"serving": max(1, int(getattr(self.engine, "batch", 0) or 0)),
-                            "requested": max(1, int(getattr(self.engine, "batch", 0) or 0)),
-                            **self.scheduler()},
+                        "elastic_kv_ceiling": info.get("elastic_kv_ceiling")},
+            "concurrency": {"serving": serving, "requested": requested, **self.scheduler()},
             "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
             "vision": {"enabled": images, "available": images, "error": None},
             "activity": {"requests": self.requests_done + int(busy), "in_flight": int(busy) + int(s.get("queued") or 0),
                          "last_request_at": int(last_at) if last_at else None},
             "last_timings": last_t,
-            "vram": dict((getattr(self.engine, "info", {}) or {}).get("vram") or {},
-                         elastic=bool((getattr(self.engine, "info", {}) or {}).get("vram_elastic")),
+            "vram": dict(info.get("vram") or {},
+                         elastic=bool(info.get("vram_elastic")),
                          **self.vram_state()),
             "machine": {
                 "at": int(time.time()),
