@@ -82,12 +82,13 @@ A hardened run adds a read-only root, no capabilities, a process limit, one card
 ```sh
 docker run -d --name basalt --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=0 \
     --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges --pids-limit 2048 \
-    -v "$PWD/appdata/basalt:/data" -v "$PWD/models:/models:ro" -v "$PWD/api_key:/run/secrets/api_key:ro" \
+    -v "$PWD/appdata/basalt:/data" -v "$PWD/models:/models:ro" -v "$PWD/secrets:/run/secrets:ro" \
     -p 127.0.0.1:8080:8080 basalt --api-key-file /run/secrets/api_key
 ```
 
-`api_key` must be readable by uid 1000. `--pids-limit` counts threads, and the CPU expert pool runs one per physical core: raise
-it on a machine with very many cores.
+The key is in `secrets/api_key`, readable by uid 1000. The folder is mounted rather than the file, since a runtime may not
+create a file's mount point in a read-only root. `--pids-limit` counts threads, and the CPU expert pool runs one per physical
+core: raise it on a machine with very many cores.
 
 Benchmark and quality numbers describe native runs, not the container.
 
