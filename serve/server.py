@@ -15,6 +15,7 @@ import faulthandler
 import json
 import math
 import os
+import secrets
 import signal
 import sys
 import threading
@@ -51,7 +52,8 @@ from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_from_file,
                             exposed_without_key, lan_addresses, origins_of, url_host)
 from serve.router import Router  # noqa: E402
 from serve.startup import Registry, Shared  # noqa: E402
-from serve.service import Service, meminfo_mib  # noqa: E402
+from serve.service_sleep import meminfo_mib  # noqa: E402
+from serve.service import Service  # noqa: E402
 from serve.engine.progress import load_progress                             # noqa: E402
 from serve.util.logbuf import ColorStream, LogBuffer, TeeStream, tail_file  # noqa: E402
 from serve.util.loglevel import ERR, WARN, LevelReader                     # noqa: E402
@@ -114,6 +116,28 @@ def open_when_ready(svc, url, now=False, opener=None):
     svc.on_loaded = loaded
 
 
+def check_listener(host: str, port: int, flag: str) -> None:
+    """Probe the same socket the server uses, including its address family and bind options."""
+    if not 0 <= port <= 65535:
+        raise ValueError(f"{flag} {port} must be between 0 and 65535")
+    Server((host, port), BaseHTTPRequestHandler).server_close()
+
+
+def check_web_listener(a) -> str:
+    """Check the page's own listener when configured and return its bind address, for both serve and doctor."""
+    if a.web_host is not None and a.web_port is None:
+        raise ValueError("--web-host needs --web-port N")
+    if a.web_port == a.port:
+        raise ValueError("--web-port must differ from --port")
+    web_host = a.web_host or "127.0.0.1"                # the page stays on this PC unless --web-host says otherwise
+    if a.web_port is not None:
+        try:                                             # fail fast if the web port is taken
+            check_listener(web_host, a.web_port, "--web-port")
+        except OSError:
+            raise ValueError(f"port {a.web_port} is in use (--web-port N)") from None
+    return web_host
+
+
 def model_file_problems(settings) -> list[str]:
     """One plain line for each configured model whose file is missing, a directory or unreadable (the same paths the
     engine is given: relative ones are already resolved against the config file)."""
@@ -162,6 +186,7 @@ def replica_configs(cfg: dict) -> list[dict]:
     """Give each replica its own CUDA view, engine log and disk conversation cache."""
     if "pool_plans" not in cfg:
         return [cfg]
+    share = f"pool-{os.getpid()}-{secrets.token_hex(6)}"
     replicas = []
     for plan in cfg["pool_plans"]:
         card = plan["cards"][0]
@@ -172,6 +197,7 @@ def replica_configs(cfg: dict) -> list[dict]:
         if where:
             args += ["--conversation-cache-dir", str(Path(where) / suffix)]
         replicas.append({**cfg, "gpu": plan["devices"], "gpu_smi": [card["smi"]], "args": args,
+                         "ram_table_share": share,
                          "log": str(log.with_stem(f"{log.stem}-{suffix}")),
                          "start_lines": plan.get("notes") or [],
                          "items": [*cfg["items"], f"pool replica {suffix}"]})
@@ -258,6 +284,7 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
                 lines.append(f"[server] warning: {plan['warning']}")
             cfg["gpu"] = plan["devices"]
             cfg["spec"] = plan.get("spec")
+            cfg["kv"] = plan.get("kv")                          # the model's --kv formats, if it takes the flag
             cfg["gpu_smi"] = [c.get("smi", -1) for c in plan.get("cards") or []]
             if "pool_plans" not in cfg:
                 cfg["args"] += ["--gpu", ",".join(str(i) for i in range(len(plan.get("cards") or [])))]
@@ -455,6 +482,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.gpu_indices = gpus_in_play(cfg, engine_args(cfg) if not a.mock_engine else [])   # the cards /metrics reads
     svc.gpu_index = svc.gpu_indices[0]
     svc.vision_card = vision_card(cfg["vision"].get("mode")) if cfg.get("vision") else None   # a numbered sidecar's card
+    svc.kv_formats = cfg.get("kv")
     # what the console's model menu shows: the cards and whether it reads video, and in its tooltip the KV type and slots;
     # the cards' nvidia-smi numbers name them for the chat's Salty
     svc.card = {k: v for k, v in {"gpus": len(svc.gpu_indices), "gpu_ids": list(svc.gpu_indices),
@@ -626,20 +654,13 @@ def main() -> int:
     except (ValueError, SystemExit) as e:
         fail(str(e).removeprefix("[server] error: "))
     try:                                                # fail fast if the port is taken
-        Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
+        check_listener(a.host, a.port, "--port")
+        web_host = check_web_listener(a)
     except OSError:
         fail(f"port {a.port} is in use (--port N)")
-    if a.web_host is not None and a.web_port is None:
-        fail("--web-host needs --web-port N")
-    if a.web_port == a.port:
-        fail("--web-port must differ from --port")
+    except ValueError as e:
+        fail(str(e))
     split = a.web_port is not None
-    web_host = a.web_host or "127.0.0.1"                # the page stays on this PC unless --web-host says otherwise
-    if split:
-        try:                                             # fail fast if the web port is taken
-            Server((web_host, a.web_port), BaseHTTPRequestHandler).server_close()
-        except OSError:
-            fail(f"port {a.web_port} is in use (--web-port N)")
     if shared.allowed_hosts:
         print(tagged("warning", "Host check off, any name is accepted (--allowed-host *)") if "*" in shared.allowed_hosts
               else tagged("hosts", ",".join(shared.allowed_hosts)), flush=True)

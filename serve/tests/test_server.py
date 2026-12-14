@@ -17,7 +17,8 @@ from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unma
 from serve import service as service_module  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.handler import serve  # noqa: E402
-from serve.service import CTX_SLACK, Service  # noqa: E402
+from serve.prompt import CTX_SLACK  # noqa: E402
+from serve.service import Service  # noqa: E402
 from serve.util.text import ByteTokenizer, control_literals  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]

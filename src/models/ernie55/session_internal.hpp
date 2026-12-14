@@ -383,6 +383,14 @@ public:
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     bool hold_kv_floor(std::string& err);
+    /// What a card's expert tier leaves free beside its slots (sized for the card set current).
+    core::ExpertTier::Reserve tier_reserve();
+    /// tier_reserve of a session of `m` before any card is set up (the dry run's): the prompt buffers counted, nothing allocated.
+    static core::ExpertTier::Reserve planned_reserve(ErnieModel& m) {
+        ErnieSession s(m);
+        s.stride_ = m.expert_stride();
+        return s.tier_reserve();
+    }
 
     // ---- elastic MLA-DSA KV (core/elastic_kv.hpp): with context > kv_base(), each session backs its first
     // kv_base() positions at start (kElasticKvBase solo, kElasticKvBaseBatch batch); more come out of the expert tier

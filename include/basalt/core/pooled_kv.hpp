@@ -102,7 +102,8 @@ public:
     /// The device bytes back(positions) would map beyond what is mapped now (allocation rounding included).
     uint64_t growth(int64_t positions) const;
     /// The device bytes of pages a session maps to back `positions` positions from nothing, allocation rounding included: its
-    /// caches' cells and fixed regions, without the unmapped bytes (set_unmapped) that are not pages. The size of a KV floor.
+    /// caches' cells and fixed regions, without the unmapped bytes (set_unmapped) that are not pages, whatever is backed now.
+    /// The size of a KV floor: 0 without virtual memory management, where the caches are allocated whole when they are made.
     uint64_t pages_growth(int64_t positions) const;
     /// False once a cache's map, clear or release could not be confirmed (ElasticArray::usable).
     bool usable() const;

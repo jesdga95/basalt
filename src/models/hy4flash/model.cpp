@@ -211,15 +211,6 @@ constexpr int kSplitSwaStep = 256;   // a window layer's ring beside its window 
 // the buffers fit, so this is the floor a run needs, not what it spends)
 constexpr uint64_t kSplitPromptFloor = 1ull << 30;
 
-/// The device bytes `name` takes as it loads (the tensor loop's own roundings: the Q8_0 head, the BF16 routers).
-uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
-    if (name == "output.weight" && t.shape.size() == 2) return t.shape[0] * t.shape[1] / 32 * 34;   // a broken pack: the tensor loop says so
-    if (name.size() > kRouterSuffix.size() && name.compare(name.size() - kRouterSuffix.size(), kRouterSuffix.size(), kRouterSuffix) == 0 &&
-        t.type == kTypeF32)
-        return t.bytes / 2;
-    return t.bytes;
-}
-
 /// Makes `dev` the current card while it lives and puts the previous one back on the way out; reads the card wrong, it touches nothing.
 class OnDevice {
 public:
@@ -237,6 +228,14 @@ private:
 };
 
 }  // namespace
+
+uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
+    if (name == "output.weight" && t.shape.size() == 2) return t.shape[0] * t.shape[1] / 32 * 34;   // a broken pack: the tensor loop says so
+    if (name.size() > kRouterSuffix.size() && name.compare(name.size() - kRouterSuffix.size(), kRouterSuffix.size(), kRouterSuffix) == 0 &&
+        t.type == kTypeF32)
+        return t.bytes / 2;
+    return t.bytes;
+}
 
 model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
     const Geometry& g = pack_.geo;
@@ -587,6 +586,13 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
                                  cards() > 1 ? "CUDA" + std::to_string(card_device(c)) : std::string(), e, first->kv_floor_after(c), true))
             r = {model::Status::Error, e};
     }
+    const auto check_floors = [&] {
+        std::vector<core::KvFloorCheck> floors;
+        for (int c = 0; c < cards(); ++c) floors.push_back({&kv_pool_[(size_t) c], 0});
+        if (std::string e; !core::check_kv_floors(floors, e)) r = {model::Status::Error, e};
+    };
+    // one slot: no slot's buffers come out of the budgets later, so the floors are checked before the tier opens
+    if (r.ok() && req.sessions <= 1) check_floors();
     if (r.ok()) r = sessions.front()->prepare();
     // the slots beside the first, once the tier is placed: the start's placement is the one-slot placement, and what they
     // take now comes out of the pools' budget
@@ -604,11 +610,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
         const uint64_t took = before[(size_t) c] > after ? before[(size_t) c] - after : 0;
         p.set_budget(p.budget() > took ? p.budget() - took : 0);
     }
-    if (r.ok()) {
-        std::vector<core::KvFloorCheck> floors;
-        for (int c = 0; c < cards(); ++c) floors.push_back({&kv_pool_[(size_t) c], 0});
-        if (std::string e; !core::check_kv_floors(floors, e)) r = {model::Status::Error, e};
-    }
+    if (r.ok() && sessions.size() > 1) check_floors();
     batch_.set_slots((int) sessions.size());
     planning_ = nullptr;
     return r;

@@ -272,6 +272,8 @@ def _target_form(dst_name: str, src_type: str) -> str:
 
 
 def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
+    if getattr(a, "dry_run", False):
+        die("--dry-run is not supported for inkling2 GGUF conversions")
     out = pathlib.Path(a.out)
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")

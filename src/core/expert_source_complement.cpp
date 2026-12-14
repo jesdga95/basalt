@@ -56,7 +56,7 @@ bool FileExpertSource::plan_cache_complement(
     bool allow_empty) {
     err.clear();
     headroom_bytes = std::max(headroom_bytes, platform::ram_reserve());   // never lock into the reserve
-    const bool budgeted = budget_bytes > 0;   // (a budget clamped to a room of 0 still ranks: it keeps none)
+    bool budgeted = budget_bytes > 0;   // (a budget clamped to a room of 0 still ranks: it keeps none)
     const auto pin_t0 = std::chrono::steady_clock::now();
     if (base_ == nullptr) { err = "FileExpertSource: open the mapped experts before pinning a complement"; return false; }
     if (complement_ready_) { err = "FileExpertSource: the cache complement is already pinned"; return false; }
@@ -115,11 +115,27 @@ bool FileExpertSource::plan_cache_complement(
     uint64_t budget_physical = 0;   // the RAM reading a budget was sized from (0: no budget)
     uint64_t budget_room = 0;       // the room a forced budget was sized to reach (total RAM capped by a container)
     bool forced_budget = false;
+    bool synthesized_budget = false;   // a budget derived here, not supplied by the caller
+    if (budget_bytes == 0 && pin && rank != nullptr && !rank->empty()) {
+        // A page-locked complement is bounded by what the machine will really pin, budget or not: free RAM is not
+        // that bound, and an oversized pin leaves the allocations that follow to fail.  The complement takes at
+        // most 45% of total RAM, which stays under the page-lock ceiling on every platform.
+        uint64_t physical = 0;
+        if (available_memory_bytes(physical, pin)) {
+            uint64_t room = ram_tier_room(physical, headroom_bytes, pin);
+            const uint64_t total = basalt::platform::total_physical_memory();
+            if (total > 0) room = std::min(room, total * 45 / 100);
+            budget_bytes = room;
+            synthesized_budget = true;
+            budget_physical = physical;
+            budgeted = true;   // ranks and packs to that room, as a --resident-budget-gib start does
+        }
+    }
     if (budget_bytes > 0) {
         // CS-T: a RAM budget.  The complement's experts in `rank` order (the expert profile, hottest first) while
         // they fit, the rest left on the mapped files; clamped to what the RAM has room for.
-        uint64_t physical = 0;
-        if (!available_memory_bytes(physical, pin)) {
+        uint64_t physical = budget_physical;
+        if (physical == 0 && !available_memory_bytes(physical, pin)) {
             err = "FileExpertSource: cannot determine available RAM for --resident-budget-gib";
             return false;
         }
@@ -137,6 +153,7 @@ bool FileExpertSource::plan_cache_complement(
             room = std::max(room_avail, ram_tier_room(phys_total, headroom_bytes, pin));
         }
         budget_room = room;
+        if (synthesized_budget) budget_room = std::min(budget_room, budget_bytes);   // the derived roof caps the whole arena, swap places included
         if (budget_bytes > room) {
             if (what_fits || pin) {
                 basalt::log::info("basalt", "FileExpertSource: RAM room for the complement: %.2f GiB (%.2f GiB %s "
@@ -174,7 +191,10 @@ bool FileExpertSource::plan_cache_complement(
     }
 
     uint64_t lend_cap = std::numeric_limits<uint64_t>::max();   // the RAM the lend region and the spares may fill up to
-    const uint64_t lend_room = what_fits ? 0 : detail::budget_lend_room(budget_bytes, bytes + spare_bytes);
+    // A page-locked complement carries no lend region: the pin is one arena the system must lock whole, and a lend
+    // region sized from the budget would grow it past the allocations that follow.  The mapped files serve that
+    // path instead.
+    const uint64_t lend_room = (what_fits || pin) ? 0 : detail::budget_lend_room(budget_bytes, bytes + spare_bytes);
     if (lend_room > 0) {
         // the budget holds every expert of the complement and the free places for the adaptive swaps: none is left to
         // the files, and the prompt path's lend region is kept in what the budget has left (a budget that holds the
@@ -192,7 +212,7 @@ bool FileExpertSource::plan_cache_complement(
         // budget may reach into the total RAM, not only the free reading.
         uint64_t max_spare_blob = 0;
         for (const auto& [b, n] : spare_sizes) max_spare_blob = std::max(max_spare_blob, stride(b));
-        const uint64_t pack_room = forced_budget ? budget_room : ram_tier_room(budget_physical, headroom_bytes, pin);
+        const uint64_t pack_room = (forced_budget || synthesized_budget) ? budget_room : ram_tier_room(budget_physical, headroom_bytes, pin);
         const uint64_t pack_bytes = ram_tier_pack_bytes(budget_bytes, pack_room, spare_bytes, max_spare_blob);
         if (rank != nullptr)
             for (const auto& pr : *rank) {
@@ -205,7 +225,7 @@ bool FileExpertSource::plan_cache_complement(
                 at += b;
                 ++held;
             }
-        if (what_fits && held == 0) {
+        if ((what_fits || synthesized_budget) && held == 0) {
             if (!allow_empty) {   // nothing to keep - the caller's plain mmap fallback, not an empty copy
                 err = "FileExpertSource: the RAM has no room for any expert of the complement";
                 return false;
@@ -231,7 +251,7 @@ bool FileExpertSource::plan_cache_complement(
             err = "FileExpertSource: cannot determine available RAM for the resident-memory safety check";
             return false;
         }
-        budget = std::min(ram_tier_room(physical, headroom_bytes, pin), lend_cap);
+        budget = std::min(synthesized_budget ? budget_room : ram_tier_room(physical, headroom_bytes, pin), lend_cap);
         if (forced_budget) {
             // a forced --resident-budget-gib may reach into the RAM the machine has in total, not only what is free now
             basalt::platform::HostMemory hm;
@@ -247,7 +267,7 @@ bool FileExpertSource::plan_cache_complement(
                 budget = bytes;
             }
         }
-        const uint64_t required_spares = budget_bytes == 0 ? spare_bytes : 0;
+        const uint64_t required_spares = (budget_bytes == 0 || synthesized_budget) ? spare_bytes : 0;
         if (bytes > budget || required_spares > budget - bytes) {
             char message[320];
             std::snprintf(message, sizeof message,

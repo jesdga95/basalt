@@ -245,11 +245,17 @@ def settings_view(config: str | None, cli: list[str]) -> dict:
     return view
 
 
-def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
+def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] | None = None) -> ConfigFile:
     """A --config JSON file {"version": 2, "server": {...}, "engine": {...}, "models": [{...}]}. `server` holds what the
     whole server shares; `engine` what applies to every model that takes it; each entry of `models` names one model, and
     its settings win over `engine`'s. Engine flags map to values (true: switch, false: off, a list: several values). Paths
-    are relative to the file; ValueError for anything else."""
+    are relative to the file; ValueError for anything else. Given `errors`, a setting that is wrong adds its message there
+    and the rest is still read (the file's structure must be right to get that far); without it the first one is raised."""
+    def refuse(e: ValueError) -> None:
+        if errors is None:
+            raise e
+        errors.append(str(e))
+
     raw = read_config(path)
     server, shared, entries = raw.get("server", {}), raw.get("engine", {}), raw["models"]
     for k, v in (("server", server), ("engine", shared)):
@@ -260,53 +266,63 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
     for section in (server, shared, *entries):
         for key in section:
             if re.sub(r"[^a-z]", "", str(key).lower()).startswith("apikey"):
-                raise ValueError("api-key can't be set in a config file; pass --api-key on the command line")
+                refuse(ValueError("api-key can't be set in a config file; pass --api-key on the command line"))
     here = config_dir(path)
     known = server_options(ap)
     server_argv: list[str] = []
     for key, value in server.items():
-        name = config_name(key)
-        if name == "engine-bin":
-            raise ValueError("server.engine-bin: engine-bin is set by basalt serve")
-        if name in ENTRY_OPTIONS or name in MODEL_OPTIONS:
-            raise ValueError(f'server.{key}: a model setting, set it under "engine" or in a model entry')
-        if name not in known:
-            raise ValueError(f'server.{key}: not a server option (engine flags go under "engine")')
-        server_argv += option_words("server", key, value, known[name], here)
+        try:
+            name = config_name(key)
+            if name == "engine-bin":
+                raise ValueError("server.engine-bin: engine-bin is set by basalt serve")
+            if name in ENTRY_OPTIONS or name in MODEL_OPTIONS:
+                raise ValueError(f'server.{key}: a model setting, set it under "engine" or in a model entry')
+            if name not in known:
+                raise ValueError(f'server.{key}: not a server option (engine flags go under "engine")')
+            server_argv += option_words("server", key, value, known[name], here)
+        except ValueError as e:
+            refuse(e)
     shared_model: dict[str, list[str]] = {}
     shared_engine: dict[str, list[str]] = {}
     for key, value in shared.items():
-        name = config_name(key)
-        if name in ENTRY_OPTIONS:
-            raise ValueError(f"engine.{key}: set it in a model entry")
-        if name in MODEL_OPTIONS:
-            shared_model[name] = option_words("engine", key, value, known[name], here)
-        elif name in known:
-            raise ValueError(f'engine.{key}: a server option, set it under "server"')
-        else:
-            shared_engine[name] = engine_words(key, value)
+        try:
+            name = config_name(key)
+            if name in ENTRY_OPTIONS:
+                raise ValueError(f"engine.{key}: set it in a model entry")
+            if name in MODEL_OPTIONS:
+                shared_model[name] = option_words("engine", key, value, known[name], here)
+            elif name in known:
+                raise ValueError(f'engine.{key}: a server option, set it under "server"')
+            else:
+                shared_engine[name] = engine_words(key, value)
+        except ValueError as e:
+            refuse(e)
     models: list[ModelEntry] = []
     for i, entry in enumerate(entries):
         where = f"models[{i}]"
         if not isinstance(entry.get("model"), str) or not entry["model"].strip():
-            raise ValueError(f'{where}: "model" names the model file')
+            refuse(ValueError(f'{where}: "model" names the model file'))
+            entry = {**entry, "model": "?"}
         entry_model: dict[str, list[str]] = {}
         entry_engine: dict[str, list[str]] = {}
         for key, value in entry.items():
-            name = config_name(key)
-            if name in ENTRY_OPTIONS or name in MODEL_OPTIONS:
-                entry_model[name] = option_words(where, key, value, known[name], here)
-            elif name in known:
-                raise ValueError(f'{where}.{key}: a server option, set it under "server"')
-            else:
-                entry_engine[name] = engine_words(key, value)
+            try:
+                name = config_name(key)
+                if name in ENTRY_OPTIONS or name in MODEL_OPTIONS:
+                    entry_model[name] = option_words(where, key, value, known[name], here)
+                elif name in known:
+                    raise ValueError(f'{where}.{key}: a server option, set it under "server"')
+                else:
+                    entry_engine[name] = engine_words(key, value)
+            except ValueError as e:
+                refuse(e)
         argv = [w for k, words in shared_model.items() if k not in entry_model for w in words]
         argv += [w for words in entry_model.values() for w in words]
         s_words = [w for k, words in shared_engine.items() if k not in entry_engine for w in words]
         own_words = [w for words in entry_engine.values() for w in words]
         vision_exe = entry.get("vision-exe") or entry.get("vision_exe")
         if vision_exe is not None and not isinstance(vision_exe, str):
-            raise ValueError(f'{where}.vision-exe: expected a string path')
+            refuse(ValueError(f'{where}.vision-exe: expected a string path'))
         models.append(ModelEntry(str(here / os.path.expanduser(entry["model"])), argv, s_words, own_words, vision_exe))
     return ConfigFile(server_argv, models)
 
@@ -522,8 +538,8 @@ def checked_sampling(req: dict) -> None:
     if rd is not None and rd is not False and not (_num(rd) and 0 <= rd <= 1):
         raise ValueError(f"relaxed_drafting: expected false or a number 0..1, not {rd!r}")
     sf_mode = req.get("script_filter")
-    if sf_mode is not None and sf_mode not in ("off", "auto", "ban-cjk"):
-        raise ValueError(f"script_filter: expected 'off', 'auto', or 'ban-cjk', not {sf_mode!r}")
+    if sf_mode is not None and sf_mode not in ("off", "auto", "ban-cjk", "ban-latin"):
+        raise ValueError(f"script_filter: expected 'off', 'auto', 'ban-cjk' or 'ban-latin', not {sf_mode!r}")
     m = req.get("mirostat")
     if m is not None and _num(m) and m > 0:
         raise ValueError("mirostat: not supported (its state spans the reply, which the speculative windows "
