@@ -144,7 +144,10 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         std::vector<int> layer_peers;
         if (!peers_.empty()) {
             layer_peers.reserve(n_layers_);
-            for (int l = 0; l < n_layers_; ++l) layer_peers.push_back(peer_for(l)->device());
+            for (int l = 0; l < n_layers_; ++l) {
+                auto* peer = peer_for(l);
+                layer_peers.push_back(peer ? peer->device() : -1);
+            }
         }
         if (!core::RamAllocation::allocate_experts(ram_allocations_, spans, huge, layer_peers, err)) {
             err = s_.name + ": " + err;
