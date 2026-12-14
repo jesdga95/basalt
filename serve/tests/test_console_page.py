@@ -33,7 +33,7 @@ class PageContract(unittest.TestCase):
         self.engine = MockEngine(tok, "Hi.")
         self.engine.conversation = {"parked": 2, "bytes": 5, "evictions": 1, "refused": 3, "restored": 9, "restored_ms": 1.5,
                                     "cache_mib": 6144, "cache_slots": 4, "disk_mib": 131072,
-                                    "disk_files": 0, "disk_bytes": 0, "disk_budget": 0, "disk_read_bytes": 0,
+                                    "disk_files": 0, "disk_bytes": 0, "disk_counted": 0, "disk_budget": 0, "disk_read_bytes": 0,
                                     "disk_written_bytes": 0, "disk_streamed_bytes": 0, "disk_evicted": 0,
                                     "disk_dropped": 0, "disk_refused_budget": 0, "disk_refused_queue": 0,
                                     "disk_refused_volume": 0}
@@ -121,6 +121,7 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
     slot: Object.values(slotSections(input.slot, [], input.reqs, "full")).join(""),
     card: slotCard(input.slot, [], input.reqs, 100, "full", { draft: true, hit: true, cols: "1fr" }),
     gpu: gpuDetail(input.gpu),
+    cache: input.conv ? cacheList(input.conv, { state: "generation" }) : "",
     split: splitCells([["VRAM", "", 0.9, "t0"], ["CPU", "", 0.1, "t2"]], 10),
     empty: splitCells([["VRAM", "", null, "t0"], ["CPU", "", null, "t2"]], 4),
     down: slotsDown(2),
@@ -149,11 +150,12 @@ class MissingFieldsHide(unittest.TestCase):
         self.slot = {**self.svc.slot_table()[0][0], "is_processing": True, "state": "generation", "generated": 10}
         self.gpu = {k: None for k in GPU_KEYS} | {"index": 0, "mem_used": 1, "mem_total": 2, "pcie_gen": 5, "pcie_width": 16}
 
-    def draw(self, slot, gpu):
+    def draw(self, slot, gpu, conv=None):
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
             f.write(HARNESS)
         self.addCleanup(os.unlink, f.name)
-        r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "app.js")], input=json.dumps({"slot": slot, "gpu": gpu, "reqs": []}),
+        r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "app.js")],
+                           input=json.dumps({"slot": slot, "gpu": gpu, "reqs": [], "conv": conv}),
                            capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout)
@@ -182,6 +184,17 @@ class MissingFieldsHide(unittest.TestCase):
             self.assertLessEqual(sec.count("<dt>"), 4)
         for shown in ("SM clock", "Experts held", "Throttling"):
             self.assertIn(shown, out["gpu"])
+
+    def test_the_disk_row_shows_the_figure_the_budget_governs(self):
+        """The tier's cap is enforced against `disk_counted`; `disk_bytes` carries queued writes too, so printing it
+        reads as a tier near its cap while one park is still in the writer's queue."""
+        conv = {"cache_mib": 6144, "cache_slots": 4, "disk_mib": 131072, "parked": 2, "bytes": 5,
+                "disk_files": 12, "disk_bytes": 136639386976, "disk_counted": 135250067456, "disk_budget": 137438953472}
+        row = self.draw(self.slot, self.gpu, conv)["cache"]
+        self.assertIn("126.0 GiB / 128.0 GiB", row)          # what the trim compares against the cap
+        self.assertNotIn("127.3 GiB", row)                   # not the figure with a queued park inside it
+        old = {k: v for k, v in conv.items() if k != "disk_counted"}
+        self.assertIn("127.3 GiB / 128.0 GiB", self.draw(self.slot, self.gpu, old)["cache"])   # an older engine
 
     def test_the_expert_map_without_a_per_expert_map_is_the_tier_split(self):
         out = self.draw(self.slot, self.gpu)
