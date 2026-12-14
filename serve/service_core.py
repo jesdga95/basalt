@@ -36,6 +36,9 @@ WRAP_SOFT_MAX = 32          # tokens a budget wrap that stops the engine softly 
 QUOTE_CONTINUE_MAX = 8      # markers the answer may end on inside a quote that the reply goes on past
 QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep-alive this often
 KEEPALIVE_S = 10.0          # a stream quiet this long (a held-back tool argument) gets a keep-alive
+# the engine ended a running request with finish `room`: the KV pool could not back its next tokens
+KV_GROW_ERR = ("the KV pool had no room for this conversation to grow while every running request waited for room; "
+               "the conversation is kept, so asking again continues it")
 # live tok/s is a windowed rate: a mean since the first token spikes at the start of an answer
 RATE_WINDOW_S = 2.0
 RATE_SAMPLES = 1024         # (time, generated) samples kept per request: the window at up to ~500 tok/s, one per token

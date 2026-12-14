@@ -77,8 +77,9 @@ from serve.engine.slots import AdmissionQueue
 from serve.prompt import CLIP_KEY, REPLY_KEY
 from serve.util.loglevel import unstamp
 from serve.engine.progress import narrate_start, start_errors, start_failure_hint, start_last_line
-from serve.engine.process_lines import (AUTO_FLAGS, conversation_facts, engine_line, frame_pipes, info_facts,
-                                        info_kv_rooms, log_unparsed, pump_lines, relay_auto_flags, stamped_writer)
+from serve.engine.process_lines import (AUTO_FLAGS, PreemptClock, conversation_facts, engine_line, frame_pipes,
+                                        info_facts, info_kv_rooms, log_unparsed, pump_lines, relay_auto_flags,
+                                        stamped_writer)
 from serve.engine.process_lines import request_err  # noqa: F401
 from serve.engine.process_control import EngineControl
 from serve.engine.process_control import WakeEvent, _WAKE, _attach_wake  # noqa: F401
@@ -431,6 +432,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self._yielded = None                            # (slot, tokens read) of a read that gave way
         self._ctl_erred = False                         # the control lines ended on an ERR
         self.console = ConsoleLines()                   # this process's XSLOT and XMAP figures
+        self.preempts = PreemptClock()                  # this process's slot-seconds preempted
         self.conversation_totals = None
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
@@ -474,7 +476,10 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                     continue
                 if line.startswith("INFO "):                # a fact the engine updates as it runs; never a reply line
                     if self.proc is proc:
-                        self.info.update(info_facts(line))
+                        facts = info_facts(line)
+                        self.info.update(facts)
+                        if "preempted" in facts:            # the batch scheduler's line: slots preempted from now on
+                            self.preempts.note(facts["preempted"])
                     continue
                 if line.startswith(CONSOLE_LINES):          # the console's figures (STATS); never a reply line
                     if self.proc is proc:

@@ -449,7 +449,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     qs = parse_qs(urlsplit(self.path).query)
                     name = qs.get("model", [None])[0]
                     fmt = qs.get("format", [None])[0]
-                    from serve.prometheus import CONTENT_TYPE as PROM_CT, render_prometheus, wants_prometheus
+                    from serve.prometheus import (CONTENT_TYPE as PROM_CT, prom_entries, render_prometheus,
+                                                  wants_prometheus)
                     if wants_prometheus(self.headers.get("Accept"), fmt):
                         if name is not None:
                             svcs = [router.service_for(name)]
@@ -458,9 +459,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                                 return
                         else:
                             svcs = list(router.services) if hasattr(router, "services") else [router.shown()]
-                        snap_of = router.prom_snapshot if hasattr(router, "prom_snapshot") else lambda s: s.prom_snapshot()
-                        entries = [(router.metrics(s, model_queue=True), snap_of(s)) for s in svcs]
-                        body = render_prometheus(entries).encode("utf-8")
+                        body = render_prometheus(prom_entries(router, svcs)).encode("utf-8")
                         self.send_response(200)
                         self.send_header("Content-Type", PROM_CT)
                         self.send_header("Cache-Control", "no-cache")
