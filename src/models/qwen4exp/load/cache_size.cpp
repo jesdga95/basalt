@@ -188,6 +188,9 @@ int cache_size(Context& context) {
             const int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu,
                                               (int64_t) free_b - fixed, (int64_t) expert_total_bytes, window_b);
             o.window_rows = rows;
+            // a solo/single-slot window narrowed for VRAM keeps the sessions and drafters in step with the verifier: the
+            // window width becomes the planned rows (the --spec cap main applied when the wide rows would displace experts)
+            if (o.batch <= 1 && rows < want) o.spec = rows;
             context.window_arena_planned = (uint64_t) arena_b(rows);
             late_b += window_b(rows);
             // the start's graphs of the batch windows' bucketed row counts (1..32, step 8 to 64, step 16 past 64): what

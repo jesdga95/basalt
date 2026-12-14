@@ -152,7 +152,8 @@ bool normalize_speculation_options(Options& o) {
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (basalt/spec/draft_policy.hpp) takes one only where it pays.
     // --suffix-draft 0 turns it off.  The bonus stays within the fused ceilings (kGlueMaxT), so the default --spec 8
-    // keeps main's 8-row window; a wider --spec is the opt-in and keeps its width.
+    // keeps main's 8-row window; a wider --spec is the opt-in, and the start keeps that width while every expert fits
+    // beside the wider arena (load/cache_size.cpp: auto_window_rows).
     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
         o.mtp_max_t = o.spec;
         o.spec = std::min(o.spec + 2, o.spec > basalt::kernels::kGlueMaxT ? basalt::kernels::kVerifySegMaxT
