@@ -153,6 +153,7 @@
     "conversation-cache-min-free-mib": {"type": ["string", "number"], "description": "Physical RAM kept free when parking."},
     "ram-reserve-mib": {"type": ["string", "number"], "description": "RAM left free for the rest of the system. The expert tiers take what is above it after the engine's own host buffers, and the serving RAM guard holds it. `0` keeps nothing and turns the guard off. [memory floors](../running.md#memory-floors)"},
     "conversation-cache-min-tokens": {"type": ["string", "number"], "description": "Park only conversations of at least this many tokens."},
+    "conversation-idle-seconds": {"type": ["string", "number"], "description": "An idle conversation leaves VRAM once it has had no turn for this long: to RAM or the disk tier when one takes it, else it is dropped. Its cells go back to the KV pool and the expert cache."},
     "conversation-cache-disk-min-tokens": {"type": ["string", "number"], "description": "Store on disk only conversations of at least this many tokens; RAM parking is unchanged."},
     "conversation-cache-disk-mib": {"type": ["string", "number"], "description": "Disk budget for parked conversations. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib)"},
     "conversation-cache-disk-queue-mib": {"type": ["string", "number"], "description": "Most RAM the conversations on their way to the disk hold at one time; a conversation larger than this is not stored. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib)"},

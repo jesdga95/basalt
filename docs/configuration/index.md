@@ -242,6 +242,7 @@ free memory when measured and `batch_slots_kept_mib` the amount set aside in the
 | `conversation-cache-slots` | engine | integer | 4 | Most parked conversations, not counting the idle slots' own. |
 | `conversation-cache-min-free-mib` | engine | MiB | 2560 | Physical RAM kept free when parking. |
 | `conversation-cache-min-tokens` | engine | tokens | 0 | Park only conversations of at least this many tokens. |
+| `conversation-idle-seconds` | engine | seconds | 0 (never) | An idle conversation leaves VRAM once it has had no turn for this long: to RAM or the disk tier when one takes it, else it is dropped. Its cells go back to the KV pool and the expert cache. |
 | `conversation-cache-eviction` | engine | `lru` or `value` | `lru` | Which parked conversation leaves the RAM cache first under pressure: the oldest, or the one whose reuse saves the least prompt reading per MiB kept. |
 | `conversation-cache-disk-mib` | engine | MiB | 0 (off) | Disk budget for parked conversations. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib) |
 | `conversation-cache-disk-queue-mib` | engine | MiB | 4096 | Most RAM the conversations on their way to the disk hold at one time; a conversation larger than this is not stored. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib) |

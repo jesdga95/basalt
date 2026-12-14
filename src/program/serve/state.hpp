@@ -203,6 +203,8 @@ public:
     /// open for a positive wait rather than blocking on the pipe, where nothing parks the conversation until some
     /// later command happens to arrive.
     virtual double next_park_due() const { return -1.0; }
+    /// Idle conversations without a turn for --conversation-idle-seconds leave VRAM. True when one left.
+    virtual bool expire_idle_conversations() { return false; }
     virtual void kv_ceiling_note() {}   // a model with an elastic KV sends its ceiling again when it moves
     // ---- the console's figures (console_stats.hpp), once the server sends STATS
     ConsoleStats stats{};
@@ -436,6 +438,7 @@ public:
         bool cached = false;           ///< idle, and its sessions still hold `ids`
         double idle_busy = 0;          ///< the busy clock (busy_now) when it last became idle holding `ids`
         double park_noted = -1;        ///< the idle_busy whose stay in VRAM for want of RAM was logged
+        Clock::time_point idle_wall{}; ///< the wall clock when it last became idle (idle_expired)
         bool cvec = true;              ///< the control vector setting `ids` were read with
         std::vector<ImgKey> imgs;      ///< the pictures in `ids`: a later request reuses them only with the same ones
         // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's header): a
@@ -550,6 +553,7 @@ public:
     // turn reads it back like any parked conversation.  Before a prompt is refused for want of VRAM, any idle
     // conversation goes.
     static constexpr double kParkAfterBusy = 15.0;
+    static constexpr int kExpireCheckMs = 30000;   // how often a quiet engine looks for expired conversations
     /// the solo session's conversation while a request works in another slot (that request's, moved out of `live`)
     struct SoloBook {
         std::vector<int32_t> live;
@@ -579,6 +583,16 @@ public:
     bool solo_busy{};                    ///< a request reads or decodes in the solo session
     double solo_idle_busy{};             ///< the busy clock when the solo conversation last became idle
     double solo_park_noted = -1;         ///< as BSlot::park_noted
+    Clock::time_point solo_idle_wall{};  ///< as BSlot::idle_wall
+    /// Wall seconds idle conversation `b` (a batch slot, -1: the solo session's) has had no turn. The busy clock does
+    /// not serve here: it stands still while nothing runs, which is when an abandoned conversation waits.
+    double idle_wall_s(int b) const {
+        const Clock::time_point t = b >= 0 ? bs[(size_t) b].idle_wall : solo_idle_wall;
+        return t == Clock::time_point{} ? 0.0 : std::chrono::duration<double>(Clock::now() - t).count();
+    }
+    bool idle_expired(int b) const {
+        return o.conversation_idle_seconds > 0 && idle_wall_s(b) >= o.conversation_idle_seconds;
+    }
     /// RAM stayed below the guard's floor through a whole admission wait: low is where it sits, not another program's
     /// peak, so the next requests start without waiting until the guard reads it back above the floor
     bool ram_low_steady{};
