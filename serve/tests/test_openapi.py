@@ -43,7 +43,7 @@ class Spec(unittest.TestCase):
         self.assertEqual(s["openapi"], "3.1.0")
         self.assertEqual(s["info"]["version"], "1.2.3")
         self.assertEqual(openapi.spec()["info"]["version"], "0")   # the release version is the engine's
-        self.assertEqual(s["servers"], [{"url": "/"}])
+        self.assertEqual(s["servers"], [{"url": "./"}])            # the document's own place: a proxy prefix keeps working
         seen = []
         _refs(s, seen)
         self.assertTrue(seen)
@@ -67,6 +67,24 @@ class Spec(unittest.TestCase):
             self.assertIn("openapi.json", html)
             self.assertIn(marker, html)
             self.assertNotIn("http://127.0.0.1", html)          # a proxy prefix keeps working
+
+    def test_the_schemas_hold_what_the_server_accepts(self):
+        # #2613's review: a text part matches two of ContentPart's branches, a completion names its prompt, and a
+        # chat tool names its function inside "function"
+        s = openapi.spec()
+        schemas = s["components"]["schemas"]
+        self.assertIn("anyOf", schemas["ContentPart"])
+        self.assertNotIn("oneOf", schemas["ContentPart"])
+        self.assertEqual(schemas["ContentPart"]["anyOf"][0], schemas["TextPart"])
+        body = lambda path: s["paths"][path]["post"]["requestBody"]["content"]["application/json"]["schema"]["$ref"]
+        self.assertEqual(body("/v1/chat/completions").rsplit("/", 1)[1], "ChatRequest")
+        self.assertEqual(body("/v1/completions").rsplit("/", 1)[1], "CompletionRequest")
+        self.assertEqual(schemas["ChatRequest"]["properties"]["tools"]["items"]["$ref"].rsplit("/", 1)[1], "ChatTool")
+        nested, flat = schemas["ChatTool"]["anyOf"]
+        self.assertEqual(nested["required"], ["type", "function"])
+        self.assertEqual(nested["properties"]["function"]["required"], ["name"])
+        self.assertEqual(flat["required"], ["name"])
+        self.assertEqual(schemas["CompletionRequest"]["properties"]["prompt"]["oneOf"][1]["maxItems"], 1)
 
 
 class OverHttp(unittest.TestCase):

@@ -43,7 +43,9 @@ def _schemas() -> dict:
                                           "properties": {"reasoning_tokens": {"type": "integer"}}}}},
         "TextPart": text_part,
         "ImagePart": image_part,
-        "ContentPart": {"oneOf": [text_part, image_part, {"type": "object", "properties": {
+        # anyOf, not oneOf: a text part matches the text variant and the permissive object alike, and oneOf would
+        # refuse it for matching twice
+        "ContentPart": {"anyOf": [text_part, image_part, {"type": "object", "properties": {
             "type": {"type": "string"}, "video_url": {"type": "string"}, "file_data": {"type": "string"},
             "file_url": {"type": "string"}}}]},
         "ChatMessage": {"type": "object", "properties": {
@@ -57,6 +59,41 @@ def _schemas() -> dict:
             "name": {"type": "string"}, "description": {"type": "string"},
             "parameters": {"type": "object"}, "strict": {"type": "boolean"},
             "format": {"type": "object"}}, "required": ["type", "name"]},
+        # Chat Completions names a function tool's shape inside "function"; Responses and the custom tools name
+        # it on the tool itself
+        "ChatTool": {"anyOf": [
+            {"type": "object", "properties": {
+                "type": {"const": "function"},
+                "function": {"type": "object", "properties": {
+                    "name": {"type": "string"}, "description": {"type": "string"},
+                    "parameters": {"type": "object"}, "strict": {"type": "boolean"}},
+                    "required": ["name"]}},
+                "required": ["type", "function"]},
+            {"type": "object", "properties": {
+                "type": {"type": "string", "enum": ["function", "custom"]},
+                "name": {"type": "string"}, "description": {"type": "string"},
+                "parameters": {"type": "object"}, "strict": {"type": "boolean"},
+                "format": {"type": "object"}},
+                "required": ["name"]}],
+            "additionalProperties": True},
+        "CompletionRequest": {"type": "object", "properties": {
+            "model": {"type": "string"},
+            "prompt": {"oneOf": [{"type": "string"},
+                                 {"type": "array", "items": {"type": "string"}, "maxItems": 1}],
+                       "description": "the raw prompt the model continues: a string, or a list of exactly one"},
+            "suffix": {"type": "string", "description": "the text the model reads after the prompt"},
+            "echo": {"type": "boolean"},
+            "stream": {"type": "boolean"},
+            "stream_options": {"type": "object"},
+            "max_tokens": {"type": "integer"}, "max_completion_tokens": {"type": "integer"},
+            "stop": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
+            "temperature": {"type": "number"}, "top_p": {"type": "number"}, "top_k": {"type": "integer"},
+            "min_p": {"type": "number"}, "seed": {"type": "integer"},
+            "presence_penalty": {"type": "number"}, "frequency_penalty": {"type": "number"},
+            "repetition_penalty": {"type": "number"}, "penalty_last_n": {"type": "integer"},
+            "logprobs": {"type": "boolean"}, "top_logprobs": {"type": "integer", "maximum": 20},
+            "grammar": {"type": "string"}, "grammar_schema": {"type": "object"}},
+            "required": ["prompt"], "additionalProperties": True},
         "ChatRequest": {"type": "object", "properties": {
             "model": {"type": "string", "description": "the loaded model's alias; one model loaded: any name"},
             "messages": {"type": "array", "items": _ref("ChatMessage")},
@@ -70,7 +107,7 @@ def _schemas() -> dict:
             "repetition_penalty": {"type": "number", "description": "Basalt's own: the multiplier on the last `penalty_last_n` tokens' picks"},
             "penalty_last_n": {"type": "integer", "description": "Basalt's own: the window `repetition_penalty` reads"},
             "logprobs": {"type": "boolean"}, "top_logprobs": {"type": "integer", "maximum": 20},
-            "tools": {"type": "array", "items": _ref("Tool")},
+            "tools": {"type": "array", "items": _ref("ChatTool")},
             "tool_choice": {"description": "\"auto\", \"none\", \"required\", one tool, or `{\"type\": \"allowed_tools\", \"mode\": ..., \"tools\": [...]}`"},
             "parallel_tool_calls": {"type": "boolean"},
             "response_format": {"type": "object", "properties": {
@@ -218,7 +255,7 @@ def _paths() -> dict:
                                    "content": {"application/json": {"schema": _ref("ChatCompletion")},
                                                "text/event-stream": {"schema": _ref("ChatChunk")}}},
                            "400": _err(), "401": _err()}})},
-        "/v1/completions": {"post": post("Chat", "createCompletion", "the raw completion path", "ChatRequest")},
+        "/v1/completions": {"post": post("Chat", "createCompletion", "the raw completion path", "CompletionRequest")},
         "/v1/messages": {"post": post("Messages", "createMessage", "one answer, streamed or not", "MessagesRequest",
                                       {"responses": {"200": {"description": "the message, or `text/event-stream` events under `stream`",
                                                              "content": {"application/json": {"schema": _ref("MessagesResponse")},
@@ -281,7 +318,7 @@ def spec(version: str | None = None) -> dict:
         "info": {"title": "Basalt", "version": version or "0",
                  "summary": "a local inference engine for NVIDIA Blackwell: one OpenAI-shaped server, three APIs",
                  "license": {"name": "MIT"}},
-        "servers": [{"url": "/"}],
+        "servers": [{"url": "./"}],   # the document's own place: a proxy prefix keeps every API call under it
         "security": [{"bearerAuth": []}, {"apiKey": []}],
         "tags": [{"name": t} for t in ("Chat", "Messages", "Responses", "Models", "Tokenization", "Server",
                                        "Control", "Compat")],
