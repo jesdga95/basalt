@@ -251,8 +251,8 @@ bool Runtime::halted() {
     uint64_t avail = 0, floor = 0;
     basalt::platform::MemoryStalls stalls;
     if (basalt::platform::ram_guard_level(&avail, &floor, &stalls) != basalt::platform::RamLevel::Critical) return false;
-    const uint64_t rss = (uint64_t) basalt::platform::process_memory().rss_mib << 20;
-    const uint64_t own = rss > ready_rss ? rss - ready_rss : 0;
+    const uint64_t footprint = (uint64_t) basalt::platform::process_memory().footprint_mib << 20;
+    const uint64_t own = ready_footprint > 0 && footprint > ready_footprint ? footprint - ready_footprint : 0;
     const uint64_t drop = ready_avail > avail ? ready_avail - avail : 0;
     ram_stop_reason = basalt::platform::ram_stop_message(avail, floor, basalt::platform::ram_hard_floor(floor),
                                                          stalls, drop > own ? drop - own : 0, own);

@@ -1,4 +1,5 @@
-"""Read a .basalt file built from a GGUF back and check it against the GGUF (tools/convert/convert.py --verify).
+"""Read a .basalt file built from a GGUF back and check it against the GGUF: this file as a command, or
+tools/convert/convert.py --verify.
 
   * every section's SHA-256 (the header's) against its bytes;
   * every source tensor found exactly once, where the pack says: the dense index (`dense`, `mtp/dense`), the expert
@@ -10,6 +11,7 @@ Writes nothing; returns True when everything agrees. Needs numpy.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import re
@@ -362,3 +364,27 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
 
     print(f"verify: {'OK' if not problems else str(len(problems)) + ' problems'} in {time.time() - t0:.0f} s")
     return not problems
+
+
+def _main(argv=None) -> int:
+    """The command the module's name promises: the same work as tools/convert/convert.py --verify, on its own."""
+    ap = argparse.ArgumentParser(
+        prog="verify_pack.py",
+        description="Read a .basalt file back and check it against the GGUF it was converted from: every "
+                    "section's SHA-256 and every source tensor's bytes. Writes nothing.")
+    ap.add_argument("pack", help="the .basalt file")
+    ap.add_argument("--gguf", action="append", metavar="FILE", required=True,
+                    help="the source GGUF file(s), in shard order (repeat per shard)")
+    ap.add_argument("--workers", type=int, default=16,
+                    help="threads for the hy4flash check (the standard path reads with its own pools)")
+    a = ap.parse_args(argv)
+    try:
+        ok = verify(a.pack, a.gguf, a.workers)
+    except S.ConvertError as e:                     # a broken source is an error of the command, not a traceback
+        print(f"verify_pack: {e}", file=sys.stderr)
+        return 1
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(_main())

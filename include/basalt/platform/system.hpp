@@ -59,6 +59,7 @@ struct ProcessMemory {
     unsigned long long rss_mib = 0;      ///< resident set
     unsigned long long avail_mib = 0;    ///< RAM the system can hand out
     unsigned long long commit_mib = 0;   ///< what is swapped out
+    unsigned long long footprint_mib = 0; ///< private commit or resident set for tracking own growth
 };
 ProcessMemory process_memory();
 

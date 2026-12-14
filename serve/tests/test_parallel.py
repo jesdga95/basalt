@@ -456,7 +456,8 @@ class ParallelService(ParallelCase):
     def test_engine_reports_fewer_slots(self):
         self.start(4, fit=2)
         self.assertEqual(self.engine.batch, 2)
-        self.assertEqual(self.get("/v1/status")["concurrency"]["serving"], 2)
+        concurrency = self.get("/v1/status")["concurrency"]
+        self.assertEqual((concurrency["requested"], concurrency["serving"]), (4, 2))
         info = self.get("/metrics")["engine"]
         self.assertEqual((info["batch_slots_asked"], info["batch_slots_granted"]), (4, 2))
         self.assertNotIn("batch_slots_reason", info)   # an engine that gives only the count

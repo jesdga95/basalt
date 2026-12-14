@@ -910,7 +910,12 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
-        last_evs = [] if parser_done else cut(parser.finish())
+        if parser_done:
+            last_evs = []
+        elif finish == "length" and isinstance(parser, OutputParser):
+            last_evs = cut(parser.finish(capped=True))  # a call the cap cut is dropped, not sent as text
+        else:
+            last_evs = cut(parser.finish())
         if stops is not None and stops.hit is not None and finish == "length":
             finish = "stop"
         if lp_channels is not None:
