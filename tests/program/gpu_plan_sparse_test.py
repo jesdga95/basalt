@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""tests/program/gpu_plan_sparse_test.py - --gpu-plan's memory section reads only a pack's header, meta and small
+sections: `gpu_plan_sparse_test.py BASALT READ_GUARD_SO PACK...` copies each pack's header, meta, dense.index,
+experts.layout and tokenizer sections into a sparse file of the same size (every other byte a hole), runs
+`BASALT --model COPY --serve --gpu-plan` on it under read_guard.c (which ends the process on a read of any other byte),
+and checks that the memory section is there and lays out the same weights as the plan of the whole pack. Exit 77 skips
+(no pack given)."""
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+
+KEEP = ("meta", "dense.index", "experts.layout")
+HEADER = 65536
+ALIGN = 4096
+
+
+def sections(path):
+    with open(path, "rb") as f:
+        head = f.read(HEADER)
+    if head[:8] != b"BASALTMF":
+        raise SystemExit(f"{path}: not a .basalt pack")
+    n = struct.unpack_from("<I", head, 12)[0]
+    out = []
+    for i in range(n):
+        name, off, size = struct.unpack_from("<64sQQ", head, 64 + 128 * i)
+        out.append((name.rstrip(b"\0").decode(), off, size))
+    return out
+
+
+def plan(basalt, model, env=None):
+    r = subprocess.run([basalt, "--model", model, "--serve", "--gpu-plan"], capture_output=True, text=True, env=env, timeout=300)
+    if r.returncode != 0:
+        raise SystemExit(f"--gpu-plan on {model} exited {r.returncode}: {r.stderr.strip()[-2000:]}")
+    return json.loads(r.stdout)
+
+
+def main():
+    if len(sys.argv) < 4:
+        print("no pack given", file=sys.stderr)
+        return 77
+    basalt, guard, packs = sys.argv[1], sys.argv[2], sys.argv[3:]
+    failed = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        for pack in packs:
+            copy = os.path.join(tmp, os.path.basename(pack))
+            keep = [(0, HEADER)]
+            with open(pack, "rb") as src, open(copy, "wb") as dst:
+                dst.truncate(os.path.getsize(pack))
+                dst.seek(0)
+                dst.write(src.read(HEADER))
+                for name, off, size in sections(pack):
+                    if name in KEEP or name.startswith("tokenizer/"):
+                        src.seek(off)
+                        dst.seek(off)
+                        dst.write(src.read(size))
+                        # a direct read rounds its end up to the I/O block: the padding after a section, never another's bytes
+                        keep.append((off, (off + size + ALIGN - 1) // ALIGN * ALIGN))
+            env = dict(os.environ, LD_PRELOAD=guard, READ_GUARD_FILE=copy,
+                       READ_GUARD_RANGES=",".join(f"{a}-{b}" for a, b in keep))
+            sparse = plan(basalt, copy, env)
+            whole = plan(basalt, pack)
+            m, w = sparse.get("memory"), whole.get("memory")
+            if m is None:
+                print(f"FAIL {pack}: no memory section on the sparse copy: {sparse.get('memory_reason')}")
+                failed += 1
+            elif w is None or [c["weights"] for c in m["cards"]] != [c["weights"] for c in w["cards"]] or \
+                    m["largest_context"].keys() != w["largest_context"].keys():
+                print(f"FAIL {pack}: the sparse copy's plan differs from the whole pack's")
+                failed += 1
+            else:
+                print(f"ok {pack}: {m['verdict']}, weights {[c['weights'] for c in m['cards']]}")
+            os.remove(copy)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

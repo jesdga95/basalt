@@ -146,13 +146,24 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     }
     uint64_t got = 0;
     bool ok = true;
-    for (size_t i = 0; i < arrays_.size() && ok; ++i) {
-        const uint64_t before = arrays_[i]->backed();
-        ok = arrays_[i]->ensure(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()), keep_free, err, stream, &shared.reservoir);
-        got += arrays_[i]->backed() - before;
+    size_t done = 0;   // the caches this call grew whole
+    for (; done < arrays_.size(); ++done) {
+        const uint64_t before = arrays_[done]->backed();
+        ok = arrays_[done]->ensure(want_bytes(cell_[done], fixed_[done], positions, arrays_[done]->capacity()), keep_free, err, stream, &shared.reservoir);
+        got += arrays_[done]->backed() - before;
+        if (!ok) break;
     }
     if (got + extra < grow) shared.pool.give(grow - got - extra);
     if (!ok) {
+        // the caches this call grew give their new pages back, so every cache backs `backed_` positions again (a failed
+        // first back keeps nothing a trim would not reach)
+        uint64_t undone = 0;
+        for (size_t i = 0; i < done; ++i) {
+            const uint64_t had = arrays_[i]->backed();
+            arrays_[i]->trim(want_bytes(cell_[i], fixed_[i], backed_, arrays_[i]->capacity()), &shared.reservoir);
+            undone += had - arrays_[i]->backed();
+        }
+        shared.pool.give(undone);
         if (backed_ == 0) shared.pool.give(extra);
         refused = true;
         err = "the KV cells could not be mapped (" + err + ")";
@@ -209,7 +220,7 @@ uint64_t PooledKv::growth(int64_t positions) const {
 
 uint64_t PooledKv::pages_growth(int64_t positions) const {
     uint64_t n = 0;
-    for (size_t i = 0; i < arrays_.size(); ++i) n += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
+    for (size_t i = 0; i < arrays_.size(); ++i) n += arrays_[i]->span(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
     return n;
 }
 
