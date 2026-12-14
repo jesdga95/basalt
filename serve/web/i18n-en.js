@@ -88,7 +88,7 @@ window.BASALT_LOCALES.en = {
   "requests.timeGenerating": "Time generating",
   "requests.averageDecode": "Average decode",
   "requests.averageRead": "Average read",
-  "requests.uptime": "Uptime",
+  "requests.countingSince": "Counting since",
   "requests.queue": "Queue",
   "requests.recentRequests": "Recent requests",
   "hardware.load": "Load",

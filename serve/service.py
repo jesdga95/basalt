@@ -9,19 +9,19 @@ import time
 from pathlib import Path
 from typing import Iterator
 
-from serve.engine.errors import EngineDied, EngineError, EngineSilent, ModelBusy
+from serve.engine.errors import EngineDied, EngineError, EngineSilent, KvRoomRefused, ModelBusy
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.frontend import Event, OutputParser, ends_in_a_quote, forced_call
 from serve.util import vram
-from serve.prompt import CTX_SLACK, REPLY_KEY, PromptText, overflow_error
+from serve.prompt import CLIP_KEY, CTX_SLACK, REPLY_KEY, PromptText, overflow_error
 from serve.markup import TOOL_RETRY_MIN_ROOM, ToolMarkupHold, dead_markup_tail, markup_names, tool_retry_note
 from serve.util.text import IM_END, Detokenizer, StopMatcher, stop_strings
 from serve.engine.image_source import ImageRefused
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, Channels as LogprobChannels, entry as logprob_entry
-from serve.service_core import (KEEPALIVE_S, QUEUE_BEAT_S, QUOTE_CONTINUE_MAX, RATE_SAMPLES, RamShort, ServiceCore,
-                                WRAP_SOFT_MAX, done_line, prompt_tokens_seen, request_timings)
+from serve.service_core import (KEEPALIVE_S, KV_GROW_ERR, QUEUE_BEAT_S, QUOTE_CONTINUE_MAX, RATE_SAMPLES, RamShort,
+                                ServiceCore, WRAP_SOFT_MAX, done_line, pass_effective, prompt_tokens_seen, request_timings)
 from serve.service_core import (LOG_FIRST_LINES, LOG_MAX_LINES, Outcome, REASONING_CLOSE,  # noqa: F401
                                 REASONING_WRAP_UP, REQUESTS_SHOWN, spill_of)
 from serve.service_load import ServiceLoad
@@ -157,6 +157,69 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
               f"vision_mode={self.vision.mode} media_ms={ms:.1f}", flush=True)
         return results
 
+    def _finish_request(self, st, path, *, ids, n, finish, cancel, last, before, reused0, prompt_ms0,
+                        arrived: float, admitted: float | None = None, kv_refused: str | None = None):
+        """Settle a finished request before the next one sets its status. Call with status_lock held. `admitted`: when
+        the engine began reading its prompt (None: it never did); `kv_refused`: "admit" or "grow" when the KV pool had
+        no room for it."""
+        if reused0 is not None and last.get("reused") is not None:
+            last["reused"] = reused0
+            if prompt_ms0 is not None:
+                last["prompt_ms"] = prompt_ms0
+        started = st.get("started", time.time())
+        hit_rate = round(last["hits"] / last["lookups"], 3) if last.get("lookups") else None
+        # experts read over PCIe or computed elsewhere are not in the hit rate's lookups
+        routed = (last.get("lookups") or 0) + (last.get("offloaded") or 0)
+        pcie_share = round(last["offloaded"] / routed, 3) if last.get("offloaded") is not None and routed else None
+        ssd_share = round(last["file_reads"] / routed, 3) if last.get("file_reads") and routed else None
+        seen = prompt_tokens_seen(len(ids), last)   # less than len(ids) when cancelled mid-read
+        account = self.accounting
+        account.requests_done += 1
+        for key, add in (("prompt", seen), ("reused", last.get("reused") or 0), ("written", n),
+                         ("prompt_ms", last.get("prompt_ms") or 0.0), ("decode_ms", last.get("decode_ms") or 0.0)):
+            account.totals[key] += add
+        account._save_totals()
+        if st.get("slot") is not None:
+            self.slot_last[st["slot"]] = {"ctx": seen + n, "offered": last.get("drafts_offered"),
+                                          "accepted": last.get("drafts_accepted"), "at": time.time()}
+        ft = st.get("first_token")
+        ttft = ft - st["started"] if ft and st.get("started") else None
+        now_done = time.time()
+        account.prom.record(
+            finish=finish,
+            ttft_s=(ft - arrived) if ft else None,
+            duration_s=now_done - arrived,
+            decode_ms=last.get("decode_ms"), output_tokens=n,
+            drafts_offered=last.get("drafts_offered"), drafts_accepted=last.get("drafts_accepted"),
+            queue_s=admitted - arrived if admitted is not None else None, kv_refused=kv_refused,
+        )
+        windows, window_tokens = st.get("windows") or 0, st.get("window_tokens") or 0
+        dl = window_tokens / windows if windows else None
+        self.history.append({
+            **({"gpu": self.pool_gpu} if self.pool_gpu is not None else {}),
+            "id": f"r_{account.requests_done:04d}", "path": path, "slot": self._slot_of(st),
+            "time": started, "duration_s": round(now_done - started, 1), "finish": finish,
+            "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
+            "prompt_ms": last.get("prompt_ms"),
+            "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
+            if n and last.get("generated") and last.get("decode_ms") else None,
+            "hit_rate": hit_rate, "pcie_share": pcie_share, "ssd_share": ssd_share,
+            "drafts_offered": last.get("drafts_offered"), "drafts_accepted": last.get("drafts_accepted"),
+            "ttft_s": round(ttft, 2) if ttft is not None else None,
+            "draft_len": round(dl, 2) if dl is not None else None})
+        self._note_best(self.history[-1])
+        timings = None
+        fresh = getattr(self.engine, "last", None)
+        if fresh is not None and fresh is not before:      # a DONE line arrived for this request
+            timings = request_timings(seen, n, last, windows=windows, window_tokens=window_tokens)
+            self.last_timings = dict(timings, at=int(time.time())) if timings else None
+        self.last_request_at = time.time()
+        now = time.time()
+        rate = n / max(1e-6, now - ft) if ft else 0.0
+        print(done_line(self._slot_of(st), seen, n, finish, cancel.is_set(), timings, ttft, rate,
+                        dl, hit_rate, pcie_share, ssd_share), flush=True)
+        return timings
+
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None, session=None,
             live=None, stream_tools: bool = True, pin_session: bool = False) -> Iterator[tuple[str, object]]:
         """Yield ("event", Event) as text arrives, ("ping", None) as heartbeat, then ("done", {...}).
@@ -252,6 +315,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
         rate = collections.deque(maxlen=RATE_SAMPLES) if par else self.rate
         wait_key = object()                             # this request's entry in self.waiting
         arrived = getattr(self.request_ctx, "arrived", None) or time.time()
+        # when the engine starts reading the prompt; an engine that does not say has no queue of its own, so the
+        # request is admitted when the server hands it over
+        stamps, takes_stamps = {}, "stamps" in inspect.signature(self.engine.generate).parameters
+        kv_refused = None                               # "admit" or "grow": the KV pool had no room for it
         with self.status_lock:
             self.status["queued"] += 1
             if not par:
@@ -345,6 +412,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                         if par and self.live_reqs and list(self.live_reqs.values())[-1][0] is st:
                             self.status.update(prompt_tokens=len(ids), max_tokens=max_new, started=started)
                         self.last_request_at = started
+                    if not takes_stamps:
+                        stamps["admitted"] = started
                     before = getattr(self.engine, "last", None)
                     last_print = time.time()
                     if live is not None:
@@ -358,6 +427,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                     run_id, run_n = None, 0             # the token the thinking is repeating, and how often in a row
                     think_fences, think_fence_carry = 0, ""  # ``` fences counted across token boundaries in reasoning
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
+                    room_exhausted = False
+                    pass_hit_cap = False
                     for ev in opening:
                         yield "event", ev
                     while True:
@@ -380,6 +451,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                             cap = max(1, budget - thought)
                         if pin_session:
                             more = {**more, "pin_session": True}
+                        if takes_stamps:
+                            more = {**more, "stamps": stamps}
                         # Per-phase sampling: a request may run its thinking block at `thinking_temperature` and its
                         # answer at `temperature`.  A pass that starts inside the block samples at the thinking
                         # temperature and keeps the closing tag with it (an engine that reads the reply's picks
@@ -397,12 +470,27 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                         elif sampling and ("thinking_temperature" in sampling or "think_close" in sampling):
                             pass_sampling = {k: v for k, v in sampling.items()
                                              if k not in ("thinking_temperature", "think_close", "think_close_seq")}
+                        if isinstance(ids, PromptText) and ids.clip and not isinstance(prompt, PromptText):
+                            pass_sampling = {**(pass_sampling or {}), CLIP_KEY: True}
+                        pass_last0 = getattr(self.engine, "last", None)
                         gen = self.engine.generate(prompt, cap, pass_sampling, cancel, embeddings=emb,
 
                                                    session=session, **more) if emb \
                             else self.engine.generate(prompt, cap, pass_sampling, cancel, session=session, **more)
                         n_pass0 = n
                         seg, wrap, leaving = [], False, False   # this pass's tokens; budget reached; consumer left
+
+                        def is_rest_of_ctx() -> bool:
+                            ctx_now = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
+                            if not (isinstance(ids, PromptText) and ids.clip and ctx_now > 0):
+                                return False
+                            if isinstance(prompt, PromptText):
+                                if prompt.n is None:
+                                    return False
+                                prompt_n = prompt.n
+                            else:
+                                prompt_n = len(prompt)
+                            return max_new - n_pass0 == ctx_now - CTX_SLACK - prompt_n
                         over = False                    # the budget was reached in a pass it does not cap: stopping soon
                         looped = False                  # the wrap is for a repeated token or code-block limit, not the budget
                         loop_reason = ""                # human-readable reason for the loop/stagnation wrap log line
@@ -562,7 +650,11 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                     # drains to its own DONE/BDONE and wraps after it (below)
                                     if thought >= budget and not over and not parser.buf and not detok.pending() \
                                             and not (capped and n - n_pass0 >= cap):
-                                        if capped or soft is None or max_new - n - self.wrap_up_cost() < 2 * WRAP_SOFT_MAX:
+                                        _, live_room, _ = pass_effective(
+                                            self.engine, pass_last0, cap, max_new, n, len(seg),
+                                            rest_of_ctx=is_rest_of_ctx(), live=True,
+                                        )
+                                        if capped or soft is None or live_room - self.wrap_up_cost() < 2 * WRAP_SOFT_MAX:
                                             wrap = True
                                             break
                                         # the pass goes on past the budget: the engine stops at its own pace and the
@@ -599,6 +691,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                             raise
                         except ValueError as e:             # the engine's ERR line
                             finish = "error"
+                            if isinstance(e, KvRoomRefused):
+                                kv_refused = "admit"
                             print(f"[server] error: engine reported {e}", flush=True)
                             raise
                         except GeneratorExit:               # the client went away
@@ -613,6 +707,11 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                 if not leaving and not cancel.is_set():
                                     raise
                         run_last = getattr(self.engine, "last", None)
+                        rest_of_ctx = is_rest_of_ctx()
+                        pass_cap, room_left, pass_hit_cap = pass_effective(
+                            self.engine, pass_last0, cap, max_new, n, len(seg),
+                            rest_of_ctx=rest_of_ctx, drained=drained,
+                        )
                         with self.status_lock:
                             st["run_windows"] = st["run_tokens"] = 0
                             if isinstance(run_last, dict) and run_last is not counted_last and run_last.get("windows"):
@@ -629,9 +728,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                 timed_last = run_last
                         if isinstance(run_last, dict) and run_last is not engine_last0 and run_last.get("finish") in ("error", "room"):
                             finish = "error"          # the engine ended the request itself
-                            err = ("the KV pool had no room for this conversation to grow while every running request "
-                                   "waited for room; the conversation is kept, so asking again continues it"
-                                   if run_last.get("finish") == "room" else
+                            if run_last.get("finish") == "room":
+                                kv_refused = "grow"
+                            err = (KV_GROW_ERR if run_last.get("finish") == "room" else
                                    "the grammar allowed no token to continue the reply; the engine log has the state")
                             print(f"[server] error: engine reported {err}", flush=True)
                             raise EngineError(err)
@@ -642,12 +741,12 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                             if prompt_ms0 is not None:
                                 with self.status_lock:
                                     st["prompt_ms"] = prompt_ms0
-                        if drained and capped and not wrap and n - n_pass0 >= cap and n < max_new and not cancel.is_set():
+                        if drained and capped and not wrap and n - n_pass0 >= pass_cap and room_left >= 1 and not cancel.is_set():
                             if parser.state == "reasoning" and thought >= budget and not parser.buf and not detok.pending():
                                 wrap = True             # the budget's last token: close the thinking
                             else:                       # a split tag or character, or the thinking ended on it
                                 resumed = True
-                        if drained and soft is not None and soft.is_set() and n < max_new and not cancel.is_set():
+                        if drained and soft is not None and soft.is_set() and room_left >= 1 and not cancel.is_set():
                             if parser.state == "reasoning" and not parser.buf and not detok.pending():
                                 wrap = True
                                 asked = not over
@@ -671,7 +770,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                 extra = self.tok.encode(IM_END + "\n<|im_start|>user\n" + note + IM_END
                                                         + "\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
                                                         parse_special=True)
-                                if max_new - n - len(extra) >= TOOL_RETRY_MIN_ROOM:
+                                if room_left - len(extra) >= TOOL_RETRY_MIN_ROOM:
                                     for ev in hold.split(dead[0]):   # its prose before that block goes out as it is
                                         yield "event", ev
                                     dropped = hold.drop()
@@ -681,7 +780,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                           + (f": {', '.join(names[:3])}" if names else "")
                                           + f"; {len(dropped)} characters held back): writing the reply's end again"
                                           " once", flush=True)
-                                    max_new -= len(extra)       # the note is prompt: the reply keeps its room
+                                    eos_dropped = max(0, (n - n_pass0) - len(seg))
+                                    # the note replaces any uncounted EOS with its leading turn marker
+                                    max_new -= len(extra) - (eos_dropped if rest_of_ctx else 0)
                                     prompt = prompt + seg + extra
                                     parser = self.dialect.parser(False, tools, stream_tools=stream_tools)
                                     detok, tail = Detokenizer(self.tok, self.marks), ""
@@ -705,7 +806,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                 extra = self.tok.encode(self.dialect.reasoning_close + (force or self.dialect.answer_lead),
                                                         parse_special=True)
                             force = None
-                            if max_new - n - len(extra) < 1:
+                            if room_left - len(extra) < 1:
                                 finish = "stop"
                                 break
                             print("[server] the model ended while thinking, closing it for an answer", flush=True)
@@ -720,11 +821,12 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                 return [], 0, self.tok.encode(text + (force or self.dialect.answer_lead), parse_special=True)
                             close_ids, close_n, extra = closing(close)
                             if close != self.dialect.reasoning_close and (
-                                    max_new - n - len(extra) < 1 or not self.wrap_up_fits(max_new)):
+                                    room_left - len(extra) < 1 or not self.wrap_up_fits(n + room_left)):
                                 # the wrap-up must not cost the answer its room: a small cap closes the thinking plainly
                                 close_ids, close_n, extra = closing(self.dialect.reasoning_close)
                             force = None
-                            if max_new - n - len(extra) < 1:
+                            if room_left - len(extra) < 1:
+                                room_exhausted = True
                                 break                   # no room to answer: "length"
                             if asked:
                                 print(f"[server] answer now: closing the thinking after {thinking_n} tokens", flush=True)
@@ -739,7 +841,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                         elif quoted:
                             # the marker as text, so the prompt does not hand the model its own turn-end token
                             extra = self.tok.encode(marker, parse_special=False)
-                            if max_new - n - len(extra) < 1:
+                            if room_left - len(extra) < 1:
                                 finish = "stop"
                                 break
                             print(f"[server] the answer ended inside a quote, continuing after {marker}", flush=True)
@@ -754,7 +856,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                 text = "\n" * max(0, self.dialect.call_newlines - (len(tail) - len(tail.rstrip("\n")))) + force
                                 extra = self.tok.encode(text, parse_special=True)
                             force = None
-                            if max_new - n - len(extra) < 1:
+                            if room_left - len(extra) < 1:
+                                room_exhausted = True
                                 break                   # no room for the call: "length"
                         for t in extra:
                             n += 1
@@ -809,7 +912,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                         quoted = False                  # one continuation per marker, not one per pass
                     if cancel.is_set():
                         finish = "cancel"
-                    elif finish == "length" and n < max_new and self.stopping.is_set():
+                    elif finish == "length" and not (pass_hit_cap or room_exhausted) and self.stopping.is_set():
                         finish = "error"                # the engine's QUIT ended the reply short of its cap
                         raise EngineDied("the server is stopping")
                 except GeneratorExit:                  # client disconnected
@@ -824,63 +927,11 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                 if getattr(self.engine, "last", None) is not engine_last0 else {}
                             if (st.get("passes") or 0) > 1 and last.get("decode_ms") is not None:
                                 last["decode_ms"], last["generated"] = st["decode_ms"], st["decoded"]
-                            if reused0 is not None and last.get("reused") is not None:
-                                last["reused"] = reused0
-                                if prompt_ms0 is not None:
-                                    last["prompt_ms"] = prompt_ms0
-                            started = st.get("started", time.time())
-                            hit_rate = round(last["hits"] / last["lookups"], 3) if last.get("lookups") else None
-                            # experts read over PCIe or computed elsewhere are not in the hit rate's lookups
-                            routed = (last.get("lookups") or 0) + (last.get("offloaded") or 0)
-                            pcie_share = round(last["offloaded"] / routed, 3) \
-                                if last.get("offloaded") is not None and routed else None
-                            ssd_share = round(last["file_reads"] / routed, 3) if last.get("file_reads") and routed else None
-                            seen = prompt_tokens_seen(len(ids), last)   # less than len(ids) when cancelled mid-read
-                            account = self.accounting
-                            account.requests_done += 1
-                            for key, add in (("prompt", seen), ("reused", last.get("reused") or 0), ("written", n),
-                                             ("prompt_ms", last.get("prompt_ms") or 0.0),
-                                             ("decode_ms", last.get("decode_ms") or 0.0)):
-                                account.totals[key] += add
-                            account._save_totals()
-                            if st.get("slot") is not None:
-                                self.slot_last[st["slot"]] = {"ctx": seen + n, "offered": last.get("drafts_offered"),
-                                                              "accepted": last.get("drafts_accepted"), "at": time.time()}
-                            ft = st.get("first_token")
-                            ttft = ft - st["started"] if ft and st.get("started") else None
-                            now_done = time.time()
-                            account.prom.record(
-                                finish=finish,
-                                ttft_s=(ft - arrived) if ft else None,
-                                duration_s=now_done - arrived,
-                                decode_ms=last.get("decode_ms"), output_tokens=n,
-                                drafts_offered=last.get("drafts_offered"), drafts_accepted=last.get("drafts_accepted"),
+                            timings = self._finish_request(
+                                st, path, ids=ids, n=n, finish=finish, cancel=cancel, last=last, before=before,
+                                reused0=reused0, prompt_ms0=prompt_ms0, arrived=arrived,
+                                admitted=stamps.get("admitted"), kv_refused=kv_refused,
                             )
-                            windows, window_tokens = st.get("windows") or 0, st.get("window_tokens") or 0
-                            dl = window_tokens / windows if windows else None
-                            self.history.append({
-                                **({"gpu": self.pool_gpu} if self.pool_gpu is not None else {}),
-                                "id": f"r_{account.requests_done:04d}", "path": path, "slot": self._slot_of(st),
-                                "time": started, "duration_s": round(now_done - started, 1), "finish": finish,
-                                "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
-                                "prompt_ms": last.get("prompt_ms"),
-                                "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
-                                if n and last.get("generated") and last.get("decode_ms") else None,
-                                "hit_rate": hit_rate, "pcie_share": pcie_share, "ssd_share": ssd_share,
-                                "drafts_offered": last.get("drafts_offered"),
-                                "drafts_accepted": last.get("drafts_accepted"),
-                                "ttft_s": round(ttft, 2) if ttft is not None else None,
-                                "draft_len": round(dl, 2) if dl is not None else None})
-                            self._note_best(self.history[-1])
-                            fresh = getattr(self.engine, "last", None)
-                            if fresh is not None and fresh is not before:      # a DONE line arrived for this request
-                                timings = request_timings(seen, n, last, windows=windows, window_tokens=window_tokens)
-                                self.last_timings = dict(timings, at=int(time.time())) if timings else None
-                            self.last_request_at = time.time()
-                            now = time.time()
-                            rate = n / max(1e-6, now - ft) if ft else 0.0
-                            print(done_line(self._slot_of(st), seen, n, finish, cancel.is_set(), timings, ttft, rate,
-                                            dl, hit_rate, pcie_share, ssd_share), flush=True)
                             if finish == "length" and parser.state == "reasoning":
                                 print("[server] warning: max tokens reached while thinking, no answer "
                                       "(set reasoning_budget_tokens, or start with --reasoning-budget-tokens)",
@@ -901,7 +952,12 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
-        last_evs = [] if parser_done else cut(parser.finish())
+        if parser_done:
+            last_evs = []
+        elif finish == "length" and isinstance(parser, OutputParser):
+            last_evs = cut(parser.finish(capped=True))  # a call the cap cut is dropped, not sent as text
+        else:
+            last_evs = cut(parser.finish())
         if stops is not None and stops.hit is not None and finish == "length":
             finish = "stop"
         if lp_channels is not None:

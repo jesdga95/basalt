@@ -7,6 +7,7 @@ import time
 
 from serve.engine.mock import Engine
 from serve.frontend import LITERAL_TAGS, ChatTemplate
+from serve.prompt import CTX_SLACK
 from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
 from serve.util.lazy import Lazy
@@ -35,6 +36,9 @@ WRAP_SOFT_MAX = 32          # tokens a budget wrap that stops the engine softly 
 QUOTE_CONTINUE_MAX = 8      # markers the answer may end on inside a quote that the reply goes on past
 QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep-alive this often
 KEEPALIVE_S = 10.0          # a stream quiet this long (a held-back tool argument) gets a keep-alive
+# the engine ended a running request with finish `room`: the KV pool could not back its next tokens
+KV_GROW_ERR = ("the KV pool had no room for this conversation to grow while every running request waited for room; "
+               "the conversation is kept, so asking again continues it")
 # live tok/s is a windowed rate: a mean since the first token spikes at the start of an answer
 RATE_WINDOW_S = 2.0
 RATE_SAMPLES = 1024         # (time, generated) samples kept per request: the window at up to ~500 tok/s, one per token
@@ -73,6 +77,31 @@ def prompt_tokens_seen(prompt_tokens: int, last: dict) -> int:
     if read is None or last.get("finish") != "cancel":
         return prompt_tokens
     return min(prompt_tokens, int(last.get("reused") or 0) + int(read))
+
+
+def pass_effective(engine, pass_last0, cap: int, max_new: int, n: int, seg_len: int,
+                   *, rest_of_ctx: bool = False, drained: bool = False, live: bool = False) -> tuple[int, int, bool]:
+    """Effective pass cap, remaining physical room, and whether the pass reached its cap."""
+    run_last = getattr(engine, "last", None)
+    fresh_last = run_last if isinstance(run_last, dict) and run_last is not pass_last0 else None
+    pp = engine.prompt_progress() if hasattr(engine, "prompt_progress") else {}
+    last_cap = fresh_last.get("effective_cap") if fresh_last is not None else None
+    last_prompt = fresh_last.get("effective_prompt") if fresh_last is not None else None
+    eff_cap = (pp.get("cap") or last_cap) if live else (last_cap or pp.get("cap"))
+    eff_prompt = (pp.get("prompt") or last_prompt) if live else (last_prompt or pp.get("prompt"))
+    pass_cap = min(cap, int(eff_cap)) if eff_cap and int(eff_cap) > 0 else cap
+    ctx_now = getattr(engine, "max_context", 0) or getattr(engine, "known_ctx", 0)
+    room_left = max_new - n
+    if pass_cap < cap:
+        room_left = min(room_left, pass_cap - seg_len)
+    if rest_of_ctx and eff_prompt and ctx_now > 0:
+        room_left = min(room_left, ctx_now - CTX_SLACK - int(eff_prompt) - seg_len)
+    room_left = max(0, room_left)
+    hit_cap = (
+        room_left == 0
+        or (drained and fresh_last is not None and fresh_last.get("finish") == "length")
+    )
+    return pass_cap, room_left, hit_cap
 
 
 READ_PRINT_EVERY = 5.0      # seconds between the prompt-reading lines
@@ -155,6 +184,7 @@ class ServiceCore:
     load_kind = "weights"                               # what the running load is: "weights" or "wake"
     on_loaded = None                                    # called after each weights load or wake this service ran
     external_sleep = False                              # only an explicit wake may take the GPU back
+    kv_formats = None                                   # the engine's --kv list for this model: supported, default, experimental
     card = None                                         # the console's model-menu facts: cards, KV type, slots
     vision_card = None                                  # the card of a numbered vision sidecar, beside the engine's
     boot_error = None                                   # the start-up load's failure, for the requests queued behind it
@@ -162,7 +192,7 @@ class ServiceCore:
 
     def model_entry(self) -> dict:
         """This model's row in /v1/models: the OpenAI model object, plus what clients read from it — the context as
-        `context_length` beside `meta.n_ctx`, and the effort tiers the dialect takes as `reasoning`."""
+        `context_length` beside `meta.n_ctx`, the effort tiers the dialect takes as `reasoning`, and the engine's `kv` formats."""
         value = "loading" if self.loading else "loaded" if self.loaded() else "unloaded"
         n_ctx = (self.engine.max_context or getattr(self.engine, "known_ctx", 0)
                  or getattr(self.engine, "configured_ctx", 0))
@@ -175,6 +205,8 @@ class ServiceCore:
                                 if self.vision is not None else ["text"],
                                 "output_modalities": ["text"]},
                "reasoning": {"supported_efforts": self.dialect.supported_efforts()}}
+        if self.kv_formats:
+            row["kv"] = dict(self.kv_formats)
         if self.card:
             row["basalt"] = dict(self.card)
         if n_ctx:
@@ -327,6 +359,7 @@ class ServiceCore:
         self.last_timings = None                         # last request's timings
         self.last_request_at = None                      # last request start or finish
         self.started_at = time.time()
+        self.totals_since = self.started_at
         self.status_lock = threading.Lock()
         self.monitor = Monitor(self)
         self.accounting = self
@@ -362,15 +395,14 @@ class ServiceCore:
         saved = totals_load_file(self.totals_path)
         if saved:
             with self.status_lock:
-                snap = {"since": int(self.started_at), "requests": self.requests_done, **self.totals}
+                snap = {"since": int(self.totals_since), "requests": self.requests_done, **self.totals}
                 merged = totals_add_saved(snap, saved)
                 for k in ("prompt", "reused", "written", "prompt_ms", "decode_ms"):
                     if k in merged:
                         self.totals[k] = merged[k]
                 if "requests" in merged:
                     self.requests_done = merged["requests"]
-                if "since" in merged:
-                    self.started_at = merged["since"]
+                self.totals_since = merged["since"]
             cli_set = pricing_cli or set()
             field_to_cli = {"cost_input_per_million": "cost_in",
                             "cost_output_per_million": "cost_out",
@@ -389,7 +421,7 @@ class ServiceCore:
             return
         from serve.totals import totals_write_file, totals_with_cost
         try:
-            snap = {"since": int(self.started_at), "requests": self.requests_done, **self.totals}
+            snap = {"since": int(self.totals_since), "requests": self.requests_done, **self.totals}
             totals_with_cost(snap, self.cost_input_per_million, self.cost_output_per_million,
                              self.cost_cache_write_per_million, self.cost_cache_hit_per_million)
             # Save the raw cache rates, not the resolved ones: a None rate stays null in the

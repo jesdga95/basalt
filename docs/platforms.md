@@ -156,6 +156,10 @@ cmake --build build
 ctest --test-dir build -L cpu -j 8 --output-on-failure
 ```
 
+Run configure and build with the same console code page and compiler language. If a previous build printed
+`/showIncludes` lines and `ninja -C build -t deps` shows zero dependencies for C++ objects, reconfigure and run
+`cmake --build build --clean-first` once to replace those objects and their missing header records.
+
 On Arm64 the CUDA architecture defaults to 121 and CUDA 13.4 or newer is needed, the first with Windows-on-Arm support
 ([arm64](arm64.md)). An x64 prompt on an Arm64 machine builds an x86-64 binary, which then refuses that GPU at start.
 
@@ -165,6 +169,25 @@ The executables land in `bin/` whatever the generator is (a Visual Studio genera
 
 If tests fail to create fixtures, point `TEMP` and `TMP` into the build tree. CUDA 13.2+ headers need `/Zc:preprocessor`; the CMakeLists
 passes it to nvcc's host compiler.
+
+### Checking incremental builds with Ninja
+
+If MSVC's `/showIncludes` prefix differs from the one CMake recorded for Ninja, a header edit can leave objects built
+against different layouts. With `-DBUILD_TESTING=ON`, check that Ninja recorded a known C++ header before a full build:
+
+```bat
+cmake --build build --target platform_compiler_test
+ctest --test-dir build -R "^ninja_header_deps$" --no-tests=error --output-on-failure
+```
+
+For Ninja Multi-Config, add `--config Release` to the build and `-C Release` to CTest. A `STALE` entry means the dependency
+log no longer matches the object. Rebuild the test target first.
+
+If Ninja reports `#deps 0` or omits `basalt/platform/compiler.hpp`, configure in a fresh build folder and build from the
+same Developer command prompt, keeping the compiler language and code page unchanged. With the English MSVC language
+pack installed, you can run `set VSLANG=1033` before both steps. If using a compiler cache, retry without it. Repeat
+the check in the new folder, then rebuild all targets there. Until the check passes, use `cmake --build build --clean-first`
+after each header change.
 
 ## Numerics across the two builds
 
