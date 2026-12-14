@@ -107,7 +107,7 @@ uint64_t gdn_set_bytes(size_t T, bool native_dense, bool gdn_lora);
 // the norm's rows FP32 instead of their BF16 images, plus the FP16 rows its out projection quantizes.
 uint64_t hc_set_bytes(size_t T, bool hc_bf16, uint64_t moe_bytes);
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
-                       const basalt::kernels::QsaShapes& s, bool lora);
+                       const basalt::kernels::QsaShapes& s, bool lora, bool o);
 // `sh_lora`: the shared-expert LoRA route's staging (see `sh_lora_staging` in layout.cpp: the q8_1
 // plane and the FP32 span of the down product's rows instead of their BF16 image).
 uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused = false, bool sh_lora = false);

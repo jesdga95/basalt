@@ -15,6 +15,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include <cuda_fp16.h>
 #include "basalt/prefill/i8_gemm.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -45,9 +46,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         return bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err) &&
                bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err);
     };
-    // the out-projection LoRA is not implemented yet; the BF16 q/k/v products are staged in FP32 and narrowed
-    if (!no_lora(core::kLoopO))
-        return false;
+    (void) no_lora(core::kLoopO);   // the out-projection LoRA is staged in FP32 like the q/k/v products
     if (m.qsa_bf16) {
         if (m.qsa_staging) {
             // the products in FP32, the LoRAs after their projection, one narrowing; the attention's pointers
@@ -319,8 +318,21 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
     }
     // the o-projection: from the plane the attention filled (rows_i8), else from its FP16 rows
-    if (!dense_proj(m.gemm, g.native_dense, v, rows_i8 ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, m.bo}}, err,
-                    i8::Epilogue::StoreBF16))
+    if (m.qsa_o_staging) {
+        // the rows and their input are FP32, the delta lands after the projection, and the rows are narrowed
+        // once into the BF16 bo the hyper-connection reads
+        for (int64_t i = 0; i < T * ZV; ++i) m.attn_h_f32[i] = __half2float(*reinterpret_cast<const __half*>(m.attn_h + i));
+        if (!dense_proj(m.gemm, g.native_dense, v, m.attn_h, T, {{"attn_output.weight", wo, m.bo_f32}}, err,
+                        i8::Epilogue::Store))
+            return false;
+        if (!lora(core::kLoopO, m.attn_h_f32, ZV, m.bo_f32, ZV))
+            return false;
+        r_narrow((uint16_t*) m.bo_f32, T * ZV, m.cs);
+        if (cudaMemcpyAsync(m.bo, m.bo_f32, (size_t) T * ZV * sizeof(uint16_t), cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess)
+            return false;
+        if (cudaGetLastError() != cudaSuccess) return false;
+    } else if (!dense_proj(m.gemm, g.native_dense, v, rows_i8 ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, m.bo}}, err,
+                             i8::Epilogue::StoreBF16))
         return false;
     return true;
 }

@@ -75,6 +75,9 @@ struct Prefill::Impl {
     uint16_t *Kb = nullptr, *Vb = nullptr, *Qfb = nullptr, *qb = nullptr;
     bool qsa_bf16 = false;
     bool qsa_staging = false;   // the BF16 layout holds the q/k/v products in FP32 and narrows them
+    float* bo_f32 = nullptr;        // the out projection's FP32 rows, narrowed once into bo
+    float* attn_h_f32 = nullptr;    // the attention's FP16 rows widened to FP32 for the out delta
+    bool qsa_o_staging = false;     // an out-projection LoRA is staged in FP32
     uint64_t attn_bytes = 0;
     uint16_t* attn_h = nullptr;
     int32_t* steps_dev = nullptr;
