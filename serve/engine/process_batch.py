@@ -49,8 +49,9 @@ class EngineBatch:
         out: list[int] = []
         pending: list[int] = []
         cap_limit = left = int(max_new)
-        eff_prompt0: int | None = None
+        eff_prompt: int | None = None
         eff_cap_seen = False
+        resume_synced = False
         extra: list[int] = []         # the tokens an earlier run of this request generated: the held prompt, then these
         meet, epoch = [], []          # per slot: the tokens of the prompt it covers, and the slot's epoch when it said so
         turns = set()                 # a match of the latest turn belongs to this prompt and epoch only
@@ -86,20 +87,26 @@ class EngineBatch:
             meet[slot], epoch[slot] = self.slot_held[slot], self.slot_epoch[slot]
 
         def sync_resume(base_out: int) -> None:
-            nonlocal cap_limit, eff_prompt0, eff_cap_seen
+            nonlocal cap_limit, eff_prompt, eff_cap_seen, resume_synced
+            if resume_synced:
+                return
             pp = self.prompt_progress()
-            if eff_prompt0 is None and pp.get("prompt"):
-                eff_prompt0 = pp["prompt"]
+            if not pp.get("cap") and not pp.get("prompt"):
+                return
+            resume_synced = True
+            if pp.get("prompt"):
+                eff_prompt = max(1, int(pp["prompt"]) - base_out)
             if pp.get("cap"):
-                cap_limit = min(cap_limit, base_out + pp["cap"])
+                cap_limit = min(cap_limit, base_out + int(pp["cap"]))
                 eff_cap_seen = True
+            self._set_resume_effective(eff_prompt, cap_limit if eff_cap_seen else None)
 
         def stamp_eff() -> None:
             if isinstance(self.last, dict) and self.last is not last0:
                 if eff_cap_seen:
                     self.last["effective_cap"] = cap_limit
-                if eff_prompt0 is not None:
-                    self.last["effective_prompt"] = eff_prompt0
+                if eff_prompt is not None:
+                    self.last["effective_prompt"] = eff_prompt
         ok = yield from self._take_control(cancel, size())
         if not ok:
             return
@@ -147,6 +154,7 @@ class EngineBatch:
                     else:
                         head = f"GENI {left}{gen_keys()} {embeddings}" if embeddings else f"GEN {left}{gen_keys()}"
                     self._reset_read()
+                    resume_synced = False
                     self._send(f"{head} {ref()}")
                     run0, run_size, yield_sent = len(out), size(), False
                     if solo_slot is not None:
@@ -304,6 +312,7 @@ class EngineBatch:
                         head = (f"BGENI {slot} {left}{gen_keys()}{more} {embeddings}" if embeddings
                                 else f"BGEN {slot} {left}{gen_keys()}{more}")
                         self._reset_read()
+                        resume_synced = False
                         admit0 = len(out)
                         self._send(f"{head} {ref()}")
                         self._hold(slot, 0)                     # admission overwrites the slot

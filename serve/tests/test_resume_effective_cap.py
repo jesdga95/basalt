@@ -14,6 +14,7 @@ from serve.frontend import ChatTemplate
 from serve.handler import serve
 from serve.prompt import CLIP_KEY, CTX_SLACK, PromptText
 from serve.service import Service
+from serve.service_core import pass_effective
 from serve.util.text import ByteTokenizer
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -63,6 +64,7 @@ class RespellEngine(MockEngine):
         self.emit_resume_fields = True
         self.soft_stop_at = None
         self.soft_window = 1  # window width used when stop_soon fires (1: immediate; >1: finishes current window)
+        self.soft_seen = False
 
     def prompt_progress(self):
         return dict(getattr(self._ptl, "state", None) or {})
@@ -128,6 +130,7 @@ class RespellEngine(MockEngine):
                     finish = "stop"
                     break
                 if stop_soon is not None and stop_soon.is_set():
+                    self.soft_seen = True
                     if self.soft_window <= 1 or rec["out"] % self.soft_window == 0:
                         finish = "cancel"
                         break
@@ -245,7 +248,7 @@ class ResumeProtocolTests(unittest.TestCase):
         eng.info["slot_context"] = 8192
         canon_n = 8134  # room = 50; respell +40 -> eff_prompt = 8174, eff_cap = 10
 
-        def fake_send(cmd):
+        def fake_send(cmd, **_kw):
             eng._sent.append(cmd)
             if cmd.startswith("PMATCH "):
                 eng.lines.put("PMATCH 1 0:0 0:0")
@@ -284,7 +287,7 @@ class ResumeProtocolTests(unittest.TestCase):
                 eng.info["continuous"] = 1
                 attempts = [0]
 
-                def fake_send(cmd):
+                def fake_send(cmd, **_kw):
                     eng._sent.append(cmd)
                     if cmd.startswith("PMATCH "):
                         eng.lines.put("PMATCH 1 0:0 0:0")
@@ -323,7 +326,7 @@ class ResumeProtocolTests(unittest.TestCase):
         eng.info["continuous"] = 1
         attempts = [0]
 
-        def fake_send(cmd):
+        def fake_send(cmd, **_kw):
             eng._sent.append(cmd)
             if cmd.startswith("PMATCH "):
                 eng.lines.put("PMATCH 1 0:0 0:0")
@@ -354,6 +357,84 @@ class ResumeProtocolTests(unittest.TestCase):
         self.assertEqual([int(c.split()[2]) for c in bgen_cmds], [50, 50])
         self.assertEqual(eng.last["effective_cap"], 50)
         self.assertEqual(eng.last["effective_prompt"], 8134)
+
+    def test_batch_handoff_updates_effective_prompt_when_spelling_changes(self):
+        # Solo run uses respelled prompt (+40) then hands off after 3 tokens to a batch slot with canonical spelling
+        # (and vice versa): effective_prompt must reflect the final committed spelling in pass-start coordinates.
+        for solo_delta, slot_delta, expected_room in ((40, 0, 40), (0, 40, 0)):
+            with self.subTest(solo_delta=solo_delta, slot_delta=slot_delta):
+                eng = _bare_process_engine(batch=2)
+
+                def fake_send(cmd, **_kw):
+                    eng._sent.append(cmd)
+                    if cmd.startswith("PMATCH "):
+                        eng.lines.put("PMATCH 1 0:0 0:0")
+                    elif cmd.startswith("GEN "):
+                        p = 7964 + solo_delta
+                        for ln in (f"RESUME {p - 1} {p} 180", "T 65", "T 66", "T 67",
+                                   f"DONE 3 {p} 1.0 1.0 cancel 0 0 {p - 1}"):
+                            eng.lines.put(ln)
+                    elif cmd.startswith("BGEN "):
+                        p = 7967 + slot_delta
+                        for ln in (f"RESUME {p - 1} {p} 177", "T 66",
+                                   f"DONE 1 {p} 1.0 1.0 length 0 0 {p - 1}", "BADM 0 1"):
+                            eng.lines.put(ln)
+                        eng.slot_q[0].put("BT 0 " + " ".join(["65"] * 176))
+                        eng.slot_q[0].put("BDONE 0 177 length 2.0 0 0 29")
+
+                eng._send = fake_send
+                eng._hold_prompt = lambda ids, emb: (1, 7964)
+                prior = eng.last
+                out = [x for x in eng._generate_batched([65] * 7964, {"handle": 1, "gen": 1}, 7964, 180,
+                                                        {CLIP_KEY: True}, threading.Event(), None, None, None)
+                       if x is not None]
+                self.assertEqual(len(out), 180)
+                self.assertEqual(eng.last["effective_prompt"], 7964 + slot_delta)
+                _, room_left, _ = pass_effective(eng, prior, 180, 220, 180, 180, rest_of_ctx=True, drained=True)
+                self.assertEqual(room_left, expected_room)
+
+    def test_live_pass_effective_after_handoff_does_not_double_count_pre_handoff_output(self):
+        # Solo emits 180 tokens, then hands off to a batch slot with remaining cap 302 (total cap 482).
+        # At token 326 live during the slot run, pass_effective() must report 482 - 326 = 156 tokens left, not 0.
+        eng = _bare_process_engine(batch=2)
+        canon_n = 7702  # canonical room = 482
+
+        def fake_send(cmd, **_kw):
+            eng._sent.append(cmd)
+            if cmd.startswith("PMATCH "):
+                eng.lines.put("PMATCH 1 0:0 0:0")
+            elif cmd.startswith("GEN "):
+                eng.lines.put(f"RESUME {canon_n - 1} {canon_n} 482")
+                for _ in range(180):
+                    eng.lines.put("T 65")
+                eng.lines.put(f"DONE 180 {canon_n} 1.0 1.0 cancel 0 0 {canon_n - 1}")
+            elif cmd.startswith("BGEN "):
+                p2 = canon_n + 180
+                eng.lines.put(f"RESUME {p2 - 1} {p2} 302")
+                eng.lines.put("T 66")
+                eng.lines.put(f"DONE 1 {p2} 1.0 1.0 length 0 0 {p2 - 1}")
+                eng.lines.put("BADM 0 1")
+                eng.slot_q[0].put("BT 0 " + " ".join(["66"] * 150))
+                eng.slot_q[0].put("BDONE 0 151 cancel 1.0 0 0 1")
+
+        eng._send = fake_send
+        eng._hold_prompt = lambda ids, emb: (1, canon_n)
+        prior = eng.last
+        gen = eng._generate_batched([65] * canon_n, {"handle": 1, "gen": 1}, canon_n, 482,
+                                    {CLIP_KEY: True}, threading.Event(), None, None, None)
+        live_seen = None
+        count = 0
+        try:
+            for t in gen:
+                if t is None:
+                    continue
+                count += 1
+                if count == 326:
+                    live_seen = pass_effective(eng, prior, 482, 482, count, count, rest_of_ctx=True)
+                    break
+        finally:
+            gen.close()
+        self.assertEqual(live_seen, (482, 156, False))
 
 
 class RespellContinuationAndShutdownTests(unittest.TestCase):
@@ -448,20 +529,20 @@ class RespellContinuationAndShutdownTests(unittest.TestCase):
         self.assertEqual(choice["finish_reason"], "length")
 
     def test_soft_stop_selection_uses_live_resume_room_with_window_delay(self):
-        # Canonical room = 482, delta = 142 -> effective room = 340, budget = 327 -> only 13 tokens left at budget.
-        # A 7-token soft-stop window would overrun past 327 to 329 and leave no room to answer; live RESUME room
-        # makes Service hard-stop at 327 so the answer still fits.
-        self.svc.answer_room = 0
-        self.engine.delta = 142
+        # Uncapped request with answer_room=81 (no explicit reasoning_budget_tokens, so `capped` is False and the
+        # pass actually reaches the live hard-vs-soft stop check). Canonical room = 482 -> auto budget = 401; with
+        # delta = 70 effective room = 412 (only 11 + 0..3 tokens left at budget). Use answer_room=81, canon_room=482
+        # -> budget = 482 - 81 - 74 (wrap_up) = 327; delta = 141 -> effective room = 341 (14 left at budget: 11 close
+        # + 3 for "ok<|im_end|>"). A 7-token soft-stop window would overrun to 329 (leaving 0 answer tokens); live
+        # RESUME room forces an immediate hard stop at 327 (soft_seen stays False) so the answer completes with "stop".
+        self.svc.answer_room = 81
+        self.engine.delta = 141
         self.engine.soft_window = 7
         self.engine.script = lambda text, cap: (
             "ok" + END if "</think>" in text.split("<|im_start|>assistant")[-1] else ("tu" * CTX)
         )
-        # Target canonical prompt 7702 -> canonical room 482, delta = 142 -> effective room = 340,
-        # budget = 326 -> 14 tokens left at budget (11 for short close + 3 for "ok<|im_end|>").
-        # A 7-token soft-stop window would overrun to 329 (leaving 0 answer tokens); live RESUME room
-        # makes Service hard-stop at 326 so the answer still fits and finishes "stop".
-        choice = self.chat(prompt_text="x" * (7702 - 244), reasoning_budget_tokens=326)["choices"][0]
+        choice = self.chat(prompt_text="x" * (7702 - 244))["choices"][0]
+        self.assertFalse(self.engine.soft_seen, "live RESUME room must trigger hard stop instead of soft stop")
         self.assertEqual(len(self.engine.passes), 2)
         self.assertFalse(self.engine.passes[1]["reread"])
         self.assertEqual(choice["finish_reason"], "stop")
