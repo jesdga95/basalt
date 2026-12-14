@@ -14,7 +14,7 @@ from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.frontend import Event, OutputParser, ends_in_a_quote, forced_call
 from serve.util import vram
-from serve.prompt import CTX_SLACK, REPLY_KEY, PromptText, overflow_error
+from serve.prompt import CLIP_KEY, CTX_SLACK, REPLY_KEY, PromptText, overflow_error
 from serve.markup import TOOL_RETRY_MIN_ROOM, ToolMarkupHold, dead_markup_tail, markup_names, tool_retry_note
 from serve.util.text import IM_END, Detokenizer, StopMatcher, stop_strings
 from serve.engine.image_source import ImageRefused
@@ -156,6 +156,66 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
         print(f"[server] images={len(images)} videos={len(videos)} image_tokens={tokens} "
               f"vision_mode={self.vision.mode} media_ms={ms:.1f}", flush=True)
         return results
+
+    def _finish_request(self, st, path, *, ids, n, finish, cancel, last, before, reused0, prompt_ms0,
+                        arrived: float):
+        """Settle a finished request before the next one sets its status. Call with status_lock held."""
+        if reused0 is not None and last.get("reused") is not None:
+            last["reused"] = reused0
+            if prompt_ms0 is not None:
+                last["prompt_ms"] = prompt_ms0
+        started = st.get("started", time.time())
+        hit_rate = round(last["hits"] / last["lookups"], 3) if last.get("lookups") else None
+        # experts read over PCIe or computed elsewhere are not in the hit rate's lookups
+        routed = (last.get("lookups") or 0) + (last.get("offloaded") or 0)
+        pcie_share = round(last["offloaded"] / routed, 3) if last.get("offloaded") is not None and routed else None
+        ssd_share = round(last["file_reads"] / routed, 3) if last.get("file_reads") and routed else None
+        seen = prompt_tokens_seen(len(ids), last)   # less than len(ids) when cancelled mid-read
+        account = self.accounting
+        account.requests_done += 1
+        for key, add in (("prompt", seen), ("reused", last.get("reused") or 0), ("written", n),
+                         ("prompt_ms", last.get("prompt_ms") or 0.0), ("decode_ms", last.get("decode_ms") or 0.0)):
+            account.totals[key] += add
+        account._save_totals()
+        if st.get("slot") is not None:
+            self.slot_last[st["slot"]] = {"ctx": seen + n, "offered": last.get("drafts_offered"),
+                                          "accepted": last.get("drafts_accepted"), "at": time.time()}
+        ft = st.get("first_token")
+        ttft = ft - st["started"] if ft and st.get("started") else None
+        now_done = time.time()
+        account.prom.record(
+            finish=finish,
+            ttft_s=(ft - arrived) if ft else None,
+            duration_s=now_done - arrived,
+            decode_ms=last.get("decode_ms"), output_tokens=n,
+            drafts_offered=last.get("drafts_offered"), drafts_accepted=last.get("drafts_accepted"),
+        )
+        windows, window_tokens = st.get("windows") or 0, st.get("window_tokens") or 0
+        dl = window_tokens / windows if windows else None
+        self.history.append({
+            **({"gpu": self.pool_gpu} if self.pool_gpu is not None else {}),
+            "id": f"r_{account.requests_done:04d}", "path": path, "slot": self._slot_of(st),
+            "time": started, "duration_s": round(now_done - started, 1), "finish": finish,
+            "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
+            "prompt_ms": last.get("prompt_ms"),
+            "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
+            if n and last.get("generated") and last.get("decode_ms") else None,
+            "hit_rate": hit_rate, "pcie_share": pcie_share, "ssd_share": ssd_share,
+            "drafts_offered": last.get("drafts_offered"), "drafts_accepted": last.get("drafts_accepted"),
+            "ttft_s": round(ttft, 2) if ttft is not None else None,
+            "draft_len": round(dl, 2) if dl is not None else None})
+        self._note_best(self.history[-1])
+        timings = None
+        fresh = getattr(self.engine, "last", None)
+        if fresh is not None and fresh is not before:      # a DONE line arrived for this request
+            timings = request_timings(seen, n, last, windows=windows, window_tokens=window_tokens)
+            self.last_timings = dict(timings, at=int(time.time())) if timings else None
+        self.last_request_at = time.time()
+        now = time.time()
+        rate = n / max(1e-6, now - ft) if ft else 0.0
+        print(done_line(self._slot_of(st), seen, n, finish, cancel.is_set(), timings, ttft, rate,
+                        dl, hit_rate, pcie_share, ssd_share), flush=True)
+        return timings
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None, session=None,
             live=None, stream_tools: bool = True, pin_session: bool = False) -> Iterator[tuple[str, object]]:
@@ -397,6 +457,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                         elif sampling and ("thinking_temperature" in sampling or "think_close" in sampling):
                             pass_sampling = {k: v for k, v in sampling.items()
                                              if k not in ("thinking_temperature", "think_close", "think_close_seq")}
+                        if isinstance(ids, PromptText) and ids.clip and not isinstance(prompt, PromptText):
+                            pass_sampling = {**(pass_sampling or {}), CLIP_KEY: True}
                         gen = self.engine.generate(prompt, cap, pass_sampling, cancel, embeddings=emb,
 
                                                    session=session, **more) if emb \
@@ -824,63 +886,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                 if getattr(self.engine, "last", None) is not engine_last0 else {}
                             if (st.get("passes") or 0) > 1 and last.get("decode_ms") is not None:
                                 last["decode_ms"], last["generated"] = st["decode_ms"], st["decoded"]
-                            if reused0 is not None and last.get("reused") is not None:
-                                last["reused"] = reused0
-                                if prompt_ms0 is not None:
-                                    last["prompt_ms"] = prompt_ms0
-                            started = st.get("started", time.time())
-                            hit_rate = round(last["hits"] / last["lookups"], 3) if last.get("lookups") else None
-                            # experts read over PCIe or computed elsewhere are not in the hit rate's lookups
-                            routed = (last.get("lookups") or 0) + (last.get("offloaded") or 0)
-                            pcie_share = round(last["offloaded"] / routed, 3) \
-                                if last.get("offloaded") is not None and routed else None
-                            ssd_share = round(last["file_reads"] / routed, 3) if last.get("file_reads") and routed else None
-                            seen = prompt_tokens_seen(len(ids), last)   # less than len(ids) when cancelled mid-read
-                            account = self.accounting
-                            account.requests_done += 1
-                            for key, add in (("prompt", seen), ("reused", last.get("reused") or 0), ("written", n),
-                                             ("prompt_ms", last.get("prompt_ms") or 0.0),
-                                             ("decode_ms", last.get("decode_ms") or 0.0)):
-                                account.totals[key] += add
-                            account._save_totals()
-                            if st.get("slot") is not None:
-                                self.slot_last[st["slot"]] = {"ctx": seen + n, "offered": last.get("drafts_offered"),
-                                                              "accepted": last.get("drafts_accepted"), "at": time.time()}
-                            ft = st.get("first_token")
-                            ttft = ft - st["started"] if ft and st.get("started") else None
-                            now_done = time.time()
-                            account.prom.record(
-                                finish=finish,
-                                ttft_s=(ft - arrived) if ft else None,
-                                duration_s=now_done - arrived,
-                                decode_ms=last.get("decode_ms"), output_tokens=n,
-                                drafts_offered=last.get("drafts_offered"), drafts_accepted=last.get("drafts_accepted"),
+                            timings = self._finish_request(
+                                st, path, ids=ids, n=n, finish=finish, cancel=cancel, last=last, before=before,
+                                reused0=reused0, prompt_ms0=prompt_ms0, arrived=arrived,
                             )
-                            windows, window_tokens = st.get("windows") or 0, st.get("window_tokens") or 0
-                            dl = window_tokens / windows if windows else None
-                            self.history.append({
-                                **({"gpu": self.pool_gpu} if self.pool_gpu is not None else {}),
-                                "id": f"r_{account.requests_done:04d}", "path": path, "slot": self._slot_of(st),
-                                "time": started, "duration_s": round(now_done - started, 1), "finish": finish,
-                                "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
-                                "prompt_ms": last.get("prompt_ms"),
-                                "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
-                                if n and last.get("generated") and last.get("decode_ms") else None,
-                                "hit_rate": hit_rate, "pcie_share": pcie_share, "ssd_share": ssd_share,
-                                "drafts_offered": last.get("drafts_offered"),
-                                "drafts_accepted": last.get("drafts_accepted"),
-                                "ttft_s": round(ttft, 2) if ttft is not None else None,
-                                "draft_len": round(dl, 2) if dl is not None else None})
-                            self._note_best(self.history[-1])
-                            fresh = getattr(self.engine, "last", None)
-                            if fresh is not None and fresh is not before:      # a DONE line arrived for this request
-                                timings = request_timings(seen, n, last, windows=windows, window_tokens=window_tokens)
-                                self.last_timings = dict(timings, at=int(time.time())) if timings else None
-                            self.last_request_at = time.time()
-                            now = time.time()
-                            rate = n / max(1e-6, now - ft) if ft else 0.0
-                            print(done_line(self._slot_of(st), seen, n, finish, cancel.is_set(), timings, ttft, rate,
-                                            dl, hit_rate, pcie_share, ssd_share), flush=True)
                             if finish == "length" and parser.state == "reasoning":
                                 print("[server] warning: max tokens reached while thinking, no answer "
                                       "(set reasoning_budget_tokens, or start with --reasoning-budget-tokens)",
@@ -901,7 +910,12 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
-        last_evs = [] if parser_done else cut(parser.finish())
+        if parser_done:
+            last_evs = []
+        elif finish == "length" and isinstance(parser, OutputParser):
+            last_evs = cut(parser.finish(capped=True))  # a call the cap cut is dropped, not sent as text
+        else:
+            last_evs = cut(parser.finish())
         if stops is not None and stops.hit is not None and finish == "length":
             finish = "stop"
         if lp_channels is not None:

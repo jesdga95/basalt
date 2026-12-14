@@ -255,16 +255,26 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
         err = std::string("the device failed before the cache shrank: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    // The residency table follows the mapped prefix: a slot the shrink took holds no address any more, so it
+    // cannot remain a hit for the token path (its caller also removes it from its own host table).
+    auto retire = [&] {
+        live_slots_ = slots_within(mapped_bytes());
+        for (int32_t& slot : residency_)
+            if (slot >= live_slots_) {
+                slot = kNotResident;
+                if (admitted_ > 0) --admitted_;
+            }
+    };
     for (int64_t i = mapped_segs_ - 1; i >= keep; --i) {
         if (!vmm::unmap(base_ + seg_off_[(size_t) i], (uint64_t) seg_size_[(size_t) i], segs_[(size_t) i])) {
             err = "the driver refused to release an expert-cache segment";
-            live_slots_ = slots_within(mapped_bytes());
+            retire();
             return false;
         }
         segs_[(size_t) i] = 0;
         mapped_segs_ = i;
     }
-    live_slots_ = slots_within(mapped_bytes());
+    retire();
     // attribution: what latched since the last checkpoint belongs to the interval ending here
     cuda_checkpoint("the expert cache shrank");
     return true;
@@ -443,12 +453,13 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
         if (layer_next_.empty()) return kNotResident;
         int64_t lo = 0, hi = 0;
         layer_slot_range(layer, lo, hi);
+        if (hi > slots()) hi = slots();   // a shrunk tail has no address to admit into
         if ((int64_t) layer_next_[(size_t) layer] >= hi) return kNotResident;   // this layer's quota is full
         residency_[at] = layer_next_[(size_t) layer]++;
         ++admitted_;
         return residency_[at];
     }
-    if (next_free_ >= slots_) return kNotResident;   // full: no eviction, deliberately - see the header
+    if (next_free_ >= slots()) return kNotResident;   // full, or a shrunk tail: no eviction, deliberately - see the header
     residency_[at] = (int32_t) next_free_;
     return (int32_t) next_free_++;
 }

@@ -72,10 +72,14 @@ HeldMeet meet_held(const int32_t* prompt, int64_t n, const int32_t* held, int64_
     return {h, j, false};
 }
 
-/// Whether a prompt that grows from `n` to `grown` tokens still leaves `want` tokens of answer in a context of `ctx`
-/// (the engine keeps 8 free). A prompt that does not grow always fits: the request was admitted with it.
-inline bool respell_fits(int64_t grown, int64_t n, int64_t want, int64_t ctx) {
-    return grown <= n || (ctx >= 8 && grown <= ctx - 8 && want <= ctx - 8 - grown);
+/// Answer tokens after respelling, or zero to keep the admitted prompt. Only a pass asking for all remaining
+/// room with clipping enabled can give any of it up. A thinking budget or a fixed answer must still fit in full.
+inline int64_t respell_cap(int64_t grown, int64_t n, int64_t want, int64_t ctx, bool clip) {
+    if (grown <= n) return want;
+    if (ctx <= 8 || grown >= ctx - 8) return 0;
+    const int64_t room = ctx - 8 - grown;
+    if (want <= room) return want;
+    return clip && want == ctx - 8 - n ? room : 0;
 }
 
 /// The ids two sequences share from the start.
