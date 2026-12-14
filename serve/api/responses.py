@@ -12,8 +12,10 @@ typed SSE events.
     the tool declarations Codex replays from a session's history, are skipped.
   * Foreign compaction items are skipped. Visible history before and after them is retained.
     If no readable conversation remains, the request is refused.
-  * Thinking returns as `reasoning_text` (no summaries) and, on request, as an opaque `encrypted_content` (base64,
-    not encrypted); either form sent back is restored into the prompt.
+  * Thinking returns as `reasoning_text` and, unless the request sets `reasoning.summary` to `"none"`, also on the
+    summary channel (the `response.reasoning_summary_*` events and the item's `summary`): the raw thinking, not a
+    compression of it, so clients that render only summaries show it too. An opaque `encrypted_content` (base64,
+    not encrypted) rides along on request; whichever form is sent back is restored into the prompt.
   * Event order: response.created, response.in_progress, output_item.added, deltas, done events,
     output_item.done, then response.completed / incomplete / failed.
 
@@ -111,7 +113,7 @@ def _content(content, param):
 
 
 def _reasoning_text(item, param) -> str:
-    """The thinking of a reasoning item: reasoning_text content, else our own encrypted_content."""
+    """The thinking of a reasoning item: reasoning_text content, else our own encrypted_content, else a summary part."""
     content = item.get("content")
     if content is not None and not isinstance(content, list):
         raise ResponsesError("reasoning content must be an array", param + ".content")
@@ -134,6 +136,13 @@ def _reasoning_text(item, param) -> str:
         except (ValueError, KeyError, TypeError, UnicodeError):
             raise ResponsesError("this reasoning item's encrypted_content is damaged", param + ".encrypted_content",
                                  "invalid_encrypted_content") from None
+    # A client that replays what it kept: summary parts carry the thinking when no content or encrypted_content does.
+    summary = item.get("summary")
+    if isinstance(summary, list):
+        sums = [p.get("text") for p in summary if isinstance(p, dict) and p.get("type") == "summary_text"
+                and isinstance(p.get("text"), str)]
+        if sums:
+            return "".join(sums)
     return ""
 
 
@@ -466,6 +475,9 @@ class Assembler:
         self.lps_tools: dict[int, list[dict]] = {}
         self.calls: list[dict] = []                  # the call items, in order: tool call i is calls[i]
         reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
+        # The thinking also rides the summary channel unless the request asks for no summary; the channel carries the
+        # raw thinking, not a compression of it (a local model has no summarizer).
+        self.summary_channel = reasoning.get("summary") != "none"
         self.response = {
             "id": rid or new_id("resp"), "object": "response", "created_at": int(time.time()), "status": "in_progress",
             "background": False, "error": None, "incomplete_details": None,
@@ -495,6 +507,8 @@ class Assembler:
         if kind in ("message", "reasoning"):
             part = self.item["content"][0]
             part["text"] = part["text"] + chunk if part["text"] else chunk
+            if kind == "reasoning" and self.summary_channel and self.item["summary"]:
+                self.item["summary"][0]["text"] = part["text"]
         elif kind == "function_call":
             self.item["arguments"] = self.item["arguments"] + chunk if self.item["arguments"] else chunk
 
@@ -562,6 +576,12 @@ class Assembler:
             text = item["content"][0]["text"]
             out.append(self.event("response.reasoning_text.done", item_id=item["id"], output_index=at,
                                   content_index=0, text=text))
+            if self.summary_channel and item["summary"]:
+                item["summary"][0]["text"] = text
+                out += [self.event("response.reasoning_summary_text.done", item_id=item["id"], output_index=at,
+                                   summary_index=0, text=text),
+                        self.event("response.reasoning_summary_part.done", item_id=item["id"], output_index=at,
+                                   summary_index=0, part=copy.deepcopy(item["summary"][0]))]
             if self.encrypted:
                 item["encrypted_content"] = ENCRYPTED_PREFIX + base64.b64encode(
                     json.dumps({"text": text}, ensure_ascii=False).encode("utf-8")).decode("ascii")
@@ -592,8 +612,13 @@ class Assembler:
                 return out
             if self.item is None or self.item["type"] != "reasoning":
                 out += self.close()
-                out += self._open({"id": new_id("rs"), "type": "reasoning", "status": "in_progress", "summary": [],
+                summary = [{"type": "summary_text", "text": ""}] if self.summary_channel else []
+                out += self._open({"id": new_id("rs"), "type": "reasoning", "status": "in_progress", "summary": summary,
                                    "content": [{"type": "reasoning_text", "text": ""}]})
+                if self.summary_channel:
+                    out.append(self.event("response.reasoning_summary_part.added", item_id=self.item["id"],
+                                          output_index=self.index, summary_index=0,
+                                          part=copy.deepcopy(self.item["summary"][0])))
             self._chunks.append(ev.text)
             extra = {}
             if self.want_lp:
@@ -602,6 +627,9 @@ class Assembler:
                 extra, self.lps_reasoning = {"logprobs": self.lps_reasoning}, []
             out.append(self.event("response.reasoning_text.delta", item_id=self.item["id"], output_index=self.index,
                                   content_index=0, delta=ev.text, **extra))
+            if self.summary_channel:
+                out.append(self.event("response.reasoning_summary_text.delta", item_id=self.item["id"],
+                                      output_index=self.index, summary_index=0, delta=ev.text))
         elif kind == "content":
             if not ev.text:
                 return out
