@@ -26,9 +26,13 @@ namespace basalt::model {
 struct CardRoom {
     int device = 0;          ///< CUDA device in the start's view (0: the main card)
     int visible = 0;         ///< its place in the --gpu-plan "cards" list (the chosen cards' visible index)
-    uint64_t free = 0;       ///< cudaMemGetInfo once a context exists on it
+    uint64_t free = 0;       ///< cudaMemGetInfo once a context exists on it, with `reclaimed`
     uint64_t total = 0;
+    uint64_t reclaimed = 0;  ///< of `free`: what processes the start replaces hold now (--plan-reclaim-mib)
 };
+
+/// `bytes` more of the card counted free, up to its total.
+void reclaim(CardRoom& r, uint64_t bytes);
 
 /// What the dry run is asked: the flags as the start reads them, the request a session model's start is handed, and the
 /// rooms. `kv` and `context` are what to plan for (the flags' values, or one of the driver's alternatives); a planner reads
@@ -49,6 +53,7 @@ struct CardMemory {
     int visible = 0;               ///< CardRoom::visible of the card asked
     std::string role;              ///< "main", "peer" (experts beside the main card), "split" (later layers)
     uint64_t free = 0, total = 0;  ///< as read before the start
+    uint64_t reclaimed = 0;        ///< of `free`: CardRoom::reclaimed
     uint64_t reserve = 0;          ///< what the start keeps free on it (--vram-reserve-mib, or the model's default)
     uint64_t weights = 0;          ///< dense weights and the copies made of them (head, int8 or FP8 forms), drafters included
     uint64_t kv = 0;               ///< KV cache and recurrent state the start backs

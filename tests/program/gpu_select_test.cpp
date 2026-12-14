@@ -61,6 +61,20 @@ static std::string cards(const GpuChoice& c) {
 }
 
 int main() {
+    // --plan-reclaim-mib: CARD:MIB pairs by --gpu number, in bytes; the card each names, else 0
+    {
+        std::vector<GpuReclaim> r;
+        std::string err;
+        CHECK(parse_plan_reclaim("", r, err) && r.empty());
+        CHECK(parse_plan_reclaim(" 0:21504, 1:3100 ", r, err) && r.size() == 2);
+        CHECK(reclaim_of(r, 0) == 21504ull << 20 && reclaim_of(r, 1) == 3100ull << 20 && reclaim_of(r, 2) == 0);
+        CHECK(!parse_plan_reclaim("0:1,0:2", r, err));
+        CHECK_STR(err, "plan-reclaim-mib 0:1,0:2: GPU 0 is listed twice");
+        for (const char* bad : {"0", "0:", ":5", "0:-1", "a:1", "0:1,", "0:1x"}) {
+            CHECK(!parse_plan_reclaim(bad, r, err));
+            CHECK(err.find("expected CARD:MIB pairs like 0:21504,1:3100") != std::string::npos);
+        }
+    }
     // Parsing: a number, a list, all; any other word (the removed "auto" too) gets the one error.
     {
         const char* want = "gpu \"%s\": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md";

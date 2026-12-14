@@ -1,0 +1,37 @@
+{
+  "submitter": "piyush97",
+  "date": "2026-12-12",
+  "commit": "9d230c2cb3",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 56.4
+    }
+  ],
+  "ram_gib": 62,
+  "cpu": "AMD Ryzen 7 9800X3D, 8 cores",
+  "ram_gbps": 55.8,
+  "os": "Linux",
+  "quant": "Swift-NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 15313.1,
+  "prefill_64k_tps": 17521.6,
+  "decode_tps": 587.6,
+  "decode_conv_tps": 353.2,
+  "decode_struct_tps": 770.7,
+  "decode_prose_tps": 268.7,
+  "accept_conv_pct": 69.6,
+  "accept_struct_pct": 94.5,
+  "accept_prose_pct": 56.2,
+  "draft_len_conv": 2.5,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.6,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "ukisai/Swift-Qwen4-35B-A3B-Basalt NVFP4 pack (sha256 e8b3afdd), as published; Basalt 0.7.3 (9d230c2cb3), single RTX 5070 Ti @ 300 W, no SSD spill"
+}

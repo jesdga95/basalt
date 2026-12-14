@@ -47,6 +47,12 @@ void kv_append_q4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64
                   const float* V, const QsaShapes& s, void* stream, const KvHostPools* host = nullptr,
                   const KvHostPools* stage = nullptr, bool fp4 = false);
 
+/// Fused BF16 prompt append for NVFP4: loads BF16 K/V [T, n_head_kv, 256], rotates in registers (FWHT-256), and
+/// packs into NVFP4 blocks in VRAM, host, and staging pools in one launch.
+void kv_append_fp4_bf16(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64_t pos0, int64_t T,
+                        const uint16_t* K_bf16, const uint16_t* V_bf16, const QsaShapes& s, void* stream,
+                        const KvHostPools* host = nullptr, const KvHostPools* stage = nullptr);
+
 /// Gather step[kStepWidth] cells named by `ids` into FP16 scratch [id][kv_head][head_dim] (still rotated).
 void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* page_table, const int32_t* ids,
                        const int32_t* step, int64_t max_ids, const QsaShapes& s, uint16_t* k_scratch,
