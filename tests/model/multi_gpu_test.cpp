@@ -381,6 +381,15 @@ int main() {
         s.link_gbps = {0, 20.0, 0};
         p = deal_peers(c, s, {0, 1000, 1000}, err);
         CHECK(err.empty() && p.held[1] == 50 && p.held[2] == 50);
+        // a link vector that does not cover every peer is no measurement: the free-VRAM shares stand
+        s.link_gbps = {0, 20.0};
+        p = deal_peers(c, s, {0, 1000, 1000}, err);
+        CHECK(err.empty() && p.held[1] == 50 && p.held[2] == 50);
+        // one expert and a slow peer: the deal leaves it holding nothing, and the start refuses it
+        s.unit.assign(1, 1);
+        s.link_gbps = {0, 10000.0, 1.0};
+        p = deal_peers(c, s, {0, 1000, 1000}, err);
+        CHECK_EQ(err, "gpu-mode peer: GPU 2 (RTX 5060 Ti) would hold nothing: no room for an expert; leave it out of gpu");
         }
     }
     {
