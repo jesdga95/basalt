@@ -294,6 +294,20 @@ private:
     bool shared_iws(size_t bytes);
     bool alloc(void** p, size_t bytes);
     static bool oom(std::string& err);
+    void init_lookahead();
+    void prefetch_next_layer(int il, int T, const float* x);
+    void update_lookahead(int il, int T, const int32_t* real_ids);
+
+    struct LookaheadLayer {
+        std::vector<float> w;
+        std::vector<float> bias;
+        std::vector<float> last_x;
+        int last_T = 0;
+        std::vector<int32_t> last_pred;
+        bool ready = false;
+    };
+    std::vector<LookaheadLayer> lookahead_;
+    bool lookahead_init_ = false;
 
     const DsModel& m_;
     const int card_, dev_;      // the card this instance runs, and its CUDA device (0 and the main device with one card)

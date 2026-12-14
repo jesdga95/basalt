@@ -617,29 +617,155 @@ void ExpertTier::grow() {
     promoted_ = promoted;
 }
 
+static int32_t find_ram_slot(const int32_t* ram_idx, int n_expert, int cover,
+                             const std::atomic<uint8_t>* ram_ready, const uint64_t* stamp,
+                             const uint64_t* ram_named, uint64_t named_gen,
+                             const int32_t* ids, int k, int& out_evict_expert) {
+    out_evict_expert = -1;
+    bool used[2048] = {};
+    if (cover <= 2048) {
+        for (int x = 0; x < n_expert; ++x) {
+            const int32_t s = ram_idx[x];
+            if (s >= 0 && s < cover) used[s] = true;
+        }
+        for (int s = 0; s < cover; ++s) {
+            if (!used[s] && ram_ready[s].load(std::memory_order_acquire) != 0) return s;
+        }
+    }
+    int v = -1;
+    uint64_t best_stamp = ~0ull;
+    for (int x = 0; x < n_expert; ++x) {
+        const int32_t slot = ram_idx[x];
+        if (slot < 0) continue;
+        if (ram_ready[slot].load(std::memory_order_acquire) == 0) continue;
+        if (named_gen != 0 && ram_named[slot] == named_gen) continue;
+        bool skip = false;
+        for (int j = 0; j < k; ++j)
+            if (ids[j] == x) { skip = true; break; }
+        if (skip) continue;
+        if (stamp[x] < best_stamp) {
+            best_stamp = stamp[x];
+            v = x;
+        }
+    }
+    if (v < 0) return -1;
+    out_evict_expert = v;
+    return ram_idx[v];
+}
+
+void ExpertTier::prefetch_misses(int layer, const int32_t* ids, int k) {
+    if (!reads_.is_open() || layer < 0 || layer >= n_layers_ || ids == nullptr || k <= 0) return;
+    const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
+    const size_t base = (size_t) layer * (size_t) n_expert_;
+    const size_t rbase = (size_t) layer * (size_t) cover_;
+    ++named_gen_;
+    for (int i = 0; i < k; ++i) {
+        const int e = ids[i];
+        if (e < 0 || e >= n_expert_) continue;
+        const int32_t slot = ram_idx_[base + (size_t) e];
+        if (slot >= 0) ram_named_[rbase + (size_t) slot] = named_gen_;
+    }
+    pf_blobs_.clear();
+    // Cap speculative prefetches per layer so wasted guesses don't saturate SSD bandwidth or churn the RAM cache.
+    const int max_pf = std::min(4, std::max(1, cover_ / 4));
+    int in_flight = 0;
+    for (int s = 0; s < cover_; ++s)
+        if (ram_ready_[rbase + (size_t) s].load(std::memory_order_acquire) == 0) ++in_flight;
+    for (int i = 0; i < k && in_flight + (int) pf_blobs_.size() < max_pf; ++i) {
+        const int e = ids[i];
+        if (e < 0 || e >= n_expert_ || res_[base + (size_t) e] >= 0 || pinned(layer, e) ||
+            (!peers_.empty() && peer_for(layer)->slot_ptr(layer, e)))
+            continue;
+        int evict_x = -1;
+        const int32_t slot = find_ram_slot(&ram_idx_[base], n_expert_, cover_, &ram_ready_[rbase], &stamp_[base],
+                                           &ram_named_[rbase], named_gen_, ids, k, evict_x);
+        if (slot < 0) break;
+        ram_idx_[base + (size_t) e] = slot;
+        if (evict_x >= 0) ram_idx_[base + (size_t) evict_x] = -1;
+        ram_ready_[rbase + (size_t) slot].store(0, std::memory_order_relaxed);
+        ram_named_[rbase + (size_t) slot] = named_gen_;
+        ram_pf_gen_[rbase + (size_t) slot] = 1;
+        const uint64_t tag = ++next_read_tag_;
+        ram_tag_[rbase + (size_t) slot] = tag;
+        pf_blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e),
+                             ram_[(size_t) layer] + (size_t) slot * el.blob_bytes,
+                             &ram_ready_[rbase + (size_t) slot], tag, layer});
+    }
+    if (pf_blobs_.empty()) return;
+    prefetched_ += (int64_t) pf_blobs_.size();
+    reads_.enqueue(pf_blobs_, core::FileReads::Priority::Prefetch);
+}
+
 bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
     if (!await_reads(err)) return false;
     const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
-    const size_t base = (size_t) layer * n_expert_;
+    const size_t base = (size_t) layer * (size_t) n_expert_;
+    const size_t rbase = (size_t) layer * (size_t) cover_;
+
+    // Promote any picked expert whose prefetch is still in flight BEFORE dropping stale prefetches for this layer.
+    for (int i = 0; i < k; ++i) {
+        const int e = ids[i];
+        if (e < 0 || e >= n_expert_ || !pinned(layer, e)) continue;
+        const int32_t slot = ram_idx_[base + (size_t) e];
+        if (ram_ready_[rbase + (size_t) slot].load(std::memory_order_acquire) == 0)
+            reads_.promote(ram_tag_[rbase + (size_t) slot]);
+    }
+    // Invalidate unpicked in-flight prefetches for this layer so a partial read is never treated as resident.
+    for (int x = 0; x < n_expert_; ++x) {
+        const int32_t slot = ram_idx_[base + (size_t) x];
+        if (slot < 0) continue;
+        if (ram_ready_[rbase + (size_t) slot].load(std::memory_order_acquire) == 0) {
+            bool picked = false;
+            for (int i = 0; i < k; ++i)
+                if (ids[i] == x) { picked = true; break; }
+            if (!picked) {
+                ram_idx_[base + (size_t) x] = -1;
+                ram_pf_gen_[rbase + (size_t) slot] = 0;
+            }
+        }
+    }
+    reads_.drop_stale(layer);
+
     blobs_.clear();
     for (int i = 0; i < k; ++i) {
         reading[i] = false;
+        read_ready_ptr_[i] = nullptr;
         const int e = ids[i];
-        if (e < 0 || e >= n_expert_ || res_[base + e] >= 0 || pinned(layer, e) || (!peers_.empty() && peer_for(layer)->slot_ptr(layer, e))) {
-            for (int j = 0; j < i; ++j) reading[i] = reading[i] || (reading[j] && ids[j] == e);
+        if (e < 0 || e >= n_expert_ || res_[base + (size_t) e] >= 0 ||
+            (!peers_.empty() && peer_for(layer)->slot_ptr(layer, e))) {
             continue;
         }
-        const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
-        if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
-        ram_idx_[base + e] = ram_idx_[base + v];
-        ram_idx_[base + v] = -1;
+        if (pinned(layer, e)) {
+            const int32_t slot = ram_idx_[base + (size_t) e];
+            if (ram_pf_gen_[rbase + (size_t) slot] != 0) {
+                ++prefetch_hits_;
+                ram_pf_gen_[rbase + (size_t) slot] = 0;
+            }
+            if (ram_ready_[rbase + (size_t) slot].load(std::memory_order_acquire) == 0) {
+                read_ready_ptr_[i] = &ram_ready_[rbase + (size_t) slot];
+                reading[i] = true;
+            }
+            continue;
+        }
+        int evict_x = -1;
+        const int32_t slot = find_ram_slot(&ram_idx_[base], n_expert_, cover_, &ram_ready_[rbase], &stamp_[base],
+                                           nullptr, 0, ids, k, evict_x);
+        if (slot < 0) continue;   // every place holds one of `ids` or is reading: mapped fallback
+        ram_idx_[base + (size_t) e] = slot;
+        if (evict_x >= 0) ram_idx_[base + (size_t) evict_x] = -1;
+        ram_ready_[rbase + (size_t) slot].store(0, std::memory_order_relaxed);
+        ram_pf_gen_[rbase + (size_t) slot] = 0;
+        const uint64_t tag = ++next_read_tag_;
+        ram_tag_[rbase + (size_t) slot] = tag;
+        read_ready_ptr_[i] = &ram_ready_[rbase + (size_t) slot];
         blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e),
-                          ram_[(size_t) layer] + (size_t) ram_idx_[base + e] * el.blob_bytes});
+                          ram_[(size_t) layer] + (size_t) slot * el.blob_bytes,
+                          &ram_ready_[rbase + (size_t) slot], tag, layer});
         reading[i] = true;
     }
     if (blobs_.empty()) return true;
     read_ += (int64_t) blobs_.size();
-    reads_.start(blobs_);
+    reads_.enqueue(blobs_, core::FileReads::Priority::Demand);
     return true;
 }
 
@@ -673,9 +799,14 @@ void ExpertTier::report(const char* tag) const {
                  100.0 * (double) cpu_ / (double) n, 100.0 * (double) file_hits_ / (double) n, (long long) promoted_, (long long) dropped_,
                  100.0 * (double) bus_share_[0].load(std::memory_order_relaxed),
                  100.0 * (double) bus_share_[1].load(std::memory_order_relaxed));
-    if (reads_.is_open())
+    if (reads_.is_open()) {
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into the RAM tier (%s)", tag, (long long) read_,
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");
+        if (prefetched_ > 0)
+            basalt::log::info(s_.area.c_str(), "TIER %s: %lld prefetched, %lld hits (%.1f%%)", tag,
+                              (long long) prefetched_, (long long) prefetch_hits_,
+                              100.0 * (double) prefetch_hits_ / (double) prefetched_);
+    }
     unsigned long long c[8] = {};
     if (route_counts_ != nullptr && basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)
         for (const std::string& line : route_report(c, route_tail_skip_, route_prior_))

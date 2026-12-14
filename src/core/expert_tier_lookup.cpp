@@ -383,6 +383,39 @@ void ExpertTier::finish_cpu() {
     }
 }
 
+bool ExpertTier::run_reading_cpu(int layer, const float* x, const Lookup& lk, const int* start, const int* tok,
+                                 const int* row, float* rows, std::string& err) {
+    bool dispatched[kMaxK] = {};
+    for (;;) {
+        int first_pending = -1;
+        bool any_ready = false;
+        Lookup sub = lk;
+        for (int i = 0; i < lk.k; ++i) {
+            sub.reading[i] = false;
+            if (!lk.reading[i] || dispatched[i]) continue;
+            if (first_pending < 0) first_pending = i;
+            const std::atomic<uint8_t>* rp = read_ready_ptr_[i];
+            const bool ready = rp == nullptr || rp->load(std::memory_order_acquire) != 0;
+            if (ready) {
+                sub.reading[i] = true;
+                any_ready = true;
+            }
+        }
+        if (first_pending < 0) break;
+        if (!any_ready) {
+            const std::atomic<uint8_t>* rp = read_ready_ptr_[first_pending];
+            if (!reads_.wait_one(*rp, err)) return false;
+            continue;
+        }
+        for (int i = 0; i < lk.k; ++i)
+            if (sub.reading[i]) dispatched[i] = true;
+        if (start != nullptr) start_cpu_rows(layer, x, sub, start, tok, row, rows, /*reading=*/true);
+        else start_cpu(layer, x, sub, rows, /*reading=*/true);
+        finish_cpu();
+    }
+    return await_reads(err);
+}
+
 int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes) const {
     int32_t slot = -1;
     best = ~0ull;
