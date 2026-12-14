@@ -4,6 +4,8 @@
 
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "models/deepseek41/pack.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -16,6 +18,25 @@ class ExpertTier;
 namespace basalt::models::deepseek41 {
 
 class DsModel;
+
+// True for the expert types that run through the EXL3 / STQ kernels.
+inline bool is_exl3_type(int t) {
+    return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t);
+}
+inline bool layer_is_exl3(const ExpertLayer& el) {
+    if (is_exl3_type(el.gu_type)) return true;
+    for (int t : el.expert_gu_type)
+        if (is_exl3_type(t)) return true;
+    return false;
+}
+
+// The latest index source at or below layer il (-1 before the first).
+inline int index_source(int il) {
+    int s = -1;
+    for (int c : {2, 8, 14, 20, 24, 28, 32, 36})
+        if (c <= il) s = c;
+    return s;
+}
 
 class LayerOps {
 public:
@@ -69,6 +90,10 @@ public:
     }
     /// The last ensure_positions failed because the model's KV pool had no room (nothing changed).
     virtual bool kv_pool_short() const { return false; }
+    /// The device bytes of KV pages backing `positions` positions of this session on this card (core::PooledKv::pages_growth).
+    virtual uint64_t kv_floor_bytes(int64_t positions) const { (void) positions; return 0; }
+    /// The device bytes the start places on this card once a KV floor is held (ModelSession::kv_floor_after).
+    virtual uint64_t kv_floor_after() const { return 0; }
     /// A new sequence starts: gives back the cache memory a long earlier one left mapped (`ensure_positions` maps it
     /// again as positions arrive).
     virtual void trim_positions() {}

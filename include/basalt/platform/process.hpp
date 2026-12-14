@@ -63,6 +63,9 @@ bool pipe_wait_readable(int fd, int timeout_ms);
 /// code; Windows leaves the handle until `child_close`.
 int child_wait(Child& c, int timeout_ms);
 
+/// A diagnostic for a status from `child_wait`, or empty when no status was obtained.
+std::string child_exit_diagnostic(int status);
+
 /// Stops a child that will not end by itself. It is still a child until it is waited on.
 void child_terminate(Child& c);
 

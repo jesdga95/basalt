@@ -129,7 +129,8 @@ public:
     bool capture_admit(uint64_t need, uint64_t floor, basalt::core::Admission* verdict = nullptr);
     /// capture_admit, and when RAM is short (not when it cannot be told) the cached conversations are shed, each pass
     /// rechecking physical RAM and handing the evicted parks of a spilling cache to the disk tier, until it fits.
-    bool capture_admit_shedding(uint64_t need, uint64_t floor);
+    /// `verdict` gets the check that decided, as capture_admit's.
+    bool capture_admit_shedding(uint64_t need, uint64_t floor, basalt::core::Admission* verdict = nullptr);
     uint64_t untiered_park_floor() const;
     size_t park_recycle_limit(std::optional<size_t> full_segments = std::nullopt);
     size_t park_prefault_segments(int64_t positions);
@@ -148,8 +149,10 @@ public:
     void refuse_parking(const basalt::core::Admission& why, const char* what, size_t tokens, uint64_t snapshot_bytes);
     /// A capture was admitted: an episode of refusals ends, with one summary line.
     void parking_admitted();
-    /// capture_admit, then refuse_parking or parking_admitted by its verdict.
-    bool admit_parking(uint64_t need, uint64_t floor, const char* what, size_t tokens, uint64_t snapshot_bytes);
+    /// capture_admit, then refuse_parking or parking_admitted by its verdict. With `shed`, a refusal by physical RAM
+    /// sheds parked conversations first, as capture_admit_shedding does, and refuses only if that frees too little.
+    bool admit_parking(uint64_t need, uint64_t floor, const char* what, size_t tokens, uint64_t snapshot_bytes,
+                       bool shed = false);
     virtual bool park_current(size_t held, int64_t kept) = 0;
     virtual bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) = 0;
     /// Waits for the checkpoint save still on its way to the host, if any; a save that failed drops its checkpoint.  Every
@@ -164,6 +167,11 @@ public:
     /// when it is on and holds no copy of them yet, the others are dropped), the checkpoint blocks kept for reuse are
     /// freed and the heap's free pages return to the OS. The checkpoints stay: a request may already resume from one.
     void shed_if_low();
+    /// `CACHE CLEAR`, between requests and windows: the parked conversations leave RAM and the disk tier's conversations
+    /// are deleted, none written on the way. What a request holds (its slot, its checkpoints, a conversation it took from
+    /// the cache) is not touched, and a conversation dropped here is read again by the turn that would have resumed it.
+    /// Answers one `CACHE conversations=N ram_mib=M disk_conversations=K disk_mib=L` line and the `CONV` figures.
+    void clear_conversation_cache();
     /// capture_admit for a step of the disk tier that takes no whole image (a write from a session, a read with the
     /// K/V left in its files).  When RAM refuses it while the RAM tier holds conversations, those leave for the disk
     /// tier until RAM admits it or none is left to go (conversation_cache_to_store), and the caller waits for the

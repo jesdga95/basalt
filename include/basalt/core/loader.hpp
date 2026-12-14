@@ -103,6 +103,10 @@ public:
     /// nothing; the bytes sum to counted().
     std::vector<std::pair<std::string, uint64_t>> counted_by_target(int main_card) const;
 
+    /// The RAM the expert tiers of this start have planned into pinned memory: each tier adds its estimate when it
+    /// plans, the split's tiers one after another, so the sum is what the load will commit against one machine's RAM.
+    uint64_t planned_ram_bytes = 0;
+
 private:
     std::vector<File> files_;
     std::vector<LoadItem> items_;

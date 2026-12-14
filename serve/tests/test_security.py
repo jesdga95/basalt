@@ -16,7 +16,8 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
-from serve.handler import CONTROL_BODY_MAX, HOSTED_TOOLS_NOTED_MAX, Server, make_handler, serve  # noqa: E402
+from serve.handler import CONTROL_BODY_MAX, Server, make_handler, serve  # noqa: E402
+from serve.handler_chat import HOSTED_TOOLS_NOTED_MAX  # noqa: E402
 from serve.security import (allowed_hosts_of, api_key_from_file, api_key_of, host_allowed, host_name,  # noqa: E402
                             host_names_for, key_matches, origin_allowed)
 from serve.service import Service  # noqa: E402
@@ -308,7 +309,7 @@ class OverHttp(unittest.TestCase):
     def test_control_routes_check_csrf_before_reading_body_and_cap_size(self):
         self.start()
         for path in ("/v1/load", "/v1/unload", "/models/load", "/models/unload",
-                     "/api/pricing", "/api/totals-reset", "/v1/vram", "/v1/trace"):
+                     "/api/pricing", "/api/totals-reset", "/v1/vram", "/v1/trace", "/v1/cache/clear"):
             # non-JSON form POST must get 415 (not 400 from JSON parse)
             self.assertEqual(self.req("POST", path, b"a=1",
                                       {"Content-Type": "application/x-www-form-urlencoded"})[0], 415, path)

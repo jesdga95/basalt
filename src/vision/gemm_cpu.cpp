@@ -2,6 +2,8 @@
 // zero register spills), L2-blocked bf16 column-panel unpack with M-strip cache reuse, and direct fp32 weight reads.
 #include "gemm_cpu.hpp"
 
+#include "cpu_pool.hpp"
+
 #include "basalt/platform/compiler.hpp"
 
 #include <algorithm>
@@ -9,8 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <immintrin.h>
-#include <memory>
-#include <thread>
+#include <utility>
 #include <vector>
 
 namespace basalt::vision {
@@ -100,16 +101,8 @@ void run_m_strip(const float* X, const float* const wrows[4], float* Y,
 }
 
 template <class Work>
-void dispatch_range(int units, int threads, Work work) {
-    threads = std::max(1, std::min(threads, units));
-    std::vector<std::thread> ts;
-    for (int t = 0; t < threads; ++t) {
-        const int a = static_cast<int>(static_cast<int64_t>(units) * t / threads);
-        const int b = static_cast<int>(static_cast<int64_t>(units) * (t + 1) / threads);
-        if (threads == 1) work(a, b);
-        else ts.emplace_back(work, a, b);
-    }
-    for (auto& t : ts) t.join();
+void dispatch_range(int units, int threads, Work&& work) {
+    vision_parallel_for(units, threads, std::forward<Work>(work));
 }
 
 template <class RunBlock>
@@ -146,34 +139,37 @@ void gemm_bf16w(const float* X, const uint16_t* W, float* Y, int M, int N, int K
     if (round_x && has_bf16) { gemm_bf16_avx512(X, W, Y, M, N, K, threads); return; }
 
     threads = std::max(1, threads);
-    std::unique_ptr<float[]> xr;
     if (round_x) {
         const size_t total = static_cast<size_t>(M) * K;
-        xr = std::make_unique_for_overwrite<float[]>(total);
+        thread_local std::vector<float> xr;
+        if (xr.size() < total) xr.resize(total);
+        float* const xr_ptr = xr.data();
         if (threads > 1 && total >= 65536) {
             const int chunks = static_cast<int>(std::min<size_t>(static_cast<size_t>(threads), (total + 8191) / 8192));
             dispatch_range(chunks, chunks, [&](int a, int b) {
                 const size_t lo = total * static_cast<size_t>(a) / static_cast<size_t>(chunks);
                 const size_t hi = total * static_cast<size_t>(b) / static_cast<size_t>(chunks);
-                round_bf16_range(X + lo, xr.get() + lo, hi - lo);
+                round_bf16_range(X + lo, xr_ptr + lo, hi - lo);
             });
         } else {
-            round_bf16_range(X, xr.get(), total);
+            round_bf16_range(X, xr_ptr, total);
         }
-        X = xr.get();
+        X = xr_ptr;
     }
 
     const int panel_tiles = panel_tiles_for(K);
     dispatch_gemm(M, N, threads, [&](int t_lo, int t_hi, int m_start, int m_end) {
         const int cap = std::min(panel_tiles, t_hi - t_lo);
-        auto wf = std::make_unique_for_overwrite<float[]>(static_cast<size_t>(cap) * 4 * K);
+        const size_t wf_need = static_cast<size_t>(cap) * 4 * K;
+        thread_local std::vector<float> wf;
+        if (wf.size() < wf_need) wf.resize(wf_need);
         for (int p = t_lo; p < t_hi; p += panel_tiles) {
             const int p_end = std::min(t_hi, p + panel_tiles);
             const int p_cnt = p_end - p;
             for (int dt = 0; dt < p_cnt; ++dt) {
                 const int n0 = (p + dt) * 4;
                 const int nc = std::min(4, N - n0);
-                float* base = wf.get() + static_cast<size_t>(dt) * 4 * K;
+                float* base = wf.data() + static_cast<size_t>(dt) * 4 * K;
                 for (int j = 0; j < nc; ++j)
                     unpack_bf16_row(W + static_cast<size_t>(n0 + j) * K, base + static_cast<size_t>(j) * K, K);
             }
@@ -182,7 +178,7 @@ void gemm_bf16w(const float* X, const uint16_t* W, float* Y, int M, int N, int K
                 for (int dt = 0; dt < p_cnt; ++dt) {
                     const int n0 = (p + dt) * 4;
                     const int nc = std::min(4, N - n0);
-                    const float* base = wf.get() + static_cast<size_t>(dt) * 4 * K;
+                    const float* base = wf.data() + static_cast<size_t>(dt) * 4 * K;
                     const float* wrows[4];
                     for (int j = 0; j < 4; ++j) wrows[j] = base + static_cast<size_t>(std::min(j, nc - 1)) * K;
                     run_m_strip(X, wrows, Y, m_lo, m_hi, n0, nc, N, K);
