@@ -617,19 +617,20 @@ void ExpertTier::grow() {
     promoted_ = promoted;
 }
 
-static int32_t find_ram_slot(const int32_t* ram_idx, int n_expert, int cover,
+static int32_t find_ram_slot(const int32_t* ram_idx, int n_expert, int slots_cap, int32_t spare_slot,
                              const std::atomic<uint8_t>* ram_ready, const uint64_t* stamp,
                              const uint16_t* uses,
                              const uint64_t* ram_named, uint64_t named_gen,
                              const int32_t* ids, int k, int& out_evict_expert) {
     out_evict_expert = -1;
     bool used[2048] = {};
-    if (cover <= 2048) {
+    if (slots_cap <= 2048) {
         for (int x = 0; x < n_expert; ++x) {
             const int32_t s = ram_idx[x];
-            if (s >= 0 && s < cover) used[s] = true;
+            if (s >= 0 && s < slots_cap) used[s] = true;
         }
-        for (int s = 0; s < cover; ++s) {
+        for (int s = 0; s < slots_cap; ++s) {
+            if (s == spare_slot) continue;
             if (!used[s] && ram_ready[s].load(std::memory_order_acquire) != 0) return s;
         }
     }
@@ -661,7 +662,7 @@ void ExpertTier::prefetch_misses(int layer, const int32_t* ids, int k) {
     if (!reads_.is_open() || layer < 0 || layer >= n_layers_ || ids == nullptr || k <= 0) return;
     const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
     const size_t base = (size_t) layer * (size_t) n_expert_;
-    const size_t rbase = (size_t) layer * (size_t) cover_;
+    const size_t rbase = (size_t) layer * (size_t) (cover_ + 1);
     ++named_gen_;
     for (int i = 0; i < k; ++i) {
         const int e = ids[i];
@@ -682,7 +683,8 @@ void ExpertTier::prefetch_misses(int layer, const int32_t* ids, int k) {
             continue;
         int evict_x = -1;
         const uint16_t* uses_p = uses_.empty() ? nullptr : &uses_[base];
-        const int32_t slot = find_ram_slot(&ram_idx_[base], n_expert_, cover_, &ram_ready_[rbase], &stamp_[base],
+        const int32_t slot = find_ram_slot(&ram_idx_[base], n_expert_, cover_ + 1, spare_[(size_t) layer],
+                                           &ram_ready_[rbase], &stamp_[base],
                                            uses_p, &ram_named_[rbase], named_gen_, ids, k, evict_x);
         if (slot < 0) break;
         ram_idx_[base + (size_t) e] = slot;
@@ -705,7 +707,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     if (!await_reads(err)) return false;
     const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
     const size_t base = (size_t) layer * (size_t) n_expert_;
-    const size_t rbase = (size_t) layer * (size_t) cover_;
+    const size_t rbase = (size_t) layer * (size_t) (cover_ + 1);
 
     // Promote any picked expert whose prefetch is still in flight BEFORE dropping stale prefetches for this layer.
     for (int i = 0; i < k; ++i) {
@@ -754,7 +756,8 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         }
         int evict_x = -1;
         const uint16_t* uses_p = uses_.empty() ? nullptr : &uses_[base];
-        const int32_t slot = find_ram_slot(&ram_idx_[base], n_expert_, cover_, &ram_ready_[rbase], &stamp_[base],
+        const int32_t slot = find_ram_slot(&ram_idx_[base], n_expert_, cover_ + 1, spare_[(size_t) layer],
+                                           &ram_ready_[rbase], &stamp_[base],
                                            uses_p, nullptr, 0, ids, k, evict_x);
         if (slot < 0) continue;   // every place holds one of `ids` or is reading: mapped fallback
         ram_idx_[base + (size_t) e] = slot;

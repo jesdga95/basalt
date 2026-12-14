@@ -503,7 +503,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (homes_.file > 0 && cover_ > 0) {
         if (!reads_.open(s_.path, s_.fd, err)) return false;
         uses_.assign((size_t) n_layers_ * n_expert_, 0);
-        const size_t n_slots = (size_t) n_layers_ * (size_t) cover_;
+        const size_t n_slots = (size_t) n_layers_ * (size_t) (cover_ + 1);
         ram_ready_ = std::make_unique<std::atomic<uint8_t>[]>(n_slots);
         for (size_t i = 0; i < n_slots; ++i) ram_ready_[i].store(1, std::memory_order_relaxed);
         ram_tag_.assign(n_slots, 0);
