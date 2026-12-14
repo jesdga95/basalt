@@ -134,6 +134,12 @@ int main() {
                   "{\"arch\":\"qwen4exp\",\"model\":\"Qwen3.8-Flash-Next\",\"community_kv\":\"\",\"quality_flags\":\"\",\"quality_window\":\"0\","
                   "\"lossy\":\"--route-tail-skip\",\"spec\":8,\"max_context\":8192,\"devices\":\"\",\"cards\":[],\"mode\":\"\",\"shares\":[],"
                   "\"notes\":[],\"warning\":\"\",\"error\":\"\",\"visible_count\":0}");
+        CHECK_STR(gpu_plan_json({}, GpuChoice{}, "qwen35", "", 0, 0, 0, "Qwen3.8-27B", "", "",
+                                "{\"supported\":[\"fp16\",\"k8v5\"],\"default\":\"fp16\",\"experimental\":[\"k8v5\"]}"),
+                  "{\"arch\":\"qwen35\",\"model\":\"Qwen3.8-27B\",\"community_kv\":\"\",\"quality_flags\":\"\",\"quality_window\":\"0\","
+                  "\"lossy\":\"\",\"kv\":{\"supported\":[\"fp16\",\"k8v5\"],\"default\":\"fp16\",\"experimental\":[\"k8v5\"]},"
+                  "\"spec\":0,\"max_context\":0,\"devices\":\"\",\"cards\":[],\"mode\":\"\",\"shares\":[],"
+                  "\"notes\":[],\"warning\":\"\",\"error\":\"\",\"visible_count\":0}");
         // every error text of the setting rules
         CHECK_STR(pick("0,1", v).error, "gpu 0,1 names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md");
         CHECK_STR(pick("1,0", v).error, "gpu 1,0 names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md");
@@ -284,6 +290,25 @@ int main() {
         const std::vector<GpuCard> v = {card(0, "RTX 4090", 8, 9, 1008, 24), card(1, "RTX 5090", 12, kOursMinor, 1792, 32)};
         CHECK_STR(pick("", v).error, "gpu 0: GPU 0 (RTX 4090) is sm_89; the main card must be " + kOurs);
         CHECK_STR(pick("all", v, "peer").error, "gpu all: GPU 0 (RTX 4090) is sm_89; the main card must be " + kOurs);
+        CHECK_STR(cards(pick("1", v)), "1");
+    }
+    // The other Blackwell as the first card: the refusal names the package that runs it; any other card keeps the plain text.
+    {
+        const std::string integrated = "sm_121, an integrated Blackwell: this build is for sm_120 (discrete cards); use the arm64 package "
+                                       "(basalt-vX.Y.Z-linux-arm64 or -windows-arm64)";
+        const std::string discrete = "sm_120, a discrete Blackwell: this build is for sm_121 (integrated Blackwell); use the x64 package "
+                                     "(basalt-vX.Y.Z-linux-x64 or -windows-x64)";
+        CHECK_STR(basalt::core::cuda_cc_package_hint(12, 1, 120), integrated);
+        CHECK_STR(basalt::core::cuda_cc_package_hint(12, 0, 121), discrete);
+        CHECK_STR(basalt::core::cuda_cc_package_hint(12, 0, 120), "");
+        CHECK_STR(basalt::core::cuda_cc_package_hint(12, 1, 121), "");
+        CHECK_STR(basalt::core::cuda_cc_package_hint(8, 9, 120), "");
+        CHECK_STR(basalt::core::cuda_cc_package_hint(8, 9, 121), "");
+        CHECK_STR(basalt::core::cuda_cc_package_hint(10, 0, 120), "");
+        const std::vector<GpuCard> v = {card(0, "RTX Spark N1X", 12, 1 - kOursMinor, 273, 128), card(1, "RTX 5090", 12, kOursMinor, 1792, 32)};
+        const std::string other = kOursMinor == 0 ? integrated : discrete;
+        CHECK_STR(pick("", v).error, "gpu 0: GPU 0 (RTX Spark N1X) is " + other);
+        CHECK_STR(pick("0,1", v, "peer").error, "gpu 0,1: GPU 0 (RTX Spark N1X) is " + other);
         CHECK_STR(cards(pick("1", v)), "1");
     }
     // No card list (no management library, no CUDA_VISIBLE_DEVICES): numbers pass, all cannot run.

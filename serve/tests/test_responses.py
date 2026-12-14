@@ -609,5 +609,97 @@ class InterruptedToolCall(Server):
                 self.assertEqual(call["name"], "read_forecast")
 
 
+class AssemblerStreaming(unittest.TestCase):
+    def test_in_progress_and_failed_flush_buffered_deltas(self):
+        from serve.api.responses import Assembler
+        from serve.frontend import Event, ToolCall
+
+        asm = Assembler({"input": "hi"}, "basalt", 4, {}, True, rid="resp_flush")
+        asm.start()
+        asm.feed(Event("reasoning", "step "))
+        asm.feed(Event("reasoning", "1"))
+        mid_r = asm.in_progress()["response"]["output"]
+        self.assertEqual(mid_r[0]["content"][0]["text"], "step 1")
+        asm.feed(Event("reasoning", " + 2"))
+        mid_r2 = asm.in_progress()["response"]["output"]
+        self.assertEqual(mid_r2[0]["content"][0]["text"], "step 1 + 2")
+
+        asm.feed(Event("content", "Hello"))
+        asm.feed(Event("content", " 世界"))
+        mid_c = asm.in_progress()["response"]["output"]
+        self.assertEqual(mid_c[1]["content"][0]["text"], "Hello 世界")
+        asm.feed(Event("content", "!"))
+
+        call = ToolCall("read", {"path": "a.txt"}, id="c1")
+        asm.feed(Event("tool_start", call=call))
+        asm.feed(Event("tool_args", '{"path":', call=call))
+        mid_t = asm.in_progress()["response"]["output"]
+        self.assertEqual(mid_t[2]["arguments"], '{"path":')
+        asm.feed(Event("tool_args", '"a.txt"}', call=call))
+        asm.feed(Event("tool_call", call=call))
+
+        done_evs = asm.finish({"finish": "stop", "completion_tokens": 10})
+        final = done_evs[-1]["response"]
+        self.assertEqual(final["output"][0]["content"][0]["text"], "step 1 + 2")
+        self.assertTrue(final["output"][0]["encrypted_content"].startswith(ENCRYPTED_PREFIX))
+        self.assertEqual(final["output"][1]["content"][0]["text"], "Hello 世界!")
+        self.assertEqual(final["output"][2]["arguments"], '{"path":"a.txt"}')
+
+        # failed() mid-stream must flush pending chunks into the incomplete item before closing it.
+        asm_fail = Assembler({"input": "hi"}, "basalt", 4, {}, False, rid="resp_fail")
+        asm_fail.start()
+        asm_fail.feed(Event("content", "partial "))
+        asm_fail.feed(Event("content", "text"))
+        failed_ev = asm_fail.failed("engine error")
+        self.assertEqual(failed_ev["response"]["status"], "failed")
+        self.assertEqual(failed_ev["response"]["output"][0]["status"], "incomplete")
+        self.assertEqual(failed_ev["response"]["output"][0]["content"][0]["text"], "partial text")
+
+    def test_long_streams_and_multi_call_logprobs(self):
+        from serve.api.logprobs import REQUEST_KEY as LP_KEY
+        from serve.api.responses import Assembler
+        from serve.frontend import Event, ToolCall
+
+        def lp(tok):
+            return {"token": tok, "logprob": -0.1, "bytes": list(tok.encode()), "top_logprobs": []}
+
+        asm = Assembler({"input": "hi", LP_KEY: 0}, "basalt", 8, {}, False, rid="resp_long")
+        evs = asm.start()
+        n_r, n_c = 2000, 2000
+        for i in range(n_r):
+            tok = f"r{i % 10}"
+            asm.logprob("reasoning", lp(tok))
+            evs += asm.feed(Event("reasoning", tok))
+        for i in range(n_c):
+            tok = f"c{i % 10}"
+            asm.logprob("content", lp(tok))
+            evs += asm.feed(Event("content", tok))
+
+        n_calls = 12
+        for ci in range(n_calls):
+            call = ToolCall(f"fn_{ci}", {}, id=f"call_{ci}")
+            evs += asm.feed(Event("tool_start", call=call))
+            pieces = ['{"k":"', *([f"v{ci}"] * 20), '"}']
+            for piece in pieces:
+                asm.logprob("tool", lp(piece), ci)
+                evs += asm.feed(Event("tool_args", piece, call=call))
+            asm.logprob("tool", lp("end"), ci)
+            evs += asm.feed(Event("tool_call", call=call))
+
+        evs += asm.finish({"finish": "stop", "completion_tokens": n_r + n_c + n_calls * 23})
+        self.assertEqual([e["sequence_number"] for e in evs], list(range(len(evs))))
+        out = evs[-1]["response"]["output"]
+        self.assertEqual(len(out), 2 + n_calls)
+        self.assertEqual(out[0]["content"][0]["text"], "".join(f"r{i % 10}" for i in range(n_r)))
+        self.assertEqual(len(out[0]["logprobs"]), n_r)
+        self.assertEqual(out[1]["content"][0]["text"], "".join(f"c{i % 10}" for i in range(n_c)))
+        self.assertEqual(len(out[1]["content"][0]["logprobs"]), n_c)
+        for ci in range(n_calls):
+            item = out[2 + ci]
+            self.assertEqual(item["arguments"], '{"k":"' + f"v{ci}" * 20 + '"}')
+            self.assertEqual(len(item["logprobs"]), 23)
+            self.assertEqual(item["logprobs"][-1]["token"], "end")
+
+
 if __name__ == "__main__":
     unittest.main()

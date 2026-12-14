@@ -14,13 +14,11 @@
 #include "basalt/kernels/cpu/mxfp4_avx2.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
-#include "basalt/log.hpp"
 #include "basalt/platform/compiler.hpp"
 
 #include "basalt/ggml/ggml.h"
 
 #include <cmath>
-#include <cstdlib>
 #include <algorithm>
 #include <cstring>
 #include <vector>
@@ -83,8 +81,9 @@ bool kq256_kquant(int type) noexcept {
            type == GGML_TYPE_Q6_K;
 }
 
-bool kq256_use_type(int type, int nt, bool avx2, bool avx512) noexcept {
-    if (!avx2 || nt < 2) return false;
+bool kq256_use_type(int type, int nt, bool avx2, bool avx512, bool avxvnni) noexcept {
+    if (!avx2 || nt <= 0) return false;
+    if (nt < 2 && (avx512 || !avxvnni)) return false;
     if (kq256_kquant(type)) return true;
     if (type == GGML_TYPE_Q5_1) return !avx512 || nt >= 3;
     if (type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q8_0) return !avx512;
@@ -130,11 +129,11 @@ void gu_rows_iq_exact_256(const NativeFmt& f, const uint8_t* blob, const void* c
                           int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
     const SwiGlu glu = glu_of(f);
-    constexpr int kTile = 64, kTok = 6;
+    constexpr int kTile = 64, kTok = 8;
     float ub[kTok][kTile];
     for (int t0 = 0; t0 < nt;) {
         const int rem = nt - t0;
-        const int m = rem >= 7 ? 4 : rem;
+        const int m = rem > kTok ? kTok : rem;
         for (int a = r0; a < r1; a += kTile) {
             const int b = a + kTile < r1 ? a + kTile : r1;
             float* up[kTok];
@@ -375,11 +374,6 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
     if (exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type)) {
-        // no loader sets a softcap or limit on an EXL3 layer; the kernels have none, so this guards a caller bug
-        if (f.gate_softcap > 0.f || f.up_softcap > 0.f || f.swiglu_limit > 0.f || f.gelu) {
-            basalt::log::error("basalt", "native_gu_rows: the EXL3 types take no GELU gate, SwiGLU softcap or limit");
-            std::abort();
-        }
         if (stq_pair_supported(f.gu_type)) stq_gu_rows(exl3_isa(), f, blob, (const float* const*) act, nt, ff, r0, r1);
         else exl3_gu_rows(exl3_isa(), f, blob, (const float* const*) act, nt, ff, r0, r1);
         return;
@@ -411,8 +405,8 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
             return;
         }
-        if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, avx512) &&
-            kq256_use_type(f.up_type, nt, avx2, avx512)) {
+        if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, avx512, avxvnni) &&
+            kq256_use_type(f.up_type, nt, avx2, avx512, avxvnni)) {
             gu_rows_kq(f, blob, act, nt, ff, r0, r1);
             return;
         }
@@ -434,7 +428,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
         return;
     }
-    if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, avx512)) {
+    if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, avx512, avxvnni)) {
         gu_rows_kq(f, blob, act, nt, ff, r0, r1);
         return;
     }
@@ -508,7 +502,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     }
     const int n = (int) f.n_ff;
     // Multi-token K-quant, Q5_0, Q5_1, and Q8_0 rows amortize weight loads and bit-unpacking across tokens.
-    if (f.tail == 0 && kq256_use_type(f.d_type, nt, avx2, avx512)) {
+    if (f.tail == 0 && kq256_use_type(f.d_type, nt, avx2, avx512, avxvnni)) {
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }

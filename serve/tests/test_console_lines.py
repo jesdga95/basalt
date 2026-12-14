@@ -194,6 +194,17 @@ class Hardware(unittest.TestCase):
                          "skipped_refills": {"no_source_mapping": 1, "source_in_flight": 2, "destination_mapped": 3,
                                              "missing_host_copy": 4, "destination_in_flight": 5}})
 
+    def test_a_kv_floor_shows_in_the_kv_part(self):
+        # a KV floor held from start (--kv-pool N): the engine counts its unmapped pages in the card's KV figure
+        info = {"cards": "0000:01:00.0/6348/-/6348/20480;0000:08:00.0/9000/-/28000/0"}
+        cards, l3 = engine_facts(info)
+        now = {"gpus": [{"index": 0, "mem_used": int(30.8 * (1 << 30))}, {"index": 1, "mem_used": 29 << 30}]}
+        static = {"gpus": [{"index": 0, "bus": "0000:01:00.0"}, {"index": 1, "bus": "0000:08:00.0"}]}
+        main, peer = hardware_view(now, static, {}, cards, l3)["gpus"]
+        self.assertEqual(main["vram_parts"]["kv"], 20 << 30)
+        self.assertEqual(main["vram_parts"]["other"], int(30.8 * (1 << 30)) - (6348 << 20) - (20 << 30))
+        self.assertEqual(peer["vram_parts"]["kv"], 0)
+
     def test_cards_and_groups(self):
         self.assertEqual(parse_cards("0000:01:00.0/9052/52.1/23869/512;0000:08:00.0/5497/-/14500/0;bad/1/2"),
                          {"0:1:0.0": {"expert_slots": 9052, "h2d_gbps": 52.1, "experts": 23869 << 20, "kv": 512 << 20},

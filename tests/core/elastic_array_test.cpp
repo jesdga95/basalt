@@ -1,11 +1,13 @@
 // core::ElasticArray: growing by steps keeps every byte already backed at its address, zeroes the new bytes, and `growth`
 // names exactly what a grow maps; a trim followed by a grow zeroes again. Needs a CUDA device; skips (77) without one.
 #include "basalt/core/elastic_array.hpp"
+#include "basalt/core/kv_reservoir.hpp"
 #include "basalt/core/vmm.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -78,6 +80,31 @@ int main() {
     for (uint8_t b : again) zero = zero && b == 0;
     check(zero, "bytes backed again after a trim are zero");
     check(!a.ensure(a.capacity() + 1, 0, err), "an ensure past the range is refused");
+    // with a KV floor held: the pages come from the reservoir (free VRAM does not move below the floor), are zeroed again on
+    // reuse, and a trim gives them back to the floor first
+    {
+        using basalt::core::KvReservoir;
+        const auto free_mib = [] { size_t f = 0, t = 0; cudaMemGetInfo(&f, &t); return (int64_t) (f >> 20); };
+        KvReservoir res;
+        ElasticArray b, c;
+        check(res.hold(8 * gran, gran, basalt::core::vmm_page_source(), err), "the floor is held");
+        check(b.open(gran * 20, err, 1) && c.open(gran * 20, err, 1), "open two arrays");
+        const int64_t f0 = free_mib();
+        check(b.ensure(gran * 6, 0, err, nullptr, &res) && b.backed() == gran * 6 && res.free_pages() == 2, "an ensure takes the floor's pages");
+        check(std::llabs(free_mib() - f0) <= 8, "free VRAM does not move inside the floor");
+        std::vector<uint8_t> ones(gran * 6, 0x5a);
+        check(cudaMemcpy(b.data(), ones.data(), ones.size(), cudaMemcpyHostToDevice) == cudaSuccess, "write the pages");
+        check(c.ensure(gran * 5, 0, err, nullptr, &res) && c.backed() == gran * 5 && res.owned_pages() == 11, "past the floor pages are created");
+        b.trim(0, &res);
+        check(b.backed() == 0 && res.owned_pages() == 8 && res.free_pages() == 3, "a trim releases the pages above the floor and keeps the rest");
+        c.trim(0, &res);
+        check(res.owned_pages() == 8 && res.free_pages() == 8, "the floor is whole again and never shrinks");
+        check(b.ensure(gran * 6, 0, err, nullptr, &res), "regrow from the reused pages");
+        const std::vector<uint8_t> z = read(b, 0, gran * 6);
+        bool zeroed = !z.empty();
+        for (uint8_t x : z) zeroed = zeroed && x == 0;
+        check(zeroed, "reused pages are zeroed again");
+    }
     check(cudaGetLastError() == cudaSuccess, "no sticky error");
     std::printf(fails == 0 ? "elastic_array_test: ok\n" : "elastic_array_test: %d failures\n", fails);
     return fails == 0 ? 0 : 1;

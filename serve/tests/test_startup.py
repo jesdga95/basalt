@@ -189,6 +189,19 @@ class RegistryRules(unittest.TestCase):
         self.assertEqual(svc.model_entry()["reasoning"]["supported_efforts"],
                          ["max", "xhigh", "high", "medium", "low", "none"])   # dialect_for(None) is the Qwen one
 
+    def test_model_entry_names_the_kv_formats_the_engine_declared(self):
+        svc = service("A")
+        self.assertNotIn("kv", svc.model_entry())                  # a model that takes no --kv, or one without a plan, has none
+        svc.kv_formats = {"supported": ["fp16", "int8", "k8v5"], "default": "fp16", "experimental": ["k8v5"]}
+        self.assertEqual(svc.model_entry()["kv"],
+                         {"supported": ["fp16", "int8", "k8v5"], "default": "fp16", "experimental": ["k8v5"]})
+        svc.kv_formats = {"supported": ["fp8", "fp16"], "default": "fp8", "experimental": []}
+        self.assertEqual(svc.model_entry()["kv"]["experimental"], [])
+
+    def test_a_model_not_checked_yet_lists_no_kv(self):
+        r = Registry([("A", "a", 524288), ("B", "b")])
+        self.assertNotIn("kv", r.placeholder(r.slots[0], 0))
+
     def test_model_entry_omits_an_unknown_context(self):
         svc = service("A")
         svc.engine.max_context = 0          # the mock engine knows no configured context either

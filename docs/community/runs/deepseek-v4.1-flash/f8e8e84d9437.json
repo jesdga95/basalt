@@ -1,0 +1,43 @@
+{
+  "submitter": "rezin77",
+  "date": "2026-12-12",
+  "commit": "35b7a4bb42",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "DeepSeek-V4.1-Flash",
+  "gpus": [
+    {
+      "name": "RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+      "vram_gib": 96,
+      "power_w": 300,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.0
+    },
+    {
+      "name": "RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+      "vram_gib": 96,
+      "power_w": 300,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.0
+    }
+  ],
+  "ram_gib": 377,
+  "cpu": "AMD Ryzen Threadripper PRO 9985WX, 64 cores",
+  "ram_gbps": 223.4,
+  "os": "Linux",
+  "quant": "STQ_P1_N40",
+  "kv": "fp8+fp4",
+  "prefill_16k_tps": 3928.5,
+  "prefill_64k_tps": 5141.7,
+  "decode_tps": 208.0,
+  "decode_conv_tps": 142.3,
+  "decode_struct_tps": 269.1,
+  "decode_prose_tps": 109.6,
+  "accept_conv_pct": 65.5,
+  "accept_struct_pct": 95.6,
+  "accept_prose_pct": 61.2,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 5.7,
+  "draft_len_prose": 1.2,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 61709 --kv fp8"
+}
