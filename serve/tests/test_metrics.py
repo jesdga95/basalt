@@ -245,6 +245,10 @@ class Http(unittest.TestCase):
         self.engine.batch_asked = None
         self.assertEqual(self.call("/metrics")[1]["live"]["slots"],
                          {"total": 1, "active": 0, "queue_depth": 0, "asked": 1})
+        self.engine.batch = 2
+        self.engine.batch_asked = 0                     # a plain start: no --max-running was given
+        self.assertEqual(self.call("/metrics")[1]["live"]["slots"]["asked"], 2)
+        self.assertEqual(self.call("/v1/status")[1]["concurrency"]["requested"], 2)
 
     # --- /api/logs
     def state_event(self, response):

@@ -60,10 +60,10 @@ class ServiceStatus:
             queued = int(self.status.get("queued") or 0)
         depth = getattr(self.engine, "queue_depth", None)
         waiting = depth() if total and depth else 0
-        asked = getattr(self.engine, "batch_asked", None)   # an engine that reports none runs what it was asked for
+        asked = getattr(self.engine, "batch_asked", None)   # none or zero (a plain start): the slots it runs
         return {"total": max(1, total), "active": max(0, min(max(1, total), running - waiting)),
                 "queue_depth": queued + waiting,
-                "asked": int(asked) if asked is not None else max(1, total)}
+                "asked": int(asked) if asked else max(1, total)}
 
     def _engine_slots(self, total: int) -> list[dict] | None:
         """The engine's own slots (ProcessEngine.slot_view), when it has one per row; None otherwise."""
@@ -308,7 +308,8 @@ class ServiceStatus:
             "context": {"native": ctx, "max_positions": ctx,
                         "elastic_kv_ceiling": (getattr(self.engine, "info", {}) or {}).get("elastic_kv_ceiling")},
             "concurrency": {"serving": max(1, int(getattr(self.engine, "batch", 0) or 0)),
-                            "requested": max(1, int(getattr(self.engine, "batch", 0) or 0)),
+                            "requested": max(1, int(getattr(self.engine, "batch_asked", 0)
+                                                     or getattr(self.engine, "batch", 0) or 0)),
                             **self.scheduler()},
             "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
             "vision": {"enabled": images, "available": images, "error": None},
