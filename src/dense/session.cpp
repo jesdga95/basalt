@@ -18,12 +18,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     }
     // the drafter's state, the logits and the picks on the card that holds layer 0
     const bool head = m.lb == 0, mtp = head && m.o.drafter == Drafter::Mtp, block = head && m.o.drafter == Drafter::Block;
-    size_t blockbytes = 0;
-    if (block) {
-        const BlockDrafter& bd = m.w.dflash;
-        blockbytes = bd.layers.size() * 2 * (size_t) (bd.window + 256) * bd.n_kv * bd.head_dim * 2 +
-                      (size_t) kWindow * (g.n_embd * 4 + 16) + 64 * 256;
-    }
+    const size_t blockbytes = block ? (size_t) block_session_bytes(g, m.w.dflash) : 0;
     // with the KV pool the arena holds no cells: each cache reserves the whole context's range and maps it as it is used
     const bool pooled = m.o.kv_pool;
     const bool alt = !pooled || m.sessions_made++ == 0;
@@ -84,15 +79,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     std::vector<void*> cells_at;
     size_t cell_next = 0;
     if (pooled) {
-        std::vector<uint64_t> per;
-        for (int i = 0; i < m.n_attn; ++i) {
-            if (m.o.kv_k8v5) per.insert(per.end(), {kernels::kv8_key_bytes(kv_row), kernels::kv8_value_bytes(kv_row)});
-            else if (m.o.kv_quantized())
-                per.insert(per.end(), {kernels::kv_code_bytes(kv_row, m.o.kv_fp4), kernels::kv_code_bytes(kv_row, m.o.kv_fp4),
-                                       kernels::kv_scale_bytes(kv_row, m.o.kv_fp4), kernels::kv_scale_bytes(kv_row, m.o.kv_fp4)});
-            else per.insert(per.end(), {kv_row * 2, kv_row * 2});
-        }
-        if (mtp) per.insert(per.end(), {kv_row * 2, kv_row * 2});
+        const std::vector<uint64_t> per = pool_cells(g, m.o);
         if (!per.empty() && st.pooled.add_cells(per, m.o.max_context, cells_at, err) == 0) return false;
     }
     // a per-position cache of `per_cell` bytes a cell: from the arena (its first n_near cells), or the pool range's next

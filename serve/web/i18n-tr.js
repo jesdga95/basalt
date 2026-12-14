@@ -329,7 +329,7 @@ window.BASALT_LOCALES.tr = {
   "experts.shownLine": "Bir hücrede {per} uzman · Parlaklık: her zamankinden daha meşgul",
   "experts.weightsMapTitle": "Ağırlıklar 576 dilim halinde, üst sıradan başlayarak katman katman dizilir; her dilim bulunduğu yere göre renklendirilmiştir. Bir istek çalışırken geçiş sırayla bir satır iner; decode hızlandıkça o da hızlanır, ağırlıklar RAM'den geldiğinde yavaşlar.",
   "experts.splitTitle": "Her hücre, son isteğin uzman aramalarının 1/{cells} kadarı; sunuldukları yere göre renklendirildi.",
-  "experts.ssdLine": "SSD'de {n} uzman ({gib} GiB) · boş {gib} GiB RAM",
+  "experts.ssdLine": "SSD'de {n} uzman ({gib} GiB) · {gib} GiB daha RAM gerekli",
   "experts.weightsInRam": "RAM'de {gib} GiB ağırlık",
   "experts.weightsOnSsd": "SSD'de {gib} GiB ağırlık",
   "experts.weightsSplitTitle": "Her hücre, ağırlık baytlarının 1/{cells} kadarı; durdukları yere göre renklendirildi.",

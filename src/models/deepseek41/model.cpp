@@ -160,10 +160,10 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         // under --ple-io ram its RAM is taken and held here, before the context and the tier are sized, and its bytes
         // are a part of the start's one pass
         if (ple_ram) {
-            if (!engram_ram_.open(path_, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, plan, err) ||
+            if (!engram_ram_.open(e.path, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, plan, err) ||
                 !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
                 return false;
-        } else if (!engram_->open(path_, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
+        } else if (!engram_->open(e.path, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
             return false;
         }
     }
@@ -230,7 +230,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         s.layers.push_back(std::move(tl));
         s.share_stride = std::max<uint64_t>(s.share_stride, staged_stride(e));
     }
-    s.path = path_;
+    s.path = pack_.experts_range.path;
     s.fd = experts_fd();
     s.range = pack_.experts_range;
     if (cards() == 1) {
@@ -712,9 +712,10 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         desc_.expert_gate_up_type.push_back(e.gu_type);
         desc_.expert_down_type.push_back(e.d_type);
     }
-    embd_fd_ = platform::open_fd_utf8(path_);
-    experts_fd_ = platform::open_fd_utf8(path_);
-    if (embd_fd_ < 0 || experts_fd_ < 0) return {model::Status::Error, "deepseek41: cannot open " + path_};
+    // each section is read from the part that holds it: the tensors of `gguf` from one, the experts from another
+    embd_fd_ = platform::open_fd_utf8(pack_.gguf_path);
+    experts_fd_ = platform::open_fd_utf8(pack_.experts_range.path);
+    if (embd_fd_ < 0 || experts_fd_ < 0) return {model::Status::Error, "deepseek41: cannot open " + (embd_fd_ < 0 ? pack_.gguf_path : pack_.experts_range.path)};
     CacheFormat fmt = CacheFormat::Fp8;
     if (!req.kv.empty() && !ctxp::cache_format(req.kv, fmt)) return {model::Status::Error, "deepseek41: --kv " + req.kv + ": fp8 or fp16"};
     set_cache_format(fmt);
@@ -774,11 +775,8 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     // (a floor that does not fit is refused once the slots are made, with the count of tokens every card fits)
     for (int c = 0; r.ok() && c < cards() && req.kv_floor != 0; ++c) {
         core::OnDevice here(card_device(c));
-        const model::ModelSession* first = sessions.front().get();
-        const auto bytes = [first, c](int64_t p) { return first->kv_floor_bytes(c, p); };
         std::string e;
-        if (!core::hold_kv_floor(kv_pool_[(size_t) c], req.kv_floor, {std::max(req.sessions, 1), context(), bytes}, kv_pool_[(size_t) c].pool.budget(),
-                                 cards() > 1 ? "CUDA" + std::to_string(card_device(c)) : std::string(), e, first->kv_floor_after(c), true))
+        if (!core::hold_kv_floor(kv_pool_[(size_t) c], req.kv_floor, kv_floor_shape(c), kv_pool_[(size_t) c].pool.budget(), e, true))
             r = {model::Status::Error, e};
     }
     const auto check_floors = [&] {
@@ -789,18 +787,14 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     // one slot: no slot's buffers come out of the budgets later, so the floors are checked before the tier opens
     if (r.ok() && req.sessions <= 1) check_floors();
     if (r.ok()) r = sessions.front()->prepare();
-    std::array<uint64_t, 2> before{};
-    for (int c = 0; r.ok() && c < cards(); ++c) card_free(c, before[(size_t) c]);
     for (int i = 1; r.ok() && i < std::max(req.sessions, 1); ++i) {
         std::unique_ptr<model::ModelSession> s = make_session_impl(*this, err);
         if (!s) r = {model::Status::Error, err};
         else sessions.push_back(std::move(s));
     }
     for (int c = 0; r.ok() && c < cards() && sessions.size() > 1; ++c) {   // the slots' buffers out of the pool's budget
-        uint64_t after = 0;
-        if (!card_free(c, after)) break;
         core::KvPool& p = kv_pool_[(size_t) c].pool;
-        const uint64_t took = before[(size_t) c] > after ? before[(size_t) c] - after : 0;
+        const uint64_t took = (uint64_t) (sessions.size() - 1) * slot_buffer_bytes(c);
         p.set_budget(p.budget() > took ? p.budget() - took : 0);
     }
     if (r.ok() && sessions.size() > 1) check_floors();

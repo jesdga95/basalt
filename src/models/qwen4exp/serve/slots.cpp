@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/serve/kv_line.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "pool_floor_room.hpp"
 #include "prompt_read.hpp"
 #include "session.hpp"
 #include "slot_read.hpp"
@@ -72,8 +73,7 @@ bool Engine::zero_slot(int b, std::string& e) {
 // ---- the elastic KV
 
 int64_t Engine::cells_needed(const basalt::core::SessionState& u, int64_t positions) {
-    constexpr int MR = basalt::kernels::kVerifySegMaxT;   // a slot's window
-    return std::min<int64_t>(positions + 2 * MR + 64, u.max_cells);
+    return cells_for_positions(positions, u.max_cells, basalt::kernels::kVerifySegMaxT);   // a slot's window
 }
 
 // The cells a slot backs for `positions`. A pool slot backs what it needs and as many again as it holds, at least a quarter

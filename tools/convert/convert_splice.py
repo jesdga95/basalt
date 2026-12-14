@@ -85,7 +85,7 @@ def splice_dense_i8(a) -> None:
         die(f"missing input: {src}")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
-    base = ModelFile(str(src))
+    base = ModelFile(str(src), one_file=True)
     meta = json.loads(base.read("meta"))
     if (meta.get("gguf_kv") or {}).get("general.architecture") != "qwen4exp":
         die(f"{src} is no qwen4exp pack")
@@ -167,7 +167,7 @@ def _splice_head_i8(a, stack: contextlib.ExitStack) -> None:
         die(f"missing input: {src}")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
-    base = ModelFile(str(src))
+    base = ModelFile(str(src), one_file=True)
     meta = json.loads(base.read("meta"))
     hd = None
     if a.head_i8:
@@ -253,7 +253,7 @@ def splice_ple(a) -> None:
         die(f"missing input: {src}")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
-    base = ModelFile(str(src))
+    base = ModelFile(str(src), one_file=True)
     meta = json.loads(base.read("meta"))
     if (meta.get("gguf_kv") or {}).get("general.architecture") != "qwen4exp":
         die(f"{src} is no qwen4exp pack")
@@ -341,7 +341,7 @@ def splice_experts_mxfp8(a) -> None:
         die(f"missing input: {src}")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
-    base = ModelFile(str(src))
+    base = ModelFile(str(src), one_file=True)
     meta = json.loads(base.read("meta"))
     if (meta.get("gguf_kv") or {}).get("general.architecture") != "qwen4exp":
         die(f"{src} is no qwen4exp pack")
@@ -412,7 +412,7 @@ def splice_mtp(a) -> None:
         die(f"missing input: {src}")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
-    base = ModelFile(str(src))
+    base = ModelFile(str(src), one_file=True)
     meta = json.loads(base.read("meta"))
     if (meta.get("gguf_kv") or {}).get("general.architecture") != "qwen4exp":
         die(f"{src} is no qwen4exp pack")
@@ -497,7 +497,7 @@ def splice_one_copy(a) -> None:
         die(f"missing input: {src}")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
-    base = ModelFile(str(src))
+    base = ModelFile(str(src), one_file=True)
     meta = json.loads(base.read("meta"))
     if (meta.get("gguf_kv") or {}).get("general.architecture") != "qwen4exp":
         die(f"{src} is no qwen4exp pack")
