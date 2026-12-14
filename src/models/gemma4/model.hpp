@@ -6,6 +6,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/memory_plan.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/gemma4/kernels.hpp"
@@ -73,6 +74,9 @@ struct DrafterWeights {
 
 class PromptPath;
 class TierExperts;
+
+/// The dry run of a start (memory_plan.hpp), from the pack's tensor table and experts layout.
+void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
 
 class Gemma4Model final : public model::LoadedModel {
 public:
