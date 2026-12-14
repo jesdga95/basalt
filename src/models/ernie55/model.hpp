@@ -27,6 +27,13 @@ class ExpertPool;
 
 namespace basalt::models::ernie55 {
 
+/// The drafter's hot experts a stage caches on its card (--draft-experts auto) for `avail`, the card's memory once its
+/// sessions' startup caches and a GiB for the drafter's dense weights and scratch are counted: a 96 GB card caches 96, a
+/// 32 GB one 32, a 16 GB one none (there the main model's expert tier wants every byte).
+inline int dspark_auto_cache(uint64_t avail) {
+    return avail >= (72ull << 30) ? 96 : avail >= (48ull << 30) ? 64 : avail >= (20ull << 30) ? 32 : 0;
+}
+
 struct DevTensor {
     void* ptr = nullptr;
     int type = 0;

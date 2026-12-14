@@ -1,6 +1,7 @@
 // src/models/ernie55/memory_plan.cpp - the dry run of an ERNIE 5.5 start (memory_plan.hpp): plan()'s dense tensors from the
 // pack's table, the context check against what they leave, every session's startup caches and the expert tier's placement
 // (model::plan_tier) from the tier's own spec and reserve.
+#include "models/ernie55/dspark.hpp"
 #include "models/ernie55/model.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
@@ -63,12 +64,19 @@ void ErnieModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) 
         const uint64_t past = !t.shape.empty() && prefill::mmq::supported(type) ? prefill::mmq::read_past_bytes(type, (int64_t) t.shape[0]) : 0;
         c.weights += core::cuda_malloc_bytes(bytes + past);
     }
-    const uint64_t free_w = c.free > c.weights ? c.free - c.weights : 0;
     const int hca_ratio = g.compress_ratios.empty() ? 128 : std::max(1, g.compress_ratios.front());
     const auto kv_at = [&](int64_t positions, int64_t floor) {
         return ctxp::startup_kv_bytes(positions, g.num_hca_layers(), g.num_dsa_layers(), hca_ratio, g.hca_head_dim, g.mla_kv_lora,
                                       g.mla_qk_rope, g.idx_dim, m.cache_fmt_, n_sess, floor);
     };
+    // the drafter (--spec 2 and up) beside the dense weights, its hot experts cached for what the card has left once
+    // the sessions' startup caches and a GiB are counted
+    if (m.pack_.dspark.present && req.spec >= 2) {
+        const uint64_t taken = c.weights + kv_at(want, req.kv_floor) * (uint64_t) n_sess + (1ull << 30);
+        const int cache = req.draft_experts >= 0 ? std::clamp(req.draft_experts, 0, 128) : dspark_auto_cache(c.free > taken ? c.free - taken : 0);
+        c.weights += ErnieDsparkDrafter::device_weight_bytes(m.pack_, cache);
+    }
+    const uint64_t free_w = c.free > c.weights ? c.free - c.weights : 0;
     const ctxp::Plan cp = ctxp::plan_context(want, g.context_length, free_w / (uint64_t) n_sess, g.num_hca_layers(), g.num_dsa_layers(),
                                              hca_ratio, g.hca_head_dim, g.mla_kv_lora, g.mla_qk_rope, g.idx_dim, m.cache_fmt_, n_sess);
     if (c.weights > c.free) {
