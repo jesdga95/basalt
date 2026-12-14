@@ -33,6 +33,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/load/sessions.cpp
   src/models/qwen4exp/load/sources.cpp
   src/models/qwen4exp/load/cache_size.cpp
+  src/models/qwen4exp/load/late_bytes.cpp
   src/models/qwen4exp/load/cache_fill.cpp
   src/models/qwen4exp/load/token_path.cpp
   src/models/qwen4exp/load/resident_plan.cpp
@@ -163,6 +164,10 @@ if(BUILD_TESTING)
   target_link_libraries(qwen4exp_dflash2_proposal_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_dflash2_proposal_test COMMAND qwen4exp_dflash2_proposal_test)
   # the host bytes a server locks after the expert cache is sized: the experts' RAM copy and the checkpoint pool (host only)
+  add_executable(qwen4exp_late_sizes_test tests/models/qwen4exp/load/late_sizes_test.cpp)
+  target_include_directories(qwen4exp_late_sizes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_late_sizes_test PRIVATE model_qwen4exp warnings)
+  basalt_cpu_test(NAME qwen4exp_late_sizes_test COMMAND qwen4exp_late_sizes_test)
   add_executable(qwen4exp_pin_plan_test tests/models/qwen4exp/pin_plan_test.cpp)
   target_include_directories(qwen4exp_pin_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_pin_plan_test PRIVATE warnings)

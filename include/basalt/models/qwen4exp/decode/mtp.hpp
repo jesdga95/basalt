@@ -20,6 +20,7 @@
 
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/draft_cum.hpp"
 #include "basalt/core/on_device.hpp"
@@ -141,9 +142,14 @@ public:
     /// `upto` (a conversation-cache resume). No-op unless the drafter's K/V is a ring.  With batch stores it is the
     /// main sequence's, and only the blocks the ring does not hold for it come from the host copy.
     void kv_restore(int64_t upto);
-    /// The VRAM bind() will allocate for a native head of `head_row_bytes` per vocabulary row: the draft logits and
-    /// the draft head over rt/draft_vocab.bin's subset.  The expert cache is sized before bind(), so it reserves this.
-    uint64_t bind_bytes(uint64_t head_row_bytes, int head_type, int64_t n_vocab) const;
+    /// The VRAM bind() allocates for a drafter of these files and windows of `max_t` rows (load's) beside a native head
+    /// of this form and `n_vocab` rows: the draft logits and the draft head over the draft vocabulary's subset. From the
+    /// pack and the flags alone: the start sizes its expert cache beside it, and --gpu-plan counts it.
+    static uint64_t bind_bytes(const MtpFiles& files, int64_t n_embd, int max_t, const NativeHead::Form& head, int64_t n_vocab);
+    /// The device memory load() takes beyond plan_bytes for the draft geometry `g`, `k` routed experts, a session of
+    /// `max_cells` cells, windows of `max_t` rows, load's `window` and set_stores' `stores` count: the K/V state, the
+    /// working buffers and, with stores, the rows they stage. From the pack and the flags alone (--gpu-plan counts it).
+    static uint64_t working_bytes(const ModelGeometry& g, int64_t k, int64_t max_cells, int max_t, int64_t window, int stores);
     /// The main model's embedding and head, and the verify window's final residuals (T rows, hc*n_embd each).
     bool bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err);
 
@@ -511,6 +517,10 @@ private:
     float* head_logits_ = nullptr;
     float* dummy_inj_ = nullptr;
     int64_t cap_ = 0, attn_scratch_floats_ = 0;
+    // the K/V state's ring for these windows (-1: whole), the buffers' widths, and their carve over `base` (null: counted)
+    static int64_t state_ring(const ModelGeometry& g, int64_t max_cells, int max_t, int64_t window, int stores);
+    void size_buffers(const ModelGeometry& g, int64_t max_cells, int64_t window);
+    uint64_t carve_buffers(uint8_t* base, const ModelGeometry& g, uint64_t T, uint64_t K);
 };
 
 }  // namespace basalt::core

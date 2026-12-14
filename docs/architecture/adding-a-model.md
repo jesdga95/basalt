@@ -84,10 +84,12 @@ plan subtracts the same buffers from the free memory it reads, each from the pur
 
 What stays apart is memory with no shape: the CUDA runtime's own (streams, graphs, kernel modules, the page tables of
 mapped host memory) and what the start's process holds before it reads the card. The start reads it in its free memory;
-the plan cannot, and names a room larger by that much. `qwen4exp` also counts what its start allocates after the expert
-cache (the verify windows' arenas, the batch windows' graphs, the drafter's bound head) from the fixed figures of
-`runtime_figures.hpp`, where its start sizes them from the loaded weights and sessions (`load/cache_size.cpp`): its room
-differs by those as well.
+the plan cannot, and names a room larger by that much. `qwen4exp` sizes what its start allocates after the expert cache
+with one function both call (`load/late_bytes.hpp`: the verify windows' arenas, the slots' window buffers, the drafter's
+bound head, the checkpoint spare, the mapping of the host memory it locks), from the pack's geometry and the flags; only
+the CUDA runtime's share (the window graphs, the prompt path's handle) comes from the measured figures of
+`runtime_figures.hpp`. Its KV floor's room is cut along the expert cache's own segments (`ExpertCache::segments`) down to
+the slots a prompt loan keeps, as the start's hold cuts it.
 
 A model whose caches are allocated whole at start (`glm5next`, `qwen35` with `--kv-resident`) has no pool and no shape: its
 floor is held already, and `--kv-pool full|N` changes nothing.
