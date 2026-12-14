@@ -152,9 +152,6 @@ struct Options {
     /// read over the bus by every decode window and staged to the card for each prompt chunk (0, or at least max_context:
     /// all on the card)
     int64_t kv_resident = 0;
-    /// The int8 copy of one attention layer's cells a prompt chunk reads an NVFP4 cache through: the cells it holds (0:
-    /// max_context).  A prompt-split stage reads chunks of the main card's context with its own, shorter, scratch.
-    int64_t kv8_cells = 0;
     /// The KV pool: every session's per-position cells (the attention layers' and the MTP drafter's) are backed from one
     /// pool on the card as its conversation grows (core::ElasticArray over the whole context, core::KvPool), so a session
     /// costs its recurrent state and small buffers alone until it holds cells. One card, every cell on it.

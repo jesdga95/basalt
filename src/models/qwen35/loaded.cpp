@@ -317,6 +317,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         cur_block_ = card_block[0];
         dev_bytes_ = before;
     }
+    cur_block_ = card_block[0];
     if (want_block && !block_drafter(gg, w.dflash, H, g.n_layers, err)) return false;
     if (want_block) w.dflash.window = (int) std::min<int64_t>(w.dflash.window, req.max_context);
     if (want_mtp) {   // the pack's drafter layer, for --spec

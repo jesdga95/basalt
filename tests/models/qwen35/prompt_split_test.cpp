@@ -80,7 +80,11 @@ basalt::model::GpuCards two_cards(basalt::program::GpuMode mode, int same_dev = 
         k.info.cc_minor = mi;
         k.info.name = "CUDA" + std::to_string(k.device);
         size_t free_b = 0, total_b = 0;
+        int prev_dev = 0;
+        cudaGetDevice(&prev_dev);
+        cudaSetDevice(k.device);
         cudaMemGetInfo(&free_b, &total_b);
+        cudaSetDevice(prev_dev);
         k.free = free_b;
         c.cards.push_back(k);
     }
