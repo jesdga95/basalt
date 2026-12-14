@@ -15,6 +15,18 @@ inline int auto_window_rows(int batch, int spec, int64_t k_routed, bool batch_wi
                             int64_t avail_bytes, int64_t expert_total_bytes, WindowBytes&& window_b) {
     using namespace basalt::kernels;
     const int want = verify_window_rows(batch, spec);
+    // A single-sequence window above the fused ceilings (a wide --spec's lookup-filled rows) is opt-in: it is kept only
+    // while every expert stays resident beside it; without that room the window keeps the ceilings' width (the default
+    // --spec cap), so a card whose experts already spill does not spend its cache on the wider arena.
+    if (batch <= 1) {
+        if (want > kGlueMaxT) {
+            if (avail_bytes - (int64_t) window_b(want) >= expert_total_bytes) return want;
+            // then the glue tile's whole multiples (24 before 16): a window above the fused ceiling need not be a segment
+            for (int r = (want - 1) / kGlueMaxT * kGlueMaxT; r > kGlueMaxT; r -= kGlueMaxT)
+                if (avail_bytes - (int64_t) window_b(r) >= expert_total_bytes) return r;
+        }
+        return std::min(want, kGlueMaxT);
+    }
     const int min_floor = std::min(want, std::max({spec, std::min(batch, kVerifyHostMaxT), 2}));
     // the step is one slot's window (kSegMaxT): the totals tried are whole segments side by side
     for (int r = want; r > min_floor; r -= kSegMaxT)
