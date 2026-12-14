@@ -171,16 +171,16 @@ class Parts(unittest.TestCase):
         mine = self.dir / "w" / "T.basalt"
         mine.parent.mkdir()
         mine.write_bytes(self.one.read_bytes())
-        real = os.ftruncate
+        real = M._chunk_read_back
         calls = []
 
-        def crash(fd, n):
-            calls.append(n)
+        def crash(*a):
+            calls.append(a)
             if len(calls) == 3:
                 raise OSError("power cut")
-            return real(fd, n)
+            return real(*a)
 
-        with mock.patch("os.ftruncate", crash):
+        with mock.patch.object(M, "_chunk_read_back", crash):
             with self.assertRaises(OSError):
                 M.split_in_place(str(mine), LIMIT, chunk=MIB)
         self.assertTrue((mine.parent / "T.split").exists())
@@ -192,7 +192,7 @@ class Parts(unittest.TestCase):
         mine = self.dir / "w" / "T.basalt"
         mine.parent.mkdir()
         mine.write_bytes(self.one.read_bytes())
-        with mock.patch.object(M, "_chunk_read_direct", lambda *a: b"x"):
+        with mock.patch.object(M, "_chunk_read_back", lambda *a: b"x"):
             with self.assertRaisesRegex(IOError, "is not shortened"):
                 M.split_in_place(str(mine), LIMIT)
         self.assertEqual(mine.stat().st_size, self.one.stat().st_size)

@@ -561,13 +561,44 @@ def resplit(src: str, out_dir: str, limit: int) -> list[str]:
     return paths
 
 
-def _chunk_read_direct(path: str, off: int, n: int, buf) -> bytes:
-    """`n` bytes at `off` (a multiple of 4096) read from the disk, not the cache."""
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
-    try:
+def _read_at(f, off: int, n: int) -> bytes:
+    """`n` bytes at `off` of the unbuffered binary file `f` (it is used by one thread)."""
+    f.seek(off)
+    out = bytearray()
+    while len(out) < n:
+        b = f.read(n - len(out))
+        if not b:
+            break
+        out += b
+    return bytes(out)
+
+
+def _chunk_read_back(path: str, off: int, n: int, buf) -> bytes:
+    """`n` bytes at `off` (a multiple of 4096) of `path`, which the caller has already fsynced, read through a fresh
+    handle. The guarantee that they come from the disk and not the page cache depends on the platform. Where the OS has
+    O_DIRECT (Linux) the read bypasses the cache and `buf` (page-aligned, a multiple of 4096 bytes) receives it.
+    Elsewhere (Windows, macOS) Python has no uncached open: the fsync (FlushFileBuffers, F_FULLFSYNC) has made the
+    data durable, and the read is served by the OS cache, which holds what the write put there and so catches a
+    wrong write but not a disk that returns other bytes than it stored."""
+    flag = getattr(os, "O_DIRECT", 0)
+    if not flag:
+        with open(path, "rb", buffering=0) as f:
+            return _read_at(f, off, n)
+    fd = os.open(path, os.O_RDONLY | flag)
+    with os.fdopen(fd, "rb", buffering=0) as f:
+        f.seek(off)
         want = (n + 4095) // 4096 * 4096
-        got = os.preadv(fd, [memoryview(buf)[:want]], off)
-        return bytes(memoryview(buf)[:min(got, n)])
+        got = f.readinto(memoryview(buf)[:want])
+        return bytes(memoryview(buf)[:min(got or 0, n)])
+
+
+def _sync_dir(folder: str) -> None:
+    """Makes a rename in `folder` durable. Windows has no directory handle to fsync; NTFS journals the rename."""
+    if os.name == "nt":
+        return
+    fd = os.open(folder, os.O_RDONLY)
+    try:
+        os.fsync(fd)
     finally:
         os.close(fd)
 
@@ -632,45 +663,46 @@ def split_in_place(path: str, limit: int, chunk: int = 256 << 20) -> list[str]:
                 _sync(f)
         elif _read_head(paths[k]) != plan.header(k):
             raise ValueError(f"{paths[k]}: not what this split wrote")
-    src_fd = os.open(path, os.O_RDWR)
-    dst_fds = {k: os.open(paths[k], os.O_RDWR) for k in range(1, len(paths))}
     import mmap
     buf = mmap.mmap(-1, chunk + 4096)
+    src = open(path, "r+b", buffering=0)
+    dsts = {}
     try:
-        cut = os.fstat(src_fd).st_size
+        for k in range(1, len(paths)):
+            dsts[k] = open(paths[k], "r+b", buffering=0)
+        src.seek(0, os.SEEK_END)
+        cut = src.tell()
         for name in sorted(moved, key=lambda x: -src_off[x]):
             size = info[name][0]
             k, dst = plan.where[name]
             end = min(size, max(0, cut - src_off[name]))
             while end > 0:
                 a = (end - 1) // chunk * chunk
-                data = os.pread(src_fd, end - a, src_off[name] + a)
+                data = _read_at(src, src_off[name] + a, end - a)
                 if len(data) != end - a:
                     raise IOError(f"{path}: short read in {name}")
-                os.pwrite(dst_fds[k], data, dst + a)
-                os.fdatasync(dst_fds[k])
-                if _chunk_read_direct(paths[k], dst + a, len(data), buf) != data:
+                dsts[k].seek(dst + a)
+                dsts[k].write(data)
+                _sync(dsts[k])
+                if _chunk_read_back(paths[k], dst + a, len(data), buf) != data:
                     raise IOError(f"{paths[k]}: {name} was not written as read; {path} is not shortened")
                 cut = src_off[name] + a
-                os.ftruncate(src_fd, cut)
-                os.fsync(src_fd)
+                src.truncate(cut)
+                _sync(src)
                 end = a
-        os.ftruncate(src_fd, plan.sizes[0])
-        os.fsync(src_fd)
-        os.pwrite(src_fd, plan.header(0), 0)
-        os.fsync(src_fd)
+        src.truncate(plan.sizes[0])
+        _sync(src)
+        src.seek(0)
+        src.write(plan.header(0))
+        _sync(src)
     finally:
         buf.close()
-        os.close(src_fd)
-        for fd in dst_fds.values():
-            os.close(fd)
+        src.close()
+        for f in dsts.values():
+            f.close()
     if path != first:
         os.rename(path, first)
-    dfd = os.open(folder, os.O_RDONLY)
-    try:
-        os.fsync(dfd)
-    finally:
-        os.close(dfd)
+    _sync_dir(folder)
     os.remove(journal)
     return paths
 
