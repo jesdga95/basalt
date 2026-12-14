@@ -517,6 +517,22 @@ class LoadProgress(unittest.TestCase):
                                            "[server] kv       1.0GiB cuda1 tokens=262144",
                                            "[server] kv       0.0/2.0GiB cuda2 elastic ceiling=150000"])
 
+    def test_expert_pinning_is_shown_for_each_tier(self):
+        from serve.engine.progress import narrate_start
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "engine.log")
+            messages = ["Expert RAM: CUDA0 pinned 3.00 of 4.00 GiB (3/4 layers), unpinned 1.00 GiB",
+                        "Expert RAM: CUDA1 pinned 0.00 of 4.00 GiB (0/4 layers), unpinned 4.00 GiB"]
+            with open(log, "w") as f:
+                for msg in messages:
+                    f.write("basalt hy4flash: " + msg + "\n")
+            done = threading.Event()
+            done.set()
+            out = io.StringIO()
+            narrate_start(log, 0, done, out=out)
+            for msg in messages:
+                self.assertEqual(out.getvalue().count(msg), 1)
+
     def test_the_kv_room_said_before_ready_reaches_the_kv_line(self):
         """The room comes with the INFO facts, which all precede READY: the narrator takes what its caller gathered once
         `done` is set, so the line never depends on when the engine's log lines land."""

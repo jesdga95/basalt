@@ -423,6 +423,12 @@ bool RamAllocation::allocate_experts(std::vector<RamAllocation>& out, const std:
             if (pin.calibrated) {
                 const uint64_t remaining = limit - peak;
                 if (spans[kept] > remaining - remaining % granularity) {
+                    basalt::log::warn("basalt memory", "Expert pin limit: %.2f GiB (= peak - %.2f GiB). "
+                                      "Use config: \"pin-ram-reserve-mib\": %llu to change this.",
+                                      limit / 1073741824., pin.reserve / 1073741824.,
+                                      static_cast<unsigned long long>(pin.reserve >> 20));
+                    basalt::log::warn("basalt memory", "Keeping %zu out of %zu layers into %.2f GiB of pinned memory, "
+                                      "remaining will use pageable RAM.", kept, spans.size(), peak / 1073741824.);
                     break;
                 }
             }
@@ -456,6 +462,11 @@ bool RamAllocation::allocate_experts(std::vector<RamAllocation>& out, const std:
                 return false;
             }
             peak += a.capacity_;
+            if (pin.measuring) {
+                std::printf("PIN_PROGRESS %zu %zu %llu\n", kept + 1, spans.size(),
+                            static_cast<unsigned long long>(peak));
+                std::fflush(stdout);
+            }
         }
         if (pin.measuring) finish_pin_probe(peak);
     }

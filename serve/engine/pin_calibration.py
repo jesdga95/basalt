@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -73,13 +74,28 @@ def save_peak(path, key, peak):
 
 
 def probe_output(stream):
+    """Show healthy spans as they arrive. Only the final PIN_PEAK_BYTES is a calibration result."""
+    tty = sys.stdout.isatty()
+    last = None
     results = []
     ready = False
-    for line in stream:
-        if match := re.fullmatch(r"PIN_PEAK_BYTES (\d{1,20})", line.strip()):
-            results.append(int(match[1]))
-        elif re.match(r"^READY\b", line):
-            ready = True
+    try:
+        for line in stream:
+            progress = re.fullmatch(r"PIN_PROGRESS (\d+) (\d+) (\d+)", line.strip())
+            if progress:
+                layer, total, size = map(int, progress.groups())
+                now = time.monotonic()
+                if tty or last is None or now - last >= 2 or layer == total:
+                    text = f"[server] ram      Pinnable RAM discovered so far: {size / GIB:.2f} GiB ({layer}/{total} expert layers)"
+                    print(("\r" if tty else "") + text, end="" if tty else "\n", flush=True)
+                    last = now
+            elif match := re.fullmatch(r"PIN_PEAK_BYTES (\d{1,20})", line.strip()):
+                results.append(int(match[1]))
+            elif re.match(r"^READY\b", line):
+                ready = True
+    finally:
+        if tty and last is not None:
+            print(flush=True)
     return results, ready
 
 
@@ -88,6 +104,7 @@ def measure(binary, args, cwd, env, timeout, log):
     try:
         with lifeline.popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace") as child:
+            # Drain both pipes concurrently so diagnostics cannot block the progress stream.
             with ThreadPoolExecutor(max_workers=2) as readers:
                 progress = readers.submit(probe_output, child.stdout)
                 errors = readers.submit(child.stderr.read)
@@ -132,9 +149,12 @@ def calibrated_start(binary, args, cwd, env, log, timeout, launch):
         cached = peak is not None
         if not cached:
             invalidate()
+            note("Measuring pinned expert RAM ... Use config: \"reuse-pin-calibration\": true to only recalculate when needed")
             peak = measure(binary, args, cwd, env, timeout, log)
             if key and peak > key[1]:
                 raise EngineStartError("Expert pin probe exceeded physical RAM", log)
+        source = "Cached" if cached else "Measured"
+        note(f"{source} peak for pinned expert RAM: {peak / GIB:.2f} GiB")
         try:
             launch([INTERNAL, str(peak)])
         except EngineStartError as exc:
