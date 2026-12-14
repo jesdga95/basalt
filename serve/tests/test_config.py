@@ -36,6 +36,7 @@ from serve.config import (  # noqa: E402
     model_line,
     server_options,
     split_engine_extras,
+    ui_poll_ms,
     vision_setting,
     video_tokens,
 )
@@ -674,6 +675,8 @@ class EveryOption(unittest.TestCase):
             return "1"
         if act.type is video_tokens:
             return 1024
+        if act.type is ui_poll_ms:
+            return 250
         if act.type is float or act.type is cost_rate:   # --cost-*: a price per million tokens
             return 0.25
         if act.dest in SAMPLING_KEYS:                      # the model file's checks apply

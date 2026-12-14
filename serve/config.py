@@ -718,10 +718,21 @@ def video_tokens(text: str) -> int:
     return n
 
 
+def ui_poll_ms(text: str) -> int:
+    """argparse type: dashboard publish/sample period in milliseconds, 100..5000."""
+    try:
+        n = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a whole number from 100 to 5000, not {text!r}") from None
+    if not 100 <= n <= 5000:
+        raise argparse.ArgumentTypeError(f"expected a whole number from 100 to 5000, not {n}")
+    return n
+
+
 # the converters a server option's `type` names in the flag table
 CONVERTERS = {"int": int, "float": float, "lower": str.lower, "running-count": running_count, "kv-pool": kv_pool_setting,
               "vision": vision_setting, "image-url-host": image_url_host, "budget": budget_count, "answer-room": answer_room,
-              "cost": cost_rate, "video-tokens": video_tokens}
+              "cost": cost_rate, "video-tokens": video_tokens, "ui-poll-ms": ui_poll_ms}
 ACTIONS = {"switch": "store_true", "append": "append", "on-off": argparse.BooleanOptionalAction}
 
 

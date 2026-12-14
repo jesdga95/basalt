@@ -21,7 +21,7 @@ Several models share one server. A request's `model` field picks one, and one is
 - `engine`: applies to every model that takes it. An entry's own value wins.
 - `server`: shared by the whole server: `host`, `port`, `web-host`, `web-port`, `allowed-host`, `cors-origin`,
   `image-url-host`, `image-dir`, `image-remote-only`, `max-payload-mib`, `model-cache-mib`, `max-loaded-models`, `max-queue`,
-  `queue-timeout`, `lazy`, `open`, `debug`, `request-lines`.
+  `queue-timeout`, `lazy`, `open`, `debug`, `request-lines`, `ui-poll-ms`.
 - An entry takes engine flags and these server options: `gpu`, `vision`, `max-running`, `kv-pool`, `idle-sleep`,
   `idle-unload`, `min-free-vram-mib`, `fit-max-tokens`, `grammar`, `video-max-tokens`, the reasoning settings and the sampling
   defaults.
