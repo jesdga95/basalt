@@ -437,9 +437,8 @@ bool Model::ensure_chunk(std::string& err) {
 }
 
 namespace {
-// A routed-expert layer's scratch for R rows at a time; `grouped`: also the grouped FP4 products' buffers (a prompt chunk's).
-bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool grouped) {
-    const Geometry& g = m.g;
+// The bytes moe_scratch reserves for R rows.
+size_t moe_scratch_bytes(const Geometry& g, size_t R, bool grouped) {
     const size_t E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
     const size_t F = (size_t) g.moe_ff, P = R * K;
     const size_t floats = R * (E + 1) + P + P * H + (grouped ? P * 2 * F : 0);
@@ -447,8 +446,18 @@ bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool gr
     const size_t a4h = grouped ? prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E) : 0;
     const size_t gsx = grouped ? R : 0, gsh = grouped ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
     const size_t tile = R * H * 2 + P * F * 2 + P * 8 + (P + 3) * 4;
-    if (!arena.reserve(floats * 4 + 4 * P * 4 + 3 * (E + 1) * 4 + a4x + a4h + (gsx + gsh) * 4 + tile + 22 * 256))
-        return false;
+    return floats * 4 + 4 * P * 4 + 3 * (E + 1) * 4 + a4x + a4h + (gsx + gsh) * 4 + tile + 22 * 256;
+}
+
+// A routed-expert layer's scratch for R rows at a time; `grouped`: also the grouped FP4 products' buffers (a prompt chunk's).
+bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool grouped) {
+    const Geometry& g = m.g;
+    const size_t E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
+    const size_t F = (size_t) g.moe_ff, P = R * K;
+    const size_t a4x = grouped ? prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H) : 0;
+    const size_t a4h = grouped ? prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E) : 0;
+    const size_t gsx = grouped ? R : 0, gsh = grouped ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
+    if (!arena.reserve(moe_scratch_bytes(g, R, grouped))) return false;
     ms.logits = arena.take<float>(R * (E + 1));
     ms.idx = arena.take<int32_t>(R * K);
     ms.wgt = arena.take<float>(R * K);
@@ -475,17 +484,42 @@ bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool gr
 }
 }  // namespace
 
+uint64_t position_bytes(const Geometry& g, const Options& o) {
+    int n_attn = 0;
+    for (int il = o.layer_begin; il < (o.layer_end > 0 ? o.layer_end : g.n_layers); ++il)
+        n_attn += g.kinds[(size_t) il] == Mixer::Attention;
+    return (uint64_t) n_attn * cell_bytes(g, o.kv_format()) + (o.drafter == Drafter::Mtp ? cell_bytes(g, 0) : 0);
+}
+
+uint64_t pool_spare_bytes(const Options& o) { return o.vision ? (3ull << 29) : (1ull << 30); }
+
+uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDrafter& bd) {
+    const int rows = window_rows(o.sessions);
+    uint64_t b = window_bytes(g, o.drafter == Drafter::Block ? bd : BlockDrafter{}, o.max_context, rows) + chunk_bytes(g);
+    if (g.moe_experts > 0) b += moe_scratch_bytes(g, kMoeTile, true) + moe_scratch_bytes(g, (size_t) rows, false);
+    if (const int64_t kept = resident_cells(o.max_context, o.kv_resident); kept < o.max_context && g.attn_layers() > 0)
+        b += (uint64_t) (o.max_context - kept) * cell_bytes(g, o.kv_format());
+    if (o.kv_fp4 && g.attn_layers() > 0) b += (uint64_t) o.max_context * cell_bytes(g, 1);
+    return b;
+}
+
+uint64_t q8_planes_bytes(int type, int64_t rows, int64_t cols) {
+    return type == 8 && cols % 256 == 0 && rows > 0 ? (uint64_t) rows * (uint64_t) cols / 32 * 34 : 0;
+}
+
+int64_t mtp_head_rows(int head_type, int64_t head_rows, int64_t n_vocab) {
+    return (head_type == kTypeF8 || head_type == kTypeNvfp4Planes) && head_rows > kMtpVocab ? kMtpVocab : n_vocab;
+}
+
 namespace {
 // with the KV pool: one position's cells across the session's caches, and the device memory the pool may take now (what is
 // left past the reserve, the prompt workspaces still to be placed, and a spare for what the engine allocates later: the
 // batch windows' graphs, the image encoder's per-request buffers)
-uint64_t pool_position_bytes(const Model& m) {
-    return (uint64_t) m.n_attn * cell_bytes(m.g, m.o.kv_format()) + (m.o.drafter == Drafter::Mtp ? cell_bytes(m.g, 0) : 0);
-}
+uint64_t pool_position_bytes(const Model& m) { return position_bytes(m.g, m.o); }
 uint64_t pool_room(const Model& m, uint64_t reserve) {
     size_t free_b = 0, total_b = 0;
     core::gpu_mem_info(&free_b, &total_b);
-    const uint64_t spare = reserve + (m.o.vision ? (3ull << 29) : (1ull << 30)) + (m.chunk_ready ? 0 : chunk_bytes(m.g));
+    const uint64_t spare = reserve + pool_spare_bytes(m.o) + (m.chunk_ready ? 0 : chunk_bytes(m.g));
     return free_b > spare ? free_b - spare : 0;
 }
 }  // namespace
