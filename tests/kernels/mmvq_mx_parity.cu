@@ -360,7 +360,7 @@ void grouped_case(int n_groups, int n_out, int n_in, int max_cols, bool bench) {
     bool same = true;
     double ref_max_abs = 0.0, ref_max_rel = 0.0;
     double cpu_max_abs = 0.0, cpu_max_rel = 0.0;
-    for (int T : {1, 2, 3, 6, 8, 9, 16, 17, 31, 33, 40}) {
+    for (int T : {1, 2, 3, 6, 8, 9, 16, 17, 31, 32, 33, 40}) {
         if (T > max_cols) continue;
         native_mxfp8_mmvq_grouped(d_w, d_q, d_y, n_in, n_out, n_groups, T, s);
         const std::vector<float> y = host(d_y, (size_t) total_out * T);
@@ -560,7 +560,7 @@ int main(int argc, char** argv) {
     pair_case(2304, 5120, 40, bench);                             // shared-expert gate + up (32-warp CT<=2, 8-warp CT=4)
     pair_case(512, 256, 33, false);                               // 8-warp pair path across CT=1,2,4
     grouped_case(3, 64, 256, 40, false);
-    grouped_case(8, 1024, 4096, bench ? 16 : 9, bench);
+    grouped_case(8, 1024, 4096, 33, bench);
     if (bench) {
         native_case(make_matrix(46, 32768, 1280, 5), 1, true);
         native_case(make_matrix(46, 5120, 8192, 6), 1, true);
