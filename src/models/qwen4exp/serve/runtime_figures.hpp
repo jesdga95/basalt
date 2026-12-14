@@ -40,12 +40,10 @@ inline constexpr uint64_t kDraftGraphBytes = 56ull << 20;
 inline constexpr uint64_t kStartRuntimeBytes = 32ull << 20;
 /// The device memory the first prompt read leaves allocated (the prompt path's MMQ scratch and its streams).
 inline constexpr uint64_t kPromptLateBytes = 16ull << 20;
-/// The verify windows' device buffers on one card at the default window of 8 rows (Verifier::arena_bytes, which needs the
-/// loaded weights and session to lay them out), as Qwen4-35B-A3B's start reports them; the dry run counts this figure.
-inline constexpr uint64_t kVerifyArenaBytes = 117ull << 20;
-/// The deferred checkpoint copy's spare running state on the first card (conversation_checkpoint_bytes with its head), as
-/// Qwen4-35B-A3B's start reports it; the dry run counts this figure.
-inline constexpr uint64_t kRunningStateBytes = 64ull << 20;
+/// The device memory one batch-window row count's graphs take as the start captures them (Engine::warm_batch_graphs), as
+/// measured on Qwen4-35B-A3B: 164 MiB for the 32 counts of 32 rows, 206 MiB for the 40 of 128 rows. The driver sizes a
+/// graph's memory from its nodes, which no shape gives; the dry run counts this figure for each count the budget covers.
+inline constexpr uint64_t kBatchGraphBytes = 21ull << 18;
 /// The device memory the prompt path's cuBLAS handle and the verify windows' kernel tables take on the main card before
 /// its cache is sized (Gemm::prepare_handle, Verifier::prepare_device), as measured on Qwen4-35B-A3B; the dry run counts
 /// this figure.
