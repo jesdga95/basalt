@@ -86,9 +86,6 @@ __device__ __forceinline__ unsigned su(const void* p) { return (unsigned) __cvta
 __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
 }
-__device__ __forceinline__ void ldsm2(unsigned& r0, unsigned& r1, unsigned a) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(a));
-}
 // m16n8k32 e4m3 x e4m3 -> f32, block-scaled with both scales 0x7f (2^0): the raw dot product at full accumulate rate
 __device__ __forceinline__ void mma_e4m3(float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1, unsigned a2,
                                          unsigned a3, unsigned b0, unsigned b1) {
@@ -231,32 +228,40 @@ __global__ void __launch_bounds__(NT, 1) gemm_kernel(const __grid_constant__ Arg
     const int tid = threadIdx.x - 32, lane = tid & 31, warp = tid >> 5, wtk = warp / WR, wrw = warp % WR;
     float acc[MT][MR][4] = {};
     const int am = lane >> 3, a_row = (lane & 7) + ((am & 1) << 3), a_col = (am >> 1) * 16;
-    const int b_row = lane & 7, b_col = ((lane >> 3) & 1) * 16;
+    const int b_row = (lane & 7) + ((lane >> 4) << 3), b_col = ((lane >> 3) & 1) * 16;
     // the K loop a stage pair at a time, so each tile's stage (its shared-memory offsets and barriers) is a constant
     const auto stage = [&](const int st, const unsigned phase) {
         mb_wait(full + st, phase);
         const unsigned char* as = act + st * BT * BK;
         const unsigned char* ws = wt + st * BR * BK;
-        unsigned af[2][MT][4], bf[2][MR][2];
-        auto load = [&](int ks, unsigned (&a)[MT][4], unsigned (&b)[MR][2]) {
+        // Within the 9-warp per-thread register cap, stream B as double-buffered ldsm4 pairs (8 regs vs 32)
+        // with single-buffered A (16 regs) to stay spill-free.
+        unsigned af[MT][4];
+        unsigned bf[2][2][2];
+        auto load_a = [&](int ks) {
 #pragma unroll
             for (int mt = 0; mt < MT; ++mt)
-                ldsm4(a[mt][0], a[mt][1], a[mt][2], a[mt][3], su(as + sw(wtk * WTOK + mt * 16 + a_row, ks * 32 + a_col)));
-#pragma unroll
-            for (int mr = 0; mr < MR; ++mr)
-                ldsm2(b[mr][0], b[mr][1], su(ws + sw(wrw * WROW + mr * 8 + b_row, ks * 32 + b_col)));
+                ldsm4(af[mt][0], af[mt][1], af[mt][2], af[mt][3], su(as + sw(wtk * WTOK + mt * 16 + a_row, ks * 32 + a_col)));
         };
-        load(0, af[0], bf[0]);
+        auto load_b2 = [&](int ks, int mr, unsigned (&b)[2][2]) {
+            ldsm4(b[0][0], b[0][1], b[1][0], b[1][1], su(ws + sw(wrw * WROW + mr * 8 + b_row, ks * 32 + b_col)));
+        };
 #pragma unroll
         for (int ks = 0; ks < BK / 32; ++ks) {
-            const int slot = ks & 1;
-            if (ks + 1 < BK / 32) load(ks + 1, af[slot ^ 1], bf[slot ^ 1]);
+            load_a(ks);
+            load_b2(ks, 0, bf[0]);
 #pragma unroll
-            for (int mt = 0; mt < MT; ++mt)
+            for (int mr = 0; mr < MR; mr += 2) {
+                const int bs = (mr >> 1) & 1;
+                if (mr + 2 < MR) load_b2(ks, mr + 2, bf[bs ^ 1]);
 #pragma unroll
-                for (int mr = 0; mr < MR; ++mr)
-                    mma_e4m3(acc[mt][mr][0], acc[mt][mr][1], acc[mt][mr][2], acc[mt][mr][3], af[slot][mt][0], af[slot][mt][1],
-                             af[slot][mt][2], af[slot][mt][3], bf[slot][mr][0], bf[slot][mr][1]);
+                for (int mt = 0; mt < MT; ++mt) {
+                    mma_e4m3(acc[mt][mr][0], acc[mt][mr][1], acc[mt][mr][2], acc[mt][mr][3], af[mt][0], af[mt][1],
+                             af[mt][2], af[mt][3], bf[bs][0][0], bf[bs][0][1]);
+                    mma_e4m3(acc[mt][mr + 1][0], acc[mt][mr + 1][1], acc[mt][mr + 1][2], acc[mt][mr + 1][3], af[mt][0], af[mt][1],
+                             af[mt][2], af[mt][3], bf[bs][1][0], bf[bs][1][1]);
+                }
+            }
         }
         // the stage's reads (generic proxy) are ordered before the producer's async-proxy refill
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
