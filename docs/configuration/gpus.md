@@ -70,7 +70,8 @@ The memory section of that answer on a 16 GB card, two of its five `largest_cont
 | `why` | For `no`, what is short, in the start's own words. |
 | `experts` | The model's routed experts and their bytes (0 for a dense model). |
 | `cards[]` | Each card in the start's order: `device` (the start's CUDA number, 0 the main card), `visible` (its place in the plan's `cards` list), `role` (`main`, `peer` for a card that holds experts beside it, `split` for a card that runs later layers). |
-| `free`, `total` | The card's memory as read before the start. |
+| `free`, `total` | The card's memory as read before the start, `free` with `reclaimed`. |
+| `reclaimed` | What `--plan-reclaim-mib` counted free on the card on top of the driver's figure (0 without it). |
 | `reserve` | What the start keeps free on it: the VRAM reserve, and for a KV pool the spare it leaves beside it. |
 | `weights` | Dense weights and the copies the start makes of them: int8 and FP8 forms, the head, the drafter, the decode windows' copies. |
 | `kv.bytes`, `kv.per_token`, `kv.full` | The KV and recurrent state the start backs, what one more position adds, and the whole context's. A KV pool backs nothing at start and grows as a conversation does; an elastic KV backs its first cells and takes the rest from the expert cache's last slots. |
@@ -103,6 +104,19 @@ The dry run covers:
 The other modes and models answer `null` with the reason, Qwen3.8-27B's peer mode (prompt layers on the second card) among them.
 The plan of a split is the start's cut: a card's `kv` is the cells the cut makes room for, which the start backs as conversations
 use them.
+
+#### A start that replaces a running server
+
+A server already running on the cards holds memory that its own restart frees. To plan the start that replaces it, pass that
+memory per card with `--plan-reclaim-mib`, in MiB and by `--gpu` number; the plan counts it as free everywhere it reads a card's
+free memory (the cards' figures, the verdict, `largest_context`, the split's cut), up to the card's total, and reports it per card
+as `reclaimed`. The memory a server's processes hold is in `nvidia-smi --query-compute-apps=pid,gpu_uuid,used_memory`.
+
+```
+basalt --model pack.basalt --serve --kv int8 --gpu 0,1 --gpu-mode peer --plan-reclaim-mib 0:21504,1:3100 --gpu-plan
+```
+
+A card the plan does not use is left out; the flag is refused without `--gpu-plan`.
 
 ## Modes
 
@@ -188,7 +202,8 @@ main card that holds every expert a peer holds copies only.
   - A peer's weights, prompt state and buffers go into its tier's last slots for the read, so outside a prompt decode does not change.
   - A loaded control vector is copied to every stage card.
 - **Per-operation splits (Flash-Next).** A peer whose memory is faster than the main card's takes a share of each GDN mixer and of the
-  head ([the GDN split](../precision/qwen38-flash-next.md#gdn-split-across-two-cards)).
+  head ([the GDN split](../precision/qwen38-flash-next.md#gdn-split-across-two-cards)). The head share prices its two crossings
+  at the peer card measured host link rate and the solo window width, so a peer on a narrow link takes no head share.
 - **Copies of the main card's experts (Flash-Next, Qwen4-35B-A3B).** A peer fills the room left after the experts the main card
   does not hold (all of it, beside a main card that holds every expert) with copies of the main card's experts, coldest first. The
   elastic KV takes the main card's coldest slots as a context grows, in steps of any size; an expert with a copy stays on a GPU,

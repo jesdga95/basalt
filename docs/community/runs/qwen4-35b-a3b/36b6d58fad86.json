@@ -1,0 +1,37 @@
+{
+  "submitter": "fukc-gihtub",
+  "date": "2026-12-14",
+  "commit": "e26fa1a5c0",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX PRO 4000 Blackwell",
+      "vram_gib": 24,
+      "power_w": 145,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 24.2
+    }
+  ],
+  "ram_gib": 126,
+  "cpu": "Intel Core i9-14900T, 24 cores",
+  "ram_gbps": 29.6,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 7385.3,
+  "prefill_64k_tps": 9848.8,
+  "decode_tps": 445.25,
+  "decode_conv_tps": 258.95,
+  "decode_struct_tps": 607.1,
+  "decode_prose_tps": 214.75,
+  "accept_conv_pct": 65.8,
+  "accept_struct_pct": 94.1,
+  "accept_prose_pct": 60.9,
+  "draft_len_conv": 2.35,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.6,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "nvidia-smi --lock-gpu-clocks=2505 --lock-memory-clocks=14001; medians of 10 runs, ±% = 95% CI: p16k 8, p64k 4, dec 11, conv/struct/prose 10/10/11, accept 3/0/2, draft 6/0/6"
+}

@@ -41,25 +41,31 @@ uv sync                                 # .venv with the packages uv.lock pins, 
 Or build from source, which also makes `.venv` (and fetches uv when it is not installed):
 
 ```sh
-git clone https://github.com/jesdga95/basalt && cd basalt
+git clone https://github.com/jesdga95/basalt
+cd basalt
 cmake --workflow --preset release       # every model: bin/basalt, bin/basalt-bench, bin/basalt-vision, and .venv
 ```
 
 Optional, to build only some models:
 
 ```sh
-cmake --preset release -DBASALT_MODELS=qwen4exp && cmake --build --preset release
+cmake --preset release -DBASALT_MODELS=qwen4exp
+cmake --build --preset release
 ```
 
 The preset builds with Ninja on Linux and with Visual Studio on Windows, so no Developer prompt is needed. A build of
 some models only, the tests, or a generator of your own: [building](docs/building.md).
 
 Then check the machine. `basalt doctor` names each missing piece (driver, GPU, cuBLAS, Python packages) in one line with
-its fix, and `basalt serve` runs the same checks before it starts:
+its fix, and `basalt serve` runs the same checks before it starts. The Windows archive needs the CUDA 13 cuBLAS DLLs at
+run time — `cublas64_13.dll` and `cublasLt64_13.dll` — beside `basalt.exe` or on `PATH`; `doctor` names the cuBLAS DLL
+it could not load:
 
 ```sh
 bin/basalt doctor
 ```
+
+On Windows, run `.\bin\basalt.exe doctor` from PowerShell.
 
 This example uses one Blackwell card. From the Basalt folder, download the [Qwen4 NVFP4 pack](docs/models/qwen4-35b-a3b.md):
 

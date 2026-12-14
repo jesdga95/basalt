@@ -288,6 +288,32 @@ class ConvertTest(unittest.TestCase):
         self.writer.add("macaq.hadamard_block", 64, "u32")
         self.assert_unsupported_refused(self.writer.write(self.t / "macaq-00001-of-00001.gguf"), "unsupported GGUF metadata")
 
+    def test_foreign_architecture_metadata_namespace_is_refused(self):
+        self.writer.add("deepseek41.block_count", N_LAYERS, "u32")
+        self.assert_unsupported_refused(self.writer.write(self.t / "foreign-00001-of-00001.gguf"),
+                                        "unsupported GGUF metadata")
+
+    def test_unknown_metadata_namespace_is_warned_and_preserved(self):
+        base_path = self.t / "base.basalt"
+        convert.convert(self.args(out=str(base_path)))
+        base = ModelFile(str(base_path))
+        self.writer.add("wisp.base_head", "edited")
+        self.writer.add("wisp.lambda", 0.25, "f32")
+        self.writer.add("wisp.method", "weight-editor")
+        path = self.writer.write(self.t / "wisp-00001-of-00001.gguf")
+        output_path = self.t / "wisp.basalt"
+        with self.assertWarnsRegex(UserWarning, "wisp") as caught:
+            convert.convert(self.args(gguf=[str(path)], out=str(output_path)))
+        self.assertEqual(len(caught.warnings), 1, "the unknown metadata prefix should be warned once")
+        converted = ModelFile(str(output_path))
+        self.assertEqual(set(converted.names()), set(base.names()))
+        for section in set(base.names()) - {"gguf", "meta"}:
+            self.assertEqual(converted.read(section), base.read(section), section)
+        meta = json.loads(converted.read("meta"))
+        self.assertEqual(meta["gguf_kv"]["wisp.base_head"], "edited")
+        self.assertEqual(meta["gguf_kv"]["wisp.lambda"], 0.25)
+        self.assertEqual(meta["gguf_kv"]["wisp.method"], "weight-editor")
+
     def test_unsupported_expert_tensor_is_refused(self):
         self.writer.add_f32("blk.0.ffn_gate_exps.pre_scale", np.ones((N_EXPERT, 8), dtype=np.float32))
         self.assert_unsupported_refused(self.writer.write(self.t / "macaq-00001-of-00001.gguf"), "unsupported expert tensor")
@@ -495,6 +521,35 @@ class ConvertTest(unittest.TestCase):
             w.add_bytes(n, data)
         w.close()
         self.assertFalse(verify_pack.verify(str(bad_v7), [str(s1), str(s2)], workers=1))
+        # The module is the command its name promises too (#2447: run on its own it wrote nothing and said
+        # nothing, and exited 0); a failing pack is a non-zero exit, and a missing --gguf is a usage error.
+        r = subprocess.run([sys.executable, str(Path(verify_pack.__file__)), str(out_v7),
+                            "--gguf", str(s1), "--gguf", str(s2), "--workers", "1"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("verify: OK", r.stdout)
+        r = subprocess.run([sys.executable, str(Path(verify_pack.__file__)), str(bad_v7),
+                            "--gguf", str(s1), "--gguf", str(s2), "--workers", "1"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        r = subprocess.run([sys.executable, str(Path(verify_pack.__file__)), str(out_v7)],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("--gguf", r.stderr)
+        # a broken source is the command's error, not a traceback (#2447's command answers its own faults)
+        lone = self.t / "lone-split.gguf"           # one shard claiming a split of two
+        gw = GGUFWriter()
+        gw.add("general.architecture", "qwen")
+        gw.add("qwen.block_count", 1, "u32")
+        gw.add("tokenizer.ggml.tokens", TOKENS)
+        gw.add("tokenizer.chat_template", "{{ x }}")
+        gw.add("split.count", 2, "u32")
+        gw.add_f32("token_embd.weight", self.embd)
+        gw.write(lone)
+        r = subprocess.run([sys.executable, str(Path(verify_pack.__file__)), str(out_v7), "--gguf", str(lone)],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("verify_pack:", r.stderr)
 
     def test_verify_pack_checks_a_merged_weight_as_the_halves_the_pack_holds(self):
         import verify_pack
@@ -608,6 +663,29 @@ class DrafterTest(unittest.TestCase):
         scales_at = 2 * self.FF * 16 + self.H * (self.FF // 64) * 16
         self.assertEqual(blobs[1][scales_at:scales_at + 2], q_gate0[0, :2].tobytes())
         self.assertEqual(blobs[1][scales_at + 2:scales_at + 4], q_up0[0, :2].tobytes())
+
+    def test_geometry_from_manifest(self):
+        # Mtp reads (ne, ff, h) from gate_up_proj's shape without mutating module globals, and tolerates missing shape
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            ne, ff, h = 3, 64, 128
+            np.zeros((ne, 2 * ff, h), dtype="<u2").tofile(p / "gu.bin")
+            np.zeros((ne, h, ff), dtype="<u2").tofile(p / "dn.bin")
+            mf = [{"name": "mtp.layers.0.mlp.experts.gate_up_proj", "shape": [ne, 2 * ff, h],
+                   "file": "gu.bin", "sha256": "0" * 64},
+                  {"name": "mtp.layers.0.mlp.experts.down_proj", "shape": [ne, h, ff],
+                   "file": "dn.bin", "sha256": "0" * 64}]
+            (p / "mtp-manifest.json").write_text(json.dumps(mf))
+            before = (S.MTP_H, S.MTP_FF, S.MTP_NE)
+            m = S.Mtp(p)
+            self.assertEqual((m.h, m.ff, m.ne), (h, ff, ne))
+            self.assertEqual((S.MTP_H, S.MTP_FF, S.MTP_NE), before)
+            self.assertEqual(len(list(m.expert_chunks())), ne)
+            # missing shape falls back to module defaults without KeyError
+            del mf[0]["shape"]
+            (p / "mtp-manifest.json").write_text(json.dumps(mf))
+            m2 = S.Mtp(p)
+            self.assertEqual((m2.h, m2.ff, m2.ne), before)
 
     def test_q2_0_is_a_valid_quantization(self):
         x = np.random.default_rng(2).standard_normal(256).astype(np.float32)

@@ -47,6 +47,12 @@ bool Prefill::Run::execute() {
         }
     }
     for (int64_t c0 = 0; c0 < n; c0 += chunk_len(c0)) {
+        // The drain names an error at the boundary it was first seen at, and fails the read on it; a clean drain
+        // proves nothing on its own - a queued kernel may not have faulted yet.
+        if (!core::cuda_drain_error("an error was first seen between the prompt read's chunks")) {
+            err = "prefill: a CUDA error was pending between chunks";
+            return false;
+        }
         if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
         Chunk chunk(*this, c0);
         if (!chunk.execute()) return false;
@@ -71,6 +77,11 @@ bool Prefill::Run::finish() {
         err = std::string("prefill: expert copy stream: ") + cudaGetErrorString(cst);
         return false;
     }
+    // The drains run at the top of a chunk or layer: after the last layer's work, nothing else would.
+    if (!core::cuda_drain_error("an error was first seen after the prompt read's last layer")) {
+        err = "prefill: a CUDA error was pending after the last layer";
+        return false;
+    }
     static const bool tp_check = basalt::core::exp_flag("qsa_two_pass_check", 0) != 0 &&
                                  basalt::core::exp_flag("qsa_select_3x", 0) == 0;
     if (tp_check) log_two_pass_counts(m.cs);
@@ -81,16 +92,21 @@ bool Prefill::Run::finish() {
 bool Prefill::Run::Chunk::execute() {
     core::progress_at("reading the prompt (batched): preparing the chunk from token", p0);
     ++owner.stats_.chunks;
-    steps = core::loop_steps(g, ss.loop, LB, LE);
+    steps = core::loop_steps(g, ss.loop, LB, LE);   // the visit schedule: LB..LE once, then the core per pass
     if (!inputs()) return false;
     if (!start_stream()) return false;
     m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;
     // The steps are the looped adapter's visit schedule when one is loaded (LB..LE once, then the
     // core again per pass); without an adapter they are just LB..LE, so this loop replaces main's.
-    // The cancellation check and the first-chunk CUDA checkpoint come from main unchanged, with
-    // k == 0 standing for the run's first visit, which is main's first layer LB. LoopStep derives
-    // from model::loop::Visit, whose `layer` is the physical layer, so the checkpoint names it.
+    // k == 0 is the run's first visit, which is main's first layer LB; LoopStep.layer is the
+    // physical layer, so the first-chunk checkpoint names it.
     for (size_t k = 0; k < steps.size(); ++k) {
+        // As at the chunk boundaries, and without it a one-chunk read's layers have no bounded interval - the
+        // chunk loop's drain ran before any of them.
+        if (!core::cuda_drain_error("an error was first seen between the prompt read's layers")) {
+            err = "prefill: a CUDA error was pending between layers";
+            return false;
+        }
         if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
         if (!layer(k)) return false;
         if (c0 == 0) {   // this run's first chunk: c0 is the offset within it, pos0 the absolute one
@@ -101,8 +117,7 @@ bool Prefill::Run::Chunk::execute() {
             if (per_layer || k == 0) {
                 char what[96];
                 if (per_layer)
-                    std::snprintf(what, sizeof what, "a prompt layer (layer %lld) of the first chunk",
-                                  (long long) steps[k].layer);
+                    std::snprintf(what, sizeof what, "a prompt layer (layer %lld) of the first chunk", (long long) steps[k].layer);
                 else
                     std::snprintf(what, sizeof what, "the first prompt layer's kernels");
                 // the checkpoint logs the error under `what`; a sticky failure poisons the context, so end the
