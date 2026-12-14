@@ -54,6 +54,32 @@ basalt::platform::HostMemory total_host_memory(const basalt::platform::HostMemor
 
 }  // namespace
 
+namespace {
+
+uint64_t fnv1a_bytes(uint64_t h, const void* data, size_t n) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+uint64_t complement_fingerprint(const std::string& path, uint64_t file_off, uint64_t bytes,
+                                const std::vector<uint64_t>& offsets) {
+    std::error_code ec;
+    const auto canon = std::filesystem::weakly_canonical(path, ec);
+    const std::string p = ec ? path : canon.string();
+    uint64_t h = 14695981039346656037ull;
+    h = fnv1a_bytes(h, p.data(), p.size());
+    h = fnv1a_bytes(h, &file_off, sizeof(file_off));
+    h = fnv1a_bytes(h, &bytes, sizeof(bytes));
+    if (!offsets.empty()) h = fnv1a_bytes(h, offsets.data(), offsets.size() * sizeof(uint64_t));
+    return h;
+}
+
+}  // namespace
+
 bool FileExpertSource::plan_cache_complement(
     LoadPlan& load_plan, const ExpertCache& cache, std::string& err, bool pin,
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
@@ -371,8 +397,12 @@ bool FileExpertSource::plan_cache_complement(
         }
     }
 
+    const std::string share_group = SharedRamRegion::env_group();
     const uint64_t spare_at = bytes;
-    if (bytes == 0 || bytes + spare_bytes > budget) {   // no room: an evicted expert has nowhere to go
+    if (!share_group.empty() && bytes > 0) {
+        // Keep the shared cache complement 100% immutable read-only across pool replicas.
+        spare_sizes.clear();
+    } else if (bytes == 0 || bytes + spare_bytes > budget) {   // no room: an evicted expert has nowhere to go
         if (spares_want_ > 0 && bytes > 0)
             basalt::log::warn("basalt", "FileExpertSource: the adaptive swaps have no free place: the %.2f GiB of experts "
                                         "leave no room in the RAM budget for the %.2f GiB of places",
@@ -390,20 +420,44 @@ bool FileExpertSource::plan_cache_complement(
 
     // The copy is allocated here and given its pages by the reads that fill it; it is pinned once they have landed
     // (pin_landed_complement), so the RAM it holds grows with the pass instead of being held for the whole of it.
+    complement_shared_.close();
     RamAllocation allocation;
     void* arena = nullptr;
     const uint8_t* host = nullptr;
     bool register_arena = false;   ///< ordinary memory registered with the driver after its reads
+    bool attached_shared = false;
     std::string note;
     // One alignment for both arena paths, so one call releases it whichever way it was chosen.
     constexpr size_t kArenaAlign = 2ull << 20;
     auto release = [&]() {   // nothing is pinned or locked before the reads
         if (arena == nullptr) return;
-        if (allocation.data()) allocation.reset();
+        if (complement_shared_.valid()) complement_shared_.close();
+        else if (allocation.data()) allocation.reset();
         else basalt::platform::free_aligned(arena);
         arena = nullptr;
     };
-    if (bytes > 0) {
+    if (bytes > 0 && !share_group.empty()) {
+        const std::string key = SharedRamRegion::make_key(
+            share_group, "exp", complement_fingerprint(path_, file_off_, bytes, offsets));
+        if (complement_shared_.open(key, ram_padded(bytes), "cache complement")) {
+            arena = complement_shared_.data();
+            host = static_cast<const uint8_t*>(arena);
+            register_arena = pin;
+            attached_shared = !complement_shared_.is_owner();
+            if (attached_shared) {
+                basalt::log::info("basalt",
+                                  "FileExpertSource: attached to shared RAM cache complement (%.2f GiB), skipping duplicate read",
+                                  (double) bytes / 1073741824.0);
+            } else {
+                basalt::log::info("basalt", "FileExpertSource: created shared RAM cache complement (%.2f GiB %s)",
+                                  (double) bytes / 1073741824.0, pin ? "page-locked" : "pageable resident");
+            }
+        } else {
+            basalt::log::warn("basalt",
+                              "FileExpertSource: shared RAM cache complement unavailable; falling back to private RAM");
+        }
+    }
+    if (bytes > 0 && arena == nullptr) {
         basalt::log::info("basalt", "FileExpertSource: allocating %.2f GiB %s cache complement",
                      (double) bytes / 1073741824.0, pin ? "page-locked" : "pageable resident");
         if (pin) {
@@ -454,25 +508,31 @@ bool FileExpertSource::plan_cache_complement(
     // evicts anything; ranges that are not block-aligned, or a file system without unbuffered reads, take the mapped copy.
     // Every placed expert counts its bytes — the copy lands beside the card's own copy of the same range; experts left
     // on the file are not placed at all.
-    const int load_file = fd_ >= 0 ? load_plan.file_fd(fd_) : load_plan.file(path_);   // the path when the descriptor did not open
     uint64_t read_bytes = 0;
-    for (int64_t layer = 0; layer < n_layers_; ++layer)
-        for (int64_t expert = 0; expert < n_expert_; ++expert) {
-            const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
-            if (offsets[index] == kNoComplement) continue;
-            LoadItem it;
-            it.file = load_file;
-            it.off = file_off_ + blob_off_at(layer, expert);
-            it.bytes = blob_bytes_at(layer, expert);
-            it.host = (uint8_t*) host + offsets[index];
-            it.count = it.bytes;
-            read_bytes += it.bytes;
-            load_plan.add(it);
-        }
+    if (!attached_shared) {
+        const int load_file = fd_ >= 0 ? load_plan.file_fd(fd_) : load_plan.file(path_);   // the path when the descriptor did not open
+        for (int64_t layer = 0; layer < n_layers_; ++layer)
+            for (int64_t expert = 0; expert < n_expert_; ++expert) {
+                const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+                if (offsets[index] == kNoComplement) continue;
+                LoadItem it;
+                it.file = load_file;
+                it.off = file_off_ + blob_off_at(layer, expert);
+                it.bytes = blob_bytes_at(layer, expert);
+                it.host = (uint8_t*) host + offsets[index];
+                it.count = it.bytes;
+                read_bytes += it.bytes;
+                load_plan.add(it);
+            }
+    }
     pending_complement_ = PendingComplement{0, false, note, pin, pin_t0, alloc_s, read_bytes, lend, n_slots,
                                             lend_from_slot, additional_gpu_pairs.size(), arena != nullptr && pin,
                                             register_arena, std::move(bounds)};
-    load_plan.after_reads([this](std::string&) { pin_landed_complement(); return true; });
+    load_plan.after_reads([this](std::string&) {
+        if (complement_shared_.valid() && complement_shared_.is_owner()) complement_shared_.mark_ready();
+        pin_landed_complement();
+        return true;
+    });
     complement_arena_ = arena;
     complement_allocation_ = std::move(allocation);
     complement_host_ = host;
@@ -517,7 +577,9 @@ void FileExpertSource::pin_landed_complement() {
     std::string& note = pc.note;
     const auto reg_t0 = std::chrono::steady_clock::now();
     if (pc.register_arena) {
-        RamPin rp = pin_ram(complement_allocation_, pc.bounds, /*mapped=*/true, &device);
+        RamPin rp = complement_shared_.valid()
+                        ? pin_ram(arena, complement_shared_.capacity(), bytes, pc.bounds, /*mapped=*/true, &device)
+                        : pin_ram(complement_allocation_, pc.bounds, /*mapped=*/true, &device);
         if (rp.allocation_backed) {
             partial_pin = bytes;
             note = "CUDA-pinned through host VMM";
@@ -559,8 +621,9 @@ void FileExpertSource::pin_landed_complement() {
 
 uint64_t FileExpertSource::pin_pending() const {
     const PendingComplement& pc = pending_complement_;
-    return pc.pin_after_reads && pc.register_arena && !complement_allocation_.allocation_pinned()
-               ? complement_allocation_.capacity() : 0;
+    if (!pc.pin_after_reads || !pc.register_arena) return 0;
+    if (complement_shared_.valid()) return complement_shared_.capacity();
+    return !complement_allocation_.allocation_pinned() ? complement_allocation_.capacity() : 0;
 }
 
 void FileExpertSource::release_complement() {
@@ -573,7 +636,8 @@ void FileExpertSource::release_complement() {
             else for (uint64_t off : complement_slice_at_) (void) cudaHostUnregister((uint8_t*) complement_arena_ + off);
         }
         if (complement_locked_ > 0) basalt::platform::unlock_resident((uint8_t*) complement_arena_ + complement_lock_off_, complement_locked_);
-        if (complement_allocation_.data()) complement_allocation_.reset();
+        if (complement_shared_.valid()) complement_shared_.close();
+        else if (complement_allocation_.data()) complement_allocation_.reset();
         else basalt::platform::free_aligned(complement_arena_);
     }
     complement_arena_ = nullptr;
