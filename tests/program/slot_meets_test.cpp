@@ -23,14 +23,12 @@ struct FakeSession final : basalt::model::ModelSession {
 };
 
 struct TestRuntime final : Runtime {
-    basalt::program::CommonOptions opts{};
-    basalt::core::ModelFile mf{};
-    std::string err_s{};
-    int64_t nv = 0;
-    std::optional<basalt::program::grammar::PackVocab> pv{};
     FakeSession sess{};
 
-    TestRuntime() : Runtime(opts, mf, err_s, nv, pv) {}
+    TestRuntime(basalt::program::CommonOptions& opts, basalt::core::ModelFile& mf,
+                std::string& err_s, const int64_t& nv,
+                std::optional<basalt::program::grammar::PackVocab>& pv)
+        : Runtime(opts, mf, err_s, nv, pv) {}
     int init_before_input() override { return 0; }
     int init_after_input() override { return 0; }
     void print_info() override {}
@@ -59,7 +57,12 @@ ConvCheckpoint make_cp(ConvCheckpoint::Source src, std::vector<int32_t> ids) {
 }
 
 void test_slot_meets_turn() {
-    TestRuntime rt;
+    basalt::program::CommonOptions opts{};
+    basalt::core::ModelFile model_file{};
+    std::string err_s{};
+    int64_t nv = 0;
+    std::optional<basalt::program::grammar::PackVocab> pv{};
+    TestRuntime rt(opts, model_file, err_s, nv, pv);
     rt.bs.resize(3);
 
     // Slot 0: holds 6 tokens, root=2, latest turn=4
