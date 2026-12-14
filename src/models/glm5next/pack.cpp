@@ -31,7 +31,9 @@ bool clamp_array(const Json& geo, const char* key, int n, std::vector<float>& ou
 }
 
 // The main or a drafter experts.layout: "layer gu down offset blob [up]" per line, a "# experts vN" header, dense lead
-// layers absent. Layers not listed keep their default (gu_type/d_type 0).
+// layers absent. Layers not listed keep their default (gu_type/d_type 0). v9 and later store their experts
+// Hadamard-folded (the `experts.hadamard` section the shared loader reads); glm5next does not read folded experts, so
+// such a layout is refused at its header.
 //
 // The layout's `blob` column is ONE expert's blob: a layer's region is all of its experts back to back, which is what
 // the offsets' spacing says and what the header's `total` counts. That is also the number everything downstream
@@ -45,7 +47,14 @@ bool read_expert_layout(const core::ModelFile& file, const char* section, int n_
     std::string line;
     int version = 0;
     while (std::getline(in, line)) {
-        if (line.rfind("# experts v", 0) == 0) version = std::atoi(line.c_str() + 11);
+        if (line.rfind("# experts v", 0) == 0) {
+            version = std::atoi(line.c_str() + 11);
+            if (version >= 9) {   // v9+ folds the experts through a Hadamard transform; this model has no such path
+                err = std::string(section) + ": the layout is v" + std::to_string(version) +
+                      "; v9 and later carry Hadamard-folded experts, which this model does not read";
+                return false;
+            }
+        }
         if (line.empty() || line[0] == '#') continue;
         std::istringstream ls(line);
         long long l, gu, d, up = -1;

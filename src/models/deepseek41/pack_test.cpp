@@ -404,6 +404,17 @@ int main() {
         expect_reject(sp, "v8 slot bytes mismatch", "widest expert");
     }
 
+    // A v9 layout (Hadamard-folded experts, the `experts.hadamard` transform) is refused at its header, before any
+    // layer line: this model does not read folded experts. The refusal is the behaviour; its wording is not asserted.
+    {
+        Spec sp;
+        sp.layout = "# experts v9: layer gu_type d_type offset max_blob_bytes up_type (n_expert 4, total 128)\n"
+                    "0 19 16 0 32 19\n1 19 16 128 32 19\n";
+        Pack p;
+        std::string err;
+        check(!try_open(sp, p, err), "v9 layout refused", err.empty() ? "no error string" : err);
+    }
+
     // Native-width dense tensor type validation (#1898)
     {
         Spec sp;
