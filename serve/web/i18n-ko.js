@@ -2,6 +2,13 @@ window.BASALT_LOCALES = window.BASALT_LOCALES || {};
 window.BASALT_LOCALES.ko = {
   name: "한국어",
   strings: {
+  "upgrade.update": "{version}(으)로 업데이트",
+  "upgrade.tip": "이 컴퓨터용 {version}을 내려받고 서버를 다시 시작합니다",
+  "upgrade.updating": "다운로드 {percent}%",
+  "upgrade.cancelTip": "다운로드 취소",
+  "upgrade.installing": "{version} 설치 중",
+  "upgrade.restarting": "서버 다시 시작 중",
+  "upgrade.retry": "업데이트 실패, 다시 시도",
   "totals.pricingAndTotals": "가격 및 누계",
   "hero.decode": "디코드",
   "hero.decodeLastRequest": "마지막 요청",
