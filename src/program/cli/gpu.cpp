@@ -59,7 +59,10 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
             c.info = (size_t) i < visible.size() ? visible[(size_t) i] : bp::GpuCard{};
             c.index = i;
             c.label = bp::gpu_label(visible, i);
-            if (read_free) c.free = basalt::core::card_free_bytes((int) d);
+            if (read_free) {   // with what the start replaces counted free (--plan-reclaim-mib), up to the card's memory
+                const uint64_t free = basalt::core::card_free_bytes((int) d), add = bp::reclaim_of(o.plan_reclaim, i);
+                c.free = c.info.vram > free ? std::min(free + add, c.info.vram) : free + (c.info.vram ? 0 : add);
+            }
             gc.cards.push_back(c);
             chosen_cards.push_back(c.info);
         }

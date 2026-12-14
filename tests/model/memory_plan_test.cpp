@@ -212,6 +212,22 @@ int main() {
         CHECK(has(j, "\"verdict\":\"ram\""));
         CHECK(has(j, "\"host\":{\"experts\":32,\"expert_bytes\":1073741824"));
     }
+    // memory a start replaces counted free: half the card held by a running server plans as the free card does, and each
+    // card says what it counted, up to its total
+    {
+        MemoryAsk a = ask("fp16", 32768);
+        a.cards[0].free = 8192 * kMiB;
+        reclaim(a.cards[0], 8192 * kMiB);
+        CHECK(a.cards[0].free == 16384 * kMiB && a.cards[0].reclaimed == 8192 * kMiB);
+        const std::string j = memory_json(planner, a);
+        CHECK(has(j, "\"verdict\":\"fits\""));
+        CHECK(has(j, "\"free\":17179869184,\"total\":17179869184,\"reclaimed\":8589934592,"));
+        CHECK(has(j, "\"largest_context\":{\"fp16\":{\"starts\":114688,\"fits\":81920},\"fp8\":{\"starts\":229376,\"fits\":163840}}"));
+        CardRoom r{0, 0, 15000 * kMiB, 16384 * kMiB};
+        reclaim(r, 4096 * kMiB);
+        CHECK(r.free == 16384 * kMiB && r.reclaimed == 1384 * kMiB);
+        CHECK(has(memory_json(planner, ask("fp16", 32768)), "\"reclaimed\":0,"));
+    }
     // one the card cannot hold: refused, in the planner's words
     {
         const std::string j = memory_json(planner, ask("fp16", 131072));
