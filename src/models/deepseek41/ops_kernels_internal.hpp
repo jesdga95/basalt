@@ -255,6 +255,7 @@ public:
         // come from the KV pool as they grow, the tier giving its copies way); a prompt borrows the copies; a card of a
         // split counts only its own layers' caches, and the image encoder opens with the first card's tier alone
         r.copies = m_.context_bytes(card_) + mod_room;
+        r.caches = m_.context_bytes(card_);
         // beside the homes a prompt keeps the full context's caches and a kHomeChunk chunk, and a shorter prompt (whose
         // caches are small) the largest chunk the context allows
         const uint64_t prompt_room = std::max(m_.context_bytes(card_) + prefillp::workspace_bytes(d, prefillp::kHomeChunk),

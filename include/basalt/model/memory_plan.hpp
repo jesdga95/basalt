@@ -1,0 +1,107 @@
+// include/basalt/model/memory_plan.hpp - the dry run of a start: where it would place every byte, card by card and in host
+// RAM, for --gpu-plan's "memory" section.
+//
+// A model's planner (ModelAdapter::plan_memory) sizes what its start sizes, by the same rules and from the same figures: the
+// pack's header, its meta JSON and its index sections (dense.index, experts.layout), the flags, and each card's free memory
+// read once a context exists there. It allocates nothing and reads no weight section, so it runs on a pack whose weight
+// sections are holes.
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "basalt/model/adapter.hpp"
+
+namespace basalt::core {
+class ModelFile;
+}
+
+namespace basalt::model {
+
+/// One chosen card, as the dry run sees it before anything is placed.
+struct CardRoom {
+    int device = 0;          ///< CUDA device in the start's view (0: the main card)
+    int visible = 0;         ///< its place in the --gpu-plan "cards" list (the chosen cards' visible index)
+    uint64_t free = 0;       ///< cudaMemGetInfo once a context exists on it
+    uint64_t total = 0;
+};
+
+/// What the dry run is asked: the flags as the start reads them, the request a session model's start is handed, and the
+/// rooms. `kv` and `context` are what to plan for (the flags' values, or one of the driver's alternatives); a planner reads
+/// them instead of the flags'.
+struct MemoryAsk {
+    const program::CommonOptions* o = nullptr;
+    LoadRequest req;
+    const core::ModelFile* file = nullptr;
+    std::vector<CardRoom> cards;
+    uint64_t host_available = 0;   ///< RAM available now (platform::available_memory)
+    std::string kv;
+    int64_t context = 0;
+};
+
+/// One card's part of the start.
+struct CardMemory {
+    int device = 0;
+    int visible = 0;               ///< CardRoom::visible of the card asked
+    std::string role;              ///< "main", "peer" (experts beside the main card), "split" (later layers)
+    uint64_t free = 0, total = 0;  ///< as read before the start
+    uint64_t reserve = 0;          ///< what the start keeps free on it (--vram-reserve-mib, or the model's default)
+    uint64_t weights = 0;          ///< dense weights and the copies made of them (head, int8 or FP8 forms), drafters included
+    uint64_t kv = 0;               ///< KV cache and recurrent state the start backs
+    uint64_t kv_per_token = 0;     ///< what one more position of context adds
+    uint64_t kv_full = 0;          ///< the KV at the whole context (above `kv` when it grows into other room as used)
+    uint64_t workspace = 0;        ///< prompt and decode-window buffers the start holds beside the caches
+    uint64_t runtime = 0;          ///< graphs, the CUDA runtime's own memory and what the first requests add
+    uint64_t vision = 0;           ///< the image encoder (--vision)
+    int64_t experts = 0;           ///< routed experts resident here at start
+    int64_t experts_full = 0;      ///< resident once the whole context is in use (elastic KV takes their room)
+    uint64_t expert_bytes = 0;
+    uint64_t used() const { return weights + kv + workspace + runtime + vision + expert_bytes; }
+};
+
+/// Host RAM the start takes.
+struct HostMemory {
+    int64_t experts = 0;           ///< routed experts the CPU computes (those no card holds)
+    uint64_t expert_bytes = 0;     ///< RAM holding experts (a page-locked copy may hold every expert)
+    std::string ple_mode;          ///< --ple-io for a model with an n-gram table: "direct" (read from the file per token) or "ram"
+    uint64_t ple = 0;              ///< the table's RAM (ram mode; direct mode reads it from the drive)
+    uint64_t pinned = 0;           ///< other page-locked buffers: the token embedding, codebooks, checkpoints
+    uint64_t available = 0;        ///< RAM available before the start
+    uint64_t total() const { return expert_bytes + ple + pinned; }
+};
+
+/// The dry run's answer. An empty `reason` holds a plan; otherwise `reason` says why the model has none.
+struct MemoryPlan {
+    std::string reason;
+    std::string kv;
+    int64_t context = 0;
+    int64_t longest = 0;           ///< the longest context the model takes (its trained one, or as the rope scaling stretches it)
+    int64_t experts_total = 0;     ///< the model's routed experts (0: a dense model)
+    uint64_t experts_total_bytes = 0;
+    std::vector<CardMemory> cards;
+    HostMemory host;
+    /// "fits": every byte on the cards; "ram": it starts with experts in RAM; "no": the start refuses.
+    std::string verdict;
+    std::string why;               ///< for "no": what is short, in the start's own words
+    /// Whether every expert stays on the cards with the whole context in use.
+    bool fits_full() const;
+};
+
+/// The verdict once a planner filled the cards and host: "no" when `why` is set, "ram" when experts are off the cards at
+/// start or at the whole context, else "fits".
+void settle(MemoryPlan& p);
+
+/// The plan for the asked flags, then for each of the model's KV formats the largest context that starts and the largest
+/// that keeps every byte on the cards: the "memory" object of the plan answer, or `null` with the reason.
+std::string memory_json(const ModelAdapter& adapter, MemoryAsk ask);
+
+/// The "memory" value of a start with no dry run: `null`, and the reason beside it as "memory_reason".
+std::string memory_null_json(const std::string& reason);
+
+/// The largest context in [lo, hi], a multiple of `step`, for which `ok(context)` holds; 0 when none does. `ok` must be
+/// monotone (true up to some context, false after).
+int64_t largest_context(int64_t lo, int64_t hi, int64_t step, const std::function<bool(int64_t)>& ok);
+
+}  // namespace basalt::model
