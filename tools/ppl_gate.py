@@ -291,19 +291,36 @@ def run(a) -> int:
                 if parallel > 1:
                     max_new = n_ctx - 1 - first
                     for ks in chunk_waves(nc, parallel):
+                        wave_lines = {}
                         for slot, k in enumerate(ks):
                             ids = ",".join(str(t) for t in chunks[k][:first + 1])
-                            eng.stdin.write(f"BGEN {slot} {max_new} ppl={k} ppl_t={a.t} {ids}\n")
+                            wave_lines[slot] = f"BGEN {slot} {max_new} ppl={k} ppl_t={a.t} {ids}\n"
+                            eng.stdin.write(wave_lines[slot])
                         eng.stdin.flush()
+                        waiting = []
                         done = 0
                         for line in eng.stdout:
                             if line.startswith("ERR"):
                                 print(f"pass {p + 1} wave {ks}: {line.strip()}")
                                 return 1
-                            if line.startswith("BDONE"):
-                                f = line.split()
+                            f = line.split()
+                            if not f:
+                                continue
+                            if f[0] == "DONE" and len(f) > 4:
+                                pp_ms += float(f[3])
+                            elif f[0] == "BWAIT":
+                                waiting.append((int(f[1]), wave_lines[int(f[1])]))
+                            elif f[0] == "BADM" and f[2] == "0":
+                                print(f"pass {p + 1} wave {ks}: slot {f[1]} was not admitted; see", out / "engine.log")
+                                return 1
+                            elif f[0] == "BDONE":
                                 hits += int(f[8]); look += int(f[9]); off += int(f[10])
+                                dec_ms += float(f[4])
                                 done += 1
+                                if waiting:
+                                    wslot, wline = waiting.pop(0)
+                                    eng.stdin.write(wline)
+                                    eng.stdin.flush()
                                 if done >= len(ks):
                                     break
                         else:
