@@ -24,6 +24,19 @@ void sort_small(int* v, int n, Less less) {
 }
 }  // namespace
 
+Session::Session(Engine& e, int b) : e_(e), b_(b) {
+    draws_.init((int) e_.n_vocab, [this](size_t bytes) -> void* {
+        return cudaMalloc(&bias_buffer_, bytes) == cudaSuccess ? bias_buffer_ : nullptr;
+    });
+}
+
+Session::~Session() {
+    if (bias_buffer_ != nullptr) {
+        const basalt::core::OnDevice head(e_.hist_dev);
+        cudaFree(bias_buffer_);
+    }
+}
+
 void Session::reset() {
     cum_ = basalt::core::DraftCumAdapt(e_.draft_table());
     acc_ = 0.6;
@@ -179,7 +192,7 @@ Result Session::decode_window(const basalt::model::DecodeRequest& r) {
     // a lone running slot takes the verifier's solo windows (captured graphs, no segment tables): faster than a batch window of one
     solo_win_ = e_.solo() || e_.solo_enter(b_, r.pos);
     if (solo_win_ || r.pos == 0) clear_drawn();
-    if (solo_win_) return e_.solo_window(b_, r);
+    if (solo_win_) return e_.solo_window(*this, r);
     if (e_.turns) return {Status::Error, "qwen4exp: the slot's solo windows could not start (no room for their graphs?)"};
     if (r.pos == 0 && !e_.commit_settle(err)) return {Status::Error, err};
     if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
@@ -516,10 +529,14 @@ Result Session::resample_row(int row, const uint32_t* allow_mask, const float* b
 
 
 Result Session::set_logit_bias(const float* bias) {
-    if (e_.turns) return e_.slot_bias(b_, bias);   // each slot's own bias, set before its window
-    if (solo_now()) return e_.solo_bias(bias);
-    // the verifier's bias is one for every row of a window, so a slot cannot take its own beside the others
-    if (bias != nullptr) return {Status::NotImplemented, "this model takes no logit_bias"};
+    if (bias == nullptr && !draws_.bias_on()) return {};
+    const basalt::core::OnDevice head(e_.hist_dev);
+    const cudaStream_t stream = e_.stage_ver(e_.n_stages - 1).stream();
+    std::string err;
+    if (!draws_.set_bias(bias, stream, err)) return {Status::Error, err};
+    // A pipelined slot can draw on either chain's head stream after admission.
+    if (bias != nullptr && e_.pipe_batch_on && cudaStreamSynchronize(stream) != cudaSuccess)
+        return {Status::Error, "qwen4exp: the logit bias upload failed"};
     return {};
 }
 
