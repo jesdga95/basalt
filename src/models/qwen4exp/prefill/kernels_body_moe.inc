@@ -43,6 +43,50 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
     selected_sum = fmaxf(warp_sum(selected_sum), 6.103515625e-5f);
     if (lane < KT) wout[t * KT + lane] = NORM ? selected / selected_sum : selected;
 }
+template <int REG, bool NORM>
+__global__ void route_var_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ wout,
+                                 int64_t T, int k_pick, int k_norm) {
+    const int64_t t = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (t >= T) return;
+    const int lane = threadIdx.x & 31;
+    const float* lg = logits + t * (REG * 32);
+    float v[REG];
+#pragma unroll
+    for (int i = 0; i < REG; ++i) v[i] = lg[lane + i * 32];
+    float mx = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < REG; ++i) mx = fmaxf(mx, v[i]);
+    mx = warp_max(mx);
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < REG; ++i) { v[i] = expf(v[i] - mx); sum += v[i]; }
+    const float rcp = 1.0f / warp_sum(sum);
+#pragma unroll
+    for (int i = 0; i < REG; ++i) { v[i] *= rcp; if (isnan(v[i])) v[i] = -FLT_MAX; }
+    const int n_norm = (NORM && k_norm > 0) ? k_norm : k_pick;
+    const int n_iter = (NORM && n_norm > k_pick) ? n_norm : k_pick;
+    float selected = 0.0f, selected_sum = 0.0f;
+    for (int rank = 0; rank < n_iter; ++rank) {
+        float best = v[0];
+        int ex = lane;
+#pragma unroll
+        for (int i = 1; i < REG; ++i) if (v[i] > best) { best = v[i]; ex = lane + i * 32; }
+#pragma unroll
+        for (int m = 16; m; m >>= 1) {
+            const float ob = __shfl_xor_sync(0xffffffffu, best, m);
+            const int oi = __shfl_xor_sync(0xffffffffu, ex, m);
+            if (ob > best || (ob == best && oi < ex)) { best = ob; ex = oi; }
+        }
+        if ((ex & 31) == lane) {
+            v[ex / 32] = -INFINITY;
+            if (rank < n_norm) selected_sum += best;
+        }
+        if (lane == 0 && rank < k_pick) ids[t * k_pick + rank] = ex;
+        if (rank < k_pick && rank == lane) selected = best;
+    }
+    selected_sum = fmaxf(warp_sum(selected_sum), 6.103515625e-5f);
+    if (lane < k_pick) wout[t * k_pick + lane] = NORM ? selected / selected_sum : selected;
+}
 // Pack blob: gate/up codes [1280][640 B], down codes [2560][160 B], gate/up scales [1280][40] f16, down scales [2560][10] f16
 template <bool HALF>
 __global__ void blob_dequant_kernel(const uint8_t* __restrict__ blob, uint16_t* __restrict__ gu16,
@@ -139,7 +183,18 @@ __global__ void moe_combine_dyn_kernel(const float* __restrict__ Dm, const int32
     bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
 }
 
-// moe_combine_kernel over BF16 slot rows
+// moe_combine16_kernel for a pick count it is not built for
+__global__ void moe_combine16_dyn_kernel(const uint16_t* __restrict__ Dm, const int32_t* __restrict__ slot,
+                                         const float* __restrict__ w, const uint16_t* __restrict__ shared,
+                                         const float* __restrict__ sg, uint16_t* __restrict__ bo, int64_t T, int k) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * N) return;
+    const int64_t t = i / N, d = i % N;
+    float s = 0.0f;
+    for (int j = 0; j < k; ++j)
+        s = fmaf(w[t * k + j], __uint_as_float((uint32_t) Dm[(int64_t) slot[t * k + j] * N + d] << 16), s);
+    bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
+}
 template <int KT>
 __global__ void moe_combine16_kernel(const uint16_t* __restrict__ Dm, const int32_t* __restrict__ slot,
                                      const float* __restrict__ w, const uint16_t* __restrict__ shared,

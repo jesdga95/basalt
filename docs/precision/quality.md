@@ -14,9 +14,9 @@ Numerics changes: report these next to the previous build's, with the paired err
 
 ## Lossy routing flags
 
-Two opt-in flags on every mixture-of-experts model trade accuracy for fewer experts that no GPU holds. Each one given is named in
+Opt-in flags on mixture-of-experts models trade accuracy for lower expert bandwidth or a different active expert count. Each one given is named in
 the start's one lossy warning, `--serve` reports it (`INFO lossy=`), `basalt-bench` marks the run LOSSY and `--community`
-refuses it.
+refuses it (a community benchmark row cannot carry lossy routing overrides).
 
 - `--route-tail-skip [R]`: in a decode window, an expert no GPU holds is neither copied nor computed when every entry of the window
   that names it ranks R or lower by router weight (0-based of the model's k routed experts). Its entries get weight 0; the other
@@ -26,6 +26,7 @@ refuses it.
   sigmoid one (DeepSeek, Hy4, ERNIE-5.5). The weights stay the router's own scores of the picked experts, normalised over the picks as the
   model normalises them. LAMBDA is in (0, 16]; the flag alone is each model's own default (0.5 on Flash-Next, 0.1 on
   DeepSeek, 0.01 on Hy4, 0.05 on ERNIE-5.5), since the scores' scales differ.
+- `--route-top-k K` and `--route-norm-corr on|off` (`qwen4exp`): overrides the active routed expert count per token (`1 <= K <= min(16, n_expert)`) across prefill, decode, and verify. With `--route-norm-corr on` (the default), routed weights are normalized by the sum of the model's trained top-`k_train` softmax probabilities ("Watch Your Norms", Eq. 4) instead of renormalizing over `K`, limiting output norm drift when `K != k_train`. Unset (or `K == k_train`), the default compiled kernels run unchanged.
 
 "Held" means a main-card slot or a second card's. Both flags are off for prompts and for the drafters' own routing, and off when
 every expert is held by a GPU (nothing to skip). DeepSeek and Hy4 read which experts are held at the start of each decode window,

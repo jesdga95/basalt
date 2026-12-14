@@ -50,19 +50,25 @@ void read_route_flag(Flag flag, FlagArgs& args, RouteFlags& r, int& code) {
 
 std::optional<int> finish_route_flags(program::CommonOptions& o, int top_k, float prior_bare, const char* area) {
     RouteFlags& r = o.route;
+    const int eff_k = r.top_k > 0 ? r.top_k : top_k;
     if (r.prior == RouteFlags::kPriorBare) r.prior = prior_bare;
     if (r.tail_skip != 0) {
-        if (top_k < 2) {
-            basalt::log::error(area, "--route-tail-skip needs the model's routed experts per token");
+        if (eff_k < 2) {
+            basalt::log::error(area, "--route-tail-skip needs at least 2 routed experts per token");
             return 2;
         }
-        if (r.tail_skip == RouteFlags::kTailSkipBare) r.tail_skip = top_k - 1;
-        if (r.tail_skip >= top_k) {
-            basalt::log::error(area, "--route-tail-skip: R must be 1..%d (the model routes %d experts per token)", top_k - 1, top_k);
+        if (r.tail_skip == RouteFlags::kTailSkipBare) r.tail_skip = eff_k - 1;
+        if (r.tail_skip >= eff_k) {
+            basalt::log::error(area, "--route-tail-skip: R must be 1..%d (the model routes %d experts per token)", eff_k - 1, eff_k);
             return 2;
         }
     }
     char effect[128];
+    if (r.top_k > 0) {
+        std::snprintf(effect, sizeof effect, "--route-top-k %d overrides active experts per token (Eq.4 norm corr %s)",
+                      r.top_k, r.norm_corr ? "on" : "off");
+        o.lossy.push_back({"--route-top-k", effect});
+    }
     if (r.prior > 0.0f) {
         std::snprintf(effect, sizeof effect, "--route-prior %g changes expert routing", (double) r.prior);
         o.lossy.push_back({"--route-prior", effect});

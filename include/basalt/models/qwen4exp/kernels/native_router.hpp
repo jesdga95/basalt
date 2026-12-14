@@ -11,13 +11,15 @@ namespace basalt::kernels {
 // computed probabilities select the lower expert index. All spans must be
 // four-byte aligned and outputs disjoint from each other and the input.
 // Requires a nonnull ordered CUDA stream. No allocation or synchronization.
-// Built for 512 or 256 experts and 10 or 8 picks (native_router_supported); anything else throws.
+// Built for 512 or 256 experts and 1..16 picks (native_router_supported); anything else throws.
+// `k_norm` > 0 applies "Watch Your Norms" (arXiv:2612.13386 Eq. 4): divides the selected k probabilities by the sum
+// of the top `k_norm` (trained k) probabilities rather than top-k (0 = standard renorm over k).
 bool native_router_supported(int64_t n_expert, int64_t k);
-void native_router(const float* logits, int32_t* ids, float* weights, int n_expert, int k, void* stream);
+void native_router(const float* logits, int32_t* ids, float* weights, int n_expert, int k, void* stream, int k_norm = 0);
 /// n_tok rows at once (logits [n,n_expert], ids/weights [n,k]); each row exactly as the single call.  `norm` false: the k
 /// weights are the softmax probabilities as they are, not renormalised to sum to one.
 void native_router_multi(const float* logits, int32_t* ids, float* weights, int n_tok, int n_expert, int k, void* stream,
-                         bool norm = true);
+                         bool norm = true, int k_norm = 0);
 /// Where native_router_plan writes the plan of a window whose routed experts are all resident (resident_plan's
 /// arguments, verify_kernels.hpp, without `skip`: an expert not in VRAM empties the plan and sets *plan_err).
 struct ResidentPlanArgs {
@@ -35,7 +37,7 @@ struct ResidentPlanArgs {
 /// (n_tok * k at most kRoutePlanMax).
 inline constexpr int kRoutePlanMax = 1024;
 void native_router_plan(const float* logits, int32_t* ids, float* weights, int n_tok, int n_expert, int k, bool norm,
-                        const ResidentPlanArgs& plan, void* stream);
+                        const ResidentPlanArgs& plan, void* stream, int k_norm = 0);
 /// Residency-biased routing (opt-in, changes the output): n_tok rows as native_router_multi, except that an
 /// expert a GPU holds (any table of `held` has a slot for it) is picked as if its probability were exp(lambda) times
 /// larger. Only the selection is biased: the weights are the router's own probabilities of the picked experts,

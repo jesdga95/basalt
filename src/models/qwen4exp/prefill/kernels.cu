@@ -9,6 +9,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <atomic>
 
 #include <cfloat>
 #include <cmath>
@@ -226,11 +227,11 @@ void gr_broadcast(const float* e, uint16_t* R, int64_t T, void* stream) {
         default: prefill_flash::gr_broadcast(e, R, T, stream);
     }
 }
-void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, int64_t k, void* stream, bool norm) {
+void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, int64_t k, void* stream, bool norm, int k_norm) {
     switch (shape_index()) {
-        case kMoeShape: prefill_moe::route(logits, ids, weights, T, n_expert, k, stream, norm); break;
-        case kA3bShape: prefill_a3b::route(logits, ids, weights, T, n_expert, k, stream, norm); break;
-        default: prefill_flash::route(logits, ids, weights, T, n_expert, k, stream, norm);
+        case kMoeShape: prefill_moe::route(logits, ids, weights, T, n_expert, k, stream, norm, k_norm); break;
+        case kA3bShape: prefill_a3b::route(logits, ids, weights, T, n_expert, k, stream, norm, k_norm); break;
+        default: prefill_flash::route(logits, ids, weights, T, n_expert, k, stream, norm, k_norm);
     }
 }
 void route_count(const int32_t* ids, int64_t n, uint32_t* hist, int n_expert, void* stream) {

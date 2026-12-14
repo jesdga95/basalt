@@ -201,9 +201,9 @@ project_bf16(x, (const uint16_t*) w_router->data, b.logits, g.n_embd, g.n_expert
 // ---- routing: softmax over ALL experts, stable descending argsort with ties by index, gather, renormalise
 // the native fused router is built for 512 or 256 experts and 10 or 8 picks; anything else takes the generic top-k kernel
 if (native_router_supported(g.n_expert, k) && g.norm_topk) {
-    try { native_router(b.logits, b.ids, b.weights, (int) g.n_expert, (int) k, stream); }
+    try { native_router(b.logits, b.ids, b.weights, (int) g.n_expert, (int) k, stream, (int) g.norm_k()); }
     catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
-} else router_top10(b.logits, 1, (int) g.n_expert, (int) k, b.ids, b.weights, stream, g.norm_topk);
+} else router_top10(b.logits, 1, (int) g.n_expert, (int) k, b.ids, b.weights, stream, g.norm_topk, (int) g.norm_k());
 // ---- THE DOORBELL, AND IT IS THE WHOLE POINT OF THE PROTOCOL.  The routed experts' INPUT (`x`) and the miss list
 // (`ids`, `weights`) are published to the host HERE, before anything that depends on them, so a CPU pool can start
 // on them while the GPU keeps working.  Both the copy and the ring are captured into `G[l]` like anything else - a

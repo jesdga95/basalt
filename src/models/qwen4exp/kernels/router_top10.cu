@@ -57,7 +57,7 @@ constexpr int RT_MAX_THREADS = 512;
 /// One BLOCK per token, so the reductions have somewhere to happen.  `n_tokens` is 1 in decode; the grid keeps
 /// the batch case working without a second code path.
 __global__ void router_top10_kernel(const float* __restrict__ logits, int n_tokens, int n_expert, int k,
-                                    int* __restrict__ ids, float* __restrict__ weights, bool renorm) {
+                                    int* __restrict__ ids, float* __restrict__ weights, bool renorm, int k_norm) {
     // **`s_taken` IS FIRST SO THE OTHER TWO KEEP THEIR ALIGNMENT WITHOUT AN OFFSET PARAMETER**, and `s_p`'s
     // existing `s_ex + n_expert` stays correct because it is relative to `s_ex`.  One byte per expert.
     extern __shared__ unsigned char s_raw[];
@@ -67,6 +67,7 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
     __shared__ float s_red[RT_MAX_THREADS / 32];
     __shared__ int s_rid[RT_MAX_THREADS / 32];
     __shared__ double s_sum;
+    __shared__ double s_norm_sum;
 
     const int t = blockIdx.x;
     if (t >= n_tokens) return;
@@ -129,9 +130,12 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
     // LOWEST index on a tie, which is exactly the rule the rank loop spelled out as
     // `else if (f < e && pf == pe) ++rank`.  A stable descending top-k, ties by index.
     for (int e = tid; e < n_expert; e += nt) s_taken[e] = 0;
+    if (tid == 0) s_norm_sum = 0.0;
     __syncthreads();
 
-    for (int i = 0; i < k; ++i) {
+    const int n_norm = (renorm && k_norm > 0) ? (k_norm < n_expert ? k_norm : n_expert) : k;
+    const int n_pick = (renorm && n_norm > k) ? n_norm : k;
+    for (int i = 0; i < n_pick; ++i) {
         float bv = -INFINITY;
         int bi = n_expert;               // a sentinel that loses to every real index
         for (int e = tid; e < n_expert; e += nt) {
@@ -163,8 +167,11 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
                         if (!s_taken[e]) { ix = e; break; }
                     }
                 }
-                ids[(size_t) t * k + i] = ix;
-                weights[(size_t) t * k + i] = v;
+                if (i < k) {
+                    ids[(size_t) t * k + i] = ix;
+                    weights[(size_t) t * k + i] = v;
+                }
+                if (i < n_norm) s_norm_sum += (double) v;
                 if (ix < n_expert) s_taken[ix] = 1;
             }
         }
@@ -172,11 +179,9 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
     }
     __syncthreads();
 
-    // ---- renormalise, with ggml's lower clamp.  Order preserved.
+    // ---- renormalise (or Eq. 4 per-token calibration over top-k_norm), with ggml's lower clamp. Order preserved.
     if (renorm && tid == 0) {
-        double s = 0.0;
-        for (int i = 0; i < k; ++i) s += (double) weights[(size_t) t * k + i];
-        const double sc = fmax(s, 6.103515625e-05);       // 2**-14
+        const double sc = fmax(s_norm_sum, 6.103515625e-05);       // 2**-14
         for (int i = 0; i < k; ++i)
             weights[(size_t) t * k + i] = (float) ((double) weights[(size_t) t * k + i] / sc);
     }
@@ -188,10 +193,10 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
 }  // namespace
 
 void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
-                  void* stream, bool renorm) {
+                  void* stream, bool renorm, int k_norm) {
     if (n_tokens <= 0 || n_expert <= 0 || k <= 0) return;
-    if (k > 64) {
-        basalt::log::error("basalt", "router_top10: k %d exceeds the kernel's 64", k);
+    if (k > 64 || k_norm > 64) {
+        basalt::log::error("basalt", "router_top10: k %d / k_norm %d exceeds the kernel's 64", k, k_norm);
         std::exit(1);
     }
     if (n_expert > RT_MAX_THREADS * 64) {
@@ -220,7 +225,7 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
         }
     }
     router_top10_kernel<<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
-        logits, n_tokens, n_expert, k, ids, weights, renorm);
+        logits, n_tokens, n_expert, k, ids, weights, renorm, k_norm);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "router_top10 launch: %s", cudaGetErrorString(e));

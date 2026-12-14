@@ -35,6 +35,27 @@ int model(Context& context) {
                 select_shape(g);
                 g.native_dense = o.native_dense;
                 g.hc_bf16 = o.hc_bf16;
+                g.n_expert_train = g.n_expert_used;
+                g.route_norm_corr = o.route.norm_corr;
+                if (o.route.top_k > 0) {
+                    if (g.dense()) {
+                        basalt::log::error("basalt generate", "%s: --route-top-k applies only to MoE models", o.model.c_str());
+                        return 2;
+                    }
+                    const int64_t k_max = std::min<int64_t>(16, g.n_expert);
+                    if (o.route.top_k < 1 || o.route.top_k > k_max) {
+                        basalt::log::error("basalt generate", "%s: --route-top-k %d out of range 1..%lld",
+                                           o.model.c_str(), o.route.top_k, (long long) k_max);
+                        return 2;
+                    }
+                    g.n_expert_used = o.route.top_k;
+                    if (g.n_expert_used != g.n_expert_train) {
+                        basalt::log::info("basalt generate",
+                                          "routing override: top-k %lld -> %lld (Watch Your Norms Eq. 4 per-token norm calibration: %s)",
+                                          (long long) g.n_expert_train, (long long) g.n_expert_used,
+                                          g.route_norm_corr ? "on" : "off");
+                    }
+                }
                 K = g.n_expert_used;
                 keys = basalt::model::rope_keys(model_gguf, "qwen4exp");
             } catch (const std::exception& e) {

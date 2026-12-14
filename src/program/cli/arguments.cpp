@@ -309,6 +309,14 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         if (code != 0) return code;
         break;
     }
+    case Flag::route_top_k:
+        if (v.number < 1 || v.number > 16) {
+            basalt::log::error("basalt", "--route-top-k: K must be in [1, 16]");
+            return 2;
+        }
+        o.route.top_k = (int) v.number;
+        break;
+    case Flag::route_norm_corr: o.route.norm_corr = text == "on"; break;
     default: {   // a model's own
         int code = 0;
         if (adapter == nullptr || !adapter->apply_flag(row, v, args, o, code)) {

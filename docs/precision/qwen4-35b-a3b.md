@@ -226,3 +226,19 @@ Scored over the full [quality suite](quality-suite.md) (`417` conversations, `20
 | Fused int8 v2 prefill (prompts >= 2,048) | 7 long convs (4,011 rows) | 0.05258 ± 0.00403 | 94.47 ± 0.24% | — |
 
 Paired on the same rows, fused int8 v2 against MMQ is `dKLD +0.000039 ± 0.000032` and `dtop-1 -0.005 ± 0.004` points over all 417 conversations (`+0.0020 ± 0.0013` KLD and `-0.25 ± 0.18` points on the 7 long-prompt conversations, 3 lower and 4 higher, within 95% CI); the 410 shorter conversations match identically.
+
+### Routed top-k override (`--route-top-k`, `--route-norm-corr`)
+
+`--route-top-k K` overrides `k_train = 8` active routed experts per token (`1..16`, opt-in and marked `LOSSY`). With `--route-norm-corr on` (default), weights keep the top-`k_train` softmax sum as denominator (Eq. 4 norm calibration) rather than renormalizing over `K`.
+
+Paired on the [quality suite](quality-suite.md) smoke slice (`21` conversations, `13,288` assistant rows, `2,000` conversation-bootstrap resamples, `--kv int8`) against `ref_qwen4_35b_assistant.safetensors` (`6ad492ae43420865c5fa0fb73b1fab16a71a2c285f7ed9028a2293cf3dee3957`) on the abliterated NVFP4 pack:
+
+| Setting | Paired `dKLD` vs `K=8` | Paired `dtop-1` vs `K=8` | KLD mean | Top-1 | PPL ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `K=8` (default) | — | — | 0.1010 ± 0.0203 | 92.14 ± 1.16% | 1.0903 ± 0.0197 |
+| `K=6`, `--route-norm-corr on` | +0.0550 ± 0.0124 | -2.22 ± 0.39% | 0.1560 ± 0.0322 | 89.92 ± 1.50% | 1.1547 ± 0.0329 |
+| `K=4`, `--route-norm-corr on` | +0.1900 ± 0.0373 | -6.19 ± 1.00% | 0.2910 ± 0.0569 | 85.95 ± 2.12% | 1.3446 ± 0.0764 |
+| `K=4`, `--route-norm-corr off` | +0.3695 ± 0.0613 | -10.37 ± 1.41% | 0.4705 ± 0.0811 | 81.77 ± 2.54% | 1.6264 ± 0.1411 |
+| `K=16`, `--route-norm-corr on` | +0.1233 ± 0.0218 | -3.73 ± 0.55% | 0.2243 ± 0.0415 | 88.42 ± 1.68% | 1.2269 ± 0.0486 |
+
+Paired directly at `K=4`, `--route-norm-corr on` against `off` lowers KLD by `-0.1796 ± 0.0258` and raises top-1 by `+4.18 ± 0.49` points. Leaving `--route-top-k` unset keeps the default compiled kernels bitwise identical to baseline.
