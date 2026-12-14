@@ -203,6 +203,16 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         tl = self.__dict__.setdefault("_ptl", threading.local())
         tl.state = {**(getattr(tl, "state", None) or {}), **update}
 
+    def _set_resume_effective(self, eff_prompt: int | None, eff_cap: int | None) -> None:
+        """Update this thread's live prompt/cap in logical pass coordinates after a batch sub-run commits."""
+        tl = self.__dict__.setdefault("_ptl", threading.local())
+        state = dict(getattr(tl, "state", None) or {})
+        if eff_prompt is not None:
+            state["prompt"] = eff_prompt
+        if eff_cap is not None:
+            state["cap"] = eff_cap
+        tl.state = state
+
     def _reset_read(self) -> None:
         self.__dict__.setdefault("_ptl", threading.local()).state = None
 
