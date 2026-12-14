@@ -56,8 +56,8 @@ some models only, the tests, or a generator of your own: [building](docs/buildin
 
 Then check the machine. `basalt doctor` names each missing piece (driver, GPU, cuBLAS, Python packages) in one line with
 its fix, and `basalt serve` runs the same checks before it starts. The Windows archive needs the CUDA 13 cuBLAS DLLs at
-run time — `cublas64_13.dll`, `cublasLt64_13.dll` and the `cudart64_13.dll` cuBLAS itself loads — beside `basalt.exe` or
-on `PATH`; `doctor` names them when they are missing:
+run time — `cublas64_13.dll` and `cublasLt64_13.dll` — beside `basalt.exe` or on `PATH`; `doctor` names the cuBLAS DLL
+it could not load:
 
 ```sh
 bin/basalt doctor
