@@ -10,6 +10,7 @@ Writes nothing; returns True when everything agrees. Needs numpy.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import re
@@ -362,3 +363,21 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
 
     print(f"verify: {'OK' if not problems else str(len(problems)) + ' problems'} in {time.time() - t0:.0f} s")
     return not problems
+
+
+def _main(argv=None) -> int:
+    """The command the module's name promises: the same work as tools/convert/convert.py --verify, on its own."""
+    ap = argparse.ArgumentParser(
+        prog="verify_pack.py",
+        description="Read a .basalt file back and check it against the GGUF it was converted from: every "
+                    "section's SHA-256 and every source tensor's bytes. Writes nothing.")
+    ap.add_argument("pack", help="the .basalt file")
+    ap.add_argument("--gguf", action="append", metavar="FILE", required=True,
+                    help="the source GGUF file(s), in shard order (repeat per shard)")
+    ap.add_argument("--workers", type=int, default=16, help="threads reading the pack")
+    a = ap.parse_args(argv)
+    return 0 if verify(a.pack, a.gguf, a.workers) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(_main())
