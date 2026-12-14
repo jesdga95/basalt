@@ -247,8 +247,12 @@ function cacheList(conv, live) {
   if (!ram && !diskN && !refused && !evicted && !ramOff && !diskOff) return "";
   let rows = ramOff ? kv(esc(BTI18N.t('requests.ramTier')), esc(BTI18N.t('requests.tierOff')), "off")
                     : kv(esc(BTI18N.t('requests.ramTier')), esc(BTI18N.t('requests.chatCachedLine', { n: ram, gib: gib(conv.bytes) })));
+  // the GiB beside the budget is the figure the tier's cap is enforced against: disk_bytes counts the conversations
+  // queued for the writer too, whose files do not exist yet, so one park in flight read as a tier near its cap while
+  // the trim's own figure sat well under it (#2581). An engine too old to report the counted figure keeps its number.
   rows += diskOff ? kv(esc(BTI18N.t('requests.diskTier')), esc(BTI18N.t('requests.tierOff')), "off")
-                  : diskOn ? kv(esc(BTI18N.t('requests.diskTier')), esc(BTI18N.t('requests.diskTierLine', { n: diskN, gib: gib(conv.disk_bytes), budget: gib(conv.disk_budget) })))
+                  : diskOn ? kv(esc(BTI18N.t('requests.diskTier')), esc(BTI18N.t('requests.diskTierLine', {
+                      n: diskN, gib: gib(num(conv.disk_counted) ? conv.disk_counted : conv.disk_bytes), budget: gib(conv.disk_budget) })))
                            : "";
   if (diskOn) {
     // the tier's own counters: what moved, what was lost, and what admission turned away
