@@ -711,7 +711,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self.read_ms = getattr(self, "read_ms", 0.0) + float(f[3])
         self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
                      "decode_ms": float(f[4]), "finish": f[5]}
-        pp = self.prompt_progress()
+        pp = self.prompt_progress() if hasattr(self, "prompt_progress") else {}
         if pp.get("cap"):
             self.last["effective_cap"] = pp["cap"]
         if pp.get("prompt"):
