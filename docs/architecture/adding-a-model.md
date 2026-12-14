@@ -52,6 +52,28 @@ A session forwards these to the shared pieces and writes none of them itself:
 The prompt read, the windows and their draw, the caches with their parked form, and the placement stay the model's: each port's
 grid, yield points, sync points and cache layout differ.
 
+## The KV floor
+
+`--kv-pool full|N` holds a floor of KV pages from start, and `--gpu-plan` lays out the same floor. A model with a KV pool
+writes one pure function per card that both use, from the pack and the flags alone (no session, no device memory):
+
+```cpp
+core::KvFloorShape kv_floor_shape(/* pack, flags, card */);
+// label: the card's name in a refusal ("CUDA1"), empty on one card
+// plan:  {slots, context, conv(p)}: the bytes of pages one conversation of p positions maps, drafter included, each
+//        cache's granules whole (core::kv_pages); `first` when the first slot maps differently
+// after: what opens after the floor on the card and must still fit (the expert tier's least placement), 0 when none
+```
+
+The start holds it with `core::hold_kv_floor(pool, floor, shape, budget, err)` (`core/pooled_kv.hpp`). The plan lays it
+with `model::plan_kv_floor` and `model::lay_kv_floor` (`model/memory_plan.hpp`), giving each card its free memory, the
+pool's budget and the pages its start holds already. Both refuse a floor with the same text and the same count that fits
+(`core::kv_floor_refusal`); a context one conversation does not fit is refused first, floor or not
+(`core::kv_pool_context_refusal`). A floor the expert tier counts as placed is passed to it through `TierAsk`.
+
+A model whose caches are allocated whole at start (`glm5next`, `qwen35` with `--kv-resident`) has no pool and no shape: its
+floor is held already, and `--kv-pool full|N` changes nothing.
+
 ## The model registry
 
 `src/models/registry_table.cpp` is the one list of every supported model, and `src/program/model_registry.cpp` matches a pack against it and reads its quant. The pack's display name is read nowhere. The table sits under `src/models/` because shared code may not name a model; it is data only and lists every model whether or not the build has it, so a build of one model reads another's pack the same way. A new model needs:

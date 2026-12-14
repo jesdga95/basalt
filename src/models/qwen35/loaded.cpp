@@ -3,6 +3,7 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/core/start_refusal.hpp"
+#include "basalt/core/vmm.hpp"
 
 namespace basalt::models::qwen35 {
 namespace {
@@ -214,7 +215,7 @@ model::Result Loaded::attach(const model::LoadRequest& req, std::vector<std::uni
         std::string err;
         // with the KV pool a slot costs nothing idle: slots past the first are made while the pool still holds one
         // conversation of the whole context (running slots are admitted by its pages)
-        if (i > 0 && !dense::room_for_session(*model_, reserve, *sessions.front())) {
+        if (i > 0 && !dense::room_for_session(*model_, reserve)) {
             basalt::log::info("basalt qwen35", "%d slots of %d: the next would leave the KV pool short of one conversation "
                               "of the whole context", i, req.sessions);
             break;
@@ -223,7 +224,7 @@ model::Result Loaded::attach(const model::LoadRequest& req, std::vector<std::uni
         if (!s) return {model::Status::Error, err};
         sessions.push_back(std::move(s));
     }
-    if (std::string err; !sessions.empty() && !dense::size_kv_pool(*model_, reserve, *sessions.front(), err))
+    if (std::string err; !sessions.empty() && !dense::size_kv_pool(*model_, reserve, err))
         return {model::Status::Error, err};
     return {};
 }
@@ -904,6 +905,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     dense::Options o = run_options(gg, ask.context, req.sessions, req.spec, req.draft, req.vision, ask.kv, req.kv_resident,
                                    req.diag_mtp_drafter);
     o.kv_pool = o.kv_resident == 0;
+    o.kv_floor = o.kv_pool ? req.kv_floor : 0;
     dense::BlockDrafter bd;
     if (o.drafter == dense::Drafter::Block) {
         if (!block_meta(gg, bd, g.n_embd, g.n_layers, err)) {
@@ -985,13 +987,17 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                 std::to_string((unsigned long long) (need_b >> 20)) + " MiB, " + std::to_string((unsigned long long) (after_weights >> 20)) +
                 " MiB are free; lower --max-context or --max-running";
     } else if (o.kv_pool) {
-        // the pool's room once the workspaces are placed holds one conversation of the whole context
+        // the pool's room once the workspaces are placed (dense::size_kv_pool): one conversation of the whole context beside
+        // its graphs, then the floor the slots asked hold, the floor's pages alone, beside each one's graphs
         const uint64_t taken = copies + c.workspace + c.reserve;
         const uint64_t room = after_weights > taken ? after_weights - taken : 0;
-        if (room < c.kv_full)
-            p.why = "qwen35: the KV pool has " + std::to_string((unsigned long long) (room >> 20)) + " MiB, one conversation of " +
-                    std::to_string((long long) o.max_context) + " positions needs " +
-                    std::to_string((unsigned long long) (c.kv_full >> 20)) + " MiB; lower --max-context";
+        const core::KvFloorShape shape = dense::kv_floor_shape(g, o, bd, core::vmm::supported() ? core::vmm::granularity() : 0);
+        const core::KvFloorPlan one{1, o.max_context, [&](int64_t q) { return shape.plan.conv(q) + dense::kSessionGraphs; }};
+        p.why = core::kv_pool_context_refusal("", one, room);
+        std::vector<model::KvFloorLaid> laid;
+        if (p.why.empty())
+            p.why = model::plan_kv_floor(o.kv_floor, {{shape, room, room, (uint64_t) shape.plan.slots * dense::kSessionGraphs, 0}}, laid);
+        if (!laid.empty()) model::lay_kv_floor(c, laid[0]);
     }
     p.cards.push_back(c);
     p.host.available = ask.host_available;

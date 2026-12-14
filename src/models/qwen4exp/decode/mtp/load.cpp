@@ -134,10 +134,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     // with a store per batch slot (below) a store keeps the last pages of its sequence, the window and the cells a turn
     // may roll back, as a ring (page p at p % ring); a streamed ring then reaches as far back, so every page a store
     // keeps has its place in it when the sequence is swapped in
-    const int64_t store_ring = windowed ? (window + kStoreRollback + 4 * (int64_t) max_t + 64 + s.page_size - 1) /
-                                              s.page_size + 1
-                                        : 0;
-    if (windowed && n_stores_ > 0) ring = store_ring * s.page_size;
+    if (windowed && n_stores_ > 0) ring = store_layout(g, max_cells, -1, max_t, window).pages * s.page_size;
     // K8V4 never applies to the drafter: its own attention paths (below, and src/core/verify/) handle whole formats
     // only, whatever ring shape it takes (a window, or -1: fully resident).
     uint64_t sb = 0;
@@ -205,19 +202,23 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
             const int64_t ps0 = shapes_of(g).page_size;
             for (size_t id = 0; id < store_cells_.size() && (int) id < n_stores_; ++id)
                 store_pages_[id] = std::min<int64_t>(st_.n_pages, (store_cells_[id] + ps0 - 1) / ps0);
-            const int64_t ring_pages = store_ring > 0 ? store_ring : st_.n_pages;
-            store_ring_.assign((size_t) n_stores_ + 1, 0);
-            for (size_t id = 0; id < store_arena_.size(); ++id) store_ring_[id] = std::min(store_pages_[id], ring_pages);
             // one range a store, page-major (a page's arrays side by side), so a store that holds few pages maps one
-            // allocation granule and not one of every array
+            // allocation granule and not one of every array; its ring and the cells backed past a sequence's end (note_cells:
+            // a window and a catch-up) as store_layout lays them out, the one the KV floor counts
             store_ps_ = 0;
             for (int i = 0; i < na; ++i) { store_off_[i] = store_ps_; store_ps_ += lay[i].page_bytes; }
-            // the writes that run ahead of a sequence's end (note_cells: a window and a catch-up) land in backed pages
-            const int64_t ahead = 4 * (int64_t) max_t_ + 64 + 2 * ps0;
+            store_ring_.assign((size_t) n_stores_ + 1, 0);
             for (size_t id = 0; id < store_arena_.size(); ++id) {
+                const int64_t cells = (int) id < n_stores_ && id < store_cells_.size() ? store_cells_[id] : -1;
+                const StoreLayout l = store_layout(g, max_cells, cells, max_t_, window);
+                if (l.page_bytes != store_ps_ || l.page_cells != ps0) {
+                    err = "mtp: the draft K/V stores' layout differs from the state's arrays";
+                    return false;
+                }
+                store_ring_[id] = l.pages;
                 KvArena* a = new KvArena();
                 if (!a->open({store_ps_}, store_ring_[id], ps0, err)) { delete a; return false; }
-                a->set_ring(ahead);
+                a->set_ring(l.ahead);
                 store_arena_[id] = a;
                 if (!lazy_stores_ && !a->map(a->max_cells(), err)) return false;
                 draft_kv_bytes += a->mapped_bytes();

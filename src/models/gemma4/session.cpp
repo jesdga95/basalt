@@ -90,7 +90,6 @@ bool Session::init(std::string& err) {
     }
     bool ok = true;
     caches_.assign((size_t) g_.n_layers, SegKv{});
-    const int eb = kv_elem_bytes(m_.kv_type());
     // with the KV pool the caches come from it as the conversation grows: the full layers' cells side by side in one
     // range of the context, the window layers' rings side by side in one range of the ring (mapped as far as the
     // conversation reaches, like vLLM's sliding-window blocks); the logits are a fixed region, mapped while the session
@@ -101,22 +100,12 @@ bool Session::init(std::string& err) {
     int64_t full_cs = 0, ring_cs = 0, ring_cap = 0;
     size_t full_next = 0, ring_next = 0;
     {
-        fixed = (uint8_t*) pooled_.add_fixed(logit_bytes + tap_bytes + 1024, err);
+        fixed = (uint8_t*) pooled_.add_fixed(pool_fixed_bytes(g_, m_.drafter() != nullptr), err);
         if (!fixed) return false;
         std::vector<uint64_t> full, ring;
-        for (int l = 0; l < g_.n_layers; ++l) {
-            const LayerShape s = g_.shape(l);
-            const uint64_t cell = (uint64_t) s.n_kv * s.hd * eb;
-            std::vector<uint64_t>& to = s.window > 0 ? ring : full;
-            to.push_back(cell);
-            if (!s.one) to.push_back(cell);
-            if (s.window > 0) {
-                if (ring_cap != 0 && ring_cap != (int64_t) s.window + kChunk) {
-                    err = "gemma4: window layers of different windows";
-                    return false;
-                }
-                ring_cap = (int64_t) s.window + kChunk;
-            }
+        if (!pool_cells(g_, m_.kv_type(), full, ring, ring_cap)) {
+            err = "gemma4: window layers of different windows";
+            return false;
         }
         if (!full.empty() && (full_cs = pooled_.add_cells(full, m_.context(), full_at, err)) == 0) return false;
         if (!ring.empty() && (ring_cs = pooled_.add_cells(ring, ring_cap, ring_at, err)) == 0) return false;

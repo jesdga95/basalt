@@ -31,8 +31,6 @@
 namespace basalt::models::hy4flash {
 namespace {
 constexpr uint64_t kGiB = 1ull << 30;
-constexpr uint64_t kPoolModuleRoom = 512ull << 20;   // the KV pool leaves the kernel modules and graphs still to load their room
-constexpr uint64_t kPoolPromptRoom = 1ull << 30;     // ... and a prompt chunk's buffers
 constexpr int kTypeF32 = 0;
 constexpr int kTypeQ8_0 = 8;
 constexpr int kTypeBF16 = 30;   // ggml's BF16
@@ -571,19 +569,15 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     for (int c = 0; r.ok() && c < cards(); ++c) {
         uint64_t free_b = 0;
         if (!card_free(c, free_b)) break;
-        const uint64_t keep = ((uint64_t) vram_reserve().mib << 20) +
-                              kPoolModuleRoom + kPoolPromptRoom;
+        const uint64_t keep = ((uint64_t) vram_reserve().mib << 20) + kPoolKeep;
         kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
     }
     // --kv-pool full|N: each card's floor is held now, before the expert tier takes what the card has left
     // (a floor that does not fit is refused once the slots are made, with the count of tokens every card fits)
     for (int c = 0; r.ok() && c < cards() && req.kv_floor != 0; ++c) {
         OnDevice here(card_device(c));
-        const model::ModelSession* first = sessions.front().get();
-        const auto bytes = [first, c](int64_t p) { return first->kv_floor_bytes(c, p); };
         std::string e;
-        if (!core::hold_kv_floor(kv_pool_[(size_t) c], req.kv_floor, {std::max(req.sessions, 1), ctx_, bytes}, kv_pool_[(size_t) c].pool.budget(),
-                                 cards() > 1 ? "CUDA" + std::to_string(card_device(c)) : std::string(), e, first->kv_floor_after(c), true))
+        if (!core::hold_kv_floor(kv_pool_[(size_t) c], req.kv_floor, kv_floor_shape(c), kv_pool_[(size_t) c].pool.budget(), e, true))
             r = {model::Status::Error, e};
     }
     const auto check_floors = [&] {

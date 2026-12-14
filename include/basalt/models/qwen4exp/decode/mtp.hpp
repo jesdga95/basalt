@@ -84,6 +84,15 @@ public:
     /// The draft layer's geometry: the model's widths with the drafter's own expert count (the experts section's blobs; a pruned
     /// target keeps the canonical drafter).
     static ModelGeometry draft_geometry(const MtpFiles& files, const ModelGeometry& g);
+    /// A store's ring (set_stores) from the draft geometry `g` alone: one page holds every pool array's rows of
+    /// `page_cells` cells (`page_bytes`), at most `pages` are backed, `ahead` cells past a sequence's end are backed too.
+    /// `cells`: the slot's context, -1 for the main store (the whole state of `max_cells`); `window`, `max_t` as `load`.
+    /// The pool arrays are the drafter's format: the layers' with --kv set now, INT8 for K8V4 and K8V5. 0 page bytes: none.
+    struct StoreLayout { uint64_t page_bytes = 0; int64_t pages = 0, page_cells = 0, ahead = 0; };
+    static StoreLayout store_layout(const ModelGeometry& g, int64_t max_cells, int64_t cells, int max_t, int64_t window);
+    /// What store `cells`'s ring maps to back `positions` cells (KvArena::array_bytes, granules of `gran` bytes).
+    static uint64_t store_floor_bytes(const ModelGeometry& g, int64_t max_cells, int64_t cells, int max_t, int64_t window, uint64_t gran,
+                                      int64_t positions);
     /// The prompt's length: prefill() skips the cells the attention window can never reach again.
     void set_prompt_len(int64_t n) { prompt_len_ = n; }
     /// A new request: the draft head's extra rows are cleared, and the tokens of the prompt that the
@@ -171,6 +180,11 @@ public:
     /// `lazy`: a store's ring is backed from its owner's pool as the sequence grows (`store_arena`, which the slot's session
     /// maps and gives back with its cells), instead of whole at load.
     void set_stores(int n, std::vector<int64_t> cells = {}, bool lazy = false) { n_stores_ = n; store_cells_ = std::move(cells); lazy_stores_ = lazy; }
+    /// store_floor_bytes of store `id` (a slot's, or main_store()) as load laid it out: 0 for a store it did not make.
+    uint64_t store_floor_bytes(int id, uint64_t gran, int64_t positions) const;
+    /// What the elastic working K/V (no stores) maps for `positions` cells (qsa_kv_floor_bytes of the draft state): 0 when
+    /// load made it whole or made stores.
+    uint64_t working_floor_bytes(uint64_t gran, int64_t positions) const;
     KvArena* store_arena(int id) const { return id >= 0 && (size_t) id < store_arena_.size() ? store_arena_[(size_t) id] : nullptr; }
     int main_store() const { return n_stores_; }
     bool use_store(int id, std::string& err);
