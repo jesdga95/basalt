@@ -574,7 +574,7 @@ class ParallelSlots(test_parallel.ParallelCase):
     def test_the_prompt_time_of_a_request_that_moves_between_solo_and_slots_is_its_read_not_the_last_run(self):
         """A request that goes solo -> slot -> solo again reads its prompt once; the runs after the first re-read one
         token, and their ~0 ms must not become the request's prompt time (a huge tok/s in the done line)."""
-        from serve.service import done_line
+        from serve.service_core import done_line
         self.start(2, counts=True, slot_cache=True, pms=True)
         got = self.timed_chats(["blocker LONGREPLY", "second one"], gap=0.1, max_tokens=400)
         kinds = [l.split()[0] for l in self.log.read_text().splitlines()]

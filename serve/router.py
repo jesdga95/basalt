@@ -31,7 +31,8 @@ from serve.engine.errors import (EngineDied, EngineStartError, EngineStuck, GpuB
 from serve.live import LiveRequests
 from serve.parking import ModelCache
 from serve.prometheus import Peaks, note_peaks
-from serve.service import Outcome, available_ram_mib
+from serve.service_core import Outcome
+from serve.service_sleep import available_ram_mib
 from serve.service_core import REQUESTS_SHOWN
 from serve.service_status import pool_kv
 from serve.startup import FAILED, READY, REGISTER_WAIT_S, STARTING
