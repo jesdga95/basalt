@@ -419,7 +419,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     const int T = w.T, a = w.a;
     const char* fin = w.fin;
     if (w.reading) {   // the prompt read: its turn checkpoint, as the solo request takes it
-        if (sl.gate && sl.p >= sl.gate->end()) {   // the gate's stream is fed whole: flush its rows and end the slot
+        if (sl.gate && (sl.p >= sl.gate->end() || sl.p >= slot_context(b))) {   // the gate's stream is fed whole, or the slot's context ends it as a solo gate's does: flush its rows and end the slot
             std::string gerr;
             const bool ok = sl.gate->finish(gerr);
             sl.gate.reset();
