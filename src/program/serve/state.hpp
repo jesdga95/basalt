@@ -349,10 +349,10 @@ public:
     bool park_prefers_stream() const { return o.conversation_cache_park_mode == ParkMode::Stream; }
     /// whether a park leaves the card written from the session instead of as a whole image held in RAM:
     /// the RAM tier could never hold it, RAM cannot admit its image, or the mode says the disk tier takes parks.
-    bool park_streams(bool over_tier, bool ram_admits) const {
+    bool park_streams(bool tier_refuses, bool ram_admits) const {
         if (o.conversation_cache_park_mode == ParkMode::Image) return false;
         if (park_prefers_stream()) return true;
-        return over_tier || !ram_admits;
+        return tier_refuses || !ram_admits;
     }
     /// what the boot line says the mode is.
     const char* park_mode_text() const {
