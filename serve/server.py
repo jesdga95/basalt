@@ -489,11 +489,9 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
                   more_samplers=more_samplers, gbnf_grammar=gbnf_grammar)
     svc.logs = logs
     context = engine.max_context or getattr(engine, "configured_ctx", 0)
-    for alias in a.context_alias or []:
-        name, _, tokens = alias.rpartition("=")
-        limit = int(tokens)
+    for name, limit in a.context_alias:
         if name in svc.served_names() or limit > context:
-            raise ModelError(f"context-alias {alias!r}: use a distinct name and at most {context} tokens")
+            raise ModelError(f"context-alias {name}={limit}: use a distinct name and at most {context} tokens")
         svc.context_aliases[name] = limit
     svc.idle_unload_s = a.idle_unload or 0
     svc.idle_sleep_s = a.idle_sleep or 0
@@ -637,6 +635,12 @@ def main() -> int:
     for m, _, file_engine, cli_engine in settings:
         check_settings(m, file_engine, cli_engine)
     aliases = [m[0].alias for m in settings if m[0].alias]
+    contexts = [name for m, *_ in settings for name, _ in m.context_alias]
+    files = {Path(m.model).name for m, *_ in settings if m.model}
+    for name in contexts:
+        if name in files:
+            fail(f"--config: context-alias {name!r} also names a model file")
+    aliases.extend(contexts)
     for alias in aliases:
         if aliases.count(alias) > 1:
             fail(f"--config: {alias!r} names two models: give each its own alias")
@@ -704,6 +708,8 @@ def main() -> int:
                           Path(m.model).name if m.model else "basalt",
                           int(flag_value(cli_engine, "--max-context") or flag_value(file_engine, "--max-context") or 0))
                          for m, _, file_engine, cli_engine in settings])
+    for slot, (m, *_) in zip(registry.slots, settings):
+        slot.context_aliases = dict(m.context_alias)
     router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
                     queue_timeout=a.queue_timeout)
     httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port)

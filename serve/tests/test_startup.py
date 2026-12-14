@@ -61,6 +61,17 @@ class Up(unittest.TestCase):
 
 
 class Loading(Up):
+    def test_context_alias_tracks_registration_and_failure(self):
+        slot = self.registry.slots[0]
+        slot.context_aliases = {"Short": 512}
+        self.assertIs(self.registry.slot_for("Short"), slot)
+        row = self.call("GET", "/v1/models/Short")[1]
+        self.assertEqual((row["status"]["value"], row["context_length"]), ("starting", 512))
+        self.registry.failed(0, "bad pack")
+        self.assertEqual(self.call("GET", "/v1/models/Short")[1]["status"]["value"], "failed")
+        with self.assertRaisesRegex(ModelUnavailable, "bad pack"):
+            self.router.await_model("Short")
+
     def test_the_page_and_the_model_list_answer_before_any_model_exists(self):
         status, body, _ = self.call("GET", "/")
         self.assertEqual(status, 200)

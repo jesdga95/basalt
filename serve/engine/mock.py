@@ -82,7 +82,7 @@ class MockEngine:
 
     def _run(self, ids, max_new, sampling, cancel, embeddings=None):
         if isinstance(ids, PromptText):
-            ids = ids.ids()          # the raw APIs' prompt: the engine tokenizes
+            ids, max_new = ids.resolve(max_new, self.max_context)
         self.requests.append((list(ids), dict(sampling or {})))
         self.last_prompt = list(ids)
         self.last_embeddings = embeddings
