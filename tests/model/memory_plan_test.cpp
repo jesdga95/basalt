@@ -315,6 +315,90 @@ int main() {
         plan_peers(c, rooms, s, std::vector<uint64_t>(4, 0), p);
         CHECK(p.cards.size() == 3 && has(p.why, "GPU 3"));
     }
+    // an expert tier's placement (ExpertTier::open and plan_ext): 10 layers of 64 experts of 4 MiB, 8 routed
+    {
+        TierAsk t;
+        t.blob.assign(10, 4 * kMiB);
+        t.n_expert = 64;
+        t.top_k = 8;
+        t.copies = 512 * kMiB;
+        t.homes = 2560 * kMiB;
+        t.beside_homes = 1024 * kMiB;
+        t.modules = 512 * kMiB;
+        t.ram_reserve = 4096 * kMiB;
+        t.host_total = 8192 * kMiB;   // places for 98 experts a layer: short of the 64 and the card's homes again, so homes stay
+        t.host_available = 16384 * kMiB;
+        t.free = 16384 * kMiB;
+        TierFit f = plan_tier(t);
+        CHECK(f.one_each == 40 * kMiB && f.one_each_ram == 40 * kMiB);
+        CHECK(f.main == 64 && f.ram == 0 && f.file == 0 && f.base == 64 && f.start == 64);
+        t.free = 4096 * kMiB;   // 1536 MiB past the homes' reserve: 38 homes, the rest in RAM, copies beside them in the short prompt's room
+        f = plan_tier(t);
+        CHECK(f.main == 38 && f.ram == 26 && f.file == 0);
+        CHECK(f.base == 38 && f.start == 38 + (4096 - 38 * 40 - 1024 - 512) / 40);
+        t.host_available = 4096 * kMiB + 400 * kMiB;   // RAM for a few places past the reserve: the rest in the file
+        f = plan_tier(t);
+        CHECK(f.main == 38 && f.ram + f.file == 26 && f.file > 0);
+        t.host_total = 1ull << 40;   // a machine with room for every expert twice over: the card holds copies
+        t.host_available = 1ull << 40;
+        t.free = 2048 * kMiB;
+        f = plan_tier(t);
+        CHECK(f.main == 0 && f.ram == 64 && f.base == (2048 - 512) / 40 && f.start == f.base);
+        t.cap = 16;   // --expert-cache: 16 a layer at most
+        f = plan_tier(t);
+        CHECK(f.base == 16 && f.start == 16);
+        t.cap = -1;
+        // a KV floor held before the tier counts free up to the caches' room beside the copies, never the modules' part
+        t.caches = 256 * kMiB;
+        t.kv_floor = 1024 * kMiB;
+        t.kv_floor_one_conv = 1024 * kMiB;
+        f = plan_tier(t);
+        CHECK(f.base == (2048 - 512) / 40);
+        t.copies = 1024 * kMiB;
+        f = plan_tier(t);
+        CHECK(f.base == (2048 + 256 - 1024) / 40);
+        t.free = 1024 * kMiB + 7 * 40 * kMiB - 256 * kMiB;   // 7 copies a layer, fewer than a token's 8: the tier refuses
+        CardMemory c;
+        c.free = t.free;
+        MemoryPlan p;
+        plan_tier_card(c, t, 10, "made-up: not enough device memory for the expert tier", p);
+        CHECK(p.why == "made-up: not enough device memory for the expert tier" && p.cards.size() == 1 && p.cards[0].experts == 0);
+    }
+    // gpu-mode peer of an expert tier over a main card and three second cards: each holds a block of layers, every layer's
+    // homes the same on every second card, and the main card's tier leaves them to the second cards
+    {
+        std::vector<CardRoom> rooms;
+        const GpuCards gc = gpu_cards(basalt::program::GpuMode::Peer, {6, 8, 8, 8}, rooms);
+        TierAsk t;
+        t.blob.assign(12, 4 * kMiB);
+        t.n_expert = 64;
+        t.top_k = 8;
+        t.copies = 512 * kMiB;
+        t.homes = 2560 * kMiB;
+        t.beside_homes = 1024 * kMiB;
+        t.modules = 512 * kMiB;
+        t.ram_reserve = 4096 * kMiB;
+        t.host_total = 8192 * kMiB;
+        t.host_available = 16384 * kMiB;
+        TierPeers peers;
+        peers.cards = &gc;
+        peers.rooms = rooms;
+        peers.keep = 256 * kMiB;
+        peers.reserve = 128 * kMiB;
+        CardMemory c;
+        c.free = rooms[0].free;
+        c.weights = 1024 * kMiB;
+        MemoryPlan p;
+        p.experts_total = 12 * 64;
+        plan_tier_card(c, t, 12, "made-up: not enough device memory for the expert tier", p, &peers);
+        CHECK(p.why.empty() && p.cards.size() == 4);
+        // the second cards' room holds every expert of their blocks: the main card's slots are copies of theirs
+        int64_t on_peers = 0;
+        for (size_t i = 1; i < p.cards.size(); ++i) on_peers += p.cards[i].role == "peer" ? p.cards[i].experts : 0;
+        CHECK(on_peers == 12 * 64 && p.host.experts == 0);
+        CHECK(p.cards[1].experts > 0 && p.cards[2].experts > 0 && p.cards[3].experts > p.cards[1].experts);
+        CHECK(p.cards[0].experts == 12 * 64);
+    }
     if (g_fail == 0) std::printf("memory_plan_test: ok\n");
     return g_fail == 0 ? 0 : 1;
 }

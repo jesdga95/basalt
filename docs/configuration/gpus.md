@@ -94,6 +94,11 @@ The dry run covers:
 - Qwen3.5/3.6/3.8 (`qwen35`, `qwen35moe`): one card, and split over any number of cards at the start's cut, each card's layers,
   weights and cells.
 - Gemma 4: one card.
+- Inkling 2: one card (the experts that leave for RAM, as the start picks them); peer, those experts dealt to the second card;
+  split at the start's cut, each card with every expert of its layers.
+- DeepSeek V4.1 Flash, Hy4-flash and ERNIE 5.5 Flash: one card, and peer with any number of peers. The expert tier's placement as
+  the start sizes it: the homes each card holds through a prompt at the whole context, the copies beside a short prompt at start,
+  the second cards' blocks of layers, and what the RAM tier and the file hold.
 
 The other modes and models answer `null` with the reason, Qwen3.8-27B's peer mode (prompt layers on the second card) among them.
 The plan of a split is the start's cut: a card's `kv` is the cells the cut makes room for, which the start backs as conversations

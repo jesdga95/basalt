@@ -7,6 +7,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/memory_plan.hpp"
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "models/ernie55/context_policy.hpp"
@@ -38,6 +39,9 @@ constexpr int kMaxSecondCards = 3;
 constexpr int64_t kDefaultContext = 8192;
 constexpr uint64_t kExpertLendSegment = 128ull << 20;
 constexpr uint64_t kEmbdMapAlign = 64ull << 10;   ///< a file view's offset alignment (a page on every system)
+
+/// The device bytes `name` takes as it loads (the tensor loop's own roundings: the Q8_0 head, the BF16 routers).
+uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t);
 
 class ErnieModel final : public model::LoadedModel, public model::SplitHooks {
 public:
@@ -79,6 +83,8 @@ public:
     /// ExpertTier descriptor for the 42 MXFP4 MoE layers (latent dim 2048, ff 2048, SiTU-GLU 4/25). With a layer
     /// split, card `card`'s own part of them: its MoE layers, whose first global layer tier_lo() names.
     core::ExpertTierSpec tier_spec(int card = 0) const;
+    /// The dry run of a start (memory_plan.hpp).
+    static void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
     /// The global layer index card `card`'s tier layer 0 covers (g.n_dense with one card).
     int tier_lo(int card = 0) const { return card > 0 && cards() > 1 ? cut_ : pack_.geo.n_dense; }
     /// The MoE layer count of card `card`'s tier (every MoE layer with one card).
