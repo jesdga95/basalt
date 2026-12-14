@@ -17,6 +17,8 @@ fixed. Flags passed after the tool's options replace these defaults.
   python3 tools/ppl_gate.py --model F --base B --out D --architecture other --chunks 1 --repeat 2
       # one chunk scored twice in the same process: the spread between the passes answers in a minute whether a
       #   reused session restarts its recurrent state for every request (a nat says it does not)
+  python3 tools/ppl_gate.py --model F --base B --out D --architecture other --chunks 32 --parallel 16
+      # chunks scored K at a time in batch slots (BGEN), so lossy settings are judged under real concurrency
 """
 from __future__ import annotations
 
@@ -235,6 +237,10 @@ def set_args(args: list[str], extra: list[str]) -> list[str]:
     return out
 
 
+def chunk_waves(nc, parallel):
+    return [list(range(w, min(w + parallel, nc))) for w in range(0, nc, parallel)]
+
+
 def run(a) -> int:
     n_ctx, n_vocab, n_chunk, chunks = read_base(a.base)
     first = n_ctx // 2
@@ -257,6 +263,9 @@ def run(a) -> int:
     rows = out / "rows.tsv"
     rows.unlink(missing_ok=True)
     args = set_args(args, ["--ppl-out", str(rows)])
+    parallel = max(1, int(getattr(a, "parallel", 1)))
+    if parallel > 1:
+        args = set_args(args, ["--max-running", str(parallel)])
     with open(out / "engine.log", "w") as log:
         log.write(f"ppl_gate: engine={a.engine_bin} T={a.t} chunks={a.chunks} args={' '.join(args)}\n")
         log.flush()
@@ -279,6 +288,31 @@ def run(a) -> int:
             t1 = time.time()
             sent = 0
             for p in range(passes):
+                if parallel > 1:
+                    max_new = n_ctx - 1 - first
+                    for ks in chunk_waves(nc, parallel):
+                        for slot, k in enumerate(ks):
+                            ids = ",".join(str(t) for t in chunks[k][:first + 1])
+                            eng.stdin.write(f"BGEN {slot} {max_new} ppl={k} ppl_t={a.t} {ids}\n")
+                        eng.stdin.flush()
+                        done = 0
+                        for line in eng.stdout:
+                            if line.startswith("ERR"):
+                                print(f"pass {p + 1} wave {ks}: {line.strip()}")
+                                return 1
+                            if line.startswith("BDONE"):
+                                f = line.split()
+                                hits += int(f[8]); look += int(f[9]); off += int(f[10])
+                                done += 1
+                                if done >= len(ks):
+                                    break
+                        else:
+                            print(f"pass {p + 1} wave {ks}: the engine exited; see", out / "engine.log")
+                            return 1
+                        sent += len(ks)
+                        if a.progress and sent % a.progress < len(ks):
+                            print(f"  {sent}/{passes * nc} windows, {time.time() - t1:.0f} s", flush=True)
+                    continue
                 for k in range(nc):
                     ids = ",".join(str(t) for t in chunks[k][:first + 1])
                     eng.stdin.write(f"GEN {n_ctx - 1 - first} ppl={k} ppl_t={a.t} {ids}\n")
@@ -353,6 +387,8 @@ def main() -> int:
                          "between the passes: 2 answers in a minute whether a reused session restarts its state "
                          "for every request")
     ap.add_argument("--t", type=int, default=3, help="tokens per verify window")
+    ap.add_argument("--parallel", type=int, default=1,
+                    help="chunks scored at once in batch slots (BGEN waves; needs --max-running slots)")
     ap.add_argument("--progress", type=int, default=10, help="a progress line every N chunks (0: none)")
     ap.add_argument("--report", help="print the summary of an existing rows.tsv and exit")
     ap.add_argument("--base-stats", metavar="BASE", help="print what the base file alone says (llama.cpp's "
