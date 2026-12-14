@@ -11,7 +11,7 @@ from typing import Iterator
 from serve.engine.errors import EngineDied, EngineError, EngineSilent
 from serve.prompt import PromptText
 from serve.util.text import Detokenizer, StopMatcher, stop_strings
-from serve.service_core import KEEPALIVE_S, QUEUE_BEAT_S, RATE_SAMPLES, done_line, prompt_tokens_seen, request_timings
+from serve.service_core import KEEPALIVE_S, QUEUE_BEAT_S, RATE_SAMPLES, pass_effective, done_line, prompt_tokens_seen, request_timings
 
 
 class ServiceRaw:
@@ -176,14 +176,8 @@ class ServiceRaw:
                                 if not cancel.is_set():
                                     raise
                         run_last = getattr(self.engine, "last", None)
-                        fresh_last = run_last if isinstance(run_last, dict) and run_last is not pass_last0 else None
-                        pp = self.engine.prompt_progress() if hasattr(self.engine, "prompt_progress") else {}
-                        eff_cap = (fresh_last.get("effective_cap") if fresh_last is not None else None) or pp.get("cap")
-                        pass_cap = min(cap, int(eff_cap)) if eff_cap and int(eff_cap) > 0 else cap
-                        hit_cap = (
-                            n >= max_new
-                            or (pass_cap < cap and n >= pass_cap)
-                            or (drained and fresh_last is not None and fresh_last.get("finish") == "length")
+                        _, _, hit_cap = pass_effective(
+                            self.engine, pass_last0, cap, max_new, n, len(seg), drained=drained,
                         )
                         with self.status_lock:
                             st["run_windows"] = st["run_tokens"] = 0
