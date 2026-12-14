@@ -364,6 +364,10 @@ def hardware_view(now: dict, static: dict, info: dict, cards: dict, l3: list[lis
     slots, the KV cache when the engine says, and the rest of what is in use: weights, workspaces, other processes), the
     load of each L3 group of processors (a CCD), and used RAM split into the engine's expert tier and the rest."""
     hw = dict(now)
+    for name in ("ram_limit_bytes", "ram_process_bytes"):
+        raw = info.get(name)
+        if raw is not None:
+            hw[name] = int(raw) if str(raw).isdigit() else None
     bus = {g.get("index"): norm_bus(g.get("bus")) for g in static.get("gpus") or []}
     gpus = []
     for g in hw.get("gpus") or []:

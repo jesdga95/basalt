@@ -1,6 +1,11 @@
 # cmake/tests_host.cmake - tests (BUILD_TESTING): the platform, core and program checks.
 # Included from the top-level CMakeLists.txt at its place in the order.
 
+# Optional process RAM budget and guard (CPU only).
+add_executable(ram_quota_test tests/platform/ram_quota_test.cpp)
+target_link_libraries(ram_quota_test PRIVATE platform)
+basalt_cpu_test(NAME ram_quota_test COMMAND ram_quota_test)
+
 # working-set lock of a host region (CPU only).
 add_executable(platform_memory_test
   tests/platform/memory_test.cpp

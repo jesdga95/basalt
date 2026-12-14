@@ -103,6 +103,7 @@ struct CommonOptions {
     /// Stop when the model emits an end-of-turn token (the pack's own, or --eos-ids).
     bool stop_eos = false;
     /// --ram-reserve-mib: the RAM left free for the rest of the system (platform::ram_reserve); 0 turns the guard off.
+    int64_t ram_limit_mib = model::flag_default::ram_limit_mib;
     int64_t ram_reserve_mib = model::flag_default::ram_reserve_mib;
     std::vector<int64_t> eos_ids;
     /// --gpu, --gpu-mode, --gpu-share: the cards this run uses, what they do together and their shares (gpu_select.hpp);

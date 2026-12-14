@@ -26,6 +26,20 @@ class Clock:
 
 
 class Lines(unittest.TestCase):
+    def test_quota_metrics_keep_host_ram_separate(self):
+        from serve.prometheus import PromStats, render_prometheus
+        hw = hardware_view({"gpus": [], "ram_used": 30 << 30, "ram_total": 31 << 30}, {},
+                           {"ram_limit_bytes": str(24 << 30), "ram_process_bytes": str(20 << 30)}, {}, [])
+        self.assertEqual(hw["ram_used"], 30 << 30)
+        self.assertEqual(hw["ram_process_bytes"], 20 << 30)
+        text = render_prometheus([({"engine": {"model": "test"}, "hardware": hw}, PromStats().snapshot())])
+        self.assertIn('basalt_engine_ram_used_bytes{model_name="test"} 21474836480', text)
+        self.assertIn('basalt_engine_ram_limit_bytes{model_name="test"} 25769803776', text)
+        unknown = hardware_view({"gpus": []}, {}, {"ram_process_bytes": "unknown"}, {}, [])
+        self.assertIsNone(unknown["ram_process_bytes"])
+        disabled = render_prometheus([({"hardware": hardware_view({"gpus": []}, {}, {}, {}, [])}, PromStats().snapshot())])
+        self.assertNotIn("basalt_engine_ram_", disabled)
+
     def test_parse(self):
         self.assertEqual(parse_xslot("XSLOT 2 10 25 80 100 20 3 9/10,5/9,1/4"),
                          (2, {"windows": 10, "tokens": 25, "hits": 80, "lookups": 100, "offloaded": 20, "files": 3,

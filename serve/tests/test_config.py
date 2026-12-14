@@ -147,6 +147,13 @@ class ConfigFile(unittest.TestCase):
         self.assertEqual(entry.shared_words, ["--kv", "int8", "--resident-experts"])
         self.assertEqual(entry.own_words, ["--max-context", "32768"])
 
+    def test_engine_ram_quota_is_forwarded_per_model(self):
+        p = conf({"engine": {"ram-limit-mib": 20480},
+                  "models": [{"model": "a.basalt"}, {"model": "b.basalt", "ram-limit-mib": 0}]})
+        settings = model_settings(build_parser(), ["--config", p])
+        self.assertEqual(flag_value(settings[0][2], "--ram-limit-mib"), "20480")
+        self.assertEqual(flag_value(settings[1][2], "--ram-limit-mib"), "0")
+
     def test_paths_are_relative_to_the_file(self):
         p = conf({"server": {"tokenizer": "tok"}, "models": [{"model": "m/x.basalt"}]})
         cfg = load_config_file(p, build_parser())

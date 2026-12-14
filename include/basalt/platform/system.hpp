@@ -63,6 +63,10 @@ struct ProcessMemory {
 };
 ProcessMemory process_memory();
 
+/// RAM charged to this engine: Linux resident set plus swap; Windows the larger of working set and private commit.
+/// Includes resident file mappings and shared pages; excludes discrete GPU VRAM. Unknown is not zero usage.
+std::optional<uint64_t> process_ram_bytes();
+
 /// Whether the file at `path` is on a rotational disk (1), not (0) or unknown (-1); `dev` names the disk when known.
 int disk_rotational(const std::string& path, std::string& dev);
 

@@ -196,7 +196,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // shows the RAM they will take: the free RAM a tier sizes itself against is less what the tiers before this one
     // planned (0 for the first tier, so a single tier's own reading is unchanged).
     auto available = [&] {
-        const uint64_t free_now = platform::host_available_memory(hm) ? hm.pinnable : 0;
+        const uint64_t free_now = platform::engine_host_memory(hm) ? hm.pinnable : 0;
         free_raw = free_now;
         return free_now > reads.planned_ram_bytes ? free_now - reads.planned_ram_bytes : 0;
     };
