@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "basalt/core/kv_floor.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/model/peer_hooks.hpp"
@@ -157,6 +158,30 @@ struct TierPeers {
 /// beyond what the reserve keeps for it, takes the tier's slots past its homes), and the experts the host computes. A tier
 /// that cannot open sets p.why to `refusal`.
 void plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string& refusal, MemoryPlan& p, const TierPeers* peers = nullptr);
+
+/// One card's KV floor (--kv-pool full|N) in a dry run: its shape, the family's own function the start holds it by
+/// (core::KvFloorShape), beside the plan's figures where the start holds it: `free` the card's free memory then, `budget`
+/// the KV pool's budget (none: UINT64_MAX), `unmapped` what the slots take from that budget beside their pages
+/// (core::check_kv_floors) and `held` the pages the start backed already, part of the floor.
+struct KvFloorAt {
+    core::KvFloorShape shape;
+    uint64_t free = 0, budget = UINT64_MAX, unmapped = 0, held = 0;
+};
+
+/// A floor laid out on a card: its `bytes`, the `extra` they add beside the pages held already (what kv.bytes grows by) and
+/// one whole-context conversation's pages (`one_conv`), what an expert tier opened after it counts (TierAsk::kv_floor).
+struct KvFloorLaid {
+    uint64_t bytes = 0, extra = 0, one_conv = 0;
+};
+
+/// The KV floor as the start holds it, card by card: `laid[i]` for `cards[i]`, all 0 for no floor. Returns the start's
+/// refusal (core::kv_floor_refusal over each card's room, core::kv_floor_room(budget - unmapped, free + held, after): the
+/// card it does not fit, the numbers, the largest count that does), "" when the floor fits every card.
+std::string plan_kv_floor(int64_t floor, const std::vector<KvFloorAt>& cards, std::vector<KvFloorLaid>& laid);
+
+/// A laid floor in a card's figures: kv.bytes grows by its extra (kv.full at least as much), and an expert tier opened after
+/// it (`t`, when given) counts it held.
+void lay_kv_floor(CardMemory& c, const KvFloorLaid& l, TierAsk* t = nullptr);
 
 /// The verdict once a planner filled the cards and host: "no" when `why` is set, "ram" when experts are off the cards at
 /// start or at the whole context, else "fits".

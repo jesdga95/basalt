@@ -4,11 +4,16 @@
 // pack's metadata and small sections.
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/vmm.hpp"
+#include "basalt/models/qwen4exp/decode/layer.hpp"
+#include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "context.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
+#include "models/qwen4exp/serve/pool_floor_room.hpp"
 #include "models/qwen4exp/meta.hpp"
 
 namespace basalt::models::qwen4exp {
@@ -31,6 +36,45 @@ struct KvSwitches {
         basalt::core::qsa_set_kv_k8v5(false);
     }
 };
+
+// The elastic KV's base cells per session (elastic_kv_floor), 0 when the start backs the whole context.
+int64_t elastic_base(const Options& o, int64_t want) {
+    const int64_t base = o.batch > 0 ? core::kElasticKvBaseBatch : core::kElasticKvBase;
+    return o.serve && o.kv_resident == 0 && !o.vram_elastic && want > base ? base : 0;
+}
+
+// The KV floor (--kv-pool full|N) on the card of layers [lo, hi): a conversation's pages (the start's own count,
+// core::session_kv_floor_bytes of serve::floor_conv_cells), the first slot's the card's own session (it owns the rope
+// table and its state is not a slot's), and the pages its start backs already (`held`: the own session's `elastic` cells).
+// `draft`: the MTP drafter's geometry when it runs on this card: a slot's draft K/V store beside its session, the main
+// sequence's store beside the own session's, or without slots the drafter's working K/V (Engine::hold_pool_floor).
+model::KvFloorAt floor_at(const Options& o, const core::ModelGeometry& g, const core::ModelGeometry* draft, int64_t elastic, int64_t want,
+                          int lo, int hi, const std::string& label) {
+    const uint64_t gran = core::vmm::granularity();
+    const bool stores = draft != nullptr && o.batch > 0;
+    const auto drafter = [&o, draft, stores, want, gran](bool own, int64_t cells) -> uint64_t {
+        if (draft == nullptr) return 0;
+        const auto store = [&](int64_t slot) { return core::MtpDrafter::store_floor_bytes(*draft, want, slot, o.spec, o.mtp_window, gran, cells); };
+        if (stores) return store(want) + (own ? store(-1) : 0);
+        return own ? core::qsa_kv_floor_bytes(*draft, want, 1, false, gran, cells, true) : 0;
+    };
+    const auto conv = [&o, &g, drafter, elastic, want, lo, hi, gran](bool own) {
+        return [&o, &g, drafter, elastic, want, lo, hi, gran, own](int64_t q) {
+            const int64_t cells = serve::floor_conv_cells(o.batch, elastic, want, q, basalt::kernels::kVerifySegMaxT);
+            return core::session_kv_floor_bytes(g, want, lo, hi, own, gran, cells) + drafter(own, cells);
+        };
+    };
+    model::KvFloorAt c;
+    c.shape.label = label;
+    c.shape.plan = {std::max(o.batch, 1), want, conv(false), conv(true)};
+    // the slots' sessions and stores map from their first cell; the own session, the main store and the working K/V back
+    // `elastic` cells at start
+    const int64_t base = std::min(elastic, want);
+    c.held = core::session_kv_floor_bytes(g, want, lo, hi, true, gran, base) +
+             (draft == nullptr ? 0 : stores ? core::MtpDrafter::store_floor_bytes(*draft, want, -1, o.spec, o.mtp_window, gran, base)
+                                            : core::qsa_kv_floor_bytes(*draft, want, 1, false, gran, base, true));
+    return c;
+}
 
 uint64_t tensor_bytes(const core::Json* tensors, const std::string& name) {
     const core::Json* t = tensors ? tensors->get(name) : nullptr;
@@ -62,7 +106,7 @@ std::vector<model::CardMemory> peer_cards(const model::MemoryAsk& ask, const Opt
 // within each card's free memory past the reserve and the cut's estimates; each card's expert cache, of its own layers'
 // experts, fills what is left, and the elastic KV's tail comes out of its last slots. False with p.reason.
 bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::ModelSources& srcs, const core::ModelGeometry& g,
-                 const DenseI8& i8, uint64_t reserve, uint64_t slot, int64_t want, model::MemoryPlan& p, int64_t& on_gpus_full) {
+                 const core::ModelGeometry* draft, const DenseI8& i8, uint64_t reserve, uint64_t slot, int64_t want, model::MemoryPlan& p, int64_t& on_gpus_full) {
     using engine_local::LayerSplit;
     const size_t n = ask.cards.size();
     const int64_t K = g.n_expert_used;
@@ -74,8 +118,7 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
     for (size_t i = 0; i < n; ++i)
         extra[i] = (uint64_t) (i == 0 ? engine_local::kSplitDrafterMib
                                       : engine_local::kSplitWindowMib + (pair ? engine_local::kSplitPairLaterMib : 0) + (i + 1 == n ? engine_local::kSplitHeadMib : 0)) * kMiB;
-    const int64_t floor = o.serve && o.kv_resident == 0 && !o.vram_elastic && want > (o.batch > 0 ? core::kElasticKvBaseBatch : core::kElasticKvBase)
-                              ? (o.batch > 0 ? core::kElasticKvBaseBatch : core::kElasticKvBase) : 0;
+    const int64_t floor = elastic_base(o, want);
     const int64_t cells = floor > 0 ? floor : want;
     const core::PackFiles pack = core::PackFiles::from(srcs);
     const std::vector<std::string> shards = {ask.req.paths.front()};
@@ -111,13 +154,29 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
     kv.fixed_full.assign(n, full0);
     const model::SplitCut cut = model::plan_split(o.gpus, ask.cards, spec, kv, p);
     on_gpus_full = 0;
+    // the KV floor (--kv-pool), held once everything else is placed: each card's layers' conversations beside the room its
+    // cache leaves above the slots a token needs (the start's hold_pool_floor)
+    std::vector<model::KvFloorLaid> laid(p.cards.size());
+    const uint64_t headroom = serve::pool_graph_headroom(o.batch > 0, cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident));
+    if (o.kv_floor != 0 && floor > 0 && p.why.empty()) {
+        std::vector<model::KvFloorAt> at;
+        for (size_t i = 0; i < p.cards.size(); ++i) {
+            const int lo = cut.first[i], end = i + 1 < cut.first.size() ? cut.first[i + 1] : (int) g.n_layers;
+            model::KvFloorAt c = floor_at(o, g, i == 0 ? draft : nullptr, floor, want, lo, end, "CUDA" + std::to_string(ask.cards[i].device));
+            const int64_t cache = (int64_t) spec.room[i] - (int64_t) cut.need[i] - (int64_t) headroom;
+            c.free = (uint64_t) std::max<int64_t>(0, cache - (int64_t) ((uint64_t) (K * (end - lo)) * slot));
+            at.push_back(std::move(c));
+        }
+        p.why = model::plan_kv_floor(o.kv_floor, at, laid);
+        for (size_t i = 0; i < p.cards.size(); ++i) model::lay_kv_floor(p.cards[i], laid[i]);
+    }
     for (size_t i = 0; i < p.cards.size(); ++i) {
         model::CardMemory& m = p.cards[i];
         m.reserve = keep;
         m.runtime = extra[i];
         const int end = i + 1 < cut.first.size() ? cut.first[i + 1] : (int) g.n_layers;
         const int64_t mine = (int64_t) (end - cut.first[i]) * g.n_expert;
-        const int64_t room = (int64_t) spec.room[i] - (int64_t) cut.need[i];
+        const int64_t room = (int64_t) spec.room[i] - (int64_t) cut.need[i] - (int64_t) laid[i].extra;
         const int64_t slots = std::min<int64_t>(std::max<int64_t>(room, 0) / (int64_t) slot, mine);
         const uint64_t tail = m.kv_full > m.kv ? m.kv_full - m.kv : 0;
         const int64_t left = (std::max<int64_t>(room, 0) - (int64_t) tail) / (int64_t) slot;
@@ -257,17 +316,23 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.host.pinned += 2 * book;
     }
     c.workspace += core::cuda_malloc_bytes((uint64_t) n_vocab * 4);   // the logits
+    // the MTP drafter where the block drafter does not run (run_engine): its K/V on CUDA0 counts toward the KV floor
+    const bool has_mtp = !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty();
+    const core::ModelGeometry draft = has_mtp && !dflash2 ? core::MtpDrafter::draft_geometry(core::MtpFiles::from(srcs), g) : core::ModelGeometry{};
+    const core::ModelGeometry* draft_ptr = has_mtp && !dflash2 ? &draft : nullptr;
 
+    int64_t kv_floor_elastic = 0;   // the elastic KV's base cells, 0 when the whole context is backed
     // the session: the elastic KV backs its first cells at start, the rest come out of the cache's last slots
     {
         const KvSwitches kv(ask.kv);
-        const int64_t floor = o.serve && want > core::kElasticKvBaseBatch ? (o.batch > 0 ? core::kElasticKvBaseBatch : core::kElasticKvBase) : 0;
+        const int64_t floor = elastic_base(o, want);
         const uint64_t at = core::session_bytes(g, want, g.n_expert_used);
         const uint64_t base = core::session_bytes(g, floor > 0 ? floor : want, g.n_expert_used);
         const uint64_t more = core::session_bytes(g, want + 1024, g.n_expert_used);
         c.kv = base;
         c.kv_full = at;
         c.kv_per_token = (more - at) / 1024;
+        kv_floor_elastic = floor;
     }
 
     // what the start allocates after the cache, beside the reserve (cache_size's late and first terms)
@@ -284,9 +349,22 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
 
     int64_t on_gpus_full = 0;
     if (split) {
-        if (!split_cards(ask, o, srcs, g, i8, c.reserve, slot, want, p, on_gpus_full)) return;
+        if (!split_cards(ask, o, srcs, g, draft_ptr, i8, c.reserve, slot, want, p, on_gpus_full)) return;
     } else {
         // the RAM copy of the experts and its mapping on the card
+        // the KV floor (--kv-pool), held once everything else is placed (Engine::hold_pool_floor): the conversations of every slot
+        // beside the room the cache leaves above the slots a token needs; the cells the start backs count toward it
+        // (with the whole context backed at start, the floor is held already)
+        const int64_t least = g.n_expert_used * g.n_layers;
+        const uint64_t headroom = serve::pool_graph_headroom(o.batch > 0, cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident));
+        if (o.kv_floor != 0 && kv_floor_elastic > 0) {
+            model::KvFloorAt fc = floor_at(o, g, draft_ptr, kv_floor_elastic, want, 0, -1, "");
+            const int64_t cache = (int64_t) c.free - (int64_t) (c.weights + c.workspace + c.kv + c.reserve + c.runtime + headroom) - least * (int64_t) slot;
+            fc.free = (uint64_t) std::max<int64_t>(0, cache);
+            std::vector<model::KvFloorLaid> laid;
+            p.why = model::plan_kv_floor(o.kv_floor, {fc}, laid);
+            model::lay_kv_floor(c, laid[0]);
+        }
         const int64_t room = (int64_t) c.free - (int64_t) (c.weights + c.workspace + c.kv + c.reserve + c.runtime);
         // the cache holds at most the profile's pairs (every expert); the elastic KV's tail takes the slots past the room
         // that leaves first, then the cache's own
@@ -307,11 +385,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             on_gpus_full = std::min<int64_t>(n_experts, full + dealt);
         }
         // a token reads K experts in every layer: a cache that the full context's KV leaves fewer slots than that cannot run
-        const int64_t least = g.n_expert_used * g.n_layers;
-        if (left < least) {
+        // (a KV floor's refusal stands)
+        if (p.why.empty() && left < least) {
             p.why = "--max-context " + std::to_string(want) + ": its KV leaves the main card's expert cache " +
                     std::to_string(std::max<int64_t>(left, 0)) + " slots, a token needs " + std::to_string(least);
-        } else if (room < (int64_t) slot) {
+        } else if (p.why.empty() && room < (int64_t) slot) {
             p.why = "the main card has " + std::to_string(c.free >> 20) + " MiB free; the dense weights, the session and the reserve take " +
                     std::to_string((c.weights + c.workspace + c.kv + c.reserve + c.runtime) >> 20) + " MiB, which leaves no expert cache";
         }

@@ -3,6 +3,7 @@
 // start on. A grow inside the floor takes no device memory and a release gives none back; above it the KV is elastic as
 // without a floor.
 #include "basalt/core/kv_floor.hpp"
+#include "basalt/core/vmm.hpp"
 #include "engine.hpp"
 #include "pool_floor_room.hpp"
 
@@ -40,9 +41,10 @@ bool Engine::park_frees_vram(int side) const {
 bool Engine::hold_pool_floor(std::string& e) {
     if (o.kv_floor == 0 || kv_floor <= 0 || kv_pools.empty() || kv_pools[0]->reservoir.floor_pages() > 0) return true;
     const int n = std::max(o.batch, 1);
+    const uint64_t gran = basalt::core::vmm::granularity();
     // the cells a conversation of p positions holds: a slot's positions and its next window, the solo session's as it grows
     const auto cells = [this](const basalt::core::SessionState& u, int64_t p) {
-        return o.batch > 0 ? cells_needed(u, p) : std::min<int64_t>(std::max<int64_t>(p + kKvGrowCells, kv_floor), u.max_cells);
+        return floor_conv_cells(o.batch, kv_floor, u.max_cells, p, basalt::kernels::kVerifySegMaxT);
     };
     const auto free_room = [this](const KvSide& sd) { return read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom()); };
     const auto tail_of = [](const basalt::core::ExpertCache& xc) {   // (a cache in one allocation gives nothing)
@@ -59,16 +61,27 @@ bool Engine::hold_pool_floor(std::string& e) {
         // the side's conversations are its slots' sessions (slot 0's is the solo session on one card: its state is its own
         // and its draft K/V rides with it, so it maps differently from the others); what the side's other sessions keep
         // backed beside them (a layer split's solo sessions) is held with the floor's first conversation
-        const basalt::core::SessionState* first = &stage_state((size_t) k, 0);
-        const basalt::core::SessionState* rest = &stage_state((size_t) k, n - 1);
+        const basalt::core::SessionState* own = k == 0 ? &ss : &stages[(size_t) k - 1]->ss;   // the side's own session (owns the rope table)
         uint64_t held = 0;
         for (int b = 0; b < n; ++b) held += basalt::core::session_kv_mapped_bytes(stage_state((size_t) k, b));
         const uint64_t out = kv_pools[(size_t) k]->reservoir.owned_bytes(), beside = out > held ? out - held : 0;
+        // a conversation's pages from the geometry, as --gpu-plan counts them: slot b's session (session_kv_floor_bytes) and,
+        // on CUDA0, its draft K/V store and, for the card's own session, the main sequence's or the drafter's working K/V
+        // (MtpDrafter::store_floor_bytes, working_floor_bytes)
+        const auto bytes = [this, k, cells, own, gran](int b, int64_t p) {
+            const basalt::core::SessionState* u = &stage_state((size_t) k, b);
+            const int64_t c = cells(*u, p);
+            uint64_t sum = basalt::core::session_kv_floor_bytes(g, u->max_cells, u->layer_lo, u->layer_hi, u == own, gran, c);
+            if (k == 0)
+                sum += mtp.store_floor_bytes(b, gran, c) +
+                       (u == own ? mtp.store_floor_bytes(mtp.main_store(), gran, c) + mtp.working_floor_bytes(gran, c) : 0);
+            return sum;
+        };
         basalt::core::KvFloorPlan plan;
         plan.slots = n;
         plan.context = o.max_context;
-        plan.conv = [rest, cells](int64_t p) { return basalt::core::session_kv_bytes_for(*rest, cells(*rest, p)); };
-        plan.first = [first, cells, beside](int64_t p) { return beside + basalt::core::session_kv_bytes_for(*first, cells(*first, p)); };
+        plan.conv = [bytes, n](int64_t p) { return bytes(n - 1, p); };
+        plan.first = [bytes, beside](int64_t p) { return beside + bytes(0, p); };
         const CacheTail tail = tail_of(*sd.cache);
         const int dev = k == 0 ? home_dev() : sd.dev;
         const int64_t room = free_room(sd);
@@ -99,7 +112,7 @@ bool Engine::hold_pool_floor(std::string& e) {
         if (sd.cache->slots() == slots)
             basalt::log::info("basalt kv", "%sthe KV floor's %.0f MiB fit the room beside the expert cache: the placement is as "
                                  "without it", basalt::core::card_prefix(card.label).c_str(), (double) bytes / 1048576.0);
-        if (!basalt::core::hold_kv_floor(*kv_pools[(size_t) k], o.kv_floor, card.plan, card.room, card.label, e)) return false;
+        if (!basalt::core::hold_kv_floor(*kv_pools[(size_t) k], o.kv_floor, {card.label, card.plan}, card.room, e)) return false;
     }
     return true;
 }
