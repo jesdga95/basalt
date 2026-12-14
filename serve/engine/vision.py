@@ -415,7 +415,7 @@ class Vision:
             import io
             from PIL import Image, UnidentifiedImageError
         except ImportError:
-            raise ValueError("this image format needs Pillow (python -m pip install pillow); JPEG, PNG, BMP and "
+            raise ValueError("this image format needs Pillow (`uv sync` in the Basalt folder); JPEG, PNG, BMP and "
                              "GIF work without it") from None
         try:
             Image.init()                                 # plugin sets differ between builds
@@ -691,18 +691,19 @@ class Vision:
             self.videos.pop(k, None)
 
     def _quit(self):
-        proc = self.proc
-        if proc is None:
-            return
-        try:
-            if proc.poll() is None:
-                proc.stdin.write("QUIT\n")
-                proc.stdin.flush()
-                proc.stdin.close()
-                proc.wait(timeout=10)
-        except Exception:
-            pass
-        self._cleanup_proc(proc)
+        with self.lock:                                   # the encodes write under it: QUIT must not split one
+            proc = self.proc
+            if proc is None:
+                return
+            try:
+                if proc.poll() is None:
+                    proc.stdin.write("QUIT\n")
+                    proc.stdin.flush()
+                    proc.stdin.close()
+                    proc.wait(timeout=10)
+            except Exception:
+                pass
+            self._cleanup_proc(proc)
 
     def close(self):
         """Shutdown: the encoder quits, and its work folder goes with the embeddings cached in it."""

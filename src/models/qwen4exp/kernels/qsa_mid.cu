@@ -25,7 +25,8 @@ __device__ __forceinline__ void qproj_half_block(int blk, int nblk, int half, bo
     constexpr int SB = Fmt<TYPE>::SB, CB = 2 * SB;
     uint64_t* bar = reinterpret_cast<uint64_t*>(smem);
     float* red = reinterpret_cast<float*>(smem + 128);   // [warp][row][column]
-    uint8_t* slots = smem + 128 + 8 * 16 * kMaxCols * 4;
+    uint32_t* gw = reinterpret_cast<uint32_t*>(smem + 128 + 8 * 16 * kMaxCols * 4);   // IQ3_S: the codebook
+    uint8_t* slots = reinterpret_cast<uint8_t*>(gw) + (TYPE == 21 ? 2048 : 0);
     const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int hb = wp & 3, sbi = hb >> 1, n = hb & 1;
     const int nchunk = n_in / 512, nb32 = n_in / 32;
@@ -57,6 +58,11 @@ __device__ __forceinline__ void qproj_half_block(int blk, int nblk, int half, bo
         }
         __syncwarp();
         for (int i = 0; i < NS && i < mine; ++i) issue(i);
+    }
+    const uint32_t* grid = nullptr;
+    if constexpr (TYPE == 21) {   // in for every thread at the __syncthreads below
+        for (int i = tid; i < 512; i += 256) gw[i] = iq3s_grid[i];
+        grid = gw;
     }
     __syncthreads();
     pdl_wait();
@@ -97,7 +103,7 @@ __device__ __forceinline__ void qproj_half_block(int blk, int nblk, int half, bo
                 }
             }
             const uint8_t* const p[2] = {rowA + c * CB, rowB + c * CB};
-            half_sb_terms<TYPE>(acc, p, n, t, xf, t0, t1, t2, t3);
+            half_sb_terms<TYPE>(acc, p, n, t, xf, t0, t1, t2, t3, grid);
         }
         float* rw = red + wp * 16 * kMaxCols;
         rw[g * kMaxCols + 2 * t] = acc[0];
@@ -144,6 +150,7 @@ int sb_of(int type) {
         case 13: return Fmt<13>::SB;
         case 14: return Fmt<14>::SB;
         case 23: return Fmt<23>::SB;
+        case 21: return Fmt<21>::SB;
         case 11: return Fmt<11>::SB;
         case 42: return Fmt<42>::SB;
         case kNativeI8Row: return Fmt<kNativeI8Row>::SB;
@@ -161,7 +168,8 @@ int sms_now() {
 template<int TYPE>
 void launch_half(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, int half, int blocks,
                  cudaStream_t s) {
-    const int smem = 128 + 8 * 16 * kMaxCols * 4 + 2 * 16 * ((n_in / 256) * Fmt<TYPE>::SB);
+    static_assert(tile_smem_bytes<TYPE>(90 * 1024 / 32) <= 99 * 1024, "two tiles (and the codebook) fit the opt-in");
+    const int smem = tile_smem_bytes<TYPE>((n_in / 256) * Fmt<TYPE>::SB);
     static std::atomic<bool> attr[64];
     const int dev = opt_in_device("qsa_qproj_half");
     if (!attr[dev].load(std::memory_order_acquire)) {
@@ -204,6 +212,7 @@ void qsa_qproj_half(int type, const void* w, const void* x, float* y, int n_in, 
         case 13: launch_half<13>(w, x, y, n_in, n_out, ncols, half, blocks, s); break;
         case 14: launch_half<14>(w, x, y, n_in, n_out, ncols, half, blocks, s); break;
         case 23: launch_half<23>(w, x, y, n_in, n_out, ncols, half, blocks, s); break;
+        case 21: launch_half<21>(w, x, y, n_in, n_out, ncols, half, blocks, s); break;
         case 11: launch_half<11>(w, x, y, n_in, n_out, ncols, half, blocks, s); break;
         case kNativeI8Row: launch_half<kNativeI8Row>(w, x, y, n_in, n_out, ncols, half, blocks, s); break;
         default: launch_half<42>(w, x, y, n_in, n_out, ncols, half, blocks, s); break;
