@@ -36,14 +36,14 @@ the shares, and checks the model's modes without loading it.
 the pack's header, metadata and small sections (`dense.index`, `experts.layout`, the tokenizer), and lays out what the start
 would place there with the same sizes the start uses. No weight is read, so the plan works on a pack that holds only those
 ranges. Pass the flags you would start with (`--max-context`, `--kv`, `--gpu`, `--gpu-mode`, `--ple-io`, `--vram-reserve-mib`,
-`--expert-cache`); the plan answers for them, and for each KV format gives the largest context that starts and the largest that
+`--expert-cache`); the plan answers for them, and for every `--kv` value gives the largest context that starts and the largest that
 keeps every byte on the cards.
 
 ```
-basalt --model Qwen4-35B-A3B-NVFP4.basalt --serve --kv int8 --max-context 262144 --gpu 1 --gpu-plan
+basalt --model pack.basalt --serve --kv int8 --max-context 262144 --gpu 1 --gpu-plan
 ```
 
-The memory section of that answer on a 16 GB card, with two of its five KV formats (bytes throughout):
+The memory section of that answer on a 16 GB card, two of its five `largest_context` entries kept (bytes throughout):
 
 ```json
 "memory": {
@@ -65,8 +65,8 @@ The memory section of that answer on a 16 GB card, with two of its five KV forma
 
 | Field | Meaning |
 | --- | --- |
-| `kv`, `context` | The KV format and context planned: the flags', or the model's defaults. |
-| `verdict` | `fits`: every byte on the cards, the whole context in use included. `ram`: it starts, with routed experts in RAM (at start, or once the context's KV has taken their room). `no`: the start refuses. |
+| `kv`, `context` | The `--kv` value and context planned: the flags', or the model's defaults. |
+| `verdict` | `fits`: every byte on the cards, the whole context included. `ram`: it starts, with routed experts in RAM (at start, or once the context's KV has taken their room). `no`: the start refuses. |
 | `why` | For `no`, what is short, in the start's own words. |
 | `experts` | The model's routed experts and their bytes (0 for a dense model). |
 | `cards[]` | Each card in the start's order: `device` (the start's CUDA number, 0 the main card), `visible` (its place in the plan's `cards` list), `role` (`main`, or `peer` for a card that holds experts beside it). |
@@ -80,10 +80,10 @@ The memory section of that answer on a 16 GB card, with two of its five KV forma
 | `experts.count`, `experts.full`, `experts.share` | Routed experts on the card at start, once the whole context is in use, and the share of all of them. |
 | `used` | The card's memory the start takes: `weights`, `kv.bytes`, `workspace`, `runtime`, `vision` and the experts. |
 | `host.experts` | Routed experts no card holds once the whole context is in use: the CPU reads them from RAM. |
-| `host.expert_bytes` | RAM that holds experts. Qwen4's page-locked copy is sized up to the whole expert set, and the start refuses a machine whose RAM cannot hold it. |
+| `host.expert_bytes` | RAM that holds experts. The `qwen4exp` page-locked copy is sized up to the whole expert set, and the start refuses a machine whose RAM cannot hold it. |
 | `host.ple_mode`, `host.ple` | For a model with an n-gram table: `--ple-io` (`direct` reads rows from the drive, `ram` holds the table in RAM) and the RAM it takes. |
 | `host.pinned`, `host.total`, `host.available` | Other page-locked buffers (the token embedding, codebooks, the checkpoint pool), the sum, and the RAM available before the start. |
-| `largest_context` | For each KV format the model takes: the largest context (in steps of 1024) that starts, and the largest that is `fits`. 0: none. |
+| `largest_context` | For each `--kv` value the model takes: the largest context (in steps of 1024) that starts, and the largest that is `fits`. 0: none. |
 
 A model whose start sizes its memory as it allocates, without a dry run, answers `"memory": null` with `"memory_reason"` beside it.
 The dry run covers Qwen3.5/3.6/3.8 (`qwen35`, `qwen35moe`) and Gemma 4 on one card, and Qwen4 (`qwen4exp`) on one card and on one
