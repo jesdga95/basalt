@@ -20,6 +20,16 @@ int main() {
     // Solo: never expands past solo spec rows
     check(auto_window_rows(0, 8, 8, false, false, 11 * GiB, 18 * GiB, wb) == 8, "solo (batch=0) stays at spec");
     check(auto_window_rows(1, 8, 8, false, false, 11 * GiB, 18 * GiB, wb) == 8, "solo (batch=1) stays at spec");
+    // A wide solo --spec keeps its rows only while every expert stays resident beside the wider arena
+    check(auto_window_rows(0, 32, 8, false, false, 11 * GiB, 18 * GiB, wb) == 8,
+          "solo wide spec falls back to the fused ceilings' width when experts spill");
+    check(auto_window_rows(1, 32, 8, false, false, 11 * GiB, 18 * GiB, wb) == 8,
+          "single-slot wide spec falls back to the fused ceilings' width when experts spill");
+    check(auto_window_rows(0, 32, 8, false, false, 25 * GiB, 19 * GiB, wb) == 32, "full-resident card keeps the wide spec");
+    check(auto_window_rows(0, 32, 8, false, false, 19 * GiB + 20 * MiB, 19 * GiB, wb) == 16,
+          "wide solo spec steps down to the widest rows that keep every expert resident");
+    check(auto_window_rows(0, 32, 8, false, false, 19 * GiB + 50 * MiB, 19 * GiB, wb) == 24,
+          "wide solo spec steps by the glue tile's rows (24 between 32 and 16)");
 
     // Full-resident card: takes full want when it fits
     check(auto_window_rows(32, 8, 8, true, false, 25 * GiB, 19 * GiB, wb) == 256,
