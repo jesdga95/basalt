@@ -51,7 +51,9 @@ static_assert(kVerifySegMaxT <= kDecMaxT, "a segment fits the GDN window kernels
 /// segmented kernels hold kSegMaxT rows), up to kVerifyMaxT (no slots: a solo verifier, `spec` rows); never fewer
 /// than `spec` or 2.  A batch's total may sit above kSegMaxT; one slot's window may not.
 inline int verify_window_rows(int slots, int spec) {
-    const int r = slots > 0 ? basalt::model::batch_window_rows(slots, kSegMaxT, kVerifyMaxT) : 0;
+    // a batch window's total may sit above one segment (the segmented kernels hold kSegMaxT rows a segment); one slot's
+    // window is its own (spec) rows, as on main, so the default path's windows never leave the fused ceilings
+    const int r = slots > 1 ? basalt::model::batch_window_rows(slots, kSegMaxT, kVerifyMaxT) : 0;
     return r > spec ? (r > 2 ? r : 2) : (spec > 2 ? spec : 2);
 }
 static_assert(kVerifyMaxT <= kDecBatchRows, "a batch window fits the batched GDN calls");
