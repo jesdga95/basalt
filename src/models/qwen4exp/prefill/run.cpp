@@ -20,8 +20,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const bool ok = run.execute();
     if (!ok) {
         // Early return skips Run::finish(); Chunk has already unwound and joined the
-        // issuer thread while Run's OnDevice guard is still active. Drain both streams
-        // so callers can safely refill borrowed cache slots, preserving the first error.
+        // issuer thread while Run's OnDevice guard is still active. Drain all prefill
+        // streams so callers can safely refill borrowed cache slots, preserving the first error.
         auto drain = [&](cudaStream_t stream) {
             const cudaError_t st = cudaStreamSynchronize(stream);
             if (st != cudaSuccess) {
@@ -31,6 +31,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         };
         drain(run.m.cs);
         if (run.m.copy != nullptr) drain(run.m.copy);
+        if (run.m.cpu_s != nullptr) drain(run.m.cpu_s);
+        if (run.m.dq_s != nullptr) drain(run.m.dq_s);
     }
     return ok;
 }
