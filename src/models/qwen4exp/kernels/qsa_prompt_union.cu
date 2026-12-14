@@ -296,6 +296,10 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
 
 }  // namespace
 
+bool qsa_prompt_union_nvfp4_ready() {
+    return split_d_nvfp4_ready<true, true>();
+}
+
 void qsa_prompt_union_warm() {
     cudaFuncAttributes a;
     (void) cudaFuncGetAttributes(&a, union_kernel);
