@@ -12,6 +12,7 @@ public:
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
 
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<Loaded>(); }
+    void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { qwen35::plan_memory(ask, out); }
 
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "qwen"}; }
     PreTokenizer pretokenizer() const override { return {"qwen35", program::tokenizer::pretok_qwen35}; }

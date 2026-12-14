@@ -6,6 +6,7 @@ import threading
 import time
 
 from serve.engine.errors import EngineDied, EngineError
+from serve.engine.process_batch import SLOT_MARGIN
 from serve.prompt import PromptText
 from serve.engine.process_lines import request_err
 
