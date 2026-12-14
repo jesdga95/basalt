@@ -28,6 +28,8 @@ enum class Flag : int;   // flag_table.hpp
 struct RouteFlags {
     int tail_skip = 0;     ///< R; 0 = off, kTailSkipBare = given without a value (finish_route_flags makes it k-1)
     float prior = 0.0f;    ///< LAMBDA; 0 = off, kPriorBare = given without a value (finish_route_flags gives the model's)
+    int top_k = 0;         ///< K; 0 = model's trained k_train, 1..16 = runtime test-time top-k override
+    bool norm_corr = true; ///< "Watch Your Norms" (arXiv:2612.13386 Eq. 4) per-token norm calibration when top_k != k_train
     static constexpr int kTailSkipBare = -1;
     static constexpr float kPriorBare = -1.0f;
 };

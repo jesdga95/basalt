@@ -170,11 +170,22 @@ static bool route_k(const float* logits, int32_t* ids, float* weights, int64_t T
     else return false;
     return true;
 }
-void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, int64_t k, void* stream, bool norm) {
-    // the warp kernels for 512 or 256 experts and 10 or 8 picks; any other count takes the generic top-k kernel
-    const bool warp = k == 10 ? route_k<10>(logits, ids, weights, T, n_expert, stream, norm)
-                    : k == 8 ? route_k<8>(logits, ids, weights, T, n_expert, stream, norm) : false;
-    if (!warp) basalt::kernels::router_top10(logits, (int) T, (int) n_expert, (int) k, ids, weights, stream, norm);
+void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, int64_t k, void* stream, bool norm, int k_norm = 0) {
+    // the static warp kernels for standard 512/256 experts and 10/8 picks without Eq. 4 override;
+    // variable-K (1..16) or Eq. 4 calibrated routing takes route_var_kernel; anything else falls back to router_top10.
+    const bool std_norm = !norm || k_norm <= 0 || k_norm == (int) k;
+    const bool warp = std_norm && (k == 10 ? route_k<10>(logits, ids, weights, T, n_expert, stream, norm)
+                                 : k == 8  ? route_k<8>(logits, ids, weights, T, n_expert, stream, norm)
+                                           : false);
+    if (!warp && k >= 1 && k <= 16 && (n_expert == 512 || n_expert == 256)) {
+        const unsigned blocks = (unsigned) ((T + 7) / 8);
+        if (n_expert == 512 && norm) route_var_kernel<16, true><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, (int) k, k_norm);
+        else if (n_expert == 512) route_var_kernel<16, false><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, (int) k, k_norm);
+        else if (norm) route_var_kernel<8, true><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, (int) k, k_norm);
+        else route_var_kernel<8, false><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, (int) k, k_norm);
+    } else if (!warp) {
+        basalt::kernels::router_top10(logits, (int) T, (int) n_expert, (int) k, ids, weights, stream, norm, k_norm);
+    }
     check("route");
 }
 __global__ void route_count_kernel(const int32_t* __restrict__ ids, int64_t n, uint32_t* __restrict__ hist, int n_expert) {
@@ -249,9 +260,13 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const uin
 void moe_combine16(const uint16_t* Dm, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo,
                    int64_t T, int64_t k, void* stream) {
     switch (k) {
+        case 16: moe_combine16_kernel<16><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
+        case 12: moe_combine16_kernel<12><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
         case 10: moe_combine16_kernel<10><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
         case 8: moe_combine16_kernel<8><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
-        default: basalt::log::error("basalt", "moe_combine16: %lld picks", (long long) k); std::exit(1);
+        case 6: moe_combine16_kernel<6><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
+        case 4: moe_combine16_kernel<4><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
+        default: moe_combine16_dyn_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T, (int) k);
     }
     check("moe_combine16");
 }
