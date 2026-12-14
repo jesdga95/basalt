@@ -53,15 +53,17 @@ class ServiceStatus:
         return getattr(self.engine, "prefill_tok_s_mean", None) if reading else 0.0
 
     def slot_stats(self) -> dict:
-        """Request slots: how many exist, how many requests run in them, and how many wait for one."""
+        """Request slots: how many exist, how many were asked for, how many requests run in them, and how many wait."""
         total = int(getattr(self.engine, "batch", 0) or 0)
         with self.status_lock:
             running = len(self.live_reqs) if total else int(bool(self.status.get("busy")))
             queued = int(self.status.get("queued") or 0)
         depth = getattr(self.engine, "queue_depth", None)
         waiting = depth() if total and depth else 0
+        asked = getattr(self.engine, "batch_asked", None)   # an engine that reports none runs what it was asked for
         return {"total": max(1, total), "active": max(0, min(max(1, total), running - waiting)),
-                "queue_depth": queued + waiting}
+                "queue_depth": queued + waiting,
+                "asked": int(asked) if asked is not None else max(1, total)}
 
     def _engine_slots(self, total: int) -> list[dict] | None:
         """The engine's own slots (ProcessEngine.slot_view), when it has one per row; None otherwise."""

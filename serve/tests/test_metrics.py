@@ -235,6 +235,17 @@ class Http(unittest.TestCase):
         self.assertNotIn("api_monitor", self.call("/health")[1])
         self.assertEqual(self.call("/api/monitor?id=deadbeef0000")[0], 404)
 
+    def test_live_slots_carry_what_was_asked_beside_what_runs(self):
+        # #2425: the engine ran one conversation where four were asked; /metrics says both
+        self.engine.batch = 1
+        self.engine.batch_asked = 4
+        self.assertEqual(self.call("/metrics")[1]["live"]["slots"],
+                         {"total": 1, "active": 0, "queue_depth": 0, "asked": 4})
+        # an engine that reports none: asked stands for what it runs
+        self.engine.batch_asked = None
+        self.assertEqual(self.call("/metrics")[1]["live"]["slots"],
+                         {"total": 1, "active": 0, "queue_depth": 0, "asked": 1})
+
     # --- /api/logs
     def state_event(self, response):
         self.assertEqual(response.readline(), b"event: state\n")

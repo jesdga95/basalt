@@ -335,7 +335,8 @@ class Router:
                              for r, state in zip(self.pools[svc], live)]
             lead = min(live, key=lambda r: LIVE_ORDER.index(r["state"]))
             m["live"].update(lead)
-            m["live"]["slots"] = {key: sum(r["slots"][key] for r in live) for key in ("total", "active", "queue_depth")}
+            m["live"]["slots"] = {key: sum(r["slots"][key] for r in live)
+                                  for key in ("total", "active", "queue_depth", "asked")}
             # Engines number their own slots from zero. Keep that identity in shared history, and
             # give rows and request cards one set of display numbers across the pool.
             offsets = self._slot_offsets(svc)

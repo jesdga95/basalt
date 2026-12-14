@@ -21,6 +21,9 @@ reserve less than 64 and one slot reserves least (the start log's expert cache o
 lone request reaches the whole context as a single slot does; the start log's `KV pool` line states the pool's size and the positions
 it holds. When the pool runs short, idle conversations move to the conversation cache first (the longest idle first), then a new request
 waits for a running one to end, and a running slot that cannot grow is preempted (its cells go to RAM and come back as they were).
+An engine that cannot keep N slots — a card that cannot hold a whole-context slot beside one conversation, for one — runs fewer and
+says so at start; `/metrics` carries both numbers, `live.slots.total` the slots it runs and `live.slots.asked` the `--max-running`
+it was given (#2425).
 `--kv-pool` (config `"kv-pool"`) sets how much of the pool is held from start. `on` (the default) grows and shrinks the pool with its
 conversations. `--kv-pool N` (a count of tokens: `300000`, `300k` or `1M`; k is x1000, M is x1000000) allocates the KV of N tokens at start
 and holds it until exit, a floor: above N the pool grows and shrinks as with `on`, never below N. `--kv-pool full` holds everything the

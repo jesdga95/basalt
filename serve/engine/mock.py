@@ -24,6 +24,7 @@ class MockEngine:
         self.tok, self.max_context, self.delay = tokenizer, max_context, delay_s
         # batch >= 2: that many requests generate at once, the rest wait their turn (first come, first served)
         self.batch = batch if batch >= 2 else 0
+        self.batch_asked = batch                       # what /metrics reports beside the slots the engine runs
         self.cv, self.admission, self.busy = threading.Condition(), AdmissionQueue(), 0
         self.route = route                              # prompt ids -> index of the script to answer with
         self.peak = 0                                   # most requests generating at once
