@@ -86,6 +86,15 @@ inline constexpr int kVramStallMib = 256;
 inline constexpr int kVramFloorMib = 128;
 inline int vram_floor_mib() { return basalt::platform::gpu_memory_pages() ? kVramStallMib : kVramFloorMib; }
 
+// At namespace scope, not nested in Runtime::BSlot: a nested type's default member initialisers are not
+// usable until the outermost class is complete, and is_constructible_v<DecodeTiming> — the constraint
+// behind std::optional::emplace() — read before that returns false and keeps it.
+struct DecodeTiming {
+    basalt::core::DecodeHostTiming::AdaptStats adapt0;
+    int64_t rows{}, first_tokens{};
+    double verify_ms{}, launch_ms{}, host_ms{}, emit_ms{};
+};
+
 // The server's state every model shares: its input, its requests' conversation chain, its slots.
 class Runtime {
 public:
@@ -414,11 +423,6 @@ public:
         int64_t produced = 0, max_new = 0;
         int64_t drawn0 = 0;            ///< the reply's tokens before this run: its draws count on from them
         Clock::time_point t0;
-        struct DecodeTiming {
-            basalt::core::DecodeHostTiming::AdaptStats adapt0;
-            int64_t rows{}, first_tokens{};
-            double verify_ms{}, launch_ms{}, host_ms{}, emit_ms{};
-        };
         std::optional<DecodeTiming> decode_timing;
         // the slot's own conversation cache: the tokens its sessions hold (the prompt, then every token a window
         // fed).  Kept when the request ends (`cached`), so the next turn of that conversation continues from it
