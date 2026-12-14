@@ -664,6 +664,7 @@ private:
     bool turns{};   ///< the slots exist but their K/V has no batch kernels: each slot's window is a solo window, in turn
     bool solo() const { return bslot_ss.empty(); }
     bool draft_cells() const { return mtp_on && (batch_spec || solo()); }
+    int mtp_store_for_slot(int b) const;
     int df_read_sess = 0;   ///< the block drafter's session a prompt read commits to (its slot)
     basalt::model::Result solo_window(int b, const basalt::model::DecodeRequest& r);
     /// A lone running slot's window on the solo path: binds the slot's view, its draft K/V; false: take a batch window

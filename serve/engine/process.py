@@ -6,7 +6,7 @@ Protocol (one line each):
     <target> (`cuda<N>`) can still take beyond what the load's `basalt load: kv` lines backed there, and the tokens its
     sessions hold together then (the ceiling of the start's `kv` line).
   * solo: `GEN <max_new> [k=v ...] <ids>` (GENI with embeddings) -> `T <id>`, `PP <read> <total> ...`,
-    `RESUME <n>`, then `DONE ...` (its last field: the run's decode windows); `STOP` ends it early. With `logprobs=K` each `T` line follows its
+    `RESUME <n> [<prompt> <max_new>]`, then `DONE ...` (its last field: the run's decode windows); `STOP` ends it early. With `logprobs=K` each `T` line follows its
     `P <id> <lp> [<id>:<lp> ...]` line (the pick's log probability and the K likeliest tokens). `ERR ...` is a failure; a prompt that does not fit the
     context is `ERR <context_overflow|context_no_room> prompt=N [max_new=N] context=N [slot=N]: <message>`, one the KV
     pool cannot back with nothing running that could give room back `ERR context_kv_room prompt=N: <message>` (the
@@ -22,12 +22,13 @@ Protocol (one line each):
     nbytes of raw UTF-8: the engine tokenizes (control literals on; `plain` byte spans are text; pre-tokenizing starts
     afresh at each `cut` byte offset, an encoder's segment boundary) and answers like a GEN, with
     `PT <n> <max_new>` before the first PP line. `clip=1` cuts max_new to the room the context leaves after the prompt.
+    A held prompt or an id continuation also carries `clip=1` when its cap can follow a longer spelling in the cache.
     The slot and batch forms are SGENT and BGENT; the server uses only GENT.
   * held prompts (--batch): `PROMPT <nbytes> [plain=a:b,...] [cut=c,...]` + text (the engine tokenizes) or `PROMPTI [img] <ids>` ->
     `PROMPT <handle> <n>` at once, even while a request runs (or `PROMPT ERR <why>`). `PMATCH <handle>` -> `PMATCH
-    <handle> <match>:<held> ...`, one pair per slot: the tokens of the prompt the slot's idle conversation continues
+    <handle> <match>:<held>[:turn] ...`, one entry per slot: the tokens of the prompt the slot's idle conversation continues
     (its reply the client sent back, cut into other pieces, still counts; another conversation sharing a head does not)
-    and the tokens it holds.
+    and the tokens it holds. A partial match marked `turn` keeps the slot's latest turn checkpoint.
     `BGEN`/`SGEN` then name the prompt where the ids go: `#<handle>[+<id>,...]` (the ids a request that ran in several
     engine runs adds after it); `PFREE <handle>` drops it.
   * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> <n> <finish> <ms> [<drafts accepted> <drafts offered> [<windows> [<expert hits> <expert lookups> <offloaded>]]]`
@@ -73,11 +74,12 @@ from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines
 from serve.engine.flags import flag_value
 from serve.engine.errors import SETTINGS_REFUSED_EXIT, EngineDied, EngineSilent, EngineStartError, EngineStuck
 from serve.engine.slots import AdmissionQueue
-from serve.prompt import REPLY_KEY
+from serve.prompt import CLIP_KEY, REPLY_KEY
 from serve.util.loglevel import unstamp
 from serve.engine.progress import narrate_start, start_errors, start_failure_hint, start_last_line
-from serve.engine.process_lines import (AUTO_FLAGS, conversation_facts, engine_line, frame_pipes, info_facts,
-                                        info_kv_rooms, log_unparsed, pump_lines, relay_auto_flags, stamped_writer)
+from serve.engine.process_lines import (AUTO_FLAGS, PreemptClock, conversation_facts, engine_line, frame_pipes,
+                                        info_facts, info_kv_rooms, log_unparsed, pump_lines, relay_auto_flags,
+                                        stamped_writer)
 from serve.engine.process_lines import request_err  # noqa: F401
 from serve.engine.process_control import EngineControl
 from serve.engine.process_control import WakeEvent, _WAKE, _attach_wake  # noqa: F401
@@ -184,13 +186,33 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         tl.state = state
 
     def _note_resume(self, line: str) -> None:
-        """A `RESUME <n>` line: the prompt tokens this request does not read again."""
+        """A `RESUME <reused> [<prompt> <max_new>]` line: reused tokens and post-respell prompt/cap."""
+        f = line.split()
         try:
-            n = int(line.split()[1])
+            n = int(f[1])
         except (IndexError, ValueError):
             return
+        update = {"cache": n}
+        if len(f) >= 4:
+            try:
+                eff_prompt, eff_cap = int(f[2]), int(f[3])
+                if eff_prompt > 0 and eff_cap > 0:
+                    update["prompt"] = eff_prompt
+                    update["cap"] = eff_cap
+            except ValueError:
+                pass
         tl = self.__dict__.setdefault("_ptl", threading.local())
-        tl.state = {**(getattr(tl, "state", None) or {}), "cache": n}
+        tl.state = {**(getattr(tl, "state", None) or {}), **update}
+
+    def _set_resume_effective(self, eff_prompt: int | None, eff_cap: int | None) -> None:
+        """Update this thread's live prompt/cap in logical pass coordinates after a batch sub-run commits."""
+        tl = self.__dict__.setdefault("_ptl", threading.local())
+        state = dict(getattr(tl, "state", None) or {})
+        if eff_prompt is not None:
+            state["prompt"] = eff_prompt
+        if eff_cap is not None:
+            state["cap"] = eff_cap
+        tl.state = state
 
     def _reset_read(self) -> None:
         self.__dict__.setdefault("_ptl", threading.local()).state = None
@@ -372,7 +394,10 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         # the engine reports the slots it actually runs (INFO batch_slots=N), possibly fewer than asked
         asked = int(flag_value(args, "--max-running") or 0)
         self.batch = int(self.info.get("batch_slots") or 0)
-        if asked and self.batch != asked:
+        # A solo engine has no batch_slots word but can still serve one request.
+        if asked:
+            self.info.update(batch_slots_asked=asked, batch_slots_granted=self.batch or 1)
+        if asked and (self.batch or 1) != asked:
             print(f"[server] warning: {asked} running requests asked, the engine runs {self.batch or 'one'}", flush=True)
         self.slot_order = list(range(self.batch))
         self.slot_q = [queue.Queue() for _ in range(self.batch)]
@@ -407,6 +432,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self._yielded = None                            # (slot, tokens read) of a read that gave way
         self._ctl_erred = False                         # the control lines ended on an ERR
         self.console = ConsoleLines()                   # this process's XSLOT and XMAP figures
+        self.preempts = PreemptClock()                  # this process's slot-seconds preempted
         self.conversation_totals = None
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
@@ -450,7 +476,10 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                     continue
                 if line.startswith("INFO "):                # a fact the engine updates as it runs; never a reply line
                     if self.proc is proc:
-                        self.info.update(info_facts(line))
+                        facts = info_facts(line)
+                        self.info.update(facts)
+                        if "preempted" in facts:            # the batch scheduler's line: slots preempted from now on
+                            self.preempts.note(facts["preempted"])
                     continue
                 if line.startswith(CONSOLE_LINES):          # the console's figures (STATS); never a reply line
                     if self.proc is proc:
@@ -648,7 +677,8 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
 
     def restart(self, tries: int = 3):
         """Start the engine again after it died; a start that exits before READY is retried."""
-        info = dict(self.info)
+        # A solo start omits batch_slots and a full grant omits the reason for a reduction.
+        info = {k: v for k, v in self.info.copy().items() if not k.startswith("batch_slots")}
         with self.slot_cv:
             self.starting = True                 # prepare() answers 503 meanwhile
         self.loading, self.load_status = True, {}
@@ -686,6 +716,11 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self.read_ms = getattr(self, "read_ms", 0.0) + float(f[3])
         self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
                      "decode_ms": float(f[4]), "finish": f[5]}
+        pp = self.prompt_progress() if hasattr(self, "prompt_progress") else {}
+        if pp.get("cap"):
+            self.last["effective_cap"] = pp["cap"]
+        if pp.get("prompt"):
+            self.last["effective_prompt"] = pp["prompt"]
         if len(f) >= 9:                                   # conversation cache fields
             self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
         if len(f) >= 11:                                  # decode hit rate
@@ -716,7 +751,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         """The GEN line's sampling keys, each value as sent (the handler refused what is out of range,
         config.checked_sampling); a field left out is not sent.  A temperature of 0 is greedy, as an absent one;
         penalties that change nothing (repetition 1, frequency and presence 0) are not sent."""
-        keys = ""
+        keys = " clip=1" if sampling.get(CLIP_KEY) else ""
         t = sampling.get("temperature")
         if _number(t) and float(t) > 0.0:
             keys += f" temperature={float(t)!r}"
@@ -795,7 +830,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         reply = sampling.get(REPLY_KEY)
         rk = f" reply={int(reply)}" if _number(reply) and int(reply) > 0 else ""   # the ids past it are the reply so far
         sf_mode = sampling.get("script_filter")
-        sfk = f" script_filter={sf_mode}" if sf_mode in ("off", "auto", "ban-cjk") else ""
+        sfk = f" script_filter={sf_mode}" if sf_mode in ("off", "auto", "ban-cjk", "ban-latin") else ""
         return keys + ProcessEngine.projection_key(sampling) + bias_key(sampling.get(BIAS_KEY)) \
             + gram + gp + rk + sfk + logprobs_key(sampling.get(LOGPROBS_KEY))
 

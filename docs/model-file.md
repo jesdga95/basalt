@@ -26,9 +26,9 @@ Each pack's sections, inputs and converter command are on the page for its model
 
 Sections, the DSpark drafter and how to attach it: [DeepSeek packs](model-file/deepseek.md#deepseek-pack).
 
-## DeepSeek NVFP4 pack
+## DeepSeek native pack
 
-Built from NVIDIA's checkpoint: [DeepSeek packs](model-file/deepseek.md#deepseek-nvfp4-pack).
+Built from DeepSeek's release: [DeepSeek packs](model-file/deepseek.md#deepseek-native-pack).
 
 ## Flash-Next packs
 

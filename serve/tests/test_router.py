@@ -555,14 +555,22 @@ class Turns(Base):
             while not stop.is_set():
                 if self.chat("A")[0] == 200:
                     counts[i] += 1
-        for i in range(2):
-            threading.Thread(target=traffic, args=(i,), daemon=True).start()
-        self.wait_until(lambda: sum(counts) > 5)
-        t0 = time.time()
-        status, _ = self.chat("B")
-        self.assertEqual(status, 200)
-        self.assertLess(time.time() - t0, 5)
-        stop.set()
+        workers = []
+        try:
+            for i in range(2):
+                worker = threading.Thread(target=traffic, args=(i,), daemon=True)
+                worker.start()
+                workers.append(worker)
+            self.wait_until(lambda: sum(counts) > 5)
+            t0 = time.time()
+            status, _ = self.chat("B")
+            self.assertEqual(status, 200)
+            self.assertLess(time.time() - t0, 5)
+        finally:
+            stop.set()
+            for worker in workers:
+                worker.join(10)
+        self.assertFalse(any(worker.is_alive() for worker in workers))
 
     def test_mixed_traffic_is_served_in_batches_without_ping_pong(self):
         # hold every load long enough for arrivals to gather, as a real load does

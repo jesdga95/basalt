@@ -472,6 +472,7 @@ std::string memory_plan_json(basalt::program::CommonOptions& o, const basalt::mo
         }
         r.free = free_b;
         r.total = total_b;
+        basalt::model::reclaim(r, basalt::program::reclaim_of(o.plan_reclaim, c.index));
         ask.cards.push_back(r);
     }
     if (!load_request(o, file, adapter, ask.req, err)) return basalt::model::memory_null_json(err);

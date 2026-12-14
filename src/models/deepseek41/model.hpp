@@ -4,11 +4,13 @@
 // balance leaves the larger slots (cards(), card_of()).
 #pragma once
 
+#include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/ram_table.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
+#include "basalt/model/memory_plan.hpp"
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
@@ -54,6 +56,16 @@ class DsparkDrafter;
 
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
 constexpr int kMaxSecondCards = 4;
+
+/// The drafter's weights ride with the card that runs it (context_policy.hpp's choose_drafter_card): its scratch takes
+/// this much beside them whatever the session count.
+constexpr uint64_t kDrafterScratch = 1ull << 30;
+/// The device bytes `name` takes as it loads (the tensor loop's own roundings: the BF16 routers widen to F32).
+uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t);
+/// The device bytes the drafter's weights take on its card (its scratch is kDrafterScratch beside them): the dspark
+/// section's tensors at their payload sizes, each expert matrix scaled to the kept experts when a ranking profile trims
+/// it and padded as dspark_load.cpp allocates it.
+bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string& profile_dir, uint64_t& bytes, std::string& err);
 
 class DsModel final : public model::LoadedModel, private model::SplitHooks {
 public:
@@ -162,6 +174,12 @@ public:
     /// Opens the image projector: the diagnostic standalone file when set, else the pack's vision section.
     /// False with `err` set when neither exists.
     bool open_mmproj(vision::Mmproj& mp, std::string& err) const;
+    /// The dry run of a start (memory_plan.hpp).
+    static void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
+    /// The device bytes a card's sessions take before its expert tier opens: the tier's expert staging.
+    uint64_t session_bytes() const;
+    /// What card `card`'s expert tier leaves free beside its slots (ExpertTier::Reserve).
+    core::ExpertTier::Reserve tier_reserve(int card) const;
     /// What card `card`'s expert tier is told of this model's experts and flags (its host buffers are `prompt_host()`).
     core::ExpertTierSpec tier_spec(int card = 0) const;
     /// The global layer index card `card`'s tier layer 0 covers (0 with one card, where every layer is the tier's).

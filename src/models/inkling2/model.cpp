@@ -36,6 +36,7 @@
 #include "models/inkling2/loan_layout.hpp"
 #include "models/inkling2/plan_charge.hpp"
 #include "models/inkling2/prompt.hpp"
+#include "models/inkling2/sizing.hpp"
 #include "models/inkling2/walk.hpp"
 #include "models/inkling2/wide_chunk.hpp"
 #include "models/inkling2/peer_prefill_arena.hpp"
@@ -62,8 +63,6 @@ constexpr int kTypeQ8_0 = 8;
 // kernels' modules and the driver; what the sessions share once is charged by shared_bytes, whose fixed part and
 // batch-width slab come from plan_charge.hpp
 constexpr uint64_t kSessionMargin = 12 * kMiB;   // a session's small buffers and the allocator's rounding
-// free VRAM below which the driver pages GPU memory
-uint64_t driver_floor() { return (platform::gpu_memory_pages() ? 256 : 128) * kMiB; }
 
 // The fused projection rows of a layer: tensor suffix, first row, rows, needed on a full layer only.
 struct ProjPart {
@@ -296,7 +295,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     // A pack converted with --trunk bf16 carries the fused projections in BF16. The pack says so itself — the probe is
     // the first layer's q rows — and decode may then read them as they are (session_forward.cpp), while every other path keeps
     // the Q8_0 copy the loader rounds from the same tensor.
-    trunk_bf16_ = pack_trunk_bf16();
+    trunk_bf16_ = trunk_bf16(pack_);
     if (trunk_bf16_) log::info("basalt inkling2", "trunk: BF16 in the pack, decode reads it as BF16");
     for (int l = 0; l < g.n_layers; ++l) {
         LayerWeights& w = layers_[(size_t) l];

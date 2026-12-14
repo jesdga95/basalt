@@ -1,6 +1,7 @@
 """The engine's control channel: VRAM, sleep and wake, traces, image and video encoding, and control lines."""
 from __future__ import annotations
 
+import os
 import queue
 import subprocess
 import threading
@@ -14,6 +15,18 @@ from serve.engine.process_lines import request_err
 
 
 _WAKE = object()
+
+
+def _enc_path(path) -> str:
+    """Keep simple paths and quote path fields that the engine would split."""
+    text = os.fspath(path)
+    if not isinstance(text, str):
+        raise TypeError("image encoder paths must be text")
+    if "\r" in text or "\n" in text or "\0" in text:
+        raise ValueError("image encoder paths cannot contain CR, LF or NUL")
+    if not any(ch.isspace() or ch == '"' for ch in text):
+        return text
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 class WakeEvent(threading.Event):
@@ -240,7 +253,8 @@ class EngineControl:
         """ENC: the engine's in-process image encoder reads each (image file, output file) of `jobs` and answers one
         `OK <n> <nx> <ny> <ms>` line per image. Caller holds the service FIFO; with batch slots the control lines are
         taken here too (a decoding slot pauses for the encode). ValueError carries the engine's refusal."""
-        return self._encode(("ENCM " if register else "ENC ") + " ".join(f"{img} {out}" for img, out in jobs), len(jobs), "image", timeout)
+        fields = " ".join(f"{_enc_path(img)} {_enc_path(out)}" for img, out in jobs)
+        return self._encode(("ENCM " if register else "ENC ") + fields, len(jobs), "image", timeout)
 
     def encode_video(self, video, out, words: str = "", timeout: float | None = None) -> str:
         """ENCV: the engine's in-process encoder reads the video file and writes one record per group to `out`; its
