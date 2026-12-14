@@ -20,8 +20,9 @@ public:
     ElasticArray& operator=(const ElasticArray&) = delete;
 
     /// Reserves `bytes` of address space; a grow maps whole steps of `step_granules` allocation granules. Without virtual
-    /// memory management the whole array is allocated at once.
-    bool open(uint64_t bytes, std::string& err, uint32_t step_granules = 4);
+    /// memory management the whole array is allocated at once. Shareable ranges map one granule per handle
+    /// so a prefix can end inside a grow. Other ranges keep one handle per grow unless backed by a reservoir.
+    bool open(uint64_t bytes, std::string& err, uint32_t step_granules = 4, bool shareable = false);
     /// Backs at least the first `bytes` bytes (rounded up to the allocation granularity; the new bytes are zeroed, on
     /// `stream`, which this waits for: null is the legacy stream, whose work queues behind whatever else runs on the card).
     /// False with `err` when the device has no memory for them with `keep_free` left; what was backed stays.
@@ -39,7 +40,7 @@ public:
     /// With an active `reservoir` the pages go back to it (the floor first, the driver above it).
     void trim(uint64_t bytes, KvReservoir* reservoir = nullptr);
     /// Maps all complete physical granules of `src` strictly inside `[0, prefix_bytes)` read-only at the same offsets in
-    /// this array (zero new physical VRAM and zero copy). Both arrays must be VMM-backed on the same device with matching
+    /// this array (zero new physical VRAM and zero copy). Both arrays must be shareable and VMM-backed on the same device with matching
     /// granularity, and the device must be idle before calling. Returns the byte length `[0, returned)` now shared
     /// (a multiple of `granule()`, 0 when sharing is inapplicable).
     uint64_t share_prefix_from(ElasticArray& src, uint64_t prefix_bytes, std::string& err);
@@ -70,8 +71,8 @@ public:
 
 private:
     struct Page;
-    bool ensure_granules(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir* reservoir);
-    std::shared_ptr<Page> alloc_page(KvReservoir* reservoir, bool* oom);
+    bool ensure_extents(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir* reservoir);
+    std::shared_ptr<Page> alloc_page(KvReservoir* reservoir, uint64_t bytes, bool* oom);
     void recompute_read_only_end();
     struct Extent {
         uint64_t off = 0, bytes = 0;
@@ -83,6 +84,7 @@ private:
     int device_ = -1;
     bool unusable_ = false;   // a map, clear or release could not be confirmed: the range's backing is not known
     bool out_of_memory_ = false;
+    bool shareable_ = false;
     bool plain_ = false;   // one cudaMalloc, no virtual memory
     std::vector<Extent> extents_;
     KvReservoir* reservoir_ = nullptr;   // the source of extents_' pages (one granule each); null: its own mappings

@@ -51,48 +51,46 @@ int main() {
     dst.set_extent_cells(4096);
     check(src.map(16000, err), "map 16000 cells on src");
 
-    // Fill array 0 across the first 4000 pages (16000 cells) with a deterministic per-page/cell pattern.
-    const uint64_t prefix_pages = 4000;
-    const uint64_t prefix_bytes0 = prefix_pages * page_bytes[0];
-    std::vector<uint8_t> host0((size_t) prefix_bytes0);
-    for (uint64_t p = 0; p < prefix_pages; ++p)
-        for (uint64_t off = 0; off < page_bytes[0]; ++off) host0[(size_t) (p * page_bytes[0] + off)] = byte_for(p, off);
-    check(cudaMemcpy(src.array(0), host0.data(), host0.size(), cudaMemcpyHostToDevice) == cudaSuccess, "seed src array 0");
-
-    // Share 16000-cell prefix into dst; verify sharing and extent grid preservation.
-    const uint64_t shared = dst.share_prefix_from(src, 16000, err);
-    check(shared > 0 && err.empty(), "share_prefix_from shares complete prefix granules");
-    check(dst.map(16000, err), "map tail on dst");
-    check(src.has_read_only() && dst.has_read_only(), "both arenas hold shared read-only prefix");
-
-    // Test rewinding dst to non-page-aligned positions pos % 4 in {1, 2, 3} inside the shared prefix!
-    // Each rewind MUST preserve every byte of the boundary page (including cells [page_start, pos)) while leaving src untouched.
-    const int64_t rewind_positions[3] = {8003, 4002, 2001};
-    for (int64_t pos : rewind_positions) {
+    // Start each rewind with shared codes and scales. Two rewind positions can occupy the same scale granule.
+    constexpr uint64_t prefix_pages = 4000;
+    uint64_t expected_shared = 0;
+    for (size_t i = 0; i < page_bytes.size(); ++i) {
+        const uint64_t bytes = prefix_pages * page_bytes[i];
+        expected_shared += bytes / gran * gran;
+        std::vector<uint8_t> host((size_t) bytes);
+        for (uint64_t p = 0; p < prefix_pages; ++p)
+            for (uint64_t off = 0; off < page_bytes[i]; ++off)
+                host[(size_t) (p * page_bytes[i] + off)] = byte_for(p + i, off);
+        check(cudaMemcpy(src.array(i), host.data(), host.size(), cudaMemcpyHostToDevice) == cudaSuccess, "seed source");
+    }
+    for (const int64_t pos : {8003, 4002, 2001}) {
+        const uint64_t shared = dst.share_prefix_from(src, 16000, err);
+        check(shared == expected_shared && err.empty(), "share every complete granule including scales");
+        check(dst.map(16000, err), "map tail on dst");
+        check(src.has_read_only() && dst.has_read_only(), "both arenas hold shared read-only prefix");
         const uint64_t p = (uint64_t) (pos / kPageCells);
-        const uint64_t page_off = p * page_bytes[0];
         check(dst.needs_privatize(pos), "needs_privatize is true inside shared prefix");
         check(dst.privatize_bytes(pos) > 0, "privatize_bytes reports non-zero COW allocation");
-        check(dst.privatize_from(pos, err), "privatize_from non-4-aligned position succeeds");
+        if (!dst.privatize_from(pos, err)) {
+            check(false, "privatize_from non-page-aligned position");
+            return 1;
+        }
         check(!dst.needs_privatize(pos), "needs_privatize is false after privatization");
         check(dst.privatize_bytes(pos) == 0, "privatize_bytes is 0 after privatization");
-
-        // Verify ALL bytes of the boundary page [page_off, page_off + page_bytes[0]) are bit-identical (no zeroing!).
-        const std::vector<uint8_t> got_page = read_bytes(dst.array(0) + page_off, page_bytes[0]);
-        const std::vector<uint8_t> exp_page(host0.begin() + (ptrdiff_t) page_off,
-                                            host0.begin() + (ptrdiff_t) (page_off + page_bytes[0]));
-        check(got_page == exp_page, "boundary page bytes (including live cells [page_start, pos)) stay bit-identical");
-
-        // Mutate the second half of the boundary page on dst and verify src stays 100% untouched.
-        std::vector<uint8_t> patch((size_t) (page_bytes[0] / 2), (uint8_t) (0xA0 + (pos % 4)));
-        check(cudaMemcpy(dst.array(0) + page_off + page_bytes[0] / 2, patch.data(), patch.size(), cudaMemcpyHostToDevice) ==
-                  cudaSuccess,
-              "privatized boundary page is writable on dst");
-        const std::vector<uint8_t> src_page = read_bytes(src.array(0) + page_off, page_bytes[0]);
-        check(src_page == exp_page, "source boundary page stays untouched after dst mutation");
-        // Verify earlier granules strictly below the privatized boundary remain shared.
-        const uint64_t gran_below = (page_off / gran) * gran;
-        check(gran_below == 0 || dst.has_read_only(), "granules strictly below rewind point remain shared");
+        for (size_t i = 0; i < page_bytes.size(); ++i) {
+            const uint64_t bytes = page_bytes[i], off = p * bytes;
+            std::vector<uint8_t> expected((size_t) bytes);
+            for (uint64_t j = 0; j < bytes; ++j) expected[(size_t) j] = byte_for(p + i, j);
+            check(read_bytes(dst.array(i) + off, bytes) == expected, "boundary bytes intact after rewind");
+            const size_t cut = (size_t) (bytes * (pos % kPageCells) / kPageCells);
+            std::vector<uint8_t> patch(expected.size() - cut, (uint8_t) (0xa0 + i));
+            check(cudaMemcpy(dst.array(i) + off + cut, patch.data(), patch.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+                  "privatized boundary is writable");
+            check(read_bytes(src.array(i) + off, bytes) == expected, "source unaffected by tail write");
+            for (size_t j = cut; j < expected.size(); ++j) expected[j] = patch[j - cut];
+            check(read_bytes(dst.array(i) + off, bytes) == expected, "only the destination tail changed");
+        }
+        check(p * page_bytes[0] < gran || dst.has_read_only(), "granules below rewind point remain shared");
     }
 
     check(cudaGetLastError() == cudaSuccess, "no sticky CUDA error");

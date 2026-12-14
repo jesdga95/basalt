@@ -84,6 +84,11 @@ int main() {
     for (uint8_t b : again) zero = zero && b == 0;
     check(zero, "bytes backed again after a trim are zero");
     check(!a.ensure(a.capacity() + 1, 0, err), "an ensure past the range is refused");
+    // An ordinary grow remains one mapping even when it spans several allocation granules.
+    a.trim(step * 4);
+    check(a.backed() == step * 6, "trim inside an ordinary grow retains that whole mapping");
+    a.trim(step * 3);
+    check(a.backed() == step * 3, "trim at the grow boundary returns it");
     // with a KV floor held: the pages come from the reservoir (free VRAM does not move below the floor), are zeroed again on
     // reuse, and a trim gives them back to the floor first
     {
@@ -115,7 +120,7 @@ int main() {
         using basalt::core::KvReservoir;
         const auto free_mib = [] { size_t f = 0, t = 0; cudaMemGetInfo(&f, &t); return (int64_t) (f >> 20); };
         ElasticArray src, dst;
-        check(src.open(gran * 8, err, 1) && dst.open(gran * 8, err, 1), "COW: open source and destination arrays");
+        check(src.open(gran * 8, err, 1, true) && dst.open(gran * 8, err, 1, true), "COW: open source and destination arrays");
         check(src.ensure(gran * 4, 0, err) && src.backed() == gran * 4, "COW: back 4 granules on source");
         std::vector<uint8_t> init(gran * 4);
         for (uint64_t i = 0; i < init.size(); ++i) init[i] = pattern(i + 17);
@@ -184,7 +189,7 @@ int main() {
         KvReservoir res;
         ElasticArray r1, r2;
         check(res.hold(6 * gran, gran, basalt::core::vmm_page_source(), err), "COW reservoir: hold 6-page floor");
-        check(r1.open(gran * 8, err, 1) && r2.open(gran * 8, err, 1), "COW reservoir: open arrays");
+        check(r1.open(gran * 8, err, 1, true) && r2.open(gran * 8, err, 1, true), "COW reservoir: open arrays");
         check(r1.ensure(gran * 4, 0, err, nullptr, &res) && res.free_pages() == 2,
               "COW reservoir: r1 takes 4 pages from floor");
         check(cudaMemcpy(r1.data(), init.data(), gran * 4, cudaMemcpyHostToDevice) == cudaSuccess,

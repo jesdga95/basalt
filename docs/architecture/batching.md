@@ -149,7 +149,9 @@ the destination's virtual range (`ElasticArray::share_prefix_from` / `KvArena::s
 extra physical VRAM; empty batch slots defer KV backing until `restore()` checks for a live slot prefix so no temporary
 private VRAM is allocated for the shared span, `conversation_kv_copy` copies only the remaining partial-granule tail, and any
 subsequent rewind or reset into the shared range privatizes affected granules copy-on-write (flipping sole-owner granules back
-to read-write in place). A start whose sessions
+to read-write in place). Only shareable ranges and reservoir-backed arrays map per granule; ordinary arrays keep one
+mapping per grow. If teardown cannot establish that a mapping is idle and unmapped, its physical page stays pinned
+rather than becoming available for another slot. A start whose sessions
 hold their whole K/V anyway (KV streaming, `--vram-elastic`, a dense pack, a context the base cells cover) says the floor is
 held already.
 

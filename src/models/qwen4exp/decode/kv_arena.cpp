@@ -55,7 +55,7 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
         a.range = std::make_unique<ElasticArray>();
         std::string why;
         // a range the driver would not reserve is not allocated whole instead: the arena is elastic or it is not
-        if (!a.range->open(a.reserved, why, 1) || a.range->plain() != flat_) {
+        if (!a.range->open(a.reserved, why, 1, /*shareable=*/true) || a.range->plain() != flat_) {
             err = flat_ ? std::string(kKvNoVram) + " (no virtual memory management: a KV pool is allocated whole, " +
                               std::to_string(a.reserved >> 20) + " MiB)"
                         : "KvArena: cannot reserve the address range of a KV pool";

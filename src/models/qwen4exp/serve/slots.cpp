@@ -48,12 +48,15 @@ void Engine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
 // Ensures every backed elastic KV granule of slot `b` overlapping `[pos, max_cells)` is privately writable.
 // No-sync fast path when `pos` lies past all read-only shared prefix granules.
 bool Engine::privatize_slot(int b, int64_t pos, std::string& e, bool trim_tail) {
-    kv_short = false;
     bool needed = false;
     for (size_t k = 0; k <= stages.size(); ++k)
         if (basalt::core::session_kv_needs_privatize(stage_state(k, b), pos)) { needed = true; break; }
     if (!needed) return true;
-    if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e))) return false;
+    const bool prior_short = kv_short;   // a successful privatization must not erase an earlier room refusal
+    if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e))) {
+        kv_short = false;
+        return false;
+    }
     for (size_t k = 0; k <= stages.size(); ++k) {
         basalt::core::SessionState& u = stage_state(k, b);
         if (!basalt::core::session_kv_needs_privatize(u, pos)) continue;
@@ -72,11 +75,12 @@ bool Engine::privatize_slot(int b, int64_t pos, std::string& e, bool trim_tail) 
             return false;
         const uint64_t keep_free = kv_floor > 0 ? ((uint64_t) o.vram_reserve_mib << 20) : 0;
         if (!basalt::core::session_kv_privatize_from(u, pos, e, keep_free)) {
-            if (e.rfind(basalt::core::kKvNoVram, 0) == 0) kv_short = true;
+            kv_short = e.rfind(basalt::core::kKvNoVram, 0) == 0;
             return false;
         }
         if (need > 0 && kv_floor > 0) kv_ceiling_note();
     }
+    kv_short = prior_short;
     return true;
 }
 

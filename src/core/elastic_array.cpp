@@ -16,6 +16,8 @@ struct ElasticArray::Page {
     unsigned long long handle = 0;
     KvReservoir* reservoir = nullptr;
     int device = -1;
+    // An unrecoverable mapping holds its reference forever: no recycling and no sole-owner write upgrade.
+    std::shared_ptr<Page> stranded;
     Page(unsigned long long h, KvReservoir* r, int d) : handle(h), reservoir(r), device(d) {}
     ~Page() {
         if (!handle) return;
@@ -58,19 +60,24 @@ ElasticArray::~ElasticArray() {
         cudaFree(base_);
         return;
     }
-    if (cudaDeviceSynchronize() != cudaSuccess) return;
+    const bool idle = cudaDeviceSynchronize() == cudaSuccess;
+    bool unmapped = idle;
     for (Extent& e : extents_) {
-        if (vmm::unmap_only(base_ + e.off, e.bytes)) e.page.reset();
+        if (!e.page) continue;
+        if (!idle || !vmm::unmap_only(base_ + e.off, e.bytes)) {
+            e.page->stranded = e.page;
+            unmapped = false;
+        }
     }
-    extents_.clear();
-    vmm::release_range(base_, reserved_);
+    if (unmapped) vmm::release_range(base_, reserved_);
 }
 
-std::shared_ptr<ElasticArray::Page> ElasticArray::alloc_page(KvReservoir* reservoir, bool* oom) {
+std::shared_ptr<ElasticArray::Page> ElasticArray::alloc_page(KvReservoir* reservoir, uint64_t bytes, bool* oom) {
     if (oom) *oom = false;
-    const unsigned long long h = reservoir ? reservoir->take(oom) : vmm::create(gran_, oom);
-    if (!h) return nullptr;
-    return std::make_shared<Page>(h, reservoir, device_);
+    auto page = std::make_shared<Page>(0, reservoir, device_);
+    page->handle = reservoir ? reservoir->take(oom) : vmm::create(bytes, oom);
+    if (!page->handle) return nullptr;
+    return page;
 }
 
 void ElasticArray::recompute_read_only_end() {
@@ -80,7 +87,8 @@ void ElasticArray::recompute_read_only_end() {
     read_only_end_ = hi;
 }
 
-bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules) {
+bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules, bool shareable) {
+    shareable_ = shareable;
     if (bytes == 0) bytes = 1;
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess) {
@@ -152,19 +160,21 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
     if (n == 0) return true;
     const OnDevice on_device(device_);
     // the first extent decides where the array's pages come from until it holds none again: its extents are all the
-    // reservoir's one-granule pages or all its own one-granule mappings
+    // reservoir's one-granule pages or all its own mappings
     if (extents_.empty()) reservoir_ = reservoir != nullptr && reservoir->active() && reservoir->granule() == gran_ ? reservoir : nullptr;
-    return ensure_granules(n, keep_free, err, stream, reservoir_);
+    return ensure_extents(n, keep_free, err, stream, reservoir_);
 }
 
-bool ElasticArray::ensure_granules(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir* res) {
-    const uint64_t pages = n / gran_;
+bool ElasticArray::ensure_extents(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir* res) {
+    const uint64_t extent = res || shareable_ ? gran_ : n;
+    const uint64_t pages = n / extent;
     const uint64_t free_pages = res ? res->free_pages() : 0;
-    const uint64_t fresh = pages > free_pages ? (pages - free_pages) * gran_ : 0;
+    const uint64_t fresh = pages > free_pages ? (pages - free_pages) * extent : 0;
     if (!check_keep_free(fresh, keep_free, err)) return false;
 
     const uint64_t start = backed_;
     const size_t first = extents_.size();
+    if (first + pages > extents_.capacity()) extents_.reserve(std::max(first * 2, first + (size_t) pages));
     const auto undo = [&] {
         while (extents_.size() > first) {
             Extent& e = extents_.back();
@@ -178,20 +188,20 @@ bool ElasticArray::ensure_granules(uint64_t n, uint64_t keep_free, std::string& 
         if (extents_.empty()) reservoir_ = nullptr;
     };
     for (uint64_t i = 0; i < pages; ++i) {
-        std::shared_ptr<Page> p = alloc_page(res, &out_of_memory_);
+        std::shared_ptr<Page> p = alloc_page(res, extent, &out_of_memory_);
         if (!p) {
             undo();
             err = out_of_memory_ ? "out of device memory for the array" : "the array's new backing could not be created";
             return false;
         }
-        if (!vmm::map_only(base_ + start + i * gran_, gran_, p->handle)) {
+        if (!vmm::map_only(base_ + start + i * extent, extent, p->handle)) {
             p.reset();
             undo();
             unusable_ = true;   // a failed map may leave the range in an unknown state
             err = "the array's new backing could not be mapped";
             return false;
         }
-        extents_.push_back({start + i * gran_, gran_, std::move(p), false});
+        extents_.push_back({start + i * extent, extent, std::move(p), false});
     }
     if (!vmm::set_access(base_ + start, n, false)) {
         undo();
@@ -233,7 +243,7 @@ void ElasticArray::trim(uint64_t bytes, KvReservoir*) {
 
 uint64_t ElasticArray::share_prefix_from(ElasticArray& src, uint64_t prefix_bytes, std::string& err) {
     err.clear();
-    if (this == &src || plain_ || src.plain_ || unusable_ || src.unusable_ || !base_ || !src.base_ ||
+    if (!shareable_ || !src.shareable_ || this == &src || plain_ || src.plain_ || unusable_ || src.unusable_ || !base_ || !src.base_ ||
         gran_ == 0 || gran_ != src.gran_ || device_ != src.device_)
         return 0;
     const uint64_t limit = std::min(prefix_bytes, std::min(src.backed_, reserved_));
@@ -257,27 +267,26 @@ uint64_t ElasticArray::share_prefix_from(ElasticArray& src, uint64_t prefix_byte
     };
     std::vector<Saved> modified;
     modified.reserve(share_pages);
+    extents_.reserve(share_pages);
+    // Record ownership as soon as the map succeeds, even if setting access then fails. The destructor can retry
+    // the unmap; a vacant entry has no mapping to release.
+    const auto restore = [&](Extent& dst, Extent& prev) {
+        dst.page.reset();
+        if (!vmm::map_only(base_ + prev.off, gran_, prev.page->handle)) return false;
+        dst = std::move(prev);
+        return vmm::set_access(base_ + dst.off, gran_, dst.read_only);
+    };
     const auto rollback = [&] {
-        bool ok = true;
-        for (size_t k = modified.size(); k > 0; --k) {
-            Saved& m = modified[k - 1];
-            const uint64_t off = (uint64_t) m.idx * gran_;
-            if (!vmm::unmap_only(base_ + off, gran_)) {
-                ok = false;
-                continue;
+        for (auto it = modified.rbegin(); it != modified.rend(); ++it) {
+            Extent& dst = extents_[it->idx];
+            if (!vmm::unmap_only(base_ + dst.off, gran_)) {
+                // A failed tail must not be popped by an earlier entry's rollback. Keep all remaining mappings.
+                unusable_ = true;
+                break;
             }
-            if (m.was_new) {
-                extents_.pop_back();
-            } else {
-                if (!m.prev.page || !vmm::map_handle(base_ + off, gran_, m.prev.page->handle, m.prev.read_only)) {
-                    ok = false;
-                    extents_[m.idx].page.reset();
-                } else {
-                    extents_[m.idx] = std::move(m.prev);
-                }
-            }
+            if (it->was_new) extents_.pop_back();
+            else if (!restore(dst, it->prev)) unusable_ = true;
         }
-        if (!ok) unusable_ = true;
         if (extents_.empty()) reservoir_ = prev_reservoir;
         recompute_read_only_end();
     };
@@ -291,17 +300,15 @@ uint64_t ElasticArray::share_prefix_from(ElasticArray& src, uint64_t prefix_byte
                 if (!de.read_only) dst_need_ro = true;
                 continue;
             }
-            Extent prev = std::move(de);
             if (!vmm::unmap_only(base_ + off, gran_)) {
-                de = std::move(prev);
                 rollback();
                 unusable_ = true;
                 err = "cannot unmap destination page for prefix sharing";
                 return 0;
             }
+            Extent prev = std::move(de);
             if (!vmm::map_only(base_ + off, gran_, se.page->handle)) {
-                if (!prev.page || !vmm::map_handle(base_ + off, gran_, prev.page->handle, prev.read_only)) unusable_ = true;
-                else de = std::move(prev);
+                if (!restore(de, prev)) unusable_ = true;
                 rollback();
                 err = "cannot map shared prefix page";
                 return 0;
@@ -346,11 +353,11 @@ uint64_t ElasticArray::share_prefix_from(ElasticArray& src, uint64_t prefix_byte
 bool ElasticArray::privatize_from(uint64_t offset, uint64_t keep_free, std::string& err, void* stream,
                                   KvReservoir* reservoir) {
     out_of_memory_ = false;
-    if (plain_ || offset >= read_only_end_) return true;
     if (unusable_) {
         err = "the array's backing is uncertain";
         return false;
     }
+    if (plain_ || offset >= read_only_end_) return true;
     const OnDevice on_device(device_);
     if (cudaDeviceSynchronize() != cudaSuccess) {
         unusable_ = true;
@@ -402,7 +409,7 @@ bool ElasticArray::privatize_from(uint64_t offset, uint64_t keep_free, std::stri
             continue;
         }
         if (!flush_flips()) return false;
-        std::shared_ptr<Page> np = alloc_page(res, &out_of_memory_);
+        std::shared_ptr<Page> np = alloc_page(res, gran_, &out_of_memory_);
         if (!np) {
             err = out_of_memory_ ? "out of device memory for copy-on-write page" : "cannot create copy-on-write page";
             return false;
@@ -411,25 +418,42 @@ bool ElasticArray::privatize_from(uint64_t offset, uint64_t keep_free, std::stri
             err = "cannot reserve scratch virtual range for copy-on-write page";
             return false;
         }
-        if (!vmm::map_handle(tmp_va, gran_, np->handle, false)) {
+        if (!vmm::map_only(tmp_va, gran_, np->handle)) {
             err = "cannot map copy-on-write page into scratch range";
             return false;
         }
-        // Copy the entire granule so live cells in a boundary-straddling page (e.g. pos % page_cells != 0) stay intact.
-        const cudaError_t ce =
-            cudaMemcpyAsync(tmp_va, base_ + e.off, (size_t) gran_, cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
-        const cudaError_t se = cudaStreamSynchronize((cudaStream_t) stream);
-        const bool unmapped_tmp = vmm::unmap_only(tmp_va, gran_);
-        if (ce != cudaSuccess || se != cudaSuccess || !unmapped_tmp) {
+        // Copy the whole granule, including live cells before an unaligned rewind.
+        const bool writable = vmm::set_access(tmp_va, gran_, false);
+        const bool copied = writable && cudaMemcpyAsync(tmp_va, base_ + e.off, (size_t) gran_, cudaMemcpyDeviceToDevice,
+                                                        (cudaStream_t) stream) == cudaSuccess;
+        if ((writable && cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess) || !vmm::unmap_only(tmp_va, gran_)) {
+            np->stranded = np;
+            tmp_va = nullptr;   // the scratch reservation may still be mapped
+            unusable_ = true;
+            err = "cannot retire copy-on-write scratch page";
+            return false;
+        }
+        if (!copied) {
             err = "cannot initialize copy-on-write page";
             return false;
         }
-        if (!vmm::unmap_only(base_ + e.off, gran_) || !vmm::map_handle(base_ + e.off, gran_, np->handle, false)) {
+        if (!vmm::unmap_only(base_ + e.off, gran_)) {
+            unusable_ = true;
+            err = "cannot unmap shared prefix page";
+            return false;
+        }
+        e.page.reset();
+        if (!vmm::map_only(base_ + e.off, gran_, np->handle)) {
             unusable_ = true;
             err = "cannot remap copy-on-write page";
             return false;
         }
         e.page = std::move(np);
+        if (!vmm::set_access(base_ + e.off, gran_, false)) {
+            unusable_ = true;
+            err = "cannot set copy-on-write page access";
+            return false;
+        }
         e.read_only = false;
     }
     if (!flush_flips()) return false;
