@@ -16,6 +16,8 @@ from typing import NamedTuple
 
 from serve.engine import lifeline
 from serve.engine.image_source import VIDEO, ImageSources, load_image
+from serve.engine.vision_debug import (ImageInfo, get_report, hit_info, image_debug_lines, note_info, ok_info,  # noqa: F401
+                                       parse_enc_ok, record_batch, reset_report)
 from serve.util.console import tagged
 
 # Reads of the encoder's pipe have a timeout: a read that never returns would hold the request turn for good.
@@ -180,75 +182,6 @@ class VideoRows(NamedTuple):
     groups: int
     rows: int
     times: list
-
-
-class ImageInfo(NamedTuple):
-    """One image's figures for --debug: tokens, grid, encode ms, cache hit, and fit=WxH for sequence models."""
-    tokens: int
-    nx: int
-    ny: int
-    ms: float
-    hit: bool
-    fit: tuple[int, int] | None = None
-
-
-def _parse_enc_ok(line: str) -> tuple[int, int, int, float, tuple[int, int] | None] | None:
-    w = line.split()
-    if len(w) < 5 or w[0] != "OK":
-        return None
-    try:
-        n, nx, ny, ms = int(w[1]), int(w[2]), int(w[3]), float(w[4])
-    except ValueError:
-        return None
-    fit = None
-    for part in w[5:]:
-        if part.startswith("fit="):
-            a, sep, b = part[4:].partition("x")
-            try:
-                if sep and int(a) > 0 and int(b) > 0:
-                    fit = (int(a), int(b))
-            except ValueError:
-                pass
-    return n, nx, ny, ms, fit
-
-
-def _sve_grid(blob: bytes) -> tuple[int, int] | None:
-    if len(blob) < 20 or blob[:4] != b"SVE1":
-        return None
-    return int.from_bytes(blob[8:12], "little"), int.from_bytes(blob[12:16], "little")
-
-
-def _image_size(data: bytes) -> tuple[int, int] | None:
-    try:
-        import io
-        from PIL import Image
-        with Image.open(io.BytesIO(data)) as im:
-            return im.size
-    except Exception:  # noqa: BLE001
-        return None
-
-
-def image_debug_lines(n: int, data: bytes | None, info: ImageInfo | None, refused: bool = False) -> list[str]:
-    """One image's --debug line (and low-detail warning when the canvas keeps under half its pixels)."""
-    size = _image_size(data) if data is not None else None
-    canvas = (info.nx * 32, info.ny * 32) if info and info.nx and info.ny else (info.fit if info else None)
-    shown = f"{canvas[0]}x{canvas[1]}" if canvas else ("seq" if info and info.tokens else "?")
-    tokens = str(info.tokens) if info is not None else "?"
-    fields = [f"[server] image {n}", f"size={f'{size[0]}x{size[1]}' if size else '?'}",
-              f"canvas={shown}", f"tokens={tokens}"]
-    if info is not None and info.hit:
-        fields.append("cache=hit")
-    fields.append(f"ms={info.ms if info else 0.0:.1f}")
-    kept = round(canvas[0] * canvas[1] * 100 / (size[0] * size[1])) if size and size[0] > 0 and size[1] > 0 and canvas else None
-    if kept is not None and kept != 100:
-        fields.append(f"scaled={kept}%")
-    if refused:
-        fields.append("status=refused")
-    lines = [" ".join(fields)]
-    if info is not None and kept is not None and kept < 50:
-        lines.append(f"[server] warning: image {n} is {size[0]}x{size[1]} and the canvas keeps {kept}% of its pixels "
-                     f"({canvas[0]}x{canvas[1]}); fine detail in it may be lost")
-    return lines
 
 
 def video_rows(line: str) -> VideoRows:
@@ -645,24 +578,9 @@ class Vision:
             self._cleanup_proc()
         return line
 
-    def _reset_report(self) -> None:
-        local = getattr(self, "local", None)
-        if local is None:
-            local = self.local = threading.local()
-        local.infos = []
-
-    def _note(self, info: ImageInfo | None) -> None:
-        local = getattr(self, "local", None)
-        if local is None:
-            local = self.local = threading.local()
-        infos = getattr(local, "infos", None)
-        if infos is None:
-            infos = local.infos = []
-        infos.append(info)
-
-    def report(self) -> list[ImageInfo | None]:
-        local = getattr(self, "local", None)
-        return list(getattr(local, "infos", ())) if local is not None else []
+    def _reset_report(self) -> None: reset_report(self)
+    def _note(self, info: ImageInfo | None) -> None: note_info(self, info)
+    def report(self) -> list[ImageInfo | None]: return get_report(self)
 
     def _pin(self, key: str, pins: list[str]) -> None:
         self.pinned[key] = self.pinned.get(key, 0) + 1
@@ -682,11 +600,8 @@ class Vision:
                 blob = self._read_verified(nkey)
                 if blob is not None:
                     self._pin(nkey, pins)
-                    n = self.cache[nkey][1]
-                    grid = _sve_grid(blob)
-                    self._note(ImageInfo(n, grid[0] if grid else 0, grid[1] if grid else 0, 0.0, True,
-                                         getattr(self, "_fits", {}).get(nkey)))
-                    return blob, n
+                    self._note(hit_info(blob, self.cache[nkey][1], getattr(self, "_fits", {}).get(nkey)))
+                    return blob, self.cache[nkey][1]
         if nkey is not None:
             data = self.normalize(data)
             key = hashlib.sha256(data).hexdigest()[:32]
@@ -696,11 +611,8 @@ class Vision:
             self._pin(key, pins)
             blob = self._read_verified(key)
             if blob is not None:
-                n = self.cache[key][1]
-                grid = _sve_grid(blob)
-                self._note(ImageInfo(n, grid[0] if grid else 0, grid[1] if grid else 0, 0.0, True,
-                                     getattr(self, "_fits", {}).get(key)))
-                return blob, n
+                self._note(hit_info(blob, self.cache[key][1], getattr(self, "_fits", {}).get(key)))
+                return blob, self.cache[key][1]
             # the image and the encoder's answer are written under names of this attempt: the encoder holds the image
             # while it reads it, so a second attempt at the same image must not write under that open handle
             tag = uuid.uuid4().hex[:8]
@@ -716,12 +628,10 @@ class Vision:
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
             os.replace(part, out)                                      # published whole: a reader never sees half of it
-            parsed = _parse_enc_ok(line)
+            parsed = parse_enc_ok(line)
             n = parsed[0] if parsed else int(line.split()[1])
-            fit = parsed[4] if parsed else None
-            blob, n = self._remember(key, out, n, fit)
-            self._note(ImageInfo(n, parsed[1] if parsed else 0, parsed[2] if parsed else 0,
-                                 parsed[3] if parsed else 0.0, False, fit))
+            blob, n = self._remember(key, out, n, parsed[4] if parsed else None)
+            self._note(ok_info(parsed, n))
             return blob, n
 
     def _enc(self, img: Path, out: Path) -> str:
@@ -753,10 +663,7 @@ class Vision:
         blob = out.read_bytes()
         self.cache[key] = (out, n, len(blob), hashlib.sha256(blob).hexdigest())
         if fit is not None:
-            fits = getattr(self, "_fits", None)
-            if fits is None:
-                fits = self._fits = {}
-            fits[key] = fit
+            self.__dict__.setdefault("_fits", {})[key] = fit
         self.cache_bytes += len(blob)
         if getattr(self, "media_cache", False):
             self._verified_blobs[key] = blob
@@ -925,30 +832,23 @@ class EngineVision(Vision):
                 else:
                     results[k] = (blob, self.cache[k][1])
             if not todo:
-                fits = getattr(self, "_fits", {})
-                for k in keys:
-                    blob, n = results[k]
-                    grid = _sve_grid(blob)
-                    self._note(ImageInfo(n, grid[0] if grid else 0, grid[1] if grid else 0, 0.0, True, fits.get(k)))
+                record_batch(self, keys, results, parsed)
                 return [results[k] for k in keys]
             # per attempt, as on the sidecar path: the engine holds an image while it reads it
             tag = uuid.uuid4().hex[:8]
             directory = self._ensure_workdir()
             jobs = [(directory / f"{k}-{tag}.img", directory / f"{k}-{tag}.part") for k in todo]
-            replies: dict[str, str] = {}
             try:
                 for (img, _), k in zip(jobs, todo):
                     img.write_bytes(datas[k])
                 register = self.media_cache and getattr(self.engine, "info", {}).get("media_cache") == 1
                 lines = self.engine.encode_images(jobs, register=True) if register else self.engine.encode_images(jobs)
                 for k, (_, part), line in zip(todo, jobs, lines):
-                    ok = parsed[k] = _parse_enc_ok(line)
+                    ok = parsed[k] = parse_enc_ok(line)
                     n = ok[0] if ok else int(line.split()[1])   # an ERR line raises here, as it did before
-                    fit = ok[4] if ok else None
                     out = directory / f"{k}.sve"
                     os.replace(part, out)                 # published whole: a reader never sees half of it
-                    results[k] = self._remember(k, out, n, fit)
-                    replies[k] = line
+                    results[k] = self._remember(k, out, n, ok[4] if ok else None)
                     handle = next((w[6:] for w in line.split() if w.startswith("media=")), None)
                     if register and handle:
                         self._media_handles[k] = handle
@@ -956,18 +856,7 @@ class EngineVision(Vision):
                 for img, part in jobs:
                     _unlink_quietly(img)
                     _unlink_quietly(part)
-                fits = getattr(self, "_fits", {})
-                for k in keys:
-                    if k not in results:
-                        self._note(None)
-                    elif k in replies:
-                        ok = parsed.get(k)
-                        self._note(ImageInfo(results[k][1], ok[1] if ok else 0, ok[2] if ok else 0,
-                                             ok[3] if ok else 0.0, False, ok[4] if ok else None))
-                    else:
-                        blob, n = results[k]
-                        grid = _sve_grid(blob)
-                        self._note(ImageInfo(n, grid[0] if grid else 0, grid[1] if grid else 0, 0.0, True, fits.get(k)))
+                record_batch(self, keys, results, parsed)
             return [results[k] for k in keys]
 
 
