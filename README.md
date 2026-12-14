@@ -55,7 +55,9 @@ The preset builds with Ninja on Linux and with Visual Studio on Windows, so no D
 some models only, the tests, or a generator of your own: [building](docs/building.md).
 
 Then check the machine. `basalt doctor` names each missing piece (driver, GPU, cuBLAS, Python packages) in one line with
-its fix, and `basalt serve` runs the same checks before it starts:
+its fix, and `basalt serve` runs the same checks before it starts. The Windows archive needs the CUDA 13 cuBLAS DLLs at
+run time — `cublas64_13.dll` and `cublasLt64_13.dll` — beside `basalt.exe` or on `PATH`; `doctor` names the cuBLAS DLL
+it could not load:
 
 ```sh
 bin/basalt doctor
@@ -64,8 +66,12 @@ bin/basalt doctor
 This example uses one Blackwell card. From the Basalt folder, download the [Qwen4 NVFP4 pack](docs/models/qwen4-35b-a3b.md):
 
 ```sh
-hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir models
+uv tool run --from huggingface-hub hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir models
 ```
+
+`uv tool run` runs the Hugging Face CLI in a separate Python environment. If CMake fetched `uv` during a source build,
+replace `uv` in the command with the executable path printed after `made by` in the configure output. Quote the path if it
+contains spaces. In PowerShell, use `& "<path-to-uv.exe>" tool run ...`.
 
 Put the settings in `basalt_config.json`:
 
@@ -98,6 +104,7 @@ $body = '{"model":"qwen4","messages":[{"role":"user","content":"Reply with the w
 ```
 
 See [configuration](docs/configuration/index.md) and [example configurations](docs/configuration/examples.md) for other context sizes and multi-GPU setups.
+The server's own API reference is at `/openapi.json`, rendered as Swagger UI at `/docs` and ReDoc at `/redoc` ([api](docs/api.md)).
 
 ## Models
 

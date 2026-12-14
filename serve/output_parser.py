@@ -771,9 +771,10 @@ class OutputParser(CodeTracker):
                 self._reset_scan()
                 self.state, self.lead = "content", True
 
-    def finish(self) -> list[Event]:
+    def finish(self, capped: bool = False) -> list[Event]:
         """End of generation: flush what is held (an unterminated call becomes content; an announced one is left
-        unfinished with no "tool_call")."""
+        unfinished with no "tool_call").  `capped`: the token cap ended the output, so an unterminated call is cut,
+        not text, and is dropped as the other dialects' parsers drop one."""
         out = self.feed("", final=True)
         if self.state == "call" and self.stream_tools and self.scall is not None:
             if self.ss == "done":               # only </tool_call> is missing
@@ -784,6 +785,10 @@ class OutputParser(CodeTracker):
                     call = self.scall
                 out.append(Event("tool_call", call=call))
             self.buf = ""
+            self._reset_scan()
+            return out
+        if self.state == "call" and capped:
+            self.buf, self.state = "", "content"
             self._reset_scan()
             return out
         thinks = self.state == "reasoning" or (self.state == "content" and self.think_open)

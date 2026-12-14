@@ -274,8 +274,6 @@ public:
     bool give_room(uint64_t bytes) noexcept;
 
 private:
-    /// true when the pack carries the fused projections in BF16 (converter --trunk bf16)
-    bool pack_trunk_bf16() const;
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err,
                  float* dst = nullptr);
     uint16_t* small_bf16(const std::string& name, uint64_t values, core::LoadPlan& reads, int file, std::string& err,
@@ -438,6 +436,8 @@ std::unique_ptr<model::ModelSession> make_session(InklingModel& model, std::stri
 /// The device bytes a session holds of its own for `context` positions in the selected KV cache format, its drafter aside,
 /// on card `card` of a split at `cut` (0: one card, every visit): the sliding-window visits' rings and its fixed buffers.
 uint64_t session_bytes(const Geometry& g, int64_t context, bool fp8, bool int8, bool nvfp4 = false, int cut = 0, int card = 0);
+/// What of session_bytes is a fixed region of the KV pool on card `card`: the window caches and the convolution rings.
+uint64_t session_ring_bytes(const Geometry& g, int64_t context, bool fp8, bool int8, bool nvfp4, int cut, int card);
 /// The KV pool bytes of card `card` the full visits' caches of one session take at `positions` positions, the drafter aside,
 /// each cache's allocation granules of `gran` bytes counted whole.
 uint64_t pool_bytes(const Geometry& g, int64_t positions, bool fp8, bool int8, bool nvfp4, uint64_t gran, int cut = 0, int card = 0);
