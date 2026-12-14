@@ -315,8 +315,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
         rate = collections.deque(maxlen=RATE_SAMPLES) if par else self.rate
         wait_key = object()                             # this request's entry in self.waiting
         arrived = getattr(self.request_ctx, "arrived", None) or time.time()
-        # when the engine starts reading the prompt; an engine that does not say has no queue of its own, so the
-        # request is admitted when the server hands it over
+        # For engines without stamp support, prompt admission is the server handoff.
         stamps, takes_stamps = {}, "stamps" in inspect.signature(self.engine.generate).parameters
         kv_refused = None                               # "admit" or "grow": the KV pool had no room for it
         with self.status_lock:
@@ -453,11 +452,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                             more = {**more, "pin_session": True}
                         if takes_stamps:
                             more = {**more, "stamps": stamps}
-                        # Per-phase sampling: a request may run its thinking block at `thinking_temperature` and its
-                        # answer at `temperature`.  A pass that starts inside the block samples at the thinking
-                        # temperature and keeps the closing tag with it (an engine that reads the reply's picks
-                        # switches inside the window); the tag also ends the pass, so the next one starts in the
-                        # answer phase and takes the answer temperature even on a model that cannot switch.
+                        # Think at `thinking_temperature` and answer at `temperature`. A thinking pass keeps the closing tag.
+                        # Engines that read reply picks can switch inside the window. The tag also ends the pass so the next
+                        # pass uses answer temperature on engines with fixed per-pass sampling.
                         pass_sampling = sampling
                         think_t = sampling.get("thinking_temperature") if sampling else None
                         in_thinking = parser.state == "reasoning" or (
