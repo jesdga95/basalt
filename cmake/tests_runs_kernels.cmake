@@ -138,14 +138,6 @@ add_executable(gdn_seg_split_parity tests/kernels/gdn_seg_split_parity.cpp)
 target_link_libraries(gdn_seg_split_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME gdn_seg_split_parity COMMAND gdn_seg_split_parity)
 set_tests_properties(gdn_seg_split_parity PROPERTIES SKIP_RETURN_CODE 77)
-# the prompt's GDN LoRA route: the FP32 products with their LoRAs, the FP32 recurrence's three outputs, the
-# plane its FP16 rows round into, the out LoRA and the one narrowing, width against one token (synthetic)
-add_executable(gdn_prompt_lora_parity tests/models/qwen4exp/kernels/gdn_prompt_lora_parity.cpp)
-target_include_directories(gdn_prompt_lora_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(gdn_prompt_lora_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_prefill kernels
-                      ${_gpu_runtime_target})
-basalt_gpu_test(NAME gdn_prompt_lora_parity COMMAND gdn_prompt_lora_parity --selftest)
-set_tests_properties(gdn_prompt_lora_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 add_executable(moe_ffn_parity tests/kernels/moe_ffn_parity.cpp)
 target_link_libraries(moe_ffn_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME moe_ffn_parity COMMAND moe_ffn_parity)
@@ -455,6 +447,14 @@ add_executable(shared_expert_parity tests/models/qwen4exp/kernels/shared_expert_
 target_include_directories(shared_expert_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(shared_expert_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_prefill ${_gpu_runtime_target})
 basalt_gpu_test(NAME shared_expert_parity COMMAND shared_expert_parity --selftest)
+# the prompt's GDN LoRA route: the FP32 products with their LoRAs, the FP32 recurrence's three outputs, the
+# plane its FP16 rows round into, the out LoRA and the one narrowing, width against one token (synthetic)
+add_executable(gdn_prompt_lora_parity tests/models/qwen4exp/kernels/gdn_prompt_lora_parity.cpp)
+target_include_directories(gdn_prompt_lora_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(gdn_prompt_lora_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_prefill kernels
+                      ${_gpu_runtime_target})
+basalt_gpu_test(NAME gdn_prompt_lora_parity COMMAND gdn_prompt_lora_parity --selftest)
+set_tests_properties(gdn_prompt_lora_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
 # the MoE half of a decode layer: the engine's launch sequence against the persistent experts kernel (GPU, synthetic)
 if(BASALT_BUILD_BENCH)
