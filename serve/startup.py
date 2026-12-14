@@ -5,6 +5,7 @@ A slot is one configured model: `starting` until its checks finish, then `ready`
 `failed` (the reason is kept). A request for a model that is not registered yet waits for its slot, bounded."""
 from __future__ import annotations
 
+import hmac
 import secrets
 import threading
 import time
@@ -43,7 +44,8 @@ class Bootstrap:
         if not token:
             return False
         with self.lock:
-            if token != self.token or self.used or time.monotonic() >= self.deadline:
+            if not hmac.compare_digest(token.encode(), self.token.encode()) or self.used or \
+                    time.monotonic() >= self.deadline:
                 return False
             self.used = True
             return True

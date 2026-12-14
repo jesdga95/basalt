@@ -16,7 +16,7 @@ from serve import web_files
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
                                  ModelUnavailable, QueueFull, QueueTimeout, ServerPaused, ServerStarting)
-from serve.security import (LOOPBACK_NAMES, frame_ancestors, host_allowed, key_matches, may_edit, origin_allowed,
+from serve.security import (frame_ancestors, host_allowed, key_matches, loopback_peer, may_edit, origin_allowed,
                             page_origin, peer_of, remote_reason)
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
@@ -495,7 +495,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self._status()
             elif path == "/api/bootstrap":                  # the page --open opened: its one-time token for the key
                 token = (parse_qs(urlsplit(self.path).query).get("t") or [None])[0]
-                if (shared.api_key and peer_of(self.client_address) in LOOPBACK_NAMES
+                if (shared.api_key and loopback_peer(peer_of(self.client_address))
                         and shared.bootstrap.take(token)):
                     return self._json(200, {"key": shared.api_key})
                 return self._json(404, {"error": {"message": "not found"}})
