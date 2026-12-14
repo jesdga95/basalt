@@ -314,9 +314,15 @@ def _main(argv=None) -> int:
     ap.add_argument("pack", help="the .basalt file")
     ap.add_argument("--gguf", action="append", metavar="FILE", required=True,
                     help="the source GGUF file(s), in shard order (repeat per shard)")
-    ap.add_argument("--workers", type=int, default=16, help="threads reading the pack")
+    ap.add_argument("--workers", type=int, default=16,
+                    help="threads for the hy4flash check (the standard path reads with its own pools)")
     a = ap.parse_args(argv)
-    return 0 if verify(a.pack, a.gguf, a.workers) else 1
+    try:
+        ok = verify(a.pack, a.gguf, a.workers)
+    except S.ConvertError as e:                     # a broken source is an error of the command, not a traceback
+        print(f"verify_pack: {e}", file=sys.stderr)
+        return 1
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
