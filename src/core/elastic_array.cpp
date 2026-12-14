@@ -124,11 +124,16 @@ bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules
     return true;
 }
 
-uint64_t ElasticArray::growth(uint64_t bytes) const {
-    if (!base_ || plain_ || gran_ == 0 || step_ == 0 || bytes <= backed_ || bytes > reserved_) return 0;
+uint64_t ElasticArray::span(uint64_t bytes) const {
+    if (!base_ || plain_ || gran_ == 0 || step_ == 0 || bytes == 0 || bytes > reserved_) return 0;
     constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
     const uint64_t rounded = bytes <= kMax - (step_ - 1) ? (bytes + step_ - 1) / step_ * step_ : reserved_;
-    const uint64_t target = std::min(reserved_, rounded);
+    return std::min(reserved_, rounded);
+}
+
+uint64_t ElasticArray::growth(uint64_t bytes) const {
+    if (bytes <= backed_) return 0;
+    const uint64_t target = span(bytes);
     return target > backed_ ? target - backed_ : 0;
 }
 
@@ -163,10 +168,14 @@ bool ElasticArray::ensure_granules(uint64_t n, uint64_t keep_free, std::string& 
     const auto undo = [&] {
         while (extents_.size() > first) {
             Extent& e = extents_.back();
-            if (!vmm::unmap_only(base_ + e.off, e.bytes)) unusable_ = true;
-            else e.page.reset();
+            if (!vmm::unmap_only(base_ + e.off, e.bytes)) {   // still mapped: its record stays and its page is not given back
+                unusable_ = true;
+                return;
+            }
+            e.page.reset();
             extents_.pop_back();
         }
+        if (extents_.empty()) reservoir_ = nullptr;
     };
     for (uint64_t i = 0; i < pages; ++i) {
         std::shared_ptr<Page> p = alloc_page(res, &out_of_memory_);
