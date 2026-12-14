@@ -207,3 +207,42 @@ STQ packs are opt-in and cost KLD and top-1 accuracy against the published NVFP4
 | `Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt` | 2.999 | 11.39 GiB | 0.1330 ± 0.0065 | 0.0009 | 2.120 | 91.22 ± 0.33% | 1.1190 ± 0.0064 |
 | `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` | 2.750 | 10.46 GiB | 0.1707 ± 0.0084 | 0.0014 | 2.668 | 90.00 ± 0.38% | 1.1656 ± 0.0088 |
 | `Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt` | 2.500 | 9.52 GiB | 0.2118 ± 0.0103 | 0.0018 | 3.202 | 88.78 ± 0.42% | 1.2210 ± 0.0119 |
+
+## Lossy routing flags
+
+What the lossy routing flags do across MoE models: [quality](quality.md#lossy-routing-flags).
+
+`--route-coprune [SPEC]` (LuckySpec CoPrune, [10.5281/zenodo.25074813](https://doi.org/10.5281/zenodo.25074813)) is an opt-in
+multi-token decode-window pruner (`T > 1`; off during prompts, drafter routing, and `T = 1` steps). It retains each token's
+top `K` core experts, reuses any window core expert across all tokens at zero extra fetch cost, keeps non-core experts whose
+aggregate normalized window weight reaches `W`, preserves the first and last `P` layers unpruned, and L1-renormalizes surviving
+weights per token. Bare `--route-coprune` or `safe` selects `4:0.16:2`; custom thresholds pass `K:W[:P]`.
+
+### Teacher-forced quality cost (`--route-coprune`)
+
+Measured on the published `Qwen4-35B-A3B-NVFP4.basalt` pack (`--kv int8`, all experts resident in VRAM, RTX PRO 6000 Blackwell
+`sm_120`), teacher-forced through 8-token verify windows over 2,040 scored positions (`--ppl-out`), paired against
+`--route-coprune off` on the same pack:
+
+| `--route-coprune` | PPL | PPL ratio | KLD mean | KLD p95 | Top-1 | Distinct experts |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `off` (exact reference) | 1.4466 | 1.0000 | 0.0000 | 0.0000 | 100.00% | — |
+| `safe` (`4:0.16:2`, default) | 1.5293 | 1.0572 (+5.72%) | 0.0909 | 0.4401 | 94.51% | -38.1% |
+| `3:0.19:1` (custom `K:W:P`) | 1.6067 | 1.1107 (+11.07%) | 0.1586 | 0.9684 | 92.50% | -47.6% |
+| `2:0.22:1` (custom `K:W:P`) | 1.8259 | 1.2622 (+26.22%) | 0.2715 | 1.7259 | 89.36% | -57.8% |
+
+On greedy benchmark sanity checks with the same pack (`--kv int8`, DMTP drafting, 50 tasks), `safe` (`4:0.16:2`) scored 27/30 on
+GSM8K-30 and 20/20 on HumanEval-20 against 25/30 and 19/20 with `--route-coprune off` (small sample; use the KLD table above
+for distribution cost).
+
+### Where `--route-coprune` wins and where it loses
+
+- **Wins on tiered offload and wide verify windows:** under partial-VRAM offloading (`--expert-cache 3072`, 30% of experts in
+  VRAM, RTX PRO 6000 `sm_120`), `safe` (`4:0.16:2`) raised DMTP decode throughput on `conv` (+14.2%), `struct` (+11.8%), and
+  `prose` (+10.8%); across the official fixture means, tiered offload gained +14.2% / +2.5% / +7.3% (`conv` / `struct` / `prose`).
+- **Mixed in all-resident VRAM — can regress on short sampled prose:** when all experts already fit in VRAM, `safe` gained on
+  structured/code outputs (`struct` +6.6%, `conv` +3.2%) while high-entropy sampled `prose` slowed by -7.7% to -10.2% because
+  a small dip in DFlash 2 acceptance (61.2% to 58.8%) outweighed the -6.7% faster verify step (5.23 to 4.88 ms). Leave
+  `--route-coprune` off for all-resident creative/prose workloads and enable it for tiered-offload or wide-window structured
+  decoding.
+

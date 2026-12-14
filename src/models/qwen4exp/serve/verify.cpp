@@ -89,6 +89,7 @@ int Engine::init_verify() {
         for (int st = 0; st < n_stages; ++st) {
             stage_ver(st).set_route_tail_skip(o.route.tail_skip);
             stage_ver(st).set_route_prior(o.route.prior);
+            stage_ver(st).set_route_coprune(o.route_coprune);
             stage_ver(st).set_stage(st == 0 ? 0 : split_at[(size_t) st - 1], st + 1 < n_stages ? split_at[(size_t) st] : -1,
                                     st == 0 ? nullptr : hand[(size_t) st - 1], st + 1 < n_stages ? hand[(size_t) st] : nullptr);
             split_drive.end[st] = st + 1 < n_stages ? split_at[(size_t) st] : g.n_layers;
@@ -138,6 +139,8 @@ int Engine::init_verify() {
             gs.ver_b.set_route_tail_skip(o.route.tail_skip);
             ver_b.set_route_prior(o.route.prior);
             gs.ver_b.set_route_prior(o.route.prior);
+            ver_b.set_route_coprune(o.route_coprune);
+            gs.ver_b.set_route_coprune(o.route_coprune);
             ver_b.set_stage(0, split_at[0], nullptr, hand_b);
             gs.ver_b.set_stage(split_at[0], -1, hand_b, nullptr);
             const basalt::core::OnDevice on(gs.dev);
@@ -165,6 +168,7 @@ int Engine::init_verify() {
     }
     ver.set_route_tail_skip(o.route.tail_skip);
     ver.set_route_prior(o.route.prior);
+    ver.set_route_coprune(o.route_coprune);
     if (peer.valid()) ver.set_peer(&peer);   // the window drives the peer tier itself
     for (const auto& xpe : xpeers)
         if (xpe->valid()) ver.add_peer(xpe.get());

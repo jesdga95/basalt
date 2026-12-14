@@ -14,7 +14,8 @@ Numerics changes: report these next to the previous build's, with the paired err
 
 ## Lossy routing flags
 
-Two opt-in flags on every mixture-of-experts model trade accuracy for fewer experts that no GPU holds. Each one given is named in
+Two opt-in flags on every mixture-of-experts model trade accuracy for fewer experts that no GPU holds, and `qwen4exp` adds an
+opt-in window-level pruner (`--route-coprune`) that runs in both all-resident VRAM and tiered offload. Each one given is named in
 the start's one lossy warning, `--serve` reports it (`INFO lossy=`), `basalt-bench` marks the run LOSSY and `--community`
 refuses it.
 
@@ -26,9 +27,15 @@ refuses it.
   sigmoid one (DeepSeek, Hy4, ERNIE-5.5). The weights stay the router's own scores of the picked experts, normalised over the picks as the
   model normalises them. LAMBDA is in (0, 16]; the flag alone is each model's own default (0.5 on Flash-Next, 0.1 on
   DeepSeek, 0.01 on Hy4, 0.05 on ERNIE-5.5), since the scores' scales differ.
+- `--route-coprune [SPEC]`: on `qwen4exp` (Flash-Next and Qwen4-35B-A3B), a multi-token decode window (`T > 1`) keeps each
+  token's top `K` core experts, reuses any window core expert across all tokens for free, drops non-core experts whose
+  aggregate normalized window weight is below `W` (leaving the first and last `P` layers unpruned), and L1-renormalizes
+  surviving weights per token. Runs in both all-resident VRAM and tiered offload (composing with `--route-tail-skip`). `SPEC`
+  is `safe` (`4:0.16:2`, default when bare) or `K:W[:P]`. Wins on wide verify windows and tiered offload; can regress on
+  all-resident short sampled prose ([Qwen4-35B-A3B](qwen4-35b-a3b.md#lossy-routing-flags)).
 
-"Held" means a main-card slot or a second card's. Both flags are off for prompts and for the drafters' own routing, and off when
-every expert is held by a GPU (nothing to skip). DeepSeek and Hy4 read which experts are held at the start of each decode window,
+"Held" means a main-card slot or a second card's. Both `--route-tail-skip` and `--route-prior` are off for prompts and for the drafters' own routing, and off when
+every expert is held by a GPU (nothing to skip); `--route-coprune` is also off for prompts, drafter routing, and single-token (`T = 1`) steps. DeepSeek and Hy4 read which experts are held at the start of each decode window,
 so a copy that lands during a window counts from the next one. Routing then follows placement, and placement follows history, so
 the same prompt can give different text on different runs. Their final `TIER` lines count what `--route-tail-skip` dropped.
 Each model's page has the measured cost and speed: [Flash-Next](qwen38-flash-next.md#lossy-routing-flags),
