@@ -79,6 +79,8 @@ TURN_POLL_S = 0.5                           # how soon a request waiting for its
 # per-read deadline, not a total one - a slow client that keeps sending bytes is never cut off. A header read that
 # expires is ended by handle_one_request itself; a body that stops arriving is the 408 in _body.
 HTTP_BODY_S = 60.0
+# A refusal's drain holds the connection this long for a body that stops arriving, as _control_body does.
+DRAIN_BODY_S = 2.0
 # Anthropic clients add /v1/messages to their base URL themselves, so a base URL that already ends in /v1 makes them
 # post /v1/v1/messages. These two paths mean the same as the real ones; nothing else is aliased.
 V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_tokens": "/v1/messages/count_tokens"}
@@ -348,11 +350,19 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
         def _drain_body(self) -> None:
             """Read and drop a body this route will not read, up to the control-body cap: a connection closed
             with unread bytes in its receive buffer is reset on Windows, and the client can lose the answer
-            owed to it; a body above the cap is left unread rather than held."""
+            owed to it; a body above the cap is left unread rather than held. A body already read is not read
+            again, and a body that stops arriving holds the refusal for the control-body deadline, not the
+            socket's."""
+            if getattr(self, "_body_read", False):
+                return
+            timeout = self.connection.gettimeout()
+            self.connection.settimeout(DRAIN_BODY_S)
             try:
                 self._body(limit=CONTROL_BODY_MAX)
             except (BadBody, OSError, ValueError):
                 self.close_connection = True
+            finally:
+                self.connection.settimeout(timeout)
 
         def _authorized(self) -> bool:
             if not shared.api_key:
