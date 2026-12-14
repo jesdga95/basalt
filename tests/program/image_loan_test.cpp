@@ -101,17 +101,18 @@ int main() {
     {
         constexpr int64_t mib = 1 << 20, tracked = 10 * 1024 * mib, reserve = 812 * mib, gran = 2 * mib;
         const int64_t budget = kv_startup_budget(603 * mib, tracked);
-        CHECK(budget == tracked + 576 * mib);
+        CHECK(budget == tracked + 512 * mib);
         CHECK(kv_startup_budget(603 * mib + 1024, tracked) == budget);
-        CHECK(kv_startup_budget(608 * mib, tracked) == budget + 32 * mib);
+        CHECK(kv_startup_budget(608 * mib, tracked) == budget);
+        CHECK(kv_startup_budget(768 * mib, tracked) == budget + 256 * mib);
         const auto before = kv_budget_room(budget, tracked, reserve, 603 * mib);
-        CHECK(before.planned == -236 * mib && before.usable == before.planned);
+        CHECK(before.planned == -300 * mib && before.usable == before.planned);
 
-        // A 38 MiB KV grow followed by a 280 MiB cache give-back leaves room for a regrow.
+        // A 38 MiB KV grow followed by a 280 MiB cache give-back leaves the plan's room for a regrow.
         const int64_t now = tracked + 38 * mib - 280 * mib;
         const auto calm = kv_budget_room(budget, now, reserve, reserve + 8 * mib);
         const auto jitter = kv_budget_room(budget, now, reserve, reserve + 9 * mib + 1024);
-        CHECK(calm.planned == 6 * mib && calm.usable == calm.planned && jitter.usable == calm.usable);
+        CHECK(calm.planned == -58 * mib && calm.usable == calm.planned && jitter.usable == calm.usable);
         const auto cut = [&](int64_t room) { return (38 * mib - room + gran - 1) / gran; };
         CHECK(cut(calm.usable) == cut(jitter.usable));
         // A live room a few dozen MiB below the plan (an untracked transient) still gets the plan's cut.
@@ -119,8 +120,8 @@ int main() {
         const auto shy2 = kv_budget_room(budget, now, reserve, reserve - 40 * mib + 3000);
         CHECK(shy.usable == calm.planned && shy2.usable == shy.usable);
         // Far below the plan the live room wins.
-        const auto pressure = kv_budget_room(budget, now, reserve, reserve - 300 * mib);
-        CHECK(pressure.planned == calm.planned && pressure.usable == -300 * mib);
+        const auto pressure = kv_budget_room(budget, now, reserve, reserve - 400 * mib);
+        CHECK(pressure.planned == calm.planned && pressure.usable == -400 * mib);
         CHECK(cut(pressure.usable) > cut(calm.usable));
         CHECK(kv_budget_room(budget, now, reserve, 0).usable == -reserve);
 
