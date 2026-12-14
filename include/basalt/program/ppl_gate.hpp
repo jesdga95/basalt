@@ -146,10 +146,10 @@ public:
                 return lg[(size_t) a] > lg[(size_t) b] || (lg[(size_t) a] == lg[(size_t) b] && a < b);
             });
             std::lock_guard<std::mutex> lock(g_.out_mu_);
-            std::fprintf(g_.out_, "%lld\t%d\t%.6f\t%.6f", (long long) pos, tgt, lg[(size_t) tgt] - lse, lse);
-            for (size_t j = 0; j < k; ++j) std::fprintf(g_.out_, "\t%d:%.6f", ids[j], lg[(size_t) ids[j]] - lse);
-            std::fputc('\n', g_.out_);
-            return true;
+            bool ok = std::fprintf(g_.out_, "%lld\t%d\t%.6f\t%.6f", (long long) pos, tgt, lg[(size_t) tgt] - lse, lse) >= 0;
+            for (size_t j = 0; j < k && ok; ++j)
+                ok = std::fprintf(g_.out_, "\t%d:%.6f", ids[j], lg[(size_t) ids[j]] - lse) >= 0;
+            return ok && std::fputc('\n', g_.out_) != EOF;
         }
 
         // the same arithmetic as llama-perplexity's KL-divergence pass
@@ -189,9 +189,8 @@ public:
             }
             const double dlogp = std::fabs((double) (lg[(size_t) top_b] - lse) - (double) lb_max);
             std::lock_guard<std::mutex> lock(g_.out_mu_);
-            std::fprintf(g_.out_, "%d\t%lld\t%d\t%.6f\t%.6f\t%.7g\t%d\t%lld\t%lld\t%.6f\n", chunk_, (long long) pos, tgt, nll,
-                         nll_base, kld, (int) (top == top_b), (long long) top, (long long) top_b, dlogp);
-            return true;
+            return std::fprintf(g_.out_, "%d\t%lld\t%d\t%.6f\t%.6f\t%.7g\t%d\t%lld\t%lld\t%.6f\n", chunk_, (long long) pos, tgt, nll,
+                                nll_base, kld, (int) (top == top_b), (long long) top, (long long) top_b, dlogp) >= 0;
         }
 
         PplGate& g_;
