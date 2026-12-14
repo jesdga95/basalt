@@ -742,6 +742,28 @@ add_executable(kv_nvfp4_parity tests/models/qwen4exp/kernels/kv_nvfp4_parity.cpp
 target_include_directories(kv_nvfp4_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(kv_nvfp4_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_nvfp4_parity COMMAND kv_nvfp4_parity)
+
+# kv-ssd 3-tier parity: restore/put/get round-trips, reset-vs-in-flight-drain exclusion, direct-I/O paths
+add_executable(kv_ssd_tier_parity
+  tests/models/qwen4exp/kernels/kv_ssd_tier_parity.cpp
+  tests/models/qwen4exp/kernels/kv_ssd_tier_parity_host.cu
+  tests/models/qwen4exp/kernels/kv_ssd_tier_parity_state.cu
+  tests/models/qwen4exp/kernels/kv_ssd_tier_parity_graph.cu)
+target_include_directories(kv_ssd_tier_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(kv_ssd_tier_parity PRIVATE model_qwen4exp_kernels platform Threads::Threads ${_gpu_runtime_target})
+basalt_gpu_test(NAME kv_ssd_tier_parity COMMAND kv_ssd_tier_parity)
+
+# kv-ssd ring handoff: GPU ring -> store handoff path between tier and SSD store
+add_executable(kv_ssd_ring_handoff tests/models/qwen4exp/kernels/kv_ssd_ring_handoff.cpp)
+target_include_directories(kv_ssd_ring_handoff PRIVATE ${_gpu_include_directories})
+target_link_libraries(kv_ssd_ring_handoff PRIVATE model_qwen4exp_kernels platform Threads::Threads ${_gpu_runtime_target})
+basalt_gpu_test(NAME kv_ssd_ring_handoff COMMAND kv_ssd_ring_handoff)
+
+# kv-ssd microbench: us per call and achieved GB/s for resolve and drain paths
+add_executable(kv_ssd_tier_bench tests/models/qwen4exp/kernels/kv_ssd_tier_bench.cu)
+target_include_directories(kv_ssd_tier_bench PRIVATE ${_gpu_include_directories})
+target_link_libraries(kv_ssd_tier_bench PRIVATE model_qwen4exp_kernels platform Threads::Threads ${_gpu_runtime_target})
+basalt_gpu_test(NAME kv_ssd_tier_bench COMMAND kv_ssd_tier_bench)
 add_executable(cvec_parity tests/models/qwen4exp/kernels/cvec_parity.cpp)
 target_include_directories(cvec_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(cvec_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})

@@ -313,6 +313,7 @@ bool Engine::slot_running_state(int b, int64_t pos, bool save, basalt::core::Run
 
 bool Engine::slot_running_restored(int b, int64_t pos, const uint8_t* head, std::string& e) {
     solo_leave(e);
+    if (!commit_settle(e) || !ver.wait_commit(e)) return false;
     basalt::core::SessionState& u = slot_state(b);
     std::memcpy(u.ple_prev, head, 2 * sizeof(int32_t));
     if (!mrope_host.empty()) {   // the slot's pictures as the checkpoint held them
@@ -331,10 +332,15 @@ bool Engine::slot_running_restored(int b, int64_t pos, const uint8_t* head, std:
         basalt::core::ConversationStateSizes z;
         if (!basalt::core::conversation_session_sizes(g, t, z, e)) return false;
         const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
-        for (int64_t j = 0; z.dead > 0 && j < t.qsa_alloc; ++j) {
+        cudaStream_t strm = k == 0 ? nullptr : stages[k - 1]->stream;
+        for (int64_t j = 0; j < t.qsa_alloc; ++j) {
             const basalt::core::QsaState& st = t.qsa_states[t.qsa_ord0 + j];
-            if (cudaMemcpyAsync(st.idx_pooled + row * (size_t) st.idx_pooled_stride, st.idx_dead, z.dead, cudaMemcpyDeviceToDevice,
-                                k == 0 ? nullptr : stages[k - 1]->stream) != cudaSuccess) {
+            if (st.ssd_tier != nullptr && !basalt::core::qsa_ssd_rewind(st, g, pos, strm)) {
+                e = "running state: KV SSD rewind failed";
+                return false;
+            }
+            if (z.dead > 0 && cudaMemcpyAsync(st.idx_pooled + row * (size_t) st.idx_pooled_stride, st.idx_dead, z.dead,
+                                               cudaMemcpyDeviceToDevice, strm) != cudaSuccess) {
                 e = std::string("running state: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
@@ -466,7 +472,7 @@ bool Engine::slot_copy_cells(int from, int to, int64_t positions, std::string& e
 bool Engine::slot_cells_source(int b, std::vector<basalt::core::ConversationKvSource>& kv, int64_t positions, std::string& e) {
     solo_leave(e);
     basalt::core::SessionState& u = slot_state(b);
-    if (!ver.wait_commit(e) || cudaDeviceSynchronize() != cudaSuccess) {
+    if (!commit_settle(e) || !ver.wait_commit(e) || cudaDeviceSynchronize() != cudaSuccess) {
         if (e.empty()) e = std::string("reading cells: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
@@ -497,7 +503,7 @@ bool Engine::slot_restore_cells_read(int b, const std::vector<basalt::core::Conv
         e = r.message;
         return false;
     }
-    if (cudaDeviceSynchronize() != cudaSuccess) {
+    if (!commit_settle(e) || !ver.wait_commit(e) || cudaDeviceSynchronize() != cudaSuccess) {
         e = std::string("restoring cells: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }

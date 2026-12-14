@@ -11,6 +11,7 @@
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_ssd_tier.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include <algorithm>
@@ -155,6 +156,11 @@ struct Prefill::Impl {
     // KV streaming: one layer's whole K/V, staged from the host copy per layer and chunk (identity layout)
     basalt::kernels::KvHostPools stage;
     int32_t* ident_table = nullptr;
+    // --kv-ssd: the chunk's cells go to this write-ring, one for every QSA layer and slot (the layers run one after
+    // another and each ends flushed); the slots' own rings keep the decode tail.  Allocated at the first chunk.
+    basalt::kernels::KvHostPools kv_ring_dev;
+    basalt::kernels::KvSsdHostRing kv_ring_host;
+    void* kv_ring_base = nullptr;
     // layer split: the device, and the hand-off to the next stage (two pinned chunk buffers, used in turn)
     int device = -1;
     float* hand[2] = {};

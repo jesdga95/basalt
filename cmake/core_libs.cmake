@@ -306,7 +306,11 @@ if(BUILD_TESTING)
     basalt_cpu_test(NAME conversation_transfer_test COMMAND conversation_transfer_test)
     set_tests_properties(conversation_transfer_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
   endif()
-  add_executable(conversation_snapshot_test tests/core/conversation_snapshot_test.cpp)
+  add_executable(conversation_snapshot_test
+    tests/core/conversation_snapshot_test.cpp
+    tests/core/conversation_snapshot_ring.cpp
+    tests/core/conversation_snapshot_session.cpp
+    tests/core/conversation_snapshot_ssd.cpp)
   target_link_libraries(conversation_snapshot_test PRIVATE model_qwen4exp_engine)
   basalt_gpu_test(NAME conversation_snapshot_test COMMAND conversation_snapshot_test)
   set_tests_properties(conversation_snapshot_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)

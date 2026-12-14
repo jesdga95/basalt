@@ -59,6 +59,10 @@ void Prefill::release() {
     for (cudaEvent_t* ep : {&impl_->cpu_ev_in, &impl_->cpu_ev_x, &impl_->cpu_gev[0], &impl_->cpu_gev[1], &impl_->ahead_ev})
         if (*ep) { cudaEventDestroy(*ep); *ep = nullptr; }
     if (impl_->guess_host) { cudaFreeHost(impl_->guess_host); impl_->guess_host = impl_->guess_host_dev = nullptr; }
+    basalt::kernels::kv_ssd_ring_free(impl_->kv_ring_base);
+    impl_->kv_ring_base = nullptr;
+    impl_->kv_ring_dev = basalt::kernels::KvHostPools{};
+    impl_->kv_ring_host = basalt::kernels::KvSsdHostRing{};
     for (void* p : impl_->owned) cudaFree(p);
     impl_->owned.clear();
     impl_->tok_dev = nullptr;

@@ -321,6 +321,16 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
             ss_->ple_prev[0] = ss_->ple_prev[1];
             ss_->ple_prev[1] = last_tokens_[t];
         }
+    if ((parts & 2) && ss_->qsa_states != nullptr) {
+        const int64_t committed_cells = last_pos0_ + n_keep;
+        for (int64_t qi = 0; qi < ss_->qsa_alloc; ++qi) {
+            QsaState& qst = ss_->qsa_states[ss_->qsa_ord0 + qi];
+            if (qst.ssd_tier != nullptr && !qsa_ssd_flush_committed(qst, committed_cells, /*cache_in_ram=*/true)) {
+                err = "verify: KV SSD tier commit flush failed";
+                return false;
+            }
+        }
+    }
     ms_commit += ms_since(t0);
     return next_ == nullptr || next_->commit(n_keep, err, parts);
 }

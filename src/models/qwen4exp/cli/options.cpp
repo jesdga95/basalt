@@ -135,6 +135,19 @@ std::optional<int> validate_kv_streaming(const Options& o) {
         basalt::log::error("basalt generate", "--kv %s does not support --kv-resident streaming (yet)", o.kv.c_str());
         return 2;
     }
+    if (o.kv_ssd && o.kv != "int8" && o.kv != "nvfp4") {
+        basalt::log::error("basalt generate", "--kv-ssd requires --kv int8 or nvfp4");
+        return 2;
+    }
+    // The prompt split hands a stage's KV back into the main session's states: for a streamed (--kv-resident)
+    // state that is the compact SSD write-ring, far smaller than the cell range a copy covers, and the ring's
+    // bookkeeping would not see the bytes anyway - a split read under --kv-ssd would write past the ring and
+    // leave the tier stale. Refuse the combination instead (nothing else changes).
+    if (o.kv_ssd && o.serve && o.peer_device >= 1) {
+        basalt::log::error("basalt generate", "--kv-ssd does not support the prompt split (--peer-device): the split's "
+                                              "state hand-off would write past the compact SSD write-ring");
+        return 2;
+    }
     return std::nullopt;
 }
 

@@ -270,7 +270,23 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
     basalt::core::qsa_set_kv_k8v5(o.kv == "k8v5");     // K8V5: rotated Q8_0 K + rotated Q5_1 V, 928 B/cell
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
+    int64_t kv_ssd_ring_blocks = 1024;
+    if (o.kv_ssd) {
+        if (o.kv_resident <= 0) o.kv_resident = basalt::core::qsa_kv_resident_min();
+        // A prompt chunk writes through the prompt path's own ring (prefill/qsa.cpp), sized to the chunk; a slot's
+        // ring holds only what decode leaves unflushed (up to 15 blocks), a short read through the windows and the
+        // block a chunk starts in, so the chunk size no longer depends on the slot count.
+        kv_ssd_ring_blocks = std::max<int64_t>(96, (o.short_read + 3) / 4 + 64);
+        if (basalt::core::exp_flag("kv_ssd_slot_ring", 0) > 0) kv_ssd_ring_blocks = (int64_t) basalt::core::exp_flag("kv_ssd_slot_ring", 0);
+        // --exp kv_ssd_chunk=N: at most N tokens a chunk (the old multi-slot ceiling was 4096), for A/B runs
+        const int64_t max_chunk = (int64_t) basalt::core::exp_flag("kv_ssd_chunk", 0);
+        if (max_chunk > 0) {
+            if (o.prefill_auto_max > max_chunk) o.prefill_auto_max = max_chunk;
+            if (o.prefill_chunk > max_chunk) o.prefill_chunk = max_chunk;
+        }
+    }
     basalt::core::qsa_set_kv_resident(o.kv_resident);
+    basalt::core::qsa_set_kv_ssd(o.kv_ssd, o.kv_ssd_dir, o.kv_ram_mib, kv_ssd_ring_blocks);
     const bool no_spec = cli::normalize_speculation_options(o);
     basalt::core::layer_set_shared_early(true);
     {

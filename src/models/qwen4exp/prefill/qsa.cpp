@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_ssd_tier.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
@@ -75,12 +76,71 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
     const bool staged = st.kv_mode == 1;
-    if (staged) {
-        basalt::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
-                                            core::qsa_kv_format(st),
-                                            (p0 + s.page_size - 1) / s.page_size, s, m.cs);
+    // --kv-ssd: the chunk's cells go to this prompt path's own write-ring (one for every layer and slot), never to
+    // the slot's: that small ring keeps the decode tail and at most the one block the chunk starts in.  The
+    // complete blocks the slot's ring still holds (a decode's unflushed ones) go to the SSD first, so the ring
+    // holds only block p0 / page_size when the stage below reads it.
+    const bool ssd_ring = st.ssd_tier != nullptr && st.host.ring_blocks > 0 &&
+                          basalt::core::exp_flag("kv_ssd_prompt_ring", 1) != 0;
+    if (ssd_ring) {
+        if (p0 / s.page_size > st.ssd_tier->committed_blocks() &&
+            (cudaStreamSynchronize(m.cs) != cudaSuccess ||
+             !core::qsa_ssd_flush_committed(st, p0, /*cache_in_ram=*/false, /*force=*/true))) {
+            err = "prefill: KV SSD tier pre-flush failed";
+            return false;
+        }
+        const int64_t want = std::max<int64_t>((p0 + T + s.page_size - 1) / s.page_size - p0 / s.page_size,
+                                               (m.T + s.page_size - 1) / s.page_size + 2);
+        if (m.kv_ring_host.blocks < want) {
+            if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                err = "prefill: KV SSD write-ring sync failed";
+                return false;
+            }
+            basalt::kernels::kv_ssd_ring_free(m.kv_ring_base);
+            const basalt::kernels::KvSsdLayout lay = st.ssd_tier->layout();
+            if (!basalt::kernels::kv_ssd_ring_alloc(want, lay, m.kv_ring_dev, m.kv_ring_host, m.kv_ring_base)) {
+                m.kv_ring_base = nullptr;
+                err = "prefill: cannot pin the KV SSD write-ring (" + std::to_string((long long) want) + " blocks)";
+                return false;
+            }
+            basalt::log::info("basalt", "KV SSD tier: the prompt path writes through one %lld-block ring (%.1f MiB)",
+                              (long long) want,
+                              (double) want * (lay.code_bytes() + (lay.has_scales ? 2 * basalt::kernels::kKvSsdScaleBytes : 0)) /
+                                  1048576.0);
+        }
+        if (p0 % s.page_size != 0)
+            basalt::kernels::kv_ssd_ring_copy_block(st.ssd_tier->write_ring_host(), m.kv_ring_host, p0 / s.page_size);
     }
-    const basalt::kernels::KvHostPools* host_w = &st.host;
+    if (staged) {
+        if (st.ssd_tier != nullptr) {
+            if (!core::qsa_ssd_stage_from_tier(st, m.stage, (p0 + s.page_size - 1) / s.page_size, m.cs)) {
+                err = "prefill: KV SSD tier stage failed";
+                return false;
+            }
+        } else {
+            basalt::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
+                                                core::qsa_kv_format(st),
+                                                (p0 + s.page_size - 1) / s.page_size, s, m.cs);
+        }
+    }
+    if (!ssd_ring && st.ssd_tier != nullptr && st.host.ring_blocks > 0) {   // --exp kv_ssd_prompt_ring=0: the slot's ring
+        const int64_t first_blk = p0 / s.page_size;
+        const int64_t end_blk = (p0 + T + s.page_size - 1) / s.page_size;
+        if (end_blk - st.ssd_tier->committed_blocks() > st.host.ring_blocks) {
+            if (cudaStreamSynchronize(m.cs) != cudaSuccess ||
+                !core::qsa_ssd_flush_committed(st, p0, /*cache_in_ram=*/false, /*force=*/true)) {
+                err = "prefill: KV SSD tier pre-flush failed";
+                return false;
+            }
+        }
+        if (end_blk - first_blk > st.host.ring_blocks) {
+            err = "prefill: chunk exceeds KV SSD write-ring capacity (" +
+                  std::to_string((long long) (end_blk - first_blk)) + " > " +
+                  std::to_string((long long) st.host.ring_blocks) + " blocks)";
+            return false;
+        }
+    }
+    const basalt::kernels::KvHostPools* host_w = ssd_ring ? &m.kv_ring_dev : &st.host;
     if (m.qsa_bf16) {   // the default int8 / FP16 KV or NVFP4
         if (st.kv_fp4)
             basalt::kernels::kv_append_fp4_bf16(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kb, m.Vb, s, m.cs,
@@ -301,6 +361,46 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (!dense_proj(m.gemm, g.native_dense, v, rows_i8 ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, m.bo}}, err,
                     i8::Epilogue::StoreBF16))
         return false;
+    // Flush completed blocks from the pinned write-ring to NVMe SSD before the next chunk can wrap it,
+    // then warm the shared RAM L2 pool with the exact blocks selected by the last ~512 prompt tokens.
+    if (st.ssd_tier != nullptr) {
+        // the chunk's complete blocks go to the SSD from the prompt path's ring; the block it ends in, when
+        // partial, goes back to the slot's ring, where decode and the next chunk read it
+        if (cudaStreamSynchronize(m.cs) != cudaSuccess ||
+            !(ssd_ring ? st.ssd_tier->flush_committed_from(m.kv_ring_host, (p0 + T) / s.page_size,
+                                                          /*cache_in_ram=*/false, /*force=*/true)
+                       : core::qsa_ssd_flush_committed(st, p0 + T, /*cache_in_ram=*/false, /*force=*/true))) {
+            err = "prefill: KV SSD tier flush failed";
+            return false;
+        }
+        if (ssd_ring && (p0 + T) % s.page_size != 0)
+            basalt::kernels::kv_ssd_ring_copy_block(m.kv_ring_host, st.ssd_tier->write_ring_host(),
+                                                    (p0 + T) / s.page_size);
+        const int64_t tail_q = std::min<int64_t>(T, 512);
+        const int64_t q0 = T - tail_q;
+        std::vector<int32_t> h_ids((size_t) (tail_q * m.cap));
+        std::vector<int32_t> h_steps((size_t) (tail_q * basalt::kernels::kStepCount));
+        if (cudaMemcpy(h_ids.data(), m.sel_ids + q0 * m.cap, h_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess &&
+            cudaMemcpy(h_steps.data(), m.steps_dev + q0 * basalt::kernels::kStepCount, h_steps.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess) {
+            std::vector<int32_t> warm_blocks;
+            warm_blocks.reserve(4096);
+            for (int64_t q = 0; q < tail_q; ++q) {
+                const int32_t w = h_steps[(size_t) (q * basalt::kernels::kStepCount + basalt::kernels::kStepWidth)];
+                const int32_t* qi = h_ids.data() + (size_t) (q * m.cap);
+                int32_t prev_b = -1;
+                for (int32_t i = 0; i < w; ++i) {
+                    const int32_t b = qi[i] / (int32_t) s.page_size;
+                    if (b != prev_b) {
+                        warm_blocks.push_back(b);
+                        prev_b = b;
+                    }
+                }
+            }
+            std::sort(warm_blocks.begin(), warm_blocks.end());
+            warm_blocks.erase(std::unique(warm_blocks.begin(), warm_blocks.end()), warm_blocks.end());
+            st.ssd_tier->warm_blocks_host(warm_blocks.data(), warm_blocks.size());
+        }
+    }
     ++qsa_index;
     return true;
 }

@@ -32,7 +32,7 @@ int resident_plan(Context& context) {
         auto no_share = []() {};
         int64_t no_pct = 90;
         int64_t max_chunk = 16384;
-        int64_t ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
+        int64_t ceiling = std::min<int64_t>(o.prefill_auto_max, std::max<int64_t>(8192, o.max_context));
         bool no_adapt = false;
         basalt::core::FileCache no_file_cache;
         int64_t no_lend = -1;
