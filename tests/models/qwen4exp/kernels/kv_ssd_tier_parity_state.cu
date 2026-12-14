@@ -209,15 +209,12 @@ int flush_growth(bool fp4) {
     return same && c.ssd_io_errors == 0 ? 0 : 1;
 }
 
-// Stale-KV pin (audit pass 5, finding A): reset() -- the conversation switch -- must not let an in-flight
-// eviction drain land the OUTGOING conversation's bytes on SSD after the pending list is cleared and after the
-// new conversation's restore writes the same block ids. Pre-fix the drain copied its batch, got preempted
-// before WriteFile, reset() cleared + bumped the gen (the guard skips only REMOVAL, never the write), and the
-// old bytes landed over the new ones -- a later RAM-miss read then served the outgoing KV as the incoming one.
-// The fix holds drain_busy_ across reset()'s drain + clear, so the old write lands BEFORE the clear and any
-// later put lands after it. The test-only drain_pre_io_hook_ blocks the worker's drain mid-batch to make the
-// window deterministic: without the fix reset() returns while the drain is still in flight (step 4 fails);
-// with it, reset() waits, and the restore-shaped bulk put afterwards reads back the NEW bytes everywhere.
+// Stale-KV exclusion test: reset() on conversation switch must serialize against any in-flight eviction drain
+// so the outgoing conversation's bytes cannot land on SSD after the pending list is cleared and after the new
+// conversation's bulk put writes the same block IDs. Holding drain_busy_ across reset()'s drain + clear forces
+// any in-flight write to finish before the clear and before any subsequent restore writes. The test-only
+// drain_pre_io_hook_ blocks the worker's drain mid-batch to make the race window deterministic; reset() must
+// wait for the hook to clear, and the subsequent bulk put reads back the new bytes everywhere.
 int reset_vs_inflight_drain(bool fp4) {
     const k::KvSsdLayout layout = fp4 ? k::KvSsdLayout::fp4() : k::KvSsdLayout::int8();
     const size_t half = layout.half_bytes;

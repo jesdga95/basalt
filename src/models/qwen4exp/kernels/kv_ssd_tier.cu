@@ -453,6 +453,7 @@ bool KvSsdTier::drain_batch(std::vector<DrainItem>&& batch, uint64_t gen) {
 
 KvSsdCounters KvSsdTier::counters() const {
     KvSsdCounters c{};
+    c.backend = store_.backend_name();
     if (!h_ring_) return c;
     c.ram_hits = h_ring_->total_ram_hits;
     c.ssd_misses = h_ring_->total_ssd_misses;

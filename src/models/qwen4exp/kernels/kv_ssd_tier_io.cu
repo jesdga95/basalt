@@ -21,7 +21,7 @@ namespace basalt::kernels {
 bool KvSsdTier::put_block_host(int64_t block_id, const uint8_t* k_codes, const uint8_t* v_codes,
                                const uint16_t* k_scale, const uint16_t* v_scale, bool cache_in_ram) {
     if (!ready_ || block_id < 0 || block_id >= dev_.n_blocks) return false;
-    // Ordering dependency (audit pass 5): this put assumes block_id has NO live pending eviction write -- a stale
+    // Ordering dependency: this put assumes block_id has NO live pending eviction write -- a stale
     // bounce entry would serve the old bytes on a later RAM-miss read, and an in-flight drain's copy could land
     // the old bytes over this write. Guaranteed today because the only paths that put arbitrary block ids
     // (conversation restore/copy) call reset() first, which drains + clears the pending list under drain_busy_.
@@ -55,7 +55,7 @@ bool KvSsdTier::put_blocks_bulk_host(int64_t first_block, int64_t n, const uint8
                                      const uint16_t* k_scales, const uint16_t* v_scales) {
     if (!ready_ || first_block < 0 || n < 0 || first_block + n > dev_.n_blocks) return false;
     if (n == 0) return true;
-    // Same ordering dependency as put_block_host (audit pass 5): callers must reset() first (drain + clear under
+    // Same ordering dependency as put_block_host: callers must reset() first (drain + clear under
     // drain_busy_); a live pending entry here would serve stale bounce bytes and let an in-flight drain land old
     // bytes over this write. Restore/copy both reset before bulk-putting.
     for (int64_t b = first_block; b < first_block + n; ++b)

@@ -107,7 +107,7 @@ inline __device__ int kv_ssd_block_scan(int v, int* warp_sums, int& total) {
 
 // 1. Same VRAM CLOCK resolve as kv_stream.cu, followed immediately by partitioning VRAM misses into
 
-// Process-wide shared RAM L2 pool across all QSA layers (MFlashKV Â§6.1-6.2):
+// Process-wide shared RAM L2 pool across all QSA layers (MFlashKV §6.1-6.2):
 // retrieval-heavy layers naturally claim more RAM L2 slots while local/sliding-window layers use fewer.
 class KvSsdSharedRamPool {
 public:

@@ -58,14 +58,13 @@ int host_roundtrip(bool fp4) {
     return same && c.ssd_io_errors == 0 ? 0 : 1;
 }
 
-// Host-side parity of the per-part read API and of the run-coalesced SSD fetches (audit pass 4, P1). All blocks
+// Host-side parity of the per-part read API and of the run-coalesced SSD fetches. All blocks
 // are committed with cache_in_ram=false (codes straight to SSD, RAM L2 empty), then warm_blocks_host refills
-// every even group of 4 -- a SPARSE pattern of alternating resident/evicted runs of 4. A whole-chunk read of that
-// pattern would re-read every resident block along with the missing one (the old all-or-nothing behaviour, finding
-// M3), while the run-coalesced fetch reads only the runs. Then:
+// every even group of 4 -- a sparse pattern of alternating resident/evicted runs of 4 -- so run-coalesced
+// reads fetch only the missing runs. Then:
 //   1. read_part_host for each of the four parts equals read_blocks_split_host's matching section, for a range
 //      that mixes committed (RAM/SSD) blocks and write-ring tail blocks;
-//   2. read_blocks_split_host over the sparse range still returns every block byte-identical (M3 parity);
+//   2. read_blocks_split_host over the sparse range still returns every block byte-identical;
 //   3. warm_blocks_host refills the missing odd groups and a full re-read matches (L2 run coalescing).
 int part_reads(bool fp4) {
     const k::KvSsdLayout layout = fp4 ? k::KvSsdLayout::fp4() : k::KvSsdLayout::int8();
