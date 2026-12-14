@@ -100,6 +100,7 @@ class EngineBatch:
                 cap_limit = min(cap_limit, base_out + int(pp["cap"]))
                 eff_cap_seen = True
             self._set_resume_effective(eff_prompt, cap_limit if eff_cap_seen else None)
+            stamp_eff()
 
         def stamp_eff() -> None:
             if isinstance(self.last, dict) and self.last is not last0:

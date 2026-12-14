@@ -77,13 +77,15 @@ def prompt_tokens_seen(prompt_tokens: int, last: dict) -> int:
 
 
 def pass_effective(engine, pass_last0, cap: int, max_new: int, n: int, seg_len: int,
-                   *, rest_of_ctx: bool = False, drained: bool = False) -> tuple[int, int, bool]:
+                   *, rest_of_ctx: bool = False, drained: bool = False, live: bool = False) -> tuple[int, int, bool]:
     """Effective pass cap, remaining physical room, and whether the pass reached its cap."""
     run_last = getattr(engine, "last", None)
     fresh_last = run_last if isinstance(run_last, dict) and run_last is not pass_last0 else None
     pp = engine.prompt_progress() if hasattr(engine, "prompt_progress") else {}
-    eff_cap = (fresh_last.get("effective_cap") if fresh_last is not None else None) or pp.get("cap")
-    eff_prompt = (fresh_last.get("effective_prompt") if fresh_last is not None else None) or pp.get("prompt")
+    last_cap = fresh_last.get("effective_cap") if fresh_last is not None else None
+    last_prompt = fresh_last.get("effective_prompt") if fresh_last is not None else None
+    eff_cap = (pp.get("cap") or last_cap) if live else (last_cap or pp.get("cap"))
+    eff_prompt = (pp.get("prompt") or last_prompt) if live else (last_prompt or pp.get("prompt"))
     pass_cap = min(cap, int(eff_cap)) if eff_cap and int(eff_cap) > 0 else cap
     ctx_now = getattr(engine, "max_context", 0) or getattr(engine, "known_ctx", 0)
     room_left = max_new - n

@@ -641,7 +641,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                             and not (capped and n - n_pass0 >= cap):
                                         _, live_room, _ = pass_effective(
                                             self.engine, pass_last0, cap, max_new, n, len(seg),
-                                            rest_of_ctx=is_rest_of_ctx(),
+                                            rest_of_ctx=is_rest_of_ctx(), live=True,
                                         )
                                         if capped or soft is None or live_room - self.wrap_up_cost() < 2 * WRAP_SOFT_MAX:
                                             wrap = True

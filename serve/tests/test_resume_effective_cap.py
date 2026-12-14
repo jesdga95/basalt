@@ -394,47 +394,55 @@ class ResumeProtocolTests(unittest.TestCase):
                 self.assertEqual(room_left, expected_room)
 
     def test_live_pass_effective_after_handoff_does_not_double_count_pre_handoff_output(self):
-        # Solo emits 180 tokens, then hands off to a batch slot with remaining cap 302 (total cap 482).
+        # Solo emits 180 tokens, then hands off to a batch slot with remaining cap 302 (total cap 482) under both
+        # BADM 1 (admission emits first token) and BADM 2 (admission emits 0 tokens; slot emits all).
         # At token 326 live during the slot run, pass_effective() must report 482 - 326 = 156 tokens left, not 0.
-        eng = _bare_process_engine(batch=2)
         canon_n = 7702  # canonical room = 482
+        for mode in (1, 2):
+            with self.subTest(badm_mode=mode):
+                eng = _bare_process_engine(batch=2)
 
-        def fake_send(cmd, **_kw):
-            eng._sent.append(cmd)
-            if cmd.startswith("PMATCH "):
-                eng.lines.put("PMATCH 1 0:0 0:0")
-            elif cmd.startswith("GEN "):
-                eng.lines.put(f"RESUME {canon_n - 1} {canon_n} 482")
-                for _ in range(180):
-                    eng.lines.put("T 65")
-                eng.lines.put(f"DONE 180 {canon_n} 1.0 1.0 cancel 0 0 {canon_n - 1}")
-            elif cmd.startswith("BGEN "):
-                p2 = canon_n + 180
-                eng.lines.put(f"RESUME {p2 - 1} {p2} 302")
-                eng.lines.put("T 66")
-                eng.lines.put(f"DONE 1 {p2} 1.0 1.0 length 0 0 {p2 - 1}")
-                eng.lines.put("BADM 0 1")
-                eng.slot_q[0].put("BT 0 " + " ".join(["66"] * 150))
-                eng.slot_q[0].put("BDONE 0 151 cancel 1.0 0 0 1")
+                def fake_send(cmd, **_kw):
+                    eng._sent.append(cmd)
+                    if cmd.startswith("PMATCH "):
+                        eng.lines.put("PMATCH 1 0:0 0:0")
+                    elif cmd.startswith("GEN "):
+                        eng.lines.put(f"RESUME {canon_n - 1} {canon_n} 482")
+                        for _ in range(180):
+                            eng.lines.put("T 65")
+                        eng.lines.put(f"DONE 180 {canon_n} 1.0 1.0 cancel 0 0 {canon_n - 1}")
+                    elif cmd.startswith("BGEN "):
+                        p2 = canon_n + 180
+                        first = 2 - mode
+                        eng.lines.put(f"RESUME {p2 - 1} {p2} 302")
+                        if first:
+                            eng.lines.put("T 66")
+                        eng.lines.put(f"DONE {first} {p2} 1.0 1.0 length 0 0 {p2 - 1}")
+                        eng.lines.put(f"BADM 0 {mode}")
+                        eng.slot_q[0].put("BT 0 " + " ".join(["66"] * (151 - first)))
+                        eng.slot_q[0].put("BDONE 0 151 cancel 1.0 0 0 1")
 
-        eng._send = fake_send
-        eng._hold_prompt = lambda ids, emb: (1, canon_n)
-        prior = eng.last
-        gen = eng._generate_batched([65] * canon_n, {"handle": 1, "gen": 1}, canon_n, 482,
-                                    {CLIP_KEY: True}, threading.Event(), None, None, None)
-        live_seen = None
-        count = 0
-        try:
-            for t in gen:
-                if t is None:
-                    continue
-                count += 1
-                if count == 326:
-                    live_seen = pass_effective(eng, prior, 482, 482, count, count, rest_of_ctx=True)
-                    break
-        finally:
-            gen.close()
-        self.assertEqual(live_seen, (482, 156, False))
+                eng._send = fake_send
+                eng._hold_prompt = lambda ids, emb: (1, canon_n)
+                prior = eng.last
+                gen = eng._generate_batched([65] * canon_n, {"handle": 1, "gen": 1}, canon_n, 482,
+                                            {CLIP_KEY: True}, threading.Event(), None, None, None)
+                live_seen = None
+                live_default = None
+                count = 0
+                try:
+                    for t in gen:
+                        if t is None:
+                            continue
+                        count += 1
+                        if count == 326:
+                            live_seen = pass_effective(eng, prior, 482, 482, count, count, rest_of_ctx=True, live=True)
+                            live_default = pass_effective(eng, prior, 482, 482, count, count, rest_of_ctx=True)
+                            break
+                finally:
+                    gen.close()
+                self.assertEqual(live_seen, (482, 156, False))
+                self.assertEqual(live_default, (482, 156, False))
 
 
 class RespellContinuationAndShutdownTests(unittest.TestCase):
