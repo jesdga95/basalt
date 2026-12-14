@@ -126,7 +126,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                 kv_stream_reset(ss.qsa_states[ss.qsa_ord0 + j].map, cs_);
         }
     }
-    if (!refresh_ar(err) || !capture(T, err) || !capture_commit(err)) return false;
+    if (!refresh_ar(err) || !capture(T, err) || !capture_commit(T, err)) return false;
     DecodeGaps& gm = decode_gaps();
     gm.mark(11);
     const Clock::time_point t0 = Clock::now();

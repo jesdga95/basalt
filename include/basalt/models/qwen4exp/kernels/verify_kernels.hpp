@@ -71,11 +71,12 @@ struct CommitCtl {
 void gdn_commit_begin(CommitCtl* ctl, const int32_t* epoch, uint32_t* begun, void* stream);
 /// gdn_commit_layers with its items claimed from the epoch's counter, so another grid can take items too.  Block 0
 /// publishes `pre` on entry: the work stream-ordered before this launch (the indexer and PLE commits) is complete.
-void gdn_commit_layers_dyn(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, int blocks = 32);
+void gdn_commit_layers_dyn(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, int blocks = 32,
+                           int max_n = basalt::kernels::kVerifySegMaxT);
 /// The first node of a verify window.  With the newest epoch not yet finished (its begin kernel has run: the host
 /// checks `begun` before launching the window) the blocks claim the epoch's remaining items, then wait until all are
 /// done and `pre` is published, and the epoch is marked finished; otherwise every block returns.
-void gdn_commit_finish(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, int blocks);
+void gdn_commit_finish(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, int blocks, int max_n = basalt::kernels::kVerifySegMaxT);
 /// The newest epoch's commit of the layers in `a` (as gdn_commit_layers), its items claimed in order from the epoch's
 /// lazy counter: every item of the first `must_layers` not claimed yet, then further ones while *stop != stop_value
 /// (device word; null: none).  A launch after the epoch's earlier ones finds their items done.
@@ -94,7 +95,8 @@ struct GdnLazyPf {
     const unsigned long long* ptab = nullptr;
 };
 void gdn_commit_lazy(const GdnCommitLayers& a, CommitCtl* ctl, int must_layers, const uint32_t* stop,
-                     uint32_t stop_value, void* stream, int blocks, const GdnLazyPf* pf = nullptr);
+                     uint32_t stop_value, void* stream, int blocks, const GdnLazyPf* pf = nullptr,
+                     int max_n = basalt::kernels::kVerifySegMaxT);
 /// The lazy counter of a new CommitCtl: nothing owed until the first begin kernel.
 bool gdn_commit_lazy_none(CommitCtl* ctl);
 /// gdn_conv_l2_multi over a segmented window: every row's conv from its own segment's history (hist_off floats past
