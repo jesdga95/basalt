@@ -4,10 +4,11 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from serve.engine.errors import EngineStarting
+from serve.engine.errors import EngineStarting, ModelBusy
 from serve.frontend import effort_kwargs, images_of, mark_think_literals, media_of, unmark_think_literals
 from serve.prompt import CTX_SLACK, PromptText, overflow_error, room_error
-from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND
+from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused
+from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES
 from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT_EVERY, _refuse_images, slot_tag
 
 
@@ -335,3 +336,60 @@ class ServicePrompt:
             if line:
                 print(line, flush=True)
         return now
+
+    def _encode_media(self, media, images, videos, image_access) -> list:
+        """The request's images and videos read and encoded into one embeddings file in prompt order
+        (self.embeddings.path); per item its result: an image's token count, a video's VideoRows."""
+        if videos and getattr(self.vision, "in_engine", False):   # the engine's encoder says whether it reads video
+            with self.fifo:
+                self.ensure_loaded()
+        if videos:
+            self._video_state_check()
+        try:                                            # before the fifo: a slow source must not hold the turn
+            read = iter(self.vision.read(images, image_access)) if images else iter(())
+            datas, video_bytes = [], 0
+            for item in media:
+                if item["type"] == "image":
+                    datas.append(next(read))
+                else:
+                    data = self.vision.read_video(item["source"], image_access)
+                    video_bytes += len(data)
+                    if video_bytes > VIDEO_REQUEST_BYTES:
+                        raise ValueError(f"the request's videos are larger than {VIDEO_REQUEST_BYTES >> 20} MiB")
+                    datas.append(data)
+        except ImageRefused as e:
+            print(f"[server] error: {e.log_line}", flush=True)
+            raise
+        except ValueError as e:
+            print(f"[server] error: {e}", flush=True)
+            raise
+        held = sum(len(d) for d in {id(d): d for d in datas}.values())
+        with self.images_lock:
+            if self.images_waiting + held > IMAGE_WAITING_BYTES:
+                raise ModelBusy("too many images are waiting to be encoded; try again shortly")
+            self.images_waiting += held
+        try:
+            # encode under the fifo: the encoder and a running engine must not use the GPU together
+            with self.fifo:
+                if getattr(self.vision, "in_engine", False) or self._vision_down():
+                    self.ensure_loaded()
+                try:
+                    started = time.monotonic()
+                    if not videos:
+                        self.embeddings.path, results = self.vision.encode(datas)
+                    else:
+                        jobs = [(item["type"], data, None if item["type"] == "image" else
+                                 {"max_tokens": self.video_max_tokens, **{k: item[k] for k in ("fps", "max_frames") if k in item}})
+                                for item, data in zip(media, datas)]
+                        self.embeddings.path, results = self.vision.encode_media(jobs)
+                    ms = (time.monotonic() - started) * 1000
+                except ValueError as e:                 # a refused image or video: the client gets the 400, the log says why
+                    print(f"[server] error: {e}", flush=True)
+                    raise
+        finally:
+            with self.images_lock:
+                self.images_waiting -= held
+        tokens = sum(r for r in results if isinstance(r, int))
+        print(f"[server] images={len(images)} videos={len(videos)} image_tokens={tokens} "
+              f"vision_mode={self.vision.mode} media_ms={ms:.1f}", flush=True)
+        return results

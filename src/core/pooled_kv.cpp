@@ -42,14 +42,15 @@ bool SharedKvPool::hold_floor(uint64_t bytes, std::string& err) {
     return open_reservoir(err) && reservoir.hold(bytes, reservoir.granule(), vmm_page_source(), err);
 }
 
-bool hold_kv_floor(SharedKvPool& shared, int64_t floor, const KvFloorPlan& plan, uint64_t budget, const std::string& label,
-                   std::string& err, uint64_t after, bool defer) {
+bool hold_kv_floor(SharedKvPool& shared, int64_t floor, const KvFloorShape& shape, uint64_t budget, std::string& err, bool defer) {
+    const KvFloorPlan& plan = shape.plan;
+    const std::string& label = shape.label;
     const uint64_t floor_bytes = plan.bytes(floor);
     if (floor == 0 || floor_bytes == 0) return true;
     size_t free_b = 0, total_b = 0;
     gpu_mem_info(&free_b, &total_b);
     // pages the reservoir already has (a model that opened it and backed cells while loading) are part of the floor
-    const uint64_t room = kv_floor_room(budget, (uint64_t) free_b + shared.reservoir.owned_bytes(), after);
+    const uint64_t room = kv_floor_room(budget, (uint64_t) free_b + shared.reservoir.owned_bytes(), shape.after);
     shared.floor_asked = floor;
     shared.floor_card = {label, plan, room};
     if (floor_bytes > room) {

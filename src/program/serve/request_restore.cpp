@@ -46,7 +46,10 @@ void Request::respell_prompt() {
     if (!respell_before_media(meet, first_image)) return;
     const int64_t grown = meet.held + n - meet.resume;
     const int64_t ctx = runtime_.admit_slot >= 0 ? runtime_.slot_context(runtime_.admit_slot) : runtime_.o.max_context;
-    if (!respell_fits(grown, n, runtime_.admit_slot >= 0 ? runtime_.admit_max_new : (long long) max_new, ctx)) return;
+    long long& want = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : max_new;
+    const int64_t cap = respell_cap(grown, n, want, ctx, req_clip);
+    if (!cap) return;
+    want = cap;
     const int64_t from = std::mismatch(best->begin(), best->begin() + std::min<int64_t>((int64_t) best->size(), n), ids32.begin()).first - best->begin();
     splice_held(best->data(), meet, ids32.data(), n, ids);
     ids32 = std::vector<int32_t>(ids.begin(), ids.end());
@@ -503,7 +506,8 @@ Flow Request::restore() {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }
-    std::printf("RESUME %lld\n", (long long) resume);   // before reading: this many prompt tokens are reused
+    const long long eff_cap = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : (long long) max_new;
+    std::printf("RESUME %lld %lld %lld\n", (long long) resume, (long long) n, eff_cap);   // reused, effective prompt, effective cap
     basalt::core::progress_at("reading the prompt, from token", read_from);
     std::fflush(stdout);
 

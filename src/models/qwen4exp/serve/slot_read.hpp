@@ -1,8 +1,13 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 namespace basalt::models::qwen4exp::serve {
+
+constexpr int prompt_store(bool batch_spec, int slot, int main_store) {
+    return batch_spec ? slot : main_store;
+}
 
 // Verify windows stage offset + cell and capture the base table. Only prompt reads
 // index by the raw cell and need the table itself moved to the slot's rows.
@@ -29,6 +34,16 @@ bool drafter_prefill_at_base(int32_t slot_off, SetTable set_table, Prefill prefi
     const bool ok = prefill();
     if (slot_off != 0) set_table(slot_off);
     return ok;
+}
+
+template <class Prefill, class Drafter, class SetTable>
+bool prompt_draft_kv_write(Prefill& sp, Drafter& mtp, int owner, int64_t first_needed, const float* rows,
+                           const int32_t* next, int64_t n, int64_t cell0, std::string& err, int32_t slot_off, SetTable set_table) {
+    const bool batched = sp.draft_kv(mtp, owner, first_needed, rows, next, n, cell0, err);
+    if (!err.empty()) return false;
+    return batched || drafter_prefill_at_base(slot_off, set_table, [&] {
+        return mtp.prefill_store(owner, rows, next, n, cell0, err, first_needed);
+    });
 }
 
 }  // namespace basalt::models::qwen4exp::serve

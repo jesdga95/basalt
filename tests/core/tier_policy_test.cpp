@@ -786,6 +786,12 @@ int main() {
         }
     }
 
+    // the SSD share's rule: a file-only expert and one a read is filling now count as file lookups, a RAM-resident one
+    // (including a place an earlier lookup's read filled) does not
+    CHECK(file_lookup(false, false));
+    CHECK(file_lookup(true, true));
+    CHECK(!file_lookup(true, false));
+
     if (g_fail) return 1;
     std::printf("tier_policy_test: ok\n");
     return 0;

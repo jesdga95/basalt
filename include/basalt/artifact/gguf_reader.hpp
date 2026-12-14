@@ -474,10 +474,13 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
 
 // A GGUF-shaped view of a file that is not a GGUF: the metadata and the tensor directory come from elsewhere
 // (a .basalt model file's `meta` section) and every tensor offset is an absolute file offset.  Registered under the
-// file's path, so everything that opens `GgufFile(path)` reads the tensors in place from it.
+// file's path, so everything that opens `GgufFile(path)` reads the tensors in place from it.  A pack in parts is
+// registered under its first part's path, and `data_path` names the part whose bytes the offsets index (the one that
+// holds the `gguf` section).
 struct VirtualGguf {
     std::map<std::string, MetaValue> meta;
-    std::vector<TensorInfo> tensors;   // offset: absolute, from the start of the file
+    std::vector<TensorInfo> tensors;   // offset: absolute, from the start of the data file
+    std::string data_path;             // the file the offsets index; empty: the path it is registered under
 };
 
 inline std::map<std::string, std::shared_ptr<const VirtualGguf>>& gguf_virtual_registry() {
@@ -536,7 +539,10 @@ private:
         // A read-only view: the pages are the cache manager's or page cache's, demand faulted, and nothing here writes
         // to them.
         std::string why;
-        auto m = platform::MappedFile::open_ro(path_, &why);
+        const auto& reg = gguf_virtual_registry();
+        const auto it = range_bytes_ ? reg.end() : reg.find(path_);
+        const bool is_virtual = it != reg.end();
+        auto m = platform::MappedFile::open_ro(is_virtual && !it->second->data_path.empty() ? it->second->data_path : path_, &why);
         if (!m) throw std::runtime_error(why);
         map_ = std::move(*m);
         base_ = map_.data();
@@ -548,9 +554,7 @@ private:
             parse();
             return;
         }
-        const auto& reg = gguf_virtual_registry();
-        const auto it = reg.find(path_);
-        if (it != reg.end()) {
+        if (is_virtual) {
             virtual_ = true;
             meta_ = it->second->meta;
             tensors_ = it->second->tensors;
