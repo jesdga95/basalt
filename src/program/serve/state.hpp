@@ -401,7 +401,8 @@ public:
     std::condition_variable in_cv{};
     std::deque<std::string> in_lines{};
     bool in_eof{};
-    std::atomic<bool> ram_stop{};
+    std::mutex ram_stop_mu{};
+    std::string ram_stop_reason{};
     uint64_t guard_floor{};
     uint64_t ready_avail{};
     uint64_t ready_rss{};

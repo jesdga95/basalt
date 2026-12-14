@@ -87,24 +87,20 @@ Flow Request::complete() {
     //      [offloaded]   (the decode's routed experts the GPU read over PCIe or another GPU computed;
     //                    not in [lookups])
     //      [windows]   (the decode windows of this run; a window's tokens are the server's tokens per window)
-    ram_out = runtime_.ram_stop.load() || !kv_stop.empty();
+    std::string ram_msg;
+    {
+        std::lock_guard<std::mutex> lock(runtime_.ram_stop_mu);
+        ram_msg = runtime_.ram_stop_reason;
+    }
+    ram_out = !ram_msg.empty() || !kv_stop.empty();
     if (!kv_stop.empty()) {
         basalt::log::warn("basalt serve", "request stopped after %lld tokens: %s", (long long) produced_n,
                           kv_stop.c_str());
         std::printf("ERR %s\n", kv_stop.c_str());
     } else if (ram_out) {
         // the client gets the reason as the request's error; the engine stays up for the next request
-        uint64_t avail = 0, floor = 0;
-        basalt::platform::MemoryStalls stalls;
-        (void) basalt::platform::ram_guard_level(&avail, &floor, &stalls);
-        // what the engine grew by since it was ready, and what the rest of the drop in free RAM went to
-        const uint64_t rss = (uint64_t) basalt::platform::process_memory().rss_mib << 20;
-        const uint64_t own = rss > runtime_.ready_rss ? rss - runtime_.ready_rss : 0;
-        const uint64_t drop = runtime_.ready_avail > avail ? runtime_.ready_avail - avail : 0;
-        const std::string msg = basalt::platform::ram_stop_message(avail, floor, basalt::platform::ram_hard_floor(floor),
-                                                                   stalls, drop > own ? drop - own : 0, own);
-        basalt::log::error("basalt", "%s", msg.c_str());
-        std::printf("ERR %s\n", msg.c_str());
+        basalt::log::error("basalt", "%s", ram_msg.c_str());
+        std::printf("ERR %s\n", ram_msg.c_str());
     }
     runtime_.stats_tick(true);   // the request's last counts, ahead of its end
     for (const std::string& l : runtime_.gaps.take_lines()) basalt::log::raw_text(l);   // the last gap warning lines first
