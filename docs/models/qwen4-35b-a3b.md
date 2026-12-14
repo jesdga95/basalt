@@ -38,6 +38,11 @@ STQ-Trellis (`PAIR1`, `experts.layout` v8) packs quantize each routed expert ind
 
 Fixed non-expert VRAM overhead is about 4.5 GiB with DFlash 2 or 4.0 GiB with `--drafter mtp` before KV cache; experts that do not fit on the card stay in host RAM. With `--ple-io direct` (the default), host RAM stays around 11.5–13.6 GiB; `--ple-io ram` locks an additional 10.73 GiB for the n-gram table.
 
+With `--ple-io direct`, `--ple-row-cache N` sets a per-reader limit rounded down to a multiple of eight.
+The index costs eight bytes per slot. Row storage grows in blocks of up to 4096 rows as requests arrive.
+Each group of eight slots evicts its least recently used row. Eviction reuses storage and closing the reader
+releases it. Set the limit to zero to skip caching.
+
 EXL3/STQ packs run on one GPU only (`--gpu-mode peer` and `split` are refused at start):
 
 ```sh
