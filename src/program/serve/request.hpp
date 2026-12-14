@@ -74,7 +74,8 @@ protected:
     basalt::program::ScriptGuard script_guard{};
     bool grammar_dead{};   // the grammar allowed no token: the reply ends as an error
     int64_t grammar_resamples{};
-    basalt::program::PplGate* ppl{};
+    basalt::program::PplGate::Session* ppl{};
+    std::unique_ptr<basalt::program::PplGate::Session> ppl_own{};
     bool bad{};
     std::vector<int32_t> ids32{};
     Clock::time_point r0{};
