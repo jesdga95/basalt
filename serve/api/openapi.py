@@ -46,11 +46,14 @@ def _schemas() -> dict:
         # anyOf, not oneOf: a text part matches the text variant and the permissive object alike, and oneOf would
         # refuse it for matching twice
         "ContentPart": {"anyOf": [text_part, image_part, {"type": "object", "properties": {
-            "type": {"type": "string"}, "video_url": {"type": "string"}, "file_data": {"type": "string"},
-            "file_url": {"type": "string"}}}]},
+            "type": {"type": "string"},
+            "video_url": {"oneOf": [{"type": "string"},
+                                    {"type": "object", "properties": {"url": {"type": "string"}}}]},
+            "file_data": {"type": "string"}, "file_url": {"type": "string"}}}]},
         "ChatMessage": {"type": "object", "properties": {
             "role": {"type": "string", "enum": ["system", "developer", "user", "assistant", "tool"]},
-            "content": {"oneOf": [{"type": "string"}, {"type": "array", "items": _ref("ContentPart")}]},
+            "content": {"oneOf": [{"type": "string"}, {"type": "array", "items": _ref("ContentPart")},
+                                  {"type": "null"}]},
             "name": {"type": "string"}, "tool_call_id": {"type": "string"},
             "tool_calls": {"type": "array", "items": {"type": "object"}},
             "reasoning_content": {"type": "string"}}, "required": ["role"]},
@@ -79,7 +82,7 @@ def _schemas() -> dict:
         "CompletionRequest": {"type": "object", "properties": {
             "model": {"type": "string"},
             "prompt": {"oneOf": [{"type": "string"},
-                                 {"type": "array", "items": {"type": "string"}, "maxItems": 1}],
+                                 {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 1}],
                        "description": "the raw prompt the model continues: a string, or a list of exactly one"},
             "suffix": {"type": "string", "description": "the text the model reads after the prompt"},
             "echo": {"type": "boolean"},
@@ -292,6 +295,9 @@ def _paths() -> dict:
                            "responses": {"200": {"description": "the rows"}}}},
         "/status": {"get": {"tags": ["Server"], "summary": "the newest request's state and rate", "operationId": "status",
                             "responses": {"200": {"description": "the state"}, "401": _err()}}},
+        "/v1/status": {"get": {"tags": ["Server"], "summary": "the loaded models, queue and engine status",
+                               "operationId": "v1Status",
+                               "responses": {"200": {"description": "the status"}, "401": _err()}}},
         "/v1/load": {"post": post("Control", "loadModel", "load a model ahead of a request", "ControlRequest")},
         "/v1/unload": {"post": post("Control", "unloadModel", "unload a model", "ControlRequest")},
         "/sleep": {"post": post("Control", "sleep", "put the server or a model to sleep", "ControlRequest")},

@@ -18,7 +18,7 @@ TEMPLATE = ROOT / "serve/chat_template.jinja"
 # What the document names: every POST route of the server, the model list and one model, the tokenizer, the
 # server's own figures and the controls. A route added without a word in the document fails the drift check.
 COVERED = set(POST_ONLY_PATHS) | {
-    "/v1/models", "/v1/models/{model}", "/health", "/metrics", "/props", "/slots", "/status",
+    "/v1/models", "/v1/models/{model}", "/health", "/metrics", "/props", "/slots", "/status", "/v1/status",
     "/v1/load", "/v1/unload", "/sleep", "/wake", "/v1/vram", "/v1/trace", "/v1/cache/clear", "/v1/answer_now",
     "/apply-template",
 }
@@ -84,7 +84,10 @@ class Spec(unittest.TestCase):
         self.assertEqual(nested["required"], ["type", "function"])
         self.assertEqual(nested["properties"]["function"]["required"], ["name"])
         self.assertEqual(flat["required"], ["name"])
+        self.assertEqual(schemas["CompletionRequest"]["properties"]["prompt"]["oneOf"][1]["minItems"], 1)
         self.assertEqual(schemas["CompletionRequest"]["properties"]["prompt"]["oneOf"][1]["maxItems"], 1)
+        content_types = [b.get("type") for b in schemas["ChatMessage"]["properties"]["content"]["oneOf"]]
+        self.assertIn("null", content_types)
 
 
 class OverHttp(unittest.TestCase):
@@ -103,6 +106,16 @@ class OverHttp(unittest.TestCase):
     def get(self, path):
         with urllib.request.urlopen(self.base + path, timeout=10) as r:
             return r.status, r.read()
+
+    def post(self, path, payload):
+        req = urllib.request.Request(
+            self.base + path,
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, json.loads(r.read())
 
     def test_the_server_answers_the_spec_and_the_pages(self):
         status, body = self.get("/openapi.json")
@@ -127,6 +140,27 @@ class OverHttp(unittest.TestCase):
         except urllib.error.HTTPError as e:
             e.close()
             self.assertEqual(e.code, 401)
+
+    def test_documented_payloads_succeed_against_server(self):
+        status, body = self.post("/v1/chat/completions", {
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "Hi"}]},
+                {"role": "assistant", "content": None, "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "pong"},
+            ],
+            "tools": [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}],
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(body["choices"][0]["message"]["content"], "Hi.")
+
+        for prompt in ("Hi", ["Hi"]):
+            status, body = self.post("/v1/completions", {"prompt": prompt})
+            self.assertEqual(status, 200)
+            self.assertEqual(body["choices"][0]["text"], "Hi.")
+
+        status, _ = self.get("/v1/status")
+        self.assertEqual(status, 200)
 
 
 if __name__ == "__main__":
