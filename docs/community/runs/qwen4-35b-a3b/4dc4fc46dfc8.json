@@ -14,7 +14,7 @@
     }
   ],
   "ram_gib": 93,
-  "cpu": "cpu": "Intel Xeon Gold 6230, 13 cores (cpuset of 16 threads)",
+  "cpu": "Intel Xeon Gold 6230, 13 cores (cpuset of 16 threads)",
   "ram_gbps": 111.1,
   "os": "Linux",
   "quant": "NVFP4",
