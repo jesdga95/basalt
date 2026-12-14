@@ -22,6 +22,12 @@ TOOLS = [
     {"type": "function", "function": {"name": "search", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}},
     {"type": "function", "function": {"name": "done", "parameters": {"type": "object", "properties": {}}}},
 ]
+BASH_TOOLS = [
+    {"type": "function", "function": {"name": "bash", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}},
+]
+CALL = ("<tool_call>\n<function=bash>\n<parameter=command>\ncd /tmp && ls -la\n</parameter>\n</function>\n"
+        "</tool_call>")
+STRAY = ("the reply text is:\n```\n```python\ncode\n```\n<tool_call>...\n```\nso the call is read.\n\n" + CALL)
 CLOSE = "</think>\n\n"
 END = "<|im_end|>"
 
@@ -50,14 +56,23 @@ class RespellEngine(MockEngine):
         self.script = None
         self.last = {}
         self._ptl = threading.local()
+        self.on_token = None
         self.on_last_token = None
         self.interrupt_at = None
         self.force_finish = None
         self.emit_resume_fields = True
         self.soft_stop_at = None
+        self.soft_window = 1  # window width used when stop_soon fires (1: immediate; >1: finishes current window)
 
     def prompt_progress(self):
         return dict(getattr(self._ptl, "state", None) or {})
+
+    def _pass_delta(self) -> int:
+        if callable(self.delta):
+            return int(self.delta(len(self.passes)))
+        if isinstance(self.delta, (list, tuple)):
+            return int(self.delta[min(len(self.passes), len(self.delta) - 1)])
+        return int(self.delta)
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None):
         self._ptl.state = None
@@ -75,9 +90,10 @@ class RespellEngine(MockEngine):
         n = len(ids)
         if n + max_new > self.max_context - CTX_SLACK:
             raise ValueError(f"context_overflow prompt={n} max_new={max_new} context={self.max_context}: too long")
-        cap = respell_cap(n + self.delta, n, max_new, self.max_context, clip)
+        delta = self._pass_delta()
+        cap = respell_cap(n + delta, n, max_new, self.max_context, clip)
         reread = cap == 0
-        eff_prompt = n if reread else n + self.delta
+        eff_prompt = n if reread else n + delta
         eff_cap = max_new if reread else cap
         assert eff_prompt + eff_cap <= self.max_context - CTX_SLACK
         if self.emit_resume_fields:
@@ -88,48 +104,60 @@ class RespellEngine(MockEngine):
         self.passes.append(rec)
         text = self.script(self.tok.decode(ids), eff_cap)
         end = self.tok.encode(END, parse_special=True) if text.endswith(END) else []
-        toks = (self.tok.encode(text.removesuffix(END)) + end)[:eff_cap]
-        finish = "length"
-        for idx, t in enumerate(toks):
-            if cancel.is_set():
+        raw_toks = self.tok.encode(text.removesuffix(END)) + end
+        toks = raw_toks[:eff_cap]
+        finish = "length" if len(toks) == eff_cap else "stop"
+        closed_early = False
+        try:
+            for idx, t in enumerate(toks):
+                if cancel.is_set():
+                    finish = "cancel"
+                    break
+                if self.interrupt_at is not None and idx >= self.interrupt_at:
+                    finish = "cancel"
+                    break
+                rec["out"] += 1
+                if self.soft_stop_at is not None and rec["out"] == self.soft_stop_at and stop_soon is not None:
+                    stop_soon.set()
+                if self.on_token is not None:
+                    self.on_token(rec["out"], eff_cap)
+                if self.on_last_token is not None and idx == len(toks) - 1:
+                    self.on_last_token()
+                yield t
+                if t in end:
+                    finish = "stop"
+                    break
+                if stop_soon is not None and stop_soon.is_set():
+                    if self.soft_window <= 1 or rec["out"] % self.soft_window == 0:
+                        finish = "cancel"
+                        break
+        except GeneratorExit:
+            closed_early = True
+            raise
+        finally:
+            if closed_early and finish == "length" and rec["out"] < eff_cap:
                 finish = "cancel"
-                break
-            if self.interrupt_at is not None and idx >= self.interrupt_at:
-                finish = "cancel"
-                break
-            rec["out"] += 1
-            if self.soft_stop_at is not None and rec["out"] == self.soft_stop_at and stop_soon is not None:
-                stop_soon.set()
-            if self.on_last_token is not None and idx == len(toks) - 1:
-                self.on_last_token()
-            yield t
-            if t in end:
-                finish = "stop"
-                break
-            if stop_soon is not None and stop_soon.is_set():
-                finish = "cancel"
-                break
-        if self.force_finish is not None:
-            finish = self.force_finish
-        last = {
-            "generated": rec["out"],
-            "prompt_tokens": eff_prompt,
-            "prompt_ms": 1.0,
-            "decode_ms": 1.0,
-            "finish": finish,
-            "reused": 0 if reread else eff_prompt - 1,
-        }
-        if self.emit_resume_fields:
-            last["effective_cap"] = eff_cap
-            last["effective_prompt"] = eff_prompt
-        self.last = last
+            if self.force_finish is not None:
+                finish = self.force_finish
+            last = {
+                "generated": rec["out"],
+                "prompt_tokens": eff_prompt,
+                "prompt_ms": 1.0,
+                "decode_ms": 1.0,
+                "finish": finish,
+                "reused": 0 if reread else eff_prompt - 1,
+            }
+            if self.emit_resume_fields:
+                last["effective_cap"] = eff_cap
+                last["effective_prompt"] = eff_prompt
+            self.last = last
 
 
-def _bare_process_engine(batch=0):
+def _bare_process_engine(batch=0, max_context=CTX):
     eng = object.__new__(ProcessEngine)
     eng.batch = batch
-    eng.max_context = CTX
-    eng.info = {"text_prompt": 1, "slot_context": CTX}
+    eng.max_context = max_context
+    eng.info = {"text_prompt": 1, "slot_context": max_context}
     eng.can_stop = True
     eng.silence_s = 5.0
     eng.lines = queue.Queue()
@@ -154,6 +182,28 @@ def _bare_process_engine(batch=0):
 
     eng.proc = SimpleNamespace(stdin=_Stdin(), poll=lambda: None)
     eng.alive = lambda: True
+    if batch:
+        eng._yielded = None
+        eng.ctl = threading.Lock()
+        eng.ctl_epoch = 0
+        eng.waiting = 0
+        eng.admitting = 0
+        eng.slot_order = list(range(batch))
+        eng.slot_busy = [False] * batch
+        eng.slot_held = [0] * batch
+        eng.slot_epoch = [0] * batch
+        eng.slot_used = [0.0] * batch
+        eng.slot_owner = {}
+        eng.slot_thread = [None] * batch
+        eng.slot_q = [queue.Queue() for _ in range(batch)]
+        eng.slot_ends = 0
+        eng.wait_lens = []
+        eng._waiting_sizes = {}
+        eng.admission = AdmissionQueue()
+        eng._may_go_solo = lambda rem, again, emb: False
+        eng._solo_kept = lambda *a, **k: None
+        eng._note_bdone = lambda *a, **k: None
+        eng._hold = lambda *a, **k: None
     return eng
 
 
@@ -192,57 +242,118 @@ class ResumeProtocolTests(unittest.TestCase):
 
     def test_batch_handoff_preserves_shortened_cap_across_solo_and_slot(self):
         eng = _bare_process_engine(batch=2)
-        eng.ctl = threading.Lock()
-        eng.ctl_epoch = 0
-        eng.waiting = 0
-        eng.admitting = 0
-        eng.slot_order = [0, 1]
-        eng.slot_busy = [False, False]
-        eng.slot_held = [0, 0]
-        eng.slot_epoch = [0, 0]
-        eng.slot_used = [0.0, 0.0]
-        eng.slot_owner = {}
-        eng.slot_thread = [None, None]
-        eng.slot_q = [queue.Queue(), queue.Queue()]
-        eng.slot_ends = 0
-        eng.wait_lens = []
-        eng._waiting_sizes = {}
-        eng.admission = AdmissionQueue()
+        eng.info["slot_context"] = 8192
+        canon_n = 8134  # room = 50; respell +40 -> eff_prompt = 8174, eff_cap = 10
 
         def fake_send(cmd):
             eng._sent.append(cmd)
             if cmd.startswith("PMATCH "):
                 eng.lines.put("PMATCH 1 0:0 0:0")
             elif cmd.startswith("GEN "):
-                eng.lines.put("RESUME 99 140 10")
+                eng.lines.put("RESUME 8173 8174 10")
                 eng.lines.put("T 65")
                 eng.lines.put("T 66")
                 eng.lines.put("T 67")
-                eng.lines.put("DONE 3 140 1.0 1.0 cancel 0 0 99")
+                eng.lines.put("DONE 3 8174 1.0 1.0 cancel 0 0 8173")
             elif cmd.startswith("BGEN "):
-                eng.lines.put("RESUME 142 143 7")
+                eng.lines.put("RESUME 8176 8177 7")
                 eng.lines.put("T 68")
-                eng.lines.put("DONE 1 143 0.5 0.5 length 0 0 142")
+                eng.lines.put("DONE 1 8177 0.5 0.5 length 0 0 8176")
                 eng.lines.put("BADM 0 1")
                 eng.slot_q[0].put("BT 0 69 70 71 72 73 74")
                 eng.slot_q[0].put("BDONE 0 7 length 1.0 0 0 1")
 
         eng._send = fake_send
-        eng._hold_prompt = lambda ids, emb: (1, 100)
-        eng._may_go_solo = lambda rem, again, emb: False
-        eng._solo_kept = lambda *a, **k: None
-        eng._note_bdone = lambda *a, **k: None
-        eng._hold = lambda *a, **k: None
+        eng._hold_prompt = lambda ids, emb: (1, canon_n)
 
         held = {"handle": 1, "gen": 1}
-        out = [x for x in eng._generate_batched([65] * 100, held, 100, 50, {}, threading.Event(), None, None, None)
-               if x is not None]
+        out = [x for x in eng._generate_batched([65] * canon_n, held, canon_n, 50, {CLIP_KEY: True},
+                                                threading.Event(), None, None, None) if x is not None]
         self.assertEqual(len(out), 10)
         bgen_cmds = [c for c in eng._sent if c.startswith("BGEN ")]
         self.assertEqual(len(bgen_cmds), 1)
         self.assertEqual(int(bgen_cmds[0].split()[2]), 7)
         self.assertEqual(eng.last["effective_cap"], 10)
-        self.assertEqual(eng.last["effective_prompt"], 140)
+        self.assertEqual(eng.last["effective_prompt"], 8174)
+
+    def test_bwait_with_and_without_pp_discards_provisional_resume_metadata(self):
+        canon_n = 8134  # room = 50
+        for with_pp in (False, True):
+            with self.subTest(with_pp=with_pp):
+                eng = _bare_process_engine(batch=2)
+                eng.info["continuous"] = 1
+                attempts = [0]
+
+                def fake_send(cmd):
+                    eng._sent.append(cmd)
+                    if cmd.startswith("PMATCH "):
+                        eng.lines.put("PMATCH 1 0:0 0:0")
+                    elif cmd.startswith("BGEN "):
+                        attempts[0] += 1
+                        if attempts[0] == 1:
+                            # First attempt respells to +40 (eff_cap=10), then hits BWAIT
+                            eng.lines.put("RESUME 8100 8174 10")
+                            if with_pp:
+                                eng.lines.put("PP 8120 8174 1.0 20000.0")
+                            eng.lines.put("BWAIT 0")
+                        else:
+                            # Retry uses canonical spelling (cap=50) and succeeds
+                            eng.lines.put("RESUME 0 8134 50")
+                            eng.lines.put("T 65")
+                            eng.lines.put("DONE 1 8134 1.0 1.0 length 0 0 0")
+                            eng.lines.put("BADM 0 1")
+                            eng.slot_q[0].put("BT 0 " + " ".join(["66"] * 49))
+                            eng.slot_q[0].put("BDONE 0 50 length 2.0 0 0 1")
+
+                eng._send = fake_send
+                eng._hold_prompt = lambda ids, emb: (1, canon_n)
+
+                held = {"handle": 1, "gen": 1}
+                out = [x for x in eng._generate_batched([65] * canon_n, held, canon_n, 50, {CLIP_KEY: True},
+                                                        threading.Event(), None, None, None) if x is not None]
+                self.assertEqual(len(out), 50)
+                bgen_cmds = [c for c in eng._sent if c.startswith("BGEN ")]
+                self.assertEqual([int(c.split()[2]) for c in bgen_cmds], [50, 50])
+                self.assertEqual(eng.last["effective_cap"], 50)
+                self.assertEqual(eng.last["effective_prompt"], 8134)
+
+    def test_byield_retry_discards_provisional_resume_metadata(self):
+        canon_n = 8134  # room = 50
+        eng = _bare_process_engine(batch=2)
+        eng.info["continuous"] = 1
+        attempts = [0]
+
+        def fake_send(cmd):
+            eng._sent.append(cmd)
+            if cmd.startswith("PMATCH "):
+                eng.lines.put("PMATCH 1 0:0 0:0")
+            elif cmd.startswith("BGEN "):
+                attempts[0] += 1
+                if attempts[0] == 1:
+                    eng.lines.put("RESUME 8100 8174 10")
+                    eng.lines.put("PP 8120 8174 1.0 20000.0")
+                    eng.lines.put("YIELDED 0 8120")
+                    eng.lines.put("DONE 0 8174 1.0 0.0 cancel 0 0 8100")
+                    eng.lines.put("BADM 0 0")
+                else:
+                    eng.lines.put("RESUME 0 8134 50")
+                    eng.lines.put("T 65")
+                    eng.lines.put("DONE 1 8134 1.0 1.0 length 0 0 0")
+                    eng.lines.put("BADM 0 1")
+                    eng.slot_q[0].put("BT 0 " + " ".join(["66"] * 49))
+                    eng.slot_q[0].put("BDONE 0 50 length 2.0 0 0 1")
+
+        eng._send = fake_send
+        eng._hold_prompt = lambda ids, emb: (1, canon_n)
+
+        held = {"handle": 1, "gen": 1}
+        out = [x for x in eng._generate_batched([65] * canon_n, held, canon_n, 50, {CLIP_KEY: True},
+                                                threading.Event(), None, None, None) if x is not None]
+        self.assertEqual(len(out), 50)
+        bgen_cmds = [c for c in eng._sent if c.startswith("BGEN ")]
+        self.assertEqual([int(c.split()[2]) for c in bgen_cmds], [50, 50])
+        self.assertEqual(eng.last["effective_cap"], 50)
+        self.assertEqual(eng.last["effective_prompt"], 8134)
 
 
 class RespellContinuationAndShutdownTests(unittest.TestCase):
@@ -275,7 +386,7 @@ class RespellContinuationAndShutdownTests(unittest.TestCase):
         self.assertEqual(status, expect_status, data)
         return data
 
-    def _run_clipped_forced_call(self, delta, margin_before_cap=0):
+    def _run_clipped_forced_call(self, delta, margin_before_cap=0, stop_during_test=False):
         self.svc.answer_room = 0
         self.engine.delta = delta
         after = {"n": None}
@@ -290,6 +401,9 @@ class RespellContinuationAndShutdownTests(unittest.TestCase):
         self.chat(tools=TOOLS, tool_choice="required")
         after["n"] = self.engine.passes[0]["out"] - 40 - len(CLOSE)
         self.engine.passes.clear()
+        if stop_during_test:
+            # Trigger stopping deterministically mid-pass of the request under test (not during calibration)
+            self.engine.on_token = lambda count, eff_cap: self.svc.stopping.set() if count == 50 else None
         return self.chat(tools=TOOLS, tool_choice="required")["choices"][0]
 
     def test_clipped_forced_call_small_delta_ends_in_one_pass(self):
@@ -333,6 +447,26 @@ class RespellContinuationAndShutdownTests(unittest.TestCase):
         self.assertEqual(len(self.engine.passes), 1)
         self.assertEqual(choice["finish_reason"], "length")
 
+    def test_soft_stop_selection_uses_live_resume_room_with_window_delay(self):
+        # Canonical room = 482, delta = 142 -> effective room = 340, budget = 327 -> only 13 tokens left at budget.
+        # A 7-token soft-stop window would overrun past 327 to 329 and leave no room to answer; live RESUME room
+        # makes Service hard-stop at 327 so the answer still fits.
+        self.svc.answer_room = 0
+        self.engine.delta = 142
+        self.engine.soft_window = 7
+        self.engine.script = lambda text, cap: (
+            "ok" + END if "</think>" in text.split("<|im_start|>assistant")[-1] else ("tu" * CTX)
+        )
+        # Target canonical prompt 7702 -> canonical room 482, delta = 142 -> effective room = 340,
+        # budget = 326 -> 14 tokens left at budget (11 for short close + 3 for "ok<|im_end|>").
+        # A 7-token soft-stop window would overrun to 329 (leaving 0 answer tokens); live RESUME room
+        # makes Service hard-stop at 326 so the answer still fits and finishes "stop".
+        choice = self.chat(prompt_text="x" * (7702 - 244), reasoning_budget_tokens=326)["choices"][0]
+        self.assertEqual(len(self.engine.passes), 2)
+        self.assertFalse(self.engine.passes[1]["reread"])
+        self.assertEqual(choice["finish_reason"], "stop")
+        self.assertEqual(choice["message"]["content"], "ok")
+
     def test_budget_pass_near_full_context_downgrades_wrapup_and_keeps_respell(self):
         self.svc.answer_room = 0
         self.engine.delta = 40
@@ -344,6 +478,50 @@ class RespellContinuationAndShutdownTests(unittest.TestCase):
         self.assertFalse(self.engine.passes[1]["reread"])
         self.assertEqual(choice["finish_reason"], "stop")
         self.assertEqual(choice["message"]["content"], "ok")
+
+    def test_explicit_smaller_max_tokens_with_fit_max_tokens_preserves_answer_pass(self):
+        # Canonical prompt 7964 (room 220), explicit max_tokens=210 (< 220) with --fit-max-tokens (clip=True),
+        # budget=180, delta=40. Pass 1 fits in the respelled context (180 == 8184 - 8004), but pass 2 must still
+        # run (refusing respell) to honor the explicit smaller max_tokens=210.
+        self.svc.answer_room = 0
+        self.svc.fit_max_tokens = True
+        self.engine.delta = 40
+        self.engine.script = lambda text, cap: (
+            "ok" + END if "</think>" in text.split("<|im_start|>assistant")[-1] else ("tu" * CTX)
+        )
+        choice = self.chat(prompt_text="x" * (7964 - 244), max_tokens=210, reasoning_budget_tokens=180)["choices"][0]
+        self.assertEqual(len(self.engine.passes), 2)
+        self.assertTrue(self.engine.passes[1]["reread"])
+        self.assertEqual(choice["finish_reason"], "stop")
+        self.assertEqual(choice["message"]["content"], "ok")
+
+    def test_completed_budget_pass_at_exact_physical_limit_keeps_length_on_shutdown_cancel_race(self):
+        # Canonical prompt 7964 (room 220), no max_tokens, budget=180, delta=40 -> eff_prompt=8004, eff_cap=180 == cap.
+        # Pass 1 delivers all 180 tokens that physically fit; STOP arrives on the final token (finish="cancel") while
+        # stopping is set -> must keep 200 length, not 503.
+        self.svc.answer_room = 0
+        self.engine.delta = 40
+        self.engine.script = lambda text, cap: "tu" * CTX
+        self.engine.on_last_token = self.svc.stopping.set
+        self.engine.force_finish = "cancel"
+        data = self.chat(prompt_text="x" * (7964 - 244), reasoning_budget_tokens=180, expect_status=200)
+        self.assertEqual(data["choices"][0]["finish_reason"], "length")
+        self.assertEqual(len(self.engine.passes), 1)
+        self.assertEqual(self.engine.passes[0]["out"], 180)
+
+    def test_markup_retry_after_eos_keeps_rest_of_context_respell_eligibility(self):
+        # Pass 1 ends on ordinary EOS with dead tool markup (STRAY). The retry pass replaces that EOS with the note's
+        # leading IM_END, so pass 2 must still ask for exact canonical room (ctx - 8 - len(prompt2)) and keep respell.
+        self.engine.delta = 40
+        self.engine.script = lambda text, cap: (
+            CALL + END if "tool call that was not run" in text else STRAY + END
+        )
+        data = self.chat(enable_thinking=False, tools=BASH_TOOLS, expect_status=200)
+        self.assertEqual(len(self.engine.passes), 2)
+        p2 = self.engine.passes[1]
+        self.assertEqual(p2["asked"], CTX - CTX_SLACK - p2["prompt"])
+        self.assertFalse(p2["reread"], f"retry pass lost rest-of-context respell eligibility: {p2}")
+        self.assertEqual(data["choices"][0]["finish_reason"], "tool_calls")
 
     def test_chat_shortened_cap_during_shutdown_keeps_length(self):
         self.engine.delta = 40
@@ -362,8 +540,8 @@ class RespellContinuationAndShutdownTests(unittest.TestCase):
         self.assertEqual(self.engine.passes[0]["out"], self.engine.passes[0]["asked"] - 40)
 
     def test_chat_room_exhausted_during_shutdown_keeps_length(self):
-        self.engine.on_last_token = self.svc.stopping.set
-        choice = self._run_clipped_forced_call(delta=40, margin_before_cap=8)
+        choice = self._run_clipped_forced_call(delta=40, margin_before_cap=8, stop_during_test=True)
+        self.assertTrue(self.svc.stopping.is_set())
         self.assertEqual(choice["finish_reason"], "length")
 
     def test_chat_genuine_interrupt_during_shutdown_errors(self):

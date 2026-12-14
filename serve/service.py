@@ -21,7 +21,7 @@ from serve.engine.image_source import ImageRefused
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, Channels as LogprobChannels, entry as logprob_entry
 from serve.service_core import (KEEPALIVE_S, QUEUE_BEAT_S, QUOTE_CONTINUE_MAX, RATE_SAMPLES, RamShort, ServiceCore,
-                                WRAP_SOFT_MAX, done_line, prompt_tokens_seen, request_timings)
+                                WRAP_SOFT_MAX, done_line, pass_effective, prompt_tokens_seen, request_timings)
 from serve.service_core import (LOG_FIRST_LINES, LOG_MAX_LINES, Outcome, REASONING_CLOSE,  # noqa: F401
                                 REASONING_WRAP_UP, REQUESTS_SHOWN, spill_of)
 from serve.service_load import ServiceLoad
@@ -468,6 +468,18 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                             else self.engine.generate(prompt, cap, pass_sampling, cancel, session=session, **more)
                         n_pass0 = n
                         seg, wrap, leaving = [], False, False   # this pass's tokens; budget reached; consumer left
+
+                        def is_rest_of_ctx() -> bool:
+                            ctx_now = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
+                            if not (isinstance(ids, PromptText) and ids.clip and ctx_now > 0):
+                                return False
+                            if isinstance(prompt, PromptText):
+                                if prompt.n is None:
+                                    return False
+                                prompt_n = prompt.n
+                            else:
+                                prompt_n = len(prompt)
+                            return max_new - n_pass0 == ctx_now - CTX_SLACK - prompt_n
                         over = False                    # the budget was reached in a pass it does not cap: stopping soon
                         looped = False                  # the wrap is for a repeated token or code-block limit, not the budget
                         loop_reason = ""                # human-readable reason for the loop/stagnation wrap log line
@@ -627,7 +639,11 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                     # drains to its own DONE/BDONE and wraps after it (below)
                                     if thought >= budget and not over and not parser.buf and not detok.pending() \
                                             and not (capped and n - n_pass0 >= cap):
-                                        if capped or soft is None or max_new - n - self.wrap_up_cost() < 2 * WRAP_SOFT_MAX:
+                                        _, live_room, _ = pass_effective(
+                                            self.engine, pass_last0, cap, max_new, n, len(seg),
+                                            rest_of_ctx=is_rest_of_ctx(),
+                                        )
+                                        if capped or soft is None or live_room - self.wrap_up_cost() < 2 * WRAP_SOFT_MAX:
                                             wrap = True
                                             break
                                         # the pass goes on past the budget: the engine stops at its own pace and the
@@ -678,22 +694,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                 if not leaving and not cancel.is_set():
                                     raise
                         run_last = getattr(self.engine, "last", None)
-                        fresh_last = run_last if isinstance(run_last, dict) and run_last is not pass_last0 else None
-                        pp = self.engine.prompt_progress() if hasattr(self.engine, "prompt_progress") else {}
-                        eff_cap = (fresh_last.get("effective_cap") if fresh_last is not None else None) or pp.get("cap")
-                        eff_prompt = (fresh_last.get("effective_prompt") if fresh_last is not None else None) or pp.get("prompt")
-                        pass_cap = min(cap, int(eff_cap)) if eff_cap and int(eff_cap) > 0 else cap
-                        ctx_now = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
-                        room_left = max_new - n
-                        if pass_cap < cap:
-                            room_left = min(room_left, pass_cap - len(seg))
-                        if eff_prompt and ctx_now > 0 and isinstance(ids, PromptText) and ids.clip:
-                            room_left = min(room_left, ctx_now - CTX_SLACK - int(eff_prompt) - len(seg))
-                        room_left = max(0, room_left)
-                        pass_hit_cap = (
-                            n >= max_new
-                            or (pass_cap < cap and n - n_pass0 >= pass_cap)
-                            or (drained and fresh_last is not None and fresh_last.get("finish") == "length")
+                        rest_of_ctx = is_rest_of_ctx()
+                        pass_cap, room_left, pass_hit_cap = pass_effective(
+                            self.engine, pass_last0, cap, max_new, n, len(seg),
+                            rest_of_ctx=rest_of_ctx, drained=drained,
                         )
                         with self.status_lock:
                             st["run_windows"] = st["run_tokens"] = 0
@@ -763,7 +767,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                           + (f": {', '.join(names[:3])}" if names else "")
                                           + f"; {len(dropped)} characters held back): writing the reply's end again"
                                           " once", flush=True)
-                                    max_new -= len(extra)       # the note is prompt: the reply keeps its room
+                                    eos_dropped = max(0, (n - n_pass0) - len(seg))
+                                    # the note replaces any uncounted EOS with its leading turn marker
+                                    max_new -= len(extra) - (eos_dropped if rest_of_ctx else 0)
                                     prompt = prompt + seg + extra
                                     parser = self.dialect.parser(False, tools, stream_tools=stream_tools)
                                     detok, tail = Detokenizer(self.tok, self.marks), ""

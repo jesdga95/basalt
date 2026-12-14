@@ -7,6 +7,7 @@ import time
 
 from serve.engine.mock import Engine
 from serve.frontend import LITERAL_TAGS, ChatTemplate
+from serve.prompt import CTX_SLACK
 from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
 from serve.util.lazy import Lazy
@@ -73,6 +74,29 @@ def prompt_tokens_seen(prompt_tokens: int, last: dict) -> int:
     if read is None or last.get("finish") != "cancel":
         return prompt_tokens
     return min(prompt_tokens, int(last.get("reused") or 0) + int(read))
+
+
+def pass_effective(engine, pass_last0, cap: int, max_new: int, n: int, seg_len: int,
+                   *, rest_of_ctx: bool = False, drained: bool = False) -> tuple[int, int, bool]:
+    """Effective pass cap, remaining physical room, and whether the pass reached its cap."""
+    run_last = getattr(engine, "last", None)
+    fresh_last = run_last if isinstance(run_last, dict) and run_last is not pass_last0 else None
+    pp = engine.prompt_progress() if hasattr(engine, "prompt_progress") else {}
+    eff_cap = (fresh_last.get("effective_cap") if fresh_last is not None else None) or pp.get("cap")
+    eff_prompt = (fresh_last.get("effective_prompt") if fresh_last is not None else None) or pp.get("prompt")
+    pass_cap = min(cap, int(eff_cap)) if eff_cap and int(eff_cap) > 0 else cap
+    ctx_now = getattr(engine, "max_context", 0) or getattr(engine, "known_ctx", 0)
+    room_left = max_new - n
+    if pass_cap < cap:
+        room_left = min(room_left, pass_cap - seg_len)
+    if rest_of_ctx and eff_prompt and ctx_now > 0:
+        room_left = min(room_left, ctx_now - CTX_SLACK - int(eff_prompt) - seg_len)
+    room_left = max(0, room_left)
+    hit_cap = (
+        room_left == 0
+        or (drained and fresh_last is not None and fresh_last.get("finish") == "length")
+    )
+    return pass_cap, room_left, hit_cap
 
 
 READ_PRINT_EVERY = 5.0      # seconds between the prompt-reading lines

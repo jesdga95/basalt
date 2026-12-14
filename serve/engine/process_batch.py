@@ -159,7 +159,8 @@ class EngineBatch:
                             return self.waiting > 0
                     for x in self._control(cancel, pending.append, stop_when=others, stop_soon=stop_soon,
                                            prompt_len=size()):
-                        sync_resume(run0)
+                        if pending:
+                            sync_resume(run0)
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
@@ -179,7 +180,8 @@ class EngineBatch:
                                     yield_sent = True
                             yield None
                     phase = "none"                          # DONE was read
-                    sync_resume(run0)
+                    if self._yielded is None:
+                        sync_resume(run0)
                     self._note_first_reused(first, last0)
                     while pending:
                         t = pending.pop(0)
@@ -287,6 +289,7 @@ class EngineBatch:
                                 continue
                         slot_ctx = int((self.info or {}).get("slot_context") or 0) or self.max_context
                         room = slot_ctx - size() - SLOT_MARGIN
+                        left = cap_limit - len(out)
                         if left < 1 or room < 1:
                             if out or left < 1:
                                 self._carry_run(carry, first, last0, True)
@@ -316,7 +319,8 @@ class EngineBatch:
                                 self._send(f"BYIELD {slot}")
                                 asked = True
                         for x in self._control(cancel, pending.append, idle=ask_yield, prompt_len=size()):
-                            sync_resume(admit0)
+                            if pending:
+                                sync_resume(admit0)
                             while pending:
                                 t = pending.pop(0)
                                 out.append(t)
@@ -326,6 +330,7 @@ class EngineBatch:
                                 yield None
                         if self._ctl_result and self._ctl_result[0] == "wait":
                             # no KV room for it now: the slot goes back and the request asks again once a slot ends
+                            self._reset_read()
                             phase = "none"
                             with self.slot_cv:
                                 ends = self.slot_ends
@@ -353,15 +358,18 @@ class EngineBatch:
                                 handle, _ = self._hold_prompt(ids, embeddings)
                                 held["handle"] = handle
                             continue
-                        sync_resume(admit0)
-                        self._note_first_reused(first, last0)
                         cont = bool(self._ctl_result and self._ctl_result[1])
+                        yielded_here = (not cont and self._yielded is not None and self._yielded[0] == slot
+                                        and not cancel.is_set())
+                        if not yielded_here:
+                            sync_resume(admit0)
+                        self._note_first_reused(first, last0)
                         phase = "slot" if cont else "none"
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
                             yield t
-                        if not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
+                        if yielded_here:
                             continue                            # gave way: retry after the shorter request
                         break
                 finally:
@@ -460,16 +468,22 @@ class EngineBatch:
                 if phase in ("solo", "admit") and self._ctl_erred:
                     phase = "none"                      # it ended on the engine's ERR: no DONE to wait for
                 drained = phase in ("solo", "admit")    # this run's DONE is read below
+                admit_line = None
                 if phase == "solo":
                     self._send("STOP")
                     self._drain_control("DONE", born=born)
                 elif phase == "admit":
                     self._send("STOP")
-                    line = self._drain_control(("BADM", "BWAIT"), born=born)
-                    if line and line.startswith("BADM ") and line.split()[2:3] in (["1"], ["2"]):
+                    admit_line = self._drain_control(("BADM", "BWAIT"), born=born)
+                    if admit_line and admit_line.startswith("BADM ") and admit_line.split()[2:3] in (["1"], ["2"]):
+                        sync_resume(admit0)
                         phase = "slot"
                 if drained and phase != "slot":
-                    sync_resume(run0 if phase == "solo" else admit0)
+                    waited = bool(admit_line and admit_line.startswith("BWAIT")) or bool(
+                        self._ctl_result and self._ctl_result[0] == "wait"
+                    )
+                    if not waited and self._yielded is None:
+                        sync_resume(run0 if phase == "solo" else admit0)
                     self._carry_run(carry, first, last0, True)     # a request that ran in earlier runs too
                     stamp_eff()
             except EngineDied:
