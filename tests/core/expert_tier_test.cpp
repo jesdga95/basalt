@@ -823,6 +823,71 @@ int main() {
                         std::printf("expert_tier_test: v8 3-class VRAM cache ok (vram=%llu < 2class=%llu < uniform=%llu)\n",
                                     (unsigned long long) actual_3, (unsigned long long) two_class_3, (unsigned long long) uniform_3);
                     }
+                    // v8 compact peer slots (homes_.file == 0) and spill fallback (homes_.file > 0) on 2+ GPUs
+                    if (n_dev >= 2) {
+                        size_t f1 = 0, t1 = 0;
+                        cudaSetDevice(1);
+                        const bool mem1_ok = core::gpu_mem_info(&f1, &t1) == cudaSuccess;
+                        cudaSetDevice(0);
+                        const int64_t f1_mib = (int64_t) (f1 >> 20);
+                        // Leave ~24 MiB above reserve on GPU 1 (after open_plain's ~16 MiB scratch): enough for
+                        // a handful of uniform slots (1.2 MiB/slot) and strictly more compact slots (0.65 MiB/slot).
+                        if (mem1_ok && f1_mib > 64) {
+                            const int tight_reserve = (int) (f1_mib - 24);
+                            auto run_peer_case = [&](int diag_ram, bool expect_compact, int& out_homes) {
+                                core::ExpertTierSpec sp = s3;
+                                sp.name = expect_compact ? "test-v8-peer-compact" : "test-v8-peer-spill";
+                                sp.diag_tier_ram = diag_ram;
+                                sp.diag_tier_vram = 8;
+                                sp.layer_weights.clear();
+                                sp.lend_segment = 0;
+                                sp.peer_reserve_mib = tight_reserve;
+                                sp.gpus.mode = program::GpuMode::Peer;
+                                sp.gpus.cards.resize(2);
+                                sp.gpus.cards[0].device = 0;
+                                sp.gpus.cards[1].device = 1;
+                                core::ExpertTier tp(sp);
+                                core::LoadPlan pl;
+                                core::ExpertTier::Reserve rp;
+                                std::string perr;
+                                bool okp = tp.open(rp, h_rows, pl, perr);
+                                if (okp) {
+                                    core::Loader ld;
+                                    okp = ld.run(pl, perr) && tp.attach(perr);
+                                }
+                                if (!okp) std::fprintf(stderr, "%s: %s\n", sp.name.c_str(), perr.c_str());
+                                CHECK(okp);
+                                if (!okp) return;
+                                out_homes = tp.peer_homes();
+                                CHECK(tp.peer_compact() == expect_compact);
+                                CHECK(out_homes > 0 && out_homes <= kExperts);
+                                // Verify every peer-homed expert's bytes on GPU 1 are bit-exact against v3_data.
+                                std::vector<uint8_t> buf(L_xl.bytes);
+                                int checked_peer = 0;
+                                for (int l = 0; l < k3Layers; ++l) {
+                                    const auto& ly = v3_layers[(size_t) l];
+                                    for (int e = 0; e < kExperts; ++e) {
+                                        const core::ExpertTier::Source src = tp.locate(l, e);
+                                        if (!src.peer) continue;
+                                        const uint64_t sz = ly.expert_bytes[(size_t) e];
+                                        const uint8_t* want = v3_data.data() + ly.offset + ly.expert_offset[(size_t) e];
+                                        cudaSetDevice(1);
+                                        CHECK(cudaMemcpy(buf.data(), src.peer, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                                        cudaSetDevice(0);
+                                        CHECK(std::memcmp(buf.data(), want, sz) == 0);
+                                        ++checked_peer;
+                                    }
+                                }
+                                CHECK(checked_peer == k3Layers * out_homes);
+                            };
+                            int compact_h = 0, spill_h = 0;
+                            run_peer_case(kExperts, /*expect_compact=*/true, compact_h);
+                            run_peer_case(2, /*expect_compact=*/false, spill_h);
+                            CHECK(compact_h > spill_h);
+                            std::printf("expert_tier_test: v8 peer compact ok (compact=%d > spill_uniform=%d homes/layer)\n",
+                                        compact_h, spill_h);
+                        }
+                    }
                     platform::close_fd(v3_fd);
                 }
             }

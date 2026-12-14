@@ -518,6 +518,19 @@ int parity(int n) {
                 }
             }
     }
+    // NT = 1..8: every group width is bit-exact with the scalar kernel at the same width
+    for (const cpu::Exl3Isa isa : kIsas) {
+        if (!cpu::exl3_isa_ok(isa)) continue;
+        for (int nt = 1; nt <= cpu::kExl3MaxTokens; ++nt) {
+            std::vector<float> a, b;
+            cpu_expert(f, cpu::Exl3Isa::scalar, blob.data(), pool.data(), nt, 1, a);
+            cpu_expert(f, isa, blob.data(), pool.data(), nt, 1, b);
+            if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0) {
+                std::printf("  n %d %s NT=%d: DIFFER\n", n, cpu::exl3_isa_name(isa), nt);
+                ++failures;
+            }
+        }
+    }
     return failures;
 }
 
@@ -677,31 +690,77 @@ int codebook_bound_check() {
 
 }  // namespace
 
-int main(int argc, char** argv) {
-    if (argc > 1 && std::string(argv[1]) == "--bench") {
-        for (const int nt : {1, 4, 6})
-            for (const int n : {32, 48, 64})
-                for (const cpu::Exl3Isa isa : kIsas)
-                    if (cpu::exl3_isa_ok(isa) && (nt == 1 || isa != cpu::Exl3Isa::scalar)) {
-                        cpu::NativeFmt f;
-                        std::string err;
-                        cpu::native_fmt(cpu::kStqPairTypeBase + (n - 24) / 2, cpu::kStqPairTypeBase + (n - 24) / 2, H, FF, f, err);
-                        std::vector<uint8_t> w(f.bytes * 24);
-                        std::mt19937 rng(1);
-                        for (int e = 0; e < 24; ++e) random_blob(f, w.data() + f.bytes * e, rng);
-                        std::vector<float> x, out;
-                        inputs(x, nt, rng);
-                        const int it = isa == cpu::Exl3Isa::scalar ? 1 : 4;
-                        const auto t0 = std::chrono::steady_clock::now();
-                        for (int i = 0; i < it; ++i)
-                            for (int e = 0; e < 24; ++e) cpu_expert(f, isa, w.data() + f.bytes * e, x.data(), nt, 1, out);
-                        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() /
-                                          (it * 24);
-                        std::printf("bench nt=%d n %d %-6s: %.1f us per expert, %.2f GB/s of weights\n", nt, n,
-                                    cpu::exl3_isa_name(isa), us, (double) f.bytes / (us * 1e3));
-                    }
-        return 0;
+// Median of `runs` timings (µs) of one call, after a warm-up call.
+template <typename Fn>
+static double median_us(Fn&& fn, int runs = 15) {
+    fn();
+    std::vector<double> us;
+    us.reserve((size_t) runs);
+    for (int i = 0; i < runs; ++i) {
+        const auto t0 = std::chrono::steady_clock::now();
+        fn();
+        us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
     }
+    std::sort(us.begin(), us.end());
+    return us[us.size() / 2];
+}
+
+// stq_rows over the DeepSeek-V4.1 geometry (5120 x 2304) at n = 28, 16 experts, NT = 1..8: the spill gate for the
+// NT >= 5 quarter split. Off the normal test path.
+static int bench_stq_rows() {
+    constexpr int BH = 5120, BF = 2304, kExperts = 16, kN = 28;
+    const int type = cpu::kStqPairTypeBase + (kN - 24) / 2;
+    cpu::NativeFmt f;
+    std::string err;
+    if (!cpu::native_fmt(type, type, BH, BF, f, err)) {
+        std::printf("bench: %s\n", err.c_str());
+        return 1;
+    }
+    std::mt19937 rng(7);
+    std::vector<uint8_t> w((size_t) f.bytes * kExperts);
+    const int dims[6] = {BH, BF, BH, BF, BF, BH};
+    for (int e = 0; e < kExperts; ++e) {
+        uint8_t* blob = w.data() + (size_t) f.bytes * e;
+        for (size_t i = 0; i < f.bytes - f.tail; ++i) blob[i] = (uint8_t) rng();
+        uint8_t* v = blob + f.bytes - f.tail;
+        for (int m = 0; m < 6; ++m)
+            for (int i = 0; i < dims[m]; ++i, v += 2)
+                put_f16(v, ((rng() & 1) ? -1.f : 1.f) * (m % 2 ? 1.0f : 0.01f));
+    }
+    std::vector<float> x((size_t) cpu::kExl3MaxTokens * BH);
+    std::uniform_real_distribution<float> ux(-1.f, 1.f);
+    for (float& v : x) v = ux(rng);
+    std::printf("bench stq_rows n=%d (%dx%d), %d experts, median of 15 runs\n", kN, BH, BF, kExperts);
+    for (const int nt : {1, 2, 3, 4, 5, 6, 7, 8}) {
+        std::vector<std::vector<float>> ff((size_t) nt, std::vector<float>((size_t) BF));
+        std::vector<float> out((size_t) nt * BH);
+        const float* xp[cpu::kExl3MaxTokens];
+        float* fp[cpu::kExl3MaxTokens];
+        float* op[cpu::kExl3MaxTokens];
+        for (int t = 0; t < nt; ++t) {
+            xp[t] = x.data() + (size_t) t * BH;
+            fp[t] = ff[(size_t) t].data();
+            op[t] = out.data() + (size_t) t * BH;
+        }
+        for (const cpu::Exl3Isa isa : kIsas) {
+            if (!cpu::exl3_isa_ok(isa) || (nt > 1 && isa == cpu::Exl3Isa::scalar)) continue;
+            const double us = median_us([&] {
+                for (int e = 0; e < kExperts; ++e) {
+                    const uint8_t* blob = w.data() + (size_t) f.bytes * e;
+                    cpu::stq_gu_rows(isa, f, blob, xp, nt, fp, 0, BF);
+                    cpu::stq_down_rows(isa, f, blob, fp, nt, op, 0, BH);
+                }
+            });
+            const double per = us / kExperts;
+            std::printf("  nt=%d %-6s: %.1f us per expert, %.2f GB/s of weights\n", nt, cpu::exl3_isa_name(isa), per,
+                        (double) f.bytes / (per * 1e3));
+        }
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--bench") return bench_stq_rows();
     int failures = fixture_checks() + dequant_checks() + fmt_checks() + clamp_checks() + vnni_bit_exact_check() +
                    codebook_bound_check();
     for (const Rate& r : kPairRates) failures += parity(r.n);
