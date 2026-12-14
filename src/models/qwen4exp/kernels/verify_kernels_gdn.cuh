@@ -285,6 +285,7 @@ __device__ __forceinline__ int commit_total(const GdnCommitLayers& a, int conv_b
 // Items claimed one counter step ahead of the loads, which are one item ahead of the run: the next item's loads and the
 // claim after it are in flight while this item computes.  Finished items are added to `done` four at a time (one fence
 // per batch) and at the end.
+template <int MAXT>
 __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, int conv_blocks, uint32_t* claim,
                                              uint32_t* done) {
     const int per_state = a.h_v * (S / 32), per_layer = per_state + conv_blocks, total = commit_total(a, conv_blocks);
@@ -298,7 +299,7 @@ __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, in
     __syncthreads();
     int i = (int) s_c[0], in = (int) s_c[1];
     __syncthreads();
-    CommitPre<kVerifySegMaxT> cur, nxt;
+    CommitPre<MAXT> cur, nxt;
     bool cur_state = i < total && i % per_layer < per_state && !in_place_item(a, i, per_layer);
     if (cur_state) commit_pre_load(a, per_layer, n, i, cur);
     int unpub = 0;
@@ -362,17 +363,19 @@ __global__ void gdn_commit_begin_kernel(CommitCtl* ctl, const int32_t* __restric
     *begun = e;
 }
 
+template <int MAXT>
 __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_dyn_kernel(GdnCommitLayers a, int conv_blocks,
                                                                        CommitCtl* ctl) {
     const uint32_t e = ctl->w[kCtlWords * 8];
     const int set = (int) (e & 1u);
     if (blockIdx.x == 0 && threadIdx.x == 0 && threadIdx.y == 0) st_release(ctl_word(ctl, set, 3), e);
-    commit_drain(a, min(*a.n_keep, kVerifySegMaxT), conv_blocks, ctl_word(ctl, set, 0), ctl_word(ctl, set, 1));
+    commit_drain<MAXT>(a, min(*a.n_keep, kVerifySegMaxT), conv_blocks, ctl_word(ctl, set, 0), ctl_word(ctl, set, 1));
 }
 
 // The first node of a window: when the newest epoch has not been finished by a finisher yet, claims what the commit
 // kernel has not and returns once every item of the epoch is done and its indexer and PLE commits have completed; the
 // epoch is then marked finished.  The host has seen the epoch's begin kernel run before it launches the window.
+template <int MAXT>
 __global__ void __launch_bounds__(32 * RG) gdn_commit_finish_kernel(GdnCommitLayers a, int conv_blocks, CommitCtl* ctl,
                                                                      unsigned long long* abort) {
     __shared__ uint32_t s_e, s_f;
@@ -386,7 +389,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_finish_kernel(GdnCommitLay
     const int set = (int) (e & 1u);
     spin_until_eq(ctl_word(ctl, set, 2), e, abort, 1);
     const int n = min(__ldcg(a.n_keep), kVerifySegMaxT);
-    commit_drain(a, n, conv_blocks, ctl_word(ctl, set, 0), ctl_word(ctl, set, 1));
+    commit_drain<MAXT>(a, n, conv_blocks, ctl_word(ctl, set, 0), ctl_word(ctl, set, 1));
     const int total = commit_total(a, conv_blocks);
     spin_until_eq(ctl_word(ctl, set, 1), (uint32_t) total, abort, 2);
     spin_until_eq(ctl_word(ctl, set, 3), e, abort, 3);
@@ -403,6 +406,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_finish_kernel(GdnCommitLay
 constexpr int kLazyPfBlocks = 32;          // the blocks that read ahead into L2
 constexpr uint64_t kLazyPfStep = 128 << 10;  // bytes a block requests before it looks at the stop word again
 constexpr unsigned long long kLazyPfWaitNs = 1000000;   // how long a block waits for the combine to start its wait
+template <int MAXT>
 __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayers a, int conv_blocks, CommitCtl* ctl,
                                                                   int must_layers, const uint32_t* stop,
                                                                   uint32_t stop_value, GdnLazyPf pf) {
@@ -425,7 +429,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
         if (in_place_item(a, i, per_layer)) continue;   // its window wrote it
         const int l = i / per_layer, j = i - l * per_layer;
         if (j < per_state) {
-            CommitPre<kVerifySegMaxT> p;
+            CommitPre<MAXT> p;
             commit_pre_load(a, per_layer, n, i, p);
             commit_pre_run(a, per_layer, n, i, p);
         } else {
@@ -495,7 +499,7 @@ struct SegCommitItem {
     int r = 0, i = 0, n = 0;
     bool state = false;
     GdnCommitLayers a;
-    CommitPre<kVerifySegMaxT> p;
+    CommitPre<kSegMaxT> p;   // a segment keeps at most kSegMaxT rows
 };
 
 __device__ __forceinline__ GdnCommitLayers seg_commit_args(const GdnCommitSeg& s, const SegRow& r) {

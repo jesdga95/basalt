@@ -62,7 +62,7 @@ bool Verifier::WindowRecorder::inputs() {
     // launches order after it
     if (v_.finisher_on() && !v_.batch_rec_ && cs == v_.cs_) {
         const GdnCommitLayers fa = v_.commit_gdn_args();
-        if (fa.n_layers > 0) gdn_commit_finish(fa, v_.commit_ctl_, cs, v_.fin_blocks_);
+        if (fa.n_layers > 0) gdn_commit_finish(fa, v_.commit_ctl_, cs, v_.fin_blocks_, Verifier::commit_bucket(v_.last_keep_));
     }
     // ---- the window's inputs, from mapped staging
     {   // the window's rows of each section only (the position sections are MT rows apart)

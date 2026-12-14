@@ -124,15 +124,17 @@ Verifier::~Verifier() {
         if (e) cudaGraphExecDestroy(e);
     for (auto& e : exec_nr_)
         if (e) cudaGraphExecDestroy(e);
-    for (auto& e : commit_exec_)
-        if (e) cudaGraphExecDestroy(e);
+    for (auto& f : commit_exec_)
+        for (auto& e : f)
+            if (e) cudaGraphExecDestroy(e);
     for (auto& kv : solo_sets_) {
         for (auto& e : kv.second.exec)
             if (e) cudaGraphExecDestroy(e);
         for (auto& e : kv.second.exec_nr)
             if (e) cudaGraphExecDestroy(e);
-        for (auto& e : kv.second.commit)
-            if (e) cudaGraphExecDestroy(e);
+        for (auto& row : kv.second.commit)
+            for (auto& e : row)
+                if (e) cudaGraphExecDestroy(e);
     }
     for (auto& kv : exec_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
@@ -201,8 +203,9 @@ void Verifier::give_back() {
         if (e) { cudaGraphExecDestroy(e); e = nullptr; }
     for (auto& e : exec_nr_)
         if (e) { cudaGraphExecDestroy(e); e = nullptr; }
-    for (auto& e : commit_exec_)
-        if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (auto& f : commit_exec_)
+        for (auto& e : f)
+            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
     for (auto& kv : exec_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
     for (auto& kv : commit_bm_)
