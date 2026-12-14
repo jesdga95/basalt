@@ -131,11 +131,11 @@ public:
             double sum = 0.0;
             for (int64_t i = 0; i < V; ++i) sum += std::exp(lg[(size_t) i] - maxv);
             const float lse = maxv + (float) std::log(sum);
-            std::lock_guard<std::mutex> lock(g_.out_mu_);
             if (s_top_ == 0) {
                 std::vector<float> lp((size_t) V);
                 for (int64_t i = 0; i < V; ++i) lp[(size_t) i] = lg[(size_t) i] - lse;
                 const int64_t p64 = pos;
+                std::lock_guard<std::mutex> lock(g_.out_mu_);
                 return std::fwrite(&p64, 8, 1, g_.out_) == 1 && std::fwrite(&tgt, 4, 1, g_.out_) == 1 &&
                        std::fwrite(lp.data(), 4, lp.size(), g_.out_) == lp.size();
             }
@@ -145,6 +145,7 @@ public:
             std::partial_sort(ids.begin(), ids.begin() + (std::ptrdiff_t) k, ids.end(), [&](int32_t a, int32_t b) {
                 return lg[(size_t) a] > lg[(size_t) b] || (lg[(size_t) a] == lg[(size_t) b] && a < b);
             });
+            std::lock_guard<std::mutex> lock(g_.out_mu_);
             std::fprintf(g_.out_, "%lld\t%d\t%.6f\t%.6f", (long long) pos, tgt, lg[(size_t) tgt] - lse, lse);
             for (size_t j = 0; j < k; ++j) std::fprintf(g_.out_, "\t%d:%.6f", ids[j], lg[(size_t) ids[j]] - lse);
             std::fputc('\n', g_.out_);
