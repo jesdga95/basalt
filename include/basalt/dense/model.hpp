@@ -154,6 +154,8 @@ struct Options {
     /// pool on the card as its conversation grows (core::ElasticArray over the whole context, core::KvPool), so a session
     /// costs its recurrent state and small buffers alone until it holds cells. One card, every cell on it.
     bool kv_pool = false;
+    /// With the KV pool: --kv-pool full|N, the KV held from start as a floor (core/kv_floor.hpp; 0: none, the pool is elastic).
+    int64_t kv_floor = 0;
     /// The layers this card holds and runs, [layer_begin, layer_end) (layer_end 0: to the last); its sessions keep the cells
     /// and recurrent state of those layers only.
     int layer_begin = 0, layer_end = 0;
@@ -177,13 +179,16 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
 bool attach_drafter(Model& m, std::string& err);
 std::unique_ptr<model::ModelSession> make_session(Model& m, std::string& err);
 /// With the KV pool, once every session is made: the prompt workspaces placed, then the pool sized from the device memory
-/// left past `reserve` bytes and the spare the batch windows' graphs take; it holds one session of the whole context or
-/// fails. Without it nothing.
-bool size_kv_pool(Model& m, uint64_t reserve, std::string& err);
-/// With the KV pool: whether one more session (its device memory outside the pool) still leaves the pool one conversation
-/// of the whole context (true without). Sessions cost the pool nothing idle: running ones are admitted by its pages, and the
-/// newest give way to a conversation the pool cannot otherwise hold (preemption).
-bool room_for_session(Model& m, uint64_t reserve);
+/// left past `reserve` bytes and the spare the batch windows' graphs take; it holds one session of the whole context and the
+/// floor --kv-pool asks for the slots asked, or fails (core::kv_pool_start_refusal: the floor's refusal names the largest count
+/// this start holds). Without it nothing.
+bool size_kv_pool(Model& m, uint64_t reserve, const model::ModelSession& first, std::string& err);
+/// With the KV pool: whether one more session (its device memory outside the pool) still leaves the pool one conversation of
+/// the whole context on `first`, the first session (true without). A floor (--kv-pool full|N) is not counted: it is sized for
+/// the slots asked and refused in size_kv_pool, so a refused start and one with the count it names make the same slots. Sessions
+/// cost the pool nothing idle: running ones are admitted by its pages, and the newest give way to a conversation the pool
+/// cannot otherwise hold (preemption).
+bool room_for_session(Model& m, uint64_t reserve, const model::ModelSession& first);
 /// Layers a prompt split's card may hold (the last ones): the most its share's cut puts there.
 constexpr int kPromptSplitLayers = 20;
 /// The prompt split: CUDA device `dev` reads layers [l_min, n_layers) of long prompts' chunks while the main card reads the
@@ -223,6 +228,20 @@ uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int6
 uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv = 0, int64_t kv_resident = 0);
 /// Device bytes a session's block drafter keeps (its context ring and its window rows); 0 without one.
 uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd);
+/// Device bytes one position of context takes from the KV pool: every attention layer's cell on the card, and the MTP
+/// drafter's.
+uint64_t position_bytes(const Geometry& g, const Options& o);
+/// What the KV pool leaves free beside the reserve for what the engine allocates later (the batch windows' graphs, the image
+/// encoder's per-request buffers).
+uint64_t pool_spare_bytes(const Options& o);
+/// The bytes of the Q8_0 planes copy the decode windows read of a matrix of `type` (decode_planes, decode_drafter): a
+/// Q8_0 matrix whose rows are whole 256-value groups; 0 for any other, which they read as it is.
+uint64_t q8_planes_bytes(int type, int64_t rows, int64_t cols);
+/// The rows of the MTP drafter's head (mtp_vocab): the first 65536 tokens of an F8 or NVFP4-planes head, else every row.
+int64_t mtp_head_rows(int head_type, int64_t head_rows, int64_t n_vocab);
+/// Device bytes a one-card start of `o` holds beside its weights and its sessions: the decode windows' arena, the prompt
+/// workspaces of a full chunk, the routed experts' scratch, and the prompt copies of streamed or NVFP4 cells.
+uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDrafter& bd);
 /// What a two-card layer split divides for `o` (its sessions, context and drafter): per layer its weights (`layer_weights`)
 /// and every slot's cells and state there; per card what it holds whatever its layers: the main card `main_weights` (head,
 /// norms, drafter), the shared scratch, each slot's rest and the hand-off buffers, the second card its scratch and landing

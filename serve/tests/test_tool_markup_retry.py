@@ -1,0 +1,137 @@
+"""A reply that ends in tool-call markup the parser read as no call: held back, reported, and written once more.
+
+The shape this comes from (a live reply): the answer leaves a code fence open (a bare fence, a nested ```python block,
+its closer, and one more) and then writes a real call at the start of a line.  The parser took the call for an example
+inside the fence and sent it as text, so the agent's loop stopped with the markup in its answer.
+"""
+from __future__ import annotations
+
+import threading
+import unittest
+from pathlib import Path
+
+from serve.engine.mock import MockEngine
+from serve.frontend import ChatTemplate, Event
+from serve.markup import ToolMarkupHold, dead_markup_tail, markup_names, tool_retry_note
+from serve.service import Service
+from serve.util.text import ByteTokenizer
+
+ROOT = Path(__file__).resolve().parents[2]
+TOOLS = [{"name": "bash", "parameters": {"properties": {"command": {"type": "string"}}}}]
+CALL = ("<tool_call>\n<function=bash>\n<parameter=command>\ncd /tmp && ls -la\n</parameter>\n</function>\n"
+        "</tool_call>")
+STRAY = ("the reply text is:\n```\n```python\ncode\n```\n<tool_call>...\n```\nso the call is read.\n\n" + CALL)
+
+
+class Tail(unittest.TestCase):
+    def test_what_a_text_ends_in(self):
+        for text, want in ((CALL, (0, "unreadable")),
+                           ("answer\n\n" + CALL, (8, "unreadable")),
+                           ("answer\n\n" + CALL + "\nmore", None),
+                           ("answer\n\n<tool_call>\n<function=bash>\n", (8, "cut_off")),
+                           (STRAY, (83, "unreadable")),          # four fence marks: even, so not "fence"
+                           ("x\n```\n" + CALL, (6, "fence"))):   # one fence mark: the reply left a fence open
+            with self.subTest(text=text[:34]):
+                self.assertEqual(dead_markup_tail(text), want)
+        self.assertEqual(markup_names(STRAY), ["bash"])
+
+    def test_the_note_says_why(self):
+        for reason in ("rejected", "fence", "cut_off", "unreadable"):
+            with self.subTest(reason=reason):
+                note = tool_retry_note(reason, ["nosuch"], ["bash", "read"])
+                self.assertIn("bash, read", note)
+                self.assertIn("<function=TOOL_NAME>", note)
+        self.assertIn("`nosuch`", tool_retry_note("rejected", ["nosuch"], ["bash"]))
+
+
+class Hold(unittest.TestCase):
+    def test_an_opener_at_a_line_start_is_held_until_the_reply_goes_on(self):
+        hold = ToolMarkupHold(armed=True)
+        self.assertEqual(hold.push([Event("content", "a `x` b\n")]), [Event("content", "a `x` b\n")])
+        self.assertEqual(hold.push([Event("content", CALL)]), [])       # held: the reply may be writing a call
+        self.assertEqual(hold.text, CALL)
+
+    def test_a_fenced_example_is_not_held(self):
+        hold = ToolMarkupHold(armed=True)
+        out = hold.push([Event("content", "example:\n```xml\n" + CALL + "\n```\nDone.")])
+        self.assertEqual(hold.held, [])
+        self.assertIn(CALL, "".join(e.text or "" for e in out))
+
+    def test_an_unarmed_hold_sends_everything(self):
+        hold = ToolMarkupHold(armed=False)
+        self.assertEqual(len(hold.push([Event("content", CALL)])), 1)
+        self.assertEqual(hold.held, [])
+
+
+class Retry(unittest.TestCase):
+    def run_reply(self, scripts, max_tokens=2000, tools=None):
+        class Rec(MockEngine):
+            def __init__(self, tok, sc):
+                super().__init__(tok, sc, max_context=200000)
+                self.prompts = []
+
+            def generate(self, ids, *a, **k):
+                self.prompts.append(list(ids))
+                yield from super().generate(ids, *a, **k)
+
+        tok = ByteTokenizer()
+        engine = Rec(tok, scripts)
+        svc = Service(engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        evs, done = [], None
+        for kind, x in svc.run(tok.encode("hi"), False, tools if tools is not None else TOOLS, max_tokens, {},
+                               threading.Event()):
+            if kind == "event":
+                evs.append(x)
+            elif kind == "done":
+                done = x
+        text = "".join(e.text or "" for e in evs if e.kind == "content")
+        calls = [e.call.name for e in evs if e.kind == "tool_call"]
+        return engine, text, calls, done, tok
+
+    def test_a_reply_that_ends_in_stray_markup_is_written_again_once(self):
+        engine, text, calls, done, tok = self.run_reply([STRAY, CALL])
+        self.assertEqual(len(engine.prompts), 2)                    # one retry, no more
+        self.assertEqual(calls, ["bash"])                           # the rewritten call came through
+        self.assertNotIn("<function=", text)                        # the dead markup was held back
+        self.assertIn(done["tool_markup_retry"]["reason"], ("fence", "unreadable"))
+        self.assertIn("Your last reply ended with a tool call that was not run",
+                      tok.decode(engine.prompts[1]))           # the note the retry read
+
+    def test_the_prose_before_the_dead_markup_goes_out(self):
+        # the hold keeps everything from the first opener, so the retry gives back the answer's own prose and drops
+        # only the block that is no call
+        reply = ("first part of the answer.\nthe reply text is:\n```\n```python\ncode\n```\n<tool_call>...\n```\n"
+                 "second part of the answer.\n\n" + CALL)
+        engine, text, calls, done, _ = self.run_reply([reply, CALL])
+        self.assertEqual(calls, ["bash"])
+        self.assertIn("first part of the answer.", text)
+        self.assertIn("second part of the answer.", text)
+        self.assertIn(done["tool_markup_retry"]["reason"], ("fence", "unreadable"))
+        self.assertLess(done["tool_markup_retry"]["chars"], len(CALL) + 40)
+        self.assertTrue(text.rstrip().endswith("second part of the answer."))   # the dead block is gone
+
+    def test_an_ordinary_call_is_untouched(self):
+        engine, text, calls, done, _ = self.run_reply([CALL])
+        self.assertEqual(len(engine.prompts), 1)
+        self.assertEqual(calls, ["bash"])
+        self.assertNotIn("tool_markup_retry", done)
+        self.assertNotIn("unread_tool_markup", done)
+
+    def test_a_fenced_example_is_not_retried(self):
+        example = "the format is:\n```xml\n" + CALL + "\n```\nDone."
+        engine, text, calls, done, _ = self.run_reply([example])
+        self.assertEqual(len(engine.prompts), 1)
+        self.assertEqual(calls, [])
+        self.assertIn("<tool_call>", text)
+        self.assertNotIn("tool_markup_retry", done)
+
+    def test_the_report_names_what_the_retry_could_not_fix(self):
+        # no room for the note: the reply goes out as it is, and the done line says what it ends in
+        engine, text, calls, done, _ = self.run_reply([STRAY], max_tokens=300)
+        self.assertEqual(len(engine.prompts), 1)
+        self.assertIn("unread_tool_markup", done)
+        self.assertIn(done["unread_tool_markup"]["reason"], ("fence", "unreadable"))
+
+
+if __name__ == "__main__":
+    unittest.main()

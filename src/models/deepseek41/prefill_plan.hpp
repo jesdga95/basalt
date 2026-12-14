@@ -60,9 +60,11 @@ struct Dims {
 inline uint64_t per_token_bytes(const Dims& d) {
     const uint64_t n = (uint64_t) d.n_embd;
     // 11*n = x (4n) + kv_dev/x2/attn/moe (5n) + cur/sh (1n) + normed/sum (1n), matching prefill.cpp's aliased scratch.
+    // STQ/EXL3 packs pre-convert x to FP16 (2*n) instead of MMQ's q8_1 buffer (n*36/32).
+    const uint64_t tok_act = d.stq_dq_bytes > 0 ? 2 * n : n * 36 / 32;
     return 4 * (11 * n + (uint64_t) d.hc_coef * 3 + (uint64_t) d.n_expert + 16 + (uint64_t) d.engram_cols +
                 (uint64_t) d.n_used * (n + 2) + (uint64_t) d.hc_splits * (uint64_t) (d.hc_coef + 1)) +
-           n * 36 / 32 + d.attn_token_bytes + d.engram_row_bytes;
+           tok_act + d.attn_token_bytes + d.engram_row_bytes;
 }
 
 /// (token, slot) rows one expert launch of a chunk handles.
@@ -138,6 +140,115 @@ inline std::vector<size_t> engram_layer_order(const std::vector<int>& layers, in
 inline int plan_chunk_tokens(int reopen_plan, int total_tokens, int n_tokens, bool more) {
     if (total_tokens > 0) return std::max(total_tokens, n_tokens);
     return (more && reopen_plan > 0) ? std::max(reopen_plan, n_tokens) : n_tokens;
+}
+
+/// Active STQ/EXL3 expert descriptor for peer-prefill load balancing (free of CUDA so unit tests drive it directly).
+struct StqPeerItem {
+    int64_t rows = 0;
+    uint64_t bytes = 0;
+};
+
+struct StqPeerSplit {
+    bool peer_f16_ok = false;      ///< true when peer receives zero fused (<= fused_rows) experts and can copy FP16 x
+    size_t pull_from_peer = 0;     ///< largest-row peer experts pulled to main (after descending-row sort)
+    size_t give_from_ram = 0;      ///< smallest-row eligible RAM experts handed to peer (after ascending-row sort)
+};
+
+/// Prices the main-vs-peer split of one STQ/EXL3 prefill layer from measured link/compute rates (`link0`, `link1`,
+/// `rows0`, `rows1`). `peer_items` must be sorted descending by `rows` (only large experts when `peer_f16_ok` pulled
+/// fused ones out); `ram_items` must be sorted ascending by `rows`. `main_work` and `main_bytes` cover experts
+/// already committed to main (VRAM-resident, file-backed, or fused experts kept on main).
+inline StqPeerSplit plan_stq_peer_split(double link0, double link1, double rows0, double rows1, int n_tokens,
+                                        int n_embd, int fused_rows, bool peer_f16_ok, double main_work,
+                                        double main_bytes, const std::vector<StqPeerItem>& peer_items,
+                                        const std::vector<StqPeerItem>& ram_items) {
+    StqPeerSplit out;
+    out.peer_f16_ok = peer_f16_ok;
+    if (link0 <= 0.0 || link1 <= 0.0 || rows0 <= 0.0 || rows1 <= 0.0) return out;
+
+    // Large STQ experts pay a fixed FP16 dequant + weight-read cost (~320 MMQ-equiv rows) plus Tensor-Core
+    // FP16 GEMM per row (~0.70 MMQ-equiv rows); small fused experts read only their compressed blob.
+    auto exp_work = [&](int64_t ne) -> double {
+        return ne > fused_rows ? (320.0 + 0.70 * (double) ne) : (40.0 + (double) ne);
+    };
+    const double out_row = 4.0 * (double) n_embd;
+    const double inv_r0 = 1.0 / rows0, inv_r1 = 1.0 / rows1;
+    const double p2p_raw = std::min(link0, link1);
+    const double inv_l0 = 1.0 / (0.70 * link0);
+    const double inv_l1_rx = 1.0 / (0.55 * link1);
+    const double inv_p2p_out = 1.0 / (0.35 * p2p_raw);
+    const double x_bytes = (double) n_tokens * (double) n_embd * (peer_f16_ok ? 2.0 : 4.0);
+    const double t_x_base = x_bytes / (0.70 * p2p_raw);
+
+    double m_work0 = main_work, m_ram_b0 = main_bytes;
+    for (const StqPeerItem& it : ram_items) {
+        m_work0 += exp_work(it.rows);
+        m_ram_b0 += (double) it.bytes;
+    }
+    double p_work0 = 0.0;
+    int64_t p_rows0 = 0;
+    for (const StqPeerItem& it : peer_items) {
+        p_work0 += exp_work(it.rows);
+        p_rows0 += it.rows;
+    }
+    auto eval_times = [&](double mw, double mb, double pw, double prb, int64_t pr, bool has_peer,
+                          double& tm, double& tp) {
+        const double p_out = (double) pr * out_row;
+        tm = std::max(mw * inv_r0, (mb + p_out) * inv_l0);
+        if (!has_peer) {
+            tp = 0.0;
+            return;
+        }
+        tp = std::max({t_x_base + pw * inv_r1, t_x_base + p_out * inv_p2p_out, (x_bytes + prb) * inv_l1_rx});
+    };
+
+    double tm0 = 0.0, tp0 = 0.0;
+    eval_times(m_work0, m_ram_b0, p_work0, 0.0, p_rows0, !peer_items.empty(), tm0, tp0);
+    double best_t = std::max(tm0, tp0);
+
+    if (tp0 > tm0 && !peer_items.empty()) {
+        // Peer is heavier (compute or P2P return rows): pull largest-row peer experts to main.
+        double mw = m_work0, mb = m_ram_b0, pw = p_work0;
+        int64_t pr = p_rows0;
+        for (size_t s = 1; s <= peer_items.size(); ++s) {
+            const StqPeerItem& it = peer_items[s - 1];
+            const double w = exp_work(it.rows);
+            mw += w;
+            mb += (double) it.bytes;
+            pw -= w;
+            pr -= it.rows;
+            double tm = 0.0, tp = 0.0;
+            eval_times(mw, mb, pw, 0.0, pr, s < peer_items.size(), tm, tp);
+            const double t = std::max(tm, tp);
+            if (t < best_t) {
+                best_t = t;
+                out.pull_from_peer = s;
+            }
+            if (tm >= tp) break;
+        }
+    } else if (tm0 > tp0 && !ram_items.empty()) {
+        // Main is heavier: hand smallest-row RAM experts to peer.
+        double mw = m_work0, mb = m_ram_b0, pw = p_work0, prb = 0.0;
+        int64_t pr = p_rows0;
+        for (size_t k = 1; k <= ram_items.size(); ++k) {
+            const StqPeerItem& it = ram_items[k - 1];
+            const double w = exp_work(it.rows);
+            mw -= w;
+            mb -= (double) it.bytes;
+            pw += w;
+            prb += (double) it.bytes;
+            pr += it.rows;
+            double tm = 0.0, tp = 0.0;
+            eval_times(mw, mb, pw, prb, pr, true, tm, tp);
+            const double t = std::max(tm, tp);
+            if (t < best_t) {
+                best_t = t;
+                out.give_from_ram = k;
+            }
+            if (tp >= tm) break;
+        }
+    }
+    return out;
 }
 
 }  // namespace basalt::models::deepseek41::prefillp

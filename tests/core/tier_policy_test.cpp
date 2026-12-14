@@ -121,6 +121,29 @@ int main() {
         }
     }
 
+    // the adaptive controller rounds to the nearest miss above the even split, ramps fast for its first observations,
+    // and keeps the floor at or below the even split
+    CHECK(adaptive_bus_count(1, 0, 0.50f) == 0);
+    CHECK(adaptive_bus_count(1, 0, 0.60f) == 1);   // a single pinned miss goes over the bus once PCIe proved faster
+    CHECK(adaptive_bus_count(6, 0, 0.95f) == 6);   // fast PCIe + slow CPU: every miss on the bus
+    CHECK(adaptive_bus_count(4, 0, 0.95f) == 4);
+    CHECK(adaptive_bus_count(6, 0, 0.60f) == 4);   // nearest, not floor (3.6 rounds to 4)
+    CHECK(adaptive_bus_count(6, 0, 0.55f) == 3);   // at the even split the floor stays
+    CHECK(adaptive_bus_count(1, 3, 0.95f) == 1);   // the bus never takes more than pinned
+    CHECK(update_bus_share(kBusShareInit, false, 0) == kBusShareInit + kBusShareFastStep);
+    CHECK(update_bus_share(kBusShareInit, true, kBusShareFastObs - 1) == kBusShareInit - kBusShareFastStep);
+    CHECK(update_bus_share(kBusShareInit, false, kBusShareFastObs) == kBusShareInit + kBusShareStep);
+    CHECK(update_bus_share(kBusShareMin, true, 0) == kBusShareMin);
+    CHECK(update_bus_share(kBusShareMax, false, 0) == kBusShareMax);
+    {
+        float up = kBusShareInit;
+        for (uint32_t i = 0; i < kBusShareFastObs; ++i) up = update_bus_share(up, false, i);
+        CHECK(up == kBusShareMax);   // the fast ramp reaches the ceiling in kBusShareFastObs observations
+        float down = kBusShareInit;
+        for (uint32_t i = 0; i < kBusShareFastObs; ++i) down = update_bus_share(down, true, i);
+        CHECK(down == kBusShareMin);
+    }
+
     // the decode-window regimes: the small windows of at most kBusSmallMaxTokens, and the longer ones
     CHECK(bus_regime(1) == 0);
     CHECK(bus_regime(kBusSmallMaxTokens) == 0);
@@ -258,6 +281,28 @@ int main() {
         ++seen[(size_t) spare];
         CHECK(pinned == cover);
         for (int s : seen) CHECK(s == 1);
+    }
+
+    // a KV floor held before the tier opens counts free only against the caches' room of an arrangement: at most one
+    // conversation, never the kernel modules' room, never room that holds prompt workspaces alone
+    {
+        constexpr uint64_t modules = 500, caches = 4000, copies = caches + modules, workspace = 1000, one = 100, vram = 200;
+        CHECK(kv_floor_credit(2000, 3000, caches, copies, modules) == 2000);
+        CHECK(kv_floor_credit(10000, 3000, caches, copies, modules) == 3000);
+        CHECK(kv_floor_credit(10000, 10000, caches, copies, modules) == caches);
+        CHECK(kv_floor_credit(10000, 10000, 9000, copies, modules) == caches);   // the modules' room never counts
+        CHECK(kv_floor_credit(2000, 3000, 0, workspace + modules, modules) == 0);  // workspaces alone count nothing
+        CHECK(kv_floor_credit(0, 3000, caches, copies, modules) == 0);
+        // a floor that fits the caches' room leaves the copies as without it, and the slots beside them leave the short
+        // prompt's workspaces free whatever the floor
+        for (const uint64_t floor : {(uint64_t) 0, (uint64_t) 2000, (uint64_t) 3000}) {
+            const uint64_t free0 = 20000, free_b = free0 - floor;
+            const int64_t base = slots_beside(free_b + kv_floor_credit(floor, 3000, caches, copies, modules), copies + vram, one, 384);
+            CHECK(base == slots_beside(free0, copies + vram, one, 384));
+            const uint64_t left = free_b - (uint64_t) base * one;
+            const int64_t ext = grow_slots(left, workspace + modules, vram, one, base, 384, -1);
+            CHECK(left - (uint64_t) ext * one >= workspace + modules + vram);
+        }
     }
 
     // the slot cap and the reserve hold when the tier grows and when it opens again

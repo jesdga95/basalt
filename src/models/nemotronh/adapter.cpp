@@ -39,14 +39,6 @@ public:
     // One sequence: the Mamba-2 state and conv history are per sequence and the pass has no batch window.
     int max_slots() const override { return 1; }
 
-    // --spec 2: the pack's MTP block drafts one token a window
-    bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
-        if (a != "--spec") return false;
-        o.spec = std::atoi(args.next("--spec"));
-        o.spec_given = true;
-        return true;
-    }
-
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "nemotronh"}; }
 
     // The main card alone: the experts the card does not hold are computed by the CPU pool from pinned RAM.
