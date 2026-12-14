@@ -173,6 +173,7 @@ int main() {
         o.restores = false;
         expect(w.close(true) == WideClose::RestoreFailed && o.mapped == 0 && o.gives == 1,
                "a return short of the copies is told");
+        expect(!w.wide() && !w.stuck(), "a short restore leaves the chunk idle and not stuck");
     }
     {   // a read that failed part-way and whose drain was not confirmed
         FakeOps o;
