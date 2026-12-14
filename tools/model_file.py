@@ -608,7 +608,7 @@ def split_in_place(path: str, limit: int, chunk: int = 256 << 20) -> list[str]:
     of the later parts move out of the file's tail into their new files, chunk by chunk, and each chunk is read back
     from the disk and compared before the file is shortened past it. The head of the file stays where it is as part 1.
     A crash loses nothing: the journal NAME.split keeps what resumes the work (run it again), and a chunk is in the old
-    file or in a verified new one. Returns the files. Part 1 must hold the sections at the head of the file."""
+    file or in a verified new one. Returns the files. Sections in part 1 must stay at their original offsets."""
     folder = os.path.dirname(os.path.abspath(path))
     stem = stem_of(path)
     first = os.path.join(folder, stem + FIRST_SUFFIX)
@@ -648,6 +648,9 @@ def split_in_place(path: str, limit: int, chunk: int = 256 << 20) -> list[str]:
     moved = [n_ for names in plan.plan[1:] for n_ in names]
     if any(src_off[n_] < head_end for n_ in moved):
         raise ValueError(f"{path}: part 1's sections are not all before the others in the file; use tools/resplit.py --out")
+    for name in plan.plan[0]:
+        if plan.where[name][1] != src_off[name]:
+            raise ValueError(f"{path}: part 1 would move section {name}. Use tools/resplit.py --out")
     if not os.path.exists(journal):
         for p in paths[1:] + ([first] if first != path else []):
             if os.path.exists(p):
