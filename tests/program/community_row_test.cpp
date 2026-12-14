@@ -178,8 +178,10 @@ int main(int argc, char** argv) {
         const std::string ram_id = community_run_id(r);
         check(ram_id != base_id && ram_id.find_first_not_of("0123456789abcdef") == std::string::npos,
               "the ram mode is an id of its own", ram_id);
-        CommunityRow direct = plain_row();  direct.ple_io = "direct";
-        CommunityRow ram = plain_row();     ram.ple_io = "ram";
+        CommunityRow direct = plain_row();
+        direct.ple_io = "direct";
+        CommunityRow ram = plain_row();
+        ram.ple_io = "ram";
         check(community_same_setup(plain_row(), direct) && community_same_setup(direct, plain_row()),
               "same_setup: a row without the mode is a direct row");
         check(!community_same_setup(plain_row(), ram) && !community_same_setup(ram, plain_row()),
@@ -216,7 +218,8 @@ int main(int argc, char** argv) {
               "the same setup again overwrites the file with the new figures and keeps the notes", err + text);
         // two modes of one machine are two setups: two files side by side, each with its own notes (#2616)
         CommunityRow ram = plain_row();
-        ram.ple_io = "ram"; ram.notes = "the share's arm";
+        ram.ple_io = "ram";
+        ram.notes = "the share's arm";
         CommunityEdit e4;
         const std::string ram_path = dir + "/runs/qwen3.8-flash-next/" + community_run_id(ram) + ".json";
         std::remove(ram_path.c_str());
