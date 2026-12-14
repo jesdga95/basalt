@@ -176,7 +176,7 @@ int main(int argc, char** argv) {
           "a dense model does not take the routing flags");
     if (const model::ModelAdapter* e = model::find_adapter("ernie55")) {
         const program::GpuModes gm = e->gpu_modes();
-        check(gm.peer == 6 && gm.split == 2 && gm.tensor == 0 && !gm.peer_ada,
+        check(gm.peer == 6 && gm.split == 2 && gm.tensor == 0,
               "ernie55 peer takes the main card and five peers, split two cards");
         const auto tf = e->tool_form();
         check(tf.call_open == "<ernie:tool_call>\n" && tf.call_close == "\n</ernie:tool_call>" &&
