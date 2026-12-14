@@ -293,9 +293,48 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const 
 
 uint64_t available_memory() { return sample_available_memory(); }
 
+namespace {
+std::atomic<uint64_t> g_ram_limit{0};
+std::atomic<bool> g_quota_serving{false};
+}
+
+uint64_t ram_limit() { return g_ram_limit.load(); }
+void set_ram_limit(uint64_t bytes) { g_ram_limit = bytes; g_quota_serving = false; }
+
+uint64_t ram_quota_remaining(uint64_t limit, std::optional<uint64_t> used) {
+    return used && *used < limit ? limit - *used : 0;
+}
+
+bool engine_host_memory(HostMemory& m) {
+    const bool known = host_available_memory(m);
+    const uint64_t limit = ram_limit();
+    if (limit == 0) return known;
+    return apply_ram_quota(m, known, limit, process_ram_bytes(), g_quota_serving.load());
+}
+
+bool apply_ram_quota(HostMemory& m, bool known, uint64_t limit, std::optional<uint64_t> used, bool serving) {
+    if (limit == 0) return known;
+    const uint64_t room = ram_quota_remaining(limit, used);
+    if (serving) {
+        m.available = m.pinnable = room;
+        return true;
+    }
+    if (!known) { m.available = m.pinnable = 0; return true; }
+    m.available = std::min(m.available, room);
+    m.pinnable = std::min(m.pinnable, room);
+    return true;
+}
+
+uint64_t engine_available_memory() {
+    if (ram_limit() == 0) return available_memory();
+    HostMemory m;
+    (void) engine_host_memory(m);
+    return m.available;
+}
+
 uint64_t pinnable_memory() {
     HostMemory m;
-    return host_available_memory(m) ? m.pinnable : os_pinnable_memory();
+    return engine_host_memory(m) ? m.pinnable : os_pinnable_memory();
 }
 
 namespace {
@@ -308,7 +347,7 @@ void set_ram_reserve(uint64_t bytes) { g_ram_reserve = bytes; }
 
 uint64_t ram_budget(bool* known, bool pinned) {
     HostMemory m;
-    const bool read = host_available_memory(m);
+    const bool read = engine_host_memory(m);
     const uint64_t avail =
         read ? (pinned ? m.pinnable : m.available) : pinned ? os_pinnable_memory() : os_available_memory();
     const bool reading = read || os_available_memory() > 0;   // a pinnable 0 is a reading
@@ -344,6 +383,12 @@ struct MemoryWatchdog {
                 }
                 LoadMemorySample sample{floor_bytes};
                 const uint64_t avail = sample_available_memory(&sample);
+                if (ram_limit() && ram_quota_remaining(ram_limit(), process_ram_bytes()) == 0) {
+                    basalt::log::error("basalt", "engine RAM quota reached while loading (--ram-limit-mib %llu)",
+                                      (unsigned long long) (ram_limit() >> 20));
+                    std::fflush(basalt::log::stream());
+                    hard_exit(1);
+                }
                 if (avail > 0 && avail < floor_bytes) {
                     const auto group = sample.group.string();
                     const uint64_t reserve = ram_reserve();
@@ -446,6 +491,8 @@ MemoryStalls memory_stalls() {
 
 std::string ram_stop_message(uint64_t avail, uint64_t floor, uint64_t hard, const MemoryStalls& stalls,
                              uint64_t others, uint64_t own) {
+    if (ram_limit()) return "engine RAM quota reached or accounting unavailable (--ram-limit-mib " +
+                            std::to_string(ram_limit() >> 20) + "): request stopped";
     const unsigned long long mib = (unsigned long long) (avail >> 20);
     char head[256];
     if (avail < hard)
@@ -494,11 +541,12 @@ void guard_judge(uint64_t avail) {
     const uint64_t floor = g_guard_floor.load();
     const uint64_t hard = ram_hard_floor(floor);
     // the stall reading only matters below the floor
-    const MemoryStalls stalls = ram_below_floor(avail, floor) ? memory_stalls() : MemoryStalls{};
+    const MemoryStalls stalls = !ram_limit() && ram_below_floor(avail, floor) ? memory_stalls() : MemoryStalls{};
     const uint64_t below_ms = g_below.update(
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(),
         ram_below_floor(avail, floor));
-    const RamLevel level = ram_level(avail, floor, hard, stalls, below_ms);
+    const RamLevel level = ram_limit() ? ram_quota_level(avail, floor)
+                                       : ram_level(avail, floor, hard, stalls, below_ms);
     const RamLevel was = g_judged;
     {
         std::lock_guard<std::mutex> lock(g_guard_mu);
@@ -508,6 +556,19 @@ void guard_judge(uint64_t avail) {
     if (was == RamLevel::Ok && level != RamLevel::Ok) g_guard_drops.fetch_add(1);
     g_guard_level = level;
     const unsigned long long mib = (unsigned long long) (avail >> 20);
+    if (ram_limit()) {
+        if (level != was) {
+            if (level == RamLevel::Ok)
+                basalt::log::info("basalt", "engine RAM quota: %llu MiB remaining of %llu MiB (ok)", mib,
+                                  (unsigned long long) (ram_limit() >> 20));
+            else
+                basalt::log::warn("basalt", "engine RAM quota: %llu MiB remaining of %llu MiB (%s)", mib,
+                                  (unsigned long long) (ram_limit() >> 20),
+                                  level == RamLevel::Critical ? "exhausted or unknown" : "low");
+        }
+        g_judged = level;
+        return;
+    }
     if (was == RamLevel::Ok && level != RamLevel::Ok)
         basalt::log::warn("basalt", "RAM low: %llu MiB free < %llu MiB guard", mib, (unsigned long long) (floor >> 20));
     if (level == RamLevel::Critical && was != RamLevel::Critical && stalls.known)
@@ -563,7 +624,9 @@ void ram_guard_reclaim_now() {
 }
 
 void start_ram_guard(uint64_t floor_bytes) {
+    g_quota_serving = ram_limit() != 0;
     g_guard_floor = floor_bytes;
+    if (ram_limit()) guard_judge(engine_available_memory());
     if (g_guard_on.exchange(true)) return;
     std::thread([] {
 #if defined(_WIN32)
@@ -576,7 +639,7 @@ void start_ram_guard(uint64_t floor_bytes) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 continue;
             }
-            uint64_t avail = available_memory();
+            uint64_t avail = engine_available_memory();
 #if defined(_WIN32)
             const uint64_t floor = g_guard_floor.load();
             // A later give-back waits for the view to be read in again, so a long prompt read keeps it in check.
@@ -595,7 +658,7 @@ void start_ram_guard(uint64_t floor_bytes) {
                         logged_reclaim = true;
                     }
                     reclaim_view_now();
-                    avail = available_memory();
+                    avail = engine_available_memory();
                     avail_after = avail;
                     last_reclaim = std::chrono::steady_clock::now();
                 }
@@ -628,7 +691,7 @@ void ram_guard_pause(bool paused) {
         std::lock_guard<std::mutex> judge(g_judge_mu);
         g_below = BelowFloorClock{};   // a sleep is not time spent below the floor
     }
-    if (g_guard_paused.exchange(false) && g_guard_on.load()) guard_judge(available_memory());
+    if (g_guard_paused.exchange(false) && g_guard_on.load()) guard_judge(engine_available_memory());
 }
 
 }  // namespace basalt::platform

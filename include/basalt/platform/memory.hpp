@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -209,8 +210,19 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo = "", const
 /// The RAM this process can get without paging, in bytes (0 when unknown): host_available_memory of the system's own
 /// files, so a container's memory limit lowers it as it does the RAM tiers' plan; the OS reading where that fails.
 uint64_t available_memory();
-/// The same reading for page-locked memory: HostMemory::pinnable, or the OS reading less the CMA pageblocks where that
-/// fails.
+
+/// Optional engine RAM quota (0: disabled). Set before loading; serving switches to quota-only headroom.
+uint64_t ram_limit();
+void set_ram_limit(uint64_t bytes);
+/// Remaining quota; unknown accounting fails closed. Physical readings stay separate for GPU sizing and telemetry.
+uint64_t ram_quota_remaining(uint64_t limit, std::optional<uint64_t> used);
+uint64_t engine_available_memory();
+/// Physical host room capped by remaining quota during load; quota room alone while serving.
+bool engine_host_memory(HostMemory& m);
+/// Apply the engine quota to a physical sample (also used by deterministic admission tests).
+bool apply_ram_quota(HostMemory& m, bool physical_known, uint64_t limit,
+                     std::optional<uint64_t> used, bool serving);
+/// RAM available to page-locked engine allocations, capped by the optional quota; the physical reading when disabled.
 uint64_t pinnable_memory();
 /// What the OS could still commit, as a note for a failed allocation's message: "; <free> of commit charge free out of
 /// <limit> (RAM plus page file), <ram> of RAM".  Windows charges GPU allocations and page-locked RAM to that limit, so
@@ -218,7 +230,7 @@ uint64_t pinnable_memory();
 std::string commit_headroom_note();
 
 /// The RAM left free for the rest of the system (--ram-reserve-mib): the expert tiers leave it, and while serving the
-/// RAM guard holds that line.  0: nothing is kept and the guard is off.
+/// RAM guard holds that line. With a process quota this is internal headroom; 0 disables only the system guard.
 uint64_t ram_reserve();
 void set_ram_reserve(uint64_t bytes);
 inline constexpr uint64_t kDefaultRamReserveBytes = 2ull << 30;
@@ -259,6 +271,10 @@ inline bool reclaim_due(uint64_t avail, uint64_t floor, uint64_t lead, uint64_t 
 /// The guard's judgement of the RAM while serving. `Low`: below its floor, where the engine sheds what it can spare and
 /// a request waits a while before it starts. `Critical`: where a running request stops.
 enum class RamLevel { Ok, Low, Critical };
+/// Quota exhaustion is critical even with zero reserve; system stalls never affect this judgement.
+inline RamLevel ram_quota_level(uint64_t remaining, uint64_t reserve) {
+    return remaining == 0 ? RamLevel::Critical : remaining < reserve ? RamLevel::Low : RamLevel::Ok;
+}
 
 /// Below this much available RAM a running request stops whatever the stall reading says: what a request still
 /// allocates (its own buffers, a checkpoint) plus room for the OS to compress or drop other programs' idle pages.
@@ -339,7 +355,7 @@ inline bool ram_admit_waits(RamLevel level, uint64_t waited_ms, uint64_t limit_m
 std::string ram_stop_message(uint64_t avail, uint64_t floor, uint64_t hard, const MemoryStalls& stalls,
                              uint64_t others, uint64_t own);
 
-/// While serving: polls available_memory() against `floor_bytes` (and, below it, memory_stalls()) and keeps the
+/// While serving: polls engine_available_memory() against `floor_bytes` (system stalls only without a quota), keeping the
 /// level for ram_guard_level. Nothing is shrunk or exited here; the serve loop acts on the level.
 void start_ram_guard(uint64_t floor_bytes);
 /// The level of the guard's last reading; `avail`, `floor` and `stalls` get the reading it was judged on.

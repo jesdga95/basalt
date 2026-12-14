@@ -11,6 +11,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 
 #if defined(_WIN32)
@@ -191,6 +192,14 @@ std::string meminfo_path() { return std::string(); }
 std::string self_cgroup_path() { return std::string(); }
 std::string cgroup_root() { return std::string(); }
 
+std::optional<uint64_t> process_ram_bytes() {
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    pmc.cb = sizeof pmc;
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc))
+        return {};
+    return pmc.WorkingSetSize > pmc.PrivateUsage ? pmc.WorkingSetSize : pmc.PrivateUsage;
+}
+
 ProcessMemory process_memory() {
     ProcessMemory m;
     MEMORYSTATUSEX ms{};
@@ -249,6 +258,22 @@ void set_stdio_binary() {}
 std::string meminfo_path() { return "/proc/meminfo"; }
 std::string self_cgroup_path() { return "/proc/self/cgroup"; }
 std::string cgroup_root() { return "/sys/fs/cgroup"; }
+
+std::optional<uint64_t> process_ram_bytes() {
+    std::ifstream in("/proc/self/status");
+    std::string key, line;
+    std::optional<uint64_t> rss, swap;
+    while (std::getline(in, line)) {
+        std::istringstream fields(line);
+        uint64_t kb = 0;
+        std::string unit;
+        if (!(fields >> key) || (key != "VmRSS:" && key != "VmSwap:")) continue;
+        if (!(fields >> kb >> unit) || unit != "kB" || kb > UINT64_MAX / 1024) return {};
+        (key == "VmRSS:" ? rss : swap) = kb * 1024;
+    }
+    if (in.bad() || !rss || !swap || *rss > UINT64_MAX - *swap) return {};
+    return *rss + *swap;
+}
 
 ProcessMemory process_memory() {
     ProcessMemory m;

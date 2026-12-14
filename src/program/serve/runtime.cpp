@@ -239,13 +239,19 @@ int Runtime::next_idle_line(int ms) {
 void Runtime::start_guard() {
     basalt::platform::stop_memory_watchdog();
     guard_floor = basalt::platform::ram_reserve();
-    if (guard_floor > 0) basalt::platform::start_ram_guard(guard_floor);
+    if (guard_floor > 0 || basalt::platform::ram_limit()) basalt::platform::start_ram_guard(guard_floor);
+    if (basalt::platform::ram_limit()) {
+        const auto used = basalt::platform::process_ram_bytes();
+        std::printf("INFO ram_limit_bytes=%llu ram_process_bytes=%s\n",
+                    (unsigned long long) basalt::platform::ram_limit(),
+                    used ? std::to_string(*used).c_str() : "unknown");
+    }
     disk_floor = guard_floor + (1ull << 30);
     shed_drop = 0;
     // Shed stale RAM right after the start when the load left the box below its floor, so the
     // RAM guard does not flag a dip that the load itself caused: parked conversations,
     // checkpoint blocks kept for reuse and the free heap.
-    if (basalt::platform::available_memory() < guard_floor && conversations) {
+    if (basalt::platform::engine_available_memory() < guard_floor && conversations) {
         shed_park_pool();
         const size_t parked = conversations->size();
         const size_t freed = conversations->clear();
@@ -263,14 +269,14 @@ void Runtime::start_guard() {
         if (const size_t pooled = basalt::core::CheckpointBytes::allocator_type::release_pooled(); pooled > 0)
             basalt::log::info("basalt serve", "RAM guard at start: freed %zu MiB of checkpoint blocks kept for reuse",
                               pooled >> 20);
-        const uint64_t before = basalt::platform::available_memory();
+        const uint64_t before = basalt::platform::engine_available_memory();
         basalt::platform::release_free_heap();
-        const uint64_t after = basalt::platform::available_memory();
+        const uint64_t after = basalt::platform::engine_available_memory();
         basalt::log::info("basalt serve", "RAM guard at start: free heap returned to the OS, %lld MiB free now (%+lld MiB)",
                           (long long) (after >> 20), ((long long) after - (long long) before) / (1ll << 20));
     }
     // what a stop's error compares against, to tell the engine's own growth from other programs'
-    ready_avail = basalt::platform::available_memory();
+    ready_avail = basalt::platform::engine_available_memory();
     ready_footprint = (uint64_t) basalt::platform::process_memory().footprint_mib << 20;
 }
 
@@ -322,9 +328,9 @@ void Runtime::shed_if_low() {
     if (const size_t pooled = basalt::core::CheckpointBytes::allocator_type::release_pooled(); pooled > 0)
         basalt::log::info("basalt serve", "RAM guard: freed %zu MiB of checkpoint blocks kept for reuse",
                           pooled >> 20);
-    const uint64_t before = basalt::platform::available_memory();
+    const uint64_t before = basalt::platform::engine_available_memory();
     basalt::platform::release_free_heap();
-    const uint64_t after = basalt::platform::available_memory();
+    const uint64_t after = basalt::platform::engine_available_memory();
     basalt::log::info("basalt serve", "RAM guard: free heap returned to the OS, %lld MiB free now (%+lld MiB)",
                       (long long) (after >> 20), ((long long) after - (long long) before) / (1ll << 20));
 }

@@ -132,6 +132,11 @@ void Runtime::stats_tick(bool force) {
     gaps_flush();   // after every solo window and every batch round, never inside one
     if (!stats.due(Clock::now(), force)) return;
     std::string out = stats.slot_lines();
+    if (basalt::platform::ram_limit()) {
+        const auto used = basalt::platform::process_ram_bytes();
+        out += "INFO ram_limit_bytes=" + std::to_string(basalt::platform::ram_limit()) +
+               " ram_process_bytes=" + (used ? std::to_string(*used) : "unknown") + "\n";
+    }
     int64_t total = 0;
     std::vector<uint8_t> homes;
     std::vector<uint32_t> routed;

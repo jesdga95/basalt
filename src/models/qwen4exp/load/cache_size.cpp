@@ -230,7 +230,7 @@ int cache_size(Context& context) {
             pf.peer_room = (uint64_t) peer_room_bytes;
             pf.resident_budget = o.resident_budget;
             basalt::platform::HostMemory hm;
-            pf.ram_known = basalt::platform::host_available_memory(hm);
+            pf.ram_known = basalt::platform::engine_host_memory(hm);
             pf.pinnable = hm.pinnable;
             pf.ram_reserve = basalt::core::plan_reserve(basalt::platform::ram_reserve());
             if (o.prompt_cache > 0) {

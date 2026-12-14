@@ -175,9 +175,12 @@ conversation-cache-slots.doc = {type = "integer", default = "4", text = "Most pa
 conversation-cache-min-free-mib.flag = {value = "N", type = "count", limit = "mib", default = 2560}
 conversation-cache-min-free-mib.help = "--serve: physical RAM floor when parking (default {default})"
 conversation-cache-min-free-mib.doc = {type = "MiB", default = "2560", text = "Physical RAM kept free when parking."}
+ram-limit-mib.flag = {value = "N", type = "count", limit = "mib", default = 0}
+ram-limit-mib.help = "Optional engine process RAM quota in MiB (default {default} = disabled). While serving,\nmemory guards use engine usage, not system pressure; includes resident mappings and swap"
+ram-limit-mib.doc = {type = "MiB", default = "0 (disabled)", text = "Optional engine process RAM quota. Includes resident file mappings and shared pages plus swap on Linux; on Windows uses the larger of working set and private commit. Excludes discrete GPU VRAM and the Python server. While serving, RAM guards use quota headroom rather than system pressure. [RAM quota](ram-quota.md)"}
 ram-reserve-mib.flag = {value = "N", type = "count", limit = "mib", default = 2048}
-ram-reserve-mib.help = "RAM left free for the rest of the system (default {default}); the expert tiers leave\nit and the --serve RAM guard holds it (0 = keep nothing, guard off)"
-ram-reserve-mib.doc = {type = "MiB", default = "2048", text = "RAM left free for the rest of the system. The expert tiers take what is above it after the engine's own host buffers, and the serving RAM guard holds it. `0` keeps nothing and turns the guard off. [memory floors](../running.md#memory-floors)"}
+ram-reserve-mib.help = "RAM left free for the rest of the system (default {default}); the expert tiers leave\nit and the --serve RAM guard holds it (0 = no spare; guard off unless quota enabled)"
+ram-reserve-mib.doc = {type = "MiB", default = "2048", text = "RAM left free for the rest of the system. The expert tiers take what is above it after the engine's own host buffers, and the serving RAM guard holds it. `0` keeps nothing and turns the system guard off; an enabled process quota remains active. [memory floors](../running.md#memory-floors)"}
 conversation-cache-min-tokens.flag = {value = "N", type = "count", limit = "i32", default = 0}
 conversation-cache-min-tokens.help = "--serve: park only conversations of at least N tokens (default {default} = park every one)"
 conversation-cache-min-tokens.doc = {type = "tokens", default = "0", text = "Park only conversations of at least this many tokens."}

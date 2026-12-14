@@ -179,6 +179,13 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
         totals = m.get("totals") or {}
         model = str(engine.get("model") or "default")
         ml = [("model_name", model)]
+        hw = m.get("hardware") or {}
+        for key, metric, help_text in (
+            ("ram_process_bytes", "basalt_engine_ram_used_bytes", "Engine RAM charged to its quota in bytes."),
+            ("ram_limit_bytes", "basalt_engine_ram_limit_bytes", "Configured engine RAM quota in bytes."),
+        ):
+            if hw.get(key) is not None:
+                b.add(metric, "gauge", help_text, ml, int(hw[key]))
 
         # ---- requests and tokens: gauges and counters ----
         running = int(slots.get("active") or 0)

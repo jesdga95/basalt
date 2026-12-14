@@ -38,7 +38,7 @@ int resident_load(Context& context) {
     // share-of-pinned figure above (which sizes the prompt path) is left as the mmap mode's for the same reason.
     if (o.resident_cpu_experts) {
         // the RAM copy is sized from the available RAM: without a reading the experts would silently stay in the file
-        if (basalt::platform::HostMemory hm; !basalt::platform::host_available_memory(hm))
+        if (basalt::platform::HostMemory hm; !basalt::platform::engine_host_memory(hm))
             return fatal_start_error(
                 "cannot determine the available RAM (no MemAvailable in /proc/meminfo, or a malformed cgroup memory "
                 "limit or memory.stat), which the resident RAM mode (--resident-experts) sizes its copy of the "
@@ -67,7 +67,7 @@ int resident_load(Context& context) {
             const uint64_t gpu_held = std::min(expert_total_bytes, cache_fill_bytes + peer_only_bytes);
             const uint64_t complement = expert_total_bytes - gpu_held;
             basalt::platform::HostMemory hm;
-            const bool have_hm = basalt::platform::host_available_memory(hm);
+            const bool have_hm = basalt::platform::engine_host_memory(hm);
             const uint64_t avail = have_hm ? (o.resident_pin ? hm.pinnable : hm.available) : 0;
             const uint64_t total = basalt::platform::total_physical_memory();
             const uint64_t cgroup = have_hm ? hm.cgroup_limit : ~0ull;

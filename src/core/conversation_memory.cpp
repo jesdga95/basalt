@@ -31,12 +31,12 @@ std::optional<uint64_t> conversation_mem_available(std::istream& meminfo) {
 
 std::optional<uint64_t> conversation_available_memory() {
     basalt::platform::HostMemory m;
-    if (basalt::platform::host_available_memory(m)) return m.available;
+    if (basalt::platform::engine_host_memory(m)) return m.available;
     const std::string path = basalt::platform::meminfo_path();
     if (path.empty()) {
         // No memory accounting file here: take the platform probe's available-RAM reading, in bytes. It reports 0
         // when the query gives no reading, which stays unknown so admission fails closed.
-        const uint64_t avail = basalt::platform::available_memory();
+        const uint64_t avail = basalt::platform::engine_available_memory();
         if (avail == 0) return {};
         return avail;
     }

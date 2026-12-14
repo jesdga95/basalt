@@ -102,7 +102,9 @@ struct CommonOptions {
     bool pool_workers_given = false;     // --pool-workers on the command line
     /// Stop when the model emits an end-of-turn token (the pack's own, or --eos-ids).
     bool stop_eos = false;
-    /// --ram-reserve-mib: the RAM left free for the rest of the system (platform::ram_reserve); 0 turns the guard off.
+    /// Optional process RAM quota; 0 preserves the system memory guard.
+    int64_t ram_limit_mib = model::flag_default::ram_limit_mib;
+    /// System reserve, or internal quota headroom; 0 disables only the system guard.
     int64_t ram_reserve_mib = model::flag_default::ram_reserve_mib;
     std::vector<int64_t> eos_ids;
     /// --gpu, --gpu-mode, --gpu-share: the cards this run uses, what they do together and their shares (gpu_select.hpp);

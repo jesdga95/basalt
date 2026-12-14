@@ -42,9 +42,9 @@ namespace {
 // the RAM a copy may take: what page-locked memory may take when it is `pinned`
 bool available_memory_bytes(uint64_t& bytes, bool pinned) {
     basalt::platform::HostMemory m;
-    if (!basalt::platform::host_available_memory(m)) return false;
+    if (!basalt::platform::engine_host_memory(m)) return false;
     bytes = pinned ? m.pinnable : m.available;
-    return m.available > 0;
+    return m.available > 0 || basalt::platform::ram_limit() != 0;
 }
 
 }  // namespace
@@ -126,11 +126,11 @@ bool FileExpertSource::plan_cache_complement(
         budget_physical = physical;
         const uint64_t room_avail = ram_tier_room(physical, headroom_bytes, pin);
         uint64_t room = room_avail;
-        if (!what_fits && !pin) {
+        if (!what_fits && !pin && !basalt::platform::ram_limit()) {
             // A forced --resident-budget-gib may reach into the RAM the machine has in total, not only what is free
             // now: the page cache the load drops is not free RAM, and the budget is what the copy will hold.
             basalt::platform::HostMemory hm;
-            const bool have_hm = basalt::platform::host_available_memory(hm);
+            const bool have_hm = basalt::platform::engine_host_memory(hm);
             const uint64_t total = basalt::platform::total_physical_memory();
             const uint64_t cgroup = have_hm ? hm.cgroup_limit : ~0ull;
             const uint64_t phys_total = std::min(total > 0 ? total : physical, cgroup);
@@ -138,7 +138,7 @@ bool FileExpertSource::plan_cache_complement(
         }
         budget_room = room;
         if (budget_bytes > room) {
-            if (what_fits || pin) {
+            if (what_fits || pin || basalt::platform::ram_limit()) {
                 basalt::log::info("basalt", "FileExpertSource: RAM room for the complement: %.2f GiB (%.2f GiB %s "
                                      "minus %.0f GiB reserve and the page tracking)",
                              (double) room / 1073741824.0, (double) physical / 1073741824.0,
@@ -235,7 +235,7 @@ bool FileExpertSource::plan_cache_complement(
         if (forced_budget) {
             // a forced --resident-budget-gib may reach into the RAM the machine has in total, not only what is free now
             basalt::platform::HostMemory hm;
-            const bool have_hm = basalt::platform::host_available_memory(hm);
+            const bool have_hm = basalt::platform::engine_host_memory(hm);
             const uint64_t total = basalt::platform::total_physical_memory();
             const uint64_t cgroup = have_hm ? hm.cgroup_limit : ~0ull;
             const uint64_t phys_total = std::min(total > 0 ? total : physical, cgroup);
