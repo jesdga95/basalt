@@ -47,6 +47,12 @@ void drop_gent_ref(Runtime& rt, const char* tail) {
     std::lock_guard<std::mutex> lk(rt.gent_mu);
     rt.gent_ids.erase((uint64_t) seq);
 }
+
+bool is_request_line(const std::string& line) {
+    return line.rfind("GEN ", 0) == 0 || line.rfind("GENI ", 0) == 0 ||
+           line.rfind("SGEN ", 0) == 0 || line.rfind("SGENI ", 0) == 0 ||
+           line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0;
+}
 }  // namespace
 
 uint64_t fnv1a(const void* data, size_t n, uint64_t h) {
@@ -188,10 +194,14 @@ Flow Runtime::dispatch() {
             if (park_pool_active()) shed_if_low();
             // a slot that ended its request has its last figures out with its BDONE
             stats_tick(active != (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; }));
-            if (!batch_on()) stats_peer_slots();
+            if (!batch_on()) {
+                stats_peer_slots();
+                slot_session(0).between_requests();
+            }
             return Flow::next;
         }
         if (!drain_split_pipeline()) return Flow::error;
+        if (!batch_on() && line != "QUIT" && !is_request_line(line)) slot_session(0).between_requests();
     } else {
         if (trace_state_.load() != 0) trace_reply(true);   // a TRACE taken while slots decoded, its dump not
                                                            // finished then: idle now, so wait for it here
@@ -352,12 +362,13 @@ Flow Runtime::dispatch() {
         if (admit_hold) rest.erase(more, 7);
         line = std::string(bimg ? "GENI 1" : "GEN 1") + rest;
     }
-    between_requests(line);
     if (line == "QUIT") return Flow::quit;
     // the watchdog watches a request from here until this iteration ends, whichever way it ends
     const BusyScope busy_scope("request");
     const BusyClock busy(busy_s, busy_on, busy_from);
-    return run_request();
+    const Flow flow = run_request();
+    if (flow == Flow::next && !batch_on()) slot_session(0).between_requests();
+    return flow;
 }
 
 }  // namespace basalt::program::serve
