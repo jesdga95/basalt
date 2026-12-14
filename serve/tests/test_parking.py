@@ -293,9 +293,17 @@ class Parking(Base):
         self.assertEqual(self.chat("B")[0], 200)
 
     def test_unloading_the_active_model_clears_current(self):
+        def wait_for_turn_to_end(model):
+            # The HTTP body can arrive before the handler releases its router turn.
+            svc = self.svcs[model]
+            with self.router.cv:
+                self.assertTrue(self.router.cv.wait_for(lambda: self.router.busy[svc] == 0, timeout=5.0),
+                                f"{model} still has a request turn")
+
         self.assertEqual(self.chat("A")[0], 200)
         self.assertEqual(self.chat("B")[0], 200)
         self.assertIs(self.router.current, self.svcs["B"])
+        wait_for_turn_to_end("B")
         status, body = self.post("/v1/unload", {"model": "B"})
         self.assertEqual(status, 200, body)
         self.assertEqual(json.loads(body)["status"], "unloaded")
@@ -308,6 +316,7 @@ class Parking(Base):
         self.assertEqual(self.chat("C")[0], 200)
         self.assertIs(self.router.current, self.svcs["C"])
         self.assertEqual(self.events.count(("end", "B")), 1)
+        wait_for_turn_to_end("C")
         status, body = self.post("/unload", {})
         self.assertEqual(status, 200, body)
         self.assertEqual(json.loads(body)["status"], "unloaded")
