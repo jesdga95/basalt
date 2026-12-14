@@ -30,6 +30,12 @@ int main() {
           "wide solo spec steps down to the widest rows that keep every expert resident");
     check(auto_window_rows(0, 32, 8, false, false, 19 * GiB + 50 * MiB, 19 * GiB, wb) == 24,
           "wide solo spec steps by the glue tile's rows (24 between 32 and 16)");
+    check(auto_window_rows(0, 32, 8, false, false, 11 * GiB, 18 * GiB, wb, 8 * GiB) == 32,
+          "a peer's expert tier counts as resident room for the wide solo spec");
+    check(auto_window_rows(0, 32, 8, false, false, 11 * GiB, 18 * GiB, wb, 7 * GiB) == 16,
+          "a peer's expert tier shrinks the solo wide spec only as far as every expert still fits");
+    check(auto_window_rows(1, 32, 8, false, true, 11 * GiB, 18 * GiB, wb) == 32,
+          "a layer split keeps the wide solo spec (its per-stage cache is budgeted separately)");
 
     // Full-resident card: takes full want when it fits
     check(auto_window_rows(32, 8, 8, true, false, 25 * GiB, 19 * GiB, wb) == 256,
