@@ -1,4 +1,5 @@
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/device.hpp"
 #include "state.hpp"
 #include "layout.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
@@ -75,7 +76,7 @@ static int64_t peer_tokens(int64_t chunk, int dev) {
 uint64_t Prefill::peer_bytes(int64_t chunk, int peer_dev) {
     if (!mmq_plan().any) return 0;
     const int64_t Tp = peer_tokens(chunk, peer_dev);
-    return PeerShare::peer_bytes(share_dims(Tp, Tp, mmq_plan()));
+    return PeerShare::peer_bytes(share_dims(Tp, Tp, mmq_plan())) + peer_raw_bytes();
 }
 
 bool Prefill::set_peer(core::PeerExperts* peer, std::string& err) {
@@ -83,7 +84,9 @@ bool Prefill::set_peer(core::PeerExperts* peer, std::string& err) {
     if (peer == nullptr || !peer->valid()) { m.pp.reset(); return true; }
     // The peer takes the rows of the routed-only chunks (below stream_all_min()) up to kPeerSlowRows tokens
     // (kPeerNoFp4Rows for an NVFP4 pack on a card without FP4 tensor cores): the activations and result rows cross
-    // through host staging (cudaMemcpyPeerAsync) and the streamed ring stays off.
+    // through host staging (cudaMemcpyPeerAsync) and the streamed ring stays off.  Where the main card would run a
+    // layer's experts with MMQ too, the peer also takes the share of the routed experts in pinned host memory that the
+    // two links and the two cards' products price lowest (peer_take), copied over its own link.
     if (!mmq_plan().any) {
         m.pp.reset();
         if (mmq_plan().mx8_any) return true;   // MXFP8 runs on CUDA0, reading peer/RAM blobs via staging
@@ -102,14 +105,27 @@ bool Prefill::set_peer(core::PeerExperts* peer, std::string& err) {
     std::string e2;
     const bool ok = pp->share->open(prim, pp->dev, share_dims(pp->T_max, pp->G, mmq_plan()), e2);
     size_t fb = 0, tb = 0;
+    bool raw_ok = false;
     {
         const core::OnDevice od(pp->dev);
+        raw_ok = ok && cudaMalloc((void**) &pp->raw, peer_raw_bytes()) == cudaSuccess;
+        if (ok && !raw_ok) {
+            cudaGetLastError();
+            pp->raw = nullptr;
+        }
         basalt::core::gpu_mem_info(&fb, &tb);
     }
     if (!ok) {
         cudaGetLastError();
         err = "prefill peer: the peer's buffers do not fit (raise --peer-reserve-mib)";
         return false;
+    }
+    if (raw_ok) {
+        const core::DeviceRates r0 = core::device_rates(prim), r1 = core::device_rates(pp->dev);
+        pp->rates = share_rates(r0.link_bytes, r0.sm_hz, r1.link_bytes, r1.sm_hz, N, FF);
+    } else {
+        basalt::log::warn("basalt prefill", "peer GPU %d: no room for its buffer of experts from host memory; it "
+                          "computes only the experts it holds", pp->dev);
     }
     basalt::log::info("basalt prefill", "peer GPU %d computes its experts' rows of each prompt chunk up to %lld tokens, with "
                       "compact group buffers; %zu MiB left free on it", pp->dev, (long long) pp->T_max, fb >> 20);
