@@ -36,7 +36,8 @@ __device__ __forceinline__ void load8_f16(const QsaAttnPools& p, bool value, lon
 __device__ __forceinline__ void load8_q8(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
     const int8_t* codes = (value ? p.v_q : p.k_q) + row * HD + d0;
     const uint16_t sbits = (value ? p.v_scale : p.k_scale)[row * (HD / KV_Q8_GROUP) + d0 / KV_Q8_GROUP];
-    const float sc = __half2float(__ushort_as_half(sbits));
+    const float sc0 = __half2float(__ushort_as_half(sbits));
+    const float sc = isfinite(sc0) ? sc0 : 0.0f;   // a group saved before the write clamp holds inf: inf * 0 is a NaN
     const uint2 raw = *reinterpret_cast<const uint2*>(codes);
 #pragma unroll
     for (int j = 0; j < 8; ++j) out[j] = (float) packed_s8(j < 4 ? raw.x : raw.y, j & 3) * sc;
@@ -106,12 +107,8 @@ __device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long lo
         if (value) load8_q51(p, row, d0, out);
         else load8_q80(p, row, d0, out);
     }
-    else if constexpr (KV_MODE == 3) {
-        // hybrid K8V4: both sides are defined - K unrotated INT8, V rotated Q4_0 - so a value=true call
-        // reads the Q4_0 pool instead of dereferencing the null v_q (no call site does today; PR review)
-        if (value) load8_q4(p, value, row, d0, out);
-        else load8_q8(p, value, row, d0, out);
-    } else load8_q4(p, value, row, d0, out);
+    else if constexpr (KV_MODE == 3)
+        load8_q8(p, false, row, d0, out);   // K8V4's K is INT8, the only side read here; its V has the reader below
 }
 
 template <int KV_MODE, bool SEG = false>
@@ -122,7 +119,6 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
                                                              float* __restrict__ part_m, float* __restrict__ part_l,
                                                              int n_chunks, int cap = 0, long long scratch_stride = 0,
                                                              QsaSegTable tab = {}) {
-    if constexpr (SEG) p = tab.slots[tab.rows[blockIdx.z].slot].pools();
     // batched form: query blockIdx.z, with its own q row, selection, step and scratch
     q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
     ids += (size_t) blockIdx.z * (size_t) cap;
@@ -142,6 +138,14 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     if (n_here <= 0) {
         if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
         return;
+    }
+    if constexpr (SEG) {
+        const int sl = tab.rows[blockIdx.z].slot;
+        if (sl < 0) {
+            if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
+            return;
+        }
+        p = tab.slots[sl].pools();
     }
     for (int i = t; i < G * HD; i += THREADS) sq[i / HD][i % HD] = q[(size_t) (kvh * G) * HD + i];
     if (t < CHUNK) {
@@ -197,8 +201,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
         if constexpr (KV_MODE == 0) {
             v = __half2float(__ushort_as_half(p.v_pool[srow[c] * HD + t]));
         } else if constexpr (KV_MODE == 1) {
-            const float sc = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
-            v = (float) p.v_q[srow[c] * HD + t] * sc;
+            const float sc0 = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
+            v = (float) p.v_q[srow[c] * HD + t] * (isfinite(sc0) ? sc0 : 0.0f);   // a pre-clamp inf scale: 0, not NaN
         } else if constexpr (KV_MODE == 7) {   // k8v5: V from its Q5_1 blocks, rotated
             constexpr int bytes_per_head = (HD / K8V5_BLOCK) * sizeof(block_q5_1_kv);
             const block_q5_1_kv* blk =
@@ -220,7 +224,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
             const uint8_t byte = blk->qs[j];
             const uint32_t nibble = (rem < 16) ? (byte & 0x0Fu) : (byte >> 4);
             v = kv4_e2m1_value14(nibble) * d;
-        } else {   // modes 2 and 3: V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
+        } else {   // mode 3 (K8V4): V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
             constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
             const int b = t / QK4_0;
             const int rem = t % QK4_0;
@@ -276,8 +280,12 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         std::exit(1);
     }
     const int kv_mode = pools.k_q80 != nullptr ? 7
-                        : pools.k_q4 != nullptr ? (pools.kv_fp4 ? 4 : 2)
+                        : pools.k_q4 != nullptr ? 4
                         : (pools.k_q != nullptr && pools.v_q4 != nullptr ? 3 : (pools.k_q != nullptr ? 1 : 0));
+    if (kv_mode == 4 && (!pools.v_q4 || !pools.kv_fp4)) {
+        basalt::log::error("basalt", "qsa_decode_attn_batch: incomplete NVFP4 pools");
+        std::exit(1);
+    }
     const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
     // per query: [acc: n_chunks*n_head*HD][m: n_chunks*n_head][l: n_chunks*n_head], all offsets from one stride
     const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
@@ -295,9 +303,6 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
                                                         scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     else if (kv_mode == 3)
         ATTN_CHUNK(3)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
-                                                        scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
-    else if (kv_mode == 2)
-        ATTN_CHUNK(2)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     else if (kv_mode == 1)
         ATTN_CHUNK(1)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
@@ -356,11 +361,11 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
         std::exit(1);
     }
     const int kv_mode = pools.k_q80 != nullptr ? 7
-                        : pools.k_q4 != nullptr ? (pools.kv_fp4 ? 4 : 2)
+                        : pools.k_q4 != nullptr ? 4
                         : (pools.k_q != nullptr && pools.v_q4 != nullptr ? 3 : (pools.k_q != nullptr ? 1 : 0));
     if (kv_mode == 7 ? (!pools.v_q51)
                      : (kv_mode == 3 ? (!pools.k_scale || !pools.v_q4)
-                     : ((kv_mode == 2 || kv_mode == 4) ? (!pools.v_q4) : (kv_mode == 1 ? (!pools.v_q || !pools.k_scale || !pools.v_scale)
+                     : (kv_mode == 4 ? (!pools.v_q4 || !pools.kv_fp4) : (kv_mode == 1 ? (!pools.v_q || !pools.k_scale || !pools.v_scale)
                                                                                        : (!pools.k_pool || !pools.v_pool))))) {
         basalt::log::error("basalt", "qsa_decode_attn: incomplete KV pools");
         std::exit(1);
@@ -380,9 +385,6 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
                                                         scale, part_acc, part_m, part_l, n_chunks, 0, 0);
     else if (kv_mode == 3)
         ATTN_CHUNK(3)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
-                                                        scale, part_acc, part_m, part_l, n_chunks, 0, 0);
-    else if (kv_mode == 2)
-        ATTN_CHUNK(2)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, 0, 0);
     else if (kv_mode == 1)
         ATTN_CHUNK(1)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,

@@ -36,17 +36,18 @@ inline int64_t dflash2_list_base(const int32_t* ids, int64_t n, int64_t n_vocab,
 }
 
 /// Bind's read of the draft vocabulary at `r`: its base tier (dflash2_list_base), or false with `err`.
-inline bool dflash2_read_list(const FileRange& r, int64_t n_vocab, int top_k, std::vector<int32_t>& base, std::string& err) {
+inline bool dflash2_read_list(const FileRange& r, int64_t n_vocab, int top_k, std::vector<int32_t>& base, std::string& err,
+                              const char* tag = "dflash2") {
     const uint64_t bytes = r.size();
     if (bytes == 0 || bytes % 4 != 0 || bytes / 4 > (uint64_t) n_vocab) {
-        err = "dflash2: the draft vocabulary is not 1 .. n_vocab int32 token ids";
+        err = std::string(tag) + ": the draft vocabulary is not 1 .. n_vocab int32 token ids";
         return false;
     }
     std::vector<int32_t> ids((size_t) (bytes / 4));
     if (!read_range_at(r, 0, ids.data(), bytes, err)) return false;
     std::string why;
     const int64_t n_base = dflash2_list_base(ids.data(), (int64_t) ids.size(), n_vocab, top_k, why);
-    if (n_base == 0) { err = "dflash2: the draft vocabulary " + why; return false; }
+    if (n_base == 0) { err = std::string(tag) + ": the draft vocabulary " + why; return false; }
     ids.resize((size_t) n_base);
     base = std::move(ids);
     return true;
@@ -144,5 +145,8 @@ private:
     int64_t at_ = 0, sent_ = 0;     ///< tokens noted, and noted before the last upload
     bool busy_ = false;
 };
+
+/// The positions the head scores for a list of `n_base` tokens: those and the context rows, in whole 128-row producers.
+inline int64_t dflash2_listed_rows(int64_t n_base) { return (n_base + Dflash2CtxRows::kRows + 127) / 128 * 128; }
 
 }  // namespace basalt::core

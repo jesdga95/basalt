@@ -41,12 +41,14 @@ void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, v
 void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
                     const int32_t* src, void* ha, float* dm, void* stream);
 
-/// experts_native() runs IQ3_XXS gate/up and IQ4_NL down on the v2 kernels
-/// (raw weight bytes by cp.async, decoded straight into the mma fragments, a work item over up to 128 routed rows);
-/// the other formats keep the kernels above.  Same math, rounded in another order.
+/// experts_native() runs gate/up (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, one format for gate and up) and down (Q2_0,
+/// IQ4_NL) on the v2 kernels (raw weight bytes by cp.async, decoded straight into the mma fragments, a work item over
+/// up to 128 routed rows); the other formats keep the kernels above.  Same math, rounded in another order.
 /// Tests: native_v2_override(1 / 0) forces v2 on / off, -1 returns to the variable.
 void native_v2_override(int mode);
 /// v2 is wanted (the variable or the override) and its kernels run on the current device.
 bool native_v2_ready();
+/// Whether the v2 kernels take this layer's gate/up or its down (up_type -1: the gate's format).
+bool native_v2_covers(int gu_type, int d_type, int up_type = -1);
 
 }  // namespace basalt::prefill::fused

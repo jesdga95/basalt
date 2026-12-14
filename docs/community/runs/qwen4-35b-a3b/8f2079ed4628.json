@@ -1,0 +1,42 @@
+{
+  "submitter": "nik978",
+  "date": "2026-12-12",
+  "commit": "c696074aa1",
+  "engine_version": "0.7.2",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX PRO 2000 Blackwell",
+      "vram_gib": 16,
+      "power_w": 70,
+      "pcie": "5.0 x8"
+    },
+    {
+      "name": "RTX PRO 2000 Blackwell",
+      "vram_gib": 16,
+      "power_w": 70,
+      "pcie": "5.0 x8"
+    }
+  ],
+  "ram_gib": 62,
+  "cpu": "AMD Ryzen 9 9950X, 16 cores",
+  "ram_gbps": 66.1,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 4366.6,
+  "prefill_64k_tps": 6197.5,
+  "decode_tps": 209.8,
+  "decode_conv_tps": 134.5,
+  "decode_struct_tps": 272.3,
+  "decode_prose_tps": 114.0,
+  "accept_conv_pct": 64.4,
+  "accept_struct_pct": 92.7,
+  "accept_prose_pct": 58.0,
+  "draft_len_conv": 2.5,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0,1 --gpu-mode split --gpu-share 1,1 --max-context 66661 --kv int8",
+  "notes": "Qwen4-35B-A3B-abliterated-NVFP4.basalt. Dual GPU, split mode, 1:1 share."
+}

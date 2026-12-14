@@ -23,11 +23,25 @@ public:
     static constexpr int WAYS = 8;
     static constexpr int LONG_ORDER = 8;
 
+    /// The proposals that let a lookup window replace a drafter's launch: as many as the window carries (window - 1
+    /// tokens), and no more than LONG_ORDER when the window is wider. A proposal never holds more than window - 1, so a
+    /// test against LONG_ORDER cannot pass in a window of 8 or narrower: the narrowest window that can is 9.
+    static constexpr int fill_tokens(int window) { return window - 1 < LONG_ORDER ? window - 1 : LONG_ORDER; }
+
+    /// Whether a lookup proposal may replace this round's drafter launch: a long match behind the tail, proposals that
+    /// fill the window (fill_tokens), and a policy that trusts the lookup. A request whose grammar is on never skips:
+    /// the grammar may prune every lookup proposal, and the launch is what leaves the neural drafts behind them.
+    static constexpr bool replaces_launch(int match, int proposals, int window, bool policy_trusts, bool grammar) {
+        return window >= 2 && !grammar && policy_trusts && match >= 2 * LONG_ORDER && proposals >= fill_tokens(window);
+    }
+
     explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19);
 
     void reset();
     /// Synchronize the history to `tokens[0..n)`: extends incrementally if the current history is a prefix, else resets.
     void sync(const int32_t* tokens, size_t n);
+    /// Sync then append the first pick. Returns true when a prepared index replaces a rebuild.
+    bool sync_and_append(const int32_t* tokens, size_t n, int32_t pick, const SuffixDrafter* prepared);
     /// Add tokens to the history (the prompt, then every accepted token).
     void append(const int32_t* tokens, size_t n);
     void append(int32_t token) { append(&token, 1); }
@@ -53,6 +67,8 @@ private:
     uint64_t key_at(size_t end) const;
     uint64_t long_key_at(size_t end) const;
     void grow();   // both tables twice as wide, the keys in again
+    bool is_prefix_of(const int32_t* tokens, size_t n) const;
+    void sync_prefix(const int32_t* tokens, size_t n, bool extend);
 
     int min_match_, max_match_;
     std::vector<int32_t> hist_;

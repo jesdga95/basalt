@@ -8,13 +8,13 @@ idle without the user having named it. Batching is built the same way (see [batc
 ## The settings
 
 `gpu` says which cards, `gpu-mode` what they do together, `gpu-share` in what proportions. The same three names are used by the
-flags (`--gpu`, `--gpu-mode`, `--gpu-share`) of `basalt`, `basalt-bench` and `basalt-probe`, and by the entry options of the
+flags (`--gpu`, `--gpu-mode`, `--gpu-share`) of `basalt` and `basalt-bench`, and by the entry options of the
 server config (`serve/config.py` `MODEL_OPTIONS`), so each model in a config sets its own.
 
 | Setting | Values | Default | Meaning |
 | --- | --- | --- | --- |
 | `gpu` | `0`, `0,1`, `1,0,2`, ..., `all` | GPU 0 alone, with one warning that names the other visible cards | The cards, numbered as `nvidia-smi` numbers them. The first card listed is the main card. `all` is every visible card in order, so GPU 0 is the main card. |
-| `gpu-mode` | `peer`, `split`, `tensor` | none | Required when `gpu` names two or more cards; an error with one card. |
+| `gpu-mode` | `peer`, `split` (`tensor` parses, but no model runs it) | none | Required when `gpu` names two or more cards; an error with one card. |
 | `gpu-share` | positive numbers, one per card, such as `3,1` | see [shares](#shares) | Relative shares in the order of `gpu`; an error with one card. |
 
 - **peer:** the main card runs every layer and the others help: experts and prompt stages in a mixture-of-experts model, prompt
@@ -93,6 +93,7 @@ given `gpu-share` is used for every use; otherwise the default depends on what i
 | Piece | Where |
 | --- | --- |
 | Parsing `gpu`, `gpu-mode`, `gpu-share`; `GpuMode`, `GpuModes` and their refusals; the card table; `CUDA_VISIBLE_DEVICES` narrowing; the `--gpu-plan` JSON | `include/basalt/program/gpu_select.hpp`, `src/program/gpu_select.cpp` |
+| The `--gpu-plan` memory section: `ModelAdapter::plan_memory`, the verdict and the largest contexts | `include/basalt/model/memory_plan.hpp`, `src/model/memory_plan.cpp`, each model's `plan_memory` |
 | `GpuCards` (the cards main first, the mode, the shares, the diagnostic cut), `shares_for`, `split_cut`, `deal_experts`, `stage_cuts`, the start lines | `include/basalt/model/multi_gpu.hpp`, `src/model/multi_gpu.cpp` |
 | Peer's driver | `include/basalt/model/peer_hooks.hpp` |
 | Split's driver | `include/basalt/model/split_hooks.hpp`, `src/model/split_hooks.cpp` |

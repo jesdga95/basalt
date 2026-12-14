@@ -9,8 +9,10 @@
 
 #include "basalt/log.hpp"
 #include "basalt/core/expert_tier.hpp"          // lend(), the card room a window borrows back from the tier's copies
+#include "basalt/core/tier_reports.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/core/device_copy.hpp"          // device_copy, a parked conversation's cells
+#include "basalt/core/gpu_mem_info.hpp"         // gpu_mem_info, the card room a window is sized from
 #include "basalt/core/conversation_cache.hpp"   // ConversationKv, what a parked conversation keeps by position
 #include "basalt/core/checkpoint_regions.hpp"   // RunningState
 #include "basalt/kernels/sampler.hpp"
@@ -57,6 +59,7 @@ GlmSession::~GlmSession() {
     if (logits_) cudaFree(logits_);
     if (pick_) cudaFree(pick_);
     if (d_bias_) cudaFree(d_bias_);
+    if (d_resample_bias_) cudaFree(d_resample_bias_);
     if (d_mask_) cudaFree(d_mask_);
     if (stream_) cudaStreamDestroy(stream_);
     caches_.free();
@@ -124,7 +127,7 @@ int GlmSession::window_cap() {
     const uint64_t one = window_cost(g, context_, 1);
     for (int pass = 0;; ++pass) {
         size_t free_now = 0, total_bytes = 0;
-        if (cudaMemGetInfo(&free_now, &total_bytes) != cudaSuccess) return std::numeric_limits<int>::max();
+        if (basalt::core::gpu_mem_info(&free_now, &total_bytes) != cudaSuccess) return std::numeric_limits<int>::max();
         const uint64_t free_bytes = (uint64_t) free_now + scratch;
         const int cap = fit_window(g, context_, free_bytes > own ? free_bytes - own : 0);
         if (cap > 0) return cap;
@@ -190,7 +193,7 @@ model::Result GlmSession::set_logit_bias(const float* bias) {
 /// One row of the last window, drawn again under the grammar's mask. The row's logits are where the window's own pick
 /// came from - the session's buffer for a single row, the pass's row rows otherwise - and the sampler settings are the
 /// window's, so the mask is the only thing that changes.
-model::Result GlmSession::resample_row(int row, const float* bias, int32_t& token) {
+model::Result GlmSession::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     // The pass has to exist already: a window is the only thing that leaves logits worth drawing from again.
     if (!forward_) return {model::Status::Error, "glm5next: no window has run, so there is nothing to draw again"};
     std::string err;
@@ -201,18 +204,32 @@ model::Result GlmSession::resample_row(int row, const float* bias, int32_t& toke
         return {model::Status::Error, "glm5next: row " + std::to_string(row) +
                                           " is outside the last window's " + std::to_string(rows) + " rows of logits"};
     const float* src = rows == 1 ? logits_ : f->row_logits() + (size_t) row * n_vocab_;
-    const size_t bytes = (size_t) n_vocab_ * sizeof(float);
-    if (!d_mask_) {
-        void* v = nullptr;
-        if (cudaMalloc(&v, bytes) != cudaSuccess)
-            return {model::Status::Error, "glm5next: out of device memory for a grammar mask"};
-        d_mask_ = (float*) v;
+    if (allow_mask) {
+        const size_t bytes = (((size_t) n_vocab_ + 31u) / 32u) * sizeof(uint32_t);
+        if (!d_mask_) {
+            void* v = nullptr;
+            if (cudaMalloc(&v, bytes) != cudaSuccess)
+                return {model::Status::Error, "glm5next: out of device memory for a grammar mask"};
+            d_mask_ = (uint32_t*) v;
+        }
+        // on this session's stream, as set_logit_bias does: the draw below reads what this uploads
+        if (cudaMemcpyAsync(d_mask_, allow_mask, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+            return {model::Status::Error, "glm5next: the grammar mask upload failed"};
     }
-    // on this session's stream, as set_logit_bias does: the draw below reads what this uploads
-    if (cudaMemcpyAsync(d_mask_, bias, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
-        return {model::Status::Error, "glm5next: the grammar mask upload failed"};
+    if (bias) {
+        const size_t bytes = (size_t) n_vocab_ * sizeof(float);
+        if (!d_resample_bias_) {
+            void* v = nullptr;
+            if (cudaMalloc(&v, bytes) != cudaSuccess)
+                return {model::Status::Error, "glm5next: out of device memory for a resample bias"};
+            d_resample_bias_ = (float*) v;
+        }
+        if (cudaMemcpyAsync(d_resample_bias_, bias, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+            return {model::Status::Error, "glm5next: the resample bias upload failed"};
+    }
     kernels::SamplerParams sp = sampling_;
-    sp.logit_bias = d_mask_;
+    sp.logit_bias = bias ? d_resample_bias_ : (bias_on_ ? d_bias_ : nullptr);
+    sp.allow_mask = allow_mask ? d_mask_ : nullptr;
     sp.counter = draws_++;   // a fresh draw, so the row does not pick what its undrawn draw already picked
     kernels::sample_tokens(src, 1, n_vocab_, nullptr, 0, sp, pick_, stream_);
     int32_t got = -1;
@@ -237,26 +254,21 @@ model::ModelSession::ExpertCounts GlmSession::expert_counts() const {
     // The tier counts from the first lookup it served, so these are totals: the serve layer deltas them against what
     // it read when the request started. The drafter's tier is not folded in - the same choice the deepseek41 and
     // hy4flash sessions make - because a draft is one row, and its experts would blur the per-request split.
-    core::ExpertTier* t = model_.tier();
-    if (t == nullptr) return {};
-    return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups()};
+    core::ExpertTier* const t = model_.tier();
+    return core::tier_counts({&t, 1});
 }
 
 std::vector<model::ModelSession::CardExperts> GlmSession::experts_by_card() const {
     // One line per card the tier keeps a card arena on: the main card and, with `--gpu-mode peer`, each second card.
     // The drafter's tier keeps arenas of its own and is not folded in, as in the deepseek41 and hy4flash sessions,
     // which report the one tier their sessions have.
-    std::vector<CardExperts> out;
-    if (core::ExpertTier* t = model_.tier())
-        for (const core::ExpertTier::CardSlots& c : t->slots_by_card()) out.push_back({c.device, c.slots, c.bytes});
-    return out;
+    core::ExpertTier* const t = model_.tier();
+    return core::tier_cards({&t, 1});
 }
 
 bool GlmSession::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
-    core::ExpertTier* t = model_.tier();
-    if (t == nullptr) return false;
-    t->expert_map(total, homes, routed);
-    return true;
+    core::ExpertTier* const t = model_.tier();
+    return core::tier_map({&t, 1}, total, homes, routed);
 }
 
 model::Result GlmSession::draft_begin(int32_t anchor, int64_t pos, int n) {

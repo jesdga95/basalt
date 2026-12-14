@@ -1,0 +1,35 @@
+{
+  "submitter": "NightShadeHuD",
+  "date": "2026-12-09",
+  "commit": "c696074aa1",
+  "engine_version": "0.7.2",
+  "preset": "community-1",
+  "model": "Inkling-2-Mini",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "5.0 x16"
+    }
+  ],
+  "ram_gib": 32,
+  "cpu": "Intel Core Ultra 9 285K, 24 cores",
+  "ram_gbps": 80.0,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 9112.4,
+  "prefill_64k_tps": 8497.7,
+  "decode_tps": 338.5,
+  "decode_conv_tps": 196.0,
+  "decode_struct_tps": 432.9,
+  "decode_prose_tps": 160.4,
+  "accept_conv_pct": 57.3,
+  "accept_struct_pct": 90.5,
+  "accept_prose_pct": 42.3,
+  "draft_len_conv": 2.5,
+  "draft_len_struct": 7.1,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0 --max-context 63233 --kv int8"
+}

@@ -141,8 +141,9 @@ public:
     /// one reserved address range backed by physical segments of that size (CUDA virtual memory management) instead of
     /// one cudaMalloc, so `shrink` can give the tail's VRAM back to the driver - for another program - and `grow` can
     /// take it again, while every slot keeps its address (the captured graphs, the verify plan's pointers and the
-    /// prompt path's loan all hold addresses into it).  0 (the default): one cudaMalloc.  The slots past `slots()`
-    /// after a shrink must hold no resident expert and no loan: the CALLER evicts them first (they become CPU misses).
+    /// prompt path's loan all hold addresses into it).  0 (the default): one cudaMalloc.  A shrink retires every
+    /// residency entry in the tail, so a new admission never takes an unmapped slot and a lookup misses until a grow
+    /// maps the tail again; the caller still removes those experts from its own host table.
     void set_segment_bytes(int64_t seg_bytes) { seg_req_ = seg_bytes > 0 ? seg_bytes : 0; }
     /// **THE ELASTIC TAIL.**  With `tail_bytes` set before `open`/`open_sized` (and no segment size), the arena is
     /// segmented too: large segments up to the last `tail_bytes`, then segments of the driver's granularity, so the
@@ -160,6 +161,10 @@ public:
     bool shrink(int64_t keep_bytes, std::string& err);
     /// `slots()` after `shrink(keep_bytes)`, without shrinking.
     int64_t slots_after_shrink(int64_t keep_bytes) const;
+    /// The largest segment start below `pos` among the segments mapped now (the last mapped segment's own
+    /// start when `pos` is the mapped end), or -1 when there is none.  The same `seg_off_[i] < pos` rule
+    /// `shrink` selects with.  Read-only.
+    int64_t seg_start_below(int64_t pos) const;
     /// Maps segments again up to `want_bytes` (rounded DOWN to a segment, at most the arena; the last, shorter
     /// segment only when `want_bytes` covers the arena).  Stops at the first segment the driver cannot back (false,
     /// `err`: what was mapped by then stays).  The new slots are empty until the caller fills them.

@@ -7,7 +7,9 @@
 #include "basalt/model/batch_rows.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/ram_table.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/memory_plan.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/program/flag_rules.hpp"
@@ -29,6 +31,11 @@ struct DevTensor {
     int type = 0;
     uint64_t bytes = 0;
     int device = 0;
+    bool q8_planes = false;   ///< Q8_0 repacked to wgemm::q8_planes (int8 codes [n_out][n_in], fp16 scales [n_out][n_in/32])
+    void* q8_planes_base = nullptr;            ///< shared packed allocation when paired (owned by the q8_planes_row0 == 0 slice)
+    const uint16_t* q8_planes_scales = nullptr;///< slice's fp16 scale plane inside q8_planes_base (null when standalone)
+    int q8_planes_row0 = 0;                    ///< row offset inside q8_planes_base
+    int q8_planes_total = 0;                   ///< total rows in q8_planes_base (0 when standalone)
     std::vector<uint64_t> shape;
 };
 
@@ -41,6 +48,9 @@ constexpr int window_rows(int sessions) { return model::batch_window_rows(sessio
 constexpr int kMaxChunk = 32768;   // rows a prompt chunk may carry (the residual streams and the experts' pairs)
 constexpr int64_t kDefaultContext = 8192;
 constexpr uint64_t kExpertLendSegment = 256ull << 20;
+
+/// The device bytes `name` takes as it loads (the tensor loop's own roundings: the Q8_0 head, the BF16 routers).
+uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t);
 
 class Hy4Model final : public model::LoadedModel, private model::SplitHooks {
 public:
@@ -67,6 +77,8 @@ public:
     /// The tier's descriptor: the MoE layers only (the tier's layer 0 is the first of them), over the 1536-wide latent.
     /// With a layer split, card `card`'s own part of them: its MoE layers, whose first global layer tier_lo() names.
     core::ExpertTierSpec tier_spec(int card = 0) const;
+    /// The dry run of a start (memory_plan.hpp).
+    static void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
     /// The global layer index card `card`'s tier layer 0 covers (g_.n_dense with one card).
     int tier_lo(int card = 0) const { return tier_lo_[(size_t) card]; }
     /// The MoE layer count of card `card`'s tier (every MoE layer with one card).
@@ -85,7 +97,7 @@ public:
     SharedTier& shared_tier(int card = 0) const { return shared_tier_[(size_t) card]; }
     /// What every session's batch windows share (model/batch_driver.hpp).
     model::BatchShared& batch_shared() const { return batch_; }
-    /// The forward scratch every session shares (session.cpp's Scratch, allocated by the first session): row buffers, expert
+    /// The forward scratch every session shares (session_bufs.hpp's Scratch, allocated by the first session): row buffers, expert
     /// staging and workspaces. Sessions hold only their conversation's state. One per card of a layer split.
     std::shared_ptr<void>& forward_scratch(int card = 0) const { return scratch_[(size_t) card]; }
     const model::LoadRequest& flags() const { return flags_; }
@@ -152,6 +164,7 @@ private:
     std::vector<uint8_t> embd_;
     uint32_t embd_type_ = 0;
     std::string diag_dump_;
+    core::RamTable engram_ram_;   // --ple-io ram: the table whole in memory, which the reader below reads
     std::unique_ptr<ngram::PleReader> engram_;
     int device_ = 0, fd_ = -1;
     int cut_ = 0, second_ = -1;               ///< the split: card 1's first layer and its CUDA device (-1: no split)

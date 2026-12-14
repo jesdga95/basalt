@@ -54,6 +54,10 @@ the text model.
   drafter's tap and the sampler's list, plus a VMM margin of 16 MiB and 2% of the bytes the pool backs, capped at
   128 MiB. Lowering `--vram-reserve-mib` trades the spare for context one for one, and a context refused for want of
   room names the largest one that fits.
+- **Startup reconciliation:** with automatic expert placement on one card, a KV-budget shortfall after mapping the
+  experts triggers up to three replans. Each releases the rejected expert placement, reads free memory again and
+  moves more fixed experts to RAM, retaining the requested context and elastic copies. Exhausted retries, a CUDA
+  error or a cleanup failure refuse startup. Explicit expert caps and multi-card placement do not retry.
 - **Experts in RAM when the context needs the room:** when the asked context does not fit beside every expert, the least
   routed experts (by the shipped profile `data/profiles/inkling2-24x128.prof`) are planned into page-locked RAM, just enough,
   and decode computes them on the CPU. After routing, a visit with RAM experts publishes its choices and the input rows

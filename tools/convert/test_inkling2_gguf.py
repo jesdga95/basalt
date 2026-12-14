@@ -19,6 +19,7 @@ from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import ModelFile  # noqa: E402
 import inkling2_gguf as IG  # noqa: E402
 import model_sections as S  # noqa: E402
+from test_checkpoint import needs_regex  # noqa: E402
 
 
 # mode MIXED: an ISTA GSQ-RCO-shaped GGUF. Per layer (gate_up, down) expert types, and the dense types.
@@ -151,6 +152,7 @@ class Inkling2GgufTest(unittest.TestCase):
             capture_output=True, text=True,
         )
 
+    @needs_regex
     def test_bf16_gguf_to_nvfp4_basalt(self):
         with tempfile.TemporaryDirectory() as d:
             td = pathlib.Path(d)
@@ -190,6 +192,7 @@ class Inkling2GgufTest(unittest.TestCase):
             layout = m.read("experts.layout").decode()
             self.assertIn("0 40 40 0 ", layout)
 
+    @needs_regex
     def test_q8_0_gguf_passthrough(self):
         with tempfile.TemporaryDirectory() as d:
             td = pathlib.Path(d)
@@ -203,6 +206,7 @@ class Inkling2GgufTest(unittest.TestCase):
             layout = m.read("experts.layout").decode()
             self.assertIn("0 8 8 0 ", layout)
 
+    @needs_regex
     def test_mixed_quant_gguf(self):
         """ISTA GSQ-RCO shape: IQ experts kept as stored (Q2_0/IQ4_NL down), K-quant/IQ4_XS attention -> Q8_0,
         Q6_K output head -> BF16."""

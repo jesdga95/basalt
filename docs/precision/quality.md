@@ -37,7 +37,8 @@ Each model's page has the measured cost and speed: [Flash-Next](qwen38-flash-nex
 ## Greedy identity
 
 Pin the placement first, or experts moving between the CPU pool and the GPUs will round differently: `--adapt-swaps 0 --peer-adapt-swaps 0`,
-a fixed `--expert-cache N`, and a fixed peer tier.
+a fixed `--expert-cache N`, and a fixed peer tier. On Flash-Next the pinned setting also returns the prompt's expert-cache loan
+before the next decode window.
 
 Forced-window identity (the same window width must give the same rows):
 

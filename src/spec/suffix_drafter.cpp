@@ -49,15 +49,36 @@ void SuffixDrafter::grow() {
     }
 }
 
-void SuffixDrafter::sync(const int32_t* tokens, size_t n) {
+bool SuffixDrafter::is_prefix_of(const int32_t* tokens, size_t n) const {
+    const size_t h = hist_.size();
+    return h <= n && (h == 0 || std::memcmp(hist_.data(), tokens, h * sizeof(int32_t)) == 0);
+}
+
+void SuffixDrafter::sync_prefix(const int32_t* tokens, size_t n, bool extend) {
+    if (!extend) reset();
     last_match_ = 0;
     const size_t h = hist_.size();
-    if (h <= n && (h == 0 || std::memcmp(hist_.data(), tokens, h * sizeof(int32_t)) == 0)) {
-        if (n > h) append(tokens + h, n - h);
-        return;
+    if (n > h) append(tokens + h, n - h);
+}
+
+void SuffixDrafter::sync(const int32_t* tokens, size_t n) {
+    sync_prefix(tokens, n, is_prefix_of(tokens, n));
+}
+
+bool SuffixDrafter::sync_and_append(const int32_t* tokens, size_t n, int32_t pick, const SuffixDrafter* prepared) {
+    const bool extend = is_prefix_of(tokens, n);
+    // Keep an ordinary extension cheap. Below capacity, equal histories retain the same positions regardless of table size.
+    if ((!extend || hist_.empty()) && prepared != nullptr && n < max_cap_ / 2 &&
+        min_match_ == prepared->min_match_ && max_match_ == prepared->max_match_ && max_cap_ == prepared->max_cap_ &&
+        !prepared->hist_.empty() && prepared->hist_.size() - 1 == n && prepared->hist_.back() == pick &&
+        (n == 0 || std::memcmp(prepared->hist_.data(), tokens, n * sizeof(int32_t)) == 0)) {
+        *this = *prepared;
+        last_match_ = 0;
+        return true;
     }
-    reset();
-    if (n > 0) append(tokens, n);
+    sync_prefix(tokens, n, extend);
+    append(pick);
+    return false;
 }
 
 uint64_t SuffixDrafter::key_at(size_t end) const {

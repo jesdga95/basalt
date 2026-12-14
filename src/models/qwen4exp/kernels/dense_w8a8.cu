@@ -28,6 +28,7 @@ constexpr int kMaxIn = 8192;
 // one block a token: the token's scale is its largest magnitude / 127; the codes round once from the float row
 __global__ void __launch_bounds__(256) w8a8_quantize_kernel(const float* x, int8_t* xo, float* xs, int n_in, int ncols) {
     const int tok = (int) blockIdx.x;
+    pdl_launch_dependents();   // the head's blocks start, its first weight rows load, while this rounds the window
     pdl_wait();
     if (tok >= ncols) return;
     const float* xr = x + (size_t) tok * n_in;
@@ -93,35 +94,13 @@ void w8a8_quantize(const float* x, const void* key, int n_in, int ncols, void* s
 
 std::size_t w8a8_plane_bytes(long long n_out, int n_in) { return basalt::prefill::i8::plane_bytes(n_out, n_in); }
 
-void w8a8_head_rows(const void* plane, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_q8_1, int ncols,
-                    float* y, void* stream) {
-    namespace i8 = basalt::prefill::i8;
-    Plane& pl = scratch_of(x_q8_1);
+const void* w8a8_act(const void* key, int n_in, int ncols) {
+    const Plane& pl = scratch_of(key);
     if (pl.p == nullptr || pl.n_in != n_in || pl.ncols != ncols) {
-        basalt::log::error("basalt", "w8a8_head_rows: no int8 plane quantized for this activation buffer (n_in %d, ncols %d)",
-                           n_in, ncols);
+        basalt::log::error("basalt", "w8a8: no int8 plane quantized for this activation buffer (n_in %d, ncols %d)", n_in, ncols);
         std::exit(1);
     }
-    i8::Segment seg{plane, n_rows, y, n_rows, i8::plane_scales(const_cast<void*>(plane), n_out, n_in)};
-    seg.row_ids = ids;
-    i8::gemv_segmented(&seg, 1, n_in, pl.p, ncols, i8::Epilogue::Store, stream);
-}
-
-void w8a8_head(const void* plane, int n_in, int n_out, const void* x_q8_1, int ncols, float* y, void* stream) {
-    namespace i8 = basalt::prefill::i8;
-    Plane& pl = scratch_of(x_q8_1);
-    if (pl.p == nullptr || pl.n_in != n_in || pl.ncols != ncols) {
-        basalt::log::error("basalt", "w8a8_head: no int8 plane quantized for this activation buffer (n_in %d, ncols %d)", n_in, ncols);
-        std::exit(1);
-    }
-    uint8_t* act = pl.p;
-    const i8::Segment seg{plane, n_out, y, n_out, nullptr};
-    i8::gemm_segmented(&seg, 1, n_in, act, ncols, i8::Epilogue::Store, stream);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "w8a8_head: %s", cudaGetErrorString(e));
-        std::exit(1);
-    }
+    return pl.p;
 }
 
 }  // namespace basalt::kernels

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <memory>
 #include <utility>
 #include <vector>
 #include <future>
@@ -117,11 +118,25 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
         // the jobs are built here: the source's blob() is not for two threads at once
         m.cpu_need.assign((size_t) T, 0);   // the tokens the CPU's experts read
         m.cpu_jobs.clear();
+        const bool per_exp = lay.has_per_expert(l);
+        auto per_fmts = std::make_shared<std::vector<kc::NativeFmt>>();
+        if (per_exp) per_fmts->reserve((size_t) m.g->n_expert);
         for (int32_t e = 0; e < m.g->n_expert; ++e) {
             if (!on_cpu[(size_t) e]) continue;
             kc::ExpertJobMulti j;
             j.blob = m.src->blob(l, e);
             if (j.blob == nullptr) { err = "prefill: expert source has no blob"; return false; }
+            if (per_exp) {
+                kc::NativeFmt ef;
+                std::string ferr;
+                if (!kc::native_fmt(lay.gu_type(l, e), lay.d_type(l, e), cf.n_embd, cf.n_ff, ef, ferr,
+                                    cf.swiglu_limit, lay.up_type(l, e))) {
+                    err = "prefill: " + ferr;
+                    return false;
+                }
+                per_fmts->push_back(ef);
+                j.fmt = &per_fmts->back();
+            }
             j.nt = m.cnt[(size_t) e];
             for (int r = 0; r < j.nt; ++r) {
                 const int64_t pr = (int64_t) m.off[(size_t) e] + r;
@@ -133,7 +148,7 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
             }
             m.cpu_jobs.push_back(j);
         }
-        cpu_fut = std::async(std::launch::async, [&m = m, &cf, &cpu_ms = cpu_ms, q2, T = T, &owner = owner, act_stride]() -> bool {
+        cpu_fut = std::async(std::launch::async, [&m = m, &cf, &cpu_ms = cpu_ms, q2, T = T, &owner = owner, act_stride, per_fmts]() -> bool {
             const core::OnDevice od(m.device);
             const auto t0 = Clock::now();
             cudaEventSynchronize(m.cpu_ev_x);   // the activations are on the host
