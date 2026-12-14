@@ -48,7 +48,9 @@ class EngineBatch:
             keys += " clip=1"
         out: list[int] = []
         pending: list[int] = []
-        left = int(max_new)
+        cap_limit = left = int(max_new)
+        eff_prompt0: int | None = None
+        eff_cap_seen = False
         extra: list[int] = []         # the tokens an earlier run of this request generated: the held prompt, then these
         meet, epoch = [], []          # per slot: the tokens of the prompt it covers, and the slot's epoch when it said so
         turns = set()                 # a match of the latest turn belongs to this prompt and epoch only
@@ -82,12 +84,28 @@ class EngineBatch:
 
         def note(slot: int) -> None:     # the slot now holds a start of the prompt: its own run's tokens
             meet[slot], epoch[slot] = self.slot_held[slot], self.slot_epoch[slot]
+
+        def sync_resume(base_out: int) -> None:
+            nonlocal cap_limit, eff_prompt0, eff_cap_seen
+            pp = self.prompt_progress()
+            if eff_prompt0 is None and pp.get("prompt"):
+                eff_prompt0 = pp["prompt"]
+            if pp.get("cap"):
+                cap_limit = min(cap_limit, base_out + pp["cap"])
+                eff_cap_seen = True
+
+        def stamp_eff() -> None:
+            if isinstance(self.last, dict) and self.last is not last0:
+                if eff_cap_seen:
+                    self.last["effective_cap"] = cap_limit
+                if eff_prompt0 is not None:
+                    self.last["effective_prompt"] = eff_prompt0
         ok = yield from self._take_control(cancel, size())
         if not ok:
             return
         holding, born = True, self.gen                  # born: engine generation holding the control lines
         slot, slot_gen, gen0, reserved, reserved_gen = None, None, None, None, None
-        solo_slot, run0, run_size, ctl_epoch = None, 0, 0, 0
+        solo_slot, run0, admit0, run_size, ctl_epoch = None, 0, 0, 0, 0
         phase = "none"            # solo -> admit -> slot; "none" once the engine is done with it
         stop_sent = False
         place = self.admission.arrive()   # this request's place in the line for KV room
@@ -128,6 +146,7 @@ class EngineBatch:
                             f"SGEN {solo_slot} {left}{gen_keys()}"
                     else:
                         head = f"GENI {left}{gen_keys()} {embeddings}" if embeddings else f"GEN {left}{gen_keys()}"
+                    self._reset_read()
                     self._send(f"{head} {ref()}")
                     run0, run_size, yield_sent = len(out), size(), False
                     if solo_slot is not None:
@@ -140,6 +159,7 @@ class EngineBatch:
                             return self.waiting > 0
                     for x in self._control(cancel, pending.append, stop_when=others, stop_soon=stop_soon,
                                            prompt_len=size()):
+                        sync_resume(run0)
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
@@ -159,6 +179,7 @@ class EngineBatch:
                                     yield_sent = True
                             yield None
                     phase = "none"                          # DONE was read
+                    sync_resume(run0)
                     self._note_first_reused(first, last0)
                     while pending:
                         t = pending.pop(0)
@@ -177,10 +198,11 @@ class EngineBatch:
                         reserved, reserved_gen = None, None
                     if slot is None:
                         finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
-                        left = int(max_new) - len(out)
+                        left = cap_limit - len(out)
                         soft = stop_soon is not None and stop_soon.is_set()
                         if cancel.is_set() or soft or left <= 0 or finish in ("stop", "length", "error") or (out and out[-1] in self.eos_ids()):
                             self._carry_run(carry, first, last0, True)
+                            stamp_eff()
                             return
                         self._carry_run(carry, first, last0, False)
                         extra = list(out)                   # continues in a batch slot
@@ -268,6 +290,7 @@ class EngineBatch:
                         if left < 1 or room < 1:
                             if out or left < 1:
                                 self._carry_run(carry, first, last0, True)
+                                stamp_eff()
                                 return
                             raise room_error(size(), slot_ctx)
                         left = min(left, room)                  # the slot's room
@@ -277,6 +300,8 @@ class EngineBatch:
                             more = " more=1" if self.waiting > 0 else ""   # before its next round (BGEN more=1)
                         head = (f"BGENI {slot} {left}{gen_keys()}{more} {embeddings}" if embeddings
                                 else f"BGEN {slot} {left}{gen_keys()}{more}")
+                        self._reset_read()
+                        admit0 = len(out)
                         self._send(f"{head} {ref()}")
                         self._hold(slot, 0)                     # admission overwrites the slot
                         phase = "admit"
@@ -291,6 +316,7 @@ class EngineBatch:
                                 self._send(f"BYIELD {slot}")
                                 asked = True
                         for x in self._control(cancel, pending.append, idle=ask_yield, prompt_len=size()):
+                            sync_resume(admit0)
                             while pending:
                                 t = pending.pop(0)
                                 out.append(t)
@@ -327,6 +353,7 @@ class EngineBatch:
                                 handle, _ = self._hold_prompt(ids, embeddings)
                                 held["handle"] = handle
                             continue
+                        sync_resume(admit0)
                         self._note_first_reused(first, last0)
                         cont = bool(self._ctl_result and self._ctl_result[1])
                         phase = "slot" if cont else "none"
@@ -347,6 +374,7 @@ class EngineBatch:
                 holding = False
                 if not cont:
                     self._carry_run(carry, first, last0, True)
+                    stamp_eff()
                     return
                 notok = bool(self._ctl_result and len(self._ctl_result) > 2 and self._ctl_result[2])
                 gen0 = len(out) if notok else len(out) - 1  # the admission's token, if any; the slot feeds it first
@@ -394,7 +422,7 @@ class EngineBatch:
                                 continue
                             yield t
                         if not going_solo and not stop_sent and not cancel.is_set() and \
-                                self._may_go_solo(int(max_new) - len(out), solo_again, embeddings):
+                                self._may_go_solo(cap_limit - len(out), solo_again, embeddings):
                             self._send(f"BSTOP {slot}")         # alone now: continue solo
                             going_solo = True
                     elif line.startswith("BDONE "):
@@ -406,10 +434,12 @@ class EngineBatch:
                         self._hold(slot, size() + len(out) - gen0 - 1 if len(out) > gen0 else 0,
                                    cancelled=cancel.is_set())
                         note(slot)
-                        again = (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
+                        again = (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < cap_limit
                                  and not (out and out[-1] in self.eos_ids())
                                  and not (stop_soon is not None and stop_soon.is_set()))
                         self._carry_run(carry, first, last0, not again)
+                        if not again:
+                            stamp_eff()
                         if again:
                             # continue on the solo path
                             if self.gen == slot_gen:
@@ -418,7 +448,7 @@ class EngineBatch:
                                     self.slot_busy[slot] = False
                                     self.slot_cv.notify_all()
                             slot, slot_gen, gen0 = None, None, None
-                            extra, left = list(out), int(max_new) - len(out)
+                            extra, left = list(out), cap_limit - len(out)
                             solo_again += 1
                             break
                         return
@@ -439,7 +469,9 @@ class EngineBatch:
                     if line and line.startswith("BADM ") and line.split()[2:3] in (["1"], ["2"]):
                         phase = "slot"
                 if drained and phase != "slot":
+                    sync_resume(run0 if phase == "solo" else admit0)
                     self._carry_run(carry, first, last0, True)     # a request that ran in earlier runs too
+                    stamp_eff()
             except EngineDied:
                 pass
             if holding:
@@ -459,6 +491,7 @@ class EngineBatch:
                     if f is not None:
                         self._bdone_last(f)
                         self._carry_run(carry, first, last0, True)
+                        stamp_eff()
                     elif isinstance(self.last, dict):
                         # the BDONE is still to come: the counts of the DONE before it are not this request's
                         for k in ("drafts_accepted", "drafts_offered", "windows"):
