@@ -56,8 +56,9 @@ int main() {
     const std::string base = (dir / "base.kld").string(), out = (dir / "rows.tsv").string();
     write_base(base);
     PplGate::configure(base, out);
-    PplGate& g = PplGate::get();
-    CHECK(g.available());
+    PplGate& gate = PplGate::get();
+    PplGate::Session g(gate);
+    CHECK(gate.available());
     CHECK(g.first() == kCtx / 2);
     CHECK(g.end() == kCtx - 1);
 
