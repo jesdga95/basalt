@@ -52,7 +52,8 @@ from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_from_file,
                             exposed_without_key, lan_addresses, origins_of, url_host)
 from serve.router import Router  # noqa: E402
 from serve.startup import Registry, Shared  # noqa: E402
-from serve.service import Service, meminfo_mib  # noqa: E402
+from serve.service_sleep import meminfo_mib  # noqa: E402
+from serve.service import Service  # noqa: E402
 from serve.engine.progress import load_progress                             # noqa: E402
 from serve.util.logbuf import ColorStream, LogBuffer, TeeStream, tail_file  # noqa: E402
 from serve.util.loglevel import ERR, WARN, LevelReader                     # noqa: E402
