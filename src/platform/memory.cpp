@@ -328,6 +328,9 @@ bool pin_budget(uint64_t& limit, std::string& why, const char* luid, uint32_t no
                 // budget bounds nothing and the driver's refusal is the limit.
                 if (info.Budget == 0) continue;
                 uint64_t budget = info.Budget;
+                // WDDM caps per-adapter shared system-memory commit at 50% of physical RAM even when DXGI Budget reports higher.
+                if (const uint64_t half_ram = total_physical_memory() / 2; half_ram > 0 && half_ram < budget)
+                    budget = half_ram;
                 if (shared_mapping) {
                     // Multiple mapping consumers stay within the OS's reservable working-set allowance.
                     const uint64_t available = std::min<uint64_t>(info.AvailableForReservation, budget);
