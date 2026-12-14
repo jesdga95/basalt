@@ -368,6 +368,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self.lines: queue.Queue = queue.Queue()
         self.prompt_q: queue.Queue = queue.Queue()      # the engine's answers to held prompts
         self.trace_q: queue.Queue = queue.Queue()       # the flight recorder's TRACE answers, never a reply line
+        self.cache_q: queue.Queue = queue.Queue()       # the CACHE CLEAR answers, never a reply line
         # the engine reports the slots it actually runs (INFO batch_slots=N), possibly fewer than asked
         asked = int(flag_value(args, "--max-running") or 0)
         self.batch = int(self.info.get("batch_slots") or 0)
@@ -401,6 +402,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             self.admission = AdmissionQueue()           # requests waiting for a free slot
             self.prompt_lock = threading.Lock()         # one held prompt asked at a time: its answers come in order
             self.trace_lock = threading.Lock()          # one TRACE command at a time, across a restart
+            self.cache_lock = threading.Lock()          # one CACHE CLEAR at a time, across a restart
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is
         self._yielded = None                            # (slot, tokens read) of a read that gave way
         self._ctl_erred = False                         # the control lines ended on an ERR
@@ -438,7 +440,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
 
     def _pump(self):
         proc, lines, log = self.proc, self.lines, self.log   # a restart replaces all three
-        slot_q, prompt_q, trace_q = self.slot_q, self.prompt_q, self.trace_q
+        slot_q, prompt_q, trace_q, cache_q = self.slot_q, self.prompt_q, self.trace_q, self.cache_q
         line = None
         try:
             for line in proc.stdout:
@@ -468,6 +470,10 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                 if line.startswith("TRACE "):               # the flight recorder's answer; never a reply line
                     if self.proc is proc:
                         trace_q.put(line)
+                    continue
+                if line.startswith("CACHE "):               # the answer to CACHE CLEAR; never a reply line
+                    if self.proc is proc:
+                        cache_q.put(line)
                     continue
                 if line.startswith(FATAL_PREFIXES):         # before batch routing
                     if self.proc is proc:
@@ -505,6 +511,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             lines.put(None)
             prompt_q.put(None)
             trace_q.put(None)
+            cache_q.put(None)
             for q in slot_q:
                 q.put(None)
 

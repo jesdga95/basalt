@@ -81,11 +81,6 @@ std::optional<int> prepare_input_options(Options& o) {
         basalt::log::error("basalt generate", "invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us");
         return 2;
     }
-    if (o.kv.empty()) o.kv = "fp16";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "nvfp4" && o.kv != "k8v4" && o.kv != "k8v5") {
-        basalt::log::error("basalt generate", "--kv must be fp16, int8, nvfp4, k8v4 or k8v5");
-        return 2;
-    }
     return std::nullopt;
 }
 

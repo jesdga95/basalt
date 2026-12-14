@@ -72,10 +72,11 @@ struct ExpertTierSpec {
     bool diag_tier_frozen = false;
     int vram_reserve_mib = 0, peer_reserve_mib = 600;
     /// The bytes of a KV floor (--kv-pool full|N) held on the main card before the tier is sized, and of one conversation of
-    /// the whole context there. Without a floor a conversation's caches map into the room the tier leaves beside its slots for
-    /// prompt workspaces and caches, so the tier counts the floor free up to one conversation and that room (never the kernel
-    /// modules' room or the VRAM reserve): a floor that fits leaves the placement as without one, a larger one shrinks the
-    /// tier by the rest and keeps the prompt workspaces' room.
+    /// the whole context there. Without a floor a conversation's caches map into the room the base placement leaves for them
+    /// (Reserve::caches), so that placement counts the floor free up to one conversation and that room: a floor that fits
+    /// leaves the homes or copies as without one, a larger one shrinks them by the rest. The prompt workspaces' room, the
+    /// kernel modules' room and the VRAM reserve never count it, and the slots beside the base arena are sized from what
+    /// the card has free with the floor held.
     uint64_t kv_floor_bytes = 0, kv_floor_one_conv = 0;
     /// Optional extra peer VRAM held free beside `peer_reserve_mib` for model-specific peer prefill buffers (capped at
     /// 10% of each peer card's free VRAM so small cards never lose their decode tier). 0: none.
@@ -208,6 +209,9 @@ public:
         uint64_t homes = 0;        ///< beside homes, which stay through a prompt at the full context
         uint64_t beside_homes = 0; ///< beside homes and the copies next to them, where a short prompt's workspaces fit
         uint64_t modules = 0;      ///< ... until a first token has loaded the kernel modules
+        /// Of `copies` and `homes`, the caches of one whole-context conversation, which grow into that room: what a KV floor
+        /// held before the tier stands for (0: the reserves are workspaces alone and the caches grow into the tier's slots).
+        uint64_t caches = 0;
     };
     /// The free device memory open() needs on the main card for its least placement: a copy for each of a token's routed
     /// experts in every layer beside `reserve.copies` and the VRAM reserve (more room never opens fewer). What a KV floor held
@@ -592,7 +596,6 @@ private:
     uint64_t tick_ = 0;
     uint64_t one_each_ = 0, reserve_ = 0, modules_ = 0;
     uint64_t start_floor_ = 0, free_floor_ = 0;
-    uint64_t floor_credit_ = 0;   // the held KV floor's bytes plan_ext counts free (ExpertTierSpec::kv_floor_bytes)
     int64_t cap_per_layer_ = -1;            ///< --expert-cache or the diagnostic's slots per layer, -1 when neither
 
     std::vector<core::RamAllocation> ram_allocations_;

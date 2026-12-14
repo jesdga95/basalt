@@ -11,6 +11,7 @@
 #include "basalt/core/window_parts.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/model/kv_formats.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/model/peer_hooks.hpp"
 #include "basalt/model/prefill_yield.hpp"
@@ -594,6 +595,9 @@ public:
         (void) o; (void) cards;
         return std::nullopt;
     }
+    /// The KV cache formats --kv takes, default first, experimental ones marked: the one list the model's flag check, the
+    /// plan answer and the bench read. Empty for a model that takes no --kv.
+    virtual KvFormats kv_formats() const { return {}; }
     /// The verify window a start with these flags runs (0: plain decode), once finish_flags() has run.
     virtual int planned_spec(const program::CommonOptions& o) const;
     /// The flags the quality gate starts this model with, space separated.
@@ -605,7 +609,7 @@ public:
     virtual int max_slots() const = 0;
     /// Whether a served start with these flags backs its slots from the model's KV pool (continuous.md): it then runs every
     /// request in a slot, --max-running of them (vLLM's max_num_seqs, 1 when unset). False: a start whose sessions hold
-    /// their own cells (--kv-pool off, --kv-resident, a layer split), which serves one request at a time in its solo
+    /// their own cells (--kv-resident, a layer split), which serves one request at a time in its solo
     /// session unless --max-running asks for more slots.
     virtual bool pooled_slots(const program::CommonOptions& o) const {
         (void) o;

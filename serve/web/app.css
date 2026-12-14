@@ -131,7 +131,19 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .pp .mi.md + .mi.md { position: relative; }
 .pp .mi.md + .mi.md::before { content: ""; position: absolute; left: 8px; right: 8px; top: -1px; height: 1px; background: var(--line-soft); }
 .pp .mi.md .tx { gap: 5px; }
-.pp .mi.md .nm { font-size: var(--fs-body); color: var(--fg); }
+.pp .mi.md button.tx { text-align: left; }
+.pp .mi.md button.tx:focus-visible { outline: none; }
+.pp .mi.md button.tx:focus-visible .nm { color: var(--accent); }
+.pp .mi.md .nm { display: flex; align-items: center; gap: 6px; font-size: var(--fs-body); color: var(--fg); }
+.pp .mi.md .nm > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pp .mi.md .nm .ci { display: inline-flex; flex: none; opacity: 0; color: var(--fg-3); transition: opacity .12s; }
+.pp .mi.md .nm .ci svg { width: 13px; height: 13px; }
+.pp .mi.md button.tx:hover .nm .ci, .pp .mi.md button.tx:focus-visible .nm .ci { opacity: 1; }
+.pp .mi.md button.tx.ok .nm .ci { opacity: 1; color: var(--ok); }
+.pp .mi.md .fx.cp { color: var(--ok); }
+.pp .mi.md .fxw { position: relative; display: flex; }
+.pp .mi.md .fxw .fx.gone { visibility: hidden; }
+.pp .mi.md .fxw .fx.cp { position: absolute; left: 0; top: 0; bottom: 0; }
 .pp .mi.md .fx { display: flex; flex-wrap: nowrap; align-items: center; font: 400 var(--fs-label)/1 var(--font-mono); color: var(--fg-3); white-space: nowrap; }
 .pp .mi.md .fx > span + span { margin-left: 8px; padding-left: 8px; border-left: 1px solid var(--line); }
 .pp .mi.md .fx b { font-weight: 400; color: var(--fg-2); }
