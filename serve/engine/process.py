@@ -6,7 +6,7 @@ Protocol (one line each):
     <target> (`cuda<N>`) can still take beyond what the load's `basalt load: kv` lines backed there, and the tokens its
     sessions hold together then (the ceiling of the start's `kv` line).
   * solo: `GEN <max_new> [k=v ...] <ids>` (GENI with embeddings) -> `T <id>`, `PP <read> <total> ...`,
-    `RESUME <n>`, then `DONE ...` (its last field: the run's decode windows); `STOP` ends it early. With `logprobs=K` each `T` line follows its
+    `RESUME <n> [<prompt> <max_new>]`, then `DONE ...` (its last field: the run's decode windows); `STOP` ends it early. With `logprobs=K` each `T` line follows its
     `P <id> <lp> [<id>:<lp> ...]` line (the pick's log probability and the K likeliest tokens). `ERR ...` is a failure; a prompt that does not fit the
     context is `ERR <context_overflow|context_no_room> prompt=N [max_new=N] context=N [slot=N]: <message>`, one the KV
     pool cannot back with nothing running that could give room back `ERR context_kv_room prompt=N: <message>` (the
@@ -185,13 +185,23 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         tl.state = state
 
     def _note_resume(self, line: str) -> None:
-        """A `RESUME <n>` line: the prompt tokens this request does not read again."""
+        """A `RESUME <reused> [<prompt> <max_new>]` line: reused tokens and post-respell prompt/cap."""
+        f = line.split()
         try:
-            n = int(line.split()[1])
+            n = int(f[1])
         except (IndexError, ValueError):
             return
+        update = {"cache": n}
+        if len(f) >= 4:
+            try:
+                eff_prompt, eff_cap = int(f[2]), int(f[3])
+                if eff_prompt > 0 and eff_cap > 0:
+                    update["prompt"] = eff_prompt
+                    update["cap"] = eff_cap
+            except ValueError:
+                pass
         tl = self.__dict__.setdefault("_ptl", threading.local())
-        tl.state = {**(getattr(tl, "state", None) or {}), "cache": n}
+        tl.state = {**(getattr(tl, "state", None) or {}), **update}
 
     def _reset_read(self) -> None:
         self.__dict__.setdefault("_ptl", threading.local()).state = None
@@ -691,6 +701,11 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self.read_ms = getattr(self, "read_ms", 0.0) + float(f[3])
         self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
                      "decode_ms": float(f[4]), "finish": f[5]}
+        pp = self.prompt_progress()
+        if pp.get("cap"):
+            self.last["effective_cap"] = pp["cap"]
+        if pp.get("prompt"):
+            self.last["effective_prompt"] = pp["prompt"]
         if len(f) >= 9:                                   # conversation cache fields
             self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
         if len(f) >= 11:                                  # decode hit rate
