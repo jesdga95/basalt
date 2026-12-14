@@ -9,6 +9,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/ram_table.hpp"
+#include "basalt/core/shared_ram.hpp"
 #include "basalt/log.hpp"
 
 #include "basalt/kernels/f16_bits.hpp"
@@ -591,6 +592,58 @@ void steps(const TestFile& f) {
     }
 }
 
+void shared_ram_region() {
+    using basalt::core::SharedRamRegion;
+    const std::string group = "loader_test_sr_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::string key = SharedRamRegion::make_key(group, "tst", 0x123456789abcdef0ull);
+    constexpr uint64_t kCap = 4ull << 20;
+
+    SharedRamRegion owner;
+    check(owner.open(key, kCap, "test region") && owner.valid() && owner.is_owner() && owner.capacity() == kCap,
+          "SharedRamRegion owner open");
+    if (!owner.valid()) return;
+    std::memset(owner.data(), 0x5A, 4096);
+    owner.data()[kCap - 1] = 0xA5;
+
+    // Attacher waits until owner calls mark_ready(), then sees identical bytes.
+    std::atomic<bool> attach_ok{false};
+    std::atomic<bool> attach_is_owner{true};
+    std::atomic<bool> attach_bytes_ok{false};
+    std::thread attacher_thread([&] {
+        SharedRamRegion att;
+        if (att.open(key, kCap, "test region")) {
+            attach_ok.store(true);
+            attach_is_owner.store(att.is_owner());
+            attach_bytes_ok.store(att.data()[0] == 0x5A && att.data()[4095] == 0x5A && att.data()[kCap - 1] == 0xA5);
+            att.close();
+        }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    owner.mark_ready();
+    attacher_thread.join();
+    check(attach_ok.load() && !attach_is_owner.load() && attach_bytes_ok.load(),
+          "SharedRamRegion attacher waits for mark_ready and shares pages");
+
+    // Mismatched capacity must be rejected cleanly.
+    SharedRamRegion bad_cap;
+    check(!bad_cap.open(key, kCap + 4096, "test region"), "SharedRamRegion rejects mismatched capacity");
+    owner.close();
+
+    // Owner closing before mark_ready() must wake and fail waiting attacher cleanly.
+    const std::string fail_key = SharedRamRegion::make_key(group, "tst", 0xfedcba9876543210ull);
+    SharedRamRegion abort_owner;
+    check(abort_owner.open(fail_key, kCap, "abort region") && abort_owner.is_owner(), "SharedRamRegion abort owner open");
+    std::atomic<bool> abort_att_res{true};
+    std::thread abort_att([&] {
+        SharedRamRegion att;
+        abort_att_res.store(att.open(fail_key, kCap, "abort region"));
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    abort_owner.close();
+    abort_att.join();
+    check(!abort_att_res.load(), "SharedRamRegion attacher fails cleanly when owner closes before mark_ready");
+}
+
 void descriptor(const TestFile& f) {
     const int fd = basalt::platform::open_fd_utf8(f.path);
     check(fd >= 0, "open descriptor");
@@ -622,6 +675,7 @@ int main() {
     shares_by_target();
     ram_table(f);
     ram_table_shared(f);
+    shared_ram_region();
     conversions(f);
     bf16_blocks(Conv::Bf16ToQ8_0);
     bf16_blocks(Conv::Bf16ToQ4_0);
