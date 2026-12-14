@@ -6,16 +6,10 @@
 #include <sstream>
 
 namespace basalt::kernels::cpu {
-namespace {
-HadamardSpec g_spec;
-}
 
-const HadamardSpec& hadamard_spec() { return g_spec; }
-void hadamard_set(HadamardSpec h) { g_spec = std::move(h); }
-
-const float* hadamard_signs(int width) {
-    const auto it = g_spec.signs.find(width);
-    return it == g_spec.signs.end() ? nullptr : it->second.data();
+const float* HadamardSpec::sign_vector(int width) const {
+    const auto it = signs.find(width);
+    return it == signs.end() ? nullptr : it->second.data();
 }
 
 bool hadamard_parse(const std::string& text, int64_t n_layers, HadamardSpec& h, std::string& err) {

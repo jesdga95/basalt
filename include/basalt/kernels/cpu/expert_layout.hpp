@@ -9,10 +9,13 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace basalt::kernels::cpu {
+
+struct HadamardSpec;
 
 struct ExpertLayout {
     bool native = false;
@@ -26,6 +29,7 @@ struct ExpertLayout {
     /// model keeps the slot-stride path with no extra storage.  `expert_off` is relative to the layer's `offset`.
     std::vector<std::vector<uint64_t>> expert_off, expert_bytes;
     std::vector<std::vector<int>> expert_gu_type, expert_d_type, expert_up_type;
+    std::shared_ptr<const HadamardSpec> had;  ///< owns the folded layers' sign vectors
 
     uint64_t blob_bytes(int64_t layer) const { return bytes[(size_t) layer]; }
     uint64_t layer_offset(int64_t layer) const {
