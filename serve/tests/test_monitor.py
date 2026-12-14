@@ -280,7 +280,7 @@ class MonitorTest(unittest.TestCase):
     def test_a_refusal_with_a_body_keeps_its_answer(self):
         # A refusal answered without reading the request's body leaves unread bytes in the receive buffer;
         # a connection closed that way is reset on Windows and the client can lose the answer (the flake
-        # behind the tests above). Every refusal must arrive, with the body read.
+        # behind the tests above). Every refusal must arrive.
         from pathlib import Path
 
         from serve.engine.mock import MockEngine
@@ -297,7 +297,9 @@ class MonitorTest(unittest.TestCase):
         try:
             for headers, want in (({"Content-Type": "application/json"}, 401),
                                   ({"Content-Type": "text/plain"}, 401),
-                                  ({"Content-Type": "text/plain", "Authorization": "Bearer k3y"}, 415)):
+                                  ({"Content-Type": "text/plain", "Authorization": "Bearer k3y"}, 415),
+                                  ({"Content-Type": "application/json", "Authorization": "Bearer k3y",
+                                    "Origin": "http://evil.example.com"}, 403)):
                 for _ in range(25):
                     req = urllib.request.Request(url, data=b"{}", method="POST", headers=headers)
                     with self.assertRaises(urllib.error.HTTPError) as e:
