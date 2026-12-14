@@ -37,8 +37,10 @@ void operator delete(void* p) noexcept { release(p); }
 void operator delete(void* p, std::size_t) noexcept { release(p); }
 
 int main() {
-    const std::string dir = basalt::platform::temp_dir() + "/basalt-store-test-" +
-                            std::to_string((long long) basalt::platform::process_id());
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("basalt-store-test-" + std::to_string((long long) basalt::platform::process_id()));
+    const auto utf8_path = path.u8string();
+    const std::string dir(utf8_path.begin(), utf8_path.end());
     std::vector<int32_t> ids(10000);
     for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i * 7 + 3);
     const SavedConversation src = [&] {   // its live end far past the last checkpoint

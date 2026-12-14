@@ -23,6 +23,7 @@
 #include "exl3_common.cuh"
 #include "exl3_in_out.cuh"
 #include "exl3_rows.cuh"
+#include "exl3_band_pair.cuh"
 #include "exl3_dequant.cuh"
 #include "exl3_launch.cuh"
 
