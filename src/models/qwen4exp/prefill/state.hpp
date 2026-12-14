@@ -74,6 +74,7 @@ struct Prefill::Impl {
     /// the FP32 ones above, which stay null then.  `attn` is then only the union and selection scratch (attn_bytes).
     uint16_t *Kb = nullptr, *Vb = nullptr, *Qfb = nullptr, *qb = nullptr;
     bool qsa_bf16 = false;
+    bool qsa_staging = false;   // the BF16 layout holds the q/k/v products in FP32 and narrows them
     uint64_t attn_bytes = 0;
     uint16_t* attn_h = nullptr;
     int32_t* steps_dev = nullptr;

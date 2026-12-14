@@ -114,6 +114,14 @@ bool gdn_lora_staging(const core::ModelGeometry& g, const core::SessionState& ss
             if (core::loop_lora(ss.loop, st, t) != nullptr) return true;
     return false;
 }
+bool qsa_qkv_lora(const core::ModelGeometry& g, const core::SessionState& ss) {
+    if (g.dense() || ss.loop == nullptr) return false;
+    if (!core::loop_runs(ss.loop, ss.layer_lo, ss.layer_hi)) return false;
+    for (const core::LoopStep& st : core::loop_steps(g, ss.loop, ss.layer_lo, ss.layer_hi))
+        for (const int t : {core::kLoopQ, core::kLoopK, core::kLoopV})
+            if (core::loop_lora(ss.loop, st, t) != nullptr) return true;
+    return false;
+}
 uint64_t gdn_set_bytes(size_t T, bool native_dense, bool gdn_lora) {
     Alloc a; a.count_only = true; bool ok = true;
     if (gdn_lora) a.take<float>(T * C, ok); else a.take<uint16_t>(T * C, ok);      // the LoRA route keeps its products FP32
@@ -164,10 +172,12 @@ uint64_t qsa_attn_bytes(size_t T, int64_t max_blocks, bool bf) {
                                                                               max_blocks));
 }
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
-                       const basalt::kernels::QsaShapes& s, bool bf) {
+                       const basalt::kernels::QsaShapes& s, bool bf, bool lora) {
     Alloc a; a.count_only = true; bool ok = true;
     if (bf) {
-        a.take<uint16_t>(T * 512, ok); a.take<uint16_t>(T * 512, ok); a.take<uint16_t>(T * 2 * ZV, ok); a.take<uint16_t>(T * ZV, ok);
+        if (lora) { a.take<float>(T * 512, ok); a.take<float>(T * 512, ok); a.take<float>(T * 2 * ZV, ok); }
+        else { a.take<uint16_t>(T * 512, ok); a.take<uint16_t>(T * 512, ok); a.take<uint16_t>(T * 2 * ZV, ok); }
+        a.take<uint16_t>(T * ZV, ok);
         a.take<float>(T * IDXD, ok); a.take<float>(T * IDXQ, ok); a.take<uint8_t>(qsa_attn_bytes(T, max_blocks, true), ok);
         a.take<uint16_t>(T * ZV, ok);
         a.take<int32_t>(T * (size_t) cap, ok);
@@ -469,13 +479,15 @@ bool Prefill::carve(size_t T, void* alloc) {
         const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz, fp4_fz);
         // the indexer's scores take as many queries a call as the region holds anyway (at least 256, at most 4096):
         // fuller grids for the scorer and the top-k, no extra memory; the ids do not depend on the batch
+        const bool qsa_staging = m.qsa_bf16 && qsa_qkv_lora(g, ss);
         const uint64_t moe_bytes = moe_set_bytes(T, m.g->n_expert, fz, fp4_fz);
         const uint64_t others = std::max({gdn_set_bytes(T, m.g->native_dense, gdn_staging), moe_bytes, hc_set_bytes(T, m.g->hc_bf16, moe_bytes)});
         m.sel_batch = 256;
         while (m.sel_batch * 2 <= std::min<int64_t>(4096, ((int64_t) T + 255) / 256 * 256) &&
-               qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch * 2, m.attn_batch, s, m.qsa_bf16) <= others)
+               qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch * 2, m.attn_batch, s, m.qsa_bf16, qsa_staging) <= others)
             m.sel_batch *= 2;
-        const uint64_t region = std::max(others, qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s, m.qsa_bf16));
+        const uint64_t region = std::max(others, qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s, m.qsa_bf16, qsa_staging));
+        m.qsa_staging = qsa_staging;
         uint8_t* base = o.take<uint8_t>((size_t) region, ok);
         m.region = base;
         m.region_bytes = region;
@@ -508,8 +520,16 @@ bool Prefill::carve(size_t T, void* alloc) {
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
         if (m.qsa_bf16) {
-            m.Kb = b.take<uint16_t>(T * 512, ok); m.Vb = b.take<uint16_t>(T * 512, ok);
-            m.Qfb = b.take<uint16_t>(T * 2 * ZV, ok); m.qb = b.take<uint16_t>(T * ZV, ok);
+            if (m.qsa_staging) {
+                // the products in FP32, narrowed once; the attention's pointers alias those rows
+                m.Kc = b.take<float>(T * 512, ok); m.Vc = b.take<float>(T * 512, ok);
+                m.Qf = b.take<float>(T * 2 * ZV, ok);
+                m.Kb = (uint16_t*) m.Kc; m.Vb = (uint16_t*) m.Vc; m.Qfb = (uint16_t*) m.Qf;
+            } else {
+                m.Kb = b.take<uint16_t>(T * 512, ok); m.Vb = b.take<uint16_t>(T * 512, ok);
+                m.Qfb = b.take<uint16_t>(T * 2 * ZV, ok);
+            }
+            m.qb = b.take<uint16_t>(T * ZV, ok);
             m.idx_raw = b.take<float>(T * IDXD, ok); m.q_idx = b.take<float>(T * IDXQ, ok);
             m.attn_bytes = qsa_attn_bytes(T, m.max_blocks, true);
             m.attn = (float*) b.take<uint8_t>(m.attn_bytes, ok); m.attn_h = b.take<uint16_t>(T * ZV, ok);
@@ -646,7 +666,9 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     const int64_t cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
     const bool sh_staging = sh_lora_staging(g, ss);   // carve takes the same
-    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, g.native_dense, gdn_staging), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
+    const bool qsa_staging = qsa_bf16_layout(ss, s, cap) && qsa_qkv_lora(g, ss);
+    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, g.native_dense, gdn_staging), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap),
+                                      qsa_staging),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true), sh_staging),
                                        hc_set_bytes(T, g.hc_bf16, moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true), sh_staging))}), ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }

@@ -45,18 +45,31 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         return bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err) &&
                bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err);
     };
-    // the BF16 product rows (qsa_bf16's K, V, q_full, and the o-projection's) take no LoRA here
-    if (!no_lora(core::kLoopO) || (m.qsa_bf16 && (!no_lora(core::kLoopK) || !no_lora(core::kLoopV) || !no_lora(core::kLoopQ))))
+    // the out-projection LoRA is not implemented yet; the BF16 q/k/v products are staged in FP32 and narrowed
+    if (!no_lora(core::kLoopO))
         return false;
     if (m.qsa_bf16) {
-        // q_full, K and V leave the product as BF16 rows; the indexer's two products reuse the plane the first one
-        // filled (a native first product fills none: they round the FP16 rows themselves) and stay FP32 (their rows
-        // are small)
-        if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qfb}, {"attn_k.weight", wk, m.Kb},
-                                                                  {"attn_v.weight", wv, m.Vb}}, err, i8::Epilogue::StoreBF16) ||
-            !(idx_i8 ? dense_proj(m.gemm, false, v, g.native_dense ? m.mixed_h : nullptr, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
+        if (m.qsa_staging) {
+            // the products in FP32, the LoRAs after their projection, one narrowing; the attention's pointers
+            // alias those FP32 rows, which the layout reserved for exactly this
+            if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc},
+                                                                      {"attn_v.weight", wv, m.Vc}}, err, i8::Epilogue::Store) ||
+                !(idx_i8 ? dense_proj(m.gemm, false, v, g.native_dense ? m.mixed_h : nullptr, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
                                                                  {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
-                     : indexer_bf16()))
+                         : indexer_bf16()))
+                return false;
+            if (!lora(core::kLoopQ, m.mixed, N, m.Qf, g.n_head * 2 * g.head_dim) ||
+                !lora(core::kLoopK, m.mixed, N, m.Kc, g.n_head_kv * g.head_dim) ||
+                !lora(core::kLoopV, m.mixed, N, m.Vc, g.n_head_kv * g.head_dim))
+                return false;
+            r_narrow((uint16_t*) m.Qf, T * 2 * ZV, m.cs);
+            r_narrow((uint16_t*) m.Kc, T * 512, m.cs);
+            r_narrow((uint16_t*) m.Vc, T * 512, m.cs);
+        } else if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qfb}, {"attn_k.weight", wk, m.Kb},
+                                                                      {"attn_v.weight", wv, m.Vb}}, err, i8::Epilogue::StoreBF16) ||
+                   !(idx_i8 ? dense_proj(m.gemm, false, v, g.native_dense ? m.mixed_h : nullptr, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
+                                                                 {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
+                            : indexer_bf16()))
             return false;
         norm_rope(m.Kb, 512, 256, m.Kb, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
