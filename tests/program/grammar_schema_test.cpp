@@ -109,7 +109,27 @@ static void test_tools() {
     CHECK(call_ok(g, head + city + metric + "<parameter=tags>\n[\"a\", \"b\"]\n</parameter>\n</function>\n</tool_call>"));
     // a string may hold anything but the closing tag, newlines and angle brackets included
     CHECK(call_ok(g, head + "<parameter=city>\nline 1\nline <2> </param </parameter\n</parameter>\n" + metric + "</function>\n</tool_call>"));
-    CHECK(!pre(g, head + "<parameter=city>\nab</parameter>"));
+    // a literal closing tag is text unless the value really ends there: its close on its own line, then the next
+    // parameter or </function>
+    CHECK(pre(g, head + "<parameter=city>\nab</parameter>"));
+    CHECK(call_ok(g, head + "<parameter=city>\nab</parameter> x\n</parameter>\n" + metric + "</function>\n</tool_call>"));
+    CHECK(call_ok(g, head + "<parameter=city>\na\n</parameter>\nb\n</parameter>\n" + metric + "</function>\n</tool_call>"));
+    // while a required parameter is missing, a close on its own line followed by "</", or a value ending in the close,
+    // is never text
+    CHECK(!pre(g, head + "<parameter=city>\n<parameter=x>\n</parameter>\n</pre>"));
+    CHECK(!call_ok(g, head + "<parameter=city>\nends with the tag\n</parameter>\n</parameter>\n" + metric + "</function>\n</tool_call>"));
+    CHECK(call_ok(g, head + "<parameter=city>\n<parameter=x>\n</parameter>\n<pre>\n</parameter>\n" + metric + "</function>\n</tool_call>"));
+    CHECK(call_ok(g, head + "<parameter=city>\n  </parameter>\n</pre>\n</parameter>\n" + metric + "</function>\n</tool_call>"));
+    CHECK(!pre(g, head + "<parameter=city>\nParis\n</parameter>\n</function >"));      // the call still needs metric
+    CHECK(!pre(g, head + "<parameter=city>\nParis\n</parameter>\n</"));                 // ... so "/" is refused after "<"
+    CHECK(pre(g, head + "<parameter=city>\nParis\n</parameter>\n<parameter=metric>"));  // and the model is led to it
+    // where the call may end after the value (the last required parameter), the tag lines are text
+    CHECK(call_ok(g, head + metric + "<parameter=city>\nends with the tag\n</parameter>\n</parameter>\n</function>\n</tool_call>"));
+    CHECK(call_ok(g, head + metric + "<parameter=city>\n<parameter=x>\n</parameter>\n</pre>\n</parameter>\n</function>\n</tool_call>"));
+    CHECK(call_ok(g, head + metric + "<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"));
+    CHECK(call_ok(g, head + metric + "<parameter=city>\nx\n</parameter>\nmore\n</parameter>\n</function>\n</tool_call>"));
+    // the two sequences that really end a value stay structure: the next parameter must be a declared one
+    CHECK(!pre(g, head + "<parameter=city>\na\n</parameter>\n<parameter=nope>"));
     // a boolean must be JSON
     CHECK(!pre(g, head + city + "<parameter=metric>\nTrue"));
     CHECK(!pre(g, head + city + "<parameter=metric>\nyes"));
@@ -232,7 +252,8 @@ static void test_text_unions() {
         CHECK(call_ok(g, head + "null" + tail));
         CHECK(call_ok(g, head + "123" + tail));
         CHECK(call_ok(g, head + "nope\nline 2 <b>" + tail));
-        CHECK(!pre(g, head + "a</parameter>\n<parameter=q>"));      // the closing tag still ends the value
+        CHECK(!pre(g, head + "a\n</parameter>\n<parameter=q>"));    // a close on its own line, then a parameter, ends the value
+        CHECK(call_ok(g, head + "a</parameter>\nb" + tail));                // a literal tag is text
     }
     // A finite union of text choices uses the same raw literals as a string enum, not free text.
     for (const char* form : {

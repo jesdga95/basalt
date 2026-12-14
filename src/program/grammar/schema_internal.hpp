@@ -146,4 +146,8 @@ private:
 /// The grammar for a whole document (rule `root`), as llama.cpp's json_schema_to_grammar. Throws std::invalid_argument.
 std::string schema_document_to_gbnf(const SchemaDocument& doc);
 
+/// Free-text rule for a raw tool parameter value (strict mode for parameters with more required parameters following).
+std::string free_text_rule(SchemaConverter& c, const std::string& text_end, const std::string& param_close,
+                           const std::string& param_open, const std::string& fn_close, bool strict = false);
+
 }  // namespace basalt::program::grammar

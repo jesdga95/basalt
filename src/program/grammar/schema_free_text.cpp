@@ -1,0 +1,158 @@
+// src/program/grammar/schema_free_text.cpp - free-text rules for raw XML-style tool parameter values.
+#include "schema_internal.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace basalt::program::grammar {
+namespace {
+
+std::string hex_escape(unsigned char c) {
+    static const char* h = "0123456789abcdef";
+    return std::string("\\x") + h[c >> 4] + h[c & 15];
+}
+
+// The UTF-8 characters of `s`: a grammar's literals and classes read characters, not bytes.
+std::vector<std::string> utf8_chars(const std::string& s) {
+    std::vector<std::string> out;
+    for (size_t i = 0; i < s.size();) {
+        size_t n = 1;
+        while (i + n < s.size() && ((unsigned char) s[i + n] & 0xC0) == 0x80) ++n;
+        out.push_back(s.substr(i, n));
+        i += n;
+    }
+    return out;
+}
+
+std::string join_alts(const std::vector<std::string>& v, const std::string& sep) {
+    std::string out;
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (i) out += sep;
+        out += v[i];
+    }
+    return out;
+}
+
+// Text that never contains the closing tag: a KMP automaton over the tag's characters, one rule per matched length.
+// The tag's last character is the one move the automaton refuses.
+std::string add_free_text(SchemaConverter& c, const std::string& tag) {
+    const std::vector<std::string> chars = utf8_chars(tag);
+    size_t n = chars.size();
+    std::set<std::string> alpha(chars.begin(), chars.end());
+    std::string excluded;
+    for (const std::string& a : alpha) excluded += a.size() == 1 ? hex_escape((unsigned char) a[0]) : a;
+    for (size_t i = 0; i < n; ++i) {
+        std::vector<std::string> alts;
+        for (const std::string& a : alpha) {
+            std::vector<std::string> seen(chars.begin(), chars.begin() + (std::ptrdiff_t) i);
+            seen.push_back(a);
+            size_t k = (std::min)(seen.size(), n);
+            while (k > 0 && !std::equal(chars.begin(), chars.begin() + (std::ptrdiff_t) k, seen.end() - (std::ptrdiff_t) k)) --k;
+            if (k == n) continue;
+            alts.push_back(gbnf_format_literal(a) + " free-text-" + std::to_string(k));
+        }
+        alts.push_back("[^" + excluded + "] free-text-0");
+        alts.push_back("\"\"");
+        c.add_rule("free-text-" + std::to_string(i), join_alts(alts, " | "));
+    }
+    return "free-text-0";
+}
+
+// Text that never contains any of `tags`: an Aho-Corasick automaton over the tags' characters, one rule per trie
+// node; the move that would complete a tag is the one refused. The text may not end in a state reached by one of
+// `no_end`. For the Qwen form the tags are the sequences that really end a value, so a value may hold a literal
+// closing tag (an XML file, code that prints the tag), the way the output parser reads it.
+std::string add_free_text_any(SchemaConverter& c, const std::vector<std::string>& tags, const std::string& prefix,
+                              const std::vector<std::string>& no_end = {}) {
+    std::vector<std::map<std::string, int>> go(1);
+    std::vector<bool> term(1, false);
+    std::set<std::string> alpha;
+    for (const std::string& t : tags) {
+        int s = 0;
+        for (const std::string& ch : utf8_chars(t)) {
+            alpha.insert(ch);
+            auto it = go[(size_t) s].find(ch);
+            if (it == go[(size_t) s].end()) {
+                go.emplace_back();
+                term.push_back(false);
+                const int nxt = (int) go.size() - 1;
+                go[(size_t) s][ch] = nxt;
+                s = nxt;
+            } else {
+                s = it->second;
+            }
+        }
+        term[(size_t) s] = true;
+    }
+    const size_t n = go.size();
+    std::vector<int> fail(n, 0);
+    std::vector<std::map<std::string, int>> delta(n);
+    std::vector<int> order;
+    for (const std::string& a : alpha) {
+        auto it = go[0].find(a);
+        delta[0][a] = it == go[0].end() ? 0 : it->second;
+        if (it != go[0].end()) order.push_back(it->second);
+    }
+    for (size_t qi = 0; qi < order.size(); ++qi) {             // breadth first: a node's failure link is shallower
+        const int s = order[qi];
+        if (term[(size_t) fail[(size_t) s]]) term[(size_t) s] = true;
+        for (const std::string& a : alpha) {
+            auto it = go[(size_t) s].find(a);
+            if (it != go[(size_t) s].end()) {
+                fail[(size_t) it->second] = delta[(size_t) fail[(size_t) s]][a];
+                delta[(size_t) s][a] = it->second;
+                order.push_back(it->second);
+            } else {
+                delta[(size_t) s][a] = delta[(size_t) fail[(size_t) s]][a];
+            }
+        }
+    }
+    std::string excluded;
+    for (const std::string& a : alpha) excluded += a.size() == 1 ? hex_escape((unsigned char) a[0]) : a;
+    // the value is always followed by its close, so a text ending in a `no_end` sequence would read the close twice
+    std::vector<bool> nonfinal(n, false);
+    for (const std::string& t : no_end) {
+        int s = 0;
+        for (const std::string& ch : utf8_chars(t)) {
+            auto it = delta[(size_t) s].find(ch);
+            s = it == delta[(size_t) s].end() ? 0 : it->second;
+        }
+        nonfinal[(size_t) s] = true;
+    }
+    for (size_t s = 0; s < n; ++s) {
+        if (term[s]) continue;
+        std::vector<std::string> alts;
+        for (const std::string& a : alpha) {
+            const int t = delta[s][a];
+            if (term[(size_t) t]) continue;
+            alts.push_back(gbnf_format_literal(a) + " " + prefix + std::to_string(t));
+        }
+        alts.push_back("[^" + excluded + "] " + prefix + "0");
+        if (!nonfinal[s]) alts.push_back("\"\"");
+        c.add_rule(prefix + std::to_string(s), join_alts(alts, " | "));
+    }
+    return prefix + "0";
+}
+
+}  // namespace
+
+std::string free_text_rule(SchemaConverter& c, const std::string& text_end, const std::string& param_close,
+                           const std::string& param_open, const std::string& fn_close, bool strict) {
+    const std::string nl_close = "\n" + text_end + "\n";
+    if (!text_end.empty() && param_close == nl_close && !param_open.empty() && !fn_close.empty() && !strict)
+        return add_free_text_any(c, {param_close + param_open, param_close + fn_close}, "free-text-x-");
+    if (!text_end.empty() && param_close == nl_close && !param_open.empty() && !fn_close.empty())
+        // strict: where required parameters follow, the close on its own line followed by "</" is never text, so the
+        // model cannot write a variant of the function close into the value and must go on to the next parameter;
+        // the value also may not end in the close itself. Cost: such a value cannot hold a "</parameter>" line
+        // followed by a line that starts with "</".
+        return add_free_text_any(c, {param_close + param_open, param_close + fn_close.substr(0, 2)}, "free-text-s-",
+                                 {nl_close.substr(0, nl_close.size() - 1)});
+    return strict ? std::string() : add_free_text(c, text_end);   // other forms: one plain rule, shared
+}
+
+}  // namespace basalt::program::grammar
