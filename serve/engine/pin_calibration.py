@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 
+from serve import flag_table
 from serve.engine import lifeline
 from serve.engine.errors import EngineStartError
 from serve.engine.flags import flag_value
@@ -21,10 +22,15 @@ INTERNAL = "--internal-pin-calibration"
 GIB = 1 << 30
 
 
-def supported(cfg, known):
-    return (lifeline.WINDOWS and REUSE in (known or ()) and
-            cfg.get("pin_arch", cfg.get("arch")) in {"hy4flash", "hy_v4_flash", "ernie55", "deepseek41"} and
-            flag_value(cfg["args"], "--gpu-mode") != "split")
+def supported(plan, known):
+    """--list-flags covers the whole binary. Check the selected adapter's flag scope too."""
+    if not lifeline.WINDOWS or REUSE not in (known or ()) or plan.get("mode") == "split":
+        return False
+    entry = flag_table.load()["engine"].get(REUSE.removeprefix("--"))
+    if entry is None or not plan.get("arch"):
+        return False
+    models = flag_table.facts(entry).get("models")
+    return models is None or plan["arch"] in models
 
 
 def identity(binary, args, env):

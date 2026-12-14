@@ -117,11 +117,16 @@ class PinCalibration(unittest.TestCase):
         self.launch.assert_not_called()
 
     def test_scope(self):
-        cfg = {"arch": "hy4flash", "args": []}
-        with patch.object(pin.lifeline, "WINDOWS", True):
-            self.assertTrue(pin.supported(cfg, {pin.REUSE}))
-            self.assertFalse(pin.supported(cfg, set()))
-            self.assertFalse(pin.supported(dict(cfg, arch="qwen4exp"), {pin.REUSE}))
-            self.assertFalse(pin.supported(dict(cfg, args=["--gpu-mode", "split"]), {pin.REUSE}))
+        plan = {"arch": "example", "mode": "peer"}
+        table = {"engine": {"reuse-pin-calibration": {"flag": {"models": ["example"]}}}}
+        with patch.object(pin.lifeline, "WINDOWS", True), patch.object(pin.flag_table, "load", return_value=table):
+            self.assertTrue(pin.supported(plan, {pin.REUSE}))
+            self.assertTrue(pin.supported(dict(plan, mode=""), {pin.REUSE}))
+            self.assertFalse(pin.supported(plan, set()))
+            self.assertFalse(pin.supported({}, {pin.REUSE}))
+            self.assertFalse(pin.supported(dict(plan, arch="other"), {pin.REUSE}))
+            self.assertFalse(pin.supported(dict(plan, mode="split"), {pin.REUSE}))
+            table["engine"]["reuse-pin-calibration"] = {}
+            self.assertTrue(pin.supported(dict(plan, arch="other"), {pin.REUSE}))
         with patch.object(pin.lifeline, "WINDOWS", False):
-            self.assertFalse(pin.supported(cfg, {pin.REUSE}))
+            self.assertFalse(pin.supported(plan, {pin.REUSE}))
