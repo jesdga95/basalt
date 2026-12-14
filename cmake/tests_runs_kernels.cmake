@@ -17,7 +17,7 @@ endif()
 # sparse file and planned under read_guard.c, which ends the process on a read of any other byte (real packs:
 # -DBASALT_PLAN_SPARSE_MODELS="<pack>;<pack>", with python3; Linux, where LD_PRELOAD reaches the engine's reads)
 if(BASALT_PLAN_SPARSE_MODELS AND Python3_Interpreter_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  add_library(read_guard SHARED tests/program/read_guard.c)
+  add_library(read_guard SHARED tests/platform/read_guard.c)
   target_link_libraries(read_guard PRIVATE ${CMAKE_DL_LIBS})
   basalt_gpu_test(NAME gpu_plan_sparse_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/gpu_plan_sparse_test.py

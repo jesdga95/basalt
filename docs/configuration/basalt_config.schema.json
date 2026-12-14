@@ -120,7 +120,7 @@
     "kv-resident": {"type": ["string", "number"], "description": "Qwen3.8-Flash-Next, Qwen4-35B-A3B and Qwen3.8-27B. Keep N cells of KV in VRAM and the rest in pinned RAM. Flash-Next and Qwen4-35B-A3B: each slot streams its own K/V this way; `int8`, `k8v5` and `nvfp4` slots share batch windows, and the output is bitwise the resident cache's. Qwen3.8-27B: each attention layer keeps its first N positions on the card and every decoded token reads the rest over the bus, so decode slows with each one ([guide](../models/qwen38-27b.md#memory)); output is unchanged."},
     "serve": {"type": "boolean", "description": "stay resident and take requests on stdin (the server's mode)"},
     "exp": {"type": ["string", "number"], "description": "diagnostics; concur9_logit_hash=1 prints a hash of each accepted row's logits on stderr; beside_loan=1 makes a prompt read beside decoding slots lend cache slots even when the card has room for its buffers"},
-    "gpu-plan": {"type": "boolean", "description": "Print the `--gpu`, `--gpu-mode` and `--gpu-share` choice as JSON and exit."},
+    "gpu-plan": {"type": "boolean", "description": "Print the `--gpu`, `--gpu-mode` and `--gpu-share` choice as JSON, with what the start would place on each card and in RAM ([the memory section](gpus.md#what-fits-the-plans-memory-section)), and exit."},
     "mtp-window": {"type": ["string", "number"], "description": "Qwen3.8-Flash-Next and Qwen4-35B-A3B. The MTP drafter attends to the last N cells."},
     "stop-eos": {"type": "boolean", "description": "Stop at an end-of-turn token."},
     "eos-ids": {"type": ["string", "number"], "description": "The end-of-turn tokens."},
