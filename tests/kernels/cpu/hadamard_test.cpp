@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -30,12 +31,6 @@ using basalt::kernels::cpu::NativeFmt;
 
 namespace {
 
-/// The base keeps each sign vector in the spec's map; the test reads them through one helper so every width goes
-/// through the same lookup.
-const float* signs_for(const basalt::kernels::cpu::HadamardSpec& s, int width) {
-    const auto it = s.signs.find(width);
-    return it == s.signs.end() ? nullptr : it->second.data();
-}
 int g_fail = 0;
 void check(bool ok, const std::string& what) {
     std::printf("  %-84s %s\n", what.c_str(), ok ? "ok" : "FAIL");
@@ -182,7 +177,7 @@ void parsing() {
     check(basalt::kernels::cpu::hadamard_parse(gyros_text(48), 48, h, err), "the Gyro-S transform parses: " + err);
     check(h.block == 128 && h.signs.size() == 2 && h.roles.size() == 48, "block 128, two sign widths, 48 roles");
     check(h.gu(0) && h.down(0) && h.gu(47) && h.down(47), "every Gyro-S layer folds gate, up and down");
-    check(signs_for(h, 2560) != nullptr && signs_for(h, 640) != nullptr && signs_for(h, 3072) == nullptr,
+    check(h.sign_vector(2560) != nullptr && h.sign_vector(640) != nullptr && h.sign_vector(3072) == nullptr,
           "sign vectors by width; an unknown width is the identity");
 
     const std::string folded = gyros_text(3);
@@ -224,8 +219,26 @@ void parsing() {
     check(mixed.gu(0) && mixed.down(0) && !mixed.gu(1) && mixed.down(1), "roles per layer, gate/up together");
     check(mixed.any(), "a spec with a block says something is folded");
     HadamardSpec none;
-    check(!none.any() && !none.gu(0) && !none.down(0) && signs_for(none, 2560) == nullptr,
+    check(!none.any() && !none.gu(0) && !none.down(0) && none.sign_vector(2560) == nullptr,
           "the default spec folds nothing");
+}
+
+// The owner holds the sign vectors through a layout replacement.
+std::string ownership_text(int64_t n_layers, int offset) {
+    std::ostringstream t;
+    t << "# basalt hadamard v1: block 128\nblock 128\nsigns 2560 ";
+    for (int i = 0; i < 2560; ++i) t << ((i % 7 == offset) ? -1 : 1) << ' ';
+    t << "\nsigns 640 ";
+    for (int i = 0; i < 640; ++i) t << ((i % 11 == offset) ? -1 : 1) << ' ';
+    for (int64_t l = 0; l < n_layers; ++l) t << "\nlayer " << l << " 1 1 1";
+    return t.str() + "\n";
+}
+
+std::vector<float> ownership_signs(int width, int offset) {
+    std::vector<float> signs((size_t) width);
+    const int period = width == 2560 ? 7 : 11;
+    for (int i = 0; i < width; ++i) signs[(size_t) i] = (i % period == offset) ? -1.0f : 1.0f;
+    return signs;
 }
 
 // ---- 4. the layout and the transform must agree
@@ -248,9 +261,9 @@ std::string trellis_layout(int version, int64_t n_layers) {
 }
 
 void layout_agreement() {
-    // The base carries the transform in the section text it hands the layout loader (which sets the process-wide
-    // spec itself), so every case here passes it explicitly: v9 needs it and an older layout refuses it, which is
-    // the whole point -- folded weights must never run on unrotated activations.
+    // The base carries the transform in the section text it hands the layout loader (which owns the spec), so every
+    // case here passes it explicitly: v9 needs it and an older layout refuses it, which is the whole point -- folded
+    // weights must never run on unrotated activations.
     std::string err;
     const std::string none;
     check(!basalt::kernels::cpu::expert_layout_load_text(trellis_layout(9, 3), 3, NE, err, H, FF, 0.f, none),
@@ -309,6 +322,35 @@ void layout_agreement() {
           "per-expert lines beside a transform section are refused: " + err);
 }
 
+// A copied folded format keeps its first spec alive when a second layout replaces the global layout.
+void layout_ownership() {
+    std::string err;
+    const std::string first_spec = ownership_text(1, 3);
+    check(basalt::kernels::cpu::expert_layout_load_text(trellis_layout(9, 1), 1, NE, err, H, FF, 0.f, first_spec),
+          "the first folded layout loads: " + err);
+    const NativeFmt first_copy = basalt::kernels::cpu::expert_layout().fmt[0];
+
+    const std::string second_spec = ownership_text(1, 5);
+    err.clear();
+    check(basalt::kernels::cpu::expert_layout_load_text(trellis_layout(9, 1), 1, NE, err, H, FF, 0.f, second_spec),
+          "the second folded layout loads: " + err);
+    const NativeFmt& second = basalt::kernels::cpu::expert_layout().fmt[0];
+    const std::vector<float> first_values = ownership_signs((int) H, 3);
+    const std::vector<float> second_values = ownership_signs((int) H, 5);
+    bool first_kept = first_copy.gu_signs != nullptr;
+    for (int i = 0; i < H; ++i)
+        first_kept = first_kept && first_copy.gu_signs[i] == first_values[(size_t) i];
+    check(first_kept, "the copied format still reads the first spec's signs");
+    bool second_loaded = second.gu_signs != nullptr;
+    for (int i = 0; i < H; ++i)
+        second_loaded = second_loaded && second.gu_signs[i] == second_values[(size_t) i];
+    check(second_loaded, "the second layout reads the second spec's signs");
+    check(first_copy.had_owner && second.had_owner && first_copy.had_owner != second.had_owner,
+          "the copied and current formats own different specs");
+    check(basalt::kernels::cpu::expert_layout().had && basalt::kernels::cpu::expert_layout().had != first_copy.had_owner,
+          "the current layout owns its own spec");
+}
+
 // ---- 5. the activation is quantized after the rotation
 void quantization() {
     const int64_t H = 2560, FF = 640;
@@ -329,15 +371,17 @@ void quantization() {
     spec.signs.emplace((int) H, sg);
     spec.signs.emplace((int) FF, sd);
     spec.roles.assign(1, 7);
-    folded.gu_signs = signs_for(spec, (int) H);
-    folded.d_signs = signs_for(spec, (int) FF);
+    const auto owner = std::make_shared<const HadamardSpec>(std::move(spec));
+    folded.had_owner = owner;
+    folded.gu_signs = owner->sign_vector((int) H);
+    folded.d_signs = owner->sign_vector((int) FF);
 
     auto x = random_vec((int) H, 0x2024u);
     auto h = random_vec((int) FF, 0x2025u);
     auto x_rot = x;
-    basalt::kernels::cpu::hadamard_rotate(x_rot.data(), (int) H, 128, signs_for(spec, (int) H));
+    basalt::kernels::cpu::hadamard_rotate(x_rot.data(), (int) H, 128, folded.gu_signs);
     auto h_rot = h;
-    basalt::kernels::cpu::hadamard_rotate(h_rot.data(), (int) FF, 128, signs_for(spec, (int) FF));
+    basalt::kernels::cpu::hadamard_rotate(h_rot.data(), (int) FF, 128, folded.d_signs);
 
     std::vector<uint8_t> a_folded(folded.act_bytes), a_plain(folded.act_bytes);
     basalt::kernels::cpu::native_quant_act(folded, x.data(), a_folded.data());
@@ -364,6 +408,7 @@ int main() {
     properties();
     parsing();
     layout_agreement();
+    layout_ownership();
     quantization();
     std::printf("ok: %d failure(s)\n", g_fail);
     return g_fail ? 1 : 0;

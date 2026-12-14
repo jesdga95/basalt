@@ -14,9 +14,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace basalt::kernels::cpu {
+
+struct HadamardSpec;
 
 /// Bytes of the largest quantized activation any native layer uses (5120 values as Q8_K: 20 x 292).  An EXL3 layer's
 /// activation is n_embd floats and can be larger: size a per-token row with `native_act_stride()`.
@@ -59,6 +62,7 @@ struct NativeFmt {
     bool had_gu = false, had_d = false;
     const float* gu_signs = nullptr;    ///< n_embd signs for x (nullptr: identity)
     const float* d_signs = nullptr;     ///< n_ff signs for h (nullptr: identity)
+    std::shared_ptr<const HadamardSpec> had_owner;  ///< owns gu_signs / d_signs
 };
 
 /// Fills `f` for a layer (`swiglu_limit`: the model's SwiGLU limit, 0 for none; `up_type`: the up rows' type, -1 for

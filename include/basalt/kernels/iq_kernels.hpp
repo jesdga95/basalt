@@ -9,11 +9,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 
 namespace basalt::kernels {
 
 namespace cpu {
 struct NativeFmt;
+struct HadamardSpec;
 }
 
 /// ggml type ids handled here.
@@ -170,9 +172,9 @@ void hadamard_rows_f16(uint16_t* x, int64_t rows, int64_t width, int block, cons
 /// hadamard_rows then quantize_q8_1_rows in one pass (the same q8_1 bytes); `block` a multiple of 32.
 void hadamard_q8_1_rows(const float* x, int64_t rows, int64_t width, int block, const float* signs, void* y,
                         void* stream);
-/// A device copy (on the current device) of the host sign vector `host` of `width` signs, made on first use and
-/// kept for the process.  Call it at setup, not inside a CUDA graph capture.  nullptr for a nullptr `host`.
-const float* hadamard_device_signs(const float* host, int width);
+/// A device copy (on the current device) of the owner's sign vector for `width`, made on first use and kept for the
+/// owner's lifetime.  Call it at setup, not inside a CUDA graph capture.  nullptr when the owner has no such signs.
+const float* hadamard_device_signs(const std::shared_ptr<const cpu::HadamardSpec>& owner, int width);
 /// `iq_mmvq` and `native_expert_grouped` decode each weight part once and apply it to every column / entry;
 /// true selects the older kernels that decode it again per column (OLD_IQ_MMVQ=1 at startup).  Both give
 /// bitwise the same results.  Set before graph capture; captured graphs keep the kernels they captured.

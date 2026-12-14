@@ -7,6 +7,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/hadamard.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/mxfp4_scale.hpp"
@@ -326,15 +327,35 @@ void hadamard_q8_1_rows(const float* x, int64_t rows, int64_t width, int block, 
     check("hadamard_q8_1_rows");
 }
 
-const float* hadamard_device_signs(const float* host, int width) {
-    if (host == nullptr || width <= 0) return nullptr;
+namespace {
+struct HadamardDeviceSigns {
+    std::map<std::tuple<int, int>, float*> by_device_width;   // (device, width)
+    ~HadamardDeviceSigns() {
+        for (auto& [key, ptr] : by_device_width) {
+            const cudaError_t err = cudaFree(ptr);
+            if (err != cudaSuccess)
+                basalt::log::error("basalt", "hadamard_device_signs: cudaFree(%d): %s", std::get<1>(key),
+                                   cudaGetErrorString(err));
+        }
+    }
+};
+}  // namespace
+
+const float* hadamard_device_signs(const std::shared_ptr<const cpu::HadamardSpec>& owner, int width) {
+    if (!owner || width <= 0) return nullptr;
     static std::mutex mu;
-    static std::map<std::tuple<int, const float*, int>, float*> table;   // (device, host vector, width)
+    std::lock_guard<std::mutex> lock(mu);
     int dev = 0;
     cudaGetDevice(&dev);
-    std::lock_guard<std::mutex> lock(mu);
-    float*& d = table[std::make_tuple(dev, host, width)];
+    auto cache = std::static_pointer_cast<HadamardDeviceSigns>(owner->device_state);
+    if (!cache) {
+        cache = std::make_shared<HadamardDeviceSigns>();
+        owner->device_state = cache;
+    }
+    float*& d = cache->by_device_width[std::make_tuple(dev, width)];
     if (d == nullptr) {
+        const float* host = owner->sign_vector(width);
+        if (!host) return nullptr;
         if (cudaMalloc((void**) &d, (size_t) width * sizeof(float)) != cudaSuccess ||
             cudaMemcpy(d, host, (size_t) width * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
             basalt::log::error("basalt", "hadamard_device_signs: %s", cudaGetErrorString(cudaGetLastError()));
@@ -347,14 +368,23 @@ const float* hadamard_device_signs(const float* host, int width) {
 NativeExpertLayout native_expert_layout(const cpu::NativeFmt& f) {
     NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.swiglu_limit, f.up_type);
     if (f.had_d) {
+        if (!f.had_owner) {
+            basalt::log::error("basalt", "native_expert_layout: folded expert format has no HadamardSpec owner");
+            std::exit(1);
+        }
         L.had_block = f.had_block;
-        L.d_signs = hadamard_device_signs(f.d_signs, (int) f.n_ff);
+        L.d_signs = hadamard_device_signs(f.had_owner, (int) f.n_ff);
     }
     return L;
 }
 
 const float* native_expert_gu_signs(const cpu::NativeFmt& f) {
-    return f.had_gu ? hadamard_device_signs(f.gu_signs, (int) f.n_embd) : nullptr;
+    if (!f.had_gu) return nullptr;
+    if (!f.had_owner) {
+        basalt::log::error("basalt", "native_expert_gu_signs: folded expert format has no HadamardSpec owner");
+        std::exit(1);
+    }
+    return hadamard_device_signs(f.had_owner, (int) f.n_embd);
 }
 size_t native_expert_act_bytes(const cpu::NativeFmt& f) {
     if (f.gu_act == cpu::kNativeActF32) return f.act_bytes;

@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -109,22 +110,28 @@ int check_pair(int gu, int dn, bool had, const Gpu& g, cudaStream_t s) {
     cpu::NativeFmt f;
     std::string err;
     if (!cpu::native_fmt(gu, dn, H, FF, f, err)) { std::printf("  native_fmt: %s\n", err.c_str()); return 1; }
-    // one sign vector per width for the process, as the engine's spec: hadamard_device_signs keeps a device copy per
-    // host vector
-    static std::vector<float> sx((size_t) H), sh((size_t) FF);
-    static const bool signed_once = [] {
+    // the spec owns its sign vectors and the device copies made from them
+    static const std::shared_ptr<const cpu::HadamardSpec> had_owner = [] {
+        cpu::HadamardSpec spec;
+        spec.block = 128;
+        spec.roles.assign(1, 7);
+        std::vector<float> sx((size_t) H), sh((size_t) FF);
         std::mt19937 r(5);
         for (auto& v : sx) v = (r() & 1) ? 1.f : -1.f;
         for (auto& v : sh) v = (r() & 1) ? 1.f : -1.f;
-        return true;
+        spec.signs.emplace((int) H, std::move(sx));
+        spec.signs.emplace((int) FF, std::move(sh));
+        return std::make_shared<const cpu::HadamardSpec>(std::move(spec));
     }();
-    (void) signed_once;
+    const float* sx = had_owner->sign_vector((int) H);
+    const float* sh = had_owner->sign_vector((int) FF);
     std::mt19937 rng(7 + gu * 13 + dn);
     if (had) {
         f.had_block = 128;
         f.had_gu = f.had_d = true;
-        f.gu_signs = sx.data();
-        f.d_signs = sh.data();
+        f.had_owner = had_owner;
+        f.gu_signs = sx;
+        f.d_signs = sh;
     }
     std::vector<uint8_t> blob(f.bytes);
     random_rows(gu, blob.data(), 2 * FF, H, rng);
@@ -143,13 +150,13 @@ int check_pair(int gu, int dn, bool had, const Gpu& g, cudaStream_t s) {
     for (auto& v : x) v = nd(rng);
     for (int t = 0; t < NT; ++t) {
         std::vector<float> xr(x.begin() + t * H, x.begin() + (t + 1) * H), h((size_t) FF);
-        if (had) cpu::hadamard_rotate(xr.data(), (int) H, 128, sx.data());
+        if (had) cpu::hadamard_rotate(xr.data(), (int) H, 128, sx);
         for (int64_t r = 0; r < FF; ++r) {
             double a = 0, b = 0;
             for (int64_t i = 0; i < H; ++i) { a += (double) G[r * H + i] * xr[i]; b += (double) U[r * H + i] * xr[i]; }
             h[r] = (float) (a / (1.0 + std::exp(-a)) * b);
         }
-        if (had) cpu::hadamard_rotate(h.data(), (int) FF, 128, sh.data());
+        if (had) cpu::hadamard_rotate(h.data(), (int) FF, 128, sh);
         for (int64_t r = 0; r < H; ++r) {
             double o = 0;
             for (int64_t i = 0; i < FF; ++i) o += (double) D[r * FF + i] * h[i];
@@ -226,7 +233,7 @@ int check_pair(int gu, int dn, bool had, const Gpu& g, cudaStream_t s) {
     // (d) the rotations against the CPU's, and the prompt path's dequantizer
     if (had) {
         std::vector<float> xr(x);
-        for (int t = 0; t < NT; ++t) cpu::hadamard_rotate(xr.data() + t * H, (int) H, 128, sx.data());
+        for (int t = 0; t < NT; ++t) cpu::hadamard_rotate(xr.data() + t * H, (int) H, 128, sx);
         const float* dsx = k::native_expert_gu_signs(f);
         CK(cudaMemcpy(g.x, x.data(), x.size() * 4, cudaMemcpyHostToDevice));
         k::hadamard_rows(g.x, g.out, NT, H, 128, dsx, s);
@@ -281,8 +288,21 @@ void bench(int gu, int dn, bool had, int groups, int per, cudaStream_t s) {
     cpu::NativeFmt f;
     std::string err;
     if (!cpu::native_fmt(gu, dn, H, FF, f, err)) return;
-    static std::vector<float> sx((size_t) H, 1.f), sh((size_t) FF, 1.f);
-    if (had) { f.had_block = 128; f.had_gu = f.had_d = true; f.gu_signs = sx.data(); f.d_signs = sh.data(); }
+    static const std::shared_ptr<const cpu::HadamardSpec> had_owner = [] {
+        cpu::HadamardSpec spec;
+        spec.block = 128;
+        spec.roles.assign(1, 7);
+        spec.signs.emplace((int) H, std::vector<float>((size_t) H, 1.f));
+        spec.signs.emplace((int) FF, std::vector<float>((size_t) FF, 1.f));
+        return std::make_shared<const cpu::HadamardSpec>(std::move(spec));
+    }();
+    if (had) {
+        f.had_block = 128;
+        f.had_gu = f.had_d = true;
+        f.had_owner = had_owner;
+        f.gu_signs = had_owner->sign_vector((int) H);
+        f.d_signs = had_owner->sign_vector((int) FF);
+    }
     const int ne = groups * per;
     uint8_t* blobs = nullptr;
     void *xq = nullptr, *scr = nullptr;

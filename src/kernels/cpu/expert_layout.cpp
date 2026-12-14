@@ -367,8 +367,9 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
     }
     HadamardSpec hs;
     if (!hadamard.empty() && !hadamard_parse(hadamard, n_layers, hs, err)) return false;
-    hadamard_set(std::move(hs));
-    const HadamardSpec& h = hadamard_spec();
+    auto owner = std::make_shared<const HadamardSpec>(std::move(hs));
+    L.had = owner;
+    const HadamardSpec& h = *owner;
     for (int64_t l = 0; h.any() && l < n_layers; ++l) {
         NativeFmt& f = L.fmt[(size_t) l];
         f.had_block = h.block;
@@ -386,8 +387,9 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
                   "; this engine rotates the inputs of the trellis types only";
             return false;
         }
-        f.gu_signs = f.had_gu ? hadamard_signs((int) f.n_embd) : nullptr;
-        f.d_signs = f.had_d ? hadamard_signs((int) f.n_ff) : nullptr;
+        if (f.had_gu || f.had_d) f.had_owner = owner;
+        f.gu_signs = f.had_gu ? owner->sign_vector((int) f.n_embd) : nullptr;
+        f.d_signs = f.had_d ? owner->sign_vector((int) f.n_ff) : nullptr;
         // explicit signs are per width: a width without a vector would silently mean identity signs
         if (!h.signs.empty() && ((f.had_gu && !f.gu_signs) || (f.had_d && !f.d_signs))) {
             err = "experts.hadamard: no sign vector for layer " + std::to_string(l) + "'s expert width";
