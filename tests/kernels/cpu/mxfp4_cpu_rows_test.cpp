@@ -213,8 +213,14 @@ int check_extremes(Mode mode) {
         }
         ap[t] = acts[t].data();
     }
-    const auto traits = wide ? ggml_get_type_traits_cpu_avx512 : ggml_get_type_traits_cpu_avx2;
-    const auto* dot = traits(GGML_TYPE_MXFP4);
+    const ggml_type_traits_cpu* dot = nullptr;
+    if constexpr (basalt::platform::kArm64) {
+        (void) wide;
+        dot = ggml_get_type_traits_cpu(GGML_TYPE_MXFP4);
+    } else {
+        const auto traits = wide ? ggml_get_type_traits_cpu_avx512 : ggml_get_type_traits_cpu_avx2;
+        dot = traits(GGML_TYPE_MXFP4);
+    }
     const cpu::SwiGlu glu{};
     std::vector<std::vector<float>> ref_gu(T, std::vector<float>(rows)), ref_dn(T, std::vector<float>(rows));
     for (int r = 0; r < rows; ++r) {
