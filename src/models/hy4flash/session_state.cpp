@@ -30,7 +30,7 @@ std::string Session::kv_pool_line() const {
     char line[200];
     const core::KvPool& p = m_.kv_pool(0).pool;
     std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
-                  (double) p.budget() / 1048576.0, (double) kv_bytes() / 1048576.0);
+                  (double) p.budget() / 1048576.0, (double) (pk_[0].backing() + pk_[1].backing()) / 1048576.0);
     return line;
 }
 
@@ -70,10 +70,17 @@ Session::ExpertCounts Session::expert_counts() const { return core::tier_counts(
 std::vector<Session::CardExperts> Session::experts_by_card() const { return core::tier_cards(tiers()); }
 
 // the conversation's memory as its pools back it now
-int64_t Session::kv_bytes() const {
-    uint64_t n = 0;
-    for (const core::PooledKv& p : pk_) n += p.backing();
-    return (int64_t) n;
+std::vector<Session::CardKv> Session::kv_by_card() const {
+    std::vector<CardKv> out;
+    for (int c = 0; c < m_.cards(); ++c) out.push_back({m_.card_device(c), pk_[(size_t) c].backing()});
+    return out;
+}
+
+std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
+    std::vector<CardKv> out;
+    for (int c = 0; c < m_.cards(); ++c)
+        if (const uint64_t held = m_.kv_pool(c).reservoir.free_bytes(); held > 0) out.push_back({m_.card_device(c), held});
+    return out;
 }
 
 bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {

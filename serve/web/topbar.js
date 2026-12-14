@@ -80,7 +80,7 @@ const BTBar = (function () {
   };
 
   let top = null, page = "console", M = null, locked = false, seen = false, lastName = "", last = "";
-  let open = null, copied = false, copyTimer = 0;
+  let open = null, copied = false, copiedModel = null, copyTimer = 0, modelCopyTimer = 0;
   // a load or unload in flight: one post per click, the control says so until the models list shows it took (the model loading
   // or loaded, or no longer loaded); a failed post restores the controls and the bar says so
   let pending = null, failed = null;
@@ -207,9 +207,14 @@ const BTBar = (function () {
         c.gpus ? f(String(c.gpus), t(c.gpus > 1 ? "topbar.factGpus" : "topbar.factGpu")) : "",
         ins.includes("image") || ins.includes("video") ? `<span class="mo">${ins.includes("image") ? `<i title="${esc(t("topbar.factVision"))}">${ICO.eye}</i>` : ""}${ins.includes("video") ? `<i title="${esc(t("topbar.factVideo"))}">${ICO.film}</i>` : ""}</span>` : ""].filter(Boolean).join("");
       const more = [c.kv ? `${t("topbar.factKv")} ${c.kv}` : "", c.slots ? `${c.slots} ${t("topbar.factSlots")}` : ""].filter(Boolean).join(" · ");
+      const cp = copiedModel === m.id;
+      // "Copied" lies over the facts line, which keeps its place, so the row does not move
+      const done = cp ? `<span class="fx cp">${esc(t("topbar.copied"))}</span>` : "";
+      const line = facts ? `<span class="fxw"><span class="fx${cp ? " gone" : ""}">${facts}</span>${done}</span>` : done;
       const power = ib(m.id, r.power, ICO.power);
-      return `<div class="mi md" role="group" title="${esc([m.id, tip, more].filter(Boolean).join("\n"))}" aria-label="${esc(`${m.id}, ${tip}`)}"><span class="tx"><span class="nm">${esc(m.id)}</span>`
-        + `${facts ? `<span class="fx">${facts}</span>` : ""}</span>${power}${ib(m.id, r.sleep, ICO.sleep)}</div>`;
+      return `<div class="mi md" role="group" title="${esc([m.id, tip, more].filter(Boolean).join("\n"))}" aria-label="${esc(`${m.id}, ${tip}`)}">`
+        + `<button type="button" class="tx${cp ? " ok" : ""}" data-k="rcopy:${esc(m.id)}" data-act="rcopy" data-id="${esc(m.id)}" title="${esc(t("topbar.copyModelTitle"))}" aria-label="${esc(`${m.id}, ${t("topbar.copyModelTitle")}`)}">`
+        + `<span class="nm"><span>${esc(m.id)}</span><i class="ci">${cp ? ICO.check : ICO.copy}</i></span>${line}</button>${power}${ib(m.id, r.sleep, ICO.sleep)}</div>`;
     }).join("");
     return pp(" mdl", rows, t("topbar.models"), "dialog");
   }
@@ -285,6 +290,9 @@ const BTBar = (function () {
     else if (a === "copy") {
       copyText(location.host).then(ok => { if (!ok) return; copied = true; render(); clearTimeout(copyTimer); copyTimer = setTimeout(() => { copied = false; render(); }, 1500); });
     }
+    else if (a === "rcopy") {
+      copyText(id).then(ok => { if (!ok) return; copiedModel = id; render(); clearTimeout(modelCopyTimer); modelCopyTimer = setTimeout(() => { copiedModel = null; render(); }, 1500); });
+    }
     else if (a === "chat") { open = null; render(); BTChat.toggle(); }
     else if (a === "best") { const d = shareData(); if (d) { open = null; render(); BTShare.open(d); } }
     else if (a === "bench") { open = null; render(); BTBench.open(rig); }
@@ -293,7 +301,7 @@ const BTBar = (function () {
     if (e.key === "Escape") { if (open) { const k = open; closeAll(); const b = top.querySelector(`[data-dd="${k}"]`); if (b) b.focus(); } return; }
     if ((e.key === "ArrowDown" || e.key === "ArrowUp") && open) {
       // the menu's items and the model rows' icons, in order; an icon that can't act keeps its place so its reason is read
-      const items = [...top.querySelectorAll(".pp button.mi:not(:disabled), .pp .ib")], i = items.indexOf(document.activeElement);
+      const items = [...top.querySelectorAll(".pp button.mi:not(:disabled), .pp .mi.md button.tx, .pp .ib")], i = items.indexOf(document.activeElement);
       if (!items.length) return;
       e.preventDefault();
       items[(i + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length].focus();

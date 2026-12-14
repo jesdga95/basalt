@@ -13,6 +13,18 @@ if(BASALT_STDIN_STOP_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(stdin_stop_test PROPERTIES TIMEOUT 600)
 endif()
 
+# --gpu-plan's memory section reads only a pack's header, metadata and small sections: each pack is copied that far into a
+# sparse file and planned under read_guard.c, which ends the process on a read of any other byte (real packs:
+# -DBASALT_PLAN_SPARSE_MODELS="<pack>;<pack>", with python3; Linux, where LD_PRELOAD reaches the engine's reads)
+if(BASALT_PLAN_SPARSE_MODELS AND Python3_Interpreter_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_library(read_guard SHARED tests/platform/read_guard.c)
+  target_link_libraries(read_guard PRIVATE ${CMAKE_DL_LIBS})
+  basalt_gpu_test(NAME gpu_plan_sparse_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/gpu_plan_sparse_test.py
+                          $<TARGET_FILE:basalt> $<TARGET_FILE:read_guard> ${BASALT_PLAN_SPARSE_MODELS})
+  set_tests_properties(gpu_plan_sparse_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+endif()
+
 # a conversation's next turn after a sleep gives the tokens it gave before it, its state held by the driver's process
 # checkpoint meanwhile (runs the real engine on a model pack: -DBASALT_SLEEP_WAKE_MODEL=<pack>, with python3; on a
 # card that holds only a part of the experts, -DBASALT_SLEEP_WAKE_ARGS="--expert-cache;N;--adapt-swaps;0")
@@ -647,10 +659,8 @@ add_executable(qsa_dec_fused_parity tests/models/qwen4exp/kernels/qsa_dec_fused_
 target_include_directories(qsa_dec_fused_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(qsa_dec_fused_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME qsa_dec_fused_parity COMMAND qsa_dec_fused_parity 20)
-basalt_gpu_test(NAME qsa_dec_fused_q4_parity COMMAND qsa_dec_fused_parity 20 0 1)
-basalt_gpu_test(NAME qsa_dec_fused_q4_split_parity COMMAND qsa_dec_fused_parity 20 1 1)
-basalt_gpu_test(NAME qsa_dec_fused_fp4_parity COMMAND qsa_dec_fused_parity 20 0 1 1)
-basalt_gpu_test(NAME qsa_dec_fused_fp4_split_parity COMMAND qsa_dec_fused_parity 20 1 1 1)
+basalt_gpu_test(NAME qsa_dec_fused_fp4_parity COMMAND qsa_dec_fused_parity 20 0 1)
+basalt_gpu_test(NAME qsa_dec_fused_fp4_split_parity COMMAND qsa_dec_fused_parity 20 1 1)
 add_executable(qsa_seg_parity tests/models/qwen4exp/kernels/qsa_seg_parity.cpp)
 target_include_directories(qsa_seg_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(qsa_seg_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
@@ -721,7 +731,7 @@ add_executable(kv_k8v5_parity tests/models/qwen4exp/kernels/kv_k8v5_parity.cpp)
 target_include_directories(kv_k8v5_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(kv_k8v5_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_k8v5_parity COMMAND kv_k8v5_parity)
-# Q4_0 KV with Walsh-Hadamard rotation vs a host reference (GPU, synthetic, no model).
+# Q4_0 block quantization used by K8V4 V versus a host reference (GPU, synthetic, no model).
 add_executable(kv_q4_parity tests/models/qwen4exp/kernels/kv_q4_parity.cpp)
 target_include_directories(kv_q4_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(kv_q4_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
@@ -732,13 +742,6 @@ add_executable(kv_nvfp4_parity tests/models/qwen4exp/kernels/kv_nvfp4_parity.cpp
 target_include_directories(kv_nvfp4_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(kv_nvfp4_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_nvfp4_parity COMMAND kv_nvfp4_parity)
-# The fused decode attention on a q4_0 cache against int8: us per call and the GB/s over the bytes each reads.
-if(BASALT_BUILD_BENCH)
-  add_executable(q4_attn_bench tests/models/qwen4exp/kernels/q4_attn_bench.cpp)
-  target_include_directories(q4_attn_bench PRIVATE ${_gpu_include_directories})
-  target_link_libraries(q4_attn_bench PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
-  basalt_gpu_test(NAME q4_attn_bench COMMAND q4_attn_bench)
-endif()
 add_executable(cvec_parity tests/models/qwen4exp/kernels/cvec_parity.cpp)
 target_include_directories(cvec_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(cvec_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})

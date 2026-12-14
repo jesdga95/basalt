@@ -383,6 +383,8 @@ public:
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     bool hold_kv_floor(std::string& err);
+    /// What a card's expert tier leaves free beside its slots (sized for the card set current).
+    core::ExpertTier::Reserve tier_reserve();
 
     // ---- elastic MLA-DSA KV (core/elastic_kv.hpp): with context > kv_base(), each session backs its first
     // kv_base() positions at start (kElasticKvBase solo, kElasticKvBaseBatch batch); more come out of the expert tier
@@ -409,7 +411,8 @@ public:
     }
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
-    int64_t kv_bytes() const override;
+    std::vector<CardKv> kv_by_card() const override;
+    std::vector<CardKv> kv_unmapped_by_card() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     std::string info_words() const override;
     model::Result set_low_memory(bool low, int64_t& expert_slots) override;
@@ -707,7 +710,6 @@ private:
     std::vector<DsaLayerState> dsa_;
     size_t stride_ = 0;
     int win_cap_ = kHcaWinCap;
-    int64_t kv_bytes_ = 0;   ///< fixed HCA KV + compressor state bytes (DSA elastic bytes added live in kv_bytes())
     int64_t backed_ = 0;     ///< positions backed in the elastic MLA-DSA caches
     bool grow_failed_ = false;
     int last_window_n_ = 0;

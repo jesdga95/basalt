@@ -29,6 +29,9 @@ public:
     bool ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream = nullptr, KvReservoir* reservoir = nullptr);
     /// The device bytes ensure(bytes) would back beyond what is backed now (its rounding included); 0 when it backs nothing.
     uint64_t growth(uint64_t bytes) const;
+    /// The device bytes ensure(bytes) backs from nothing (its rounding included), whatever is backed now; 0 for a plain
+    /// array, which is backed whole from open.
+    uint64_t span(uint64_t bytes) const;
     /// Gives back the whole allocations that lie past `bytes` (the device is synchronised first); the address range stays.
     /// Nothing is released when the device cannot be confirmed idle or the array's backing is uncertain.
     /// With an active `reservoir` the pages go back to it (the floor first, the driver above it).

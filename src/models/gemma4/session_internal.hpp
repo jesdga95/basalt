@@ -175,7 +175,8 @@ public:
     // with experts off the card a chunk's prompt path takes the tier's copies for its staging (PromptPath::begin shrinks
     // it): its chunks read between the windows, which run on the whole tier
     int prefill_beside_rows() const override { return m_.experts_off() ? std::numeric_limits<int>::max() : 1; }
-    int64_t kv_bytes() const override;
+    std::vector<CardKv> kv_by_card() const override;
+    std::vector<CardKv> kv_unmapped_by_card() const override;
     size_t cells_bytes_layer(int l) const { return (g_.shape(l).one ? 1 : 2) * (size_t) m_.context() * cell_bytes(l); }
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;

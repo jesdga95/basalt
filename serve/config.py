@@ -46,9 +46,9 @@ def engine_flags_of(engine_bin: str) -> set[str] | None:
 
 
 def server_options(ap: argparse.ArgumentParser) -> dict:
-    """{name: action} of the server's own options (names without the dashes), apart from --config and --help."""
-    return {o[2:]: act for act in ap._actions for o in act.option_strings
-            if o.startswith("--") and o[2:] not in ("help", "config")}
+    """{name: action} of the server's own options under their names in the flag table (a switch's --no- form is not one),
+    apart from --config."""
+    return {o[2:]: act for act in ap._actions for o in act.option_strings if o[2:] in SERVER_FLAGS and o[2:] != "config"}
 
 
 def grammar_words(known: set[str] | None) -> list[str]:
@@ -141,11 +141,11 @@ def option_words(where: str, key, value, act, here: Path) -> list[str]:
         if not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in value):
             raise ValueError(f"{where}.{key}: a number, a list of numbers or a string")
         return [flag, ",".join(str(x) for x in value)]
-    if name == "kv-pool":                              # true/false as always, or "full", or a count of tokens (300000, "300k", "1M")
-        if isinstance(value, bool):
-            return [flag, "on" if value else "off"]
-        if isinstance(value, float) or not isinstance(value, (str, int)):
-            raise ValueError(f'{where}.{key}: true, false, "full" or a count of tokens (300000, "300k", "1M"), not {value!r}')
+    if name == "kv-pool":                              # true, "full" or a count of tokens (300000, "300k", "1M")
+        if value is True:
+            return [flag, "on"]
+        if isinstance(value, (bool, float)) or not isinstance(value, (str, int)):
+            raise ValueError(f'{where}.{key}: true, "full" or a count of tokens (300000, "300k", "1M"), not {value!r}')
         try:
             return [flag, kv_pool_setting(str(value))]
         except argparse.ArgumentTypeError as e:
@@ -204,11 +204,58 @@ def read_config(path: str) -> dict:
     return raw
 
 
-def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
+SECRET_WORDS = frozenset({"key", "apikey", "token", "secret", "password", "passwd"})
+
+
+def secret_name(name) -> bool:
+    """A setting whose name may hold a secret (api-key, key, token, password, in any spelling): never shown."""
+    words = re.split(r"[^a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1-\2", str(name)).lower())
+    return not SECRET_WORDS.isdisjoint(words)
+
+
+def without_secrets(value):
+    """`value` with every field whose name may hold a secret dropped, at any depth."""
+    if isinstance(value, dict):
+        return {k: without_secrets(v) for k, v in value.items() if not secret_name(k)}
+    if isinstance(value, list):
+        return [without_secrets(v) for v in value]
+    return value
+
+
+def words_without_secrets(words: list[str]) -> list[str]:
+    """Command-line words with every flag whose name may hold a secret dropped, and its value with it."""
+    out, i = [], 0
+    while i < len(words):
+        flag, eq, _ = words[i].partition("=")
+        if flag.startswith("-") and secret_name(flag.lstrip("-")):
+            i += 1 if eq or i + 1 == len(words) or words[i + 1].startswith("--") else 2
+            continue
+        out.append(words[i])
+        i += 1
+    return out
+
+
+def settings_view(config: str | None, cli: list[str]) -> dict:
+    """What the server was started with, for the console chat (/api/salty/config): the --config file as written and
+    the command line as typed, with no secret in either."""
+    view = {"command_line": words_without_secrets(cli)}
+    if config:
+        view["config_path"] = os.path.abspath(config)
+        view["config"] = without_secrets(read_config(config))
+    return view
+
+
+def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] | None = None) -> ConfigFile:
     """A --config JSON file {"version": 2, "server": {...}, "engine": {...}, "models": [{...}]}. `server` holds what the
     whole server shares; `engine` what applies to every model that takes it; each entry of `models` names one model, and
     its settings win over `engine`'s. Engine flags map to values (true: switch, false: off, a list: several values). Paths
-    are relative to the file; ValueError for anything else."""
+    are relative to the file; ValueError for anything else. Given `errors`, a setting that is wrong adds its message there
+    and the rest is still read (the file's structure must be right to get that far); without it the first one is raised."""
+    def refuse(e: ValueError) -> None:
+        if errors is None:
+            raise e
+        errors.append(str(e))
+
     raw = read_config(path)
     server, shared, entries = raw.get("server", {}), raw.get("engine", {}), raw["models"]
     for k, v in (("server", server), ("engine", shared)):
@@ -219,53 +266,63 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
     for section in (server, shared, *entries):
         for key in section:
             if re.sub(r"[^a-z]", "", str(key).lower()).startswith("apikey"):
-                raise ValueError("api-key can't be set in a config file; pass --api-key on the command line")
+                refuse(ValueError("api-key can't be set in a config file; pass --api-key on the command line"))
     here = config_dir(path)
     known = server_options(ap)
     server_argv: list[str] = []
     for key, value in server.items():
-        name = config_name(key)
-        if name == "engine-bin":
-            raise ValueError("server.engine-bin: engine-bin is set by basalt serve")
-        if name in ENTRY_OPTIONS or name in MODEL_OPTIONS:
-            raise ValueError(f'server.{key}: a model setting, set it under "engine" or in a model entry')
-        if name not in known:
-            raise ValueError(f'server.{key}: not a server option (engine flags go under "engine")')
-        server_argv += option_words("server", key, value, known[name], here)
+        try:
+            name = config_name(key)
+            if name == "engine-bin":
+                raise ValueError("server.engine-bin: engine-bin is set by basalt serve")
+            if name in ENTRY_OPTIONS or name in MODEL_OPTIONS:
+                raise ValueError(f'server.{key}: a model setting, set it under "engine" or in a model entry')
+            if name not in known:
+                raise ValueError(f'server.{key}: not a server option (engine flags go under "engine")')
+            server_argv += option_words("server", key, value, known[name], here)
+        except ValueError as e:
+            refuse(e)
     shared_model: dict[str, list[str]] = {}
     shared_engine: dict[str, list[str]] = {}
     for key, value in shared.items():
-        name = config_name(key)
-        if name in ENTRY_OPTIONS:
-            raise ValueError(f"engine.{key}: set it in a model entry")
-        if name in MODEL_OPTIONS:
-            shared_model[name] = option_words("engine", key, value, known[name], here)
-        elif name in known:
-            raise ValueError(f'engine.{key}: a server option, set it under "server"')
-        else:
-            shared_engine[name] = engine_words(key, value)
+        try:
+            name = config_name(key)
+            if name in ENTRY_OPTIONS:
+                raise ValueError(f"engine.{key}: set it in a model entry")
+            if name in MODEL_OPTIONS:
+                shared_model[name] = option_words("engine", key, value, known[name], here)
+            elif name in known:
+                raise ValueError(f'engine.{key}: a server option, set it under "server"')
+            else:
+                shared_engine[name] = engine_words(key, value)
+        except ValueError as e:
+            refuse(e)
     models: list[ModelEntry] = []
     for i, entry in enumerate(entries):
         where = f"models[{i}]"
         if not isinstance(entry.get("model"), str) or not entry["model"].strip():
-            raise ValueError(f'{where}: "model" names the model file')
+            refuse(ValueError(f'{where}: "model" names the model file'))
+            entry = {**entry, "model": "?"}
         entry_model: dict[str, list[str]] = {}
         entry_engine: dict[str, list[str]] = {}
         for key, value in entry.items():
-            name = config_name(key)
-            if name in ENTRY_OPTIONS or name in MODEL_OPTIONS:
-                entry_model[name] = option_words(where, key, value, known[name], here)
-            elif name in known:
-                raise ValueError(f'{where}.{key}: a server option, set it under "server"')
-            else:
-                entry_engine[name] = engine_words(key, value)
+            try:
+                name = config_name(key)
+                if name in ENTRY_OPTIONS or name in MODEL_OPTIONS:
+                    entry_model[name] = option_words(where, key, value, known[name], here)
+                elif name in known:
+                    raise ValueError(f'{where}.{key}: a server option, set it under "server"')
+                else:
+                    entry_engine[name] = engine_words(key, value)
+            except ValueError as e:
+                refuse(e)
         argv = [w for k, words in shared_model.items() if k not in entry_model for w in words]
         argv += [w for words in entry_model.values() for w in words]
         s_words = [w for k, words in shared_engine.items() if k not in entry_engine for w in words]
         own_words = [w for words in entry_engine.values() for w in words]
         vision_exe = entry.get("vision-exe") or entry.get("vision_exe")
         if vision_exe is not None and not isinstance(vision_exe, str):
-            raise ValueError(f'{where}.vision-exe: expected a string path')
+            refuse(ValueError(f'{where}.vision-exe: expected a string path'))
         models.append(ModelEntry(str(here / os.path.expanduser(entry["model"])), argv, s_words, own_words, vision_exe))
     return ConfigFile(server_argv, models)
 
@@ -323,7 +380,7 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
     # the engine takes it as its flag (a model of one slot has none and refuses it)
     if a.max_running:
         (cli_words if a_cli.max_running else file_words).extend(["--max-running", str(a.max_running)])
-    if a.kv_pool != "on":   # a floor of KV held from start (full: every slot's whole context; off: the old word for full)
+    if a.kv_pool != "on":   # a floor of KV held from start (full: every slot's whole context)
         (cli_words if a_cli.kv_pool != "on" else file_words).extend(["--kv-pool", a.kv_pool])
     return a, file_argv + cli, file_words, cli_words
 
@@ -382,7 +439,7 @@ def start_items(file_words: list[str], cli_words: list[str], grammar: tuple[bool
 
 def slots_text(slots: int, per_slot: int, kv_pool: str) -> str:
     """The startup slot line: the slots and the context each one can reach (the KV pool) or holds (--kv-pool full)."""
-    return f"slots {slots} \u00d7 {'' if kv_pool in ('full', 'off') else 'up to '}{per_slot} ctx"
+    return f"slots {slots} \u00d7 {'' if kv_pool == 'full' else 'up to '}{per_slot} ctx"
 
 
 def with_spec(items: list[str], spec) -> list[str]:
@@ -576,9 +633,9 @@ KV_POOL_TOKENS = re.compile(r"[1-9][0-9]{0,11}[kKM]?")
 
 
 def kv_pool_setting(text: str) -> str:
-    """argparse type: on, off (the old word for full), full, or a count of tokens: a whole number, with k (x1000) or M (x1000000)."""
+    """argparse type: on, full, or a count of tokens: a whole number, with k (x1000) or M (x1000000)."""
     t = text.strip()
-    if t in ("on", "off", "full") or KV_POOL_TOKENS.fullmatch(t):
+    if t in ("on", "full") or KV_POOL_TOKENS.fullmatch(t):
         return t
     raise argparse.ArgumentTypeError(f"expected on, full or a count of tokens (300000, 300k, 1M; k is x1000, M is x1000000), not {text!r}")
 
@@ -644,7 +701,7 @@ def video_tokens(text: str) -> int:
 CONVERTERS = {"int": int, "float": float, "lower": str.lower, "running-count": running_count, "kv-pool": kv_pool_setting,
               "vision": vision_setting, "image-url-host": image_url_host, "budget": budget_count, "answer-room": answer_room,
               "cost": cost_rate, "video-tokens": video_tokens}
-ACTIONS = {"switch": "store_true", "append": "append", "const": "store_const", "on-off": argparse.BooleanOptionalAction}
+ACTIONS = {"switch": "store_true", "append": "append", "on-off": argparse.BooleanOptionalAction}
 
 
 def parser_arguments(key: str, entry: dict) -> dict:
@@ -664,8 +721,6 @@ def parser_arguments(key: str, entry: dict) -> dict:
         kw["metavar"] = flag["value"]
     if "choices" in flag:
         kw["choices"] = tuple(flag["choices"])
-    if "dest" in flag:
-        kw["dest"] = flag["dest"]
     if "default" in flag:
         default = flag["default"]
         kw["default"] = str(ROOT / default[len("{root}/"):]) if isinstance(default, str) and default.startswith("{root}/") else default

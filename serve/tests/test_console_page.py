@@ -358,8 +358,10 @@ const getEl = sel => {
   return els.get(sel);
 };
 const posts = [];
+const copied = [];
 const ctx = {
   document: { querySelector: getEl, addEventListener() {}, createElement: makeEl, hidden: false, activeElement: null },
+  navigator: { clipboard: { writeText: s => { copied.push(s); return Promise.resolve(); } } }, isSecureContext: true,
   sessionStorage: { getItem: () => null, setItem() {} }, location: { hash: "", host: "localhost" },
   fetch: (path, opts) => {
     if (!opts || opts.method !== "POST") return new Promise(() => {});
@@ -370,7 +372,7 @@ const ctx = {
   setTimeout() { return 1; }, clearTimeout() {}, performance: { now: () => 0 }, devicePixelRatio: 1,
   window: { addEventListener() {} }, console,
   AbortController: class { constructor() { this.signal = { aborted: false }; } abort() { this.signal.aborted = true; } },
-  TextDecoder, CSS: { escape: v => v },
+  TextDecoder, CSS: { escape: v => v }, setImmediate,
 };
 // app.js resolves UI strings through BTI18N; give the vm the English dictionary, as test_web_logs.cjs does
 const enCtx = { window: {} };
@@ -388,6 +390,7 @@ ctx.BTI18N = {
   tag: "en-US", lang: "en", onChange() {}, apply() {},
 };
 vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + unwrapApp(process.argv[3]) + `
+  globalThis.done = (async () => {
   start();                                                   // shown: draws, and the log stream opens
   const idle = { state: "idle", queued: 0 }, loading = { state: "loading", queued: 0 }, asleep = { state: "asleep", queued: 0 };
   const parkedAndActive = [
@@ -409,6 +412,11 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
   click({ dd: "model" });
   out.rows = rowsOf(hdr.innerHTML);
   out.parkedBar = barName();                                   // a parked model is not counted as loaded
+  click({ act: "rcopy", id: "B" });
+  await new Promise(r => setImmediate(r));
+  out.copied = copied.slice();
+  out.copiedMarkup = hdr.innerHTML;
+  out.postsAfterCopy = posts.length;
   click({ act: "rwake", id: "A" });                            // parked A: wakes via v1/load, which swaps it in
   out.postsAfterParkedClick = posts.slice();
   BTBar.settle(parkedAndActive);                               // still asleep: stays pending
@@ -458,8 +466,9 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
   out.idleAsleepRows = rowsOf(hdr.innerHTML);
   click({ act: "rwake", id: "A" });                            // asleep in its own process: wake names it
   out.posts = posts.slice();
-  globalThis.out = out;`, Object.assign(ctx, { posts }));
-process.stdout.write(JSON.stringify(ctx.out));
+  globalThis.out = out;
+  })();`, Object.assign(ctx, { posts, copied }));
+ctx.done.then(() => process.stdout.write(JSON.stringify(ctx.out)), e => { console.error(e); process.exit(1); });
 """
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
             f.write(script)
@@ -469,27 +478,31 @@ process.stdout.write(JSON.stringify(ctx.out));
         self.assertEqual(r.returncode, 0, r.stderr)
         o = json.loads(r.stdout)
         self.assertEqual(o["rows"], [
-            {"label": "A, Asleep", "icons": ["unrow on go", "rwake on go"]},
-            {"label": "B, Loaded", "icons": ["unrow on go", "rsleep go"]},
+            {"label": "A, Asleep", "icons": ["rcopy go", "unrow on go", "rwake on go"]},
+            {"label": "B, Loaded", "icons": ["rcopy go", "unrow on go", "rsleep go"]},
         ])
         self.assertEqual(o["parkedBar"], "B")
+        self.assertEqual(o["copied"], ["B"])
+        self.assertEqual(o["postsAfterCopy"], 0)
+        self.assertIn('class="tx ok" data-k="rcopy:B"', o["copiedMarkup"])
+        self.assertIn('<span class="fx cp">Copied</span>', o["copiedMarkup"])
         self.assertEqual(o["postsAfterParkedClick"], [{"path": "v1/load", "body": {"model": "A"}}])
         self.assertTrue(o["pendingWhileAsleep"])
         self.assertTrue(o["clearedOnLoading"])
         self.assertTrue(o["clearedOnWake"])
         self.assertEqual(o["unloadPosts"], [{"path": "v1/unload", "body": {"model": "B"}}])
         self.assertEqual(o["busyRows"], [
-            {"label": "A, Loaded", "icons": ["unrow on off", "rsleep off"]},
-            {"label": "B, Loaded", "icons": ["unrow on go", "rsleep go"]},
-            {"label": "C, Load", "icons": ["rload go", "rsleep off"]},
+            {"label": "A, Loaded", "icons": ["rcopy go", "unrow on off", "rsleep off"]},
+            {"label": "B, Loaded", "icons": ["rcopy go", "unrow on go", "rsleep go"]},
+            {"label": "C, Load", "icons": ["rcopy go", "rload go", "rsleep off"]},
         ])
         self.assertEqual(o["busyTitles"], 2)
         self.assertEqual(o["twoBar"], "2 models loaded")
         self.assertTrue(o["onlyParkedHeroEmpty"])
         self.assertIn("Select a model", o["onlyParkedState"])
         self.assertEqual(o["idleAsleepRows"], [
-            {"label": "A, Asleep", "icons": ["unrow on go", "rwake on go"]},
-            {"label": "B, Load", "icons": ["rload go", "rsleep off"]},
+            {"label": "A, Asleep", "icons": ["rcopy go", "unrow on go", "rwake on go"]},
+            {"label": "B, Load", "icons": ["rcopy go", "rload go", "rsleep off"]},
         ])
         self.assertEqual(o["posts"], [{"path": "v1/load", "body": {"model": "A"}}, {"path": "v1/load", "body": {"model": "A"}},
                                       {"path": "sleep", "body": {"model": "B"}},

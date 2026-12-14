@@ -142,18 +142,18 @@ int main() {
     }
     {   // the flag value
         int64_t v = 7;
-        bool off = false;
         std::string e;
         using namespace basalt::core;
-        check(parse_kv_floor("on", v, off, e) && v == 0 && !off, "on");
-        check(parse_kv_floor("full", v, off, e) && v == kKvFloorFull && !off, "full");
-        check(parse_kv_floor("off", v, off, e) && v == kKvFloorFull && off, "off is full, said so");
-        check(parse_kv_floor("300000", v, off, e) && v == 300000, "a plain count");
-        check(parse_kv_floor("300k", v, off, e) && v == 300000, "k is x1000");
-        check(parse_kv_floor("1M", v, off, e) && v == 1000000, "M is x1000000");
-        check(!parse_kv_floor("0", v, off, e) && !parse_kv_floor("", v, off, e) && !parse_kv_floor("-5", v, off, e) &&
-                  !parse_kv_floor("12x", v, off, e) && !parse_kv_floor("k", v, off, e) && !parse_kv_floor("fulll", v, off, e),
+        check(parse_kv_floor("on", v, e) && v == 0, "on");
+        check(parse_kv_floor("full", v, e) && v == kKvFloorFull, "full");
+        check(parse_kv_floor("300000", v, e) && v == 300000, "a plain count");
+        check(parse_kv_floor("300k", v, e) && v == 300000, "k is x1000");
+        check(parse_kv_floor("1M", v, e) && v == 1000000, "M is x1000000");
+        check(!parse_kv_floor("0", v, e) && !parse_kv_floor("", v, e) && !parse_kv_floor("-5", v, e) &&
+                  !parse_kv_floor("12x", v, e) && !parse_kv_floor("k", v, e) && !parse_kv_floor("fulll", v, e) &&
+                  !parse_kv_floor("off", v, e),
               "anything else is refused");
+        check(e == "on, full or a count of tokens (300000, 300k, 1M: k is x1000, M is x1000000)", "the refusal names the values");
     }
     if (fails == 0) std::printf("kv_reservoir_test: ok\n");
     return fails == 0 ? 0 : 1;
