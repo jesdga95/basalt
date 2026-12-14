@@ -189,14 +189,18 @@ struct LoopQsaSnapArgs {
     const int32_t* steps = nullptr;
     int step_stride = 0;
     int64_t page_size = 4;
+    int64_t n_blocks = 0;   // the state's pages: a block past them has no page (nor a page-table entry)
     const float* tail_src = nullptr;
     float* tail_dst = nullptr;
     int64_t tail_floats = 0;
+    // the indexer's pooled rows: the state's row is the block (its rows `state_stride` floats apart), the image's is
+    // the slot (`pooled_floats` apart); `capture` says which side is the source
     const float* pooled_src = nullptr;
     float* pooled_dst = nullptr;
-    int64_t pooled_stride = 0;
+    int64_t state_stride = 0;
     int64_t pooled_floats = 0;
     int64_t pooled_rows = 0;
+    bool capture = true;
     const int32_t* bpos_src = nullptr;
     int32_t* bpos_dst = nullptr;
 };
@@ -213,7 +217,7 @@ __global__ void loop_qsa_snap_kernel(const LoopQsaSnapArgs a) {
     if (s >= a.slots) return;
     const int64_t first = a.steps != nullptr ? (int64_t) a.steps[kStepPos] : a.cell0;
     const int64_t block = first / a.page_size + s;
-    for (int k = 0; k < a.n; ++k) {
+    for (int k = 0; k < a.n && block < a.n_blocks; ++k) {
         const LoopQsaSnapEntry& e = a.e[k];
         if (e.src == nullptr || e.dst == nullptr || e.page_bytes == 0) continue;
         const int64_t sp = loop_snap_page(e.src_kind, block, s, a.page_table);
@@ -229,8 +233,9 @@ __global__ void loop_qsa_snap_kernel(const LoopQsaSnapArgs a) {
         if (a.bpos_src != nullptr && threadIdx.x == 0) *a.bpos_dst = *a.bpos_src;
     }
     if (a.pooled_src != nullptr && block < a.pooled_rows) {
-        const float* src = a.pooled_src + (size_t) block * (size_t) a.pooled_stride;
-        float* dst = a.pooled_dst + (size_t) s * (size_t) a.pooled_floats;
+        const size_t state_row = (size_t) block * (size_t) a.state_stride, image_row = (size_t) s * (size_t) a.pooled_floats;
+        const float* src = a.pooled_src + (a.capture ? state_row : image_row);
+        float* dst = a.pooled_dst + (a.capture ? image_row : state_row);
         for (int64_t j = threadIdx.x; j < a.pooled_floats; j += blockDim.x) dst[j] = src[j];
     }
 }
@@ -367,6 +372,8 @@ bool loop_state_copy(const core::SessionState& ss, const core::ModelGeometry& g,
         a.steps = steps;
         a.step_stride = step_stride;
         a.page_size = std::max<int64_t>(s.page_size, 1);
+        a.n_blocks = st.n_pages > 0 ? st.n_pages : INT64_MAX;
+        a.capture = capture;
         const QsaSnapLayout lay = snap_layout(st, g);
         uint64_t arr_off = 0;
         for (int i = 0; i < lay.n; ++i) {
@@ -384,7 +391,8 @@ bool loop_state_copy(const core::SessionState& ss, const core::ModelGeometry& g,
                 e.src_kind = kSnapDense;
                 e.src_stride = lay.page[i];
                 e.dst_kind = st.kv_mode == 0 ? kSnapTable : kSnapBlock;
-                e.dst = (uint8_t*) lay.wr[i];
+                // streamed: the host copy, by block, is the authority the capture read; VRAM holds only the slots
+                e.dst = (uint8_t*) (st.kv_mode == 0 ? lay.wr[i] : const_cast<void*>(lay.rd[i]));
                 e.dst_stride = lay.page[i];
                 if (st.kv_mode != 0 && lay.wr[i] != nullptr && a.n < 8) {   // the resident slot is stale too
                     LoopQsaSnapEntry& sl = a.e[a.n++];
@@ -415,7 +423,7 @@ bool loop_state_copy(const core::SessionState& ss, const core::ModelGeometry& g,
             a.bpos_src = img_bpos; a.bpos_dst = st.idx_block_pos;
         }
         a.tail_floats = tail_off;
-        a.pooled_stride = st.idx_pooled_stride;
+        a.state_stride = st.idx_pooled_stride;
         a.pooled_floats = s.idx_dim;
         const unsigned grid = (unsigned) std::max<int64_t>(want, 1);
         loop_qsa_snap_kernel<<<grid, 128, 0, cs>>>(a);
