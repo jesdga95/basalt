@@ -405,9 +405,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     max_blocks_ = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
     attn_scratch_floats_ = (int64_t) basalt::kernels::qsa_decode_attn_scratch_floats(cap_, s);
 
-    const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
-    const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
-    const uint64_t IQ = (uint64_t) g.idx_q_heads, ID = (uint64_t) g.idx_key_dim;
+    const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, K = (uint64_t) ss.k;
+    const uint64_t NH = (uint64_t) g.n_head, NKV = (uint64_t) g.n_head_kv;
+    const uint64_t IQ = (uint64_t) g.idx_q_heads;
     // the looped adapter's extra passes run on state slots after the base ones
     lp_ = ss.loop;
     loop_ = loop_runs(lp_, lb_, le_);
@@ -415,7 +415,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     step_layer_.clear();
     for (const LoopStep& st : steps_) step_layer_.push_back(st.layer);
     const uint64_t nG = (uint64_t) (g.n_gdn_layers() + loop_extra_gdn(g, lp_, lb_, le_));
-    const uint64_t LT = loop_ ? T : 0;
     lora_rank_ = loop_ ? lp_->max_rank() : 0;
     // ---- mapped staging
     bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
