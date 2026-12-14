@@ -329,7 +329,7 @@ window.BASALT_LOCALES.it = {
   "experts.shownLine": "{per} esperti per cella · Bagliore: più attivi del solito",
   "experts.weightsMapTitle": "I pesi in 576 parti, layer per layer dall'alto in basso, ognuna colorata in base a dove si trova. Mentre una richiesta è in corso, la scansione scende una riga alla volta: accelera al ritmo del decode e rallenta dove i pesi arrivano dalla RAM.",
   "experts.splitTitle": "Ogni cella è 1/{cells} degli accessi agli esperti dell'ultima richiesta, colorata in base a dove sono stati serviti.",
-  "experts.ssdLine": "{n} esperti su SSD ({gib} GiB) · libera {gib} GiB di RAM",
+  "experts.ssdLine": "{n} esperti su SSD ({gib} GiB) · servono altri {gib} GiB di RAM",
   "experts.weightsInRam": "{gib} GiB di pesi in RAM",
   "experts.weightsOnSsd": "{gib} GiB di pesi su SSD",
   "experts.weightsSplitTitle": "Ogni cella è 1/{cells} dei byte dei pesi, colorata in base a dove si trovano.",
