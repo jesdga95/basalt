@@ -62,8 +62,8 @@ bool overlap(const void* a, size_t an, const void* b, size_t bn) {
 }
 void native_moe_combine(const float* parts, const float* weights, const float* shared,
                         float* output, int64_t n_embd, int64_t k, void* stream) {
-    if (!stream || n_embd <= 0 || n_embd > std::numeric_limits<int>::max() || k < 1 || k > 15)
-        throw std::invalid_argument("native MoE combine requires a stream, positive width and 1..15 experts");
+    if (!stream || n_embd <= 0 || n_embd > std::numeric_limits<int>::max() || k < 1 || k > 16)
+        throw std::invalid_argument("native MoE combine requires a stream, positive width and 1..16 experts");
     const size_t row_bytes = size_t(n_embd) * sizeof(float);
     const size_t part_bytes = row_bytes * size_t(k), weight_bytes = size_t(k) * sizeof(float);
     if (!valid_span(parts, part_bytes) || !valid_span(weights, weight_bytes) || !valid_span(output, row_bytes)
@@ -79,8 +79,8 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
 }
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
                               int64_t n_embd, int64_t k, int n_tok, void* stream) {
-    if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
-        throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..15 experts, tokens");
+    if (!stream || n_embd <= 0 || k < 1 || k > 16 || n_tok < 1)
+        throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..16 experts, tokens");
     launch_pdl(combine, dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), dim3(256), 0,
                static_cast<cudaStream_t>(stream), parts, weights, shared, output, n_embd, int(k));
     const auto error = cudaGetLastError();
@@ -266,10 +266,10 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
                      const volatile uint32_t* peer_done_m, const volatile uint32_t* host_flag_m, uint32_t ring,
                      void* stream, bool dep, const volatile uint32_t* tag_done, const volatile uint32_t* cpu_done,
                      unsigned* cpu_seen, const float* shared_gate) {
-    if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 ||
+    if (!stream || n_embd <= 0 || k < 1 || k > 16 || n_tok < 1 ||
         (cpu_done != nullptr && (dep || tag_done == nullptr || cpu_seen == nullptr)))
-        throw std::invalid_argument("dec_moe_combine requires a stream, width, 1..15 experts, tokens");
-    if (dm_combine4_on() && peer_done_m == nullptr && n_embd % 4 == 0 && k <= 10) {
+        throw std::invalid_argument("dec_moe_combine requires a stream, width, 1..16 experts, tokens");
+    if (dm_combine4_on() && peer_done_m == nullptr && n_embd % 4 == 0 && k <= 16) {
         cudaLaunchAttribute at[1];
         at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
         at[0].val.programmaticStreamSerializationAllowed = 1;
@@ -282,18 +282,23 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
         const int ki = int(k);
         const volatile uint32_t* none = nullptr;
         unsigned* nseen = nullptr;
-        if (cpu_done != nullptr)
-            (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, false, true, true>, parts, peer_rows_m, cpu_rows_m, plan,
-                                      weights, shared, output, n_embd, ki, tag_done, ring, cpu_done, cpu_seen, shared_gate);
-        else if (dep && tag_done != nullptr)
-            (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, true, true>, parts, peer_rows_m, cpu_rows_m, plan, weights,
-                                      shared, output, n_embd, ki, tag_done, ring, none, nseen, shared_gate);
-        else if (dep)
-            (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, true>, parts, peer_rows_m, cpu_rows_m, plan, weights,
-                                      shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate);
-        else
-            (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, false>, parts, peer_rows_m, cpu_rows_m, plan, weights,
-                                      shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate);
+        auto launch_km = [&](auto km_tag) {
+            constexpr int KM = decltype(km_tag)::value;
+            if (cpu_done != nullptr)
+                (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<KM, false, true, true>, parts, peer_rows_m, cpu_rows_m, plan,
+                                          weights, shared, output, n_embd, ki, tag_done, ring, cpu_done, cpu_seen, shared_gate);
+            else if (dep && tag_done != nullptr)
+                (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<KM, true, true>, parts, peer_rows_m, cpu_rows_m, plan, weights,
+                                          shared, output, n_embd, ki, tag_done, ring, none, nseen, shared_gate);
+            else if (dep)
+                (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<KM, true>, parts, peer_rows_m, cpu_rows_m, plan, weights,
+                                          shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate);
+            else
+                (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<KM, false>, parts, peer_rows_m, cpu_rows_m, plan, weights,
+                                          shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate);
+        };
+        if (k <= 10) launch_km(std::integral_constant<int, 10>{});
+        else launch_km(std::integral_constant<int, 16>{});
         const auto error = cudaGetLastError();
         if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
         return;
