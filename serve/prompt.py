@@ -6,7 +6,6 @@ reply segment, engines that take ids), and `+` gives the id list those paths ext
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 from serve.engine.errors import KvRoomRefused, split_err
 
 
@@ -34,15 +33,6 @@ def overflow_error(n: int, max_new: int, ctx: int) -> ValueError:
 def kv_room_error(message: str) -> KvRoomRefused:
     """`message` is the engine's: the prompt's tokens and the KV pool's reason."""
     return KvRoomRefused(f"request exceeds the context window: {message}; requests are never truncated")
-
-
-@dataclass(frozen=True)
-class PromptReference:
-    handle: int
-    tokens: int
-
-    def __len__(self):
-        return self.tokens
 
 
 class PromptText:

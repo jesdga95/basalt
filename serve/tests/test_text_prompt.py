@@ -71,7 +71,7 @@ class TextPrompt(unittest.TestCase):
                 self.assertEqual([t for t in engine.generate(prompt, 100, {}, threading.Event()) if t is not None], [8])
             self.assertEqual((prompt.n, prompt.max_new), (2, 6))
             engine.close()
-            self.assertIn(b"GEN 6 #1", seen.read_bytes())
+            self.assertIn(b"GEN 6 clip=1 #1", seen.read_bytes())
             self.assertIn(b"PFREE 1", seen.read_bytes())
 
     def test_context_alias_rejects_overflow_and_releases_the_held_prompt(self):

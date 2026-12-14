@@ -6,7 +6,7 @@ import time
 
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine.errors import EngineDied, EngineError
-from serve.prompt import PromptReference, PromptText
+from serve.prompt import PromptText
 from serve.engine.process_control import PP_CHUNK_MAX, PP_FLOOR_TOK_S, PP_SLACK, _WAKE, _attach_wake
 from serve.engine.process_lines import request_err
 
@@ -22,22 +22,6 @@ class EngineSolo:
         and every token yielded but the last, so a next request that extends them reads only its new tokens.
         `stamps` (a dict): the request's `admitted` time (time.time()) is set in it when the engine first starts reading
         its prompt, and taken back should the KV pool send it back to wait; a later pass keeps the first one."""
-        if (isinstance(ids, PromptText) and 0 < ids.context < self.max_context
-                and not getattr(self, "batch", 0) and self.info.get("text_prompt") and not embeddings):
-            handle, tokens = self._hold_prompt(ids, embeddings)
-            born = self.gen
-            try:
-                max_new = ids.settle(tokens, int(max_new), self.max_context)
-                yield None
-                yield from self._generate_once(PromptReference(handle, tokens), max_new, sampling, cancel,
-                                               embeddings, session, stop_soon, pin_session, stamps)
-            finally:
-                if born == self.gen and self.alive():
-                    try:
-                        self._send(f"PFREE {handle}")
-                    except EngineDied:
-                        pass
-            return
         fallback = getattr(embeddings, "legacy_path", None)
         if fallback is None:
             yield from self._generate_once(ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session,
@@ -63,10 +47,14 @@ class EngineSolo:
         if text is not None and (embeddings or not self.info.get("text_prompt")):
             ids, max_new = text.resolve(int(max_new), self.max_context)    # this engine takes ids
             text = None
-        if getattr(self, "batch", 0):
-            yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings, session, stop_soon,
-                                             pin_session=pin_session, stamps=stamps)
+        if getattr(self, "batch", 0) or (text is not None and 0 < text.context < self.max_context):
+            yield from self.generate_held(ids, max_new, sampling, cancel, embeddings, session, stop_soon,
+                                          pin_session=pin_session, stamps=stamps)
             return
+        yield from self._generate_solo(ids, max_new, sampling, cancel, embeddings, stop_soon, stamps=stamps)
+
+    def _generate_solo(self, ids, max_new, sampling, cancel, embeddings, stop_soon, handle=None, stamps=None):
+        text = ids if isinstance(ids, PromptText) and handle is None else None
         self.progress = None
         self._reset_read()
         self.prefill_tok_s_mean = None
@@ -78,7 +66,7 @@ class EngineSolo:
         else:
             head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
                 f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
-            body = f"#{ids.handle}" if isinstance(ids, PromptReference) else ','.join(str(int(t)) for t in ids)
+            body = f"#{handle}" if handle is not None else ','.join(str(int(t)) for t in ids)
             payload = f"{head} {body}\n"
         proc, wlock = self.proc, self._wlock()
         try:

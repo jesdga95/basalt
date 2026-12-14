@@ -11,7 +11,7 @@ from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bia
 from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
 from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
 from serve.api.openai import checked_n, finish_reason
-from serve.prompt import CTX_SLACK, PromptText
+from serve.prompt import CTX_SLACK, PromptText, primed
 from serve.util.text import stop_strings
 from serve.handler_body import _checked_max_tokens
 
@@ -91,6 +91,25 @@ class RawRoutes:
                           "rep_pen_slope": g("rep_pen_slope")})
         return s
 
+    def _raw_events(self, req, prompt, max_new, sampling, stream, suffix=""):
+        self._take_turn(stream, prompt=prompt)
+        self.svc.load()
+        ctx = self.svc.engine.max_context
+        if ctx <= 0:
+            ctx = getattr(self.svc.engine, "known_ctx", 0)
+        unset = max_new <= 0
+        ctx = self.svc.request_context(ctx)
+        if unset:
+            max_new = max(0, ctx - CTX_SLACK) if ctx else 4096
+        prompt_text = PromptText(self.svc.tok, prompt + suffix, tail=suffix,
+                                 clip=unset or self.svc.fit_max_tokens, context=ctx)
+        prompt_text.max_new = max_new
+        events = self.svc.run_raw(prompt_text, max_new, sampling, self._client_cancel(),
+                                  session=self._session_id(req), live=self.live)
+        if stream and self.svc.request_model in self.svc.context_aliases:
+            return primed(events, prompt_text)
+        return events
+
     def _completions(self, req):
         """OpenAI's POST /v1/completions: the raw prompt continues as the model writes it - no chat
         template, no thinking, no tools.  The samplers are the chat path's plus the horde set (--more-samplers
@@ -123,25 +142,12 @@ class RawRoutes:
             sampling["stop"] = stop
         sampling[BIAS_KEY] = checked_bias(req, self.svc.engine)
         self._open_live("cmpl-" + uuid.uuid4().hex[:24], req)
-        self._take_turn(bool(req.get("stream")), prompt=prompt)
-        self.svc.load()
-        ctx = self.svc.engine.max_context
-        if ctx <= 0:
-            ctx = getattr(self.svc.engine, "known_ctx", 0)
-        unset = max_new <= 0
-        ctx = self.svc.request_context(ctx)
-        if unset:
-            max_new = max(0, ctx - CTX_SLACK) if ctx else 4096
-        prompt_text = PromptText(self.svc.tok, prompt + suffix if suffix else prompt, (), tail=suffix or "",
-                                 clip=unset or self.svc.fit_max_tokens, context=ctx)
-        prompt_text.max_new = max_new
-        cancel = self._client_cancel()
         stream = bool(req.get("stream"))
+        events = self._raw_events(req, prompt, max_new, sampling, stream, suffix or "")
 
         def pieces():
             text = []
-            for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel, session=self._session_id(req),
-                                            live=self.live):
+            for kind, x in events:
                 if kind == "piece":
                     text.append(x)
                     yield x, None
@@ -218,19 +224,7 @@ class RawRoutes:
         if trim_stop is not None and not isinstance(trim_stop, bool):
             raise ValueError("trim_stop: true or false")
         self._open_live("kcpp-" + uuid.uuid4().hex[:24], req)
-        self._take_turn(kobold_stream, prompt=prompt)
-        self.svc.load()
-        ctx = self.svc.engine.max_context
-        if ctx <= 0:
-            ctx = getattr(self.svc.engine, "known_ctx", 0)
-        unset = max_new <= 0
-        ctx = self.svc.request_context(ctx)
-        if unset:
-            max_new = max(0, ctx - CTX_SLACK) if ctx else 4096
-        prompt_text = PromptText(self.svc.tok, prompt, (), clip=unset or self.svc.fit_max_tokens, context=ctx)
-        prompt_text.max_new = max_new
-        cancel = self._client_cancel()
-
+        events = self._raw_events(req, prompt, max_new, sampling, kobold_stream)
         pieces = []
 
         def kept_stop(done):
@@ -239,8 +233,7 @@ class RawRoutes:
 
         def collect():
             text, done = [], None
-            for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel,
-                                            session=self._session_id(req), live=self.live):
+            for kind, x in events:
                 if kind == "piece":
                     text.append(x)
                 elif kind == "done":
@@ -252,8 +245,7 @@ class RawRoutes:
             return self._json(200, {"results": [{"text": text + kept_stop(done)}]})
         self._sse()
         try:
-            for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel,
-                                            session=self._session_id(req), live=self.live):
+            for kind, x in events:
                 if kind == "piece":
                     pieces.append(x)
                     self.wfile.write(b"data: " + json.dumps({"token": x}).encode() + b"\n\n")

@@ -80,6 +80,15 @@ class Startup(unittest.TestCase):
                     code = e.code
         return code, err.getvalue(), p.call_args_list, made[0] if made else None
 
+    def test_context_alias_collisions_fail_before_listening(self):
+        for name in ("b.basalt", "B"):
+            models = [{"model": "a.basalt", "context-alias": [name + "=512"]}, {"model": "b.basalt", "alias": "B"}]
+            for entries in (models, models[::-1]):
+                code, err, _, registry = self.run_main({"models": entries})
+                self.assertEqual(code, 2)
+                self.assertIn(name, err)
+                self.assertIsNone(registry)
+
     def test_every_entry_is_checked_with_its_own_words(self):
         code, _, calls, _ = self.run_main({"engine": {"pool-workers": 8},
                                         "models": [{"model": "a.basalt", "gpu": "all", "gpu-mode": "peer", "kv": "int8", "max-context": 262144},

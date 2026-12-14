@@ -48,6 +48,16 @@ class ContextAliases(Base):
                     self.assertEqual(status, 200, reply)
         self.assertEqual(self.order(), [('start', 'Long')])
 
+    def test_raw_stream_rejects_overflow_before_sending_tokens(self):
+        for path in ('/v1/completions', '/api/extra/generate/stream'):
+            with self.subTest(path=path):
+                status, reply = self.post(path, {'model': 'Short', 'prompt': 'x' * 600, 'stream': True})
+                self.assertEqual(status, 400, reply[:100])
+                self.assertIn('512', reply)
+        status, reply = self.post('/v1/completions', {'model': 'Medium', 'prompt': 'x' * 600, 'stream': True})
+        self.assertEqual(status, 200)
+        self.assertIn('"model": "Medium"', reply)
+
     def test_mixed_concurrent_requests_share_the_engine_and_keep_names(self):
         engine = self.engines['Long']
         engine.batch = 8
@@ -66,6 +76,7 @@ class ContextAliases(Base):
 
     def test_unloading_an_alias_unloads_its_shared_engine(self):
         self.chat('Short')
+        self.wait_until(lambda: not self.router.running)
         self.assertEqual(self.post('/v1/unload', {'model': 'Medium'})[0], 200)
         self.assertEqual(self.order(), [('start', 'Long'), ('end', 'Long')])
         self.chat('Long')
@@ -75,7 +86,7 @@ class ContextAliases(Base):
         parser = build_parser()
         settings = model_settings(parser, ['--model', 'test.basalt', '--context-alias', 'Short=512'])
         args, _, file_words, cli_words = settings[0]
-        self.assertEqual(args.context_alias, ['Short=512'])
+        self.assertEqual(args.context_alias, [('Short', 512)])
         self.assertNotIn('--context-alias', file_words + cli_words)
         for value in ['Short', '=512', 'Short=0', 'Short=-1', 'Short=nope', 'Short=1.5']:
             with self.subTest(value=value), self.assertRaises(SystemExit):

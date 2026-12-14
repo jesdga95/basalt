@@ -6,7 +6,7 @@ import time
 
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine.errors import EngineDied
-from serve.prompt import PromptText, room_error
+from serve.prompt import CLIP_KEY, PromptText, room_error
 
 
 SLOT_MARGIN = 8       # tokens the engine keeps free in a slot's context beyond prompt and answer
@@ -15,9 +15,10 @@ SLOT_MARGIN = 8       # tokens the engine keeps free in a slot's context beyond 
 class EngineBatch:
     """ProcessEngine's batched generation."""
 
-    def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None,
-                         pin_session=False, stamps=None):
-        """--batch: run solo (GEN) while alone, move to a batch slot (BGEN) when others arrive, and return to solo
+    def generate_held(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None,
+                      pin_session=False, stamps=None):
+        """Hold the prompt for batching or to enforce a smaller context before solo generation.
+        --batch: run solo (GEN) while alone, move to a batch slot (BGEN) when others arrive, and return to solo
         when left alone. Prompt reads and admissions take the control lines one at a time; a long read may give way
         to a much shorter waiting one (BYIELD). An early-leaving consumer is STOPped/BSTOPped and drained. The prompt
         goes to the engine once, as a text it tokenizes or as ids, and every run of the request names it by handle."""
@@ -32,8 +33,14 @@ class EngineBatch:
             if isinstance(ids, PromptText):     # counted: an over-long prompt is refused here, before the stream starts
                 max_new = ids.settle(n, int(max_new), self.max_context)
                 yield None
-            yield from self._generate_batched(ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
-                                              pin_session=pin_session, stamps=stamps)
+            if self.batch:
+                yield from self._generate_batched(ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
+                                                  pin_session=pin_session, stamps=stamps)
+            elif not cancel.is_set():
+                if isinstance(ids, PromptText) and ids.clip:
+                    sampling = {**(sampling or {}), CLIP_KEY: True}
+                yield from self._generate_solo(ids, max_new, sampling, cancel, embeddings, stop_soon, handle,
+                                               stamps=stamps)
         finally:
             if held["gen"] == self.gen and self.alive():
                 try:

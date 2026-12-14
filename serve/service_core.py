@@ -289,7 +289,7 @@ class ServiceCore:
         self._literals = value
 
     def served_names(self) -> list[str]:
-        """The model names a request may use: the one /v1/models lists, and the model file's own name."""
+        """The model names a request may use: the names in /v1/models and the model file's name."""
         names = [self.model, *self.context_aliases]
         path = getattr(self.engine, "model_path", None)
         if isinstance(path, str) and path:
