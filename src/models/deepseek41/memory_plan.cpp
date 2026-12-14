@@ -74,11 +74,12 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.kv = ctxp::context_bytes(0, ratios, fmt);
     c.kv_full = ctxp::context_bytes(want, ratios, fmt);
     c.kv_per_token = (ctxp::context_bytes(want + 1024, ratios, fmt) - c.kv_full) / 1024;
-    // the session's own buffers before the tier opens: its expert staging and the drafter beside it
+    // the session's own buffers before the tier opens: its expert staging and the drafter's weights beside it (its
+    // scratch comes later, within the tier's reserve)
     c.workspace = m.session_bytes();
     if (req.draft && !m.pack_.dspark.empty()) {
         uint64_t dsp = 0;
-        if (dspark_weight_bytes(m.pack_, req.draft_experts, req.profile_dir, dsp, err)) c.weights += dsp + kDrafterScratch;
+        if (dspark_weight_bytes(m.pack_, req.draft_experts, req.profile_dir, dsp, err)) c.weights += dsp;
     }
     // ExpertTier::open on what is left, with the tier's spec and reserve
     const core::ExpertTierSpec spec = m.tier_spec(0);
