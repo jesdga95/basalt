@@ -108,6 +108,7 @@ std::string community_row_text(const CommunityRow& r) {
     t += "  \"os\": " + json_quote(r.os) + ",\n";
     t += "  \"quant\": " + json_quote(r.quant) + ",\n";
     t += "  \"kv\": " + json_quote(r.kv) + ",\n";
+    if (!r.ple_io.empty()) t += "  \"ple_io\": " + json_quote(r.ple_io) + ",\n";
     t += "  \"prefill_16k_tps\": " + num(r.prefill_16k_tps, 1) + ",\n";
     t += "  \"prefill_64k_tps\": " + num(r.prefill_64k_tps, 1) + ",\n";
     t += "  \"decode_tps\": " + num(r.decode_tps, 1);
@@ -253,6 +254,7 @@ bool community_parse_row(const std::string& text, CommunityRow& row, std::string
             else if (key == "cpu") row.cpu = s;
             else if (key == "notes") row.notes = s;
             else if (key == "ram_gib") row.ram_gib = number;
+            else if (key == "ple_io") row.ple_io = s;
         }
     }
     return closed ? true : bad("the row is not closed");
@@ -260,7 +262,7 @@ bool community_parse_row(const std::string& text, CommunityRow& row, std::string
 
 bool community_same_setup(const CommunityRow& a, const CommunityRow& b) {
     if (!same_text(lower_ascii(a.submitter), lower_ascii(b.submitter)) || !same_text(a.model, b.model) || !same_text(a.quant, b.quant) ||
-        !same_text(a.cpu, b.cpu) || !same_text(a.os, b.os) || !same_num(a.ram_gib, b.ram_gib))
+        !same_text(a.cpu, b.cpu) || !same_text(a.os, b.os) || !same_text(a.ple_io, b.ple_io) || !same_num(a.ram_gib, b.ram_gib))
         return false;
     if (a.gpus.empty() || b.gpus.empty()) return true;
     if (a.gpus.size() != b.gpus.size()) return false;

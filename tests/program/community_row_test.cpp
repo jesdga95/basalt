@@ -146,6 +146,23 @@ int main(int argc, char** argv) {
         check(community_model_slug("Qwen3.8-Flash-Next") == "qwen3.8-flash-next" && community_model_slug("Hy4-flash") == "hy4-flash", "model slug");
     }
 
+    // the n-gram read mode: recorded when the run passed one, absent otherwise; a field the setup rule compares
+    {
+        CommunityRow r = plain_row();
+        r.ple_io = "ram";
+        const std::string text = community_row_text(r);
+        check(text.find("\"kv\": \"int8\",\n  \"ple_io\": \"ram\",\n") != std::string::npos,
+              "the mode is written after the kv", text);
+        CommunityRow back;
+        check(community_parse_row(text, back, err) && back.ple_io == "ram", "the mode reads back", err);
+        check(community_same_setup(plain_row(), r) && community_same_setup(r, plain_row()),
+              "a row without the mode matches the row with it");
+        r.ple_io = "direct";
+        check(!community_same_setup(back, r), "ram and direct are two setups");
+        check(community_run_id(r) == community_run_id(plain_row()), "the id does not include the mode");
+        check(community_row_text(plain_row()) == one, "a row without the mode is the row it was");
+    }
+
     // writing a run: a file under runs/<slug>/<id>.json; the same setup again overwrites it and keeps its notes
     {
         const std::string dir = basalt::platform::temp_dir() + "/community_row_test_" + community_run_id(plain_row());
