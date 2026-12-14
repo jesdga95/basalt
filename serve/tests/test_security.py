@@ -137,6 +137,20 @@ class OverHttp(unittest.TestCase):
     def chat_body(self):
         return {"model": "basalt", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64}
 
+    # --- the --open page's one-time token
+    def test_bootstrap_exchanges_the_open_page_token_once(self):
+        self.start(api_key="k3y")
+        self.svc.bootstrap.arm("tok-once", 60)
+        code, body, _ = self.req("GET", "/api/bootstrap?t=tok-once")
+        self.assertEqual((code, body), (200, {"key": "k3y"}))
+        for path in ("/api/bootstrap?t=tok-once", "/api/bootstrap?t=other", "/api/bootstrap"):
+            self.assertEqual(self.req("GET", path)[0], 404, path)      # spent, wrong and absent: the key form
+        self.svc.bootstrap.arm("tok-expired", -1)                      # past its deadline
+        self.assertEqual(self.req("GET", "/api/bootstrap?t=tok-expired")[0], 404)
+        self.svc.api_key = ""                                          # no key: nothing to exchange
+        self.svc.bootstrap.arm("tok-naked", 60)
+        self.assertEqual(self.req("GET", "/api/bootstrap?t=tok-naked")[0], 404)
+
     # --- Host
     def test_rebinding_name_is_refused_everywhere(self):
         self.start()
