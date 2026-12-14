@@ -211,15 +211,6 @@ constexpr int kSplitSwaStep = 256;   // a window layer's ring beside its window 
 // the buffers fit, so this is the floor a run needs, not what it spends)
 constexpr uint64_t kSplitPromptFloor = 1ull << 30;
 
-/// The device bytes `name` takes as it loads (the tensor loop's own roundings: the Q8_0 head, the BF16 routers).
-uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
-    if (name == "output.weight" && t.shape.size() == 2) return t.shape[0] * t.shape[1] / 32 * 34;   // a broken pack: the tensor loop says so
-    if (name.size() > kRouterSuffix.size() && name.compare(name.size() - kRouterSuffix.size(), kRouterSuffix.size(), kRouterSuffix) == 0 &&
-        t.type == kTypeF32)
-        return t.bytes / 2;
-    return t.bytes;
-}
-
 /// Makes `dev` the current card while it lives and puts the previous one back on the way out; reads the card wrong, it touches nothing.
 class OnDevice {
 public:
@@ -237,6 +228,14 @@ private:
 };
 
 }  // namespace
+
+uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
+    if (name == "output.weight" && t.shape.size() == 2) return t.shape[0] * t.shape[1] / 32 * 34;   // a broken pack: the tensor loop says so
+    if (name.size() > kRouterSuffix.size() && name.compare(name.size() - kRouterSuffix.size(), kRouterSuffix.size(), kRouterSuffix) == 0 &&
+        t.type == kTypeF32)
+        return t.bytes / 2;
+    return t.bytes;
+}
 
 model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
     const Geometry& g = pack_.geo;
