@@ -66,6 +66,87 @@ def _ref_fp8_rows_to_q8_0(raw: np.ndarray, scale: float) -> bytes:
     return _ref_q8_0(x)
 
 
+def _ref_iq4_nl(x: np.ndarray, chunk: int = 4096) -> bytes:
+    b = np.asarray(x, dtype=np.float32).reshape(-1, 32)
+    out = np.empty((b.shape[0], 18), np.uint8)
+    rows = np.arange(min(chunk, b.shape[0]))
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        for i in range(0, b.shape[0], chunk):
+            blk = b[i:i + chunk]
+            n = blk.shape[0]
+            mx = blk[rows[:n], np.abs(blk).argmax(axis=1)]
+            live = np.abs(mx) >= np.float32(1e-15)
+            safe = np.where(live, mx, np.float32(1))
+            idt = np.empty((n, 16), np.float32)
+            idt[:, 0] = np.float32(1) / (-safe / S.IQ4_NL_TABLE[0])
+            idt[:, 1:] = S._IQ4_NL_LANES[None, 1:] / safe[:, None]
+            q = S.IQ4_NL_TABLE[np.searchsorted(S._IQ4_NL_MID, idt[:, :, None] * blk[:, None, :], side="right")]
+            wq = (blk * blk)[:, None, :] * q
+            sqx = np.cumsum(wq * blk[:, None, :], axis=2)[:, :, -1]
+            sq2 = np.cumsum(wq * q, axis=2)[:, :, -1]
+            d = np.where(sq2[:, 0] > 0, sqx[:, 0] / sq2[:, 0], np.float32(0)).astype(np.float32)
+            best = d * sqx[:, 0]
+            for t in range(1, 16):
+                take = (sq2[:, t] > 0) & (sqx[:, t] * sqx[:, t] > best * sq2[:, t])
+                dt = np.where(take, sqx[:, t] / sq2[:, t], d).astype(np.float32)
+                best = np.where(take, dt * sqx[:, t], best).astype(np.float32)
+                d = dt
+            d = np.where(live, d, np.float32(0)).astype(np.float32)
+            inv = np.where(d != 0, np.float32(1) / d, np.float32(0)).astype(np.float32)
+            codes = np.searchsorted(S._IQ4_NL_MID, inv[:, None] * blk, side="right").astype(np.uint8)
+            out[i:i + n, :2] = d.astype(np.float16).view(np.uint8).reshape(-1, 2)
+            out[i:i + n, 2:] = codes[:, :16] | (codes[:, 16:] << 4)
+    return out.tobytes()
+
+
+def _ref_fp8_rows_to_iq4_nl(raw: np.ndarray, scale: float) -> bytes:
+    x = S.fp8_e4m3_table()[raw.reshape(-1)] * np.float32(scale)
+    if not np.isfinite(x).all():
+        raise S.ConvertError("the FP8 table holds a non-finite value")
+    return _ref_iq4_nl(x)
+
+
+def _ref_q6_k(x: np.ndarray) -> bytes:
+    nb = x.size // S.Q6K_BLOCK
+    x = np.ascontiguousarray(x, dtype=np.float32).reshape(nb, 16, 16)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        mx = x[:, :, 0].copy()
+        for k in range(1, 16):
+            v = x[:, :, k]
+            mx = np.where(np.abs(v) > np.abs(mx), v, mx)
+        start = np.where(mx != 0, -32.0 / np.where(mx == 0, 1, mx), 0.0)
+        l = np.clip(np.rint(x * start[..., None]), -32, 31)
+        x64 = x.astype(np.float64)
+        l64 = l.astype(np.float64)
+        den = np.zeros((nb, 16))
+        num = np.zeros((nb, 16))
+        for k in range(16):
+            c, v = l64[:, :, k], x64[:, :, k]
+            den += c * c
+            num += v * c
+        scale = np.where(den > 0, num / np.where(den == 0, 1, den), 0.0)
+        smax = scale[:, 0].copy()
+        for g in range(1, 16):
+            smax = np.where(np.abs(scale[:, g]) > np.abs(smax), scale[:, g], smax)
+        d = smax / 127.0
+        d16 = d.astype(np.float16)
+        sc = np.clip(np.rint(scale / np.where(d == 0, 1, d)[..., None]), -128, 127)
+        eff = d16.astype(np.float32)[..., None] * sc
+        q = np.where(eff[..., None] != 0, np.rint(x / np.where(eff == 0, 1, eff)[..., None]), 0)
+        q = np.clip(q, -32, 31).astype(np.int32) + 32
+    q = q.reshape(nb, 2, 4, 32)
+    ql = np.empty((nb, 2, 64), np.uint8)
+    ql[..., :32] = (q[:, :, 0] & 15) | ((q[:, :, 2] & 15) << 4)
+    ql[..., 32:] = (q[:, :, 1] & 15) | ((q[:, :, 3] & 15) << 4)
+    qh = (q[:, :, 0] >> 4) | ((q[:, :, 1] >> 4) << 2) | ((q[:, :, 2] >> 4) << 4) | ((q[:, :, 3] >> 4) << 6)
+    out = np.empty((nb, S.Q6K_BYTES), np.uint8)
+    out[:, 0:128] = ql.reshape(nb, 128)
+    out[:, 128:192] = qh.astype(np.uint8).reshape(nb, 64)
+    out[:, 192:208] = sc.astype(np.int8).view(np.uint8).reshape(nb, 16)
+    out[:, 208:210] = d16.view(np.uint8).reshape(nb, 2)
+    return out.tobytes()
+
+
 def _ref_nvfp4_rows(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
     rows, cols = codes.shape[0], codes.shape[1] * 2
     v = np.empty((rows, cols), np.uint8)
@@ -292,6 +373,115 @@ class BitExactPerfParityTest(unittest.TestCase):
         np.testing.assert_array_equal(C.csf_decode(fixed, exc), _ref_csf_decode(fixed, exc))
         empty_exc = np.empty(0, dtype=np.uint32)
         np.testing.assert_array_equal(C.csf_decode(fixed, empty_exc), _ref_csf_decode(fixed, empty_exc))
+
+    def test_iq4_nl_bit_exact_thresholds_and_edges(self):
+        rng = np.random.default_rng(48)
+        blocks = []
+        # All 15 codebook midpoints at -1 ULP, exact, and +1 ULP (with -127 peak so lane 0 has unit scale)
+        for m in S._IQ4_NL_MID:
+            m32 = np.float32(m)
+            blk = np.zeros(32, dtype=np.float32)
+            blk[0] = np.float32(-127.0)
+            blk[1] = np.nextafter(m32, np.float32(-np.inf))
+            blk[2] = m32
+            blk[3] = np.nextafter(m32, np.float32(np.inf))
+            blk[4] = np.float32(127.0)
+            blocks.append(blk)
+        # Signed zeros, near-zero threshold around 1e-15, and subnormals
+        blocks.append(np.zeros(32, dtype=np.float32))
+        blocks.append(np.full(32, np.float32(-0.0), dtype=np.float32))
+        mix0 = np.zeros(32, dtype=np.float32)
+        mix0[::2] = np.float32(-0.0)
+        blocks.append(mix0)
+        blocks.append(np.full(32, np.float32(1e-16), dtype=np.float32))
+        blocks.append(np.full(32, np.nextafter(np.float32(1e-15), np.float32(0.0)), dtype=np.float32))
+        blocks.append(np.full(32, np.float32(1e-15), dtype=np.float32))
+        blocks.append(np.full(32, np.float32(-1e-15), dtype=np.float32))
+        blocks.append(np.full(32, np.float32(1e-40), dtype=np.float32))
+        # Blocks whose squares overflow float32 (> 1.84e19), forcing NaN scales and code-15 searchsorted fallback
+        for scale in (1.9e19, 1e20, 1e30, float(np.finfo(np.float32).max)):
+            ov = rng.uniform(-0.9, 0.9, 32).astype(np.float32) * np.float32(scale)
+            ov[0] = np.float32(scale)
+            ov[1] = np.float32(0.0)
+            blocks.append(ov)
+            ov_neg = ov.copy()
+            ov_neg[0] = np.float32(-scale)
+            blocks.append(ov_neg)
+        # Opposite-sign peak ties and subnormals mixed with large peaks
+        for s0, s1 in ((2.0, -2.0), (-2.0, 2.0)):
+            tie = np.zeros(32, dtype=np.float32)
+            tie[3], tie[7] = np.float32(s0), np.float32(s1)
+            blocks.append(tie)
+        sub_huge = np.zeros(32, dtype=np.float32)
+        sub_huge[0], sub_huge[1], sub_huge[2] = np.float32(1e38), np.float32(1e-5), np.float32(-1e-5)
+        blocks.append(sub_huge)
+        # Random blocks spanning multiple chunks plus an odd tail
+        rand = rng.standard_normal((1100, 32)).astype(np.float32)
+        x = np.concatenate([np.stack(blocks), rand], axis=0)
+        self.assertEqual(S.iq4_nl(x), _ref_iq4_nl(x))
+        # Explicit non-default chunk sizes and non-chunk-multiple counts
+        for nb in (0, 1, 17, 255, 256, 257):
+            sub = x[:nb]
+            self.assertEqual(S.iq4_nl(sub, chunk=64), _ref_iq4_nl(sub))
+        self.assertEqual(S.iq4_nl(np.empty(0, dtype=np.float32)), b"")
+
+    def test_fp8_rows_to_iq4_nl_bit_exact_and_refuses_non_finite(self):
+        finite = np.array([c for c in range(256) if (c & 0x7F) != 0x7F], dtype=np.uint8)
+        codes = np.resize(finite, (67, S.PLE_DIM))
+        for scale in (0.0, -0.0, 1e-4, 0.0125, 1.0, 17.5, -2.5):
+            with self.subTest(scale=scale):
+                self.assertEqual(S.fp8_rows_to_iq4_nl(codes, scale), _ref_fp8_rows_to_iq4_nl(codes, scale))
+        # Small codes remain finite under a large scale that overflows higher FP8 codes
+        small_codes = np.full((3, S.PLE_DIM), 0x38, dtype=np.uint8)
+        self.assertEqual(S.fp8_rows_to_iq4_nl(small_codes, 1e37), _ref_fp8_rows_to_iq4_nl(small_codes, 1e37))
+        bad = codes.copy()
+        bad[3, 5] = 0x7F
+        with self.assertRaises(S.ConvertError):
+            S.fp8_rows_to_iq4_nl(bad, 1.0)
+        bad[3, 5] = 0xFF
+        with self.assertRaises(S.ConvertError):
+            S.fp8_rows_to_iq4_nl(bad, 1.0)
+        with self.assertRaises(S.ConvertError):
+            S.fp8_rows_to_iq4_nl(codes, float("inf"))
+        with self.assertRaises(S.ConvertError):
+            S.fp8_rows_to_iq4_nl(codes, float("nan"))
+        with self.assertRaises(S.ConvertError):
+            S.fp8_rows_to_iq4_nl(codes, 1e37)
+
+    def test_q6_k_bit_exact_across_chunks_and_edges(self):
+        rng = np.random.default_rng(49)
+        blocks = []
+        blocks.append(np.zeros((16, 16), dtype=np.float32))
+        blocks.append(np.full((16, 16), np.float32(-0.0), dtype=np.float32))
+        # Per-group peak ties (+v/-v, -v/+v, +/-0.0), subnormals, and symmetric ramps
+        ties = np.zeros((16, 16), dtype=np.float32)
+        ties[0, 2], ties[0, 5] = np.float32(1.5), np.float32(-1.5)
+        ties[1, 2], ties[1, 5] = np.float32(-1.5), np.float32(1.5)
+        ties[2, 0], ties[2, 1] = np.float32(-0.0), np.float32(0.0)
+        ties[3, :] = np.float32(1e-40)
+        ties[4, 0], ties[4, 1] = np.float32(1e-40), np.float32(0.0)
+        ties[5, :] = np.linspace(-1.0, 1.0, 16, dtype=np.float32)
+        ties[6, :] = np.linspace(1.0, -1.0, 16, dtype=np.float32)
+        blocks.append(ties)
+        # Super-scale (smax) opposite-sign ties across groups
+        for s0, s1 in ((2.0, -2.0), (-2.0, 2.0)):
+            st = np.zeros((16, 16), dtype=np.float32)
+            st[0, 0], st[1, 0] = np.float32(s0), np.float32(s1)
+            blocks.append(st)
+        # Super-scale overflow to fp16 inf
+        huge = np.zeros((16, 16), dtype=np.float32)
+        huge[0, 0] = np.float32(1e10)
+        blocks.append(huge)
+        # Random blocks spanning multiple chunks plus an odd tail
+        rand = (rng.standard_normal((1100, 16, 16)) * 0.03).astype(np.float32)
+        x = np.concatenate([np.stack(blocks), rand], axis=0)
+        self.assertEqual(S.q6_k(x), _ref_q6_k(x))
+        for nb in (0, 1, 17, 511, 512, 513):
+            sub = x[:nb]
+            self.assertEqual(S.q6_k(sub), _ref_q6_k(sub))
+        # Non-contiguous view
+        self.assertEqual(S.q6_k(x[::3]), _ref_q6_k(x[::3]))
+        self.assertEqual(S.q6_k(np.empty(0, dtype=np.float32)), b"")
 
 
 if __name__ == "__main__":

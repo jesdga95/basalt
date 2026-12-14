@@ -73,7 +73,7 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
 /// What a model runs: the most cards each mode takes, 0 = the model does not run it.
 struct GpuModes {
     int peer = 0, split = 0, tensor = 0;
-    bool peer_ada = false;          ///< its peers' kernels are among those a -DPEER_ADA=ON build compiles for sm_89
+    bool peer_ada = false;          ///< its peers' kernels are among those -DPEER_ADA=ON / -DPEER_AMPERE=ON compile for an older card
 };
 
 /// Empty when `model` runs the choice's mode on that many cards of `visible`; else the refusal naming the model and the
@@ -93,11 +93,13 @@ std::string gpu_identity(size_t n);
 
 /// The choice as one JSON line (the engine's --gpu-plan answer, read by the server), with its "mode" and "shares".
 /// `arch`: the model's architecture when one was given; `spec` the verify window and `max_context` the context the start
-/// would run (0: no model given); `lossy` the flags given that change the model's output, comma separated.
+/// would run (0: no model given); `lossy` the flags given that change the model's output, comma separated; `kv` the
+/// model's --kv formats as a JSON object (basalt/model/kv_formats.hpp), left out when empty; `memory` the start's dry run
+/// (basalt/model/memory_plan.hpp memory_json) as the "memory" value, left out when empty.
 std::string gpu_plan_json(const std::vector<GpuCard>& visible, const GpuChoice& c, const std::string& arch = {},
                           const std::string& quality_flags = {}, int quality_window = 1, int spec = 0, int64_t max_context = 0,
                           const std::string& model_name = {}, const std::string& lossy = {},
-                          const std::string& community_kv = {});
+                          const std::string& community_kv = {}, const std::string& kv = {}, const std::string& memory = {});
 
 /// For a launcher (basalt-bench): resolves the three settings ("" = unset), prints its lines under `label`,
 /// narrows the environment the engine inherits, and returns the engine's `gpu` value in `engine_value` and the chosen cards
