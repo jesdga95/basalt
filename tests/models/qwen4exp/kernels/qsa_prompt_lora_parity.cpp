@@ -101,6 +101,7 @@ int64_t alias_bad(const uint16_t* alias_dev, const float* pre_dev, int64_t rows,
     return bad;
 }
 
+}  // namespace
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const bool selftest = argc > 1 && std::strcmp(argv[1], "--selftest") == 0;
@@ -208,5 +209,4 @@ int main(int argc, char** argv) {
     std::printf("CHECKS %lld FAILED %lld\n", (long long) checks, (long long) fails);
     std::printf("%s\n", fails ? "FAILED" : "PASS");
     return fails ? 1 : 0;
-}
 }
