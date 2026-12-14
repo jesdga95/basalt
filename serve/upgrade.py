@@ -14,6 +14,8 @@ restarting or failed.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import platform as machine_platform
@@ -48,6 +50,15 @@ DOWNLOAD_HOSTS = ("github.com", "objects.githubusercontent.com", "release-assets
                   "codeload.github.com")
 _CONTENT_RANGE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", re.I)
 _VERSION = re.compile(r"v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.]+))?")
+
+# The release manifest: every release attaches release.json, naming each archive's size and SHA-256, and
+# release.json.minisig, its minisign signature. The public key is pinned here and in docs/release-manifest.md: a
+# release signed with another key is not this project's. Releases older than the manifest carry neither, and their
+# archives are installed unchecked.
+RELEASE_KEY = "RWRhA2IaIZdjqpYwsI09d0kn79OedZqql6BE0BIpxuM49IRvLdET+a65"
+MANIFEST_NAME = "release.json"
+MANIFEST_SIG_NAME = "release.json.minisig"
+MANIFEST_MAX = 1 << 20                # the manifest is a few KiB: anything near a megabyte is refused unread
 
 
 def platform_tag() -> str | None:
@@ -138,6 +149,181 @@ def _download_url_ok(url) -> bool:
         return False
     host = (parts.hostname or "").lower()
     return any(host == h or host.endswith("." + h) for h in DOWNLOAD_HOSTS)
+
+
+def sha256_of(path: Path) -> str:
+    """The SHA-256 of a file, read in a stream so an 85 MiB archive costs no more than its bytes."""
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(CHUNK), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def driver_release() -> int | None:
+    """The major number of the installed NVIDIA driver (the first number of "580.95.05"), or None when it cannot be read."""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+                             capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"(\d+)\.", out.stdout or "")
+    return int(match.group(1)) if match else None
+
+
+# ---- minisign: Ed25519 verification, so the manifest is checked against the pinned key without a new dependency ----
+_P = 2 ** 255 - 19
+_L = 2 ** 252 + 27742317777372353535851937790883648493
+_D = -121665 * pow(121666, _P - 2, _P) % _P
+_I = pow(2, (_P - 1) // 4, _P)
+
+
+def _ed_decode(data: bytes):
+    """A point from its 32-byte encoding; None when the bytes are not a point, the check Ed25519 verification needs."""
+    if len(data) != 32:
+        return None
+    y = int.from_bytes(data, "little")
+    sign = y >> 255
+    y &= (1 << 255) - 1
+    if y >= _P:
+        return None
+    x2 = (y * y - 1) * pow(_D * y * y + 1, _P - 2, _P) % _P
+    x = pow(x2, (_P + 3) // 8, _P)
+    if (x * x - x2) % _P:
+        x = x * _I % _P
+    if (x * x - x2) % _P:
+        return None
+    if (x & 1) != sign:
+        x = _P - x
+    return (x, y, 1, x * y % _P)
+
+
+def _ed_add(p, q):
+    x1, y1, z1, t1 = p
+    x2, y2, z2, t2 = q
+    a = (y1 - x1) * (y2 - x2) % _P
+    b = (y1 + x1) * (y2 + x2) % _P
+    c = t1 * 2 * _D * t2 % _P
+    d = z1 * 2 * z2 % _P
+    e, f, g, h = (b - a) % _P, (d - c) % _P, (d + c) % _P, (b + a) % _P
+    return (e * f % _P, g * h % _P, f * g % _P, e * h % _P)
+
+
+def _ed_mul(point, n: int):
+    result = (0, 1, 1, 0)
+    while n:
+        if n & 1:
+            result = _ed_add(result, point)
+        point = _ed_add(point, point)
+        n >>= 1
+    return result
+
+
+def _ed_encode(point) -> bytes:
+    x, y, z, _ = point
+    inverse = pow(z, _P - 2, _P)
+    x, y = x * inverse % _P, y * inverse % _P
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+
+_BASE = _ed_decode(bytes([0x58]) + b"\x66" * 31)
+
+
+def _verify_one(signature: bytes, message: bytes, public: bytes) -> bool:
+    """Ed25519 (RFC 8032) over one 64-byte signature, the message already prepared for its algorithm."""
+    if len(signature) != 64 or len(public) != 32:
+        return False
+    r, a = _ed_decode(signature[:32]), _ed_decode(public)
+    if r is None or a is None:
+        return False
+    s = int.from_bytes(signature[32:], "little")
+    if s >= _L:
+        return False
+    h = int.from_bytes(hashlib.sha512(signature[:32] + public + message).digest(), "little") % _L
+    return _ed_encode(_ed_mul(_BASE, s)) == _ed_encode(_ed_add(r, _ed_mul(a, h)))
+
+
+def _verify_alg(record: bytes, message: bytes, public: bytes) -> bool:
+    """Whether one minisign record checks out: "Ed" signs the message, "ED" its BLAKE2b-512 prehash."""
+    if record[:2] == b"Ed":
+        return _verify_one(record[10:], message, public)
+    if record[:2] == b"ED":
+        return _verify_one(record[10:], hashlib.blake2b(message, digest_size=64).digest(), public)
+    return False
+
+
+def minisign_verify(data: bytes, signature: bytes, key: str | None = None) -> bool:
+    """Whether a minisign signature over data carries the pinned key: the file's signature and its trusted comment."""
+    key = RELEASE_KEY if key is None else key
+    try:
+        key_line = base64.b64decode(key.strip(), validate=True)
+        lines = signature.decode("utf-8").splitlines()
+        if len(lines) < 4 or not lines[1] or not lines[3]:
+            return False
+        record = base64.b64decode(lines[1], validate=True)
+        comment = base64.b64decode(lines[3], validate=True)
+    except (ValueError, UnicodeDecodeError):
+        return False
+    if len(key_line) != 42 or key_line[:2] not in (b"Ed", b"ED"):
+        return False
+    public = key_line[10:]
+    if len(record) != 74 or len(comment) not in (64, 74):
+        return False
+    if record[2:10] != key_line[2:10]:
+        return False
+    if len(comment) == 74 and comment[2:10] != key_line[2:10]:
+        return False
+    if not lines[2].startswith("trusted comment: "):
+        return False
+    trusted = lines[2][len("trusted comment: "):].encode("utf-8")
+    if not _verify_alg(record, data, public):
+        return False
+    global_sig = comment if len(comment) == 64 else comment[10:]   # the global signature has no algorithm header
+    return _verify_one(global_sig, record[10:] + trusted, public)
+
+
+def manifest_assets(release: dict) -> tuple[dict, dict] | None:
+    """The release's manifest and its signature, when the release carries both; None for a release that predates them."""
+    found: dict[str, dict] = {}
+    for asset in release.get("assets") or []:
+        name = str(asset.get("name") or "")
+        if name in (MANIFEST_NAME, MANIFEST_SIG_NAME):
+            found[name] = {"name": name, "size": asset.get("size"), "url": asset.get("browser_download_url")}
+    if len(found) == 2:
+        return found[MANIFEST_NAME], found[MANIFEST_SIG_NAME]
+    return None
+
+
+def _fetch(asset: dict, limit: int) -> bytes:
+    """The bytes of one small release asset (the manifest and its signature), refused when larger than limit."""
+    url = str(asset.get("url") or "")
+    if not _download_url_ok(url):
+        raise UpgradeError("the release's manifest is not on GitHub", 502)
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=_download_headers()), timeout=30) as response:
+            data = response.read(limit + 1)
+    except Exception as e:  # noqa: BLE001 - a network failure is the answer, whatever its type
+        raise UpgradeError(f"could not fetch the release's manifest: {e}", 502) from None
+    if len(data) > limit:
+        raise UpgradeError("the release's manifest is too large", 502)
+    return data
+
+
+def read_manifest(release: dict, key: str | None = None) -> dict | None:
+    """The manifest after its signature checks out; None when the release carries none; UpgradeError when it fails."""
+    pair = manifest_assets(release)
+    if pair is None:
+        return None
+    data = _fetch(pair[0], MANIFEST_MAX)
+    if not minisign_verify(data, _fetch(pair[1], MANIFEST_MAX), key):
+        raise UpgradeError("the release's manifest does not carry this project's signature", 502)
+    try:
+        doc = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise UpgradeError("the release's manifest is not JSON", 502) from None
+    if not isinstance(doc, dict) or doc.get("schema") != 1:
+        raise UpgradeError("the release's manifest has a schema this build does not read", 502)
+    return doc
 
 
 def _content_range(value) -> tuple[int | None, int | None]:
@@ -320,6 +506,8 @@ class Manager:
                 reason = "Basalt publishes no release for this platform"
             elif asset is None:
                 reason = f"release {tag} has no archive for {which}"
+            if asset is not None and reason is None:
+                asset, reason = self._checked_asset(asset, release)
             known, newest = version_key(current), version_key(tag)
             available = bool(known and newest and newest > known)
             with self.lock:
@@ -384,6 +572,7 @@ class Manager:
     def _run(self, asset: dict, tag: str) -> None:
         try:
             archive = self._download(asset)
+            self._verify(archive, asset)
             self._set(state="installing", speed=0)
             print(tagged("update", f"installing {tag}"), flush=True)
             self._install(archive, tag)
@@ -405,6 +594,43 @@ class Manager:
         work = self.root / UPDATE_DIR
         work.mkdir(parents=True, exist_ok=True)
         return work
+
+    def _checked_asset(self, asset: dict, release: dict) -> tuple[dict, str | None]:
+        """The archive with the manifest's SHA-256, or the reason not to install it: the signature is checked first."""
+        if manifest_assets(release) is None:
+            print(tagged("update", "the release has no manifest: its archive is not signature-checked"), flush=True)
+            return asset, None
+        try:
+            doc = read_manifest(release)
+        except UpgradeError as e:
+            return asset, str(e)
+        tag = release["tag"]
+        if doc.get("tag") != tag:
+            return asset, f"the release's manifest names {doc.get('tag') or 'no release'}, not {tag}"
+        entry = next((a for a in doc.get("assets") or []
+                      if isinstance(a, dict) and a.get("name") == asset.get("name")), None)
+        if entry is None:
+            return asset, f"the release's manifest has no entry for {asset.get('name')}"
+        size, digest = entry.get("size"), str(entry.get("sha256") or "").lower()
+        if size is not None and int(size) != int(asset.get("size") or 0):
+            return asset, f"the release's manifest says {asset.get('name')} is {size} bytes, not {asset.get('size')}"
+        if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            return asset, f"the release's manifest has no SHA-256 for {asset.get('name')}"
+        need, have = doc.get("min_driver"), driver_release()
+        if isinstance(need, int) and have is not None and have < need:
+            return asset, f"release {tag} needs NVIDIA driver {need} or newer; this machine runs {have}"
+        return {**asset, "sha256": digest}, None
+
+    def _verify(self, archive: Path, asset: dict) -> None:
+        """Compare the archive with the manifest's SHA-256: a file swapped on the way, or a lying page, stops here."""
+        want = str(asset.get("sha256") or "")
+        if not want:
+            return
+        digest = sha256_of(archive)
+        if digest.lower() != want.lower():
+            archive.unlink(missing_ok=True)
+            raise UpgradeError(f"the archive's SHA-256 is {digest}, not the release's {want}", 502)
+        print(tagged("update", f"{asset['name']} matches the release's SHA-256"), flush=True)
 
     def _download(self, asset: dict) -> Path:
         work = self._work()
