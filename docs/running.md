@@ -429,6 +429,12 @@ alone (a replaced file keeps its inode); the reload then ends them from the serv
 re-runs the same command with the same interpreter and arguments. A reply streaming when that tick comes is cut short; the
 page reloads once `/health` answers and the new build serves.
 
+Newer releases publish a `release.json` manifest and its minisign signature (`release.json.minisig`), signed with the
+project's release key. The server checks that signature, the manifest's tag, this platform's entry (name, size, SHA-256) and
+the CUDA driver version the entry asks for before it offers the download; the archive's SHA-256 is checked again once it is
+here, and a mismatch deletes it. A release without a manifest still installs, with a log line saying its archive was not
+signature-checked; a manifest that fails a check leaves the update off and names the check in the snapshot's reason.
+
 A tree with a `.git` directory is a source tree: git owns its files, so the page shows no update and the download route
 answers 409 (`update it with git`); a platform with no release asset is refused the same way, with its reason. The routes
 are `GET /api/upgrade` (the snapshot the page polls), `POST /api/upgrade/download` and `POST /api/upgrade/cancel`; they need
