@@ -123,6 +123,7 @@ public:
     // a prompt reads alone: its chunks lend the expert tier and the CPU pool that the windows use
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer: experts by layer block; split: the layer split; peer_ada: ops.cu builds for sm_89
+    void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { Hy4Model::plan_memory(ask, out); }
 
     // --kv (the sparse layers' latent rows, fp16 by default, fp8 or f32), --ple-io (Engram table reads) and, DFLY HOOK, --spec and its companions as DeepSeek's
 

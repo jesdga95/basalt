@@ -160,8 +160,7 @@ bool Session::init_card(int card, std::string& err) {
     constexpr int W = kMaxWindow;
     // the session's own rows that live with its conversation, in the card's region of it: the logits on the head card,
     // the drafter's feature rows on every card whose target layers tap them
-    const uint64_t logits_b = card == head_ ? ((uint64_t) g_.n_vocab * W * sizeof(float) + 255) & ~(uint64_t) 255 : 0;
-    const uint64_t dfeat_b = drafter_ ? (uint64_t) drafter_->feature_floats() * kDsparkWindow * sizeof(float) : 0;
+    const uint64_t logits_b = m_.session_rows_bytes(card, true), dfeat_b = m_.session_rows_bytes(card) - logits_b;
     op_[card] = make_kernel_ops(m_, err, card, logits_b + dfeat_b);
     ops_ = op_[card].get();
     if (!ops_) return false;
@@ -450,6 +449,11 @@ std::unique_ptr<model::ModelSession> make_session_impl(DsModel& model, std::stri
     auto s = std::make_unique<Session>(model);
     if (!s->init(err)) return nullptr;
     return s;
+}
+
+uint64_t DsModel::session_rows_bytes(int card, bool logits_only) const {
+    const uint64_t logits = card == head_card() ? ((uint64_t) geo().n_vocab * kMaxWindow * sizeof(float) + 255) & ~(uint64_t) 255 : 0;
+    return logits + (logits_only || !tiers().draft ? 0 : dspark_feature_bytes(pack()));
 }
 
 }  // namespace basalt::models::deepseek41

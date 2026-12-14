@@ -263,6 +263,9 @@ public:
     /// `budget_bytes` = `kResidentWhatFits` is that path sized by the RAM alone (ram_tier_room of the available RAM and
     /// the headroom) - the soft --resident-experts mode's second try when the whole complement does not fit; false when
     /// not even one expert fits.
+    /// `budget_bytes` = 0 with `pin` and a `rank`: the room is derived from available RAM, capped at 45% of total
+    /// RAM, and experts are taken in rank order to that room; false when not even one expert fits. With no rank,
+    /// a pinned budget-0 start keeps the whole complement, as before.
     static constexpr uint64_t kResidentWhatFits = ~0ull;
     bool pin_cache_complement(
         const ExpertCache& cache, std::string& err, bool pin = true,

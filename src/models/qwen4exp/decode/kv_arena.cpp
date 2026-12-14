@@ -78,11 +78,17 @@ void KvArena::close() {
     pages_ = 0;
 }
 
+uint64_t KvArena::array_bytes(uint64_t page_bytes, uint64_t tail_bytes, int64_t pages, int64_t page_cells, int64_t margin_cells,
+                              uint64_t gran, int64_t cells) {
+    const auto whole = [gran](uint64_t b) { return (b + gran - 1) / gran * gran; };
+    const int64_t want = cells > 0 ? cells + margin_cells : 0;
+    const int64_t n = std::min<int64_t>(pages, (want + page_cells - 1) / page_cells);
+    if (n == 0) return 0;
+    return std::min(whole(page_bytes * (uint64_t) pages + tail_bytes), whole((uint64_t) n * page_bytes + tail_bytes));
+}
+
 uint64_t KvArena::need(const Array& a, int64_t cells) const {
-    const int64_t want = cells > 0 ? cells + margin_ : 0;
-    const int64_t pages = std::min<int64_t>(pages_, (want + page_cells_ - 1) / page_cells_);
-    if (pages == 0) return 0;
-    return std::min(a.reserved, ((uint64_t) pages * a.page_bytes + a.tail_bytes + gran_ - 1) / gran_ * gran_);
+    return array_bytes(a.page_bytes, a.tail_bytes, pages_, page_cells_, margin_, gran_, cells);
 }
 
 void KvArena::recount() {
