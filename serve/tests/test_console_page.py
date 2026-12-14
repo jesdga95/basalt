@@ -838,3 +838,51 @@ ctx.run().then(o => process.stdout.write(JSON.stringify(o)));
                 "cost_cache_hit_per_million": 0.75,
             },
         }])
+
+    def test_paint_map_skips_hidden_tab_and_redraws_on_visibilitychange(self):
+        script = HARNESS.split("const input =")[0] + r"""
+const mkPoly = () => { const a = {}; return { style: {}, getAttribute: k => a[k] || null, setAttribute: (k, v) => { a[k] = v; } }; };
+const polys = [mkPoly(), mkPoly()];
+const expMap = { style: {}, classList: { toggle() {}, add() {}, remove() {} }, querySelectorAll: sel => sel === "polygon" ? polys : [], querySelector: () => null, lastElementChild: el("canvas"), innerHTML: "", title: "" };
+const visListeners = [];
+ctx.document.hidden = false;
+ctx.setInterval = () => 0;
+ctx.setTimeout = () => 0;
+ctx.requestAnimationFrame = () => 0;
+const origAddEvent = ctx.document.addEventListener;
+ctx.document.addEventListener = (ev, fn) => { if (ev === "visibilitychange") visListeners.push(fn); if (origAddEvent) origAddEvent(ev, fn); };
+ctx.document.removeEventListener = () => {};
+const origQ = ctx.document.querySelector;
+ctx.document.querySelector = sel => sel === "#exp-map" ? expMap : origQ(sel);
+vm.runInNewContext(fs.readFileSync(process.argv[2].replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2].replace(/app\.js$/, "lock.js"), "utf8") + "\n" + unwrapApp(process.argv[2]) + `
+  let mapCalls = 0;
+  active = true;
+  buildMap = () => true;
+  const origSetAttr = polys[0].setAttribute.bind(polys[0]);
+  polys[0].setAttribute = (k, v) => { if (k === "class") mapCalls++; return origSetAttr(k, v); };
+  document.addEventListener("visibilitychange", onVisibility);
+  paintMap(["t0", "t2"], ["0.20", "0.30"]);
+  const afterVisible = mapCalls;
+  document.hidden = true;
+  paintMap(["t1", "t0"], ["0.40", "0.15"]);
+  const afterHiddenPaint = mapCalls;
+  state({ live: { slots: { total: 1 } }, engine: {}, experts_map: { total: 4, tier: [1, 0], recent: [2, 1], routed: [1, 0] }, models: [], slots: [], requests: [], history: {} });
+  const afterHiddenState = mapCalls;
+  document.hidden = false;
+  for (const fn of visListeners) fn();
+  globalThis.result = { afterVisible, afterHiddenPaint, afterHiddenState, afterReveal: mapCalls, cls0: polys[0].getAttribute("class") };
+`, Object.assign(ctx, { polys, visListeners }));
+process.stdout.write(JSON.stringify(ctx.result));
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
+            f.write(script)
+        self.addCleanup(os.unlink, f.name)
+        r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "app.js")],
+                           capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        o = json.loads(r.stdout)
+        self.assertEqual(o["afterVisible"], 1)
+        self.assertEqual(o["afterHiddenPaint"], 1)
+        self.assertEqual(o["afterHiddenState"], 1)
+        self.assertGreater(o["afterReveal"], 1)
+        self.assertEqual(o["cls0"], "t1")

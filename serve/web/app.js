@@ -132,6 +132,7 @@ function buildMap(N, pad = 0) {
 }
 // cls[i], op[i]: each cell's class and fill opacity ("" keeps the stylesheet's)
 function paintMap(cls, op, pad = 0) {
+  if (document.hidden) return;
   if (!buildMap(cls.length, pad)) return;
   $("#exp-map").querySelectorAll("polygon").forEach((el, i) => {
     if (el.getAttribute("class") !== cls[i]) el.setAttribute("class", cls[i]);
@@ -803,10 +804,14 @@ BTI18N.onChange(() => {
 });
 
 /* ---- the shell's three calls ---- */
+function onVisibility() {
+  if (!document.hidden && active && M) draw();
+}
 // shown: draw what the bar already holds and open the log stream (it resumes after the last line it took)
 function start() {
   active = true;
   document.addEventListener("keydown", onKey);
+  document.addEventListener("visibilitychange", onVisibility);
   M = BTBar.snapshot();
   drawPanes(); draw(); connectLogs();
 }
@@ -814,12 +819,13 @@ function start() {
 function stop() {
   active = false;
   document.removeEventListener("keydown", onKey);
+  document.removeEventListener("visibilitychange", onVisibility);
   connectLogs.stop();
   cancelAnimationFrame(XA.raf); XA.raf = 0;
   saver(false);
 }
 // the shell's state stream, while shown: null when the server is locked or offline
-function state(data) { M = data; if (data) draw(); }
+function state(data) { M = data; if (data && !document.hidden) draw(); }
 // the key was accepted: the log stream starts over with it
 function unlocked() { connectLogs(); }
 return { start, stop, state, unlocked };
