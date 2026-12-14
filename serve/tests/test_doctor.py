@@ -97,6 +97,52 @@ class Settings(unittest.TestCase):
         self.assertEqual(len(lines), 1, lines)
         self.assertRegex(lines[0], rf"^basalt doctor: error: port {port} on 127\.0\.0\.1 is not free .*--port N$")
 
+    def test_port_held_by_this_server_is_ok(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        class Health(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps({"status": "ok", "service": "basalt"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Health) as srv:
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            port = srv.server_address[1]
+            code, lines = run(self.args("--model", str(self.model), "--port", str(port)))
+            srv.shutdown()
+        self.assertEqual(code, 0, lines)
+        self.assertIn(f"basalt doctor: port {port} on 127.0.0.1: this server", lines)
+
+    def test_port_held_by_another_http_server_is_a_problem(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        class Other(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = b'{"service": "other"}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Other) as srv:
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            port = srv.server_address[1]
+            code, lines = run(self.args("--quiet", "--model", str(self.model), "--port", str(port)))
+            srv.shutdown()
+        self.assertEqual(code, doctor.PROBLEMS)
+        self.assertRegex(lines[0], rf"port {port} on 127\.0\.0\.1 is not free")
+
     def test_ports_out_of_range(self):
         for flag in ("--port", "--web-port"):
             for value in ("-1", "65536"):
