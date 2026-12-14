@@ -205,6 +205,19 @@ def _schemas() -> dict:
             "temperature": {"type": "number"}, "top_p": {"type": "number"}, "top_k": {"type": "integer"},
             "stop_sequences": {"type": "array", "items": {"type": "string"}}},
             "required": ["model", "messages", "max_tokens"], "additionalProperties": True},
+        "CountTokensRequest": {"type": "object", "properties": {
+            "model": {"type": "string"},
+            "messages": {"type": "array", "items": {"type": "object", "properties": {
+                "role": {"type": "string", "enum": ["user", "assistant"]},
+                "content": {"oneOf": [{"type": "string"}, {"type": "array", "items": _ref("MessagesBlock")}]}}},
+                "required": ["role"]},
+            "system": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "object"}}]},
+            "tools": {"type": "array", "items": {"type": "object"}},
+            "tool_choice": {"type": "object"},
+            "thinking": {"type": "object", "properties": {"type": {"type": "string", "enum": ["enabled", "disabled"]},
+                                                          "budget_tokens": {"type": "integer"}}}},
+            "required": ["model", "messages"], "additionalProperties": True},
+        "CountTokensResponse": {"type": "object", "properties": {"input_tokens": {"type": "integer"}}},
         "MessagesResponse": {"type": "object", "properties": {
             "id": {"type": "string"}, "type": {"const": "message"}, "role": {"const": "assistant"},
             "content": {"type": "array", "items": _ref("MessagesBlock")},
@@ -265,30 +278,42 @@ def _paths() -> dict:
                                                                          "text/event-stream": {"schema": {"type": "string"}}}},
                                                      "400": _err(), "401": _err()}})},
         "/v1/messages/count_tokens": {"post": post(
-            "Messages", "countTokens", "the prompt's token count", "MessagesRequest")},
+            "Messages", "countTokens", "the prompt's token count", "CountTokensRequest",
+            {"responses": {"200": {"description": "the token count",
+                                   "content": {"application/json": {"schema": _ref("CountTokensResponse")}}},
+                           "400": _err(), "401": _err()}})},
         "/v1/responses": {"post": post("Responses", "createResponse", "one stateless response, streamed or not",
                                        "ResponsesRequest",
                                        {"responses": {"200": {"description": "the response object, or `text/event-stream` events under `stream`",
                                                               "content": {"application/json": {"schema": _ref("ResponseObject")},
                                                                           "text/event-stream": {"schema": {"type": "string"}}}},
-                                                      "400": _err()}})},
+                                                      "400": _err(), "401": _err()}})},
         "/v1/models": {"get": {"tags": ["Models"], "summary": "the loaded models", "operationId": "listModels",
                                "responses": {"200": {"description": "the list",
-                                                     "content": {"application/json": {"schema": _ref("ModelList")}}}}}},
+                                                     "content": {"application/json": {"schema": _ref("ModelList")}}},
+                                             "401": _err()}}},
         "/v1/models/{model}": {"get": {"tags": ["Models"], "summary": "one loaded model", "operationId": "getModel",
                                        "parameters": [{"name": "model", "in": "path", "required": True,
                                                        "schema": {"type": "string"}}],
                                        "responses": {"200": {"description": "the model",
                                                              "content": {"application/json": {"schema": _ref("Model")}}},
-                                                     "404": _err()}}},
-        "/tokenize": {"post": post("Tokenization", "tokenize", "the model's token ids for a text", "TokenizeRequest")},
+                                                     "401": _err(), "404": _err()}}},
+        "/tokenize": {"post": post("Tokenization", "tokenize", "the model's token ids for a text", "TokenizeRequest",
+                                   {"responses": {"200": {"description": "the token ids",
+                                                          "content": {"application/json": {"schema": _ref("Tokens")}}},
+                                                  "400": _err(), "401": _err()}})},
         "/detokenize": {"post": post("Tokenization", "detokenize", "the text of token ids", "DetokenizeRequest")},
         "/health": {"get": {"tags": ["Server"], "summary": "the server's health", "operationId": "health",
+                            "security": [],
                             "responses": {"200": {"description": "ok, or the load in progress",
                                                   "content": {"application/json": {"schema": _ref("Health")}}},
                                           "503": _err()}}},
         "/metrics": {"get": {"tags": ["Server"], "summary": "the engine's figures, or Prometheus text under `Accept` or `?format=prometheus`",
-                             "operationId": "metrics", "responses": {"200": {"description": "the figures"}}}},
+                             "operationId": "metrics",
+                             "parameters": [
+                                 {"name": "model", "in": "query", "schema": {"type": "string"}},
+                                 {"name": "format", "in": "query", "schema": {"type": "string", "enum": ["prometheus"]}}],
+                             "responses": {"200": {"description": "the figures"}, "401": _err(), "404": _err()}}},
         "/props": {"get": {"tags": ["Server"], "summary": "llama.cpp's server properties", "operationId": "props",
                            "responses": {"200": {"description": "the properties"}, "404": _err(), "503": _err()}}},
         "/slots": {"get": {"tags": ["Server"], "summary": "the request slots' rows", "operationId": "slots",
@@ -353,16 +378,17 @@ _DOCS = """<!doctype html>
 
 def docs_page(kind: str) -> str:
     """The /docs and /redoc pages: the UI from a CDN, the spec by a relative URL."""
+    spec_url = f'location.pathname.endsWith("{kind}/") ? "../openapi.json" : "openapi.json"'
     if kind == "/docs":
         return _DOCS.format(
             title="Swagger UI",
             head='<link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css">',
             dom="swagger",
             tail='<script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>\n'
-                 '<script>SwaggerUIBundle({{url: "openapi.json", dom_id: "#swagger"}});</script>')
+                 f'<script>SwaggerUIBundle({{url: {spec_url}, dom_id: "#swagger"}});</script>')
     return _DOCS.format(
         title="ReDoc",
         head="",
         dom="redoc",
         tail='<script src="https://unpkg.com/redoc@2/bundles/redoc.standalone.js"></script>\n'
-             '<script>Redoc.init("openapi.json", {{scrollingLimit: 600}}, document.getElementById("redoc"));</script>')
+             f'<script>Redoc.init({spec_url}, {{scrollingLimit: 600}}, document.getElementById("redoc"));</script>')

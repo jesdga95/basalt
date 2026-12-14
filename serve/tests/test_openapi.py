@@ -88,6 +88,11 @@ class Spec(unittest.TestCase):
         self.assertEqual(schemas["CompletionRequest"]["properties"]["prompt"]["oneOf"][1]["maxItems"], 1)
         content_types = [b.get("type") for b in schemas["ChatMessage"]["properties"]["content"]["oneOf"]]
         self.assertIn("null", content_types)
+        self.assertEqual(body("/v1/messages/count_tokens").rsplit("/", 1)[1], "CountTokensRequest")
+        self.assertNotIn("max_tokens", schemas["CountTokensRequest"]["required"])
+        self.assertEqual(s["paths"]["/health"]["get"]["security"], [])
+        tok_ok = s["paths"]["/tokenize"]["post"]["responses"]["200"]["content"]["application/json"]["schema"]
+        self.assertEqual(tok_ok["$ref"], "#/components/schemas/Tokens")
 
 
 class OverHttp(unittest.TestCase):
@@ -161,6 +166,13 @@ class OverHttp(unittest.TestCase):
 
         status, _ = self.get("/v1/status")
         self.assertEqual(status, 200)
+
+        status, body = self.post("/v1/messages/count_tokens", {
+            "model": "mock",
+            "messages": [{"role": "user", "content": "Hi"}],
+        })
+        self.assertEqual(status, 200)
+        self.assertIn("input_tokens", body)
 
 
 if __name__ == "__main__":
