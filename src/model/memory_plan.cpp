@@ -14,6 +14,12 @@ void ModelAdapter::plan_memory(const MemoryAsk& ask, MemoryPlan& out) const {
     out.reason = std::string(arch()) + ": this model's start sizes its memory as it allocates, with no dry run";
 }
 
+void reclaim(CardRoom& r, uint64_t bytes) {
+    const uint64_t add = std::min<uint64_t>(bytes, r.total > r.free ? r.total - r.free : 0);
+    r.free += add;
+    r.reclaimed += add;
+}
+
 bool MemoryPlan::fits_full() const {
     if (!why.empty()) return false;
     int64_t held = 0;
@@ -155,7 +161,7 @@ std::string card_json(const CardMemory& c, int64_t experts_total) {
     char share[32];
     std::snprintf(share, sizeof share, "%.4f", experts_total > 0 ? (double) c.experts / (double) experts_total : 0.0);
     return "{\"device\":" + inum(c.device) + ",\"visible\":" + inum(c.visible) + ",\"role\":" + quote(c.role) + ",\"free\":" + num(c.free) + ",\"total\":" + num(c.total) +
-           ",\"reserve\":" + num(c.reserve) + ",\"weights\":" + num(c.weights) + ",\"kv\":{\"bytes\":" + num(c.kv) +
+           ",\"reclaimed\":" + num(c.reclaimed) + ",\"reserve\":" + num(c.reserve) + ",\"weights\":" + num(c.weights) + ",\"kv\":{\"bytes\":" + num(c.kv) +
            ",\"per_token\":" + num(c.kv_per_token) + ",\"full\":" + num(c.kv_full) + "},\"workspace\":" + num(c.workspace) +
            ",\"runtime\":" + num(c.runtime) + ",\"vision\":" + num(c.vision) +
            ",\"experts\":{\"count\":" + inum(c.experts) + ",\"full\":" + inum(c.experts_full) + ",\"bytes\":" + num(c.expert_bytes) +
@@ -246,7 +252,10 @@ std::string memory_json(const ModelAdapter& adapter, MemoryAsk ask) {
     MemoryPlan plan;
     adapter.plan_memory(ask, plan);
     if (!plan.reason.empty()) return memory_null_json(plan.reason);
-    for (size_t i = 0; i < plan.cards.size() && i < ask.cards.size(); ++i) plan.cards[i].visible = ask.cards[i].visible;
+    for (size_t i = 0; i < plan.cards.size() && i < ask.cards.size(); ++i) {
+        plan.cards[i].visible = ask.cards[i].visible;
+        plan.cards[i].reclaimed = ask.cards[i].reclaimed;
+    }
     settle(plan);
     // each KV format's largest contexts, up to the longest the model takes
     std::string largest;
