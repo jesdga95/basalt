@@ -1,8 +1,8 @@
 // src/models/ernie55/session_internal.hpp - ERNIE-5.5-Flash inference session:
 //   - 43-layer hybrid HCA (37x) + MLA-DSA (6x) + mHC (4 streams) + Latent MXFP4 MoE (42x 512 top-10)
-//   - Decode windows (1..8 rows) via core::ExpertTier (GPU 0 LRU + GPU 1 Peer + CPU pool) + DSpark drafter
+//   - Decode windows (1..8 rows) via core::ExpertTier (GPU 0 LRU + peer cards + CPU pool) + DSpark drafter
 //   - Prompt prefill via Basalt's Tensor-Core prefill::mmq (MXFP4 + SiTU-GLU 4/25) + copy-stream double-buffered
-//     staging + dual-GPU prefill::PeerShare + temporary tier->lend()/reclaim() (keeps Decode VRAM cache warm)
+//     staging + per-layer peer prefill::PeerShare + temporary tier->lend()/reclaim() (keeps Decode VRAM cache warm)
 //   - --gpu-mode split: the layers split at the model's cut between two cards (the head card runs the output head,
 //     the logits, the sampling and the drafter); every card-bound state lives in a CardState, set_card rotates the
 //     active one into the members, and the mHC rows cross the cut on hand_off's link, device or pinned path

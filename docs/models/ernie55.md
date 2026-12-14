@@ -76,7 +76,8 @@ residuals, and hybrid attention:
   in page-locked RAM and run on the CPU pool (multi-row AVX2 / AVX-VNNI `vpdpbusd` MXFP4 kernels) in parallel with GPU 0.
 - **Peer (`"gpu": "0,1", "gpu-mode": "peer"`):** up to 6 cards (main + 5 peers). Each peer holds a contiguous block of MoE
   layers' experts, computes its resident experts and a multi-token-prioritized share of RAM experts over PCIe during decode, and
-  splits prompt MoE work 50/50 via `PeerShare` (with cross-layer `PeerShare::prepare()` read-ahead). Best for strongly asymmetric
+  splits each prompt layer's MoE work with the peer that owns that layer's block: the peer computes its own experts and a share of
+  the RAM ones over its own link, priced from each card's link and SM clock (`ExpertTier::peer_take`). Best for strongly asymmetric
   pairs (such as a large main card with a smaller/slower peer) or 3 to 6 cards.
 - **Split (`"gpu": "0,1", "gpu-mode": "split"`):** two-card layer split. Card 0 runs embeddings and layers `0..cut-1`, Card 1 runs
   layers `cut..42` together with the output head, sampling, and the DSpark drafter (`cut <= 40` when drafting); each card runs its
