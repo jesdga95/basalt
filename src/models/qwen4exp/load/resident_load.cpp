@@ -71,7 +71,7 @@ int resident_load(Context& context) {
             const uint64_t avail = have_hm ? (o.resident_pin ? hm.pinnable : hm.available) : 0;
             const uint64_t total = basalt::platform::total_physical_memory();
             const uint64_t cgroup = have_hm ? hm.cgroup_limit : ~0ull;
-            const uint64_t physical = std::min(total > 0 ? total : avail, cgroup);
+            const uint64_t physical = basalt::platform::ram_limit() ? avail : std::min(total > 0 ? total : avail, cgroup);
             uint64_t cache_keep =
                 basalt::core::file_cache_keep(avail, resident_headroom, o.resident_pin, complement, *context.file_cache);
             if (o.resident_pin) cache_keep = basalt::core::pinned_cache_keep(cache_keep, hm.available - hm.pinnable);
@@ -79,8 +79,15 @@ int resident_load(Context& context) {
             const uint64_t room_avail = basalt::core::ram_tier_room(avail, resident_headroom, o.resident_pin);
             const uint64_t room_total = basalt::core::ram_tier_room(physical, resident_headroom, o.resident_pin);
             const uint64_t requested = o.resident_budget > 0 ? std::min(o.resident_budget, complement) : 0;
-            const uint64_t copy = o.resident_budget > 0 ? requested : std::min({auto_resident_bytes, complement, room_avail});
+            const uint64_t copy = o.resident_budget > 0 ?
+                (basalt::platform::ram_limit() ? std::min(requested, room_avail) : requested) :
+                std::min({auto_resident_bytes, complement, room_avail});
             const uint64_t file_bytes = complement - std::min(copy, room_total);
+            if (basalt::platform::ram_limit())
+                basalt::log::info("basalt generate", "RAM quota planning room %.2f GiB, resident requested %.2f GiB, planned %.2f GiB",
+                                 (double) avail / 1073741824.0,
+                                 (double) (o.resident_budget > 0 ? o.resident_budget : auto_resident_bytes) / 1073741824.0,
+                                 (double) copy / 1073741824.0);
             if (o.resident_budget > 0 && requested > room_avail) {
                 constexpr double kGiB = 1073741824.0;
                 basalt::log::warn("basalt generate", "--resident-budget-gib %s exceeds available-room estimate %s (%.1f GiB "
@@ -91,9 +98,10 @@ int resident_load(Context& context) {
             }
             if (avail > 0) {
                 constexpr double kGiB = 1073741824.0;
-                basalt::log::info("basalt generate", "RAM floor %.1f GiB (%.1f file cache) of %.1f GiB free, %.1f GiB "
+                basalt::log::info("basalt generate", "RAM floor %.1f GiB (%.1f file cache) of %.1f GiB %s, %.1f GiB "
                                      "experts on SSD, RAM copy target %.1f GiB",
                                   (double) (avail - room_avail) / kGiB, (double) cache_keep / kGiB, (double) avail / kGiB,
+                                  basalt::platform::ram_limit() ? "quota/physical room" : "free",
                                   (double) file_bytes / kGiB, (double) copy / kGiB);
             }
         }

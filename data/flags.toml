@@ -173,11 +173,11 @@ conversation-cache-slots.flag = {value = "N", type = "count", limit = "i32", def
 conversation-cache-slots.help = "--serve: at most N parked conversations (default {default})"
 conversation-cache-slots.doc = {type = "integer", default = "4", text = "Most parked conversations, not counting the idle slots' own."}
 conversation-cache-min-free-mib.flag = {value = "N", type = "count", limit = "mib", default = 2560}
-conversation-cache-min-free-mib.help = "--serve: physical RAM floor when parking (default {default})"
-conversation-cache-min-free-mib.doc = {type = "MiB", default = "2560", text = "Physical RAM kept free when parking."}
+conversation-cache-min-free-mib.help = "--serve: RAM floor when parking (quota headroom when enabled) (default {default})"
+conversation-cache-min-free-mib.doc = {type = "MiB", default = "2560", text = "RAM kept free when parking; quota headroom when ram-limit-mib is enabled."}
 ram-limit-mib.flag = {value = "N", type = "count", limit = "mib", default = 0}
 ram-limit-mib.help = "Optional engine process RAM quota in MiB (default {default} = disabled). While serving,\nmemory guards use engine usage, not system pressure; includes resident mappings and swap"
-ram-limit-mib.doc = {type = "MiB", default = "0 (disabled)", text = "Optional engine process RAM quota. Includes resident file mappings and shared pages plus swap on Linux; on Windows uses the larger of working set and private commit. Excludes discrete GPU VRAM and the Python server. While serving, RAM guards use quota headroom rather than system pressure. [RAM quota](ram-quota.md)"}
+ram-limit-mib.doc = {type = "MiB", default = "0 (disabled)", text = "Optional engine process RAM quota. Includes resident file mappings and shared pages, explicit HugeTLB pages and swap on Linux; on Windows uses the larger of working set and private commit. Excludes discrete GPU VRAM and the Python server. While serving, RAM guards use quota headroom rather than system pressure. [RAM quota](ram-quota.md)"}
 ram-reserve-mib.flag = {value = "N", type = "count", limit = "mib", default = 2048}
 ram-reserve-mib.help = "RAM left free for the rest of the system (default {default}); the expert tiers leave\nit and the --serve RAM guard holds it (0 = no spare; guard off unless quota enabled)"
 ram-reserve-mib.doc = {type = "MiB", default = "2048", text = "RAM left free for the rest of the system. The expert tiers take what is above it after the engine's own host buffers, and the serving RAM guard holds it. `0` keeps nothing and turns the system guard off; an enabled process quota remains active. [memory floors](../running.md#memory-floors)"}

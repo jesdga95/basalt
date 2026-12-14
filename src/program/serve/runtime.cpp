@@ -236,7 +236,7 @@ int Runtime::next_idle_line(int ms) {
     return ms > 0 ? next_line_within(line, ms) : 0;
 }
 
-void Runtime::start_guard() {
+bool Runtime::start_guard() {
     basalt::platform::stop_memory_watchdog();
     guard_floor = basalt::platform::ram_reserve();
     if (guard_floor > 0 || basalt::platform::ram_limit()) basalt::platform::start_ram_guard(guard_floor);
@@ -251,7 +251,8 @@ void Runtime::start_guard() {
     // Shed stale RAM right after the start when the load left the box below its floor, so the
     // RAM guard does not flag a dip that the load itself caused: parked conversations,
     // checkpoint blocks kept for reuse and the free heap.
-    if (basalt::platform::engine_available_memory() < guard_floor && conversations) {
+    const uint64_t startup_room = basalt::platform::engine_available_memory();
+    if (conversations && (startup_room < guard_floor || (basalt::platform::ram_limit() && startup_room == 0))) {
         shed_park_pool();
         const size_t parked = conversations->size();
         const size_t freed = conversations->clear();
@@ -272,12 +273,23 @@ void Runtime::start_guard() {
         const uint64_t before = basalt::platform::engine_available_memory();
         basalt::platform::release_free_heap();
         const uint64_t after = basalt::platform::engine_available_memory();
-        basalt::log::info("basalt serve", "RAM guard at start: free heap returned to the OS, %lld MiB free now (%+lld MiB)",
-                          (long long) (after >> 20), ((long long) after - (long long) before) / (1ll << 20));
+        basalt::log::info("basalt serve", "RAM guard at start: free heap returned to the OS, %lld MiB %s now (%+lld MiB)",
+                          (long long) (after >> 20), basalt::platform::ram_limit() ? "quota headroom" : "free",
+                          ((long long) after - (long long) before) / (1ll << 20));
     }
+    if (basalt::platform::ram_limit()) basalt::platform::start_ram_guard(guard_floor);
     // what a stop's error compares against, to tell the engine's own growth from other programs'
     ready_avail = basalt::platform::engine_available_memory();
     ready_footprint = (uint64_t) basalt::platform::process_memory().footprint_mib << 20;
+    if (const uint64_t limit = basalt::platform::ram_limit()) {
+        const auto used = basalt::platform::process_ram_bytes();
+        if (const auto error = basalt::platform::ram_quota_startup_error(limit, used); !error.empty()) {
+            basalt::log::error("basalt serve", "%s", error.c_str());
+            return false;
+        }
+        ready_avail = basalt::platform::ram_quota_remaining(limit, used);
+    }
+    return true;
 }
 
 void Runtime::clear_conversation_cache() {

@@ -216,6 +216,8 @@ uint64_t ram_limit();
 void set_ram_limit(uint64_t bytes);
 /// Remaining quota; unknown accounting fails closed. Physical readings stay separate for GPU sizing and telemetry.
 uint64_t ram_quota_remaining(uint64_t limit, std::optional<uint64_t> used);
+/// Empty when startup may proceed; unknown accounting and exhaustion have distinct errors.
+std::string ram_quota_startup_error(uint64_t limit, std::optional<uint64_t> used);
 uint64_t engine_available_memory();
 /// Physical host room capped by remaining quota during load; quota room alone while serving.
 bool engine_host_memory(HostMemory& m);

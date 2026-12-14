@@ -165,7 +165,7 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 | `ple-row-cache` | engine | rows | 1048576 (`0` = off) | Qwen4-35B-A3B. Bounded cache of fetched n-gram rows, 90 bytes each. |
 | `ple-inflight` | engine | integer, at least 1 | 256 | Qwen4-35B-A3B. Outstanding SSD reads of the n-gram table with `ple-io direct`. |
 | `expert-cache` | engine | `auto` or a count | `auto` | Expert blobs kept in VRAM. `auto` takes what fits after weights, session and reserve. A count is honoured exactly or the start is refused with a one-line message (what fits, the free VRAM, the reserve); it is never trimmed. |
-| `ram-limit-mib` | engine | MiB | 0 (disabled) | Optional engine process RAM quota. Includes resident file mappings and shared pages plus swap on Linux; on Windows uses the larger of working set and private commit. Excludes discrete GPU VRAM and the Python server. While serving, RAM guards use quota headroom rather than system pressure. [RAM quota](ram-quota.md) |
+| `ram-limit-mib` | engine | MiB | 0 (disabled) | Optional engine process RAM quota. Includes resident file mappings and shared pages, explicit HugeTLB pages and swap on Linux; on Windows uses the larger of working set and private commit. Excludes discrete GPU VRAM and the Python server. While serving, RAM guards use quota headroom rather than system pressure. [RAM quota](ram-quota.md) |
 | `ram-reserve-mib` | engine | MiB | 2048 | RAM left free for the rest of the system. The expert tiers take what is above it after the engine's own host buffers, and the serving RAM guard holds it. `0` keeps nothing and turns the system guard off; an enabled process quota remains active. [memory floors](../running.md#memory-floors) |
 | `adapt-every` | engine | windows | 1 on a server, 4 with `gpu-mode split` (`0` = off) | Flash-Next only. An adaptive round every N windows. [adaptive](adaptive.md) |
 | `adapt-swaps` | engine | integer | 96 (`0` = off) | Flash-Next only. Most experts one round swaps into the main GPU. [adaptive](adaptive.md) |
@@ -240,7 +240,7 @@ free memory when measured and `batch_slots_kept_mib` the amount set aside in the
 | `conversation-cache-mib` | engine | MiB | 0 (off) | RAM budget for parked conversations, not counting the idle slots' own (below), held page-locked while they stay parked. |
 | `conversation-cache-prefault-mib` | engine | MiB | 0 (off) | Optional background preparation of host buffers for Qwen4 conversation parking. The ready and in-flight buffers share the RAM cache budget when enabled. |
 | `conversation-cache-slots` | engine | integer | 4 | Most parked conversations, not counting the idle slots' own. |
-| `conversation-cache-min-free-mib` | engine | MiB | 2560 | Physical RAM kept free when parking. |
+| `conversation-cache-min-free-mib` | engine | MiB | 2560 | RAM kept free when parking; quota headroom when ram-limit-mib is enabled. |
 | `conversation-cache-min-tokens` | engine | tokens | 0 | Park only conversations of at least this many tokens. |
 | `conversation-cache-eviction` | engine | `lru` or `value` | `lru` | Which parked conversation leaves the RAM cache first under pressure: the oldest, or the one whose reuse saves the least prompt reading per MiB kept. |
 | `conversation-cache-disk-mib` | engine | MiB | 0 (off) | Disk budget for parked conversations. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib) |

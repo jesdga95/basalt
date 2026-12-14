@@ -305,6 +305,13 @@ uint64_t ram_quota_remaining(uint64_t limit, std::optional<uint64_t> used) {
     return used && *used < limit ? limit - *used : 0;
 }
 
+std::string ram_quota_startup_error(uint64_t limit, std::optional<uint64_t> used) {
+    if (!limit) return {};
+    if (!used) return "engine RAM accounting unavailable at startup";
+    if (*used >= limit) return "engine RAM quota exhausted at startup";
+    return {};
+}
+
 bool engine_host_memory(HostMemory& m) {
     const bool known = host_available_memory(m);
     const uint64_t limit = ram_limit();
@@ -327,6 +334,7 @@ bool apply_ram_quota(HostMemory& m, bool known, uint64_t limit, std::optional<ui
 
 uint64_t engine_available_memory() {
     if (ram_limit() == 0) return available_memory();
+    if (g_quota_serving.load()) return ram_quota_remaining(ram_limit(), process_ram_bytes());
     HostMemory m;
     (void) engine_host_memory(m);
     return m.available;

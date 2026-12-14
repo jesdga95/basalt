@@ -233,7 +233,11 @@ int resident_plan(Context& context) {
         if (basalt::platform::HostMemory hm; basalt::platform::host_available_memory(hm))
             if (hm.cgroup_limit < base_ram) base_ram = hm.cgroup_limit;
         in.ram_available = base_ram > 0 ? base_ram : basalt::platform::available_memory();
-        if (basalt::platform::ram_limit()) in.ram_available = std::min(in.ram_available, basalt::platform::ram_limit());
+        if (basalt::platform::ram_limit()) {
+            basalt::platform::HostMemory hm;
+            in.ram_available = basalt::platform::engine_host_memory(hm) ?
+                (o.resident_pin ? hm.pinnable : hm.available) : 0;
+        }
         in.peer = o.peer_devices.size() == 1 && o.resident_cpu_experts;   // peer-exclusive: one tier card
         in.serve = o.serve;
         in.worker_cores = (int) topo.worker_cores.size();

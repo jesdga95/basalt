@@ -179,7 +179,7 @@ public:
     bool admit_streamed(uint64_t need, uint64_t floor, basalt::core::Admission* verdict = nullptr);
     /// From READY on the RAM guard watches MemAvailable against the reserve (--ram-reserve-mib); with 0 it never
     /// starts. The disk tier keeps a GiB above that floor either way.
-    void start_guard();
+    bool start_guard();
     virtual int64_t slot_context(int slot) const = 0;
     virtual bool copy_to_slot(int b, const std::vector<int32_t>& ids, std::string& e) = 0;
     virtual bool slots_share_cells() const { return true; }   // one slot's positional state can be copied to another

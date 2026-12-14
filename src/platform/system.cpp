@@ -13,6 +13,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <string_view>
 
 #if defined(_WIN32)
 #include "basalt/platform/win.hpp"
@@ -30,6 +31,35 @@ extern "C" { extern char** environ; }
 #endif
 
 namespace basalt::platform {
+
+std::optional<uint64_t> parse_process_ram_status(std::istream& in) {
+    std::optional<uint64_t> rss, swap, huge;
+    std::string line;
+    while (std::getline(in, line)) {
+        const auto first = line.find_first_not_of(" \t\r");
+        if (first == std::string::npos) continue;
+        const std::string_view text(line.data() + first, line.size() - first);
+        const auto colon = text.find_first_of(": \t\r");
+        const auto key = text.substr(0, colon);
+        auto* value = key == "VmRSS" ? &rss : key == "VmSwap" ? &swap : key == "HugetlbPages" ? &huge : nullptr;
+        if (!value) continue;
+        if (*value || colon == std::string_view::npos || text[colon] != ':') return {};
+        std::istringstream fields{std::string(text.substr(colon + 1))};
+        std::string number, unit, extra;
+        if (!(fields >> number >> unit) || unit != "kB" || (fields >> extra) || number.empty()) return {};
+        uint64_t kb = 0;
+        for (char c : number) {
+            if (c < '0' || c > '9' || kb > (UINT64_MAX - (c - '0')) / 10) return {};
+            kb = kb * 10 + (c - '0');
+        }
+        if (kb > UINT64_MAX / 1024) return {};
+        *value = kb * 1024;
+    }
+    if (in.bad() || !rss || !swap || *rss > UINT64_MAX - *swap) return {};
+    const uint64_t total = *rss + *swap;
+    if (huge.value_or(0) > UINT64_MAX - total) return {};
+    return total + huge.value_or(0);
+}
 
 std::optional<std::string> capture_output(const std::vector<std::string>& argv, bool include_stderr) {
     if (argv.empty()) return std::nullopt;
@@ -261,18 +291,7 @@ std::string cgroup_root() { return "/sys/fs/cgroup"; }
 
 std::optional<uint64_t> process_ram_bytes() {
     std::ifstream in("/proc/self/status");
-    std::string key, line;
-    std::optional<uint64_t> rss, swap;
-    while (std::getline(in, line)) {
-        std::istringstream fields(line);
-        uint64_t kb = 0;
-        std::string unit;
-        if (!(fields >> key) || (key != "VmRSS:" && key != "VmSwap:")) continue;
-        if (!(fields >> kb >> unit) || unit != "kB" || kb > UINT64_MAX / 1024) return {};
-        (key == "VmRSS:" ? rss : swap) = kb * 1024;
-    }
-    if (in.bad() || !rss || !swap || *rss > UINT64_MAX - *swap) return {};
-    return *rss + *swap;
+    return parse_process_ram_status(in);
 }
 
 ProcessMemory process_memory() {

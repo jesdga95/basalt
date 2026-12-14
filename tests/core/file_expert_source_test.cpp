@@ -761,6 +761,22 @@ void test_arena_v8_mixed_layout() {
     ExpertFiles files;
     files.experts = FileRange((dir.path / "experts.bin").string());
     ArenaExpertSource arena;
+    const auto shared = dir.path / "shared.arena";
+    const uint64_t saved_limit = basalt::platform::ram_limit();
+    const uint64_t saved_reserve = basalt::platform::ram_reserve();
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (attempt == 2) { std::ofstream existing(shared); existing << "untouched"; }
+        basalt::platform::set_ram_limit(1);
+        basalt::platform::set_ram_reserve(0);
+        const bool opened = arena.open(files, layers, experts, 2, err, attempt ? shared.string() : "");
+        basalt::platform::set_ram_limit(saved_limit);
+        basalt::platform::set_ram_reserve(saved_reserve);
+        require(!opened && !arena.mapped() && err.find("quota") != std::string::npos,
+                "arena must refuse insufficient process quota before mapping");
+        if (attempt == 1) require(!fs::exists(shared), "quota refusal created a shared arena");
+        if (attempt == 2) require(fs::file_size(shared) == 9, "quota refusal modified an existing shared arena");
+    }
+    err.clear();
     require(arena.open(files, layers, experts, 2, err), "ArenaExpertSource::open failed on v8 mixed layout: " + err);
     require(arena.mapped() && arena.blobs() == layers * experts, "ArenaExpertSource v8 state mismatch");
     for (int64_t l = 0; l < layers; ++l) {

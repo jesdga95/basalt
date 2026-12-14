@@ -127,7 +127,16 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
     // to end that way: refused, with the numbers.  Less RAM available than the arena (another program, an engine
     // still exiting) is refused as well, with the numbers: the arena is locked resident, so the room is needed up front.
     ram_warning_.clear();
-    // (a shared arena, --shared-expert-arena, may already be in RAM for another engine: not checked)
+    if (const uint64_t limit = platform::ram_limit()) {
+        const uint64_t room = platform::ram_quota_remaining(limit, platform::process_ram_bytes());
+        const uint64_t reserve = platform::ram_reserve();
+        const uint64_t budget = room > reserve ? room - reserve : 0;
+        if ((uint64_t) blob > UINT64_MAX - want || want + (uint64_t) blob > budget) {
+            err = "expert arena exceeds remaining engine RAM quota after reserve";
+            return false;
+        }
+    }
+    // A shared arena may already be in physical RAM; its per-process quota is still charged.
     if (basalt::platform::HostMemory hm; shared_arena_file.empty() && basalt::platform::engine_host_memory(hm)) {
         const uint64_t need = want + (uint64_t) blob;
         const double gib = 1073741824.0;

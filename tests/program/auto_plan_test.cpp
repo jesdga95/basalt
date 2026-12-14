@@ -180,6 +180,20 @@ int main() {
         in.file_cache = basalt::core::FileCache{8 * G, 3 * G};
         CHECK(choose_auto(in).resident_bytes == 60 * G);
     }
+    {
+        AutoInputs in = base(24, false);
+        in.ram_available = 6 * G;   // quota room after 18 GiB of charged allocations
+        in.floor_bytes = 2 * G;
+        CHECK(choose_auto(in).resident_bytes <= 4 * G);
+        in.ram_available = 0;
+        CHECK(choose_auto(in).resident_bytes == 0);
+        in = base(24, true);
+        in.ram_available = 6 * G;
+        in.floor_bytes = 2 * G;
+        in.complement_full = 8 * G;
+        in.complement_peer_excl = 3 * G;
+        CHECK(choose_auto(in).peer_exclusive);
+    }
     if (g_fail) { std::printf("auto_plan_test: %d failures\n", g_fail); return 1; }
     std::printf("auto_plan_test: ok\n");
     return 0;

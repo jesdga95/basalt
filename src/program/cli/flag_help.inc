@@ -82,7 +82,7 @@
 "                       while they stay parked (default 0 = off)\n"
 "  --conversation-cache-prefault-mib N  --serve: background RAM buffer budget for parking (default 0)\n"
 "  --conversation-cache-slots N  --serve: at most N parked conversations (default 4)\n"
-"  --conversation-cache-min-free-mib N  --serve: physical RAM floor when parking (default 2560)\n"
+"  --conversation-cache-min-free-mib N  --serve: RAM floor when parking (quota headroom when enabled) (default 2560)\n"
 "  --ram-limit-mib N    Optional engine process RAM quota in MiB (default 0 = disabled). While serving,\n"
 "                       memory guards use engine usage, not system pressure; includes resident mappings and swap\n"
 "  --ram-reserve-mib N  RAM left free for the rest of the system (default 2048); the expert tiers leave\n"

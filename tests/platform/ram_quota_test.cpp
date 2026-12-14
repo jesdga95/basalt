@@ -6,6 +6,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
+#include <sstream>
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
 
 using namespace basalt::platform;
 namespace {
@@ -23,6 +27,31 @@ bool wait_level(RamLevel wanted) {
 }
 }
 int main() {
+    auto parse = [](const std::string& text) {
+        std::istringstream in(text);
+        return parse_process_ram_status(in);
+    };
+    check(parse("VmRSS: 8388608 kB\nVmSwap: 0 kB\nHugetlbPages: 16777216 kB\n") == 24 * GiB,
+          "explicit huge pages are charged separately");
+    check(parse("VmRSS: 8 kB\nVmSwap: 2 kB\n") == 10240, "optional huge page field");
+    check(parse("VmRSS: 8 kB\nVmSwap: 0 kB\nHugetlbPages: 0 kB\nAnonHugePages: 8 kB\n") == 8192,
+          "transparent huge pages are not double counted");
+    for (const std::string bad : {"VmRSS: -1 kB\nVmSwap: 0 kB\n", "VmRSS: 1 MB\nVmSwap: 0 kB\n",
+         "VmRSS: 0 kB\nVmRSS: 0 kB\nVmSwap: 0 kB\n", "VmRSS: 1 kB junk\nVmSwap: 0 kB\n",
+         "VmRSS: 18446744073709551615 kB\nVmSwap: 0 kB\n", "VmRSS: 1 kB\n",
+         "VmRSS: 18014398509481983 kB\nVmSwap: 1 kB\n",
+         "VmRSS: 18014398509481983 kB\nVmSwap: 0 kB\nHugetlbPages: 1 kB\n",
+         "VmRSS: 1 kB\nVmSwap: 0 kB\nHugetlbPages 1 kB\n",
+         "VmRSS: 1 kB\nVmSwap: 0 kB\nHugetlbPages: -1 kB\n",
+         "VmRSS: 1 kB\nVmSwap: 0 kB\nHugetlbPages: 0 kB\n HugetlbPages: 0 kB\n"})
+        check(!parse(bad), "invalid accounting fails closed");
+    check(ram_quota_startup_error(0, {}).empty(), "disabled startup requires no accounting");
+    check(ram_quota_startup_error(20 * GiB, 19 * GiB).empty(), "positive headroom allows startup below reserve");
+    check(!ram_quota_startup_error(20 * GiB, 20 * GiB).empty(), "exact limit refuses startup with zero reserve");
+    check(!ram_quota_startup_error(20 * GiB, 24 * GiB).empty(), "final allocation over limit refuses startup");
+    check(ram_quota_startup_error(20 * GiB, {}) != ram_quota_startup_error(20 * GiB, 24 * GiB),
+          "unknown accounting has a distinct diagnostic");
+    check(ram_quota_startup_error(20 * GiB, 19 * GiB).empty(), "recovered sample allows startup");
     HostMemory host;
     host.available = 5 * GiB; host.pinnable = 4 * GiB;
     HostMemory m = host;
@@ -56,6 +85,23 @@ int main() {
     m = host;
     check(apply_ram_quota(m, false, 24 * GiB, 20 * GiB, false) && m.available == 0,
           "loading fails closed when physical room is unknown");
+#if !defined(_WIN32)
+    void* huge = mmap(nullptr, 2 * MiB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB, -1, 0);
+    if (huge == MAP_FAILED) {
+        std::printf("SKIP: explicit HugeTLB mapping unavailable (no configured pool)\n");
+    } else {
+        const auto before = process_ram_bytes();
+        auto* pages = static_cast<volatile unsigned char*>(huge);
+        for (uint64_t i = 0; i < 2 * MiB; i += 4096) pages[i] = 1;
+        const auto during = process_ram_bytes();
+        munmap(huge, 2 * MiB);
+        const auto after = process_ram_bytes();
+        check(before && during && *during >= *before + 2 * MiB, "faulted HugeTLB mapping is charged");
+        check(after && during && *during >= *after + 2 * MiB, "unmapped HugeTLB mapping is released");
+    }
+#else
+    std::printf("SKIP: live HugeTLB mapping requires Linux\n");
+#endif
     const auto baseline = process_ram_bytes();
     check(baseline && *baseline > 0, "live process accounting is available");
     if (baseline) {
