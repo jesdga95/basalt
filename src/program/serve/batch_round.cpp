@@ -766,7 +766,7 @@ bool Runtime::batch_round() {
             const double draft_cap_ms = std::max(0.0, ds[0]->window_capture_ms() - cap_before_draft);
             const bool draft_cold = ds[0]->window_cold() && (!cold_before_draft || draft_cap_ms > 0.0);
             if (draft_cold) round_cold = true;
-            if (!draft_cold) round_draft_ms += std::max(0.0, draft_ms - draft_cap_ms);
+            if (!draft_cold) round_draft_ms += draft_ms;
             for (const size_t i : group) wins[i].drafting = r.ok() && wins[i].want > 0;
         }
         stats_lookups_end();

@@ -364,7 +364,6 @@ public:
     /// The round gave `tokens` tokens in `ms`.
     void observe(int tokens, double ms) {
         if (key_ < 0 || run_ <= 0 || tokens < 1 || ms <= 0.0) return;
-        cold_discards_ = 0;
         const double v = (double) tokens / ms;
         double& val = value_[key_][arm_];
         int& n = n_[key_][arm_];
