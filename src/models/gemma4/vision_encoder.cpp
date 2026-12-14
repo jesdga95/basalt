@@ -47,7 +47,8 @@ bool ImageEncoder::run(const vision::Image& src, const std::vector<uint8_t>& alp
     return true;
 }
 
-bool ImageEncoder::encode(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, std::string& err) {
+bool ImageEncoder::encode(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, int& w, int& h,
+                          std::string& err) {
     if (!enc_) { err = "started without --vision"; return false; }
     vision::Image img;
     std::vector<uint8_t> alpha;
@@ -56,6 +57,8 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, std::vector<float>&
         !plan_image(img.w, img.h, patch_, k_, max_cells_, plan, err) || !run(img, alpha, plan, rows, err))
         return false;
     n_rows = plan.cells();
+    w = plan.w;
+    h = plan.h;
     if (rows.empty() || rows.size() % (size_t) n_rows != 0) {
         err = "the vision encoder returned an unexpected number of rows";
         return false;

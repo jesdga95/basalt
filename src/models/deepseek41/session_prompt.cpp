@@ -132,7 +132,7 @@ model::Result Session::set_logit_bias(const float* bias) {
     return {};
 }
 
-model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid&) {
+model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
     std::string err;
     core::OnDevice here(m_.card_device(0));   // the encoder runs on the run's first card
     core::ExpertTier* t0 = op_[(size_t) 0] ? op_[(size_t) 0]->expert_tier(err) : nullptr;
@@ -188,6 +188,9 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     image_patches(img, pl, patches);
     if (!vis_->encode(patches, pl, rows, err)) { images_done(); return {model::Status::Error, err}; }
     n_rows = pl.n_tokens();
+    grid = {};                                  // rows stand as a sequence; the canvas still tells what was kept
+    grid.w = pl.width;
+    grid.h = pl.height;
     return {};
 }
 
