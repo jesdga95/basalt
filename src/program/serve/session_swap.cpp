@@ -92,9 +92,15 @@ void SessionRuntime::sched_note() {
             which += (which.empty() ? "" : ",") + std::to_string(b);
         }
     }
-    if (running == sched_running_ && swapped == sched_swapped_) return;
+    // a slot that resumes and another preempted in one round leave both counts as they were: the slots and the
+    // preemption count still moved, so the line goes out again
+    if (running == sched_running_ && swapped == sched_swapped_ && preempted_total_ == sched_preemptions_ &&
+        which == sched_which_)
+        return;
     sched_running_ = running;
     sched_swapped_ = swapped;
+    sched_preemptions_ = preempted_total_;
+    sched_which_ = which;
     std::printf("INFO running=%d preempted=%d preemptions=%lld preempted_slots=%s\n", running, swapped, (long long) preempted_total_,
                 which.empty() ? "-" : which.c_str());
     std::fflush(stdout);
