@@ -7,11 +7,6 @@
 
 namespace basalt::kernels::cpu {
 
-const float* HadamardSpec::sign_vector(int width) const {
-    const auto it = signs.find(width);
-    return it == signs.end() ? nullptr : it->second.data();
-}
-
 bool hadamard_parse(const std::string& text, int64_t n_layers, HadamardSpec& h, std::string& err) {
     static const std::string path = "experts.hadamard";
     std::istringstream in(text);

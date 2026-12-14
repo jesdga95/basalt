@@ -40,7 +40,12 @@ struct HadamardSpec {
     bool down(int64_t layer) const {
         return block > 0 && layer >= 0 && (size_t) layer < roles.size() && (roles[(size_t) layer] & 4u) != 0;
     }
-    const float* sign_vector(int width) const;
+    // Defined here, not in hadamard.cpp: the CUDA library reads the signs through this and must not
+    // depend on the CPU library at link time.
+    const float* sign_vector(int width) const {
+        const auto it = signs.find(width);
+        return it == signs.end() ? nullptr : it->second.data();
+    }
 };
 
 /// Parses the `experts.hadamard` section's text for a model of `n_layers` layers.  False with a reason when it is
