@@ -12,6 +12,9 @@
 // the whole row binary, the position (int64), the target (int32) and n_vocab float32 log probabilities.
 // The base file and the output file are shared by every gate request in the process; the scored stream of one
 // request (its tokens, chunk, async row) is a Session, so concurrent gate requests never share that state.
+// A batch slot carries its request's Session the same way: the slot's windows feed the gate's tokens forced
+// and score each fed row, so --parallel gate runs judge lossy settings under real concurrency. ppl_force=1
+// (drafted windows judged against the chunk) stays solo-only.
 #include "basalt/platform/file.hpp"
 
 #include <algorithm>

@@ -8,6 +8,10 @@ Flow Request::begin_quality_gate(const std::string& base, const std::string& out
     ppl = nullptr;
     ppl_own.reset();
     if (req_ppl < 0 && req_score < 0) return Flow::proceed;
+    if (req_ppl_force != 0 && runtime_.admit_slot >= 0) {   // a slot's windows are forced, never drafted-and-judged
+        std::printf("ERR ppl: ppl_force=1 needs a solo request, not a batch slot\n");
+        return Flow::next;
+    }
     std::string pe2;
     PplGate::configure(base, out);
     ppl_own = std::make_unique<PplGate::Session>(PplGate::get());
