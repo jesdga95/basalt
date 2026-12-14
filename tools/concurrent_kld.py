@@ -53,11 +53,11 @@ def build_suite(window, seed, per_kind=4):
     rng.shuffle(shuffled)
     for i, w in enumerate(windows(shuffled, window, per_kind)):
         suite.append({"kind": "degenerate-shuffled", "index": i, "tokens": w})
-    sources = [fixtures[k] for k in ("conv", "struct", "prose")]
+    sources = [fixtures[k] for k in ("conv", "struct", "prose") if fixtures[k]]
     topic = []
-    offsets = [0, 0, 0]
+    offsets = [0] * len(sources)
     turn = 0
-    while len(topic) < window * per_kind:
+    while sources and len(topic) < window * per_kind:
         src = sources[turn % len(sources)]
         off = offsets[turn % len(sources)]
         take = [src[(off + j) % len(src)] for j in range(64)]
@@ -67,7 +67,8 @@ def build_suite(window, seed, per_kind=4):
     for i, w in enumerate(windows(topic, window, per_kind)):
         suite.append({"kind": "degenerate-topic", "index": i, "tokens": w})
     long_tokens = read_ids(ROOT / "data" / "bench" / "prefill.ids")
-    hi = max([max(t) for t in fixtures.values()] + [max(long_tokens) if long_tokens else 0]) + 1
+    heads = [max(t) for t in fixtures.values() if t] + [max(long_tokens) if long_tokens else 0]
+    hi = max(heads) + 1
     rand = [rng.randrange(hi) for _ in range(window * per_kind)]
     for i, w in enumerate(windows(rand, window, per_kind)):
         suite.append({"kind": "degenerate-random", "index": i, "tokens": w})
@@ -94,7 +95,7 @@ def stats(rows):
     return {
         "rows": n,
         "kld_mean": sum(klds) / n,
-        "kld_median": klds[n // 2],
+        "kld_median": (klds[n // 2] + klds[(n - 1) // 2]) / 2,
         "kld_p99": klds[min(n - 1, int(round(0.99 * (n - 1))))],
         "same_top1_pct": 100.0 * same / n,
     }

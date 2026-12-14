@@ -28,6 +28,11 @@ class ConcurrentKld(unittest.TestCase):
         again = ck.build_suite(64, 7)
         self.assertEqual(suite, again)
 
+    def test_median_of_even_count_averages_the_middle_pair(self):
+        rows = {(0, 0): row(0, 0, 0.10, 1).rstrip("\n").split("\t"),
+                (0, 1): row(0, 1, 0.20, 1).rstrip("\n").split("\t")}
+        self.assertAlmostEqual(ck.stats(rows)["kld_median"], 0.15)
+
     def test_report_pairs_against_base(self):
         with tempfile.TemporaryDirectory() as d:
             base = Path(d) / "base"
