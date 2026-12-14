@@ -56,7 +56,7 @@ from serve.service import Service, meminfo_mib  # noqa: E402
 from serve.engine.progress import load_progress                             # noqa: E402
 from serve.util.logbuf import ColorStream, LogBuffer, TeeStream, tail_file  # noqa: E402
 from serve.util.loglevel import ERR, WARN, LevelReader                     # noqa: E402
-from serve.util.console import LEGEND, paint, paint_fields, tagged  # noqa: E402
+from serve.util.console import LEGEND, tagged  # noqa: E402
 from serve.util.lazy import Lazy  # noqa: E402
 from serve.util.parallel import parallel_map  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
@@ -352,8 +352,8 @@ def engine_echo(engine):
             in_err_block = False
             echo = lvl == WARN
         if echo and getattr(engine, "known_ctx", 0) > 0 and not engine.loading and end_pos > getattr(engine, "log_ready_pos", 0):
-            out = getattr(sys.stdout, "_stream", sys.stdout)   # bypass the tee: the tail logged it
-            out.write(paint(text.rstrip(), ERR if in_err_block else WARN, stream=out) + "\n")
+            out = getattr(sys.stdout, "_stream", sys.stdout)
+            out.write(text.rstrip() + "\n")
             out.flush()
 
     return echo_engine_line
@@ -443,7 +443,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         # always built unloaded: the load itself is the lazy path's, started by the caller instead of by a request
         engine = ProcessEngine(cfg["engine_bin"], margs + gwords + gwarn_words, log=cfg.get("log"), env=env, lazy=True)
         if cfg.get("log"):                              # follow the engine's log file
-            print(tagged("engine log:", str(cfg["log"])), flush=True)
+            print(f"[server] engine log: {cfg['log']}", flush=True)
             echo_engine_line = engine_echo(engine)
             threading.Thread(target=tail_file, args=(logs, cfg["log"], "eng"),
                              kwargs={"on_line": echo_engine_line,
@@ -748,7 +748,7 @@ def main() -> int:
             if len(ok) > 1 else []
         line, shared_sleep = shared_line(shared_items, [checked[i][0].idle_sleep for i in ok])
         if line:
-            print(tagged("engine", paint_fields(line)), flush=True)
+            print(tagged("engine", line), flush=True)
         from serve.totals import totals_path_of, totals_path_for_model, totals_reset_file
         pricing_cli = getattr(a, "pricing_cli", set())
         totals_owner: dict[str, str] = {}

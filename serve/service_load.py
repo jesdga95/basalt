@@ -8,7 +8,6 @@ import time
 
 from serve.engine.errors import EngineDied, EngineStartError, EngineStuck, GpuBusy, WakeBlocked
 from serve.util import vram
-from serve.util.console import tagged
 from serve.api.grammar import grammar_spec, unenforced
 from serve.config import more_samplers_on
 from serve.service_core import Outcome, RamShort
@@ -138,7 +137,7 @@ class ServiceLoad:
         except EngineStartError as e:                   # a line, not a traceback; the router does not print it again
             print(f"[server] error: {self.model} did not load: {e}", flush=True)
             if e.log:
-                print(tagged("engine log:", str(e.log)), flush=True)
+                print(f"[server] engine log: {e.log}", flush=True)
             e.shown = True
             raise
         if again:

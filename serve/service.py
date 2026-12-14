@@ -14,7 +14,6 @@ from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.frontend import Event, OutputParser, ends_in_a_quote, forced_call
 from serve.util import vram
-from serve.util.console import paint
 from serve.prompt import CLIP_KEY, CTX_SLACK, REPLY_KEY, PromptText, overflow_error
 from serve.markup import TOOL_RETRY_MIN_ROOM, ToolMarkupHold, dead_markup_tail, markup_names, tool_retry_note
 from serve.util.text import IM_END, Detokenizer, StopMatcher, stop_strings
@@ -154,8 +153,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
             with self.images_lock:
                 self.images_waiting -= held
         tokens = sum(r for r in results if isinstance(r, int))
-        print(paint(f"[server] images={len(images)} videos={len(videos)} image_tokens={tokens} "
-                    f"vision_mode={self.vision.mode} media_ms={ms:.1f}", "dim"), flush=True)
+        print(f"[server] images={len(images)} videos={len(videos)} image_tokens={tokens} "
+              f"vision_mode={self.vision.mode} media_ms={ms:.1f}", flush=True)
         return results
 
     def _finish_request(self, st, path, *, ids, n, finish, cancel, last, before, reused0, prompt_ms0,
@@ -218,7 +217,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
         now = time.time()
         rate = n / max(1e-6, now - ft) if ft else 0.0
         print(done_line(self._slot_of(st), seen, n, finish, cancel.is_set(), timings, ttft, rate,
-                        dl, hit_rate, pcie_share, ssd_share, color=True), flush=True)
+                        dl, hit_rate, pcie_share, ssd_share), flush=True)
         return timings
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None, session=None,
@@ -830,16 +829,13 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                 room_exhausted = True
                                 break                   # no room to answer: "length"
                             if asked:
-                                notice = f"answer now: closing the thinking after {thinking_n} tokens"
+                                print(f"[server] answer now: closing the thinking after {thinking_n} tokens", flush=True)
                             elif looped:
-                                reason = loop_reason or f"repeated one token {run_n} times"
-                                notice = f"thinking {reason}, ending it"
+                                print(f"[server] thinking {loop_reason or f'repeated one token {run_n} times'}, ending it", flush=True)
                             elif reopened:
-                                notice = (f"thinking reopened after {thinking_n} tokens with no answer or call, "
-                                          "closing it and forcing a call")
+                                print(f"[server] thinking reopened after {thinking_n} tokens with no answer or call, closing it and forcing a call", flush=True)
                             else:
-                                notice = f"thinking budget reached ({thought} tokens), wrapping up"
-                            print(paint(f"[server] {notice}", "dim"), flush=True)
+                                print(f"[server] thinking budget reached ({thought} tokens), wrapping up", flush=True)
                         elif resumed:
                             extra = []
                         elif quoted:

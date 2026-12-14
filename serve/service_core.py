@@ -8,7 +8,6 @@ import time
 from serve.engine.mock import Engine
 from serve.frontend import LITERAL_TAGS, ChatTemplate
 from serve.prompt import CTX_SLACK
-from serve.util.console import outcome, paint, paint_fields, server_prefix
 from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
 from serve.util.lazy import Lazy
@@ -125,8 +124,7 @@ def spill_of(info: dict) -> dict | None:
 
 def done_line(slot: int | None, prompt_total: int, generated: int, finish: str, cancelled: bool,
               timings: dict | None, ttft: float | None, wall_rate: float, dl: float | None = None,
-              hit: float | None = None, pcie: float | None = None, ssd: float | None = None,
-              *, color: bool = False) -> str:
+              hit: float | None = None, pcie: float | None = None, ssd: float | None = None) -> str:
     """The request's closing log line: slot, prompt (total, cached, read time, read rate), reply (count, rate,
     drafts accepted, tokens per window), time to the first token, end, expert cache hit and PCIe share.
     `timings` is request_timings(); None when the engine gave no clock."""
@@ -145,17 +143,14 @@ def done_line(slot: int | None, prompt_total: int, generated: int, finish: str, 
     groups = [pp, tg]
     if ttft is not None:
         groups.append(f"ttft={ttft:.1f}s")
-    end = "cancelled" if cancelled or finish == "cancel" else finish
-    done, end = outcome(end) if color else ("done", end)
-    groups.append("end=" + end)
+    groups.append("end=" + ("cancelled" if cancelled or finish == "cancel" else finish))
     if hit is not None:
         groups.append(f"hit={hit * 100:.1f}%")
     if pcie is not None:
         groups.append(f"pcie={pcie * 100:.1f}%")
     if ssd is not None:
         groups.append(f"ssd={ssd * 100:.1f}%")
-    body = f"{slot_tag(slot)} {done}  " + "  ".join(groups)
-    return server_prefix() + paint_fields(body, request=True) if color else "[server] " + body
+    return f"[server] {slot_tag(slot)} done  " + "  ".join(groups)
 
 
 def request_timings(prompt_tokens: int, generated: int, last: dict, *, windows: int = 0, window_tokens: int = 0) -> dict | None:
@@ -512,7 +507,7 @@ class ServiceCore:
         if self.wrap_up_fits(max_new):
             room -= self.wrap_up_cost()
         if budget is None or budget > room:
-            print(paint(f"[server] thinking budget {room} tokens, output cap {max_new} (answer-room "
-                        f"{self.answer_room})", "dim"), flush=True)
+            print(f"[server] thinking budget {room} tokens, output cap {max_new} (answer-room {self.answer_room})",
+                  flush=True)
             return room
         return budget

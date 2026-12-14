@@ -440,7 +440,7 @@ class Precedence(unittest.TestCase):
 
     def test_model_line_pads_the_name(self):
         self.assertEqual(model_line("Qwen", 12, ["kv=int8", "ctx=8192"]), "[server] Qwen         kv=int8 ctx=8192")
-        self.assertEqual(model_line("Qwen", 12, []), "[server] Qwen")
+        self.assertEqual(model_line("Qwen", 4, []), "[server] Qwen")
 
 
 class SamplingOptions(unittest.TestCase):

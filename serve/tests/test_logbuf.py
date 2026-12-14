@@ -287,7 +287,7 @@ class Color(unittest.TestCase):
         w.write("[server] engine log: /tmp/e.log\n")
         w.write("\x1b[31mbasalt serve: error: stall\x1b[0m\n")
         w.write("\x1b[32m[server] s1 done  tg=20\x1b[0m\n")     # the writer's color: green, not dimmed
-        self.assertEqual(out.getvalue(), "\x1b[90m[server]\x1b[0m engine log: /tmp/e.log\n"
+        self.assertEqual(out.getvalue(), "\x1b[90m[server]\x1b[0m \x1b[1mengine log:\x1b[0m /tmp/e.log\n"
                          "\x1b[31mbasalt serve: error: stall\x1b[0m\n"
                          "\x1b[32m[server] s1 done  tg=20\x1b[0m\n")
 

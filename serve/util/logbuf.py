@@ -87,11 +87,10 @@ class TeeStream:
 
 
 class ColorStream:
-    """Wraps a terminal stream: error lines are red and warning lines yellow, by the markers of serve/util/loglevel.py,
-    and on any other `[server]` line the repeated prefix is dimmed. A line that already carries color (its writer painted
-    individual fields) is left as it is. Off a terminal, or with NO_COLOR set, the stream is
-    returned unwrapped. Text that moves the cursor (escape codes, carriage returns) is passed through at once so in-place
-    redraws keep working."""
+    """Wraps a terminal stream: colors severity lines (warnings yellow, errors red, including indented lines of an
+    engine error report) and styles `[server]` lines by their shape via `serve/util/console.py`. Off a terminal, or
+    with NO_COLOR / TERM=dumb set, the stream is returned unwrapped. Text that moves the cursor (escape codes, carriage
+    returns) is passed through at once so in-place redraws keep working."""
 
     @classmethod
     def wrap(cls, stream):
@@ -102,18 +101,25 @@ class ColorStream:
         self._partial = ""
         self._lock = threading.Lock()
         self._reader = LevelReader()
+        self._in_err_block = False
         self._colors = console.palette()
 
     def paint(self, line: str) -> str:
-        plain = ANSI.sub("", line)
+        prefix = "\x1b[2K" if line.startswith("\x1b[2K") else ""
+        body = line[len(prefix):]
+        plain = ANSI.sub("", body)
         lvl = self._reader.read(plain)
-        if "\x1b" in line:  # its writer chose the color
+        if lvl == ERR:
+            self._in_err_block = True
+        elif self._in_err_block and plain.startswith(("  ", "\t")) and plain.strip():
+            lvl = ERR
+        else:
+            self._in_err_block = False
+        if "\x1b" in body:  # its writer chose the color
             return line
         if lvl in (ERR, WARN):
-            return self._colors[lvl] + line + console.RESET
-        if plain.startswith(SERVER_PREFIX):
-            return self._colors["dim"] + "[server]" + console.RESET + plain[len("[server]"):]
-        return line
+            return prefix + self._colors[lvl] + body + console.RESET
+        return prefix + console.style_line(body, self._colors, has_erase=bool(prefix))
 
     def write(self, text):
         if not isinstance(text, str):
