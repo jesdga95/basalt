@@ -62,7 +62,7 @@ Flow Request::parse() {
     req_score = -1;
     req_score_top = 20;
     req_logprobs = -1;   // logprobs=K (0..20): each sent pick's log probability and the row's K likeliest tokens
-    req_clip = 0;   // clip=1 (GENT): max_new is a cap, cut to the room the context leaves after the prompt
+    req_clip = 0;   // clip=1: the cap follows the room left after tokenizing or respelling the prompt
     auto req_script_filter = runtime_.o.script_filter;
     if (endp != nullptr) {   // GENI takes the same keys (image requests were always greedy); its
                              // embedding file path is the first token without an =
@@ -188,7 +188,8 @@ Flow Request::parse() {
 
     if (geni && endp != nullptr) {
         while (*endp == ' ') ++endp;
-        char* gap = std::strchr(endp, ' ');
+        // the path may contain spaces; the ids after it are one comma-separated token, so the last space separates them
+        char* gap = std::strrchr(endp, ' ');
         if (gap != nullptr) { emb_path.assign(endp, (size_t) (gap - endp)); endp = gap; }
     }
 
