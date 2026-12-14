@@ -30,6 +30,7 @@ from serve.handler_body import BadBody, body_reading
 from serve.handler_chat import ChatRoutes
 from serve.handler_pages import CONTROL_BODY_MAX, page_routes
 from serve.handler_raw import RawRoutes
+from serve.api.openapi import docs_page, spec as openapi_spec
 
 
 # Routes that answer only a POST. A GET on one is a client that probed the address (a connectivity check from an
@@ -95,7 +96,7 @@ WEB_PATHS = frozenset({
     "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
 })
 WEB_PREFIXES = ("/web/", "/fonts/")
-BOTH_PATHS = frozenset({"/health", "/api/health"})
+BOTH_PATHS = frozenset({"/health", "/api/health", "/openapi.json", "/docs", "/redoc"})
 
 
 def _serves(path: str, surface) -> bool:
@@ -386,6 +387,18 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.send_response(200)
                 self.send_header("Content-Type", types[ext])
                 self.send_header("Cache-Control", "no-cache")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if path == "/openapi.json":                          # the API's own document; inert without a client, like the page
+                shown = router.shown() if router.services else None
+                version = (getattr(shown.engine, "info", {}) or {}).get("version") if shown else None
+                return self._json(200, openapi_spec(str(version) if version else None))
+            if path in ("/docs", "/redoc"):
+                body = docs_page(path).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
