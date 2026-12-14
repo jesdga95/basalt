@@ -346,6 +346,7 @@ inline std::map<std::string, std::vector<uint8_t>> dir_files(const std::string& 
 
 void the_writers_are_told_apart(const std::string& dir, uint64_t id);
 void written_from_source(const std::string& dir, uint64_t id);
+void cleared_store(const std::string& dir, uint64_t id);
 void failed_write_keeps_stored(const std::string& dir, uint64_t id);
 void index_before_name(const std::string& dir, uint64_t id);
 void stale_match(const std::string& dir, uint64_t id);

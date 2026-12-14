@@ -33,6 +33,37 @@ void device(const TestFile& f) {
         std::printf("loader_test: no CUDA device, the device cases are not run\n");
         return;
     }
+    {   // a valid device then the first invalid ordinal, starting on another card when available
+        int count = 0, original = 0;
+        void* d = nullptr;
+        if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0 || cudaGetDevice(&original) != cudaSuccess ||
+            cudaMalloc(&d, 1) != cudaSuccess) {
+            check(false, "invalid device: setup");
+            return;
+        }
+        LoadPlan plan;
+        LoadItem it;
+        it.from = f.bytes.data();
+        it.bytes = 1;
+        it.dev = d;
+        it.device = original;
+        plan.add(it);
+        it.device = count;
+        plan.add(it);
+        const int caller = (original + 1) % count;
+        check(cudaSetDevice(caller) == cudaSuccess, "invalid device: select caller");
+        Loader loader(1);
+        std::string err;
+        check(!loader.run(plan, err), "invalid device: load fails");
+        (void) cudaGetLastError();
+        check(err.find("cudaSetDevice") != std::string::npos && err.find("device " + std::to_string(count)) != std::string::npos &&
+                  err.find(cudaGetErrorString(cudaErrorInvalidDevice)) != std::string::npos,
+              "invalid device: the error names the call, the device and the CUDA reason");
+        int after = -1;
+        check(cudaGetDevice(&after) == cudaSuccess && after == caller, "invalid device: caller's device restored");
+        (void) cudaSetDevice(original);
+        cudaFree(d);
+    }
     {   // more pieces than workers: the staging slots are reused and each copy is waited for before its slot is read into
         for (int threads : {1, 2}) {
             constexpr uint64_t kItems = 24, kLen = (5u << 20) + 123;

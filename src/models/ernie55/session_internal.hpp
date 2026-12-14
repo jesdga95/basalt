@@ -383,6 +383,8 @@ public:
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     bool hold_kv_floor(std::string& err);
+    /// What a card's expert tier leaves free beside its slots (sized for the card set current).
+    core::ExpertTier::Reserve tier_reserve();
 
     // ---- elastic MLA-DSA KV (core/elastic_kv.hpp): with context > kv_base(), each session backs its first
     // kv_base() positions at start (kElasticKvBase solo, kElasticKvBaseBatch batch); more come out of the expert tier
