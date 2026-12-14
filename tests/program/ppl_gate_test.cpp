@@ -111,6 +111,39 @@ int main() {
         CHECK(moved > same + 0.01);
         CHECK(got[0][6] == "1");
     }
+    // Two sessions interleaved: each keeps its own chunk and tokens, and every row lands under its own chunk tag.
+    {
+        PplGate::Session s0(gate), s1(gate);
+        std::vector<int64_t> prompt0;
+        for (int i = 0; i <= kCtx / 2; ++i) prompt0.push_back(i % kVocab);   // chunk 0's first half
+        CHECK(s0.begin(0, prompt0.data(), (int64_t) prompt0.size(), kVocab, err));
+        CHECK(s1.begin(1, prompt.data(), (int64_t) prompt.size(), kVocab, err));
+        std::vector<float> lp0(kVocab), lp1(kVocab);
+        for (int i = 0; i < kVocab; ++i) {
+            lp0[(size_t) i] = base_lp(0, 1, i);
+            lp1[(size_t) i] = base_lp(1, 1, i);
+        }
+        CHECK(s0.score(s0.first() + 1, std::vector<float>(lp0), err));
+        CHECK(s1.score(s1.first() + 1, std::vector<float>(lp1), err));
+        CHECK(s0.finish(err));
+        CHECK(s1.finish(err));
+        std::ifstream rows2(out);
+        std::vector<std::vector<std::string>> all;
+        while (std::getline(rows2, line)) {
+            std::istringstream in(line);
+            std::vector<std::string> c;
+            for (std::string x; std::getline(in, x, '\t');) c.push_back(x);
+            all.push_back(c);
+        }
+        CHECK(all.size() == 4);
+        int seen0 = 0, seen1 = 0;
+        for (const auto& r : all) {
+            if (r.size() < 3) continue;
+            if (r[0] == "0" && r[1] == std::to_string(kCtx / 2 + 1)) { ++seen0; CHECK(r[2] == std::to_string((kCtx / 2 + 2) % kVocab)); }
+            if (r[0] == "1" && r[1] == std::to_string(kCtx / 2 + 1)) { ++seen1; CHECK(r[2] == std::to_string((3 + kCtx / 2 + 2) % kVocab)); }
+        }
+        CHECK(seen0 == 1 && seen1 == 1);
+    }
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     if (g_fail == 0) std::printf("ppl_gate_test OK\n");
