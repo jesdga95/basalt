@@ -123,12 +123,17 @@ uint64_t hc_set_bytes(size_t T, bool hc_bf16, uint64_t moe_bytes) {
     return std::max({a.used, e.used, hc_bf16 ? moe_bytes + x.used : 0});
 }
 // The QSA layer's rows in BF16 and the attention without an FP32 output: the default int8 / FP16 KV (no rotation, no
-// hybrid, no Q4 or K8V5 pools) on the union kernels' geometry.  The other KV forms keep the FP32 rows and the decode
+// hybrid, no Q4 or K8V5 pools) or NVFP4 on the union kernels' geometry.  The other KV forms keep the FP32 rows and the decode
 // kernels' fallbacks.
 bool qsa_bf16_layout(const core::SessionState& ss, const basalt::kernels::QsaShapes& s, int64_t cap) {
     const core::QsaState& q = ss.qsa_states[ss.qsa_primary()];
-    return !q.kv_rot && !q.kv_hybrid && !q.kv_q4 && !q.kv_k8v5 && s.head_dim == 256 && s.n_head == 8 * s.n_head_kv &&
-           s.n_head_kv <= 8 && s.idx_block == 4 && cap > 0 && cap <= 4 * 513;
+    const bool fp4_ok = q.kv_fp4 && !q.kv_hybrid && !q.kv_k8v5 &&
+                        basalt::kernels::qsa_prompt_union_nvfp4_ready() &&
+                        (q.kv_mode == 1 ||
+                         (q.k_q4 && q.v_q4 && (((uintptr_t) q.k_q4 | (uintptr_t) q.v_q4) & 15) == 0));
+    const bool kv_ok = (!q.kv_rot && !q.kv_hybrid && !q.kv_q4 && !q.kv_k8v5) || fp4_ok;
+    return kv_ok && s.head_dim == 256 && s.n_head == 8 * s.n_head_kv &&
+           s.n_head_kv == 2 && s.idx_block == 4 && cap > 0 && cap <= 4 * 513;
 }
 // The bytes of `attn`: the attention's FP32 rows, or on the BF16 path (`bf`) the union tiles; in both the partitioned
 // select's candidates, of at least kSelectSlice queries at the capacity's depth.  A short chunk at a long context

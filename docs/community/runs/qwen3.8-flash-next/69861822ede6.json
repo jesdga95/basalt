@@ -1,0 +1,36 @@
+{
+  "submitter": "chafey",
+  "date": "2026-12-14",
+  "commit": "56ba53bf9e",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+      "vram_gib": 96,
+      "power_w": 325,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 56.9
+    }
+  ],
+  "ram_gib": 251,
+  "cpu": "AMD Ryzen Threadripper PRO 9965WX, 24 cores",
+  "ram_gbps": 254.6,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 11147.1,
+  "prefill_64k_tps": 12125.4,
+  "decode_tps": 517.5,
+  "decode_conv_tps": 355.3,
+  "decode_struct_tps": 620.2,
+  "decode_prose_tps": 324.7,
+  "accept_conv_pct": 65.3,
+  "accept_struct_pct": 98.5,
+  "accept_prose_pct": 64.6,
+  "draft_len_conv": 2.5,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.0,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}
