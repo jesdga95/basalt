@@ -91,6 +91,7 @@ public:
     bool park_idle_slot(int b);
     void park_idle_for(int exclude_session, int64_t kv_need);
     bool park_idle_engine(std::string&) override;
+    double next_park_due() const override;
     // a model with an elastic KV: its ceiling as an INFO line whenever it moves (the server reports it in /v1/status)
     int64_t kv_ceiling_sent_ = -1;
     void kv_ceiling_note() override;
