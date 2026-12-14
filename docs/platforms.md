@@ -75,6 +75,20 @@ tier. A pack is read where it lies, so the packs go on `/models` and the config 
 `basalt serve --config /data/basalt_config.json --host 0.0.0.0` and arguments after the image name follow it (`--api-key KEY`).
 The served port is `server.port` (8080) and the mapped host port has to match it; `--gpu` names the cards the container sees.
 
+The server runs as `basalt` (uid and gid 1000), which owns `/data` and nothing else, and writes only to `/data` and `/tmp`, so the
+image runs with a read-only root. A `/data` folder an older image wrote is root's: `sudo chown -R 1000:1000 appdata/basalt` once.
+A hardened run adds a read-only root, no capabilities, a process limit, one card, read-only models and the key from a file:
+
+```sh
+docker run -d --name basalt --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=0 \
+    --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges --pids-limit 2048 \
+    -v "$PWD/appdata/basalt:/data" -v "$PWD/models:/models:ro" -v "$PWD/api_key:/run/secrets/api_key:ro" \
+    -p 127.0.0.1:8080:8080 basalt --api-key-file /run/secrets/api_key
+```
+
+`api_key` must be readable by uid 1000. `--pids-limit` counts threads, and the CPU expert pool runs one per physical core: raise
+it on a machine with very many cores.
+
 Benchmark and quality numbers describe native runs, not the container.
 
 ## Platform code
