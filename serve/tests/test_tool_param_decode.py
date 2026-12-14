@@ -91,14 +91,17 @@ class StreamedCall(unittest.TestCase):
 
 BARE = {"name": "log_visit", "parameters": {"type": "object", "properties": {
     "day": {"anyOf": [{"type": "number"}, {"type": "string"}]},
+    "listed": {"type": ["number", "string"]},
+    "nullable": {"anyOf": [{"type": "number"}, {"type": ["string", "null"]}]},
+    "constrained": {"anyOf": [{"type": "number"}, {"type": "string", "maxLength": 4}]},
 }}}
 
 
 class BareTypeUnion(unittest.TestCase):
-    """A union of bare types is written raw, like the type list it spells; JSON is decoded, other text stays text."""
-    def check(self, value, want):
-        body = f"<function=log_visit>\n<parameter=day>\n{value}\n</parameter>\n</function>"
-        self.assertEqual(parse_tool_call(body, BARE).arguments, {"day": want}, value)
+    """A union of bare types decodes identically to the type list it spells: text stays text where string is allowed."""
+    def check(self, name, value, want):
+        body = f"<function=log_visit>\n<parameter={name}>\n{value}\n</parameter>\n</function>"
+        self.assertEqual(parse_tool_call(body, BARE).arguments, {name: want}, (name, value))
         text = "<tool_call>\n" + body + "\n</tool_call>"
         for step in (1, 7, len(text)):
             p = OutputParser(thinking=False, tools=[BARE], stream_tools=True)
@@ -107,15 +110,18 @@ class BareTypeUnion(unittest.TestCase):
                 events += p.feed(text[i:i + step])
             events += p.finish()
             streamed = "".join(e.text for e in events if e.kind == "tool_args")
-            self.assertEqual(json.loads(streamed), {"day": want}, (value, step))
+            self.assertEqual(json.loads(streamed), {name: want}, (name, value, step))
 
-    def test_raw_date_stays_text(self):
-        self.check("2026-12-10", "2026-12-10")
+    def test_bare_union_matches_type_list(self):
+        for v in ("2026-12-10", "2026", "1.5", "null"):
+            self.check("day", v, v)
+            self.check("listed", v, v)
+        self.check("nullable", "2026", "2026")
+        self.check("nullable", "null", None)
 
-    def test_json_values_decode(self):
-        self.check("2026", 2026)
-        self.check("1.5", 1.5)
-        self.check('"2026-12-10"', "2026-12-10")
+    def test_constrained_branch_stays_json(self):
+        self.check("constrained", "2026", 2026)
+        self.check("constrained", '"2026-12-10"', "2026-12-10")
 
 
 UNION = {"name": "automation", "parameters": {"type": "object", "properties": {},
