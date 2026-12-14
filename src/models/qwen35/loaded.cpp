@@ -1,5 +1,7 @@
 // src/models/qwen35/loaded.cpp - the Qwen3.5 loader's members: planning, loading, card splits and the sessions it makes.
 #include "models/qwen35/loaded.hpp"
+#include "basalt/core/alloc_granule.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/core/start_refusal.hpp"
 
 namespace basalt::models::qwen35 {
@@ -118,6 +120,23 @@ model::SplitSpec plan_pack(const GgufFile& gg, const dense::Geometry& g, const d
     return s;
 }
 
+// The rope scaling of the run (rope_flags.hpp): the model's own base and trained context, the pack's keys, the flags; and the
+// longest context it reaches, the trained one or as far as the scaling stretches it.
+bool run_rope(const GgufFile& gg, dense::Geometry& g, const model::RopeFlags& rope, int64_t max_context, int64_t& longest,
+              std::string& err) {
+    g.rope.scaling.freq_base = g.rope.theta;
+    g.rope.scaling.orig_ctx = (double) (g.context_length > 0 ? g.context_length : 262144);
+    if (!model::resolve_rope_scaling(rope, model::rope_keys(gg, is_moe(gg) ? "qwen35moe" : "qwen35"), max_context, "basalt qwen35",
+                                     g.rope.scaling, err)) {
+        err = "qwen35: " + err;
+        return false;
+    }
+    g.rope.theta = (float) g.rope.scaling.freq_base;
+    longest = g.rope.scaling.type == kernels::RopeScalingType::None ? g.context_length
+                                                                    : (int64_t) (g.rope.scaling.orig_ctx / g.rope.scaling.freq_scale());
+    return true;
+}
+
 }  // namespace
 
 Loaded::~Loaded() {
@@ -187,19 +206,8 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         err = "qwen35: verification windows past 16 rows require embedding width 5120";
         return false;
     }
-    // the rope scaling of the run (rope_flags.hpp): the model's own base and trained context, the pack's keys, the flags
-    g.rope.scaling.freq_base = g.rope.theta;
-    g.rope.scaling.orig_ctx = (double) (g.context_length > 0 ? g.context_length : 262144);
-    if (!model::resolve_rope_scaling(req.rope, model::rope_keys(gg, is_moe(gg) ? "qwen35moe" : "qwen35"), req.max_context, "basalt qwen35", g.rope.scaling,
-                                     err)) {
-        err = "qwen35: " + err;
-        return false;
-    }
-    g.rope.theta = (float) g.rope.scaling.freq_base;
-    // the longest context: the trained one, or as far as the scaling stretches it
-    const int64_t longest = g.rope.scaling.type == kernels::RopeScalingType::None
-                                ? g.context_length
-                                : (int64_t) (g.rope.scaling.orig_ctx / g.rope.scaling.freq_scale());
+    int64_t longest = 0;
+    if (!run_rope(gg, g, req.rope, req.max_context, longest, err)) return false;
     if (longest > 0 && req.max_context > longest) {
         err = "qwen35: --max-context " + std::to_string((long long) req.max_context) + " is beyond the model's " +
               std::to_string((long long) longest) +
@@ -824,6 +832,124 @@ bool Loaded::linear(const GgufFile& gg, const std::string& base, int64_t rows, i
         if (!l.scale) return false;
     }
     return true;
+}
+
+}  // namespace basalt::models::qwen35
+
+namespace basalt::models::qwen35 {
+
+// The dry run of a one-card start (memory_plan.hpp): plan_load's sizing and its two checks, the session's need against what
+// the weights leave and the KV pool's one conversation of the whole context (dense::size_kv_pool), from the pack's tensor
+// table alone.
+void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
+    const model::LoadRequest& req = ask.req;
+    if (ask.cards.size() != 1) {
+        p.reason = "qwen35: the dry run covers one card";
+        return;
+    }
+    std::string err;
+    const GgufFile gg(req.paths.front());
+    dense::Geometry g = geometry(gg, err);
+    if (!err.empty()) {
+        p.reason = err;
+        return;
+    }
+    int64_t longest = 0;
+    if (!run_rope(gg, g, req.rope, ask.context, longest, err)) {
+        p.reason = err;
+        return;
+    }
+    const bool moe = is_moe(gg);
+    dense::Options o = run_options(gg, ask.context, req.sessions, req.spec, req.draft, req.vision, ask.kv, req.kv_resident,
+                                   req.diag_mtp_drafter);
+    o.kv_pool = o.kv_resident == 0;
+    dense::BlockDrafter bd;
+    if (o.drafter == dense::Drafter::Block) {
+        if (!block_meta(gg, bd, g.n_embd, g.n_layers, err)) {
+            p.reason = err;
+            return;
+        }
+        bd.window = (int) std::min<int64_t>(bd.window, ask.context);
+    }
+    p.kv = ask.kv;
+    p.context = ask.context;
+    p.longest = longest;
+    model::CardMemory c;
+    c.device = ask.cards[0].device;
+    c.role = "main";
+    c.free = ask.cards[0].free;
+    c.total = ask.cards[0].total;
+    c.reserve = (uint64_t) vram_reserve(req).mib << 20;
+    for (const TensorInfo& t : gg.tensors())   // one block (reserve_block)
+        if (on_card(t.name, o, 0, g.n_layers)) c.weights += weight_bytes(t);
+    c.weights = core::cuda_malloc_bytes(c.weights);
+    const bool mtp = o.drafter == dense::Drafter::Mtp;
+    uint64_t copies = 0;   // the forms make_model adds once the start's checks below have passed
+    if (moe) {
+        // every routed expert on the card, in one allocation (plan_experts), and each layer's table of their addresses
+        const uint64_t layer = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff) * (uint64_t) g.moe_experts;
+        const uint64_t layers = (uint64_t) g.n_layers + (mtp ? 1 : 0);
+        c.weights += core::cuda_malloc_bytes(layer * layers);
+        copies += layers * core::cuda_malloc_bytes((uint64_t) g.moe_experts * 8);
+        // the decode windows' Q8_0 planes copies of the layers' projections (decode_planes)
+        for (const TensorInfo& t : gg.tensors()) {
+            const bool stack = t.name.starts_with("blk.") || (mtp && t.name.starts_with("mtp."));
+            if (stack && t.shape.size() == 2 && on_card(t.name, o, 0, g.n_layers) && !t.name.ends_with("ffn_gate_inp.weight") &&
+                !t.name.ends_with("ffn_gate_inp_shexp.weight"))
+                copies += core::cuda_malloc_bytes(dense::q8_planes_bytes((int) t.type, (int64_t) t.shape[1], (int64_t) t.shape[0]));
+        }
+        // and the drafter's head as NVFP4 planes of its listed tokens (an F8 head)
+        const TensorInfo* head = gg.find("output.weight");
+        if (mtp && head && (int) head->type == 44) {
+            const int64_t nv = dense::mtp_head_rows(44, (int64_t) head->shape[1], g.n_vocab);
+            if (nv < g.n_vocab && kernels::nvfp4p::fits(nv, (int64_t) head->shape[0]))
+                copies += core::cuda_malloc_bytes(kernels::nvfp4p::bytes(nv, (int64_t) head->shape[0])) + core::cuda_malloc_bytes(16);
+        }
+    }
+    if (o.drafter == dense::Drafter::Block) {   // the block drafter's copies for decode windows (decode_drafter)
+        for (const TensorInfo& t : gg.tensors()) {
+            if (t.shape.size() != 2 || !t.name.starts_with("dflash.")) continue;
+            const int64_t rows = (int64_t) t.shape[1], cols = (int64_t) t.shape[0];
+            if (t.name.starts_with("dflash.fc."))
+                copies += core::cuda_malloc_bytes(dense::q8_planes_bytes((int) t.type, rows, cols));
+            else if (t.name.ends_with(".attn_k.weight") || t.name.ends_with(".attn_v.weight"))
+                copies += kernels::nvfp4p::fits(rows, cols)
+                                 ? core::cuda_malloc_bytes(kernels::nvfp4p::bytes(rows, cols)) + core::cuda_malloc_bytes(16)
+                                 : core::cuda_malloc_bytes(dense::q8_planes_bytes((int) t.type, rows, cols));
+        }
+    }
+    if (const TensorInfo* te = gg.find("token_embd.weight")) p.host.pinned += tensor_payload_bytes(*te);   // mapped host memory
+    const uint64_t full_s = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident);
+    c.workspace = dense::start_scratch_bytes(g, o, bd);
+    const uint64_t reserve = c.reserve;
+    c.reserve += dense::pool_spare_bytes(o);   // the KV pool leaves it free beside the reserve
+    c.kv_per_token = dense::position_bytes(g, o);
+    c.kv_full = full_s + (o.drafter == dense::Drafter::Block ? dense::block_session_bytes(g, bd) : 0);
+    c.kv = o.kv_pool ? 0 : (uint64_t) o.sessions * full_s;   // the pool maps a conversation's pages as it grows
+    if (const uint64_t host_b = dense::session_host_bytes(g, o.max_context, o.kv_format(), o.kv_resident))
+        p.host.pinned += (uint64_t) o.sessions * host_b;
+    // plan_load's check: the sessions against what the weights leave, past the reserve and a margin
+    const uint64_t loaded = c.weights, after_weights = c.free > loaded ? c.free - loaded : 0;
+    c.weights += copies;
+    const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
+                            (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s);
+    if (loaded + reserve > c.free) {
+        p.why = "qwen35: out of device memory for " + std::to_string((unsigned long long) (loaded >> 20)) + " MiB of weights";
+    } else if (need_b + reserve + (512ull << 20) > after_weights) {
+        p.why = "qwen35: 1 session(s) of " + std::to_string((long long) o.max_context) + " cells need " +
+                std::to_string((unsigned long long) (need_b >> 20)) + " MiB, " + std::to_string((unsigned long long) (after_weights >> 20)) +
+                " MiB are free; lower --max-context or --max-running";
+    } else if (o.kv_pool) {
+        // the pool's room once the workspaces are placed holds one conversation of the whole context
+        const uint64_t taken = copies + c.workspace + c.reserve;
+        const uint64_t room = after_weights > taken ? after_weights - taken : 0;
+        if (room < c.kv_full)
+            p.why = "qwen35: the KV pool has " + std::to_string((unsigned long long) (room >> 20)) + " MiB, one conversation of " +
+                    std::to_string((long long) o.max_context) + " positions needs " +
+                    std::to_string((unsigned long long) (c.kv_full >> 20)) + " MiB; lower --max-context";
+    }
+    p.cards.push_back(c);
+    p.host.available = ask.host_available;
 }
 
 }  // namespace basalt::models::qwen35
