@@ -87,6 +87,20 @@ class ListenSocket(unittest.TestCase):
             finally:
                 got.close()
 
+    def test_no_child_inherits_the_socket(self):
+        # systemd passes the socket inheritable; even a child started with close_fds=False must not get it
+        with listener() as s:
+            fd = os.dup(s.fileno())
+            os.set_inheritable(fd, True)
+            got = listen_socket(fd)
+            try:
+                self.assertFalse(got.get_inheritable())
+                child = subprocess.run([sys.executable, "-c", f"import os; os.fstat({fd})"], close_fds=False,
+                                       capture_output=True, timeout=60)
+                self.assertNotEqual(child.returncode, 0, "the child could use the listening socket")
+            finally:
+                got.close()
+
     def test_anything_else_is_refused(self):
         refused = [listener(socket.SOCK_DGRAM, listen=False)]
         if listening_is_readable():

@@ -914,6 +914,7 @@ def listen_socket(fd: int) -> socket.socket:
     if sock.family not in (socket.AF_INET, socket.AF_INET6) or sock.type != socket.SOCK_STREAM or not _listening(sock):
         sock.detach()
         raise ValueError(f"--listen-fd {fd}: not a listening TCP socket")
+    sock.set_inheritable(False)     # systemd passes it inheritable; no process the server starts may hold the API's socket
     return sock
 
 
