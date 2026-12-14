@@ -183,12 +183,12 @@ __device__ __forceinline__ const uint32_t* stage_iq_grid(uint32_t* s_buf, int ti
         uint2* dst = (uint2*) s_buf;
         const uint2* src = (const uint2*) iq1s_grid_gpu;
         for (int i = tid; i < 1024; i += nthreads) dst[i] = src[i];
+        __syncthreads();
+        return s_buf;
     } else if constexpr (kTq<TY>) {   // the APR trellis int8 codebook: 2048 x u16 = 4 KB
         uint4* dst = (uint4*) s_buf;
         const uint4* src = (const uint4*) tq_lut_i8;
         for (int i = tid; i < 256; i += nthreads) dst[i] = src[i];
-        __syncthreads();
-        return s_buf;
         __syncthreads();
         return s_buf;
     } else {
