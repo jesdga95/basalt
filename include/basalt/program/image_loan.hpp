@@ -46,8 +46,8 @@ int64_t kv_cache_spare_granules(int64_t mapped, int64_t gran, int64_t floor,
 /// granules of `gran` bytes.
 int64_t kv_tail_bytes(int64_t kv_unbacked, int64_t reserve, int64_t headroom, int64_t gran);
 
-/// Budget for the tracked device allocations. Coarse startup buckets leave small variations in free memory unspent.
-int64_t kv_startup_budget(int64_t free_bytes, int64_t tracked_bytes);
+/// Budget for the tracked device allocations: the tracked bytes plus the free bytes floored to `bucket`.
+int64_t kv_startup_budget(int64_t free_bytes, int64_t tracked_bytes, int64_t bucket = 32ll << 20);
 
 struct KvVramRoom {
     int64_t planned, usable;

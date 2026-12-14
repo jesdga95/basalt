@@ -127,6 +127,7 @@ other slots' work and must not be summed across slots.
 - `concur9_logit_hash=1`: print a hash of each accepted row's head logits on stderr.
 - `spec_log=1`: with `--draft-log`, also write each row's target distribution.
 - `host_ev=1`: print GPU time per window's verify, commit and draft, and the idle gap.
+- `repro_bucket_mib=N`: the bucket in MiB the `--reproducible` elastic KV startup budget floors free VRAM to (default 32; 256 keeps a card's plan stable against driver free-memory jitter).
 
 ## `basalt-plan`
 

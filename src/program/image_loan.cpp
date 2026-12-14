@@ -5,10 +5,7 @@
 
 namespace basalt::program {
 
-int64_t kv_startup_budget(int64_t free_bytes, int64_t tracked_bytes) {
-    // a coarse bucket: the driver's free count moves by a few dozen MiB between starts, and the plan the KV's backing
-    // decisions follow has to be the same one for the same card (a 32 MiB bucket split them, 603 MiB and 608 MiB apart)
-    constexpr int64_t bucket = 256ll << 20;
+int64_t kv_startup_budget(int64_t free_bytes, int64_t tracked_bytes, int64_t bucket) {
     return tracked_bytes + free_bytes / bucket * bucket;
 }
 

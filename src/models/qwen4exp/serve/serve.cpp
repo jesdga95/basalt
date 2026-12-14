@@ -36,6 +36,12 @@ private:
     basalt::model::ModelDesc desc_;
 };
 
+// --exp repro_bucket_mib=N: the bucket in MiB the reproducible KV startup budgets floor free VRAM to (default 32).
+int64_t repro_kv_bucket() {
+    const double mib = basalt::core::exp_flag("repro_bucket_mib", 32.0);
+    return (mib >= 1.0 ? (int64_t) mib : 32) << 20;
+}
+
 }  // namespace
 
 int Engine::init_slots() {
@@ -280,7 +286,7 @@ void Engine::init_repro_stage_budgets() {
             continue;
         }
         const int64_t tracked = tracked_kv_vram((int) k + 1);
-        stage_repro_kv_budget_[k] = basalt::program::kv_startup_budget((int64_t) free_b, tracked);
+        stage_repro_kv_budget_[k] = basalt::program::kv_startup_budget((int64_t) free_b, tracked, repro_kv_bucket());
         basalt::log::info("basalt serve", "reproducible elastic KV: CUDA%d: %lld MiB free in the startup budget", st.dev,
                           (long long) ((*stage_repro_kv_budget_[k] - tracked) >> 20));
     }
@@ -298,7 +304,7 @@ void Engine::init_repro_kv_budget() {
         return;
     }
     const int64_t tracked = tracked_kv_vram();
-    repro_kv_budget_ = basalt::program::kv_startup_budget((int64_t) free_b, tracked);
+    repro_kv_budget_ = basalt::program::kv_startup_budget((int64_t) free_b, tracked, repro_kv_bucket());
     basalt::log::info("basalt serve", "reproducible elastic KV: %lld MiB free in the startup budget",
                       (long long) ((*repro_kv_budget_ - tracked) >> 20));
 }
