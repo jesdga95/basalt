@@ -88,7 +88,7 @@ window.BASALT_LOCALES.ko = {
   "requests.timeGenerating": "생성 시간",
   "requests.averageDecode": "평균 디코드",
   "requests.averageRead": "평균 읽기",
-  "requests.uptime": "가동 시간",
+  "requests.countingSince": "집계 시작",
   "requests.queue": "대기열",
   "requests.recentRequests": "최근 요청",
   "hardware.load": "부하",

@@ -462,6 +462,12 @@ class Mtp:
         for n in MTP_EXPERTS:
             if n not in self.manifest:
                 raise ConvertError(f"{mf}: tensor {n} is missing")
+        # the draft layer's geometry (experts, ff, hidden) is the source's, read from its gate_up shape
+        self.ne, self.ff, self.h = MTP_NE, MTP_FF, MTP_H
+        gu_shape = self.manifest[MTP_EXPERTS[0]].get("shape") or []
+        if (len(gu_shape) == 3 and gu_shape[0] > 0 and gu_shape[1] > 0 and gu_shape[2] > 0
+                and gu_shape[1] % 2 == 0 and gu_shape[2] % 64 == 0 and (gu_shape[1] // 2) % 64 == 0):
+            self.ne, self.ff, self.h = int(gu_shape[0]), int(gu_shape[1]) // 2, int(gu_shape[2])
         self.dense_lines: list[str] = []
         self.dense_bytes = 0
 
@@ -520,15 +526,15 @@ class Mtp:
 
     @property
     def expert_bytes(self) -> int:
-        return MTP_NE * 3 * (MTP_H * MTP_FF * 18 // 64)
+        return self.ne * 3 * (self.h * self.ff * 18 // 64)
 
     def expert_chunks(self, pool=None, depth: int = 16):
-        """512 blobs, one per expert; each expert is quantized to Q2_0 on its own, so the memory stays small."""
+        """One blob per expert; each expert is quantized to Q2_0 on its own, so the memory stays small."""
         gu_t, dn_t = (self.manifest[n] for n in MTP_EXPERTS)
-        if gu_t["shape"] != [MTP_NE, 2 * MTP_FF, MTP_H] or dn_t["shape"] != [MTP_NE, MTP_H, MTP_FF]:
+        if gu_t["shape"] != [self.ne, 2 * self.ff, self.h] or dn_t["shape"] != [self.ne, self.h, self.ff]:
             raise ConvertError(f"unexpected drafter expert shapes {gu_t['shape']} {dn_t['shape']}")
         gu_path, dn_path = str(self.src / gu_t["file"]), str(self.src / dn_t["file"])
-        jobs = ((gu_path, dn_path, MTP_H, MTP_FF, e) for e in range(MTP_NE))
+        jobs = ((gu_path, dn_path, self.h, self.ff, e) for e in range(self.ne))
         if pool is not None:
             yield from bounded_imap(pool, _mtp_expert_job, jobs, depth)
             return
