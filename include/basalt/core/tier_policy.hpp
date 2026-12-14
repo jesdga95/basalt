@@ -51,6 +51,12 @@ inline bool repeat_miss(uint64_t last, uint64_t token, int window) {
     return last != 0 && token + 1 - last <= (uint64_t) window;
 }
 
+/// Which CPU lookup the SSD share counts: one whose blob has no RAM place (the CPU reads it from the mapped file), or whose
+/// RAM place a file read is filling for this very lookup (`reading`). A lookup served from a place that an earlier lookup
+/// already filled is a RAM lookup: that read was counted by the lookup that started it. The SSD lookups are a subset of
+/// the CPU's, so VRAM, second card, bus copy and CPU still add up to the routed lookups.
+inline bool file_lookup(bool in_ram_place, bool reading) { return !in_ram_place || reading; }
+
 /// How many experts of every layer each place holds.
 struct Homes {
     int main = 0;   ///< on the main card and nowhere else; 0 when its slots are only copies of the RAM tier

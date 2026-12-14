@@ -38,7 +38,7 @@ class PrefixRestart(unittest.TestCase):
 
         engine._hold_prompt = hold
         engine._head = lambda handle, peers, born: {peer: len(prompt) for peer in peers}
-        engine._meet = lambda handle, born: [0, 0]
+        engine._meet = lambda handle, born: ([0, 0], set())
         engine._send = lambda line, **kwargs: sent.append(line)
 
         def control(cancel, token, **kwargs):

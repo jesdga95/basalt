@@ -330,7 +330,13 @@ Flow SessionRequest::read_to(int64_t to) {
             std::printf("ERR %s\n", r.message.c_str());
             return Flow::error;
         }
-        if (runtime_.halted()) { cancelled = true; return Flow::quit; }
+        if (runtime_.halted()) {
+            // STOP, EOF and critical RAM are otherwise silent: say which one ended the read
+            basalt::log::info("basalt serve", "a prompt read was halted: stop %d, stdin lost %d, ram %d",
+                              (int) runtime_.stop_req.load(), (int) runtime_.stdin_lost.load(), (int) runtime_.ram_stop.load());
+            cancelled = true;
+            return Flow::quit;
+        }
         runtime_.pp_reached = std::max(runtime_.pp_reached, at);
         progress_line("PP", at);
         // The full projected block has landed. Keep the image and its state together.
