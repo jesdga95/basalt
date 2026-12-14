@@ -619,6 +619,7 @@ void ExpertTier::grow() {
 
 static int32_t find_ram_slot(const int32_t* ram_idx, int n_expert, int cover,
                              const std::atomic<uint8_t>* ram_ready, const uint64_t* stamp,
+                             const uint16_t* uses,
                              const uint64_t* ram_named, uint64_t named_gen,
                              const int32_t* ids, int k, int& out_evict_expert) {
     out_evict_expert = -1;
@@ -633,6 +634,7 @@ static int32_t find_ram_slot(const int32_t* ram_idx, int n_expert, int cover,
         }
     }
     int v = -1;
+    uint16_t best_use = 0xffffu;
     uint64_t best_stamp = ~0ull;
     for (int x = 0; x < n_expert; ++x) {
         const int32_t slot = ram_idx[x];
@@ -643,7 +645,9 @@ static int32_t find_ram_slot(const int32_t* ram_idx, int n_expert, int cover,
         for (int j = 0; j < k; ++j)
             if (ids[j] == x) { skip = true; break; }
         if (skip) continue;
-        if (stamp[x] < best_stamp) {
+        const uint16_t u = uses ? uses[x] : 0;
+        if (v < 0 || u < best_use || (u == best_use && stamp[x] < best_stamp)) {
+            best_use = u;
             best_stamp = stamp[x];
             v = x;
         }
@@ -677,8 +681,9 @@ void ExpertTier::prefetch_misses(int layer, const int32_t* ids, int k) {
             (!peers_.empty() && peer_for(layer)->slot_ptr(layer, e)))
             continue;
         int evict_x = -1;
+        const uint16_t* uses_p = uses_.empty() ? nullptr : &uses_[base];
         const int32_t slot = find_ram_slot(&ram_idx_[base], n_expert_, cover_, &ram_ready_[rbase], &stamp_[base],
-                                           &ram_named_[rbase], named_gen_, ids, k, evict_x);
+                                           uses_p, &ram_named_[rbase], named_gen_, ids, k, evict_x);
         if (slot < 0) break;
         ram_idx_[base + (size_t) e] = slot;
         if (evict_x >= 0) ram_idx_[base + (size_t) evict_x] = -1;
@@ -748,8 +753,9 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             continue;
         }
         int evict_x = -1;
+        const uint16_t* uses_p = uses_.empty() ? nullptr : &uses_[base];
         const int32_t slot = find_ram_slot(&ram_idx_[base], n_expert_, cover_, &ram_ready_[rbase], &stamp_[base],
-                                           nullptr, 0, ids, k, evict_x);
+                                           uses_p, nullptr, 0, ids, k, evict_x);
         if (slot < 0) continue;   // every place holds one of `ids` or is reading: mapped fallback
         ram_idx_[base + (size_t) e] = slot;
         if (evict_x >= 0) ram_idx_[base + (size_t) evict_x] = -1;

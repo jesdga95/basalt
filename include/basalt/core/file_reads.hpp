@@ -79,6 +79,7 @@ private:
     struct Req {
         uint32_t rem = 0;
         std::atomic<uint8_t>* ready = nullptr;
+        uint64_t tag = 0;
         bool demand = false;
     };
 

@@ -91,7 +91,7 @@ void FileReads::enqueue(const std::vector<Blob>& blobs, Priority prio) {
                     ++np;
                 }
             }
-            reqs_.emplace(rid, Req{np, b.ready, is_demand});
+            reqs_.emplace(rid, Req{np, b.ready, b.tag, is_demand});
             if (is_demand) demand_pending_.fetch_add(1, std::memory_order_relaxed);
         }
     }
@@ -102,17 +102,20 @@ void FileReads::enqueue(const std::vector<Blob>& blobs, Priority prio) {
 bool FileReads::promote(uint64_t tag) {
     if (tag == 0) return false;
     bool moved = false;
+    bool promoted_req = false;
     {
         std::lock_guard<std::mutex> g(mu_);
+        for (auto& kv : reqs_) {
+            if (kv.second.tag == tag && !kv.second.demand) {
+                kv.second.demand = true;
+                demand_pending_.fetch_add(1, std::memory_order_relaxed);
+                promoted_req = true;
+            }
+        }
         for (auto it = q_prefetch_.begin(); it != q_prefetch_.end();) {
             if (it->tag == tag) {
                 Piece pc = *it;
                 pc.prefetch = false;
-                auto rit = reqs_.find(pc.req_id);
-                if (rit != reqs_.end() && !rit->second.demand) {
-                    rit->second.demand = true;
-                    demand_pending_.fetch_add(1, std::memory_order_relaxed);
-                }
                 q_demand_.push_back(pc);
                 it = q_prefetch_.erase(it);
                 moved = true;
@@ -125,7 +128,7 @@ bool FileReads::promote(uint64_t tag) {
         direct_.wake();
         cv_.notify_all();
     }
-    return moved;
+    return moved || promoted_req;
 }
 
 void FileReads::drop_stale(int32_t layer) {
