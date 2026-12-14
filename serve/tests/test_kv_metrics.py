@@ -261,6 +261,7 @@ class Server(unittest.TestCase):
         self.assertEqual(sample(text, 'basalt_kv_refused_total{model_name="M",reason="admit"}'), 1)
         self.assertEqual(sample(text, 'basalt_kv_refused_total{model_name="M",reason="grow"}'), 0)
         self.assertEqual(sample(text, 'basalt_requests_finished_total{model_name="M",finished_reason="error"}'), 1)
+        self.assertEqual(sample(text, "basalt_request_queue_time_seconds_count" + M), 0)    # its prompt was never read
 
     def test_a_request_that_could_not_grow_is_a_grow_refusal_on_both_paths(self):
         self.start(kv_room=lambda ids: "grow")

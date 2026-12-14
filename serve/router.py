@@ -31,7 +31,8 @@ from serve.engine.errors import (EngineDied, EngineStartError, EngineStuck, GpuB
 from serve.live import LiveRequests
 from serve.parking import ModelCache
 from serve.prometheus import Peaks, note_peaks
-from serve.service import Outcome, available_ram_mib
+from serve.service_core import Outcome
+from serve.service_sleep import available_ram_mib
 from serve.service_core import REQUESTS_SHOWN
 from serve.service_status import pool_kv
 from serve.startup import FAILED, READY, REGISTER_WAIT_S, STARTING
@@ -342,8 +343,7 @@ class Router:
             m["live"]["kv"] = pool_kv([r["kv"] for r in live])
             said = [r["preempted"] for r in live if r["preempted"] is not None]
             m["live"]["preempted"] = sum(said) if said else None
-            # Engines number their own slots from zero. Keep that identity in shared history, and
-            # give rows and request cards one set of display numbers across the pool.
+            # Keep each engine's slot identity in history and use pool-wide slot numbers for display.
             offsets = self._slot_offsets(svc)
             if include_slots:
                 m["slots"] = [row for replica, snapshot in zip(self.pools[svc], replicas)
