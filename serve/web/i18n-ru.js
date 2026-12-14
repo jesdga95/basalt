@@ -88,7 +88,7 @@ window.BASALT_LOCALES.ru = {
   "requests.timeGenerating": "Время генерации",
   "requests.averageDecode": "Средний декод",
   "requests.averageRead": "Среднее чтение",
-  "requests.uptime": "Аптайм",
+  "requests.countingSince": "Подсчёт с",
   "requests.queue": "Очередь",
   "requests.recentRequests": "Недавние запросы",
   "hardware.load": "Загрузка",

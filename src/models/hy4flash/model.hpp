@@ -9,6 +9,7 @@
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/ram_table.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/memory_plan.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/program/flag_rules.hpp"
@@ -48,6 +49,9 @@ constexpr int kMaxChunk = 32768;   // rows a prompt chunk may carry (the residua
 constexpr int64_t kDefaultContext = 8192;
 constexpr uint64_t kExpertLendSegment = 256ull << 20;
 
+/// The device bytes `name` takes as it loads (the tensor loop's own roundings: the Q8_0 head, the BF16 routers).
+uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t);
+
 class Hy4Model final : public model::LoadedModel, private model::SplitHooks {
 public:
     Hy4Model();
@@ -73,6 +77,8 @@ public:
     /// The tier's descriptor: the MoE layers only (the tier's layer 0 is the first of them), over the 1536-wide latent.
     /// With a layer split, card `card`'s own part of them: its MoE layers, whose first global layer tier_lo() names.
     core::ExpertTierSpec tier_spec(int card = 0) const;
+    /// The dry run of a start (memory_plan.hpp).
+    static void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
     /// The global layer index card `card`'s tier layer 0 covers (g_.n_dense with one card).
     int tier_lo(int card = 0) const { return tier_lo_[(size_t) card]; }
     /// The MoE layer count of card `card`'s tier (every MoE layer with one card).

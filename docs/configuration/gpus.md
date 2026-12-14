@@ -37,7 +37,7 @@ the pack's header, metadata and small sections (`dense.index`, `experts.layout`,
 would place there with the same sizes the start uses. No weight is read, so the plan works on a pack that holds only those
 ranges. Pass the flags you would start with (`--max-context`, `--kv`, `--gpu`, `--gpu-mode`, `--ple-io`, `--vram-reserve-mib`,
 `--expert-cache`); the plan answers for them, and for every `--kv` value gives the largest context that starts and the largest that
-keeps every byte on the cards.
+keeps all routed experts on the cards with the whole context in use.
 
 ```
 basalt --model pack.basalt --serve --kv int8 --max-context 262144 --gpu 1 --gpu-plan
@@ -66,10 +66,10 @@ The memory section of that answer on a 16 GB card, two of its five `largest_cont
 | Field | Meaning |
 | --- | --- |
 | `kv`, `context` | The `--kv` value and context planned: the flags', or the model's defaults. |
-| `verdict` | `fits`: every byte on the cards, the whole context included. `ram`: it starts, with routed experts in RAM (at start, or once the context's KV has taken their room). `no`: the start refuses. |
+| `verdict` | `fits`: it starts with all routed experts on the cards, and they stay there with the whole context in use. The amounts listed under `host`, including an in-RAM n-gram table, can still take RAM. `ram`: it starts, with routed experts in RAM (at start, or once the context's KV has taken their room). `no`: the start refuses. |
 | `why` | For `no`, what is short, in the start's own words. |
 | `experts` | The model's routed experts and their bytes (0 for a dense model). |
-| `cards[]` | Each card in the start's order: `device` (the start's CUDA number, 0 the main card), `visible` (its place in the plan's `cards` list), `role` (`main`, or `peer` for a card that holds experts beside it). |
+| `cards[]` | Each card in the start's order: `device` (the start's CUDA number, 0 the main card), `visible` (its place in the plan's `cards` list), `role` (`main`, `peer` for a card that holds experts beside it, `split` for a card that runs later layers). |
 | `free`, `total` | The card's memory as read before the start. |
 | `reserve` | What the start keeps free on it: the VRAM reserve, and for a KV pool the spare it leaves beside it. |
 | `weights` | Dense weights and the copies the start makes of them: int8 and FP8 forms, the head, the drafter, the decode windows' copies. |
@@ -86,8 +86,23 @@ The memory section of that answer on a 16 GB card, two of its five `largest_cont
 | `largest_context` | For each `--kv` value the model takes: the largest context (in steps of 1024) that starts, and the largest that is `fits`. 0: none. |
 
 A model whose start sizes its memory as it allocates, without a dry run, answers `"memory": null` with `"memory_reason"` beside it.
-The dry run covers Qwen3.5/3.6/3.8 (`qwen35`, `qwen35moe`) and Gemma 4 on one card, and Qwen4 (`qwen4exp`) on one card and on one
-card beside a peer. A split across cards answers `null` too.
+The dry run covers:
+
+- Qwen4 and Flash-Next (`qwen4exp`): one card; peer with any number of peers, the experts the main card's cache leaves out and copies
+  of its coldest dealt over the peers by their free memory, as the start deals them; split over any number of cards, at the cut the
+  start picks, each card's layers, weights, KV and expert cache of its own layers.
+- Qwen3.5/3.6/3.8 (`qwen35`, `qwen35moe`): one card, and split over any number of cards at the start's cut, each card's layers,
+  weights and cells.
+- Gemma 4: one card.
+- Inkling 2: one card (the experts that leave for RAM, as the start picks them); peer, those experts dealt to the second card;
+  split at the start's cut, each card with every expert of its layers.
+- DeepSeek V4.1 Flash, Hy4-flash and ERNIE 5.5 Flash: one card, and peer with any number of peers. The expert tier's placement as
+  the start sizes it: the homes each card holds through a prompt at the whole context, the copies beside a short prompt at start,
+  the second cards' blocks of layers, and what the RAM tier and the file hold.
+
+The other modes and models answer `null` with the reason, Qwen3.8-27B's peer mode (prompt layers on the second card) among them.
+The plan of a split is the start's cut: a card's `kv` is the cells the cut makes room for, which the start backs as conversations
+use them.
 
 ## Modes
 

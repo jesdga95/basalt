@@ -457,6 +457,31 @@ class ParallelService(ParallelCase):
         self.start(4, fit=2)
         self.assertEqual(self.engine.batch, 2)
         self.assertEqual(self.get("/v1/status")["concurrency"]["serving"], 2)
+        info = self.get("/metrics")["engine"]
+        self.assertEqual((info["batch_slots_asked"], info["batch_slots_granted"]), (4, 2))
+        self.assertNotIn("batch_slots_reason", info)   # an engine that gives only the count
+
+    def test_metrics_replace_the_slot_decision_on_restart(self):
+        self.start(4)
+        script = Path(self.tmp.name) / "fake_engine.py"
+        real = subprocess.Popen
+        with mock.patch.object(subprocess, "Popen", lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
+            script.write_text('import sys\nsys.argv.extend(["--fit", "0"])\n'
+                              'print("INFO batch_slots_reason=whole_context_slot_does_not_fit batch_slots_cuda=1 '
+                              'batch_slots_needed_mib=16919 batch_slots_free_mib=14621")\n' + FAKE_BATCH, encoding="utf-8")
+            self.engine.restart()
+            m = self.get("/metrics")
+            self.assertEqual(m["live"]["slots"]["total"], 1)
+            self.assertEqual({k: v for k, v in m["engine"].items() if k.startswith("batch_slots")},
+                             {"batch_slots_asked": 4, "batch_slots_granted": 1,
+                              "batch_slots_reason": "whole_context_slot_does_not_fit", "batch_slots_cuda": 1,
+                              "batch_slots_needed_mib": 16919, "batch_slots_free_mib": 14621})
+            script.write_text(FAKE_BATCH, encoding="utf-8")
+            self.engine.restart()
+            m = self.get("/metrics")
+            self.assertEqual(m["live"]["slots"]["total"], 4)
+            self.assertEqual({k: v for k, v in m["engine"].items() if k.startswith("batch_slots")},
+                             {"batch_slots_asked": 4, "batch_slots_granted": 4, "batch_slots": 4})
 
     def test_engine_turns_batching_off(self):
         self.start(4, fit=0)
@@ -710,6 +735,21 @@ class ParallelService(ParallelCase):
 
 class SessionAffinity(PickSlot):
     """A session header keeps a conversation in its own slot, so the next turn continues the K/V already there."""
+
+    def test_a_client_can_omit_the_replys_thinking(self):
+        e = self.engine(3)
+        e.claim_slot(0, "s")
+        e.claim_slot(2, "s")
+        e._send = lambda line: None
+        # The same length can be the latest turn of one slot and a shared system prompt of another.
+        e._drain_control = lambda *a, **kw: "PMATCH 1 1216:1400 0:0 1216:7000:turn"
+        meet, turns = e._meet(1, born=1)
+        self.assertEqual(e.pick_slot(meet, 1250, "s", turns=turns), 2)
+        self.assertEqual(e.slot_held, [1400, 0, 7000])
+        self.assertEqual(e.pick_slot(meet, 1250, "other", turns=turns), 1)
+        self.assertEqual(e.pick_slot(meet, 1250, turns=turns), 1)
+        self.assertEqual(e.pick_slot(meet, 1250, "s"), 1)  # a different prompt with only the shared head
+        self.assertEqual(e.pick_slot([1216, 0, 0], 1250, "s", turns=turns), 1)  # the slot changed
 
     def test_a_repeated_session_takes_its_own_slot(self):
         e = self.engine(3)

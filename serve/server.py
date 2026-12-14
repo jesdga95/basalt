@@ -114,6 +114,28 @@ def open_when_ready(svc, url, now=False, opener=None):
     svc.on_loaded = loaded
 
 
+def check_listener(host: str, port: int, flag: str) -> None:
+    """Probe the same socket the server uses, including its address family and bind options."""
+    if not 0 <= port <= 65535:
+        raise ValueError(f"{flag} {port} must be between 0 and 65535")
+    Server((host, port), BaseHTTPRequestHandler).server_close()
+
+
+def check_web_listener(a) -> str:
+    """Check the page's own listener when configured and return its bind address, for both serve and doctor."""
+    if a.web_host is not None and a.web_port is None:
+        raise ValueError("--web-host needs --web-port N")
+    if a.web_port == a.port:
+        raise ValueError("--web-port must differ from --port")
+    web_host = a.web_host or "127.0.0.1"                # the page stays on this PC unless --web-host says otherwise
+    if a.web_port is not None:
+        try:                                             # fail fast if the web port is taken
+            check_listener(web_host, a.web_port, "--web-port")
+        except OSError:
+            raise ValueError(f"port {a.web_port} is in use (--web-port N)") from None
+    return web_host
+
+
 def model_file_problems(settings) -> list[str]:
     """One plain line for each configured model whose file is missing, a directory or unreadable (the same paths the
     engine is given: relative ones are already resolved against the config file)."""
@@ -628,20 +650,13 @@ def main() -> int:
     except (ValueError, SystemExit) as e:
         fail(str(e).removeprefix("[server] error: "))
     try:                                                # fail fast if the port is taken
-        Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
+        check_listener(a.host, a.port, "--port")
+        web_host = check_web_listener(a)
     except OSError:
         fail(f"port {a.port} is in use (--port N)")
-    if a.web_host is not None and a.web_port is None:
-        fail("--web-host needs --web-port N")
-    if a.web_port == a.port:
-        fail("--web-port must differ from --port")
+    except ValueError as e:
+        fail(str(e))
     split = a.web_port is not None
-    web_host = a.web_host or "127.0.0.1"                # the page stays on this PC unless --web-host says otherwise
-    if split:
-        try:                                             # fail fast if the web port is taken
-            Server((web_host, a.web_port), BaseHTTPRequestHandler).server_close()
-        except OSError:
-            fail(f"port {a.web_port} is in use (--web-port N)")
     if shared.allowed_hosts:
         print(tagged("warning", "Host check off, any name is accepted (--allowed-host *)") if "*" in shared.allowed_hosts
               else tagged("hosts", ",".join(shared.allowed_hosts)), flush=True)
