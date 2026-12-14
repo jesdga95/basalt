@@ -51,9 +51,10 @@ std::vector<int> engine_gpu_order(int peer_device, const std::vector<int>& peer_
 std::vector<std::string> split_gpu_ids(const std::string& csv);
 
 /// True when the two rows are one setup: submitter (ASCII letters compared without case), model, quant, every GPU
-/// (name, vram_gib, power_w, in order), cpu, ram_gib, os and ple_io all match. A field empty or 0 in either row
-/// matches; kv is not compared. tools/check_benchmarks.py (same_setup) applies the same rule and refuses two files
-/// holding such rows.
+/// (name, vram_gib, power_w, in order), cpu, ram_gib, os and n-gram read mode all match. A field empty or 0 in either
+/// row matches except the mode: a row without one predates the flag and reads as the default, `direct`, matching only
+/// another direct row. kv is not compared. tools/check_benchmarks.py (same_setup) applies the same rule and refuses
+/// two files holding such rows.
 bool community_same_setup(const CommunityRow& a, const CommunityRow& b);
 
 /// The lowercase hex SHA-256 of `data`.
@@ -63,7 +64,9 @@ std::string sha256_hex(const std::string& data);
 std::string community_model_slug(const std::string& model);
 
 /// The file name (without ".json") of a run: the first 12 hex digits of the SHA-256 of the setup the rule above
-/// compares, taken as exact values. tools/check_benchmarks.py (row_id) spells the same text and computes the same id.
+/// compares, taken as exact values. The read mode enters the hash only when it is off the default, so a row that
+/// predates the field and a run that passed `--ple-io direct` keep the file they have always had and a `ram` run
+/// writes its own beside them. tools/check_benchmarks.py (row_id) spells the same text and computes the same id.
 std::string community_run_id(const CommunityRow& row);
 
 /// The fields of one row file in the house form that the setup rule and the notes use (the others are left default).

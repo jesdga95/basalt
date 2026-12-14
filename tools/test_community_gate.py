@@ -427,13 +427,19 @@ class PleIo(unittest.TestCase):
         cb.check_row(r, errs.append)
         self.assertEqual(errs, [])
 
-    def test_same_setup_compares_the_mode_but_the_id_does_not(self):
+    def test_the_mode_splits_the_setup_and_the_id_only_off_the_default(self):
+        # a row without the mode predates the flag and is a direct row: one setup and one id with one
+        # recorded direct, another setup and another file with one recorded ram (#2616)
         a = good_row(ple_io="ram")
         b = good_row(ple_io="direct")
         c = good_row()
         self.assertFalse(cb.same_setup(a, b))
-        self.assertTrue(cb.same_setup(a, c))
-        self.assertEqual(cb.row_id(a), cb.row_id(c))
+        self.assertFalse(cb.same_setup(a, c))
+        self.assertTrue(cb.same_setup(b, c))
+        self.assertEqual(cb.row_id(b), cb.row_id(c))
+        self.assertNotEqual(cb.row_id(a), cb.row_id(c))
+        self.assertNotEqual(cb.run_path(a), cb.run_path(c))   # the ram run is its own file beside the direct one
+        self.assertRegex(cb.row_id(a), rf"^[0-9a-f]{{{cb.ID_LEN}}}$")   # a mode's id is spelled like any other
 
     def test_the_gate_holds_the_mode_to_the_engine_args(self):
         r = good_row(ple_io="ram", engine_args="--gpu 0 --ple-io ram")
