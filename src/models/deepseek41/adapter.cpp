@@ -80,6 +80,7 @@ public:
     // a prompt reads on the serving thread with the windows between its chunks (Session::prefill_beside_rows)
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer/split; peer_ada: prefill_ffn.cu builds for sm_89
+    void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { DsModel::plan_memory(ask, out); }
 
 
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {

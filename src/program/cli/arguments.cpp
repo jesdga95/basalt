@@ -128,9 +128,10 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::max_running: o.max_running = (int) v.number; break;   // a model of one slot has no slot flags: the table leaves it out
     case Flag::grammar: o.grammar = text == "on"; break;
     case Flag::script_filter:
-        o.script_filter = text == "auto" ? CommonOptions::ScriptFilter::auto_mode
-                          : text == "ban-cjk" ? CommonOptions::ScriptFilter::ban_cjk
-                                              : CommonOptions::ScriptFilter::off;
+        o.script_filter = text == "auto"        ? CommonOptions::ScriptFilter::auto_mode
+                          : text == "ban-cjk"   ? CommonOptions::ScriptFilter::ban_cjk
+                          : text == "ban-latin" ? CommonOptions::ScriptFilter::ban_latin
+                                                : CommonOptions::ScriptFilter::off;
         break;
     case Flag::more_samplers: o.more_samplers = text == "on"; break;
     case Flag::kv_pool: {

@@ -149,8 +149,12 @@ void Engine::slot_kv_trim(int b, int64_t positions) {
         e.clear();
         basalt::core::SessionState& u = stage_state((size_t) k, b);
         const int64_t keep = positions <= 0 ? 0 : o.batch > 0 ? cells_needed(u, positions) : positions + kKvGrowCells;
-        if (!kv_release_side(kv_side(k), u, keep, e, false, positions <= 0 && b > 0))
-            basalt::log::warn("basalt serve", "elastic KV: %s", e.c_str());
+        if (!kv_release_side(kv_side(k), u, keep, e, false, positions <= 0 && b > 0)) {
+            // the string carries its own "elastic KV: " prefix when it has one; errors that never had it - an
+            // "expert loan residency:" refusal, say - keep the wrapper's context
+            if (e.rfind("elastic KV:", 0) != 0) e.insert(0, "elastic KV: ");
+            basalt::log::warn("basalt serve", "%s", e.c_str());
+        }
     }
     regrow_due_ = true;
 }
@@ -550,6 +554,24 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     const int64_t last = r.pos + r.total_tokens;   // the prompt's last token: its first window feeds it
     apply_pending(true);
     if (!xq_drain()) { e = "an adaptive refill failed"; return 1; }
+    // The residency invariant, log-only and one host pass per chunk (a split read re-enters slot_read per chunk):
+    // every entry is home (a slot below its card's live count) or kNotResident, each side's rows checked against
+    // its own card's live count (host_res is one table; a side holds rows [lb, le) x n_expert).  Below
+    // apply_pending/xq_drain: pending adaptive swaps publish into host_res, and the check must see what they
+    // write.  One summary line, not one per entry.
+    size_t bad = 0, first_bad = 0;
+    for (int k = 0; k <= (int) stages.size(); ++k) {
+        const KvSide sd = kv_side(k);
+        const int64_t live = sd.cache->slots();
+        for (size_t i = (size_t) (sd.lb * g.n_expert), hi = std::min<size_t>((size_t) (sd.le * g.n_expert), host_res.size()); i < hi; ++i)
+            if (host_res[i] != basalt::core::kNotResident && host_res[i] >= live) {
+                if (bad == 0) first_bad = i;
+                ++bad;
+            }
+    }
+    if (bad > 0)
+        basalt::log::warn("basalt serve", "residency: %zu entries at or past their side's live count, first is entry %zu (%d)",
+                          bad, first_bad, (int) host_res[first_bad]);
     const bool has_mixed_images = r.images != nullptr && r.n_images > 0;
     if (has_mixed_images && mrope_host.empty()) {
         e = "qwen4exp: started without --vision";
@@ -768,6 +790,28 @@ bool Engine::read_pause(std::string& e) {
 bool Engine::read_release(const std::vector<uint32_t>& hist, bool release_own, std::string& e) {
     PromptRead rd(*this, nullptr, nullptr, 0);
     const bool ok = rd.finish(hist, e, release_own);
+    // A failed serving read already ends the engine through the error path; this check is the loan-return path's
+    // own: a failed loan return with a device error still latched after every card's sync ends the engine too
+    // (the first chunk's checkpoint exits the same way, run.cpp) - the context is poisoned and the server
+    // restarts it on the next request.  A clean sync leaves the ordinary failure to its caller.
+    // cudaDeviceSynchronize covers the current device only: each stage card is synchronised under its own
+    // device, and CUDA0 - a -1 part's card, not a stage - is made current and synchronised too (the thread may
+    // sit on a stage's device, kv_drain's note), so no card a read's parts can run on is missed.
+    if (!ok) {
+        cudaError_t dev = cudaDeviceSynchronize();
+        const basalt::core::OnDevice on_home(home_dev());
+        if (dev == cudaSuccess) dev = cudaDeviceSynchronize();
+        for (auto& st : stages) {
+            if (dev != cudaSuccess) break;
+            const basalt::core::OnDevice on(st->dev);
+            dev = cudaDeviceSynchronize();
+        }
+        if (dev != cudaSuccess) {
+            basalt::log::error("basalt serve", "the loan return failed (%s) and the sync surfaces a device error: %s",
+                               e.c_str(), cudaGetErrorString(dev));
+            basalt::core::end_engine(1);
+        }
+    }
     sp.set_session(ss);
     for (auto& st : stages) st->sp.set_session(st->ss);
     if (mtp_on) mtp.set_ple_session(&ss);

@@ -30,6 +30,7 @@ from serve.handler_body import BadBody, body_reading
 from serve.handler_chat import ChatRoutes
 from serve.handler_pages import CONTROL_BODY_MAX, page_routes
 from serve.handler_raw import RawRoutes
+from serve.api.openapi import docs_page, spec as openapi_spec
 
 
 # Routes that answer only a POST. A GET on one is a client that probed the address (a connectivity check from an
@@ -79,6 +80,8 @@ TURN_POLL_S = 0.5                           # how soon a request waiting for its
 # per-read deadline, not a total one - a slow client that keeps sending bytes is never cut off. A header read that
 # expires is ended by handle_one_request itself; a body that stops arriving is the 408 in _body.
 HTTP_BODY_S = 60.0
+# A refusal's drain holds the connection this long for a body that stops arriving, as _control_body does.
+DRAIN_BODY_S = 2.0
 # Anthropic clients add /v1/messages to their base URL themselves, so a base URL that already ends in /v1 makes them
 # post /v1/v1/messages. These two paths mean the same as the real ones; nothing else is aliased.
 V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_tokens": "/v1/messages/count_tokens"}
@@ -95,7 +98,7 @@ WEB_PATHS = frozenset({
     "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
 })
 WEB_PREFIXES = ("/web/", "/fonts/")
-BOTH_PATHS = frozenset({"/health", "/api/health"})
+BOTH_PATHS = frozenset({"/health", "/api/health", "/openapi.json", "/docs", "/redoc"})
 
 
 def _serves(path: str, surface) -> bool:
@@ -323,6 +326,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             self._json(429 if full else 503, body, {"Retry-After": str(RETRY_AFTER_S)})
 
         def _starting(self, e) -> None:
+            self._drain_body()
             self._json(503, {"error": {"type": "server_error", "message": str(e)}}, {"Retry-After": str(RETRY_AFTER_S)})
 
         def _json(self, code, obj, headers=None):
@@ -344,6 +348,23 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             """An engine error's message; the restart hint applies while the server runs."""
             return str(e) if router.stopping else f"{e}; the next request restarts it"
 
+        def _drain_body(self) -> None:
+            """Read and drop a body this route will not read, up to the control-body cap: a connection closed
+            with unread bytes in its receive buffer is reset on Windows, and the client can lose the answer
+            owed to it; a body above the cap is left unread rather than held. A body already read is not read
+            again, and a body that stops arriving holds the refusal for the control-body deadline, not the
+            socket's."""
+            if getattr(self, "_body_read", False):
+                return
+            timeout = self.connection.gettimeout()
+            self.connection.settimeout(DRAIN_BODY_S)
+            try:
+                self._body(limit=CONTROL_BODY_MAX)
+            except (BadBody, OSError, ValueError):
+                self.close_connection = True
+            finally:
+                self.connection.settimeout(timeout)
+
         def _authorized(self) -> bool:
             if not shared.api_key:
                 return True
@@ -351,6 +372,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
             if key_matches(given, shared.api_key):
                 return True
+            self._drain_body()
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
             return False
 
@@ -358,6 +380,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
         def do_GET(self):
             path = request_path(self.path)
             if not _serves(path, surface):
+                self._drain_body()
                 return self._json(404, {"error": {"message": "not found"}})
             if path.startswith("/fonts/"):
                 name = path[len("/fonts/"):]
@@ -386,6 +409,18 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.send_response(200)
                 self.send_header("Content-Type", types[ext])
                 self.send_header("Cache-Control", "no-cache")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if path == "/openapi.json":                          # the API's own document; inert without a client, like the page
+                shown = router.shown() if router.services else None
+                version = (getattr(shown.engine, "info", {}) or {}).get("version") if shown else None
+                return self._json(200, openapi_spec(str(version) if version else None))
+            if path in ("/docs", "/redoc"):
+                body = docs_page(path).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -533,10 +568,12 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
         def do_POST(self):
             path = request_path(self.path)   # clients post /v1/messages?beta=true
             if not _serves(path, surface):
+                self._drain_body()
                 return self._json(404, {"error": {"message": "not found"}})
             if not self._authorized():
                 return
             if (path.startswith("/v1/") or path in ("/tokenize", "/detokenize")) and self._foreign_page():
+                self._drain_body()
                 return
             # own page and JSON only before reading any body: a form POST from any site must not control the server
             own_what = OWN_PAGE_ROUTES.get(path)
@@ -649,7 +686,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                             setattr(shown, attr, val)
                         if shown.totals_path:
                             shown._save_totals()
-                        totals = {"since": int(shown.started_at), "requests": shown.requests_done, **shown.totals}
+                        totals = {"since": int(shown.totals_since), "requests": shown.requests_done, **shown.totals}
                         totals_with_cost(totals, shown.cost_input_per_million, shown.cost_output_per_million,
                                          shown.cost_cache_write_per_million, shown.cost_cache_hit_per_million)
                     self._json(200, {"status": "ok", "changed": list(updates), "totals": totals})
@@ -664,7 +701,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         prev = totals_reset_file(shown.totals_path)
                         shown.totals = {"prompt": 0, "reused": 0, "written": 0, "prompt_ms": 0.0, "decode_ms": 0.0}
                         shown.requests_done = 0
-                        shown.started_at = time.time()
+                        shown.totals_since = time.time()
                         shown._save_totals()
                     self._json(200, {"status": "reset", "previous": str(prev) if prev else None})
                     return

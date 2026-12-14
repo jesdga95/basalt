@@ -55,7 +55,8 @@ constexpr uint64_t kSplitPromptFloor = 1ull << 30;
 // the HCA window ring's capacity (session_internal.hpp's kHcaWinCap)
 constexpr int kSplitHcaWinCap = 256;
 
-/// The device bytes `name` takes as it loads (the tensor loop's own roundings: the Q8_0 head, the BF16 routers).
+}  // namespace
+
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
     if (name == "output.weight" && t.type == kTypeBF16 && t.shape.size() == 2 && t.shape[0] % 32 == 0)
         return t.shape[0] * t.shape[1] / 32 * 34;
@@ -63,8 +64,6 @@ uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
                              name.compare(name.size() - kRouterSuffix.size(), kRouterSuffix.size(), kRouterSuffix) == 0;
     return router_bf16 ? t.bytes / 2 : t.bytes;
 }
-
-}  // namespace
 
 ErnieModel::ErnieModel() = default;
 
@@ -456,7 +455,7 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
                 if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) free_b = 0;   // probe failed: no cache
             }
             const uint64_t avail = free_b > reserve ? (uint64_t) free_b - reserve : 0;
-            gpu_cache = avail >= (72ull << 30) ? 96 : avail >= (48ull << 30) ? 64 : avail >= (20ull << 30) ? 32 : 0;
+            gpu_cache = dspark_auto_cache(avail);
             basalt::log::info("basalt ernie55", "dspark: auto gpu-cache %d experts/stage (%.1f GiB free after caches)",
                               gpu_cache, (double) avail / (double) kGiB);
         }

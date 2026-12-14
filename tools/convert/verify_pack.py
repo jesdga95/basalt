@@ -1,15 +1,17 @@
-"""Read a .basalt file built from a GGUF back and check it against the GGUF (tools/convert/convert.py --verify).
+"""Read a .basalt file built from a GGUF back and check it against the GGUF: this file as a command, or
+tools/convert/convert.py --verify.
 
   * every section's SHA-256 (the header's) against its bytes;
   * every source tensor found exactly once, where the pack says: the dense index (`dense`, `mtp/dense`), the expert
     layouts (`experts`, `mtp/experts`: each expert's slice of the role), or meta.tensors (`gguf` and the own sections);
-  * its type, shape and size as the pack records them, and its bytes by SHA-256 against the source's;
+  * its type, shape and size as the pack records them, and its bytes against the source's;
   * nothing in the pack's indexes that the source lacks; the section and tensor alignments;
   * the tokenizer and metadata the engine reads (vocabulary size, chat template, license, tensor table).
 Writes nothing; returns True when everything agrees. Needs numpy.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import re
@@ -27,9 +29,9 @@ sys.path.insert(0, str(HERE.parent))
 import arch as A  # noqa: E402
 import model_sections as S  # noqa: E402
 from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile  # noqa: E402
-import arch as A  # noqa: E402
 
 CHUNK = 64 << 20
+CMP_CHUNK = 8 << 20
 ROLES = ("gate", "up", "down")
 EXPERT = re.compile(r"^blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$")
 
@@ -39,6 +41,48 @@ def sha(view: np.ndarray) -> str:
     for i in range(0, view.size, CHUNK):
         h.update(view[i:i + CHUNK])
     return h.hexdigest()
+
+
+def _bytes_equal(a: np.ndarray, b: np.ndarray) -> bool:
+    """Compare two 1D uint8 views in CMP_CHUNK slices, short-circuiting on the first mismatch."""
+    n = a.size
+    if b.size != n:
+        return False
+    use_u64 = a.dtype == np.uint8 and b.dtype == np.uint8 and a.flags.c_contiguous and b.flags.c_contiguous
+    for i in range(0, n, CMP_CHUNK):
+        sa = a[i:i + CMP_CHUNK]
+        sb = b[i:i + CMP_CHUNK]
+        m = sa.size
+        m8 = (m & ~7) if use_u64 else 0
+        if m8 and not np.array_equal(sa[:m8].view(np.uint64), sb[:m8].view(np.uint64)):
+            return False
+        if m8 < m and not np.array_equal(sa[m8:], sb[m8:]):
+            return False
+    return True
+
+
+def _bytes_equal_2d(a: np.ndarray, b: np.ndarray) -> bool:
+    """Compare two 2D uint8 views row-wise in CMP_CHUNK-sized batches, short-circuiting on mismatch."""
+    n_rows, cols = a.shape
+    if b.shape != (n_rows, cols):
+        return False
+    if n_rows == 0 or cols == 0:
+        return True
+    if cols > CMP_CHUNK:
+        for r in range(n_rows):
+            if not _bytes_equal(a[r], b[r]):
+                return False
+        return True
+    c8 = (cols & ~7) if (a.dtype == np.uint8 and b.dtype == np.uint8 and a.strides[1] == 1 and b.strides[1] == 1) else 0
+    step = max(1, CMP_CHUNK // cols)
+    a64 = a[:, :c8].view(np.uint64) if c8 else None
+    b64 = b[:, :c8].view(np.uint64) if c8 else None
+    for r in range(0, n_rows, step):
+        if c8 and not np.array_equal(a64[r:r + step], b64[r:r + step]):
+            return False
+        if c8 < cols and not np.array_equal(a[r:r + step, c8:], b[r:r + step, c8:]):
+            return False
+    return True
 
 
 def parse_layout(text: bytes):
@@ -70,6 +114,7 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
         import hy4flash_bf16
         return hy4flash_bf16.verify(pack, first_gguf, workers)
     t0 = time.time()
+    w = max(1, int(workers))
     problems: list[str] = []
 
     def bad(msg):
@@ -95,15 +140,19 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     src = S.SourceModel(paths, own, size_of=lambda name, t: arch.own_section_bytes(name, t))
     # The pack names tensors as the converter saw them, after the arch split any the GGUF writes fused.
     arch.split_source(src, {k: v for g in src.files for k, v in g.metadata.items()})
+    # Pre-warm shard memmaps on the main thread so worker threads only read src._maps.
+    for name, (_, _, p) in src.where.items():
+        if name not in src.short and p not in src._maps:
+            src._maps[p] = np.asarray(np.memmap(p, dtype=np.uint8, mode="r"))
     conv = meta.get("conversions") or {}
     compat_bf16 = bool(conv.get("compat_bf16", False))
     converted = {r["name"]: r for r in conv.get("tensors", []) if isinstance(r, dict) and "name" in r}
-    file_map = np.memmap(pack, dtype=np.uint8, mode="r")
+    file_map = np.asarray(np.memmap(pack, dtype=np.uint8, mode="r"))
     print(f"{pack}: {len(m.names())} sections, {Path(pack).stat().st_size} bytes; source {len(paths)} GGUFs, {len(src.where)} tensors")
 
     # sections: alignment and checksums
     print("sections:")
-    with ThreadPoolExecutor(8) as ex:
+    with ThreadPoolExecutor(max(1, min(len(m.names()), w))) as ex:
         sums = dict(zip(m.names(), ex.map(m.verify, m.names())))
     for name in m.names():
         off, size = m.section(name)
@@ -112,9 +161,10 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
         if not ok:
             bad(f"section {name}: " + ("checksum differs" if not sums[name] else "not 2 MiB aligned"))
 
+    section_views = {n: file_map[off:off + size] for n, (off, size, _) in m.sections.items()}
+
     def section_view(name):
-        off, size = m.section(name)
-        return file_map[off:off + size]
+        return section_views[name]
 
     # where each source tensor is: name -> (kind, args)
     # (the `gguf` section holds every tensor outside the experts and the own sections, so a float tensor is there and
@@ -208,46 +258,59 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
                 bad(f"{name}: offset {loc[1]} in gguf is not 4096 aligned")
 
     # bytes: one task per tensor
-    def pack_bytes_hash(name, loc):
+    def pack_bytes_equal(raw: np.ndarray, loc) -> bool:
+        sec = section_view(loc[0])
         if loc[0] in ("experts", "mtp/experts"):
             _, off, blob, n_exp, ro, per = loc
-            sec = section_view(loc[0])
-            h = hashlib.sha256()
+            if off < 0 or blob < 0 or n_exp < 0 or ro < 0 or per < 0 or raw.size != n_exp * per:
+                return False
+            if n_exp == 0 or per == 0:
+                return True
+            raw_2d = raw.reshape(n_exp, per)
+            if ro + per <= blob and off + n_exp * blob <= sec.size:
+                pack_2d = sec[off:off + n_exp * blob].reshape(n_exp, blob)[:, ro:ro + per]
+                return _bytes_equal_2d(raw_2d, pack_2d)
             for e in range(n_exp):
                 a = off + e * blob + ro
-                h.update(sec[a:a + per])
-            return h.hexdigest()
-        sec = section_view(loc[0])
+                if a + per > sec.size or not _bytes_equal(raw_2d[e], sec[a:a + per]):
+                    return False
+            return True
         off, n = loc[1], loc[2]
-        return sha(sec[off:off + n])
+        if off < 0 or n < 0 or raw.size != n or off + n > sec.size:
+            return False
+        return _bytes_equal(raw, sec[off:off + n])
 
     def one(name):
         if name in src.short:    # the shard stops after its header: the section was copied from --sections-from
             return name, None
-        raw = src.bytes(name)    # size_of's row geometry applies, so an own-section tensor hashes whole rows
-        a = sha(raw)
+        raw = np.asarray(src.bytes(name), dtype=np.uint8).reshape(-1)
         t = src.where[name][1]
         conv_res = None
+        raw_sha = None
         for loc in where[name]:
             if loc[0] in ("dense", "mtp/dense") and name in converted:
                 if conv_res is None:
                     got = S.convert_tensor(name, t.type_name, raw, compat_bf16, arch)
                     if isinstance(got, str):
                         return name, False
-                    conv_res = (got[0], len(got[1]), hashlib.sha256(got[1]).hexdigest())
-                exp_k, exp_len, exp_sha = conv_res
-                src_sha = converted[name].get("source_sha256")
-                if loc[3] != exp_k or loc[2] != exp_len or exp_sha != pack_bytes_hash(name, loc) \
-                        or (src_sha is not None and src_sha != a):
+                    conv_res = (got[0], len(got[1]), np.frombuffer(got[1], dtype=np.uint8))
+                exp_k, exp_len, exp_bytes = conv_res
+                if loc[3] != exp_k or loc[2] != exp_len or not pack_bytes_equal(exp_bytes, loc):
                     return name, False
-            elif a != pack_bytes_hash(name, loc):
+                src_sha = converted[name].get("source_sha256")
+                if src_sha is not None:
+                    if raw_sha is None:
+                        raw_sha = sha(raw)
+                    if src_sha != raw_sha:
+                        return name, False
+            elif not pack_bytes_equal(raw, loc):
                 return name, False
         return name, True
 
     todo = [n for n in where if n in src.where]
     done = 0
     mism, skipped = [], []
-    with ThreadPoolExecutor(12) as ex:
+    with ThreadPoolExecutor(w) as ex:
         for name, ok in ex.map(one, todo):
             done += 1
             if ok is None:
@@ -301,3 +364,27 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
 
     print(f"verify: {'OK' if not problems else str(len(problems)) + ' problems'} in {time.time() - t0:.0f} s")
     return not problems
+
+
+def _main(argv=None) -> int:
+    """The command the module's name promises: the same work as tools/convert/convert.py --verify, on its own."""
+    ap = argparse.ArgumentParser(
+        prog="verify_pack.py",
+        description="Read a .basalt file back and check it against the GGUF it was converted from: every "
+                    "section's SHA-256 and every source tensor's bytes. Writes nothing.")
+    ap.add_argument("pack", help="the .basalt file")
+    ap.add_argument("--gguf", action="append", metavar="FILE", required=True,
+                    help="the source GGUF file(s), in shard order (repeat per shard)")
+    ap.add_argument("--workers", type=int, default=16,
+                    help="threads for the hy4flash check (the standard path reads with its own pools)")
+    a = ap.parse_args(argv)
+    try:
+        ok = verify(a.pack, a.gguf, a.workers)
+    except S.ConvertError as e:                     # a broken source is an error of the command, not a traceback
+        print(f"verify_pack: {e}", file=sys.stderr)
+        return 1
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(_main())
