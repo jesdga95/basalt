@@ -3,9 +3,11 @@
 
     XSLOT <slot> <windows> <tokens> <hits> <lookups> <offloaded> <files> <accepted>/<offered>,...
         the counts of the slot's current or last request run, from its start
-    XMAP <total> <homes> <routed>,...
-        the expert map's sample: one home digit per sampled expert (0 VRAM, 1 peer card, 2 RAM, 3 file) and its
-        lookups since the last XMAP line
+    XMAP <kind> <total> <homes> <routed>,...
+        the map's cells (576, or one per pair when fewer): one home digit per cell (0 VRAM, 1 peer card, 2 RAM,
+        3 file) and its lookups since the last XMAP line.  kind "experts": a cell is a slice of the model's
+        (layer, expert) pairs, its home the slowest tier serving over a quarter of its lookups; kind "weights" (a
+        dense model): a slice of the layers' weight bytes, its home where most of them live, all counts 0
     XGAP v=1 enabled=... bar_ms=... now_ms=... start_ms=... counts=... gap_max_ms=... decode_busy_s=...
         decode_tokens=... last=... slots=...
         the decode-gap warnings (src/program/serve/decode_gaps.hpp): the over-bar gap counts by cause, the latest
@@ -45,17 +47,22 @@ def parse_xslot(line: str) -> tuple[int, dict] | None:
         return None
 
 
-def parse_xmap(line: str) -> tuple[int, list[int], list[int]] | None:
-    """An XMAP line as (total, homes, routed); None when it is not one."""
+MAP_KINDS = ("experts", "weights")
+
+
+def parse_xmap(line: str) -> tuple[str, int, list[int], list[int]] | None:
+    """An XMAP line as (kind, total, homes, routed); None when it is not one.  The kind is "experts" (total pairs,
+    routed their lookups) or "weights" (a dense model: total bytes of its layers, routed all 0)."""
     f = line.split()
-    if len(f) < 4 or f[0] != "XMAP":
+    if len(f) < 5 or f[0] != "XMAP" or f[1] not in MAP_KINDS:
         return None
     try:
-        homes = [int(c) for c in f[2]]
-        routed = [int(x) for x in f[3].split(",")]
+        homes = [int(c) for c in f[3]]
+        routed = [int(x) for x in f[4].split(",")]
+        total = int(f[2])
     except ValueError:
         return None
-    return (int(f[1]), homes, routed) if len(homes) == len(routed) else None
+    return (f[1], total, homes, routed) if len(homes) == len(routed) else None
 
 
 def parse_xgap(line: str) -> dict | None:
@@ -174,7 +181,7 @@ class ConsoleLines:
                 else:
                     q.append((sec, d["tokens"], d["windows"]))
 
-    def _map(self, total: int, homes: list[int], routed: list[int], now: float) -> None:
+    def _map(self, kind: str, total: int, homes: list[int], routed: list[int], now: float) -> None:
         with self.lock:
             m = self.map
             if m is None or len(m["recent"]) != len(routed):
@@ -185,7 +192,7 @@ class ConsoleLines:
                 recent = [r * k for r in m["recent"]]
             lines = m["lines"] if m is not None and len(m["recent"]) == len(routed) else collections.deque(maxlen=16)
             lines.append((now, dt, routed))
-            self.map = {"t": now, "total": total, "homes": homes, "lines": lines,
+            self.map = {"t": now, "kind": kind, "total": total, "homes": homes, "lines": lines,
                         "recent": [r + n for r, n in zip(recent, routed)]}
 
     def slot(self, b: int, since: float | None = None) -> dict:
@@ -242,7 +249,7 @@ class ConsoleLines:
             m = self.map
             if m is None:
                 return None
-            t_map, total, homes, recent = m["t"], m["total"], list(m["homes"]), list(m["recent"])
+            t_map, kind, total, homes, recent = m["t"], m["kind"], m["total"], list(m["homes"]), list(m["recent"])
             lines = list(m["lines"])
         age = max(0.0, now - t_map)
         k = DECAY ** age
@@ -255,7 +262,7 @@ class ConsoleLines:
                     break
                 span += dt
                 sums = [a + n for a, n in zip(sums, routed)]
-        return {"total": total, "window_s": 1, "tier": homes,
+        return {"kind": kind, "total": total, "window_s": 1, "tier": homes,
                 "routed": [round(n / span, 2) if span > 0 else 0 for n in sums],
                 "recent": [round(r * k, 2) for r in recent]}
 

@@ -364,7 +364,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             w.arrive.store(0, std::memory_order_relaxed);
             w.ready.store(0, std::memory_order_relaxed);
             w.blob = nullptr;
-            warm_pool_->idle_start(&warm_job, &w);
+            warm_pool_->idle_start(&warm_job, &w, 2 * warm_pool_->active_workers());
         }
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
