@@ -290,11 +290,19 @@ class ServiceCore:
 
     def served_names(self) -> list[str]:
         """The model names a request may use: the one /v1/models lists, and the model file's own name."""
-        names = [self.model]
+        names = [self.model, *self.context_aliases]
         path = getattr(self.engine, "model_path", None)
         if isinstance(path, str) and path:
             names.append(path.replace("\\", "/").rsplit("/", 1)[-1])
         return names
+
+    @property
+    def request_model(self) -> str:
+        return getattr(self.request_ctx, "model", None) or self.model
+
+    def request_context(self, context: int) -> int:
+        """The request's model name can narrow the loaded engine's context."""
+        return min(context, self.context_aliases.get(self.request_model, context))
 
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "basalt",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
@@ -302,6 +310,7 @@ class ServiceCore:
                  dialect: Dialect | None = None, video_max_tokens: int = VIDEO_MAX_TOKENS,
                  more_samplers: bool = False, gbnf_grammar: bool = False):
         self.engine, self.model, self.vision = engine, model_name, vision
+        self.context_aliases: dict[str, int] = {}
         # the tokenizer and the chat template may be `Lazy`: built by the first request that needs one (a start with
         # many models builds none), and so are the control texts read from the tokenizer
         self._tok, self._template, self._literals, self._marks = tokenizer, template, None, None

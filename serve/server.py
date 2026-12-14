@@ -488,6 +488,13 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
                   video_max_tokens=a.video_max_tokens or dialect.video_max_tokens or VIDEO_MAX_TOKENS,
                   more_samplers=more_samplers, gbnf_grammar=gbnf_grammar)
     svc.logs = logs
+    context = engine.max_context or getattr(engine, "configured_ctx", 0)
+    for alias in a.context_alias or []:
+        name, _, tokens = alias.rpartition("=")
+        limit = int(tokens)
+        if name in svc.served_names() or limit > context:
+            raise ModelError(f"context-alias {alias!r}: use a distinct name and at most {context} tokens")
+        svc.context_aliases[name] = limit
     svc.idle_unload_s = a.idle_unload or 0
     svc.idle_sleep_s = a.idle_sleep or 0
     svc.min_free_vram_mib = a.min_free_vram_mib or 0
@@ -523,8 +530,9 @@ def check_models(services: list[Service], pools: dict[Service, list[Service]] | 
     seen: dict[str, Service] = {}
     folders: dict[str, str] = {}
     for svc in services:
-        if seen.setdefault(svc.model, svc) is not svc:
-            raise ModelError(f"--config: {svc.model!r} names two models: give each its own alias")
+        for name in (svc.model, *svc.context_aliases):
+            if seen.setdefault(name, svc) is not svc:
+                raise ModelError(f"--config: {name!r} names two models: give each its own alias")
         for replica in pools.get(svc, [svc]):
             args = getattr(replica.engine, "spawn", (None, []))[1]
             where = flag_value(args, "--conversation-cache-dir")

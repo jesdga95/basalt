@@ -28,6 +28,25 @@ Several models share one server. A request's `model` field picks one, and one is
 - `version` is `2`. A file in the old shape (no `models`) is refused.
 - The command line wins for every model.
 
+## Context aliases
+
+One model entry can expose several context limits through the same loaded engine. Give it the largest
+`max-context` and add `context-alias` names for the smaller windows.
+
+```json
+{
+  "version": 2,
+  "models": [{"model": "model.basalt", "alias": "Long", "max-context": 131072,
+              "context-alias": ["Short=32768", "Medium=65536"]}]
+}
+```
+
+The command-line form is `--context-alias Short=32768`, repeated for each name. Each name appears in
+`/v1/models` with its own limit and is preserved in replies. Requests exceeding that limit are refused before
+streaming. All names share weights, slots, sampling defaults, conversations, counters and load/unload controls.
+Switching between these names keeps the engine resident. A separate model entry has its own engine and follows
+the router's swap rules. The engine is configured for the largest window, including its RoPE settings.
+
 ## Checks at start
 
 Each entry is checked before anything loads, by the engine's own rules:

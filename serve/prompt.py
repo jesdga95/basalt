@@ -6,6 +6,7 @@ reply segment, engines that take ids), and `+` gives the id list those paths ext
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from serve.engine.errors import KvRoomRefused, split_err
 
 
@@ -35,8 +36,17 @@ def kv_room_error(message: str) -> KvRoomRefused:
     return KvRoomRefused(f"request exceeds the context window: {message}; requests are never truncated")
 
 
+@dataclass(frozen=True)
+class PromptReference:
+    handle: int
+    tokens: int
+
+    def __len__(self):
+        return self.tokens
+
+
 class PromptText:
-    def __init__(self, tokenizer, text: str, plain=(), tail: str = "", clip: bool = False, cuts=()):
+    def __init__(self, tokenizer, text: str, plain=(), tail: str = "", clip: bool = False, cuts=(), context: int = 0):
         self.tok = tokenizer
         self.text = text            # what the engine tokenizes: the rendered prompt, then `tail`
         self.body = text[:len(text) - len(tail)] if tail else text
@@ -44,6 +54,7 @@ class PromptText:
         self.plain = list(plain)    # character spans of `body` where special-token text stays text
         self.cuts = list(cuts)      # character offsets of `body` where tokenizing starts afresh (an encoder's segments)
         self.clip = clip            # max_new is a cap: cut to the room the context leaves
+        self.context = context      # an API alias's limit, settled with the engine's exact token count
         self.n: int | None = None   # prompt tokens, from the engine's PT line
         self.max_new: int | None = None   # the answer cap the engine settled on
         self._ids: list[int] | None = None
@@ -106,6 +117,7 @@ class PromptText:
     def settle(self, n: int, max_new: int, ctx: int) -> int:
         """The answer cap for a prompt of `n` tokens counted by the engine, as the engine itself settles a text prompt:
         cut to the room the context leaves when clipping, else a ValueError when it does not fit."""
+        ctx = min(ctx, self.context or ctx)
         room = ctx - CTX_SLACK - n
         if self.clip:
             if room < 1:

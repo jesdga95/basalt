@@ -67,7 +67,8 @@
     "required": ["model"],
     "properties": {
      "model": {"type": ["string", "number"], "description": "The `.basalt` file: weights, tokenizer, chat template, drafter, vision projector and default sampling."},
-     "alias": {"type": ["string", "number"], "description": "The model name the API reports."}
+     "alias": {"type": ["string", "number"], "description": "The model name the API reports."},
+     "context-alias": {"anyOf": [{"type": ["string", "number"]}, {"type": "array", "items": {"type": ["string", "number"]}}], "description": "Additional API model names backed by this model's engine. Each name enforces its own context, at most `max-context`; weights, slots, sampling, conversations and counters are shared. In a config entry, use a list of strings. See [context aliases](models.md#context-aliases)."}
     },
     "allOf": [{"$ref": "#/$defs/modelSettings"}, {"$ref": "#/$defs/engineFlags"}],
     "unevaluatedProperties": false
