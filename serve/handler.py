@@ -324,6 +324,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             self._json(429 if full else 503, body, {"Retry-After": str(RETRY_AFTER_S)})
 
         def _starting(self, e) -> None:
+            self._drain_body()
             self._json(503, {"error": {"type": "server_error", "message": str(e)}}, {"Retry-After": str(RETRY_AFTER_S)})
 
         def _json(self, code, obj, headers=None):
@@ -345,6 +346,15 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             """An engine error's message; the restart hint applies while the server runs."""
             return str(e) if router.stopping else f"{e}; the next request restarts it"
 
+        def _drain_body(self) -> None:
+            """Read and drop a body this route will not read, up to the control-body cap: a connection closed
+            with unread bytes in its receive buffer is reset on Windows, and the client can lose the answer
+            owed to it; a body above the cap is left unread rather than held."""
+            try:
+                self._body(limit=CONTROL_BODY_MAX)
+            except (BadBody, OSError, ValueError):
+                self.close_connection = True
+
         def _authorized(self) -> bool:
             if not shared.api_key:
                 return True
@@ -352,6 +362,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
             if key_matches(given, shared.api_key):
                 return True
+            self._drain_body()
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
             return False
 
@@ -359,6 +370,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
         def do_GET(self):
             path = request_path(self.path)
             if not _serves(path, surface):
+                self._drain_body()
                 return self._json(404, {"error": {"message": "not found"}})
             if path.startswith("/fonts/"):
                 name = path[len("/fonts/"):]
@@ -546,10 +558,12 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
         def do_POST(self):
             path = request_path(self.path)   # clients post /v1/messages?beta=true
             if not _serves(path, surface):
+                self._drain_body()
                 return self._json(404, {"error": {"message": "not found"}})
             if not self._authorized():
                 return
             if (path.startswith("/v1/") or path in ("/tokenize", "/detokenize")) and self._foreign_page():
+                self._drain_body()
                 return
             # own page and JSON only before reading any body: a form POST from any site must not control the server
             own_what = OWN_PAGE_ROUTES.get(path)
