@@ -18,6 +18,7 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 | `--vision-external` | serve | off | The server takes images whose embeddings come from `basalt-vision --model FILE` (the server's `vision` with a GPU number starts it). |
 | `--list-flags` | engine | | Print the flags this build accepts and exit, touching no GPU; the server asks for them to check a config. |
 | `--gpu-plan` | engine | | Print the `--gpu`, `--gpu-mode` and `--gpu-share` choice as JSON, with what the start would place on each card and in RAM ([the memory section](gpus.md#what-fits-the-plans-memory-section)), and exit. |
+| `--plan-reclaim-mib CARD:MIB,..` | engine | none | With `--gpu-plan`: memory per card, in MiB and by `--gpu` number, to count as free on top of what the driver reports, for a start that replaces processes running now (a server it restarts). [GPUs](gpus.md#a-start-that-replaces-a-running-server) |
 
 ## Timing and profiles
 
