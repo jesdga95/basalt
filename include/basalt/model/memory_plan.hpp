@@ -82,7 +82,8 @@ struct MemoryPlan {
     uint64_t experts_total_bytes = 0;
     std::vector<CardMemory> cards;
     HostMemory host;
-    /// "fits": every byte on the cards; "ram": it starts with experts in RAM; "no": the start refuses.
+    /// "fits": it starts and all routed experts stay on the cards through the whole context.
+    /// "ram": it starts with experts off the cards at start or at full context. "no": the start refuses.
     std::string verdict;
     std::string why;               ///< for "no": what is short, in the start's own words
     /// Whether every expert stays on the cards with the whole context in use.
@@ -94,7 +95,7 @@ struct MemoryPlan {
 void settle(MemoryPlan& p);
 
 /// The plan for the asked flags, then for each of the model's KV formats the largest context that starts and the largest
-/// that keeps every byte on the cards: the "memory" object of the plan answer, or `null` with the reason.
+/// that keeps all routed experts on the cards: the "memory" object of the plan answer, or `null` with the reason.
 std::string memory_json(const ModelAdapter& adapter, MemoryAsk ask);
 
 /// The "memory" value of a start with no dry run: `null`, and the reason beside it as "memory_reason".

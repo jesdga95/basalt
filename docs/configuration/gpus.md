@@ -37,7 +37,7 @@ the pack's header, metadata and small sections (`dense.index`, `experts.layout`,
 would place there with the same sizes the start uses. No weight is read, so the plan works on a pack that holds only those
 ranges. Pass the flags you would start with (`--max-context`, `--kv`, `--gpu`, `--gpu-mode`, `--ple-io`, `--vram-reserve-mib`,
 `--expert-cache`); the plan answers for them, and for every `--kv` value gives the largest context that starts and the largest that
-keeps every byte on the cards.
+keeps all routed experts on the cards with the whole context in use.
 
 ```
 basalt --model pack.basalt --serve --kv int8 --max-context 262144 --gpu 1 --gpu-plan
@@ -66,7 +66,7 @@ The memory section of that answer on a 16 GB card, two of its five `largest_cont
 | Field | Meaning |
 | --- | --- |
 | `kv`, `context` | The `--kv` value and context planned: the flags', or the model's defaults. |
-| `verdict` | `fits`: every byte on the cards, the whole context included. `ram`: it starts, with routed experts in RAM (at start, or once the context's KV has taken their room). `no`: the start refuses. |
+| `verdict` | `fits`: it starts with all routed experts on the cards, and they stay there with the whole context in use. The amounts listed under `host`, including an in-RAM n-gram table, can still take RAM. `ram`: it starts, with routed experts in RAM (at start, or once the context's KV has taken their room). `no`: the start refuses. |
 | `why` | For `no`, what is short, in the start's own words. |
 | `experts` | The model's routed experts and their bytes (0 for a dense model). |
 | `cards[]` | Each card in the start's order: `device` (the start's CUDA number, 0 the main card), `visible` (its place in the plan's `cards` list), `role` (`main`, or `peer` for a card that holds experts beside it). |

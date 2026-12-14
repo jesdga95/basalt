@@ -89,7 +89,7 @@ int main() {
     CHECK(largest_context(1024, 262144, 1024, [](int64_t) { return false; }) == 0);
     CHECK(largest_context(1024, 262144, 1024, [](int64_t c) { return c <= 1024; }) == 1024);
 
-    // the verdict: refused, experts off the cards at start or at the whole context, every byte on the cards
+    // the verdict when all experts stay on the cards, some spill at start or at full context, or startup refuses
     {
         MemoryPlan p;
         p.experts_total = 4;
