@@ -3,7 +3,9 @@
 The server's address opens the console. The live numbers and the tabs are on [the stats page](running.md#the-stats-page);
 this page covers the rest: the top bar, the chat, Salty, the Benchmark, the Share card, pricing and totals and the Requests
 page. With `--web-port`, the console and the Requests page answer on the page's own port, not the API's
-([its own port](running.md#the-page-on-its-own-port---web-port)).
+([its own port](running.md#the-page-on-its-own-port---web-port)). With `--open` and an API key, the page arrives
+with a one-time token in its address and connects itself: the exchange is loopback-only and spent on one use, and
+a spent or expired token leaves the key form as it was.
 
 ## The top bar
 

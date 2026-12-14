@@ -16,8 +16,8 @@ from serve import web_files
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
                                  ModelUnavailable, QueueFull, QueueTimeout, ServerPaused, ServerStarting)
-from serve.security import (frame_ancestors, host_allowed, key_matches, may_edit, origin_allowed, page_origin,
-                            peer_of, remote_reason)
+from serve.security import (LOOPBACK_NAMES, frame_ancestors, host_allowed, key_matches, may_edit, origin_allowed,
+                            page_origin, peer_of, remote_reason)
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
 from serve.prompt import ContextOverflow, replace_surrogates
@@ -493,6 +493,12 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if not self._authorized():                  # it shows the last answer's tail
                     return
                 self._status()
+            elif path == "/api/bootstrap":                  # the page --open opened: its one-time token for the key
+                token = (parse_qs(urlsplit(self.path).query).get("t") or [None])[0]
+                if (shared.api_key and peer_of(self.client_address) in LOOPBACK_NAMES
+                        and shared.bootstrap.take(token)):
+                    return self._json(200, {"key": shared.api_key})
+                return self._json(404, {"error": {"message": "not found"}})
             elif path == "/api/extra/version":
                 self._json(200, {"result": "KoboldCpp", "version": "1.122.1-basalt-raw"})
             elif path in ("/v1/models", "/models"):
