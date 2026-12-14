@@ -145,34 +145,43 @@ class SplitListeners(unittest.TestCase):
 
 @unittest.skipIf(os.name == "nt", "the test passes a descriptor to the server process")
 class ServerOnAPassedSocket(unittest.TestCase):
+    def serve_on(self, sock, *args):
+        """Start a mock-engine server on `sock`; returns it and the lines it printed up to its ready line."""
+        proc = subprocess.Popen([sys.executable, "-m", "serve.server", "--mock-engine", *args, "--listen-fd",
+                                 str(sock.fileno())], cwd=ROOT, pass_fds=(sock.fileno(),),
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.wait, 30)
+        self.addCleanup(proc.terminate)
+        ready, lines = threading.Event(), []
+
+        def read():
+            for line in proc.stdout:
+                lines.append(line)
+                if line.startswith("[server] ready"):
+                    ready.set()
+        threading.Thread(target=read, daemon=True).start()
+        self.assertTrue(ready.wait(60), "".join(lines))
+        return proc, lines
+
     def test_the_server_answers_on_the_socket_and_binds_nothing(self):
         with listener() as s, listener() as busy:
             port = busy.getsockname()[1]                # --port is taken: a server that binds would refuse it
-            proc = subprocess.Popen([sys.executable, "-m", "serve.server", "--mock-engine", "--port", str(port),
-                                     "--listen-fd", str(s.fileno())], cwd=ROOT, pass_fds=(s.fileno(),),
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            try:
-                ready = threading.Event()
-                lines = []
+            _, lines = self.serve_on(s, "--port", str(port))
+            ready_line = next(x for x in lines if x.startswith("[server] ready"))
+            self.assertIn(f"127.0.0.1:{s.getsockname()[1]}/v1", ready_line)
+            self.assertIn(f"listen-fd={s.fileno()}", ready_line)
+            self.assertIn(f"[server] warning  --port {port} not used: --listen-fd {s.fileno()} is on "
+                          f"127.0.0.1:{s.getsockname()[1]}\n", lines)
+            deadline = time.monotonic() + 30           # 503 while the models are checked, then 200
+            while (got := status(s.getsockname()[1], "/health")) == 503 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(got, 200)
 
-                def read():
-                    for line in proc.stdout:
-                        lines.append(line)
-                        if line.startswith("[server] ready"):
-                            ready.set()
-                threading.Thread(target=read, daemon=True).start()
-                self.assertTrue(ready.wait(60), "".join(lines))
-                ready_line = next(x for x in lines if x.startswith("[server] ready"))
-                self.assertIn(f"127.0.0.1:{s.getsockname()[1]}/v1", ready_line)
-                self.assertIn(f"listen-fd={s.fileno()}", ready_line)
-                deadline = time.monotonic() + 30           # 503 while the models are checked, then 200
-                while (got := status(s.getsockname()[1], "/health")) == 503 and time.monotonic() < deadline:
-                    time.sleep(0.05)
-                self.assertEqual(got, 200)
-            finally:
-                proc.terminate()
-                proc.wait(30)
-                proc.stdout.close()
+    def test_a_host_and_port_that_match_the_socket_say_nothing(self):
+        with listener() as s:
+            _, lines = self.serve_on(s, "--host", "127.0.0.1", "--port", str(s.getsockname()[1]))
+            self.assertFalse([x for x in lines if "not used" in x], "".join(lines))
 
     def test_a_descriptor_that_is_no_socket_stops_the_start(self):
         proc = subprocess.run([sys.executable, "-m", "serve.server", "--mock-engine", "--listen-fd", "0"], cwd=ROOT,

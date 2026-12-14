@@ -713,7 +713,13 @@ def main() -> int:
     try:
         if a.listen_fd is not None:                     # a socket passed in: its address replaces --host and --port
             listen = listen_socket(a.listen_fd)
-            a.host, a.port = listen.getsockname()[:2]
+            host, port = listen.getsockname()[:2]
+            ignored = [f"--{k} {v}" for k, v, got in (("host", a.host, host), ("port", a.port, port))
+                       if v != ap.get_default(k) and v != got]
+            if ignored:
+                print(tagged("warning", f"{' and '.join(ignored)} not used: --listen-fd {a.listen_fd} is on "
+                                        f"{url_host(host)}:{port}"), flush=True)
+            a.host, a.port = host, port
         else:                                           # fail fast if the port is taken
             check_listener(a.host, a.port, "--port")
         web_host = check_web_listener(a)
