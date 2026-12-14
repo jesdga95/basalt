@@ -10,8 +10,11 @@
 // UDEPTH cells, takes NInfer's split-D kernel instead, per query.
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/log.hpp"
 #include "basalt/prefill/i8_rows.cuh"
+#include "kernels/cuda/fp4_cvt.cuh"
+#include "fwht256.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -140,6 +143,7 @@ __global__ void __launch_bounds__(256) union_kernel(const int32_t* __restrict__ 
 
 #include "qsa_prompt_union_tile.cuh"
 #include "qsa_prompt_union_split_d.cuh"
+#include "qsa_prompt_union_nvfp4.cuh"
 
 namespace basalt::kernels {
 namespace {
@@ -178,6 +182,22 @@ bool union_attn_ready() {
     }
     return true;
 }
+template <bool GATE, bool BF>
+bool split_d_nvfp4_ready() {
+    static std::atomic<bool> attr[64];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) return false;
+    if (!attr[dev].load(std::memory_order_acquire)) {
+        if (cudaFuncSetAttribute(split_d_nvfp4_kernel<GATE, BF>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int) sizeof(SplitNv4Smem)) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        attr[dev].store(true, std::memory_order_release);
+    }
+    return true;
+}
 
 template <bool Q8, bool GATE, bool BF>
 bool launch_split_d(const void* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
@@ -201,6 +221,17 @@ bool launch_attn(const void* q, const QsaAttnPools& pools, const UnionTile* tile
     return true;
 }
 
+template <bool GATE, bool BF>
+bool launch_split_d_nvfp4(const void* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                          int64_t cap, int64_t n_q, const QsaShapes& s, float* attn, const void* qf, uint16_t* o16,
+                          RowQ rq, cudaStream_t st) {
+    if (!split_d_nvfp4_ready<GATE, BF>()) return false;
+    const int bytes = (int) sizeof(SplitNv4Smem);
+    split_d_nvfp4_kernel<GATE, BF><<<dim3((unsigned) n_q, 1, (unsigned) s.n_head_kv), 256, bytes, st>>>(
+        q, pools, ids, steps, (int) cap, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
+    return true;
+}
+
 template <bool BF>
 bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, const void* q_full, uint16_t* out16,
@@ -211,33 +242,50 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
         !steps || !pools.page_table || cap > 4 * 513 || scratch == nullptr ||
         scratch_bytes < qsa_prompt_union_scratch_bytes(n_q) || (q_codes && (!q_full || !q_scales || s.n_head_kv > 8)))
         return false;
-    if (pools.k_q80 || pools.k_q4 || pools.v_q4 || pools.v_q51) return false;
-    const bool q8 = pools.k_q != nullptr;
-    if (q8 ? (!pools.v_q || !pools.k_scale || !pools.v_scale) : (!pools.k_pool || !pools.v_pool)) return false;
+    if (pools.k_q80 || pools.v_q51) return false;
+    const bool fp4 = pools.k_q4 != nullptr;
+    const bool q8 = !fp4 && pools.k_q != nullptr;
+    if (fp4) {
+        if (!pools.v_q4 || !pools.kv_fp4 || ((uintptr_t) pools.k_q4 & 15) != 0 || ((uintptr_t) pools.v_q4 & 15) != 0)
+            return false;
+    } else if (pools.v_q4) {
+        return false;
+    } else if (q8) {
+        if (!pools.v_q || !pools.k_scale || !pools.v_scale) return false;
+    } else if (!pools.k_pool || !pools.v_pool) {
+        return false;
+    }
     cudaStream_t st = (cudaStream_t) stream;
     UnionTile* tiles = reinterpret_cast<UnionTile*>(((uintptr_t) scratch + 255) & ~(uintptr_t) 255);
     const int groups = (int) ((n_q + UQ - 1) / UQ);
     RowQ rq{q_codes, q_scales, reinterpret_cast<int*>(tiles + groups), nullptr};
     rq.pamax = reinterpret_cast<float*>(rq.count + n_q);
     if (q_codes) cudaMemsetAsync(rq.count, 0, (size_t) n_q * sizeof(int), st);
-    // the cap: BASALT_QSA_UNION_CAP (blocks, 1 .. ULIMIT) for a sweep, else ULIMIT; the output is deterministic for a cap
-    static const int limit = [] {
-        const char* e = std::getenv("BASALT_QSA_UNION_CAP");
-        const int v = e ? std::atoi(e) : ULIMIT;
-        return v < 1 ? 1 : v > ULIMIT ? ULIMIT : v;
-    }();
-    union_kernel<<<groups, 256, 0, st>>>(ids, steps, (int) n_q, (int) cap, limit, tiles);
     const bool gate = q_full != nullptr;
     bool ok;
-    // the tiles within the cap walk their union; the wider ones take split-D, per query
-    if (q8) ok = gate ? launch_attn<true, true, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+    if (fp4) {
+        ok = gate ? launch_split_d_nvfp4<true, BF>(q, pools, ids, steps, cap, n_q, s, attn, q_full, out16, rq, st)
+                  : launch_split_d_nvfp4<false, BF>(q, pools, ids, steps, cap, n_q, s, attn, q_full, out16, rq, st);
+    } else {
+        // the cap: BASALT_QSA_UNION_CAP (blocks, 1 .. ULIMIT) for a sweep, else ULIMIT; the output is deterministic for a cap
+        static const int limit = [] {
+            const char* e = std::getenv("BASALT_QSA_UNION_CAP");
+            const int v = e ? std::atoi(e) : ULIMIT;
+            return v < 1 ? 1 : v > ULIMIT ? ULIMIT : v;
+        }();
+        union_kernel<<<groups, 256, 0, st>>>(ids, steps, (int) n_q, (int) cap, limit, tiles);
+        // the tiles within the cap walk their union; the wider ones take split-D, per query
+        if (q8)
+            ok = gate ? launch_attn<true, true, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
                             launch_split_d<true, true, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
                       : launch_attn<true, false, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
                             launch_split_d<true, false, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st);
-    else ok = gate ? launch_attn<false, true, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
-                         launch_split_d<false, true, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
-                   : launch_attn<false, false, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
-                         launch_split_d<false, false, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st);
+        else
+            ok = gate ? launch_attn<false, true, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+                            launch_split_d<false, true, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
+                      : launch_attn<false, false, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+                            launch_split_d<false, false, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "qsa_prompt_attn_union: %s", cudaGetErrorString(e));
@@ -248,13 +296,18 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
 
 }  // namespace
 
+bool qsa_prompt_union_nvfp4_ready() {
+    return split_d_nvfp4_ready<true, true>();
+}
+
 void qsa_prompt_union_warm() {
     cudaFuncAttributes a;
     (void) cudaFuncGetAttributes(&a, union_kernel);
     (void) cudaGetLastError();
-    // the int8 KV's gated kernels (the prompt's default): their first call otherwise loads them inside the first prompt
+    // the int8 and NVFP4 KV gated kernels: their first call otherwise loads them inside the first prompt
     (void) union_attn_ready<true, true, true>();
     (void) split_d_ready<true, true, true>();
+    (void) split_d_nvfp4_ready<true, true>();
 }
 uint64_t qsa_prompt_union_scratch_bytes(int64_t n_q) {
     // the tiles, then RowQ's per-row counters and part amaxes (up to 8 KV heads)
