@@ -334,5 +334,16 @@ const reqRecord = (id, extra = {}) => ({
     m.view.stop();
   }
 
+  {
+    const row = reqRecord("live", { state: "generating", slot: 0, tool_call_count: 2,
+      usage: { input_tokens: 123, output_tokens: 0 } });
+    const m = bootMonitor({ fetchImpl: async url => okJson(url === "api/monitor"
+      ? { requests: [row], capacity: 10, in_flight: 1 } : row) });
+    m.view.start();
+    await flush();
+    assert.match(m.getEl("#rows").innerHTML, /Slot 1 · Prompt 123 · Output 0 · Tool call × 2/);
+    m.view.stop();
+  }
+
   console.log("Web monitor: passed");
 })().catch(e => { console.error(e); process.exit(1); });
