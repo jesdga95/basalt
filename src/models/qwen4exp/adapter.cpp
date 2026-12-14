@@ -1,5 +1,6 @@
 // Flash-Next adapter. Decode, prefill and the drafter stay on the engine's own paths (core/verify, prefill,
 // mtp); this adapter owns the architecture guard, the geometry and the side-table/tokenizer descriptions.
+#include "basalt/model/memory_plan.hpp"
 #include "models/qwen4exp/adapter.hpp"
 #include "models/qwen4exp/load/engine_local.hpp"
 #include "models/qwen4exp/meta.hpp"
@@ -36,6 +37,8 @@ public:
     }
 
     model::KvFormats kv_formats() const override { return qwen4exp::kv_formats(); }
+
+    void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { qwen4exp::plan_memory(ask, out); }
 
     int max_slots() const override { return kernels::kMaxBatchSlots; }   // a round of more slots runs several batch windows
     // The slots are state slots while the K/V backs from the elastic KV (the expert cache's tail gives way to cells as a
