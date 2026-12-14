@@ -440,6 +440,10 @@ class PleIo(unittest.TestCase):
         self.assertNotEqual(cb.row_id(a), cb.row_id(c))
         self.assertNotEqual(cb.run_path(a), cb.run_path(c))   # the ram run is its own file beside the direct one
         self.assertRegex(cb.row_id(a), rf"^[0-9a-f]{{{cb.ID_LEN}}}$")   # a mode's id is spelled like any other
+        for junk in ("", None, 5):                       # a malformed value is no mode: it reads as direct, as the C++
+            self.assertTrue(cb.same_setup(good_row(ple_io=junk), c))    # parse reads it too, and it is a direct row
+            self.assertEqual(cb.row_id(good_row(ple_io=junk)), cb.row_id(c))
+            self.assertFalse(cb.same_setup(good_row(ple_io=junk), a))
 
     def test_the_gate_holds_the_mode_to_the_engine_args(self):
         r = good_row(ple_io="ram", engine_args="--gpu 0 --ple-io ram")
