@@ -416,9 +416,11 @@ void test_snapshot(const Fmt& f, int mode, const Window& w) {
             for (int64_t b = first; b < first + nblk && b < kPages; ++b) {   // blocks past the last page: none
                 const int64_t slot = tabh[(size_t) b];
                 if (mode == 0) back(dev_arr, (uint64_t) (slot + 1) * pb[i], pb[i]);   // lane 1: one page on
-                else {
+                else {   // the host copy is the authority: a resident slot gets the host page the capture read
                     back(host_arr, (uint64_t) b * pb[i], pb[i]);
-                    if (slot >= 0) back(dev_arr, (uint64_t) slot * pb[i], pb[i]);
+                    if (slot >= 0)
+                        std::memcpy(want[dev_arr].data() + (uint64_t) slot * pb[i], A[host_arr].data() + (uint64_t) b * pb[i],
+                                    (size_t) pb[i]);
                 }
             }
         }
