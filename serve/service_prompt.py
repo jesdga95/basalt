@@ -215,9 +215,11 @@ class ServicePrompt:
             if ctx <= 0:
                 raise EngineStarting("the engine is starting (a minute or two); try again shortly")
         unset = max_new is None or max_new <= 0
+        ctx = self.request_context(ctx)
         if unset:
             max_new = ctx - CTX_SLACK
-        prompt = PromptText(self.tok, text + tail, plain, tail, clip=unset or self.fit_max_tokens, cuts=cuts)
+        prompt = PromptText(self.tok, text + tail, plain, tail, clip=unset or self.fit_max_tokens, cuts=cuts,
+                            context=ctx)
         prompt.max_new = max_new
         return prompt, self.thinking_on(kwargs), max_new
 
@@ -282,6 +284,7 @@ class ServicePrompt:
             ctx = getattr(self.engine, "known_ctx", 0)
             if ctx <= 0:
                 raise EngineStarting("the engine is starting (a minute or two); try again shortly")
+        ctx = self.request_context(ctx)
         room = ctx - CTX_SLACK - len(ids)
         if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
             if room < 1:

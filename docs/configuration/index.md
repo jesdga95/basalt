@@ -71,6 +71,7 @@ Command line `--name`; the Where column says which config block takes it.
 | --- | --- | --- | --- | --- |
 | `model` | model entry | path | required | The `.basalt` file: weights, tokenizer, chat template, drafter, vision projector and default sampling. |
 | `alias` | model entry | string | name in the file | The model name the API reports. |
+| `context-alias` | model entry | `NAME=TOKENS`, repeatable | none | Additional API model names backed by this model's engine. Each name enforces its own context, at most `max-context`; weights, slots, sampling, conversations and counters are shared. In a config entry, use a list of strings. See [context aliases](models.md#context-aliases). |
 | `host` | server | address | `127.0.0.1` | Listen address. `0.0.0.0` serves the network; never without `api-key`. |
 | `port` | server | integer | `8080` | TCP port. |
 | `web-host` | server | address | `127.0.0.1` | The page's listen address. Needs `web-port`. |
