@@ -571,16 +571,16 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
             if (!ok) return false;
             bounced = true;
         }
-        // batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
-        const bool batched = rt_.mtp_on && !rt_.multi_gpu && rt_.sp.draft_kv(rt_.mtp, R_rows, nxt.data(), T, p0, ce);
         if (!ce.empty()) return false;
-        if (rt_.mtp_on && !batched && !bounced) {
-            // The drafter stages offset + cell (the base table's convention), while its prefill graphs bake the
-            // table pointer they are given - and a picture read has moved it (see drafter_prefill_at_base).
-            const bool ok = drafter_prefill_at_base(rt_.vis_sel_off_,
-                [&](int32_t off) { rt_.vis_table_shift(off); },
-                [&] { return rt_.mtp.prefill(R_rows, nxt.data(), T, p0, ce); });
-            if (!ok) return false;
+        if (rt_.mtp_on && !bounced) {
+            const auto set_table = [&](int32_t off) { rt_.vis_table_shift(off); };
+            if (!rt_.multi_gpu) {
+                const int owner = rt_.mtp_store_for_slot(slot_);
+                const int64_t first_needed = rt_.mtp.prompt_first_needed(last + 1);
+                if (!prompt_draft_kv_write(rt_.sp, rt_.mtp, owner, first_needed, R_rows, nxt.data(), T, p0, ce,
+                                           rt_.vis_sel_off_, set_table)) return false;
+            } else if (!drafter_prefill_at_base(rt_.vis_sel_off_, set_table,
+                           [&] { return rt_.mtp.prefill(R_rows, nxt.data(), T, p0, ce); })) return false;
         }
         if (rt_.df_on) {   // the block drafter's context: the chunk's last rows, the ones its window can still reach
             const int64_t nt = rt_.sp.dflash2_tap_rows(T);

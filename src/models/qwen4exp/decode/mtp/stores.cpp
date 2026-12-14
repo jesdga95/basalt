@@ -246,10 +246,10 @@ bool MtpDrafter::ring_to_host(std::string& err) {
     return true;
 }
 
-QsaState& MtpDrafter::kv_state_rw() {
-    std::string e;
-    if (!use_main(e)) basalt::log::error("basalt mtp", "%s", e.c_str());
-    return st_;
+bool MtpDrafter::kv_state_for_store(int id, QsaState*& out, std::string& err) {
+    if (!use_store(id, err)) return false;
+    out = &st_;
+    return true;
 }
 
 

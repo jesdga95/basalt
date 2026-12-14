@@ -19,7 +19,8 @@ from serve.engine.errors import EngineDied  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.handler import serve  # noqa: E402
-from serve.service import Service, request_timings  # noqa: E402
+from serve.service_core import request_timings  # noqa: E402
+from serve.service import Service  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 from serve.tests.test_server import CTX, ROOT, RecordingEngine  # noqa: E402
@@ -61,7 +62,7 @@ class LiveRate(unittest.TestCase):
             self.assertIn(want, out.getvalue())
 
     def test_done_line_formats(self):
-        from serve.service import done_line, request_timings
+        from serve.service_core import done_line, request_timings
         last = {"prompt_ms": 1200.0, "decode_ms": 8560.0, "generated": 412, "reused": 3700,
                 "drafts_offered": 100, "drafts_accepted": 65}
         tm = request_timings(3838, 412, last)

@@ -141,8 +141,9 @@ public:
     /// Prompt cells [cell0, cell0 + n): residual rows `R_rows` (device, hc*n_embd each) and `next_tokens` (host,
     /// the token at position cell+1).  Runs in batches of up to max_t rows.  The cells are the main sequence's.
     bool prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
-    /// As prefill, into sequence `id`'s K/V (a batch slot's own read).
-    bool prefill_store(int id, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
+    /// As prefill, into sequence `id`'s K/V. Only prompt reads trim groups before `first_needed`.
+    bool prefill_store(int id, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
+                       std::string& err, int64_t first_needed = 0);
 
     /// One round: catch-up over T cells from `p` (rows = the window's final residuals, `tokens` = the window's
     /// argmaxes: row t pairs R_{p+t} with the token at p+t+1), then the draft chain from row `a` (the last
@@ -162,7 +163,7 @@ public:
 
     /// BATCH WINDOWS: one draft K/V per sequence.  `n` stores for the slots (set before `load`); the working state
     /// `st_` the graphs address holds one sequence at a time, `use_store` swaps another in (the old one's written
-    /// cells go to its store).  Store `n` is the main sequence (the prompt path and solo requests), so `use_main`
+    /// cells go to its store).  Store `n` is the main sequence, so `use_main`
     /// must precede anything that reads or writes it.  The working K/V is whole in VRAM or, with KV streaming, a ring
     /// as long as a store's over a host copy that every sequence's appends share.
     /// `cells[i]` (optional) is slot i's context, the main store's the full state's.  With a draft window a store
@@ -186,6 +187,9 @@ public:
     bool copy_store(int from, int to, int64_t cells, std::string& err, bool held = false);
     /// Host-only check of the source's draft window, including the rows copy_store would flush.
     bool can_copy_store(int from, int64_t cells) const;
+    static int64_t prompt_first_needed(int64_t prompt_len, int64_t window) {
+        return window > 0 ? std::max<int64_t>(0, prompt_len - window - 64) : 0;
+    }
     /// The pages copy_store takes from a sequence that holds its own cells from `low` on (held_from): from `first` up
     /// to the page of `cells`, `keep` pages at most, not below the page of `low`.  `ok` is false when the window of
     /// `window` cells (and the 64 a draft reads past it) before `cells` starts below `low`; with no window (`window`
@@ -198,7 +202,7 @@ public:
             s.ok = low <= 0;
             return s;
         }
-        s.ok = std::max<int64_t>(0, cells - window - 64) >= low;
+        s.ok = prompt_first_needed(cells, window) >= low;
         s.first = std::max(s.first, low / ps);
         return s;
     }
@@ -272,9 +276,10 @@ public:
     const uint16_t* tensor_bf16(const char* name) const { return bf16(name); }
     const void* tensor_q8(const char* name) const { return q8(name); }
     const uint16_t* tensor_hc(const char* name) const { return hc(name); }
-    QsaState& kv_state_rw();
+    bool kv_state_for_store(int id, QsaState*& out, std::string& err);
     void wrote(int64_t lo, int64_t hi) { note_cells(lo, hi); }
-    int64_t first_needed() const { return (window_ > 0 && prompt_len_ > 0) ? prompt_len_ - window_ - 64 : 0; }
+    int64_t prompt_first_needed(int64_t prompt_len) const { return prompt_first_needed(prompt_len, window_); }
+    int64_t first_needed() const { return prompt_first_needed(prompt_len_); }
     /// the rows one prefill group takes (prefill_cur splits a call into groups of this many rows)
     int prefill_group() const { return (int) std::min<int64_t>(max_t_, basalt::kernels::kVerifySegMaxT); }
     int device() const { return device_; }
@@ -416,7 +421,8 @@ private:
     /// Cells [lo, hi) of the current sequence changed in the working state; `wrote` false: they only go back to its
     /// store, nothing new was written there
     void note_cells(int64_t lo, int64_t hi, bool wrote = true);
-    bool prefill_cur(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
+    bool prefill_cur(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
+                     std::string& err, int64_t first_needed = 0);
 
     // mapped staging: tokens, step records (2*max_t rows), positions per head (2*max_t rows), the selected row,
     // the drafts out
