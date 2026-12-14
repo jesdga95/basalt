@@ -33,6 +33,13 @@ void prefer_oom_victim();
 /// such knob.
 bool keep_full_speed();
 
+/// Lifts this process out of the priorities Windows' Task Scheduler gives a task's program by default: a below-normal
+/// CPU priority class goes to normal, and a memory priority below normal goes to normal. Under memory pressure the low
+/// memory priority makes the engine's pages the first ones moved to the page file, and decode then waits on the disk.
+/// An idle priority class is left as it is, memory priority included: no task default gives it, so a start that asked
+/// for it (`start /low`) keeps it. Returns whether anything was raised; false on every other OS.
+bool leave_background_priority();
+
 /// Whether the GPU driver pages device memory out to system memory when a card is full, so that an allocation past
 /// the end succeeds and the work using it stalls, instead of failing the allocation.
 bool gpu_memory_pages();

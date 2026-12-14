@@ -171,6 +171,20 @@ bool keep_full_speed() {
     return SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &s, sizeof s) != 0;
 }
 
+bool leave_background_priority() {
+    HANDLE self = GetCurrentProcess();
+    bool raised = false;
+    const DWORD cls = GetPriorityClass(self);
+    if (cls == IDLE_PRIORITY_CLASS) return false;   // asked for (start /low): no task default gives it
+    if (cls == BELOW_NORMAL_PRIORITY_CLASS && SetPriorityClass(self, NORMAL_PRIORITY_CLASS)) raised = true;
+    MEMORY_PRIORITY_INFORMATION mp{};
+    if (GetProcessInformation(self, ProcessMemoryPriority, &mp, sizeof mp) && mp.MemoryPriority < MEMORY_PRIORITY_NORMAL) {
+        mp.MemoryPriority = MEMORY_PRIORITY_NORMAL;
+        if (SetProcessInformation(self, ProcessMemoryPriority, &mp, sizeof mp)) raised = true;
+    }
+    return raised;
+}
+
 bool gpu_memory_pages() { return true; }
 
 bool stderr_is_terminal() {
@@ -238,6 +252,7 @@ void prefer_oom_victim() {
 }
 
 bool keep_full_speed() { return true; }   // the scheduler does not slow a process for its window's state
+bool leave_background_priority() { return false; }   // a nice value is the user's to choose here
 
 // WSL2 reaches the GPU through the Windows driver, which pages
 bool gpu_memory_pages() { return host_os_name() == "WSL2"; }
