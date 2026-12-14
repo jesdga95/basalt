@@ -12,8 +12,7 @@
     python3 tools/convert/convert.py --dmtp DMTP_DIR --into QWEN4EXP_PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint DIR --out MODEL.basalt [--dense-q8-0] [--mtp-dense FILE] \\
         [--name NAME] [--workers N] [--force]
-    python3 tools/convert/convert.py --sections-from DEEPSEEK.basalt --checkpoint DIR --out MODEL.basalt [--stream-shards] \\
-        [--name NAME] [--workers N] [--force]
+    python3 tools/convert/convert.py --checkpoint DEEPSEEK_V41_DIR --out MODEL.basalt [--stream-shards] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint QWEN4_MOE_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint QWEN35_DIR --out MODEL.basalt [--drafter DFLASH2_DIR] [--head nvfp4] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint INKLING2_DIR --out MODEL.basalt [--dflash2 DFLASH2_DIR] [--trunk bf16] [--name NAME] [--workers N] [--force]
@@ -62,10 +61,13 @@ From an NVFP4 checkpoint (--sections-from with --checkpoint)
   --dense-q8-0       Q8_0 projections instead of Q6_K (the 8-bit dense variant)
   The drafter and vision sections come from BASE byte for byte; BASE's vocabulary must be the checkpoint's.
 
-From NVIDIA's DeepSeek-V4.1 NVFP4 checkpoint (a deepseek41 BASE; tools/convert/checkpoint_deepseek41.py)
-  --checkpoint DIR   config.json, model.safetensors.index.json and the shards. The routed experts are repacked as above
-                     (w1 gate, w3 up, w2 down); the FP8 projections become Q8_0 of their exact values (BF16 where BASE
-                     reads BF16); the MXFP4 Engram rows are kept. Tokenizer, metadata, vision and drafter are BASE's
+From DeepSeek's DeepSeek-V4.1 release (tools/convert/checkpoint_deepseek41.py)
+  --checkpoint DIR   config.json, model.safetensors.index.json, the shards, tokenizer.json, tokenizer_config.json and
+                     chat_template.jinja. The whole pack comes from DIR and holds the released values exactly: the
+                     routed experts' MXFP4 bit for bit, the FP8 projections as MXFP8 (their codes, each 32 x 32 block's
+                     scale on its rows), the Engram tables as MXFP8 rows, BF16 and F32 tensors as stored or widened to
+                     F32; the DSpark drafter (mtp.*) as dspark/gguf, the vision tower as vision/mmproj; the metadata,
+                     tokenizer and Engram hash constants from the config and tokenizer files
   --stream-shards    the shards may arrive while the conversion runs, in file order (another process downloads them), and
                      each is deleted once its tensors are written: the disk holds the pack and a shard or two
 
@@ -642,7 +644,7 @@ def main():
     ap.add_argument("--dense-q8-0", action="store_true",
                     help="with --sections-from and --checkpoint or --exl3: Q8_0 projections instead of Q6_K")
     ap.add_argument("--stream-shards", action="store_true",
-                    help="with --checkpoint and a deepseek41 --sections-from: shards arrive in file order and are deleted once used")
+                    help="with a DeepSeek-V4.1 --checkpoint: shards arrive in file order and are deleted once used")
     ap.add_argument("--exl3", metavar="DIR",
                     help="an EXL3 checkpoint: with --sections-from, the language model is read from it")
     ap.add_argument("--chat-template", metavar="FILE",
@@ -782,10 +784,18 @@ def main():
             ap.error(f"missing input: {a.chat_template}")
         from_exl3(a)
         return
+    if a.checkpoint and Path(a.checkpoint).is_dir() and checkpoint_model_type(Path(a.checkpoint)) == "deepseek_v41":
+        if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dense_q8_0 or a.dry_run or a.drafter \
+                or a.dflash2 or a.head or a.trunk or a.experts_mxfp8 or a.mlp_nvfp4 or a.head_i8 or a.dense_i8 \
+                or a.ple_q or a.expert_stats or a.compat_bf16 or a.no_vision or a.sections_from:
+            ap.error("a DeepSeek-V4.1 --checkpoint takes only --out, --name, --stream-shards, --workers and --force")
+        import checkpoint_deepseek41 as D
+        D.build(a, Job, source_record)
+        return
     if a.sections_from and a.checkpoint:
         if a.gguf or a.mmproj or a.mtp_source or a.draft_vocab or a.dry_run or a.dflash2:
             ap.error("--checkpoint with --sections-from takes only --out, --name, --mtp-dense, --dense-q8-0, "
-                     "--stream-shards, --workers and --force")
+                     "--workers and --force")
         if not Path(a.checkpoint).is_dir():
             ap.error(f"missing input: {a.checkpoint}")
         if a.mtp_dense and not Path(a.mtp_dense).is_file():
@@ -853,7 +863,7 @@ def main():
     if a.dense_q8_0:
         ap.error("--dense-q8-0 needs --sections-from with --checkpoint or --exl3")
     if a.stream_shards:
-        ap.error("--stream-shards needs --checkpoint and --sections-from")
+        ap.error("--stream-shards needs a DeepSeek-V4.1 --checkpoint")
     if not a.gguf:
         ap.error("--gguf is required")
     if not Path(a.gguf[0]).is_file():

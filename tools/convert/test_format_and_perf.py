@@ -14,7 +14,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import checkpoint as C  # noqa: E402
-import checkpoint_deepseek41 as D  # noqa: E402
+import checkpoint_experts as CE  # noqa: E402
 import model_sections as S  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
@@ -161,11 +161,12 @@ def _ref_nvfp4_rows(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
 
 def _ref_mxfp4_rows(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
     rows = codes.shape[0]
-    v = np.empty((rows, D.ENGRAM_ROW), np.uint8)
+    cols = 2 * codes.shape[1]
+    v = np.empty((rows, cols), np.uint8)
     v[:, 0::2] = codes & 15
     v[:, 1::2] = codes >> 4
-    v = v.reshape(rows, D.ENGRAM_ROW // 32, 2, 16)
-    out = np.empty((rows, D.ENGRAM_ROW // 32, 17), np.uint8)
+    v = v.reshape(rows, cols // 32, 2, 16)
+    out = np.empty((rows, cols // 32, 17), np.uint8)
     out[..., 0] = scales
     out[..., 1:] = v[:, :, 0, :] | (v[:, :, 1, :] << 4)
     return out.reshape(-1)
@@ -360,8 +361,8 @@ class BitExactPerfParityTest(unittest.TestCase):
         codes[0, :] = np.arange(0, 128, dtype=np.uint8)
         codes[1, :] = np.arange(128, 256, dtype=np.uint8)
         scales = rng.integers(0, 255, size=(17, 8), dtype=np.uint8)
-        np.testing.assert_array_equal(D.mxfp4_rows(codes, scales), _ref_mxfp4_rows(codes, scales))
-        np.testing.assert_array_equal(D.mxfp4_rows(codes[1::2], scales[1::2]), _ref_mxfp4_rows(codes[1::2], scales[1::2]))
+        np.testing.assert_array_equal(CE.mxfp4_rows(codes, scales), _ref_mxfp4_rows(codes, scales))
+        np.testing.assert_array_equal(CE.mxfp4_rows(codes[1::2], scales[1::2]), _ref_mxfp4_rows(codes[1::2], scales[1::2]))
 
     def test_csf_decode_bit_exact(self):
         rng = np.random.default_rng(47)
