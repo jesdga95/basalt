@@ -172,20 +172,23 @@ assert.equal(lp.msgs[1].error, "boom");
 // the tool results as text
 assert.equal(chatSearchText({ results: [{ path: "a.md", heading: "H", snippet: "s" }] }), "a.md#H\ns");
 assert.match(chatSearchText({ results: [] }), /No matching/);
-assert.match(chatLiveState("Live server state", { entry: { kv: "fp8" } }), /Live server state\n\nConfig entry of the loaded model:\n\{\n  "kv": "fp8"/);
-assert.match(chatLiveState("S", { error: "no model is loaded" }), /not available \(no model is loaded\)/);
+assert.match(chatLiveState("Live server state", { config_path: "/c/basalt.json", config: { version: 2, models: [{ model: "m", kv: "fp8" }] }, command_line: ["--config", "/c/basalt.json"] }),
+  /^Live server state\n\nConfig file \/c\/basalt.json, as written:\n\{"version":2,"models":\[\{"model":"m","kv":"fp8"\}\]\}\n\nCommand line: --config \/c\/basalt.json$/);
+assert.equal(chatLiveState("S", { command_line: ["--model", "/m/a b.gguf", "--kv", "int8"] }), 'S\n\nStarted without a config file.\n\nCommand line: --model "/m/a b.gguf" --kv int8');
+assert.match(chatLiveState("S", { error: "HTTP 401" }), /not available \(HTTP 401\)/);
 
 const BAD = /undefined|null|NaN|Infinity|\[object/;
 const state = { engine: { model: "qwen4", version: "0.7.2", commit: "abc1234", quant: "NVFP4", max_context: 8192, cards: "x/1/-/2/-;y/1/-/2/-" },
   live: { state: "idle", slots: { total: 2, active: 1 }, tok_s: null },
   slots: [{ is_processing: true }, { is_processing: false }],
-  hardware: { gpus: [{ mem_used: 10 * 1073741824, mem_total: 32 * 1073741824 }, { mem_used: 1073741824, mem_total: 16 * 1073741824 }] },
+  hardware: { gpus: [{ index: 0, mem_used: 10 * 1073741824, mem_total: 32 * 1073741824, vram_parts: { experts: 3 * 1073741824, kv: 2 * 1073741824, other: 0 } },
+    { index: 1, mem_used: 1073741824, mem_total: 16 * 1073741824 }] },
   hardware_static: { gpus: [{ name: "NVIDIA GeForce RTX 5090" }, { name: "NVIDIA GeForce RTX 5060 Ti" }] },
   requests: [{ prompt_tokens: 2000, reused: 500, prompt_ms: 1000, decode_tok_s: 143.2, hit_rate: 0.8, pcie_share: 0.25 }],
   best: { decode: { tok_s: 160.5 }, prefill: { tok_s: 4100 } } };
 const bench = JSON.stringify({ model: "qwen4", rows: { conv: { tps: 150.2 }, struct: { tps: 170.4 }, prose: { tps: 140 }, prefill: { tps: 4000 } }, at: 1 });
 const full = chatSnapshot(chatSnapshotInput(state, bench, "12:00:00"));
-for (const want of ["Live server state (as of 12:00:00)", "v0.7.2, commit abc1234", "qwen4 (NVFP4)", "RTX 5090 (10.0 of 32.0 GiB VRAM used)", "RTX 5060 Ti",
+for (const want of ["Live server state (as of 12:00:00)", "v0.7.2, commit abc1234", "Loaded model: qwen4 (NVFP4)", "GPU 0 RTX 5090 (10.0 of 32.0 GiB VRAM used, of which experts 3.0, KV cache 2.0 GiB)", "GPU 1 RTX 5060 Ti (1.0 of 16.0 GiB VRAM used)",
   "context 8192 tokens, 2 slots (1 busy)", "Decode: recent 143.2 tok/s, best 160.5 tok/s", "Prefill: recent 1500 tok/s, best 4100 tok/s",
   "Last prompt: 2000 tokens, 25% cached", "VRAM 60%, peer card 25%, CPU/RAM 15%", "Last Bench (thinking off, qwen4): conv 150.2 tok/s, struct 170.4 tok/s, prose 140.0 tok/s, prefill 4000 tok/s"])
   assert.ok(full.includes(want), `${want}\n---\n${full}`);
@@ -197,6 +200,31 @@ for (const empty of [null, undefined, {}, { engine: {} }, { engine: { model: "m"
 }
 assert.ok(!chatSnapshotInput(state, "{not json", "t").bench && !chatSnapshotInput(state, null, "t").bench);
 assert.equal(chatSnapshot({}), "Live server state");
+// one model loaded: today's lines plus the other configured models' status, and the model the chat talks to
+const one = { ...state, models: [{ id: "qwen4", status: { value: "loaded" }, context_length: 8192, basalt: { gpus: 1, gpu_ids: [0] } },
+  { id: "gemma", status: { value: "unloaded" } }, { id: "big", status: { value: "unloaded" }, parked_mib: 12288 }, { id: "bad", status: { value: "failed", error: "KV does not fit" } }] };
+const single = chatSnapshot(chatSnapshotInput(one, null, "12:00", "qwen4"));
+for (const want of ["The chat talks to: qwen4", "Other configured models:\n- gemma: unloaded\n- big: parked in RAM (12.0 GiB)\n- bad: failed (KV does not fit)\nLoaded model: qwen4 (NVFP4)",
+  "Decode: recent 143.2 tok/s, best 160.5 tok/s", "context 8192 tokens, 2 slots (1 busy)"])
+  assert.ok(single.includes(want), `${want}\n---\n${single}`);
+assert.ok(!/- qwen4|Combined|Recent requests/.test(single) && !BAD.test(single), single);
+// two loaded: every model listed with its own status, cards, slots and rate; the sum on its own line; the shown model's details
+const two = { ...state, live: { state: "generating", tok_s: 120.5, slots: { total: 2, active: 1 },
+    models: [{ model: "qwen4", state: "generating", tok_s: 80.2, generated: 50, elapsed_s: 1 }, { model: "gemma", state: "generating", tok_s: 40.3 }] },
+  models: [{ id: "qwen4", status: { value: "loaded" }, context_length: 8192, running: 1, queued: 0, basalt: { gpus: 1, gpu_ids: [0], slots: 2 } },
+    { id: "gemma", status: { value: "loaded" }, context_length: 4096, running: 1, queued: 2, basalt: { gpus: 2, gpu_ids: [1, 0] } },
+    { id: "nap", status: { value: "loaded" }, asleep: true, running: 0, queued: 0 }, { id: "off", status: { value: "unloaded" } }, { id: "up", status: { value: "loading" } }],
+  loaded_requests: [{ model: "gemma", output_tokens: 300, decode_tok_s: 41.04, prompt_tokens: 1000, reused: 250 }, { model: "qwen4", output_tokens: 20 },
+    { model: "gemma", output_tokens: 5 }, { model: "gemma", output_tokens: 6 }] };
+const multi = chatSnapshot(chatSnapshotInput(two, null, "12:00", "gemma"));
+for (const want of ["The chat talks to: gemma\nModels (5 configured):",
+  "- qwen4: loaded, generating, GPU 0 RTX 5090, context 8192, 2 slots: 1 running, 0 queued, decode 80.2 tok/s",
+  "- gemma: loaded, generating, GPUs 1 RTX 5060 Ti + 0 RTX 5090, context 4096, 1 running, 2 queued, decode 40.3 tok/s",
+  "- nap: asleep, 0 running, 0 queued\n- off: unloaded\n- up: loading\nCombined decode of all loaded models: 120.5 tok/s",
+  "Details of the model the console shows, qwen4 (NVFP4):\nContext and slots: context 8192 tokens, 2 slots (1 busy)\nDecode: recent 80.2 tok/s, best 160.5 tok/s",
+  "Recent requests of the loaded models, newest first:\n- gemma: 300 tokens out at 41.0 tok/s, prompt 1000 tokens (25% cached)\n- qwen4: 20 tokens out\n- gemma: 5 tokens out"])
+  assert.ok(multi.includes(want), `${want}\n---\n${multi}`);
+assert.ok(!multi.includes("6 tokens out") && !/Decode: recent 120/.test(multi) && !BAD.test(multi), multi);
 assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, usedMib: NaN }], tiers: { vram: NaN, peer: null }, lastPrompt: {}, bench: { rows: { conv: null } } })));
 
 /* ---- Bug 5 (BTLock.key() in private mode) & Perf 6 (completed-turn Markdown cache) ---- */
@@ -366,6 +394,31 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     await new Promise(r => setImmediate(r));
     assert.ok(seenAuth.some(([u, a]) => u.startsWith("api/docs/search") && a === "Bearer private-chat-key"), "probeDocs sends BTLock key");
     assert.ok(seenAuth.some(([u, a]) => u === "v1/chat/completions" && a === "Bearer private-chat-key"), "chat completion sends BTLock key");
+  }
+
+  // split ports: when the server gives the page an API origin (--web-port), the chat call goes there, not to this port
+  {
+    const seenUrls = [];
+    const enc = new TextEncoder();
+    const h = bootChat({
+      btLock: { key: () => "k" },
+      onFetch: async (url) => {
+        seenUrls.push(url);
+        if (url.startsWith("api/docs/search")) return { ok: true, status: 200, json: async () => ({ results: [] }) };
+        let sent = false;
+        return { ok: true, status: 200, body: { getReader: () => ({ async read() {
+          if (sent) return { value: undefined, done: true };
+          sent = true;
+          return { value: enc.encode('data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'), done: false };
+        } }) } };
+      },
+    });
+    h.ctx.window = { BT_API_ORIGIN: "http://127.0.0.1:9080/" };
+    h.ctx.BTChat.toggle();
+    h.ta.value = "hello";
+    h.click(["data-send"]);
+    await new Promise(r => setImmediate(r));
+    assert.ok(seenUrls.some(u => u === "http://127.0.0.1:9080/v1/chat/completions"), seenUrls.join(","));
   }
 
   // Bug 5b: minimal harness without BTLock falls back to sessionStorage.getItem("basalt.key")

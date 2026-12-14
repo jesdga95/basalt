@@ -319,8 +319,16 @@ public:
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
 
-    int64_t kv_bytes() const override {
-        return (int64_t) backing_bytes();   // the rings are in the pool
+    std::vector<CardKv> kv_by_card() const override {   // the rings are in the pool
+        std::vector<CardKv> out{{m_.card_device(0), backing_on(0)}};
+        if (m_.cards() > 1) out.push_back({m_.card_device(1), backing_on(1)});
+        return out;
+    }
+    std::vector<CardKv> kv_unmapped_by_card() const override {
+        std::vector<CardKv> out;
+        for (int c = 0; c < m_.cards(); ++c)
+            if (const uint64_t held = m_.kv_pool(c).reservoir.free_bytes(); held > 0) out.push_back({m_.card_device(c), held});
+        return out;
     }
     model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override {

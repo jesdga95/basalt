@@ -460,6 +460,7 @@ class ConcurrencyLifecycleResources(unittest.TestCase):
         e.lines = queue.Queue()
         e.prompt_q = queue.Queue()
         e.trace_q = queue.Queue()
+        e.cache_q = queue.Queue()
         e.slot_q = [queue.Queue(), queue.Queue()]
         e.log = None
         with self.assertRaisesRegex(RuntimeError, "unexpected pump failure"):

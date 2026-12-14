@@ -28,6 +28,48 @@ void the_writers_are_told_apart(const std::string& dir, uint64_t id) {
     CHECK(st.stats().written == 3 && st.stats().streamed == 2 && st.stats().files == files);
 }
 
+// clear() drops this setting's conversations, queued or written, and the files nothing uses; another setting's files in the
+// folder stay, a store opened on the folder afterwards finds nothing of this setting's, and the store takes writes again.
+void cleared_store(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> ids, more;
+    const SavedConversation a = shaped(kShapes[0], ids);
+    const SavedConversation other = shaped(kShapes[1], more);
+    {
+        Store st;
+        CHECK(st.open(dir, id + 1, 1ull << 30, err));
+        CHECK(st.write(source(other), err));
+    }
+    const auto others = dir_files(dir);
+    CHECK(!others.empty());
+    const std::vector<int32_t> p = prompt_at(ids, ids.size());
+    Store st;
+    CHECK(st.open(dir, id, 1ull << 30, err));
+    CHECK(st.clear().conversations == 0);   // nothing stored yet
+    CHECK(st.write(source(a), err));
+    CHECK(st.put(SavedConversation(other), 1ull << 30));   // one more, which the writer may still hold
+    st.flush();
+    const auto stored = dir_files(dir);
+    CHECK(stored.size() > others.size() && st.stats().files == 2);
+    const auto gone = st.clear();
+    CHECK(gone.conversations == 2 && gone.bytes > 0);
+    CHECK(st.stats().files == 0 && st.queued_bytes() == 0);
+    CHECK(st.best(p.data(), p.size(), {}, true).tokens == 0);
+    CHECK(dir_files(dir) == others);   // this setting's files are gone, the other's are as they were
+    {
+        Store again;
+        CHECK(again.open(dir, id, 1ull << 30, err));
+        CHECK(again.stats().files == 0 && again.best(p.data(), p.size(), {}, true).tokens == 0);
+    }
+    // an image still queued when clear() runs is never stored, or its file is removed when the writer ends
+    CHECK(st.put(SavedConversation(a), 1ull << 30));
+    CHECK(st.clear().conversations == 1);
+    st.flush();
+    CHECK(!st.holds(a.live.ids, a.live.imgs, a.cvec) && st.stats().files == 0);
+    CHECK(dir_files(dir) == others);
+    CHECK(st.write(source(a), err) && st.holds(a.live.ids, a.live.imgs, a.cvec));   // usable again
+}
+
 // A conversation written from its source: the files of the queued write of its image, read back the same, whole and
 // with the K/V left in them; no read of the source larger than a write buffer.
 void written_from_source(const std::string& dir, uint64_t id) {

@@ -290,7 +290,7 @@ int cache_fill(Context& context) {
             basalt::log::error("basalt generate", "layer split, CUDA%d expert cache: no room (%.2f GiB free, %d MiB "
                                  "reserved, %lld MiB for runtime buffers; needs at least %lld slots / %lld MiB). "
                                  "Set --vram-reserve-mib lower, use fewer slots (--max-running), a shorter context "
-                                 "(--max-context), a smaller chunk (--prefill) or --kv q4_0",
+                                 "(--max-context), a smaller chunk (--prefill) or --kv nvfp4",
                                st.dev, (double) fb / 1073741824.0, o.vram_reserve_mib, (long long) (post_b >> 20),
                                (long long) mc.slots, (long long) (mc.bytes >> 20));
             return 1;
@@ -336,7 +336,7 @@ int cache_fill(Context& context) {
                 basalt::log::error("basalt generate", "layer split, CUDA%d expert cache: no room after settling "
                                      "(%lld MiB free, need %lld MiB for %d MiB reserve + %lld MiB runtime buffers). "
                                      "Set --vram-reserve-mib lower, use fewer slots (--max-running), a shorter context "
-                                     "(--max-context), a smaller chunk (--prefill) or --kv q4_0",
+                                     "(--max-context), a smaller chunk (--prefill) or --kv nvfp4",
                                    st.dev, (long long) (fb_after >> 20), (long long) (want_free >> 20),
                                    o.vram_reserve_mib, (long long) (post_b >> 20));
                 return 1;

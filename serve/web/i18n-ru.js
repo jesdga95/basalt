@@ -292,6 +292,7 @@ window.BASALT_LOCALES.ru = {
   "topbar.factVision": "зрение",
   "topbar.address": "Адрес",
   "topbar.copyAddress": "Копировать адрес",
+  "topbar.copyModelTitle": "Копировать имя модели",
   "topbar.language": "Язык",
   "topbar.sleepModel": "Усыпить",
   "topbar.wakeModel": "Разбудить",

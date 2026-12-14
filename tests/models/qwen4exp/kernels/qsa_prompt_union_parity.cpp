@@ -530,7 +530,7 @@ int bench(const std::string& path, const std::vector<int64_t>& layers, bool band
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::setvbuf(stdout, nullptr, _IOLBF, 0);   // a line at a time under a job's log
+    std::setvbuf(stdout, nullptr, _IONBF, 0);   // keep the progress visible when stdout is a pipe
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
         std::printf("no CUDA device: skipped\n");

@@ -194,7 +194,8 @@ std::vector<const char*> built_flag_names() {
     std::vector<const char*> names;
     for (const Name& name : kNames) {
         const FlagRow* row = name.command ? nullptr : row_of(name.id);
-        if (row == nullptr || row->common || (row->models & built) != 0) names.push_back(name.name);
+        const bool accepts = row == nullptr || (row->common ? (built & ~row->models) != 0 : (row->models & built) != 0);
+        if (accepts) names.push_back(name.name);
     }
     return names;
 }
