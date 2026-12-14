@@ -1,5 +1,6 @@
 // src/models/ernie55/session_moe.cpp - ERNIE-5.5-Flash session: the expert matmuls, the decode MoE with its readers and joiner, and the row staging.
 #include "models/ernie55/session_internal.hpp"
+#include "basalt/core/diag.hpp"
 
 namespace basalt::models::ernie55 {
 
@@ -202,7 +203,7 @@ bool ErnieSession::run_moe_experts_decode(int moe_l, int T, const float* x_lat, 
         core::PeerExperts* peer = tier->peer_for(moe_l);
         while (offset < (int) uniq.size()) {
             const int batch = std::min((int) uniq.size() - offset, core::ExpertTier::kMaxK);
-            if (peer && !peer->arm(L, st.h_x, tw, K, 8, err)) return false;
+            if (peer && !peer->arm(L, st.h_x, tw, K, 8, err, core::diagnostics().peer_host_join)) return false;
             core::ExpertTier::Lookup lk;
             if (!tier->lookup(moe_l, uniq.data() + offset, batch, lk, err)) return false;
             tier->fetch(moe_l, lk, uses.data() + offset);
@@ -386,11 +387,8 @@ void ErnieSession::read_ahead(int l, uint32_t word, cudaStream_t st) {
     l2_read_ahead(ra_[(size_t) l], ra_mark_, word, ra_stream_);
 }
 
-// The routed experts of one decode layer, the tier placing them: the second card's share goes out first (its
-// kernels wait on the card for the plan), the pool starts on the RAM experts while the card's share launches, and
-// the word that ends the sum's wait is written by join_moe - on the joiner thread, while this one queues the next
-// layer's work, so the card goes on as soon as the rows are in. `lat_norm` is the latent's RMS weight: the sum,
-// the norm and its quantization read every routed row through the plan's row pointers.
+// Host join launches peer work after routing and collects all rows before the fused sum and RMS norm.
+// Otherwise the peer waits for the plan on device and the sum waits for the join word.
 bool ErnieSession::moe_group(int l, int moe_l, int T, const float* lat_norm, std::string& err) {
     auto& st = m_.shared_tier(card_);
     core::ExpertTier* tier = st.tier.get();
@@ -404,10 +402,11 @@ bool ErnieSession::moe_group(int l, int moe_l, int T, const float* lat_norm, std
     pend_.tier = tier;
     pend_.stream = stream_;
     core::PeerExperts* peer = tier->peer_for(moe_l);
+    pend_.host_join = peer && core::diagnostics().peer_host_join;
     if (peer) {
         if (!peer->prepare_for_copy_pump(err)) return false;
         tier->pump(moe_l, 2 + T);
-        if (!peer->arm(dec_layout_, st.h_x, T, K, core::policy::peer_groups(T), err)) return false;
+        if (!peer->arm(dec_layout_, st.h_x, T, K, core::policy::peer_groups(T), err, pend_.host_join)) return false;
         pend_.peer = peer;
     } else {
         tier->pump(moe_l, 0);   // retire finished promotions before lookup; new copies start behind the layer's sum
@@ -455,7 +454,7 @@ bool ErnieSession::moe_group(int l, int moe_l, int T, const float* lat_norm, std
         pend_.reading = pend_.reading || lk.reading[i];
         on_peer = on_peer || lk.peer[i];
     }
-    if (pend_.cpu || pend_.reading || on_peer) {   // the sum waits for the rows the host brings
+    if (!pend_.host_join && (pend_.cpu || pend_.reading || on_peer)) {   // the sum waits for the rows the host brings
         pend_.word = ++join_seq_;
         pend_.word_at = h_words_ + 1;
     }
@@ -510,17 +509,17 @@ bool ErnieSession::moe_group(int l, int moe_l, int T, const float* lat_norm, std
         }
     }
     if (peer && !peer->run_fetched(err)) return false;   // theirs run once their copies land, long after these
+    if (pend_.host_join && !join_moe(err)) return false;
     if (pend_.word) wait_word_mark(d_words_ + 1, pend_.word, ra_mark_, stream_);
     after_join();   // the sum starts plainly: it follows a wait for another thread's writes
     const float* const* rows = (const float* const*) ((uint8_t*) d_ex_plan_ + offsetof(WindowPut, rows));
     rms_norm_q8_ptrs(rows, lat_norm, T, L, g_.rms_eps, nullptr, d_xq_, stream_, d_exp_w_, K);
-    if (!peer && !pend_.reading) {   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
-        tier->mark_gap(stream_);
-        tier->pump(-1, 2 + T);
-    }
+    // Peer copies are pumped at the next layer after prepare_for_copy_pump.
+    if (pend_.host_join || (!peer && !pend_.reading)) tier->mark_gap(stream_);
+    if (!peer && !pend_.reading) tier->pump(-1, 2 + T);
     // the rows land and the word is written on the joiner thread while this one queues the next layer's work; a
     // layer with experts still being read from the file is joined here, once the next layer's graphs are out
-    if (use_joiner_ && pend_.word && !pend_.reading) {
+    if (pend_.word && !pend_.reading) {
         if (!joiner_.joinable()) joiner_ = std::thread([this] { joiner_loop(); });
         {
             std::lock_guard<std::mutex> g(jm_);
@@ -549,9 +548,7 @@ void ErnieSession::joiner_loop() {
     }
 }
 
-// The pool's and the second card's share placed: the pool's rows land, the experts read from the file run, the
-// second card's rows land, and the word the sum waits for is written. On every way out, so a stream never waits
-// for good.
+// Collect CPU, file and peer rows. If the sum is already queued, release its wait even on error.
 bool ErnieSession::join_body(std::string& err) {
     const core::OnDevice here(m_.card_device(pend_card_));   // restore caller's device when run synchronously
     Pending& pd = pend_;
@@ -578,7 +575,7 @@ bool ErnieSession::join_body(std::string& err) {
         std::atomic_thread_fence(std::memory_order_release);   // the rows before the word
         *pd.word_at = pd.word;
     }
-    if (pd.reading) tier.mark_gap(st);
+    if (pd.reading && !pd.host_join) tier.mark_gap(st);
     return ok;
 }
 

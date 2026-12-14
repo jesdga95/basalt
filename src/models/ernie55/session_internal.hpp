@@ -500,6 +500,7 @@ private:
         volatile uint32_t* word_at = nullptr;   // the card's join word (the members rotate cards; this layer's does not)
         core::PeerExperts* peer = nullptr;
         bool peer_raised = false;
+        bool host_join = false;
         bool cpu = false;      ///< the pool computes experts of this layer
         bool reading = false;  ///< a RAM place a file read is still filling: the join runs it synchronously
         bool jdispatched = false;   ///< true only once joiner_ was actually woken for this Pending
@@ -545,7 +546,7 @@ private:
                 return;
             }
             // Any pending decode join holds wait_word_mark open on stream_ until h_words_[1] is written:
-            // - if !jdispatched (e.g. file-spilled experts or !use_joiner_), nothing else will write h_words_[1];
+            // - if !jdispatched (e.g. file-spilled experts), nothing else will write h_words_[1];
             // - if jdispatched, joiner_ calls cudaSetDevice() before writing h_words_[1], which can deadlock on
             //   the CUDA driver lock held by cudaGraphInstantiateWithFlags() while the GPU waits in wait_word_mark.
             // Joining before first-time capture (*ex == nullptr) eliminates both with zero steady-state replay cost.
@@ -707,7 +708,6 @@ private:
     // The joiner thread: moe_group hands it a layer's pool and second-card share, join_moe waits for its result. One
     // layer is pending at a time (hand_off closes a card's last layer before the cards trade), and Pending holds that
     // layer's tier, stream and join word as they were then, so the members may rotate under the joiner.
-    bool use_joiner_ = true;
     std::thread joiner_;
     std::mutex jm_;
     std::condition_variable jcv_;

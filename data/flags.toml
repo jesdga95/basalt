@@ -434,9 +434,9 @@ pin-ram-reserve-mib.flag = {models = ["hy4flash", "ernie55", "deepseek41"], valu
 pin-ram-reserve-mib.help = "Windows server: MiB to subtract from the measured peak for pinned expert RAM (default 1536, minimum effective headroom 1280 MiB)"
 pin-ram-reserve-mib.doc = {binary = "serve", default = "1536", text = "On Windows, subtract this many MiB from the measured peak before pinning whole expert layers. The default is 1536 MiB. If whole-layer allocation would leave 1280 MiB or less below the measured peak, the engine raises smaller reserves to 1280 MiB and warns. If the peak is smaller, all layers use pageable RAM. A reserve at or above the peak leaves all expert layers pageable."}
 
-diag-peer-host-join.flag = {models = ["hy4flash"], value = "true|false", type = "choice", choices = ["true", "false"], error = "--diag-peer-host-join expects true or false"}
-diag-peer-host-join.help = "Hy4 peer mode: launch after routing and join before the decode sum (Windows: true, Linux: false)"
-diag-peer-host-join.doc = {binary = "CLI, serve", default = "Windows true, Linux false", text = "Hy4 Flash with multiple GPUs in peer mode. Defaults to true on Windows and false on Linux. Launch peer experts after routing and wait for CPU and peer rows before queuing the weighted sum. Set to false to compare the original GPU waits. Single-GPU and layer-split runs are unchanged."}
+diag-peer-host-join.flag = {models = ["hy4flash", "deepseek41", "ernie55"], value = "true|false", type = "choice", choices = ["true", "false"], error = "--diag-peer-host-join expects true or false"}
+diag-peer-host-join.help = "Hy4, DeepSeek 4.1 and ERNIE 5.5 peer mode: launch after routing and join before the decode sum (Windows: true, Linux: false)"
+diag-peer-host-join.doc = {binary = "CLI, serve", default = "Windows true, Linux false", text = "Hy4 Flash, DeepSeek 4.1 and ERNIE 5.5 with multiple GPUs in peer mode. Defaults to true on Windows and false on Linux. Launch peer experts after routing and wait for CPU and peer rows before queuing the weighted sum. Set to false to compare the original GPU waits. Single-GPU and layer-split runs are unchanged."}
 diag-tree-verify.flag = {models = ["qwen35", "qwen35moe"]}
 diag-tree-verify.doc = {binary = "CLI", text = "Qwen3.8-27B: also run each plain verify window as a chain-shaped tree window and compare the two."}
 image.flag = {value = "FILE", type = "string"}

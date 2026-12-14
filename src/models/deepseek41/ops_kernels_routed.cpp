@@ -1,5 +1,6 @@
 // src/models/deepseek41/ops_kernels_routed.cpp - KernelOps routed and shared experts: window lookup, id waits and the shared-expert graphs.
 #include "models/deepseek41/ops_kernels_internal.hpp"
+#include "basalt/core/diag.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -26,13 +27,14 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     cudaStream_t st = (cudaStream_t) stream;
     // Submit pending copies before arming the next share.
     core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
+    const bool host_join = peer && core::diagnostics().peer_host_join;
     PeerArm armed;
     if (peer && !peer->prepare_for_copy_pump(err)) return false;
     tier_->pump(tl, 0);   // retire finished promotions before lookup; new copies start behind the layer's sum
     if (peer) {
         kernels::NativeExpertLayout limited = L;
         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
-        if (!peer->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err)) return false;
+        if (!peer->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err, host_join)) return false;
         armed.peer = peer;
     }
     await_ids(st, T * K);
@@ -64,8 +66,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     core::ExpertTier::Lookup lk;
     if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
     const int n_fetched = tier_->fetch_rows(tl, lk, start);
-    // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
-    // experts it fetched over its own link are planned beside the ones it holds
+    // Publish the peer plan first so resident and fetched experts can overlap local work.
     if (peer) {
         int32_t kind[kLookupK] = {};
         for (int r = 0; r < T * K; ++r) kind[r] = !lk.peer[uidx[r]] ? 0 : lk.fetched[uidx[r]] ? 3 : 2;
@@ -260,27 +261,18 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     }
     // the second card's fetched experts run once their copies land, long after these launches
     if (peer && !peer->run_fetched(err)) return false;
-    // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
-    // launch and the next layer's are off the path from the last rows to the sum
+    // With a host join, submit the sum only after all rows land so neither GPU spins on the host.
     WindowRowPtrs rp{};
     for (int r = 0; r < T * K; ++r)
         rp.p[r] = lk.dev[uidx[r]] ? ex_rows_ + (size_t) r * n : lk.dropped[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
-    if (cpu || reading || on_peer) {
+    if (!host_join && (cpu || reading || on_peer)) {
         jw.word = h_join_;
         jw.value = ++sc_->join_seq;
         jw.armed = true;
         kernels::wait_word(d_join_, jw.value, stream);
     }
-    weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
-    // Run any deferred host overlap work while GPU, peer, and CPU experts are all executing concurrently.
-    bool overlap_ok = true;
-    if (overlap_fn_) {
-        auto fn = overlap_fn_;
-        void* ctx = overlap_ctx_;
-        overlap_fn_ = nullptr;
-        overlap_ctx_ = nullptr;
-        overlap_ok = fn(ctx);
-    }
+    const auto submit_sum = [&] { weighted_sum_window(rp, w, T, K, n, out, stream, shared_out); };
+    if (!host_join) submit_sum();
     // the CPU's share ran while the GPU works; its rows land in their rows
     if (cpu) join.now();
     if (reading) {
@@ -291,12 +283,13 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     }
     if (cpu || reading) tier_->promote(tl, lk);
     if (peer && !peer->finish(nullptr, err)) return false;
-    jw.raise();
+    if (host_join) submit_sum();
+    else jw.raise();
     tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
     tier_->pump(-1, 2 + T);
     for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
     sc_->ids_read = false;
-    return overlap_ok;
+    return true;
 }
 
 // Every id of the layer landed in the mapped ids (stage_ids writes them after the rows); the stream goes on meanwhile.
@@ -347,13 +340,14 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     cudaStream_t st = (cudaStream_t) stream;
     // Submit pending copies before arming the next share.
     core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
+    const bool host_join = peer && core::diagnostics().peer_host_join;
     PeerArm armed;
     if (peer && !peer->prepare_for_copy_pump(err)) return false;
     tier_->pump(tl, 0);
     if (peer) {
         kernels::NativeExpertLayout limited = L;
         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
-        if (!peer->arm(limited, h_x_, 1, K, core::policy::peer_groups(1), err)) return false;
+        if (!peer->arm(limited, h_x_, 1, K, core::policy::peer_groups(1), err, host_join)) return false;
         armed.peer = peer;
     }
     if (shared_out) await_ids(st, K);
@@ -361,8 +355,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     core::ExpertTier::Lookup lk;
     if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
     const int n_fetched = tier_->fetch(tl, lk);
-    // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
-    // experts it fetched over its own link are planned beside the ones it holds
+    // Publish the peer plan first so resident and fetched experts can overlap local work.
     if (peer) {
         int32_t kind[kLookupK] = {};
         for (int k = 0; k < K; ++k) kind[k] = !lk.peer[k] ? 0 : lk.fetched[k] ? 3 : 2;
@@ -555,26 +548,18 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     }
     // the second card's fetched experts run once their copies land, long after these launches
     if (peer && !peer->run_fetched(err)) return false;
-    // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
-    // launch and the next layer's are off the path from the last rows to the sum
+    // With a host join, submit the sum only after all rows land so neither GPU spins on the host.
     RowPtrs rp{};
     for (int k = 0; k < K; ++k)
         rp.p[k] = lk.dev[k] ? ex_rows_ + (size_t) k * g_.n_embd : lk.dropped[k] ? tier_->zero_row() : d_rows_ + (size_t) k * g_.n_embd;
-    if (cpu || reading || on_peer) {
+    if (!host_join && (cpu || reading || on_peer)) {
         jw.word = h_join_;
         jw.value = ++sc_->join_seq;
         jw.armed = true;
         kernels::wait_word(d_join_, jw.value, stream);
     }
-    weighted_sum_row_ptrs(rp, w, K, g_.n_embd, out, stream, shared_out);
-    bool overlap_ok = true;
-    if (overlap_fn_) {
-        auto fn = overlap_fn_;
-        void* ctx = overlap_ctx_;
-        overlap_fn_ = nullptr;
-        overlap_ctx_ = nullptr;
-        overlap_ok = fn(ctx);
-    }
+    const auto submit_sum = [&] { weighted_sum_row_ptrs(rp, w, K, g_.n_embd, out, stream, shared_out); };
+    if (!host_join) submit_sum();
     // the CPU's share ran while the GPU works; its rows land in the router index's row
     if (cpu) join.now();
     if (reading) {
@@ -585,12 +570,13 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     }
     if (cpu || reading) tier_->promote(tl, lk);
     if (peer && !peer->finish(nullptr, err)) return false;
-    jw.raise();
+    if (host_join) submit_sum();
+    else jw.raise();
     tier_->mark_gap(st);
     tier_->pump(-1, 3);
     for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;
     sc_->ids_read = false;
-    return overlap_ok;
+    return true;
 }
 
 bool KernelOps::shared_impl(int il, int T, const float* x, float* out, void* stream, std::string& err) {
