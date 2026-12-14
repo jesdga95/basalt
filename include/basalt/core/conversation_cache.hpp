@@ -669,11 +669,19 @@ public:
         return true;
     }
 
+    /// One park's page-lock: the image's K/V bytes it holds locked and the bytes its ranges asked for and did not get
+    /// (the cap's leftover or the OS's refusal).  A caller reports these instead of differencing `locked_bytes()`
+    /// across the park: the same park evicts an older locked image, which moves that total the other way.
+    struct LockFigures {
+        size_t locked = 0, skipped = 0;
+    };
+
     /// An idle batch slot's conversation, out of VRAM: kept up to `keep` slots regardless of the byte budget (the caller
     /// has admitted its RAM), and when the cache is enabled (`conversation-cache-mib > 0`) up to `max(keep, slots_)`
     /// distinct conversations within `budget_` so serial multi-session workflows (e.g. planner/worker hand-offs with
     /// `max-running=1`) keep waiting conversations parked; the longest parked leaves first (to disk when spilling).
-    void put_slot(SavedConversation&& image, size_t keep, size_t recycle_limit = 0) {
+    /// What the park's page-lock got, nothing when the image went straight to the tier below.
+    LockFigures put_slot(SavedConversation&& image, size_t keep, size_t recycle_limit = 0) {
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, recycle_limit);
         const size_t limit = keep == 0 ? 0 : (enabled() ? std::max(keep, slots_) : keep);
         const size_t n = image.bytes();
@@ -682,7 +690,7 @@ public:
                evict_oldest(true, recycle_limit)) {}
         if (limit == 0) {
             if (spill_) spilled_.push_back(std::move(image));
-            return;
+            return {};
         }
         image.from_slot = true;
         image.parked_at = image.last_hit = conversation_monotonic_ns();
@@ -690,7 +698,7 @@ public:
         bytes_ += n;
         slot_bytes_ += n;
         ++slot_count_;
-        lock_image(entries_.back(), true);
+        return lock_image(entries_.back(), true);
     }
 
     /// The caller's own PHYSICAL-RAM admission of a snapshot `need` it knows
@@ -808,27 +816,31 @@ private:
     /// Page-locks an image's K/V, up to `lock_cap_` in total across the parked set, or releases exactly the bytes
     /// that image had locked.  What the OS refuses, or what the cap leaves no room for, stays ordinary memory: the
     /// image is parked the same either way, only slower to bring back - and releasing it asks for no unlock at all.
-    void lock_image(const SavedConversation& e, bool on) {
-        if (range_lock_ == nullptr) return;
+    /// The return is that image's own lock; releasing one locks nothing, so it comes back empty.
+    LockFigures lock_image(const SavedConversation& e, bool on) {
+        LockFigures img;
+        if (range_lock_ == nullptr) return img;
         if (on) {
             const size_t cap = cap_of_ ? cap_of_() : 0;   // what the tier may hold locked, as the machine stands
             bool refused = false;
             each_kv_range(e, [&](const void* p, size_t n) {
                 if (refused) return;
-                if (locked_ >= cap) { skipped_ += n; return; }
+                if (locked_ >= cap) { skipped_ += n; img.skipped += n; return; }
                 const size_t ask = std::min(n, cap - locked_);
-                const size_t got = range_lock_->lock(p, ask);
-                skipped_ += n - got;
-                if (got == 0) {
+                const size_t bytes = range_lock_->lock(p, ask);
+                skipped_ += n - bytes;
+                img.skipped += n - bytes;
+                img.locked += bytes;
+                if (bytes == 0) {
                     // The OS refused to lock any bytes; stop asking for the rest of this park so a refusal
                     // does not repeat the failing syscall for every chunk.
                     refused = true;
                     return;
                 }
-                locked_ranges_[p] = got;
-                locked_ += got;
+                locked_ranges_[p] = bytes;
+                locked_ += bytes;
             });
-            return;
+            return img;
         }
         each_kv_range(e, [&](const void* p, size_t) {
             const auto it = locked_ranges_.find(p);
@@ -837,6 +849,7 @@ private:
             locked_ = locked_ > it->second ? locked_ - it->second : 0;
             locked_ranges_.erase(it);
         });
+        return img;
     }
     // the bookkeeping of an entry that has left `entries_`: its lock goes with it, whether the image goes back to a
     // session (take), to the tier below (a spill) or to the allocator (an eviction)
