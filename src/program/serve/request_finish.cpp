@@ -153,6 +153,14 @@ Flow Request::complete() {
             runtime_.bs[(size_t) runtime_.admit_slot].cached = false;   // its sessions may be half written
             cont = false;
         }
+        if (cont && ppl != nullptr && ppl->end() > runtime_.slot_context(runtime_.admit_slot)) {
+            // the gate stream outlasts the slot's context: end at admission, as a solo gate breaks at the context
+            basalt::log::info("basalt ppl", "slot %d gate stream ends at %lld, past its context %lld: ending at admission",
+                              runtime_.admit_slot, (long long) ppl->end(), (long long) runtime_.slot_context(runtime_.admit_slot));
+            ppl_own.reset();
+            ppl = nullptr;
+            cont = false;
+        }
         if (cont) {
             if (runtime_.slot0_solo() && runtime_.admit_slot == 0) runtime_.live_ok = false;   // the batch windows move the state on
             slot_set_sampling(runtime_.admit_slot);   // the request's own sampling, row by row
