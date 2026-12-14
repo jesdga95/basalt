@@ -160,8 +160,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
     def _finish_request(self, st, path, *, ids, n, finish, cancel, last, before, reused0, prompt_ms0,
                         arrived: float, admitted: float | None = None, kv_refused: str | None = None):
         """Settle a finished request before the next one sets its status. Call with status_lock held. `admitted`: when
-        the engine began reading its prompt (None: it never did); `kv_refused`: "admit" or "grow" when the KV pool had
-        no room for it. An "admit" refusal never read its prompt, so it has no queue time."""
+        the engine began reading its prompt (None: it never did, as for an "admit" refusal); `kv_refused`: "admit" or "grow"."""
         if reused0 is not None and last.get("reused") is not None:
             last["reused"] = reused0
             if prompt_ms0 is not None:
@@ -186,13 +185,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
         ttft = ft - st["started"] if ft and st.get("started") else None
         now_done = time.time()
         account.prom.record(
-            finish=finish,
-            ttft_s=(ft - arrived) if ft else None,
-            duration_s=now_done - arrived,
+            finish=finish, ttft_s=(ft - arrived) if ft else None, duration_s=now_done - arrived,
             decode_ms=last.get("decode_ms"), output_tokens=n,
             drafts_offered=last.get("drafts_offered"), drafts_accepted=last.get("drafts_accepted"),
-            queue_s=admitted - arrived if admitted is not None and kv_refused != "admit" else None,
-            kv_refused=kv_refused,
+            queue_s=admitted - arrived if admitted is not None and kv_refused != "admit" else None, kv_refused=kv_refused,
         )
         windows, window_tokens = st.get("windows") or 0, st.get("window_tokens") or 0
         dl = window_tokens / windows if windows else None
