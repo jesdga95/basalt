@@ -103,11 +103,25 @@ size_t act_plane_bytes(size_t T, bool native_dense) {
     return native_dense ? std::max(i8b, q8::act_bytes((int64_t) T, D)) : i8b;
 }
 size_t native_floats() { return (size_t) (kNativeTokens * std::max({C, 2 * ZV, N, SFF})); }
-uint64_t gdn_set_bytes(size_t T, bool native_dense) {
+// The GDN LoRA route (gdn.cpp): whether a stage's visits carry one of the three GDN LoRAs, so the layout
+// must hold the route's FP32 rows (the products, the norm's output the out LoRA reads) and the FP16 rows
+// its out projection quantizes (the same predicate in `carve` and in `bytes_needed`, which counts it).
+bool gdn_lora_staging(const core::ModelGeometry& g, const core::SessionState& ss) {
+    if (g.dense() || ss.loop == nullptr) return false;
+    if (!core::loop_runs(ss.loop, ss.layer_lo, ss.layer_hi)) return false;
+    for (const core::LoopStep& st : core::loop_steps(g, ss.loop, ss.layer_lo, ss.layer_hi))
+        for (const int t : {core::kLoopQkv, core::kLoopZ, core::kLoopOut})
+            if (core::loop_lora(ss.loop, st, t) != nullptr) return true;
+    return false;
+}
+uint64_t gdn_set_bytes(size_t T, bool native_dense, bool gdn_lora) {
     Alloc a; a.count_only = true; bool ok = true;
-    a.take<uint16_t>(T * C, ok); a.take<uint16_t>(T * ZV, ok); a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
+    if (gdn_lora) a.take<float>(T * C, ok); else a.take<uint16_t>(T * C, ok);      // the LoRA route keeps its products FP32
+    if (gdn_lora) a.take<float>(T * ZV, ok); else a.take<uint16_t>(T * ZV, ok);
+    a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
     a.take<float>(T * HV, ok); a.take<uint8_t>(gdn_work_bytes((int64_t) T, (int) HV), ok); a.take<uint16_t>(T * ZV, ok);
-    if (native_dense) a.take<uint16_t>(T * ZV, ok);   // the norm's rows for a native out projection
+    if (native_dense || gdn_lora) a.take<uint16_t>(T * ZV, ok);   // the norm's rows for an out projection
+    if (gdn_lora) a.take<float>(T * ZV, ok);   // the norm's FP32 rows: the out LoRA's input
     return a.used;
 }
 // the hyper-connection's rows kept between halves: the bottleneck, and with BF16 matrices the gated rows, the
@@ -406,12 +420,15 @@ bool Prefill::carve(size_t T, void* alloc) {
     core::SessionState& ss = *m.ss;
     bool ok = true;
     const bool sh_staging = sh_lora_staging(g, ss);   // the shared-expert LoRA route's staging (see moe_set_bytes)
+    const bool gdn_staging = gdn_lora_staging(g, ss);   // the GDN LoRA route's staging (see gdn_set_bytes)
     m.R = o.take<float>(T * D, ok);
     m.Rb = (uint16_t*) m.R;
     m.inj = o.take<float>(T * HC, ok);
     m.grs = o.take<float>(T * HC, ok);   // the row scales: written by the hc read, read by the next mix
     m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
-    m.mixed_h = o.take<uint16_t>(T * N, ok); m.bo = o.take<uint16_t>(T * N, ok);
+    m.mixed_h = o.take<uint16_t>(T * N, ok);
+    // the LoRA route holds its out rows FP32 and narrows them once, so the hyper-connection still reads BF16
+    if (gdn_staging) m.bo = (uint16_t*) o.take<float>(T * N, ok); else m.bo = o.take<uint16_t>(T * N, ok);
     m.steps_dev = o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
     // the int8 image of a product's activations (prefill/i8_gemm.hpp), as wide as the widest product input
     m.act_i8 = o.take<uint8_t>(act_plane_bytes(T, m.g->native_dense), ok);
@@ -448,7 +465,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         // the indexer's scores take as many queries a call as the region holds anyway (at least 256, at most 4096):
         // fuller grids for the scorer and the top-k, no extra memory; the ids do not depend on the batch
         const uint64_t moe_bytes = moe_set_bytes(T, m.g->n_expert, fz, fp4_fz);
-        const uint64_t others = std::max({gdn_set_bytes(T, m.g->native_dense), moe_bytes, hc_set_bytes(T, m.g->hc_bf16, moe_bytes)});
+        const uint64_t others = std::max({gdn_set_bytes(T, m.g->native_dense, gdn_staging), moe_bytes, hc_set_bytes(T, m.g->hc_bf16, moe_bytes)});
         m.sel_batch = 256;
         while (m.sel_batch * 2 <= std::min<int64_t>(4096, ((int64_t) T + 255) / 256 * 256) &&
                qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch * 2, m.attn_batch, s, m.qsa_bf16) <= others)
@@ -476,10 +493,13 @@ bool Prefill::carve(size_t T, void* alloc) {
         }
         Alloc a;
         a.base = base; a.cap = region; a.owned = &m.owned;
-        m.qkv = a.take<uint16_t>(T * C, ok); m.z = a.take<uint16_t>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
+        if (gdn_staging) m.qkv = (uint16_t*) a.take<float>(T * C, ok); else m.qkv = a.take<uint16_t>(T * C, ok);
+        if (gdn_staging) m.z = (uint16_t*) a.take<float>(T * ZV, ok); else m.z = a.take<uint16_t>(T * ZV, ok);
+        m.ab = a.take<float>(T * 2 * HV, ok);
         m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.gdn_work = a.take<uint8_t>(gdn_work_bytes((int64_t) T, (int) HV), ok);
         m.y = a.take<uint16_t>(T * ZV, ok);
-        if (m.g->native_dense) m.yn = a.take<uint16_t>(T * ZV, ok);
+        if (m.g->native_dense || gdn_staging) m.yn = a.take<uint16_t>(T * ZV, ok);   // FP16 rows for the LoRA route's projection
+        m.yf = gdn_staging ? a.take<float>(T * ZV, ok) : nullptr;
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
         if (m.qsa_bf16) {
@@ -599,10 +619,12 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     o.take<uint8_t>(GEMM_WS, ok);
     auto f = [&](size_t n) { o.take<float>(n, ok); };
+    const bool gdn_staging = gdn_lora_staging(g, ss);   // carve takes the same
     // `carve`'s order, buffer for buffer: R, inj, the row scales, mixed, mixed_bf, mixed_h, bo, steps, the int8
     // activations (the other hyper-connection rows live in the region).
     f(T * D);
-    f(T * HC); f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
+    f(T * HC); f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
+    if (gdn_staging) o.take<float>(T * N, ok); else o.take<uint16_t>(T * N, ok);   // bo
     o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
     o.take<uint8_t>(act_plane_bytes(T, g.native_dense), ok);
     if (g.native_dense) f(native_floats());
@@ -619,7 +641,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     const int64_t cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
     const bool sh_staging = sh_lora_staging(g, ss);   // carve takes the same
-    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, g.native_dense), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
+    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, g.native_dense, gdn_staging), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true), sh_staging),
                                        hc_set_bytes(T, g.hc_bf16, moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true), sh_staging))}), ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }

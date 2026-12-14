@@ -28,8 +28,11 @@ Grouped normalization and RMS matching use epsilon 1e-6 independently for each o
 - Decode and prompt processing use the same fixed-order FP32 row products, so a token's bits do not depend on the
   prompt chunk's width. Inside a prompt chunk the residual is kept in BF16 (as without the adapter); the entry and
   mixer read and write it widened to FP32, and the kept anchor and core exit are FP32 copies of it.
-- Prompt processing applies LoRAs only to FP32 product rows (the GDN alpha/beta, the router, and the QSA q/k/v
-  when the layout keeps them in FP32); a checkpoint with a LoRA on a BF16 product row is refused there.
+- Prompt processing applies LoRAs to the FP32 product rows: the GDN qkv, z, out and alpha/beta (when a LoRA sits
+  on one of the first three the prompt keeps that product and the norm's output in FP32, adds the delta after
+  its projection, and narrows the out rows back to BF16 once), the router, the shared expert's gate/up/down,
+  and the QSA q/k/v when the layout keeps them in FP32. A checkpoint with a LoRA on `self_attn.o_proj`, or on
+  the QSA q/k/v under the BF16 QSA layout, is still refused there.
 - One pass dispatches the original path, with no bridge operations or extra state.
 
 ## Validation
