@@ -1,4 +1,5 @@
 // src/program/serve/commands.cpp - scheduling and protocol command dispatch.
+#include "park_due.hpp"
 #include "state.hpp"
 #include "sleep_order.hpp"
 #include "trace_reply.hpp"
@@ -229,9 +230,7 @@ Flow Runtime::dispatch() {
             // check, kept its KV until something else arrived.  A candidate that is ripe and still not taken (both
             // tiers refused it) gives no reason to stay awake: due is 0, and the wait ends.
             if (!parking) {
-                const double due = next_park_due();
-                if (due <= 0.0) break;
-                park_wait_ms = (int) (due * 1000.0) + 50;
+                if ((park_wait_ms = park_wait_ms_for(next_park_due())) == 0) break;
             }
         }
         if (!got && next_idle_line(-1) < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
