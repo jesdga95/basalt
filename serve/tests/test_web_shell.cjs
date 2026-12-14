@@ -10,8 +10,8 @@ const web = f => fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8");
 function boot(url, fetchImpl) {
   const log = [], listeners = {}, els = {}, fetchCalls = [], kept = [];
   const mkEl = id => ({ id, hidden: id.startsWith("view-requests") || id.startsWith("foot-requests"), focused: 0, focus() { this.focused++; log.push("focus " + id); } });
-  const loc = { href: "", pathname: "" };
-  const setUrl = u => { const x = new URL(u, "http://h/"); loc.href = x.href; loc.pathname = x.pathname; loc.hash = x.hash; };
+  const loc = { href: "", pathname: "", search: "" };
+  const setUrl = u => { const x = new URL(u, "http://h/"); loc.href = x.href; loc.pathname = x.pathname; loc.search = x.search; loc.hash = x.hash; };
   setUrl(url);
   const doc = {
     title: "", getElementById: id => els[id] || (els[id] = mkEl(id)),
@@ -26,7 +26,7 @@ function boot(url, fetchImpl) {
     history: { pushState(_s, _t, href) { setUrl(href); log.push("push " + loc.pathname); },
                replaceState(_s, _t, href) { setUrl(href); } },
     window: { addEventListener: (t, f) => { listeners[t] = f; } },
-    fetch: fetch_,
+    fetch: u => { log.push("fetch"); return fetch_(u); },
     BTViews: { console: view("console"), requests: view("requests") },
     BTI18N: { t: k => k === "static.monitor.basaltRequests" ? "Basalt requests" : k, onChange(fn) { ctx.onLang = fn; } },
     BTBar: { page: null, init(_el, p) { this.page = p; log.push("bar " + p); }, setPage(p) { this.page = p; }, follow(cb) { ctx.onState = cb; return () => log.push("reconnect"); } },
@@ -154,6 +154,7 @@ const pending = [];
     assert.equal(t.ctx.BTBar.page, "console");
     assert.equal(t.loc.hash, "");
     assert.equal(t.doc.title, "Basalt");
+    assert.equal(t.log[0], "fetch");            // the exchange starts before the bar and the first stream
   }));
 }
 {
