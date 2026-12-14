@@ -88,7 +88,7 @@ window.BASALT_LOCALES.tr = {
   "requests.timeGenerating": "Üretim süresi",
   "requests.averageDecode": "Ortalama decode",
   "requests.averageRead": "Ortalama okuma",
-  "requests.uptime": "Çalışma süresi",
+  "requests.countingSince": "Sayım başlangıcı",
   "requests.queue": "Kuyruk",
   "requests.recentRequests": "Son istekler",
   "hardware.load": "Yük",

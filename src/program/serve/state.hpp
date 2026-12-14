@@ -167,6 +167,11 @@ public:
     /// when it is on and holds no copy of them yet, the others are dropped), the checkpoint blocks kept for reuse are
     /// freed and the heap's free pages return to the OS. The checkpoints stay: a request may already resume from one.
     void shed_if_low();
+    /// `CACHE CLEAR`, between requests and windows: the parked conversations leave RAM and the disk tier's conversations
+    /// are deleted, none written on the way. What a request holds (its slot, its checkpoints, a conversation it took from
+    /// the cache) is not touched, and a conversation dropped here is read again by the turn that would have resumed it.
+    /// Answers one `CACHE conversations=N ram_mib=M disk_conversations=K disk_mib=L` line and the `CONV` figures.
+    void clear_conversation_cache();
     /// capture_admit for a step of the disk tier that takes no whole image (a write from a session, a read with the
     /// K/V left in its files).  When RAM refuses it while the RAM tier holds conversations, those leave for the disk
     /// tier until RAM admits it or none is left to go (conversation_cache_to_store), and the caller waits for the
@@ -379,6 +384,7 @@ public:
     struct SlotMeet {
         int64_t match = 0;   ///< the tokens of the prompt the slot's conversation continues (another conversation sharing a head: 0)
         int64_t held = 0;    ///< the tokens it holds
+        bool turn = false;   ///< the prompt keeps the latest turn, even if the client omitted the reply's thinking
     };
     std::vector<SlotMeet> slot_meets(const std::vector<int32_t>& prompt, bool media) const;
     /// Holds a prompt and returns its handle.
@@ -398,7 +404,7 @@ public:
     std::atomic<bool> ram_stop{};
     uint64_t guard_floor{};
     uint64_t ready_avail{};
-    uint64_t ready_rss{};
+    uint64_t ready_footprint{};
     uint64_t shed_drop{};
     std::string line{};
     // ---- the slots: the slots of the batch windows

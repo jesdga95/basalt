@@ -62,7 +62,7 @@ assert.equal(benchTimings({}, 1000), null);
 const vm = require("node:vm");
 (async () => {
   const benchSrc = fs.readFileSync(path.join(__dirname, "../web/bench.js"), "utf8");
-  async function runBenchAuth({ btLock, sessionStorage }) {
+  async function runBenchAuth({ btLock, sessionStorage, window, urls = [] }) {
     const authHeaders = [];
     const hostChildren = [];
     const makeNode = (tag = "div") => {
@@ -107,7 +107,8 @@ const vm = require("node:vm");
         removeEventListener() {},
         contains: () => false,
       },
-      fetch: async (_url, opts) => {
+      fetch: async (url, opts) => {
+        urls.push(url);
         authHeaders.push(opts.headers.Authorization || null);
         return {
           ok: true,
@@ -117,6 +118,7 @@ const vm = require("node:vm");
       },
     };
     if (btLock !== undefined) ctx.BTLock = btLock;
+    if (window !== undefined) ctx.window = window;
     vm.runInNewContext(benchSrc + "\nglobalThis.BTBench = BTBench;", ctx);
     ctx.BTBench.open(() => ({ ready: true, busy: false, model: "m", gpu: "g", cpu: "c", build: "b" }), true);
     const host = hostChildren.at(-1);
@@ -139,6 +141,12 @@ const vm = require("node:vm");
   });
   assert.equal(hFallback.length, 4);
   assert.ok(hFallback.every(h => h === "Bearer stored-bench-key"), `expected fallback sessionStorage key, got ${JSON.stringify(hFallback)}`);
+
+  // split ports: the server gave the page the API origin (--web-port), and every fixture goes there
+  const urls = [];
+  await runBenchAuth({ btLock: { key: () => "k" }, sessionStorage: throwingStorage, window: { BT_API_ORIGIN: "http://box.lan:9080/" }, urls });
+  assert.equal(urls.length, 4);
+  assert.ok(urls.every(u => u === "http://box.lan:9080/v1/chat/completions"), urls.join(","));
 
   console.log("test_web_bench: ok");
 })().catch(e => { console.error(e); process.exit(1); });

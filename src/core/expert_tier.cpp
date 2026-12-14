@@ -107,9 +107,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         return false;
     }
     one_each_ = one_each;
-    auto slots_in = [&](uint64_t room, uint64_t left_free) {
-        return (int) std::min<uint64_t>(room > left_free ? (room - left_free) / one_each : 0, (uint64_t) n_expert_);
-    };
+    auto slots_in = [&](uint64_t room, uint64_t left_free) { return (int) core::policy::slots_beside(room, left_free, one_each, n_expert_); };
     if (!load_rank(err)) return false;
     const bool unified = core::current_device_unified_memory();
     const uint64_t ram_reserve = platform::ram_reserve();
@@ -124,10 +122,9 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     auto main_homes_in = [&](uint64_t room) {
         return slots_in(room, reserve.homes + vram_floor);
     };
-    // a held KV floor counts free up to the room each arrangement leaves for prompt workspaces and caches (kv_floor_bytes)
-    const uint64_t floor_counted = std::min(s_.kv_floor_bytes, s_.kv_floor_one_conv);
+    // a held KV floor counts free up to the caches' room each arrangement leaves (kv_floor_bytes)
     const auto floor_credit = [&](uint64_t beside) {
-        return std::min<uint64_t>(floor_counted, beside > reserve.modules ? beside - reserve.modules : 0);
+        return core::policy::kv_floor_credit(s_.kv_floor_bytes, s_.kv_floor_one_conv, reserve.caches, beside, reserve.modules);
     };
     int copies = copies_in(free_b + floor_credit(reserve.copies));
     int main_homes = main_homes_in(free_b + floor_credit(reserve.homes));
@@ -351,15 +348,14 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // the base arena (homes, or copies a long prompt borrows) leaves its reserve free; plan_ext() sizes what fills it
     // beside a short prompt
     reserve_ = reserve.beside_homes;
-    floor_credit_ = std::min<uint64_t>(floor_counted, reserve_);   // plan_ext: the floor counts free beside the homes too
     if (s_.kv_floor_bytes > 0) {
-        const uint64_t room = std::min(floor_credit_, homes_.main > 0 ? floor_credit(reserve.homes) : floor_credit(reserve.copies));
+        const uint64_t room = homes_.main > 0 ? floor_credit(reserve.homes) : floor_credit(reserve.copies);
         if (s_.kv_floor_bytes > room)
-            basalt::log::info(s_.area.c_str(), "the KV floor's %.0f MiB: %.0f MiB (one conversation at most) in the room beside the expert "
-                              "slots, the tier is sized from %.0f MiB less for the rest", (double) s_.kv_floor_bytes / 1048576.0, (double) room / 1048576.0,
+            basalt::log::info(s_.area.c_str(), "the KV floor's %.0f MiB: %.0f MiB (one conversation at most) in the caches' room beside the "
+                              "expert slots, the base placement is sized from %.0f MiB less for the rest", (double) s_.kv_floor_bytes / 1048576.0, (double) room / 1048576.0,
                               (double) (s_.kv_floor_bytes - room) / 1048576.0);
         else
-            basalt::log::info(s_.area.c_str(), "the KV floor's %.0f MiB fit the room beside the expert slots: the placement is as without it",
+            basalt::log::info(s_.area.c_str(), "the KV floor's %.0f MiB fit the caches' room beside the expert slots: the base placement is as without it",
                               (double) s_.kv_floor_bytes / 1048576.0);
     }
     modules_ = reserve.modules;
@@ -531,8 +527,10 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             basalt::log::info(s_.area.c_str(), "peer GPU %d: %lld experts (layers %d-%d)", peers_[c]->device(),
                               (long long) nl * homes_.peer, blocks_.lo[c], blocks_.hi[c] - 1);
     }
-    basalt::log::info(s_.area.c_str(), "expert homes of %d per layer: main card %d, second card %d, RAM %d, file %d; main card copies %lld",
-                 n_expert_, homes_.main, homes_.peer, homes_.ram, homes_.file, (long long) (per_layer_ + ext_per_layer_ - homes_.main));
+    basalt::log::info(s_.area.c_str(), "expert homes of %d per layer: main card %d, second card %d, RAM %d, file %d; main card copies %lld "
+                 "(%.0f MiB free as the tier opened)",
+                 n_expert_, homes_.main, homes_.peer, homes_.ram, homes_.file, (long long) (per_layer_ + ext_per_layer_ - homes_.main),
+                 (double) free_b / 1048576.0);
     program::warn_spill(spill(), peers_.empty() ? ", or --gpu 0,1 --gpu-mode peer" : "");
     basalt::log::info(s_.area.c_str(), "VRAM expert tier %.2f GiB, %lld of %d experts per layer (%.0f%%); CPU pool %d workers",
                  cache_.gib(), (long long) per_layer_, n_expert_, 100.0 * (double) per_layer_ / n_expert_, pool_->workers());

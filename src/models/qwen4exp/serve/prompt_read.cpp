@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/prompt_read.cpp - how Flash-Next lends the prompt path its buffers: slots of the expert cache, or
 // memory of its own, and gives them back.
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "prompt_read.hpp"
@@ -305,6 +306,12 @@ uint64_t Engine::read_room_wanted(int64_t tokens) {
 // participant's own cache, and marking only that participant's own layers
 // `chunk` > 0: that chunk (a split read's), its first one `head` tokens (0: none)
 bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) {
+    // As at the chunk boundaries: the latch is drained so an error is named where it was first seen, and the
+    // read fails on it.
+    if (!basalt::core::cuda_drain_error("an error was first seen at the prompt read's lend")) {
+        e = "a CUDA error was pending at the prompt read's lend";
+        return false;
+    }
     // whether the slots decode while this part is read: it decides the layout, and read_part() reads the part alone
     // when it is false.  On a layer split the read is always exclusive so the windows wait and the loan sizes as on
     // an idle engine.
@@ -564,16 +571,16 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
             if (!ok) return false;
             bounced = true;
         }
-        // batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
-        const bool batched = rt_.mtp_on && !rt_.multi_gpu && rt_.sp.draft_kv(rt_.mtp, R_rows, nxt.data(), T, p0, ce);
         if (!ce.empty()) return false;
-        if (rt_.mtp_on && !batched && !bounced) {
-            // The drafter stages offset + cell (the base table's convention), while its prefill graphs bake the
-            // table pointer they are given - and a picture read has moved it (see drafter_prefill_at_base).
-            const bool ok = drafter_prefill_at_base(rt_.vis_sel_off_,
-                [&](int32_t off) { rt_.vis_table_shift(off); },
-                [&] { return rt_.mtp.prefill(R_rows, nxt.data(), T, p0, ce); });
-            if (!ok) return false;
+        if (rt_.mtp_on && !bounced) {
+            const auto set_table = [&](int32_t off) { rt_.vis_table_shift(off); };
+            if (!rt_.multi_gpu) {
+                const int owner = rt_.mtp_store_for_slot(slot_);
+                const int64_t first_needed = rt_.mtp.prompt_first_needed(last + 1);
+                if (!prompt_draft_kv_write(rt_.sp, rt_.mtp, owner, first_needed, R_rows, nxt.data(), T, p0, ce,
+                                           rt_.vis_sel_off_, set_table)) return false;
+            } else if (!drafter_prefill_at_base(rt_.vis_sel_off_, set_table,
+                           [&] { return rt_.mtp.prefill(R_rows, nxt.data(), T, p0, ce); })) return false;
         }
         if (rt_.df_on) {   // the block drafter's context: the chunk's last rows, the ones its window can still reach
             const int64_t nt = rt_.sp.dflash2_tap_rows(T);
@@ -643,6 +650,25 @@ void Engine::release_kept_own() {
 }
 
 bool PromptRead::finish(const std::vector<uint32_t>& hist, std::string& e, bool release_own) {
+    // A stopped or failed read returns without Run::finish()'s stream syncs, and the loan return overwrites its
+    // buffers from the legacy stream, which does not wait for non-blocking streams: drain first.  A completed
+    // single-card read has synchronised its streams, so it keeps the async return's overlap.
+    if (!rt_.loan_part_complete_ || !rt_.stages.empty() || rt_.pf_parts.size() > 1) {
+        for (PfPart& p : rt_.pf_parts) {
+            if (p.lent.empty()) continue;
+            // a -1 part is CUDA0, whose number startup captured: the thread may sit on a stage's device
+            const basalt::core::OnDevice on(p.dev >= 0 ? p.dev : rt_.home_dev());
+            // an ordinary split read's drain is steady-state traffic and stays quiet; an unfinished read's is
+            // named - the line is the witness that the device was drained before the loan went back
+            if (!rt_.loan_part_complete_)
+                basalt::log::info("basalt batch", "draining the device before a stopped or failed read's loan goes back");
+            const cudaError_t s = cudaDeviceSynchronize();
+            if (s != cudaSuccess) {
+                e = std::string("the read's own work, before the loan return: ") + cudaGetErrorString(s);
+                return false;
+            }
+        }
+    }
     if (!(rt_.pf_parts.size() == 1 && rt_.begin_loan_return(rt_.pf_parts[0], hist)) && !refill(e)) return false;
     rt_.loan_part_complete_ = false;
     // a read's own memory goes back: the elastic KV prices its ceiling on the free VRAM, so between requests it must not hold any

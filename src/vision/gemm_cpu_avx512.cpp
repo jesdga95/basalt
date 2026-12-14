@@ -4,10 +4,11 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
-#include <thread>
 #include <vector>
 
+#include "cpu_pool.hpp"
 #include "gemm_cpu.hpp"
 
 namespace basalt::vision {
@@ -46,15 +47,21 @@ inline void tile4(const uint16_t* x, const uint16_t* w, float* y, int m0, int ro
 
 void gemm_bf16_avx512(const float* X, const uint16_t* W, float* Y, int M, int N, int K, int threads) {
     if (M <= 0 || N <= 0 || K < 0) return;
-    std::vector<uint16_t> xb((size_t) M * K);
+    if (K == 0) {
+        std::fill_n(Y, static_cast<size_t>(M) * N, 0.0f);
+        return;
+    }
+    const size_t total = static_cast<size_t>(M) * K;
+    thread_local std::vector<uint16_t> xb;
+    if (xb.size() < total) xb.resize(total);
+    uint16_t* const xb_ptr = xb.data();
     {   // x to bf16, round to nearest even
-        const size_t total = xb.size();
         size_t i = 0;
         for (; i + 16 <= total; i += 16)
-            _mm256_storeu_si256((__m256i*) &xb[i], (__m256i) _mm512_cvtneps_pbh(_mm512_loadu_ps(X + i)));
+            _mm256_storeu_si256((__m256i*) &xb_ptr[i], (__m256i) _mm512_cvtneps_pbh(_mm512_loadu_ps(X + i)));
         for (; i < total; ++i) {
             __m128bh r = _mm_cvtneps_pbh(_mm_set1_ps(X[i]));
-            xb[i] = (uint16_t) _mm_extract_epi16((__m128i) r, 0);
+            xb_ptr[i] = (uint16_t) _mm_extract_epi16((__m128i) r, 0);
         }
     }
     const int mblocks = (M + 31) / 32, ntiles = (N + 3) / 4;
@@ -68,20 +75,14 @@ void gemm_bf16_avx512(const float* X, const uint16_t* W, float* Y, int M, int N,
                 const int m_lo = mb * 32, m_hi = std::min(M, m_lo + 32);
                 for (int t = 0; t < ntiles; ++t)
                     for (int m0 = m_lo; m0 < m_hi; m0 += 4)
-                        tile4(xb.data(), W, Y, m0, std::min(4, m_hi - m0), t * 4, std::min(4, N - t * 4), N, K);
+                        tile4(xb_ptr, W, Y, m0, std::min(4, m_hi - m0), t * 4, std::min(4, N - t * 4), N, K);
             }
         } else {
             for (int t = a; t < b; ++t)
-                for (int m0 = 0; m0 < M; m0 += 4) tile4(xb.data(), W, Y, m0, std::min(4, M - m0), t * 4, std::min(4, N - t * 4), N, K);
+                for (int m0 = 0; m0 < M; m0 += 4) tile4(xb_ptr, W, Y, m0, std::min(4, M - m0), t * 4, std::min(4, N - t * 4), N, K);
         }
     };
-    std::vector<std::thread> ts;
-    for (int t = 0; t < threads; ++t) {
-        const int a = (int) ((int64_t) units * t / threads), b = (int) ((int64_t) units * (t + 1) / threads);
-        if (threads == 1) work(a, b);
-        else ts.emplace_back(work, a, b);
-    }
-    for (auto& t : ts) t.join();
+    vision_parallel_for(units, threads, work);
 }
 
 }  // namespace basalt::vision

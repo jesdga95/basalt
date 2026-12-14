@@ -1,4 +1,4 @@
-"""Unit tests for community_calibrate, serve_soak, greedy_identity, ppl_gate, check_isa_isolation, and CMake invariants."""
+"""Unit tests for community_calibrate, serve_soak, greedy_identity, ppl_gate, check_pdl_order, check_isa_isolation, and CMake invariants."""
 import argparse
 import contextlib
 import io
@@ -21,6 +21,7 @@ sys.path.insert(0, str(TOOLS))
 
 import check_benchmarks as cb  # noqa: E402
 import check_isa_isolation as isa  # noqa: E402
+import check_pdl_order as pdl  # noqa: E402
 import community_calibrate as cal  # noqa: E402
 import community_gate as gate  # noqa: E402
 import greedy_identity as gi  # noqa: E402
@@ -324,6 +325,17 @@ class TestPplGate(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertLess(elapsed, 5.0)
             (out_dir / "engine.log").unlink()  # fails on Windows if log handle leaked
+
+
+class TestPdlRoots(unittest.TestCase):
+    def test_wide_multiply_only_pairs_the_addend(self):
+        for op in ("IMAD.WIDE.U32", "UIMAD.WIDE.U32"):
+            with self.subTest(op=op):
+                ins = [(i, f"LDC R{i}, c[0x0][{pdl.PARAM_BASE + 4*i:#x}]") for i in range(6)]
+                ins.append((6, f"{op} R8, R0, R2, R4"))
+                tracer = pdl.Tracer(ins)
+                for reg in ("R8", "R9"):
+                    self.assertEqual(tracer.before(7, reg), {"p+0", "p+8", "p+16", "p+20"})
 
 
 class TestCheckIsaIsolation(unittest.TestCase):

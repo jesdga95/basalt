@@ -42,6 +42,7 @@ class Parsing(unittest.TestCase):
 
     def test_engine_key(self):
         self.assertEqual(engine_key(normalize({"9": 2.5, "7": -100}, 20)), " logit_bias=7:-100,9:2.5")
+        self.assertEqual(engine_key(normalize({"7": -99.99999})), " logit_bias=7:-99.99999")
         self.assertEqual(engine_key({}), "")
         self.assertEqual(engine_key(None), "")
         self.assertEqual(engine_key({"7": -100.0}), "")           # a body's own string keys are never forwarded

@@ -11,6 +11,7 @@
 #include "basalt/core/window_parts.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/model/kv_formats.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/model/peer_hooks.hpp"
 #include "basalt/model/prefill_yield.hpp"
@@ -558,6 +559,8 @@ struct TokenNames {
 
 class FlagArgs;
 struct FlagRow;     // flag_table.hpp
+struct MemoryAsk;   // memory_plan.hpp
+struct MemoryPlan;
 struct FlagValue;
 
 class ModelAdapter {
@@ -584,6 +587,9 @@ public:
         (void) o; (void) cards;
         return std::nullopt;
     }
+    /// The KV cache formats --kv takes, default first, experimental ones marked: the one list the model's flag check, the
+    /// plan answer and the bench read. Empty for a model that takes no --kv.
+    virtual KvFormats kv_formats() const { return {}; }
     /// The verify window a start with these flags runs (0: plain decode), once finish_flags() has run.
     virtual int planned_spec(const program::CommonOptions& o) const;
     /// The flags the quality gate starts this model with, space separated.
@@ -649,6 +655,10 @@ public:
     }
     /// After the last flag: what the model's flags imply; an exit code when they conflict.
     virtual std::optional<int> finish_flags(program::CommonOptions& o) const { (void) o; return std::nullopt; }
+    /// The dry run of the start `ask` describes (memory_plan.hpp): every byte it would place on each card and in host RAM,
+    /// sized by the rules the start sizes by, from the pack's meta and index sections alone. A model without one sets
+    /// `out.reason` (the default).
+    virtual void plan_memory(const MemoryAsk& ask, MemoryPlan& out) const;
 };
 
 /// Registry of adapters by architecture name. Registration is explicit (`models::register_builtin_models()`
