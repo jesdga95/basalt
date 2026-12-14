@@ -703,6 +703,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             c.kv_per_token += (uint64_t) s.n_kv * s.hd * kv_elem_bytes(kv) * (s.one ? 1 : 2);
         }
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
+    const core::KvFloorShape shape = kv_floor_shape(pack, kv, drafter, want, (int) n_sess, core::vmm::supported() ? core::vmm::granularity() : 0);
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
     } else if (c.weights > c.free) {
@@ -713,7 +714,6 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                 std::to_string(free_b >> 20) + " MiB available; lower --max-context or use --kv fp8";
     } else {
         // the start's KV floor (--kv-pool full|N), held before the tier: what it holds and its refusal, the start's own call
-        const core::KvFloorShape shape = kv_floor_shape(pack, kv, drafter, want, (int) n_sess, core::vmm::supported() ? core::vmm::granularity() : 0);
         std::vector<model::KvFloorLaid> laid;
         p.why = model::plan_kv_floor(req.kv_floor, {{shape, free_b - need, UINT64_MAX, 0, shape.plan.conv(want)}}, laid);
         need += laid[0].extra;
@@ -740,6 +740,22 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         c.workspace += 2 * (uint64_t) (g.n_expert - h) * slot;   // a prompt's staging of the experts in RAM
         p.host.experts = p.experts_total - c.experts;
         p.host.expert_bytes = blobs * (uint64_t) (g.n_expert - h);
+    }
+    // the attach-time check (Gemma4Model::attach): the tier and the sessions placed, the pool's budget is what the card has
+    // left above the spare; one conversation of the whole context beside its graphs, then the floor beside every running
+    // slot's graphs (the start's own calls, deferred to here)
+    if (p.why.empty()) {
+        const uint64_t placed = attach_bytes(pack, n_ff_pad, mlp_nvfp4, want, kv, mxfp8, drafter, (int) n_sess) + c.expert_bytes +
+                                (c.workspace - shared) + c.reserve;
+        const uint64_t budget = free_b > placed ? free_b - placed : 0;
+        const core::KvFloorPlan one{1, want, [&](int64_t q) { return shape.plan.conv(q) + kSessionGraphs; }};
+        p.why = core::kv_pool_context_refusal("", one, budget);
+        if (p.why.empty() && req.kv_floor != 0) {
+            core::KvFloorShape held = shape;
+            held.after = 0;   // the tier is placed
+            std::vector<model::KvFloorLaid> laid;
+            p.why = model::plan_kv_floor(req.kv_floor, {{held, budget, budget, (uint64_t) held.plan.slots * kSessionGraphs, 0}}, laid);
+        }
     }
     p.cards.push_back(c);
     p.host.available = ask.host_available;

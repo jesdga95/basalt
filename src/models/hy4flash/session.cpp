@@ -1,5 +1,6 @@
 // src/models/hy4flash/session.cpp - Session construction and card setup, the solo graphs, slot state release, and the card store, load and switch.
 #include "models/hy4flash/session_internal.hpp"
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/vmm.hpp"
 
 namespace basalt::models::hy4flash {
@@ -377,6 +378,12 @@ uint64_t Hy4Model::cache_row_bytes() const { return cache_fp8() ? kFp8RowBytes :
 uint64_t Hy4Model::ring_bytes() const { return (uint64_t) (pack_.geo.window + kSwaStep) * kRowWidth * (cache_f32() ? 4 : 2); }
 
 uint64_t Hy4Model::raw_bytes() const { return (uint64_t) kRawRing * pack_.geo.idx_dim * 4; }
+
+uint64_t Hy4Model::slot_buffer_bytes(int card) const {
+    const auto take = [](uint64_t b) { return core::cuda_malloc_bytes(std::max<uint64_t>(b, 16)); };   // core::device_take
+    const bool head = card == head_card();
+    return take(8) + (head ? take((uint64_t) kMaxWindow * pack().geo.n_embd * 4) + take(4 * 32) : 0);   // ra_mark_; fin_, pick_
+}
 
 uint64_t Hy4Model::slot_fixed_bytes(int card) const {
     const Geometry& g = pack_.geo;

@@ -13,6 +13,12 @@
 
 namespace basalt::models::qwen4exp::serve {
 
+/// The device memory the pool keeps free for batch window graphs beyond the reserve (a few row counts' graphs and commits).
+inline constexpr uint64_t kGraphHeadroom = 4ull * (28ull << 20);
+/// What the KV pool keeps free beside the reserve: the headroom while batch slots run their windows on batch kernels (none
+/// for the solo session, nor for slots that take their windows in turn). The start's floor room and --gpu-plan's.
+inline constexpr uint64_t pool_graph_headroom(bool slots, bool batch_kernels) { return slots && batch_kernels ? kGraphHeadroom : 0; }
+
 /// The cells a batch slot needs for `positions`: the positions, a window of `seg` rows twice over and a margin, at most `max_cells`.
 inline int64_t cells_for_positions(int64_t positions, int64_t max_cells, int seg) {
     return std::min<int64_t>(positions + 2 * seg + 64, max_cells);

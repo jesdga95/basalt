@@ -157,12 +157,13 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
     // the KV floor (--kv-pool), held once everything else is placed: each card's layers' conversations beside the room its
     // cache leaves above the slots a token needs (the start's hold_pool_floor)
     std::vector<model::KvFloorLaid> laid(p.cards.size());
+    const uint64_t headroom = serve::pool_graph_headroom(o.batch > 0, cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident));
     if (o.kv_floor != 0 && floor > 0 && p.why.empty()) {
         std::vector<model::KvFloorAt> at;
         for (size_t i = 0; i < p.cards.size(); ++i) {
             const int lo = cut.first[i], end = i + 1 < cut.first.size() ? cut.first[i + 1] : (int) g.n_layers;
             model::KvFloorAt c = floor_at(o, g, i == 0 ? draft : nullptr, floor, want, lo, end, "CUDA" + std::to_string(ask.cards[i].device));
-            const int64_t cache = (int64_t) spec.room[i] - (int64_t) cut.need[i];
+            const int64_t cache = (int64_t) spec.room[i] - (int64_t) cut.need[i] - (int64_t) headroom;
             c.free = (uint64_t) std::max<int64_t>(0, cache - (int64_t) ((uint64_t) (K * (end - lo)) * slot));
             at.push_back(std::move(c));
         }
@@ -355,9 +356,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         // beside the room the cache leaves above the slots a token needs; the cells the start backs count toward it
         // (with the whole context backed at start, the floor is held already)
         const int64_t least = g.n_expert_used * g.n_layers;
+        const uint64_t headroom = serve::pool_graph_headroom(o.batch > 0, cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident));
         if (o.kv_floor != 0 && kv_floor_elastic > 0) {
             model::KvFloorAt fc = floor_at(o, g, draft_ptr, kv_floor_elastic, want, 0, -1, "");
-            const int64_t cache = (int64_t) c.free - (int64_t) (c.weights + c.workspace + c.kv + c.reserve + c.runtime) - least * (int64_t) slot;
+            const int64_t cache = (int64_t) c.free - (int64_t) (c.weights + c.workspace + c.kv + c.reserve + c.runtime + headroom) - least * (int64_t) slot;
             fc.free = (uint64_t) std::max<int64_t>(0, cache);
             std::vector<model::KvFloorLaid> laid;
             p.why = model::plan_kv_floor(o.kv_floor, {fc}, laid);

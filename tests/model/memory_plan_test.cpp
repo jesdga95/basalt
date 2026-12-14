@@ -1,6 +1,7 @@
 // tests/model/memory_plan_test.cpp - the memory section of --gpu-plan: the largest-context search, the verdict, the JSON
 // memory_json builds from a planner's answer, and the multi-card steps every planner shares (plan_split's cut and each
 // card's part, plan_peers' deal) over made-up lists of up to 8 cards (a planner of a made-up model here; CPU only).
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/memory_plan.hpp"
 
@@ -216,6 +217,9 @@ public:
 }  // namespace
 
 int main() {
+    // a cudaMalloc's device memory: whole 2 MiB pages past 1 MiB, 512-byte steps of shared pages below
+    CHECK(basalt::core::cuda_malloc_bytes(4) == 512 && basalt::core::cuda_malloc_bytes(513) == 1024);
+    CHECK(basalt::core::cuda_malloc_bytes(1ull << 20) == 1ull << 20 && basalt::core::cuda_malloc_bytes((1ull << 20) + 1) == 2ull << 20);
     // the largest multiple of the step that holds, the ends included
     CHECK(largest_context(1024, 262144, 1024, [](int64_t c) { return c <= 50000; }) == 49152);
     CHECK(largest_context(1024, 262144, 1024, [](int64_t) { return true; }) == 262144);

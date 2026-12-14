@@ -184,6 +184,10 @@ public:
     /// The device bytes of the rows a session keeps in its fixed region of card `card`'s KV pool beside its layers' state:
     /// the logits on the head card and, drafting, the drafter's feature rows (`logits_only`: the logits alone).
     uint64_t session_rows_bytes(int card, bool logits_only = false) const;
+    /// The device memory a session past the first allocates on card `card` beside its pool pages (its ops' rotary
+    /// frequency tables; the scratch and window rows are the first session's), which the start takes out of the card's
+    /// pool budget for each such slot and --gpu-plan counts the same way.
+    uint64_t slot_buffer_bytes(int card) const;
     /// The KV floor (--kv-pool full|N) on card `card` (core::KvFloorShape) from the pack and the flags alone, the one the
     /// start holds and --gpu-plan lays out: a conversation maps a session's fixed region of the card's pool and its
     /// kv-source layers' compressed rows; the expert tier, opened after it, keeps its least placement beside the staging.

@@ -91,6 +91,10 @@ public:
     /// The device bytes of a session's slot state on card `card`, a fixed region of its KV pool: the card's window layers'
     /// rings, its sparse layers' indexer rows and, on the head card, the logits and their logprobs' scratch.
     uint64_t slot_fixed_bytes(int card) const;
+    /// The device memory a session past the first allocates on card `card` beside its pool pages (Session::init_card's own
+    /// buffers; the forward scratch is the first session's), which the start takes out of the card's pool budget for each
+    /// such slot and --gpu-plan counts the same way.
+    uint64_t slot_buffer_bytes(int card) const;
     /// The KV floor (--kv-pool full|N) on card `card` (core::KvFloorShape) from the pack and the flags alone, the one the
     /// start holds and --gpu-plan lays out: a conversation maps a session's slot state and its sparse layers' latent rows
     /// and pooled keys; the expert tier, opened after it, keeps its least placement.

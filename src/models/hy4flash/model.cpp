@@ -590,18 +590,14 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     if (r.ok()) r = sessions.front()->prepare();
     // the slots beside the first, once the tier is placed: the start's placement is the one-slot placement, and what they
     // take now comes out of the pools' budget
-    std::array<uint64_t, 2> before{};
-    for (int c = 0; r.ok() && c < cards(); ++c) card_free(c, before[(size_t) c]);
     for (int i = 1; r.ok() && i < std::max(req.sessions, 1); ++i) {
         std::unique_ptr<model::ModelSession> s = make_session(*this, err);
         if (!s) r = {model::Status::Error, "hy4flash: " + err};
         else sessions.push_back(std::move(s));
     }
     for (int c = 0; r.ok() && c < cards() && sessions.size() > 1; ++c) {
-        uint64_t after = 0;
-        if (!card_free(c, after)) break;
         core::KvPool& p = kv_pool_[(size_t) c].pool;
-        const uint64_t took = before[(size_t) c] > after ? before[(size_t) c] - after : 0;
+        const uint64_t took = (uint64_t) (sessions.size() - 1) * slot_buffer_bytes(c);
         p.set_budget(p.budget() > took ? p.budget() - took : 0);
     }
     if (r.ok() && sessions.size() > 1) check_floors();

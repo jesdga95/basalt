@@ -2,6 +2,7 @@
 #pragma once
 
 #include "basalt/core/pooled_kv.hpp"
+#include "pool_floor_room.hpp"
 #include "basalt/model/stage_tuner.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -28,8 +29,6 @@ namespace basalt::models::qwen4exp {
 struct Options;
 namespace serve {
 
-/// The device memory the pool keeps free for batch window graphs beyond the reserve (a few row counts' graphs and commits).
-inline constexpr uint64_t kGraphHeadroom = 4ull * (28ull << 20);
 /// The reserve (MiB) that the pipelined batch's second chain takes beyond the model's spare, on the first card.
 inline constexpr int kPipeReserveMib = 280;
 /// The device memory a slot's set of solo window graphs is charged (every window width's graph and the commit's).

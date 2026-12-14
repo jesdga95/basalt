@@ -1,5 +1,6 @@
 // src/models/deepseek41/ops_kernels.cpp - KernelOps setup, cache save and restore, batch opening and position staging.
 #include "models/deepseek41/ops_kernels_internal.hpp"
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/vmm.hpp"
 
 namespace basalt::models::deepseek41 {
@@ -471,6 +472,8 @@ std::unique_ptr<LayerOps> make_kernel_ops(const DsModel& model, std::string& err
 }
 
 uint64_t DsModel::session_bytes() const { return staged_bytes(expert_staging(*this)); }
+
+uint64_t DsModel::slot_buffer_bytes(int) const { return 2 * core::cuda_malloc_bytes(sizeof(float) * kRopePairs); }   // KernelOps::init's freq_
 
 core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     const prefillp::Dims d = prompt_dims();

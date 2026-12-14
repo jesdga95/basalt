@@ -202,6 +202,10 @@ uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64
 /// bytes a position: the full layers' K and V in `full` (over the context), the window layers' in `ring` (over `ring_cap`
 /// positions, the window and a chunk). False when the window layers' windows differ.
 bool pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::vector<uint64_t>& ring, int64_t& ring_cap);
+/// The device bytes the start's attach allocates for `sessions` slots beside the pool, one allocation each as they are made:
+/// the forward's scratch and the prompt path's buffers the first session makes, and every session's own buffers (the
+/// drafter's chain with `drafter`, the picks, the logprobs' rows). The attach-time KV check's input in --gpu-plan.
+uint64_t attach_bytes(const Pack& pack, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool drafter, int sessions);
 /// With the KV pool: a session's fixed region of it (its logits, the drafter's taps), mapped while it holds a conversation.
 uint64_t pool_fixed_bytes(const Geometry& g, bool drafter);
 /// The KV floor (--kv-pool full|N, core::KvFloorShape) from the pack and the flags alone, the one the start holds and

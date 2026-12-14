@@ -1,5 +1,6 @@
 // src/dense/model.cpp - the dense stack's shared scratch and geometry checks.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/pooled_kv.hpp"
@@ -496,11 +497,13 @@ uint64_t pool_spare_bytes(const Options& o) { return o.vision ? (3ull << 29) : (
 
 uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDrafter& bd) {
     const int rows = window_rows(o.sessions);
-    uint64_t b = window_bytes(g, o.drafter == Drafter::Block ? bd : BlockDrafter{}, o.max_context, rows) + chunk_bytes(g);
-    if (g.moe_experts > 0) b += moe_scratch_bytes(g, kMoeTile, true) + moe_scratch_bytes(g, (size_t) rows, false);
+    // one allocation each (the arenas and the cell buffers), as the start makes them
+    const auto one = [](uint64_t bytes) { return core::cuda_malloc_bytes(bytes); };
+    uint64_t b = one(window_bytes(g, o.drafter == Drafter::Block ? bd : BlockDrafter{}, o.max_context, rows)) + one(chunk_bytes(g));
+    if (g.moe_experts > 0) b += one(moe_scratch_bytes(g, kMoeTile, true)) + one(moe_scratch_bytes(g, (size_t) rows, false));
     if (const int64_t kept = resident_cells(o.max_context, o.kv_resident); kept < o.max_context && g.attn_layers() > 0)
-        b += (uint64_t) (o.max_context - kept) * cell_bytes(g, o.kv_format());
-    if (o.kv_fp4 && g.attn_layers() > 0) b += (uint64_t) o.max_context * cell_bytes(g, 1);
+        b += one((uint64_t) (o.max_context - kept) * cell_bytes(g, o.kv_format()));
+    if (o.kv_fp4 && g.attn_layers() > 0) b += one((uint64_t) o.max_context * cell_bytes(g, 1));
     return b;
 }
 

@@ -71,6 +71,24 @@ pool's budget and the pages its start holds already. Both refuse a floor with th
 (`core::kv_floor_refusal`); a context one conversation does not fit is refused first, floor or not
 (`core::kv_pool_context_refusal`). A floor the expert tier counts as placed is passed to it through `TierAsk`.
 
+The room a refusal names is the same sum in both. The start reads the card's free memory once its buffers are placed; the
+plan subtracts the same buffers from the free memory it reads, each from the pure function its start allocates through:
+
+- a buffer's device memory is `core::cuda_malloc_bytes` of its size, one call per allocation the start makes (an arena is
+  one allocation, not the sum of what it carves);
+- the slots past the first take their own buffers out of the pool's budget by a pure function the plan calls too
+  (`slot_buffer_bytes` in `deepseek41` and `hy4flash`, `attach_bytes` in `gemma4`), never by a measured drop in free memory;
+- a check the start defers to its attach (`gemma4`: the pool's budget once the tier and the sessions are placed) is
+  checked by the plan as well, after the check before the tier;
+- what the pool keeps free beside the reserve is one rule both read (`qwen4exp`: `serve::pool_graph_headroom`).
+
+What stays apart is memory with no shape: the CUDA runtime's own (streams, graphs, kernel modules, the page tables of
+mapped host memory) and what the start's process holds before it reads the card. The start reads it in its free memory;
+the plan cannot, and names a room larger by that much. `qwen4exp` also counts what its start allocates after the expert
+cache (the verify windows' arenas, the batch windows' graphs, the drafter's bound head) from the fixed figures of
+`runtime_figures.hpp`, where its start sizes them from the loaded weights and sessions (`load/cache_size.cpp`): its room
+differs by those as well.
+
 A model whose caches are allocated whole at start (`glm5next`, `qwen35` with `--kv-resident`) has no pool and no shape: its
 floor is held already, and `--kv-pool full|N` changes nothing.
 
