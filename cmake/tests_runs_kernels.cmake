@@ -456,6 +456,15 @@ target_link_libraries(gdn_prompt_lora_parity PRIVATE model_qwen4exp_kernels mode
 basalt_gpu_test(NAME gdn_prompt_lora_parity COMMAND gdn_prompt_lora_parity --selftest)
 set_tests_properties(gdn_prompt_lora_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
+# the prompt's QSA LoRA staging: the FP32 products narrowed once, the out projection's widened input,
+# width against one token (synthetic, stateless rows)
+add_executable(qsa_prompt_lora_parity tests/models/qwen4exp/kernels/qsa_prompt_lora_parity.cpp)
+target_include_directories(qsa_prompt_lora_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(qsa_prompt_lora_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_prefill kernels
+                      ${_gpu_runtime_target})
+basalt_gpu_test(NAME qsa_prompt_lora_parity COMMAND qsa_prompt_lora_parity --selftest)
+set_tests_properties(qsa_prompt_lora_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
 # the MoE half of a decode layer: the engine's launch sequence against the persistent experts kernel (GPU, synthetic)
 if(BASALT_BUILD_BENCH)
   add_executable(pk_moe_bench tests/models/qwen4exp/kernels/pk_moe_bench.cpp)
