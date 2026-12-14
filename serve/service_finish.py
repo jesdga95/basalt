@@ -119,6 +119,7 @@ class ServiceFinish:
             drafts_offered=last.get("drafts_offered"), drafts_accepted=last.get("drafts_accepted"),
             queue_s=admitted - arrived if admitted is not None and kv_refused != "admit" else None,
             kv_refused=kv_refused,
+            path=path, prompt_tokens=seen,
         )
         windows, window_tokens = st.get("windows") or 0, st.get("window_tokens") or 0
         dl = window_tokens / windows if windows else None

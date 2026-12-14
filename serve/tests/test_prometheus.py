@@ -5,6 +5,7 @@ import http.client
 import json
 import re
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -180,6 +181,183 @@ class UnitPrometheus(unittest.TestCase):
         self.assertIn('le="1"', text)
         self.assertIn('le="0.01"', text)
 
+    def test_per_request_token_histograms_and_endpoint_counter(self):
+        stats = PromStats()
+        stats.record(finish="stop", ttft_s=0.2, duration_s=1.5, decode_ms=1000.0, output_tokens=16,
+                     drafts_offered=None, drafts_accepted=None, path="/v1/chat/completions", prompt_tokens=120)
+        stats.record(finish="stop", ttft_s=None, duration_s=None, decode_ms=None, output_tokens=0,
+                     drafts_offered=None, drafts_accepted=None, path="/v1/messages")
+        m = {"engine": {"model": "M", "max_context": 4096}, "live": {"state": "idle"}, "totals": {}}
+        text = render_prometheus([(m, stats.snapshot())])
+        assert_valid_prometheus(self, text)
+        self.assertIn('basalt_api_requests_total{model_name="M",endpoint="/v1/chat/completions"} 1', text)
+        self.assertIn('basalt_api_requests_total{model_name="M",endpoint="/v1/messages"} 1', text)
+        self.assertIn('basalt_request_prompt_tokens_count{model_name="M"} 1', text)
+        self.assertIn('basalt_request_prompt_tokens_sum{model_name="M"} 120', text)
+        self.assertIn('le="256"', text)
+        # a zero-token reply counts neither histogram
+        self.assertIn('basalt_request_output_tokens_count{model_name="M"} 1', text)
+
+    def test_session_figures(self):
+        p = PromStats().snapshot()
+        m = {"engine": {"model": "M", "max_context": 4096},
+             "live": {"state": "idle",
+                      "queue": [{"api": "openai", "model": "M", "prompt_tokens": 512, "waited_s": 3.5},
+                                {"api": None, "model": "M", "prompt_tokens": None, "waited_s": 9.25}]},
+             "totals": {"since": time.time() - 100, "cost_usd": 0.25},
+             "best": {"decode": {"tok_s": 84.2, "id": "r_0001", "output_tokens": 300, "time": 0.0},
+                      "prefill": {"tok_s": 1200.5, "id": "r_0002", "read_tokens": 4000, "time": 0.0}}}
+        text = render_prometheus([(m, p)])
+        assert_valid_prometheus(self, text)
+        self.assertIsNotNone(re.search(r'^basalt_uptime_seconds\{model_name="M"\} 10\d(\.\d+)?$', text, re.M))
+        self.assertIn('basalt_best_decode_tokens_per_second{model_name="M"} 84.2', text)
+        self.assertIn('basalt_best_prefill_tokens_per_second{model_name="M"} 1200.5', text)
+        self.assertIn('basalt_requests_waiting_prompt_tokens{model_name="M"} 512', text)
+        self.assertIn('basalt_requests_waiting_longest_seconds{model_name="M"} 9.25', text)
+        self.assertIn('basalt_cost_usd_total{model_name="M"} 0.25', text)
+        # no since, no best, an empty queue: those figures stay out, the queue's read as zero
+        del m["totals"]["since"]
+        del m["best"]
+        m["live"]["queue"] = []
+        t2 = render_prometheus([(m, p)])
+        assert_valid_prometheus(self, t2)
+        self.assertNotIn("basalt_uptime_seconds", t2)
+        self.assertNotIn("basalt_best_", t2)
+        self.assertIn('basalt_requests_waiting_prompt_tokens{model_name="M"} 0', t2)
+        self.assertIn('basalt_requests_waiting_longest_seconds{model_name="M"} 0', t2)
+
+    def test_load_progress_and_preemption(self):
+        # the preemption figures are rendered from the live state and the engine's preempt clock (the prom
+        # snapshot), as upstream's sizing metrics do; this test keeps the load-progress figure of the original
+        # commit and checks the preemption pair still renders, with the shapes the server now produces
+        p = PromStats().snapshot()
+        p["preemptions"] = {"count": 5, "seconds": 1.25}
+        m = {"engine": {"model": "M", "max_context": 4096},
+             "live": {"state": "loading", "load": {"kind": "weights", "percent": 42.5, "gib": 8}, "preempted": 2},
+             "totals": {}}
+        text = render_prometheus([(m, p)])
+        assert_valid_prometheus(self, text)
+        self.assertIn('basalt_model_load_progress{model_name="M"} 0.425', text)
+        self.assertIn('basalt_requests_preempted{model_name="M"} 2', text)
+        self.assertIn('basalt_preemptions_total{model_name="M"} 5', text)
+        self.assertIn('basalt_preemption_seconds_total{model_name="M"} 1.25', text)
+        # a wake has no percent: the load figure stays out; a server that never preempted says nothing either
+        m["live"]["load"] = {"kind": "wake"}
+        m["live"].pop("preempted")
+        p.pop("preemptions")
+        t2 = render_prometheus([(m, p)])
+        assert_valid_prometheus(self, t2)
+        self.assertNotIn("basalt_model_load_progress", t2)
+        self.assertNotIn("basalt_requests_preempted", t2)
+        self.assertNotIn("preemption", t2)
+
+    def test_slot_figures(self):
+        p = PromStats().snapshot()
+        m = {"engine": {"model": "M", "max_context": 4096}, "live": {"state": "generating"}, "totals": {},
+             "slots": [
+                 {"id": 0, "n_ctx": 4096, "is_processing": True, "state": "decoding", "api": "openai", "model": "M",
+                  "tok_s": 61.3, "generated": 120, "max_tokens": 512, "prompt_tokens": 300, "prefill_done": 300,
+                  "reused": 64, "ttft_s": 0.42, "draft_len": 2.5, "ctx_used": 420,
+                  "drafts_offered": 40, "drafts_accepted": 25, "started": 0.0, "path": "/v1/chat/completions",
+                  "prompt_ms": 12.0, "accept_pos": [0.6, 0.3], "accept_hist": None,
+                  "hit": {"vram": 0.8, "peer": 0.1, "cpu": 0.1, "lookups_s": 900, "peer_s": 90, "ram_s": 45}},
+                 {"id": 1, "n_ctx": 4096, "is_processing": False, "state": "preempted", "api": None, "model": None,
+                  "tok_s": 0.0, "generated": 0, "max_tokens": None, "prompt_tokens": 0, "prefill_done": 0,
+                  "reused": None, "ttft_s": None, "draft_len": None, "ctx_used": 900,
+                  "drafts_offered": None, "drafts_accepted": None, "started": None, "path": None,
+                  "prompt_ms": None, "accept_pos": None, "accept_hist": None, "hit": None},
+             ]}
+        text = render_prometheus([(m, p)])
+        assert_valid_prometheus(self, text)
+        self.assertIn('basalt_slot_state{model_name="M",slot="0",state="decoding"} 1', text)
+        self.assertIn('basalt_slot_state{model_name="M",slot="0",state="idle"} 0', text)
+        self.assertEqual(len(re.findall(r'^basalt_slot_state\{model_name="M",slot="0"', text, re.M)), 4)
+        self.assertIn('basalt_slot_state{model_name="M",slot="1",state="preempted"} 1', text)
+        self.assertIn('basalt_slot_decode_tokens_per_second{model_name="M",slot="0"} 61.3', text)
+        self.assertIn('basalt_slot_decode_tokens_per_second{model_name="M",slot="1"} 0', text)
+        self.assertIn('basalt_slot_context_tokens{model_name="M",slot="1"} 900', text)
+        self.assertIn('basalt_slot_context_max_tokens{model_name="M",slot="0"} 4096', text)
+        self.assertIn('basalt_slot_generated_tokens{model_name="M",slot="0"} 120', text)
+        self.assertIn('basalt_slot_max_output_tokens{model_name="M",slot="0"} 512', text)
+        self.assertIn('basalt_slot_ttft_seconds{model_name="M",slot="0"} 0.42', text)
+        self.assertIn('basalt_slot_draft_tokens_offered{model_name="M",slot="0"} 40', text)
+        self.assertIn('basalt_slot_draft_tokens_accepted{model_name="M",slot="0"} 25', text)
+        self.assertIn('basalt_slot_expert_lookups_per_second{model_name="M",slot="0",tier="total"} 900', text)
+        self.assertIn('basalt_slot_expert_lookups_per_second{model_name="M",slot="0",tier="peer"} 90', text)
+        self.assertIn('basalt_slot_expert_lookups_per_second{model_name="M",slot="0",tier="ram"} 45', text)
+        # an idle slot's missing figures stay out, its state and context do not
+        for line in text.splitlines():
+            if line.startswith("basalt_slot_max_output_tokens{") or line.startswith("basalt_slot_ttft_seconds{"):
+                self.assertIn('slot="0"', line)
+            if line.startswith("basalt_slot_draft_tokens") or line.startswith("basalt_slot_expert_lookups"):
+                self.assertIn('slot="0"', line)
+        # no slots: the families stay out
+        m.pop("slots")
+        t2 = render_prometheus([(m, p)])
+        self.assertNotIn("basalt_slot_", t2)
+
+    def test_dense_model_weight_bytes(self):
+        p = PromStats().snapshot()
+        m = {"engine": {"model": "M", "max_context": 4096,
+                        "gpu_weight_bytes": 8 << 30, "host_weight_bytes": 2 << 30,
+                        "host_embedding_bytes": 1 << 29, "host_vision_bytes": 1 << 28,
+                        "spill": {"bytes": 1 << 30}},
+             "live": {"state": "idle"}, "totals": {}}
+        text = render_prometheus([(m, p)])
+        assert_valid_prometheus(self, text)
+        self.assertIn('basalt_model_weight_bytes{model_name="M",location="gpu"} 8589934592', text)
+        self.assertIn('basalt_model_weight_bytes{model_name="M",location="host"} 2147483648', text)
+        self.assertIn('basalt_model_weight_bytes{model_name="M",location="host_embedding"} 536870912', text)
+        self.assertIn('basalt_model_weight_bytes{model_name="M",location="host_vision"} 268435456', text)
+        self.assertIn('basalt_model_weight_bytes{model_name="M",location="ssd"} 1073741824', text)
+        # a model with no weight figures at all emits none of them
+        m2 = {"engine": {"model": "M", "max_context": 4096}, "live": {"state": "idle"}, "totals": {}}
+        self.assertNotIn("basalt_model_weight_bytes", render_prometheus([(m2, p)]))
+
+    def test_hardware_console_figures(self):
+        p = PromStats().snapshot()
+        m = {"engine": {"model": "M", "max_context": 4096, "version": "0.7.3", "commit": "abc123"},
+             "live": {"state": "idle"}, "totals": {},
+             "hardware": {
+                 "gpus": [{"name": "RTX 5090", "mem_used": 1000, "mem_total": 32000,
+                           "power_limit": 575.0, "sm_clock": 2620, "mem_clock": 1750,
+                           "pcie_rx_mb": 12.5, "pcie_tx_mb": 3.25, "pcie_gen": 5, "pcie_gen_max": 5,
+                           "pcie_width": 16, "h2d_gbps": 52.1, "throttle": "power cap, thermal"}],
+                 "ram_used": 1000, "ram_total": 64000,
+                 "cpu": 37.5, "cpu_ccd": [42.0, None],
+                 "disk_read_mb": 120.5,
+             },
+             "hardware_static": {"gpus": [{"name": "RTX 5090"}], "driver": "570.86.15", "cuda": "12.8",
+                                 "cpu_name": "AMD Ryzen AI 9 HX 370"}}
+        text = render_prometheus([(m, p)])
+        assert_valid_prometheus(self, text)
+        self.assertIn('basalt_gpu_power_limit_watts{gpu="0",name="RTX 5090"} 575', text)
+        self.assertIn('basalt_gpu_sm_clock_megahertz{gpu="0",name="RTX 5090"} 2620', text)
+        self.assertIn('basalt_gpu_memory_clock_megahertz{gpu="0",name="RTX 5090"} 1750', text)
+        self.assertIn('basalt_gpu_pcie_receive_bytes_per_second{gpu="0",name="RTX 5090"} 13107200', text)
+        self.assertIn('basalt_gpu_pcie_transmit_bytes_per_second{gpu="0",name="RTX 5090"} 3407872', text)
+        self.assertIn('basalt_gpu_pcie_generation{gpu="0",name="RTX 5090"} 5', text)
+        self.assertIn('basalt_gpu_pcie_width{gpu="0",name="RTX 5090"} 16', text)
+        self.assertIn('basalt_gpu_host_to_device_gigabytes_per_second{gpu="0",name="RTX 5090"} 52.1', text)
+        self.assertIn('basalt_gpu_clocks_throttled{gpu="0",name="RTX 5090",reason="power_cap"} 1', text)
+        self.assertIn('basalt_gpu_clocks_throttled{gpu="0",name="RTX 5090",reason="thermal"} 1', text)
+        self.assertIn('basalt_gpu_clocks_throttled{gpu="0",name="RTX 5090",reason="sync_boost"} 0', text)
+        self.assertEqual(len(re.findall(r'^basalt_gpu_clocks_throttled\{', text, re.M)), 6)
+        self.assertIn('basalt_cpu_utilization_ratio 0.375', text)
+        self.assertIn('basalt_cpu_ccd_utilization_ratio{ccd="0"} 0.42', text)
+        self.assertEqual(len(re.findall(r'^basalt_cpu_ccd_utilization_ratio\{', text, re.M)), 1)   # the None CCD stays out
+        self.assertIn('basalt_disk_read_bytes_per_second 126353408', text)
+        self.assertIn('basalt_build_info{version="0.7.3",commit="abc123",driver="570.86.15",cuda="12.8",'
+                      'cpu_model="AMD Ryzen AI 9 HX 370"} 1', text)
+        # nothing readable: the once-per-scrape figures stay out
+        m2 = {"engine": {"model": "M", "max_context": 4096}, "live": {"state": "idle"}, "totals": {},
+              "hardware": {"gpus": []}}
+        t2 = render_prometheus([(m2, p)])
+        assert_valid_prometheus(self, t2)
+        for family in ("power_limit", "sm_clock", "memory_clock", "pcie_", "throttled", "cpu_utilization",
+                       "ccd_utilization", "disk_read", "build_info"):
+            self.assertNotIn(family, t2)
+
 
 class SingleModelMetrics(unittest.TestCase):
     def setUp(self):
@@ -270,6 +448,15 @@ class SingleModelMetrics(unittest.TestCase):
                 self.assertIn('basalt_requests_finished_total{model_name="TestModel",finished_reason="stop"} 1', text)
                 self.assertIn('basalt_request_duration_seconds_count{model_name="TestModel"} 1', text)
                 self.assertIn('basalt_max_context_tokens{model_name="TestModel"} 4096', text)
+                # the console's figures: the endpoint counter, the per-request token histograms, the session
+                # figures, the slots and the build
+                self.assertIn('basalt_api_requests_total{model_name="TestModel",endpoint="/v1/chat/completions"} 1', text)
+                self.assertIn('basalt_request_prompt_tokens_count{model_name="TestModel"} 1', text)
+                self.assertIn('basalt_request_output_tokens_count{model_name="TestModel"} 1', text)
+                self.assertIn("basalt_uptime_seconds", fams)
+                self.assertIn("basalt_requests_waiting_prompt_tokens", fams)
+                self.assertIn("basalt_slot_state", fams)
+                self.assertIn("basalt_cost_usd_total", fams)
 
     def test_raw_completions_record_request_metrics(self):
         generate = self.engine.generate
@@ -308,6 +495,19 @@ class SingleModelMetrics(unittest.TestCase):
                 self.assertEqual(fams["basalt_draft_tokens_total"], [f"basalt_draft_tokens_total{model} {8 * count}"])
                 self.assertEqual(fams["basalt_draft_tokens_accepted_total"],
                                  [f"basalt_draft_tokens_accepted_total{model} {5 * count}"])
+
+    def test_raw_completions_are_counted(self):
+        # the raw path (/v1/completions, kobold's generate) finishes through run_raw: it must feed the same
+        # counters and histograms as the chat path, or its endpoint stays invisible in /metrics
+        st, _, _ = self.request("POST", "/v1/completions", {"model": "TestModel", "prompt": "hi", "max_tokens": 16})
+        self.assertEqual(st, 200)
+        status, _, text = self.request("GET", "/metrics?format=prometheus")
+        self.assertEqual(status, 200)
+        assert_valid_prometheus(self, text)
+        self.assertIn('basalt_api_requests_total{model_name="TestModel",endpoint="/v1/completions"} 1', text)
+        self.assertIn('basalt_request_duration_seconds_count{model_name="TestModel"} 1', text)
+        self.assertIn('basalt_request_prompt_tokens_count{model_name="TestModel"} 1', text)
+        self.assertIn('basalt_request_output_tokens_count{model_name="TestModel"} 1', text)
 
 
 class MultiModelAndAuthMetrics(unittest.TestCase):
