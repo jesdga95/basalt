@@ -160,10 +160,10 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         // under --ple-io ram its RAM is taken and held here, before the context and the tier are sized, and its bytes
         // are a part of the start's one pass
         if (ple_ram) {
-            if (!engram_ram_.open(path_, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, plan, err) ||
+            if (!engram_ram_.open(e.path, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, plan, err) ||
                 !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
                 return false;
-        } else if (!engram_->open(path_, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
+        } else if (!engram_->open(e.path, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
             return false;
         }
     }
@@ -230,7 +230,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         s.layers.push_back(std::move(tl));
         s.share_stride = std::max<uint64_t>(s.share_stride, staged_stride(e));
     }
-    s.path = path_;
+    s.path = pack_.experts_range.path;
     s.fd = experts_fd();
     s.range = pack_.experts_range;
     if (cards() == 1) {
@@ -712,9 +712,10 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         desc_.expert_gate_up_type.push_back(e.gu_type);
         desc_.expert_down_type.push_back(e.d_type);
     }
-    embd_fd_ = platform::open_fd_utf8(path_);
-    experts_fd_ = platform::open_fd_utf8(path_);
-    if (embd_fd_ < 0 || experts_fd_ < 0) return {model::Status::Error, "deepseek41: cannot open " + path_};
+    // each section is read from the part that holds it: the tensors of `gguf` from one, the experts from another
+    embd_fd_ = platform::open_fd_utf8(pack_.gguf_path);
+    experts_fd_ = platform::open_fd_utf8(pack_.experts_range.path);
+    if (embd_fd_ < 0 || experts_fd_ < 0) return {model::Status::Error, "deepseek41: cannot open " + (embd_fd_ < 0 ? pack_.gguf_path : pack_.experts_range.path)};
     CacheFormat fmt = CacheFormat::Fp8;
     if (!req.kv.empty() && !ctxp::cache_format(req.kv, fmt)) return {model::Status::Error, "deepseek41: --kv " + req.kv + ": fp8 or fp16"};
     set_cache_format(fmt);

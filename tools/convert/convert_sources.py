@@ -70,7 +70,7 @@ def from_checkpoint(a) -> None:
         die(f"{out} exists (use --force to overwrite)")
     if src is not None and not src.is_file():
         die(f"missing input: {src}")
-    base = ModelFile(str(src)) if src is not None else None
+    base = ModelFile(str(src), one_file=True) if src is not None else None
     base_meta = json.loads(base.read("meta")) if base is not None else {}
     q6k = not a.dense_q8_0
     try:
@@ -358,7 +358,7 @@ def from_exl3(a) -> None:
         die(f"{out} exists (use --force to overwrite)")
     if src is not None and not src.is_file():
         die(f"missing input: {src}")
-    base = ModelFile(str(src)) if src is not None else None
+    base = ModelFile(str(src), one_file=True) if src is not None else None
     base_meta = json.loads(base.read("meta")) if base is not None else {}
     q6k = not a.dense_q8_0
     try:
@@ -521,7 +521,7 @@ def requant_dense(a) -> None:
         die(f"missing input: {src}")
     if a.checkpoint and not Path(a.checkpoint).is_dir():
         die(f"missing input: {a.checkpoint}")
-    base = ModelFile(str(src))
+    base = ModelFile(str(src), one_file=True)
     meta = json.loads(base.read("meta"))
     gguf_off, _ = base.section("gguf")
     tensors = meta["tensors"]
