@@ -30,6 +30,65 @@ gpus: peer; RTX 5090 (nvidia-smi 0) main, share 0.80; RTX 5060 Ti (nvidia-smi 1)
 The start prints this line before the load and each card's part after it. `--gpu-plan` prints the choice as JSON, with the mode and
 the shares, and checks the model's modes without loading it.
 
+### What fits: the plan's memory section
+
+`--gpu-plan` also dry-runs the start's memory on the chosen cards: it opens a context on each card to read its free memory, reads
+the pack's header, metadata and small sections (`dense.index`, `experts.layout`, the tokenizer), and lays out what the start
+would place there with the same sizes the start uses. No weight is read, so the plan works on a pack that holds only those
+ranges. Pass the flags you would start with (`--max-context`, `--kv`, `--gpu`, `--gpu-mode`, `--ple-io`, `--vram-reserve-mib`,
+`--expert-cache`); the plan answers for them, and for every `--kv` value gives the largest context that starts and the largest that
+keeps every byte on the cards.
+
+```
+basalt --model pack.basalt --serve --kv int8 --max-context 262144 --gpu 1 --gpu-plan
+```
+
+The memory section of that answer on a 16 GB card, two of its five `largest_context` entries kept (bytes throughout):
+
+```json
+"memory": {
+  "kv": "int8", "context": 262144, "verdict": "ram", "why": "",
+  "experts": {"total": 10240, "bytes": 18119557120},
+  "cards": [{
+    "device": 0, "visible": 1, "role": "main", "free": 16516710400, "total": 16660430848,
+    "reserve": 570425344, "weights": 2732589056,
+    "kv": {"bytes": 123153408, "per_token": 12100, "full": 3245534208},
+    "workspace": 235979936, "runtime": 494385984, "vision": 0,
+    "experts": {"count": 6984, "full": 5219, "bytes": 12359780352, "share": 0.682},
+    "used": 15945888736
+  }],
+  "host": {"experts": 5021, "expert_bytes": 18119557120, "ple_mode": "direct", "ple": 0,
+           "pinned": 1264386048, "total": 19383943168, "available": 122246189056},
+  "largest_context": {"fp16": {"starts": 537600, "fits": 0}, "int8": {"starts": 977920, "fits": 0}}
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `kv`, `context` | The `--kv` value and context planned: the flags', or the model's defaults. |
+| `verdict` | `fits`: every byte on the cards, the whole context included. `ram`: it starts, with routed experts in RAM (at start, or once the context's KV has taken their room). `no`: the start refuses. |
+| `why` | For `no`, what is short, in the start's own words. |
+| `experts` | The model's routed experts and their bytes (0 for a dense model). |
+| `cards[]` | Each card in the start's order: `device` (the start's CUDA number, 0 the main card), `visible` (its place in the plan's `cards` list), `role` (`main`, or `peer` for a card that holds experts beside it). |
+| `free`, `total` | The card's memory as read before the start. |
+| `reserve` | What the start keeps free on it: the VRAM reserve, and for a KV pool the spare it leaves beside it. |
+| `weights` | Dense weights and the copies the start makes of them: int8 and FP8 forms, the head, the drafter, the decode windows' copies. |
+| `kv.bytes`, `kv.per_token`, `kv.full` | The KV and recurrent state the start backs, what one more position adds, and the whole context's. A KV pool backs nothing at start and grows as a conversation does; an elastic KV backs its first cells and takes the rest from the expert cache's last slots. |
+| `workspace` | The prompt and decode-window buffers held beside the caches. |
+| `runtime` | What the start allocates after it sizes the expert cache: graphs, the CUDA runtime's own memory, the mapping of page-locked RAM, what the first requests add. |
+| `vision` | The image encoder on the card. |
+| `experts.count`, `experts.full`, `experts.share` | Routed experts on the card at start, once the whole context is in use, and the share of all of them. |
+| `used` | The card's memory the start takes: `weights`, `kv.bytes`, `workspace`, `runtime`, `vision` and the experts. |
+| `host.experts` | Routed experts no card holds once the whole context is in use: the CPU reads them from RAM. |
+| `host.expert_bytes` | RAM that holds experts. The `qwen4exp` page-locked copy is sized up to the whole expert set, and the start refuses a machine whose RAM cannot hold it. |
+| `host.ple_mode`, `host.ple` | For a model with an n-gram table: `--ple-io` (`direct` reads rows from the drive, `ram` holds the table in RAM) and the RAM it takes. |
+| `host.pinned`, `host.total`, `host.available` | Other page-locked buffers (the token embedding, codebooks, the checkpoint pool), the sum, and the RAM available before the start. |
+| `largest_context` | For each `--kv` value the model takes: the largest context (in steps of 1024) that starts, and the largest that is `fits`. 0: none. |
+
+A model whose start sizes its memory as it allocates, without a dry run, answers `"memory": null` with `"memory_reason"` beside it.
+The dry run covers Qwen3.5/3.6/3.8 (`qwen35`, `qwen35moe`) and Gemma 4 on one card, and Qwen4 (`qwen4exp`) on one card and on one
+card beside a peer. A split across cards answers `null` too.
+
 ## Modes
 
 - **peer:** the main card runs every layer and decodes; the other cards help. What they do depends on the model: hold and compute

@@ -786,6 +786,13 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
                                  cards() > 1 ? "CUDA" + std::to_string(card_device(c)) : std::string(), e, first->kv_floor_after(c), true))
             r = {model::Status::Error, e};
     }
+    const auto check_floors = [&] {
+        std::vector<core::KvFloorCheck> floors;
+        for (int c = 0; c < cards(); ++c) floors.push_back({&kv_pool_[(size_t) c], 0});
+        if (std::string e; !core::check_kv_floors(floors, e)) r = {model::Status::Error, e};
+    };
+    // one slot: no slot's buffers come out of the budgets later, so the floors are checked before the tier opens
+    if (r.ok() && req.sessions <= 1) check_floors();
     if (r.ok()) r = sessions.front()->prepare();
     std::array<uint64_t, 2> before{};
     for (int c = 0; r.ok() && c < cards(); ++c) card_free(c, before[(size_t) c]);
@@ -801,11 +808,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         const uint64_t took = before[(size_t) c] > after ? before[(size_t) c] - after : 0;
         p.set_budget(p.budget() > took ? p.budget() - took : 0);
     }
-    if (r.ok()) {
-        std::vector<core::KvFloorCheck> floors;
-        for (int c = 0; c < cards(); ++c) floors.push_back({&kv_pool_[(size_t) c], 0});
-        if (std::string e; !core::check_kv_floors(floors, e)) r = {model::Status::Error, e};
-    }
+    if (r.ok() && sessions.size() > 1) check_floors();
     batch_.set_slots((int) sessions.size());
     planning_ = nullptr;
     return r;
