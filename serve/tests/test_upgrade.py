@@ -6,6 +6,7 @@ import io
 import json
 import os
 import tarfile
+import sys
 import tempfile
 import threading
 import time
@@ -155,6 +156,27 @@ class VersionTests(unittest.TestCase):
         self.assertEqual(asset["kind"], "zip")
         self.assertEqual(asset["size"], 2)
         self.assertIsNone(upgrade.asset_for(release, NEW, "plan9-x64"))
+
+
+class RestartTests(unittest.TestCase):
+    def test_a_bare_interpreter_is_resolved_to_its_path(self):
+        with mock.patch.object(sys, "orig_argv", ["python3", "-m", "serve.server", "--port", "8080"]):
+            command = upgrade.restart_command()
+        self.assertIsNotNone(command)
+        program, argv = command
+        self.assertTrue(os.path.isabs(program), program)
+        self.assertEqual(argv[0], program)
+        self.assertEqual(argv[1:], ["-m", "serve.server", "--port", "8080"])
+
+    def test_no_command_is_none(self):
+        with mock.patch.object(sys, "orig_argv", []), mock.patch.object(sys, "argv", []):
+            self.assertIsNone(upgrade.restart_command())
+
+    def test_a_missing_program_is_kept_as_written(self):
+        with mock.patch.object(sys, "orig_argv", ["/nonexistent/basalt-serve", "serve"]):
+            program, argv = upgrade.restart_command()
+        self.assertEqual(program, "/nonexistent/basalt-serve")
+        self.assertEqual(argv, ["/nonexistent/basalt-serve", "serve"])
 
 
 class UpgradeTests(unittest.TestCase):

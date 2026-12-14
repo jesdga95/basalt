@@ -404,14 +404,28 @@ def _extract(archive: Path, dest: Path) -> None:
             # a link in a release archive is never expected: refusing it keeps the swap inside dest
 
 
-def exec_self() -> None:
-    """Replace this process with the same server command: after a swap, the new files are what runs next."""
+def restart_command() -> tuple[str, list[str]] | None:
+    """The command that re-runs this server, with argv[0] resolved: a service often starts it by a bare name on PATH."""
     argv = list(getattr(sys, "orig_argv", None) or sys.argv)
     if not argv:
+        return None
+    program = shutil.which(argv[0]) or (argv[0] if os.path.isabs(argv[0]) else None)
+    if program is None and os.path.basename(argv[0]).lower().startswith("python"):
+        program = sys.executable or None
+    return (program, [program] + argv[1:]) if program else None
+
+
+def exec_self() -> None:
+    """Replace this process with the same server command: after a swap, the new files are what runs next."""
+    command = restart_command()
+    if command is None:
+        print("[server] error: could not restart after the update: the server's command is unknown; start the server again",
+              file=sys.stderr, flush=True)
         return
+    program, argv = command
     print(tagged("update", "restarting into the new release"), flush=True)
     try:
-        os.execv(argv[0], argv)
+        os.execv(program, argv)
     except OSError as e:
         print(f"[server] error: could not restart after the update: {e}; start the server again",
               file=sys.stderr, flush=True)
