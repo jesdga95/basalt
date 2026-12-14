@@ -197,7 +197,7 @@ slot waits for another's turn.
 | `measured_rounds()`, `routed_experts()` | when `measured_rounds()` is true with non-zero `routed_experts()`, `DraftCost` prices draft rows in one unsplit batch window from measured window timings; without `routed_experts()`, `GroupPolicy` and `SpecPolicy` shape groups and whole-round drafting |
 | `BatchSession` hooks (`batch_stage`, `batch_forward`, ...) | the decode rows, as in [batched decoding](batching.md) |
 | `round_begin(slots)` | the model's work before a round's windows (an adaptive tier follows what the slots route); runs also when a model's rounds are sequential windows (`batch_rows` 0) |
-| `slot_logit_bias()` | true when each slot's own `logit_bias` applies to its windows (Qwen4 and Flash-Next, including shared batch windows) |
+| `slot_logit_bias()` | true when each slot's own `logit_bias` applies to its windows (Qwen4, Flash-Next and Gemma 4, including shared batch windows) |
 | `draft_batch(peers, anchors, pos, n, count)` | every slot's drafts in one pass where the drafter can |
 
 ## Porting a model
