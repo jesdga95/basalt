@@ -5,7 +5,7 @@
 ## Add your run
 
 1. Stop any running Basalt server to free the GPUs, then run `basalt-bench --community --model PACK --submitter NAME`. The bench starts the engine once per measurement, shows load progress on stderr, writes its row under `docs/community/runs/` and prints it. GPU 0 runs alone by default. For more cards, list the main card first and give a mode, for example `--gpu 0,1 --gpu-mode peer` or `--gpu 0,1 --gpu-mode split --gpu-share 3,1`. The row records power and sampled clocks for each card the engine identifies, including peers. See [GPUs](configuration/gpus.md) for the modes and shares each model supports.
-2. `--submitter NAME` is required: the name you want shown (one name with no spaces, up to 40 characters; it is not verified). `notes` (up to 200 characters) is optional and added by hand.
+2. `--submitter NAME` is required: the name you want shown (one name with no spaces, up to 40 characters; it is not verified). `--notes TEXT` (up to 200 characters, no links, `@` or markup) is optional; you can also add or edit `notes` in the JSON file by hand.
 3. Review the new file under `docs/community/runs/`, commit it and open a pull request. The file name is the run's id (see below): if you already have a run of the same setup, the bench overwrites that file, keeps its `notes` and says so; check the notes still apply. `--community-dir DIR` writes under another community folder (the one holding `runs/`). If the bench could not write the file, it prints the row and says where to save it.
 
 ### From a release archive

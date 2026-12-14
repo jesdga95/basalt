@@ -26,6 +26,7 @@ struct Options {
     bool community = false, hardware = false;
     std::string submitter;
     int community_power_w = 0;          // the system limit for an integrated GPU, in whole watts
+    std::string notes;                   // --notes: optional note written into the community row
     std::string community_dir;           // --community-dir: the community folder the run file is written under
     int kld_chunks = 20, kld_t = 3;
     std::string quality_ref;
@@ -40,6 +41,7 @@ struct Options {
 
 void usage(const std::string& engine);
 std::string community_submitter_error(const Options& o, std::string& err);
+std::string community_notes_error(const Options& o, std::string& err);
 bool parse_args(int argc, char** argv, Options& o, std::string& err);
 bool config_defaults(const Options& o, const std::string& engine, std::vector<std::string>& args, std::string& err);
 

@@ -73,6 +73,26 @@ std::string community_submitter_error(const Options& o, std::string& err) {
     return err;
 }
 
+// Optional --notes for a community row, matching tools/check_benchmarks.py and tools/community_gate.py.
+std::string community_notes_error(const Options& o, std::string& err) {
+    if (o.notes.empty()) return err;
+    size_t cp = 0;
+    for (unsigned char c : o.notes) {
+        if ((c & 0xc0) != 0x80) ++cp;
+        if (c < 0x20 || c == 0x7f) { err = "--notes must not contain control characters"; return err; }
+        if (c == '<' || c == '>' || c == '`' || c == '\\') { err = "--notes must not contain markup characters (< > ` \\)"; return err; }
+        if (c == '@') { err = "--notes must not contain @ mentions or addresses"; return err; }
+    }
+    if (cp > 200) { err = "--notes must be at most 200 characters"; return err; }
+    std::string low = o.notes;
+    for (char& c : low) c = (char) std::tolower((unsigned char) c);
+    if (low.find("://") != std::string::npos || low.find("www.") != std::string::npos || low.find("](") != std::string::npos)
+        err = "--notes must not contain links";
+    else if (low.find("lossy") != std::string::npos)
+        err = "--notes must not mention LOSSY";
+    return err;
+}
+
 bool parse_args(int argc, char** argv, Options& o, std::string& err) {
     bool power_label_set = false;
     for (int i = 1; i < argc; ++i) {
@@ -110,6 +130,7 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--gpu-share") o.gpu_share = next("--gpu-share");
         else if (a == "--hardware") o.hardware = true;
         else if (a == "--submitter") o.submitter = next("--submitter");
+        else if (a == "--notes") o.notes = next("--notes");
         else if (a == "--community-dir") o.community_dir = next("--community-dir");
         else if (a == "--fixtures") o.fixtures = next("--fixtures");
         else if (a == "-o") o.format = next("-o");
@@ -207,7 +228,9 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         }
         // an engine flag is refused first (in main, which asks the engine whether it is lossy): a run with one needs no submitter
         if (o.passthrough.empty() && o.sets.empty() && !community_submitter_error(o, err).empty()) return false;
+        if (!community_notes_error(o, err).empty()) return false;
     }
+    if (!o.notes.empty() && !o.community) { err = "--notes needs --community"; return false; }
     if (!o.community_dir.empty() && !o.community) { err = "--community-dir needs --community"; return false; }
     if (o.reps < 1) { err = "-r needs N >= 1"; return false; }
     if (o.format != "md" && o.format != "json") { err = "-o takes md or json"; return false; }

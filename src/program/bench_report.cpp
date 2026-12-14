@@ -266,6 +266,7 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
         char day[16] = {};
         std::strftime(day, sizeof day, "%Y-%m-%d", std::localtime(&now));
         crow.submitter = o.submitter;
+        crow.notes = o.notes;
         crow.date = day;
         crow.commit = BASALT_BENCH_GIT;
         crow.engine_version = BASALT_VERSION;
@@ -528,7 +529,7 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
         if (added && edit.replaced) {
             basalt::log::info("basalt-bench", "%s already held a run of this setup (submitter, model, quant, GPUs, mode, shares, CPU, RAM, system): it was overwritten",
                               edit.path.c_str());
-            if (!edit.notes.empty())
+            if (!edit.notes.empty() && o.notes.empty())
                 basalt::log::info("basalt-bench", "its notes were kept: \"%s\". Check they still apply to this run", edit.notes.c_str());
             basalt::log::info("basalt-bench", "review the file, commit it and open a pull request (docs/community.md)");
         } else if (added) {
