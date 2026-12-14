@@ -89,6 +89,8 @@ int64_t choose_resident_room(const std::vector<uint64_t>& slot_bytes, uint64_t b
 /// when it holds every expert of the complement (`complement_bytes`), so nothing is left to the files; otherwise 0,
 /// and the budget keeps the hottest experts it holds with no lend region.
 uint64_t budget_lend_room(uint64_t budget_bytes, uint64_t complement_bytes);
+bool derived_pin_budget_allowed(bool pin, uint64_t budget_bytes, bool bounded_registration);
+bool budget_drops_lend(bool what_fits, bool derived_pin_budget, bool pin, uint64_t budget_bytes);
 
 /// The adaptive tier swapped `in` into a GPU slot and `out` out of it: `out` takes `in`'s place in the compact copy
 /// (the caller copies out's bytes there).  False, and nothing changed, unless `in` is in the copy and `out` is not.

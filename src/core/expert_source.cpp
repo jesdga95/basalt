@@ -155,6 +155,14 @@ uint64_t budget_lend_room(uint64_t budget_bytes, uint64_t complement_bytes) {
     return budget_bytes > 0 && budget_bytes >= complement_bytes ? budget_bytes : 0;
 }
 
+bool derived_pin_budget_allowed(bool pin, uint64_t budget_bytes, bool bounded_registration) {
+    return pin && budget_bytes == 0 && bounded_registration;
+}
+
+bool budget_drops_lend(bool what_fits, bool derived_pin_budget, bool pin, uint64_t budget_bytes) {
+    return what_fits || derived_pin_budget || (pin && budget_bytes == 0);
+}
+
 bool exchange_cache_complement(std::vector<uint64_t>& offsets, size_t in, size_t out) {
     if (in == out || in >= offsets.size() || out >= offsets.size() || offsets[in] == kNoCacheComplement ||
         offsets[out] != kNoCacheComplement) return false;
