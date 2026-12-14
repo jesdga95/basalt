@@ -51,6 +51,8 @@ bool Engine::hold_pool_floor(std::string& e) {
     };
     std::vector<basalt::core::KvFloorCard> cards;
     std::vector<uint64_t> have;   // each side's pages out now: the cells the start backed, part of the floor
+    std::vector<int64_t> rooms;   // each side's free memory above the reserve and the headroom, read once: the refusal's
+                                  // count and the cut that makes it come from the same reading
     for (int k = 0; k <= (int) stages.size(); ++k) {
         const KvSide sd = kv_side(k);
         const basalt::core::OnDevice on(sd.dev);
@@ -69,9 +71,11 @@ bool Engine::hold_pool_floor(std::string& e) {
         plan.first = [first, cells, beside](int64_t p) { return beside + basalt::core::session_kv_bytes_for(*first, cells(*first, p)); };
         const CacheTail tail = tail_of(*sd.cache);
         const int dev = k == 0 ? home_dev() : sd.dev;
+        const int64_t room = free_room(sd);
         cards.push_back({stages.empty() ? std::string() : "CUDA" + std::to_string(dev), std::move(plan),
-                         pool_floor_room(out, free_room(sd), tail, lowest_cut(tail, cache_floor_slots_side(sd)))});
+                         pool_floor_room(out, room, tail, lowest_cut(tail, cache_floor_slots_side(sd)))});
         have.push_back(out);
+        rooms.push_back(room);
     }
     e = basalt::core::kv_floor_refusal(o.kv_floor, cards);
     if (!e.empty()) return false;
@@ -80,7 +84,7 @@ bool Engine::hold_pool_floor(std::string& e) {
         const basalt::core::OnDevice on(sd.dev);
         const basalt::core::KvFloorCard& card = cards[(size_t) k];
         const uint64_t bytes = card.plan.bytes(o.kv_floor);
-        const int64_t lack = bytes > have[(size_t) k] ? (int64_t) (bytes - have[(size_t) k]) : 0, room = free_room(sd);
+        const int64_t lack = bytes > have[(size_t) k] ? (int64_t) (bytes - have[(size_t) k]) : 0, room = rooms[(size_t) k];
         const int64_t slots = sd.cache->slots();
         // the pages the free memory does not cover come off the cache's tail (the room counted it, so there is a cut)
         const CacheTail tail = tail_of(*sd.cache);
@@ -90,7 +94,7 @@ bool Engine::hold_pool_floor(std::string& e) {
             return false;
         }
         if (cut < tail.mapped &&
-            !graph_room_side(sd, (uint64_t) (tail.mapped - cut) + (uint64_t) std::max<int64_t>(0, room), e, "the KV floor", nullptr, pool_headroom()))
+            !graph_room_side(sd, (uint64_t) (tail.mapped - cut) + (uint64_t) std::max<int64_t>(0, room), e, "the KV floor", nullptr, pool_headroom(), cut))
             return false;
         if (sd.cache->slots() == slots)
             basalt::log::info("basalt kv", "%sthe KV floor's %.0f MiB fit the room beside the expert cache: the placement is as "

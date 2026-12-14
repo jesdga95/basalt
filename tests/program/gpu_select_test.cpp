@@ -134,6 +134,12 @@ int main() {
                   "{\"arch\":\"qwen4exp\",\"model\":\"Qwen3.8-Flash-Next\",\"community_kv\":\"\",\"quality_flags\":\"\",\"quality_window\":\"0\","
                   "\"lossy\":\"--route-tail-skip\",\"spec\":8,\"max_context\":8192,\"devices\":\"\",\"cards\":[],\"mode\":\"\",\"shares\":[],"
                   "\"notes\":[],\"warning\":\"\",\"error\":\"\",\"visible_count\":0}");
+        CHECK_STR(gpu_plan_json({}, GpuChoice{}, "qwen35", "", 0, 0, 0, "Qwen3.8-27B", "", "",
+                                "{\"supported\":[\"fp16\",\"k8v5\"],\"default\":\"fp16\",\"experimental\":[\"k8v5\"]}"),
+                  "{\"arch\":\"qwen35\",\"model\":\"Qwen3.8-27B\",\"community_kv\":\"\",\"quality_flags\":\"\",\"quality_window\":\"0\","
+                  "\"lossy\":\"\",\"kv\":{\"supported\":[\"fp16\",\"k8v5\"],\"default\":\"fp16\",\"experimental\":[\"k8v5\"]},"
+                  "\"spec\":0,\"max_context\":0,\"devices\":\"\",\"cards\":[],\"mode\":\"\",\"shares\":[],"
+                  "\"notes\":[],\"warning\":\"\",\"error\":\"\",\"visible_count\":0}");
         // every error text of the setting rules
         CHECK_STR(pick("0,1", v).error, "gpu 0,1 names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md");
         CHECK_STR(pick("1,0", v).error, "gpu 1,0 names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md");

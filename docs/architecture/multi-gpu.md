@@ -93,6 +93,7 @@ given `gpu-share` is used for every use; otherwise the default depends on what i
 | Piece | Where |
 | --- | --- |
 | Parsing `gpu`, `gpu-mode`, `gpu-share`; `GpuMode`, `GpuModes` and their refusals; the card table; `CUDA_VISIBLE_DEVICES` narrowing; the `--gpu-plan` JSON | `include/basalt/program/gpu_select.hpp`, `src/program/gpu_select.cpp` |
+| The `--gpu-plan` memory section: `ModelAdapter::plan_memory`, the verdict and the largest contexts | `include/basalt/model/memory_plan.hpp`, `src/model/memory_plan.cpp`, each model's `plan_memory` |
 | `GpuCards` (the cards main first, the mode, the shares, the diagnostic cut), `shares_for`, `split_cut`, `deal_experts`, `stage_cuts`, the start lines | `include/basalt/model/multi_gpu.hpp`, `src/model/multi_gpu.cpp` |
 | Peer's driver | `include/basalt/model/peer_hooks.hpp` |
 | Split's driver | `include/basalt/model/split_hooks.hpp`, `src/model/split_hooks.cpp` |

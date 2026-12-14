@@ -197,6 +197,43 @@ class EngineControl:
                 if line.startswith("TRACE path="):
                     return {"path": line[len("TRACE path="):]}
 
+    def clear_cache(self, timeout: float = 300.0) -> dict:
+        """CACHE CLEAR: the engine empties the conversation cache's RAM tier and deletes the disk tier's conversations
+        (nothing is written on the way), and answers {"conversations", "ram_mib", "disk_conversations", "disk_mib"}.
+        The line goes over stdin like STOP, so neither the service FIFO nor the control lines are held: no request in
+        flight is touched, and the engine runs it once the request it is on has ended (between two batch windows when
+        slots decode). One at a time. TimeoutError when it did not answer in time; it is then still queued and runs
+        when the engine reaches it. The engine's refusal comes back as its ValueError."""
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        with self.cache_lock:
+            q = self.cache_q
+            while True:                                   # an earlier call's late answer is not this one's
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+            self._send("CACHE CLEAR")
+            deadline = time.monotonic() + timeout
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("the engine did not answer the CACHE CLEAR command")
+                try:
+                    line = q.get(timeout=left)
+                except queue.Empty:
+                    raise TimeoutError("the engine did not answer the CACHE CLEAR command") from None
+                if line is None:
+                    raise EngineDied("the engine ended")
+                line = line.strip()
+                if line.startswith("CACHE ERR"):
+                    raise ValueError(line[len("CACHE ERR"):].strip() or "the engine refused to clear the cache")
+                out = {}
+                for kv in line.split()[1:]:
+                    k, _, v = kv.partition("=")
+                    out[k] = int(v) if v.isdigit() else v
+                return out
+
     ENC_TIMEOUT_S = 300.0
 
     def encode_images(self, jobs: list, timeout: float | None = None, *, register: bool = False) -> list[str]:

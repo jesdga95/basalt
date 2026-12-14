@@ -38,7 +38,7 @@ Each entry is checked before anything loads, by the engine's own rules:
 | Value the model refuses (`max-context` past its maximum) | stops the start | stops the start |
 | Unknown name | stops the start | stops the start |
 
-`kv` takes each model's own values (`fp8` or `fp16` for DeepSeek); another value stops the start. Two aliases that are the same, or two entries sharing a cache
+`kv` takes each model's own values (`fp8` or `fp16` for DeepSeek); another value stops the start with the model's accepted values named. Two aliases that are the same, or two entries sharing a cache
 directory, stop the start too.
 
 What the settings alone can say (a malformed file, a missing model file, a taken port) is checked first and exits at once. The server then
@@ -55,7 +55,11 @@ models are configured. With one model configured, a request may leave `model` ou
 `/v1/models` shows `loaded`, `loading`, `unloaded` or `failed`. A checked model's row also names its context as `context_length`
 (beside `meta.n_ctx`) and the reasoning effort tiers its template takes as `reasoning.supported_efforts`, the two fields following
 OpenRouter's /models shape: the tiers run highest first and `none` (thinking off) last, so a client already parsing OpenRouter's
-listing reads the row as is; a row of a model not checked yet carries the config's context alone.
+listing reads the row as is. The KV cache formats the model takes for `kv` are the row's `kv` object: `supported` lists them
+with the default first, `default` names the default and `experimental` lists the supported ones that are experimental (empty for none), as in
+`"kv": {"supported": ["fp16", "int8", "k8v5"], "default": "fp16", "experimental": ["k8v5"]}`. A model that takes no `kv` has no such
+field. Each model declares its list once in the engine, and the `kv` row of [the settings table](index.md#context-and-kv-cache) matches
+it. A row of a model not checked yet carries the config's context alone.
 
 Clients wait through a swap; they do not get a 503 for it. A streamed response sends keep-alive comments every 10 s while it waits.
 
