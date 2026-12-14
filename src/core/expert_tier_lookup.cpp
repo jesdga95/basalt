@@ -455,6 +455,9 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
 
 bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     if (homes_.peer == 0 || spare_[(size_t) layer] < 0) return false;
+    // An ineligible peer must leave the spare and ownership untouched for the main-card claim.
+    const auto* peer = peer_for(layer);
+    if (!peer || !ram_allocations_[layer].can_copy_on(peer->device(), ram_pins_[layer])) return false;
     const size_t base = (size_t) layer * n_expert_;
     int32_t slot = -1;
     uint64_t oldest = ~0ull;
@@ -681,7 +684,8 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     core::PeerExperts* pc = peer_for(layer);   // this layer's second card: it computes the experts it fetches
     const double link0 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link0 : 1.0;
     const double link1 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link1 : 1.0;
-    int far = pc ? std::min(core::policy::adaptive_peer_bus_count(left, link0, link1), pc->scratch_free()) : 0;
+    const bool peer_can_fetch = pc && np > 0 && ram_allocations_[layer].can_copy_on(pc->device(), ram_pins_[layer]);
+    int far = peer_can_fetch ? std::min(core::policy::adaptive_peer_bus_count(left, link0, link1), pc->scratch_free()) : 0;
     const auto earns_slot = [&](int i) -> bool {
         if (s_.admit_uses > 0 && !lk.again[i]) return false;
         if (s_.admit_margin > 0 && !looks_.empty()) {

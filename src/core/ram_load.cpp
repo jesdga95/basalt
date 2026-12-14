@@ -391,7 +391,12 @@ static cudaError_t check_expert_mapping(int main, const std::vector<int>& cards,
 }
 
 bool RamAllocation::allocate_experts(std::vector<RamAllocation>& out, const std::vector<uint64_t>& spans,
-                                     bool huge, bool all_devices, std::string& err) {
+                                     bool huge, const std::vector<int>& layer_peers, std::string& err) {
+    if (!layer_peers.empty() && layer_peers.size() != spans.size()) {
+        err = "expert layer and peer counts differ";
+        return false;
+    }
+    const auto peer_at = [&](size_t layer) { return layer_peers.empty() ? -1 : layer_peers[layer]; };
     out.clear();
     out.resize(spans.size());
     const uint64_t granularity = platform::kPreferHostVmm ? vmm::host_granularity() : 0;
@@ -407,9 +412,14 @@ bool RamAllocation::allocate_experts(std::vector<RamAllocation>& out, const std:
             return false;
         }
         std::vector<int> cards{main};
-        if (all_devices)
-            for (int d = 0; d < count; ++d)
-                if (d != main && vmm::host_mappable(d)) cards.push_back(d);
+        for (int d : layer_peers) {
+            if (d < -1 || d >= count) {
+                err = "invalid expert peer device";
+                return false;
+            }
+            if (d >= 0 && std::find(cards.begin(), cards.end(), d) == cards.end() && vmm::host_mappable(d))
+                cards.push_back(d);
+        }
         std::string why;
         if (check_expert_mapping(main, cards, nullptr, why) != cudaSuccess) {
             err = "before expert pinning: " + why;
@@ -434,7 +444,7 @@ bool RamAllocation::allocate_experts(std::vector<RamAllocation>& out, const std:
             }
             RamAllocation& a = out[kept];
             int code = 0;
-            a.data_ = vmm::alloc_host(spans[kept], a.capacity_, all_devices, &code);
+            a.data_ = vmm::alloc_host(spans[kept], a.capacity_, false, &code, peer_at(kept), &a.vmm_readers_);
             if (!a.data_) {
                 if (code != CUDA_ERROR_OUT_OF_MEMORY) {
                     err = "expert host VMM allocation failed at layer " + std::to_string(kept) +
@@ -447,7 +457,7 @@ bool RamAllocation::allocate_experts(std::vector<RamAllocation>& out, const std:
             }
             a.bytes_ = spans[kept];
             a.allocation_pinned_ = true;
-            a.vmm_shared_ = all_devices && count > 1;
+            a.vmm_shared_ = a.vmm_readers_.size() > 1;
             a.vmm_device_ = a.vmm_shared_ ? -1 : main;
             {
                 std::lock_guard<std::mutex> lk(g_host_vmm_mu);
@@ -455,7 +465,7 @@ bool RamAllocation::allocate_experts(std::vector<RamAllocation>& out, const std:
                 track.pinned += a.capacity_;
             }
             *a.data_ = 0;  // the loader has not filled this span yet
-            const auto status = check_expert_mapping(main, cards, a.data_, why);
+            const auto status = check_expert_mapping(main, a.vmm_readers_, a.data_, why);
             if (status != cudaSuccess) {
                 if (pin.measuring && status == cudaErrorMemoryAllocation) finish_pin_probe(peak);
                 err = "expert pinning failed: " + why;
@@ -471,7 +481,7 @@ bool RamAllocation::allocate_experts(std::vector<RamAllocation>& out, const std:
         if (pin.measuring) finish_pin_probe(peak);
     }
     for (size_t i = kept; i < spans.size(); ++i) {
-        if (!out[i].allocate(spans[i], !managed, huge, all_devices)) {
+        if (!out[i].allocate(spans[i], !managed, huge, false, peer_at(i))) {
             err = "cannot allocate RAM expert layer " + std::to_string(i);
             return false;
         }
@@ -495,7 +505,13 @@ RamAllocation& RamAllocation::operator=(RamAllocation&& other) noexcept {
     return *this;
 }
 
-bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devices) {
+bool RamAllocation::can_copy_on(int device, const RamPin& pin) const {
+    if (device < 0 || !data_ || !bytes_ || pin.registered_bytes < bytes_) return false;
+    // The ordinary registration path uses cudaHostRegisterPortable. VMM grants access per device.
+    return !allocation_pinned_ || std::find(vmm_readers_.begin(), vmm_readers_.end(), device) != vmm_readers_.end();
+}
+
+bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devices, int peer) {
     reset();
     if (!bytes) return true;
     if (bytes > SIZE_MAX - ((2ull << 20) - 1)) return false;
@@ -510,7 +526,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                 (void) cudaGetLastError();
                 cur_dev = 0;
             }
-            const bool shared = all_devices && multi_gpu;
+            const bool shared = multi_gpu && (all_devices || (peer >= 0 && peer != cur_dev && vmm::host_mappable(peer)));
             HostVmmTrack& track = shared ? g_host_vmm_shared : g_host_vmm_dev[cur_dev];
             uint64_t budget = 0;
             std::string why;
@@ -559,6 +575,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                 if constexpr (platform::kBoundHostRegistration) {
                     uint64_t min_nvml_vf = ~uint64_t(0), min_cuda_vf = ~uint64_t(0);
                     bool has_nvml = false;
+    vmm_readers_ = std::move(other.vmm_readers_);
                     if (min_mapped_vram(min_nvml_vf, min_cuda_vf, has_nvml)) {
                         uint64_t vram_cap = 0;
                         if (has_nvml) {
@@ -589,7 +606,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
             // Track cumulative host-VMM allocations per adapter (or across adapters for shared peer mappings)
             // so multi-layer loops stay below WDDM host commit and hidden local VidMm ceilings.
             if ((!track.budget_known && !known) || bytes <= remaining) {
-                data_ = vmm::alloc_host(bytes, capacity_, all_devices);
+                data_ = vmm::alloc_host(bytes, capacity_, all_devices, nullptr, peer, &vmm_readers_);
                 if (data_ != nullptr) {
                     bool post_ok = true;
                     if constexpr (platform::kBoundHostRegistration) {
@@ -614,6 +631,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                     vmm_capped_ = true;
                 }
             } else {
+                    if (shared && !all_devices) return check_dev(cur_dev) && check_dev(peer);
                 vmm_capped_ = true;
             }
         }
@@ -666,6 +684,7 @@ RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bou
     }
     return pin_ram(allocation.data(), allocation.capacity(), allocation.bytes(), bounds, mapped, device);
 }
+                        vmm_readers_.clear();
 
 std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations, bool mapped) {
     std::vector<uint8_t*> ordinary;
@@ -718,6 +737,7 @@ std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std:
         }
         for (size_t i = 0; i < n; ++i) {
             if (spans[i] == nullptr) continue;
+    vmm_readers_.clear();
             const uint64_t padded = ram_padded(bytes[i]);
             // Adapter usage can lag registration; also charge each span against the initial allowance.
             const uint64_t remaining = known ? (budget > pinned ? budget - pinned : 0) : ~uint64_t(0);

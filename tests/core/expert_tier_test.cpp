@@ -11,11 +11,14 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace basalt;
@@ -81,6 +84,19 @@ struct Model {
         for (auto it = res[(size_t) layer].begin(); it != res[(size_t) layer].end(); ++it)
             if (it->second < victim->second) victim = it;
         *victim = {e, now};
+    }
+};
+
+// Holds a stream until `open`, two seconds at most; `late`: it was not opened by then.
+struct Gate {
+    std::atomic<bool> open{false}, late{false};
+    static void CUDART_CB hold(void* p) {
+        Gate& g = *(Gate*) p;
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!g.open && !g.late) {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+            g.late = std::chrono::steady_clock::now() > end;
+        }
     }
 };
 
@@ -356,7 +372,8 @@ int main() {
         }
         cudaFreeHost(h_rows);
     }
-    // a second card holding homes of its own: a lookup of one of them is a second card hit, and its slots hold the pack's bytes
+    // a second card holding homes of its own: a lookup of one of them is a second card hit, its slots hold the pack's bytes, and
+    // the copies queued behind the main card's work leave the caller free, as that work can wait for what it does next
     if (n_dev >= 2) {
         core::ExpertTierSpec spec;
         spec.area = "basalt test";
@@ -399,30 +416,44 @@ int main() {
         if (!ok) std::fprintf(stderr, "two cards: %s\n", err.c_str());
         CHECK(ok);
         if (ok) {
+            uint8_t first[kLayers][kExperts];   // the homes the second card starts with
+            for (int l = 0; l < kLayers; ++l)
+                for (int e = 0; e < kExperts; ++e) first[l][e] = tier.locate(l, e).peer != nullptr;
+            cudaStream_t main_st = nullptr;
+            CHECK(cudaStreamCreate(&main_st) == cudaSuccess);
+            bool held = false;
             Lcg r{99};
-            for (int t = 0; t < 400; ++t) {
+            for (int t = 0; t < 1000 && !held; ++t) {   // from token 400 on the routing leaves the odd ones alone: others take their place
                 tier.begin_token(1);
-                for (int l = 0; l < kLayers; ++l) {
+                for (int l = 0; l < kLayers && !held; ++l) {
                     int32_t ids[6];
                     int n = 0;
                     while (n < 6) {
                         const int e = (int) (r.next() % kExperts);
-                        bool dup = false;
-                        for (int j = 0; j < n; ++j) dup = dup || ids[j] == e;
-                        if (!dup) ids[n++] = e;
+                        bool skip = t >= 400 && e % 2 && first[l][e];
+                        for (int j = 0; j < n; ++j) skip = skip || ids[j] == e;
+                        if (!skip) ids[n++] = e;
                     }
                     core::ExpertTier::Lookup lk;
                     CHECK(tier.lookup(l, ids, 6, lk, err));
                     tier.fetch(l, lk);
                     tier.await_fetch(nullptr);
                     tier.promote(l, lk);
-                    tier.mark_gap(nullptr);
+                    Gate gate;
+                    CHECK(cudaLaunchHostFunc(main_st, Gate::hold, &gate) == cudaSuccess);
+                    tier.mark_gap(main_st);
+                    tier.pump(-1, 3);
+                    held = gate.late;
+                    gate.open = true;
                     tier.pump(l, 3);
+                    CHECK(cudaStreamSynchronize(main_st) == cudaSuccess);
                 }
             }
+            CHECK(!held);
             tier.settle();
+            cudaStreamDestroy(main_st);
             CHECK(tier.offloaded() > 0);
-            int peer_seen = 0;
+            int peer_seen = 0, moved = 0;
             std::vector<uint8_t> back(blob);
             for (int l = 0; l < kLayers; ++l)
                 for (int e = 0; e < kExperts; ++e) {
@@ -432,10 +463,11 @@ int main() {
                     CHECK(cudaMemcpy(back.data(), where, blob, cudaMemcpyDefault) == cudaSuccess);
                     CHECK(std::memcmp(back.data(), data.data() + ((size_t) l * kExperts + (size_t) e) * blob, blob) == 0);
                     peer_seen += src.peer != nullptr;
+                    moved += src.peer != nullptr && !first[l][e];
                 }
-            CHECK(peer_seen > 0);
-            std::printf("expert_tier_test: two cards, %lld second-card or bus-fetched lookups, %d experts held by the second card\n",
-                        (long long) tier.offloaded(), peer_seen);
+            CHECK(peer_seen > 0 && moved > 0);
+            std::printf("expert_tier_test: two cards, %lld second-card or bus-fetched lookups, %d experts held by the second card, "
+                        "%d of them moved there\n", (long long) tier.offloaded(), peer_seen, moved);
         }
         cudaFreeHost(h_rows);
     }

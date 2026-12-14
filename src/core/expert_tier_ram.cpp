@@ -141,7 +141,12 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     }
     const bool huge = !core::pin_reaches_cma(ram_total);
     if (cover_ > 0) {
-        if (!core::RamAllocation::allocate_experts(ram_allocations_, spans, huge, !peers_.empty(), err)) {
+        std::vector<int> layer_peers;
+        if (!peers_.empty()) {
+            layer_peers.reserve(n_layers_);
+            for (int l = 0; l < n_layers_; ++l) layer_peers.push_back(peer_for(l)->device());
+        }
+        if (!core::RamAllocation::allocate_experts(ram_allocations_, spans, huge, layer_peers, err)) {
             err = s_.name + ": " + err;
             return false;
         }

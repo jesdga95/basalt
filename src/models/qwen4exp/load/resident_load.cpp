@@ -64,6 +64,8 @@ int resident_load(Context& context) {
         // host buffer the engine takes later is allocated or held by now, so the copy takes what is above that, less
         // the driver's tracking of its own pages.
         src.set_file_cache(*context.file_cache);
+        // A non-exclusive peer can open after the complement is planned.
+        src.set_shared_readers(!stages.empty() || o.peer_device >= 1 || !o.peer_devices.empty());
         {
             const uint64_t gpu_held = std::min(expert_total_bytes, cache_fill_bytes + peer_only_bytes);
             const uint64_t complement = expert_total_bytes - gpu_held;

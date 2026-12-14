@@ -62,7 +62,7 @@ int main(int argc, char** argv) {
         pin_calibration.measuring = true;
         std::vector<RamAllocation> tier;
         std::string err;
-        RamAllocation::allocate_experts(tier, {2ull << 20, 2ull << 20}, false, true, err);
+        RamAllocation::allocate_experts(tier, {2ull << 20, 2ull << 20}, false, {peer, peer}, err);
         require(false, "probe should exit with a measurement");
     }
     uint64_t allowance = 0;
@@ -76,6 +76,7 @@ int main(int argc, char** argv) {
     if (cards > 1) {
         ck(cudaSetDevice(1));
         (void) host_pin_budget(allowance, why);
+    const int peer = cards > 1 && vmm::host_mappable(1) ? 1 : -1;
         ck(cudaGetDevice(&current));
         require(current == 1, "budget probe switched away from the helper card");
         ck(cudaSetDevice(0));
@@ -171,11 +172,13 @@ int main(int argc, char** argv) {
         const bool host_vmm = vmm::host_granularity() > 0;
         if (!host_vmm) std::printf("host VMM unavailable; ordinary registration tested\n");
         if (host_vmm) {
-            pin_calibration = {false, true, PinCalibration::default_reserve + (16ull << 20)};
+            pin_calibration = {};
+            pin_calibration.calibrated = true;
+            pin_calibration.peak = PinCalibration::default_reserve + (16ull << 20);
             for (bool shared : {true, false}) {
                 std::vector<RamAllocation> tier;
                 std::string err;
-                require(RamAllocation::allocate_experts(tier, {chunk, chunk + 1}, false, shared, err),
+                require(RamAllocation::allocate_experts(tier, {chunk, chunk + 1}, false, {shared ? peer : -1, -1}, err),
                         "dynamic expert tier allocation");
                 int current = -1;
                 ck(cudaGetDevice(&current));
@@ -185,7 +188,15 @@ int main(int argc, char** argv) {
                     require(tier[i].allocation_pinned() && pins[i].registered_bytes == tier[i].capacity(),
                             "dynamic expert pinned bytes");
                     std::memset(tier[i].data(), 0x37, chunk);
-                    roundtrip(tier[i].data(), chunk, shared ? cards : 1);
+                    const bool allow_peer = shared && peer == 1 && i == 0;
+                    require(tier[i].can_copy_on(0, pins[i]), "main card lost its mapping");
+                    require(tier[i].can_copy_on(1, pins[i]) == allow_peer, "incorrect peer mapping");
+                    require(!tier[i].can_copy_on(2, pins[i]), "unassigned card received a mapping");
+                    RamAllocation moved = std::move(tier[i]);
+                    require(!tier[i].can_copy_on(0, pins[i]) && moved.can_copy_on(0, pins[i]) &&
+                            moved.can_copy_on(1, pins[i]) == allow_peer, "mapping did not follow its allocation");
+                    tier[i] = std::move(moved);
+                    roundtrip(tier[i].data(), chunk, allow_peer ? 2 : 1);
                     unpin_ram(tier[i].data(), pins[i]);
                 }
             }
@@ -193,10 +204,10 @@ int main(int argc, char** argv) {
                 pin_calibration.peak = PinCalibration::default_reserve + chunk;
                 std::vector<RamAllocation> tier;
                 std::string err;
-                require(RamAllocation::allocate_experts(tier, {chunk, chunk}, false, true, err), "cap test");
+                require(RamAllocation::allocate_experts(tier, {chunk, chunk}, false, {peer, peer}, err), "cap test");
                 require(tier[0].allocation_pinned() && tier[1].vmm_capped(), "cap did not keep one layer");
                 pin_calibration.peak = 0;
-                require(RamAllocation::allocate_experts(tier, {chunk}, false, true, err), "zero peak");
+                require(RamAllocation::allocate_experts(tier, {chunk}, false, {peer}, err), "zero peak");
                 require(!tier[0].allocation_pinned() && tier[0].vmm_capped(), "zero limit must stay pageable");
             }
             pin_calibration = {};
@@ -214,6 +225,10 @@ int main(int argc, char** argv) {
                 ck(cudaSetDevice(d));
                 int32_t* gpu = nullptr;
                 ck(cudaMalloc(&gpu, 128));
+                require(!tier[1].can_copy_on(1, RamPin{}), "pageable layer allowed a peer copy");
+                RamPin partial;
+                partial.registered_bytes = chunk - 1;
+                require(!tier[1].can_copy_on(1, partial), "partial pin allowed a swap through the tail");
                 basalt::kernels::copy_i32_from_mapped(gpu, (const int32_t*) src, 32, nullptr);
                 int32_t back[32]{};
                 ck(cudaMemcpy(back, gpu, sizeof back, cudaMemcpyDeviceToHost));

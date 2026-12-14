@@ -412,6 +412,8 @@ public:
     void set_homes_reserve(uint64_t bytes) { homes_reserve_ = bytes; }
     /// The shape of the file cache the experts left in the file read through: the top-up leaves its floor free.
     void set_file_cache(const FileCache& c) { file_cache_ = c; }
+    /// Split stages use device aliases and peer swaps copy directly to and from this arena.
+    void set_shared_readers(bool on) { shared_readers_ = on; }
     /// Debug: whether `bytes` equal the expert's bytes in the model files.
     bool equals_file(int64_t layer, int64_t expert, const uint8_t* bytes) const;
     /// With the compact copy ready: blobs read from the mapped file since (what the plain mmap mode may read from
@@ -485,6 +487,7 @@ private:
     std::vector<detail::HomeRegion> homes_;
     uint64_t homes_reserve_ = 0;
     FileCache file_cache_;
+    bool shared_readers_ = true;
     bool exchange_live() const;   // a staged exchange's buffer is still read in place of a slot
     uint64_t homes_next_ = 0;   // the next region's base (0: none yet)
     std::vector<std::pair<size_t, uint64_t>> homes_pending_;   // (expert index, place) of an uncommitted take
