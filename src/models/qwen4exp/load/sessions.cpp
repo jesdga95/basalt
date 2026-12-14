@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "context.hpp"
@@ -251,6 +252,29 @@ int sessions(Context& context) {
         void reset() { if (active) { basalt::core::qsa_set_kv_elastic(0); active = false; } }
         ~KvElasticGuard() { reset(); }
     } kv_elastic_guard;
+    // ---- THE KV FLOOR (--kv-pool full|N).  The sessions of a card take their K/V pages from one reservoir
+    // (core::KvReservoir), opened here before any of them backs a cell; the floor itself is held once the start has
+    // placed everything else (serve: Engine::hold_pool_floor), the cells backed by then counting toward it.  Without
+    // the elastic KV every session's K/V is allocated whole at start and never given back: any floor is held already.
+    struct KvReservoirGuard {
+        std::vector<int> devs;
+        ~KvReservoirGuard() { for (const int d : devs) basalt::core::KvArena::set_card_reservoir(d, nullptr); }
+    } kv_reservoir_guard;
+    if (o.kv_floor != 0 && (kv_floor <= 0 || !basalt::core::vmm::supported())) {
+        basalt::log::info("basalt kv", "qwen4exp: --kv-pool %s: every session's KV is allocated whole at start and held, so "
+                             "the floor is held already", basalt::core::kv_floor_text(o.kv_floor).c_str());
+    } else if (o.kv_floor != 0) {
+        for (size_t k = 0; k <= stages.size(); ++k) {
+            const int dev = k == 0 ? 0 : stages[k - 1]->dev;
+            const basalt::core::OnDevice on_k(dev);
+            auto pool = std::make_unique<basalt::core::SharedKvPool>();
+            if (std::string why; !pool->open_reservoir(why))
+                return fatal_start_error("--kv-pool " + basalt::core::kv_floor_text(o.kv_floor) + ", CUDA" + std::to_string(dev) + ": " + why);
+            basalt::core::KvArena::set_card_reservoir(dev, &pool->reservoir);
+            kv_reservoir_guard.devs.push_back(dev);
+            context.kv_pools.push_back(std::move(pool));
+        }
+    }
     // ---- CUDA0's session, and the stages' sessions: sized to each device's own layer range (the carve).  A
     // stage that runs [lb, le) carves only those layers' GDN rows and QSA pools - before the carve every stage
     // held all 48 layers' state whatever layers it ran, which is the same disease the chunked-QSA-prefill PR

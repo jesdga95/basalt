@@ -253,7 +253,7 @@ def _read_pdf(data: bytes, name: str, want) -> tuple[int, str | None, tuple]:
     try:
         from pypdf import PdfReader
     except ImportError:
-        raise ValueError("this server cannot read PDF documents: pypdf is missing (pip install -r requirements.txt)") \
+        raise ValueError("this server cannot read PDF documents: pypdf is missing (`uv sync` in the Basalt folder)") \
             from None
     logging.getLogger("pypdf").setLevel(logging.ERROR)     # damaged-but-readable files warn on every object
     t0 = time.monotonic()
