@@ -484,9 +484,9 @@ int run_batch_plan_test() {
         basalt::program::serve::SpecPolicy cold;
         check(cold.draft(8), "SpecPolicy: first round starts on arm 0");
         cold.observe(100, 100.0 / 0.60);
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < basalt::program::serve::SpecPolicy::kMaxColdDiscards; ++i) {
             check(cold.draft(8), "SpecPolicy: discarded cold rounds stay on arm 0 without consuming samples");
-            check(cold.discard(), "SpecPolicy: up to 3 consecutive cold rounds are discarded");
+            check(cold.discard(), "SpecPolicy: up to kMaxColdDiscards consecutive cold rounds are discarded");
         }
         check(cold.draft(8), "SpecPolicy: fourth cold round stays on arm 0");
         check(!cold.discard(), "SpecPolicy: persistent cold rounds stop discarding after cap so thrash is observed");

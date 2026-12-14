@@ -318,7 +318,7 @@ private:
 /// wait before the next, up to kBackoffMax times. A lone slot always takes arm 0.
 class RoundArms {
 public:
-    static constexpr int kRun = 4, kMinSamples = 2, kRefreshRuns = 32, kBackoffMax = 8;
+    static constexpr int kRun = 4, kMinSamples = 2, kRefreshRuns = 32, kBackoffMax = 8, kMaxColdDiscards = 32;
     RoundArms() {
         for (int k = 0; k < GroupPolicy::kClasses; ++k) due_[k] = wait_[k] = kRefreshRuns;
     }
@@ -387,7 +387,6 @@ public:
     }
 private:
     static constexpr double kRate = 0.15, kClear = 0.05;
-    static constexpr int kMaxColdDiscards = 3;
     int pick(int key) {
         if (n_[key][0] < kMinSamples) return 0;
         if (n_[key][1] < kMinSamples) return 1;

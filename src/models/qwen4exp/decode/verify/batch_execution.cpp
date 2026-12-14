@@ -73,6 +73,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     };
     const Clock::time_point cap0 = Clock::now();
     bool captured = false;
+    bool evicted = false;
     const auto room_for = [&] {
         if (!refresh_ar(err)) return false;
         const int rb = batch_graph_rows(R);
@@ -81,6 +82,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
         if (!graph_room) return true;
         if (graph_room(kBatchGraphBytes, err)) return true;
         err.clear();   // the cache cannot give more: a row count that has not run lately gives up its graphs instead
+        evicted = true;
         return evict_batch_graph(rb);
     };
     if (!room_for() || !room_for()) return false;
@@ -89,7 +91,8 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     if (need_cap(Rb)) captured = true;
     if (!capture_batch(Rb, err) || !capture_commit_batch(Rb, err)) return false;
     if (captured) {
-        last_win_cold_ = true;
+        // Evicted graphs indicate persistent pressure/thrash, so observe them instead of treating as one-time warmup.
+        last_win_cold_ = !evicted;
         last_win_cap_ms_ = ms_since(cap0);
     }
     bm_used_[Rb] = ++bm_tick_;
