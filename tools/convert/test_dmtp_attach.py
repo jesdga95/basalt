@@ -192,7 +192,7 @@ class DmtpAttachTest(unittest.TestCase):
 
     def test_the_pack_model_gate(self):
         # only a pack of the model a published draft exists for takes a dmtp section
-        for name in ("Qwen3.6-27B", "Qwen3.8-Flash-Next", "Qwen4-35B-A3B-abliterated", ""):
+        for name in ("Qwen3.6-27B", "Qwen3.8-Flash-Next-unknown", "Qwen4-35B-A3B-abliterated", ""):
             self.make_pack(name)
             with mock.patch.object(D, "read_header", return_value=fake_header()):
                 with self.assertRaises(SystemExit) as cm:
@@ -274,6 +274,67 @@ class DmtpAttachTest(unittest.TestCase):
         (self.t / "bad" / "model.safetensors").write_bytes(b"")
         with self.assertRaises(SystemExit):
             D.add_dmtp(self.args(dmtp=str(self.t / "bad")))
+
+    def test_flash_next_uses_its_own_conditioner_and_target(self):
+        cfg = {
+            "architectures": ["Qwen4DMTPT1DraftModel"], "hidden_size": 2560, "vocab_size": VOCAB, "num_target_layers": 48,
+            "num_hidden_layers": 5, "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128,
+            "intermediate_size": 7680, "rms_norm_eps": 1e-6, "rope_theta": 10000, "partial_rotary_factor": 1,
+            "layer_types": ["sliding_attention"] * 5, "is_causal": False, "hidden_act": "silu",
+            "attention_bias": False, "block_size": 8, "rope_scaling": None,
+            "dflash_config": {
+                "target_layer_ids": [5, 15, 25, 35, 45], "target_hidden_source": "layer_output_mean", "target_hc_count": 4,
+                "fc_in_features": 12800, "full_attention_layer_ids": [], "swa_window_size": 2048, "use_hc": False,
+                "use_attn_output_gate": False, "has_final_layernorm": True, "conv_kernel_size": 2, "conv_group_size": 16,
+                "selector_rank": 256, "selector_top_k": 16, "block_size": 8, "mask_mode": "shared", "mask_token_id": 248077,
+                "mtp_t1_fusion": True, "mtp_t1_residual": True, "mtp_t1_input_slot": 1, "mtp_drop_anchor": False,
+                "mtp_fusion_norm_zero_centered_gamma": False, "known_prefix_tokens": 2,
+                "mtp_prefix_concat_order": ["T1_embedding", "mtp_t1_hidden"], "scored_query_slots": list(range(1, 8)),
+                "input_layout": ["A", "T1"] + ["MASK"] * 6, "target_context_end_offset": 0,
+                "mtp_proposal_token_count": 1, "dflash_proposal_token_count": 7, "total_proposal_token_count": 8,
+                "context_kv_boundary": "strictly_before_old_anchor", "mtp_hidden_index_relative_to_old_anchor": -1,
+                "conv_base_kernel_identity_folded": True, "rope_is_neox_style": True, "qk_layernorm": True,
+                "use_pre_fc_norm": False, "use_final_hc_mixer": False, "mtp_prefix": True,
+                "zero_centered_gamma": {"block_norms": False, "hidden_norm": False},
+            },
+        }
+        self.cfg_path.write_text(json.dumps(cfg))
+        self.src.rename(self.dir / "model-00001-of-00001.safetensors")
+        with self.assertRaisesRegex(SystemExit, "does not match"):
+            D.add_dmtp(self.args())
+        self.make_pack("Qwen3.8-Flash-Next")
+        with self.assertRaisesRegex(SystemExit, "native MTP"):
+            D.add_dmtp(self.args())
+        self.pack.unlink()
+        w = ModelWriter(str(self.pack))
+        for section in ("mtp/dense", "mtp/dense.index", "mtp/experts"):
+            w.add_bytes(section, b"native")
+        w.add_bytes("meta", json.dumps({"gguf_kv": {
+            "general.architecture": "qwen4exp", "general.name": "Qwen3.8-Flash-Next GSQ-RCO",
+            "qwen4exp.embedding_length": 2560, "qwen4exp.hyper_connection.count": 4,
+            "qwen4exp.block_count": 48, "qwen4exp.vocab_size": VOCAB}}).encode())
+        w.close()
+        before = self.pack.read_bytes()
+        for key, wrong in (("mask_mode", "consecutive"), ("target_hidden_source", "post_next_hc_mix"),
+                           ("mtp_prefix_concat_order", ["mtp_t1_hidden", "T1_embedding"]), ("target_context_end_offset", 1)):
+            bad = copy.deepcopy(cfg)
+            bad["dflash_config"][key] = wrong
+            self.cfg_path.write_text(json.dumps(bad))
+            with self.assertRaisesRegex(SystemExit, key):
+                D.add_dmtp(self.args())
+            self.assertEqual(self.pack.read_bytes(), before)
+        self.cfg_path.write_text(json.dumps(cfg))
+        tensors = D.flash_shapes()
+        self.assertEqual(len(tensors), 84)
+        self.assertEqual(tensors["mtp_prefix_conditioner.linear_fc.weight"], [2560, 5120])
+        with mock.patch.object(D, "read_header", return_value=fake_header(tensors)), redirect_stdout(io.StringIO()):
+            D.add_dmtp(self.args())
+        rec = json.loads(ModelFile(str(self.pack)).read("meta"))["dmtp"]
+        self.assertEqual(rec["scored_rows"], [1, 6])
+        self.assertEqual(rec["conditioner"]["type"], "t1_fusion")
+        self.assertEqual(rec["full_attention_layers"], [])
+        undo_append(str(self.pack), str(self.t / "undo"))
+        self.assertEqual(self.pack.read_bytes(), before)
 
     def test_rollback_restores_the_pack_bit_for_bit(self):
         before = self.pack.read_bytes()

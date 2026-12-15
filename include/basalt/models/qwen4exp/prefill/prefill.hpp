@@ -82,14 +82,16 @@ public:
     /// The block drafter's taps: when a chunk completes layer l (one of `layers`, slot k), the mean of the streams of its
     /// last min(T, rows) rows goes to taps + r * ld + k * n_embd (r from 0); on_chunk reads them.  Null: none.
     void set_dflash2_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
+        df_mean_ = false;
         df_taps_ = taps;
         df_ld_ = ld;
         df_rows_ = rows;
         df_layers_ = std::move(layers);
     }
     /// The DMTP drafter's taps: the same rows for its target layers, in place of the dflash2 drafter's.
-    void set_dmtp_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
+    void set_dmtp_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers, bool mean = false) {
         set_dflash2_taps(taps, ld, rows, std::move(layers));
+        df_mean_ = mean;
     }
     /// The rows of a chunk of T the taps hold (its last ones).
     int64_t dflash2_tap_rows(int64_t T) const { return df_taps_ != nullptr ? std::min(T, df_rows_) : 0; }
@@ -237,6 +239,7 @@ private:
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;
     int64_t stage_lb_ = 0, stage_le_ = -1;
     int64_t head_chunk_ = 0;
+    bool df_mean_ = false;   ///< Flash-Next: completed-layer HC mean; otherwise the next HC mix
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
     int64_t df_ld_ = 0, df_rows_ = 0;
     std::vector<int> df_layers_;

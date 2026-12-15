@@ -311,7 +311,7 @@ bool DmtpDrafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, s
     const int B = c_.block;
     h_meta_[0] = anchor;
     h_meta_[1] = -1;   // T1 comes from the MTP on the device: the graph's copy lands it in the block
-    for (int j = 2; j < B; ++j) h_meta_[j] = c_.mask_id + j - 1;   // consecutive mask ids
+    for (int j = 2; j < B; ++j) h_meta_[j] = c_.mask_token(j);
     // a window keeps drafts (scored tokens), then the anchor: the one kept token the rows may lack
     if (vocab_map_.on() && !vocab_map_.send(&anchor, 1, s, "dmtp", err)) return false;
     const bool dumped = draft_launch(sess, emb_, h_mtp_src_, pos, s, true, err);
@@ -326,28 +326,38 @@ bool DmtpDrafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, s
     return dumped;
 }
 
-// The block: the T1 conditioner (delta = up (down (RMSNorm (h_mtp)))), then the layers, then the head and the
+// The block: the T1-only conditioner, then the layers, then the head and the
 // selector over the scored rows (the walk starts from T1, read on the device).  The draft graph's body.
 void DmtpDrafter::block_seq(int sess, const float* emb, const float* h_mtp, cudaStream_t s) {
     const int B = c_.block, Dn = drafts();
     const int64_t N = n_embd_, AQ = (int64_t) c_.n_head * c_.head_dim, KV = (int64_t) c_.n_kv * c_.head_dim, cr = c_.cond_rank;
     const int groups = (int) (N / c_.conv_group);
     const kernels::PdlScope pdl(true, true);
-    // the T1 conditioner: delta = up (down (RMSNorm (h_mtp))), no activation
-    dk::dmtp_conditioner_norm(h_mtp, cond_norm_, c_.cond_eps, N, hn_, s);
-    wg::pack(hn_, N, N, 1, act_, s);
-    {
-        const Mat w[1] = {cond_down_};
-        const int64_t r[1] = {cr};
-        float* y[1] = {cd_};
-        gemm(small_, w, r, y, 1, N, act_, 1, lane_[0].ws, s);
-    }
-    wg::pack(cd_, cr, cr, 1, act_, s);
-    {
-        const Mat w[1] = {cond_up_};
+    if (c_.flash_next) {
+        // The published FC reads the normalized embedding first, then the MTP head input.
+        dk::dmtp_conditioner_norm(emb + c_.t1_slot * N, cond_emb_norm_, c_.cond_eps, N, hn_, s);
+        dk::dmtp_conditioner_norm(h_mtp, cond_norm_, c_.cond_eps, N, hn_ + N, s);
+        wg::pack(hn_, 2 * N, 2 * N, 1, act_, s);
         const int64_t r[1] = {N};
         float* y[1] = {delta_};
-        gemm(small_, w, r, y, 1, cr, act_, 1, lane_[0].ws, s);
+        gemm(small_, &cond_fc_, r, y, 1, 2 * N, act_, 1, lane_[0].ws, s);
+    } else {
+        // the T1 conditioner: delta = up (down (RMSNorm (h_mtp))), no activation
+        dk::dmtp_conditioner_norm(h_mtp, cond_norm_, c_.cond_eps, N, hn_, s);
+        wg::pack(hn_, N, N, 1, act_, s);
+        {
+            const Mat w[1] = {cond_down_};
+            const int64_t r[1] = {cr};
+            float* y[1] = {cd_};
+            gemm(small_, w, r, y, 1, N, act_, 1, lane_[0].ws, s);
+        }
+        wg::pack(cd_, cr, cr, 1, act_, s);
+        {
+            const Mat w[1] = {cond_up_};
+            const int64_t r[1] = {N};
+            float* y[1] = {delta_};
+            gemm(small_, w, r, y, 1, cr, act_, 1, lane_[0].ws, s);
+        }
     }
     dk::dmtp_block_init(emb, delta_, c_.t1_slot, B, c_.hc, N, x_, s);
     kernels::WindowSegs segs;
@@ -367,18 +377,22 @@ void DmtpDrafter::block_seq(int sess, const float* emb, const float* h_mtp, cuda
             kernels::dyn_conv2_bf16(mixed_, dyn_, 4LL * groups, base, act_, B, N, c_.conv_group, s, &segs);
         };
         // attention, between the convolution's two halves; its inject products from the normed streams
-        mix(D.mix_a, D.inject_a, B, s, mixed_);
-        wg::pack(mixed_, N, N, B, act_, s);
+        if (c_.flash_next) {
+            wg::norm_pack(x_, D.attn_norm, c_.eps, N, B, act_, mixed_, s);
+        } else {
+            mix(D.mix_a, D.inject_a, B, s, mixed_);
+            wg::pack(mixed_, N, N, B, act_, s);
+        }
         conv(D.conv_a, D.base_a);
         {
             const Mat w[3] = {D.q, D.k, D.v};
-            const int64_t r[3] = {2 * AQ, KV, KV};
+            const int64_t r[3] = {c_.flash_next ? AQ : 2 * AQ, KV, KV};
             float* y[3] = {qfull_, kb_, vb_};
             gemm(big_, w, r, y, 3, N, act_, B, lane_[0].ws, s);
         }
         // the rope positions and the block's cell0 read on the device (the staging copies land them per round)
         kernels::attn_qk_prepare(qfull_, kb_, vb_, D.q_norm, D.k_norm, c_.eps, rope, pos3_, B, c_.n_head, c_.n_kv, qo_,
-                                 rg.k, rg.v, 0, s, c_.head_dim, true, rg.cap, pos3_ + B * 3);
+                                 rg.k, rg.v, 0, s, c_.head_dim, !c_.flash_next, rg.cap, pos3_ + B * 3);
         kernels::GqaWindowSeg gs;
         gs.k_cache = rg.k;
         gs.v_cache = rg.v;
@@ -392,20 +406,23 @@ void DmtpDrafter::block_seq(int sess, const float* emb, const float* h_mtp, cuda
         gs.block = true;   // every row shares the anchor's window
         // the sliding layers' budget is their ring (a window and a block past it); the full layer's the context
         kernels::gqa_window_attn_segs(qo_, c_.n_head, c_.n_kv, c_.head_dim, &gs, 1, att_scr_, D.full ? att_cells_ : rg.cap, ao_, s, true);
-        kernels::attn_gate(ao_, qfull_, ga_, B, c_.n_head, s);
-
-        wg::pack(ga_, AQ, AQ, B, act_, s);
+        if (!c_.flash_next) kernels::attn_gate(ao_, qfull_, ga_, B, c_.n_head, s);
+        wg::pack(c_.flash_next ? ao_ : ga_, AQ, AQ, B, act_, s);
         {
             const Mat w[1] = {D.o};
             const int64_t r[1] = {N};
             float* y[1] = {out_};
             gemm(big_, w, r, y, 1, AQ, act_, B, lane_[0].ws, s);
         }
-        kernels::dyn_conv2(out_, dyn_ + 2 * groups, 4LL * groups, D.base_a + 2 * N, y_, B, N, c_.conv_group, s, &segs);
-        dk::dmtp_hc_combine_inj(x_, y_, inject_, B, c_.hc, N, 0.0f, s);
-        // the MLP, likewise, its output clamped
-        mix(D.mix_m, D.inject_m, B, s, mixed_);
-        wg::pack(mixed_, N, N, B, act_, s);
+        if (c_.flash_next) {
+            kernels::dyn_conv2_add(out_, dyn_ + 2 * groups, 4LL * groups, D.base_a + 2 * N, x_, B, N, c_.conv_group, s, &segs);
+            wg::norm_pack(x_, D.post_norm, c_.eps, N, B, act_, mixed_, s);
+        } else {
+            kernels::dyn_conv2(out_, dyn_ + 2 * groups, 4LL * groups, D.base_a + 2 * N, y_, B, N, c_.conv_group, s, &segs);
+            dk::dmtp_hc_combine_inj(x_, y_, inject_, B, c_.hc, N, 0.0f, s);
+            mix(D.mix_m, D.inject_m, B, s, mixed_);
+            wg::pack(mixed_, N, N, B, act_, s);
+        }
         conv(D.conv_f, D.base_f);
         const void* act_down = act_;
         if (big_ == wg::Format::Nvfp4) {   // the pair's epilogue writes h as down's bf16 rows
@@ -433,11 +450,19 @@ void DmtpDrafter::block_seq(int sess, const float* emb, const float* h_mtp, cuda
             float* y[1] = {out_};
             gemm(big_, w, r, y, 1, c_.ff, act_down, B, lane_[0].ws, s);
         }
-        kernels::dyn_conv2(out_, dyn_ + 2 * groups, 4LL * groups, D.base_f + 2 * N, y_, B, N, c_.conv_group, s, &segs);
-        dk::dmtp_hc_combine_inj(x_, y_, inject_, B, c_.hc, N, c_.clip, s);
+        if (c_.flash_next) {
+            kernels::dyn_conv2_add(out_, dyn_ + 2 * groups, 4LL * groups, D.base_f + 2 * N, x_, B, N, c_.conv_group, s, &segs);
+        } else {
+            kernels::dyn_conv2(out_, dyn_ + 2 * groups, 4LL * groups, D.base_f + 2 * N, y_, B, N, c_.conv_group, s, &segs);
+            dk::dmtp_hc_combine_inj(x_, y_, inject_, B, c_.hc, N, c_.clip, s);
+        }
     }
-    // the final mixer's rows are the hidden the head scores: only the scored rows
-    mix(final_, Mat{}, Dn, s, hidden_ + (size_t) c_.scored_first * N, c_.scored_first);
+    // Only queries [1, 6] are needed for one MTP token and six continuation tokens.
+    const size_t first = (size_t) c_.scored_first * N;
+    if (c_.flash_next)
+        wg::norm_pack(x_ + first, final_norm_, c_.eps, N, Dn, act_, hidden_ + first, s);
+    else
+        mix(final_, Mat{}, Dn, s, hidden_ + first, c_.scored_first);
     if (head_ != nullptr) {
         const float* rows = debug_hidden();
         wg::pack(rows, N, N, Dn, act_, s);
@@ -477,7 +502,7 @@ bool DmtpDrafter::capture(int sess, bool staged, const float* emb, const float* 
     const int B = c_.block, Dn = drafts();
     if (staged && !mask_x_set_) {
         std::vector<int32_t> mk((size_t) (B - 2));
-        for (int j = 2; j < B; ++j) mk[(size_t) (j - 2)] = c_.mask_id + j - 1;
+        for (int j = 2; j < B; ++j) mk[(size_t) (j - 2)] = c_.mask_token(j);
         cudaMemcpyAsync(tok_ + 2, mk.data(), (size_t) (B - 2) * 4, cudaMemcpyHostToDevice, own_);
         native_embed()->gather_dev(tok_ + 2, B - 2, mask_x_, own_);
         cudaStreamSynchronize(own_);

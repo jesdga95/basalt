@@ -476,6 +476,7 @@ public:
     /// the mean of each window row's streams goes to taps + r * ld + k * n_embd.  Set before the windows are captured.
     /// The last layer of `layers` (the model's last) reads the final norm's mix instead (the head's read).
     void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers) {
+        df_mean_ = false;
         df_taps_ = taps;
         df_ld_ = ld;
         df_layers_ = std::move(layers);
@@ -489,7 +490,10 @@ public:
     /// records the taps event: a window that leaves the zero-doorbell graph drops it, and nothing ran early.
     void set_taps_hook(std::function<void()> f) { taps_hook_ = std::move(f); }
     /// The DMTP drafter's taps: the same rows for its target layers, in place of the dflash2 drafter's.
-    void set_dmtp_taps(float* taps, int64_t ld, std::vector<int> layers) { set_dflash2_taps(taps, ld, std::move(layers)); }
+    void set_dmtp_taps(float* taps, int64_t ld, std::vector<int> layers, bool mean = false) {
+        set_dflash2_taps(taps, ld, std::move(layers));
+        df_mean_ = mean;
+    }
 
     Verifier* next_stage() const { return next_; }
     /// run_slot_segs goes on into next_stage() after this stage's window (not the last stage).
@@ -573,6 +577,7 @@ private:
         uint32_t spins = 0;
         std::chrono::steady_clock::time_point wait_t0, last_flush;
     } fl_;
+    bool df_mean_ = false;   ///< Flash-Next: completed-layer HC mean; otherwise the next HC mix
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
     int64_t df_ld_ = 0;
     std::vector<int> df_layers_;

@@ -205,6 +205,29 @@ int main() {
         cudaFree(d_cg);
         cudaFree(d_h);
     }
+    // Flash-Next reads each completed layer's four-stream mean into one of five tap columns.
+    constexpr int H = 2560, LD = 5 * H;
+    for (bool bf16 : {false, true}) {
+        const auto r = randn(T * HC * H, 1.f, rng);
+        std::vector<uint16_t> rb(r.size());
+        std::transform(r.begin(), r.end(), rb.begin(), to_bf16);
+        std::vector<double> ref(T * LD, 0.0);
+        for (int t = 0; t < T; ++t)
+            for (int c = 0; c < H; ++c)
+                for (int j = 0; j < HC; ++j) {
+                    const int i = (t * HC + j) * H + c;
+                    ref[t * LD + 2 * H + c] += (bf16 ? from_bf16(rb[i]) : r[i]) / HC;
+                }
+        float* taps = up(std::vector<float>(T * LD, 0.f));
+        auto run = [&](auto* in) {
+            k::dmtp_mean_tap(in, T, H, taps + 2 * H, LD, s);
+            report(bf16 ? "dmtp_mean_tap (prefill)" : "dmtp_mean_tap (verify)", down(taps, ref.size()), ref, 1e-6);
+            cudaFree(in);
+        };
+        if (bf16) run(up(rb));
+        else run(up(r));
+        cudaFree(taps);
+    }
     std::printf("%s\n", g_fail ? "dmtp_ops_test: FAIL" : "dmtp_ops_test: all passed");
     return g_fail ? 1 : 0;
 }

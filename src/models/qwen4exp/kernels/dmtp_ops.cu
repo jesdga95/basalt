@@ -90,6 +90,18 @@ __global__ void mix_mean_kernel(const float* w, const float* xhat, int hc, int64
 
 __device__ __forceinline__ float bf16f(uint16_t u) { return __uint_as_float((uint32_t) u << 16); }
 
+__device__ __forceinline__ float tap_value(float x) { return x; }
+__device__ __forceinline__ float tap_value(uint16_t x) { return bf16f(x); }
+
+template <typename V>
+__global__ void mean_tap_kernel(const V* r, int64_t rows, int64_t n, float* out, int64_t ld) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * n) return;
+    const int64_t row = i / n, col = i % n;
+    const V* x = r + row * 4 * n + col;
+    out[row * ld + col] = 0.25f * ((tap_value(x[0]) + tap_value(x[n])) + (tap_value(x[2 * n]) + tap_value(x[3 * n])));
+}
+
 // One block a row.  inj null: the hc inject products are formed here, B's stream i against xhat[t] (a thread's strided
 // share, a warp's butterfly, the warps in order); else they are inj[t].
 __device__ __forceinline__ void hc_combine_stage(float* x, const float* y, const float* xhat, const float* inj,
@@ -153,6 +165,14 @@ void shape(bool ok) {
 }
 
 }  // namespace
+
+void dmtp_mean_tap(const float* r, int64_t T, int64_t N, float* out, int64_t ld, void* stream) {
+    if (T > 0) mean_tap_kernel<<<blocks_for(T * N), kThreads, 0, (cudaStream_t) stream>>>(r, T, N, out, ld);
+}
+
+void dmtp_mean_tap(const uint16_t* r, int64_t T, int64_t N, float* out, int64_t ld, void* stream) {
+    if (T > 0) mean_tap_kernel<<<blocks_for(T * N), kThreads, 0, (cudaStream_t) stream>>>(r, T, N, out, ld);
+}
 
 void dmtp_block_init(const float* emb, const float* delta, int t1_slot, int T, int hc, int64_t N, float* x, void* stream) {
     shape(N >= kThreads && N % kThreads == 0 && hc >= 1 && hc <= kMaxHc);

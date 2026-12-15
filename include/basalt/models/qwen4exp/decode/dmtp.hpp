@@ -46,11 +46,13 @@ struct DmtpConfig {
     int layers = 0, block = 0, mask_id = 0, window = 0, n_head = 0, n_kv = 0, head_dim = 0, rotary = 0, ff = 0, conv_group = 0;
     int rank = 0, top_k = 0, hc = 0, hc_lowrank = 0;
     bool causal = false;
+    bool flash_next = false;   // shared masks, target HC means, plain DFlash2 layers and a T1 FC residual
     float theta = 0.0f, eps = 1e-6f, clip = 0.0f;   // clip: the MLP sublayer's output clamp (0: off)
     std::vector<int> targets;       ///< zero-based ids of the target layers it taps, in the fc's order (the last layer allowed)
     std::vector<int> full_layers;   ///< drafter layers whose attention reads the whole context
     int t1_slot = 1;                ///< the block row that holds T1
     int scored_first = 1, scored_last = 6;   ///< the scored query rows, inclusive (each predicts its row's successor)
+    int mask_token(int j) const { return flash_next ? mask_id : mask_id + j - 1; }
     int cond_rank = 256;
     float cond_eps = 1e-6f;
     /// meta.dmtp of a pack, checked against the target's widths; false with `err` when it cannot run.
@@ -101,7 +103,7 @@ public:
     /// of session sess[i] (one pass of the projections over the window's rows, then each slot's rows into its rings).
     bool commit_window(const int* sess, const int* row0, const int* n, const int64_t* pos, int count, cudaStream_t s,
                        std::string& err);
-    /// One block [A, T1, mask+1..mask+6] at pos .. pos + block - 1 for session `sess`: the round is one captured
+    /// One block [A, T1, six masks] at pos .. pos + block - 1 for session `sess`: the round is one captured
     /// graph launch (the staging copies, the MTP's T1, the gather, the block, the head and the selector, and the
     /// outputs are its nodes; `prewarm` captures it).  The drafts (T1 first, then ids and chances) land in pinned
     /// memory, read by `take`.
@@ -145,6 +147,7 @@ private:
     struct Layer {
         Mat q, k, v, o, gate, up, down, conv_a, conv_f, inject_a, inject_m;
         Mixer mix_a, mix_m;
+        float *attn_norm = nullptr, *post_norm = nullptr;   // plain draft only
         float *q_norm = nullptr, *k_norm = nullptr, *base_a = nullptr, *base_f = nullptr;
         bool full = false;
     };
@@ -178,6 +181,8 @@ private:
     Mixer final_;
     Mat sel_h_;
     Mat cond_down_, cond_up_;
+    Mat cond_fc_;
+    float *cond_emb_norm_ = nullptr, *final_norm_ = nullptr;
     float *hidden_norm_ = nullptr, *cond_norm_ = nullptr;
     const uint16_t *pred_ = nullptr, *succ_ = nullptr;
     std::vector<Layer> L_;

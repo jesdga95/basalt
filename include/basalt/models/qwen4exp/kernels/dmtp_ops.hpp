@@ -8,6 +8,11 @@
 
 namespace basalt::kernels {
 
+/// Flash-Next taps the mean of the target's four residual streams, not the next layer's learned mix.
+/// r is [T, 4, N], FP32 in decode or BF16 in prefill. The result fills one N-wide slot of each ld-wide row.
+void dmtp_mean_tap(const float* r, int64_t T, int64_t N, float* out, int64_t ld, void* stream);
+void dmtp_mean_tap(const uint16_t* r, int64_t T, int64_t N, float* out, int64_t ld, void* stream);
+
 /// x[t][i * N + c] = emb[t][c], plus delta[c] on row t1_slot (added once, before the streams replicate).
 void dmtp_block_init(const float* emb, const float* delta, int t1_slot, int T, int hc, int64_t N, float* x, void* stream);
 /// xhat[t] = x[t] * rsqrt(mean(x[t]^2) + eps) * (1 + gamma[c]), each N-wide stream of a row on its own; gamma [hc * N].
