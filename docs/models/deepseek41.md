@@ -5,7 +5,8 @@ quality: [precision](../precision/deepseek41.md).
 
 ## Pack
 
-[Unsloth's 1214 GGUFs](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) convert from the first shard with
+The 1214 pack on [Hugging Face](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1214-Basalt) is `DeepSeek-V4.1-Flash-1214-UD-IQ1_M`
+(about 260 GB), with the DSpark drafter and vision. [Unsloth's 1214 GGUFs](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) convert from the first shard with
 the others beside it. For UD-IQ1_M, keep all five shards, including the metadata-only first shard and the Engram table
 in the last. The GGUF has the DSpark settings but no drafter weights. To include drafting and vision:
 
