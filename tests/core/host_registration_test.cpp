@@ -63,18 +63,23 @@ int main(int argc, char** argv) {
         pin.calibrated = true;
         pin.reserve = 128 * mib;
         const std::vector<uint64_t> spans{1535 * mib, 1536 * mib, 1536 * mib};
-        pin.peak = (3072 + 946) * mib;
-        require(pin.headroom(spans, 2 * mib) == 946 * mib, "reserve counted twice");
-        require(pin.enforce_minimum(spans, 2 * mib) && pin.reserve == 1280 * mib &&
-                pin.headroom(spans, 2 * mib) == 2482 * mib, "low headroom guard");
+        using Action = PinCalibration::HeadroomAction;
+        pin.peak = (3072 + 944) * mib;
+        require(pin.headroom(spans, 2 * mib) == 944 * mib, "reserve counted twice");
+        require(pin.check_headroom(spans, 2 * mib) == Action::Warn && pin.reserve == 128 * mib,
+                "low headroom warning must preserve the configured reserve");
         pin.peak = (3072 + 1280) * mib;
-        pin.reserve = 0;
-        require(pin.enforce_minimum(spans, 2 * mib), "inclusive guard boundary");
-        pin.peak += mib;
-        pin.reserve = 0;
-        require(!pin.enforce_minimum(spans, 2 * mib) && !pin.reserve, "sufficient rounding headroom");
+        require(pin.check_headroom(spans, 2 * mib) == Action::NoneNeeded, "warning boundary");
+        --pin.peak;
+        require(pin.check_headroom(spans, 2 * mib) == Action::Warn, "below warning boundary");
+        pin.peak = (3072 + 912) * mib;
+        require(pin.check_headroom(spans, 2 * mib) == Action::Warn && pin.reserve == 128 * mib, "minimum boundary");
+        --pin.peak;
+        require(pin.check_headroom(spans, 2 * mib) == Action::RaiseReserve && pin.reserve == 912 * mib &&
+                pin.headroom(spans, 2 * mib) == (1536 + 912) * mib - 1, "below minimum");
         pin.peak = 512 * mib;
-        require(pin.enforce_minimum(spans, 2 * mib) && !pin.ceiling(), "peak below minimum");
+        pin.reserve = 0;
+        require(pin.check_headroom(spans, 2 * mib) == Action::RaiseReserve && !pin.ceiling(), "peak below minimum");
     }
     int cards = 0;
     if (cudaGetDeviceCount(&cards) != cudaSuccess || cards == 0) return 77;

@@ -14,7 +14,8 @@ struct PinCalibration {
     bool calibrated = false;
     uint64_t peak = 0;
     static constexpr uint64_t default_reserve = uint64_t(model::flag_default::pin_ram_reserve_mib) << 20;
-    static constexpr uint64_t minimum_headroom = 1280ull << 20;
+    static constexpr uint64_t minimum_headroom = 912ull << 20;
+    static constexpr uint64_t warning_headroom = 1280ull << 20;
     uint64_t reserve = default_reserve;
     constexpr uint64_t ceiling() const { return peak > reserve ? peak - reserve : 0; }
 
@@ -35,11 +36,15 @@ struct PinCalibration {
         return peak - (ceiling() - remaining);
     }
 
-    bool enforce_minimum(const std::vector<uint64_t>& spans, uint64_t granularity) {
-        if (!calibrated || !granularity || reserve >= minimum_headroom ||
-            headroom(spans, granularity) > minimum_headroom) return false;
+    enum class HeadroomAction { NoneNeeded, Warn, RaiseReserve };
+
+    HeadroomAction check_headroom(const std::vector<uint64_t>& spans, uint64_t granularity) {
+        if (!calibrated || !granularity) return HeadroomAction::NoneNeeded;
+        const uint64_t available = headroom(spans, granularity);
+        if (available >= warning_headroom) return HeadroomAction::NoneNeeded;
+        if (available >= minimum_headroom || reserve >= minimum_headroom) return HeadroomAction::Warn;
         reserve = minimum_headroom;
-        return true;
+        return HeadroomAction::RaiseReserve;
     }
 };
 inline PinCalibration pin_calibration;

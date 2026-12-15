@@ -277,7 +277,7 @@
 "                       a budget that would leave less than the RAM floor free is refused, naming\n"
 "                       the largest safe value.\n"
 "  --reuse-pin-calibration true|false  Windows server: reuse a matching expert pin measurement (default false)\n"
-"  --pin-ram-reserve-mib N  Windows server: MiB to subtract from the measured peak for pinned expert RAM (default 1536, minimum effective headroom 1280 MiB)\n"
+"  --pin-ram-reserve-mib N  Windows server: MiB to subtract from the measured peak for pinned expert RAM (default 1536, minimum headroom 912 MiB, warning below 1280 MiB)\n"
 "  --image FILE         a picture for the one-shot prompt: its embedding block goes before the prompt\n"
 "                       token at --image-at N (every --image needs one; they rise and stay inside the prompt)\n"
 "  --image-at N         the prompt index of the --image before it\n"

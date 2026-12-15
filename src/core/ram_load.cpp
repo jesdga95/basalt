@@ -469,14 +469,21 @@ bool RamAllocation::allocate_experts(std::vector<RamAllocation>& out, const std:
             err = "before expert pinning: " + why;
             return false;
         }
-        if (pin.enforce_minimum(spans, granularity)) {
+        const auto action = pin.check_headroom(spans, granularity);
+        if (action == PinCalibration::HeadroomAction::RaiseReserve) {
             basalt::log::warn("basalt memory", "Rejected \"pin-ram-reserve-mib\": %llu. Whole-layer allocation "
-                              "would leave %.2f MiB of headroom (at or below 1280 MiB). Using %llu MiB instead. "
+                              "would leave %.2f MiB of headroom (below 912 MiB). Using %llu MiB instead. "
                               "Resulting headroom: %.2f MiB.",
                               static_cast<unsigned long long>(pin_calibration.reserve >> 20),
                               pin_calibration.headroom(spans, granularity) / 1048576.,
                               static_cast<unsigned long long>(pin.reserve >> 20),
                               pin.headroom(spans, granularity) / 1048576.);
+        } else if (action == PinCalibration::HeadroomAction::Warn) {
+            basalt::log::warn("basalt memory", "Whole-layer allocation leaves %.2f MiB of pinned RAM headroom "
+                              "(below 1280 MiB). Keeping \"pin-ram-reserve-mib\": %llu. "
+                              "Later pinned allocations may fail.",
+                              pin.headroom(spans, granularity) / 1048576.,
+                              static_cast<unsigned long long>(pin.reserve >> 20));
         }
         const uint64_t limit = pin.ceiling();
         uint64_t peak = 0;

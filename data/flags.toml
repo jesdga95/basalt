@@ -431,8 +431,8 @@ reuse-pin-calibration.help = "Windows server: reuse a matching expert pin measur
 reuse-pin-calibration.doc = {binary = "serve", default = "false", text = "On Windows, reuse the last successful expert pin measurement for this model, engine, GPU, driver and memory configuration. Otherwise a separate process measures each start. The default reserve is 1.5 GiB."}
 
 pin-ram-reserve-mib.flag = {models = ["hy4flash", "ernie55", "deepseek41"], value = "N", type = "count", limit = "mib", default = 1536}
-pin-ram-reserve-mib.help = "Windows server: MiB to subtract from the measured peak for pinned expert RAM (default 1536, minimum effective headroom 1280 MiB)"
-pin-ram-reserve-mib.doc = {binary = "serve", default = "1536", text = "On Windows, subtract this many MiB from the measured peak before pinning whole expert layers. The default is 1536 MiB. If whole-layer allocation would leave 1280 MiB or less below the measured peak, the engine raises smaller reserves to 1280 MiB and warns. If the peak is smaller, all layers use pageable RAM. A reserve at or above the peak leaves all expert layers pageable."}
+pin-ram-reserve-mib.help = "Windows server: MiB to subtract from the measured peak for pinned expert RAM (default 1536, minimum headroom 912 MiB, warning below 1280 MiB)"
+pin-ram-reserve-mib.doc = {binary = "serve", default = "1536", text = "On Windows, subtract this many MiB from the measured peak before pinning whole expert layers. The default is 1536 MiB. The engine warns if whole-layer allocation leaves less than 1280 MiB of headroom. Below 912 MiB it also raises smaller reserves to 912 MiB. If the measured peak is below 912 MiB, all layers use pageable RAM. A reserve at or above the peak leaves all expert layers pageable."}
 
 diag-tree-verify.flag = {models = ["qwen35", "qwen35moe"]}
 diag-tree-verify.doc = {binary = "CLI", text = "Qwen3.8-27B: also run each plain verify window as a chain-shaped tree window and compare the two."}
