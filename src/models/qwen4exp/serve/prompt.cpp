@@ -79,8 +79,9 @@ int Engine::init_prompt() {
     borrow_bytes = 0;
     lend_first = -1;          // the first slot the prompt path may borrow (its largest chunk)
 
-    // a layer split reads long prompts faster in smaller chunks: each chunk borrows fewer expert-cache slots
-    constexpr int64_t kSplitChunkCap = 16384;
+    // a layer split reads long prompts faster in smaller chunks: each chunk borrows fewer expert-cache slots.
+    // 16384 prompt tokens plus the chat template, on the 256-token grid: a 16K prompt stays in one chunk
+    constexpr int64_t kSplitChunkCap = 16896;
 
     // a cache too small to lend the prompt path its buffers would make it allocate them on top - on a card
     // whose cache already filled its reserve, that is the over-subscription the auto sizing avoids - so the
