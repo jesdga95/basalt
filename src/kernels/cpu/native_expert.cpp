@@ -12,6 +12,7 @@
 #include "basalt/kernels/cpu/nvfp4_avx2.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx2.hpp"
+#include "basalt/kernels/cpu/mxfp4_neon.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -81,8 +82,9 @@ bool kq256_kquant(int type) noexcept {
            type == GGML_TYPE_Q6_K;
 }
 
-bool kq256_use_type(int type, int nt, bool avx2, bool avx512) noexcept {
-    if (!avx2 || nt < 2) return false;
+bool kq256_use_type(int type, int nt, bool avx2, bool avx512, bool avxvnni) noexcept {
+    if (!avx2 || nt <= 0) return false;
+    if (nt < 2 && (avx512 || !avxvnni)) return false;
     if (kq256_kquant(type)) return true;
     if (type == GGML_TYPE_Q5_1) return !avx512 || nt >= 3;
     if (type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q8_0) return !avx512;
@@ -128,11 +130,11 @@ void gu_rows_iq_exact_256(const NativeFmt& f, const uint8_t* blob, const void* c
                           int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
     const SwiGlu glu = glu_of(f);
-    constexpr int kTile = 64, kTok = 6;
+    constexpr int kTile = 64, kTok = 8;
     float ub[kTok][kTile];
     for (int t0 = 0; t0 < nt;) {
         const int rem = nt - t0;
-        const int m = rem >= 7 ? 4 : rem;
+        const int m = rem > kTok ? kTok : rem;
         for (int a = r0; a < r1; a += kTile) {
             const int b = a + kTile < r1 ? a + kTile : r1;
             float* up[kTok];
@@ -404,8 +406,8 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
             return;
         }
-        if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, avx512) &&
-            kq256_use_type(f.up_type, nt, avx2, avx512)) {
+        if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, avx512, avxvnni) &&
+            kq256_use_type(f.up_type, nt, avx2, avx512, avxvnni)) {
             gu_rows_kq(f, blob, act, nt, ff, r0, r1);
             return;
         }
@@ -427,7 +429,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
         return;
     }
-    if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, avx512)) {
+    if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, avx512, avxvnni)) {
         gu_rows_kq(f, blob, act, nt, ff, r0, r1);
         return;
     }
@@ -467,7 +469,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         nvfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, sg, su, glu_of(f), act, nt, ff, r0, r1);
         return;
     }
-    // MXFP4 multi-token AVX-512 / AVX2 / AVX-VNNI kernel (bitwise equal per token to ggml_vec_dot_mxfp4_q8_0, incl. SiTU-GLU).
+    // MXFP4 multi-token AVX-512 / AVX2 / AVX-VNNI / NEON kernel (bitwise equal per token to ggml_vec_dot_mxfp4_q8_0, incl. SiTU-GLU).
     if (avx512 && f.gu_type == GGML_TYPE_MXFP4 && mxfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
         mxfp4_512_gu_rows(blob, f.gu_row, f.up_off, n, glu_of(f), act, nt, ff, r0, r1);
         return;
@@ -475,6 +477,13 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     if (avx2 && f.gu_type == GGML_TYPE_MXFP4 && mxfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
         mxfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, glu_of(f), act, nt, ff, r0, r1);
         return;
+    }
+    if constexpr (platform::kArm64) {
+        static const bool neon = cpu_neon_ok();
+        if (neon && f.gu_type == GGML_TYPE_MXFP4 && mxfp4_neon_fits((int) f.n_embd, (int) f.n_ff)) {
+            mxfp4_neon_gu_rows(blob, f.gu_row, f.up_off, n, glu_of(f), act, nt, ff, r0, r1);
+            return;
+        }
     }
     gu_rows_ggml(f, blob, act, nt, ff, r0, r1, sg, su);
 }
@@ -501,7 +510,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     }
     const int n = (int) f.n_ff;
     // Multi-token K-quant, Q5_0, Q5_1, and Q8_0 rows amortize weight loads and bit-unpacking across tokens.
-    if (f.tail == 0 && kq256_use_type(f.d_type, nt, avx2, avx512)) {
+    if (f.tail == 0 && kq256_use_type(f.d_type, nt, avx2, avx512, avxvnni)) {
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
@@ -527,6 +536,13 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     if (avx2 && f.d_type == GGML_TYPE_MXFP4 && mxfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
         mxfp4_256_down_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
+    }
+    if constexpr (platform::kArm64) {
+        static const bool neon = cpu_neon_ok();
+        if (neon && f.d_type == GGML_TYPE_MXFP4 && mxfp4_neon_fits((int) f.n_embd, (int) f.n_ff)) {
+            mxfp4_neon_down_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+            return;
+        }
     }
     if (avx512 && f.d_type == GGML_TYPE_IQ1_S && !f.tail && iq1s_512_fits(n)) {
         iq1s_512_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);

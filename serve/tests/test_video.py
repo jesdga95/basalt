@@ -180,7 +180,7 @@ class Refusals(unittest.TestCase):
             reads = []
             vision.read_video = lambda source, allowed=None: (reads.append(source), b"x" * 6)[1]
             _, svc = service(vision)
-            with mock.patch("serve.service.VIDEO_REQUEST_BYTES", 10):
+            with mock.patch("serve.service_prompt.VIDEO_REQUEST_BYTES", 10):
                 self.refused(svc, user({"type": "video", "source": "a.mp4"},
                                        {"type": "video", "source": "b.mp4"},
                                        {"type": "video", "source": "c.mp4"}), "videos are larger than")

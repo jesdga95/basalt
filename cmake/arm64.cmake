@@ -40,9 +40,10 @@ function(basalt_arm64_kernels_cpu)
                              ggml_vec_dot_mxfp8_q8_0_scalar=ggml_vec_dot_mxfp8_q8_0_scalar_neon
                              ggml_mxfp8_q8_0_prep=ggml_mxfp8_q8_0_prep_neon ggml_mxfp8_q8_0_rows=ggml_mxfp8_q8_0_rows_neon)
   set_target_properties(ggml_dots_neon PROPERTIES C_STANDARD 11 C_EXTENSIONS ON POSITION_INDEPENDENT_CODE ON)
-  target_sources(kernels_cpu PRIVATE src/kernels/cpu/q2_neon.cpp src/kernels/cpu/x86_absent.cpp
-                                     $<TARGET_OBJECTS:ggml_dots_neon>)
-  set_source_files_properties(src/kernels/cpu/q2_neon.cpp PROPERTIES COMPILE_OPTIONS "${BASALT_NEON_FLAGS}")
+  target_sources(kernels_cpu PRIVATE src/kernels/cpu/q2_neon.cpp src/kernels/cpu/mxfp4_neon.cpp
+                                     src/kernels/cpu/x86_absent.cpp $<TARGET_OBJECTS:ggml_dots_neon>)
+  set_source_files_properties(src/kernels/cpu/q2_neon.cpp src/kernels/cpu/mxfp4_neon.cpp PROPERTIES COMPILE_OPTIONS
+                              "${BASALT_NEON_FLAGS}")
 endfunction()
 
 # Tests and benches of the x86 kernels alone: not built, and their ctest entries disabled.

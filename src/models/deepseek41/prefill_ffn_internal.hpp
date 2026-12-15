@@ -115,6 +115,7 @@ private:
         int cpu_rows = 0;
         int64_t cpu_at = 0;                      // the CPU rows' first row in the layer's rows
         bool peer = false;                       // the second card took a share
+        const float* peer_acc = nullptr;         // non-null when PeerShare reduced into [T, n_embd] on main
         int layer = -1;                          // whose (the tier's layer): the share of that card joins it
         prefill::PeerShare* peer_share = nullptr;
         void* peer_stream = nullptr;
@@ -152,14 +153,16 @@ private:
 
     bool has_share() const { return (tier_ && tier_->peer_share()) || split_share_ != nullptr; }
     prefill::PeerShare::Layer share_layer(int il) const;
-    bool start_peer(int il, int T, const float* x, const std::vector<std::vector<int32_t>>& by, const std::vector<int>& peer,
-                    int64_t at, int64_t& end, int32_t* map_h, void* stream, std::string& err);
+    bool start_peer(int il, int T, const float* x, const float* w, const std::vector<std::vector<int32_t>>& by,
+                    const std::vector<int>& peer, int64_t at, int64_t& end, int32_t* map_h, const float*& peer_acc,
+                    void* stream, std::string& err);
+    std::vector<int> peer_order(int tl) const;
     void prepare_peer(int il);
     int peer_count(int layer, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes, int64_t peer_rows,
-                   int tokens = 0) const;
+                   int tokens = 0, bool use_lead = false) const;
     bool share_buffers(std::string& err);
-    bool plan_share(int il, int T, const float* x, const std::vector<std::vector<int32_t>>& by, std::vector<int>& used, Share& s,
-                    int32_t* map_h, void* stream, std::string& err);
+    bool plan_share(int il, int T, const float* x, const float* w, const std::vector<std::vector<int32_t>>& by,
+                    std::vector<int>& used, Share& s, int32_t* map_h, void* stream, std::string& err);
     bool finish_share(Share& s, void* stream, std::string& err);
     void plan_peer();
     bool start_ahead();

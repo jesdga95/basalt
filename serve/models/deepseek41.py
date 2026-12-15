@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+from json.encoder import encode_basestring as _encode_str
 
 from serve import frontend
 from serve.frontend import Event, ToolCall
@@ -29,6 +30,10 @@ PARAM_HEAD = re.compile(r'^' + re.escape(PARAM_START) + r' name="([^"]*)" string
 INVOKE_PREFIX = INVOKE_START + ' name="'
 PARAM_PREFIX = PARAM_START + ' name="'
 DSML_MARK = "\U000F2000"                # stands for the DSML marker while a message is rendered
+_REASONING_HOLD = (THINK_END, CALLS_GAP + CALLS_START, CALLS_START)
+_CONTENT_HOLD = (CALLS_GAP + CALLS_START, CALLS_START)
+_VALUE_HOLD = (PARAM_END,)
+_JSON_ENCODE = json.JSONEncoder(ensure_ascii=False).encode
 
 # the frontend's levels -> the encoder's scale (low 50, high 75, max 100, or 1-100); medium is the model's default (high)
 EFFORTS = {"low": "low", "medium": None, "high": "high", "max": "max"}
@@ -80,8 +85,13 @@ class DeepseekParser:
         self.call: ToolCall | None = None
         self.args: dict = {}
         self.first = True               # no argument written yet
-        self.pname, self.pstring, self.pvalue = "", True, ""
+        self.pname, self.pstring = "", True
+        self._pvalue_parts: list[str] = []
         self.block_called = False
+
+    @property
+    def pvalue(self) -> str:
+        return "".join(self._pvalue_parts)
 
     # ------------------------------------------------------------------ helpers
     def _args(self, out: list, piece: str) -> None:
@@ -96,41 +106,88 @@ class DeepseekParser:
     # ------------------------------------------------------------------ text outside the call block
     def _reasoning(self, out: list) -> bool:
         """Advance reasoning; True when the state changed."""
-        end, calls = self.buf.find(THINK_END), self.buf.find(CALLS_START)
+        buf = self.buf
+        if not buf:
+            return False
+        if "<" not in buf and not buf.endswith("\n"):
+            out.append(Event("reasoning", buf))
+            self.buf = ""
+            return False
+        end, calls = buf.find(THINK_END), buf.find(CALLS_START)
         if end >= 0 and (calls < 0 or end < calls):
             if end:
-                out.append(Event("reasoning", self.buf[:end]))
-            self.buf, self.state = self.buf[end + len(THINK_END):], "content"
+                out.append(Event("reasoning", buf[:end]))
+            self.buf, self.state = buf[end + len(THINK_END):], "content"
             return True
         if calls >= 0:                  # the thinking ran straight into the calls
-            text = self.buf[:calls].rstrip()
+            text = buf[:calls].rstrip()
             if text:
                 out.append(Event("reasoning", text))
-            self.buf, self.state, self.sub, self.block_called = self.buf[calls + len(CALLS_START):], "call", "between", False
+            self.buf, self.state, self.sub, self.block_called = buf[calls + len(CALLS_START):], "call", "between", False
             return True
-        keep = frontend.hold_back(self.buf, (THINK_END, CALLS_GAP + CALLS_START, CALLS_START))
-        if len(self.buf) > keep:
-            out.append(Event("reasoning", self.buf[:len(self.buf) - keep]))
-            self.buf = self.buf[len(self.buf) - keep:]
+        keep = frontend.hold_back(buf, _REASONING_HOLD)
+        if len(buf) > keep:
+            out.append(Event("reasoning", buf[:len(buf) - keep]))
+            self.buf = buf[len(buf) - keep:]
         return False
 
     def _content(self, out: list) -> bool:
-        calls = self.buf.find(CALLS_START)
+        buf = self.buf
+        if not buf:
+            return False
+        if "<" not in buf and not buf.endswith("\n"):
+            out.append(Event("content", buf))
+            self.buf = ""
+            return False
+        calls = buf.find(CALLS_START)
         if calls >= 0:
-            text = self.buf[:calls].rstrip("\n")
+            text = buf[:calls].rstrip("\n")
             if text:
                 out.append(Event("content", text))
-            self.buf, self.state, self.sub, self.block_called = self.buf[calls + len(CALLS_START):], "call", "between", False
+            self.buf, self.state, self.sub, self.block_called = buf[calls + len(CALLS_START):], "call", "between", False
             return True
-        keep = frontend.hold_back(self.buf, (CALLS_GAP + CALLS_START, CALLS_START))
-        if len(self.buf) > keep:
-            out.append(Event("content", self.buf[:len(self.buf) - keep]))
-            self.buf = self.buf[len(self.buf) - keep:]
+        keep = frontend.hold_back(buf, _CONTENT_HOLD)
+        if len(buf) > keep:
+            out.append(Event("content", buf[:len(buf) - keep]))
+            self.buf = buf[len(buf) - keep:]
         return False
 
     # ------------------------------------------------------------------ the call block
     def _call(self, out: list) -> bool:
         """Advance inside the call block; True when more may follow in the buffer."""
+        if self.sub == "value":
+            buf = self.buf
+            if "<" not in buf:
+                if buf:
+                    self._pvalue_parts.append(buf)
+                    if self.pstring and self.stream_tools:
+                        out.append(Event("tool_args", _encode_str(buf)[1:-1], self.call))
+                    self.buf = ""
+                return False
+            end = buf.find(PARAM_END)
+            if end >= 0:
+                text = buf[:end]
+                if text:
+                    self._pvalue_parts.append(text)
+                pvalue = "".join(self._pvalue_parts)
+                self._pvalue_parts = []
+                self.args[self.pname] = _value(pvalue, self.pstring)
+                if self.stream_tools:
+                    if self.pstring:
+                        self._args(out, _encode_str(text)[1:-1] + '"')
+                    else:
+                        self._args(out, _JSON_ENCODE(self.args[self.pname]))
+                self.buf, self.sub = buf[end + len(PARAM_END):], "invoke"
+                return True
+            keep = frontend.hold_back(buf, _VALUE_HOLD)
+            cut = len(buf) - keep
+            if cut:
+                text = buf[:cut]
+                self.buf = buf[cut:]
+                self._pvalue_parts.append(text)
+                if self.pstring and self.stream_tools:
+                    out.append(Event("tool_args", _encode_str(text)[1:-1], self.call))
+            return False
         if self.sub == "between":
             s = self.buf.lstrip()
             if s.startswith(CALLS_END):
@@ -154,52 +211,45 @@ class DeepseekParser:
                 self.state, self.sub = "content", "between"
                 return True
             return False
-        if self.sub == "invoke":
-            s = self.buf.lstrip()
-            if s.startswith(INVOKE_END):
-                self.buf, self.sub = s[len(INVOKE_END):], "between"
-                self._end_call(out)
-                return True
-            m = PARAM_HEAD.match(s)
-            if m:
-                self.pname, self.pstring, self.pvalue = m.group(1), m.group(2) == "true", ""
-                self._args(out, ("" if self.first else ",") + json.dumps(m.group(1), ensure_ascii=False) + ":")
-                self.first = False
-                if self.pstring:
-                    self._args(out, '"')
-                self.buf, self.sub = s[m.end():], "value"
-                return True
-            if not s or INVOKE_END.startswith(s) or PARAM_PREFIX.startswith(s) or (
-                    s.startswith(PARAM_PREFIX) and ">" not in s and "\n" not in s):
-                return False                # a tag still arriving
-            # malformed tag or unexpected text inside an invoke: close streamed JSON (no tool_call) and recover
-            self._args(out, "}")
-            self.call = None
-            if s.startswith(CALLS_END) or CALLS_END.startswith(s) or s.startswith(INVOKE_START) or INVOKE_START.startswith(s):
-                self.buf, self.sub = s, "between"
-                return True
-            self.state, self.sub = "content", "between"
+        s = self.buf.lstrip()           # invoke
+        if s.startswith(INVOKE_END):
+            self.buf, self.sub = s[len(INVOKE_END):], "between"
+            self._end_call(out)
             return True
-        end = self.buf.find(PARAM_END)  # a value
-        if end >= 0:
-            text = self.buf[:end]
-            self.pvalue += text
-            self.args[self.pname] = _value(self.pvalue, self.pstring)
+        m = PARAM_HEAD.match(s)
+        if m:
+            self.pname, self.pstring = m.group(1), m.group(2) == "true"
+            self._pvalue_parts = []
+            if self.stream_tools:
+                self._args(out, ("" if self.first else ",") + _encode_str(m.group(1)) + ":")
+            self.first = False
             if self.pstring:
-                self._args(out, json.dumps(text, ensure_ascii=False)[1:-1] + '"')
-            else:
-                self._args(out, json.dumps(self.args[self.pname], ensure_ascii=False))
-            self.buf, self.sub = self.buf[end + len(PARAM_END):], "invoke"
+                self._args(out, '"')
+            self.buf, self.sub = s[m.end():], "value"
             return True
-        keep = frontend.hold_back(self.buf, (PARAM_END,))
-        text, self.buf = self.buf[:len(self.buf) - keep], self.buf[len(self.buf) - keep:]
-        self.pvalue += text
-        if self.pstring:
-            self._args(out, json.dumps(text, ensure_ascii=False)[1:-1])
-        return False
+        if not s or INVOKE_END.startswith(s) or PARAM_PREFIX.startswith(s) or (
+                s.startswith(PARAM_PREFIX) and ">" not in s and "\n" not in s):
+            return False                # a tag still arriving
+        # malformed tag or unexpected text inside an invoke: close streamed JSON (no tool_call) and recover
+        self._args(out, "}")
+        self.call = None
+        if s.startswith(CALLS_END) or CALLS_END.startswith(s) or s.startswith(INVOKE_START) or INVOKE_START.startswith(s):
+            self.buf, self.sub = s, "between"
+            return True
+        self.state, self.sub = "content", "between"
+        return True
 
     # ------------------------------------------------------------------ interface
     def feed(self, delta: str) -> list[Event]:
+        if not self.buf and delta and "<" not in delta:
+            if self.state == "call":
+                if self.sub == "value":
+                    self._pvalue_parts.append(delta)
+                    if self.pstring and self.stream_tools:
+                        return [Event("tool_args", _encode_str(delta)[1:-1], self.call)]
+                    return []
+            elif not delta.endswith("\n"):
+                return [Event(self.state, delta)]
         self.buf += delta
         out: list[Event] = []
         while True:
@@ -219,11 +269,14 @@ class DeepseekParser:
         if self.state == "call":
             if self.call is not None:
                 if self.sub == "value":
-                    self.pvalue += self.buf
-                    if self.pstring:
-                        self._args(out, json.dumps(self.buf, ensure_ascii=False)[1:-1] + '"')
-                    else:
-                        self._args(out, json.dumps(self.pvalue))
+                    if self.buf:
+                        self._pvalue_parts.append(self.buf)
+                    if self.stream_tools:
+                        if self.pstring:
+                            self._args(out, _encode_str(self.buf)[1:-1] + '"')
+                        else:
+                            self._args(out, json.dumps("".join(self._pvalue_parts)))
+                    self._pvalue_parts = []
                 self._args(out, "}")
                 self.call = None
             elif not self.block_called:

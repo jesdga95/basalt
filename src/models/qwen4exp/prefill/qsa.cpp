@@ -81,10 +81,14 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                             (p0 + s.page_size - 1) / s.page_size, s, m.cs);
     }
     const basalt::kernels::KvHostPools* host_w = &st.host;
-    if (m.qsa_bf16) {   // the default int8 / FP16 KV
-        kv_append(m.Kb, m.Vb, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
-                  st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
-                  host_w, staged ? &m.stage : nullptr);
+    if (m.qsa_bf16) {   // the default int8 / FP16 KV or NVFP4
+        if (st.kv_fp4)
+            basalt::kernels::kv_append_fp4_bf16(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kb, m.Vb, s, m.cs,
+                                                host_w, staged ? &m.stage : nullptr);
+        else
+            kv_append(m.Kb, m.Vb, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
+                      st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
+                      host_w, staged ? &m.stage : nullptr);
     } else if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
         basalt::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
         kv_append(m.Kc, m.Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr,

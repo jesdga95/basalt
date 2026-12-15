@@ -1,4 +1,4 @@
-"""A checkpoint's routed experts: NVFP4 rows, the expert jobs and the expert readers."""
+"""A checkpoint's routed experts: NVFP4, MXFP4 and MXFP8 rows, the expert jobs and the expert readers."""
 from __future__ import annotations
 
 import re
@@ -44,6 +44,42 @@ def nvfp4_quantize(w: np.ndarray, col_weight: np.ndarray | None = None,
     s2 = Q35.fp4q_global(float(np.abs(w).max()))
     codes, sc = Q35.fp4q_rows(w, s2, col_weight) if hessian is None else Q35.fp4q_gptq(w, s2, hessian)
     return codes, sc, s2
+
+
+def mxfp4_rows(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
+    """A checkpoint's MXFP4 rows -> ggml MXFP4 (type 39), codes and scales unchanged. `codes` [rows, cols/2]: value 2i
+    in the low nibble of byte i, 2i + 1 in the high one; `scales` [rows, cols/32] E8M0. A ggml block of 32 values is
+    the scale byte, then 16 bytes whose low nibble is value j and high nibble value j + 16."""
+    rows, half = codes.shape
+    cols = half * 2
+    if cols % 32 or scales.shape != (rows, cols // 32):
+        raise S.ConvertError(f"MXFP4 rows: codes {codes.shape} and scales {scales.shape} do not match")
+    nb = cols // 32
+    m = np.uint64(0x0F0F0F0F0F0F0F0F)
+    c64 = np.ascontiguousarray(codes, dtype=np.uint8).view(np.uint64).reshape(rows, nb, 2)
+    lo, hi = c64[..., 0], c64[..., 1]
+    ev = (lo & m) | ((hi & m) << np.uint64(4))                     # values 0, 2, .. 30: bytes 0..7 of the block
+    od = ((lo >> np.uint64(4)) & m) | (hi & (m << np.uint64(4)))   # values 1, 3, .. 31
+    out = np.empty((rows, nb, 17), np.uint8)
+    out[..., 0] = scales
+    q = out[..., 1:].reshape(rows, nb, 8, 2)
+    q[..., 0] = ev.view(np.uint8).reshape(rows, nb, 8)
+    q[..., 1] = od.view(np.uint8).reshape(rows, nb, 8)
+    return out.reshape(-1)
+
+
+def mxfp4_experts_job(batch) -> bytes | str:
+    """A batch of experts as ggml MXFP4 blobs, each its roles' rows back to back: `batch` [(label, [(weight path,
+    offset, scale path, offset, rows, cols) per role])]. A message instead when a scale is NaN (0xFF)."""
+    out = []
+    for label, spec in batch:
+        for wp, woff, sp, soff, rows, cols in spec:
+            codes = np.fromfile(wp, np.uint8, rows * cols // 2, offset=woff).reshape(rows, cols // 2)
+            scales = np.fromfile(sp, np.uint8, rows * cols // 32, offset=soff).reshape(rows, cols // 32)
+            if (scales == 255).any():
+                return f"{label}: an E8M0 scale is NaN (0xFF)"
+            out.append(mxfp4_rows(codes, scales).tobytes())
+    return b"".join(out)
 
 
 def mxfp8_rows(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:

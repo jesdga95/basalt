@@ -90,6 +90,19 @@ int64_t choose_resident_room(const std::vector<uint64_t>& slot_bytes, uint64_t b
 /// and the budget keeps the hottest experts it holds with no lend region.
 uint64_t budget_lend_room(uint64_t budget_bytes, uint64_t complement_bytes);
 
+/// The lend region's room for a budget: budget_lend_room, except that the derived 45% roof (`derived_roof`, not a
+/// --resident-budget-gib) keeps no lend region when the experts run on more than one card (`peer_start`): the peer
+/// cards' expert streams are created after the pin and need the RAM the region would take.
+uint64_t complement_lend_room(bool derived_roof, bool peer_start, uint64_t budget_bytes, uint64_t complement_bytes);
+
+/// The share of total RAM a page-locked arena's roof allows (pinned_arena_roof).
+inline constexpr uint64_t kPinnedArenaRoofPercent = 45;
+
+/// The most one page-locked arena may take: the RAM room the machine offers, capped at kPinnedArenaRoofPercent of its
+/// total RAM (0 total: no cap). The complement, the adaptive swaps' places and the prompt path's lend region all count
+/// against it.
+uint64_t pinned_arena_roof(uint64_t room, uint64_t total_ram);
+
 /// The adaptive tier swapped `in` into a GPU slot and `out` out of it: `out` takes `in`'s place in the compact copy
 /// (the caller copies out's bytes there).  False, and nothing changed, unless `in` is in the copy and `out` is not.
 bool exchange_cache_complement(std::vector<uint64_t>& offsets, size_t in, size_t out);
@@ -263,6 +276,9 @@ public:
     /// `budget_bytes` = `kResidentWhatFits` is that path sized by the RAM alone (ram_tier_room of the available RAM and
     /// the headroom) - the soft --resident-experts mode's second try when the whole complement does not fit; false when
     /// not even one expert fits.
+    /// `budget_bytes` = 0 with `pin` and a `rank`: the room is derived from available RAM, capped at 45% of total
+    /// RAM, and experts are taken in rank order to that room; false when not even one expert fits. With no rank,
+    /// a pinned budget-0 start keeps the whole complement, as before.
     static constexpr uint64_t kResidentWhatFits = ~0ull;
     bool pin_cache_complement(
         const ExpertCache& cache, std::string& err, bool pin = true,
@@ -277,7 +293,8 @@ public:
         LoadPlan& reads, const ExpertCache& cache, std::string& err, bool pin = true,
         const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs = {}, int64_t lend_from_slot = -1,
         uint64_t headroom_bytes = 8ull << 30, uint64_t budget_bytes = 0,
-        const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr, bool allow_empty = false);
+        const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr, bool allow_empty = false,
+        bool peer_start = false);
     bool finish_complement(bool unbuffered, std::string& err);
     /// The bytes of a planned copy its step registers with the driver once its reads have landed (0 when there is none
     /// or it is registered): a tier sized before then leaves their mapping free (pin_mapping_bytes).
