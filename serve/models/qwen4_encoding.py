@@ -69,9 +69,9 @@ class Qwen4ChatEncoder:
         effort_level: f"Reasoning effort is set to {effort_level}."
         for effort_level in SUPPORTED_REASONING_EFFORTS
     }
-    # Qwen Sharp v22.5.0 terse block (peculiar-ragdoll/Qwen-Sharp-Chat-Templates, qwen4/chat_template.jinja,
-    # Apache-2.0), verbatim. Appended to the LAST LEADING system message (its own system turn when none leads),
-    # as the Sharp template does. Opt in per request with chat_template_kwargs: {"terse": true}.
+    # Qwen Sharp v22.5.0 terse block, verbatim: https://huggingface.co/peculiar-ragdoll/Qwen-Sharp-Chat-Templates
+    # (qwen4/chat_template.jinja, Apache-2.0). Appended to the LAST LEADING system message (its own system turn when
+    # none leads), as the Sharp template does. Opt in per request with chat_template_kwargs: {"terse": true}.
     TERSE_INSTRUCTIONS: ClassVar[str] = (
         "Never: open with preamble or pleasantries; restate the question; add filler transitions; hedge with "
         "niceties; or repeat a point you've already made.\n"
