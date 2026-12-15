@@ -90,8 +90,12 @@ int64_t choose_resident_room(const std::vector<uint64_t>& slot_bytes, uint64_t b
 /// and the budget keeps the hottest experts it holds with no lend region.
 uint64_t budget_lend_room(uint64_t budget_bytes, uint64_t complement_bytes);
 
-/// The most one page-locked arena may take: the RAM room the machine offers, capped at 45% of its total RAM (0 total:
-/// no cap). The complement, the adaptive swaps' places and the prompt path's lend region all count against it.
+/// The share of total RAM a page-locked arena's roof allows (pinned_arena_roof).
+inline constexpr uint64_t kPinnedArenaRoofPercent = 45;
+
+/// The most one page-locked arena may take: the RAM room the machine offers, capped at kPinnedArenaRoofPercent of its
+/// total RAM (0 total: no cap). The complement, the adaptive swaps' places and the prompt path's lend region all count
+/// against it.
 uint64_t pinned_arena_roof(uint64_t room, uint64_t total_ram);
 
 /// The adaptive tier swapped `in` into a GPU slot and `out` out of it: `out` takes `in`'s place in the compact copy

@@ -156,7 +156,7 @@ uint64_t budget_lend_room(uint64_t budget_bytes, uint64_t complement_bytes) {
 }
 
 uint64_t pinned_arena_roof(uint64_t room, uint64_t total_ram) {
-    return total_ram > 0 ? std::min(room, total_ram * 45 / 100) : room;
+    return total_ram > 0 ? std::min(room, total_ram * kPinnedArenaRoofPercent / 100) : room;
 }
 
 bool exchange_cache_complement(std::vector<uint64_t>& offsets, size_t in, size_t out) {
