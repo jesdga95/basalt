@@ -30,7 +30,8 @@ constexpr int kShareRows = 2048;                   // rows a layer of a short re
 constexpr int kStepPrompt = 12;                    // a prompt this short reads one decode step at a time, faster than a chunk's bus copies
 constexpr int kShortPrompt = 2048;                 // a prompt this short takes no staged groups and reads beside a tier's copies
 constexpr int kShortChunk = 1024;                  // ... in chunks of this many tokens
-constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (measured)
+constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (MMQ dense)
+constexpr double kPreRouteCyclesMxfp8 = 1.5e6;      // main card SM-cycles a token takes before routing with native MXFP8 dense
 constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from which a chunk stages its groups ahead: past a short chunk
 
 /// The first position that stops a read's rows short of the last layers. Each layer past `skip_layer` looks one window further

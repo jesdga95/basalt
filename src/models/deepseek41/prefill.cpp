@@ -269,7 +269,7 @@ public:
             d.n_ff = g_.n_ff_exp;
             d.launch_experts = 6;
             d.launch_rows = lrows;
-            d.stage_bufs = bufs;
+            d.stage_bufs = std::min(bufs, 2);
             d.bufs = bufs;
             d.group_bytes = slot * (size_t) d.launch_experts;
             d.act_bytes = basalt::prefill::mmq::q8_bytes(cap_, g_.n_embd);
