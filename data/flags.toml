@@ -644,6 +644,9 @@ min-free-vram-mib.doc = {type = "integer", default = "off", text = "Load an unlo
 reasoning-effort.flag = {type = "lower", choices = ["none", "low", "medium", "high", "xhigh", "max"], scope = "entry"}
 reasoning-effort.help = "default reasoning effort for requests that name none (no effort, thinking switch or budget); unset, the model's template decides"
 reasoning-effort.doc = {type = "`none`, `low`, `medium`, `high`, `xhigh` or `max`", default = "unset (the template's default)", text = "Reasoning effort for requests that name no effort, thinking switch or budget. See [sampling](sampling.md)."}
+terse.flag = {action = "switch", scope = "entry"}
+terse.help = "append the Qwen Sharp terse block to the prompt of a request that sets no chat_template_kwargs.terse (Qwen4)"
+terse.doc = {type = "switch", default = "off", text = "Append the Qwen Sharp terse block to the prompt of a request that sets no `chat_template_kwargs.terse`; a request's own value wins. Qwen4 only. See [sampling](sampling.md)."}
 reasoning-budget-tokens.flag = {value = "N", type = "budget", scope = "entry"}
 reasoning-budget-tokens.help = "default thinking budget for requests that leave reasoning_budget_tokens out (0 = none): at the budget the thinking is closed and the answer starts, so set it below the request's max_tokens"
 reasoning-budget-tokens.doc = {type = "integer", default = "`0`", text = "Thinking budget for requests that name none. A request's own value wins."}

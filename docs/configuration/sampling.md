@@ -41,7 +41,8 @@ budget at the level it names (up to 2048 low, up to 8192 medium, else high; Deep
 `reasoning-effort` (unset: the template's default). For the token
 cap, `reasoning_budget_tokens` wins over `thinking_budget_tokens`, then `reasoning_budget`, then `thinking.budget_tokens`.
 `chat_template_kwargs.terse` (Qwen4) appends the Qwen Sharp terse block to the last leading system message; off by
-default, `true` asks for it.
+default, `true` asks for it. The server's `terse` option (config `"terse": true`, `--terse`) makes it the default for
+requests that set no `terse` switch.
 
 A conversation whose last message is the assistant's own text (no tool calls), with thinking off, is a prefill: the reply goes on
 from that text, as llama.cpp's server and Anthropic's Messages API continue it. With thinking on, or on a template whose thinking

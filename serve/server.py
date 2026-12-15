@@ -529,6 +529,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.reasoning_wrap_up_mode = a.reasoning_wrap_up
     svc.answer_room = a.answer_room
     svc.reasoning_effort = a.reasoning_effort
+    svc.terse = a.terse
     svc.thinking_loop_tokens = a.thinking_loop_tokens
     svc.thinking_max_codeblocks = a.thinking_max_codeblocks
     svc.force_call_on_reopen = a.force_call_on_reopen
