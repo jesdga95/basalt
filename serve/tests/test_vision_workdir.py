@@ -107,5 +107,41 @@ class WorkDir(unittest.TestCase):
                     v.close()
 
 
+class TmpDir(unittest.TestCase):
+    """The `vision-tmp-dir` option: where the encoder's scratch folder is made."""
+
+    def test_unset_uses_the_system_temp_dir(self):
+        v = Vision({"vision_bin": "basalt-vision", "model": "m.basalt"}, start=False)
+        try:
+            self.assertEqual(v.dir.parent, Path(tempfile.gettempdir()))   # the previous behavior
+            self.assertTrue(v.dir.name.startswith("basalt-vision-"))
+        finally:
+            v.close()
+
+    def test_configured_dir_is_made_when_absent_and_used(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d) / "vision-scratch"                             # absent to begin with
+            self.assertFalse(base.exists())
+            v = Vision({"vision_bin": "basalt-vision", "model": "m.basalt", "vision_tmp_dir": str(base)}, start=False)
+            try:
+                self.assertTrue(base.is_dir())                            # made when absent
+                self.assertEqual(v.dir.parent, base)                      # the folder lives in it
+                self.assertTrue(v.dir.name.startswith("basalt-vision-"))
+            finally:
+                v.close()
+            self.assertFalse(v.dir.exists())                              # shutdown removes the encoder's folder
+            self.assertTrue(base.is_dir())                                # but keeps the configured one
+
+    def test_in_engine_encoder_uses_the_configured_dir(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d) / "engine-scratch"
+            v = EngineVision({"vision_tmp_dir": str(base)})
+            try:
+                self.assertTrue(base.is_dir())
+                self.assertEqual(v.dir.parent, base)
+            finally:
+                v.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -482,6 +482,9 @@ vision-exe.doc = {type = "path", default = "none", text = "The sidecar encoder e
 media-cache.flag = {action = "switch", scope = "entry"}
 media-cache.help = "reuse in-memory image embeddings with --vision dynamic when the engine supports it"
 media-cache.doc = {type = "switch", default = "off", text = "With `vision` `dynamic`: an image seen before is sent to the engine as the embeddings it still holds, not encoded again, when the engine supports it."}
+vision-tmp-dir.flag = {value = "DIR", path = true}
+vision-tmp-dir.help = "a folder for the vision encoder's scratch (decoded images in, cached embeddings out) instead of the system temp dir; it is made when absent"
+vision-tmp-dir.doc = {type = "directory", default = "the system temp dir", text = "Where the vision encoder writes its scratch: the decoded images in, the cached embeddings out. Default: the system temp dir — `$TMPDIR`, then `$TEMP`, `$TMP`, else `/tmp` (`%TEMP%` on Windows). Point it at a disk when the temp dir is a RAM filesystem, so the embedding cache does not take RAM. Made when absent; a relative path resolves beside the config file."}
 image-url-host.flag = {value = "HOST[:PORT]", type = "image-url-host", action = "append"}
 image-url-host.help = "let requests from other machines name http(s) image URLs on exactly this host (repeatable; without a port, 80 and 443). A name must resolve to public addresses; an IP address is taken as written. Requests from this machine need no flag"
 image-url-host.doc = {type = "`HOST` or `HOST:PORT`, repeatable", default = "none", text = "Allow `http(s)` image URLs on this host from other machines. [image sources](image-sources.md)"}

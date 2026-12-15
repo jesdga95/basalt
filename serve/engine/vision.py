@@ -91,10 +91,11 @@ def flag_refused(engine_bin: str, path: str, group: list[str]) -> bool:
     return f"unknown argument: {group[0]}" in run.stderr
 
 
-def _labeled_dir() -> Path | None:
+def _labeled_dir(base=None) -> Path | None:
     """A temp directory a Low-integrity process may write, or None if the call is refused: a process started from
     an image labeled Low runs at Low and cannot write the Medium dir this server creates (No-Write-Up), failing
-    every embedding write. The DACL is tempfile's own private one (owner, SYSTEM, administrators), inherited here."""
+    every embedding write. The DACL is tempfile's own private one (owner, SYSTEM, administrators), inherited here.
+    `base`, when given, is the folder it is made in instead of the system temp dir."""
     try:
         import ctypes
         from ctypes import wintypes
@@ -111,9 +112,10 @@ def _labeled_dir() -> Path | None:
         sddl = "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)S:(ML;OICI;NW;;;LW)"
         if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(psd), None):
             return None
+        root = Path(base) if base else Path(tempfile.gettempdir())
         try:
             for _ in range(10):
-                directory = Path(tempfile.gettempdir()) / f"basalt-vision-{uuid.uuid4().hex[:8]}"
+                directory = root / f"basalt-vision-{uuid.uuid4().hex[:8]}"
                 if kernel32.CreateDirectoryW(str(directory),
                                              ctypes.byref(SecurityAttributes(ctypes.sizeof(SecurityAttributes), psd,
                                                                             False))):
@@ -165,15 +167,18 @@ def _runs_low(exe) -> bool:
         return False
 
 
-def _vision_dir(exe=None) -> Path:
+def _vision_dir(exe=None, base=None) -> Path:
     """The encoder's scratch directory: images in, embeddings out, shared with the encoder process by path. Labeled Low
     only when `exe`, the process that writes it, is a Low image; an ordinary Medium encoder gets tempfile's own private
-    dir, so the Low write is not opened to every Low process on the machine."""
+    dir, so the Low write is not opened to every Low process on the machine. `base`, when given, is the folder the
+    directory is made in (created when absent) instead of the system temp dir."""
+    if base:
+        os.makedirs(base, exist_ok=True)
     if os.name == "nt" and _runs_low(exe):
-        directory = _labeled_dir()
+        directory = _labeled_dir(base)
         if directory is not None:
             return directory
-    return Path(tempfile.mkdtemp(prefix="basalt-vision-"))
+    return Path(tempfile.mkdtemp(prefix="basalt-vision-", dir=base))
 
 
 class VideoRows(NamedTuple):
@@ -225,7 +230,7 @@ class Vision:
             log = open(log, "a", encoding="utf-8")
             self._owns_log = True
         self._log = log
-        self._init_workdir(cfg["vision_bin"])
+        self._init_workdir(cfg["vision_bin"], cfg.get("vision_tmp_dir"))
         self.spawn = (args, log, env)                   # to start again
         self.stopped = False
         self.ready_s = 0.0                              # last start's time to READY
@@ -248,18 +253,19 @@ class Vision:
         else:
             self.stopped = True
 
-    def _init_workdir(self, exe) -> None:
+    def _init_workdir(self, exe, base=None) -> None:
         self._workdir_lock = threading.Lock()
         self._workdir_exe = exe
+        self._workdir_base = base
         self._workdir_closed = False
-        self.dir = _vision_dir(exe)
+        self.dir = _vision_dir(exe, base)
 
     def _ensure_workdir(self) -> Path:
         with self._workdir_lock:
             if self._workdir_closed:
                 raise ValueError("the vision encoder has shut down")
             if not self.dir.is_dir():
-                self.dir = _vision_dir(self._workdir_exe)   # keep the encoder's Windows integrity label
+                self.dir = _vision_dir(self._workdir_exe, self._workdir_base)   # keep the encoder's Windows integrity label
             return self.dir
 
     def _close_workdir(self) -> None:
@@ -736,7 +742,7 @@ class EngineVision(Vision):
 
     def __init__(self, cfg: dict):
         self.mode = "dynamic"
-        self._init_workdir(cfg.get("engine_bin"))       # the engine process writes the .part: gate on its image label
+        self._init_workdir(cfg.get("engine_bin"), cfg.get("vision_tmp_dir"))       # the engine process writes the .part: gate on its image label
         self.engine = None                              # set by attach() once the engine exists
         self.stopped = False
         self.ready_s = 0.0

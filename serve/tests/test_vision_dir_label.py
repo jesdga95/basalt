@@ -123,7 +123,7 @@ class Label(unittest.TestCase):
         helpers are forced so this exercises the fallback branch itself, not the None-handling of an absent exe."""
         low, labeled = vision._runs_low, vision._labeled_dir
         vision._runs_low = lambda exe: True                   # the gate takes the Low branch
-        vision._labeled_dir = lambda: None                    # but the OS refuses to make it
+        vision._labeled_dir = lambda base=None: None          # but the OS refuses to make it
         directory = None
         try:
             directory = vision._vision_dir("encoder.exe")
