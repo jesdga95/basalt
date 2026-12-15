@@ -702,7 +702,7 @@ def main() -> int:
     page_host, page_port = (web_host, a.web_port) if split else (a.host, a.port)
     here, page = url_host(a.host), f"http://{url_host(page_host)}:{page_port}/"
     # the one place the addresses and the APIs are printed: the server listens before the models are checked
-    print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  stats {page}"
+    print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  /v1beta  gemini  stats {page}"
                  + (" api-key=on" if shared.api_key else "")), flush=True)
     # reachable from other devices: print the addresses
     listeners = [(a.host, a.port, "/v1")] + ([(web_host, a.web_port, "/")] if split else [])

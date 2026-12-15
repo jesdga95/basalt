@@ -125,25 +125,33 @@ def page_routes(router, shared):
             self._json(200, {"lines": lines, "last": last})
 
         def _sse(self):
+            """Open the stream: SSE, or a JSON array for a streamGenerateContent sent without alt=sse."""
             if self.sse_open:
                 return
             self.sse_open = True
             self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Type", "application/json" if getattr(self, "stream_json", False)
+                             else "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("X-Accel-Buffering", "no")   # proxies pass each event at once
             self._cors()
             self.end_headers()
+            if getattr(self, "stream_json", False):
+                self.wfile.write(b"[\n")
 
         def _unknown_model(self, path, name):
             """404 for a name that serves nothing, or no name where several models are configured, in the shape of the
             API called. A request naming no model reaches here only through `Router.service_for`."""
             anthropic = path.startswith("/v1/messages")
+            gemini = path.startswith("/v1beta/") or getattr(self, "gemini", False)
             if name is None:
-                text = "model: required" if anthropic else "model is required"
+                text = "model: required" if anthropic else ("models: a model is required" if gemini else "model is required")
             else:
-                text = f"model: {name}" if anthropic else f"The model '{name}' does not exist"
-            if anthropic:
+                text = (f"model: {name}" if anthropic else
+                        (f"Model {name} not found." if gemini else f"The model '{name}' does not exist"))
+            if gemini:
+                self._json(404, {"error": {"code": 404, "message": text, "status": "NOT_FOUND"}})
+            elif anthropic:
                 self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": text}})
             else:
                 self._json(404, responses_error_body(text, "invalid_request_error", "model", "model_not_found"))
