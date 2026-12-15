@@ -488,9 +488,11 @@ std::mutex g_judge_mu;   // one judgement at a time: the guard's thread, or an u
 RamLevel g_judged = RamLevel::Ok;   // the level the last judgement left (under g_judge_mu)
 BelowFloorClock g_below;            // how long the reading has been below the floor (under g_judge_mu)
 
-// Judges the reading `avail` against the floor: sets the level, counts a drop below the floor, logs a change.
-void guard_judge(uint64_t avail) {
+// Judges the reading `avail` against the floor: sets the level, counts a drop below the floor, logs a change. The guard's
+// thread passes `unless_paused`: its reading may predate a pause, which is not judged then.
+void guard_judge(uint64_t avail, bool unless_paused = false) {
     std::lock_guard<std::mutex> judge(g_judge_mu);
+    if (unless_paused && g_guard_paused.load()) return;
     const uint64_t floor = g_guard_floor.load();
     const uint64_t hard = ram_hard_floor(floor);
     // the stall reading only matters below the floor
@@ -601,7 +603,7 @@ void start_ram_guard(uint64_t floor_bytes) {
                 }
             }
 #endif
-            guard_judge(avail);
+            guard_judge(avail, /*unless_paused=*/true);
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     }).detach();   // runs for the life of the process
@@ -621,6 +623,8 @@ uint64_t ram_guard_drops() { return g_guard_drops.load(); }
 
 void ram_guard_pause(bool paused) {
     if (paused) {
+        // under the judgement lock: a judgement already under way ends first, and the thread's later ones see the pause
+        std::lock_guard<std::mutex> judge(g_judge_mu);
         g_guard_paused = true;
         return;
     }
