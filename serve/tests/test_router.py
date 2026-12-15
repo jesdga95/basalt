@@ -317,6 +317,63 @@ class PoolRouting(Base):
         for turn in turns:
             self.router.leave(turn)
 
+    def test_pool_weights_steer_the_share(self):
+        # pool weights steer routing without changing slots: equal slots, weights 4:2, six requests split 4/2
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        primary.engine.batch, replica.engine.batch = 4, 4
+        primary.pool_weight, replica.pool_weight = 4, 2
+        turns = []
+        for _ in range(6):
+            turn = self.router.join(primary, generation=True)
+            self.assertTrue(self.router.wait(turn, 5))
+            turns.append(turn)
+        landed = [t.replica for t in turns]
+        self.assertEqual((landed.count(primary), landed.count(replica)), (4, 2))
+        for turn in turns:
+            self.router.leave(turn)
+
+    def test_full_replica_never_wins_over_a_free_one(self):
+        # weights alone would pick the full replica (2/6 < 1/1); the free-slot tier must win first
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        primary.engine.batch, replica.engine.batch = 2, 2
+        primary.pool_weight, replica.pool_weight = 6, 1
+        self.router.in_flight[primary] = 2   # full: 2 of 2 slots
+        self.router.in_flight[replica] = 1   # free: 1 of 2 slots, ratio 1/1 by weight
+        turn = self.router.join(primary, generation=True)
+        self.assertTrue(self.router.wait(turn, 5))
+        self.assertIs(turn.replica, replica)
+        self.router.leave(turn)
+
+    def test_weight_tie_goes_to_the_heavier_replica(self):
+        # both idle: the first grant takes the larger weight, whichever replica in the pool carries it
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        primary.engine.batch, replica.engine.batch = 4, 4
+        primary.pool_weight, replica.pool_weight = 1, 4
+        turn = self.router.join(primary, generation=True)
+        self.assertTrue(self.router.wait(turn, 5))
+        self.assertIs(turn.replica, replica)
+        self.router.leave(turn)
+
+    def test_overflow_queue_follows_slots_not_weights(self):
+        # every replica full: queued requests balance by slots, not by weight, so a 64:1 weight cannot strand the
+        # queue on one card while the other's slot sits idle
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        primary.engine.batch, replica.engine.batch = 1, 1
+        primary.pool_weight, replica.pool_weight = 64, 1
+        turns = []
+        for _ in range(65):
+            turn = self.router.join(primary, generation=True)
+            self.assertTrue(self.router.wait(turn, 5))
+            turns.append(turn)
+        landed = [t.replica for t in turns]
+        self.assertEqual((landed.count(primary), landed.count(replica)), (33, 32))
+        for turn in turns:
+            self.router.leave(turn)
+
     def test_partial_load_is_released_and_retried(self):
         self.engines["A replica"].fail = "replica failed"
         status, body = self.chat("A")

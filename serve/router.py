@@ -642,10 +642,19 @@ class Router(RouterStatus):
     def _grant(self, turn: Turn) -> None:
         replicas = self.pools.get(turn.svc)
         if replicas and turn.generation:
-            # The least loaded replica by how full it is (requests over its slots), so a card with fewer slots
-            # ("max-running": "16,8") gets its share and not half; ties go to the one with more slots. With equal
-            # slots this orders exactly as the raw request count did.
-            least = min(replicas, key=lambda r: (self.in_flight[r] / self._replica_slots(r), -self._replica_slots(r)))
+            # The least loaded replica by how full it is (requests over its slots, or over its pool weight when one
+            # is set: weights steer the share while the engine's own slots bound its running requests), so a card
+            # with fewer slots ("max-running": "16,8") gets its share and not half; a full replica never wins over
+            # one with a slot free, whatever its weight. Once every replica is full the queue follows slots, so a
+            # weight cannot strand requests on one card while a sibling's slot sits idle. Ties go to the larger
+            # denominator. With equal denominators this orders exactly as the raw request count did.
+            def _denom(r):
+                if any(self.in_flight[x] < self._replica_slots(x) for x in replicas):
+                    w = getattr(r, "pool_weight", None)
+                    return w if isinstance(w, int) and w > 0 else self._replica_slots(r)
+                return self._replica_slots(r)
+            least = min(replicas, key=lambda r: (self.in_flight[r] >= self._replica_slots(r),
+                                                 self.in_flight[r] / _denom(r), -_denom(r)))
             preferred = None
             if turn.session:
                 sessions = self.pool_sessions[turn.svc]

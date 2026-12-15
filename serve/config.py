@@ -383,6 +383,10 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
     if isinstance(a.max_running, tuple):
         a.max_running_cards = list(a.max_running)
         a.max_running = max(a.max_running_cards)
+    # routing weights per pool card ("6,6,2"): the denominator the router fills by; engine slots stay max-running's
+    # a bare number ("6") is one count, not one per card: keep it as a one-element list so the pool shape rules below reject it by name
+    a.pool_weights_cards = list(a.pool_weights) if isinstance(a.pool_weights, tuple) else (
+        [a.pool_weights] if a.pool_weights is not None else None)
     # the engine takes it as its flag (a model of one slot has none and refuses it)
     if a.max_running:
         (cli_words if a_cli.max_running else file_words).extend(["--max-running", str(a.max_running)])

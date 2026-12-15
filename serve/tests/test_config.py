@@ -200,6 +200,27 @@ class ConfigFile(unittest.TestCase):
         ((a, _, _, _),) = model_settings(build_parser(), ["--config", p])
         self.assertEqual((a.max_running, a.max_running_cards), (4, None))
 
+    def test_pool_weights_per_card(self):
+        # "9,4": one routing weight per pool card, kept aside; engine slots stay max-running's
+        p = conf({"models": [{"model": "a.basalt", "gpu": "1,0", "gpu-mode": "pool", "pool-weights": "9,4"}]})
+        ((a, _, _, _),) = model_settings(build_parser(), ["--config", p])
+        self.assertEqual(a.pool_weights_cards, [9, 4])
+        # a bare number is one count, not one per card: kept as a list so the shape rules reject it by name
+        p = conf({"models": [{"model": "a.basalt", "pool-weights": 6}]})
+        ((a, _, _, _),) = model_settings(build_parser(), ["--config", p])
+        self.assertEqual(a.pool_weights_cards, [6])
+        # absent: no weights, the router fills by slots
+        p = conf({"models": [{"model": "a.basalt", "gpu": "1,0", "gpu-mode": "pool"}]})
+        ((a, _, _, _),) = model_settings(build_parser(), ["--config", p])
+        self.assertIsNone(a.pool_weights_cards)
+
+    def test_pool_weights_out_of_range(self):
+        # the running-count bounds apply: 0, negative and over-64 weights are refused at parse
+        for bad in ("0,4", "-1,4", "65,4"):
+            p = conf({"models": [{"model": "a.basalt", "gpu": "1,0", "gpu-mode": "pool", "pool-weights": bad}]})
+            with self.assertRaises(SystemExit):
+                model_settings(build_parser(), ["--config", p])
+
     def test_pool_replicas_take_their_own_max_running(self):
         from serve.server import replica_configs
         plans = [{"devices": "1", "cards": [{"smi": 1, "visible": 1}]}, {"devices": "0", "cards": [{"smi": 0, "visible": 0}]}]
