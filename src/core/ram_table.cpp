@@ -88,6 +88,15 @@ bool RamTable::open_shared(const std::string& path, uint64_t offset, uint64_t by
             bytes_ = bytes;
             if (shared_.is_owner()) {
                 back_pages(data_, bytes);
+                if (platform::hugepage_hint_withheld()) {
+                    const auto c0 = std::chrono::steady_clock::now();
+                    const platform::Collapse c = platform::collapse_hugepages(data_, bytes);
+                    basalt::log::info("basalt", "%s %s (%.1f s)", part,
+                                      c == platform::Collapse::Done       ? "collapsed into transparent huge pages"
+                                      : c == platform::Collapse::Deferred ? "left to khugepaged for huge pages"
+                                                                          : "stays on base pages (the kernel refused)",
+                                      seconds_since(c0));
+                }
                 std::string held_how;
                 held_ = hold_ram(data_, bytes, held_how);
                 if (held_) hold_bytes_ = bytes;
@@ -107,16 +116,16 @@ bool RamTable::open_shared(const std::string& path, uint64_t offset, uint64_t by
                     shared_.mark_ready();
                     return true;
                 });
-                basalt::log::info("basalt", "%s %.2f GiB: shared RAM created in %.1f s (%s), read in the start's pass",
-                                  part, gib, seconds_since(t0), held_ ? held_how.c_str() : "not held");
+                basalt::log::info("basalt", "%s %.2f GiB: shared RAM created (key=%s) in %.1f s (%s), read in the start's pass",
+                                  part, gib, key.c_str(), seconds_since(t0), held_ ? held_how.c_str() : "not held");
                 return true;
             }
             std::string held_how;
             held_ = hold_ram(data_, bytes, held_how);
             if (held_) hold_bytes_ = bytes;
             attached_ = true;
-            basalt::log::info("basalt", "%s %.2f GiB: attached to shared RAM in %.1f s (%s), skipping duplicate read",
-                              part, gib, seconds_since(t0), held_ ? held_how.c_str() : "shared resident");
+            basalt::log::info("basalt", "%s %.2f GiB: attached to shared RAM (key=%s) in %.1f s (%s), skipping duplicate read",
+                              part, gib, key.c_str(), seconds_since(t0), held_ ? held_how.c_str() : "shared resident");
             return true;
         }
         basalt::log::warn("basalt", "%s shared RAM unavailable; falling back to private RAM", part);
