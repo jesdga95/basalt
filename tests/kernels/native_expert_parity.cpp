@@ -8,6 +8,7 @@
 //     build/native_expert_parity --synthetic nvfp4/nvfp4      NVFP4: the CPU tier and the GPU's generic kernels
 //     build/native_expert_parity --experts FILE [layer ...]   NVFP4 experts of a pack's experts.bin or a .basalt
 //     build/native_expert_parity --gemma4                     Gemma 4's NVFP4 and MXFP8 GELU experts, CPU and GPU
+//     build/native_expert_parity --nemotronh                  Nemotron-H's ungated relu2 experts (NVFP4, IQ4_XS/IQ4_NL)
 //
 // (a) float reference: ggml's own dequantizer (`to_float`) and a float SwiGLU expert, (b) the CPU path
 // (ggml-cpu vec_dot with its quantized activations), (c) the GPU path (`native_expert_grouped`, q8_1
@@ -28,6 +29,7 @@ int main(int argc, char** argv) {
                              "       native_expert_parity --mxfp4 [GU]   (MXFP4 down at the deepseek41 geometry, CPU tier only)\n"
                              "       native_expert_parity --experts experts.bin|MODEL.basalt [layer ...]   (NVFP4)\n"
                              "       native_expert_parity --gemma4   (NVFP4 and MXFP8 GELU experts at Gemma 4's geometry)\n"
+                             "       native_expert_parity --nemotronh   (ungated relu2 experts at Nemotron 3 Super's geometry)\n"
                              "       native_expert_parity --q5_1-min\n"
                              "       native_expert_parity --q8k-quant\n"
                              "       native_expert_parity --bf16-embd\n"
@@ -46,6 +48,8 @@ int main(int argc, char** argv) {
         failures += check_q8k_quant();
     } else if (mode == "--gemma4") {
         failures += check_gemma4(gpu());
+    } else if (mode == "--nemotronh") {
+        failures += check_nemotronh(gpu());
     } else if (mode == "--mxfp4") {
         const int gu = argc > 2 ? type_of(argv[2]) : type_of("iq2_XXS");
         if (gu < 0) { std::printf("%s: not a gate type name\n", argc > 2 ? argv[2] : "?"); return 2; }

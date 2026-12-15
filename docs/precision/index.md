@@ -24,6 +24,7 @@ Each model has one page for what it computes in and what each rounding costs. Th
   its own - quality against the BF16 base, the engine measured against llama.cpp reading the same IQ1_S bytes, and the tensor audit of
   the pack beside both ([parity](../models/glm-5-3-flash.md#parity), [against the BF16
   reference](../models/glm-5-3-flash.md#against-the-bf16-reference)).
+- [Nemotron 3](nemotron-3.md): the packs' per-part formats and the stages' roundings.
 - [How quality is measured](quality.md): the suite in brief, the lossy routing flags, greedy identity and wikitext KLD
   (its BF16 bases and reproduction commands).
 - [Quality suite](quality-suite.md): the quality measure. A stored BF16 reference on chat conversations, scored by KLD, top-1
