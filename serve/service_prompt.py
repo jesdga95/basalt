@@ -257,16 +257,30 @@ class ServicePrompt:
         if not all(images):
             _refuse_images(IMAGE_USAGE)
 
+    def count_media_tokens(self, messages, tools, kwargs, force, image_access, media):
+        """Count even an over-context prompt. No generation will consume the embeddings."""
+        self.embeddings.path = None
+        try:
+            return len(self._prompt_ids(messages, tools, self.thinking_kwargs(kwargs), force, image_access, media))
+        finally:
+            if self.embeddings.path:
+                Path(self.embeddings.path).unlink(missing_ok=True)
+                self.embeddings.path = None
+
     def _prepare(self, messages, tools, kwargs, max_new, force, image_access):
         media = media_of(messages)
+        if not media and getattr(self.engine, "takes_text", False):
+            return self._prepare_text(messages, tools, kwargs, max_new, force)
+        ids = self._prompt_ids(messages, tools, kwargs, force, image_access, media)
+        return self._fit(ids, kwargs, max_new)
+
+    def _prompt_ids(self, messages, tools, kwargs, force, image_access, media):
         images = [item["source"] for item in media if item["type"] == "image"]
         videos = [item for item in media if item["type"] == "video"]
         if images:
             self._check_images(messages, images)
         if videos:
             self._check_videos(videos)
-        if not media and getattr(self.engine, "takes_text", False):
-            return self._prepare_text(messages, tools, kwargs, max_new, force)
         results, spliced = [], None
         if media:
             results = self._encode_media(media, images, videos, image_access)
@@ -277,7 +291,7 @@ class ServicePrompt:
             ids = ids + self.tok.encode(self.dialect.nothink_lead + force, parse_special=True)
         if images:
             ids = self._expand_images(ids, [r for r in results if isinstance(r, int)])
-        return self._fit(ids, kwargs, max_new)
+        return ids
 
     def _expand_images(self, ids: list[int], counts: list[int]) -> list[int]:
         """Each image's pad expanded to one per image token; a pad not after <|vision_start|> is message text."""
