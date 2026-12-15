@@ -28,6 +28,10 @@ void write_within_a_write(const std::string& dir, uint64_t id) {
     CHECK(asked > 0 && here && !inner && !elsewhere && !st.writing_here());
     CHECK(st.holds(x.live.ids, x.live.imgs, x.cvec) && !st.holds(y.live.ids, y.live.imgs, y.cvec));
     CHECK(st.write(source(y), err) && st.stats().files == 2);
+    // the counters say which route the two conversations took: both were written from a source, so no image of
+    // either was ever held, and the writer's queue never carried a byte of them
+    CHECK(st.stats().written == 2 && st.stats().streamed == 2 && st.stats().streamed_bytes > 0 &&
+          st.queued_bytes() == 0);
     remove_dir(dir);
 }
 
