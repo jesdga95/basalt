@@ -162,6 +162,16 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
                     raise ModelError(f"{a.model}: max-running names {len(cards)} counts for "
                                      f"{len(cfg['pool_plans'])} pool cards: give one per card, in the order of gpu")
                 cfg["max_running_cards"] = list(cards)
+            # routing weights ("pool-weights": "6,6,2"): same shape rules; they only steer the router's fill order
+            weights = getattr(a, "pool_weights_cards", None)
+            if isinstance(weights, list) and weights:
+                if "pool_plans" not in cfg:
+                    raise ModelError(f"{a.model}: pool-weights {','.join(map(str, weights))}: weights per card need "
+                                     "gpu-mode pool")
+                if len(weights) != len(cfg["pool_plans"]):
+                    raise ModelError(f"{a.model}: pool-weights names {len(weights)} counts for "
+                                     f"{len(cfg['pool_plans'])} pool cards: give one per card, in the order of gpu")
+                cfg["pool_weights"] = list(weights)
             card = vision_card(mode)
             if card is not None:                       # a numbered sidecar card: the engine's sm_120 rule is the
                 if gpu_card_name(card) is None:        # engine's; the sidecar is its own build and says whether
