@@ -191,9 +191,10 @@ uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_ba
         a.take<uint16_t>(T * ZV, ok);
         a.take<int32_t>(T * (size_t) cap, ok);
         a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
-        return a.used;
+        return a.used;   // no attention scratch here: carve takes m.attn_scratch only in the other branch
     }
     a.take<float>(T * 512, ok); a.take<float>(T * 512, ok); a.take<float>(T * 2 * ZV, ok); a.take<float>(T * ZV, ok);
+    if (o) { a.take<float>(T * ZV, ok); a.take<float>(T * ZV, ok); }   // carve takes these in this branch too
     a.take<float>(T * IDXD, ok); a.take<float>(T * IDXQ, ok); a.take<uint8_t>(qsa_attn_bytes(T, max_blocks, false), ok);
     a.take<uint16_t>(T * ZV, ok);
     a.take<int32_t>(T * (size_t) cap, ok);
@@ -420,13 +421,12 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused, b
     if (mp.fallback) a.take<uint16_t>(T * K * FF, ok);
     a.take<float>(dm_floats(T, fp4_fused), ok); a.take<uint16_t>(T * SFF, ok);
     a.take<uint16_t>(T * SFF, ok);
-    // the shared expert's rows: BF16, or the FP32 span the LoRA route narrows into them
-    if (sh_lora) a.take<float>(T * N, ok); else a.take<uint16_t>(T * N, ok);
+    // The shared expert's rows. With the LoRA route this span is NOT in the region: the hc read that ends
+    // the MoE half sums these rows while writing the row scales and the normed rows' image, which carve
+    // puts in the region, so carve takes the FP32 span outside it (m.shared) and bytes_needed counts it
+    // outside at the same place; the activation plane (m.sh_q8) is outside for the same reason.
+    if (!sh_lora) a.take<uint16_t>(T * N, ok);
     a.take<float>(T, ok);
-    // its activation plane, for one looped chunk's rows exactly as take_stage does: native_q8_1_bytes
-    // throws above its 320-column ceiling, and this function's T is the whole staging pool
-    if (sh_lora) a.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N,
-                                    (int) std::min<size_t>(T, (size_t) kLoopRows)), ok);
     if (mp.any || mp.mx8_any) {
         a.take<uint8_t>(mb.xq, ok);
         a.take<float>(mb.h, ok);
@@ -490,12 +490,18 @@ bool Prefill::carve(size_t T, void* alloc) {
         // fuller grids for the scorer and the top-k, no extra memory; the ids do not depend on the batch
         const bool qsa_staging = m.qsa_bf16 && qsa_qkv_lora(g, ss);
         const bool qsa_o_staging = qsa_o_lora(g, ss);
-        const uint64_t moe_bytes = moe_set_bytes(T, m.g->n_expert, fz, fp4_fz);
+        // sh_staging has to be in the count: the MoE half carves the shared expert's FP32 span
+        // out of this region (below), and hc_set_bytes grows with it
+        const uint64_t moe_bytes = moe_set_bytes(T, m.g->n_expert, fz, fp4_fz, sh_staging);
         const uint64_t others = std::max({gdn_set_bytes(T, m.g->native_dense, gdn_staging), moe_bytes, hc_set_bytes(T, m.g->hc_bf16, moe_bytes)});
         m.sel_batch = 256;
         while (m.sel_batch * 2 <= std::min<int64_t>(4096, ((int64_t) T + 255) / 256 * 256) &&
                qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch * 2, m.attn_batch, s, m.qsa_bf16, qsa_staging, qsa_o_staging) <= others)
             m.sel_batch *= 2;
+        // The LoRA route's FP32 span for the shared expert goes outside the region, before it, for the
+        // reason in moe_set_bytes: the hc read that ends the MoE half sums this span while writing m.grs
+        // and m.xn16, which are in the region, so sharing it would let the write land on rows to read.
+        if (sh_staging) m.shared = (uint16_t*) o.take<float>(T * N, ok);
         const uint64_t region = std::max(others, qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s, m.qsa_bf16, qsa_staging, qsa_o_staging));
         m.qsa_staging = qsa_staging;
         uint8_t* base = o.take<uint8_t>((size_t) region, ok);
@@ -569,7 +575,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.sgate = c.take<uint16_t>(T * SFF, ok); m.sup = c.take<uint16_t>(T * SFF, ok);
         // the shared expert's rows: BF16, or the FP32 span the LoRA route writes and r_narrow turns back
         // into the BF16 rows the combine reads (shared_expert.cpp)
-        if (sh_staging) m.shared = (uint16_t*) c.take<float>(T * N, ok); else m.shared = c.take<uint16_t>(T * N, ok);
+        if (!sh_staging) m.shared = c.take<uint16_t>(T * N, ok);   // the LoRA route took m.shared outside the region above
         m.sg = c.take<float>(T, ok);
         if (mp.any || mp.mx8_any) {
             m.Xq = c.take<uint8_t>(mb.xq, ok);
@@ -658,6 +664,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     o.take<uint8_t>(GEMM_WS, ok);
     auto f = [&](size_t n) { o.take<float>(n, ok); };
     const bool gdn_staging = gdn_lora_staging(g, ss);   // carve takes the same
+    const bool sh_staging = sh_lora_staging(g, ss);   // carve takes the same (see moe_set_bytes)
     // `carve`'s order, buffer for buffer: R, inj, the row scales, mixed, mixed_bf, mixed_h, bo, steps, the int8
     // activations (the other hyper-connection rows live in the region).
     f(T * D);
@@ -671,6 +678,11 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
         f(T * D); f(T * D);
         f(basalt::kernels::loop_scratch_floats((int64_t) std::min<size_t>(T, kLoopRows), HC, N, rank).total());
         f(T * (size_t) rank);
+        // carve's m.sh_q8, at the same place in the same order: for one looped chunk's rows
+        // exactly, because native_q8_1_bytes throws above its 320-column ceiling and this
+        // function's T is the whole staging pool
+        if (sh_staging) o.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N,
+                                        (int) std::min<size_t>(T, (size_t) kLoopRows)), ok);
     }
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
@@ -678,13 +690,22 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
     const int64_t cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    const bool sh_staging = sh_lora_staging(g, ss);   // carve takes the same
     const bool qsa_staging = qsa_bf16_layout(ss, s, cap) && qsa_qkv_lora(g, ss);
     const bool qsa_o_staging = qsa_o_lora(g, ss);
-    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, g.native_dense, gdn_staging), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap),
-                                      qsa_staging, qsa_o_staging),
-                                       moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true), sh_staging),
-                                       hc_set_bytes(T, g.hc_bf16, moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true), sh_staging))}), ok);
+    // carve takes the LoRA route's FP32 span for the shared expert before the region (see its m.shared)
+    if (sh_staging) f(T * (size_t) N * 4);
+    // carve sizes this region as the max of the halves and then raises its selection batch while the
+    // QSA half stays the smaller term; bytes_needed has to run the same loop, otherwise a MoE half
+    // grown by the shared-expert LoRA route lets carve pick a bigger batch than this count models
+    const uint64_t moe_bytes = moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true), sh_staging);
+    const uint64_t others = std::max({gdn_set_bytes(T, g.native_dense, gdn_staging), moe_bytes,
+                                      hc_set_bytes(T, g.hc_bf16, moe_bytes)});
+    const bool qsa_bf = qsa_bf16_layout(ss, s, cap);
+    int64_t sel = 256;
+    while (sel * 2 <= std::min<int64_t>(4096, ((int64_t) T + 255) / 256 * 256) &&
+           qsa_set_bytes(T, cap, max_blocks, sel * 2, 32, s, qsa_bf, qsa_staging, qsa_o_staging) <= others) sel *= 2;
+    o.take<uint8_t>((size_t) std::max({others, qsa_set_bytes(T, cap, max_blocks, sel, 32, s, qsa_bf,
+                                       qsa_staging, qsa_o_staging)}), ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
     if (mmq_plan().any || mmq_plan().mx8_any) {
         const MmqPlan& mp = mmq_plan();
