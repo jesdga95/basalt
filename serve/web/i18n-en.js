@@ -329,7 +329,7 @@ window.BASALT_LOCALES.en = {
   "experts.shownLine": "{per} experts a cell · Glow: busier than usual",
   "experts.weightsMapTitle": "The weights in 576 slices, layer by layer from the top row down, each tinted by where it lives. While a request runs, the pass moves down a row at a time; it runs faster as decode does, and slows where the weights come from RAM.",
   "experts.splitTitle": "Each cell is 1/{cells} of the last request's expert lookups, coloured by where they were served.",
-  "experts.ssdLine": "{n} experts on SSD ({gib} GiB) · free {gib} GiB RAM",
+  "experts.ssdLine": "{n} experts on SSD ({gib} GiB) · needs {gib} GiB more RAM",
   "experts.weightsInRam": "{gib} GiB of weights in RAM",
   "experts.weightsOnSsd": "{gib} GiB of weights on SSD",
   "experts.weightsSplitTitle": "Each cell is 1/{cells} of the weights' bytes, coloured by where they sit.",
