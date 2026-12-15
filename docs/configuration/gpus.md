@@ -143,11 +143,12 @@ peer`. More cards than a mode takes is refused with the most it takes. One mode 
 
 With `basalt serve --gpu 0,1 --gpu-mode pool`, the server runs one single-GPU engine per selected card. In a config file
 set `"gpu": "0,1", "gpu-mode": "pool"` in the model entry. `gpu: all` uses every visible card. Each card needs room for
-its own model and KV cache. The slot limit `max-running` applies per replica. Pool mode has no
-`gpu-share` setting.
+its own model and KV cache. The slot limit `max-running` applies per replica; a list gives each card its own, in the
+order of `gpu` (`"max-running": "16,8"` runs 16 slots on the first card and 8 on the second), for cards of different
+sizes. Pool mode has no `gpu-share` setting.
 
-Clients use the same model alias for every request. The server sends each request to the replica with the fewest
-outstanding requests when it has no affinity. A session ID keeps the conversation on the last replica that served it.
+Clients use the same model alias for every request. The server sends each request to the least full replica (its
+outstanding requests over its slots; with equal slots, the one with the fewest) when it has no affinity. A session ID keeps the conversation on the last replica that served it.
 Without a session ID, the server prefers the replica with the longest recently seen prompt prefix. Both preferences
 yield when the preferred replica has at least two more outstanding requests than the least busy replica. Each response
 is generated on one GPU, so higher throughput comes from concurrent requests. `/metrics` reports the aggregate generation rate and each replica's
@@ -160,7 +161,7 @@ Shares are normalized to sum to 1 and stay fixed for the run. What a share divid
 | Mode, part | What the share divides | Default without `gpu-share` |
 | --- | --- | --- |
 | split | each card's bytes: its layers' weights plus their KV and state at the context and slots, and what the card holds whatever its layers; the cut is the layer nearest the shares. Without `gpu-share`, a part that does not fit moves layers onto a card with room. With `gpu-share`, a part that does not fit is refused | free VRAM at start |
-| peer, experts | the experts the main card does not hold, dealt hottest first to the peers; the main card fills first. Flash-Next and Qwen4-35B-A3B then deal copies of the main card's coldest experts until the peers' room is gone | free VRAM of the peers |
+| peer, experts | the experts the main card does not hold, dealt hottest first to the peers; the main card fills first. Flash-Next and Qwen4-35B-A3B then deal copies of the main card's coldest experts until the peers' room is gone | the peers' measured host links when the model measured every peer, otherwise their free VRAM |
 | peer, prompt layers | the layers of a long prompt's chunk: the main card reads the first part, each card the next by share | memory bandwidth |
 | peer, the main card's hot share | only with `gpu-share`: Flash-Next interleaves the hottest experts between the main card and a peer by share | off: the main card keeps the hottest |
 
