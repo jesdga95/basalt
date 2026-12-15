@@ -343,8 +343,7 @@ class Router:
             m["live"]["kv"] = pool_kv([r["kv"] for r in live])
             said = [r["preempted"] for r in live if r["preempted"] is not None]
             m["live"]["preempted"] = sum(said) if said else None
-            # Engines number their own slots from zero. Keep that identity in shared history, and
-            # give rows and request cards one set of display numbers across the pool.
+            # Keep each engine's slot identity in history and use pool-wide slot numbers for display.
             offsets = self._slot_offsets(svc)
             if include_slots:
                 m["slots"] = [row for replica, snapshot in zip(self.pools[svc], replicas)
@@ -354,6 +353,13 @@ class Router:
             m["live"]["queue"] = [q for r in live for q in r["queue"]]
             rates = [r["tok_s"] for r in live if r["tok_s"] is not None]
             m["live"]["tok_s"] = round(sum(rates), 1) if rates else None
+            if model_queue:
+                m["engine"] = dict(m["engine"])
+                for key in ("ram_experts_mib", "resident_budget_requested_bytes"):
+                    values = [replica["engine"].get(key) for replica in replicas]
+                    reported = [value for value in values if type(value) is int and value >= 0]
+                    if reported:
+                        m["engine"][key] = sum(reported)
         if combined and self.max_loaded > 1:
             with self.cv:
                 others = [r for s in self.active if s is not svc for r in self.replicas_for(s)]
@@ -763,7 +769,10 @@ class Router:
     def _grant(self, turn: Turn) -> None:
         replicas = self.pools.get(turn.svc)
         if replicas and turn.generation:
-            least = min(replicas, key=self.in_flight.__getitem__)
+            # The least loaded replica by how full it is (requests over its slots), so a card with fewer slots
+            # ("max-running": "16,8") gets its share and not half; ties go to the one with more slots. With equal
+            # slots this orders exactly as the raw request count did.
+            least = min(replicas, key=lambda r: (self.in_flight[r] / self._replica_slots(r), -self._replica_slots(r)))
             preferred = None
             if turn.session:
                 sessions = self.pool_sessions[turn.svc]
