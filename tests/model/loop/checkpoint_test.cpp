@@ -17,9 +17,10 @@ namespace lp = basalt::model::loop;
 
 namespace {
 
-int failures = 0;
+int checks = 0, failures = 0;
 
 void check(bool ok, const std::string& what) {
+    ++checks;
     if (!ok) {
         std::fprintf(stderr, "FAIL: %s\n", what.c_str());
         ++failures;
@@ -163,6 +164,78 @@ bool read(const std::string& path, int passes, lp::Checkpoint& ck, std::string& 
     return lp::read_checkpoint(path, passes, s, ck, err);
 }
 
+/// The two folded checkpoints must be the same tables, not just the same size.
+bool same_checkpoint(const lp::Checkpoint& a, const lp::Checkpoint& b) {
+    if (a.schema != b.schema || a.entry_rank != b.entry_rank || a.mixer_rank != b.mixer_rank ||
+        a.delta_rms_match != b.delta_rms_match || a.zero_loras != b.zero_loras)
+        return false;
+    const lp::Config& x = a.cfg;
+    const lp::Config& y = b.cfg;
+    if (x.passes != y.passes || x.max_trained != y.max_trained || x.n_layers != y.n_layers || x.core_lb != y.core_lb ||
+        x.core_le != y.core_le || x.coda != y.coda || x.n_slots != y.n_slots || x.max_slot != y.max_slot ||
+        x.mixer_layers != y.mixer_layers)
+        return false;
+    if (a.norm_s != b.norm_s || a.norm_a != b.norm_a || a.entry_a != b.entry_a || a.entry_b != b.entry_b) return false;
+    if (a.gs != b.gs || a.gm != b.gm) return false;
+    if (a.mixers.size() != b.mixers.size()) return false;
+    for (size_t i = 0; i < a.mixers.size(); ++i) {
+        const lp::HostMixer& m = a.mixers[i];
+        const lp::HostMixer& n = b.mixers[i];
+        if (m.core != n.core || m.norm != n.norm || m.a != n.a || m.b != n.b || m.g != n.g || m.dk != n.dk) return false;
+    }
+    if (a.loras.size() != b.loras.size()) return false;
+    for (size_t i = 0; i < a.loras.size(); ++i) {
+        const lp::HostLora& l = a.loras[i];
+        const lp::HostLora& n = b.loras[i];
+        if (l.set != n.set || l.target != n.target || l.rank != n.rank || l.a != n.a || l.b != n.b) return false;
+    }
+    return true;
+}
+
+/// The published Flash-Next loop_config's key set: the keys the reader now defaults are absent, there is no
+/// top-level T_max, and loop_cd_ref is "prev".  The values are the synthetic checkpoint's (core [2,4), T=3,
+/// S=3, ranks 2, alpha 4, coda 1, a mixer on core index 3), not the real model's; the key set is the point.
+std::string published_meta(bool with_mixer_layers, const char* ref) {
+    std::string s = "{\"version\":3,\"loop_config\":{\"mode\":\"gated_workspace\",\"core_start\":2,\"core_end\":4,"
+        "\"num_passes\":3,\"max_passes\":4,\"entry_rank\":2,\"mixer_rank\":2,\"lora_alpha\":4,"
+        "\"coda_lora_layers\":1,\"per_pass_conditioning\":true,\"loop_cd_omega\":0,"
+        "\"loop_cd_ref\":";
+    s += ref;
+    s += ",\"loop_cd_rms_match\":true,\"t_max\":null";
+    if (with_mixer_layers) s += ",\"mixer_layers\":[3]";
+    s += "}}";
+    return s;
+}
+
+/// Insert one loop_config key before the first one, for a present-but-wrong case.
+std::string with_loop_key(const std::string& json, const std::string& key, const std::string& value) {
+    const std::string needle = "\"loop_config\":{";
+    const size_t p = json.find(needle);
+    check(p != std::string::npos, "the fixture has a loop_config object");
+    std::string out = json;
+    if (p != std::string::npos) out.insert(p + needle.size(), key + ":" + value + ",");
+    return out;
+}
+
+/// Insert one top-level key, where T_max lives.
+std::string with_top_key(const std::string& json, const std::string& key, const std::string& value) {
+    const std::string needle = "{\"version\":3,";
+    const size_t p = json.find(needle);
+    check(p != std::string::npos, "the fixture has a version");
+    std::string out = json;
+    if (p != std::string::npos) out.insert(p + needle.size(), key + ":" + value + ",");
+    return out;
+}
+
+void refuses(const std::string& json, const std::string& needle, const std::string& what) {
+    Dir d;
+    lp::Checkpoint ck;
+    std::string err;
+    const std::string path = d.single("bad", tensors(), "F32", json);
+    check(!read(path, 0, ck, err) && err.find(needle) != std::string::npos,
+          what + " (err: " + err + ")");
+}
+
 void test_read_f32() {
     Dir d;
     const Tensors ts = tensors();
@@ -281,14 +354,95 @@ void test_refusals() {
           "a core before the model's earliest start is refused");
 }
 
-}  // namespace
+void test_published_shape() {
+    Dir d;
+    const Tensors ts = tensors();
+    lp::Checkpoint explicit_ck, published_ck, published_mixed_ck, t_only, mt_only;
+    std::string err;
+
+    const std::string explicit_path = d.single("explicit", ts, "F32", metadata());
+    const std::string published_path = d.single("published", ts, "F32", published_meta(false, "\"prev\""));
+    const std::string published_mixed_path = d.single("published_mixed", ts, "F32", published_meta(true, "\"prev\""));
+
+    check(read(explicit_path, 0, explicit_ck, err), "the explicit-keys json reads: " + err);
+    check(read(published_path, 0, published_ck, err),
+          "published json " + published_meta(false, "\"prev\"") + " reads: " + err);
+    check(read(published_mixed_path, 0, published_mixed_ck, err),
+          "published mixed json " + published_meta(true, "\"prev\"") + " reads: " + err);
+
+    check(same_checkpoint(explicit_ck, published_ck), "omitted keys fold to the same tables as the explicit json");
+    check(same_checkpoint(explicit_ck, published_mixed_ck), "a present mixer_layers list folds the same when the rest is omitted");
+
+    check(published_ck.cfg.max_trained == 3, "max_trained_passes defaults to num_passes");
+    check(published_ck.cfg.passes == 3, "num_passes is the effective pass count");
+    check(published_ck.cfg.mixer_layers == std::vector<int64_t>{3}, "mixer_layers is derived from the tensors");
+    check(published_ck.delta_rms_match, "delta_rms_match defaults to true");
+
+    // one of the two counts present: the other defaults, and T_max must still agree
+    check(read(d.single("t_only", ts, "F32", with_top_key(published_meta(false, "\"prev\""), "\"T_max\"", "3")), 0, t_only, err),
+          "T_max alone is accepted with max_trained_passes defaulting: " + err);
+    check(read(d.single("mt_only", ts, "F32", with_loop_key(published_meta(false, "\"prev\""), "\"max_trained_passes\"", "3")), 0, mt_only, err),
+          "max_trained_passes alone is accepted with T_max defaulting: " + err);
+}
+
+void test_wrong_values_refused() {
+    const std::string base = published_meta(false, "\"prev\"");
+
+    refuses(with_loop_key(base, "\"hidden_size\"", "8"), "hidden_size",
+            "a present hidden_size that mismatches the model is refused");
+    refuses(with_loop_key(base, "\"hc_count\"", "3"), "hc_count",
+            "a present hc_count that mismatches the model is refused");
+    refuses(with_loop_key(base, "\"max_trained_passes\"", "5"), "T_max, num_passes and max_trained_passes",
+            "a max_trained_passes above max_passes is refused");
+    refuses(with_top_key(base, "\"T_max\"", "2"), "T_max, num_passes and max_trained_passes",
+            "a T_max below max_trained_passes is refused");
+    refuses(with_loop_key(base, "\"delta_rms_match\"", "false"), "delta_rms_match=false",
+            "delta_rms_match=false is still refused");
+    refuses(with_loop_key(base, "\"s_hat_mode\"", "\"per_token\""), "s_hat_mode",
+            "a wrong s_hat_mode is refused");
+    refuses(with_loop_key(base, "\"mixer_source\"", "\"core_entry\""), "mixer_source",
+            "a wrong mixer_source is refused");
+    refuses(with_loop_key(base, "\"loop_cd_rms_mode\"", "\"global\""), "loop_cd_rms_mode",
+            "a wrong loop_cd_rms_mode is refused");
+    refuses(with_loop_key(base, "\"mixer_layers\"", "[4]"), "mixer_layers",
+            "a mixer layer outside the core is refused");
+    refuses(published_meta(false, "\"last\""), "loop_cd_ref",
+            "an unknown loop_cd_ref is refused by name");
+}
+
+void test_loop_cd_ref_decision() {
+    Dir d;
+    const Tensors ts = tensors();
+    lp::Checkpoint first, prev, last;
+    std::string err;
+
+    const std::string first_path = d.single("first", ts, "F32", metadata());   // explicit, loop_cd_ref "first"
+    const std::string prev_path = d.single("prev", ts, "F32", published_meta(false, "\"prev\""));
+    const std::string last_path = d.single("last", ts, "F32", published_meta(false, "\"last\""));
+
+    check(read(first_path, 0, first, err), "loop_cd_ref first reads: " + err);
+    check(read(prev_path, 0, prev, err), "loop_cd_ref prev reads: " + err);
+    check(same_checkpoint(first, prev), "loop_cd_ref prev folds to the same tables as first");
+    check(!read(last_path, 0, last, err) && err.find("loop_cd_ref") != std::string::npos,
+          "an unknown loop_cd_ref is refused naming the key: " + err);
+}
+
+}
 
 int main() {
     test_read_f32();
     test_dtypes_and_bundles();
     test_nonzero_lora();
     test_refusals();
-    if (failures) return 1;
+    test_published_shape();
+    test_wrong_values_refused();
+    test_loop_cd_ref_decision();
+    std::printf("loop_checkpoint_test: CHECKS %d FAILED %d\n", checks, failures);
+    if (failures) {
+        std::printf("loop_checkpoint_test: FAIL\n");
+        return 1;
+    }
     std::printf("loop checkpoint: ok\n");
+    std::printf("loop_checkpoint_test: PASS\n");
     return 0;
 }

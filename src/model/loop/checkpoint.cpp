@@ -241,6 +241,35 @@ struct Fields {
         v = (int64_t) d;
         return true;
     }
+    /// An integer that may be omitted: absent keeps `v` (the caller's default), present but not an integer is an
+    /// error exactly as the strict `integer` above.
+    bool optional_integer(const char* k, int64_t& v) {
+        const Json* j = lc->get(k);
+        if (j == nullptr) return true;
+        double d = 0;
+        if (!num(k, d)) return false;
+        if (d != std::trunc(d)) { err = std::string("loop adapter: loop_config.") + k + " must be an integer"; return false; }
+        v = (int64_t) d;
+        return true;
+    }
+    /// A boolean that may be omitted: absent takes `fallback`, present must be a boolean.
+    bool optional_boolean(const char* k, bool& v, bool fallback) {
+        const Json* j = lc->get(k);
+        if (j == nullptr) { v = fallback; return true; }
+        if (j->type != Json::Type::Bool) { err = std::string("loop adapter: loop_config.") + k + " must be a boolean"; return false; }
+        v = j->b;
+        return true;
+    }
+    /// A string that may be omitted: absent takes the only supported `value`, present must equal it exactly.
+    bool optional_text(const char* k, const char* value) {
+        const Json* j = lc->get(k);
+        if (j == nullptr) return true;
+        if (!j->is_string() || j->s != value) {
+            err = std::string("loop adapter: loop_config.") + k + " must be " + value;
+            return false;
+        }
+        return true;
+    }
     bool text(const char* k, const char* value) {
         const Json* j = lc->get(k);
         if (!j || !j->is_string() || j->s != value) {
@@ -263,22 +292,40 @@ bool read_v3_gated_workspace(const Json& js, Tensors& ts, int passes, const Mode
     const Json* lc = js.get("loop_config");
     Fields f{lc, err};
     double alpha = 0, omega = 0;
-    int64_t cs = 0, ce = 0, mp = 0, coda = 0, hidden = 0, hc = 0, trained = 0, declared = 0, entry_rank = 0, mixer_rank = 0;
+    int64_t cs = 0, ce = 0, mp = 0, coda = 0, hidden = spec.n_embd, hc = spec.hc;
+    int64_t trained = 0, declared = 0, entry_rank = 0, mixer_rank = 0;
+    const bool have_trained = lc->get("max_trained_passes") != nullptr;
     if (!f.integer("core_start", cs) || !f.integer("core_end", ce) || !f.integer("max_passes", mp) || !f.num("lora_alpha", alpha) ||
-        !f.integer("coda_lora_layers", coda) || !f.integer("hidden_size", hidden) || !f.integer("hc_count", hc) ||
-        !f.integer("max_trained_passes", trained) || !f.integer("num_passes", declared) || !f.integer("entry_rank", entry_rank) ||
-        !f.integer("mixer_rank", mixer_rank) || !f.num("loop_cd_omega", omega))
+        !f.integer("coda_lora_layers", coda) || !f.optional_integer("hidden_size", hidden) ||
+        !f.optional_integer("hc_count", hc) || !f.integer("num_passes", declared) ||
+        !f.integer("entry_rank", entry_rank) || !f.integer("mixer_rank", mixer_rank) || !f.num("loop_cd_omega", omega))
         return false;
+    if (!f.optional_integer("max_trained_passes", trained)) return false;
+    if (!have_trained) trained = declared;   // the checkpoint's own pass count is what it was trained for
     if (hidden != spec.n_embd || hc != spec.hc) {
         err = "loop adapter: hidden_size " + std::to_string((long long) hidden) + " / hc_count " + std::to_string((long long) hc) +
               " do not match the model's " + std::to_string((long long) spec.n_embd) + " / " + std::to_string((long long) spec.hc);
         return false;
     }
-    bool delta_match = false, per_pass = false, cd_match = false;
-    if (!f.boolean("delta_rms_match", delta_match) || !f.boolean("per_pass_conditioning", per_pass) ||
-        !f.boolean("loop_cd_rms_match", cd_match) || !f.text("s_hat_mode", "rms_match") || !f.text("mixer_source", "core_exit") ||
-        !f.text("loop_cd_ref", "first") || !f.text("loop_cd_rms_mode", "per_stream"))
+    bool delta_match = true, per_pass = false, cd_match = false;
+    if (!f.optional_boolean("delta_rms_match", delta_match, true) || !f.boolean("per_pass_conditioning", per_pass) ||
+        !f.boolean("loop_cd_rms_match", cd_match) || !f.optional_text("s_hat_mode", "rms_match") ||
+        !f.optional_text("mixer_source", "core_exit") || !f.optional_text("loop_cd_rms_mode", "per_stream"))
         return false;
+    // loop_cd_ref: "first" is the schema's value.  "prev" is accepted because the folds below never read it: the
+    // workspace/mixer gates and the LoRA delta below fold the per-pass row slot(pass-1) and
+    // the remaining row slot(T-1-pass) with fold_gate/fold_lora_b (schedule.cpp:108-126), which take no reference;
+    // kernels.hpp:30-53 defines the runtime gates as those folded values, and the runtime's only reference-consuming
+    // path (loop_cd_hidden) needs loop_cd_omega != 0, which the check below refuses.  So the fold of a checkpoint is
+    // the same whether its metadata says "first" or "prev"; any other value is still refused by name.
+    const Json* ref = lc->get("loop_cd_ref");
+    if (ref != nullptr) {
+        if (!ref->is_string()) { err = "loop adapter: loop_config.loop_cd_ref must be a string"; return false; }
+        if (ref->s != "first" && ref->s != "prev") {
+            err = "loop adapter: loop_config.loop_cd_ref must be \"first\" or \"prev\", got " + ref->s;
+            return false;
+        }
+    }
     if (!delta_match) { err = "loop adapter: delta_rms_match=false is not supported by schema v3"; return false; }
     if (omega != 0) { err = "loop adapter: LoopCD guidance (loop_cd_omega != 0) is not supported"; return false; }
     if (entry_rank < 1 || entry_rank > 4096 || mixer_rank < 1 || mixer_rank > 4096) {
@@ -300,7 +347,10 @@ bool read_v3_gated_workspace(const Json& js, Tensors& ts, int passes, const Mode
     if (alpha <= 0) { err = "loop adapter: lora_alpha must be positive"; return false; }
     if (mp < 2 || mp > 64) { err = "loop adapter: max_passes must be 2..64"; return false; }
     const Json* tm = js.get("T_max");
-    if (!tm || !tm->is_number() || tm->num() != (double) trained || trained < 1 || trained > mp || declared < 1 || declared > trained) {
+    // A missing T_max means the adapter was trained for its max_trained_passes (and, when that is missing too,
+    // for num_passes); a present one must still equal max_trained_passes exactly.
+    if ((tm != nullptr && (!tm->is_number() || tm->num() != (double) trained)) ||
+        trained < 1 || trained > mp || declared < 1 || declared > trained) {
         err = "loop adapter: T_max, num_passes and max_trained_passes are inconsistent";
         return false;
     }
@@ -314,17 +364,34 @@ bool read_v3_gated_workspace(const Json& js, Tensors& ts, int passes, const Mode
     c.n_slots = (int) mp - 1;
     c.max_slot = (int) trained - 2;
     const Json* mixers = lc->get("mixer_layers");
-    if (!mixers || !mixers->is_array() || mixers->count != mixers->items.size()) {
-        err = "loop adapter: loop_config.mixer_layers must be an array";
-        return false;
-    }
-    for (const Json& layer : mixers->items) {
-        if (!layer.is_number() || layer.num() != std::trunc(layer.num()) || layer.num() < (double) c.core_lb ||
-            layer.num() >= (double) c.core_le || (!c.mixer_layers.empty() && layer.num() <= (double) c.mixer_layers.back())) {
-            err = "loop adapter: mixer_layers must be unique increasing physical layers inside the core";
+    if (mixers) {
+        if (!mixers->is_array() || mixers->count != mixers->items.size()) {
+            err = "loop adapter: loop_config.mixer_layers must be an array";
             return false;
         }
-        c.mixer_layers.push_back(layer.i64());
+        for (const Json& layer : mixers->items) {
+            if (!layer.is_number() || layer.num() != std::trunc(layer.num()) || layer.num() < (double) c.core_lb ||
+                layer.num() >= (double) c.core_le || (!c.mixer_layers.empty() && layer.num() <= (double) c.mixer_layers.back())) {
+                err = "loop adapter: mixer_layers must be unique increasing physical layers inside the core";
+                return false;
+            }
+            c.mixer_layers.push_back(layer.i64());
+        }
+    } else {
+        // The published json omits mixer_layers.  The tensors are authoritative: a core layer carries a mixer
+        // exactly when it has core_steps.<i>.mixer.mix_a, so derive the list from them.  A present key keeps the
+        // strict list above; this branch runs only when the key is absent.
+        for (const auto& entry : ts.info) {
+            long i = 0;
+            std::string rest;
+            if (split_index(entry.first, "core_steps.", i, rest) && i >= 0 && i < c.core_len() &&
+                rest.rfind("mixer.mix_a", 0) == 0) {
+                const int64_t layer = c.core_lb + i;
+                if (std::find(c.mixer_layers.begin(), c.mixer_layers.end(), layer) == c.mixer_layers.end())
+                    c.mixer_layers.push_back(layer);
+            }
+        }
+        std::sort(c.mixer_layers.begin(), c.mixer_layers.end());
     }
     ck.schema = "v3 gated_workspace";
     ck.entry_rank = (int) entry_rank;
