@@ -140,6 +140,8 @@ def main():
                                         sum(row['measurement']['reads'] for row in a) - 1)}
     (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     print(json.dumps(summary, indent=2), flush=True)
+    if not summary['identical_tokens'] or not summary['identical_placements']:
+        raise SystemExit('ABBA requires identical generated tokens and expert placement')
 
 
 if __name__ == '__main__':

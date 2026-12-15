@@ -275,6 +275,12 @@ def capture_multi_turn(args, task, record, tk, template, previous, previous_engi
     guarded = use_swap_guard(args, previous)
     if guarded:
         command = swap_guard_command(command, slug)
+    package_sha256 = None
+    if getattr(args, 'policy', 'lru') == 'package':
+        from live_eval import package_hash
+        package_sha256 = package_hash(args.policy_model)
+        if previous and previous.get('policy_package_sha256') != package_sha256:
+            previous = None
     if previous and previous.get('independent_turns', False) == independent_turns and \
             reusable_record(previous, command, previous_engine_hash, args.force) and \
             log_path.exists() and trace_path.exists() and output_path.exists() and \
@@ -285,7 +291,8 @@ def capture_multi_turn(args, task, record, tk, template, previous, previous_engi
                    'independent_turns': independent_turns,
                    'history_mode': 'source_fixed' if task.get('turn_messages') is not None else 'independent' if independent_turns
                    else 'grouped' if task.get('turn_groups') is not None else 'generated',
-                   'swap_guard': guarded, 'engine_executable': args.engine})
+                   'swap_guard': guarded, 'engine_executable': args.engine,
+                   'policy_package_sha256': package_sha256})
     before = vmstat()
     started = time.time()
     proc = None

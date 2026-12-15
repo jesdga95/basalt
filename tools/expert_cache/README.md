@@ -38,4 +38,6 @@ Use [the package training driver](../expert_policy/train.py) rather than an arch
 
 `recurrent_parity.py` exports a real fixture for `expert_policy_parity_test PACKAGE_DIR PARITY.bin`. Its residual parity format includes the expert profile and initial VRAM placement. C++ score parity must stay within `1e-5`; token identity and raw-router equality are separate exact checks.
 
+`live_eval.py --model MODEL.basalt --prompt PROMPT.ids --engine BIN/basalt --package PACKAGE_DIR --profile MODEL.prof --out ABBA --guard` runs the same fixed-placement cold-process A1/B1/B2/A2 comparison. It records the engine and complete package hashes, exact token/placement identity, timed policy work, per-process swap, and raw commands. Existing arms must match those hashes and commands to resume.
+
 Before enabling a new package on real workloads, compare cold processes in A1/B1/B2/A2 order at a stated GPU power limit. Report tokens/s, decode-window timing, reads, model and projection overhead, run spread, process swap, and fixed RAM/VRAM placement. Keep the package opt-in until independent multi-turn and workload-switching tests support a stronger claim. Runtime prefetch and online weight updates are not part of this pipeline.

@@ -23,7 +23,8 @@ HEADER = struct.Struct('<8sIIIII')
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--checkpoint', required=True)
-    ap.add_argument('--adapter', help='exported context residual adapter; produces model format and parity version 6/5')
+    ap.add_argument('--adapter', required=True, help='exported context residual adapter; produces model format and parity version 6/5')
+    ap.add_argument('--runtime', required=True, help='native reference runtime to place in the package')
     ap.add_argument('--record', help='full capture record JSON, required by a context checkpoint')
     ap.add_argument('--trace', required=True)
     ap.add_argument('--router-trace', help='matching parity-valid score trace, required by a score checkpoint')
@@ -86,7 +87,9 @@ def main():
             for layer in range(sequence['layers']):
                 features = view.features(token, layer, experts, home=2)
                 scores[token, layer] = recurrent_replay.eviction_scores(residual.predict(features), 0)
-        export = recurrent.export_residual_binary(model, adapter_path, out / 'model.rmodel')
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'policies' / 'gru_residual'))
+        import training
+        export = training.write_package(model, adapter_path, out / 'package', args.runtime)
         model_path = Path(export['model'])
     else:
         scores = recurrent_replay.eviction_scores(base_reuse[:len(ids)], 2)
@@ -119,7 +122,7 @@ def main():
               'router_trace': args.router_trace if model.uses_scores else None,
               'tokens': len(ids), 'layers': sequence['layers'], 'experts': sequence['experts'],
               'routed_per_layer': ids.shape[2], 'reset_tokens': int(resets.sum()),
-              'command': f'recurrent_expert_policy_test {model_path} {parity_path}'}
+              'command': f'expert_policy_parity_test {out / "package"} {parity_path}'}
     (out / 'parity.json').write_text(json.dumps(report, indent=2) + '\n')
     print(report['command'])
 

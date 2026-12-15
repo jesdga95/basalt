@@ -11,11 +11,18 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools' / 'expert_cache'))
-import gradient_replay
+try:
+    import torch
+except ImportError:
+    gradient_replay = None
+else:
+    import gradient_replay
 
 
 class ReplayTests(unittest.TestCase):
     def test_reservoir_is_bounded_and_stores_soft_logits(self):
+        if gradient_replay is None:
+            self.skipTest('CPU PyTorch is optional')
         buffer = gradient_replay.ReplayBuffer(4, capacity=8, seed=3)
         for i in range(40):
             buffer.add(np.full((1, 4), i, dtype=np.float32), [i % 4], [i % 2], [i / 40])
@@ -26,9 +33,7 @@ class ReplayTests(unittest.TestCase):
         self.assertTrue(np.isfinite(buffer.sample(8)[3]).all())
 
     def test_reference_package_contains_runtime_definition_and_training(self):
-        try:
-            import torch
-        except ImportError:
+        if gradient_replay is None:
             self.skipTest('CPU PyTorch is optional')
         import recurrent
         spec = importlib.util.spec_from_file_location('reference_training', ROOT / 'policies' / 'gru_residual' / 'training.py')
