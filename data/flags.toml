@@ -185,8 +185,8 @@ conversation-cache-min-tokens.flag = {value = "N", type = "count", limit = "i32"
 conversation-cache-min-tokens.help = "--serve: park only conversations of at least N tokens (default {default} = park every one)"
 conversation-cache-min-tokens.doc = {type = "tokens", default = "0", text = "Park only conversations of at least this many tokens."}
 conversation-idle-seconds.flag = {value = "S", type = "int", default = 0}
-conversation-idle-seconds.help = "--serve: an idle conversation leaves VRAM once it has had no turn for S seconds,\nto a tier that takes it, else dropped (default {default} = never)"
-conversation-idle-seconds.doc = {type = "seconds", default = "0 (never)", text = "An idle conversation leaves VRAM once it has had no turn for this long: to RAM or the disk tier when one takes it, else it is dropped. Its cells go back to the KV pool and the expert cache."}
+conversation-idle-seconds.help = "--serve: an idle conversation leaves VRAM once it has had no turn for S seconds,\nto a tier that takes it, else dropped, also when a running request\nwants its room (default {default} = never)"
+conversation-idle-seconds.doc = {type = "seconds", default = "0 (never)", text = "An idle conversation leaves VRAM once it has had no turn for this long: to RAM or the disk tier when one takes it, else it is dropped. Its cells go back to the KV pool and the expert cache. When a running request wants its room, an expired conversation no tier takes is dropped too, where without this setting it stays in VRAM."}
 conversation-cache-disk-min-tokens.flag = {value = "N", type = "count", limit = "i32", default = -1}
 conversation-cache-disk-min-tokens.help = "--serve: the disk tier stores only conversations of at least N\ntokens (default: the model's floor, 8192 for most); RAM parking is unchanged"
 conversation-cache-disk-min-tokens.doc = {type = "tokens", default = "the model's floor (8192 for most)", text = "Store on disk only conversations of at least this many tokens; RAM parking is unchanged."}
