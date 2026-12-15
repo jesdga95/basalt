@@ -207,7 +207,13 @@ bool Session::init_card(int card, std::string& err) {
 model::Result Session::prepare() {
     const core::OnDevice on(m_.device());
     std::string e;
-    for (int c = 0; c < (split_ ? 2 : 1); ++c) {
+    const int ncards = split_ ? 2 : 1;
+    // Allocate small pinned staging (h_x, h_rows) for every card before any card's ExpertTier pins host RAM.
+    for (int c = 0; c < ncards; ++c) {
+        set_card(c);
+        if (!ensure_tier_staging(e)) { set_card(0); return {model::Status::Error, "hy4flash: " + e}; }
+    }
+    for (int c = 0; c < ncards; ++c) {
         set_card(c);
         if (!ensure_tier(e)) { set_card(0); return {model::Status::Error, "hy4flash: " + e}; }
     }
@@ -243,7 +249,12 @@ bool Session::drafter_init(std::string& e) {
 bool Session::ensure_slot_active(std::string& err) {
     if (active_state_) return true;
     if (!ensure_positions(std::max<int64_t>(backed_, 1), err)) return false;
-    for (int c = 0; c < (split_ ? 2 : 1); ++c) {
+    const int ncards = split_ ? 2 : 1;
+    for (int c = 0; c < ncards; ++c) {
+        ToCard tc(*this, c);
+        if (!ensure_tier_staging(err)) return false;
+    }
+    for (int c = 0; c < ncards; ++c) {
         ToCard tc(*this, c);
         if (!ensure_tier(err)) return false;
     }
