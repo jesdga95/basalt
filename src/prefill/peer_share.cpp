@@ -89,6 +89,8 @@ struct PeerShare::Impl {
     int prepared = 0;
     uint64_t prepared_at = 0;
     std::vector<const uint8_t*> prepared_blobs;
+    std::vector<uint32_t> tok_stamp;
+    uint32_t tok_gen = 0;
 
     // The second card's calls are issued by a thread of its own: when its queues are full a call waits, and the main card's
     // thread must not.
@@ -497,6 +499,7 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
     int32_t* pair = m.pair_h[s];
     int32_t* bounds = m.bounds_h[s];
     bool all_pairs = reduce && reduce->w_main && reduce->acc_dst && reduce->w_count > 0 && reduce->w_count <= d.max_rows;
+    if (all_pairs && n_tokens > 0 && (int) m.tok_stamp.size() < n_tokens) m.tok_stamp.assign((size_t) n_tokens, 0u);
     struct Cut {
         int64_t r0 = 0, rows = 0, max_rows = 0;
         int b0 = 0, q0 = 0, n = 0;                    // its bounds in the table; its first expert in the group and how many
@@ -533,9 +536,26 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
                 return false;
             }
             std::copy_n(e.tok + k0, take, tok + r);
-            if (take > 0) {
-                if (all_pairs && e.pair) std::copy_n(e.pair + k0, take, pair + r);
-                else all_pairs = false;
+            if (take > 0 && all_pairs) {
+                if (!e.pair) {
+                    all_pairs = false;
+                } else {
+                    if (k0 == 0 && ++m.tok_gen == 0) {
+                        std::fill(m.tok_stamp.begin(), m.tok_stamp.end(), 0u);
+                        m.tok_gen = 1;
+                    }
+                    const uint32_t mark = m.tok_gen;
+                    for (int j = 0; j < take; ++j) {
+                        const int32_t tj = e.tok[k0 + j], pj = e.pair[k0 + j];
+                        if (tj < 0 || tj >= n_tokens || pj < 0 || pj >= reduce->w_count ||
+                            m.tok_stamp[(size_t) tj] == mark) {
+                            all_pairs = false;
+                            break;
+                        }
+                        m.tok_stamp[(size_t) tj] = mark;
+                        pair[r + j] = pj;
+                    }
+                }
             }
             r += take;
             l.rows += take;
