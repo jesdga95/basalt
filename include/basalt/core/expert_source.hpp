@@ -90,6 +90,11 @@ int64_t choose_resident_room(const std::vector<uint64_t>& slot_bytes, uint64_t b
 /// and the budget keeps the hottest experts it holds with no lend region.
 uint64_t budget_lend_room(uint64_t budget_bytes, uint64_t complement_bytes);
 
+/// The lend region's room for a budget: budget_lend_room, except that the derived 45% roof (`derived_roof`, not a
+/// --resident-budget-gib) keeps no lend region when the experts run on more than one card (`peer_start`): the peer
+/// cards' expert streams are created after the pin and need the RAM the region would take.
+uint64_t complement_lend_room(bool derived_roof, bool peer_start, uint64_t budget_bytes, uint64_t complement_bytes);
+
 /// The share of total RAM a page-locked arena's roof allows (pinned_arena_roof).
 inline constexpr uint64_t kPinnedArenaRoofPercent = 45;
 
@@ -288,7 +293,8 @@ public:
         LoadPlan& reads, const ExpertCache& cache, std::string& err, bool pin = true,
         const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs = {}, int64_t lend_from_slot = -1,
         uint64_t headroom_bytes = 8ull << 30, uint64_t budget_bytes = 0,
-        const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr, bool allow_empty = false);
+        const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr, bool allow_empty = false,
+        bool peer_start = false);
     bool finish_complement(bool unbuffered, std::string& err);
     /// The bytes of a planned copy its step registers with the driver once its reads have landed (0 when there is none
     /// or it is registered): a tier sized before then leaves their mapping free (pin_mapping_bytes).
