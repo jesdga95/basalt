@@ -482,6 +482,12 @@ def config_to_engine_flags(cfg: dict[str, Any], probe: ProbeResult) -> list[str]
 
 def config_to_server_flags(cfg: dict[str, Any], probe: ProbeResult) -> list[str]:
     flags = config_to_engine_flags(cfg, probe)
+    if cfg.get("conversation_cache_mib") and int(cfg["conversation_cache_mib"]) > 0 and _flag_supported_for_arch("conversation-cache-mib", probe):
+        flags.extend(["--conversation-cache-mib", str(int(cfg["conversation_cache_mib"]))])
+        if cfg.get("conversation_cache_min_tokens") and int(cfg["conversation_cache_min_tokens"]) > 0 and _flag_supported_for_arch("conversation-cache-min-tokens", probe):
+            flags.extend(["--conversation-cache-min-tokens", str(int(cfg["conversation_cache_min_tokens"]))])
+        if cfg.get("conversation_cache_eviction") and _flag_supported_for_arch("conversation-cache-eviction", probe):
+            flags.extend(["--conversation-cache-eviction", str(cfg["conversation_cache_eviction"])])
     topo = str(cfg.get("gpu_topology", "single"))
     if topo == "pool" and len(probe.profile.split_gpus.split(",")) >= 2:
         out: list[str] = []

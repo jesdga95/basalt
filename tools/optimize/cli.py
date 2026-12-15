@@ -403,21 +403,35 @@ def main(argv: list[str] | None = None) -> int:
             pins=pins,
         )
 
-        # Anchor baseline trial first
-        anchor = {f.name: baseline.anchor_config.get(f.name, f.levels[0]) for f in factors}
+        # Anchor baseline trial first (pins > baseline > flags.toml default > levels[0])
+        anchor: dict[str, Any] = {}
+        for f in factors:
+            if f.name in pins:
+                anchor[f.name] = pins[f.name]
+            elif f.name in baseline.anchor_config:
+                anchor[f.name] = baseline.anchor_config[f.name]
+            else:
+                spec_def = (probe.flag_specs.get(f.name.replace("_", "-")) or {}).get("default")
+                if spec_def is not None and spec_def in f.levels:
+                    anchor[f.name] = spec_def
+                else:
+                    anchor[f.name] = f.levels[0]
         if uc.name == "max-context":
             model_max = resolve_model_max_context(probe, a.max_ctx)
             largest = get_largest_context(probe.gpu_plan)
             kv_f = next((f for f in factors if f.name == "kv"), None)
-            if kv_f:
+            if kv_f and "kv" not in pins:
                 best_kv = max(kv_f.levels, key=lambda k: int((largest.get(str(k)) or {}).get("starts", 0) or 0))
                 anchor["kv"] = best_kv
                 kv_lim = int((largest.get(str(best_kv)) or {}).get("starts", 0) or model_max)
             else:
-                kv_lim = model_max
-            anchor["max_context"] = (min(model_max, kv_lim) // 1024) * 1024
-        elif "max_context" in anchor:
+                kv_lim = int((largest.get(str(anchor.get("kv", ""))) or {}).get("starts", 0) or model_max)
+            if "max_context" not in pins:
+                anchor["max_context"] = (min(model_max, kv_lim) // 1024) * 1024
+        elif "max_context" in anchor and "max_context" not in pins:
             anchor["max_context"] = max(int(anchor["max_context"]), uc.ctx_floor)
+        for k, v in pins.items():
+            anchor[k] = v
         anchor_res = execute_cfg(anchor)
         all_trials.append(anchor_res)
 

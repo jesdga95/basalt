@@ -252,6 +252,10 @@ def _hw_cache_path() -> Path:
     return Path.home() / ".cache" / "basalt" / "optimize_hw.json"
 
 
+def _cuda_env_key() -> str:
+    return f"{os.environ.get('CUDA_VISIBLE_DEVICES', '')}|{os.environ.get('CUDA_DEVICE_ORDER', '')}"
+
+
 def _load_cached_hardware(max_age_s: float = 86400.0) -> HardwareInfo | None:
     if os.environ.get("BASALT_NO_HW_CACHE"):
         return None
@@ -260,8 +264,10 @@ def _load_cached_hardware(max_age_s: float = 86400.0) -> HardwareInfo | None:
         if not p.is_file() or (time.time() - p.stat().st_mtime) > max_age_s:
             return None
         d = json.loads(p.read_text(encoding="utf-8"))
+        if d.get("cuda_env_key", "") != _cuda_env_key():
+            return None
         gpus = [GpuInfo(**g) for g in d.get("gpus", [])]
-        return HardwareInfo(**{k: v for k, v in d.items() if k != "gpus"}, gpus=gpus)
+        return HardwareInfo(**{k: v for k, v in d.items() if k not in ("gpus", "cuda_env_key")}, gpus=gpus)
     except (OSError, json.JSONDecodeError, TypeError, ValueError):
         return None
 
@@ -272,7 +278,9 @@ def _save_cached_hardware(hw: HardwareInfo) -> None:
     p = _hw_cache_path()
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(asdict(hw), indent=2) + "\n", encoding="utf-8")
+        payload = asdict(hw)
+        payload["cuda_env_key"] = _cuda_env_key()
+        p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     except OSError:
         pass
 
@@ -292,10 +300,10 @@ def _probe_hardware(engine_bin: str, bench_bin: str, device_bin: str) -> Hardwar
             ram = doc.get("ram") or {}
             hw.ram_total_mib = int(ram.get("total_mib", 0))
             hw.ram_available_mib = int(ram.get("available_mib", 0))
-            for g in doc.get("gpus") or []:
+            for vis_idx, g in enumerate(doc.get("gpus") or []):
                 hw.gpus.append(
                     GpuInfo(
-                        index=int(g.get("index", 0)),
+                        index=vis_idx,
                         name=str(g.get("name", "")),
                         arch=str(g.get("arch", "")),
                         vram_mib=int(g.get("vram_mib", 0)),

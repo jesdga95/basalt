@@ -345,6 +345,21 @@ def run_server_trial(
             finally:
                 c.close()
 
+        # Warmup 1 short request so CUDA graphs / pool replicas / prefix caches are primed
+        try:
+            warm_body = json.dumps({
+                "model": model_id,
+                "messages": [{"role": "user", "content": _build_prompt(min(256, use_case.prompt_tokens), 0.0, 0)}],
+                "max_tokens": 16,
+                "temperature": 0.0,
+            })
+            wc = http.client.HTTPConnection("127.0.0.1", port, timeout=min(60, timeout_s))
+            wc.request("POST", "/v1/chat/completions", warm_body, {"Content-Type": "application/json"})
+            wc.getresponse().read()
+            wc.close()
+        except (OSError, http.client.HTTPException, ValueError):
+            pass
+
         threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_streams)]
         w_start = time.monotonic()
         for th in threads:
