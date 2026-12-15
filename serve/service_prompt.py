@@ -300,14 +300,17 @@ class ServicePrompt:
                 rows.append((-1 if slot is None else slot, dict(st)))
         if not rows:
             return None
-        parts, total = [], 0.0
+        parts = []
+        total: float | None = 0.0
         for slot, st in sorted(rows, key=lambda r: r[0]):
             seen = now - st["first_token"]
             rate = st["generated"] / seen if seen >= LIVE_MIN_S else None   # too soon after the first token for a rate
-            total += rate or 0.0
+            # A partial sum would understate throughput while another slot warms up.
+            total = total + rate if total is not None and rate is not None else None
             parts.append(f"{slot_tag(None if slot < 0 else slot)} tg={st['generated']}/{st.get('max_tokens')}"
                          + (f" {rate:.1f}t/s" if rate is not None else ""))
-        return "[server] live | " + " | ".join(parts) + f" | total {total:.0f}t/s"
+        speed = f"{total:.0f}t/s" if total is not None else "--"
+        return "[server] live | " + " | ".join(parts) + f" | total {speed}"
 
     def _progress(self, last_print, every=1.0, st=None):
         """Print progress while a request runs: its prompt read, then the shared live line. The common case, nothing
