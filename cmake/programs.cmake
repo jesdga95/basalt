@@ -37,6 +37,12 @@ add_executable(basalt src/program/generate.cpp
                        src/program/cli/startup.cpp
                        src/program/cli/gpu.cpp)
 basalt_ship_to_bin(basalt)
+
+add_executable(basalt-optimize src/program/optimize_main.cpp)
+target_include_directories(basalt-optimize PRIVATE include)
+target_link_libraries(basalt-optimize PRIVATE warnings platform)
+basalt_ship_to_bin(basalt-optimize)
+basalt_embed_manifest(basalt-optimize)
 # the executable links cuBLAS, whose runtime DLL the hosted Windows runner lacks (only the development files are installed),
 # so it cannot start there; the Linux run covers the flag for every platform
 if(BUILD_TESTING AND NOT WIN32)

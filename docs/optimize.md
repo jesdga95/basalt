@@ -1,0 +1,77 @@
+# basalt-optimize
+
+`basalt-optimize` is a Design-of-Experiments (DoE) parameter optimizer for Basalt. It probes the local machine and `.basalt` pack, anchors against `docs/community/runs/` benchmarks, prunes impossible configurations with `basalt --gpu-plan`, and sweeps valid parameters using Morris screening and Taguchi orthogonal arrays.
+
+## Quick start
+
+```bash
+# Guided interactive mode (auto-discovers model, probes system, asks 2 questions)
+./bin/basalt-optimize
+.\bin\basalt-optimize.exe
+
+# Fully autonomous one-command tune (saves basalt_config.json + report.html)
+./bin/basalt-optimize /path/to/model.basalt --auto
+
+# Instant 3-second probe-derived config (no benchmark runs)
+./bin/basalt-optimize /path/to/model.basalt --instant-config basalt_config.json
+
+# Plan-only preview (no GPU benchmark runs)
+./bin/basalt-optimize /path/to/model.basalt --plan-only
+```
+
+## How it works
+
+1. **System and pack probe**: Runs `basalt doctor --json`, `basalt-bench --hardware`, `basalt --list-flags`, `data/flags.toml`, `tools/model_file.py` metadata inspection, and `basalt --gpu-plan` across single-GPU, `peer`, `split`, and `pool` topologies.
+2. **Community baseline match**: Scores `docs/community/runs/` entries for the same model by GPU, VRAM, quant, RAM bandwidth, and topology to derive an expected throughput baseline and an anchor starting configuration.
+3. **Anchor trial**: Runs the baseline anchor first. If all explicit `--target-*` constraints are already met (and `--exhaustive` is not set), it finishes early.
+4. **Morris screening (`--screen`)**: Optional one-at-a-time trajectories (`mu*`, `sigma`) to identify active vs. inert knobs.
+5. **Taguchi orthogonal array**: Selects the smallest orthogonal array (`L4`, `L8`, `L9`, `L12`, `L16`, `L25`, `L27`) covering the active factors, pruning OOM/invalid combinations via `FitCache` (`basalt --gpu-plan`) before launching.
+6. **Iterative refinement (`--iterate N`)**: Marks levels that failed 100% of `>= 2` trials as `OUT OF BOUNDS`, narrows wide numeric grids around top levels, and optionally confirms the predicted optimum (`--confirm` or `--full`).
+7. **Context ceiling probe (`--probe-ceiling`)**: Tests the model's native max context (resolved from `*.context_length` in the pack, `docs/models/models.json`, or `largest_context` in `--gpu-plan`) first; if it fits, recommends the full native max, otherwise binary-searches down.
+
+## Use-case runbooks
+
+| Use case | Driver | Request shape | Objective |
+| --- | --- | --- | --- |
+| `single` | `basalt-bench` | `conv,struct,prose`, `pp16384` | Single-stream `tg_tps` |
+| `max-context` | `basalt-bench` | `conv,struct`, `pp16384,65536` | `tg_tps` + ceiling probe |
+| `agents` | `basalt serve` | 4 streams, 4k prompt, 75% prefix reuse | Aggregate `agg_tps` |
+| `multi-user` | `basalt serve` | 8 streams, 1k prompt, 25% prefix reuse | Aggregate `agg_tps` |
+| `all` | `bench` + `server` | Runs `single`, `max-context`, `agents` | All three sequentially |
+
+## Swept factors and gating
+
+Every factor is gated by `basalt --list-flags`, `data/flags.toml`, `basalt --gpu-plan`, and the pack's own sections:
+
+- **Topology (`gpu_topology`, `gpu_share`)**: `single` plus valid multi-GPU modes (`peer`, `split`, and `pool` for server use cases), with automatic Blackwell main-GPU selection and VRAM-proportional `--gpu-share` ratios.
+- **KV cache (`kv`)**: Filtered from `gpu_plan.kv.supported`. Under `--min-kv auto` (default), keeps near-lossless (`fp16`, `int8`, `fp8`) on 24–96+ GiB cards and automatically unlocks compact formats (`k8v4`, `nvfp4`) on 8–16 GiB cards or when needed to reach higher context.
+- **Context (`max_context`)**: Adaptive grid from the use-case floor up to the model's native max context (capped by `--max-ctx` when non-zero, default `0` = model native max).
+- **Hardware-adaptive RAM/VRAM knobs**: `vram_reserve_mib` (OS/VRAM-tier aware), `peer_exclusive` (on 32–64 GiB RAM multi-GPU), `ple_io` (pinned `direct` on 32 GiB RAM), and `resident_budget_gib` (auto-capped when host RAM is tight).
+- **KV streaming (`kv_resident`)**: Swept when supported and the model is under VRAM pressure (`verdict == "ram"` or `max-context`); automatically omitted for `k8v4`/`k8v5`.
+- **Speculation (`spec`, `drafter`, `draft_experts`, `suffix_draft`)**: `drafter` is included only when multiple drafter sections (`dmtp`, `dflash2`, `mtp`) exist in the pack, and constrained to `mtp` under `gpu-mode split`.
+- **MoE / RAM-tier (`ple_io`, `prefill_cpu_share`, `pool_affinity`, `adapt_every`, `adapt_swaps`)**: Swept when experts spill to RAM (`verdict == "ram"`).
+- **Server concurrency (`max_running`, `kv_pool`, `prompt_cache`)**: Swept for `agents` and `multi-user`.
+- **Lossy routing/drafting (`relaxed_drafting`, `route_tail_skip`)**: Off by default; enabled only with `--allow-lossy`.
+
+## Validity, safety, and outputs
+
+- **Measurement validity**: Rejects non-positive tokens, non-finite rates, or speeds exceeding wall-clock bounds (`IMPLAUSIBLE`), and aggregates surviving repetitions by median and spread.
+- **Crash-safe ledger**: `trials.jsonl` flushes and fsyncs `PENDING` before each run and `RESULT` after. On `--resume`, unfinished `PENDING` entries become `CRASHED_PREV` and are never retried.
+- **Artifacts**: Writes `probe.json`, `baseline.json`, `trials.jsonl`, `summary.json`, optional `--html` report (with inline SVG Pareto frontier and main-effects chart), and optional `--config-out` (`basalt_config.json` v2, verifiable with `basalt config check`).
+
+## CLI reference
+
+| Flag | Description |
+| --- | --- |
+| `--run` | Execute live sweeps (omitted: plan-only preview) |
+| `--use-case` | `single`, `max-context`, `agents`, `multi-user`, or `all` |
+| `--quick` / `--full` | Fast screen (1 rep, 3 levels) vs. thorough (3 reps + confirm) |
+| `--screen` / `--iterate N` / `--confirm` | Enable Morris screening, refinement passes, and optimum confirmation |
+| `--probe-ceiling` / `--no-probe-ceiling` | Toggle Stage 2 max-context binary search |
+| `--target-tps`, `--target-pp-tps`, `--target-ctx`, `--min-stream-tps` | Early-stop targets (bypassed with `--exhaustive`) |
+| `--min-tgs` | Minimum acceptable `tg_tps` (slower configs marked `SLOW`) |
+| `--parallel N`, `--max-ctx N`, `--levels N`, `--reps N`, `--max-runs N` | Override concurrency, context cap, OA levels, reps, or run budget |
+| `--min-kv`, `--include-experimental`, `--allow-lossy` | Control KV precision floor and lossy/experimental knobs |
+| `--factor NAME=v1,v2,...`, `--pin NAME=VAL`, `--no-fit-prune` | Override factor grids, pin values, or disable `--gpu-plan` pruning |
+| `--out DIR`, `--resume DIR`, `--html FILE`, `--config-out FILE`, `--json` | Output paths and JSON stdout |
+| `--selftest` | Run offline self-test suite (no GPU or model required) |

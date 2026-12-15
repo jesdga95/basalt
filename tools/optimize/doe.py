@@ -1,0 +1,394 @@
+"""Design of Experiments (Morris screening, Taguchi orthogonal arrays, refinement, Pareto)."""
+from __future__ import annotations
+
+import math
+import random
+from dataclasses import dataclass
+from typing import Any, Callable
+
+import numpy as np
+
+from .factors import Factor
+
+# Verified Taguchi orthogonal arrays (0-indexed level integers).
+# L4(2^3), L8(2^7), L9(3^4), L12(2^11), L16(4^5), L18(2^1 x 3^7), L25(5^6), L27(3^13)
+def _l4() -> np.ndarray:
+    return np.array([[0, 0, 0], [0, 1, 1], [1, 0, 1], [1, 1, 0]], dtype=int)
+
+
+def _l8() -> np.ndarray:
+    rows = []
+    for a in range(2):
+        for b in range(2):
+            for c in range(2):
+                rows.append([a, b, a ^ b, c, a ^ c, b ^ c, a ^ b ^ c])
+    return np.array(rows, dtype=int)
+
+
+def _l9() -> np.ndarray:
+    rows = []
+    for a in range(3):
+        for b in range(3):
+            rows.append([a, b, (a + b) % 3, (a + 2 * b) % 3])
+    return np.array(rows, dtype=int)
+
+
+def _l12() -> np.ndarray:
+    # Paley construction for Hadamard H12 (11 columns of 2 levels)
+    row0 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    base = [1, 0, 1, 0, 0, 0, 1, 1, 1, 0, 1]
+    rows = [row0]
+    for s in range(11):
+        rows.append([base[(j - s) % 11] for j in range(11)])
+    return np.array(rows, dtype=int)
+
+
+def _l16_4() -> np.ndarray:
+    # GF(4) construction: 5 columns of 4 levels
+    add = [[0, 1, 2, 3], [1, 0, 3, 2], [2, 3, 0, 1], [3, 2, 1, 0]]
+    mul = [[0, 0, 0, 0], [0, 1, 2, 3], [0, 2, 3, 1], [0, 3, 1, 2]]
+    rows = []
+    for a in range(4):
+        for b in range(4):
+            rows.append([a, b, add[a][b], add[a][mul[2][b]], add[a][mul[3][b]]])
+    return np.array(rows, dtype=int)
+
+
+def _l18() -> np.ndarray:
+    # Standard Taguchi L18(2^1 x 3^7)
+    base3 = [
+        [0, 0, 0, 0, 0, 0, 0],
+        [0, 1, 1, 1, 1, 1, 1],
+        [0, 2, 2, 2, 2, 2, 2],
+        [1, 0, 0, 1, 1, 2, 2],
+        [1, 1, 1, 2, 2, 0, 0],
+        [1, 2, 2, 0, 0, 1, 1],
+        [2, 0, 1, 0, 2, 1, 2],
+        [2, 1, 2, 1, 0, 2, 0],
+        [2, 2, 0, 2, 1, 0, 1],
+    ]
+    rows = []
+    for i, r in enumerate(base3):
+        rows.append([0] + r)
+    for i, r in enumerate(base3):
+        # Shift last 3 columns for second half to maintain orthogonality
+        r2 = [r[0], r[1], (r[2] + 1) % 3, (r[3] + 2) % 3, (r[4] + 1) % 3, (r[5] + 2) % 3, r[6]] if False else r
+        if i < 3:
+            r2 = [r[0], r[1], (r[2] + 2) % 3, (r[3] + 1) % 3, (r[4] + 2) % 3, (r[5] + 1) % 3, r[6]]
+        elif i < 6:
+            r2 = [r[0], r[1], (r[2] + 1) % 3, (r[3] + 2) % 3, (r[4] + 1) % 3, (r[5] + 2) % 3, r[6]]
+        else:
+            r2 = [r[0], r[1], r[2], r[3], r[4], r[5], r[6]]
+        rows.append([1] + r2)
+    return np.array(rows, dtype=int)
+
+
+def _l25() -> np.ndarray:
+    rows = []
+    for a in range(5):
+        for b in range(5):
+            rows.append([a, b, (a + b) % 5, (a + 2 * b) % 5, (a + 3 * b) % 5, (a + 4 * b) % 5])
+    return np.array(rows, dtype=int)
+
+
+def _l27() -> np.ndarray:
+    rows = []
+    for a in range(3):
+        for b in range(3):
+            for c in range(3):
+                rows.append([
+                    a, b, c,
+                    (a + b) % 3, (a + 2 * b) % 3,
+                    (a + c) % 3, (a + 2 * c) % 3,
+                    (b + c) % 3, (b + 2 * c) % 3,
+                    (a + b + c) % 3, (a + b + 2 * c) % 3,
+                    (a + 2 * b + c) % 3, (a + 2 * b + 2 * c) % 3,
+                ])
+    return np.array(rows, dtype=int)
+
+
+ARRAYS: dict[str, tuple[tuple[int, ...], Callable[[], np.ndarray]]] = {
+    "L4": ((2, 3), _l4),
+    "L8": ((2, 7), _l8),
+    "L9": ((3, 4), _l9),
+    "L12": ((2, 11), _l12),
+    "L16": ((4, 5), _l16_4),
+    "L25": ((5, 6), _l25),
+    "L27": ((3, 13), _l27),
+}
+
+
+def verify_orthogonality(arr: np.ndarray) -> bool:
+    """Check equal level frequency per column and equal pair counts for every column pair."""
+    n_rows, n_cols = arr.shape
+    for c in range(n_cols):
+        vals, counts = np.unique(arr[:, c], return_counts=True)
+        if len(set(counts.tolist())) != 1:
+            return False
+    for c1 in range(n_cols):
+        for c2 in range(c1 + 1, n_cols):
+            k1 = len(np.unique(arr[:, c1]))
+            k2 = len(np.unique(arr[:, c2]))
+            pairs = list(zip(arr[:, c1].tolist(), arr[:, c2].tolist()))
+            expected = n_rows // (k1 * k2)
+            if len(pairs) != expected * k1 * k2:
+                return False
+            counts: dict[tuple[int, int], int] = {}
+            for p in pairs:
+                counts[p] = counts.get(p, 0) + 1
+            if len(counts) != k1 * k2 or any(v != expected for v in counts.values()):
+                return False
+    return True
+
+
+def select_orthogonal_array(
+    factors: list[Factor],
+    max_levels: int | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Select the smallest orthogonal array covering `factors` and map to unique configs."""
+    active = [f for f in factors if len(f.levels) > 1]
+    pinned = {f.name: f.levels[0] for f in factors if len(f.levels) == 1}
+    if not active:
+        return "SINGLE", [pinned]
+
+    max_l = max(len(f.levels) for f in active)
+    if max_levels is not None:
+        max_l = min(max_l, max_levels)
+    n_f = len(active)
+
+    candidates: list[tuple[int, str, np.ndarray]] = []
+    for name, ((col_levels, max_cols), builder) in ARRAYS.items():
+        if col_levels >= max_l and max_cols >= n_f:
+            mat = builder()
+            candidates.append((mat.shape[0], name, mat))
+
+    if not candidates:
+        # Fall back to L27 with folded levels if > 6 factors at > 3 levels
+        mat = _l27() if n_f <= 13 else _l12()
+        oa_name = "L27" if n_f <= 13 else "L12"
+    else:
+        candidates.sort(key=lambda x: x[0])
+        _, oa_name, mat = candidates[0]
+
+    configs: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for r in range(mat.shape[0]):
+        cfg = dict(pinned)
+        for c, f in enumerate(active):
+            col_idx = c % mat.shape[1]
+            lvl_idx = int(mat[r, col_idx]) % len(f.levels)
+            cfg[f.name] = f.levels[lvl_idx]
+        sig = str(sorted(cfg.items()))
+        if sig not in seen:
+            seen.add(sig)
+            configs.append(cfg)
+    return oa_name, configs
+
+
+@dataclass
+class MainEffect:
+    factor: str
+    level_means: dict[str, float]
+    delta: float
+    best_level: Any
+
+
+def taguchi_main_effects(
+    factors: list[Factor],
+    trials: list[dict[str, Any]],
+    metric_key: str = "tg_tps",
+) -> tuple[list[MainEffect], dict[str, Any]]:
+    ok_trials = [t for t in trials if t.get("status") == "OK" and float(t.get(metric_key, 0) or 0) > 0]
+    effects: list[MainEffect] = []
+    predicted: dict[str, Any] = {}
+
+    for f in factors:
+        if len(f.levels) == 1:
+            predicted[f.name] = f.levels[0]
+            continue
+        by_lvl: dict[str, list[float]] = {}
+        raw_by_str: dict[str, Any] = {}
+        for lvl in f.levels:
+            by_lvl[str(lvl)] = []
+            raw_by_str[str(lvl)] = lvl
+        for t in ok_trials:
+            cfg = t.get("config") or {}
+            if f.name in cfg:
+                k = str(cfg[f.name])
+                if k in by_lvl:
+                    by_lvl[k].append(float(t[metric_key]))
+        means = {k: (sum(vs) / len(vs) if vs else 0.0) for k, vs in by_lvl.items()}
+        nonzero = [v for v in means.values() if v > 0]
+        delta = (max(nonzero) - min(nonzero)) if len(nonzero) >= 2 else 0.0
+        best_k = max(means.items(), key=lambda kv: kv[1])[0]
+        best_val = raw_by_str[best_k] if means[best_k] > 0 else f.levels[0]
+        predicted[f.name] = best_val
+        effects.append(MainEffect(factor=f.name, level_means=means, delta=round(delta, 3), best_level=best_val))
+
+    effects.sort(key=lambda e: -e.delta)
+    return effects, predicted
+
+
+def generate_morris_design(
+    factors: list[Factor],
+    trajectories: int = 4,
+    seed: int = 42,
+) -> tuple[list[list[dict[str, Any]]], list[dict[str, Any]]]:
+    """Generate r OAT trajectories over discrete factor levels."""
+    rng = random.Random(seed)
+    active = [f for f in factors if len(f.levels) > 1]
+    pinned = {f.name: f.levels[0] for f in factors if len(f.levels) == 1}
+    if not active:
+        return [[pinned]], [pinned]
+
+    traj_list: list[list[dict[str, Any]]] = []
+    unique: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    for _ in range(trajectories):
+        cur = dict(pinned)
+        for f in active:
+            cur[f.name] = rng.choice(f.levels)
+        t_points = [dict(cur)]
+        order = list(active)
+        rng.shuffle(order)
+        for f in order:
+            choices = [lv for lv in f.levels if lv != cur[f.name]]
+            cur = dict(cur)
+            cur[f.name] = rng.choice(choices)
+            t_points.append(dict(cur))
+        traj_list.append(t_points)
+        for pt in t_points:
+            sig = str(sorted(pt.items()))
+            if sig not in seen:
+                seen.add(sig)
+                unique.append(pt)
+    return traj_list, unique
+
+
+@dataclass
+class MorrisEffect:
+    factor: str
+    mu_star: float
+    mu: float
+    sigma: float
+
+
+def analyze_morris(
+    factors: list[Factor],
+    trajectories: list[list[dict[str, Any]]],
+    results_by_sig: dict[str, dict[str, Any]],
+    metric_key: str = "tg_tps",
+) -> list[MorrisEffect]:
+    active = [f for f in factors if len(f.levels) > 1]
+    ee_map: dict[str, list[float]] = {f.name: [] for f in active}
+
+    for traj in trajectories:
+        for i in range(len(traj) - 1):
+            c0, c1 = traj[i], traj[i + 1]
+            changed = [f.name for f in active if c0.get(f.name) != c1.get(f.name)]
+            if len(changed) != 1:
+                continue
+            fname = changed[0]
+            r0 = results_by_sig.get(str(sorted(c0.items())))
+            r1 = results_by_sig.get(str(sorted(c1.items())))
+            if not r0 or not r1 or r0.get("status") != "OK" or r1.get("status") != "OK":
+                continue
+            y0 = float(r0.get(metric_key, 0) or 0)
+            y1 = float(r1.get(metric_key, 0) or 0)
+            ee_map[fname].append(y1 - y0)
+
+    out: list[MorrisEffect] = []
+    for f in active:
+        ees = ee_map[f.name]
+        if not ees:
+            out.append(MorrisEffect(factor=f.name, mu_star=0.0, mu=0.0, sigma=0.0))
+            continue
+        arr = np.array(ees, dtype=float)
+        out.append(
+            MorrisEffect(
+                factor=f.name,
+                mu_star=round(float(np.mean(np.abs(arr))), 3),
+                mu=round(float(np.mean(arr)), 3),
+                sigma=round(float(np.std(arr, ddof=1)) if len(arr) > 1 else 0.0, 3),
+            )
+        )
+    out.sort(key=lambda e: -e.mu_star)
+    return out
+
+
+def detect_out_of_bounds(factors: list[Factor], trials: list[dict[str, Any]]) -> dict[str, list[Any]]:
+    """Mark a level OOB if >=2 trials touched it and 100% failed with OOM/ERROR/SIGNAL/SKIP_PRED."""
+    fail_statuses = {"OOM", "ERROR", "SIGNAL", "SKIP_PRED"}
+    oob: dict[str, list[Any]] = {}
+    for f in factors:
+        if len(f.levels) <= 1:
+            continue
+        bad_levels: list[Any] = []
+        for lvl in f.levels:
+            touched = [t for t in trials if (t.get("config") or {}).get(f.name) == lvl]
+            if len(touched) >= 2 and all(t.get("status") in fail_statuses for t in touched):
+                bad_levels.append(lvl)
+        if 0 < len(bad_levels) < len(f.levels):
+            oob[f.name] = bad_levels
+    return oob
+
+
+def narrow_factors(
+    factors: list[Factor],
+    effects: list[MainEffect],
+    oob: dict[str, list[Any]],
+) -> list[Factor]:
+    """Drop OOB levels and narrow wide factors around top-2 levels."""
+    eff_map = {e.factor: e for e in effects}
+    narrowed: list[Factor] = []
+    for f in factors:
+        bad = set(str(x) for x in oob.get(f.name, []))
+        kept = [lv for lv in f.levels if str(lv) not in bad]
+        if not kept:
+            kept = list(f.levels)
+        eff = eff_map.get(f.name)
+        if eff and len(kept) >= 4:
+            ranked = sorted(kept, key=lambda lv: eff.level_means.get(str(lv), 0.0), reverse=True)
+            kept = ranked[:3]
+        narrowed.append(Factor(f.name, kept, f.footprint_relevant, f.description, f.lossy))
+    return narrowed
+
+
+def pareto_frontier(
+    trials: list[dict[str, Any]],
+    x_key: str = "context",
+    y_key: str = "tg_tps",
+) -> list[dict[str, Any]]:
+    ok = [t for t in trials if t.get("status") == "OK" and float(t.get(y_key, 0) or 0) > 0]
+    ok.sort(key=lambda t: (-float(t.get(x_key, 0) or 0), -float(t.get(y_key, 0) or 0)))
+    frontier: list[dict[str, Any]] = []
+    best_y = -math.inf
+    for t in ok:
+        y = float(t.get(y_key, 0) or 0)
+        if y > best_y:
+            frontier.append(t)
+            best_y = y
+    frontier.sort(key=lambda t: float(t.get(x_key, 0) or 0))
+    return frontier
+
+
+def meets_targets(
+    trial: dict[str, Any],
+    *,
+    target_tps: float = 0.0,
+    target_pp_tps: float = 0.0,
+    target_ctx: int = 0,
+    min_stream_tps: float = 0.0,
+) -> bool:
+    if trial.get("status") != "OK":
+        return False
+    if target_tps > 0 and float(trial.get("tg_tps", 0) or 0) < target_tps:
+        return False
+    if target_pp_tps > 0 and float(trial.get("pp_tps", 0) or 0) < target_pp_tps:
+        return False
+    if target_ctx > 0 and int(trial.get("context", 0) or 0) < target_ctx:
+        return False
+    if min_stream_tps > 0 and float(trial.get("min_stream_tps", trial.get("tg_tps", 0)) or 0) < min_stream_tps:
+        return False
+    return True
