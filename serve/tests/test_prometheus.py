@@ -359,6 +359,158 @@ class UnitPrometheus(unittest.TestCase):
             self.assertNotIn(family, t2)
 
 
+class LastRequestMetrics(unittest.TestCase):
+    """The slots' LAST REQUEST figures: each slot's newest finished request from the history, read as the console's
+    mine() reads it (a request the server placed in no slot ran in slot 0). A field the request never reported stays
+    out; nothing here is a zero of its own."""
+
+    def render(self, m: dict) -> str:
+        text = render_prometheus([(m, PromStats().snapshot())])
+        assert_valid_prometheus(self, text)
+        return text
+
+    def idle_slot(self, i: int) -> dict:
+        """An idle slot's row as the server sends it: no request running, the slot's own figures only."""
+        return {"id": i, "n_ctx": 4096, "is_processing": False, "state": "idle", "api": None, "model": None,
+                "tok_s": 0.0, "generated": 0, "max_tokens": None, "prompt_tokens": 0, "prefill_done": 0,
+                "reused": None, "ttft_s": None, "draft_len": None, "ctx_used": 0, "drafts_offered": None,
+                "drafts_accepted": None, "started": None, "path": None, "prompt_ms": None, "accept_pos": None,
+                "accept_hist": None, "hit": None}
+
+    def metrics(self, slots: list, requests: list) -> str:
+        return self.render({"engine": {"model": "M", "max_context": 4096}, "live": {"state": "idle"},
+                            "totals": {}, "slots": slots, "requests": requests})
+
+    def last_request_lines(self, text: str) -> list:
+        return [ln for ln in text.splitlines() if ln.startswith("basalt_slot_last_request_")]
+
+    def assert_only_model_and_slot_labels(self, text: str) -> None:
+        # every sample carries exactly the model_name and slot labels and a plain number: no extra label, no
+        # fabricated value
+        bad = [ln for ln in self.last_request_lines(text)
+               if not re.match(r'^basalt_slot_last_request_\w+\{model_name="M",slot="\d+"\} [-+0-9.e]+$', ln)]
+        self.assertEqual(bad, [])
+
+    def test_a_finished_request_fills_the_slots_last_request_figures(self):
+        # the slot's last finished request: every figure it reported, in the request's own numbers
+        text = self.metrics([self.idle_slot(0)], [
+            {"id": "r_0001", "slot": 0, "prompt_tokens": 300, "prompt_ms": 250.0, "reused": 100,
+             "output_tokens": 12, "decode_tok_s": 90.5, "duration_s": 1.4, "finish": "stop"}])
+        self.assertIn('basalt_slot_last_request_prompt_tokens{model_name="M",slot="0"} 300', text)
+        self.assertIn('basalt_slot_last_request_prompt_duration_seconds{model_name="M",slot="0"} 0.25', text)
+        self.assertIn('basalt_slot_last_request_prefix_cache_hit_ratio{model_name="M",slot="0"} 0.3333333333333333', text)
+        self.assertIn('basalt_slot_last_request_decode_tokens_per_second{model_name="M",slot="0"} 90.5', text)
+        self.assertEqual(len(self.last_request_lines(text)), 4)      # one sample per family, nothing else
+        self.assert_only_model_and_slot_labels(text)
+
+    def test_prompt_ms_is_reported_in_seconds(self):
+        # the engine's prompt_ms is milliseconds; the figure is seconds, for a float and an int alike
+        text = self.metrics([self.idle_slot(0), self.idle_slot(1)], [
+            {"id": "r_0002", "slot": 1, "prompt_tokens": 40, "prompt_ms": 75, "reused": 0, "decode_tok_s": 5.0},
+            {"id": "r_0001", "slot": 0, "prompt_tokens": 100, "prompt_ms": 1500.0, "reused": 25, "decode_tok_s": 10.0}])
+        self.assertIn('basalt_slot_last_request_prompt_duration_seconds{model_name="M",slot="0"} 1.5', text)
+        self.assertIn('basalt_slot_last_request_prompt_duration_seconds{model_name="M",slot="1"} 0.075', text)
+        self.assertEqual(len(self.last_request_lines(text)), 8)
+
+    def test_a_zero_reused_prefix_is_a_zero_ratio_not_a_missing_one(self):
+        # reused = 0 is a fact (the cache served nothing): the ratio is 0, not absent
+        text = self.metrics([self.idle_slot(0)], [
+            {"id": "r_0001", "slot": 0, "prompt_tokens": 200, "prompt_ms": 150.0, "reused": 0, "decode_tok_s": 80.0}])
+        self.assertIn('basalt_slot_last_request_prefix_cache_hit_ratio{model_name="M",slot="0"} 0', text)
+        self.assertIn('basalt_slot_last_request_prompt_tokens{model_name="M",slot="0"} 200', text)
+        self.assertEqual(len(self.last_request_lines(text)), 4)
+
+    def test_a_missing_reused_leaves_the_ratio_out(self):
+        # the engine never reported reused: the ratio's series stays out, the request's other figures do not
+        text = self.metrics([self.idle_slot(0)], [
+            {"id": "r_0001", "slot": 0, "prompt_tokens": 200, "prompt_ms": 150.0, "reused": None, "decode_tok_s": 80.0}])
+        self.assertNotIn("prefix_cache_hit_ratio", text)
+        self.assertIn('basalt_slot_last_request_prompt_tokens{model_name="M",slot="0"} 200', text)
+        self.assertIn('basalt_slot_last_request_prompt_duration_seconds{model_name="M",slot="0"} 0.15', text)
+        self.assertIn('basalt_slot_last_request_decode_tokens_per_second{model_name="M",slot="0"} 80', text)
+        self.assertEqual(len(self.last_request_lines(text)), 3)
+
+    def test_prompt_tokens_that_are_not_positive_have_no_ratio_but_keep_their_figure(self):
+        # the ratio needs a positive prompt to divide by; the prompt figure itself is the request's own, even at 0
+        text = self.metrics([self.idle_slot(0), self.idle_slot(1)], [
+            {"id": "r_0002", "slot": 1, "prompt_tokens": -5, "prompt_ms": 10.0, "reused": 3, "decode_tok_s": 1.0},
+            {"id": "r_0001", "slot": 0, "prompt_tokens": 0, "prompt_ms": 10.0, "reused": 0, "decode_tok_s": 1.0}])
+        self.assertIn('basalt_slot_last_request_prompt_tokens{model_name="M",slot="0"} 0', text)
+        self.assertIn('basalt_slot_last_request_prompt_tokens{model_name="M",slot="1"} -5', text)
+        self.assertNotIn("prefix_cache_hit_ratio", text)
+        self.assertEqual(len(self.last_request_lines(text)), 6)      # two slots x three families, no ratio
+
+    def test_unreported_prompt_ms_and_decode_rate_stay_out(self):
+        # a request that generated nothing has no decode rate and no prompt read time: neither series appears
+        text = self.metrics([self.idle_slot(0)], [
+            {"id": "r_0001", "slot": 0, "prompt_tokens": 100, "prompt_ms": None, "reused": 50, "decode_tok_s": None}])
+        self.assertIn('basalt_slot_last_request_prompt_tokens{model_name="M",slot="0"} 100', text)
+        self.assertIn('basalt_slot_last_request_prefix_cache_hit_ratio{model_name="M",slot="0"} 0.5', text)
+        self.assertNotIn("prompt_duration_seconds", text)
+        self.assertNotIn("last_request_decode", text)
+        self.assertEqual(len(self.last_request_lines(text)), 2)
+
+    def test_each_slot_shows_only_its_own_last_request(self):
+        # two slots: each finished request belongs to the slot that ran it, and only to it
+        text = self.metrics([self.idle_slot(0), self.idle_slot(1)], [
+            {"id": "r_0002", "slot": 1, "prompt_tokens": 300, "prompt_ms": 250.0, "reused": 100, "decode_tok_s": 90.5},
+            {"id": "r_0001", "slot": 0, "prompt_tokens": 200, "prompt_ms": 150.0, "reused": 0, "decode_tok_s": 60.0}])
+        self.assertIn('basalt_slot_last_request_prompt_tokens{model_name="M",slot="0"} 200', text)
+        self.assertIn('basalt_slot_last_request_prefix_cache_hit_ratio{model_name="M",slot="0"} 0', text)
+        self.assertIn('basalt_slot_last_request_decode_tokens_per_second{model_name="M",slot="0"} 60', text)
+        self.assertIn('basalt_slot_last_request_prompt_tokens{model_name="M",slot="1"} 300', text)
+        self.assertIn('basalt_slot_last_request_prompt_duration_seconds{model_name="M",slot="1"} 0.25', text)
+        self.assertIn('basalt_slot_last_request_decode_tokens_per_second{model_name="M",slot="1"} 90.5', text)
+        self.assertEqual(len(self.last_request_lines(text)), 8)
+        self.assert_only_model_and_slot_labels(text)
+
+    def test_a_request_the_server_placed_in_no_slot_ran_in_slot_0(self):
+        # the console's mine() gives a slotless request to slot 0; no other slot ever shows it
+        text = self.metrics([self.idle_slot(0), self.idle_slot(1)], [
+            {"id": "r_0001", "slot": None, "prompt_tokens": 200, "prompt_ms": 150.0, "reused": 0, "decode_tok_s": 60.0}])
+        self.assertIn('basalt_slot_last_request_prompt_tokens{model_name="M",slot="0"} 200', text)
+        self.assertIn('basalt_slot_last_request_prompt_duration_seconds{model_name="M",slot="0"} 0.15', text)
+        self.assertIn('basalt_slot_last_request_prefix_cache_hit_ratio{model_name="M",slot="0"} 0', text)
+        self.assertIn('basalt_slot_last_request_decode_tokens_per_second{model_name="M",slot="0"} 60', text)
+        self.assertEqual(len(self.last_request_lines(text)), 4)      # all four on slot 0
+        self.assertFalse([ln for ln in self.last_request_lines(text) if 'slot="1"' in ln])
+        self.assert_only_model_and_slot_labels(text)
+
+    def test_an_empty_or_missing_history_has_no_last_request_figures(self):
+        # no finished request yet: the families stay out entirely; the slot's own figures still render
+        text = self.metrics([self.idle_slot(0)], [])
+        self.assertNotIn("basalt_slot_last_request", text)
+        self.assertIn("basalt_slot_state", text)
+        m = {"engine": {"model": "M", "max_context": 4096}, "live": {"state": "idle"}, "totals": {},
+             "slots": [self.idle_slot(0)]}
+        self.assertNotIn("basalt_slot_last_request", self.render(m))     # no "requests" key at all
+        m["requests"] = None
+        self.assertNotIn("basalt_slot_last_request", self.render(m))     # a null history
+
+    def test_a_newer_request_replaces_the_slots_previous_one(self):
+        # the history is newest first: the slot's figures are its newest entry's, the older ones never show
+        text = self.metrics([self.idle_slot(0)], [
+            {"id": "r_0003", "slot": 0, "prompt_tokens": 300, "prompt_ms": 250.0, "reused": 100, "decode_tok_s": 90.5},
+            {"id": "r_0002", "slot": 0, "prompt_tokens": 200, "prompt_ms": 150.0, "reused": 50, "decode_tok_s": 10.0},
+            {"id": "r_0001", "slot": 0, "prompt_tokens": 100, "prompt_ms": 50.0, "reused": 25, "decode_tok_s": 1.0}])
+        self.assertCountEqual(self.last_request_lines(text), [
+            'basalt_slot_last_request_prompt_tokens{model_name="M",slot="0"} 300',
+            'basalt_slot_last_request_prompt_duration_seconds{model_name="M",slot="0"} 0.25',
+            'basalt_slot_last_request_prefix_cache_hit_ratio{model_name="M",slot="0"} 0.3333333333333333',
+            'basalt_slot_last_request_decode_tokens_per_second{model_name="M",slot="0"} 90.5'])
+        self.assert_only_model_and_slot_labels(text)
+
+    def test_an_idle_slot_keeps_its_last_request_figures(self):
+        # the request ended and the slot is idle: its last request's figures stand, beside the live rate's zero
+        # (the live decode gauge is the slot's now; the last request's mean is its history's)
+        text = self.metrics([self.idle_slot(0)], [
+            {"id": "r_0001", "slot": 0, "prompt_tokens": 300, "prompt_ms": 250.0, "reused": 100, "decode_tok_s": 90.5}])
+        self.assertIn('basalt_slot_last_request_prompt_tokens{model_name="M",slot="0"} 300', text)
+        self.assertIn('basalt_slot_last_request_decode_tokens_per_second{model_name="M",slot="0"} 90.5', text)
+        self.assertIn('basalt_slot_decode_tokens_per_second{model_name="M",slot="0"} 0', text)
+        self.assertIn('basalt_slot_state{model_name="M",slot="0",state="idle"} 1', text)
+
+
 class SingleModelMetrics(unittest.TestCase):
     def setUp(self):
         self.tok = ByteTokenizer()
@@ -457,6 +609,15 @@ class SingleModelMetrics(unittest.TestCase):
                 self.assertIn("basalt_requests_waiting_prompt_tokens", fams)
                 self.assertIn("basalt_slot_state", fams)
                 self.assertIn("basalt_cost_usd_total", fams)
+                # the slot's LAST REQUEST: the completed request's prompt tokens, on the slot it ran in. The mock
+                # reports no timings, so the request's other figures stay out, as they must
+                self.assertIn("basalt_slot_last_request_prompt_tokens", fams)
+                status, _, raw = self.request("GET", "/metrics")
+                self.assertEqual(status, 200)
+                shown = json.loads(raw)["requests"][0]
+                slot = shown["slot"] if shown["slot"] is not None else 0
+                self.assertIn(f'basalt_slot_last_request_prompt_tokens{{model_name="TestModel",slot="{slot}"}} '
+                              f'{shown["prompt_tokens"]}', text)
 
     def test_raw_completions_record_request_metrics(self):
         generate = self.engine.generate

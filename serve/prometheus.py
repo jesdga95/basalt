@@ -532,6 +532,8 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
                   ml + [("location", "ssd")], spill_bytes)
 
         # ---- per-slot figures the console's Slots pane shows ----
+        # the finished requests, newest first: each slot's last finished request is the console's LAST REQUEST
+        requests = m.get("requests") or []
         for row in m.get("slots") or []:
             if not isinstance(row, dict):
                 continue
@@ -566,6 +568,32 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
                     b.add("basalt_slot_expert_lookups_per_second", "gauge",
                           "The slot's routed expert lookups a second, by tier.",
                           sl + [("tier", tier)], float(hit[key]))
+            # the slot's last finished request, as the console's LAST REQUEST reads it: the newest history entry
+            # of this slot (a request the server placed in no slot ran in slot 0). The fields are the request's
+            # own and the history keeps them after it ends, so an idle slot keeps its last request's figures;
+            # a field the engine never reported stays out, never a zero of its own
+            last = next((r for r in requests if isinstance(r, dict)
+                         and (r.get("slot") == row.get("id")
+                              or (r.get("slot") is None and row.get("id") == 0))), None)
+            if last is not None:
+                prompt = last.get("prompt_tokens")
+                if isinstance(prompt, (int, float)):
+                    b.add("basalt_slot_last_request_prompt_tokens", "gauge",
+                          "Prompt tokens of the slot's last finished request.", sl, prompt)
+                ms = last.get("prompt_ms")
+                if isinstance(ms, (int, float)):
+                    b.add("basalt_slot_last_request_prompt_duration_seconds", "gauge",
+                          "Time the slot's last finished request spent reading its prompt, in seconds.",
+                          sl, float(ms) / 1000)
+                reused = last.get("reused")
+                if isinstance(prompt, (int, float)) and prompt > 0 and isinstance(reused, (int, float)):
+                    b.add("basalt_slot_last_request_prefix_cache_hit_ratio", "gauge",
+                          "Share of the slot's last finished request's prompt tokens the prefix cache served, 0 to 1.",
+                          sl, float(reused) / float(prompt))
+                rate = last.get("decode_tok_s")
+                if isinstance(rate, (int, float)):
+                    b.add("basalt_slot_last_request_decode_tokens_per_second", "gauge",
+                          "Mean decode rate of the slot's last finished request, in tokens per second.", sl, rate)
 
         # ---- Per-model GPU memory breakdown and expert slots ----
         hw = m.get("hardware") or {}
