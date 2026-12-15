@@ -12,7 +12,7 @@ const codes = fs.readdirSync(webDir)
   .filter(Boolean)
   .map(m => m[1])
   .sort();
-assert.deepEqual(codes, ["en", "es", "it", "ko", "ru", "tr", "zh"]);
+assert.deepEqual(codes, ["en", "es", "hu", "it", "ko", "ru", "tr", "zh"]);
 
 const locales = {};
 for (const code of codes) {
@@ -32,7 +32,7 @@ for (const [key, value] of Object.entries(en.strings)) {
 
 // Other locales have exactly the English keys, no empty values, and the same {placeholders} per key.
 const placeholders = v => [...v.matchAll(/\{(\w+)\}/g)].map(m => m[1]).sort();
-for (const code of ["es", "it", "ko", "ru", "tr", "zh"]) {
+for (const code of ["es", "hu", "it", "ko", "ru", "tr", "zh"]) {
   const dict = locales[code];
   for (const part of ["strings", "states"]) {
     assert.deepEqual(Object.keys(dict[part]).sort(), Object.keys(en[part]).sort(), `${code}.${part} keys differ from en`);
@@ -134,7 +134,7 @@ assert.equal(ctx2.titleEl.attrs.title, "Pricing and totals");
 for (const f of ["index.html"]) {
   const src = fs.readFileSync(path.join(webDir, f), "utf8");
   const at = c => src.indexOf(`<script src="web/${c}.js"></script>`);
-  assert.ok(at("i18n-en") >= 0 && at("i18n-es") > at("i18n-en") && at("i18n-it") > at("i18n-es") && at("i18n-ko") > at("i18n-it") && at("i18n-ru") > at("i18n-ko") && at("i18n-tr") > at("i18n-ru") && at("i18n-zh") > at("i18n-tr") && at("i18n") > at("i18n-zh"), `${f}: dictionary scripts must precede i18n.js`);
+  assert.ok(at("i18n-en") >= 0 && at("i18n-es") > at("i18n-en") && at("i18n-hu") > at("i18n-es") && at("i18n-it") > at("i18n-hu") && at("i18n-ko") > at("i18n-it") && at("i18n-ru") > at("i18n-ko") && at("i18n-tr") > at("i18n-ru") && at("i18n-zh") > at("i18n-tr") && at("i18n") > at("i18n-zh"), `${f}: dictionary scripts must precede i18n.js`);
   assert.ok(src.includes('<header class="top" id="top">'), `${f}: the top bar (topbar.js fills it, language menu included) is missing`);
   assert.ok(!src.includes("<select"), `${f}: the language list is the "..." menu, not a native select`);
   assert.ok(src.indexOf('<script defer src="web/topbar.js"></script>') > at("i18n"), `${f}: topbar.js must follow the loader`);
