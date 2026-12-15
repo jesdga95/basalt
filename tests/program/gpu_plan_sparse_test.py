@@ -30,11 +30,18 @@ def sections(path):
     return out
 
 
-def plan(basalt, model, env=None):
-    r = subprocess.run([basalt, "--model", model, "--serve", "--gpu-plan"], capture_output=True, text=True, env=env, timeout=300)
+def plan(basalt, model, env=None, *args):
+    r = subprocess.run([basalt, "--model", model, "--serve", "--gpu-plan", *args],
+                       capture_output=True, text=True, env=env, timeout=300)
     if r.returncode != 0:
         raise SystemExit(f"--gpu-plan on {model} exited {r.returncode}: {r.stderr.strip()[-2000:]}")
     return json.loads(r.stdout)
+
+
+def qwen_kv_bytes(basalt, model, env, resident):
+    p = plan(basalt, model, env, "--kv", "int8", "--spec", "0", "--max-running", "1",
+             "--max-context", "262144", "--kv-resident", str(resident))
+    return sum(c["kv"]["bytes"] for c in p["memory"]["cards"])
 
 
 def main():
@@ -72,6 +79,13 @@ def main():
                 failed += 1
             else:
                 print(f"ok {pack}: {m['verdict']}, weights {[c['weights'] for c in m['cards']]}")
+                if sparse["arch"] == "qwen4exp":
+                    # Two positive windows keep elastic KV out of the comparison.
+                    streamed = qwen_kv_bytes(basalt, copy, env, 65536)
+                    full = qwen_kv_bytes(basalt, copy, env, 262144)
+                    if not 0 < streamed < full:
+                        print(f"FAIL {pack}: streamed KV {streamed} bytes, fully resident KV {full} bytes")
+                        failed += 1
             os.remove(copy)
     return 1 if failed else 0
 
