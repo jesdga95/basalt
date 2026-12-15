@@ -160,7 +160,9 @@ class Budget(unittest.TestCase):
 
     def test_answer_room_auto_table(self):
         svc = qwen_service()
-        self.assertEqual(svc.answer_room, "auto")
+        self.assertEqual(svc.answer_room, 0)
+        self.assertIsNone(svc.answer_budget({}, 4096, None))
+        svc.answer_room = "auto"
         w = svc.wrap_up_cost()          # the wrap-up written at the limit is the thinking's
         # (cap, configured budget, thinking limit): the formula from 1,024 up as ever, half the cap below it; a cap too
         # small to hold the wrap-up past the answer's reserve keeps the whole rest for thinking (it closes plainly)

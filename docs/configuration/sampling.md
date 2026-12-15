@@ -75,13 +75,14 @@ them, and decode speed stays within a few percent.
   wrap-up sentence the server writes at the limit, so the answer keeps the whole reserve. A cap too small to hold the wrap-up past the
   reserve closes the thinking with the bare close instead. A smaller budget (the request's, else the entry's
   `reasoning-budget-tokens`) still wins. Reserved space does not guarantee a complete answer.
-  - `auto` (the default): the reserve is `min(max(512, cap // 4), cap // 2)`. An 8,192-token cap keeps 2,048 for the answer; a
+  - `0` (the default): reserves nothing.
+  - `auto`: the reserve is `min(max(512, cap // 4), cap // 2)`. An 8,192-token cap keeps 2,048 for the answer; a
     700-token cap keeps 350. A cap under 32 tokens is left as it is.
   - A whole number `N`: a fixed reserve at any cap, larger or smaller than `auto`'s, so thinking is limited to `cap - N` less the
-    wrap-up. `0` reserves nothing. An `N` of the cap or more leaves thinking one token.
+    wrap-up. An `N` of the cap or more leaves thinking one token.
   - In a config file the value is `"auto"` or a whole number, written `100` or `"100"`; on the command line, `--answer-room auto` or
     `--answer-room 100`. A negative number, `true`, `false` or any other text is refused at start.
-  Examples: `"answer-room": "auto"`, `"answer-room": 2048` (think longer at large caps), `"answer-room": 0` (no reserve).
+  Examples: `"answer-room": 0` (default, no reserve), `"answer-room": "auto"`, `"answer-room": 2048` (think longer at large caps).
   - A request's explicit budget of 0 or less opts out in every mode.
 
 ## Answer now

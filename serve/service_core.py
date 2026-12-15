@@ -372,7 +372,7 @@ class ServiceCore:
         self.before_load = None
         self.vram_reserve = None                         # last POST /v1/vram reserve (None: the start's)
         self.reasoning_budget_tokens = 0                 # default thinking budget (0: none)
-        self.answer_room: str | int = "auto"             # answer reserve when thinking: "auto" or a fixed token count (0: none)
+        self.answer_room: str | int = 0                # answer reserve when thinking: 0 (none, default), "auto", or a fixed token count
         self.reasoning_effort: str | None = None         # effort for a request that names none (None: the template's)
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
         self.thinking_max_codeblocks = 0                 # complete ``` code blocks in thinking before ending it (0: off)

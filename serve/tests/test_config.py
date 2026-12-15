@@ -640,8 +640,8 @@ class SlotContext(unittest.TestCase):
         self.assertEqual(slots_text(4, 65536, "full"), "slots 4 \u00d7 65536 ctx")
 
     def test_answer_room_setting(self):
-        """auto by default; auto or a whole number of tokens by the command line or the config; anything else is refused."""
-        self.assertEqual(parse([])[0].answer_room, "auto")
+        """0 (off) by default; auto or a whole number of tokens by the command line or the config; anything else is refused."""
+        self.assertEqual(parse([])[0].answer_room, 0)
         self.assertEqual(parse(["--answer-room", "auto"])[0].answer_room, "auto")
         self.assertEqual(parse(["--answer-room", "1024"])[0].answer_room, 1024)
         self.assertEqual(parse(["--answer-room", "0"])[0].answer_room, 0)
@@ -656,7 +656,7 @@ class SlotContext(unittest.TestCase):
             with self.subTest(cli=bad), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 parse(["--answer-room", bad])
         a, _, _, cli_words = parse(["--no-answer-room"])      # no longer a server flag: it goes to the engine, which refuses it
-        self.assertEqual(a.answer_room, "auto")
+        self.assertEqual(a.answer_room, 0)
         self.assertIn("--no-answer-room", cli_words)
 
 

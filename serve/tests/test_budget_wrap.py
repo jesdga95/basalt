@@ -117,6 +117,7 @@ class BudgetWrap(unittest.TestCase):
 
     def test_the_first_pass_stops_on_the_budget_token(self):
         self.start(WindowEngine)
+        self.svc.answer_room = "auto"
         budget = 150 - self.svc.wrap_up_cost()                  # answer room auto: half the cap less the wrap-up
         self.assertNotEqual(budget % WindowEngine.WINDOW, 0)    # not a window multiple
         code, b = self.chat(max_tokens=300)
@@ -133,6 +134,7 @@ class BudgetWrap(unittest.TestCase):
         # no max_tokens: the engine clips the cap to the context's room, the budget follows the clipped cap, and the
         # pass the budget does not cap stops at the end of its window with every written token kept
         self.start(WindowEngine)
+        self.svc.answer_room = "auto"
         self.engine.THOUGHT = WindowEngine.THOUGHT * 5
         code, b = self.chat()
         self.assertEqual(code, 200, b)
@@ -146,6 +148,7 @@ class BudgetWrap(unittest.TestCase):
     def test_a_cap_over_the_context_is_a_400_before_any_token(self):
         # the first pass asks the engine for the thinking budget only, which fits; the whole cap does not
         self.start(WindowEngine)
+        self.svc.answer_room = "auto"
         for stream in (False, True):
             with self.subTest(stream=stream):
                 code, b = self.chat(stream=stream, max_tokens=CTX - 200)
@@ -171,6 +174,7 @@ class BudgetWrap(unittest.TestCase):
 
     def test_a_soft_wrap_keeps_at_most_its_bound_past_the_budget(self):
         self.start(WindowEngine)
+        self.svc.answer_room = "auto"
         self.engine.THOUGHT = WindowEngine.THOUGHT * 5
         self.engine.WINDOW = 80                                 # an engine that stops only after many tokens
         code, b = self.chat()
@@ -182,6 +186,7 @@ class BudgetWrap(unittest.TestCase):
 
     def test_soft_stops_need_no_live_tracker(self):
         self.start(WindowEngine)
+        self.svc.answer_room = "auto"
         self.engine.THOUGHT = WindowEngine.THOUGHT * 5
         events = list(self.svc.run(PromptText(self.svc.tok, self.svc.render_text(
             [{"role": "user", "content": "two plus two?"}], None, {})[0], clip=True), True, None, CTX - CTX_SLACK, {},
@@ -191,6 +196,7 @@ class BudgetWrap(unittest.TestCase):
 
     def test_without_stop_soon_the_clipped_cap_still_answers(self):
         self.start(HardEngine)
+        self.svc.answer_room = "auto"
         self.engine.THOUGHT = WindowEngine.THOUGHT * 5
         code, b = self.chat()
         self.assertEqual(code, 200, b)

@@ -651,9 +651,9 @@ force-call-on-reopen.doc = {type = "switch", default = "off", text = "For a mode
 video-max-tokens.flag = {value = "N", type = "video-tokens", scope = "entry"}
 video-max-tokens.help = "the most image tokens one video may take over all its frames (default: the model's own budget, else 8192): frames are sampled at 2 a second (4 to 768; a request's video part may ask fps and max_frames) and scaled down together to fit"
 video-max-tokens.doc = {type = "64 to 262144", default = "the model's own video budget, else 8192", text = "The most image tokens one video takes over all its frames. Video needs `vision` and FFmpeg 6, 7, 8 or 9 on the machine. [running](../running.md#video)"}
-answer-room.flag = {value = "auto|N", type = "answer-room", default = "auto", scope = "entry"}
-answer-room.help = "output tokens kept for closing the thinking and the answer: auto (a quarter of the cap, at least 512, at most half) or a whole number of tokens (0 = none); an explicit request budget of 0 opts out"
-answer-room.doc = {type = "`auto` or integer", default = "`auto`", text = "Output tokens kept for closing the thinking and the answer: `auto`, or a fixed number (`0`: none). See [sampling](sampling.md#thinking)."}
+answer-room.flag = {value = "auto|N", type = "answer-room", default = 0, scope = "entry"}
+answer-room.help = "output tokens kept for closing the thinking and the answer: 0 (default, off), auto (a quarter of the cap, at least 512, at most half), or a whole number of tokens; an explicit request budget of 0 opts out"
+answer-room.doc = {type = "`auto` or integer", default = "`0` (off)", text = "Output tokens kept for closing the thinking and the answer: `0` (off), `auto`, or a fixed number. See [sampling](sampling.md#thinking)."}
 totals-file.flag = {value = "PATH", default = ""}
 totals-file.help = "file for persistent token counts (default: <config>.totals.json next to the config, and with several models <config>.totals.<model>.json, the name lowercased with spaces dropped; 'none' or 'off' disables)"
 totals-file.doc = {type = "path, `none` or `off`", default = "`<config>.totals.json` next to the config; with several models `<config>.totals.<model>.json` (the model's name lowercased, letters, digits and dots)", text = "File that keeps the request and token counts across restarts. `none` or `off`: not kept. With no config file and no `totals-file`, the counts are not kept either."}
