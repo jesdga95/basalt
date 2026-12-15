@@ -57,6 +57,20 @@ int64_t elastic_base(const Options& o, int64_t want) {
     return o.serve && o.kv_resident == 0 && !o.vram_elastic && want > base ? base : 0;
 }
 
+// As in sessions(), only the solo session owns scratch and the RoPE table. Extra slots share both.
+// An elastic slot maps its state on first use, so it costs nothing at startup.
+void size_sessions(model::CardMemory& c, const core::ModelGeometry& g, int64_t want, int64_t floor, int extra,
+                   int64_t lo = 0, int64_t hi = -1) {
+    const auto bytes = [&](int64_t cells) {
+        uint64_t n = core::session_bytes(g, cells, g.n_expert_used, lo, hi);
+        if (floor == 0 && extra > 0) n += (uint64_t) extra * core::slot_state_bytes(g, cells, lo, hi);
+        return n;
+    };
+    c.kv_full = bytes(want);
+    c.kv = floor > 0 ? bytes(floor) : c.kv_full;
+    c.kv_per_token = (bytes(want + 1024) - c.kv_full) / 1024;
+}
+
 // The KV floor (--kv-pool full|N) on the card of layers [lo, hi): a conversation's pages (the start's own count,
 // core::session_kv_floor_bytes of serve::floor_conv_cells), the first slot's the card's own session (it owns the rope
 // table and its state is not a slot's), and the pages its start backs already (`held`: the own session's `elastic` cells).
@@ -220,8 +234,11 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
         m.reserve = keep;
         m.runtime = extra[i];
         const int end = i + 1 < cut.first.size() ? cut.first[i + 1] : (int) g.n_layers;
+        // The cut estimates a layer at a time. Size the whole stage now that its range is known.
+        // On a split even slot 0 has its own state beside the stage's solo session.
+        if (floor == 0) size_sessions(m, g, want, floor, o.serve ? o.batch : 0, cut.first[i], end);
         const int64_t mine = (int64_t) (end - cut.first[i]) * g.n_expert;
-        const int64_t room = (int64_t) spec.room[i] - (int64_t) cut.need[i] - (int64_t) laid[i].extra;
+        const int64_t room = (int64_t) spec.room[i] - (int64_t) (m.weights + m.kv);
         const int64_t slots = std::min<int64_t>(std::max<int64_t>(room, 0) / (int64_t) slot, mine);
         const uint64_t tail = m.kv_full > m.kv ? m.kv_full - m.kv : 0;
         const int64_t left = (std::max<int64_t>(room, 0) - (int64_t) tail) / (int64_t) slot;
@@ -409,18 +426,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         c.workspace += core::MtpDrafter::working_bytes(draft, g.n_expert_used, want, spec, o.mtp_window, std::max(o.batch, 0));
     }
 
-    int64_t kv_floor_elastic = 0;   // the elastic KV's base cells, 0 when the whole context is backed
-    // the session: the elastic KV backs its first cells at start, the rest come out of the cache's last slots
-    {
-        const int64_t floor = elastic_base(o, want);
-        const uint64_t at = core::session_bytes(g, want, g.n_expert_used);
-        const uint64_t base = core::session_bytes(g, floor > 0 ? floor : want, g.n_expert_used);
-        const uint64_t more = core::session_bytes(g, want + 1024, g.n_expert_used);
-        c.kv = base;
-        c.kv_full = at;
-        c.kv_per_token = (more - at) / 1024;
-        kv_floor_elastic = floor;
-    }
+    // Without a layer split the solo session doubles as slot 0.
+    const int64_t kv_floor_elastic = elastic_base(o, want);
+    size_sessions(c, g, want, kv_floor_elastic, o.serve ? sessions - 1 : 0);
 
     // what the start allocates after the cache, beside the reserve: cache_size's late terms, from the same functions
     // (late_bytes.hpp), at the window rows the start picks from the memory free when it sizes its cache

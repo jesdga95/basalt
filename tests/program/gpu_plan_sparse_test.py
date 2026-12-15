@@ -38,8 +38,8 @@ def plan(basalt, model, env=None, *args):
     return json.loads(r.stdout)
 
 
-def qwen_kv_bytes(basalt, model, env, resident):
-    p = plan(basalt, model, env, "--kv", "int8", "--spec", "0", "--max-running", "1",
+def qwen_kv_bytes(basalt, model, env, resident, slots=1):
+    p = plan(basalt, model, env, "--gpu", "0", "--kv", "int8", "--spec", "0", "--max-running", str(slots),
              "--max-context", "262144", "--kv-resident", str(resident))
     return sum(c["kv"]["bytes"] for c in p["memory"]["cards"])
 
@@ -85,6 +85,12 @@ def main():
                     full = qwen_kv_bytes(basalt, copy, env, 262144)
                     if not 0 < streamed < full:
                         print(f"FAIL {pack}: streamed KV {streamed} bytes, fully resident KV {full} bytes")
+                        failed += 1
+                    # Each additional slot keeps its own state and borrows the solo session's scratch and RoPE.
+                    two = qwen_kv_bytes(basalt, copy, env, 65536, 2)
+                    four = qwen_kv_bytes(basalt, copy, env, 65536, 4)
+                    if not 0 < two - streamed < streamed or four - streamed != 3 * (two - streamed):
+                        print(f"FAIL {pack}: KV bytes for 1, 2 and 4 slots: {streamed}, {two}, {four}")
                         failed += 1
             os.remove(copy)
     return 1 if failed else 0
