@@ -408,6 +408,20 @@ class GpuChoice(unittest.TestCase):
         self.assertIsNone(vision_card("off"))
         self.assertEqual(vision_card("3"), 3)
 
+    def test_inherited_flag_probe_stops_before_gpu_planning(self):
+        from serve.engine.vision import flag_refused
+
+        group = ["--kv-resident", "65536"]
+        supported = mock.Mock(returncode=0, stderr="usage: basalt\n")
+        refused = mock.Mock(returncode=2, stderr="basalt: error: unknown argument: --kv-resident\n")
+        with mock.patch("subprocess.run", side_effect=[supported, refused]) as run:
+            self.assertFalse(flag_refused("/x/basalt", "/qwen.basalt", group))
+            self.assertTrue(flag_refused("/x/basalt", "/gemma.basalt", group))
+        self.assertEqual([call.args[0] for call in run.call_args_list], [
+            ["/x/basalt", "--model", "/qwen.basalt", "--gpu-plan", *group, "--help"],
+            ["/x/basalt", "--model", "/gemma.basalt", "--gpu-plan", *group, "--help"],
+        ])
+
     def test_model_plan(self):
         from serve.engine.vision import check_gpu, gpu_text, model_plan
         self.assertEqual(gpu_text([0, 1]), "0,1")
