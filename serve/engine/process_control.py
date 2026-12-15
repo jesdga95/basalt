@@ -202,8 +202,9 @@ class ProgressPump:
     has passed it keeps returning lines already in the queue (up to `DRAIN_LIMIT`) so a terminal
     message, or a genuine-progress line that was already received, is still seen; a continuous
     backlog of non-progress lines cannot postpone the raise beyond that bound.  The caller calls
-    `note_line()` after it handles a line (a line that arrived before the deadline is handled
-    normally, then the drain begins).
+    `note_line()` when it receives a line, before handling it; a line that records genuine progress
+    extends the deadline, and `next()` revalidates the live deadline (including shared batch
+    progress) before acting on the latch, so that progress clears the latch.
     """
 
     DRAIN_LIMIT = 256
@@ -220,6 +221,8 @@ class ProgressPump:
     def next(self):
         while True:
             now = self.clock.now()
+            if self.expiring and not self.clock.expired(now, self._batch()):
+                self.expiring, self.drained = False, 0
             if self.expiring:
                 self.drained += 1
                 if self.drained > self.DRAIN_LIMIT:
@@ -237,7 +240,9 @@ class ProgressPump:
                 return _NO_LINE
 
     def note_line(self) -> None:
-        """After handling a line: begin the bounded drain when the deadline passed meanwhile, or end it on progress."""
+        """When a line is received, before handling it: begin the bounded drain if the deadline passed, or clear it
+        if the live allowance is still valid.  A line that then records genuine progress extends the deadline;
+        `next()` revalidates before using the latch."""
         if self.clock.expired(self.clock.now(), self._batch()):
             if not self.expiring:
                 self.expiring, self.drained = True, 0

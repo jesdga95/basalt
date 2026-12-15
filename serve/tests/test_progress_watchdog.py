@@ -68,6 +68,58 @@ class FakeQueue:
         return True                 # the admission flushes the slot queue; the loop then sees the endless feed
 
 
+class IdleThenQueue:
+    """A queue whose first line crosses the old deadline, then stays quiet for `idle` gets before the rest.
+
+    `get_nowait()` also refuses to skip that quiet interval, so an expiring latch that was not revalidated cannot drain
+    its way to the terminal line without the clock moving.  This models the real pump after progress has extended the
+    deadline: the queue is empty for a short time, then the terminal line arrives.
+    """
+
+    def __init__(self, lines, *, tick, idle, idle_tick, clock):
+        self.lines = list(lines)
+        self.tick = tick
+        self.idle = idle
+        self.idle_tick = idle_tick
+        self.clock = clock
+        self.gets = 0
+        self.drains = 0
+        self.started = False
+
+    def get(self, timeout=None):
+        self.gets += 1
+        if self.started:
+            if self.idle:
+                self.idle -= 1
+                self.clock.tick(self.idle_tick)
+                raise queue.Empty
+            self.clock.tick(self.idle_tick)
+        else:
+            self.clock.tick(self.tick)
+            self.started = True
+        if self.lines:
+            return self.lines.pop(0)
+        raise queue.Empty
+
+    def get_nowait(self):
+        self.drains += 1
+        if not self.started:
+            self.started = True
+            if self.lines:
+                return self.lines.pop(0)
+            raise queue.Empty
+        if self.idle:
+            self.idle -= 1
+            self.clock.tick(self.idle_tick)
+            raise queue.Empty
+        if self.lines:
+            return self.lines.pop(0)
+        raise queue.Empty
+
+    def empty(self):
+        return True
+
+
 class DeadlineSemantics(unittest.TestCase):
     def setUp(self):
         self.clock = FakeClock()
@@ -182,6 +234,65 @@ class PumpTests(unittest.TestCase):
         pump.note_line()
         self.assertFalse(pump.expiring, "genuine progress ends the drain")
 
+    def test_progress_noted_before_dispatch_does_not_poison_the_next_wait(self):
+        """The callers note_line() when a line is received, before handling it; a line that then records genuine
+        progress must clear the latch that the old deadline set."""
+        clock = FakeClock()
+        lines = FakeQueue(["PP 100 1000 1 100.0"], tick=0.2, clock=clock)
+        d = ProgressDeadline(0.2, now=clock)
+        pump = ProgressPump(lines, d, lambda: 0.0)
+        self.assertEqual(pump.next(), "PP 100 1000 1 100.0")
+        pump.note_line()                              # caller order: before handling; old deadline has just passed
+        self.assertTrue(pump.expiring)
+        d.pp(100, 100.0)                              # the handler extends the allowance
+        self.assertIs(pump.next(), _NO_LINE)
+        self.assertFalse(pump.expiring)
+        self.assertEqual(pump.drained, 0)
+
+    def test_progress_during_an_active_drain_resets_the_drain_from_the_caller_order(self):
+        clock = FakeClock()
+        lines = FakeQueue(["INFO a", "INFO b", "PP 100 1000 1 100.0"], tick=0.2, clock=clock)
+        d = ProgressDeadline(0.2, now=clock)
+        pump = ProgressPump(lines, d, lambda: 0.0)
+        self.assertEqual(pump.next(), "INFO a")
+        pump.note_line()
+        self.assertTrue(pump.expiring)
+        self.assertEqual(pump.next(), "INFO b")
+        pump.note_line()
+        self.assertEqual(pump.next(), "PP 100 1000 1 100.0")
+        pump.note_line()                              # seen before handling: the latch is still set
+        self.assertTrue(pump.expiring)
+        self.assertEqual(pump.drained, 2)
+        d.pp(100, 100.0)                              # the handler extends the allowance
+        self.assertIs(pump.next(), _NO_LINE)
+        self.assertFalse(pump.expiring)
+        self.assertEqual(pump.drained, 0, "a renewed allowance resets the bounded-drain count")
+
+    def test_shared_progress_clears_a_stale_latch_without_a_new_line(self):
+        clock = FakeClock()
+        lines = FakeQueue(["INFO a"], tick=0.2, clock=clock)
+        d = ProgressDeadline(0.2, now=clock)
+        shared = {"at": 0.0}
+        pump = ProgressPump(lines, d, lambda: shared["at"])
+        self.assertEqual(pump.next(), "INFO a")
+        pump.note_line()
+        self.assertTrue(pump.expiring)
+        shared["at"] = clock.now - 0.05              # another slot's window ended inside this request's allowance
+        self.assertIs(pump.next(), _NO_LINE)
+        self.assertFalse(pump.expiring)
+
+    def test_a_renewed_deadline_still_expires_when_no_more_progress_comes(self):
+        clock = FakeClock()
+        lines = FakeQueue(["PP 100 1000 1 100.0"], tick=0.2, clock=clock)
+        d = ProgressDeadline(0.2, now=clock)
+        pump = ProgressPump(lines, d, lambda: 0.0)
+        self.assertEqual(pump.next(), "PP 100 1000 1 100.0")
+        pump.note_line()
+        d.pp(100, 100.0)                              # the renewed allowance is 3.0 s
+        clock.tick(3.01)
+        with self.assertRaises(DeadlinePassed):
+            pump.next()
+
     def test_the_eof_sentinel_and_an_empty_queue_are_distinct(self):
         clock = FakeClock()
         d = ProgressDeadline(10.0, now=clock)
@@ -251,6 +362,17 @@ class ControlReaderTest(unittest.TestCase):
         self.assertEqual(len(seen), 60)
         self.assertIsNone(seen[0])
 
+    def test_pp_across_the_old_deadline_then_a_short_idle_completes(self):
+        clock = FakeClock()
+        lines = IdleThenQueue(["PP 100 1000 1 100.0", "DONE 1 1 0 1 stop"],
+                              tick=0.2, idle=2, idle_tick=0.05, clock=clock)
+        eng = self._engine(lines)
+        with mock.patch("time.monotonic", clock):
+            out = list(eng._control(threading.Event(), lambda t: None))
+        self.assertEqual(out, [None])
+        self.assertEqual(eng._ctl_result, ("done", None))
+        self.assertEqual(lines.drains, 0, "the stale latch must not enter the drain branch")
+
     def test_an_engine_error_is_still_raised(self):
         clock = FakeClock()
         lines = FakeQueue(["ERR the prompt does not fit"], tick=0.1, clock=clock)
@@ -286,9 +408,7 @@ class FakeAdmission:
 
 
 class BatchReaderTest(unittest.TestCase):
-    def test_a_continuous_backlog_of_the_slot_queue_still_expires(self):
-        clock = FakeClock()
-        q = FakeQueue(endless="INFO waiting", tick=0.2, clock=clock)
+    def _engine(self, q):
         e = ProcessEngine("missing-executable", [], lazy=True)
         e.ctl = threading.Lock()
         e.slot_cv = threading.Condition()
@@ -317,6 +437,14 @@ class BatchReaderTest(unittest.TestCase):
         e.eos_ids = lambda: set()
         e._hold_prompt = lambda ids, emb: (1, len(ids))
         e._meet = lambda handle, born: ([0], set())
+        e.proc = mock.Mock()
+        e.last = None
+        e._note_bdone = lambda *a, **k: None
+        e._bdone_last = lambda *a, **k: None
+        e._carry_run = lambda *a, **k: None
+        e._note_first_reused = lambda *a, **k: None
+        e.prompt_progress = lambda: {}
+        e.sampling_keys = lambda s: ""
 
         def take(cancel, prompt_size, after_epoch=None):
             if False:
@@ -336,11 +464,28 @@ class BatchReaderTest(unittest.TestCase):
         e._hold = lambda slot, size, **k: None
         e._count_window = lambda n: None
         e._batch_timeout = lambda proc, what: (_ for _ in ()).throw(EngineSilent(what))
+        return e
+
+    def test_a_continuous_backlog_of_the_slot_queue_still_expires(self):
+        clock = FakeClock()
+        q = FakeQueue(endless="INFO waiting", tick=0.2, clock=clock)
+        e = self._engine(q)
         with mock.patch("time.monotonic", clock):
             with self.assertRaises(EngineSilent):
                 list(e._generate_batched([1, 2, 3], {"handle": 1, "gen": 1}, 3, 4, {},
                                          threading.Event(), None, None, None))
         self.assertLess(q.gets + q.drains, 350, "the batch reader must stop after a bounded drain")
+
+    def test_bt_across_the_old_deadline_then_a_short_idle_completes(self):
+        clock = FakeClock()
+        q = IdleThenQueue(["BT 0 90", "BDONE 0 10 stop"], tick=0.2, idle=2, idle_tick=0.05, clock=clock)
+        e = self._engine(q)
+        e.batch_progress = 0.0                 # the per-request clock.window(), not shared progress, must clear the latch
+        with mock.patch("time.monotonic", clock):
+            tokens = list(e._generate_batched([1, 2, 3], {"handle": 1, "gen": 1}, 3, 4, {},
+                                              threading.Event(), None, None, None))
+        self.assertEqual(tokens, [90])
+        self.assertEqual(q.drains, 0, "the stale latch must not enter the drain branch")
 
 
 class FakeProc:
