@@ -86,7 +86,6 @@ Nothing else changes - convert a Gyro shard exactly like any other:
 python3 tools/convert/convert.py --gguf GYRO-00001-of-0000N.gguf --mmproj MMPROJ.gguf --out GYRO.basalt
 ```
 
-
 ## Flash-Next packs
 
 NVFP4, QAD and FP4-Local: [Flash-Next packs](model-file/qwen38-flash-next.md).
