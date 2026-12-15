@@ -155,6 +155,39 @@ int main() {
         CHECK(s4.pull_from_peer == 0 && s4.give_from_ram == 0);
     }
 
+    // STQ peer prefill reserve: covers at least the smallest chunk candidate's footprint + runtime slack + tier slack
+    // across both uniform and mixed-rate v8 packs (issue #2622).
+    {
+        StqPeerDims sp;
+        sp.n_embd = 5120;
+        sp.n_ff = 1536;
+        sp.max_tokens = kMaxChunk;
+        sp.max_rows = (int64_t) kMaxChunk * 8;
+        sp.max_blob_bytes = 10ull << 20;
+        sp.fused_scratch_bytes = 2ull << 20;
+        sp.fused_plan_bytes = 64;
+
+        const uint64_t fp_min = stq_peer_footprint(sp, kStqPeerMinChunkRows);
+        const uint64_t fp_max = stq_peer_footprint(sp, 2048);
+        const uint64_t res = stq_peer_reserve_bytes(sp);
+        CHECK(fp_min > (448ull << 20));   // the old flat 448 MiB constant was already smaller than footprint(512)
+        CHECK(fp_max > fp_min);
+        CHECK(res == fp_min + kStqPeerSlackBytes + kStqPeerTierSlackBytes);
+        // After open_slots/allocator overhead up to kStqPeerTierSlackBytes, open()'s check still passes.
+        CHECK(res - kStqPeerTierSlackBytes >= fp_min + kStqPeerSlackBytes);
+
+        // Larger mixed-rate v8 blob grows the reserve by 2 * delta (double-buffered d_blob_[2]).
+        StqPeerDims v8 = sp;
+        v8.max_blob_bytes = 35ull << 20;
+        CHECK(stq_peer_reserve_bytes(v8) - res == 2 * (v8.max_blob_bytes - sp.max_blob_bytes));
+
+        // Invalid dimensions yield 0.
+        StqPeerDims bad = sp;
+        bad.max_tokens = 0;
+        CHECK(stq_peer_footprint(bad, kStqPeerMinChunkRows) == 0);
+        CHECK(stq_peer_reserve_bytes(bad) == 0);
+    }
+
     if (g_fail) return 1;
     std::printf("prefill_plan_test: ok\n");
     return 0;
