@@ -125,6 +125,18 @@ bool FileExpertSource::plan_cache_complement(
             uint64_t room = ram_tier_room(physical, headroom_bytes, pin);
             const uint64_t total = basalt::platform::total_physical_memory();
             room = detail::pinned_arena_roof(room, total);
+            if (total > 0)
+                basalt::log::info("basalt",
+                                  "FileExpertSource: page-locked complement bounded to %.2f GiB: at most %llu%% of the "
+                                  "%.2f GiB total RAM, %.2f GiB pinnable",
+                                  (double) room / 1073741824.0,
+                                  (unsigned long long) detail::kPinnedArenaRoofPercent,
+                                  (double) total / 1073741824.0, (double) physical / 1073741824.0);
+            else
+                basalt::log::info("basalt",
+                                  "FileExpertSource: page-locked complement bounded to %.2f GiB: %.2f GiB pinnable "
+                                  "(no total RAM reading, no roof)",
+                                  (double) room / 1073741824.0, (double) physical / 1073741824.0);
             budget_bytes = room;
             synthesized_budget = true;
             budget_physical = physical;

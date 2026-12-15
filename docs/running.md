@@ -364,6 +364,13 @@ Basalt refuses settings that would leave the machine without memory, and never s
 - The automatic RAM copy leaves the adaptive swaps' free places room beside the experts, so they need no setting of
   their own. An explicit `--resident-budget-gib` within the places' own size of the RAM room gives back the coldest
   experts for them: an evicted expert with nowhere to go is not evicted at all, and the tier moves nothing.
+- A page-locked RAM copy plans against what the machine will pin, not only the free RAM: the automatic copy (no
+  `--resident-budget-gib`) also caps its whole arena (the experts, the adaptive swaps' free places and the prompt
+  path's lend region) at 45% of the machine's total RAM. When the cap holds the whole expert set and the places, the
+  lend region stays in what the cap leaves; otherwise the hottest experts are kept up to the cap, the rest are read
+  from the mapped files and there is no lend region. The start log names the bound (`page-locked complement bounded
+  to ... GiB`). An explicit `--resident-budget-gib` is not lowered by that roof; it is still bounded by the free RAM
+  above the reserve.
 
 ## Vision: `--vision`
 
