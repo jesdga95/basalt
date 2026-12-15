@@ -55,15 +55,93 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         cache.put_slot(image({7, 7, 7}), 1);
         check(cache.slot_size() == 2 && cache.bytes() <= one * 2 && cache.evictions() == 2,
               "a slot park over the budget sheds the oldest budgeted park, the slot's kept");
+    }
+    {   // a later turn of the same conversation supersedes its earlier copy (drop_superseded), within a budget that
+        // holds both checkpointed images: the supersede rule is exercised without tripping the oversized-image rule.
+        const size_t one = image({1, 2, 3}).bytes();
+        ConversationCache cache(one * 8, 4);
+        cache.set_spill(true);
         SavedConversation turn = image({4, 4, 4, 5, 5});
         ConversationCheckpoint cp;
         cp.ids = {4, 4, 4};
         turn.checkpoints.push_back(cp);
         SavedConversation older = image({4, 4, 4, 1});
         older.checkpoints.push_back(cp);
+        check(older.bytes() <= one * 8 && turn.bytes() <= one * 8, "the checkpointed images fit the budget");
         cache.put_slot(std::move(older), 4);
         cache.put_slot(std::move(turn), 4);
         check(cache.superseded() == 1 && cache.slot_size() == 1, "a later turn of the same conversation supersedes its copy");
+    }
+    {   // REVIEWER CASE (MarrasFederico, #2758): a single image larger than the whole budget, in an empty cache,
+        // must not be inserted over the budget. With spilling on it is routed to the tier below (kept, not lost);
+        // with spilling off it is refused outright. Both leave bytes() at or under the budget.
+        const size_t budget = image({1, 2, 3}).bytes();   // 76 B in the fixture: the reviewers' budget
+        auto oversized = [&](size_t pad) {
+            SavedConversation s;
+            s.live.ids = {1, 2, 3};
+            s.live.state_a.resize(pad, 3);
+            s.cvec = true;
+            return s;
+        };
+        check(oversized(budget + 528).bytes() > budget, "the image is larger than the whole budget");
+        {   // spilling ON: routed to the tier below, never inserted over the budget, identity AND payload kept (no data loss)
+            ConversationCache cache(budget, 4);
+            cache.set_spill(true);
+            SavedConversation big_img = oversized(budget + 528);
+            ConversationCheckpoint cp;
+            cp.ids = {1, 2};
+            big_img.checkpoints.push_back(cp);
+            cache.put_slot(std::move(big_img), 4);
+            check(cache.bytes() <= budget && cache.size() == 0 && cache.slot_size() == 0,
+                  "an oversized single image is not inserted over the budget (spill on)");
+            auto spilled = cache.take_spilled();
+            check(spilled.size() == 1 && spilled[0].live.ids == std::vector<int32_t>({1, 2, 3}) &&
+                  spilled[0].checkpoints.size() == 1 && spilled[0].checkpoints[0].ids == std::vector<int32_t>({1, 2}),
+                  "the oversized image is routed to the tier below, its conversation identity and checkpoints kept (spill on)");
+        }
+        {   // spilling OFF: refused outright, never inserted over the budget, never silently lost from a full cache
+            ConversationCache cache(budget, 4);
+            cache.put_slot(oversized(budget + 528), 4);
+            check(cache.bytes() <= budget && cache.size() == 0 && cache.slot_size() == 0,
+                  "an oversized single image is refused, not inserted over the budget (spill off)");
+            check(cache.take_spilled().empty(), "with no tier below nothing is spilled");
+        }
+        // the budgeted put() path refuses it too (make_room's refusal), consistently
+        {
+            ConversationCache cache(budget, 4);
+            check(!cache.put(oversized(budget + 528)) && cache.bytes() <= budget && cache.size() == 0,
+                  "put() refuses an oversized single image, staying under the budget");
+        }
+    }
+    {   // REVIEWER CASE (aresstokrat, #2758): admission (can_fit/retain) counts accounted_bytes() = bytes_ + retained
+        // K/V, but eviction ran on bytes_ alone, so a slot whose retained K/V was accounted at admission was not
+        // counted when evicting. Eviction now speaks the same currency: the retained buffers are dropped (never
+        // spilled) to make room, so bytes() stays at or under the budget.
+        auto kv = [](size_t n) {
+            std::vector<ConversationKv> v(2);
+            for (auto& l : v) l.k.resize(n, 1);
+            return v;
+        };
+        const size_t one = image({1, 2, 3}).bytes();   // 76 B: the reviewers' fitting slot image
+        ConversationCache probe(1 << 20, 4);
+        probe.retain(kv(152), 16);
+        const size_t retained = probe.retained_bytes();
+        check(retained > 0, "the probe retained some K/V");
+        // the reviewers' exact case: a budget that holds the retained K/V (304 B) and nothing more, then a fitting
+        // 76 B slot image. Eviction on bytes_ alone admits it without counting the retained K/V, so bytes() reaches
+        // retained + 76 (380 > 304). Eviction on accounted_bytes() drops the retained buffers to make room, keeping
+        // bytes() at or under the budget.
+        ConversationCache cache(retained, 4);
+        cache.set_spill(true);
+        cache.retain(kv(152), 16);
+        check(cache.retained_bytes() == retained && cache.bytes() == retained,
+              "retained K/V admitted, filling the budget");
+        cache.put_slot(image({1, 2, 3}), 4);   // a fitting slot image on top of the retained K/V
+        check(cache.bytes() <= retained,
+              "a fitting slot image over a full retained-K/V budget does not push bytes() over it (admit==evict currency)");
+        check(cache.retained_bytes() == 0, "the retained K/V is dropped to make room, never spilled");
+        check(cache.slot_size() == 1 && cache.best(std::vector<int32_t>{1, 2, 3, 99}, {}, true).tokens == 3,
+              "the slot image stays for a fast resume");
     }
     {   // the core of the patch: slot parks count toward the global budget. Over it, the oldest leaves to the tier
         // below across both kinds; slot ownership and fast resume survive for what stays.

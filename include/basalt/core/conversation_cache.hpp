@@ -666,8 +666,11 @@ public:
         if (extra > SIZE_MAX - held) return false;
         held += extra;
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
+        // Retained K/V is optional active storage: dropped FIRST, before any parked conversation is evicted (the
+        // RAM-shed contract). Eviction then runs on the same currency admission uses - accounted_bytes(), retained
+        // K/V included - so a slot whose K/V was accounted at admission is counted when making room.
         if (accounted_bytes() > budget_ - held - incoming) reuse_ = {};
-        while (entries_.size() - slot_count_ >= slots_ || bytes_ > budget_ - held - incoming) {
+        while (entries_.size() - slot_count_ >= slots_ || accounted_bytes() > budget_ - held - incoming) {
             if (evict_oldest(false)) continue;
             if (evict_oldest(true)) continue;
             break;
@@ -692,11 +695,26 @@ public:
         }
         // Over the count limit the idle slots' own oldest leaves; over the global budget once this park is added,
         // the oldest parked conversation leaves, the budgeted ones before the slots', to the tier below when spilling.
+        // Admission and eviction speak the same currency (accounted_bytes(), retained K/V included): the retained
+        // buffers are dropped - never spilled - to make room, and a single image larger than the budget is refused
+        // rather than inserted over it, so the budget stays a true bound (both reviewers' cases).
         while (slot_count_ >= limit && evict_oldest(true, recycle_limit)) {}
-        while (enabled() && bytes_ + n > budget_) {
+        // Retained K/V is optional active storage: dropped FIRST, before any parked conversation (the RAM-shed
+        // contract). Eviction then runs on accounted_bytes() - the same currency admission uses - so a slot whose
+        // K/V was accounted at admission is counted when making room for this park.
+        if (enabled() && accounted_bytes() + n > budget_) reuse_ = {};
+        while (enabled() && accounted_bytes() + n > budget_) {
             if (evict_oldest(false, recycle_limit)) continue;
             if (evict_oldest(true, recycle_limit)) continue;
             break;
+        }
+        // A single image larger than the whole budget cannot stay resident without exceeding it (nothing is
+        // evictable to make room). Route it to the tier below when spilling is on; otherwise refuse it outright -
+        // never insert it over the budget - so the budget stays a true bound and the conversation is not silently
+        // lost from a cache that claims to hold it (both reviewers' cases).
+        if (enabled() && n > budget_) {
+            if (spill_) spilled_.push_back(std::move(image));
+            return;
         }
         image.from_slot = true;
         image.parked_at = image.last_hit = conversation_monotonic_ns();
