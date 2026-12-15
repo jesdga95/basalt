@@ -230,7 +230,7 @@ def _schemas() -> dict:
             "owned_by": {"type": "string"}, "context_length": {"type": "integer"},
             "reasoning": {"type": "object", "properties": {
                 "supported_efforts": {"type": "array", "items": {"type": "string"}},
-                "default_effort": {"type": ["string", "null"]}}}}},
+                "default_effort": {"type": ["string", "null"], "description": "the level a request naming no effort gets, one of supported_efforts; null for a model with no effort levels"}}}}},
         "ModelList": {"type": "object", "properties": {
             "object": {"const": "list"}, "data": {"type": "array", "items": _ref("Model")},
             "models": {"type": "array", "items": _ref("Model")}}},

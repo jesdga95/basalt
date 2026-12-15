@@ -6,7 +6,7 @@ import threading
 import time
 
 from serve.engine.mock import Engine
-from serve.frontend import EFFORT, LITERAL_TAGS, ChatTemplate
+from serve.frontend import LITERAL_TAGS, ChatTemplate
 from serve.prompt import CTX_SLACK
 from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
@@ -187,24 +187,9 @@ class ServiceCore:
     kv_formats = None                                   # the engine's --kv list for this model: supported, default, experimental
     card = None                                         # the console's model-menu facts: cards, KV type, slots
     vision_card = None                                  # the card of a numbered vision sidecar, beside the engine's
+    _effort_probe = None                                # (template, dialect, effort) -> effort_tiers()'s answer
     boot_error = None                                   # the start-up load's failure, for the requests queued behind it
     start_tries = None                                  # tries of a load other than the start-up's (None: the engine's)
-
-    def default_effort(self) -> str | None:
-        """The reasoning effort a request gets when it names none: the server's `--reasoning-effort` normalized to
-        the dialect's own tiers, else the template's own default (`None` when the model has no effort levels)."""
-        if self.reasoning_effort is None:
-            return self.dialect.default_effort
-        kw = self.thinking_kwargs({})
-        if kw.get("enable_thinking") is False:
-            return "none"
-        level = kw.get("reasoning_effort")
-        if level is None or not self.dialect.caps["supports_reasoning_effort"]:
-            return None if not self.dialect.caps["supports_reasoning_effort"] else self.dialect.default_effort
-        mapped = self.dialect.effort_level(EFFORT.get(level, level))
-        if mapped in self.dialect.supported_efforts():
-            return mapped
-        return self.dialect.default_effort
 
     def model_entry(self) -> dict:
         """This model's row in /v1/models: the OpenAI model object, plus what clients read from it — the context as
@@ -220,8 +205,7 @@ class ServiceCore:
                "architecture": {"input_modalities": ["text", "image"] + (["video"] if self.video_on() else [])
                                 if self.vision is not None else ["text"],
                                 "output_modalities": ["text"]},
-               "reasoning": {"supported_efforts": self.dialect.supported_efforts(),
-                             "default_effort": self.default_effort()}}
+               "reasoning": self.reasoning_entry()}
         if self.kv_formats:
             row["kv"] = dict(self.kv_formats)
         if self.card:

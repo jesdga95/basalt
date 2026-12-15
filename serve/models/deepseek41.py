@@ -292,8 +292,6 @@ class DeepSeek41(Dialect):
     name = "deepseek41"
     # the encoder: DSML tools with several invokes per block, effort 1-100 or low/high/max, a system message,
     # and `drop_thinking` (off keeps earlier turns' thinking)
-    template_efforts = ("max", "high", "low", "none")
-    default_effort = "high"
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
             "supports_system_role": True, "supports_preserve_reasoning": True}
 

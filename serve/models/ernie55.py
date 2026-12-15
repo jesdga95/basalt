@@ -391,8 +391,6 @@ class Ernie55(Dialect):
     reasoning_close = THINK_END
     forced_call_ends_reply = True
     call_newlines = 0
-    template_efforts = ("high", "medium", "low", "none")
-    default_effort = "high"
     caps = {
         "supports_tool_calls": True,
         "supports_parallel_tool_calls": True,

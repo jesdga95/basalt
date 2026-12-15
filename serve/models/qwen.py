@@ -30,8 +30,6 @@ class Qwen(Dialect):
     grammar_bans_thinking = True        # a prompt with thinking off already holds its <think></think>
     # chat_template.jinja: tools and several calls per turn, the efforts xhigh/medium/low, a leading system turn,
     # and `preserve_thinking`
-    template_efforts = ("xhigh", "medium", "low", "none")
-    default_effort = "xhigh"
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
             "supports_system_role": True, "supports_preserve_reasoning": True}
 

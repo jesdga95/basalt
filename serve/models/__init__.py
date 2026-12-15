@@ -40,8 +40,6 @@ class Dialect:
     grammar_bans_thinking = False           # thinking off: a request's grammar is told, so its think tag never opens
     minimal_effort = False                  # the template has a `minimal` level (else minimal is thinking off)
     none_effort = False                     # the template has a `none` level that still opens a short thinking block
-    template_efforts: tuple[str, ...] | None = None  # native tiers the template distinguishes, highest first + "none"
-    default_effort: str | None = None       # the template's own default when a request names none (None: no levels)
     # what the model's template does with a conversation, as llama.cpp's /props `chat_template_caps` names it
     caps = {"supports_tool_calls": False, "supports_parallel_tool_calls": False, "supports_reasoning_effort": False,
             "supports_system_role": False, "supports_preserve_reasoning": False}
@@ -60,23 +58,6 @@ class Dialect:
         if isinstance(level, int):
             raise ValueError(f"unknown reasoning effort {level!r}: use none, low, medium, high or max")
         return "xhigh" if level in ("high", "max") else level
-
-    def supported_efforts(self) -> list[str]:
-        """The reasoning effort tiers this model's template/encoder actually distinguishes, as /v1/models lists them
-        in `reasoning.supported_efforts`, highest first as OpenRouter's /models lists them, then `none` (thinking off)
-        last. Aliased client tiers (such as `medium` on Qwen4) are still accepted by `effort_level` at request time."""
-        if not self.caps["supports_reasoning_effort"]:
-            return ["none"]                       # the thinking switch only, no levels to name (Gemma 4)
-        if self.template_efforts is not None:
-            return list(self.template_efforts)
-        tiers = []
-        for tier in ("max", "xhigh", "high", "medium", "low", "minimal"):
-            if tier == "minimal" and not self.minimal_effort:
-                continue
-            self.effort_level(frontend.EFFORT[tier])    # a tier the template refuses raises here
-            tiers.append(tier)
-        tiers.append("none")                      # thinking off last, where OpenRouter's descending order ends
-        return tiers
 
     def template(self, source: str):
         """The prompt renderer: an object with `render(messages, tools=, add_generation_prompt=, **kwargs)` and

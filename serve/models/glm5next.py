@@ -285,8 +285,6 @@ class Glm5Next(Dialect):
     # `low` and `high` (anything else is the template's own `max`), which it states in its first line itself. Its
     # `clear_thinking` is the switch for the thinking of turns before the last user one. There is no thinking switch:
     # `` is how the template writes no thinking, and `reasoning_close` closes the block the generation prompt opens.
-    template_efforts = ("max", "high", "low", "none")
-    default_effort = "max"
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
             "supports_system_role": True, "supports_preserve_reasoning": True}
 

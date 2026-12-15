@@ -613,8 +613,6 @@ class Inkling2(Dialect):
     thinks_in_blocks = True             # the grammar guard lets its thinking blocks through, unless thinking is off
     minimal_effort = True               # the template's effort map has minimal (0.1)
     none_effort = True                  # its none level (0.0) still opens a short thinking block: the level, not a ban
-    template_efforts = ("max", "xhigh", "high", "medium", "low", "minimal", "none")
-    default_effort = "high"
     # chat_template.jinja: tools and several calls per turn, an effort level or number, system messages, and every
     # assistant message's reasoning_content kept in the prompt
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
