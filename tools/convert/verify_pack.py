@@ -85,6 +85,21 @@ def _bytes_equal_2d(a: np.ndarray, b: np.ndarray) -> bool:
     return True
 
 
+def _read_at(stream, offset: int, size: int) -> bytes:
+    stream.seek(offset)
+    return stream.read(size)
+
+
+def _range_equal(tensor_slice, src_off, pack_file, pack_off, size) -> bool:
+    for done in range(0, size, CMP_CHUNK):
+        n = min(CMP_CHUNK, size - done)
+        raw = tensor_slice(src_off + done, n)
+        packed = _read_at(pack_file, pack_off + done, n)
+        if len(raw) != n or raw != packed:
+            return False
+    return True
+
+
 def parse_layout(text: bytes):
     """-> {layer: (gate_type, up_type, down_type, offset, blob)}, n_expert, total"""
     lines = text.decode("utf-8").splitlines()
@@ -140,14 +155,9 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     src = S.SourceModel(paths, own, size_of=lambda name, t: arch.own_section_bytes(name, t))
     # The pack names tensors as the converter saw them, after the arch split any the GGUF writes fused.
     arch.split_source(src, {k: v for g in src.files for k, v in g.metadata.items()})
-    # Pre-warm shard memmaps on the main thread so worker threads only read src._maps.
-    for name, (_, _, p) in src.where.items():
-        if name not in src.short and p not in src._maps:
-            src._maps[p] = np.asarray(np.memmap(p, dtype=np.uint8, mode="r"))
     conv = meta.get("conversions") or {}
     compat_bf16 = bool(conv.get("compat_bf16", False))
     converted = {r["name"]: r for r in conv.get("tensors", []) if isinstance(r, dict) and "name" in r}
-    file_maps = {q: np.asarray(np.memmap(q, dtype=np.uint8, mode="r")) for q in m.parts}
     print(f"{pack}: {len(m.names())} sections in {len(m.parts)} file(s), {m.total_bytes} bytes; source {len(paths)} GGUFs, {len(src.where)} tensors")
 
     # sections: alignment and checksums
@@ -160,11 +170,6 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
         print(f"  {name:<24} {off:>16} {size:>16}  {'sha256 ok' if sums[name] else 'sha256 MISMATCH'}")
         if not ok:
             bad(f"section {name}: " + ("checksum differs" if not sums[name] else "not 2 MiB aligned"))
-
-    section_views = {n: file_maps[q][off:off + size] for n in m.sections for q, off, size in [m.at(n)]}
-
-    def section_view(name):
-        return section_views[name]
 
     # where each source tensor is: name -> (kind, args)
     # (the `gguf` section holds every tensor outside the experts and the own sections, so a float tensor is there and
@@ -257,54 +262,77 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
             if loc[0] == "gguf" and loc[1] % TENSOR_ALIGN:
                 bad(f"{name}: offset {loc[1]} in gguf is not 4096 aligned")
 
-    # bytes: one task per tensor
-    def pack_bytes_equal(raw: np.ndarray, loc) -> bool:
-        sec = section_view(loc[0])
-        if loc[0] in ("experts", "mtp/experts"):
+    # Read native tensor bytes in bounded windows rather than retaining mappings of both files.
+    def pack_bytes_equal(tensor_slice, size, loc) -> bool:
+        section = loc[0]
+        if section in ("experts", "mtp/experts"):
             _, off, blob, n_exp, ro, per = loc
-            if off < 0 or blob < 0 or n_exp < 0 or ro < 0 or per < 0 or raw.size != n_exp * per:
+            if min(off, blob, n_exp, ro, per) < 0 or size != n_exp * per:
                 return False
             if n_exp == 0 or per == 0:
                 return True
-            raw_2d = raw.reshape(n_exp, per)
-            if ro + per <= blob and off + n_exp * blob <= sec.size:
-                pack_2d = sec[off:off + n_exp * blob].reshape(n_exp, blob)[:, ro:ro + per]
-                return _bytes_equal_2d(raw_2d, pack_2d)
-            for e in range(n_exp):
-                a = off + e * blob + ro
-                if a + per > sec.size or not _bytes_equal(raw_2d[e], sec[a:a + per]):
-                    return False
+            path, start, section_size = m.at(section)
+            with open(path, "rb") as pack_file:
+                if ro + per <= blob <= CMP_CHUNK and off + n_exp * blob <= section_size:
+                    group = CMP_CHUNK // blob
+                    for e in range(0, n_exp, group):
+                        count = min(group, n_exp - e)
+                        raw = tensor_slice(e * per, count * per)
+                        packed = _read_at(pack_file, start + off + e * blob, count * blob)
+                        if len(raw) != count * per or len(packed) != count * blob:
+                            return False
+                        src_rows = np.frombuffer(raw, dtype=np.uint8).reshape(count, per)
+                        pack_rows = np.frombuffer(packed, dtype=np.uint8).reshape(count, blob)[:, ro:ro + per]
+                        if not _bytes_equal_2d(src_rows, pack_rows):
+                            return False
+                else:
+                    for e in range(n_exp):
+                        at = off + e * blob + ro
+                        if at + per > section_size or not _range_equal(tensor_slice, e * per, pack_file, start + at, per):
+                            return False
             return True
+
         off, n = loc[1], loc[2]
-        if off < 0 or n < 0 or raw.size != n or off + n > sec.size:
+        path, start, section_size = m.at(section)
+        if off < 0 or n < 0 or size != n or off + n > section_size:
             return False
-        return _bytes_equal(raw, sec[off:off + n])
+        with open(path, "rb") as pack_file:
+            return _range_equal(tensor_slice, 0, pack_file, start + off, n)
 
     def one(name):
         if name in src.short:    # the shard stops after its header: the section was copied from --sections-from
             return name, None
-        raw = np.asarray(src.bytes(name), dtype=np.uint8).reshape(-1)
+
+        path, offset, size = src.abs_range(name)
         t = src.where[name][1]
         conv_res = None
         raw_sha = None
-        for loc in where[name]:
-            if loc[0] in ("dense", "mtp/dense") and name in converted:
-                if conv_res is None:
-                    got = S.convert_tensor(name, t.type_name, raw, compat_bf16, arch)
-                    if isinstance(got, str):
+        with open(path, "rb") as source:
+            def source_slice(at, n):
+                return _read_at(source, offset + at, n)
+
+            for loc in where[name]:
+                if loc[0] in ("dense", "mtp/dense") and name in converted:
+                    if conv_res is None:
+                        raw_bytes = source_slice(0, size)
+                        if len(raw_bytes) != size:
+                            return name, False
+                        raw = np.frombuffer(raw_bytes, dtype=np.uint8)
+                        got = S.convert_tensor(name, t.type_name, raw, compat_bf16, arch)
+                        if isinstance(got, str):
+                            return name, False
+                        conv_res = got[0], got[1]
+                    exp_k, exp_bytes = conv_res
+                    if loc[3] != exp_k or not pack_bytes_equal(lambda at, n: exp_bytes[at:at + n], len(exp_bytes), loc):
                         return name, False
-                    conv_res = (got[0], len(got[1]), np.frombuffer(got[1], dtype=np.uint8))
-                exp_k, exp_len, exp_bytes = conv_res
-                if loc[3] != exp_k or loc[2] != exp_len or not pack_bytes_equal(exp_bytes, loc):
+                    src_sha = converted[name].get("source_sha256")
+                    if src_sha is not None:
+                        if raw_sha is None:
+                            raw_sha = sha(raw)
+                        if src_sha != raw_sha:
+                            return name, False
+                elif not pack_bytes_equal(source_slice, size, loc):
                     return name, False
-                src_sha = converted[name].get("source_sha256")
-                if src_sha is not None:
-                    if raw_sha is None:
-                        raw_sha = sha(raw)
-                    if src_sha != raw_sha:
-                        return name, False
-            elif not pack_bytes_equal(raw, loc):
-                return name, False
         return name, True
 
     todo = [n for n in where if n in src.where]
