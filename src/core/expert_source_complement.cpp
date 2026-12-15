@@ -124,7 +124,7 @@ bool FileExpertSource::plan_cache_complement(
         if (available_memory_bytes(physical, pin)) {
             uint64_t room = ram_tier_room(physical, headroom_bytes, pin);
             const uint64_t total = basalt::platform::total_physical_memory();
-            if (total > 0) room = std::min(room, total * 45 / 100);
+            room = detail::pinned_arena_roof(room, total);
             budget_bytes = room;
             synthesized_budget = true;
             budget_physical = physical;
@@ -191,10 +191,9 @@ bool FileExpertSource::plan_cache_complement(
     }
 
     uint64_t lend_cap = std::numeric_limits<uint64_t>::max();   // the RAM the lend region and the spares may fill up to
-    // A page-locked complement carries no lend region: the pin is one arena the system must lock whole, and a lend
-    // region sized from the budget would grow it past the allocations that follow.  The mapped files serve that
-    // path instead.
-    const uint64_t lend_room = (what_fits || pin) ? 0 : detail::budget_lend_room(budget_bytes, bytes + spare_bytes);
+    // The lend region stays in a page-locked arena too, while the complement, the swap places and the region fit the
+    // budget (the roof, on the derived path); a region that would pass it shrinks below (choose_resident_room).
+    const uint64_t lend_room = what_fits ? 0 : detail::budget_lend_room(budget_bytes, bytes + spare_bytes);
     if (lend_room > 0) {
         // the budget holds every expert of the complement and the free places for the adaptive swaps: none is left to
         // the files, and the prompt path's lend region is kept in what the budget has left (a budget that holds the

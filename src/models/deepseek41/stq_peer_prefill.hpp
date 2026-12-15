@@ -41,6 +41,10 @@ public:
     StqPeerPrefill(const StqPeerPrefill&) = delete;
     StqPeerPrefill& operator=(const StqPeerPrefill&) = delete;
 
+    /// Peer VRAM ExpertTier must hold back beside peer-reserve-mib so open() can fit at least its smallest chunk
+    /// candidate plus runtime slack after peer slot/scratch allocation overhead (0 on invalid dimensions).
+    static uint64_t min_reserve_bytes(const Dims& d);
+
     /// Picks the largest chunk_rows in {2048, 1024, 512} (clamped to max_rows) whose exact buffer footprint plus
     /// 64 MiB fits in the peer's free VRAM beside d.peer_reserve_bytes. On tight peer VRAM or any CUDA/cuBLAS
     /// allocation failure: cleans up completely (0 leaked allocations) and returns false so callers fall back
