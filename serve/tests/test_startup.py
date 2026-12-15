@@ -186,8 +186,13 @@ class RegistryRules(unittest.TestCase):
 
     def test_model_entry_names_the_effort_tiers_the_dialect_takes(self):
         svc = service("A")
-        self.assertEqual(svc.model_entry()["reasoning"]["supported_efforts"],
-                         ["max", "xhigh", "high", "medium", "low", "none"])   # dialect_for(None) is the Qwen one
+        self.assertEqual(svc.model_entry()["reasoning"],
+                         {"supported_efforts": ["xhigh", "medium", "low", "none"],
+                          "default_effort": "xhigh"})   # dialect_for(None) is the Qwen one
+        svc.reasoning_effort = "low"
+        self.assertEqual(svc.model_entry()["reasoning"]["default_effort"], "low")
+        svc.reasoning_effort = "none"
+        self.assertEqual(svc.model_entry()["reasoning"]["default_effort"], "none")
 
     def test_model_entry_names_the_kv_formats_the_engine_declared(self):
         svc = service("A")

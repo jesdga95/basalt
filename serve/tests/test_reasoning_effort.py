@@ -106,30 +106,47 @@ class Caps(unittest.TestCase):
 
 
 class EffortTiers(unittest.TestCase):
-    """The effort tiers each dialect's template takes, as /v1/models lists them in reasoning.supported_efforts:
-    the frontend tiers the template maps a level to, highest first as OpenRouter's /models lists them, then `none`
-    (the thinking switch) last. `minimal` is listed only where the template has that level; elsewhere it is
-    thinking off, which `none` already is."""
-
-    TIERS = ("max", "xhigh", "high", "medium", "low")
+    """The effort tiers each dialect's template/encoder actually distinguishes, as /v1/models lists them in
+    reasoning.supported_efforts, highest first with `none` (the thinking switch) last. Aliased client tiers are
+    still accepted by effort_level() at request time."""
 
     def test_every_dialect_lists_the_tiers_its_template_takes(self):
-        for dialect in (Qwen(), Qwen4(), DeepSeek41(), Ernie55(), Glm5Next(), Hy4Flash()):
-            self.assertEqual(dialect.supported_efforts(), [*self.TIERS, "none"], dialect.name)
+        expected = [
+            (Qwen(), ["xhigh", "medium", "low", "none"]),
+            (Qwen4(), ["xhigh", "high", "low", "none"]),
+            (DeepSeek41(), ["max", "high", "low", "none"]),
+            (Ernie55(), ["high", "medium", "low", "none"]),
+            (Glm5Next(), ["max", "high", "low", "none"]),
+            (Hy4Flash(), ["max", "high", "none"]),
+            (Inkling2(), ["max", "xhigh", "high", "medium", "low", "minimal", "none"]),
+            (Gemma4(), ["none"]),
+        ]
+        for dialect, want in expected:
+            self.assertEqual(dialect.supported_efforts(), want, dialect.name)
 
-    def test_inkling2_has_a_minimal_level_of_its_own(self):
-        self.assertEqual(Inkling2().supported_efforts(), [*self.TIERS, "minimal", "none"])
-
-    def test_gemma4_takes_no_levels_only_the_switch(self):
-        self.assertFalse(Gemma4.caps["supports_reasoning_effort"])
-        self.assertEqual(Gemma4().supported_efforts(), ["none"])
-
-    def test_an_aliased_tier_is_listed_as_the_client_spells_it(self):
-        # Qwen4's encoder knows xhigh, high and low: `medium` runs as its `high`, `max` and `xhigh` as its `xhigh`,
-        # and the listing says the tiers a client may name, not the template's own names
+    def test_aliased_tiers_are_not_advertised_but_still_accepted(self):
+        # Qwen4's encoder knows xhigh, high, low and off: `medium` and `max` are not advertised in /v1/models,
+        # while effort_level() still normalizes them at request time so older clients keep working.
         self.assertEqual(Qwen4().effort_level("medium"), "high")
         self.assertEqual(Qwen4().effort_level("max"), "xhigh")
-        self.assertIn("medium", Qwen4().supported_efforts())
+        self.assertNotIn("medium", Qwen4().supported_efforts())
+        self.assertNotIn("max", Qwen4().supported_efforts())
+
+    def test_every_dialect_names_its_default_effort(self):
+        expected = [
+            (Qwen(), "xhigh"),
+            (Qwen4(), "high"),
+            (DeepSeek41(), "high"),
+            (Ernie55(), "high"),
+            (Glm5Next(), "max"),
+            (Hy4Flash(), "high"),
+            (Inkling2(), "high"),
+            (Gemma4(), None),
+        ]
+        for dialect, want in expected:
+            self.assertEqual(dialect.default_effort, want, dialect.name)
+            if want is not None:
+                self.assertIn(want, dialect.supported_efforts(), dialect.name)
 
 
 class Budget(unittest.TestCase):

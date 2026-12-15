@@ -40,6 +40,8 @@ class Dialect:
     grammar_bans_thinking = False           # thinking off: a request's grammar is told, so its think tag never opens
     minimal_effort = False                  # the template has a `minimal` level (else minimal is thinking off)
     none_effort = False                     # the template has a `none` level that still opens a short thinking block
+    template_efforts: tuple[str, ...] | None = None  # native tiers the template distinguishes, highest first + "none"
+    default_effort: str | None = None       # the template's own default when a request names none (None: no levels)
     # what the model's template does with a conversation, as llama.cpp's /props `chat_template_caps` names it
     caps = {"supports_tool_calls": False, "supports_parallel_tool_calls": False, "supports_reasoning_effort": False,
             "supports_system_role": False, "supports_preserve_reasoning": False}
@@ -60,14 +62,13 @@ class Dialect:
         return "xhigh" if level in ("high", "max") else level
 
     def supported_efforts(self) -> list[str]:
-        """The reasoning effort tiers a client may name for this model, as /v1/models lists them in
-        `reasoning.supported_efforts`: the frontend tiers the template takes a level for, highest first as
-        OpenRouter's /models lists them, then `none` (thinking off, every model's switch) last. `minimal` is one
-        only where the template has that level, elsewhere it is thinking off, which `none` already is. An aliased
-        tier (Qwen4's `medium` runs as its `high`) is listed as the client spells it; `effort_level` normalizes at
-        request time."""
+        """The reasoning effort tiers this model's template/encoder actually distinguishes, as /v1/models lists them
+        in `reasoning.supported_efforts`, highest first as OpenRouter's /models lists them, then `none` (thinking off)
+        last. Aliased client tiers (such as `medium` on Qwen4) are still accepted by `effort_level` at request time."""
         if not self.caps["supports_reasoning_effort"]:
             return ["none"]                       # the thinking switch only, no levels to name (Gemma 4)
+        if self.template_efforts is not None:
+            return list(self.template_efforts)
         tiers = []
         for tier in ("max", "xhigh", "high", "medium", "low", "minimal"):
             if tier == "minimal" and not self.minimal_effort:
