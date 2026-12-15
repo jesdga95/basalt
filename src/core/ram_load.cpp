@@ -334,6 +334,7 @@ struct HostVmmTrack {
     uint64_t pinned = 0;
     uint64_t initial_budget = 0;
     bool budget_known = false;
+    bool warned = false;
 };
 constexpr int kMaxTrackedDevices = 16;
 std::mutex g_host_vmm_mu;
@@ -418,19 +419,23 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                     return check_dev(cur_dev);
                 }
             };
+            const auto track_name = [&]() -> std::string {
+                return shared ? "shared" : ("CUDA" + std::to_string(cur_dev));
+            };
+            const auto vram_cap_from = [](uint64_t nvml_vf, uint64_t cuda_vf, bool has_nvml) -> uint64_t {
+                if (has_nvml) {
+                    constexpr uint64_t kNvmlHeadroom = 512ull << 20;
+                    return nvml_vf > kNvmlHeadroom ? (nvml_vf - kNvmlHeadroom) * 24ull : 0;
+                }
+                constexpr uint64_t kCudaHeadroom = 256ull << 20;
+                return cuda_vf > kCudaHeadroom ? (cuda_vf - kCudaHeadroom) * 64ull : 0;
+            };
             if (track.pinned == 0) {
                 if constexpr (platform::kBoundHostRegistration) {
                     uint64_t min_nvml_vf = ~uint64_t(0), min_cuda_vf = ~uint64_t(0);
                     bool has_nvml = false;
                     if (min_mapped_vram(min_nvml_vf, min_cuda_vf, has_nvml)) {
-                        uint64_t vram_cap = 0;
-                        if (has_nvml) {
-                            constexpr uint64_t kNvmlHeadroom = 512ull << 20;
-                            vram_cap = min_nvml_vf > kNvmlHeadroom ? (min_nvml_vf - kNvmlHeadroom) * 24ull : 0;
-                        } else {
-                            constexpr uint64_t kCudaHeadroom = 256ull << 20;
-                            vram_cap = min_cuda_vf > kCudaHeadroom ? (min_cuda_vf - kCudaHeadroom) * 64ull : 0;
-                        }
+                        const uint64_t vram_cap = vram_cap_from(min_nvml_vf, min_cuda_vf, has_nvml);
                         cur_safe = std::min(cur_safe, vram_cap);
                         track.budget_known = true;
                         track.initial_budget = cur_safe;
@@ -439,6 +444,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                         track.initial_budget = 0;
                     }
                 } else {
+                    (void) vram_cap_from;
                     track.budget_known = known;
                     track.initial_budget = cur_safe;
                 }
@@ -466,7 +472,28 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                         capacity_ = 0;
                         vmm_capped_ = true;
                         track.budget_known = true;
-                        track.initial_budget = track.pinned;
+                        if constexpr (platform::kBoundHostRegistration) {
+                            uint64_t rb_nvml = ~uint64_t(0), rb_cuda = ~uint64_t(0);
+                            bool rb_has_nvml = false;
+                            if (min_mapped_vram(rb_nvml, rb_cuda, rb_has_nvml)) {
+                                const uint64_t rb_cap = vram_cap_from(rb_nvml, rb_cuda, rb_has_nvml);
+                                track.initial_budget = std::min<uint64_t>(track.pinned, rb_cap);
+                                basalt::log::warn(
+                                    "RAM allocation",
+                                    "host VMM rollback on %s at %.2f GiB (re-derived limit %.2f GiB); keeping remaining spans pageable",
+                                    track_name().c_str(), (double) track.pinned / 1073741824.0,
+                                    (double) rb_cap / 1073741824.0);
+                            } else {
+                                track.initial_budget = track.pinned;
+                                basalt::log::warn(
+                                    "RAM allocation",
+                                    "host VMM rollback on %s at %.2f GiB: device memory query still failing; keeping remaining spans pageable",
+                                    track_name().c_str(), (double) track.pinned / 1073741824.0);
+                            }
+                        } else {
+                            track.initial_budget = track.pinned;
+                        }
+                        track.warned = true;
                     } else {
                         allocation_pinned_ = true;
                         vmm_shared_ = shared;
@@ -475,9 +502,24 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                     }
                 } else {
                     vmm_capped_ = true;
+                    if (!track.warned) {
+                        track.warned = true;
+                        basalt::log::warn(
+                            "RAM allocation",
+                            "host VMM allocation refused on %s at %.2f GiB (%.2f GiB requested); keeping remaining spans pageable",
+                            track_name().c_str(), (double) track.pinned / 1073741824.0, (double) bytes / 1073741824.0);
+                    }
                 }
             } else {
                 vmm_capped_ = true;
+                if (!track.warned) {
+                    track.warned = true;
+                    basalt::log::warn(
+                        "RAM allocation",
+                        "host VMM cap reached on %s (%.2f GiB pinned, %.2f GiB limit); keeping remaining spans pageable",
+                        track_name().c_str(), (double) track.pinned / 1073741824.0,
+                        (double) (track.budget_known ? track.initial_budget : cur_safe) / 1073741824.0);
+                }
             }
         }
     }
@@ -503,6 +545,7 @@ void RamAllocation::reset() {
             if (track->pinned == 0) {
                 track->budget_known = false;
                 track->initial_budget = 0;
+                track->warned = false;
             }
         }
     } else {
