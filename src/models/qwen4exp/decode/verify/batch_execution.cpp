@@ -62,18 +62,39 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     // a row count's graphs are captured by its first window, with room made for them first (they are never warmed). The
     // room can send experts out of the cache, which turns the window from the zero-doorbell graph to the doorbell one: the
     // graph is chosen again after it, the doorbell graph's room made in turn, and the choice made last (#1566)
+    last_win_cold_ = false;
+    last_win_cap_ms_ = 0.0;
+    const auto need_cap = [&](int rb) {
+        const auto x = exec_bm_.find(bkey(rb));
+        const auto c = commit_bm_.find(rb);
+        const auto gm = commit_gm_.find(rb);
+        return x == exec_bm_.end() || x->second == nullptr || c == commit_bm_.end() || c->second == nullptr ||
+               gm == commit_gm_.end() || gm->second == nullptr;
+    };
+    const Clock::time_point cap0 = Clock::now();
+    bool captured = false;
+    bool evicted = false;
     const auto room_for = [&] {
         if (!refresh_ar(err)) return false;
         const int rb = batch_graph_rows(R);
-        if (!graph_room || (exec_bm_[bkey(rb)] != nullptr && commit_bm_[rb] != nullptr && commit_gm_[rb] != nullptr)) return true;
+        if (!need_cap(rb)) return true;
+        captured = true;
+        if (!graph_room) return true;
         if (graph_room(kBatchGraphBytes, err)) return true;
         err.clear();   // the cache cannot give more: a row count that has not run lately gives up its graphs instead
+        evicted = true;
         return evict_batch_graph(rb);
     };
     if (!room_for() || !room_for()) return false;
     if (!refresh_ar(err)) return false;
     const int Rb = batch_graph_rows(R);
+    if (need_cap(Rb)) captured = true;
     if (!capture_batch(Rb, err) || !capture_commit_batch(Rb, err)) return false;
+    if (captured) {
+        // Evicted graphs indicate persistent pressure/thrash, so observe them instead of treating as one-time warmup.
+        last_win_cold_ = !evicted;
+        last_win_cap_ms_ = ms_since(cap0);
+    }
     bm_used_[Rb] = ++bm_tick_;
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);

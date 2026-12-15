@@ -61,8 +61,13 @@ takes the rows it would take alone, shared max-min fairly when they do not fit (
 least served in full, the others splitting what is left), and the policy only weighs a lookup proposal against its drafts.
 With more slots than rows each may take the cap and the windows are packed first fit into passes of at most `cap` rows
 (`batch_groups`). A lone window runs as `decode_window`, the solo path. The engine keeps one draft policy for solo windows and
-one for batch windows, whose rounds cost differently. A runtime may hold a slot out of a round (`slot_ready`, Flash-Next's
-elastic KV beside a prompt read); it keeps its place.
+one for batch windows, whose rounds cost differently. Models that request full draft windows (`full_draft_windows`) or measured rounds (`measured_rounds`) also track
+per-concurrency tokens/ms with and without drafts (`SpecPolicy`). For `full_draft_windows` models, `SpecPolicy` uses a
+symmetric A-B-A warmup, a small switch hysteresis margin, and bounded cold graph-capture discards (`window_cold` /
+`window_capture_ms`) so high-concurrency rounds where drafting costs more than it returns drop to one row a slot
+(skipping draft generation while still calling `draft_batch` with `want == 0` so drafters that defer kept rows keep
+their draft KV contiguous) without regressing regimes where drafting pays.
+A runtime may hold a slot out of a round (`slot_ready`, Flash-Next's elastic KV beside a prompt read); it keeps its place.
 
 A short text part before a prompt's last token (`Request::kWindowReadMax`, a model with `prompt_fold_window` above 1) is
 read as decode windows of forced rows: a batch admission leaves it to its slot (`BSlot::pend`), whose windows run in the

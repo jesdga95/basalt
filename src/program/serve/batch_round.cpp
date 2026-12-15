@@ -575,9 +575,18 @@ bool Runtime::batch_round() {
     }
     // DraftCost prices each draft row against a single-window t(R) = a + b R + c U(R) model (pruning down to 1 row/slot
     // whenever drafts do not pay), so it supersedes both the coarse SpecPolicy on/off switch and GroupPolicy splitting.
+    // Models with full_draft_windows still run SpecPolicy so high-concurrency spilled-expert rounds drop to 1 row/slot
+    // (skipping draft generation while letting drafters that defer kept rows keep their context contiguous) when drafting
+    // costs more than it returns, without enabling GroupPolicy splitting.
     const bool bandits = measured && !dcost_on;
-    const bool spec = !bandits || slot_session(act[0]).full_draft_windows() || spolicy.draft(n_act);
-    const int cap = spec ? slot_session(act[0]).round_rows(n_act) : std::min(batch_cap, n_act);
+    const int full_cap = slot_session(act[0]).round_rows(n_act);
+    const int plain_cap = std::min(batch_cap, n_act);
+    const bool full_draft = slot_session(act[0]).full_draft_windows();
+    const bool spec_bandit = !o.reproducible && !dcost_on && !any_reading && !all_act_pipe_ok() &&
+                             full_cap > plain_cap && (measured || full_draft);
+    if (spec_bandit && full_draft) spolicy.configure(0.35, 0.03, true);
+    const bool spec = !spec_bandit || spolicy.draft(n_act);
+    const int cap = spec ? full_cap : plain_cap;
     std::vector<SlotWin> wins;
     std::vector<int> rows;
     int spec_cap = 0, per_slot_cap = 0;
@@ -640,7 +649,7 @@ bool Runtime::batch_round() {
     }
     last_round_rows = 0;
     for (const int r : rows) last_round_rows += r;
-    if (bandits && n_act > 1 && ++gp_rounds_ % 256 == 0)
+    if ((bandits || spec_bandit) && n_act > 1 && ++gp_rounds_ % 256 == 0)
         basalt::log::info("basalt batch", "round groups: %s; tokens a ms by slot class with drafts and without:%s",
                           gpolicy.describe().c_str(), spolicy.describe().c_str());
     if (dcost_on && n_act > 1 && ++dc_rounds_ % 256 == 0)
@@ -648,6 +657,7 @@ bool Runtime::batch_round() {
     int round_tokens = 0;
     double round_win_ms = 0.0, round_draft_ms = 0.0;
     int round_win_rows = 0;
+    bool round_cold = false;
     const auto group_busy_reading = [&](const std::vector<size_t>& group) {
         for (const size_t i : group)
             if (wins[i].reading) return true;
@@ -696,8 +706,11 @@ bool Runtime::batch_round() {
         if (have_parts) gap_offload_ms += std::min(win_ms, std::max(0.0, gp.cpu_offload_ms));
         round_win_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         round_win_rows += group_rows;
-        if (dcost_on && n_act > 1 && group.size() > 1 && !group_busy_reading(group) && !ss[0]->window_cold()) {
-            const double obs_ms = win_ms - ss[0]->window_capture_ms();
+        const bool win_cold = ss[0]->window_cold();
+        const double cap_ms = ss[0]->window_capture_ms();
+        if (win_cold) round_cold = true;
+        if (dcost_on && n_act > 1 && group.size() > 1 && !group_busy_reading(group) && !win_cold) {
+            const double obs_ms = win_ms - cap_ms;
             if (obs_ms > 0.0) dcost.observe(group_rows, obs_ms);
         }
         // every slot's tokens and the rows each keeps, then the group's drafts as one pass, then each slot's tokens out
@@ -715,13 +728,16 @@ bool Runtime::batch_round() {
             if (!slot_window_accept(act[i], wins[i])) return false;
             kept.push_back(wins[i].kept);
             if (!wins[i].reading) round_tokens += wins[i].kept;
+            const bool had_want = wins[i].want > 0;
             // bound drafted tokens to what a slot's share of the batch window can verify next round; a confident round's
             // slots draft the most the rule may take, or, when every slot's least drafts pass the cap, the even share
             // batch_confident_shares leaves each
             if (confident && wins[i].want > 0)
                 wins[i].want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;
             else wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
-            if (wins[i].want > 0) {
+            // On arm 1 (plain round, want == 0) of a full-draft model, still invoke draft_batch with dn == 0 so drafters
+            // that defer kept rows there (MTP) keep their draft KV contiguous without running draft generation.
+            if (wins[i].want > 0 || (had_want && spec_bandit && !spec && full_draft)) {
                 const BSlot& sl = bs[(size_t) act[i]];
                 ds.push_back(&slot_session(act[i]));
                 anchors.push_back(sl.x);
@@ -740,12 +756,17 @@ bool Runtime::batch_round() {
         // the tokens go out while the drafter runs (a model whose drafts are read lazily leaves it running to here)
         for (const size_t i : group) slot_window_emit(act[i], wins[i]);
         if (!ds.empty()) {
+            const double cap_before_draft = ds[0]->window_capture_ms();
+            const bool cold_before_draft = ds[0]->window_cold();
             const Clock::time_point draft0 = Clock::now();
             const basalt::model::Result r = ds[0]->draft_batch(ds.data(), anchors.data(), dpos.data(), dn.data(), (int) ds.size());
             const double draft_ms = ms_since(draft0);
             gap_work_ms += draft_ms;
-            round_draft_ms += draft_ms;
             if (!r.ok() && r.status != basalt::model::Status::NotImplemented) return failed(r.message);
+            const double draft_cap_ms = std::max(0.0, ds[0]->window_capture_ms() - cap_before_draft);
+            const bool draft_cold = ds[0]->window_cold() && (!cold_before_draft || draft_cap_ms > 0.0);
+            if (draft_cold) round_cold = true;
+            if (!draft_cold) round_draft_ms += draft_ms;
             for (const size_t i : group) wins[i].drafting = r.ok() && wins[i].want > 0;
         }
         stats_lookups_end();
@@ -753,10 +774,13 @@ bool Runtime::batch_round() {
             if (!slot_window_end(act[i], wins[i])) return false;
         basalt::model::beside_yield().store(false, std::memory_order_release);
     }
-    // (a round that reads prompt rows is not the steady state the group means follow: they stay out of them)
-    if (bandits && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
+    // (a round that reads prompt rows or captures a cold graph is not steady state: keep it out of policy means)
+    if (bandits && n_act > 1 && !any_reading && !round_cold && round_win_ms > 0.0)
+        gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
-    if (bandits) spolicy.observe(round_tokens, round_ms);
+    if (spec_bandit && round_ms > 0.0) {
+        if (!round_cold || !spolicy.discard()) spolicy.observe(round_tokens, round_ms);
+    }
     if (dcost_on && n_act > 1 && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);
     return true;
 }

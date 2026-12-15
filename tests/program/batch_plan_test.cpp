@@ -481,6 +481,39 @@ int run_batch_plan_test() {
         check(sim(drift, 0.45, 0.30, 8, 640) > 640 / 2, "SpecPolicy: the drafts come back once they pay again");
         basalt::program::serve::SpecPolicy settled;
         check(sim(settled, 0.28, 0.35, 8, 2560) < 2560 / 32 / 2, "SpecPolicy: retries of an arm clearly behind back off");
+        basalt::program::serve::SpecPolicy cold;
+        check(cold.draft(8), "SpecPolicy: first round starts on arm 0");
+        cold.observe(100, 100.0 / 0.60);
+        for (int i = 0; i < basalt::program::serve::SpecPolicy::kMaxColdDiscards; ++i) {
+            check(cold.draft(8), "SpecPolicy: discarded cold rounds stay on arm 0 without consuming samples");
+            check(cold.discard(), "SpecPolicy: up to kMaxColdDiscards consecutive cold rounds are discarded");
+        }
+        check(cold.draft(8), "SpecPolicy: fourth cold round stays on arm 0");
+        check(!cold.discard(), "SpecPolicy: persistent cold rounds stop discarding after cap so thrash is observed");
+        cold.observe(100, 100.0 / 0.60);
+        check(sim(cold, 0.60, 0.50, 8, 256) > 256 * 3 / 4,
+              "SpecPolicy: cold-capture discards do not poison arm 0 against arm 1");
+        // Configured full-draft policy: symmetric A-B-A warmup keeps arm 0 from being locked out by a cold first run
+        basalt::program::serve::SpecPolicy warm_cache;
+        warm_cache.configure(0.35, 0.03, true);
+        int warm_drafted = 0;
+        for (int i = 0; i < 256; ++i) {
+            const bool d = warm_cache.draft(8);
+            warm_drafted += d;
+            const double rate = i < 4 ? 0.45 : (d ? 0.60 : 0.55);
+            warm_cache.observe(100, 100.0 / rate);
+        }
+        check(warm_drafted > 256 * 3 / 4,
+              "SpecPolicy: symmetric A-B-A re-check prevents a cold-cache first run from locking out arm 0");
+        // Configured hysteresis margin: near-tie stays on arm 0 (avoids noise flips)
+        basalt::program::serve::SpecPolicy near_tie;
+        near_tie.configure(0.35, 0.03, true);
+        check(sim(near_tie, 0.50, 0.505, 8, 256) > 256 * 3 / 4,
+              "SpecPolicy: configured near-tie within hysteresis margin keeps drafting");
+        // Default unconfigured SpecPolicy keeps zero switch margin (switches when arm 1 is faster)
+        basalt::program::serve::SpecPolicy default_tie;
+        check(sim(default_tie, 0.50, 0.51, 8, 256) < 256 / 4,
+              "SpecPolicy: default unconfigured policy preserves zero hysteresis margin for other models");
     }
 
     {   // DraftCost: MoE unique-expert cost model prunes low-confidence drafts down to 1 row/slot without a floor

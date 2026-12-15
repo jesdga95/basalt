@@ -361,6 +361,8 @@ bool Dflash2Drafter::retire_scratch(std::string& err) {
 bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err,
                            const kernels::CandidateDraw* draw_in) {
     if (!retire_scratch(err)) return false;
+    last_batch_cold_ = false;
+    last_batch_cap_ms_ = 0.0;
     ++launch_gen_;
     batch_count_ = 0;
     batch_failed_ = false;
@@ -512,6 +514,8 @@ bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const i
             return false;
         }
     if (!retire_scratch(err)) return false;
+    last_batch_cold_ = false;
+    last_batch_cap_ms_ = 0.0;
     ++launch_gen_;
     batch_count_ = 0;
     batch_failed_ = batch_synced_ = false;
@@ -703,8 +707,11 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
             }
         } else if (!batch_warmed_) {
             batch_warmed_ = true;
+            last_batch_cold_ = true;
         } else if (bg != nullptr && !bg->tried) {
             bg->tried = true;
+            last_batch_cold_ = true;
+            const auto cap0 = std::chrono::steady_clock::now();
             size_t vfree = 0, vtot = 0;
             const int64_t min_mb = (int64_t) basalt::core::exp_flag("df_graph_min_mb", 450);
             const bool vram_ok = basalt::core::gpu_mem_info(&vfree, &vtot) == cudaSuccess &&
@@ -738,6 +745,7 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
                         bg->exec = exec;
                         basalt::log::info("basalt dflash2", "captured batch draft graph (count=%d, %zu nodes, %ld PDL)",
                                           count, nnodes, pdl_n);
+                        last_batch_cap_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap0).count();
                         if (cudaGraphLaunch(exec, s) == cudaSuccess) launched_graph = true;
                     } else {
                         (void) cudaGetLastError();
@@ -750,6 +758,8 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
             } else {
                 (void) cudaGetLastError();
             }
+            if (!launched_graph)
+                last_batch_cap_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap0).count();
         }
     }
     if (!launched_graph && !emit_draft_pass(sess, pos, count, out0, false, s, err)) return false;

@@ -318,14 +318,21 @@ private:
 /// wait before the next, up to kBackoffMax times. A lone slot always takes arm 0.
 class RoundArms {
 public:
-    static constexpr int kRun = 4, kMinSamples = 2, kRefreshRuns = 32, kBackoffMax = 8;
+    static constexpr int kRun = 4, kMinSamples = 2, kRefreshRuns = 32, kBackoffMax = 8, kMaxColdDiscards = 32;
     RoundArms() {
         for (int k = 0; k < GroupPolicy::kClasses; ++k) due_[k] = wait_[k] = kRefreshRuns;
+    }
+    /// Tunes EMA rate, switch hysteresis margin, and symmetric A-B-A warmup (used for full_draft_windows models).
+    void configure(double rate, double switch_margin, bool recheck) {
+        rate_ = rate;
+        switch_margin_ = switch_margin;
+        recheck_enabled_ = recheck;
     }
     /// Whether this round of `slots` running slots takes arm 0.
     bool first(int slots) {
         if (slots < 2) {
             key_ = -1;
+            cold_discards_ = 0;
             return true;
         }
         const int key = GroupPolicy::klass(slots);
@@ -336,21 +343,35 @@ public:
                                                                                        : kRefreshRuns;
                 due_[key_] = runs_[key_] + wait_[key_];
                 retry_ = false;
+                retry_seen_ = 0;
             }
             if (key != key_) key_ = key;
             run_ = 0;
+            cold_discards_ = 0;
             ++runs_[key];
             arm_ = pick(key);
         }
         return arm_ == 0;
     }
+    /// Drops a cold graph-capture round from the run count so one-time captures do not poison an arm.
+    /// Capped at kMaxColdDiscards per run so persistent eviction thrash is still observed and priced.
+    bool discard() {
+        if (key_ < 0 || run_ <= 0 || cold_discards_ >= kMaxColdDiscards) return false;
+        --run_;
+        ++cold_discards_;
+        return true;
+    }
     /// The round gave `tokens` tokens in `ms`.
     void observe(int tokens, double ms) {
-        if (key_ < 0 || run_ == 0 || tokens < 1 || ms <= 0.0) return;
+        if (key_ < 0 || run_ <= 0 || tokens < 1 || ms <= 0.0) return;
         const double v = (double) tokens / ms;
         double& val = value_[key_][arm_];
         int& n = n_[key_][arm_];
-        val = n == 0 ? v : val + kRate * (v - val);
+        if (retry_) {
+            val = ++retry_seen_ == 1 ? v : val + (v - val) / (double) retry_seen_;
+        } else {
+            val = n == 0 ? v : val + rate_ * (v - val);
+        }
         if (n < 1 << 20) ++n;
     }
     /// The tokens a ms (x1) of arm 0 and arm 1 for the classes measured; empty before any.
@@ -369,14 +390,26 @@ private:
     int pick(int key) {
         if (n_[key][0] < kMinSamples) return 0;
         if (n_[key][1] < kMinSamples) return 1;
-        const int best = value_[key][1] > value_[key][0] ? 1 : 0;
+        // Optional symmetric A-B-A warmup (enabled for full_draft_windows): re-measure arm 0 right after arm 1 so an
+        // initially cold adaptive expert cache warmed during arm 0's first run cannot bias arm 1 ahead of arm 0.
+        if (recheck_enabled_ && !rechecked_[key]) {
+            rechecked_[key] = true;
+            n_[key][0] = 0;
+            value_[key][0] = 0.0;
+            return 0;
+        }
+        const int best = value_[key][1] > value_[key][0] * (1.0 + switch_margin_) ? 1 : 0;
         if (runs_[key] < due_[key]) return best;
         retry_ = true;
+        retry_seen_ = 0;
         return 1 - best;
     }
+    double rate_ = kRate, switch_margin_ = 0.0;
+    bool recheck_enabled_ = false;
     double value_[GroupPolicy::kClasses][2] = {};
     int n_[GroupPolicy::kClasses][2] = {};
-    int key_ = -1, arm_ = 0, run_ = 0;
+    bool rechecked_[GroupPolicy::kClasses] = {};
+    int key_ = -1, arm_ = 0, run_ = 0, retry_seen_ = 0, cold_discards_ = 0;
     int64_t runs_[GroupPolicy::kClasses] = {};   ///< the class's runs, its next retry and the wait before the one after
     int64_t due_[GroupPolicy::kClasses], wait_[GroupPolicy::kClasses];
     bool retry_ = false;

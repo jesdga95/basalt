@@ -300,6 +300,10 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
         if ((!w.piped || !ch.v0->zero_doorbell()) && drive.d.failed && drive.d.fail) e = drive.d.fail;
         return false;
     }
+    ch.win_cold = ch.v0->last_window_cold();
+    ch.win_cap_ms = ch.v0->last_window_capture_ms();
+    ch.draft_cold = false;
+    ch.draft_cap_ms = 0.0;
     return true;
 }
 
@@ -310,6 +314,10 @@ bool Engine::slot_windows_s1(WinArgs& w, std::string& e) {
     for (basalt::core::Verifier* v = ch.v0; ok && v->continues();) {
         basalt::core::Verifier* nx = v->next_stage();
         ok = nx->run_slot_segs_one(w.slots, w.lens, w.n, w.tok, w.pos, win_pool_fn, v->next_user(), ch.out, e);
+        if (ok) {
+            ch.win_cold = ch.win_cold || nx->last_window_cold();
+            ch.win_cap_ms += nx->last_window_capture_ms();
+        }
         v = nx;
     }
     const bool rang = !w.piped || !(ch.v0->zero_doorbell() && ch.v1->zero_doorbell());   // a piped window that rang the host

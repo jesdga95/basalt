@@ -256,7 +256,7 @@ Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
 // The next windows' drafts of the slots that go on, one slot at a time on its own draft K/V, beside the last window's
 // commit.  When not every slot can verify drafts (the window holds as many rows as slots), the slots likeliest to use
 // them draft and the others only advance their draft K/V.
-Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int*, int count) {
+Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* want, int count) {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
     Engine& rt = e_;
     if (count < 1 || count > MR) return {Status::Error, "qwen4exp: drafts for more slots than a window holds"};
@@ -273,6 +273,8 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
     }
     const int dc = ss[0]->chain_;   // the drafting slots' window chain (one job's slots: one chain)
     Engine::Chain& ch = rt.chain(dc);
+    ch.draft_cold = false;
+    ch.draft_cap_ms = 0.0;
     const Clock::time_point d0 = Clock::now();
     std::string err;
     int ord[MR];
@@ -294,7 +296,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
             if (anchors != nullptr && s.kept_ > 0 && s.kept_ <= MR) picks[s.kept_ - 1] = anchors[ord[ci]];
             rt.mtp.set_ple_session(rt.bslot_ss[0][(size_t) s.b_].get());
             s.n_dr_ = 0;
-            if (ci < nfull) {
+            if (ci < nfull && (want == nullptr || want[ord[ci]] > 0)) {
                 rt.mtp.set_cum_th(0.0f);   // the first draft always runs; its chance joins the window's
                 rt.mtp.set_async(true);   // fire-and-forget: the block's graph waits on the event, not the host
                 if (!rt.mtp.draft_seq(s.b_, rows, s.rows_, picks, s.pos0_, s.kept_ - 1, s.dr_, err, nullptr, nullptr))
@@ -324,6 +326,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         int sb[MR];
         int32_t an[MR];
         int64_t ps[MR];
+        int draft_idx[MR];
         int nd = 0;
         static const bool check = basalt::core::exp_flag("dflash2_batch_check", 0) != 0;
         basalt::kernels::CandidateDraw dr_cfg[MR];
@@ -331,10 +334,11 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         for (int ci = 0; ci < count; ++ci) {
             Session& s = *ss[ord[ci]];
             s.n_dr_ = 0;
-            if (ci < nfull) {
+            if (ci < nfull && (want == nullptr || want[ord[ci]] > 0)) {
                 sb[nd] = s.b_;
                 an[nd] = anchors != nullptr ? anchors[ord[ci]] : ch.out[s.r0_ + s.kept_ - 1];
                 ps[nd] = pos[ord[ci]];
+                draft_idx[nd] = ord[ci];
                 ++nd;
                 s.since_draft_ = 0;
             } else {
@@ -345,7 +349,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
             const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
             bool any_draw = false;
             for (int ci = 0; ci < nd; ++ci) {
-                Session& s = *ss[ord[ci]];
+                Session& s = *ss[draft_idx[ci]];
                 if (draw_scale > 0.0f && s.last_sp_.draw_drafts && !s.last_sp_.greedy && s.last_sp_.temperature > 0.0f) {
                     dr_cfg[ci].temperature = s.last_sp_.temperature * draw_scale;
                     dr_cfg[ci].seed = s.last_sp_.seed;
@@ -356,11 +360,13 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
                 }
             }
             if (!rt.dflash2.draft_batch(sb, an, ps, nd, st, err, any_draw ? dr_cfg : nullptr)) return {Status::Error, err};
+            ch.draft_cold = rt.dflash2.last_batch_cold();
+            ch.draft_cap_ms = rt.dflash2.last_batch_capture_ms();
             const uint64_t gen = rt.dflash2.launch_gen();
             // the drafts stay in the pinned buffer for draft_end to read (the first read waits for the GPU), so the
             // host's per-slot work between the windows runs while the drafter does
             for (int ci = 0; ci < nd; ++ci) {
-                Session& s = *ss[ord[ci]];
+                Session& s = *ss[draft_idx[ci]];
                 if (check) {
                     if (!rt.dflash2.take_batch(gen, ci, st, s.dr_, s.dp_, MR, checked_n, err)) return {Status::Error, err};
                 } else {
@@ -372,7 +378,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
             if (check && nd > 1) {
                 static int64_t seen = 0, differ = 0, slots = 0, slots_differ = 0;
                 for (int ci = 0; ci < nd; ++ci) {
-                    Session& s = *ss[ord[ci]];
+                    Session& s = *ss[draft_idx[ci]];
                     int32_t ids[MR];
                     float conf[MR];
                     const basalt::kernels::CandidateDraw* solo_dr =
@@ -397,7 +403,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         if ((check || nd == 0) && !rt.commit_settle(dc, err)) return {Status::Error, err};
         if (check) {
             for (int ci = 0; ci < nd; ++ci) {
-                Session& s = *ss[ord[ci]];
+                Session& s = *ss[draft_idx[ci]];
                 s.n_dr_ = checked_n;
                 if (dr_cfg[ci].temperature > 0.0f) {
                     s.drawn_valid_ = true;
@@ -418,7 +424,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         if (anchors != nullptr && s.kept_ > 0 && s.kept_ <= MR) picks[s.kept_ - 1] = anchors[ord[ci]];
         rt.mtp.set_ple_session(rt.bslot_ss[0][(size_t) s.b_].get());
         s.n_dr_ = 0;
-        if (ci < nfull) {
+        if (ci < nfull && (want == nullptr || want[ord[ci]] > 0)) {
             rt.mtp.set_cum_th(s.cum_.th());
             int nd = 0;
             if (!rt.mtp.draft_seq(s.b_, rows, s.rows_, picks, s.pos0_, s.kept_ - 1, s.dr_, err, s.dp_, &nd))

@@ -174,6 +174,9 @@ public:
     bool draft_batch(const int* sess, const int32_t* anchor, const int64_t* pos, int count, cudaStream_t s, std::string& err,
                      const kernels::CandidateDraw* draws = nullptr);
     uint64_t launch_gen() const { return launch_gen_; }
+    /// Whether the last draft_batch ran cold (eager warmup or on-demand batch graph capture) and its capture ms.
+    bool last_batch_cold() const { return last_batch_cold_; }
+    double last_batch_capture_ms() const { return last_batch_cap_ms_; }
     /// Read compact row i of launch gen. Its first read waits for the entire batch.
     bool take_batch(uint64_t gen, int i, cudaStream_t s, int32_t* ids, float* conf, int max_n, int& out_n, std::string& err);
 
@@ -281,6 +284,8 @@ private:
     // per-slot-set CUDA graph capture for draft_batch (--exp df_batch_graph=1, default on)
     bool df_batch_graph_on_ = true;
     bool batch_warmed_ = false;
+    bool last_batch_cold_ = false;
+    double last_batch_cap_ms_ = 0.0;
     struct BatchGraph {
         std::vector<int> key;   // [out0, sess[0..count-1]]
         cudaGraphExec_t exec = nullptr;
