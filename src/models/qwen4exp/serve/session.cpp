@@ -668,11 +668,15 @@ Result Session::set_history(const int32_t* tokens, int64_t n) {
 
 // While other slots decode, a prompt reads in chunks on the serving thread and their windows run between the chunks (as
 // deepseek41's past its grid), each chunk's loan going back before them (read_pause). The prompt path lends the expert
-// cache's tail and the CPU pool the windows use, so a chunk never reads beside them on another thread. With a layer split,
-// a peer card or a K/V format whose windows run solo, a read stays one part, and so does one of two chunks or less
+// cache's tail and the CPU pool the windows use, so a chunk never reads beside them on another thread. With a layer split
+// or a K/V format whose windows run solo, a read stays one part, and so does one of two chunks or less
 // (prefill_between_min_rows): its stall is about a split read's longest anyway (measured: 1.3 s against ~1.8 s for 16K).
+// With one non-exclusive peer card, chunks of kBetweenRowsPeer read on CUDA0 alone (slot_read skips read_split), leaving
+// the peer tier whole for the windows between chunks.
 int Session::prefill_window_rows() const {
-    return e_.o.batch > 1 && e_.stages.empty() && !e_.turns && !e_.peer.valid() ? kBetweenRows : 0;
+    if (e_.o.batch <= 1 || !e_.stages.empty() || e_.turns) return 0;
+    if (!e_.peer.valid()) return kBetweenRows;
+    return e_.xpeers.empty() && !e_.o.peer_exclusive ? kBetweenRowsPeer : 0;
 }
 
 // Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are
@@ -693,7 +697,13 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
         return {};
     }
     if (stopped == 2) return {Status::Refused, err};
-    if (r.stop && r.stop()) return {};   // the engine ends a cancelled read
+    if (r.stop && r.stop()) {   // the engine ends a cancelled read
+        // cancels are ordinary traffic, so the level is info; the message stays because it may be the first
+        // witness of a device error
+        basalt::log::info("basalt serve", "a prompt read stopped (code %lld, pos %lld): %s", (long long) stopped,
+                          (long long) r.pos, err.empty() ? "no message" : err.c_str());
+        return {};
+    }
     return {Status::Error, err};
 }
 

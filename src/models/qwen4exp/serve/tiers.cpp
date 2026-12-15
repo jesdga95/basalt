@@ -104,11 +104,17 @@ bool resident_spare_swaps(basalt::core::FileExpertSource& src, const std::vector
 
 // a layer split's later stages keep a copy of the residency table on their devices, and swap on their own
 void Engine::res_upload() {
-    if (d_res != nullptr)
-        res_put(d_res);
+    if (d_res != nullptr) {
+        const cudaError_t err = res_put(d_res);   // log-only: the uploads' control flow is unchanged
+        if (err != cudaSuccess)
+            basalt::log::warn("basalt serve", "the CUDA0 residency upload failed: %s", cudaGetErrorString(err));
+    }
     for (auto& st : stages) {
         const basalt::core::OnDevice on(st->dev);
-        res_put(st->d_res);
+        const cudaError_t err = res_put(st->d_res);
+        if (err != cudaSuccess)
+            basalt::log::warn("basalt serve", "a stage's residency upload failed (device %d): %s", (int) st->dev,
+                              cudaGetErrorString(err));
     }
 }
 
@@ -336,7 +342,7 @@ bool Engine::xq_round() {
     ahead_ready_ = false;
     const auto& swaps = ranked_swaps_;
     xq.clear();
-    size_t n_noplace = 0;
+    size_t n_noplace = 0, n_novictim = 0, n_nomargin = 0;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     if (peer_excl) {
         xq_taken_.assign(host_res.size(), 0);
@@ -355,7 +361,8 @@ bool Engine::xq_round() {
                 if (host_res[k] < 0 || src.has_resident(s.layer, e) || xq_taken_[k]) continue;
                 if (best < 0 || u[e] < u[best]) best = e;
             }
-            if (best < 0 || u[s.in] - kPromoteMargin < u[best] + 1.5f) return true;
+            if (best < 0) { ++n_novictim; return true; }
+            if (u[s.in] - kPromoteMargin < u[best] + 1.5f) { ++n_nomargin; return true; }
             xq_taken_[(size_t) s.layer * g.n_expert + best] = 1;
             s.out = best;
         }
@@ -428,6 +435,11 @@ bool Engine::xq_round() {
     }
     xq_swapped += (int64_t) xq.size();
     xq_noplace += (int64_t) n_noplace;
+    if ((n_noplace || n_novictim || n_nomargin) && basalt::core::diagnostics().decode_timing)
+        basalt::log::info("basalt serve", "adaptive round: %lld swaps queued, %lld deferred (no free RAM place), "
+                                         "%lld skipped (no eligible victim), %lld rejected (victim margin)",
+                          (long long) xq.size(), (long long) n_noplace, (long long) n_novictim,
+                          (long long) n_nomargin);
     if (!xq.empty()) {
         cudaEventRecord(adapt_ev, adapt_stream);
         xq_stage = 1;
