@@ -34,6 +34,8 @@ DEBUG = False            # --debug: one line per request plus the raw model text
 
 class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn, ServiceFinish, ServiceThink,
               ServiceSleep, ServiceCore):
+    pool_weight: int | None = None   # routing weight in pool mode (serve sets it per replica); slots when None
+
     def share_model_state(self, primary: Service) -> None:
         """Share request bookkeeping across replicas of one model."""
         self.pool_gpu = self.gpu_index
