@@ -406,6 +406,21 @@ int main(int argc, char** argv) {
         for (auto& x : kh) x = nd(rng);
         float* d_k = dalloc<float>(kh.size());
         up(d_k, kh);
+        // Streamed A3B stores one layer contiguously. Interleaved strides would select the FP32 reader.
+        const int64_t half_stride = ID / 2;
+        if (!k::qsa_pooled_fp16(ID, half_stride) || k::qsa_pooled_fp16(ID, ID)) return 1;
+        const size_t count = (size_t) mb * ID;
+        half_keys.resize(count);
+        rounded.resize(count);
+        for (size_t i = 0; i < count; ++i) {
+            half_keys[i] = __float2half_rn(kh[i]);
+            rounded[i] = __half2float(half_keys[i]);
+        }
+        float* compact = dalloc<float>(count / 2);
+        float* expanded = dalloc<float>(count);
+        ck(cudaMemcpy(compact, half_keys.data(), count * sizeof(__half), cudaMemcpyHostToDevice), "streamed keys");
+        up(expanded, rounded);
+        float* check = dalloc<float>((size_t) 8 * mb);
         float* d_s = dalloc<float>((size_t) 8 * mb);
         std::vector<float> q((size_t) 8 * IQ * ID);
         for (auto& x : q) x = nd(rng);
@@ -428,6 +443,30 @@ int main(int argc, char** argv) {
                                           [&] { k::qsa_block_scores(d_k, ps, d_dead, d_q, d_steps, nq, mb, S_, d_s, st, -1, true); });
                 std::printf("bench scores %d rows, %6lld cells, keys %-5s: %7.2f us/call, keys %.1f MB = %.0f GB/s\n", nq,
                             (long long) ctx, cold ? "cold" : "warm", us, bytes / 1e6, bytes / us / 1e3);
+            }
+            if (nq != 1 && nq != 4 && nq != 8) continue;
+            const size_t size = (size_t) nq * mb * sizeof(float);
+            const auto score = [&](bool half) {
+                k::qsa_block_scores(half ? compact : expanded, half ? half_stride : ID, d_dead, d_q, d_steps,
+                                    nq, mb, a3b, half ? check : d_s, st, -1, true);
+            };
+            ck(cudaMemsetAsync(d_s, 0, size, st), "clear expanded");
+            ck(cudaMemsetAsync(check, 0, size, st), "clear compact");
+            score(false);
+            score(true);
+            ck(cudaStreamSynchronize(st), "streamed scores");
+            const auto a = down(d_s, (size_t) nq * mb), b = down(check, (size_t) nq * mb);
+            if (std::memcmp(a.data(), b.data(), size) != 0) {
+                std::fprintf(stderr, "streamed score mismatch at %lld cells, %d rows\n", (long long) ctx, nq);
+                ++g_fail;
+                continue;
+            }
+            for (bool half : {false, true, true, false}) {
+                const double key_bytes = (ctx / R) * k::qsa_pooled_row_bytes(ID, half ? half_stride : ID);
+                score(half);
+                const double us = time_us(st, iters, flush, flush_n, [&] { score(half); });
+                std::printf("bench streamed FP%d %d rows, %6lld cells, cold: %7.2f us/call, %.1f GB/s\n",
+                            half ? 16 : 32, nq, (long long) ctx, us, key_bytes / us / 1e3);
             }
         }
     }
