@@ -4,6 +4,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/log.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
 
 #include <cuda_runtime.h>
@@ -51,7 +52,10 @@ model::Result repack_q8_planes(const Geometry& g, const std::vector<int>& card_d
         void* tmp = nullptr;
         if (cudaMalloc(&tmp, (size_t) max_b) != cudaSuccess) {
             cudaGetLastError();
-            return {model::Status::Error, "deepseek41: out of device memory converting Q8_0 projections to planes"};
+            basalt::log::warn("basalt deepseek41",
+                              "card %d: skipping Q8_0 planes conversion (%.1f MiB scratch unavailable); using raw Q8_0",
+                              dev_id, (double) max_b / (1024.0 * 1024.0));
+            continue;
         }
         auto pack_pair = [&](const std::string& na, const std::string& nb, int64_t n_in, int64_t n_a,
                              int64_t n_b) -> model::Result {

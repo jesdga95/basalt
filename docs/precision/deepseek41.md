@@ -52,7 +52,7 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
 
 ## Prompt path
 
-Prompt chunks run MMQ products (q8_1, int8 mma, fp32 accumulation). Against decode they change numerics:
+Prompt chunks run MMQ products (`q8_1`, int8 mma, fp32 accumulation); repacked `Q8_0` dense attention and shared-expert projections use `prefill::q8` int8 tensor-core GEMM (`fp32` accumulation). Against decode they change numerics:
 
 | Part | Change |
 |---|---|
@@ -139,6 +139,8 @@ Decode sparse MQA on FP16 tensor cores (`--kv fp8` and `--kv fp16`) likewise pre
 (40 chunks / 10,200 rows at `ppl_t=4` with pinned placement: PPL 3.1531 vs 3.1546, KLD 0.25867 vs 0.25980, top-1 84.42% vs 84.47%).
 
 Quantizing STQ CPU activations directly to `q15` (bit-exact across scalar, AVX2, AVX2-VNNI and AVX-512) and batching resident small STQ experts in prefill likewise stay within noise against the previous Q8_0 CPU path (100 chunks / 25,500 rows on STQ-1.75bpw-Q8Trunk, one RTX 5070 Ti at 300 W, `--expert-cache 520 --reproducible`, 27% CPU picks: PPL 2.8699 vs 2.8682, KLD 0.21620 vs 0.21561, paired by chunk +0.00060 with 95% CI -0.00054 to +0.00174; top-1 86.21% vs 86.22%, -0.01 points with 95% CI -0.17 to +0.15).
+
+Repacking dense `Q8_0` attention and shared-expert projections in-place to `q8_planes` (4-chain INT8 tensor-core decode and `prefill::q8` prompt GEMM) likewise stays within noise against the raw `Q8_0` path (100 chunks / 25,500 rows on STQ-2.750bpw against `dsv41-bf16-base.kld`, two 96 GiB cards in `--gpu-mode peer --kv fp8` at 300 W, 100% VRAM resident / 0% CPU picks: PPL 2.6812 vs 2.6794, KLD 0.12392 vs 0.12406, paired by chunk -0.00014 with 95% CI -0.00118 to +0.00090; top-1 89.68% vs 89.59%, +0.09 points with 95% CI -0.08 to +0.26).
 
 Prompt skip cannot be scored this way (512-token chunks). On a 64K prompt, the 200 tokens after it match `--no-prompt-skip` closely
 (KL mean 6.2e-4 between the two runs).
