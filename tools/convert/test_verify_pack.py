@@ -21,6 +21,35 @@ import verify_pack  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import ModelFile, ModelWriter  # noqa: E402
 
+class CapWorkingSetTests(unittest.TestCase):
+    """--max-ram-gib: Windows keeps every page a mapped read touched in the working set (#2741)."""
+
+    def test_no_cap_asked_changes_nothing(self):
+        self.assertFalse(verify_pack.cap_working_set(None))
+        self.assertFalse(verify_pack.cap_working_set(0))
+
+    @unittest.skipUnless(sys.platform == "win32", "the cap is the Windows working-set limit")
+    def test_cap_is_applied_and_read_back_on_windows(self):
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.SetProcessWorkingSetSizeEx.argtypes = [wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t, wintypes.DWORD]
+        k32.GetProcessWorkingSetSizeEx.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_size_t),
+                                                   ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(wintypes.DWORD)]
+        lo, hi, flags = ctypes.c_size_t(), ctypes.c_size_t(), wintypes.DWORD()
+        self.addCleanup(lambda: k32.SetProcessWorkingSetSizeEx(k32.GetCurrentProcess(), ctypes.c_size_t(-1).value,
+                                                               ctypes.c_size_t(-1).value, 0))
+        self.assertTrue(verify_pack.cap_working_set(4))
+        k32.GetProcessWorkingSetSizeEx(k32.GetCurrentProcess(), ctypes.byref(lo), ctypes.byref(hi), ctypes.byref(flags))
+        self.assertEqual(hi.value, 4 << 30)
+        self.assertTrue(flags.value & 0x4)      # QUOTA_LIMITS_HARDWS_MAX_ENABLE
+
+    @unittest.skipIf(sys.platform == "win32", "elsewhere there is no such cap to set")
+    def test_other_platforms_report_no_cap(self):
+        self.assertFalse(verify_pack.cap_working_set(4))
+
+
 N_EXPERT = 4
 TOKENS = ["a", "b", "c", "d"]
 CHAT_TEMPLATE = "{{ messages }}"

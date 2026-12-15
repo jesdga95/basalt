@@ -109,6 +109,22 @@ def parse_index(text: bytes) -> dict:
     return out
 
 
+def cap_working_set(gib: float | None) -> bool:
+    """Limit this process's resident memory to `gib` GiB; True when the limit is set. On Windows a mapped read keeps every
+    page in the working set until the run ends, so a 60 GB pack takes the machine's RAM; with a hard cap the pages over
+    it go to the standby list, which stays available. Elsewhere the OS drops clean mapped pages itself: no cap."""
+    if not gib or gib <= 0 or sys.platform != "win32":
+        return False
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetCurrentProcess.restype = wintypes.HANDLE
+    k32.SetProcessWorkingSetSizeEx.argtypes = [wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t, wintypes.DWORD]
+    limit = int(gib * (1 << 30))
+    quota_limits_hardws_max_enable = 0x4
+    return bool(k32.SetProcessWorkingSetSizeEx(k32.GetCurrentProcess(), 1 << 20, limit, quota_limits_hardws_max_enable))
+
+
 def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     if "quantized_from" in json.loads(ModelFile(pack).read("meta")):
         import hy4flash_bf16
@@ -377,7 +393,12 @@ def _main(argv=None) -> int:
                     help="the source GGUF file(s), in shard order (repeat per shard)")
     ap.add_argument("--workers", type=int, default=16,
                     help="threads for the hy4flash check (the standard path reads with its own pools)")
+    ap.add_argument("--max-ram-gib", type=float, default=None, metavar="GIB",
+                    help="Windows: cap the process's working set at GIB (try 4, with --workers 2) so a large pack "
+                         "does not take the machine's RAM; unset = no cap")
     a = ap.parse_args(argv)
+    if a.max_ram_gib and not cap_working_set(a.max_ram_gib):
+        print("verify_pack: --max-ram-gib is not applied (Windows only, or the call failed)", file=sys.stderr)
     try:
         ok = verify(a.pack, a.gguf, a.workers)
     except S.ConvertError as e:                     # a broken source is an error of the command, not a traceback
