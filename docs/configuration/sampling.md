@@ -71,7 +71,11 @@ them, and decode speed stays within a few percent.
 
 ## Thinking
 
-- **Budget:** `answer-room` keeps output tokens for the answer by limiting the thinking to the cap minus the reserve and minus the
+By default, `answer-room` is now `0`. Thinking can use the entire output cap and leave the answer empty, even with a large
+context window. To keep the previous behavior, set `--answer-room auto` on the command line or `"answer-room": "auto"`
+in a `models` entry or the shared `engine` block.
+
+- **Budget:** A positive reserve limits thinking to the output cap minus the reserve and minus the
   wrap-up sentence the server writes at the limit, so the answer keeps the whole reserve. A cap too small to hold the wrap-up past the
   reserve closes the thinking with the bare close instead. A smaller budget (the request's, else the entry's
   `reasoning-budget-tokens`) still wins. Reserved space does not guarantee a complete answer.
@@ -82,7 +86,6 @@ them, and decode speed stays within a few percent.
     wrap-up. An `N` of the cap or more leaves thinking one token.
   - In a config file the value is `"auto"` or a whole number, written `100` or `"100"`; on the command line, `--answer-room auto` or
     `--answer-room 100`. A negative number, `true`, `false` or any other text is refused at start.
-  Examples: `"answer-room": 0` (default, no reserve), `"answer-room": "auto"`, `"answer-room": 2048` (think longer at large caps).
   - A request's explicit budget of 0 or less opts out in every mode.
 
 ## Answer now

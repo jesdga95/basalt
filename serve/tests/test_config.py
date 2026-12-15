@@ -645,6 +645,8 @@ class SlotContext(unittest.TestCase):
         self.assertEqual(parse(["--answer-room", "auto"])[0].answer_room, "auto")
         self.assertEqual(parse(["--answer-room", "1024"])[0].answer_room, 1024)
         self.assertEqual(parse(["--answer-room", "0"])[0].answer_room, 0)
+        self.assertEqual(parse(["--answer-room", "0"], {"server": {"answer-room": "auto"}})[0].answer_room, 0)
+        self.assertEqual(parse([], {"engine": {"answer-room": "auto"}, "server": {"answer-room": 0}})[0].answer_room, 0)
         self.assertEqual(parse([], {"server": {"answer-room": 4096}})[0].answer_room, 4096)
         self.assertEqual(parse([], {"server": {"answer-room": "auto"}})[0].answer_room, "auto")
         self.assertEqual(parse([], {"server": {}, "engine": {"answer-room": 0}})[0].answer_room, 0)

@@ -268,7 +268,7 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual((msg["content"], b["choices"][0]["finish_reason"]), ("The ", "stop"))
 
     def test_answer_room_wraps_up_long_thinking_without_a_budget(self):
-        """From max_tokens 1024 on, thinking with no budget keeps the answer a quarter of the cap: 1024 - 512."""
+        """With auto and a 1,024-token cap, the 512-token minimum reserves half the cap for the answer."""
         from serve.service_core import REASONING_WRAP_UP
         self.svc.answer_room = "auto"
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4               # 736 reasoning tokens, more than the 512
