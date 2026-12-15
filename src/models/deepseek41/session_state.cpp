@@ -42,16 +42,26 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
     release_short_prompt();
     expert_slots = 0;
-    for (int c = 0; c < nc_; ++c) {
-        core::OnDevice here(cs_[(size_t) c].dev);
-        if (low) {
+    if (low) {
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
             t[c]->lend_all();
-        } else {
-            if (!t[c]->reclaim(e)) return {model::Status::Error, e};
-            t[c]->grow();
         }
-        expert_slots += t[c]->gpu_slots();
+    } else {
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            if (!t[c]->reclaim(e)) return {model::Status::Error, e};
+        }
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            t[c]->grow_start();
+        }
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            t[c]->grow_finish();
+        }
     }
+    for (int c = 0; c < nc_; ++c) expert_slots += t[c]->gpu_slots();
     return {};
 }
 
