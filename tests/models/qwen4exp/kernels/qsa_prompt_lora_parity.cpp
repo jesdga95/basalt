@@ -5,9 +5,12 @@
 //
 // Every field here is stateless row-wise - a projection, a delta, one narrowing, nothing carried between
 // rows - so the chunk and the one-row sequence must match BITWISE, not within bars. The fixture fills one
-// row across the width so both modes see the same input. Checked: the aliased BF16 rows equal a direct
-// narrowing of the same FP32 rows (the alias points at the staging and the narrow covers the right count),
-// and the chunk equals the stepped sequence for the q/k/v products and for the out rows.
+// input row across the width so both modes see the same delta, and it uploads a base with a distinct row
+// before each shape: qsa.cpp adds the delta onto the projection rows, so the base is part of the contract,
+// and a batched write that mixed base rows would show up. Every row of the width is compared, not one.
+// Checked: the aliased BF16 rows equal a direct narrowing of the same FP32 rows for BOTH shapes (the alias
+// points at the staging and the narrow covers the right count), and the chunk equals the stepped sequence
+// for the q/k/v products and for the out rows.
 //
 // Synthetic weights, no pack, no engine. Exit 77 without a GPU.
 #include "basalt/model/loop/kernels.hpp"
@@ -49,6 +52,29 @@ void fill_rows(std::vector<float>& v, int64_t rows, int64_t cols, uint64_t seed,
     for (int64_t r = 0; r < rows; ++r) std::memcpy(&v[(size_t) r * cols], one.data(), one.size() * sizeof(float));
 }
 
+// each row its own values, so a batched write that mixed base rows cannot hide behind identical rows
+void fill_rows_distinct(std::vector<float>& v, int64_t rows, int64_t cols, uint64_t seed) {
+    std::vector<float> one((size_t) cols);
+    for (int64_t r = 0; r < rows; ++r) {
+        fill(one, seed + (uint64_t) r * 17u, -1.f, 1.f);
+        std::memcpy(&v[(size_t) r * cols], one.data(), one.size() * sizeof(float));
+    }
+}
+
+// the base the delta lands on, uploaded before both shapes: qsa.cpp adds the delta onto the projection
+// rows, so a delta written into an untouched staging buffer is not the case the engine runs. One host
+// scratch serves all four fields and both shapes: no device buffer is added and no memset is needed.
+// The upload goes on the compute stream and is waited for there: a copy the host alone has waited for
+// is not ordered against kernels queued on a non-blocking stream, and this buffer is refilled for the
+// next field straight away, so the wait is what keeps the refill from overtaking the copy.
+void stage_base(float* dst, std::vector<float>& host, int64_t rows, int64_t cols, uint64_t seed, cudaStream_t s,
+                const char* what) {
+    host.resize((size_t) rows * cols);
+    fill_rows_distinct(host, rows, cols, seed);
+    check(cudaMemcpyAsync(dst, host.data(), host.size() * 4, cudaMemcpyHostToDevice, s), what);
+    check(cudaStreamSynchronize(s), what);
+}
+
 struct Loras {
     basalt::kernels::LoopLora q, k, v, o;
     float* tmp = nullptr;
@@ -78,7 +104,7 @@ void narrow_qkv(float* q_st, float* k_st, float* v_st, int64_t n, cudaStream_t s
 // the out route: widen the attention rows H2D, delta into the FP32 rows; the caller narrows and copies
 void lora_o(Loras& l, const float* attn_f32_host, float* attn_f32, float* bo_f32, int64_t n, cudaStream_t s,
             const char* what) {
-    check(cudaMemcpy(attn_f32, attn_f32_host, (size_t) n * SHAPE.value() * sizeof(float), cudaMemcpyHostToDevice), "up widened");
+    check(cudaMemcpyAsync(attn_f32, attn_f32_host, (size_t) n * SHAPE.value() * sizeof(float), cudaMemcpyHostToDevice, s), "up widened");
     std::string ke;
     if (!basalt::kernels::loop_lora_rows(l.o, attn_f32, (int) SHAPE.value(), bo_f32, (int) SHAPE.value(), (int) n, l.tmp, s, ke)) {
         std::fprintf(stderr, "%s o: %s\n", what, ke.c_str()); std::exit(1); }
@@ -88,7 +114,7 @@ void lora_o(Loras& l, const float* attn_f32_host, float* attn_f32, float* bo_f32
 // the aliased BF16 rows must equal a direct narrowing of the same FP32 rows (both on the device)
 int64_t alias_bad(const uint16_t* alias_dev, const float* pre_dev, int64_t rows, int64_t cols, float* scratch,
                   cudaStream_t s) {
-    check(cudaMemcpy(scratch, pre_dev, (size_t) rows * cols * sizeof(float), cudaMemcpyDeviceToDevice), "copy pre");
+    check(cudaMemcpyAsync(scratch, pre_dev, (size_t) rows * cols * sizeof(float), cudaMemcpyDeviceToDevice, s), "copy pre");
     basalt::prefill::r_narrow((uint16_t*) scratch, rows * cols, s);
     check(cudaStreamSynchronize(s), "sync narrow");
     std::vector<uint16_t> narrow((size_t) rows * cols), alias((size_t) rows * cols);
@@ -148,21 +174,28 @@ int main(int argc, char** argv) {
 
     int64_t checks = 0, fails = 0;
     const std::vector<int64_t> widths = selftest ? std::vector<int64_t>{2} : std::vector<int64_t>{2, 7, 256, 257};
+    std::vector<float> base_h;
+    base_h.reserve((size_t) w_max * q_rows);   // the widest base row count: one scratch for all four fields
     for (int64_t w : widths) {
         std::vector<float> mixed_h((size_t) w * N), attn_f((size_t) w * ZV);
         fill_rows(mixed_h, w, N, 31u, -1.f, 1.f);
         fill_rows(attn_f, w, ZV, 43u, -2.f, 2.f);
         std::vector<uint16_t> attn_h_h((size_t) w * ZV);
         for (int64_t i = 0; i < w * ZV; ++i) attn_h_h[i] = __float2half_rn(attn_f[i]);
-        check(cudaMemcpy(mixed, mixed_h.data(), mixed_h.size() * 4, cudaMemcpyHostToDevice), "up mixed");
-        check(cudaMemcpy(attn_h, attn_h_h.data(), attn_h_h.size() * 2, cudaMemcpyHostToDevice), "up attn");
-
+        check(cudaMemcpyAsync(mixed, mixed_h.data(), mixed_h.size() * 4, cudaMemcpyHostToDevice, s), "up mixed");
+        check(cudaMemcpyAsync(attn_h, attn_h_h.data(), attn_h_h.size() * 2, cudaMemcpyHostToDevice, s), "up attn");
+        // the base under both shapes, the same rows: uploaded before the chunk and again before the
+        // stepped sequence, so neither mode computes on the other mode's result
+        stage_base(q_st, base_h, w, q_rows, 131u, s, "up base q");
+        stage_base(k_st, base_h, w, k_rows, 137u, s, "up base k");
+        stage_base(v_st, base_h, w, k_rows, 149u, s, "up base v");
+        stage_base(bo_f32, base_h, w, ZV, 151u, s, "up base o");
         // chunk: deltas into FP32, snapshots, one narrowing, the BF16 rows read back
         lora_qkv(l, mixed, q_st, k_st, v_st, w, s, "chunk_qkv");
     check(cudaStreamSynchronize(s), "sync");
-        check(cudaMemcpy(pre_q, q_st, (size_t) w * q_rows * 4, cudaMemcpyDeviceToDevice), "snap pre q");
-        check(cudaMemcpy(pre_k, k_st, (size_t) w * k_rows * 4, cudaMemcpyDeviceToDevice), "snap pre k");
-        check(cudaMemcpy(pre_v, v_st, (size_t) w * k_rows * 4, cudaMemcpyDeviceToDevice), "snap pre v");
+        check(cudaMemcpyAsync(pre_q, q_st, (size_t) w * q_rows * 4, cudaMemcpyDeviceToDevice, s), "snap pre q");
+        check(cudaMemcpyAsync(pre_k, k_st, (size_t) w * k_rows * 4, cudaMemcpyDeviceToDevice, s), "snap pre k");
+        check(cudaMemcpyAsync(pre_v, v_st, (size_t) w * k_rows * 4, cudaMemcpyDeviceToDevice, s), "snap pre v");
         narrow_qkv(q_st, k_st, v_st, w, s, "chunk_narrow_qkv");
     check(cudaStreamSynchronize(s), "sync");
         std::vector<uint16_t> q_c((size_t) w * q_rows), k_c((size_t) w * k_rows), v_c((size_t) w * k_rows);
@@ -171,7 +204,7 @@ int main(int argc, char** argv) {
         check(cudaMemcpy(v_c.data(), v_st, v_c.size() * 2, cudaMemcpyDeviceToHost), "back chunk v");
         lora_o(l, attn_f.data(), attn_f32, bo_f32, w, s, "chunk_o");
     check(cudaStreamSynchronize(s), "sync");
-        check(cudaMemcpy(pre_o, bo_f32, (size_t) w * ZV * 4, cudaMemcpyDeviceToDevice), "snap pre o");
+        check(cudaMemcpyAsync(pre_o, bo_f32, (size_t) w * ZV * 4, cudaMemcpyDeviceToDevice, s), "snap pre o");
         basalt::prefill::r_narrow((uint16_t*) bo_f32, w * ZV, s);
         check(cudaMemcpyAsync(bo, bo_f32, (size_t) w * ZV * 2, cudaMemcpyDeviceToDevice, s), "chunk bo copy");
         check(cudaStreamSynchronize(s), "sync chunk");
@@ -181,44 +214,61 @@ int main(int argc, char** argv) {
         const int64_t bad_k = alias_bad((const uint16_t*) k_st, pre_k, w, k_rows, scratch, s);
         const int64_t bad_v = alias_bad((const uint16_t*) v_st, pre_v, w, k_rows, scratch, s);
         const int64_t bad_o = alias_bad(bo, pre_o, w, ZV, scratch, s);
-        (void) checks;
-
-        // stepped: the same rows, one at a time, the same staging buffers
+        checks += 4;   // the chunk shape's four aliasing checks
+        // stepped: the same rows, one at a time, each row into its own staging slot, the base restored
+        stage_base(q_st, base_h, w, q_rows, 131u, s, "up base q step");
+        stage_base(k_st, base_h, w, k_rows, 137u, s, "up base k step");
+        stage_base(v_st, base_h, w, k_rows, 149u, s, "up base v step");
+        stage_base(bo_f32, base_h, w, ZV, 151u, s, "up base o step");
+        check(cudaMemcpyAsync(attn_f32, attn_f.data(), (size_t) w * ZV * 4, cudaMemcpyHostToDevice, s), "up widened step");
         std::vector<uint16_t> q_s((size_t) w * q_rows), k_s((size_t) w * k_rows), v_s((size_t) w * k_rows), o_s((size_t) w * ZV);
-        for (int64_t r = 0; r < w; ++r) {
-            lora_qkv(l, mixed + r * N, q_st, k_st, v_st, 1, s, "step_qkv");
-    check(cudaStreamSynchronize(s), "sync");
-            check(cudaMemcpy(pre_q, q_st, (size_t) q_rows * 4, cudaMemcpyDeviceToDevice), "snap pre q row");
-            check(cudaMemcpy(pre_k, k_st, (size_t) k_rows * 4, cudaMemcpyDeviceToDevice), "snap pre k row");
-            check(cudaMemcpy(pre_v, v_st, (size_t) k_rows * 4, cudaMemcpyDeviceToDevice), "snap pre v row");
-            narrow_qkv(q_st, k_st, v_st, 1, s, "step_narrow_qkv");
-    check(cudaStreamSynchronize(s), "sync");
-            check(cudaMemcpy(q_s.data() + r * q_rows, q_st, (size_t) q_rows * 2, cudaMemcpyDeviceToHost), "back step q");
-            check(cudaMemcpy(k_s.data() + r * k_rows, k_st, (size_t) k_rows * 2, cudaMemcpyDeviceToHost), "back step k");
-            check(cudaMemcpy(v_s.data() + r * k_rows, v_st, (size_t) k_rows * 2, cudaMemcpyDeviceToHost), "back step v");
-            lora_o(l, attn_f.data() + r * ZV, attn_f32, bo_f32, 1, s, "step_o");
-    check(cudaStreamSynchronize(s), "sync");
-            check(cudaMemcpy(pre_o, bo_f32, (size_t) ZV * 4, cudaMemcpyDeviceToDevice), "snap pre o row");
-            basalt::prefill::r_narrow((uint16_t*) bo_f32, ZV, s);
-            check(cudaMemcpyAsync(bo + r * ZV, bo_f32, (size_t) ZV * 2, cudaMemcpyDeviceToDevice, s), "step bo copy");
-            check(cudaStreamSynchronize(s), "sync step");
-            check(cudaMemcpy(o_s.data() + r * ZV, bo, (size_t) ZV * 2, cudaMemcpyDeviceToHost), "back step o");
+        for (int64_t r = 0; r < w; ++r) {   // one row per launch, each into its own slot; the stream orders
+                                            // them the way the engine orders its decode windows
+            lora_qkv(l, mixed + r * N, q_st + r * q_rows, k_st + r * k_rows, v_st + r * k_rows, 1, s, "step_qkv");
+            std::string ke;
+            if (!basalt::kernels::loop_lora_rows(l.o, attn_f32 + r * ZV, (int) ZV, bo_f32 + r * ZV, (int) ZV, 1, l.tmp, s, ke)) {
+                std::fprintf(stderr, "step o row %lld: %s\n", (long long) r, ke.c_str()); std::exit(1); }
         }
+        check(cudaStreamSynchronize(s), "sync step rows");
+        // the same staging gate as the chunk, run once over the whole width: snapshot, narrow, read back.
+        // Narrowing the whole array in place compacts the BF16 rows to the front, so the aliasing check
+        // below sees the same contiguous layout it sees for the chunk.
+        check(cudaMemcpyAsync(pre_q, q_st, (size_t) w * q_rows * 4, cudaMemcpyDeviceToDevice, s), "snap pre q step");
+        check(cudaMemcpyAsync(pre_k, k_st, (size_t) w * k_rows * 4, cudaMemcpyDeviceToDevice, s), "snap pre k step");
+        check(cudaMemcpyAsync(pre_v, v_st, (size_t) w * k_rows * 4, cudaMemcpyDeviceToDevice, s), "snap pre v step");
+        narrow_qkv(q_st, k_st, v_st, w, s, "step_narrow_qkv");
+        check(cudaStreamSynchronize(s), "sync step narrow");
+        check(cudaMemcpy(q_s.data(), q_st, q_s.size() * 2, cudaMemcpyDeviceToHost), "back step q");
+        check(cudaMemcpy(k_s.data(), k_st, k_s.size() * 2, cudaMemcpyDeviceToHost), "back step k");
+        check(cudaMemcpy(v_s.data(), v_st, v_s.size() * 2, cudaMemcpyDeviceToHost), "back step v");
+        check(cudaMemcpyAsync(pre_o, bo_f32, (size_t) w * ZV * 4, cudaMemcpyDeviceToDevice, s), "snap pre o step");
+        basalt::prefill::r_narrow((uint16_t*) bo_f32, w * ZV, s);
+        check(cudaMemcpyAsync(bo, bo_f32, (size_t) w * ZV * 2, cudaMemcpyDeviceToDevice, s), "step bo copy");
+        check(cudaStreamSynchronize(s), "sync step");
+        check(cudaMemcpy(o_s.data(), bo, o_s.size() * 2, cudaMemcpyDeviceToHost), "back step o");
+        // the single-row shape gets the same staging gate as the chunk: its own slots and its own narrow
+        const int64_t sq_q = alias_bad((const uint16_t*) q_st, pre_q, w, q_rows, scratch, s);
+        const int64_t sq_k = alias_bad((const uint16_t*) k_st, pre_k, w, k_rows, scratch, s);
+        const int64_t sq_v = alias_bad((const uint16_t*) v_st, pre_v, w, k_rows, scratch, s);
+        const int64_t sq_o = alias_bad(bo, pre_o, w, ZV, scratch, s);
         checks += 4;
         int64_t bq = 0, bk = 0, bv = 0, bo_ = 0;
-        for (int64_t i = 0; i < q_rows; ++i) if (q_c[i] != q_s[i]) ++bq;
-        for (int64_t i = 0; i < k_rows; ++i) { if (k_c[i] != k_s[i]) ++bk; if (v_c[i] != v_s[i]) ++bv; }
-        for (int64_t i = 0; i < ZV; ++i) if (o_c[i] != o_s[i]) ++bo_;
-        // staging/order is gated bitwise above (alias_bad); the batched-vs-single delta is reported
-        int64_t ndep = bq + bk + bv + bo_;   // loop_lora_rows with n=w vs n=1, not a staging failure
-        (void) ndep;
+        for (int64_t i = 0; i < w * q_rows; ++i) if (q_c[i] != q_s[i]) ++bq;
+        for (int64_t i = 0; i < w * k_rows; ++i) { if (k_c[i] != k_s[i]) ++bk; if (v_c[i] != v_s[i]) ++bv; }
+        for (int64_t i = 0; i < w * ZV; ++i) if (o_c[i] != o_s[i]) ++bo_;
+        // the base and the staging are part of the case now, so an unequal row is a defect and not a
+        // report-only signal: n=w and n=1 must land the same BF16 rows on the same base
         checks += 4;
-        std::printf("  w=%lld chunk_vs_stepped q=%lld k=%lld v=%lld o=%lld total=%lld  alias q=%lld k=%lld v=%lld o=%lld %s\n",
+        std::printf("  w=%lld chunk_vs_stepped q=%lld k=%lld v=%lld o=%lld total=%lld  alias_chunk q=%lld k=%lld v=%lld o=%lld"
+                    " alias_step q=%lld k=%lld v=%lld o=%lld %s\n",
                     (long long) w, (long long) bq, (long long) bk, (long long) bv, (long long) bo_, (long long) (bq + bk + bv + bo_),
                     (long long) bad_q, (long long) bad_k, (long long) bad_v, (long long) bad_o,
-                    (bad_q || bad_k || bad_v || bad_o) ? "FAIL" : (bq || bk || bv || bo_ ? "N-DEP" : ""));
+                    (long long) sq_q, (long long) sq_k, (long long) sq_v, (long long) sq_o,
+                    (bad_q || bad_k || bad_v || bad_o || sq_q || sq_k || sq_v || sq_o) ? "FAIL"
+                    : (bq || bk || bv || bo_ ? "MISMATCH" : ""));
         std::fflush(stdout);
-        if (bad_q || bad_k || bad_v || bad_o) fails += 1;
+        if (bad_q || bad_k || bad_v || bad_o || sq_q || sq_k || sq_v || sq_o) fails += 1;
+        if (bq || bk || bv || bo_) fails += 1;
     }
     check(cudaStreamDestroy(s), "destroy stream");
     std::printf("CHECKS %lld FAILED %lld\n", (long long) checks, (long long) fails);
