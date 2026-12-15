@@ -3,7 +3,9 @@ effort vocabulary rendered by both models' templates. No engine, no pack."""
 from __future__ import annotations
 
 import http.client
+import importlib
 import json
+import pkgutil
 import unittest
 from pathlib import Path
 
@@ -18,6 +20,7 @@ from serve.models.hy4flash import Hy4Flash
 from serve.models.inkling2 import Inkling2
 from serve.models.qwen import Qwen
 from serve.models.qwen4 import Qwen4
+from serve.models import Dialect
 from serve.router import Router
 from serve.service import Service
 from serve.util.text import ByteTokenizer
@@ -123,10 +126,25 @@ def tier_service(dialect, source="", effort=None):
 def dialect_services(effort=None):
     return [(name, tier_service(dialect, source, effort)) for name, dialect, source in (
         ("qwen", Qwen(), TEMPLATE.read_text(encoding="utf-8")), ("qwen4", Qwen4(), ""), ("deepseek41", DeepSeek41(), ""),
-        ("ernie55", Ernie55(), ""), ("glm5next", Glm5Next(), fixture("glm5next_chat_template.jinja")),
+        ("ernie55", Ernie55(), ""),
+        ("glm5next", Glm5Next(), fixture("glm5next_chat_template.jinja")),
         ("hy4flash", Hy4Flash(), fixture("hy4_flash_chat_template.jinja")),
         ("inkling2", Inkling2(), fixture("inkling2_chat_template.jinja")),
         ("gemma4", Gemma4(), fixture("gemma4_chat_template.jinja")))]
+
+
+def concrete_dialects():
+    """Every Dialect subclass defined in a serve/models module (the base class itself lives in the package and is
+    skipped; no module defines an abstract intermediate, so each subclass is a model's dialect)."""
+    for info in pkgutil.iter_modules(importlib.import_module("serve.models").__path__):
+        importlib.import_module(f"serve.models.{info.name}")
+    found, todo = set(), [Dialect]
+    while todo:
+        for sub in todo.pop().__subclasses__():
+            todo.append(sub)
+            if sub.__module__.startswith("serve.models."):
+                found.add(sub)
+    return found
 
 
 def rendered(svc, spelling):
@@ -138,6 +156,12 @@ def rendered(svc, spelling):
 class EffortTiers(unittest.TestCase):
     """/v1/models `reasoning.supported_efforts` and `default_effort`, read from what each model's template does with
     a request's effort (Service.effort_tiers), not listed per dialect."""
+
+    def test_every_dialect_is_in_dialect_services(self):
+        covered = {type(svc.dialect) for _, svc in dialect_services()}
+        for dialect in sorted(concrete_dialects() - covered, key=lambda c: c.__name__):
+            self.fail(f"{dialect.__module__}.{dialect.__name__} is not in dialect_services(): add its chat template "
+                      f"there so the effort tier checks cover it")
 
     def test_every_listed_tier_is_a_distinct_level_and_none_is_last(self):
         for name, svc in dialect_services():
