@@ -215,6 +215,32 @@ class SingleModelMetrics(unittest.TestCase):
         data = json.loads(raw)
         self.assertEqual(data["engine"]["model"], "TestModel")
 
+    def test_resident_expert_amount_and_requested_budget_are_distinct(self):
+        from serve.engine.process import info_facts
+
+        path = "/metrics?format=prometheus"
+        status, _, text = self.request("GET", path)
+        self.assertEqual(status, 200)
+        self.assertNotIn("basalt_ram_experts_bytes", text)
+        self.assertNotIn("basalt_resident_budget_requested_bytes", text)
+        self.engine.info = info_facts("INFO ram_experts_mib=0")
+        status, _, text = self.request("GET", path)
+        self.assertEqual(status, 200)
+        self.assertIn('basalt_ram_experts_bytes{model_name="TestModel"} 0', text)
+        self.assertNotIn("basalt_resident_budget_requested_bytes", text)
+
+        self.engine.info.update(info_facts("INFO ram_experts_mib=8192 resident_budget_requested_bytes=25769803776"))
+        status, _, raw = self.request("GET", "/metrics")
+        self.assertEqual(status, 200)
+        engine = json.loads(raw)["engine"]
+        self.assertEqual(engine["resident_budget_requested_bytes"], 24 << 30)
+        self.assertEqual(engine["ram_experts_mib"], 8192)
+        status, _, text = self.request("GET", path)
+        self.assertEqual(status, 200)
+        assert_valid_prometheus(self, text)
+        self.assertIn('basalt_ram_experts_bytes{model_name="TestModel"} 8589934592', text)
+        self.assertIn('basalt_resident_budget_requested_bytes{model_name="TestModel"} 25769803776', text)
+
     def test_prometheus_via_accept_and_query(self):
         # Run one completion so counters & histograms are populated
         st, _, _ = self.request("POST", "/v1/chat/completions", {
