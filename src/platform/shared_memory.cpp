@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
+#include <string>
 #include <thread>
 
 #if defined(_WIN32)
@@ -156,6 +158,15 @@ bool SharedMemoryRegion::pid_alive(uint64_t pid) {
     return w == WAIT_TIMEOUT;
 #else
     if ((pid_t) pid == getpid()) return true;
+    // a zombie answers kill(pid, 0) but will never load anything: its state field is 'Z'
+    if (FILE* fh = std::fopen(("/proc/" + std::to_string(pid) + "/stat").c_str(), "r")) {
+        char buf[512];
+        const size_t n = std::fread(buf, 1, sizeof(buf) - 1, fh);
+        std::fclose(fh);
+        const std::string stat(buf, n);
+        const auto close_paren = stat.rfind(')');
+        if (close_paren != std::string::npos && close_paren + 2 < stat.size() && stat[close_paren + 2] == 'Z') return false;
+    }
     return kill((pid_t) pid, 0) == 0 || errno != ESRCH;
 #endif
 }
