@@ -36,7 +36,7 @@ Inputs
   --verify PACK      read PACK back against its source --gguf: every section's SHA-256, and every source tensor's
                      bytes (type, shape and SHA-256) at the place the pack's index and layout name; writes nothing.
                      A pack made with --nvfp4 is checked by repeating its roundings
-  --dspark FILE      deepseek41 only: the DSpark drafter GGUF, stored whole as the dspark/gguf section
+  --dspark FILE|DIR  deepseek41 only: the drafter GGUF or the matching release directory with its mtp.* shards
   --mtp-source DIR   the draft layer's BF16 tensors from `mtp_fetch.py fetch --out DIR`; without it there is no drafter
   --mtp-dense FILE   a tuned `mtp/dense` section (raw bytes, same layout as the source; needs --mtp-source); the packs
                      with a self-distilled MTP layer carry one. Its size is checked and its SHA-256 goes to meta.mtp.
@@ -182,7 +182,7 @@ import arch as A  # noqa: E402
 import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q4  # noqa: E402
 import tiktoken_tokenizer as TT  # noqa: E402
-from model_file import TENSOR_ALIGN, ModelFile  # noqa: E402
+from model_file import TENSOR_ALIGN, ModelFile, ModelWriter  # noqa: E402
 from convert_job import (DryWriter, Job, MTP_LAYER_SECTIONS, die, fingerprint, mtp_lost_matrices,  # noqa: E402
                          mtp_lost_note, source_record)
 from convert_splice import (add_dense_i8, add_dspark, check_dspark, dspark_record, splice_dense_i8,  # noqa: E402
@@ -272,10 +272,12 @@ def convert(a) -> None:
     if arch.needs_hf_dir != (hf_dir is not None):
         die(f"{arch.name} packs {'need' if arch.needs_hf_dir else 'take no'} --hf-dir")
     dspark = Path(a.dspark) if getattr(a, "dspark", None) else None
+    draft_dir = dspark is not None and dspark.is_dir()
     if dspark is not None:
         if not arch.dspark_ok:
             die(f"{arch.name} packs take no --dspark drafter")
-        check_dspark(dspark)
+        if not draft_dir:
+            check_dspark(dspark)
     vision = arch.side_sections and not a.no_vision
     if arch.mmproj_only and a.mmproj and not a.no_vision:
         vision = True
@@ -284,7 +286,7 @@ def convert(a) -> None:
         if head[:4] != b"GGUF" or arch.projector_type.encode() not in head:
             die(f"{a.mmproj} is not a {arch.projector_type} projector GGUF")
     if a.sections_from:
-        base = ModelFile(a.sections_from) if Path(a.sections_from).is_file() else die(f"missing input: {a.sections_from}")
+        base = ModelFile(a.sections_from, one_file=True) if Path(a.sections_from).is_file() else die(f"missing input: {a.sections_from}")
         if a.mtp_source or a.mtp_dense or a.draft_vocab or a.mmproj or a.no_vision or getattr(a, "dspark", None):
             die("--sections-from supplies the drafter and vision sections; do not combine it with "
                 "--mtp-source, --mtp-dense, --draft-vocab, --mmproj, --dspark or --no-vision")
@@ -362,6 +364,10 @@ def convert(a) -> None:
             print("planning sections:" if dry else "writing sections:", flush=True)
             for p in export_tokenizer(model.paths[0], Path(tmp)):
                 job.file(f"tokenizer/{p.name}", p)
+            draft_sources = []
+            if draft_dir:
+                import checkpoint_deepseek41 as D
+                draft_sources = D.write_dspark(job, dspark, kv, a.name, a.workers, source_record)
             job.chunks("dense", dense.chunks())
             job.bytes("dense.index", dense.index_text())
             if experts is not None:
@@ -465,10 +471,11 @@ def convert(a) -> None:
                         job.bytes(name, data)
                     else:
                         job.file(name, src, off, size)
-            if dspark is not None:
+            if dspark and not draft_dir:
                 job.file("dspark/gguf", dspark)
+                draft_sources.append(source_record(dspark))
 
-            sources = [source_record(p) for p in model.paths + ([mmproj] if vision and base is None else []) + ([dspark] if dspark else [])]
+            sources = [source_record(p) for p in model.paths + ([mmproj] if vision and base is None else [])] + draft_sources
             meta = {
                 "format": "basalt", "version": 2, "name": a.name,
                 "converter": {"tool": "tools/convert/convert.py"},
@@ -486,7 +493,7 @@ def convert(a) -> None:
                                                             if mtp.tuned else {"tuning": None})},
                 "vision": base_meta.get("vision") if base is not None else None if not vision else {"mmproj": "vision/mmproj", "mmproj_bytes": mmproj.stat().st_size,
                                                     "extra": [v[0] for v in vision_extra]},
-                **({"dspark": dspark_record(dspark)} if dspark else {}),
+                **({"dspark": dspark_record(dict(job.rows)["dspark/gguf"])} if dspark else {}),
                 **({"dspark": base_meta["dspark"]} if base is not None and "dspark" in base_meta else {}),
                 **({"dfly2": base_meta["dfly2"]} if base is not None and "dfly2" in base_meta else {}),
                 **({"dflash2": base_meta["dflash2"]} if base is not None and "dflash2" in base_meta else {}),
@@ -572,7 +579,7 @@ def main():
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
     ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
-    ap.add_argument("--dspark", metavar="FILE", help="deepseek41: the DSpark drafter GGUF, stored whole as dspark/gguf")
+    ap.add_argument("--dspark", metavar="FILE|DIR", help="deepseek41: DSpark GGUF or (with --gguf) the matching release directory")
     ap.add_argument("--dfly", metavar="FILE", help="hy4flash: the DFly2 drafter's safetensors (model.dfly_layers.*), stored whole as dfly")
     ap.add_argument("--experts-mxfp8", metavar="LAYERS",
                     help="the layers (e.g. 0,5,10-12) whose routed experts are MXFP8, rounded once from BF16: with a gemma4 "
@@ -585,6 +592,9 @@ def main():
     ap.add_argument("--undo-dir", metavar="DIR", help="with --into: a new directory for what --roll-back restores")
     ap.add_argument("--roll-back", action="store_true", help="with --into and --undo-dir: restore the pack as it was")
     ap.add_argument("--out", help="the .basalt file to write")
+    ap.add_argument("--max-part-gb", type=float, default=480, metavar="GB",
+                    help="largest file of a pack, in GB of 10^9 bytes (default 480; Hugging Face takes 500): a pack over it "
+                         "is cut at section boundaries into NAME-01.basalt, NAME-02.basalt, ...; one section over it is an error")
     ap.add_argument("--mtp-source", metavar="DIR", help="the drafter's BF16 tensors written by tools/convert/mtp_fetch.py fetch")
     ap.add_argument("--mtp-dense", metavar="FILE", help="a tuned (self-distilled) mtp/dense section to embed (needs --mtp-source)")
     ap.add_argument("--draft-vocab", metavar="FILE", help="int32 token ids the draft head may propose (needs --mtp-source)")
@@ -673,6 +683,11 @@ def main():
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf (except inkling2): print every section's offset and size without writing the output pack")
     a = ap.parse_args()
+    if a.max_part_gb <= 0:
+        ap.error("--max-part-gb must be above 0")
+    global _PART_CUT
+    _PART_CUT = (a.out, int(a.max_part_gb * 1e9)) if a.out and not (a.into or a.dry_run or a.verify) else None
+    ModelWriter.section_limit = int(a.max_part_gb * 1e9)
     if a.ngram_from_base and not a.exl3:
         ap.error("--ngram-from-base needs --exl3")
     if a.exl3 and (a.verify or a.dspark or a.dfly or a.dmtp or a.into or a.undo_dir or a.roll_back or a.requant_dense_q6k
@@ -896,5 +911,24 @@ def main():
     convert(a)
 
 
+_PART_CUT: tuple[str, int] | None = None
+
+
+def cut_into_parts() -> list[str]:
+    """After a conversion: a pack over --max-part-gb is cut where it lies into NAME-01.basalt, NAME-02.basalt, ..."""
+    if _PART_CUT is None or not Path(_PART_CUT[0]).is_file() or Path(_PART_CUT[0]).stat().st_size <= _PART_CUT[1]:
+        return []
+    import model_file as M
+    try:
+        files = M.split_in_place(_PART_CUT[0], _PART_CUT[1])
+        M.ModelFile(files[0])
+    except (ValueError, OSError) as e:
+        die(f"{_PART_CUT[0]}: {e}")
+    for f in files:
+        print(f"part {f}  {Path(f).stat().st_size} bytes")
+    return files
+
+
 if __name__ == "__main__":
     main()
+    cut_into_parts()

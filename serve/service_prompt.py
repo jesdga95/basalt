@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 
 from serve.engine.errors import EngineStarting, ModelBusy
-from serve.frontend import effort_kwargs, images_of, mark_think_literals, media_of, unmark_think_literals
+from serve.frontend import EFFORT_TIERS, effort_kwargs, images_of, mark_think_literals, media_of, unmark_think_literals
 from serve.prompt import CTX_SLACK, PromptText, overflow_error, room_error
 from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES
@@ -21,6 +21,50 @@ class ServicePrompt:
         if kwargs.get("reasoning_effort") not in (None, ""):
             kwargs = dict(kwargs, reasoning_effort=self.dialect.effort_level(kwargs["reasoning_effort"]))
         return self.dialect.template_kwargs(kwargs)
+
+    def effort_tiers(self) -> tuple[list[str], str | None]:
+        """(supported efforts, default effort) of this model, read from what its template does with each. Every client
+        tier (`EFFORT_TIERS`, highest first) and `none` takes the request's path (`effort_kwargs`, `thinking_kwargs`,
+        `render_text`) on a probe conversation; tiers that render the same prompt are one level, listed under the
+        highest client tier that reaches it (`minimal` is thinking off, so not a level, where the template has no such
+        level), a tier the template refuses is not listed, and `none` comes last. The default is the level a request naming no effort
+        renders as (the server's `--reasoning-effort` when set): `none` when it is thinking off, `None` for a model
+        with no effort levels."""
+        if not self.dialect.caps["supports_reasoning_effort"]:
+            return ["none"], None
+        key = (self.template, self.dialect, self.reasoning_effort)
+        if self._effort_probe is not None and self._effort_probe[0] == key:
+            return self._effort_probe[1]
+        probe = [{"role": "user", "content": "hi"}]
+
+        def request(spelling) -> tuple[dict, str | None]:
+            """The kwargs a request naming `spelling` renders with, and that prompt (None: the template refuses it)."""
+            kwargs = self.thinking_kwargs(effort_kwargs(spelling) if spelling else {})
+            try:
+                return kwargs, self.render_text(probe, None, kwargs)[0]
+            except ValueError:
+                return kwargs, None
+        levels: dict[str, str] = {}                  # rendered prompt -> the highest client tier that reaches it
+        for tier in EFFORT_TIERS:
+            kwargs, rendered = request(tier)
+            if rendered is not None and kwargs.get("enable_thinking") is not False:
+                levels.setdefault(rendered, tier)
+        kwargs, rendered = request(None)
+        default = "none" if kwargs.get("enable_thinking") is False else levels.get(rendered)
+        result = ([*levels.values(), "none"], default)
+        self._effort_probe = (key, result)
+        return result
+
+    def supported_efforts(self) -> list[str]:
+        return self.effort_tiers()[0]
+
+    def default_effort(self) -> str | None:
+        return self.effort_tiers()[1]
+
+    def reasoning_entry(self) -> dict:
+        """The `reasoning` object of this model's row in /v1/models."""
+        supported, default = self.effort_tiers()
+        return {"supported_efforts": supported, "default_effort": default}
 
     def render_prompt(self, messages, tools, kwargs) -> str:
         """Render the template. With `effort_end`, a non-default effort is rendered as the default up to the answer
@@ -300,14 +344,17 @@ class ServicePrompt:
                 rows.append((-1 if slot is None else slot, dict(st)))
         if not rows:
             return None
-        parts, total = [], 0.0
+        parts = []
+        total: float | None = 0.0
         for slot, st in sorted(rows, key=lambda r: r[0]):
             seen = now - st["first_token"]
             rate = st["generated"] / seen if seen >= LIVE_MIN_S else None   # too soon after the first token for a rate
-            total += rate or 0.0
+            # A partial sum would understate throughput while another slot warms up.
+            total = total + rate if total is not None and rate is not None else None
             parts.append(f"{slot_tag(None if slot < 0 else slot)} tg={st['generated']}/{st.get('max_tokens')}"
                          + (f" {rate:.1f}t/s" if rate is not None else ""))
-        return "[server] live | " + " | ".join(parts) + f" | total {total:.0f}t/s"
+        speed = f"{total:.0f}t/s" if total is not None else "--"
+        return "[server] live | " + " | ".join(parts) + f" | total {speed}"
 
     def _progress(self, last_print, every=1.0, st=None):
         """Print progress while a request runs: its prompt read, then the shared live line. The common case, nothing

@@ -370,14 +370,14 @@ __device__ __forceinline__ void gate_up_item(const Plan& P, const NativeExpertLa
 }
 
 /// Gate/up with the SwiGLU: work item blockIdx.x = tile * (2 n_ff / ROWS) + row block.
-template<int TY, int K, class C>
+template<int TY, int K, class C, bool PDL = true>
 __global__ void __launch_bounds__(C::NT, 2) gate_up_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ X,
                                                            uint16_t* __restrict__ H) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem[];
     const int nblk = 2 * (int) L.n_ff / C::ROWS;
     const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
-    gate_up_item<TY, K, C, true>(P, L, X, H, smem, tile, rblk);
+    gate_up_item<TY, K, C, PDL>(P, L, X, H, smem, tile, rblk);
 #else
     (void) P; (void) L; (void) X; (void) H;
     __trap();
@@ -495,14 +495,14 @@ __device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayou
 }
 
 /// Down: work item blockIdx.x = tile * (n_embd / ROWS) + row block.
-template<int TY, int K, class C, class F>
+template<int TY, int K, class C, class F, bool PDL = true>
 __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ H,
                                                         float* __restrict__ out, F f, bool fin) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem[];
     const int nblk = (int) L.n_embd / C::ROWS;
     const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
-    down_item<TY, K, C, F, true>(P, L, H, out, f, fin, smem, tile, rblk);
+    down_item<TY, K, C, F, PDL>(P, L, H, out, f, fin, smem, tile, rblk);
 #else
     (void) P; (void) L; (void) H; (void) out; (void) f; (void) fin;
     __trap();

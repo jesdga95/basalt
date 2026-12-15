@@ -115,6 +115,18 @@ void prompt_windows() {
         check(a.grid == 8192 && a.end == 8192, "the between minimum leaves a read with no slot running on its alone grid");
     }
     {
+        // Peer between-chunks model (window_rows=4096, alone_rows=0): chunks only when another slot decodes and span >= 2*4096.
+        const PromptGridSlice bp = plan_prompt_grid(0, 20000, true, true, 4096, 0, kInf, false);
+        check(bp.grid == 4096 && bp.end == 4096 && bp.between && !bp.beside && bp.next_n == 0,
+              "peer between-chunks slices active reads on 4096-token boundaries");
+        const PromptGridSlice bs_short = plan_prompt_grid(0, 7000, true, true, 4096, 0, kInf, true);
+        check(bs_short.grid == 0 && bs_short.end == 7000 && !bs_short.between && !bs_short.beside,
+              "peer between-chunks keeps reads under 2*4096 in one part");
+        const PromptGridSlice solo = plan_prompt_grid(0, 20000, true, false, 4096, 0, kInf, false);
+        check(solo.grid == 0 && solo.end == 20000 && !solo.between && !solo.beside,
+              "peer between-chunks with alone_rows=0 reads whole when no other slot decodes");
+    }
+    {
         // Models that read beside windows keep beside=true and window_rows without lookahead.
         const PromptGridSlice bs = plan_prompt_grid(0, 25000, true, true, 4096, 4096, 64);
         check(bs.grid == 4096 && bs.end == 4096 && bs.beside && !bs.between && bs.next_n == 0,

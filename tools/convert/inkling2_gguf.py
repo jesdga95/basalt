@@ -361,7 +361,7 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
         expert_type = experts_gu[0][1].type_id
 
     kv = _map_kv(src_kv, name, expert_type)
-    base = ModelFile(a.sections_from) if a.sections_from else None
+    base = ModelFile(a.sections_from, one_file=True) if a.sections_from else None
     mmproj = pathlib.Path(a.mmproj) if a.mmproj else None
     if mmproj and not mmproj.is_file():
         die(f"missing --mmproj: {mmproj}")
