@@ -105,11 +105,12 @@ bool Prefill::set_peer(core::PeerExperts* peer, std::string& err) {
     std::string e2;
     const bool ok = pp->share->open(prim, pp->dev, share_dims(pp->T_max, pp->G, mmq_plan()), e2);
     size_t fb = 0, tb = 0;
+    const size_t raw_bytes = peer_raw_bytes();   // 0 when the layout holds no blob: no share to take
     bool raw_ok = false;
     {
         const core::OnDevice od(pp->dev);
-        raw_ok = ok && cudaMalloc((void**) &pp->raw, peer_raw_bytes()) == cudaSuccess;
-        if (ok && !raw_ok) {
+        raw_ok = ok && raw_bytes > 0 && cudaMalloc((void**) &pp->raw, raw_bytes) == cudaSuccess;
+        if (ok && raw_bytes > 0 && !raw_ok) {
             cudaGetLastError();
             pp->raw = nullptr;
         }
@@ -123,7 +124,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, std::string& err) {
     if (raw_ok) {
         const core::DeviceRates r0 = core::device_rates(prim), r1 = core::device_rates(pp->dev);
         pp->rates = share_rates(r0.link_bytes, r0.sm_hz, r1.link_bytes, r1.sm_hz, N, FF);
-    } else {
+    } else if (raw_bytes > 0) {
         basalt::log::warn("basalt prefill", "peer GPU %d: no room for its buffer of experts from host memory; it "
                           "computes only the experts it holds", pp->dev);
     }

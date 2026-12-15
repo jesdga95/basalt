@@ -178,6 +178,8 @@ void Prefill::Run::Chunk::Experts::Group::peer_ram_share() {
     }
     if (ram.empty()) return;
     const double in_row = (double) (mmq::q8_bytes(2, N) - mmq::q8_bytes(1, N)), out_row = 4.0 * (double) N;
+    // no read-ahead lead: a routed-only chunk streams no ring, and the experts this card copied ahead of the routing
+    // are left out of both sides of the price above
     const int take = peer_take(ppc->rates, ram_rows, main_rows, main_bytes, rows_peer,
                                (double) lay.blob_size(l, ram.front()), in_row, out_row);
     on_peer_host.assign((size_t) m.g->n_expert, 0);
