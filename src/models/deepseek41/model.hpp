@@ -66,6 +66,9 @@ uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t);
 /// section's tensors at their payload sizes, each expert matrix scaled to the kept experts when a ranking profile trims
 /// it and padded as dspark_load.cpp allocates it.
 bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string& profile_dir, uint64_t& bytes, std::string& err);
+/// The device bytes of a session's drafter feature rows (DsparkDrafter::feature_floats over its window), 0 for a pack with
+/// no drafter.
+uint64_t dspark_feature_bytes(const Pack& pack);
 
 class DsModel final : public model::LoadedModel, private model::SplitHooks {
 public:
@@ -178,6 +181,17 @@ public:
     static void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
     /// The device bytes a card's sessions take before its expert tier opens: the tier's expert staging.
     uint64_t session_bytes() const;
+    /// The device bytes of the rows a session keeps in its fixed region of card `card`'s KV pool beside its layers' state:
+    /// the logits on the head card and, drafting, the drafter's feature rows (`logits_only`: the logits alone).
+    uint64_t session_rows_bytes(int card, bool logits_only = false) const;
+    /// The device memory a session past the first allocates on card `card` beside its pool pages (its ops' rotary
+    /// frequency tables; the scratch and window rows are the first session's), which the start takes out of the card's
+    /// pool budget for each such slot and --gpu-plan counts the same way.
+    uint64_t slot_buffer_bytes(int card) const;
+    /// The KV floor (--kv-pool full|N) on card `card` (core::KvFloorShape) from the pack and the flags alone, the one the
+    /// start holds and --gpu-plan lays out: a conversation maps a session's fixed region of the card's pool and its
+    /// kv-source layers' compressed rows; the expert tier, opened after it, keeps its least placement beside the staging.
+    core::KvFloorShape kv_floor_shape(int card) const;
     /// What card `card`'s expert tier leaves free beside its slots (ExpertTier::Reserve).
     core::ExpertTier::Reserve tier_reserve(int card) const;
     /// What card `card`'s expert tier is told of this model's experts and flags (its host buffers are `prompt_host()`).

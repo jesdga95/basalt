@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from serve.api.responses import error_body as responses_error_body
 from serve.engine.errors import EngineDied, EngineStuck, GpuBusy
 from serve.docs_api import INDEX as DOCS_INDEX, DocsError
-from serve.service import LOG_FIRST_LINES, LOG_MAX_LINES
+from serve.service_core import LOG_FIRST_LINES, LOG_MAX_LINES
 from serve.handler_body import BadBody
 
 

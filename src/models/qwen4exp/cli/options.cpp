@@ -139,6 +139,13 @@ std::optional<int> validate_kv_streaming(const Options& o) {
     return std::nullopt;
 }
 
+std::optional<int> lookup_window(const CommonOptions& o) {
+    if (o.suffix_draft <= 0 || o.spec < 2 || o.mtp_max_t != 0) return std::nullopt;
+    // the bonus stays within the fused ceilings for a default width; a wider --spec is the opt-in and keeps its width
+    return std::min(o.spec + 2, o.spec > basalt::kernels::kGlueMaxT ? basalt::kernels::kVerifySegMaxT
+                                                                     : basalt::kernels::kGlueMaxT);
+}
+
 bool normalize_speculation_options(Options& o) {
     // --serve with --spec 0 or 1: no speculation.  The drafter is not loaded, prompt lookup is off, and every step
     // is a one-token window through the verify path.
@@ -154,10 +161,9 @@ bool normalize_speculation_options(Options& o) {
     // --suffix-draft 0 turns it off.  The bonus stays within the fused ceilings (kGlueMaxT), so the default --spec 8
     // keeps main's 8-row window; a wider --spec is the opt-in, and the start keeps that width while every expert fits
     // beside the wider arena (load/cache_size.cpp: auto_window_rows).
-    if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
+    if (const auto width = lookup_window(o)) {
         o.mtp_max_t = o.spec;
-        o.spec = std::min(o.spec + 2, o.spec > basalt::kernels::kGlueMaxT ? basalt::kernels::kVerifySegMaxT
-                                                                          : basalt::kernels::kGlueMaxT);
+        o.spec = *width;
     }
     return no_spec;
 }

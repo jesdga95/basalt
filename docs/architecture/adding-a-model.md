@@ -52,6 +52,48 @@ A session forwards these to the shared pieces and writes none of them itself:
 The prompt read, the windows and their draw, the caches with their parked form, and the placement stay the model's: each port's
 grid, yield points, sync points and cache layout differ.
 
+## The KV floor
+
+`--kv-pool full|N` holds a floor of KV pages from start, and `--gpu-plan` lays out the same floor. A model with a KV pool
+writes one pure function per card that both use, from the pack and the flags alone (no session, no device memory):
+
+```cpp
+core::KvFloorShape kv_floor_shape(/* pack, flags, card */);
+// label: the card's name in a refusal ("CUDA1"), empty on one card
+// plan:  {slots, context, conv(p)}: the bytes of pages one conversation of p positions maps, drafter included, each
+//        cache's granules whole (core::kv_pages); `first` when the first slot maps differently
+// after: what opens after the floor on the card and must still fit (the expert tier's least placement), 0 when none
+```
+
+The start holds it with `core::hold_kv_floor(pool, floor, shape, budget, err)` (`core/pooled_kv.hpp`). The plan lays it
+with `model::plan_kv_floor` and `model::lay_kv_floor` (`model/memory_plan.hpp`), giving each card its free memory, the
+pool's budget and the pages its start holds already. Both refuse a floor with the same text and the same count that fits
+(`core::kv_floor_refusal`); a context one conversation does not fit is refused first, floor or not
+(`core::kv_pool_context_refusal`). A floor the expert tier counts as placed is passed to it through `TierAsk`.
+
+The room a refusal names is the same sum in both. The start reads the card's free memory once its buffers are placed; the
+plan subtracts the same buffers from the free memory it reads, each from the pure function its start allocates through:
+
+- a buffer's device memory is `core::cuda_malloc_bytes` of its size, one call per allocation the start makes (an arena is
+  one allocation, not the sum of what it carves);
+- the slots past the first take their own buffers out of the pool's budget by a pure function the plan calls too
+  (`slot_buffer_bytes` in `deepseek41` and `hy4flash`, `attach_bytes` in `gemma4`), never by a measured drop in free memory;
+- a check the start defers to its attach (`gemma4`: the pool's budget once the tier and the sessions are placed) is
+  checked by the plan as well, after the check before the tier;
+- what the pool keeps free beside the reserve is one rule both read (`qwen4exp`: `serve::pool_graph_headroom`).
+
+What stays apart is memory with no shape: the CUDA runtime's own (streams, graphs, kernel modules, the page tables of
+mapped host memory) and what the start's process holds before it reads the card. The start reads it in its free memory;
+the plan cannot, and names a room larger by that much. `qwen4exp` sizes what its start allocates after the expert cache
+with one function both call (`load/late_bytes.hpp`: the verify windows' arenas, the slots' window buffers, the drafter's
+bound head, the checkpoint spare, the mapping of the host memory it locks), from the pack's geometry and the flags; only
+the CUDA runtime's share (the window graphs, the prompt path's handle) comes from the measured figures of
+`runtime_figures.hpp`. Its KV floor's room is cut along the expert cache's own segments (`ExpertCache::segments`) down to
+the slots a prompt loan keeps, as the start's hold cuts it.
+
+A model whose caches are allocated whole at start (`glm5next`, `qwen35` with `--kv-resident`) has no pool and no shape: its
+floor is held already, and `--kv-pool full|N` changes nothing.
+
 ## The model registry
 
 `src/models/registry_table.cpp` is the one list of every supported model, and `src/program/model_registry.cpp` matches a pack against it and reads its quant. The pack's display name is read nowhere. The table sits under `src/models/` because shared code may not name a model; it is data only and lists every model whether or not the build has it, so a build of one model reads another's pack the same way. A new model needs:
