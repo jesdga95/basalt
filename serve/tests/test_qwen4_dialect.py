@@ -341,5 +341,20 @@ class RealTemplateTest(unittest.TestCase):
         self.assertLess(out.index("<|im_start|>tool\nA\n"), out.index("<|im_start|>tool\nB\n"))
 
 
+class TerseKwargTest(unittest.TestCase):
+    """chat_template_kwargs.terse reaches the Qwen4 encoder; a non-bool is a request error."""
+
+    def kwargs(self, **req):
+        return frontend.openai_to_messages({"messages": [{"role": "user", "content": "hi"}], **req})[2]
+
+    def test_terse_kwarg_passes_through(self):
+        self.assertEqual(self.kwargs(chat_template_kwargs={"terse": False}), {"terse": False})
+        self.assertEqual(self.kwargs(chat_template_kwargs={"terse": True}), {"terse": True})
+
+    def test_a_non_bool_terse_is_a_request_error(self):
+        with self.assertRaises(ValueError):
+            self.kwargs(chat_template_kwargs={"terse": "no"})
+
+
 if __name__ == "__main__":
     unittest.main()

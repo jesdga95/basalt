@@ -69,28 +69,24 @@ class Qwen4ChatEncoder:
         effort_level: f"Reasoning effort is set to {effort_level}."
         for effort_level in SUPPORTED_REASONING_EFFORTS
     }
-    # (enable_thinking, reasoning_effort) -> effective_reasoning_effort
-    THINKING_MAPPING: ClassVar[
-        dict[
-            tuple[bool | None, ReasoningEffortType],
-            ReasoningEffortType | None,
-        ]
-    ] = {
-        (None, None): "high",
-        (None, "off"): "off",
-        (None, "low"): "low",
-        (None, "high"): "high",
-        (None, "xhigh"): "xhigh",
-        (False, None): "off",
-        (False, "off"): "off",
-        (False, "low"): None,
-        (False, "high"): None,
-        (False, "xhigh"): None,
-        (True, None): "high",
-        (True, "off"): None,
-        (True, "low"): "low",
-        (True, "high"): "high",
-        (True, "xhigh"): "xhigh",
+    # Qwen Sharp v22.5.0 terse block (peculiar-ragdoll/Qwen-Sharp-Chat-Templates, qwen4/chat_template.jinja,
+    # Apache-2.0), verbatim. Appended to the LAST LEADING system message (its own system turn when none leads),
+    # as the Sharp template does. Disable per request with chat_template_kwargs: {"terse": false}.
+    TERSE_INSTRUCTIONS: ClassVar[str] = (
+        "Never: open with preamble or pleasantries; restate the question; add filler transitions; hedge with "
+        "niceties; or repeat a point you've already made.\n"
+        "Always: keep essential steps, caveats, uncertainties, and specifics â€” never drop correctness or a needed "
+        "warning for brevity. Keep the final answer lean. Use the least structure that conveys it (plain prose "
+        "when short; lists or code only when they earn their place). If genuinely uncertain, say so and explain "
+        "why â€” never omit uncertainty for the sake of brevity.\n"
+        "If a user request is genuinely ambiguous, ask a sharp question, don't guess."
+    )
+    # Sharp's effort aliases (case-insensitive); unknown values still raise
+    EFFORT_ALIASES: ClassVar[dict[str, ReasoningEffortType]] = {
+        "none": "off", "disabled": "off", "off": "off",
+        "low": "low",
+        "medium": "high", "high": "high",
+        "max": "xhigh", "maximum": "xhigh", "extreme": "xhigh", "xhigh": "xhigh",
     }
 
     def __init__(self):
@@ -107,28 +103,28 @@ class Qwen4ChatEncoder:
         enable_thinking: bool | None = None,
         reasoning_effort: ReasoningEffortType = "high",
     ) -> ReasoningEffortType:
-        """Validate and normalize the thinking control values."""
+        """Normalize the thinking controls with Sharp's effort rules: case-insensitive aliases, and no conflict
+        errors - enable_thinking False always wins; otherwise an explicit reasoning_effort is taken, else high."""
         if enable_thinking is not None and not isinstance(enable_thinking, bool):
             raise ValueError(
                 f"unsupported enable_thinking value: {enable_thinking!r}, expected True, False, or None"
             )
 
-        if (
-            reasoning_effort is not None
-            and reasoning_effort not in cls.SUPPORTED_REASONING_EFFORTS
-        ):
-            raise ValueError(
-                f"unsupported reasoning_effort value: {reasoning_effort!r}, expected one of {cls.SUPPORTED_REASONING_EFFORTS}"
-            )
+        effort = None
+        if reasoning_effort is not None and reasoning_effort != "":
+            key = str(reasoning_effort).strip().lower()
+            effort = cls.EFFORT_ALIASES.get(key)
+            if effort is None:
+                raise ValueError(
+                    f"unsupported reasoning_effort value: {reasoning_effort!r}, expected one of "
+                    f"{cls.SUPPORTED_REASONING_EFFORTS} or an alias: none, disabled, medium, max, maximum, extreme"
+                )
 
-        effective_reasoning_effort = cls.THINKING_MAPPING.get(
-            (enable_thinking, reasoning_effort), None
-        )
-        if effective_reasoning_effort is None:
-            raise ValueError(
-                f"conflict thinking settings: {enable_thinking=} {reasoning_effort=} "
-            )
-        return effective_reasoning_effort
+        if enable_thinking is False:
+            return "off"
+        if effort is not None:
+            return effort
+        return "high"
 
     def normalize_messages(
         self,
@@ -195,6 +191,7 @@ class Qwen4ChatEncoder:
         enable_thinking: bool | None = None,
         reasoning_effort: ReasoningEffortType = None,
         preserve_thinking: bool | None = True,
+        terse: bool = True,
     ) -> list[EncodeSegment]:
         """Build the segment list for a whole conversation."""
 
@@ -210,6 +207,25 @@ class Qwen4ChatEncoder:
         effort_instructions = self.REASONING_INSTRUCTIONS.get(reasoning_effort)
         if effort_instructions is not None:
             msgs.insert(0, {"role": "system", "content": effort_instructions})
+
+        # the Sharp terse block: appended to the last leading system message, or its own system turn when none leads
+        if terse:
+            last_sys = -1
+            for i, m in enumerate(msgs):
+                if m.get("role") == "system":
+                    last_sys = i
+                else:
+                    break
+            if last_sys < 0:
+                msgs.insert(0, {"role": "system", "content": self.TERSE_INSTRUCTIONS})
+            else:
+                m = msgs[last_sys]
+                c = m.get("content")
+                if isinstance(c, list):
+                    new_c = c + [{"type": "text", "text": "\n" + self.TERSE_INSTRUCTIONS}]
+                else:
+                    new_c = ((c or "") + "\n" + self.TERSE_INSTRUCTIONS)
+                msgs[last_sys] = dict(m, content=new_c)
 
         # decide where tools go, synthesising a leading system turn if needed.
         tools_target = None
