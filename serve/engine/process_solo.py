@@ -15,27 +15,32 @@ class EngineSolo:
     """ProcessEngine's single-request generation."""
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None,
-                 pin_session=False):
+                 pin_session=False, stamps=None):
         """Yield token ids, and None as a 10 s heartbeat while the engine is quiet. An early-leaving consumer or
         `cancel` makes the engine STOP. `stop_soon` (an Event), once set, makes it STOP too, but the tokens of the
         windows already under way still come and the generator ends at the DONE: the engine holds exactly the prompt
-        and every token yielded but the last, so a next request that extends them reads only its new tokens."""
+        and every token yielded but the last, so a next request that extends them reads only its new tokens.
+        `stamps` (a dict): the request's `admitted` time (time.time()) is set in it when the engine first starts reading
+        its prompt, and taken back should the KV pool send it back to wait; a later pass keeps the first one."""
         fallback = getattr(embeddings, "legacy_path", None)
         if fallback is None:
-            yield from self._generate_once(ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session)
+            yield from self._generate_once(ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session,
+                                           stamps)
             return
         emitted = False
         try:
-            for token in self._generate_once(ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session):
+            for token in self._generate_once(ids, max_new, sampling, cancel, embeddings, session, stop_soon,
+                                             pin_session, stamps):
                 emitted |= token is not None
                 yield token
         except EngineError as e:
             if emitted or str(e) != "media cache miss":
                 raise
             if not cancel.is_set():
-                yield from self._generate_once(ids, max_new, sampling, cancel, fallback(), session, stop_soon, pin_session)
+                yield from self._generate_once(ids, max_new, sampling, cancel, fallback(), session, stop_soon,
+                                               pin_session, stamps)
 
-    def _generate_once(self, ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session):
+    def _generate_once(self, ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session, stamps=None):
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         text = ids if isinstance(ids, PromptText) else None
@@ -44,7 +49,7 @@ class EngineSolo:
             text = None
         if getattr(self, "batch", 0):
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings, session, stop_soon,
-                                             pin_session=pin_session)
+                                             pin_session=pin_session, stamps=stamps)
             return
         self.progress = None
         self._reset_read()
@@ -65,6 +70,8 @@ class EngineSolo:
                 proc.stdin.flush()
         except (OSError, ValueError, AttributeError):    # the pipe is gone: the engine died
             raise self._died() from None
+        if stamps is not None:                            # the engine reads the prompt from here on
+            stamps.setdefault("admitted", time.time())
         done = False
         # silence allowance: silence_s plus the first chunk's read time; each PP line resets it to its chunk's time
         silence = float(self.silence_s or 0)

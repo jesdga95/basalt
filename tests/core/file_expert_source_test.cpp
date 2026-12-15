@@ -287,6 +287,26 @@ void test_resident_lend_region() {
     require(budget_lend_room(experts + places - 1, experts + places) == 0, "a budget one short of the places kept it");
     require(budget_lend_room(experts + places, experts + places) == experts + places, "a budget holding both must keep it");
     require(budget_lend_room(3900, experts + places) == 3900, "a budget above both must give the lend region its rest");
+    // the page-locked roof: 45% of total RAM caps the room; the lend region stays under it, or shrinks to fit
+    require(pinned_arena_roof(100, 0) == 100, "no total RAM reading: the room stands");
+    require(pinned_arena_roof(100, 64) == 28 && pinned_arena_roof(20, 64) == 20, "the roof is 45% of total, or the room if lower");
+    {
+        const uint64_t roof = pinned_arena_roof(100000, 64 * 100);   // 2880
+        const uint64_t cx = 570, sp = 60;                          // complement and swap places
+        require(roof == 2880, "roof value");
+        require(budget_lend_room(roof, cx + sp) == roof, "a complement under the roof kept no lend region");
+        const std::vector<uint64_t> lent(100, 20);                 // a lend region of 2000
+        bool fit2 = false;
+        const int64_t keep = choose_resident_room(lent, cx, roof, 0, sp, fit2);
+        require(fit2 && keep == 0, "a lend region that fits the roof beside the places must be kept whole");
+        const int64_t shrunk = choose_resident_room(lent, cx, 1500, 0, sp, fit2);   // roof 1500: 870 left for slots
+        require(fit2 && shrunk == 100 - 43, "a lend region past the roof must shrink to what the roof holds");
+        require(budget_lend_room(500, cx + sp) == 0, "a complement past the roof keeps no lend region");
+        require(complement_lend_room(true, false, roof, cx + sp) == roof, "a single card under the roof must keep the lend region");
+        require(complement_lend_room(true, true, roof, cx + sp) == 0, "a peer start's derived roof kept a lend region");
+        require(complement_lend_room(false, true, roof, cx + sp) == roof, "an explicit budget must not change on a peer start");
+        require(complement_lend_room(true, false, 500, cx + sp) == 0, "a single card past the roof keeps no lend region");
+    }
 }
 
 // A 62 GiB machine with swap, one card, a third of the experts left in the file: the tier leaves the OS

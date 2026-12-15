@@ -60,6 +60,13 @@ int main() {
     check(ceil1 == expected_c1, "split_ceiling matches tighter card (Card 1)");
     check(ceil1 == kMax, "2 GiB spare on Card 1 (4 DSA fp8 layers = ~724 MiB @ 262K) reaches full 262K");
 
+    // 6. The MLA-DSA positions a start backs or holds (startup_positions): the sessions' bases with --kv-pool on, every
+    // session's whole context with full, N tokens model-wide (at most full), never below the bases.
+    check(startup_positions(kMax, 1, 0) == kElasticKvBase && startup_positions(kMax, 2, 0) == 2 * kElasticKvBaseBatch, "on: the bases");
+    check(startup_positions(kMax, 2, basalt::core::kKvFloorFull) == 2 * kMax, "full: every session at the whole context");
+    check(startup_positions(kMax, 2, 300000) == 300000 && startup_positions(kMax, 2, 1000000) == 2 * kMax, "N: model-wide, at most full");
+    check(startup_positions(kMax, 2, 100) == 2 * kElasticKvBaseBatch, "N below the bases holds the bases");
+
     // Tighter spare (300 MiB on Card 1) limits ceiling below 262K.
     const double tight[2] = {4.0 * (double) (1ull << 30), 300.0 * 1048576.0};
     const int64_t ceil2 = split_ceiling(kElasticKvBaseBatch, kMax, 2, tight, cells);
