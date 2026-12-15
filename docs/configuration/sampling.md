@@ -75,6 +75,9 @@ them, and decode speed stays within a few percent.
 
 ## Thinking
 
+For a measured starting budget and a way to tune it against correctness tests, see
+[choosing a thinking budget](thinking-budgets.md).
+
 - **Budget:** `answer-room` keeps output tokens for the answer by limiting the thinking to the cap minus the reserve and minus the
   wrap-up sentence the server writes at the limit, so the answer keeps the whole reserve. A cap too small to hold the wrap-up past the
   reserve closes the thinking with the bare close instead. A smaller budget (the request's, else the entry's
