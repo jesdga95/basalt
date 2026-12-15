@@ -4,6 +4,8 @@ window.BASALT_LOCALES.es = {
   strings: {
   "totals.pricingAndTotals": "Precios y totales",
   "hero.decode": "Decode",
+  "hero.decodeRecent": "reciente",
+  "hero.decodeRecentTitle": "Suma de las tasas de decodificación activas. Cada tasa usa muestras de los últimos 2 s o el promedio desde el primer token si no hay suficientes muestras. El registro del servidor siempre usa ese promedio.",
   "hero.decodeLastRequest": "última petición",
   "hero.allSlots": "todas las ranuras",
   "hero.oneSlotBusy": "1 ranura · ocupada",

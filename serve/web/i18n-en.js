@@ -4,6 +4,8 @@ window.BASALT_LOCALES.en = {
   strings: {
   "totals.pricingAndTotals": "Pricing and totals",
   "hero.decode": "Decode",
+  "hero.decodeRecent": "recent",
+  "hero.decodeRecentTitle": "Sum of active decode rates. Each uses samples from the last 2 s, or the average since the first token when samples are insufficient. The server log always uses that average.",
   "hero.decodeLastRequest": "last request",
   "hero.allSlots": "all slots",
   "hero.oneSlotBusy": "1 slot · busy",
