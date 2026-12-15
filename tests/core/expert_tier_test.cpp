@@ -891,6 +891,53 @@ int main() {
                     platform::close_fd(v3_fd);
                 }
             }
+            // Split-mode card attribution (issue #2632): each tier opened on its own GPU must report that device
+            // from slots_by_card() regardless of which CUDA device is current when the metrics are polled.
+            if (n_dev >= 2) {
+                auto make_split_spec = [&](int dev) {
+                    core::ExpertTierSpec sp;
+                    sp.area = "basalt test";
+                    sp.name = "split-card-test";
+                    sp.n_layers = kLayers;
+                    sp.n_expert = kExperts;
+                    sp.top_k = 1;
+                    sp.n_embd = kDim;
+                    sp.n_ff = kDim;
+                    for (int l = 0; l < kLayers; ++l)
+                        sp.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+                    sp.path = path;
+                    sp.fd = fd;
+                    sp.range = core::FileRange(path, 0, data.size());
+                    sp.diag_tier_ram = kExperts;
+                    sp.diag_tier_vram = kSlots;
+                    sp.diag_tier_frozen = true;
+                    sp.gpus.mode = program::GpuMode::One;
+                    sp.gpus.cards.push_back({});
+                    sp.gpus.cards.back().device = dev;
+                    return sp;
+                };
+                core::ExpertTier t0(make_split_spec(0)), t1(make_split_spec(1));
+                core::LoadPlan pl0, pl1;
+                core::ExpertTier::Reserve r0, r1;
+                std::string e0, e1;
+                CHECK(cudaSetDevice(0) == cudaSuccess);
+                bool ok0 = t0.open(r0, h_rows, pl0, e0);
+                if (ok0) { core::Loader ld; ok0 = ld.run(pl0, e0) && t0.attach(e0); }
+                CHECK(cudaSetDevice(1) == cudaSuccess);
+                bool ok1 = t1.open(r1, h_rows, pl1, e1);
+                if (ok1) { core::Loader ld; ok1 = ld.run(pl1, e1) && t1.attach(e1); }
+                CHECK(ok0 && ok1);
+                if (ok0 && ok1) {
+                    for (int active : {0, 1}) {
+                        CHECK(cudaSetDevice(active) == cudaSuccess);
+                        const auto c0 = t0.slots_by_card();
+                        const auto c1 = t1.slots_by_card();
+                        CHECK(c0.size() == 1 && c0[0].device == 0 && c0[0].slots > 0 && c0[0].bytes > 0);
+                        CHECK(c1.size() == 1 && c1[0].device == 1 && c1[0].slots > 0 && c1[0].bytes > 0);
+                    }
+                }
+                CHECK(cudaSetDevice(0) == cudaSuccess);
+            }
             cudaFreeHost(h_rows);
             platform::close_fd(v8_fd);
         }

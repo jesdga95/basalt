@@ -2,6 +2,7 @@
 high-water marks, over the mock engine and a fake engine process."""
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import re
@@ -329,6 +330,54 @@ class PoolCounters(unittest.TestCase):
         text = render_prometheus([(m, router.prom_snapshot(svcs[0]))])
         self.assertEqual(sample(text, 'basalt_kv_refused_total{model_name="M",reason="admit"}'), 1)   # shared books
         self.assertEqual(sample(text, "basalt_request_queue_time_seconds_count" + M), 1)
+
+
+    def test_pool_sums_reported_expert_ram_gauges_for_prometheus(self):
+        from serve.router import Router
+
+        tok = ByteTokenizer()
+        tpl = ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")
+        engines = [MockEngine(tok, ["ok"], batch=2) for _ in range(2)]
+        for engine in engines:
+            engine.info = {}
+        svcs = [Service(engine, tok, tpl, model_name="M") for engine in engines]
+        svcs[0].gpu_index, svcs[1].gpu_index = 0, 1
+        svcs[1].share_model_state(svcs[0])
+        router = Router([svcs[0]], pools={svcs[0]: svcs})
+        httpd = serve(router, port=0)
+        router.stop_telemetry()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+
+        def get(path):
+            connection = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
+            with contextlib.closing(connection) as conn:
+                conn.request("GET", path)
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                return response.read().decode()
+
+        endpoint = "/metrics?format=prometheus"
+        ram = "basalt_ram_experts_bytes" + M
+        requested = "basalt_resident_budget_requested_bytes" + M
+        text = get(endpoint)
+        self.assertNotIn(ram, text)
+        self.assertNotIn(requested, text)
+
+        engines[0].info.update(ram_experts_mib=8192, resident_budget_requested_bytes=24 << 30)
+        engines[1].info.update(ram_experts_mib=2048, resident_budget_requested_bytes=4 << 30)
+        text = get(endpoint)
+        self.assertEqual(sample(text, ram), 10 << 30)
+        self.assertEqual(sample(text, requested), 28 << 30)
+        primary = json.loads(get("/metrics"))["engine"]
+        self.assertEqual(primary["ram_experts_mib"], 8192)
+        self.assertEqual(primary["resident_budget_requested_bytes"], 24 << 30)
+
+        engines[0].info.clear()
+        engines[1].info["ram_experts_mib"] = 0
+        text = get(endpoint)
+        self.assertEqual(sample(text, ram), 0)
+        self.assertEqual(sample(text, requested), 4 << 30)
 
 
 FAKE = r'''
