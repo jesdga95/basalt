@@ -37,7 +37,7 @@ struct TmaCfg {
     static constexpr int SLOT = W_SLOT + A_SLOT + 16;       ///< + the item header {group, first entry, entries}
     static constexpr int SMEM = NS * SLOT + 2 * NS * 8;
     static_assert(K % KS_ == 0 && TT % 8 == 0 && TT <= 32 && ROWS <= 256 && SLOT % 16 == 0, "tile shape");
-    static_assert(SMEM <= 100 * 1024, "stages fit an SM's shared memory");
+    static_assert(SMEM <= 99 * 1024, "stages fit an SM's shared memory");
 };
 
 namespace tma {
@@ -60,6 +60,13 @@ __device__ __forceinline__ void cp_arrive(uint64_t* b) {
 }
 // a stage's generic-proxy reads ordered before its async-proxy refill
 __device__ __forceinline__ void fence_reads() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
+__device__ __forceinline__ void bar_expect_tx(uint64_t* b, uint32_t bytes) {
+    asm volatile("mbarrier.expect_tx.relaxed.cta.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(b)), "r"(bytes) : "memory");
+}
+__device__ __forceinline__ void bulk_g2s(void* dst, const void* src, uint32_t bytes, uint64_t* b, uint64_t pol) {
+    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;"
+                 ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(b)), "l"(pol) : "memory");
+}
 
 /// One consumer warp's products of one item: acc over the item's KC stages (from stage s), freeing each stage.
 /// GU: smem rows [0, ROWS / 2) are gate rows, the rest the same up rows; A rows g and g + 8 are gate and up row 8 w + g.
@@ -157,17 +164,39 @@ __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint6
         bar_wait(empty + s, ph ^ 1u);
         uint8_t* W = smem + s * C::SLOT;
         uint8_t* A = W + C::W_SLOT;
-        if (pw == 0 && lane == 0) {   // the header, released by its own arrival
-            int* hd = reinterpret_cast<int*>(A + C::A_SLOT);
-            hd[0] = gi; hd[1] = e0; hd[2] = n;
-            bar_arrive(full + s);
-        }
-        // the weights: 9 16-byte pieces a row, piece id = lane + 32 k over (row, piece)
-        constexpr int WP = C::RS / 16, WN = C::ROWS * WP;
+        if constexpr (C::KC == 1 && C::PW == 1 && !C::F32) {
+            static_assert(((C::ROWS * C::RS) & 15) == 0 && (!GU || (((C::ROWS / 2) * C::RS) & 15) == 0),
+                          "16-byte bulk copy");
+            if (pw == 0 && lane == 0) {
+                int* hd = reinterpret_cast<int*>(A + C::A_SLOT);
+                hd[0] = gi; hd[1] = e0; hd[2] = n;
+                const uint64_t pol = evict_first_policy();
+                if constexpr (GU) {
+                    constexpr uint32_t half_b = (C::ROWS / 2) * C::RS;
+                    const size_t row_off = (size_t) (rblk * C::ROWS / 2) * C::ROWB;
+                    bar_expect_tx(full + s, 2 * half_b);
+                    bulk_g2s(W, blob + row_off, half_b, full + s, pol);
+                    bulk_g2s(W + half_b, blob + L.up_off + row_off, half_b, full + s, pol);
+                } else {
+                    constexpr uint32_t tot_b = C::ROWS * C::RS;
+                    bar_expect_tx(full + s, tot_b);
+                    bulk_g2s(W, blob + L.down_off + (size_t) (rblk * C::ROWS) * C::ROWB, tot_b, full + s, pol);
+                }
+                bar_arrive(full + s);
+            }
+        } else {
+            if (pw == 0 && lane == 0) {   // the header, released by its own arrival
+                int* hd = reinterpret_cast<int*>(A + C::A_SLOT);
+                hd[0] = gi; hd[1] = e0; hd[2] = n;
+                bar_arrive(full + s);
+            }
+            // the weights: 9 16-byte pieces a row, piece id = lane + 32 k over (row, piece)
+            constexpr int WP = C::RS / 16, WN = C::ROWS * WP;
 #pragma unroll 4
-        for (int id = lane + 32 * pw; id < WN; id += 32 * C::PW) {
-            const int r = id / WP, pc = id - r * WP;
-            cp_async16(W + r * C::RS + 16 * pc, rowbase(r) + q * C::RS + 16 * pc);
+            for (int id = lane + 32 * pw; id < WN; id += 32 * C::PW) {
+                const int r = id / WP, pc = id - r * WP;
+                cp_async16(W + r * C::RS + 16 * pc, rowbase(r) + q * C::RS + 16 * pc);
+            }
         }
         if (q == 0) before_act(gi);
         // the activations: 32 16-byte pieces an entry (64 FP32: piece p of group p / 4 at its 16 p % 4 bytes)

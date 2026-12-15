@@ -278,7 +278,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     for (int e = 0; e < g_.n_expert; ++e)
         if (!by[(size_t) e].empty()) used.push_back(e);
     Share share;
-    if (tier_ && !plan_share(il, T, x, by, used, share, map_h, stream, err)) return false;
+    if (tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err)) return false;
 
     const bool zero_copy = mmq::read_past_bytes(el.gu_type, g_.n_embd) == 0 &&
                            mmq::read_past_bytes(el.d_type, g_.n_ff_exp) == 0;
@@ -412,7 +412,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     if (!finish_share(share, stream, err)) return false;
     cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(h_done_[buf], st);
-    weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st);
+    weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st, share.peer_acc);
     return true;
 }
 
