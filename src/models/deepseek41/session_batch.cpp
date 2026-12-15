@@ -116,8 +116,15 @@ void Session::batch_take(const model::BatchView& v, int i) {
         feat_n_ = r.n_tokens;
     }
     if (h == 0) return;
-    const float* src = lead->blogits_ + (size_t) (sg.row0 + sg.rows - h) * V;
+    const int row0_h = sg.row0 + sg.rows - h;
+    const float* src = lead->blogits_ + (size_t) row0_h * V;
     cudaMemcpyAsync(logits_, src, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
+    head_vstate_.record(lead->batch_head_approx_, h);
+    if (head_vstate_.approx && head_q8_ && lead->rows_[(size_t) head_] && lead->rows_[(size_t) head_]->q8) {
+        const size_t qrow = kernels::native_q8_1_bytes((int) g_.n_embd, 1);
+        const auto* qsrc = (const uint8_t*) lead->rows_[(size_t) head_]->q8 + (size_t) row0_h * qrow;
+        cudaMemcpyAsync(head_q8_, qsrc, (size_t) h * qrow, cudaMemcpyDeviceToDevice, v.stream);
+    }
     if (r.logits) cudaMemcpyAsync(r.logits, logits_, (size_t) (r.n_tokens > 1 ? h : 1) * V * 4, cudaMemcpyDeviceToHost, v.stream);
 }
 
@@ -349,6 +356,31 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
     return true;
 }
 
+bool Session::run_batch_head(const model::BatchView& v, int R, void* st) {
+    const DevTensor* head = m_.tensor("output.weight");
+    if (!head || !head->ptr) return fail("deepseek41: missing output.weight");
+    const int n = (int) g_.n_embd;
+    VheadBatchSlot slots[kMaxRows];
+    const int ns = std::min(v.n, kMaxRows);
+    for (int i = 0; i < ns; ++i) {
+        const Session* s = static_cast<const Session*>(v.ss[i]);
+        slots[i] = {v.head[i], v.head[i] > 0 && s->can_use_vhead(v.head[i], v.reqs[i].logits != nullptr)};
+    }
+    const bool use_vhead =
+        v.n <= kMaxRows &&
+        vhead_batch_eligible(m_.vhead_proxy() != nullptr, m_.vhead_ws() != nullptr, q8_ != nullptr,
+                             kernels::q6k_vhead_supported(n, g_.n_vocab, R), slots, ns);
+    if (use_vhead) {
+        kernels::native_quantize_q8_1(normed_, q8_, n, R, st);
+        kernels::q6k_vhead(m_.vhead_proxy(), head->ptr, q8_, blogits_, n, g_.n_vocab, R, m_.vhead_ws(), st);
+        batch_head_approx_ = true;
+    } else {
+        dense_f32(*head, normed_, q8_, blogits_, n, g_.n_vocab, R, st);
+        batch_head_approx_ = false;
+    }
+    return true;
+}
+
 // A batch window's layers and head on this session's scratch: every row through the mixes, norms, router, experts and
 // head; each segment's attention through its own session's layer ops (its caches, ring and compressor state, the same
 // calls as its solo window of that many rows), its Engram rows and drafter rows into its own buffers.
@@ -361,7 +393,7 @@ bool Session::batch_layers(const model::BatchView& v) {
     hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
     hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
     rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
-    dense_f32(*m_.tensor("output.weight"), normed_, q8_, blogits_, (int) n, g_.n_vocab, R, st);
+    if (!run_batch_head(v, R, st)) return false;
     for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
     return true;   // the leader stays on the head card, where its take and draw are served from
 }
@@ -389,7 +421,7 @@ bool Session::batch_layers_stage1(const model::BatchView& v) {
     hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
     hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
     rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
-    dense_f32(*m_.tensor("output.weight"), normed_, q8_, blogits_, (int) n, g_.n_vocab, R, st);
+    if (!run_batch_head(v, R, st)) return false;
     op_[(size_t) head_]->end_window();
     return true;   // the leader stays on the head card, where its take and draw are served from
 }
