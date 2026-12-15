@@ -449,8 +449,9 @@ def slots_text(slots: int, per_slot: int, kv_pool: str) -> str:
 
 
 def with_spec(items: list[str], spec) -> list[str]:
-    """A model's items with `spec=N` the window the engine will run (its --gpu-plan answer), not the flag as given."""
-    return items if not isinstance(spec, int) else [x for x in items if not x.startswith("spec=")] + [f"spec={spec}"]
+    """A model's items with `verify-window=N` the window the engine will run (its --gpu-plan answer) in place of the
+    flag as given: with prompt lookup the window is wider than --spec, so naming it `spec` read as a changed flag."""
+    return items if not isinstance(spec, int) else [x for x in items if not x.startswith("spec=")] + [f"verify-window={spec}"]
 
 
 def shared_line(shared: list[str], sleeps: list) -> tuple[str, bool]:
