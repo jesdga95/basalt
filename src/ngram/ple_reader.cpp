@@ -75,10 +75,10 @@ struct RowCache {
         size_t i = 0;
         while (i < WAYS && first[i].row != row && first[i].row != EMPTY) ++i;
         const bool hit = i < WAYS && first[i].row == row;
-        if (!hit && !src) return nullptr;
         if (i == WAYS) --i;
         uint32_t slot = first[i].slot;
         if (!hit) {
+            if (!src) return nullptr;
             if (first[i].row == EMPTY) {
                 slot = uint32_t(used);
                 const size_t b = slot / block_rows;
