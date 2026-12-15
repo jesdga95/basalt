@@ -42,6 +42,11 @@ int main() {
     std::string err;
     CHECK(reads.open(path, fd, err));
     std::printf("file_reads_test: %s\n", reads.unbuffered() ? "unbuffered" : "through the file cache");
+#if defined(_WIN32)
+    // The expert reads bypass the Windows file cache too (#372): routed through it, they filled the system
+    // cache until the RAM guard stopped decode. A regular file here takes the unbuffered open.
+    CHECK(reads.unbuffered());
+#endif
 
     // blobs at aligned and unaligned offsets, shorter and longer than a piece, one ending at the end of the file
     const uint64_t offs[] = {0, 4096, 1, 4095, 123457, (3u << 20) - 7, kBytes - 2500000, kBytes - 777};
