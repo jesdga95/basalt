@@ -172,6 +172,9 @@ conversation-cache-mib.doc = {type = "MiB", default = "0 (off)", text = "RAM bud
 conversation-cache-prefault-mib.flag = {value = "N", type = "count", limit = "mib", default = 0}
 conversation-cache-prefault-mib.help = "--serve: background RAM buffer budget for parking (default {default})"
 conversation-cache-prefault-mib.doc = {type = "MiB", default = "0 (off)", text = "Optional background preparation of host buffers for Qwen4 conversation parking. The ready and in-flight buffers share the RAM cache budget when enabled."}
+conversation-cache-total-mib.flag = {value = "N", type = "count", limit = "mib", default = 0}
+conversation-cache-total-mib.help = "--serve: cap on all parked RAM, the idle slots' conversations included\n(default {default} = none); past it parked conversations leave in the eviction order"
+conversation-cache-total-mib.doc = {type = "MiB", default = "0 (none)", text = "Cap on all parked RAM, the idle slots' conversations included. Past it parked conversations leave in the eviction order, whichever kind they are; the arriving one is kept even when it alone is larger."}
 conversation-cache-slots.flag = {value = "N", type = "count", limit = "i32", default = 4}
 conversation-cache-slots.help = "--serve: at most N parked conversations (default {default})"
 conversation-cache-slots.doc = {type = "integer", default = "4", text = "Most parked conversations, not counting the idle slots' own."}
