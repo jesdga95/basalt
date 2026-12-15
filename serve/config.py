@@ -401,6 +401,24 @@ def check_engine_flags(words: list[str], known: set[str] | None, where: str) -> 
             raise ValueError(f"{where}: {word} is not an engine flag")
 
 
+INTEGER_TYPES = ("int", "i64")
+
+
+def check_engine_values(group: list[str], where: str) -> None:
+    """ValueError for an engine flag of an integer type whose word is not a whole number (or is under the flag's
+    `min`), worded as the engine words it; `group` is one [flag, value, ...] from engine_groups."""
+    entry = ENGINE_FLAGS.get(group[0][2:])
+    facts = flag_table.facts(entry) if entry else {}
+    if facts.get("type") not in INTEGER_TYPES or len(group) != 2:
+        return
+    try:
+        ok = int(group[1]) >= facts.get("min", -(1 << 63))
+    except ValueError:
+        ok = False
+    if not ok:
+        raise ValueError(f"{where}: {group[0]} needs an integer within range")
+
+
 def engine_groups(words: list[str]) -> list[list[str]]:
     """`words` as [flag, value, ...] groups, each starting at a word that begins with `--`."""
     groups: list[list[str]] = []
