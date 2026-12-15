@@ -38,6 +38,7 @@ inline constexpr int conversation_cache_min_tokens = 0;
 inline constexpr int conversation_cache_disk_min_tokens = -1;
 inline constexpr int64_t conversation_cache_disk_mib = 0;
 inline constexpr int64_t conversation_cache_disk_queue_mib = 4096;
+inline constexpr int64_t conversation_cache_disk_staging_mib = 512;
 inline constexpr int64_t vram_segment_mib = 512;
 inline constexpr int max_running = 0;
 inline constexpr int64_t prompt_cache_every = 16384;
