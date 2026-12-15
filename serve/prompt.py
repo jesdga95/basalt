@@ -6,7 +6,7 @@ reply segment, engines that take ids), and `+` gives the id list those paths ext
 """
 from __future__ import annotations
 
-from serve.engine.errors import split_err
+from serve.engine.errors import KvRoomRefused, split_err
 
 
 CTX_SLACK = 8               # the engine rejects prompt + max_new + 8 > context
@@ -30,9 +30,9 @@ def overflow_error(n: int, max_new: int, ctx: int) -> ValueError:
                       "model entry of the --config file) to shorten it to the room left")
 
 
-def kv_room_error(message: str) -> ValueError:
+def kv_room_error(message: str) -> KvRoomRefused:
     """`message` is the engine's: the prompt's tokens and the KV pool's reason."""
-    return ValueError(f"request exceeds the context window: {message}; requests are never truncated")
+    return KvRoomRefused(f"request exceeds the context window: {message}; requests are never truncated")
 
 
 class PromptText:

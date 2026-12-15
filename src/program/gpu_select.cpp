@@ -153,6 +153,36 @@ bool parse_gpu_mode(const std::string& text, GpuMode& out, std::string& err) {
     return false;
 }
 
+bool parse_plan_reclaim(const std::string& text, std::vector<GpuReclaim>& out, std::string& err) {
+    out.clear();
+    const std::string t = trim(text);
+    if (t.empty()) return true;
+    for (const std::string& w : split_commas(t)) {
+        const size_t colon = w.find(':');
+        const std::string card = colon == std::string::npos ? std::string() : trim(w.substr(0, colon));
+        const std::string mib = colon == std::string::npos ? std::string() : trim(w.substr(colon + 1));
+        const bool mib_digits = !mib.empty() && mib.size() <= 9 && mib.find_first_not_of("0123456789") == std::string::npos;
+        if (!all_digits(card) || !mib_digits) {
+            err = "plan-reclaim-mib \"" + t + "\": expected CARD:MIB pairs like 0:21504,1:3100, the cards as --gpu numbers them";
+            return false;
+        }
+        const int c = std::atoi(card.c_str());
+        for (const GpuReclaim& r : out)
+            if (r.card == c) {
+                err = "plan-reclaim-mib " + t + ": GPU " + card + " is listed twice";
+                return false;
+            }
+        out.push_back({c, (uint64_t) std::strtoull(mib.c_str(), nullptr, 10) << 20});
+    }
+    return true;
+}
+
+uint64_t reclaim_of(const std::vector<GpuReclaim>& reclaim, int card) {
+    for (const GpuReclaim& r : reclaim)
+        if (r.card == card) return r.bytes;
+    return 0;
+}
+
 namespace {
 
 // "3,1" as numbers, one per card; false when any is not a positive finite number or the count is not `n`.

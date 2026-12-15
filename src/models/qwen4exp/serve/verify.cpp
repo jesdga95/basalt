@@ -2,6 +2,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
+#include "pool_floor_room.hpp"
 #include "../cli/kv_batch.hpp"
 #include "basalt/core/load_progress.hpp"
 
@@ -305,7 +306,7 @@ int Engine::capture_windows() {
     // pools map that VRAM, zeroed.  `kv_release` gives a session's cells past `cells` back and the cache maps its
     // tail again, each returned slot refilled from RAM.  Both run between windows, never inside one.
     // a request's room past its prompt, and each later step (batch slots: a smaller step, as their base)
-    kKvGrowCells = o.batch > 0 ? 4096 : 16384;
+    kKvGrowCells = kv_grow_cells(o.batch);
     kv_moves = 0;
 
     kv_short = false;   // the last kv_fit refused: the cells would take the cache below its floor

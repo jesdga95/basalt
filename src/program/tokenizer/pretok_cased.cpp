@@ -1,5 +1,5 @@
-// src/program/tokenizer/pretok_cased.cpp - the case-aware pre-tokenizers (include/basalt/program/cased_forms.hpp): the
-// text split into the pieces BPE merges by OpenAI's o200k expression and by its tekken variant.
+// src/program/tokenizer/pretok_cased.cpp - the case-aware pre-tokenizer (include/basalt/program/cased_forms.hpp): the
+// text split into the pieces BPE merges by OpenAI's o200k expression in its tekken variant.
 //
 // The alternatives are tried in order at each position, the first that matches taking its piece:
 //   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+C
@@ -9,8 +9,8 @@
 //   \s*[\r\n]+
 //   \s+(?!\S)
 //   \s+
-// o200k (llama.cpp's GPT4O pre-type): C = (?i:'s|'t|'re|'ve|'m|'ll|'d)?, D = 3. tekken (llama.cpp's TEKKEN and PIXTRAL
-// pre-types): no C, D = 1. The letters' case classes are the Unicode categories (llama.cpp approximates them with ASCII
+// tekken (llama.cpp's TEKKEN and PIXTRAL pre-types): no C, D = 1; with the contractions kept (C as in o200k's own
+// expression) and D = 3 the same function is o200k. The letters' case classes are the Unicode categories (llama.cpp approximates them with ASCII
 // case); letters, numbers, marks and whitespace come from the shared table.
 #include "basalt/program/cased_forms.hpp"
 
@@ -475,8 +475,6 @@ void pretok_cased(const char* text, size_t size, std::vector<size_t>& ends, cons
         ends.push_back(t.off[i]);
     }
 }
-
-void pretok_o200k(const char* text, size_t size, std::vector<size_t>& ends) { pretok_cased(text, size, ends, {true, 3}); }
 
 void pretok_tekken(const char* text, size_t size, std::vector<size_t>& ends) { pretok_cased(text, size, ends, {false, 1}); }
 
