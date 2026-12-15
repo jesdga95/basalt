@@ -933,6 +933,7 @@ html[dir="rtl"] :not(.wordmark) { letter-spacing: 0 !important; text-transform: 
 html[dir="rtl"] .ch, html[dir="rtl"] .cx-chart, html[dir="rtl"] .strip, html[dir="rtl"] .map, html[dir="rtl"] .lb,
 html[dir="rtl"] pre, html[dir="rtl"] code, html[dir="rtl"] .shr { direction: ltr; }
 html[dir="rtl"] pre, html[dir="rtl"] code { text-align: left; unicode-bidi: isolate; }
+html[dir="rtl"] .price-in { direction: ltr; }   /* a price reads $0, with the sign before the figure */
 /* a figure, unit or model name inside Arabic text takes its own direction from its first letter, so "21.3 / 23.9 GiB" stays in order */
 html[dir="rtl"] span, html[dir="rtl"] b, html[dir="rtl"] small, html[dir="rtl"] dd { unicode-bidi: plaintext; text-align: right; }
 html[dir="rtl"] .mon-kick > span { unicode-bidi: isolate; direction: rtl; }
