@@ -205,6 +205,9 @@ vram-elastic.doc = {type = "switch", default = "off", text = "Flash-Next only. H
 vram-segment-mib.flag = {value = "N", type = "i64", default = 512, models = ["qwen4exp"]}
 vram-segment-mib.help_in = "vram-elastic"
 vram-segment-mib.doc = {type = "MiB, at least 64", default = "512", text = "Flash-Next only. Segment size for `vram-elastic`."}
+release-vram-commit.flag = {models = ["qwen4exp"]}
+release-vram-commit.help = "--serve, Windows: give back the system commit WDDM charges for every GPU allocation (its eviction backing)\nonce loaded and between requests; if another program then pushes the engine's VRAM out, the engine can hang"
+release-vram-commit.doc = {type = "switch", default = "off", text = "Flash-Next only, Windows. Give back the system commit WDDM charges for every GPU allocation (its eviction backing) once the model is loaded and between requests. If another program then pushes the engine's VRAM out, the engine can hang."}
 max-running.flag = {value = "N", type = "int", min = 0, default = 0, except = ["ernie55", "glm5next"]}
 max-running.help = "--serve: the most requests that run at once (default 1; vLLM's max_num_seqs;\n1 is the same as leaving it out).\nThe slots come from the model's KV pool, made beside one conversation of the\nwhole --max-context, and the batch windows are sized for N: more costs more\nmemory at start. A model of one slot takes no slot flag"
 prompt-cache-every.flag = {value = "N", type = "i64", min = 0, default = 16384, models = ["qwen4exp"]}

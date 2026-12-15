@@ -159,6 +159,7 @@
     "conversation-cache-dir": {"type": ["string", "number"], "description": "Another folder for the disk tier."},
     "vram-elastic": {"type": "boolean", "description": "Flash-Next only. Hold the expert cache in segments so `POST /v1/vram` can lend VRAM between requests ([queued while a request runs](../running.md#lending-vram-post-v1vram))."},
     "vram-segment-mib": {"type": ["string", "number"], "description": "Flash-Next only. Segment size for `vram-elastic`."},
+    "release-vram-commit": {"type": "boolean", "description": "Flash-Next only, Windows. Give back the system commit WDDM charges for every GPU allocation (its eviction backing) once the model is loaded and between requests. If another program then pushes the engine's VRAM out, the engine can hang."},
     "prompt-cache-every": {"type": ["string", "number"], "description": "Flash-Next only. Also checkpoint every N freshly read tokens (RAM only)."},
     "turn-token": {"type": ["string", "number"], "description": "The token that opens a chat turn; checkpoints go at the last one."},
     "tail-role-token": {"type": ["string", "number"], "description": "A short trailing turn that opens with this token keeps the checkpoint in front of it."},
