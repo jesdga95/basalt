@@ -27,7 +27,8 @@ _MARK_ESCAPED = tuple((escaped, tag) for _, escaped, tag in _MARK_PAIRS)
 
 class Qwen4Template:
     """Renders messages with Qwen4's encoder, taking the keyword arguments of its Jinja template: `enable_thinking`,
-    `reasoning_effort` (xhigh, high, low, off) and `preserve_thinking`. A request the encoder refuses is a 400."""
+    `reasoning_effort` (xhigh, high, low, off), `preserve_thinking` and `terse` (the Qwen Sharp terse block). A request
+    the encoder refuses is a 400."""
 
     source = "qwen4 encoder (serve/models/qwen4_encoding.py)"
 
@@ -186,6 +187,7 @@ class Qwen4(Qwen):
     turn (xhigh, high, low or off) and the tool results in their own role."""
     name = "qwen4"
     uses_template_source = False
+    terse_block = True
     reasoning_close = "</think>"
     reasoning_wrap_up = "\n\nI have thought about this long enough; time to give my answer.</think>"
     effort_turn = ""
