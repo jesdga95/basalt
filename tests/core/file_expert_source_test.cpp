@@ -9,6 +9,7 @@
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <cuda_runtime.h>
@@ -920,19 +921,10 @@ struct ScopedShareEnv {
             had_prev = true;
             prev = p;
         }
-#if defined(_WIN32)
-        _putenv_s("BASALT_RAM_TABLE_SHARE", val.c_str());
-#else
-        setenv("BASALT_RAM_TABLE_SHARE", val.c_str(), 1);
-#endif
+        basalt::platform::set_env("BASALT_RAM_TABLE_SHARE", val);
     }
     ~ScopedShareEnv() {
-#if defined(_WIN32)
-        _putenv_s("BASALT_RAM_TABLE_SHARE", had_prev ? prev.c_str() : "");
-#else
-        if (had_prev) setenv("BASALT_RAM_TABLE_SHARE", prev.c_str(), 1);
-        else unsetenv("BASALT_RAM_TABLE_SHARE");
-#endif
+        basalt::platform::set_env("BASALT_RAM_TABLE_SHARE", had_prev ? prev : "");
     }
 };
 
