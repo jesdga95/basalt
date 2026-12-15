@@ -243,14 +243,14 @@ def main(argv: list[str] | None = None) -> int:
             fit_cache=inst_fit,
         )
         out_p = write_basalt_config(a.instant_config, inst_cfg, str(Path(model_path).resolve()), probe)
-        _validate_config(engine_bin, out_p)
+        valid = _validate_config(engine_bin, out_p)
         if a.json:
-            print(json.dumps({"config_path": str(out_p), "config": inst_cfg}, indent=2))
+            print(json.dumps({"config_path": str(out_p), "config": inst_cfg, "valid": valid}, indent=2))
         else:
             print(probe_system_summary(probe))
             print(f"\nInstant config written to {out_p}")
             print(f"Start serving with:\n  {engine_bin} serve --config {out_p}")
-        return 0
+        return 0 if valid else 1
 
     do_run = a.run or a.auto
     if not do_run and not a.plan_only and not a.json and sys.stdin.isatty() and sys.stdout.isatty():
@@ -291,17 +291,6 @@ def main(argv: list[str] | None = None) -> int:
     factor_overrides = _parse_kv_pairs(a.factor)
     pins = _parse_pins(a.pin)
 
-    if a.resume or a.out:
-        out_dir = Path(a.resume or a.out)
-    elif do_run:
-        slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", Path(model_path).stem).strip("-")
-        out_dir = Path.cwd() / "basalt-optimize-runs" / f"{slug}-{time.strftime('%Y%m%d-%H%M%S')}"
-    else:
-        out_dir = Path(tempfile.mkdtemp(prefix="basalt-optimize-"))
-    ledger = TrialLedger(out_dir)
-    ledger.save_json("probe.json", probe.to_dict())
-    ledger.save_json("baseline.json", baseline.to_dict())
-
     if not do_run:
         uc = USE_CASES[uc_names[0]]
         factors = build_factor_space(
@@ -340,6 +329,15 @@ def main(argv: list[str] | None = None) -> int:
             for f in factors:
                 print(f"  {f.name:<20s} {f.levels}")
         return 0
+
+    if a.resume or a.out:
+        out_dir = Path(a.resume or a.out)
+    else:
+        slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", Path(model_path).stem).strip("-")
+        out_dir = Path.cwd() / "basalt-optimize-runs" / f"{slug}-{time.strftime('%Y%m%d-%H%M%S')}"
+    ledger = TrialLedger(out_dir)
+    ledger.save_json("probe.json", probe.to_dict())
+    ledger.save_json("baseline.json", baseline.to_dict())
 
     fit_cache = None if a.no_fit_prune else FitCache(engine_bin, str(Path(model_path).resolve()), probe)
     all_trials: list[dict[str, Any]] = []

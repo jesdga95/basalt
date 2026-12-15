@@ -6,6 +6,7 @@ import os
 import platform
 import re
 import subprocess
+import time
 import tomllib
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -247,7 +248,39 @@ def parse_nvidia_smi_csv(text: str, hw: HardwareInfo) -> None:
             gpu.pcie = f"{gen}.0 x{width}"
 
 
+def _hw_cache_path() -> Path:
+    return Path.home() / ".cache" / "basalt" / "optimize_hw.json"
+
+
+def _load_cached_hardware(max_age_s: float = 86400.0) -> HardwareInfo | None:
+    if os.environ.get("BASALT_NO_HW_CACHE"):
+        return None
+    p = _hw_cache_path()
+    try:
+        if not p.is_file() or (time.time() - p.stat().st_mtime) > max_age_s:
+            return None
+        d = json.loads(p.read_text(encoding="utf-8"))
+        gpus = [GpuInfo(**g) for g in d.get("gpus", [])]
+        return HardwareInfo(**{k: v for k, v in d.items() if k != "gpus"}, gpus=gpus)
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return None
+
+
+def _save_cached_hardware(hw: HardwareInfo) -> None:
+    if os.environ.get("BASALT_NO_HW_CACHE"):
+        return
+    p = _hw_cache_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(asdict(hw), indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
 def _probe_hardware(engine_bin: str, bench_bin: str, device_bin: str) -> HardwareInfo:
+    cached = _load_cached_hardware()
+    if cached is not None and cached.gpus:
+        return cached
     hw = HardwareInfo()
     rc, out, _ = _run_cmd([engine_bin, "doctor", "--json"], timeout=30)
     if out.strip():
@@ -314,7 +347,7 @@ def _probe_hardware(engine_bin: str, bench_bin: str, device_bin: str) -> Hardwar
             hw.ram_available_mib = int(vm.available // (1024 * 1024))
         if hw.cpu_cores <= 0:
             hw.cpu_cores = int(psutil.cpu_count(logical=False) or psutil.cpu_count() or 1)
-    except Exception:
+    except (ImportError, OSError, AttributeError):
         pass
 
     if hw.cpu_cores <= 0:
@@ -323,6 +356,8 @@ def _probe_hardware(engine_bin: str, bench_bin: str, device_bin: str) -> Hardwar
         hw.cpu_name = platform.processor() or platform.machine() or "CPU"
     hw.os_name = _detect_os_name()
     hw.unified_memory = any(g.arch == "12.1" or "gb10" in g.name.lower() for g in hw.gpus)
+    if hw.gpus:
+        _save_cached_hardware(hw)
     return hw
 
 

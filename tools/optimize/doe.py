@@ -72,7 +72,6 @@ def _l18() -> np.ndarray:
         rows.append([0] + r)
     for i, r in enumerate(base3):
         # Shift last 3 columns for second half to maintain orthogonality
-        r2 = [r[0], r[1], (r[2] + 1) % 3, (r[3] + 2) % 3, (r[4] + 1) % 3, (r[5] + 2) % 3, r[6]] if False else r
         if i < 3:
             r2 = [r[0], r[1], (r[2] + 2) % 3, (r[3] + 1) % 3, (r[4] + 2) % 3, (r[5] + 1) % 3, r[6]]
         elif i < 6:

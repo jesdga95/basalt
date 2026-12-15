@@ -56,6 +56,16 @@ int main(int argc, char** argv) {
             python = argv[++i];
             continue;
         }
+        const size_t eq = a.find('=');
+        if (eq != std::string::npos) {
+            const std::string flag = a.substr(0, eq);
+            if (is_path_flag(flag)) {
+                if (flag == "--model" || flag == "--models") have_model = true;
+                const std::string out_flag = (flag == "--models") ? "--model" : flag;
+                forwarded.push_back(out_flag + "=" + resolve_arg(a.substr(eq + 1)));
+                continue;
+            }
+        }
         if (is_path_flag(a) && i + 1 < argc) {
             if (a == "--model" || a == "--models") have_model = true;
             forwarded.push_back(a == "--models" ? "--model" : a);

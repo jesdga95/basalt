@@ -10,6 +10,7 @@ import socket
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any
@@ -240,7 +241,8 @@ def run_server_trial(
         *srv_flags,
     ]
     t0 = time.monotonic()
-    popen_kw: dict[str, Any] = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True}
+    stderr_f = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
+    popen_kw: dict[str, Any] = {"stdout": subprocess.DEVNULL, "stderr": stderr_f}
     if sys.platform == "win32":
         popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
     else:
@@ -252,7 +254,8 @@ def run_server_trial(
         ready = False
         while time.monotonic() < deadline:
             if proc.poll() is not None:
-                err_txt = proc.stderr.read() if proc.stderr else ""
+                stderr_f.seek(0)
+                err_txt = stderr_f.read()
                 return {
                     "status": _classify_failure(proc.returncode or 1, err_txt),
                     "tg_tps": 0.0,
@@ -270,7 +273,7 @@ def run_server_trial(
                 if resp.status == 200 and json.loads(body).get("loaded") is True:
                     ready = True
                     break
-            except Exception:
+            except (OSError, http.client.HTTPException, json.JSONDecodeError, ValueError):
                 pass
             time.sleep(0.5)
 
@@ -359,9 +362,10 @@ def run_server_trial(
         agg_tps = round(total_toks / w_wall, 2)
         min_s = round(min(stream_tps), 2)
         med_s = round(statistics.median(stream_tps), 2)
-        ttft_ms = round(statistics.median([float(r["ttft_s"]) * 1000.0 for r in ok_streams]), 1)
-        cold_ttft_ms = round(float(ok_streams[0]["ttft_s"]) * 1000.0, 1)
-        warm_ttft_ms = round(statistics.median([float(r["ttft_s"]) * 1000.0 for r in ok_streams[1:]]), 1) if len(ok_streams) > 1 else cold_ttft_ms
+        ttfts_ms = [float(r["ttft_s"]) * 1000.0 for r in ok_streams]
+        ttft_ms = round(statistics.median(ttfts_ms), 1)
+        ttft_min_ms = round(min(ttfts_ms), 1)
+        ttft_max_ms = round(max(ttfts_ms), 1)
 
         if min_tgs > 0 and min_s < min_tgs:
             return {"status": "SLOW", "tg_tps": med_s, "agg_tps": agg_tps, "min_stream_tps": min_s, "pp_tps": 0.0, "elapsed_s": round(time.monotonic() - t0, 1), "error": f"min_stream_tps {min_s} < {min_tgs}"}
@@ -372,8 +376,8 @@ def run_server_trial(
             "agg_tps": agg_tps,
             "min_stream_tps": min_s,
             "ttft_ms": ttft_ms,
-            "cold_ttft_ms": cold_ttft_ms,
-            "warm_ttft_ms": warm_ttft_ms,
+            "ttft_min_ms": ttft_min_ms,
+            "ttft_max_ms": ttft_max_ms,
             "pp_tps": 0.0,
             "streams_ok": len(ok_streams),
             "streams_total": n_streams,
@@ -383,6 +387,7 @@ def run_server_trial(
         }
     finally:
         _kill_pg(proc)
+        stderr_f.close()
 
 
 def probe_context_ceiling(
