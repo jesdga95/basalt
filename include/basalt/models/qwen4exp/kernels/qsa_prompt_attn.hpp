@@ -64,6 +64,9 @@ bool qsa_prompt_attn_union_bf16(const uint16_t* q, const QsaAttnPools& pools, co
                                 void* scratch, uint64_t scratch_bytes, void* stream, int8_t* q_codes = nullptr,
                                 float* q_scales = nullptr);
 
+/// Whether the direct-decode NVFP4 BF16 gated union kernel can launch on the active CUDA device.
+bool qsa_prompt_union_nvfp4_ready();
+
 /// Loads this file's kernels now (their first launch otherwise loads them, milliseconds, inside the first prompt).
 void qsa_prompt_union_warm();
 }  // namespace basalt::kernels

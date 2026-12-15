@@ -4,10 +4,11 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from serve.engine.errors import EngineStarting
-from serve.frontend import effort_kwargs, images_of, mark_think_literals, media_of, unmark_think_literals
+from serve.engine.errors import EngineStarting, ModelBusy
+from serve.frontend import EFFORT_TIERS, effort_kwargs, images_of, mark_think_literals, media_of, unmark_think_literals
 from serve.prompt import CTX_SLACK, PromptText, overflow_error, room_error
-from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND
+from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused
+from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES
 from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT_EVERY, _refuse_images, slot_tag
 
 
@@ -20,6 +21,50 @@ class ServicePrompt:
         if kwargs.get("reasoning_effort") not in (None, ""):
             kwargs = dict(kwargs, reasoning_effort=self.dialect.effort_level(kwargs["reasoning_effort"]))
         return self.dialect.template_kwargs(kwargs)
+
+    def effort_tiers(self) -> tuple[list[str], str | None]:
+        """(supported efforts, default effort) of this model, read from what its template does with each. Every client
+        tier (`EFFORT_TIERS`, highest first) and `none` takes the request's path (`effort_kwargs`, `thinking_kwargs`,
+        `render_text`) on a probe conversation; tiers that render the same prompt are one level, listed under the
+        highest client tier that reaches it (`minimal` is thinking off, so not a level, where the template has no such
+        level), a tier the template refuses is not listed, and `none` comes last. The default is the level a request naming no effort
+        renders as (the server's `--reasoning-effort` when set): `none` when it is thinking off, `None` for a model
+        with no effort levels."""
+        if not self.dialect.caps["supports_reasoning_effort"]:
+            return ["none"], None
+        key = (self.template, self.dialect, self.reasoning_effort)
+        if self._effort_probe is not None and self._effort_probe[0] == key:
+            return self._effort_probe[1]
+        probe = [{"role": "user", "content": "hi"}]
+
+        def request(spelling) -> tuple[dict, str | None]:
+            """The kwargs a request naming `spelling` renders with, and that prompt (None: the template refuses it)."""
+            kwargs = self.thinking_kwargs(effort_kwargs(spelling) if spelling else {})
+            try:
+                return kwargs, self.render_text(probe, None, kwargs)[0]
+            except ValueError:
+                return kwargs, None
+        levels: dict[str, str] = {}                  # rendered prompt -> the highest client tier that reaches it
+        for tier in EFFORT_TIERS:
+            kwargs, rendered = request(tier)
+            if rendered is not None and kwargs.get("enable_thinking") is not False:
+                levels.setdefault(rendered, tier)
+        kwargs, rendered = request(None)
+        default = "none" if kwargs.get("enable_thinking") is False else levels.get(rendered)
+        result = ([*levels.values(), "none"], default)
+        self._effort_probe = (key, result)
+        return result
+
+    def supported_efforts(self) -> list[str]:
+        return self.effort_tiers()[0]
+
+    def default_effort(self) -> str | None:
+        return self.effort_tiers()[1]
+
+    def reasoning_entry(self) -> dict:
+        """The `reasoning` object of this model's row in /v1/models."""
+        supported, default = self.effort_tiers()
+        return {"supported_efforts": supported, "default_effort": default}
 
     def render_prompt(self, messages, tools, kwargs) -> str:
         """Render the template. With `effort_end`, a non-default effort is rendered as the default up to the answer
@@ -299,14 +344,17 @@ class ServicePrompt:
                 rows.append((-1 if slot is None else slot, dict(st)))
         if not rows:
             return None
-        parts, total = [], 0.0
+        parts = []
+        total: float | None = 0.0
         for slot, st in sorted(rows, key=lambda r: r[0]):
             seen = now - st["first_token"]
             rate = st["generated"] / seen if seen >= LIVE_MIN_S else None   # too soon after the first token for a rate
-            total += rate or 0.0
+            # A partial sum would understate throughput while another slot warms up.
+            total = total + rate if total is not None and rate is not None else None
             parts.append(f"{slot_tag(None if slot < 0 else slot)} tg={st['generated']}/{st.get('max_tokens')}"
                          + (f" {rate:.1f}t/s" if rate is not None else ""))
-        return "[server] live | " + " | ".join(parts) + f" | total {total:.0f}t/s"
+        speed = f"{total:.0f}t/s" if total is not None else "--"
+        return "[server] live | " + " | ".join(parts) + f" | total {speed}"
 
     def _progress(self, last_print, every=1.0, st=None):
         """Print progress while a request runs: its prompt read, then the shared live line. The common case, nothing
@@ -335,3 +383,60 @@ class ServicePrompt:
             if line:
                 print(line, flush=True)
         return now
+
+    def _encode_media(self, media, images, videos, image_access) -> list:
+        """The request's images and videos read and encoded into one embeddings file in prompt order
+        (self.embeddings.path); per item its result: an image's token count, a video's VideoRows."""
+        if videos and getattr(self.vision, "in_engine", False):   # the engine's encoder says whether it reads video
+            with self.fifo:
+                self.ensure_loaded()
+        if videos:
+            self._video_state_check()
+        try:                                            # before the fifo: a slow source must not hold the turn
+            read = iter(self.vision.read(images, image_access)) if images else iter(())
+            datas, video_bytes = [], 0
+            for item in media:
+                if item["type"] == "image":
+                    datas.append(next(read))
+                else:
+                    data = self.vision.read_video(item["source"], image_access)
+                    video_bytes += len(data)
+                    if video_bytes > VIDEO_REQUEST_BYTES:
+                        raise ValueError(f"the request's videos are larger than {VIDEO_REQUEST_BYTES >> 20} MiB")
+                    datas.append(data)
+        except ImageRefused as e:
+            print(f"[server] error: {e.log_line}", flush=True)
+            raise
+        except ValueError as e:
+            print(f"[server] error: {e}", flush=True)
+            raise
+        held = sum(len(d) for d in {id(d): d for d in datas}.values())
+        with self.images_lock:
+            if self.images_waiting + held > IMAGE_WAITING_BYTES:
+                raise ModelBusy("too many images are waiting to be encoded; try again shortly")
+            self.images_waiting += held
+        try:
+            # encode under the fifo: the encoder and a running engine must not use the GPU together
+            with self.fifo:
+                if getattr(self.vision, "in_engine", False) or self._vision_down():
+                    self.ensure_loaded()
+                try:
+                    started = time.monotonic()
+                    if not videos:
+                        self.embeddings.path, results = self.vision.encode(datas)
+                    else:
+                        jobs = [(item["type"], data, None if item["type"] == "image" else
+                                 {"max_tokens": self.video_max_tokens, **{k: item[k] for k in ("fps", "max_frames") if k in item}})
+                                for item, data in zip(media, datas)]
+                        self.embeddings.path, results = self.vision.encode_media(jobs)
+                    ms = (time.monotonic() - started) * 1000
+                except ValueError as e:                 # a refused image or video: the client gets the 400, the log says why
+                    print(f"[server] error: {e}", flush=True)
+                    raise
+        finally:
+            with self.images_lock:
+                self.images_waiting -= held
+        tokens = sum(r for r in results if isinstance(r, int))
+        print(f"[server] images={len(images)} videos={len(videos)} image_tokens={tokens} "
+              f"vision_mode={self.vision.mode} media_ms={ms:.1f}", flush=True)
+        return results

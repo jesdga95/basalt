@@ -1,9 +1,11 @@
 // tests/model/memory_plan_test.cpp - the memory section of --gpu-plan: the largest-context search, the verdict, the JSON
 // memory_json builds from a planner's answer, and the multi-card steps every planner shares (plan_split's cut and each
 // card's part, plan_peers' deal) over made-up lists of up to 8 cards (a planner of a made-up model here; CPU only).
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/memory_plan.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 
@@ -159,9 +161,65 @@ bool has(const std::string& s, const std::string& part) {
     return false;
 }
 
+// a card of 16 GiB free with a KV floor: 1 KiB of K/V a position (a conversation of the 1M context is 1 GiB), the first 64K
+// positions of a conversation backed at start, 16 slots, 5 GiB of weights, a GiB reserve, 64 experts of 256 MiB that take what the KV
+// leaves (plan_kv_floor, as a planner lays the floor out)
+class FloorPlanner final : public ModelAdapter {
+public:
+    int64_t floor = 0;
+    int slots = 16;
+    const char* arch() const override { return "made-up"; }
+    std::string validate(const basalt::GgufFile&) const override { return {}; }
+    ModelDesc describe(const basalt::GgufFile&) const override { return {}; }
+    TokenizerSpec tokenizer_spec() const override { return {}; }
+    int max_slots() const override { return 4; }
+    basalt::program::GpuModes gpu_modes() const override { return {}; }
+    TokenNames token_names() const override { return {}; }
+    PreTokenizer pretokenizer() const override { return {}; }
+    basalt::program::grammar::ToolForm tool_form() const override { return {}; }
+    KvFormats kv_formats() const override { return {{"fp16"}}; }
+    void plan_memory(const MemoryAsk& ask, MemoryPlan& p) const override {
+        p.kv = ask.kv;
+        p.context = ask.context;
+        p.longest = 1 << 20;
+        p.experts_total = 64;
+        p.experts_total_bytes = 64 * 256 * kMiB;
+        CardMemory c;
+        c.role = "main";
+        c.free = ask.cards[0].free;
+        c.total = ask.cards[0].total;
+        c.reserve = 1024 * kMiB;
+        c.weights = 5120 * kMiB;
+        c.kv_per_token = 1024;
+        c.kv_full = c.kv_per_token * (uint64_t) ask.context;
+        const uint64_t base = 65536 * 1024;
+        c.kv = base;
+        const int64_t least = 8;   // experts a token needs
+        KvFloorAt fc;
+        fc.shape.plan.slots = slots;
+        fc.shape.plan.context = ask.context;
+        fc.shape.plan.conv = [](int64_t pos) { return (uint64_t) pos * 1024; };
+        fc.shape.after = least * 256 * kMiB;   // the experts a token needs open after the floor
+        fc.free = c.free - (c.weights + c.reserve + c.kv);
+        fc.held = base;
+        std::vector<KvFloorLaid> laid;
+        p.why = plan_kv_floor(floor, {fc}, laid);
+        lay_kv_floor(c, laid[0]);
+        const int64_t left = (int64_t) c.free - (int64_t) (c.weights + c.reserve + c.kv);
+        c.experts = c.experts_full = std::clamp<int64_t>(left / (int64_t) (256 * kMiB), 0, 64);
+        c.expert_bytes = (uint64_t) c.experts * 256 * kMiB;
+        p.host.experts = 64 - c.experts;
+        p.cards.push_back(c);
+    }
+};
+
+
 }  // namespace
 
 int main() {
+    // a cudaMalloc's device memory: whole 2 MiB pages past 1 MiB, 512-byte steps of shared pages below
+    CHECK(basalt::core::cuda_malloc_bytes(4) == 512 && basalt::core::cuda_malloc_bytes(513) == 1024);
+    CHECK(basalt::core::cuda_malloc_bytes(1ull << 20) == 1ull << 20 && basalt::core::cuda_malloc_bytes((1ull << 20) + 1) == 2ull << 20);
     // the largest multiple of the step that holds, the ends included
     CHECK(largest_context(1024, 262144, 1024, [](int64_t c) { return c <= 50000; }) == 49152);
     CHECK(largest_context(1024, 262144, 1024, [](int64_t) { return true; }) == 262144);
@@ -211,6 +269,22 @@ int main() {
         const std::string j = memory_json(planner, ask("fp16", 98304));
         CHECK(has(j, "\"verdict\":\"ram\""));
         CHECK(has(j, "\"host\":{\"experts\":32,\"expert_bytes\":1073741824"));
+    }
+    // memory a start replaces counted free: half the card held by a running server plans as the free card does, and each
+    // card says what it counted, up to its total
+    {
+        MemoryAsk a = ask("fp16", 32768);
+        a.cards[0].free = 8192 * kMiB;
+        reclaim(a.cards[0], 8192 * kMiB);
+        CHECK(a.cards[0].free == 16384 * kMiB && a.cards[0].reclaimed == 8192 * kMiB);
+        const std::string j = memory_json(planner, a);
+        CHECK(has(j, "\"verdict\":\"fits\""));
+        CHECK(has(j, "\"free\":17179869184,\"total\":17179869184,\"reclaimed\":8589934592,"));
+        CHECK(has(j, "\"largest_context\":{\"fp16\":{\"starts\":114688,\"fits\":81920},\"fp8\":{\"starts\":229376,\"fits\":163840}}"));
+        CardRoom r{0, 0, 15000 * kMiB, 16384 * kMiB};
+        reclaim(r, 4096 * kMiB);
+        CHECK(r.free == 16384 * kMiB && r.reclaimed == 1384 * kMiB);
+        CHECK(has(memory_json(planner, ask("fp16", 32768)), "\"reclaimed\":0,"));
     }
     // one the card cannot hold: refused, in the planner's words
     {
@@ -398,6 +472,77 @@ int main() {
         CHECK(on_peers == 12 * 64 && p.host.experts == 0);
         CHECK(p.cards[1].experts > 0 && p.cards[2].experts > 0 && p.cards[3].experts > p.cards[1].experts);
         CHECK(p.cards[0].experts == 12 * 64);
+    }
+    // the KV floor (--kv-pool): "on" backs what the start backs; "full" the slots' whole contexts; N tokens whole conversations
+    // and the rest in one; a floor the card cannot hold is refused as the start refuses it, with the count that fits
+    {
+        FloorPlanner m;
+        const uint64_t base = 64ull * 1024 * kMiB / 1024;   // 64K positions of 1 KiB
+        const auto json = [&](int64_t floor, int64_t context) {
+            m.floor = floor;
+            return memory_json(m, ask("fp16", context));
+        };
+        const std::string on = json(0, 1 << 20);
+        CHECK(has(on, "\"kv\":{\"bytes\":" + std::to_string(base)) && has(on, "\"verdict\":\"ram\""));
+        // full: 16 conversations of the whole 1M context, 16 GiB, past what the card has: refused
+        const std::string full = json(basalt::core::kKvFloorFull, 1 << 20);
+        CHECK(has(full, "\"verdict\":\"no\"") && has(full, "--kv-pool full (16x1048576) needs 16384 MiB of KV"));
+        CHECK(has(full, "limit is --kv-pool "));
+        // a shorter context: the floor of 16 x 256K is 4 GiB of KV, the card holds it and the experts take what is left
+        const std::string small = json(basalt::core::kKvFloorFull, 262144);
+        CHECK(has(small, "\"kv\":{\"bytes\":" + std::to_string(4096 * kMiB)) && small.find("\"verdict\":\"no\"") == std::string::npos);
+        CHECK(has(small, "\"experts\":{\"count\":24,") && has(on, "\"experts\":{\"count\":39,"));   // (16 - 5 - 1 - 4) GiB, and 64 MiB of KV
+        CHECK(has(small, "\"full\":4294967296"));
+        // N tokens: 300000 is one whole 262144-token conversation and 37856 positions of the next
+        const std::string n = json(300000, 262144);
+        CHECK(has(n, "\"kv\":{\"bytes\":" + std::to_string((262144ull + 37856ull) * 1024)));
+        // N within what the start backs adds nothing; N past every slot is full
+        CHECK(has(json(1000, 262144), "\"kv\":{\"bytes\":" + std::to_string(base)));
+        CHECK(has(json(5000000, 262144), "\"kv\":{\"bytes\":" + std::to_string(4096 * kMiB)));
+        // the limit a refusal names starts: full does not fit at 1M, its count of tokens does
+        m.floor = basalt::core::kKvFloorFull;
+        MemoryPlan p;
+        m.plan_memory(ask("fp16", 1 << 20), p);
+        const size_t at = p.why.find("limit is --kv-pool ");
+        CHECK(at != std::string::npos);
+        const int64_t fits = at == std::string::npos ? 0 : std::stoll(p.why.substr(at + 19));
+        CHECK(fits > 0 && fits < 16ll << 20);
+        MemoryPlan q;
+        m.floor = fits;
+        m.plan_memory(ask("fp16", 1 << 20), q);
+        CHECK(q.why.empty());
+        m.floor = fits + 1;
+        MemoryPlan r;
+        m.plan_memory(ask("fp16", 1 << 20), r);
+        CHECK(!r.why.empty());
+    }
+    // plan_kv_floor and lay_kv_floor, the pieces every planner lays its floor with: the room is the budget less what the
+    // slots take from it beside the floor, or the free memory and the pages held less what opens after; each card is laid
+    // out, the pages the start holds already counted once
+    {
+        const auto conv = [](int64_t pos) { return (uint64_t) pos * 1024; };
+        KvFloorAt a, b;
+        a.shape = {"CUDA0", {4, 65536, conv}, 0};
+        b.shape = {"CUDA1", {4, 65536, conv}, 512 * kMiB};
+        a.free = b.free = 1024 * kMiB;
+        a.held = 16 * kMiB;
+        std::vector<KvFloorLaid> laid;
+        CHECK(plan_kv_floor(0, {a, b}, laid).empty() && laid.size() == 2 && laid[0].bytes == 0 && laid[0].extra == 0);
+        CHECK(plan_kv_floor(basalt::core::kKvFloorFull, {a, b}, laid).empty());   // 256 MiB each
+        CHECK(laid[0].bytes == 256 * kMiB && laid[0].extra == 240 * kMiB && laid[1].extra == 256 * kMiB && laid[0].one_conv == 64 * kMiB);
+        CardMemory c;
+        c.kv = 16 * kMiB;
+        TierAsk t;
+        lay_kv_floor(c, laid[0], &t);
+        CHECK(c.kv == 256 * kMiB && c.kv_full == 256 * kMiB && t.kv_floor == 256 * kMiB && t.kv_floor_one_conv == 64 * kMiB);
+        b.free = 600 * kMiB;   // 88 MiB beside the 512 MiB that open after: the second card is named, with its count
+        const std::string e = plan_kv_floor(basalt::core::kKvFloorFull, {a, b}, laid);
+        CHECK(has(e, "CUDA1: --kv-pool full (4x65536) needs 256 MiB of KV, 88 MiB available") && !has(e, "CUDA0:"));
+        b.free = 1024 * kMiB;
+        a.budget = 200 * kMiB;
+        a.unmapped = 8 * kMiB;   // the slots' buffers out of the budget: 192 MiB for the floor
+        CHECK(has(plan_kv_floor(basalt::core::kKvFloorFull, {a, b}, laid), "CUDA0: --kv-pool full (4x65536) needs 256 MiB of KV, 192 MiB available"));
+        CHECK(plan_kv_floor(192 * 1024, {a, b}, laid).empty() && !plan_kv_floor(192 * 1024 + 1, {a, b}, laid).empty());
     }
     if (g_fail == 0) std::printf("memory_plan_test: ok\n");
     return g_fail == 0 ? 0 : 1;

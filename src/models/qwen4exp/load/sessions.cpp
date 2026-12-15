@@ -395,6 +395,9 @@ int sessions(Context& context) {
             const basalt::core::SessionState& stage_ss = k == 0 ? ss : stages[k - 1]->ss;
             const basalt::core::NativeHead* stage_head =
                 k == 0 ? nullptr : (stages[k - 1]->head.loaded() ? &stages[k - 1]->head : nullptr);
+            const basalt::core::NativeHead::Form stage_form = stage_head != nullptr ? stage_head->form() : basalt::core::NativeHead::Form{};
+            const basalt::core::WeightRef* stage_wo = stage_wt.find("output.weight");   // a stage without the head has no windows' logits
+            const int64_t stage_vocab = stage_wo != nullptr ? stage_wo->ne1 : 0;
             const bool last_stage = k + 1 == bslot_ss.size();
             std::vector<int64_t> stage_blobs;
             if (!g.dense() && !stage_prof.empty()) {
@@ -436,10 +439,12 @@ int sessions(Context& context) {
                 const int rows = std::min(want, std::max({o.spec, std::min(n_slots, basalt::kernels::kVerifyHostMaxT), 2}));
                 StagePostCache spc;
                 if (o.serve) {
-                    spc.verify_arena = basalt::core::Verifier::arena_bytes(stage_wt, g, stage_ss, stage_head, rows);
+                    spc.verify_arena = stage_vocab > 0 ? basalt::core::Verifier::arena_bytes(
+                        g, stage_head != nullptr ? &stage_form : nullptr, stage_vocab, stage_ss.k,
+                        stage_ss.qsa_states[stage_ss.qsa_primary()].max_cells, rows) : 0;
                     spc.verify_copies = (*context.pipe_batch_want && k == 1) ? 2 : 1;
                     if (slot_windows)
-                        spc.slots_arena = basalt::core::Verifier::slots_arena_bytes(g, stage_ss, n_slots, rows);
+                        spc.slots_arena = basalt::core::Verifier::slots_arena_bytes(g, stage_ss.k, n_slots, rows);
                     spc.start_runtime = serve::kStartRuntimeBytes;
                     if (o.prefill_chunk > 0) spc.prompt_late = serve::kPromptLateBytes;
                     spc.prompt_own = own_pf_b;

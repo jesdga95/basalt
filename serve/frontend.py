@@ -115,6 +115,7 @@ VIDEO_OPTIONS = ("fps", "max_frames")         # a video part's own sampling, as 
 # for each (minimal is thinking off for a template with no such level: Service.thinking_kwargs)
 EFFORT = {"none": None, "off": None, "minimal": "minimal", "disabled": None, "false": None, "no_think": None,
           "low": "low", "medium": "medium", "high": "high", "xhigh": "max", "max": "max", "maximum": "max"}
+EFFORT_TIERS = ("max", "xhigh", "high", "medium", "low", "minimal")   # the tiers a client names, highest first
 
 
 def effort_kwargs(value) -> dict:

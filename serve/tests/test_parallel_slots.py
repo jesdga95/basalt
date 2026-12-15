@@ -210,6 +210,16 @@ class ParallelSlots(test_parallel.ParallelCase):
         e._bdone_last("BDONE 0 30 stop 9.0 20 40".split())                           # an older engine: no windows
         self.assertNotIn("windows", e.last)
 
+    def test_bdone_carries_the_ssd_lookups(self):
+        e = ProcessEngine("missing-executable", [], lazy=True)
+        e.batch = 2
+        e._parse_done("DONE 1 10 1.0 2.0 length 0 0 0 0 0 0 5 0.0 10 0 1")
+        self.assertEqual(e.last["file_reads"], 5)
+        e._bdone_last("BDONE 0 30 stop 9.0 20 40 6 100 200 10 37".split())          # the slot's own lookups
+        self.assertEqual((e.last["lookups"], e.last["offloaded"], e.last["file_reads"]), (200, 10, 37))
+        e._bdone_last("BDONE 0 30 stop 9.0 20 40 6 100 200 10".split())             # an older engine: none, never the admission's
+        self.assertNotIn("file_reads", e.last)
+
     def timed_chats(self, texts, gap=0.05, max_tokens=200):
         """Each text as a streamed request started `gap` s after the previous; the `timings` of every reply."""
         out = [None] * len(texts)
@@ -574,7 +584,7 @@ class ParallelSlots(test_parallel.ParallelCase):
     def test_the_prompt_time_of_a_request_that_moves_between_solo_and_slots_is_its_read_not_the_last_run(self):
         """A request that goes solo -> slot -> solo again reads its prompt once; the runs after the first re-read one
         token, and their ~0 ms must not become the request's prompt time (a huge tok/s in the done line)."""
-        from serve.service import done_line
+        from serve.service_core import done_line
         self.start(2, counts=True, slot_cache=True, pms=True)
         got = self.timed_chats(["blocker LONGREPLY", "second one"], gap=0.1, max_tokens=400)
         kinds = [l.split()[0] for l in self.log.read_text().splitlines()]
