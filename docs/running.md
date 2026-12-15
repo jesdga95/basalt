@@ -88,7 +88,8 @@ borrows the cache's last slots, and a reply decoding beside it can then differ b
 ## The console log
 
 Every line starts with `[server]`. Values are `key=value`. Start-up prints a legend, a line per model, `ready`, `loaded`, `kv`, `slots`.
-While a prompt is read, a slot prints `pp=<read>/<total>` with the rate. While requests generate, a `live` line appears every 2 s.
+While a prompt is read, a slot prints `pp=<read>/<total>` with the rate. While requests generate, a `live` line appears every 2 s:
+each slot's `t/s` is its mean rate since its first token, and `total` is the slots' rates summed.
 The `kv` line gives the session state (KV cache and recurrent state) each card backs. A model whose slots hold their whole
 context from the start prints its size and tokens. A model whose KV grows with the conversations prints `elastic`:
 
@@ -144,9 +145,11 @@ the page always shows:
 
 
 - Decode and prefill: the live rate with a 60 s chart; when idle, the last request's decode and the last prompt read of at least 512
-  new tokens (a cached follow-up has no meaningful read rate). The decode number's tooltip has the best decode and the conversation
-  cache; the prefill number's has the last prompt, its prefix cache hit and the best prefill (the fastest read listed when the
-  server has none yet).
+  new tokens (a cached follow-up has no meaningful read rate). While generating, the decode figure is the tokens of the last 2 s
+  summed over every generating request, and the header labels it with the window and the scope; the log's `live` line differs by
+  design: its per-slot rates are means since each request's first token. The decode number's tooltip has the best decode and the
+  conversation cache; the prefill number's has the last prompt, its prefix cache hit and the best prefill (the fastest read listed
+  when the server has none yet).
 - Experts: where the last request's expert lookups were served (VRAM, a peer card, CPU and RAM, the SSD), as a legend that adds up to 100% (the SSD is the share of the request's routed lookups
   whose expert had to be read from the file, counted once per read; a later lookup of that RAM copy counts as CPU and RAM), and a map
   of 640 experts sampled evenly from every layer (`experts_map`): its colour is where the expert lives now, its brightness how often
@@ -364,6 +367,14 @@ Basalt refuses settings that would leave the machine without memory, and never s
 - The automatic RAM copy leaves the adaptive swaps' free places room beside the experts, so they need no setting of
   their own. An explicit `--resident-budget-gib` within the places' own size of the RAM room gives back the coldest
   experts for them: an evicted expert with nowhere to go is not evicted at all, and the tier moves nothing.
+- A page-locked RAM copy plans against what the machine will pin, not only the free RAM: the automatic copy (no
+  `--resident-budget-gib`) also caps its whole arena (the experts, the adaptive swaps' free places and the prompt
+  path's lend region) at 45% of the machine's total RAM. When the cap holds the whole expert set and the places, the
+  lend region stays in what the cap leaves, on a single card only (with `--gpu-mode peer` or another card's experts the
+  complement and the places are pinned alone under the cap, no lend region); otherwise the hottest experts are kept up to the cap, the rest are read
+  from the mapped files and there is no lend region. The start log names the bound (`page-locked complement bounded
+  to ... GiB`). An explicit `--resident-budget-gib` is not lowered by that roof; it is still bounded by the free RAM
+  above the reserve.
 
 ## Vision: `--vision`
 
