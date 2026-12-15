@@ -578,12 +578,11 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     pd.tier = tier_.get();   // the joiner reads these as they are here, not as a later set_card leaves them
     pd.stream = stream_;
     pd.words = h_words_;
-    // Drain and land this layer's own pending promotions before arming the peer's wait kernel and looking up the
-    // router's ids; background promotion pieces for other layers are pumped behind mark_gap() after the sum so
-    // copy_stream_ uses the inter-layer attention/head gap instead of contending with this layer's fetch_stream_.
+    // Finish the previous peer share before submitting this layer's pending copies and arming the next share.
+    core::PeerExperts* peer = tier_->peer_for(tl);
+    if (peer && !peer->prepare_for_copy_pump(err)) return false;
     tier_->pump(tl, 0);
     // In host-join mode the peer launches from raise() once routing has produced the plan.
-    core::PeerExperts* peer = tier_->peer_for(tl);
     if (peer) {
         kernels::NativeExpertLayout limited = lay;
         limited.swiglu_limit = g_.clamp_exp[(size_t) l];
@@ -702,6 +701,7 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     weighted_sum_window(rows, rw_ + (size_t) g0 * K, G, K, L, lat_out_ + (size_t) g0 * L, st);
     // With a host join, even file reads finish before the sum is queued.
     if (!pd.reading || peer_host_join_) tier_->mark_gap(st);
+    // Submit background promotions after the sum so copies can overlap the next layer's attention.
     if (!pd.reading) tier_->pump(-1, 2 + G);
     // the rows land and the word is written on the joiner thread, while this thread queues the next layer's work: the
     // card goes on as soon as the CPU's and the second card's rows are in, not once the next launches are out
