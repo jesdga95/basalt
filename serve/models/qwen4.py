@@ -38,7 +38,7 @@ class Qwen4Template:
         return self.render_spans(messages, tools, **kwargs)[0]
 
     def render_spans(self, messages, tools=None, add_generation_prompt=True, enable_thinking=None,
-                     reasoning_effort=None, preserve_thinking=True, terse=True, **_) -> tuple[str, list, list]:
+                     reasoning_effort=None, preserve_thinking=True, terse=False, **_) -> tuple[str, list, list]:
         """(prompt, plain, cuts): the encoder's segments joined, the character spans of its data segments (control-token
         text there is text) and the offsets between segments. The model's tokenizer reads each segment on its own, so
         tokenizing starts afresh at every cut."""

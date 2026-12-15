@@ -763,7 +763,7 @@ def openai_to_messages(req: dict, late_system: bool = False) -> tuple[list[dict]
     if kwargs.get("enable_thinking") is False:
         kwargs = {"enable_thinking": False}
     kwargs.update(preserve_kwargs(template_kw.get("preserve_reasoning")))
-    if "terse" in template_kw:                       # Qwen4: the Sharp terse block (on by default), off per request
+    if "terse" in template_kw:                       # Qwen4: the Sharp terse block (opt-in)
         if not isinstance(template_kw["terse"], bool):
             raise ValueError(f"chat_template_kwargs.terse: expected true or false, not {template_kw['terse']!r}")
         kwargs["terse"] = template_kw["terse"]

@@ -64,7 +64,6 @@ class PromptTest(unittest.TestCase):
                 messages, tools, kwargs = openai_to_messages(req)
                 want = "".join(text for text, _ in case["segments"])
                 kwargs = svc.thinking_kwargs(kwargs)
-                kwargs = dict(kwargs, terse=False)     # the reference encoder has no terse block
                 if not case["generation_prompt"]:
                     kwargs = dict(kwargs, add_generation_prompt=False)
                 prompt, plain, cuts = svc.render_text(messages, tools, kwargs)
@@ -226,34 +225,36 @@ class ControlsTest(unittest.TestCase):
 
 
 class TerseTest(unittest.TestCase):
-    """The terse block is on by default, appended to the last leading system message (its own system turn when none
-    leads), off with terse=False."""
+    """The terse block is opt-in (terse=True), appended to the last leading system message (its own system turn when
+    none leads)."""
 
     def render(self, messages, **kw):
         return Qwen4Template().render(messages, **kw)
 
-    def test_on_by_default_after_the_effort_line(self):
+    def test_off_by_default(self):
+        self.assertNotIn(Qwen4ChatEncoder.TERSE_INSTRUCTIONS, self.render([{"role": "user", "content": "x"}]))
+
+    def test_on_after_the_effort_line(self):
         block = Qwen4ChatEncoder.TERSE_INSTRUCTIONS
-        prompt = self.render([{"role": "user", "content": "x"}])
+        prompt = self.render([{"role": "user", "content": "x"}], terse=True)
         self.assertIn(block, prompt)
         self.assertLess(prompt.find("Reasoning effort is set to high."), prompt.find(block))
         self.assertLess(prompt.find(block), prompt.find("<|im_start|>user"))
 
-    def test_off_is_the_prompt_without_the_block(self):
+    def test_on_adds_the_block_to_the_default_prompt(self):
         block = Qwen4ChatEncoder.TERSE_INSTRUCTIONS
-        on = self.render([{"role": "user", "content": "x"}])
-        off = self.render([{"role": "user", "content": "x"}], terse=False)
-        self.assertNotIn(block, off)
+        off = self.render([{"role": "user", "content": "x"}])
+        on = self.render([{"role": "user", "content": "x"}], terse=True)
         self.assertEqual(on, off.replace("Reasoning effort is set to high.", "Reasoning effort is set to high.\n" + block))
 
     def test_goes_on_the_last_leading_system_message(self):
         block = Qwen4ChatEncoder.TERSE_INSTRUCTIONS
-        prompt = self.render([{"role": "system", "content": "be brief"}, {"role": "user", "content": "x"}])
+        prompt = self.render([{"role": "system", "content": "be brief"}, {"role": "user", "content": "x"}], terse=True)
         self.assertIn("be brief\n" + block, prompt)
 
     def test_present_with_thinking_off(self):
         block = Qwen4ChatEncoder.TERSE_INSTRUCTIONS
-        self.assertIn(block, self.render([{"role": "user", "content": "x"}], enable_thinking=False))
+        self.assertIn(block, self.render([{"role": "user", "content": "x"}], enable_thinking=False, terse=True))
 
 
 class GrammarTest(unittest.TestCase):
