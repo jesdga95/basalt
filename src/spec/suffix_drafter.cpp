@@ -210,9 +210,9 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
     };
     // A live cursor predicts the continuation of the source it locked onto. Run the same advance append() does -
     // the source may run on into the hypothetical tokens themselves, exactly as it may into the accepted ones -
-    // and report the match the next propose() would re-verify backwards at its tail, not the count the cursor
-    // arrived with, so a launch-skip check and the draft it stands for cannot disagree. Neither the cursor's bar
-    // nor its drop is different here: below min_match_ the search below decides, as it does for the real append.
+    // and report the match the next propose() re-verifies backwards at its tail, so a launch-skip check and the
+    // draft it stands for cannot report different matches. The bar is the search's own: below min_match_ the
+    // cursor is dropped and the search decides, exactly as it does after a real append.
     if (cursor_next_ != 0) {
         size_t pos = cursor_next_;
         bool live = true;
