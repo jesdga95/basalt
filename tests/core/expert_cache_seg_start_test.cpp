@@ -1,9 +1,11 @@
 // ExpertCache::seg_start_below: the boundary a keep at `pos` would stop at - the largest mapped segment start
 // below `pos`, or -1 when there is none.  kv_fit's retry uses it to shrink once more to a boundary `shrink`
-// selects exactly, so this test pins the same `seg_off_[i] < pos` rule against shrink and slots_after_shrink,
-// including the keep-past-the-last-start case the retry exists for.  Needs a CUDA device with virtual memory
+// selects exactly, so this test pins the same `off[i] < pos` rule against shrink and slots_after_shrink,
+// including the keep-past-the-last-start case the retry exists for, and that the segments the open maps are
+// ExpertCache::segments' (the ones --gpu-plan cuts along).  Needs a CUDA device with virtual memory
 // management (exits 77 without one).
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/vmm.hpp"
 
 #include <cuda_runtime.h>
 
@@ -38,6 +40,10 @@ int main() {
     }
     if (!c.segmented() || c.mapped_bytes() != kSlots * kBlob) return fail("open sizes");
     const int64_t mapped = c.mapped_bytes();   // 96 MiB
+    const basalt::core::ExpertCache::Segments sg =
+        basalt::core::ExpertCache::segments((uint64_t) (kSlots * kBlob), kSeg, 0, basalt::core::vmm::granularity());
+    for (int64_t pos = 1; pos <= mapped + kSeg; pos += 499 * 1024)
+        if (c.seg_start_below(pos) != sg.start_below(pos, (int64_t) sg.off.size())) return fail("the open's segments are segments()'");
 
     // no candidates: pos at or below zero, and an unsegmented cache
     if (c.seg_start_below(0) != -1 || c.seg_start_below(-1) != -1) return fail("pos <= 0");

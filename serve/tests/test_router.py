@@ -299,6 +299,24 @@ class PoolRouting(Base):
         for turn in (first, second, third, fourth):
             self.router.leave(turn)
 
+    def test_uneven_replicas_fill_by_share(self):
+        # "max-running": "4,2": the replicas fill by how full they are, not by request count, so the smaller one
+        # takes a third of the work and not half
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        primary.engine.batch, replica.engine.batch = 4, 2
+        turns = []
+        for _ in range(6):
+            turn = self.router.join(primary, generation=True)
+            self.assertTrue(self.router.wait(turn, 5))
+            turns.append(turn)
+        landed = [t.replica for t in turns]
+        self.assertEqual(landed.count(primary), 4)
+        self.assertEqual(landed.count(replica), 2)
+        self.assertIs(landed[0], primary)        # both idle: the tie goes to the one with more slots
+        for turn in turns:
+            self.router.leave(turn)
+
     def test_partial_load_is_released_and_retried(self):
         self.engines["A replica"].fail = "replica failed"
         status, body = self.chat("A")
@@ -555,14 +573,22 @@ class Turns(Base):
             while not stop.is_set():
                 if self.chat("A")[0] == 200:
                     counts[i] += 1
-        for i in range(2):
-            threading.Thread(target=traffic, args=(i,), daemon=True).start()
-        self.wait_until(lambda: sum(counts) > 5)
-        t0 = time.time()
-        status, _ = self.chat("B")
-        self.assertEqual(status, 200)
-        self.assertLess(time.time() - t0, 5)
-        stop.set()
+        workers = []
+        try:
+            for i in range(2):
+                worker = threading.Thread(target=traffic, args=(i,), daemon=True)
+                worker.start()
+                workers.append(worker)
+            self.wait_until(lambda: sum(counts) > 5)
+            t0 = time.time()
+            status, _ = self.chat("B")
+            self.assertEqual(status, 200)
+            self.assertLess(time.time() - t0, 5)
+        finally:
+            stop.set()
+            for worker in workers:
+                worker.join(10)
+        self.assertFalse(any(worker.is_alive() for worker in workers))
 
     def test_mixed_traffic_is_served_in_batches_without_ping_pong(self):
         # hold every load long enough for arrivals to gather, as a real load does
