@@ -92,6 +92,13 @@ class ContextAliases(Base):
             with self.subTest(value=value), self.assertRaises(SystemExit):
                 parser.parse_known_args(['--context-alias', value])
 
+    def test_unknown_context_points_to_max_context(self):
+        words = ['--mock-engine', '--alias', 'Long', '--context-alias', 'Short=512']
+        args = model_settings(build_parser(), words)[0][0]
+        with mock.patch.object(server, 'MockEngine', return_value=mock.Mock(max_context=0, configured_ctx=0)):
+            with self.assertRaisesRegex(ModelError, '--max-context'):
+                server.build_model(args, {'model_name': 'Long'}, LogBuffer(), False, None)
+
     def test_start_rejects_duplicate_primary_and_oversized_context_names(self):
         for aliases in [['Long=512'], ['Short=512', 'Short=1024'], ['Short=65536']]:
             words = ['--mock-engine', '--alias', 'Long']

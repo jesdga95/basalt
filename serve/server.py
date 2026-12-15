@@ -489,6 +489,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
                   more_samplers=more_samplers, gbnf_grammar=gbnf_grammar)
     svc.logs = logs
     context = engine.max_context or getattr(engine, "configured_ctx", 0)
+    if a.context_alias and context <= 0:
+        raise ModelError("set --max-context explicitly so the server can check --context-alias limits at startup")
     for name, limit in a.context_alias:
         if name in svc.served_names() or limit > context:
             raise ModelError(f"context-alias {name}={limit}: use a distinct name and at most {context} tokens")
