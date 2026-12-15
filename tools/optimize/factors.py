@@ -308,13 +308,16 @@ def build_factor_space(
             factors.append(Factor("peer_exclusive", [False, True], footprint_relevant=True, description="Hold peer experts only on peer GPU"))
 
     if _flag_supported_for_arch("ple-io", probe) and probe.pack.has_ple:
-        if prof.ram_tier != "tight" and ram_avail_mib > host_total_mib + 16384:
+        if prof.ram_tier == "massive" and ram_avail_mib > host_total_mib + 32768:
+            factors.append(Factor("ple_io", ["ram"], footprint_relevant=True, description="PLE n-gram table I/O"))
+        elif prof.ram_tier != "tight" and ram_avail_mib > host_total_mib + 16384:
             factors.append(Factor("ple_io", ["direct", "ram"], footprint_relevant=True, description="PLE n-gram table I/O"))
         else:
             factors.append(Factor("ple_io", ["direct"], footprint_relevant=True, description="PLE n-gram table I/O"))
     if _flag_supported_for_arch("ple-row-cache", probe) and probe.pack.has_ple:
-        prc_levels = [1048576, 8000000, 24000000] if ram_avail_mib > 16384 else [1048576, 8000000]
-        factors.append(Factor("ple_row_cache", prc_levels, footprint_relevant=True, description="PLE n-gram row cache"))
+        if prof.ram_tier != "massive" or ram_avail_mib <= host_total_mib + 32768:
+            prc_levels = [1048576, 8000000, 24000000] if ram_avail_mib > 16384 else [1048576, 8000000]
+            factors.append(Factor("ple_row_cache", prc_levels, footprint_relevant=True, description="PLE n-gram row cache"))
 
     if experts_total > 0 and verdict == "ram":
         if _flag_supported_for_arch("resident-budget-gib", probe) and (prof.ram_tier == "tight" or (host_total_mib > 0 and host_total_mib > ram_avail_mib * 0.75)):

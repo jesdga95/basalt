@@ -404,13 +404,18 @@ def main(argv: list[str] | None = None) -> int:
             pins=pins,
         )
 
-        # Anchor baseline trial first (pins > baseline > flags.toml default > levels[0])
+        # Anchor baseline trial first (pins > baseline > instant hardware config > flags.toml default > levels[0])
+        inst_seed = recommend_instant_config(
+            probe, baseline, uc, max_ctx_cap=a.max_ctx, parallel_override=a.parallel or None, min_kv=a.min_kv
+        )
         anchor: dict[str, Any] = {}
         for f in factors:
             if f.name in pins:
                 anchor[f.name] = pins[f.name]
             elif f.name in baseline.anchor_config:
                 anchor[f.name] = baseline.anchor_config[f.name]
+            elif f.name in inst_seed and inst_seed[f.name] in f.levels:
+                anchor[f.name] = inst_seed[f.name]
             else:
                 spec_def = (probe.flag_specs.get(f.name.replace("_", "-")) or {}).get("default")
                 if spec_def is not None and spec_def in f.levels:
