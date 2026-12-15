@@ -102,7 +102,8 @@ int resident_load(Context& context) {
         const auto& rank = stages.empty() ? profile : profile_all;
         if (o.serve) basalt::platform::stop_memory_watchdog();
         bool resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, lend_from,
-                                                     resident_headroom, o.resident_budget, &rank);
+                                                     resident_headroom, o.resident_budget, &rank,
+                                                     false, o.gpus.mode != basalt::program::GpuMode::One);
         std::string whole_err;
         if (!resident_ok && o.resident_soft) {
             whole_err = err;
