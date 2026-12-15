@@ -197,20 +197,21 @@ class Parts(unittest.TestCase):
         M.append_section(str(mine), "mtp", str(layer), meta, str(self.dir / "undo"))
         original = mine.read_bytes()
         original_files = set(self.dir.iterdir())
-        limit = 9_500_000
+        cases = ((9_500_000, r"part 1 would move section mtp.*--out", 2),
+                 (13 * MIB, r"above the .*byte limit.*--out", 1))
+        for limit, error, count in cases:
+            with self.subTest(limit=limit):
+                with self.assertRaisesRegex(ValueError, error):
+                    M.split_in_place(str(mine), limit)
+                self.assertEqual(set(self.dir.iterdir()), original_files)
+                self.assertEqual(mine.read_bytes(), original)
+                self.assertEqual(M.verify_all(str(mine)), [])
 
-        with self.assertRaisesRegex(ValueError, r"part 1 would move section mtp.*--out"):
-            M.split_in_place(str(mine), limit)
-        self.assertEqual(set(self.dir.iterdir()), original_files)
-        self.assertEqual(mine.read_bytes(), original)
-        self.assertEqual(M.verify_all(str(mine)), [])
-
-        copied = self.dir / "copied"
-        copied.mkdir()
-        files = M.resplit(str(mine), str(copied), limit)
-        self.assertEqual(len(files), 2)
-        self.assertTrue(all(Path(path).stat().st_size <= limit for path in files))
-        self.assertEqual(M.verify_all(files[0]), [])
+                with tempfile.TemporaryDirectory() as copied:
+                    files = M.resplit(str(mine), copied, limit)
+                    self.assertEqual(len(files), count)
+                    self.assertTrue(all(Path(path).stat().st_size <= limit for path in files))
+                    self.assertEqual(M.verify_all(files[0]), [])
 
     def test_in_place_refuses_a_mismatched_readback(self):
         mine = self.dir / "w" / "T.basalt"
