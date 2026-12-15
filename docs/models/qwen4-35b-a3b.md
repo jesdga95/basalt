@@ -60,8 +60,8 @@ encoder (`encoding_qwen4.py`, in `serve/models/qwen4_encoding.py`) rather than t
 schemas, tool results in their own role, and the reasoning effort (`xhigh`, `high`, `low`, `off`) in the system turn.
 `reasoning_effort` is case-insensitive and takes the aliases `none` and `disabled` (off), `medium` (high), and `max`,
 `maximum` and `extreme` (xhigh); `enable_thinking: false` wins over an effort.
-The encoder appends the Qwen Sharp terse block to the last leading system message (its own system turn when none
-leads): `chat_template_kwargs.terse` is on by default and `false` leaves the block out.
+The encoder can append the Qwen Sharp terse block to the last leading system message (its own system turn when none
+leads): `chat_template_kwargs.terse: true` asks for it, off by default.
 If the server cannot identify the Qwen4 protocol from the pack's metadata and the pack has no chat template, it reports
 that it uses the bundled compatibility template. The protocol can also be inferred from the pack's pre-tokenizer.
 With thinking on, that template defaults to `xhigh` reasoning effort; the Qwen4 encoder defaults to `high`.

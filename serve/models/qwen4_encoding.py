@@ -71,7 +71,7 @@ class Qwen4ChatEncoder:
     }
     # Qwen Sharp v22.5.0 terse block (peculiar-ragdoll/Qwen-Sharp-Chat-Templates, qwen4/chat_template.jinja,
     # Apache-2.0), verbatim. Appended to the LAST LEADING system message (its own system turn when none leads),
-    # as the Sharp template does. Disable per request with chat_template_kwargs: {"terse": false}.
+    # as the Sharp template does. Opt in per request with chat_template_kwargs: {"terse": true}.
     TERSE_INSTRUCTIONS: ClassVar[str] = (
         "Never: open with preamble or pleasantries; restate the question; add filler transitions; hedge with "
         "niceties; or repeat a point you've already made.\n"
@@ -191,7 +191,7 @@ class Qwen4ChatEncoder:
         enable_thinking: bool | None = None,
         reasoning_effort: ReasoningEffortType = None,
         preserve_thinking: bool | None = True,
-        terse: bool = True,
+        terse: bool = False,
     ) -> list[EncodeSegment]:
         """Build the segment list for a whole conversation."""
 
