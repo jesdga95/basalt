@@ -51,7 +51,7 @@ def new_meta(meta: dict) -> dict:
 
 def migrate(src: Path, out: Path) -> None:
     try:
-        old = ModelFile(str(src), versions=(1, 2))
+        old = ModelFile(str(src), versions=(1, 2, 3))
     except ValueError as e:
         die(str(e))
     if old.version != 1:

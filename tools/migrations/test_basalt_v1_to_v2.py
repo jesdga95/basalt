@@ -56,7 +56,7 @@ class Migrate(unittest.TestCase):
         out = self.t / "new.basalt"
         M.migrate(self.v1, out)
         m = ModelFile(str(out))
-        self.assertEqual(m.version, 2)
+        self.assertEqual(m.version, 3)
         self.assertEqual(m.names(), [n for n, _ in self.sections if n not in ("profile", "hc8")] + ["hc8", "meta"])
         for n, b in self.sections:
             if n not in ("profile", "hc8"):
@@ -82,7 +82,7 @@ class Migrate(unittest.TestCase):
         M.migrate(self.v1, out)
         with self.assertRaises(SystemExit) as c:
             M.migrate(out, self.t / "again.basalt")
-        self.assertIn("version 2", str(c.exception))
+        self.assertIn("version 3", str(c.exception))
         with self.assertRaises(ValueError) as c:
             ModelFile(str(self.v1))
         self.assertIn("tools/migrations/basalt_v1_to_v2.py", str(c.exception))
@@ -107,7 +107,7 @@ class Migrate(unittest.TestCase):
         self._write_v1(src, [("tokenizer/vocab.json", b'{"a":0}'), ("gguf", b"G" * 64), ("profile", b"P" * 8)])
         M.migrate(src, out)
         m = ModelFile(str(out))
-        self.assertEqual(m.version, 2)
+        self.assertEqual(m.version, 3)
         self.assertNotIn("hc8", m.names())
         self.assertEqual(m.names(), ["tokenizer/vocab.json", "gguf", "meta"])
 
@@ -119,7 +119,7 @@ class Migrate(unittest.TestCase):
         self._write_v1(src, [("dense", b"\1" * 64), ("dense.index", index)])
         M.migrate(src, out)
         m = ModelFile(str(out))
-        self.assertEqual(m.version, 2)
+        self.assertEqual(m.version, 3)
         self.assertNotIn("hc8", m.names())
 
     def test_migrate_mtp_only_hc8(self):

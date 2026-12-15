@@ -8,6 +8,14 @@ from serve.service_core import (BEST_MAX_READ_TOK_S, BEST_MIN_OUT, BEST_MIN_READ
                                 REQUESTS_SHOWN, spill_of)
 
 
+def pool_kv(kvs: list[dict]) -> dict:
+    """A pool's KV cells: its replicas' summed (each its own engine and cards); a capacity only when every replica
+    states one."""
+    caps = [k["capacity_tokens"] for k in kvs]
+    return {"used_tokens": sum(k["used_tokens"] for k in kvs),
+            "capacity_tokens": sum(caps) if caps and None not in caps else None}
+
+
 class ServiceStatus:
     """Service's reports: token rates, the slot table, metrics, the best requests and the status body."""
 
@@ -155,6 +163,20 @@ class ServiceStatus:
             rows.append(row)
         return rows, queue
 
+    def kv_cells(self, rows: list[dict] | None = None, info: dict | None = None) -> dict:
+        """The KV cells in use: `used_tokens`, the context the running requests hold on the cards (prompt and answer
+        so far; a preempted request's cells are in RAM, an idle slot's conversation is a cache that gives way), and
+        `capacity_tokens`, the cells all sessions together can hold before a request is refused when the engine
+        states it (an elastic KV's ceiling), else None."""
+        if rows is None:
+            rows = self.slot_table()[0] if self.loaded() else []
+        if info is None:
+            info = getattr(self.engine, "info", {}) or {}
+        ceiling = info.get("elastic_kv_ceiling")
+        return {"used_tokens": sum(int(r["ctx_used"] or 0) for r in rows
+                                   if r["is_processing"] and r["state"] != "preempted"),
+                "capacity_tokens": ceiling if isinstance(ceiling, int) and ceiling >= 0 else None}
+
     def prompt_progress(self, n_prompt: int | None) -> dict | None:
         """llama.cpp's `prompt_progress` for the request this thread runs: {total, cache, processed, time_ms}, where
         `processed` counts the cached prefix too; None before the engine has said anything of the read (or when it has
@@ -211,8 +233,11 @@ class ServiceStatus:
         run = self.run_state()
         slots = self.slot_stats()
         rows, queue = self.slot_table()
-        live = {**run, "load": self.load_progress(), "queued": slots["queue_depth"], "slots": slots, "queue": queue}
         info = dict(getattr(self.engine, "info", {}) or {})
+        live = {**run, "load": self.load_progress(), "queued": slots["queue_depth"], "slots": slots, "queue": queue,
+                "kv": self.kv_cells(rows, info),
+                # the batch scheduler's slots preempted now (its INFO running= line); None when it never said
+                "preempted": int(info["preempted"]) if isinstance(info.get("preempted"), int) else None}
         experts_total = info.get("spill_total")          # every routed (layer, expert) pair, on the SSD or not
         spill = spill_of(info)
         cards, l3 = engine_facts(info)
@@ -244,6 +269,10 @@ class ServiceStatus:
         ct = getattr(self.engine, "conversation_totals", None)
         if isinstance(ct, dict):
             snap["conversation_totals"] = dict(ct)
+        info = getattr(self.engine, "info", {}) or {}
+        clock = getattr(self.engine, "preempts", None)
+        if isinstance(info.get("preemptions"), int) and clock is not None:   # a batch scheduler that preempts
+            snap["preemptions"] = {"count": info["preemptions"], "seconds": clock.seconds()}
         return snap
 
     def _drop_stale_best(self) -> None:
