@@ -1,5 +1,7 @@
 // src/models/deepseek41/ops_kernels.cpp - KernelOps setup, cache save and restore, batch opening and position staging.
 #include "models/deepseek41/ops_kernels_internal.hpp"
+#include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/vmm.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -31,14 +33,7 @@ bool KernelOps::init(uint64_t extra_fixed, std::string& err) {
     // the conversation's region: every own layer's ring, the kv-source layers' compressor state, the positions and the
     // session's own bytes, carved from one fixed region of the pool (a region maps whole allocation granules)
     const auto aligned = [](uint64_t b) { return (b + 255) & ~(uint64_t) 255; };
-    uint64_t fixed_b = aligned((uint64_t) nl * kPosStride * 4) + aligned(extra_fixed);
-    for (int il = 0; il < nl; ++il) {
-        if (m_.card_of(il) != card_) continue;
-        fixed_b += aligned((uint64_t) kWindowSlots * win_row_bytes(fmt_));
-        if (g_.compress_ratio[(size_t) il] && kv_source(il) == il)
-            fixed_b += 2 * aligned((uint64_t) g_.compress_ratio[(size_t) il] * kLatent * 4) + aligned(compress_workspace_bytes());
-    }
-    uint8_t* fixed = static_cast<uint8_t*>(fixed_.add_fixed(fixed_b, err));
+    uint8_t* fixed = static_cast<uint8_t*>(fixed_.add_fixed(fixed_bytes(m_, card_, extra_fixed), err));
     if (!fixed) return false;
     const auto carve = [&](uint64_t b) {
         uint8_t* p = fixed;
@@ -387,11 +382,43 @@ bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
     return false;
 }
 
-uint64_t KernelOps::kv_floor_bytes(int64_t positions) const {
-    uint64_t n = fixed_.pages_growth(1);
-    for (int il = 0; il < g_.n_layers; ++il)
-        if (!pk_[(size_t) il].empty()) n += pk_[(size_t) il].pages_growth(rows_of(il, positions));
-    return n;
+uint64_t KernelOps::fixed_bytes(const DsModel& m, int card, uint64_t extra_fixed) {
+    const Geometry& g = m.geo();
+    const auto aligned = [](uint64_t b) { return (b + 255) & ~(uint64_t) 255; };
+    uint64_t b = aligned((uint64_t) g.n_layers * kPosStride * 4) + aligned(extra_fixed);
+    for (int il = 0; il < g.n_layers; ++il) {
+        if (m.card_of(il) != card) continue;
+        b += aligned((uint64_t) kWindowSlots * win_row_bytes(m.cache_format()));
+        if (g.compress_ratio[(size_t) il] && kv_source(il) == il)
+            b += 2 * aligned((uint64_t) g.compress_ratio[(size_t) il] * kLatent * 4) + aligned(compress_workspace_bytes());
+    }
+    return b;
+}
+
+core::KvFloorShape DsModel::kv_floor_shape(int card) const {
+    const Geometry& g = geo();
+    const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
+    const uint64_t fixed = KernelOps::fixed_bytes(*this, card, session_rows_bytes(card));
+    const uint64_t lat_b = ctxp::latent_row_bytes(cache_format()), idx_b = ctxp::index_row_bytes(cache_format());
+    std::vector<int> ratios;   // the card's kv-source layers: their caches' rows over the whole context
+    for (int il = 0; il < g.n_layers; ++il)
+        if (card_of(il) == card && g.compress_ratio[(size_t) il] && kv_source(il) == il) ratios.push_back(g.compress_ratio[(size_t) il]);
+    const int64_t ctx = context();
+    core::KvFloorShape s;
+    s.label = cards() > 1 ? "CUDA" + std::to_string(card_device(card)) : std::string();
+    s.plan.slots = sessions();
+    s.plan.context = ctx;
+    s.plan.conv = [=](int64_t p) {
+        uint64_t n = core::kv_pages(fixed, gran);
+        for (const int r : ratios) {
+            const uint64_t rows = std::min<uint64_t>(ctxp::cache_rows(p, r), (uint64_t) (ctx / r + 1));
+            n += core::kv_pages(rows * lat_b, gran) + core::kv_pages(rows * idx_b, gran);
+        }
+        return n;
+    };
+    // the expert tier, opened after the floor, keeps its least placement beside the staging the session makes first
+    s.after = session_bytes() + core::ExpertTier::least_free(tier_spec(card), tier_reserve(card));
+    return s;
 }
 
 void KernelOps::trim_to(int64_t keep) {
@@ -442,6 +469,30 @@ std::unique_ptr<LayerOps> make_kernel_ops(const DsModel& model, std::string& err
     auto o = std::make_unique<KernelOps>(model, card);
     if (!o->init(extra_fixed, err)) return nullptr;
     return o;
+}
+
+uint64_t DsModel::session_bytes() const { return staged_bytes(expert_staging(*this)); }
+
+uint64_t DsModel::slot_buffer_bytes(int) const { return 2 * core::cuda_malloc_bytes(sizeof(float) * kRopePairs); }   // KernelOps::init's freq_
+
+core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
+    const prefillp::Dims d = prompt_dims();
+    const uint64_t mod_room = d.stq_dq_bytes > 0 ? kStqModuleRoom : kModuleRoom;
+    const uint64_t caches = context_bytes(card);
+    core::ExpertTier::Reserve r;
+    // the caches of one full-context conversation grow into the reserve beside the copies (the slots' caches beside it
+    // come from the KV pool as they grow, the tier giving its copies way); a prompt borrows the copies; a card of a
+    // split counts only its own layers' caches, and the image encoder opens with the first card's tier alone
+    r.copies = caches + mod_room;
+    r.caches = caches;
+    // beside the homes a prompt keeps the full context's caches and a kHomeChunk chunk, and a shorter prompt (whose
+    // caches are small) the largest chunk the context allows
+    const uint64_t prompt_room = std::max(caches + prefillp::workspace_bytes(d, prefillp::kHomeChunk),
+                                          prefillp::workspace_bytes(d, (int) std::min<int64_t>(prefillp::kMaxChunk, context())));
+    r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + mod_room + (card == 0 && pack_.vision.bytes ? kVisionRoom : 0);
+    r.beside_homes = prefillp::workspace_bytes(d, prefillp::kShortChunk) + prefillp::kShortMargin;
+    r.modules = mod_room;
+    return r;
 }
 
 }  // namespace basalt::models::deepseek41

@@ -28,6 +28,17 @@ std::string gguf_problem(const GgufFile& g) {
 
 }  // namespace
 
+uint64_t dspark_feature_bytes(const Pack& pack) {
+    if (pack.dspark.empty() || pack.dspark.bytes == 0) return 0;
+    try {
+        const GgufFile g(pack.dspark.path, pack.dspark.offset, pack.dspark.bytes);
+        const MetaValue* t = g.get("dflash.target_layers");
+        return t ? (uint64_t) kN * t->items.size() * kDsparkWindow * sizeof(float) : 0;
+    } catch (...) {
+        return 0;   // the drafter's own load says what is wrong with it
+    }
+}
+
 DsparkDrafter::Impl::~Impl() {
     core::OnDevice g(device);
     if (stage_st) cudaStreamSynchronize(stage_st);

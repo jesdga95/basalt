@@ -169,7 +169,7 @@ bool ExpertTier::open_base(int64_t per_layer, std::string& err) {
     live_.clear();
     base_cap_.clear();
     bool any_tiered = false;
-    if (homes_.main == 0 && nb > 0) {
+    if (nb > 0) {
         std::vector<uint64_t> caps((size_t) nb, 0);
         std::vector<SlotClass> cls;
         struct SlotTag {

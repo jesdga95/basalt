@@ -136,11 +136,7 @@ __device__ __forceinline__ void decode_v_pair(uint32_t codes, __half2 scales, ui
 // four codes - each multiplied by scale, the key's FP16 scale for this group broadcast to both halves: code x scale
 // is exact in FP16 (|code x scale| <= 6 x 448 = 2,688, at least 2^-10 when not zero, at most 8 significant bits), so folding it in costs
 // nothing and lets every group accumulate into the same score.
-__device__ __forceinline__ void nv4_k_frag(uint32_t w, int h, __half2 scale, uint32_t& b0, uint32_t& b1) {
-    // one cvt.rn.f16x2.e2m1x2 per byte: d[j] = {low nibble of byte j, high nibble of byte j} as true E2M1 values; the
-    // fragment's same-nibble pairs are consecutive bytes' low (h = 0) or high (h = 1) halves, one __byte_perm each
-    uint32_t d[4];
-    e2m1x8_f16x2(w, d);
+__device__ __forceinline__ void nv4_k_frag_decoded(const uint32_t (&d)[4], int h, __half2 scale, uint32_t& b0, uint32_t& b1) {
     const uint32_t sel = h == 0 ? 0x5410u : 0x7632u;   // {c0, c1} and {c2, c3} for h = 0
     const uint32_t p0 = __byte_perm(d[0], d[1], sel), p1 = __byte_perm(d[2], d[3], sel);
     const __half2 l = __hmul2(*reinterpret_cast<const __half2*>(&p0), scale);
@@ -149,21 +145,12 @@ __device__ __forceinline__ void nv4_k_frag(uint32_t w, int h, __half2 scale, uin
     b1 = *reinterpret_cast<const uint32_t*>(&hh);
 }
 
-// The even/odd FP16 B pairs of one 16-dim NVFP4 V chunk: w0 = the raw bytes d, d + 1 of key row k and w1 = the same
-// of key row k + 1, so the packed word is exactly the code word ldsm_x4_t handed over, {V[k][d], V[k][d+1],
-// V[k+1][d], V[k+1][d+1]}. even = {V[k][d], V[k+1][d]} and odd = {V[k][d+1], V[k+1][d+1]} - the same registers
-// decode_v_pair builds, its scale multiply included (the V scale cannot wait for after the MMA, which sums over
-// keys and so cannot take one scale per key pair).
-__device__ __forceinline__ void nv4_v_frag(uint32_t w0, uint32_t w1, int h, __half2 scale, uint32_t& even,
-                                           uint32_t& odd) {
-    // as in nv4_k_frag: the combined word's bytes are V[k][d], V[k][d+1], V[k+1][d], V[k+1][d+1], so even = bytes 0
-    // and 2's nibble h, odd = bytes 1 and 3's
-    uint32_t d[4];
-    e2m1x8_f16x2(w0 | (w1 << 16), d);
+__device__ __forceinline__ void nv4_v_frag_decoded(const uint32_t (&d)[4], int h, __half2 scale, uint32_t& even,
+                                                   uint32_t& odd) {
     const uint32_t sel = h == 0 ? 0x5410u : 0x7632u;
     const uint32_t p0 = __byte_perm(d[0], d[2], sel), p1 = __byte_perm(d[1], d[3], sel);
-    const __half2 ve = __hmul2(*reinterpret_cast<const __half2*>(&p0), scale);   // decode_v_pair's code x scale,
-    const __half2 vo = __hmul2(*reinterpret_cast<const __half2*>(&p1), scale);   // which the V scale must be
+    const __half2 ve = __hmul2(*reinterpret_cast<const __half2*>(&p0), scale);
+    const __half2 vo = __hmul2(*reinterpret_cast<const __half2*>(&p1), scale);
     even = *reinterpret_cast<const uint32_t*>(&ve);
     odd = *reinterpret_cast<const uint32_t*>(&vo);
 }
@@ -485,14 +472,17 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
                                     ((uint32_t) *reinterpret_cast<const uint16_t*>(r0 + 2) << 16);
                 const uint32_t w1 = *reinterpret_cast<const uint16_t*>(r1) |
                                     ((uint32_t) *reinterpret_cast<const uint16_t*>(r1 + 2) << 16);
+                uint32_t d0[4], d1[4];
+                e2m1x8_f16x2(w0, d0);
+                e2m1x8_f16x2(w1, d1);
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
                     const int g = 2 * b + h;
                     uint32_t a[4], bb[2];
                     ldsm_x4(a, smem_addr(S.q + swz16(a_row, QROW, 2 * g + (a_mat >> 1))));
-                    nv4_k_frag(w0, h, __half2half2(ksc[k_row * 16 + g]), bb[0], bb[1]);
+                    nv4_k_frag_decoded(d0, h, __half2half2(ksc[k_row * 16 + g]), bb[0], bb[1]);
                     mma16816(h == 0 ? score[0] : score_odd[0], a, bb);
-                    nv4_k_frag(w1, h, __half2half2(ksc[(k_row + 8) * 16 + g]), bb[0], bb[1]);
+                    nv4_k_frag_decoded(d1, h, __half2half2(ksc[(k_row + 8) * 16 + g]), bb[0], bb[1]);
                     mma16816(h == 0 ? score[1] : score_odd[1], a, bb);
                 }
             }
@@ -614,6 +604,11 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
                     const int v_row = (lane & 7) + (((lane >> 3) & 1) << 3), v_mat2 = lane >> 4;
                     ldsm_x4_t(r, smem_addr(v_s + swz16(v_row, KROW, db + v_mat2)));
                 }
+                uint32_t d0[4], d1[4];
+                if constexpr (KIND == KV3_NVFP4) {
+                    e2m1x8_f16x2(r[0] | (r[1] << 16), d0);
+                    e2m1x8_f16x2(r[2] | (r[3] << 16), d1);
+                }
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
                     constexpr int NSC = KIND == KV3_NVFP4 ? 16 : 4;   // scales per cell
@@ -628,8 +623,8 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
                     }
                     uint32_t e0, o0, e1, o1;
                     if constexpr (KIND == KV3_NVFP4) {   // the same pairs decode_v_pair built, from the raw bytes
-                        nv4_v_frag(r[0], r[1], h, s01, e0, o0);
-                        nv4_v_frag(r[2], r[3], h, s89, e1, o1);
+                        nv4_v_frag_decoded(d0, h, s01, e0, o0);
+                        nv4_v_frag_decoded(d1, h, s89, e1, o1);
                     } else {
                         decode_v_pair(r[2 * h], s01, e0, o0);
                         decode_v_pair(r[2 * h + 1], s89, e1, o1);

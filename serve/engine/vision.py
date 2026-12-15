@@ -45,6 +45,18 @@ def _unlink_quietly(path: Path) -> None:
         pass
 
 
+def _enc_path(path) -> str:
+    """Quote a path the sidecar's ENC line would otherwise split: the sidecar reads \\ and \" escapes."""
+    text = os.fspath(path)
+    if not isinstance(text, str):
+        raise TypeError("encoder paths must be text")
+    if "\r" in text or "\n" in text or "\0" in text:
+        raise ValueError("encoder paths cannot contain CR, LF or NUL")
+    if not any(ch.isspace() or ch == '"' for ch in text):
+        return text
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 def model_plan(engine_bin: str, path: str, value, words: list[str], mode=None, share=None) -> dict:
     """The engine's choice for the gpu, gpu-mode and gpu-share settings (`basalt --gpu-plan`) for a model with its flags: the
     cards, main first, as "devices" (their CUDA_VISIBLE_DEVICES spelling) and "cards", the "mode" and the "shares", plus the
@@ -613,7 +625,7 @@ class Vision:
             self.stopped = True
             return ""
         try:
-            self.proc.stdin.write(f"ENC {img} {out}\n")
+            self.proc.stdin.write(f"ENC {_enc_path(img)} {_enc_path(out)}\n")
             self.proc.stdin.flush()
         except (OSError, ValueError):                   # pipe broken: the sidecar stopped
             self.stopped = True
@@ -900,6 +912,8 @@ def child_env(cfg: dict) -> dict:
     if gpu_list(cfg):                              # number cards as nvidia-smi does
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # CUDA's default order differs
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
+    if cfg.get("ram_table_share"):
+        env["BASALT_RAM_TABLE_SHARE"] = str(cfg["ram_table_share"])
     return env
 
 

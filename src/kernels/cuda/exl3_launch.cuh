@@ -2,6 +2,7 @@
 // launches, the multi-rate PAIR1 launch and the dequantizer launch.
 #pragma once
 
+#include "exl3_band_pair.cuh"
 #include "exl3_dequant.cuh"
 #include "exl3_rows.cuh"
 
@@ -55,6 +56,12 @@ void launch_pair_rows(int n, dim3 grid, cudaStream_t s, const RowsArgs& a) {
     else launch_pair_rows_w<8>(n, grid, s, a);
 }
 
+template<int NWARP>
+void launch_pair_v8_w(const dim3& grid, cudaStream_t s, const PairV8Args& a, bool use_band_pair) {
+    if (use_band_pair) launch_pdl(exl3_pair_bands_v8_kernel<NWARP>, grid, dim3(32 * NWARP), 0, s, a);
+    else launch_pdl(exl3_pair_rows_v8_kernel<NWARP>, grid, dim3(32 * NWARP), 0, s, a);
+}
+
 bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* grp_idx,
                         const uint32_t* grp_mat_off, const Exl3RateBucket* buckets, int n_buckets, const ActRef& x,
                         float* out, long long cap, int n_mat, int n_in, int n_out, cudaStream_t s) {
@@ -88,11 +95,14 @@ bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_st
         pos += b.count;
     }
     a.n_buckets = out_bi;
-    const dim3 grid((unsigned) (n_mat * (n_out / 16)), (unsigned) (total > 65535 ? 65535 : total));
+    // Use the zero-spill band-pair cp.async kernel whenever the band-pair grid stays well-populated (>= 512 blocks).
+    const int gy = total > 65535 ? 65535 : total;
+    const bool use_band_pair = (n_out % 32 == 0) && ((long long) n_mat * (n_out / 32) * gy >= 512);
+    const dim3 grid((unsigned) (n_mat * (n_out / (use_band_pair ? 32 : 16))), (unsigned) gy);
     const int nb = n_in / kHad;
-    if (nb % 4 == 0) launch_pdl(exl3_pair_rows_v8_kernel<4>, grid, dim3(32 * 4), 0, s, a);
-    else if (nb % 5 == 0) launch_pdl(exl3_pair_rows_v8_kernel<5>, grid, dim3(32 * 5), 0, s, a);
-    else launch_pdl(exl3_pair_rows_v8_kernel<8>, grid, dim3(32 * 8), 0, s, a);
+    if (nb % 4 == 0) launch_pair_v8_w<4>(grid, s, a, use_band_pair);
+    else if (nb % 5 == 0) launch_pair_v8_w<5>(grid, s, a, use_band_pair);
+    else launch_pair_v8_w<8>(grid, s, a, use_band_pair);
     return true;
 }
 
