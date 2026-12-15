@@ -399,9 +399,18 @@ bool GlmModel::ensure_tier(core::LoadPlan& reads, std::string& err) {
     const int window_short = (int) std::min<int64_t>(kShortWindow, std::max<int64_t>(ctx, 1));
     const uint64_t caches = cache_bytes_ * (uint64_t) req_.sessions;
     core::ExpertTier::Reserve r;
+    // Leave room on the main card for the MTP drafter's expert tier when drafting is requested.
+    uint64_t draft_room = 0;
+    if (drafting_asked() && g.nextn > 0 && g.index_share_mtp && has_draft_experts()) {
+        const core::ExpertTierSpec dspec = draft_spec();
+        if (!dspec.layers.empty() && dspec.layers[0].blob_bytes > 0) {
+            const uint64_t dblob = (dspec.layers[0].blob_bytes + 255) / 256 * 256;
+            draft_room = (uint64_t) std::max(dspec.expert_cache, dspec.top_k) * dblob + (64ull << 20);
+        }
+    }
     // the caches are resident for the whole start, so the tier plans around them; kModuleRoom is the kernel modules the
     // first token still has to load (core/expert_tier.hpp's own reason for the field)
-    r.copies = caches + kModuleRoom;
+    r.copies = caches + draft_room + kModuleRoom;
     // Beside the homes a prompt keeps the caches at the full context *and* a window, so the homes have to leave that
     // much room: the longest chunk the plan ever runs (prefillp::kMaxChunk) priced at this context. Ask for nothing and
     // the arena covers the card, so every long prompt lends the tier's card copies back at runtime - session.cpp's
@@ -409,7 +418,7 @@ bool GlmModel::ensure_tier(core::LoadPlan& reads, std::string& err) {
     // enough is refused outright. `beside_homes` is the floor kept while homes and their copies sit together, which is
     // what a first or short request runs its window against; the caches are out of it because they are already
     // allocated by then. deepseek41's ops_kernels.cpp prices the same two arrangements for its caches and staged groups.
-    r.homes = caches + prefillp::window_bytes(g, (uint64_t) ctx, window_full) + prefillp::kMargin + kModuleRoom;
+    r.homes = caches + draft_room + prefillp::window_bytes(g, (uint64_t) ctx, window_full) + prefillp::kMargin + kModuleRoom;
     r.beside_homes = prefillp::window_bytes(g, (uint64_t) ctx, window_short) + prefillp::kMargin;
     r.modules = kModuleRoom;
     if (!tier_->open(r, h_rows_, reads, err)) {

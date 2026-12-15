@@ -52,6 +52,7 @@ constexpr Name kShort[] = {
 /// The bit of a model in a row's masks: its place in BASALT_KNOWN_MODELS, the comma list of every model Basalt ships
 /// (cmake/models.cmake; the rows are written for that order, which cmake/flag_table.cmake checks). 0 for another name.
 uint32_t model_bit(const char* arch, size_t n) {
+    if (n == 9 && std::strncmp(arch, "glm5-next", 9) == 0) { arch = "glm5next"; n = 8; }
     uint32_t bit = 1;
     for (const char* p = BASALT_KNOWN_MODELS; *p != '\0'; bit <<= 1) {
         const char* end = std::strchr(p, ',');
