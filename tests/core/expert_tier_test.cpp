@@ -942,6 +942,62 @@ int main() {
             platform::close_fd(v8_fd);
         }
     }
+    {
+        core::ExpertTierSpec spec;
+        spec.area = "basalt test";
+        spec.name = "startup placement";
+        spec.n_layers = kLayers;
+        spec.n_expert = kExperts;
+        spec.top_k = 1;
+        spec.n_embd = kDim;
+        spec.n_ff = kDim;
+        for (int l = 0; l < kLayers; ++l)
+            spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+        spec.path = path;
+        spec.fd = fd;
+        spec.range = core::FileRange(path, 0, data.size());
+        spec.diag_tier_ram = kSlots;
+        spec.diag_tier_vram = kSlots;
+        core::ExpertTier tier(spec);
+        core::LoadPlan plan;
+        core::ExpertTier::Reserve reserve;
+        std::string err;
+        bool ok = tier.open(reserve, nullptr, plan, err);
+        if (ok) { core::Loader loader; ok = loader.run(plan, err) && tier.attach(err); }
+        CHECK(ok);
+        if (!ok) std::fprintf(stderr, "startup placement: %s\n", err.c_str());
+        std::vector<uint8_t> startup((size_t) kLayers * kExperts);
+        for (int l = 0; l < kLayers; ++l)
+            for (int e = 0; e < kExperts; ++e) {
+                const size_t i = (size_t) l * kExperts + e;
+                startup[i] = tier.startup_pinned(l, e);
+                CHECK(startup[i] == (tier.locate(l, e).pinned != nullptr));
+            }
+        for (int t = 0; ok && t < 2 * kExperts; ++t) {
+            tier.begin_token();
+            for (int l = 0; l < kLayers; ++l) {
+                const int32_t e = t % kExperts;
+                core::ExpertTier::Lookup lk;
+                CHECK(tier.lookup(l, &e, 1, lk, err));
+                CHECK(tier.await_reads(err));
+            }
+        }
+        bool moved = false, stable = true;
+        for (int l = 0; l < kLayers; ++l)
+            for (int e = 0; e < kExperts; ++e) {
+                const size_t i = (size_t) l * kExperts + e;
+                stable = stable && tier.startup_pinned(l, e) == startup[i];
+                moved = moved || ((tier.locate(l, e).pinned != nullptr) != (startup[i] != 0));
+                if (startup[i]) {
+                    const uint8_t* host = tier.host_blob(l, e);
+                    CHECK(host != nullptr);
+                    if (host) CHECK(std::memcmp(host, data.data() + i * blob, blob) == 0);
+                }
+            }
+        CHECK(stable);
+        CHECK(moved);
+        tier.settle();
+    }
     platform::close_fd(fd);
     std::printf("expert_tier_test: %s\n", g_fail ? "FAILED" : "ok");
     return g_fail ? 1 : 0;
