@@ -18,11 +18,15 @@ class ExportPleTest(unittest.TestCase):
 
     def shard(self, file, index, raw, width=2, dtype="BF16", layer=1):
         name = f"layers.{layer}.ple.ngram_embedding.shard_{index}.weight"
-        header = {"other": dict(dtype="F32", shape=[1], data_offsets=[0, 4]),
+        header = {"__metadata__": {"format": "pt"},
+                  "other": dict(dtype="F32", shape=[1], data_offsets=[0, 4]),
                   name: dict(dtype=dtype, shape=[1, width], data_offsets=[4, 4 + len(raw)])}
+        self.write_file(file, header, bytes(4) + raw)
+
+    def write_file(self, file, header, payload):
         data = json.dumps(header).encode()
         data += b" " * (-len(data) % 8)
-        (self.src / file).write_bytes(struct.pack("<Q", len(data)) + data + bytes(4) + raw)
+        (self.src / file).write_bytes(struct.pack("<Q", len(data)) + data + payload)
 
     def test_numeric_order_and_payload(self):
         for i in range(12):
@@ -31,10 +35,32 @@ class ExportPleTest(unittest.TestCase):
         self.assertEqual(export(self.src, self.dest), hashlib.sha256(expected).hexdigest())
         header, base = read_safetensors_header(self.dest)
         self.assertEqual(len(header), 12)
+        self.assertNotIn("__metadata__", header)
         self.assertEqual(self.dest.read_bytes()[base:], expected)
         self.assertEqual([v["data_offsets"] for v in header.values()], [[4*i, 4*i+4] for i in range(12)])
         with self.assertRaises(ConvertError):
             export(self.src, self.dest)
+
+    def test_missing_weight_map(self):
+        self.shard("a.safetensors", 0, bytes(4))
+        (self.src / "model.safetensors.index.json").write_text("{}")
+        with self.assertRaisesRegex(ConvertError, "weight_map"):
+            export(self.src, self.dest)
+        self.assertFalse(self.dest.exists())
+
+    def test_missing_shape(self):
+        tensor = dict(dtype="BF16", data_offsets=[0, 4])
+        self.write_file("a.safetensors", {"ngram_embedding.shard_0.weight": tensor}, bytes(4))
+        with self.assertRaisesRegex(ConvertError, "shape"):
+            export(self.src, self.dest)
+        self.assertFalse(self.dest.exists())
+
+    def test_unsharded_table(self):
+        tensor = dict(dtype="BF16", shape=[1, 2], data_offsets=[0, 4])
+        self.write_file("a.safetensors", {"ngram_embedding.weight": tensor}, bytes(4))
+        with self.assertRaisesRegex(ConvertError, "unsharded"):
+            export(self.src, self.dest)
+        self.assertFalse(self.dest.exists())
 
     def test_missing_last_shard(self):
         self.shard("a.safetensors", 0, bytes(4))

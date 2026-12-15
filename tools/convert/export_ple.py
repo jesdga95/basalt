@@ -2,7 +2,8 @@
 
 Usage: python tools/convert/export_ple.py CHECKPOINT OUTPUT.safetensors
 
-The output contains only the n-gram weights, in numeric shard order. Check that
+The output contains only the n-gram weights, in numeric shard order.
+Source __metadata__ is intentionally omitted. Check that
 the target models use the same table and indexing before sharing it. Exporting
 does not change a Basalt pack or select the table at inference time.
 """
@@ -24,15 +25,19 @@ def plan(directory):
     for path in sorted(directory.glob("*.safetensors")):
         header, base = read_safetensors_header(path)
         for name, t in header.items():
+            if name.endswith("ngram_embedding.weight"):
+                raise ConvertError(f"{name}: unsharded n-gram tables are not supported")
             match = re.fullmatch(r"(.*ngram_embedding\.)shard_(\d+)\.weight", name)
             if not match:
                 continue
             index = int(match[2])
             if index in shards or prefix not in (None, match[1]):
                 raise ConvertError(f"{name}: expected a single table with unique shard indices")
-            shape = t["shape"]
-            if t["dtype"] != "BF16" or len(shape) != 2 or any(type(i) is not int or i <= 0 for i in shape):
-                raise ConvertError(f"{name}: expected a nonempty BF16 matrix")
+            shape = t.get("shape")
+            if not isinstance(shape, list) or len(shape) != 2 or any(type(i) is not int or i <= 0 for i in shape):
+                raise ConvertError(f"{name}: expected a nonempty matrix shape")
+            if t.get("dtype") != "BF16":
+                raise ConvertError(f"{name}: expected BF16 weights")
             start, end = t["data_offsets"]
             if width not in (None, shape[1]) or end - start != 2 * shape[0] * shape[1]:
                 raise ConvertError(f"{name}: inconsistent row width or byte count")
@@ -40,7 +45,10 @@ def plan(directory):
             shards[index] = name, shape, path, base + start, end - start
     index_file = directory / "model.safetensors.index.json"
     if index_file.is_file():
-        weights = json.loads(index_file.read_text(encoding="utf-8"))["weight_map"]
+        index_data = json.loads(index_file.read_text(encoding="utf-8"))
+        if not isinstance(index_data, dict) or not isinstance(index_data.get("weight_map"), dict):
+            raise ConvertError(f"{index_file}: expected a weight_map object")
+        weights = index_data["weight_map"]
         expected = {k: v for k, v in weights.items() if "ngram_embedding.shard_" in k and k.endswith(".weight")}
         if expected != {name: path.name for name, _, path, _, _ in shards.values()}:
             raise ConvertError("n-gram shards do not match the checkpoint index")
