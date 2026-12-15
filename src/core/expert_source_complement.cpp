@@ -446,15 +446,18 @@ bool FileExpertSource::plan_cache_complement(
             attached_shared = !complement_shared_.is_owner();
             if (attached_shared) {
                 basalt::log::info("basalt",
-                                  "FileExpertSource: attached to shared RAM cache complement (%.2f GiB), skipping duplicate read",
-                                  (double) bytes / 1073741824.0);
+                                  "FileExpertSource: attached to shared RAM cache complement (%.2f GiB, %llu bytes, key=%s), skipping duplicate read",
+                                  (double) bytes / 1073741824.0, (unsigned long long) bytes, key.c_str());
             } else {
-                basalt::log::info("basalt", "FileExpertSource: created shared RAM cache complement (%.2f GiB %s)",
-                                  (double) bytes / 1073741824.0, pin ? "page-locked" : "pageable resident");
+                basalt::log::info("basalt",
+                                  "FileExpertSource: created shared RAM cache complement (%.2f GiB, %llu bytes, key=%s, %s)",
+                                  (double) bytes / 1073741824.0, (unsigned long long) bytes, key.c_str(),
+                                  pin ? "page-locked" : "pageable resident");
             }
         } else {
             basalt::log::warn("basalt",
-                              "FileExpertSource: shared RAM cache complement unavailable; falling back to private RAM");
+                              "FileExpertSource: shared RAM cache complement unavailable (%llu bytes, key=%s); falling back to private RAM",
+                              (unsigned long long) bytes, key.c_str());
         }
     }
     if (bytes > 0 && arena == nullptr) {
