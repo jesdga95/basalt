@@ -284,6 +284,28 @@ class Glm5NextNvfp4CheckpointTest(unittest.TestCase):
             self.assertIn("F8_E9M9", str(got.exception))
             self.assertIn("does not know the size of", str(got.exception))
 
+    def test_layer_entries_refuse_a_non_singleton_global_scale(self):
+        # _expert_job reads exactly one F32 from the scale tensor; an empty or multi-element
+        # tensor would make it consume neighbouring bytes (or fail) instead of the scale.
+        dummy = Path("x.safetensors")  # _layer_entries never opens the file
+        p = "model.language_model.layers.0.mlp.experts.0"
+        shapes = {"gate_proj": (self.n_ff, self.n_embd), "up_proj": (self.n_ff, self.n_embd),
+                  "down_proj": (self.n_embd, self.n_ff)}
+
+        def tmap_with(scale_shape):
+            tmap = {}
+            for role, (rows, cols) in shapes.items():
+                tmap[f"{p}.{role}.weight_packed"] = (dummy, 0, "U8", (rows, cols // 2))
+                tmap[f"{p}.{role}.weight_scale"] = (dummy, 0, "F8_E4M3", (rows, cols // 16))
+                tmap[f"{p}.{role}.weight_global_scale"] = (dummy, 0, "F32", scale_shape)
+            return tmap
+
+        for bad in ((0,), (2,)):
+            with self.assertRaises(ConvertError) as got:
+                G._layer_entries(tmap_with(bad), 0, 1, self.n_embd, self.n_ff)
+            self.assertIn("weight_global_scale", str(got.exception))
+        self.assertEqual(len(G._layer_entries(tmap_with(()), 0, 1, self.n_embd, self.n_ff)), 1)
+
     def test_exl3_chat_template_override(self):
         import exl3 as X
         with tempfile.TemporaryDirectory(prefix="basalt-glm5next-exl3-tpl-") as td:

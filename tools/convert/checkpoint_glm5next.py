@@ -103,13 +103,13 @@ def _layer_entries(
                     raise S.ConvertError(f"missing checkpoint tensor: {k}")
             wp, wo, wdt, wsh = tmap[wk]
             sp, so, sdt, ssh = tmap[sk]
-            tp, to, tdt, _ = tmap[tk]
+            tp, to, tdt, tsh = tmap[tk]
             if wdt != "U8" or wsh != (rows, cols // 2):
                 raise S.ConvertError(f"{wk}: expected U8 {(rows, cols // 2)}, got {wdt} {wsh}")
             if sdt != "F8_E4M3" or ssh != (rows, cols // 16):
                 raise S.ConvertError(f"{sk}: expected F8_E4M3 {(rows, cols // 16)}, got {sdt} {ssh}")
-            if tdt != "F32":
-                raise S.ConvertError(f"{tk}: expected F32, got {tdt}")
+            if tdt != "F32" or tsh not in ((), (1,)):
+                raise S.ConvertError(f"{tk}: expected F32 scalar, got {tdt} {tsh}")
             ex.append(((wp, wo, wsh), (sp, so, ssh), (tp, to, ct)))
         entries.append(ex)
     return entries
