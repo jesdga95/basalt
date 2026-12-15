@@ -341,7 +341,7 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
         loan_lim = rt_.kLendCapDecoding;
         // the RAM-backed slots are the cache's last ones: those still live after the KV took its share
         if (rt_.src.complement_ready())
-            loan_lim = std::min<int64_t>(loan_lim, std::max<int64_t>(0, rt_.src.resident_lent_slots() -
+            loan_lim = std::min<int64_t>(loan_lim, std::max<int64_t>(0, rt_.src.resident_backed_top() -
                                                                          (rt_.xcache.full_slots() - rt_.xcache.slots())));
     }
     if (loan_lim != std::numeric_limits<int64_t>::max() && !rt_.pf_parts.empty() && rt_.pf_parts[0].first >= 0) {
