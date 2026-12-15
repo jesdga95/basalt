@@ -38,20 +38,23 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
               off.slot_bytes() == 0 && off.evictions() == evictions + 1, "release the previous park before a new capture");
         check(!off.drop_untiered_park() && off.evictions() == evictions + 1, "no previous park to drop twice");
     }
-    {   // beside a budget: the idle slots' conversations neither count against it nor leave for it
+    {   // beside a budget: the idle slots' conversations count against it like every other park. Over the budget the
+        // oldest leaves first across both kinds; within it they are kept past the budgeted parks.
         const size_t one = image({1, 2, 3}).bytes();
-        ConversationCache cache(one, 1);
-        cache.put_slot(image({9, 8, 7}), 4);
-        check(cache.put(image({1, 2, 3})), "a budgeted park fits beside an idle slot's conversation");
-        check(cache.put(image({5, 6})) && cache.size() == 2 && cache.slot_size() == 1 &&
-                  cache.best(b, {}, true).tokens == 3 && cache.best(a, {}, true).tokens == 0,
-              "the budget's evictions leave the idle slot's conversation");
+        ConversationCache cache(one * 2, 4);
         cache.set_spill(true);
-        cache.put_slot(image({4, 4, 4}), 1);
-        const auto spilled = cache.take_spilled();
-        check(spilled.size() == 1 && spilled[0].live.ids == std::vector<int32_t>({9, 8, 7}) &&
-                  cache.slot_size() == 1 && cache.size() == 2,
-              "an idle slot's conversation past `keep` goes to the tier below");
+        cache.put_slot(image({9, 8, 7}), 4);
+        check(cache.put(image({1, 2, 3})) && cache.size() == 2 && cache.slot_size() == 1 &&
+                  cache.bytes() <= one * 2 && cache.best(a, {}, true).tokens == 3 &&
+                  cache.best(b, {}, true).tokens == 3,
+              "a budgeted park fits beside an idle slot's conversation within the budget");
+        check(cache.put(image({5, 6})) && cache.size() == 2 && cache.slot_size() == 1 &&
+                  cache.bytes() <= one * 2 && cache.best(b, {}, true).tokens == 3 &&
+                  cache.best(a, {}, true).tokens == 0 && cache.best(std::vector<int64_t>{5, 6, 7}, {}, true).tokens == 2,
+              "over the budget the oldest budgeted park leaves first, the idle slot's kept");
+        cache.put_slot(image({7, 7, 7}), 1);
+        check(cache.slot_size() == 2 && cache.bytes() <= one * 2 && cache.evictions() == 2,
+              "a slot park over the budget sheds the oldest budgeted park, the slot's kept");
         SavedConversation turn = image({4, 4, 4, 5, 5});
         ConversationCheckpoint cp;
         cp.ids = {4, 4, 4};
@@ -60,10 +63,37 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         older.checkpoints.push_back(cp);
         cache.put_slot(std::move(older), 4);
         cache.put_slot(std::move(turn), 4);
-        check(cache.superseded() == 1 && cache.slot_size() == 2, "a later turn of the same conversation supersedes its copy");
+        check(cache.superseded() == 1 && cache.slot_size() == 1, "a later turn of the same conversation supersedes its copy");
+    }
+    {   // the core of the patch: slot parks count toward the global budget. Over it, the oldest leaves to the tier
+        // below across both kinds; slot ownership and fast resume survive for what stays.
+        const size_t one = 1u << 20;
+        auto padded = [](std::initializer_list<int32_t> ids) {
+            SavedConversation s;
+            s.live.ids = ids;
+            s.live.state_a.resize(one, 3);
+            s.cvec = true;
+            return s;
+        };
+        ConversationCache cache(one * 3, 4);
+        cache.set_spill(true);
+        cache.put_slot(padded({1, 2, 3}), 4);
+        cache.put_slot(padded({4, 5, 6}), 4);
+        check(cache.slot_size() == 2 && cache.bytes() <= one * 3, "two slot parks stay within the budget");
+        cache.put_slot(padded({7, 8, 9}), 4);   // the third would fill it past its edge: the oldest leaves
+        auto spilled = cache.take_spilled();
+        check(spilled.size() == 1 && spilled[0].from_slot &&
+              spilled[0].live.ids == std::vector<int32_t>({1, 2, 3}),
+              "the oldest slot park leaves to the tier below, keeping its slot identity");
+        check(cache.slot_size() == 2 && cache.bytes() <= one * 3, "the cache is back under the budget");
+        check(cache.put(padded({10, 11, 12})) && cache.bytes() <= one * 3,
+              "a budgeted park over the budget sheds more, staying under it");
+        check(cache.best(std::vector<int32_t>{10, 11, 12, 13}, {}, true).tokens == 3,
+              "the new park stays for a fast resume");
     }
     {   // serial multi-session workflow (e.g. max-running=1, keep=1) with a configured cache budget keeps up to slots_
-        // distinct parked conversations within budget_ instead of capping at keep=1
+        // distinct parked conversations within budget_ instead of capping at keep=1: the budget is global, so the
+        // fourth park makes room for itself across both kinds
         const size_t one = image({1, 2, 3}).bytes();
         ConversationCache cache(one * 3, 4);
         cache.put_slot(image({1, 2, 3}), 1);
@@ -71,9 +101,10 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         cache.put_slot(image({7, 8, 9}), 1);
         check(cache.slot_size() == 3, "put_slot(keep=1) with budget keeps 3 distinct conversations within budget");
         cache.put_slot(image({10, 11, 12}), 1);
-        check(cache.slot_size() == 3 && cache.best(std::vector<int32_t>{1, 2, 3, 99}, {}, true).tokens == 0 &&
-                  cache.best(std::vector<int32_t>{4, 5, 6, 99}, {}, true).tokens == 3,
-              "put_slot(keep=1) evicts oldest when slot_bytes exceeds budget");
+        check(cache.slot_size() == 3 && cache.bytes() <= one * 3 &&
+                  cache.best(std::vector<int32_t>{1, 2, 3, 99}, {}, true).tokens == 0 &&
+                  cache.best(std::vector<int32_t>{7, 8, 9, 99}, {}, true).tokens == 3,
+              "put_slot(keep=1) evicts the oldest park when the global budget is over");
     }
     {   // the longest parked conversation a caller accepts leaves, an idle slot's or a budgeted one alike
         ConversationCache cache(1 << 20, 4);
@@ -389,8 +420,9 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         cache.retain(std::move(retained), 16);
         const size_t reclaimable = cache.evictable_bytes();
         check(cache.retained_bytes() > 0 && cache.slot_bytes() > 0 &&
-              reclaimable == cache.bytes() - cache.slot_bytes() - cache.retained_bytes(),
-              "RAM-shed: reclaimable bytes exclude idle slots and retained K/V");
+              reclaimable == cache.bytes() - cache.retained_bytes() &&
+              reclaimable > cache.bytes() - cache.slot_bytes() - cache.retained_bytes(),
+              "RAM-shed: reclaimable bytes count every parked conversation, idle slots' included, and exclude the retained K/V");
         size_t calls = 0;
         const size_t shed = cache.evict_until_fits([&] { ++calls; return calls >= 3; });
         check(shed == 2, "RAM-shed: two oldest parks shed before the caller passes");
