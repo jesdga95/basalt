@@ -100,6 +100,8 @@ int resident_load(Context& context) {
         std::vector<std::pair<int32_t, int32_t>> gpu_only = peer_only;
         gpu_only.insert(gpu_only.end(), stage_held.begin(), stage_held.end());
         const auto& rank = stages.empty() ? profile : profile_all;
+        // Only split stages read FileExpertSource device aliases from another card; single/peer read from the main card.
+        src.set_complement_all_devices(!stages.empty());
         if (o.serve) basalt::platform::stop_memory_watchdog();
         bool resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, lend_from,
                                                      resident_headroom, o.resident_budget, &rank);
