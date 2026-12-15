@@ -31,7 +31,7 @@ void SuffixDrafter::reset() {
     dirty_.clear();
     used_[0] = used_[1] = 0;
     last_match_ = 0;
-    cursor_ = {};
+    cursor_next_ = 0;
 }
 
 void SuffixDrafter::grow() {
@@ -59,7 +59,7 @@ void SuffixDrafter::sync_prefix(const int32_t* tokens, size_t n, bool extend) {
     if (!extend) reset();
     last_match_ = 0;
     // A synchronized history is a fresh index: the cursor names a position in the history it was found in.
-    cursor_ = {};
+    cursor_next_ = 0;
     const size_t h = hist_.size();
     if (n > h) append(tokens + h, n - h);
 }
@@ -78,8 +78,9 @@ bool SuffixDrafter::sync_and_append(const int32_t* tokens, size_t n, int32_t pic
         *this = *prepared;
         last_match_ = 0;
         // The copy brings prepared's cursor along, and this drafter's own names the history it is leaving: admission
-        // hands out a fresh index, and the caller's appends re-establish the cursor.
-        cursor_ = {};
+        // hands out a fresh index with no cursor, and the caller's next propose() searches one out - an append only
+        // advances a cursor a search established, it never establishes one.
+        cursor_next_ = 0;
         return true;
     }
     sync_prefix(tokens, n, extend);
@@ -118,13 +119,9 @@ void SuffixDrafter::append(const int32_t* tokens, size_t n) {
         // The appended token is the source's next token while the generation follows it; one token off and the
         // cursor no longer names a source, so it goes. Compared before push_back: at a lag of one the cursor sits
         // on the token just pushed, not on the source position it left.
-        if (cursor_.next != 0) {
-            if (cursor_.next < hist_.size() && hist_[cursor_.next] == tokens[i]) {
-                ++cursor_.next;
-                if (cursor_.match < max_match_) ++cursor_.match;
-            } else {
-                cursor_ = {};
-            }
+        if (cursor_next_ != 0) {
+            if (cursor_next_ < hist_.size() && hist_[cursor_next_] == tokens[i]) ++cursor_next_;
+            else cursor_next_ = 0;
         }
         hist_.push_back(tokens[i]);
         const size_t end = hist_.size() - 1;
@@ -148,17 +145,21 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
     if (n < 4 || max_k <= 0) return 0;
     const size_t cur = n - 1;
     // Read on from the position the last proposal used while the history still reproduces it: no search, and no
-    // chance of answering with another occurrence of the same suffix. propose() does not move the cursor here -
-    // serve calls it twice in a round (a launch-skip check, then the draft itself) with no append() between, and
-    // a cursor that moved would hand the second call a proposal shifted by the first one's length.
-    if (cursor_.next != 0 && cursor_.next <= cur) {
+    // chance of answering with another occurrence of the same suffix. The source has to still clear min_match_,
+    // the same bar the search has: below it the cursor is dropped and the search below decides. propose() does not
+    // move the cursor here - serve calls it twice in a round (a launch-skip check, then the draft itself) with no
+    // append() between, and a cursor that moved would hand the second call a proposal shifted by the first one's length.
+    if (cursor_next_ != 0 && cursor_next_ <= cur) {
         int len = 0;
-        while (len < max_match_ && cursor_.next > (size_t) len &&
-               hist_[cursor_.next - 1 - (size_t) len] == hist_[cur - (size_t) len]) ++len;
-        last_match_ = len;
-        int k = 0;
-        for (size_t q = cursor_.next; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
-        return k;
+        while (len < max_match_ && cursor_next_ > (size_t) len &&
+               hist_[cursor_next_ - 1 - (size_t) len] == hist_[cur - (size_t) len]) ++len;
+        if (len >= min_match_) {
+            last_match_ = len;
+            int k = 0;
+            for (size_t q = cursor_next_; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
+            return k;
+        }
+        cursor_next_ = 0;
     }
     // The trigram slot holds only the newest repeats of a common trigram; the long slot keeps the repeats of the last
     // LONG_ORDER tokens, so an older source of a quoted stretch survives there. Longest match wins, the long slot's first.
@@ -177,13 +178,13 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
         }
     }
     if (best_len < min_match_) {
-        cursor_ = {};
+        cursor_next_ = 0;
         return 0;
     }
     last_match_ = best_len;
     // The next round reads on from where this proposal starts: append() hands back hist_[best_end + 1] first, so
     // the cursor advances one token per accepted one while the history reproduces the source.
-    cursor_ = {best_end + 1, best_len};
+    cursor_next_ = best_end + 1;
     int k = 0;
     // The continuation may run into the current suffix (periodic text); reading history up to `cur` is valid.
     for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
@@ -207,26 +208,28 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
     const auto at = [&](size_t idx) -> int32_t {
         return idx < base_n ? hist_[idx] : extra[idx - base_n];
     };
-    // A live cursor predicts the continuation of the source it locked onto. Simulate advancing it over the
-    // hypothetical tokens without touching the index, so a launch-skip check agrees with the next propose().
-    if (cursor_.next != 0) {
-        size_t pos = cursor_.next;
-        int match = cursor_.match;
+    // A live cursor predicts the continuation of the source it locked onto. Run the same advance append() does -
+    // the source may run on into the hypothetical tokens themselves, exactly as it may into the accepted ones -
+    // and report the match the next propose() would re-verify backwards at its tail, not the count the cursor
+    // arrived with, so a launch-skip check and the draft it stands for cannot disagree. Neither the cursor's bar
+    // nor its drop is different here: below min_match_ the search below decides, as it does for the real append.
+    if (cursor_next_ != 0) {
+        size_t pos = cursor_next_;
         bool live = true;
         for (size_t i = 0; i < extra_n; ++i) {
-            if (pos < base_n && hist_[pos] == extra[i]) {
-                ++pos;
-                if (match < max_match_) ++match;
-            } else {
-                live = false;
-                break;
-            }
+            if (pos < base_n + i && at(pos) == extra[i]) ++pos;
+            else { live = false; break; }
         }
         if (live && pos <= cur) {
-            if (match_out) *match_out = match;
-            int k = 0;
-            for (size_t q = pos; q <= cur && k < max_k; ++q) out[k++] = at(q);
-            return k;
+            int len = 0;
+            while (len < max_match_ && pos > (size_t) len &&
+                   at(pos - 1 - (size_t) len) == at(cur - (size_t) len)) ++len;
+            if (len >= min_match_) {
+                if (match_out) *match_out = len;
+                int k = 0;
+                for (size_t q = pos; q <= cur && k < max_k; ++q) out[k++] = at(q);
+                return k;
+            }
         }
     }
     const uint64_t tri_key = [&] {

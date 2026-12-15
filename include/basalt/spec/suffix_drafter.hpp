@@ -85,14 +85,10 @@ private:
     size_t max_cap_ = 1;
     size_t used_[2] = {0, 0};   // the slots in use in table_ and long_
     int last_match_ = 0;
-    /// Where the last proposal read from, and how far the history reads back onto that source: next is the index in
-    /// hist_ of the next expected continuation token, match the matched suffix length behind it. next = 0 means no
-    /// active cursor, which is safe as a sentinel: a match of at least min_match_ always leaves next >= min_match_.
-    struct Cursor {
-        size_t next = 0;
-        int match = 0;
-    };
-    Cursor cursor_;
+    /// Where the last proposal read from: the index in hist_ of the next expected continuation token, advanced one
+    /// per accepted token by append() and re-verified backwards by every proposal. 0 means no active cursor, which
+    /// is a safe sentinel: a search locks only a source min_match_ deep or deeper, and that leaves next >= min_match_.
+    size_t cursor_next_ = 0;
 };
 
 }  // namespace basalt::spec
