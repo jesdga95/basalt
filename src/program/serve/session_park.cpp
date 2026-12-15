@@ -52,7 +52,7 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
     }
     for (int b = 0; b < (int) bs.size() && written < limit; ++b) {
         BSlot& sl = bs[(size_t) b];
-        if (!sl.cached || sl.active || sl.partial || disk_has(sl.ids, sl.imgs, sl.checks, sl.cvec)) continue;
+        if (b == side_slot || !sl.cached || sl.active || sl.partial || disk_has(sl.ids, sl.imgs, sl.checks, sl.cvec)) continue;
         set_active(b);
         spill(sl.ids, sl.imgs, sl.checks, sl.cvec);
     }
@@ -113,7 +113,8 @@ bool SessionRuntime::park_idle_slot(int b) {
                             ids.size() * sizeof(int32_t) + imgs.size() * sizeof(ImgKey)) : 0;
     const uint64_t floor = std::max({(uint64_t) o.conversation_cache_min_free_mib << 20,
                                      disk.enabled() ? disk_floor : 0, basalt::platform::ram_reserve()});
-    const bool keep = has_conv && (o.conversation_cache_min_tokens <= 0 || positions >= o.conversation_cache_min_tokens);
+    const bool keep = has_conv && b != side_slot &&   // the side slot's calls are not kept
+                      (o.conversation_cache_min_tokens <= 0 || positions >= o.conversation_cache_min_tokens);
     bool to_ram = keep && conversations->enabled() && capture_admit(
         cell_est - std::min(cell_est, warm_credit) + park_prefault_inflight_bytes(), floor);
     if (keep && conversations->enabled() && !to_ram) {

@@ -130,7 +130,10 @@ public:
     bool slot_copy_possible(int b, int64_t positions) override {
         return !bs[(size_t) b].swapped && session().can_copy_cells_from(*sessions_[(size_t) b], positions);
     }
-    int64_t slot_context(int) const override { return o.max_context; }
+    int64_t slot_context(int b) const override {
+        const int64_t cells = b >= 0 && (size_t) b < sessions_.size() ? sessions_[(size_t) b]->slot_cells() : 0;
+        return cells > 0 ? cells : o.max_context;
+    }
     bool slot0_solo() const override { return o.batch > 0; }
     bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt);
     basalt::model::Result save_running_now(basalt::core::CheckpointBytes& to, int64_t pos);

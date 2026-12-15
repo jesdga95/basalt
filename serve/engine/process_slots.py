@@ -6,6 +6,7 @@ import threading
 import time
 
 from serve.engine.errors import EngineDied, EngineError
+from serve.engine.process_batch import SLOT_MARGIN
 from serve.prompt import PromptText
 from serve.engine.process_lines import request_err
 
@@ -241,7 +242,7 @@ class EngineSlots:
         """A waiting prompt under half this length is worth giving way to, when `free` slots are free (the one it
         will run in, and the one the read waits in if it holds none yet)."""
         with self.slot_cv:
-            return (sum(1 for b in self.slot_busy if not b) >= free and
+            return (sum(1 for b in self.main_slots() if not self.slot_busy[b]) >= free and
                     any(e[0] * 2 <= plen for e in self.wait_lens))
 
     def _hold(self, slot: int, count: int, *, cancelled: bool = False) -> None:
@@ -326,10 +327,37 @@ class EngineSlots:
     def queue_depth(self) -> int:
         """Requests waiting for the engine or a free slot."""
         with self.slot_cv:
-            return self.waiting + len(self.admission)
+            return self.waiting + len(self.admission) + self.side_queued
+
+    def main_slots(self) -> list[int]:
+        """The slots ordinary requests run in: every batch slot but the side slot."""
+        return [b for b in range(self.batch) if b != self.side_slot]
+
+    def slot_context(self, slot: int) -> int:
+        """The tokens a prompt and its answer may take in `slot`."""
+        if 0 <= slot < len(self.slot_ctx):
+            return self.slot_ctx[slot]
+        return int((getattr(self, "info", None) or {}).get("slot_context") or 0) or self.max_context
+
+    def side_context(self) -> int:
+        """The side slot's context; 0 when the engine has none."""
+        return self.slot_context(self.side_slot) if self.side_slot is not None else 0
+
+    def _route_side(self, ids, max_new: int, sampling: dict | None, clip: bool) -> tuple[bool, int]:
+        """(whether a request asking for the side slot goes there, its max_new). It stays out of it, for the ordinary
+        slots, when the engine has none or the prompt and the answer do not fit its context."""
+        asked = (sampling or {}).get("cache_slot") == "side"
+        room = self.side_context() - SLOT_MARGIN - len(ids)
+        if not asked or self.side_slot is None or room < 1 or not (clip or max_new <= room):
+            return False, max_new
+        return True, min(max_new, room)
+
+    def _pick(self, meet, size, session, pin_session, turns, side):
+        """pick_slot, naming the side slot only for a side call (a caller of pick_slot passes five arguments)."""
+        return self.pick_slot(meet, size, session, pin_session, turns, side=True) if side else self.pick_slot(meet, size, session, pin_session, turns)
 
     def pick_slot(self, meet: list[int], size: int, session: str | None = None, pin_session: bool = False,
-                  turns=()) -> int | None:
+                  turns=(), side: bool = False) -> int | None:
         """A free slot for a prompt of `size` tokens (caller holds slot_cv; `meet`: the tokens of it each slot's idle
         conversation covers, as the engine matched them): one of this session's own slots whose conversation this
         prompt continues first (the longest held prefix - a conversation stays where its K/V sits), then an unowned
@@ -339,11 +367,14 @@ class EngineSlots:
         that slot is busy and reuses it on a new conversation rather than taking an unowned slot.
         A session may also continue its own latest turn checkpoint when the client omits the reply's thinking.
         A shared system prompt alone does not continue a conversation.
+        With `side`, only the side slot, which no other request takes.
         Read-only: `claim_slot` records the choice."""
+        if side:
+            return self.side_slot if self.side_slot is not None and not self.slot_busy[self.side_slot] else None
         if pin_session and session is not None:
             if any(self.slot_busy[b] and self.slot_owner.get(b) == session for b in self.slot_order):
                 return None
-        free = [b for b in self.slot_order if not self.slot_busy[b]]
+        free = [b for b in self.slot_order if not self.slot_busy[b] and b != self.side_slot]
         if not free:
             return None
 

@@ -18,6 +18,8 @@ int SessionRuntime::init_before_input() {
     if (o.batch > 0) {
         bs.resize((size_t) o.batch);
         slot_sampling.resize((size_t) o.batch);
+        for (int b = 0; b < o.batch; ++b)
+            if (sessions_[(size_t) b]->side_slot()) side_slot = b;
     }
     conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots,
                           o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value);

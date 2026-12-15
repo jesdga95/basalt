@@ -153,7 +153,8 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
                        imgs.size() * sizeof(ImgKey);
     const uint64_t floor = std::max({(uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0,
                                      basalt::platform::ram_reserve()});
-    const bool keep = o.conversation_cache_min_tokens <= 0 || tokens >= o.conversation_cache_min_tokens;
+    const bool keep = b != side_slot &&   // the side slot's calls are not kept
+                      (o.conversation_cache_min_tokens <= 0 || tokens >= o.conversation_cache_min_tokens);
     const size_t warm_credit = park_warm_credit(tokens, active_slot());
     bool to_ram = keep && capture_admit(est - std::min(est, warm_credit) + park_prefault_inflight_bytes(), floor);
     if (keep && !to_ram) {
@@ -232,7 +233,8 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
                               (double) bytes / 1048576.0, (unsigned long long) (conversations->locked_bytes() >> 20));
     else if (written) std::snprintf(where, sizeof where, "to disk from the session");
     else if (to_disk) std::snprintf(where, sizeof where, "to disk (%.0f MiB)", (double) bytes / 1048576.0);
-    else std::snprintf(where, sizeof where, "%s", on_disk ? "kept on disk only" : keep ? "dropped (RAM below its floor)" : "dropped (below the token minimum)");
+    else std::snprintf(where, sizeof where, "%s", on_disk ? "kept on disk only" : keep ? "dropped (RAM below its floor)" : b == side_slot ? "dropped (the side slot)"
+                                                                                                              : "dropped (below the token minimum)");
     basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens left VRAM %s in %.0f ms; %s", who.c_str(),
                       (long long) tokens, where, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                       sessions_[0]->kv_pool_line().c_str());

@@ -37,6 +37,7 @@ slots = int(args[args.index("--max-running") + 1]) if "--max-running" in args el
 fit = int(args[args.index("--fit") + 1]) if "--fit" in args else slots
 fail = "--fail-window" in args        # the first window over two slots fails
 ready = int(args[args.index("--ready") + 1]) if "--ready" in args else 4096
+side = int(args[args.index("--side") + 1]) if "--side" in args else 0     # the side slot's context (the last slot)
 MULTI = int(args[args.index("--multi") + 1]) if "--multi" in args else 3
 nopp = "--nopp" in args               # no PP lines while a prompt is read: a read beside the windows reports none
 bwait = int(args[args.index("--bwait") + 1]) if "--bwait" in args else 0   # admissions beside a running slot answered BWAIT
@@ -94,7 +95,9 @@ def reader():
         lines.put(l)
     lines.put(None)
 threading.Thread(target=reader, daemon=True).start()
-print("INFO engine=0.0.1" + (" text_prompt=1" if fit >= 2 else "") + (f" batch_slots={fit}" if fit >= 2 else "") +
+sideinfo = (f" slot_contexts={','.join([str(ready)] * (fit - 1) + [str(min(side, ready))])}"
+            f" side_slot={fit - 1} side_context={min(side, ready)}") if side and fit >= 2 else ""
+print("INFO engine=0.0.1" + (" text_prompt=1" if fit >= 2 else "") + (f" batch_slots={fit}" if fit >= 2 else "") + sideinfo +
       (" slot_cache=1" if "--slotcache" in args else "") + (" slot0_solo=1" if s0 else "") +
       (" solo_any_slot=1" if s0 and "--soloany" in args else "") + (" continuous=1" if "--continuous" in args else ""), flush=True)
 print(f"READY {ready} stop", flush=True)
@@ -205,6 +208,9 @@ while True:
             if log:
                 log.write(f"BWAIT {slot}\n"); log.flush()
             print(f"BWAIT {slot}", flush=True)
+            continue
+        if side and slot is not None and slot == fit - 1 and len(ids) + max_new + 8 > min(side, ready):   # as the engine
+            print(f"ERR prompt ({len(ids)} tokens) + max_new ({max_new}) exceeds slot {slot}'s context ({min(side, ready)})", flush=True)
             continue
         if bytes(int(x) & 255 for x in ids).find(b"REFUSEME") >= 0:   # refused up front, then idle (no DONE)
             print("ERR refused: images are not enabled", flush=True)
@@ -374,12 +380,56 @@ class PickSlot(unittest.TestCase):
         self.assertFalse(e.slot_cancelled[0])
 
 
+class PickSlotWithSide(unittest.TestCase):
+    def engine(self, n, side):
+        e = ProcessEngine("missing-executable", [], lazy=True)
+        e.batch, e.side_slot = n, side
+        e.slot_order = list(range(n))
+        e.slot_busy = [False] * n
+        e.slot_held = [0] * n
+        e.slot_used = [0.0] * n
+        e.slot_owner = {}
+        return e
+
+    def test_an_ordinary_request_never_gets_the_side_slot(self):
+        e = self.engine(3, 2)
+        e.slot_held = [3, 0, 5]                                  # the side slot holds the longest start: still not its
+        self.assertEqual(e.pick_slot([3, 0, 5], 6), 0)
+        e.slot_busy[0] = True
+        self.assertEqual(e.pick_slot([0, 0, 0], 8), 1)
+        e.slot_busy[1] = True
+        self.assertIsNone(e.pick_slot([0, 0, 0], 8))                 # both conversation slots busy: it waits, the side slot idle
+        self.assertEqual(e.main_slots(), [0, 1])
+
+    def test_a_side_call_takes_only_the_side_slot(self):
+        e = self.engine(3, 2)
+        self.assertEqual(e.pick_slot([7, 8], 8, side=True), 2)
+        e.slot_busy[2] = True
+        self.assertIsNone(e.pick_slot([7, 8], 8, side=True))         # busy: it waits; the conversation slots are not offered
+        e.slot_busy[2] = False
+        e.side_slot = None                                        # an engine without one
+        self.assertIsNone(e.pick_slot([7, 8], 8, side=True))
+
+    def test_the_side_call_fits_or_falls_back(self):
+        e = self.engine(3, 2)
+        e.max_context, e.slot_ctx = 4096, (4096, 4096, 1024)
+        self.assertEqual(e._route_side(list(range(100)), 50, {"cache_slot": "side"}, False), (True, 50))
+        self.assertEqual(e._route_side(list(range(100)), 2000, {"cache_slot": "side"}, False), (False, 2000))   # answer too long
+        self.assertEqual(e._route_side(list(range(100)), 2000, {"cache_slot": "side"}, True), (True, 1024 - 8 - 100))   # a cap: cut to the room
+        self.assertEqual(e._route_side(list(range(1100)), 5, {"cache_slot": "side"}, True), (False, 5))          # prompt too long
+        self.assertEqual(e._route_side(list(range(100)), 50, {}, False), (False, 50))                           # not asked
+        self.assertEqual(e._route_side(list(range(100)), 50, {"cache_slot": "main"}, False), (False, 50))
+        e.side_slot = None
+        self.assertEqual(e._route_side(list(range(100)), 50, {"cache_slot": "side"}, False), (False, 50))
+
+
+
 class ParallelCase(unittest.TestCase):
     """The real ProcessEngine and Service over HTTP, the fake engine behind them."""
 
     def start(self, slots, fit=None, slot_cache=False, fail=False, ready=None, multi=None, drafts=False, counts=False,
               nopp=False, reuse=False, slot0_solo=False, solo_any=False, pms=False, windows=False, bwait=0,
-              continuous=False, share_head=False):
+              continuous=False, share_head=False, side=0):
         self.tmp = tempfile.TemporaryDirectory()
         script = Path(self.tmp.name) / "fake_engine.py"
         script.write_text(FAKE_BATCH, encoding="utf-8")
@@ -400,6 +450,7 @@ class ParallelCase(unittest.TestCase):
         extra += ["--windows"] if windows else []
         extra += ["--bwait", str(bwait)] if bwait else []
         extra += ["--continuous"] if continuous else []
+        extra += ["--side", str(side)] if side else []
         extra += ["--share-head"] if share_head else []
         with mock.patch.object(subprocess, "Popen",
                                lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
@@ -418,8 +469,9 @@ class ParallelCase(unittest.TestCase):
         if getattr(self, "tmp", None):
             self.tmp.cleanup()
 
-    def chat(self, text, max_tokens=64):
-        body = {"model": "basalt", "messages": [{"role": "user", "content": text}], "max_tokens": max_tokens, "reasoning_effort": "none"}
+    def chat(self, text, max_tokens=64, **extra):
+        body = {"model": "basalt", "messages": [{"role": "user", "content": text}], "max_tokens": max_tokens, "reasoning_effort": "none",
+                **extra}
         req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=60) as r:

@@ -48,7 +48,15 @@ class EngineSolo:
             ids, max_new = text.resolve(int(max_new), self.max_context)    # this engine takes ids
             text = None
         if getattr(self, "batch", 0):
-            yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings, session, stop_soon,
+            side = (sampling or {}).get("cache_slot") == "side" and self.side_slot is not None
+            if side:
+                asked, clip = text, bool(text is not None and text.clip)
+                if isinstance(ids, PromptText):     # the side slot's room is checked on the prompt's tokens
+                    ids, max_new = ids.resolve(int(max_new), self.max_context)
+                side, max_new = self._route_side(ids, int(max_new), sampling, clip)
+                if side and asked is not None:
+                    asked.set_counted(len(ids), max_new)
+            yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings, session, stop_soon, side=side,
                                              pin_session=pin_session, stamps=stamps)
             return
         self.progress = None

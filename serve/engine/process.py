@@ -119,6 +119,9 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
     last_err = None                      # an ERR that was the last stdout line
     slot_drafts = {}                     # batch slot -> (accepted, offered, time) of its last BDONE, counts None when absent
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
+    side_slot = None                     # INFO side_slot: the side slot (--side-context) among the batch slots, if any
+    slot_ctx: tuple = ()                 # INFO slot_contexts: each batch slot's context, when they differ
+    side_queued = 0                      # side-routed requests waiting for the side slot
     takes_text = True                    # generate() accepts a PromptText (sent as GENT when the engine can tokenize)
     stderr_sink = None                   # callable(line): engine stderr when there is no log file
     quit_s = QUIT_S
@@ -399,6 +402,10 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             self.info.update(batch_slots_asked=asked, batch_slots_granted=self.batch or 1)
         if asked and (self.batch or 1) != asked:
             print(f"[server] warning: {asked} running requests asked, the engine runs {self.batch or 'one'}", flush=True)
+        side = self.info.get("side_slot")
+        self.side_slot = side if isinstance(side, int) and 0 <= side < self.batch else None
+        ctxs = [int(x) for x in str(self.info.get("slot_contexts") or "").split(",") if x.isdigit()]
+        self.slot_ctx = tuple(ctxs) if len(ctxs) == self.batch else ()
         self.slot_order = list(range(self.batch))
         self.slot_q = [queue.Queue() for _ in range(self.batch)]
         self.slot_busy = [False] * self.batch

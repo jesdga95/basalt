@@ -15,7 +15,7 @@ SLOT_MARGIN = 8       # tokens the engine keeps free in a slot's context beyond 
 class EngineBatch:
     """ProcessEngine's batched generation."""
 
-    def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None,
+    def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None, side=False,
                          pin_session=False, stamps=None):
         """--batch: run solo (GEN) while alone, move to a batch slot (BGEN) when others arrive, and return to solo
         when left alone. Prompt reads and admissions take the control lines one at a time; a long read may give way
@@ -32,7 +32,7 @@ class EngineBatch:
             if isinstance(ids, PromptText):     # counted: an over-long prompt is refused here, before the stream starts
                 max_new = ids.settle(n, int(max_new), self.max_context)
                 yield None
-            yield from self._generate_batched(ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
+            yield from self._generate_batched(ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon, side,
                                               pin_session=pin_session, stamps=stamps)
         finally:
             if held["gen"] == self.gen and self.alive():
@@ -41,7 +41,7 @@ class EngineBatch:
                 except EngineDied:
                     pass
 
-    def _generate_batched(self, ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
+    def _generate_batched(self, ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon, side=False,
                           pin_session=False, stamps=None):
         keys = self.sampling_keys(sampling or {})
         if isinstance(ids, PromptText) and ids.clip:
@@ -117,7 +117,7 @@ class EngineBatch:
         phase = "none"            # solo -> admit -> slot; "none" once the engine is done with it
         stop_sent = False
         place = self.admission.arrive()   # this request's place in the line for KV room
-        yields, solo_again = 0, 0
+        yields, solo_again = (self.YIELDS_MAX if side else 0), 0     # a call in the side slot does not give way
         carry = [0, 0, 0]         # draft counts (accepted, offered) and windows of the runs before the current one
         first, last0 = [], self.last   # reused prefix of the first run; `last` before this request's first DONE
         self.read_ms = 0.0             # the prompt-read time of every run this request makes
@@ -140,8 +140,10 @@ class EngineBatch:
                     # a continuous engine runs every request in a slot (a lone one's window is the solo window)
                     alone = not any(self.slot_busy) and self.waiting == 0 and (any_slot or not self.info.get("slot0_solo")) \
                         and not self.info.get("continuous")
+                    if side and not any_slot:
+                        alone = False                            # a call for the side slot never runs in the solo session
                     if alone and left > 1 and any_slot:
-                        solo_slot = self.pick_slot(meets(), size(), session, pin_session, turns)
+                        solo_slot = self._pick(meets(), size(), session, pin_session, turns, side)   # the slot holding the longest start, else a free one
                         if solo_slot is None:
                             alone = False
                         else:
@@ -220,10 +222,14 @@ class EngineBatch:
                         self._carry_run(carry, first, last0, False)
                         extra = list(out)                   # continues in a batch slot
                 ticket = None
+                if side:
+                    with self.slot_cv:
+                        self.side_queued += 1
                 try:
                     while True:
                         if slot is None:
-                            # prefer the slot holding this prompt's start, else the longest unused
+                            # prefer the slot holding this prompt's start, else the longest unused; a call for the side
+                            # slot waits for its own slot alone, outside the conversations' admission order
                             refresh = False
                             with self.slot_cv:
                                 while True:
@@ -233,22 +239,25 @@ class EngineBatch:
                                         refresh = True
                                         break
                                     # a request not yet entitled to ask for room holds no place in the slot line
-                                    if self.admission.room_may_ask(place, self.slot_ends, not any(self.slot_busy)):
+                                    if side:
+                                        pass
+                                    elif self.admission.room_may_ask(place, self.slot_ends, not any(self.slot_busy)):
                                         if ticket is None:
                                             ticket = self.admission.join(session if pin_session else None)
                                     elif ticket is not None:
                                         self.admission.leave(ticket)
                                         ticket = None
                                     cur_meets = meets()
-                                    slot = self.pick_slot(cur_meets, size(), session, pin_session, turns)
-                                    if ticket is not None and slot is not None:
+                                    slot = self._pick(cur_meets, size(), session, pin_session, turns, side)
+                                    if slot is not None and (side or ticket is not None):
                                         busy_sessions = {self.slot_owner[b] for b in self.slot_order
                                                          if self.slot_busy[b] and b in self.slot_owner}
-                                        if self.admission.may_go(ticket, busy_sessions):
+                                        if side or self.admission.may_go(ticket, busy_sessions):
                                             self.slot_busy[slot] = True
                                             self.claim_slot(slot, session)
                                             slot_gen = self.gen
-                                            self.admission.leave(ticket)
+                                            if ticket is not None:
+                                                self.admission.leave(ticket)
                                             ticket = None
                                             self.slot_cv.notify_all()
                                             break
@@ -298,7 +307,7 @@ class EngineBatch:
                             if slot_gen != born:                # engine restarted while waiting: re-pick on new gen
                                 slot, slot_gen = None, None
                                 continue
-                        slot_ctx = int((self.info or {}).get("slot_context") or 0) or self.max_context
+                        slot_ctx = self.slot_context(slot)
                         room = slot_ctx - size() - SLOT_MARGIN
                         left = cap_limit - len(out)
                         if left < 1 or room < 1:
@@ -395,6 +404,8 @@ class EngineBatch:
                         if ticket is not None:
                             self.admission.leave(ticket)
                         self.admission.room_leave(place)
+                        if side:
+                            self.side_queued -= 1
                         self.slot_cv.notify_all()
                 self._release_control()
                 holding = False

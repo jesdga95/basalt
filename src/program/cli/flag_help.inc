@@ -102,6 +102,8 @@
 "  --vram-elastic       --serve (opt-in): the expert cache in segments (--vram-segment-mib,\n"
 "                       default 512), so the command `VRAM <reserve_mib>` (the server's POST /v1/vram) can\n"
 "                       give VRAM back to other programs between requests and take it back later\n"
+"  --side-context N     --serve: the last of the --max-running slots is a side slot of N cells (at most --max-context)\n"
+"                       for short calls beside the conversations in the other slots; it keeps no conversation checkpoints. 0 = off\n"
 "  --max-running N      --serve: the most requests that run at once (default 1; vLLM's max_num_seqs;\n"
 "                       1 is the same as leaving it out).\n"
 "                       The slots come from the model's KV pool, made beside one conversation of the\n"
