@@ -42,13 +42,18 @@ def package_hash(path):
 
 
 def gpu_free(minimum):
-    processes = subprocess.run(['nvidia-smi', '--query-compute-apps=pid,comm,used_memory', '--format=csv,noheader'],
+    processes = subprocess.run(['nvidia-smi', '--query-compute-apps=pid,used_memory', '--format=csv,noheader'],
                                text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False).stdout
     memory = subprocess.run(['nvidia-smi', '--query-gpu=memory.free', '--format=csv,noheader,nounits'],
                             text=True, stdout=subprocess.PIPE, check=False).stdout
     free = int(memory.strip()) if memory.strip().isdigit() else 0
-    report = f'free VRAM {free} MiB; GPU processes: {processes.strip() or "none"}'
-    return not any('basalt' in line for line in processes.splitlines()) and free >= minimum, report
+    names = []
+    for line in processes.splitlines():
+        fields = [field.strip() for field in line.split(',')]
+        if fields and fields[0].isdigit():
+            names.append(Path(f'/proc/{fields[0]}/comm').read_text().strip())
+    report = f'free VRAM {free} MiB; GPU processes: {", ".join(names) or "none"}'
+    return not any(name.startswith('basalt') for name in names) and free >= minimum, report
 
 
 def main():
