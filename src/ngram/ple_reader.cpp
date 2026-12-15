@@ -13,7 +13,9 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <thread>
 #include <unordered_map>
@@ -40,45 +42,61 @@ constexpr uint32_t WAYS = 8;
 constexpr uint32_t EMPTY = 0xFFFFFFFFu;
 constexpr double COLLECT_SPIN_US = 2000;   // how long `collect` spins before it sleeps on the condition variable
 
-/// Set-associative row cache: 8 ways per set, round-robin replacement inside a set. Bounded by construction.
+/// Eight-way LRU. Each set keeps the most recent tag first. Slots never move.
 struct RowCache {
+    struct Entry { uint32_t row = EMPTY, slot = 0; };
+    static constexpr size_t block_rows = 4096;
+    std::vector<Entry> index;
+    std::vector<std::unique_ptr<uint8_t[]>> blocks;
+    size_t width = 0;
+
     uint64_t sets = 0;
-    uint32_t rb = ROW_BYTES;        // bytes per row
-    std::vector<uint32_t> keys;     // sets * WAYS
-    std::vector<uint8_t> data;      // sets * WAYS * rb
-    std::vector<uint8_t> next;      // per-set replacement pointer
     uint64_t used = 0;
 
-    void init(uint64_t rows, uint32_t row_bytes = ROW_BYTES) {
+    void init(uint64_t rows, uint32_t rb = ROW_BYTES) {
         sets = rows / WAYS;
-        rb = row_bytes;
-        keys.assign(sets * WAYS, EMPTY);
-        data.assign(sets * WAYS * rb, 0);
-        next.assign(sets, 0);
         used = 0;
+        const size_t capacity = sets * WAYS;
+        width = rb;
+        index = std::vector<Entry>(capacity);
+        blocks = decltype(blocks)((capacity + block_rows - 1) / block_rows);
     }
-    static uint64_t mix(uint32_t r) {
-        uint64_t x = r * 0x9E3779B97F4A7C15ull;
-        return x ^ (x >> 29);
+    uint8_t* address(uint32_t slot) {
+        return blocks[slot / block_rows].get() + (slot % block_rows) * width;
     }
-    const uint8_t* find(uint32_t row) const {
-        if (sets == 0) return nullptr;
-        const uint64_t s = mix(row) % sets;
-        for (uint32_t w = 0; w < WAYS; ++w)
-            if (keys[s * WAYS + w] == row) return &data[(s * WAYS + w) * rb];
-        return nullptr;
+    // Only the index is eager. Allocate packed blocks as new slots fill, not one block per hash bucket.
+    // A miss already has the bytes in the caller's buffer, so a failed allocation can skip caching.
+    // All lookups and insertions hold the reader mutex.
+    uint8_t* touch(uint32_t row, const uint8_t* src) {
+        if (!sets) return nullptr;
+        const uint64_t x = row * 0x9E3779B97F4A7C15ull;
+        const size_t set = (x ^ (x >> 29)) % sets;
+        Entry* first = index.data() + set * WAYS;
+        size_t i = 0;
+        while (i < WAYS && first[i].row != row && first[i].row != EMPTY) ++i;
+        const bool hit = i < WAYS && first[i].row == row;
+        if (i == WAYS) --i;
+        uint32_t slot = first[i].slot;
+        if (!hit) {
+            if (!src) return nullptr;
+            if (first[i].row == EMPTY) {
+                slot = uint32_t(used);
+                const size_t b = slot / block_rows;
+                if (!blocks[b]) {
+                    const size_t count = std::min(block_rows, index.size() - b * block_rows);
+                    blocks[b].reset(new(std::nothrow) uint8_t[count * width]);
+                    if (!blocks[b]) return nullptr;
+                }
+                ++used;
+            }
+            std::memcpy(address(slot), src, width);
+        }
+        for (; i; --i) first[i] = first[i - 1];
+        first[0] = {row, slot};
+        return address(slot);
     }
-    void insert(uint32_t row, const uint8_t* bytes) {
-        if (sets == 0) return;
-        const uint64_t s = mix(row) % sets;
-        for (uint32_t w = 0; w < WAYS; ++w)
-            if (keys[s * WAYS + w] == row) return;
-        const uint32_t w = next[s];
-        next[s] = (uint8_t) ((w + 1) % WAYS);
-        if (keys[s * WAYS + w] == EMPTY) ++used;
-        keys[s * WAYS + w] = row;
-        std::memcpy(&data[(s * WAYS + w) * rb], bytes, rb);
-    }
+    const uint8_t* find(uint32_t row) { return touch(row, nullptr); }
+    void insert(uint32_t row, const uint8_t* bytes) { touch(row, bytes); }
 };
 
 struct Use {
@@ -410,6 +428,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     close();
     if (max_inflight == 0 || max_inflight > 1024) { err = "PleReader: max_inflight must be 1..1024"; return false; }
     if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
+    if (cache_rows > UINT32_MAX) { err = "PleReader: too many cache slots"; return false; }
     // the table is a section of the model file, which the expert source maps and the loaders read
     if (!impl_->file.open(path, err, 0, /*mapped_elsewhere=*/true)) return false;
     impl_->row_bytes = row_bytes;
@@ -427,7 +446,13 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     impl_->inflight.assign(max_inflight, Job{});
     impl_->free_slots.clear();
     for (uint32_t s = max_inflight; s-- > 0;) impl_->free_slots.push_back(s);
-    impl_->cache.init(cache_rows, row_bytes);
+    try {
+        impl_->cache.init(cache_rows, row_bytes);
+    } catch (const std::bad_alloc&) {
+        err = "PleReader: cannot allocate row cache index";
+        close();
+        return false;
+    }
     impl_->error.clear();
     impl_->keep_us = 0;
     impl_->last_issue_us = impl_->last_read_us = 0;
@@ -749,6 +774,9 @@ void PleReader::reset_stats() {
     m.ring_pos = 0;
 }
 uint64_t PleReader::cache_capacity() const { return impl_->cache.sets * WAYS; }
-uint64_t PleReader::cache_size() const { return impl_->cache.used; }
+uint64_t PleReader::cache_size() const {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    return impl_->cache.used;
+}
 
 }  // namespace basalt::ngram

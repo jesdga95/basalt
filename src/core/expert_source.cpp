@@ -151,12 +151,41 @@ int64_t choose_resident_room(const std::vector<uint64_t>& slot_bytes, uint64_t b
     return choose_resident_keep_from(slot_bytes, base_bytes, spares_fit ? budget - spare_bytes : budget, lend_from);
 }
 
+int64_t select_victim_reserve(const std::vector<std::pair<int32_t, int32_t>>& primary_gpu_pairs,
+                              const std::vector<int32_t>& pair_slot, const std::vector<int64_t>& quota,
+                              int64_t lo, int64_t hi, std::vector<char>& reserved) {
+    reserved.assign(primary_gpu_pairs.size(), 0);
+    if (lo >= hi) return 0;
+    int64_t marked = 0;
+    std::vector<std::pair<int32_t, size_t>> cand;
+    for (size_t layer = 0; layer < quota.size(); ++layer) {
+        if (quota[layer] <= 0) continue;
+        cand.clear();
+        for (size_t i = 0; i < primary_gpu_pairs.size(); ++i)
+            if (primary_gpu_pairs[i].first == (int32_t) layer && pair_slot[i] >= lo && pair_slot[i] < hi)
+                cand.emplace_back(pair_slot[i], i);
+        std::sort(cand.begin(), cand.end(),
+                  [](const std::pair<int32_t, size_t>& a, const std::pair<int32_t, size_t>& b) {
+                      return a.first > b.first;
+                  });
+        for (int64_t q = 0; q < quota[layer] && q < (int64_t) cand.size(); ++q) {
+            reserved[cand[(size_t) q].second] = 1;
+            ++marked;
+        }
+    }
+    return marked;
+}
+
 uint64_t budget_lend_room(uint64_t budget_bytes, uint64_t complement_bytes) {
     return budget_bytes > 0 && budget_bytes >= complement_bytes ? budget_bytes : 0;
 }
 
+uint64_t complement_lend_room(bool derived_roof, bool peer_start, uint64_t budget_bytes, uint64_t complement_bytes) {
+    return derived_roof && peer_start ? 0 : budget_lend_room(budget_bytes, complement_bytes);
+}
+
 uint64_t pinned_arena_roof(uint64_t room, uint64_t total_ram) {
-    return total_ram > 0 ? std::min(room, total_ram * 45 / 100) : room;
+    return total_ram > 0 ? std::min(room, total_ram * kPinnedArenaRoofPercent / 100) : room;
 }
 
 bool exchange_cache_complement(std::vector<uint64_t>& offsets, size_t in, size_t out) {
@@ -388,6 +417,10 @@ void FileExpertSource::close() {
     complement_ready_ = false;
     complement_locked_ = 0;
     complement_lent_slots_ = 0;
+    complement_quota_reserved_ = 0;
+    complement_quota_hi_ = 0;
+    complement_backed_top_ = 0;
+    complement_reserved_.clear();
     ram_reads_.store(0);
     file_read_bytes_.store(0);
     file_us_.store(0);

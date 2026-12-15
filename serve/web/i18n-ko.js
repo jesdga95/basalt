@@ -6,6 +6,7 @@ window.BASALT_LOCALES.ko = {
   "hero.decode": "디코드",
   "hero.decodeLastRequest": "마지막 요청",
   "hero.allSlots": "전체 슬롯",
+  "hero.last2s": "최근 2초",
   "hero.oneSlotBusy": "1 슬롯 · 사용 중",
   "hero.oneSlotIdle": "1 슬롯 · 대기",
   "hero.prefill": "프리필",

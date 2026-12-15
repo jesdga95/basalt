@@ -153,5 +153,26 @@ inline void launch_pdl(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t s
     kernel<<<grid, block, smem, stream>>>(args...);
 }
 
+/// True when launch_pdl would launch `func` with the programmatic attribute on this thread right now
+/// (mirrors its check without consuming the scope's plain count). The kernel must carry its wait only then.
+inline bool pdl_will_launch(const void* func) {
+#if defined(PDL_LAUNCH)
+    PdlState& ps = pdl_state();
+    return ps.on && ps.plain == 0 && pdl_kernel_ok(func);
+#else
+    (void) func;
+    return false;
+#endif
+}
+
+/// Consumes one plain allowance of the scope, as launch_pdl's plain branch does; true when one was consumed.
+inline bool pdl_consume_plain() {
+#if defined(PDL_LAUNCH)
+    PdlState& ps = pdl_state();
+    if (ps.on && ps.plain > 0) { --ps.plain; return true; }
+#endif
+    return false;
+}
+
 }  // namespace basalt::kernels
 #endif

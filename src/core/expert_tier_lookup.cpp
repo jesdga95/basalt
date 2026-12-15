@@ -222,6 +222,10 @@ const uint8_t* ExpertTier::host_blob(int layer, int e) const {
     return nullptr;
 }
 
+const uint8_t* ExpertTier::pinned_blob(int layer, int e) const {
+    return pinned(layer, e) ? blob_of(layer, e) : nullptr;
+}
+
 bool ExpertTier::all_on_main() const {
     if (n_layers_ <= 0 || n_expert_ <= 0 || !pending_.empty() || !queue_.empty()) return false;
     const size_t total = (size_t) n_layers_ * (size_t) n_expert_;

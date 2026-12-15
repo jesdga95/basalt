@@ -122,6 +122,13 @@ n-gram residency and drafting settings changed together. In a separate native de
 structured output gained 4.0% and 15.2%, while prose lost 2.6%.
 [Both configurations, per-run measurements and reproduction steps](https://github.com/jemo19/basalt/tree/5ecca56057ccebaf23d373755b5a5ff0f76513e1)
 
+### Direct n-gram row cache
+
+With `--ple-io direct`, `--ple-row-cache N` sets a per-reader limit rounded down to a multiple of eight.
+The index costs eight bytes per slot. Row storage grows in blocks of up to 4096 rows as requests arrive.
+Each group of eight slots evicts its least recently used row. Eviction reuses storage and closing the reader
+releases it. Set the limit to zero to skip caching.
+
 ## Drafting
 
 On by default (`--spec` default 8; `--spec 0` turns it off): on one card or beside a peer with the pack's DFlash 2 block drafter when it has
