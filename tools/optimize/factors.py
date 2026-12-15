@@ -262,11 +262,11 @@ def build_factor_space(
     if _flag_supported_for_arch("spec", probe):
         default_spec = int(probe.gpu_plan.get("spec") or 0)
         if default_spec > 8:
-            spec_levels = [0, 6, 10, 16]
+            spec_levels = [6, 10, 16]
         elif default_spec > 0:
-            spec_levels = [0, 4, 6, 8]
+            spec_levels = [4, 6, 8]
         else:
-            spec_levels = [0, 4, 6]
+            spec_levels = [4, 6]
         factors.append(Factor("spec", spec_levels, footprint_relevant=False, description="Speculative verify window"))
 
     # 6. Drafter selection (only include when >1 drafter section is present in the pack)
@@ -333,9 +333,9 @@ def build_factor_space(
             pw = sorted({0, max(2, c // 2), max(2, c - 2)})
             factors.append(Factor("pool_workers", pw, footprint_relevant=False, description="CPU expert pool workers"))
         if _flag_supported_for_arch("adapt-every", probe):
-            factors.append(Factor("adapt_every", [0, 1, 4], footprint_relevant=False, description="Adaptive expert swap cadence"))
+            factors.append(Factor("adapt_every", [1, 4], footprint_relevant=False, description="Adaptive expert swap cadence"))
         if _flag_supported_for_arch("adapt-swaps", probe):
-            factors.append(Factor("adapt_swaps", [0, 48, 96, 192], footprint_relevant=False, description="Max experts swapped per round"))
+            factors.append(Factor("adapt_swaps", [48, 96, 192], footprint_relevant=False, description="Max experts swapped per round"))
 
     # 10. Server concurrency knobs
     if use_case.driver == "server":

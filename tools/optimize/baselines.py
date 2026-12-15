@@ -172,12 +172,16 @@ def _score_row(row: dict[str, Any], probe: ProbeResult) -> tuple[float, Baseline
     return score, match
 
 
-def match_baseline(probe: ProbeResult, community_dir: str | Path) -> BaselineSummary:
+def match_baseline(probe: ProbeResult, community_dir: str | Path, *, gpu_mode_filter: str = "") -> BaselineSummary:
     rows = load_community_runs(community_dir)
     target_slug = _norm_slug(probe.pack.model or probe.gpu_plan.get("model", ""))
     matched_rows = [r for r in rows if _norm_slug(str(r.get("model", ""))) == target_slug] if target_slug else []
 
     scored = [_score_row(r, probe) for r in matched_rows]
+    if gpu_mode_filter:
+        filtered = [x for x in scored if x[1].gpu_mode == gpu_mode_filter]
+        if filtered:
+            scored = filtered
     scored.sort(key=lambda x: (-x[0], -x[1].decode_tps))
     top = [m for _, m in scored[:5]]
 

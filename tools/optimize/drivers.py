@@ -290,8 +290,10 @@ def run_server_trial(
         n_streams = parallel or use_case.parallel
         results: list[dict[str, Any]] = [{} for _ in range(n_streams)]
 
+        eff_reuse = 0.0 if str(cfg.get("gpu_topology", "")) == "pool" else use_case.reuse
+
         def worker(idx: int) -> None:
-            prompt = _build_prompt(use_case.prompt_tokens, use_case.reuse, idx)
+            prompt = _build_prompt(use_case.prompt_tokens, eff_reuse, idx)
             req_body = json.dumps({
                 "model": model_id,
                 "messages": [{"role": "user", "content": prompt}],

@@ -162,21 +162,36 @@ def select_orthogonal_array(
             candidates.append((mat.shape[0], name, mat))
 
     if not candidates:
-        # Fall back to L27 with folded levels if > 6 factors at > 3 levels
-        mat = _l27() if n_f <= 13 else _l12()
-        oa_name = "L27" if n_f <= 13 else "L12"
+        # Fall back to L27 (13 columns, 3 levels) — never wrap columns onto each other.
+        mat = _l27()
+        oa_name = "L27"
     else:
         candidates.sort(key=lambda x: x[0])
         _, oa_name, mat = candidates[0]
+
+    n_cols = mat.shape[1]
+    swept = active[:n_cols]
+    overflow = active[n_cols:]
+    for f in overflow:
+        pinned[f.name] = f.levels[0]
+
+    # Precompute endpoint-preserving level maps so upper levels (e.g. 1M ctx, spec=8) are never dropped.
+    col_maps: list[list[Any]] = []
+    for c, f in enumerate(swept):
+        col_k = int(mat[:, c].max()) + 1
+        lvls = f.levels
+        if len(lvls) > col_k and col_k >= 2:
+            idxs = [round(j * (len(lvls) - 1) / (col_k - 1)) for j in range(col_k)]
+            col_maps.append([lvls[i] for i in idxs])
+        else:
+            col_maps.append([lvls[j % len(lvls)] for j in range(col_k)])
 
     configs: list[dict[str, Any]] = []
     seen: set[str] = set()
     for r in range(mat.shape[0]):
         cfg = dict(pinned)
-        for c, f in enumerate(active):
-            col_idx = c % mat.shape[1]
-            lvl_idx = int(mat[r, col_idx]) % len(f.levels)
-            cfg[f.name] = f.levels[lvl_idx]
+        for c, f in enumerate(swept):
+            cfg[f.name] = col_maps[c][int(mat[r, c])]
         sig = str(sorted(cfg.items()))
         if sig not in seen:
             seen.add(sig)

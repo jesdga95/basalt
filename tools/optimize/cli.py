@@ -227,8 +227,9 @@ def main(argv: list[str] | None = None) -> int:
                 msg += " Found:\n  " + "\n  ".join(str(c) for c in candidates[:8])
             ap.error(msg + "\nPass MODEL.basalt or --model FILE.basalt.")
 
+    pins = _parse_pins(a.pin)
     probe = probe_system(model_path, engine_bin, bench_bin, device_bin, repo_root)
-    baseline = match_baseline(probe, community_dir)
+    baseline = match_baseline(probe, community_dir, gpu_mode_filter=str(pins.get("gpu_topology", "")))
 
     if a.instant_config:
         inst_uc = USE_CASES["single" if a.use_case in ("auto", "all") else a.use_case]

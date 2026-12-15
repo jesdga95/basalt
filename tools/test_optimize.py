@@ -440,3 +440,16 @@ def test_ridge_main_effects_removes_survivorship_bias():
     assert pred["kv"] == "int8"
     kv_eff = next(e for e in effects if e.factor == "kv")
     assert kv_eff.level_means["int8"] > kv_eff.level_means["fp16"]
+
+
+def test_oa_no_column_wrapping_and_endpoint_preservation():
+    factors = [
+        Factor("max_context", [16384, 65536, 262144, 524288, 1048576]),
+        *[Factor(f"f{i}", [1, 2, 3]) for i in range(15)],
+    ]
+    oa_name, cfgs = select_orthogonal_array(factors)
+    assert oa_name == "L27" and len(cfgs) == 27
+    ctxs = {c["max_context"] for c in cfgs}
+    assert 16384 in ctxs and 1048576 in ctxs
+    # Overflow factors past column 13 are pinned cleanly instead of aliased
+    assert len({c["f14"] for c in cfgs}) == 1
