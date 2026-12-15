@@ -642,6 +642,8 @@ def split_in_place(path: str, limit: int, chunk: int = 256 << 20) -> list[str]:
         glue = glue_names(ModelFile(path).read("meta"), info) if "meta" in info else set()
     plan = PartPlan(info, plan_parts([(e[0], e[2]) for e in entries], limit, glue))
     if len(plan.plan) == 1:
+        if file_bytes > limit:
+            raise ValueError(f"{path}: pack is {file_bytes} bytes, above the {limit}-byte limit. Use tools/resplit.py --out")
         return [path]
     paths = plan.paths(folder, stem)
     head_end = max((src_off[n_] + info[n_][0] for n_ in plan.plan[0]), default=HEADER_BYTES)
