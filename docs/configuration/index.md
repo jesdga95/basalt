@@ -236,9 +236,9 @@ free memory when measured and `batch_slots_kept_mib` the amount set aside in the
 | `prompt-cache-root` | engine | tokens | 2048 (`0` = never) | Checkpoint the end of the system prompt when it is at least this long. |
 | `turn-token` | engine | token id | the pack's | The token that opens a chat turn; checkpoints go at the last one. |
 | `tail-role-token` | engine | token id | -1 (off) | A short trailing turn that opens with this token keeps the checkpoint in front of it. |
-| `conversation-cache-mib` | engine | MiB | 0 (off) | RAM budget for parked conversations, not counting the idle slots' own (below), held page-locked while they stay parked. |
+| `conversation-cache-mib` | engine | MiB | 0 (off) | RAM budget for parked conversations, the idle slots' own included (below), held page-locked while they stay parked. |
 | `conversation-cache-prefault-mib` | engine | MiB | 0 (off) | Optional background preparation of host buffers for Qwen4 conversation parking. The ready and in-flight buffers share the RAM cache budget when enabled. |
-| `conversation-cache-slots` | engine | integer | 4 | Most parked conversations, not counting the idle slots' own. |
+| `conversation-cache-slots` | engine | integer | 4 | Most parked conversations, the idle slots' own included. |
 | `conversation-cache-min-free-mib` | engine | MiB | 2560 | Physical RAM kept free when parking. |
 | `conversation-cache-min-tokens` | engine | tokens | 0 | Park only conversations of at least this many tokens. |
 | `conversation-cache-eviction` | engine | `lru` or `value` | `lru` | Which parked conversation leaves the RAM cache first under pressure: the oldest, or the one whose reuse saves the least prompt reading per MiB kept. |
@@ -247,7 +247,7 @@ free memory when measured and `batch_slots_kept_mib` the amount set aside in the
 | `conversation-cache-disk-min-tokens` | engine | tokens | the model's floor (8192 for most) | Store on disk only conversations of at least this many tokens; RAM parking is unchanged. |
 | `conversation-cache-dir` | engine | directory | model cache folder | Another folder for the disk tier. |
 
-Each idle batch slot keeps its own conversation in RAM outside the `conversation-cache-mib` budget, one image per slot (and up to `conversation-cache-slots` images when the RAM is there), so a host sizing the cache needs the budget plus those images. In all, parked RAM stays under `conversation-cache-mib` plus the larger of `conversation-cache-mib` and one image per batch slot (`max-running` × the largest image): twice the budget when images are small, the budget plus those images when they are not. The `conversation` object of `/metrics` counts both together in `parked` and `bytes`.
+Every parked conversation counts toward the `conversation-cache-mib` budget, the idle batch slots' own included: a slot's conversation is kept for its slot (one image per slot, and up to `conversation-cache-slots` images when the RAM is there) and fast-resumed from it, but its bytes are charged to the budget like any other park. Over the budget the oldest leaves first across both kinds — the budgeted parks before the idle slots' — to the tier below when spilling, so a host sizing the cache needs the budget alone, not the budget plus the slot images. The `conversation` object of `/metrics` counts both together in `parked` and `bytes`.
 
 ## Vision
 
