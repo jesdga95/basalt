@@ -30,7 +30,7 @@ std::optional<int> resolve_adapter(const std::string& path, const model::ModelAd
                                    program::PackIdentity& identity, bool quiet = false) {
     basalt::core::ModelFile file;
     std::string err;
-    if (!file.open(path, err) || !file.load_meta(err)) {
+    if (!file.open(path, err, true) || !file.load_meta(err)) {
         if (quiet) return std::nullopt;
         basalt::log::error("basalt", "--model: %s", err.c_str());
         return 2;
@@ -71,7 +71,7 @@ void pack_tokens(const model::ModelAdapter& adapter, CommonOptions& o) {
     std::string err;
     std::vector<uint8_t> text;
     basalt::core::Json vocab;
-    if (!file.open(o.model, err) || !file.load_meta(err) || !basalt::core::read_range(file.range("tokenizer/vocab.json"), text, err) ||
+    if (!file.open(o.model, err, true) || !file.load_meta(err) || !basalt::core::read_range(file.range("tokenizer/vocab.json"), text, err) ||
         !basalt::core::parse_json((const char*) text.data(), text.size(), vocab, err)) {
         basalt::log::warn("basalt", "the pack's vocabulary cannot be read (%s): no end-of-turn or turn token", err.c_str());
         return;
@@ -119,6 +119,7 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     }
     if (argc >= 2 && std::strcmp(argv[1], "serve") == 0) return serve_subcommand(argc, argv);
     if (argc >= 2 && std::strcmp(argv[1], "doctor") == 0) return doctor_subcommand(argc, argv);
+    if (argc >= 2 && std::strcmp(argv[1], "config") == 0) return config_subcommand(argc, argv);
     basalt::platform::install_crash_handler();
     // if memory runs out the kernel ends this process first, not the rest of the machine
     basalt::platform::prefer_oom_victim();
@@ -160,7 +161,7 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
         }
         basalt::core::ModelFile file;
         std::string ferr;
-        const bool file_ok = !o.model.empty() && file.open(o.model, ferr) && file.load_meta(ferr);
+        const bool file_ok = !o.model.empty() && file.open(o.model, ferr, true) && file.load_meta(ferr);
         basalt::program::grammar::set_tool_form(file_ok ? adapter->tool_form(file) : adapter->tool_form());
         basalt::program::grammar::set_reply_form(file_ok ? adapter->reply_form(file) : adapter->reply_form());
     }

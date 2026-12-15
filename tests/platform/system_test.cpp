@@ -10,6 +10,7 @@
 #include <string>
 
 #if defined(_WIN32)
+#include "basalt/platform/mapped_file.hpp"
 #include "basalt/platform/win.hpp"
 #endif
 
@@ -19,6 +20,40 @@ void check(bool ok, const std::string& what) {
     std::printf("system %-60s -> %s\n", what.c_str(), ok ? "ok" : "FAILED   <-- WRONG");
     failures |= !ok;
 }
+
+#if defined(_WIN32)
+void trimmed_view_case() {
+    using namespace basalt::platform;
+    constexpr size_t private_bytes = 16ull << 20, view_bytes = 64ull << 20;
+    const std::string path = temp_dir() + "/basalt_footprint_" + std::to_string(process_id()) + ".bin";
+    const int fd = open_write_utf8(path);
+    const bool written = fd >= 0 && pwrite_all(fd, "", 1, view_bytes - 1) && sync_fd(fd);
+    if (fd >= 0) close_fd(fd);
+    auto mapped = written ? MappedFile::open_ro(path, nullptr) : std::nullopt;
+    if (!mapped || mapped->size() != view_bytes) {
+        check(false, "map a read-only file for the trim test");
+        mapped.reset();
+        if (fd >= 0) remove_file(path);
+        return;
+    }
+    const uint8_t* view = mapped->data();
+    const volatile uint8_t* reads = view;
+    for (size_t i = 0; i < view_bytes; i += 4096) (void) reads[i];
+    const ProcessMemory b0 = process_memory();
+    auto* pages = static_cast<uint8_t*>(VirtualAlloc(nullptr, private_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (pages)
+        for (size_t i = 0; i < private_bytes; i += 4096) pages[i] = 1;
+    drop_mapped_view(view, view_bytes, 0, view_bytes);
+    const ProcessMemory b1 = process_memory();
+    check(pages && VirtualFree(pages, 0, MEM_RELEASE), "allocate and release touched private pages");
+    mapped.reset();
+    check(remove_file(path), "remove the mapped file");
+    check(b0.rss_mib > b0.footprint_mib, "mapped pages lift the working set above private commit");
+    check(b1.footprint_mib >= b0.footprint_mib + 15 && b1.footprint_mib <= b0.footprint_mib + 17,
+          "footprint counts private growth across a view trim");
+    check(b1.rss_mib < b0.rss_mib, "trimming the mapped view shrinks the working set");
+}
+#endif
 }  // namespace
 
 int main() {
@@ -43,8 +78,21 @@ int main() {
     }
     check(available_memory() > 0, "available_memory reads");
 
+#if defined(_WIN32)
+    // A small process can have less than one MiB of private commit.
+    const ProcessMemory before = process_memory();
+    void* untouched = VirtualAlloc(nullptr, 16ull << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     const ProcessMemory pm = process_memory();
+    check(untouched && VirtualFree(untouched, 0, MEM_RELEASE), "allocate and release untouched private pages");
+    check(pm.footprint_mib >= before.footprint_mib + 15 && pm.footprint_mib <= before.footprint_mib + 17,
+          "footprint counts untouched private commit");
+    trimmed_view_case();
+#else
+    const ProcessMemory pm = process_memory();
+    check(pm.footprint_mib == pm.rss_mib, "footprint is the resident set");
+#endif
     check(pm.rss_mib > 0 && pm.avail_mib > 0, "process_memory reads this process's resident set");
+    check(pm.footprint_mib > 0, "process_memory reads this process's footprint");
 
     std::string dev;
     const int rot = disk_rotational(temp_dir(), dev);

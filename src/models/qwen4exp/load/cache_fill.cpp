@@ -210,8 +210,10 @@ int cache_fill(Context& context) {
             }
             return out;
         };
-        const uint64_t verify_arena = o.serve ? basalt::core::Verifier::arena_bytes(
-            st.wt, g, st.ss, st.head.loaded() ? &st.head : nullptr, rows) : 0;
+        const basalt::core::NativeHead::Form st_form = st.head.loaded() ? st.head.form() : basalt::core::NativeHead::Form{};
+        const basalt::core::WeightRef* st_wo = st.wt.find("output.weight");   // a stage without the head has no windows' logits
+        const uint64_t verify_arena = o.serve && st_wo != nullptr ? basalt::core::Verifier::arena_bytes(
+            g, st.head.loaded() ? &st_form : nullptr, st_wo->ne1, st.ss.k, st.ss.qsa_states[st.ss.qsa_primary()].max_cells, rows) : 0;
         st.window_arena_planned = verify_arena;
         // what this stage allocates after its cache, from the sizing functions that allocate it
         auto post_cache_bytes = [&]() -> uint64_t {
@@ -220,7 +222,7 @@ int cache_fill(Context& context) {
             spc.verify_arena = verify_arena;
             spc.verify_copies = (*context.pipe_batch_want && si == 0) ? 2 : 1;   // chain B's own verifier
             if (stage_batch_slots > 0)
-                spc.slots_arena = basalt::core::Verifier::slots_arena_bytes(g, st.ss, stage_batch_slots, rows);
+                spc.slots_arena = basalt::core::Verifier::slots_arena_bytes(g, st.ss.k, stage_batch_slots, rows);
             spc.start_runtime = serve::kStartRuntimeBytes;
             if (o.prefill_chunk > 0) spc.prompt_late = serve::kPromptLateBytes;
             if (o.prefill_chunk > 0 && (!pf_borrow || mc.holds_all))

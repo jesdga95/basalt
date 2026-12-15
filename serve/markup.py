@@ -14,11 +14,34 @@ from serve.frontend import CALL_END, CALL_START, FUNC_END, FUNC_START, Event
 
 TOOL_RETRY_MIN_ROOM = 64        # output tokens the retry needs after its note
 _OPENER = re.compile(r"<tool_call>|<function=")
+_CLOSE_TAIL = max(len(CALL_END), len(FUNC_END)) - 1
 
 
 def _line_start(text: str, at: int) -> bool:
-    head = text[:at].rstrip(" \t")
-    return not head or head.endswith("\n")
+    if at > len(text):
+        at = len(text)
+    if at <= 0:
+        return True
+    prev = text[at - 1]
+    if prev == "\n":
+        return True
+    if prev != " " and prev != "\t":
+        return False
+    nl = text.rfind("\n", 0, at)
+    start = nl + 1
+    if text[start] != " " and text[start] != "\t":
+        return False
+    return not text[start:at].strip(" \t")
+
+
+def _last_line_start(text: str, needle: str, start: int, end: int) -> int:
+    """Rightmost index in [start, end) where `needle` starts at a line start in `text` (-1: none)."""
+    pos = text.rfind(needle, start, end)
+    while pos >= 0:
+        if _line_start(text, pos):
+            return pos
+        pos = text.rfind(needle, start, pos)
+    return -1
 
 
 def markup_names(text: str) -> list[str]:
@@ -35,27 +58,30 @@ def dead_markup_tail(text: str) -> tuple[int, str] | None:
     s = text.rstrip()
     start, reason, end = None, None, len(s)
     while True:
-        part = s[:end]
-        iw = max((m.start() for m in re.finditer(re.escape(CALL_START), part) if _line_start(part, m.start())), default=-1)
-        ib = max((m.start() for m in re.finditer(re.escape(FUNC_START), part) if _line_start(part, m.start())), default=-1)
-        bare = ib > iw and (iw < 0 or CALL_END in part[iw:ib])
+        if reason is not None and not (s.endswith(CALL_END, 0, end) or s.endswith(FUNC_END, 0, end)):
+            break
+        iw = _last_line_start(s, CALL_START, 0, end)
+        ib = _last_line_start(s, FUNC_START, iw + 1, end)
+        bare = ib >= 0 and (iw < 0 or s.find(CALL_END, iw, ib) >= 0)
         i = ib if bare else iw
         if i < 0:
             break
-        body = part[i:]
         closer = FUNC_END if bare else CALL_END
-        k = body.find(closer)
-        if k >= 0 and body[k + len(closer):].strip():
+        k = s.find(closer, i, end)
+        if k >= 0 and k + len(closer) < end:
             break                                   # the block closed and text follows it: not the reply's end
         closed = k >= 0
         if reason is None:
-            reason = "unreadable" if closed or body.endswith(FUNC_END) else "cut_off"
+            reason = "unreadable" if closed or s.endswith(FUNC_END, i, end) else "cut_off"
         elif not closed:
             break                                   # an unclosed block before the last one: the run starts after it
-        start, end = i, len(part[:i].rstrip())
+        start = i
+        end = i
+        while end > 0 and s[end - 1].isspace():
+            end -= 1
     if start is None:
         return None
-    if s[:start].count("```") % 2:
+    if s.count("```", 0, start) % 2:
         return start, "fence"                       # the reply left a code fence open: the block is inside it
     return start, reason
 
@@ -82,12 +108,33 @@ class ToolMarkupHold:
     def __init__(self, armed: bool):
         self.armed = armed
         self.held: list[Event] = []
-        self.text = ""                     # the held text
+        self._text_parts: list[str] = []
+        self._close_tail = ""
         self.closed = False                # a closer is in the held text
         self.sent: list[str] = []
         self.prev = ""                     # the last characters sent (a line start at the reply's start)
         self.fences = 0                    # ``` marks sent so far
         self.calls = False                 # a tool call came out: the reply does not end in dead markup
+
+    @property
+    def text(self) -> str:
+        parts = self._text_parts
+        if not parts:
+            return ""
+        if len(parts) > 1:
+            joined = "".join(parts)
+            parts[:] = [joined]
+            return joined
+        return parts[0]
+
+    @text.setter
+    def text(self, value: str) -> None:
+        if value:
+            self._text_parts[:] = [value]
+            self._close_tail = value[-_CLOSE_TAIL:]
+        else:
+            self._text_parts.clear()
+            self._close_tail = ""
 
     def _send(self, ev: Event) -> Event:
         if ev.text:
@@ -98,10 +145,13 @@ class ToolMarkupHold:
 
     def _opener(self, text: str) -> int:
         """Where a call opener at the start of a line, outside a fence, begins in `text` (-1: none)."""
+        if "<" not in text:
+            return -1
         for m in _OPENER.finditer(text):
-            seen = self.prev + text[:m.start()]
-            if _line_start(seen, len(seen)) and (self.fences + text[:m.start()].count("```")) % 2 == 0:
-                return m.start()
+            at = m.start()
+            seen = self.prev + text[:at] if at else self.prev
+            if _line_start(seen, len(seen)) and (self.fences + text.count("```", 0, at)) % 2 == 0:
+                return at
         return -1
 
     def push(self, evs: list) -> list:
@@ -123,10 +173,12 @@ class ToolMarkupHold:
                     out.append(self._send(Event("content", text[:at])))
                 ev, text = Event("content", text[at:]), text[at:]
             self.held.append(ev)
-            self.text += text
+            if text:
+                self._text_parts.append(text)
             if not self.closed:                         # until a closer arrives the block is open: held, no scan
-                near = self.text[-(len(text) + len(CALL_END)):]
+                near = self._close_tail + text
                 self.closed = CALL_END in near or FUNC_END in near
+                self._close_tail = near[-_CLOSE_TAIL:]
             if self.closed and text.strip() and dead_markup_tail(self.text) is None:
                 out += self.release()                   # text after the block: the reply goes on
         return out
@@ -152,12 +204,17 @@ class ToolMarkupHold:
         return out
 
     def release(self) -> list:
-        evs, self.held, self.text, self.closed = self.held, [], "", False
+        evs, self.held, self.closed = self.held, [], False
+        self._text_parts.clear()
+        self._close_tail = ""
         return [self._send(ev) for ev in evs]
 
     def drop(self) -> str:
         """The held text, dropped: the reply's end is written again in its place."""
-        text, self.held, self.text, self.closed = self.text, [], "", False
+        text = self.text
+        self.held, self.closed = [], False
+        self._text_parts.clear()
+        self._close_tail = ""
         return text
 
     def reply_text(self) -> str:

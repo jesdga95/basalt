@@ -33,6 +33,7 @@
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_vocab_map.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/models/qwen4exp/decode/native_head.hpp"
 
 #include <algorithm>
 #include <cuda_runtime.h>
@@ -44,7 +45,6 @@
 
 namespace basalt::core {
 
-class NativeHead;
 
 inline void bind_batch_drawn_row(kernels::SamplerParams& sp, int t, int j, int n, const int32_t* tokens) {
     if (sp.n_drawn > 0 && j < sp.n_drawn && j + 1 < n && sp.q_ids && sp.q_p && sp.q_n > 0) {
@@ -101,9 +101,11 @@ public:
     void skip_prompt_gap(int sess, int64_t tail);
     /// The target's head (Q8_0 rows the native MMVQ takes) and its vocabulary.
     bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
-    /// The device bytes `bind` allocates for `head` after `load`: the int8 head's top-k scratch, or the logits and their
-    /// log-prob scratch.
-    uint64_t bind_bytes(const NativeHead& head, int64_t n_vocab) const;
+    /// The device bytes `bind` allocates after a `load` of this config, draft vocabulary and `sessions`, for a head of this
+    /// form and `n_vocab` rows: the int8 head's top-k scratch, or the logits and their log-prob scratch. From the pack and
+    /// the flags alone: the start sizes its expert cache beside it, and --gpu-plan counts it.
+    static uint64_t bind_bytes(const Dflash2Config& c, const FileRange& vocab, int64_t n_embd, int sessions, const NativeHead::Form& head,
+                               int64_t n_vocab);
     /// A request's prompt: its latest tokens the list lacks take context rows (with a draft vocabulary).
     void note_prompt(const int32_t* ids, int64_t n);
     bool on() const { return w_ != nullptr; }
@@ -163,7 +165,10 @@ public:
     }
     /// The slots one pass takes: the projections' activation quantize holds at most kPassRows rows (a block each).
     static constexpr int kPassRows = 320;
-    int pass_slots() const { return std::max(1, std::min(kBatchSlots, kPassRows / c_.block)); }
+    static int pass_slots(int block) { return std::max(1, std::min(kBatchSlots, kPassRows / block)); }
+    /// The block a batch draft of `count` slots runs: the rows a slot's window takes in a full round (the anchor and its drafts),
+    /// plus the anchor's own row, never more than the pack's block.
+    int batch_block(int count) const;
     /// Each session drafts from anchor[i] at pos[i] using its own rings and proposal bank sess[i].
     /// Passes stage readbacks in compact launch order without waiting between passes.
     bool draft_batch(const int* sess, const int32_t* anchor, const int64_t* pos, int count, cudaStream_t s, std::string& err,
@@ -268,6 +273,7 @@ private:
     float* h_conf_ = nullptr;
     int64_t att_cells_ = 0;
     int rows_max_ = 0;          // the rows the draft scratch holds (block x batch slots)
+    int blk_ = 0;               // the block of the batch draft in flight (batch_block), its drafts blk_ - 1 a slot
     uint64_t launch_gen_ = 0;
     int batch_count_ = 0;
     bool batch_synced_ = true, batch_failed_ = false, scratch_in_flight_ = false;
