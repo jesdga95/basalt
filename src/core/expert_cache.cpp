@@ -320,7 +320,7 @@ int64_t ExpertCache::elastic_bytes() const {
 }
 
 bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes,
-                       std::string& err) {
+                       std::string& err, void* zero_stream) {
     close();
     if (n_slots <= 0) {
         err = "ExpertCache: n_slots must be positive";
@@ -366,7 +366,9 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     }
     // Zeroed so a slot read before it is filled is a DETERMINISTIC wrong answer rather than whatever the
     // allocator handed back.  A stale block of a previous process's memory would still sum to finite floats.
-    if (cudaMemset(base_, 0, (size_t) want) != cudaSuccess) {
+    const cudaError_t me = zero_stream ? cudaMemsetAsync(base_, 0, (size_t) want, (cudaStream_t) zero_stream)
+                                       : cudaMemset(base_, 0, (size_t) want);
+    if (me != cudaSuccess) {
         err = "ExpertCache: cudaMemset of the slot arena failed";
         close();
         return false;
@@ -393,7 +395,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
 }
 
 bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_layers, int64_t n_expert,
-                             std::string& err) {
+                             std::string& err, void* zero_stream) {
     if (slot_bytes.empty()) { err = "ExpertCache: no slots"; return false; }
     int64_t mx = 0;
     std::vector<uint64_t> off(slot_bytes.size() + 1, 0);
@@ -405,7 +407,7 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
     // one allocation of the summed size and kReadPast more, through the uniform path's checks: n "slots" of 1 byte. open()
     // zeroes all of it: a kernel's last loads read past a blob into the next slot (or past the last one) and multiply what
     // they find by zero activations, so an empty slot must hold finite values
-    if (!open((int64_t) (off.back() + kReadPast), n_layers, n_expert, 1, err)) return false;
+    if (!open((int64_t) (off.back() + kReadPast), n_layers, n_expert, 1, err, zero_stream)) return false;
     slots_ = (int64_t) slot_bytes.size();
     live_slots_ = slots_;
     blob_ = mx;

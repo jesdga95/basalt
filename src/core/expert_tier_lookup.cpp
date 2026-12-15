@@ -54,6 +54,7 @@ void ExpertTier::apply(const PeerMove& m) {
 // A layer's copies were claimed after its last lookup and before anything else reads its places: they land together,
 // in the order they were claimed, before its next lookup.
 void ExpertTier::land(int layer) {
+    finish_bulk();
     issue(layer, 0);
     size_t keep = 0;
     for (size_t i = 0; i < pending_.size(); ++i) {
@@ -83,6 +84,7 @@ void ExpertTier::land(int layer) {
 }
 
 void ExpertTier::land_all() {
+    finish_bulk();
     issue(-1, kAllPieces);
     for (const Pending& p : pending_) {
         if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess)
@@ -227,7 +229,9 @@ const uint8_t* ExpertTier::pinned_blob(int layer, int e) const {
 }
 
 bool ExpertTier::all_on_main() const {
-    if (n_layers_ <= 0 || n_expert_ <= 0 || !pending_.empty() || !queue_.empty()) return false;
+    if (n_layers_ <= 0 || n_expert_ <= 0 || !pending_.empty() || !queue_.empty() || !bulk_pending_.empty() ||
+        ext_zero_pending_)
+        return false;
     const size_t total = (size_t) n_layers_ * (size_t) n_expert_;
     if (slots() < (int64_t) total || res_.size() < total) return false;
     for (size_t i = 0; i < total; ++i)

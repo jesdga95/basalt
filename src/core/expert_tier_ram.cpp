@@ -576,41 +576,29 @@ void ExpertTier::set_base(int64_t per_layer) {
 }
 
 // Copies the most routed RAM tier experts the main card does not hold yet into `n` slots of each layer.
-void ExpertTier::seed_copies(int64_t n_each, bool base_shares) {
-    const int64_t nb = base_slots();
+void ExpertTier::seed_copies_enqueue(int64_t n_each, bool base_shares) {
+    if (base_zero_pending_) {
+        cudaDeviceSynchronize();
+        base_zero_pending_ = false;
+    }
     const bool sized = !base_cap_.empty() || !ext_cap_.empty();
     for (int l = 0; l < n_layers_; ++l) {
         const int64_t n = base_shares ? base_n(l) : n_each;
-        const int64_t lo = base_lo_[(size_t) l], xlo = nb + (int64_t) l * ext_per_layer_;
-        auto has_empty_for = [&](int e) {
-            const uint64_t need = blob_bytes_at(l, e);
-            for (int64_t s = lo; s < lo + live_n(l); ++s)
-                if (owner_[(size_t) s] < 0 && slot_cap(l, (int32_t) s) >= need) return true;
-            for (int64_t s = xlo; ext_per_layer_ && s < xlo + ext_per_layer_; ++s)
-                if (owner_[(size_t) s] < 0 && slot_cap(l, (int32_t) s) >= need) return true;
-            return false;
-        };
         for (int64_t r = 0, placed = 0; r < n_expert_ && placed < n; ++r) {
             const int e = ranked(l, (int) r);
             if (!pinned(l, e) || res_[(size_t) l * n_expert_ + e] >= 0) continue;
-            if (sized && !has_empty_for(e)) continue;
-            ++tick_;
-            if (claim(l, e, blob_of(l, e), copy_stream_) < 0) {
-                if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess)
-                    basalt::log::error(s_.area.c_str(), "tier seed copy sync: %s", cudaGetErrorString(ce));
-                land_all();
-                ++tick_;
-                if (claim(l, e, blob_of(l, e), copy_stream_) < 0) {
-                    if (sized) continue;
-                    return;
-                }
+            if (!bulk_place(l, e)) {
+                if (sized) continue;
+                break;
             }
             ++placed;
         }
     }
-    if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess)
-        basalt::log::error(s_.area.c_str(), "tier seed sync: %s", cudaGetErrorString(ce));
-    land_all();
+}
+
+void ExpertTier::seed_copies(int64_t n_each, bool base_shares) {
+    seed_copies_enqueue(n_each, base_shares);
+    finish_bulk();
 }
 
 }  // namespace basalt::core
