@@ -5,6 +5,7 @@
 #include "batch_plan.hpp"
 #include "console_stats.hpp"
 #include "decode_gaps.hpp"
+#include "idle_expiry.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/conversation_prefault.hpp"
@@ -584,14 +585,10 @@ public:
     double solo_idle_busy{};             ///< the busy clock when the solo conversation last became idle
     double solo_park_noted = -1;         ///< as BSlot::park_noted
     Clock::time_point solo_idle_wall{};  ///< as BSlot::idle_wall
-    /// Wall seconds idle conversation `b` (a batch slot, -1: the solo session's) has had no turn. The busy clock does
-    /// not serve here: it stands still while nothing runs, which is when an abandoned conversation waits.
-    double idle_wall_s(int b) const {
-        const Clock::time_point t = b >= 0 ? bs[(size_t) b].idle_wall : solo_idle_wall;
-        return t == Clock::time_point{} ? 0.0 : std::chrono::duration<double>(Clock::now() - t).count();
-    }
+    /// Wall seconds idle conversation `b` (a batch slot, -1: the solo session's) has had no turn (idle_expiry.hpp).
+    double idle_wall_s(int b) const { return idle_wall_seconds(b >= 0 ? bs[(size_t) b].idle_wall : solo_idle_wall, Clock::now()); }
     bool idle_expired(int b) const {
-        return o.conversation_idle_seconds > 0 && idle_wall_s(b) >= o.conversation_idle_seconds;
+        return idle_expired_at(b >= 0 ? bs[(size_t) b].idle_wall : solo_idle_wall, Clock::now(), o.conversation_idle_seconds);
     }
     /// RAM stayed below the guard's floor through a whole admission wait: low is where it sits, not another program's
     /// peak, so the next requests start without waiting until the guard reads it back above the floor
