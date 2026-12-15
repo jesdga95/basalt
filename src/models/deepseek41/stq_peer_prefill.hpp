@@ -24,16 +24,19 @@ public:
         int64_t max_rows = 0;             // max total rows peer may compute in one layer
         size_t max_blob_bytes = 0;        // largest expert blob across layers
         uint64_t peer_reserve_bytes = 0;  // keep at least this free on peer after open()
+        bool enable_reduce = false;       // allocate [max_tokens][n_embd] peer accumulator when VRAM permits
     };
 
     struct Expert {
-        const uint8_t* blob = nullptr;    // peer device ptr if on_peer, else pinned host ptr
+        const uint8_t* blob = nullptr;    // peer device ptr if on_peer, main device ptr if on_main, else pinned host ptr
         bool on_peer = false;
+        bool on_main = false;             // true when blob resides on main_device (copied via P2P)
         kernels::NativeExpertLayout L{};
         uint64_t ebytes = 0;
         const int32_t* tok = nullptr;     // [n] token indices in [0, n_tokens)
+        const int32_t* pair = nullptr;    // [n] flat indices into w_main (required when w_main != nullptr)
         int n = 0;                        // row count (> 0)
-        int64_t out_off = 0;              // row offset into dst_main (relative to dst_main)
+        int64_t out_off = 0;              // row offset into dst_main (unused when w_main != nullptr)
     };
 
     StqPeerPrefill();
@@ -52,6 +55,10 @@ public:
     bool open(const Dims& d, std::string& err);
     void close();
     bool is_open() const;
+    /// Maximum tokens per layer accepted by this instance (0 when closed).
+    int max_tokens() const;
+    /// True when peer-side weighted-sum reduction buffer [max_tokens][n_embd] is allocated.
+    bool has_reduce() const;
 
     /// Launches one layer asynchronously on an internal worker thread (one persistent worker thread created in open(),
     /// joined in close() — never spawn a fresh std::thread per layer!).
@@ -61,8 +68,12 @@ public:
     /// Writes each expert's output rows to `dst_main + e.out_off * n_embd` on main_device.
     /// When `x_f16_main` is non-null and every expert in `experts` uses the large FP16 GEMM path (> 24 rows),
     /// transfers pre-converted FP16 activations (half the P2P copy volume) and gathers directly in FP16.
+    /// When `w_main` is non-null (`w_len > 0`) and `has_reduce()` is true, accumulates weighted expert outputs on the
+    /// peer card into a single [n_tokens][n_embd] FP32 buffer and copies only that reduced buffer to `dst_main` at the
+    /// end of the layer (cutting P2P return volume by up to K/2 and avoiding H2D/P2P PCIe contention).
     bool run(const float* x_main, int n_tokens, float clamp_limit, const std::vector<Expert>& experts,
-             float* dst_main, void* main_stream, std::string& err, const uint16_t* x_f16_main = nullptr);
+             float* dst_main, void* main_stream, std::string& err, const uint16_t* x_f16_main = nullptr,
+             const float* w_main = nullptr, int w_len = 0, void* x_ready_ev = nullptr);
 
     /// Waits on host only until the worker thread finishes queuing peer work & D2Main copies, then orders
     /// `main_stream` (on main_device) behind `layer_done_ev_` via `cudaStreamWaitEvent`.

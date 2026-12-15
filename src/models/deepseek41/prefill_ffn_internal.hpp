@@ -98,11 +98,12 @@ public:
     ~PrefillFfnImpl() override;
     bool init(std::string& err);
     void chunk_layers(const std::vector<int>& tokens) override;
-    void prepare_routed(int il, int T, const int32_t* ids, void* stream) override;
+    void prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x = nullptr) override;
     bool routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                 std::string& err) override;
     bool shared(int il, int T, const float* x, float* out, void* stream, std::string& err) override;
     void set_split_share(prefill::PeerShare* share, const prefill::ShareRates& rates) override;
+    void set_split_stq(StqPeerPrefill* peer, const prefill::ShareRates& rates) override;
     bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) override;
 private:
     // prefill_ffn_stq.cpp
@@ -149,6 +150,7 @@ private:
     };
     // prefill_ffn_ahead.cpp
     StqPeerPrefill* stq_peer_for(int tl) const;
+    const prefill::ShareRates* stq_share_rates_for(int tl) const;
     prefill::PeerShare* active_share(int tl) const;
 
     bool has_share() const { return (tier_ && tier_->peer_share()) || split_share_ != nullptr; }
@@ -202,6 +204,8 @@ private:
     bool tier_tried_ = false;
     prefill::PeerShare* split_share_ = nullptr;
     prefill::ShareRates split_rates_{};
+    StqPeerPrefill* split_stq_ = nullptr;
+    prefill::ShareRates split_stq_rates_{};
     struct Stage {
         uint8_t *blobs = nullptr, *host = nullptr;
         int32_t* tok = nullptr;
@@ -211,8 +215,9 @@ private:
     };
     Stage stage_[2];
     cudaStream_t copy_ = nullptr, ids_st_ = nullptr;
-    cudaEvent_t ids_ev_in_ = nullptr, ids_ev_out_ = nullptr;
+    cudaEvent_t ids_ev_in_ = nullptr, ids_ev_out_ = nullptr, x_f16_ev_ = nullptr;
     int ids_staged_layer_ = -1, ids_staged_tokens_ = 0;
+    bool ids_x_f16_ready_ = false;
     uint64_t launch_ = 0;
     bool ahead_ = false, ahead_primed_ = false, ahead_ready_ = false;
     int run_layers_ = 0;
