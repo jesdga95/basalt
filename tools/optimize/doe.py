@@ -196,15 +196,62 @@ def taguchi_main_effects(
     factors: list[Factor],
     trials: list[dict[str, Any]],
     metric_key: str = "tg_tps",
+    ridge_alpha: float = 1e-3,
 ) -> tuple[list[MainEffect], dict[str, Any]]:
     ok_trials = [t for t in trials if t.get("status") == "OK" and float(t.get(metric_key, 0) or 0) > 0]
     effects: list[MainEffect] = []
     predicted: dict[str, Any] = {}
 
+    active = [f for f in factors if len(f.levels) > 1]
     for f in factors:
         if len(f.levels) == 1:
             predicted[f.name] = f.levels[0]
-            continue
+
+    # Fit ridge-regularized additive model on one-hot factor indicators to avoid survivorship bias
+    # when FitCache/OOM prunes infeasible rows or modulo folding unbalances a column.
+    adjusted: dict[tuple[str, str], float] = {}
+    if len(ok_trials) >= 3 and active:
+        col_map: list[tuple[str, str]] = []
+        col_idx: dict[tuple[str, str], int] = {}
+        for f in active:
+            for lvl in f.levels:
+                key = (f.name, str(lvl))
+                col_idx[key] = len(col_map)
+                col_map.append(key)
+        n_rows = len(ok_trials)
+        n_cols = 1 + len(col_map)
+        X = np.zeros((n_rows, n_cols), dtype=float)
+        y = np.zeros(n_rows, dtype=float)
+        X[:, 0] = 1.0
+        for r, t in enumerate(ok_trials):
+            y[r] = float(t[metric_key])
+            cfg = t.get("config") or {}
+            for f in active:
+                if f.name in cfg:
+                    idx = col_idx.get((f.name, str(cfg[f.name])))
+                    if idx is not None:
+                        X[r, 1 + idx] = 1.0
+        xtx = X.T @ X
+        reg = np.eye(n_cols, dtype=float) * ridge_alpha
+        reg[0, 0] = 0.0
+        try:
+            beta = np.linalg.solve(xtx + reg, X.T @ y)
+        except np.linalg.LinAlgError:
+            beta = np.linalg.lstsq(X, y, rcond=None)[0]
+        base = float(np.mean(y))
+        for f in active:
+            obs_coefs = []
+            for lvl in f.levels:
+                idx = col_idx[(f.name, str(lvl))]
+                if np.any(X[:, 1 + idx] > 0):
+                    obs_coefs.append(float(beta[1 + idx]))
+            c_mean = (sum(obs_coefs) / len(obs_coefs)) if obs_coefs else 0.0
+            for lvl in f.levels:
+                idx = col_idx[(f.name, str(lvl))]
+                if np.any(X[:, 1 + idx] > 0):
+                    adjusted[(f.name, str(lvl))] = base + (float(beta[1 + idx]) - c_mean)
+
+    for f in active:
         by_lvl: dict[str, list[float]] = {}
         raw_by_str: dict[str, Any] = {}
         for lvl in f.levels:
@@ -216,7 +263,10 @@ def taguchi_main_effects(
                 k = str(cfg[f.name])
                 if k in by_lvl:
                     by_lvl[k].append(float(t[metric_key]))
-        means = {k: (sum(vs) / len(vs) if vs else 0.0) for k, vs in by_lvl.items()}
+        means = {
+            k: (round(adjusted[(f.name, k)], 3) if (f.name, k) in adjusted else (sum(vs) / len(vs) if vs else 0.0))
+            for k, vs in by_lvl.items()
+        }
         nonzero = [v for v in means.values() if v > 0]
         delta = (max(nonzero) - min(nonzero)) if len(nonzero) >= 2 else 0.0
         best_k = max(means.items(), key=lambda kv: kv[1])[0]

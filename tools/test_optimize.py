@@ -423,3 +423,20 @@ def test_5090_1m_server_kv_unlock_and_45pct_ram_roof():
     bcfg_win = config_to_basalt_config(inst_win, "/tmp/fake.basalt", p_ram)
     assert bcfg_win["engine"]["ple-row-cache"] == 24000000
     assert bcfg_win["engine"]["ram-reserve-mib"] == 4096
+
+
+def test_ridge_main_effects_removes_survivorship_bias():
+    # True model: int8 is +10 tok/s faster than fp16, 1048576 ctx is -40 tok/s slower than 16384.
+    # (fp16, 1048576) is pruned (OOM). Raw marginal means would wrongly prefer fp16 (100 vs 90);
+    # ridge-adjusted main effects must recover int8 > fp16.
+    factors = [Factor("kv", ["fp16", "int8"]), Factor("max_context", [16384, 1048576])]
+    trials = [
+        {"status": "OK", "tg_tps": 100.0, "config": {"kv": "fp16", "max_context": 16384}},
+        {"status": "OK", "tg_tps": 110.0, "config": {"kv": "int8", "max_context": 16384}},
+        {"status": "OK", "tg_tps": 70.0, "config": {"kv": "int8", "max_context": 1048576}},
+        {"status": "SKIP_PRED", "tg_tps": 0.0, "config": {"kv": "fp16", "max_context": 1048576}},
+    ]
+    effects, pred = taguchi_main_effects(factors, trials)
+    assert pred["kv"] == "int8"
+    kv_eff = next(e for e in effects if e.factor == "kv")
+    assert kv_eff.level_means["int8"] > kv_eff.level_means["fp16"]
