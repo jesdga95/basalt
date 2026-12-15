@@ -147,9 +147,9 @@ def _filter_kv_levels(
         best_nl_starts = max((int((largest.get(k) or {}).get("starts", 0) or 0) for k in near_lossless), default=0)
         if probe.profile.vram_tier in ("tight", "mid") and (verdict != "fits" or use_case_name == "max-context" or best_nl_starts < model_max):
             return no_f32
-        if use_case_name == "max-context" and best_nl_starts < model_max:
+        if use_case_name in ("max-context", "agents", "multi-user") and best_nl_starts < model_max:
             has_more = any(int((largest.get(k) or {}).get("starts", 0) or 0) > best_nl_starts for k in no_f32 if k in LOSSY_KV)
-            if has_more:
+            if has_more or (use_case_name in ("agents", "multi-user") and model_max >= 524288):
                 return no_f32
         return near_lossless
 
@@ -308,8 +308,13 @@ def build_factor_space(
                 factors.append(Factor("ple_io", ["direct", "ram"], footprint_relevant=True, description="PLE n-gram table I/O"))
             else:
                 factors.append(Factor("ple_io", ["direct"], footprint_relevant=True, description="PLE n-gram table I/O"))
+        if _flag_supported_for_arch("ple-row-cache", probe) and probe.pack.has_ple:
+            prc_levels = [1048576, 8000000, 24000000] if ram_avail_mib > 16384 else [1048576, 8000000]
+            factors.append(Factor("ple_row_cache", prc_levels, footprint_relevant=True, description="PLE n-gram row cache"))
         if _flag_supported_for_arch("resident-budget-gib", probe) and (prof.ram_tier == "tight" or (host_total_mib > 0 and host_total_mib > ram_avail_mib * 0.75)):
-            safe_gib = max(8, int((ram_avail_mib - 6144) // 1024))
+            avail_gib = max(4, int((ram_avail_mib - 6144) // 1024))
+            roof_45_gib = max(4, int((probe.hardware.ram_total_mib * 0.45) // 1024)) if probe.hardware.ram_total_mib > 0 else avail_gib
+            safe_gib = min(avail_gib, roof_45_gib)
             factors.append(Factor("resident_budget_gib", ["auto", safe_gib], footprint_relevant=True, description="RAM expert budget (GiB)"))
         if _flag_supported_for_arch("prefill-cpu-share", probe):
             factors.append(Factor("prefill_cpu_share", [0.0, 0.3, 0.6, 0.8], footprint_relevant=False, description="CPU share of streamed prompt experts"))
@@ -414,6 +419,15 @@ def config_to_engine_flags(cfg: dict[str, Any], probe: ProbeResult) -> list[str]
     if "ple_io" in cfg and cfg["ple_io"] and _flag_supported_for_arch("ple-io", probe):
         flags.extend(["--ple-io", str(cfg["ple_io"])])
 
+    if "ple_row_cache" in cfg and int(cfg["ple_row_cache"] or 0) > 0 and _flag_supported_for_arch("ple-row-cache", probe):
+        flags.extend(["--ple-row-cache", str(int(cfg["ple_row_cache"]))])
+
+    if "ram_reserve_mib" in cfg and int(cfg["ram_reserve_mib"] or 0) > 0 and _flag_supported_for_arch("ram-reserve-mib", probe):
+        flags.extend(["--ram-reserve-mib", str(int(cfg["ram_reserve_mib"]))])
+
+    if "checkpoint_pool_mib" in cfg and int(cfg["checkpoint_pool_mib"] or 0) > 0 and _flag_supported_for_arch("checkpoint-pool-mib", probe):
+        flags.extend(["--checkpoint-pool-mib", str(int(cfg["checkpoint_pool_mib"]))])
+
     if "vram_reserve_mib" in cfg and int(cfg["vram_reserve_mib"] or 0) > 0 and _flag_supported_for_arch("vram-reserve-mib", probe):
         flags.extend(["--vram-reserve-mib", str(int(cfg["vram_reserve_mib"]))])
 
@@ -501,8 +515,15 @@ def config_to_basalt_config(cfg: dict[str, Any], model_path: str, probe: ProbeRe
         entry["max-context"] = int(cfg["max_context"])
     if cfg.get("max_running") and int(cfg["max_running"]) > 0:
         entry["max-running"] = int(cfg["max_running"])
+    if cfg.get("pool_workers") and int(cfg["pool_workers"]) > 0:
+        entry["pool-workers"] = int(cfg["pool_workers"])
     if cfg.get("relaxed_drafting") and float(cfg["relaxed_drafting"]) > 0:
         entry["relaxed-drafting"] = float(cfg["relaxed_drafting"])
+    if cfg.get("fit_max_tokens"):
+        entry["fit-max-tokens"] = True
+    if cfg.get("conversation_cache_mib") and int(cfg["conversation_cache_mib"]) > 0:
+        entry["conversation-cache-mib"] = int(cfg["conversation_cache_mib"])
+        entry["conversation-cache-eviction"] = str(cfg.get("conversation_cache_eviction", "value"))
 
     doc: dict[str, Any] = {
         "version": 2,
@@ -516,6 +537,16 @@ def config_to_basalt_config(cfg: dict[str, Any], model_path: str, probe: ProbeRe
         engine_sec["kv-resident"] = int(cfg["kv_resident"])
     if cfg.get("ple_io"):
         engine_sec["ple-io"] = str(cfg["ple_io"])
+    if cfg.get("ple_row_cache") and int(cfg["ple_row_cache"]) > 0:
+        engine_sec["ple-row-cache"] = int(cfg["ple_row_cache"])
+    if cfg.get("ram_reserve_mib") and int(cfg["ram_reserve_mib"]) > 0:
+        engine_sec["ram-reserve-mib"] = int(cfg["ram_reserve_mib"])
+    if cfg.get("checkpoint_pool_mib") and int(cfg["checkpoint_pool_mib"]) > 0:
+        engine_sec["checkpoint-pool-mib"] = int(cfg["checkpoint_pool_mib"])
+    if cfg.get("conversation_cache_disk_mib") and int(cfg["conversation_cache_disk_mib"]) > 0:
+        engine_sec["conversation-cache-disk-mib"] = int(cfg["conversation_cache_disk_mib"])
+    if cfg.get("idle_sleep") and int(cfg["idle_sleep"]) > 0:
+        engine_sec["idle-sleep"] = int(cfg["idle_sleep"])
     if topo == "peer" and cfg.get("peer_exclusive"):
         engine_sec["peer-exclusive"] = True
     if engine_sec:
@@ -573,6 +604,10 @@ def recommend_instant_config(
         cfg["peer_exclusive"] = True
     if verdict == "ram" and _flag_supported_for_arch("ple-io", probe) and probe.pack.has_ple:
         cfg["ple_io"] = "direct" if prof.ram_tier in ("tight", "mid") else "ram"
+        if cfg["ple_io"] == "direct" and _flag_supported_for_arch("ple-row-cache", probe) and probe.hardware.ram_available_mib > 16384:
+            cfg["ple_row_cache"] = 24000000 if probe.hardware.ram_available_mib >= 24576 else 8000000
+    if prof.ram_tier == "tight" and probe.hardware.os_name in ("Windows", "WSL2") and _flag_supported_for_arch("ram-reserve-mib", probe):
+        cfg["ram_reserve_mib"] = 4096
     if prof.vram_tier in ("tight", "mid") and _flag_supported_for_arch("vram-reserve-mib", probe):
         cfg["vram_reserve_mib"] = 512 if probe.hardware.os_name in ("Windows", "WSL2") else 256
     return cfg

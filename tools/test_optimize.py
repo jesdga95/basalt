@@ -375,3 +375,46 @@ def test_discover_models_instant_config_and_nvidia_smi():
     inst = recommend_instant_config(p, b, USE_CASES["single"])
     bcfg = config_to_basalt_config(inst, "/tmp/fake.basalt", p)
     assert bcfg["version"] == 2 and bcfg["models"][0]["kv"] in ("fp16", "int8")
+
+
+def test_5090_1m_server_kv_unlock_and_45pct_ram_roof():
+    p = _sample_probe()
+    p.pack.context_length = 1048576
+    p.gpu_plan["kv"]["supported"] = ["fp16", "int8", "nvfp4"]
+    p.gpu_plan["largest_context"] = {
+        "fp16": {"starts": 262144},
+        "int8": {"starts": 524288},
+        "nvfp4": {"starts": 1048576},
+    }
+    fs_agents = build_factor_space(p, match_baseline(p, ROOT / "docs" / "community"), USE_CASES["agents"])
+    kv_f = next(f for f in fs_agents if f.name == "kv")
+    assert "nvfp4" in kv_f.levels
+
+    bcfg = config_to_basalt_config(
+        {"kv": "nvfp4", "max_context": 1048576, "max_running": 8, "pool_workers": 8, "fit_max_tokens": True, "conversation_cache_mib": 13312},
+        "/tmp/fake.basalt",
+        p,
+    )
+    assert bcfg["models"][0]["fit-max-tokens"] is True
+    assert bcfg["models"][0]["pool-workers"] == 8
+    assert bcfg["models"][0]["conversation-cache-mib"] == 13312
+    assert bcfg["models"][0]["conversation-cache-eviction"] == "value"
+
+    p_ram = _sample_probe()
+    p_ram.supported_flags.append("--resident-budget-gib")
+    p_ram.hardware.ram_total_mib = 32768
+    p_ram.hardware.ram_available_mib = 28000
+    p_ram.profile = classify_hardware(p_ram.hardware)
+    p_ram.gpu_plan["memory"]["host_total_mib"] = 24000
+    fs_ram = build_factor_space(p_ram, match_baseline(p_ram, ROOT / "docs" / "community"), USE_CASES["single"])
+    rb_f = next(f for f in fs_ram if f.name == "resident_budget_gib")
+    assert rb_f.levels[1] <= 14
+
+    p_ram.supported_flags.extend(["--ple-row-cache", "--ram-reserve-mib", "--checkpoint-pool-mib"])
+    p_ram.hardware.os_name = "Windows"
+    inst_win = recommend_instant_config(p_ram, match_baseline(p_ram, ROOT / "docs" / "community"), USE_CASES["single"])
+    assert inst_win.get("ple_row_cache") == 24000000
+    assert inst_win.get("ram_reserve_mib") == 4096
+    bcfg_win = config_to_basalt_config(inst_win, "/tmp/fake.basalt", p_ram)
+    assert bcfg_win["engine"]["ple-row-cache"] == 24000000
+    assert bcfg_win["engine"]["ram-reserve-mib"] == 4096

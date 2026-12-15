@@ -78,7 +78,10 @@ def run_bench_trial(
 ) -> dict[str, Any]:
     engine_flags = config_to_engine_flags(cfg, probe)
     eff_ctx = int(cfg.get("max_context") or probe.gpu_plan.get("max_context") or 16384)
-    clamped_depths = sorted({min(d, max(2048, eff_ctx - 2048)) for d in use_case.prefill_depths})
+    clamped_depths = sorted({
+        min(d, max(2048, eff_ctx - (512 if d >= eff_ctx else 2048)))
+        for d in use_case.prefill_depths
+    })
     depths_str = ",".join(str(d) for d in clamped_depths)
     cmd = [
         bench_bin,
@@ -122,8 +125,9 @@ def run_bench_trial(
     for r in results:
         rep = int(r.get("repetition", 1))
         test = str(r.get("test", ""))
-        if r.get("sm_mhz_after"):
-            sm_clocks.append(int(r["sm_mhz_after"]))
+        sm_val = r.get("sm_mhz") or r.get("sm_mhz_after")
+        if sm_val:
+            sm_clocks.append(int(sm_val))
         if test.startswith("pp"):
             pp_samples.append({
                 "tps": float(r.get("engine_tok_s", 0.0) or 0.0),

@@ -26,6 +26,8 @@ class BaselineMatch:
     engine_args: str
     ram_gbps: float = 0.0
     ram_gib: float = 0.0
+    sm_mhz: int = 0
+    mem_mhz: int = 0
     file_path: str = ""
 
 
@@ -163,6 +165,8 @@ def _score_row(row: dict[str, Any], probe: ProbeResult) -> tuple[float, Baseline
         engine_args=str(row.get("engine_args", "")),
         ram_gbps=r_ram_gbps,
         ram_gib=r_ram_gib,
+        sm_mhz=int(r_gpu0.get("sm_mhz", 0) or 0),
+        mem_mhz=int(r_gpu0.get("mem_mhz", 0) or 0),
         file_path=str(row.get("_file_path", "")),
     )
     return score, match
