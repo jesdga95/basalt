@@ -336,6 +336,8 @@ public:
     const uint8_t* host_blob(int layer, int e) const;
     /// The pinned RAM bytes of (layer, e) when it is page-locked in host RAM (even if also resident on main VRAM), else null.
     const uint8_t* pinned_blob(int layer, int e) const;
+    /// Whether locate() exposed (layer, e) as pinned host memory at startup, before any cache movement.
+    bool startup_pinned(int layer, int e) const { return startup_pinned_[(size_t) layer * n_expert_ + e] != 0; }
     /// The first second card (null without any): for "is there a second card" questions; per-layer work takes peer_for.
     core::PeerExperts* peer() const { return peers_.empty() ? nullptr : peers_[0].get(); }
     /// The second card that holds `layer`'s second-card homes (each card owns a block of layers), or null.
@@ -623,6 +625,7 @@ private:
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
     int cover_ = 0;                         ///< experts per layer in the RAM tier
     std::vector<int32_t> ram_idx_;          ///< [layer * n_expert + e] pinned slot or -1
+    std::vector<uint8_t> startup_pinned_;   ///< [layer * n_expert + e] initial locate().pinned membership
     std::vector<int32_t> spare_;            ///< [layer] pinned slot free for a home leaving the main card, or -1
     std::vector<uint64_t> last_miss_;       ///< [layer * n_expert + e] token + 1 of the last miss
     uint64_t token_ = 0;

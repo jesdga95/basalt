@@ -186,7 +186,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
     const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
     if ((int64_t) T * K >= prefillp::kAheadPairs) return true;
     int pinned = 0;
-    for (int e : used) pinned += tier_->locate(tl, e).pinned != nullptr;
+    for (int e : used) pinned += tier_->startup_pinned(tl, e) && tier_->host_blob(tl, e) != nullptr;
     if (pinned == 0 && !tier_->peer()) return true;
     if (!share_buffers(err)) return false;
     const size_t n = (size_t) g_.n_embd;
@@ -199,11 +199,11 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
     std::vector<int32_t> tok_row((size_t) T, -1);
     for (int c = 1; !skip_cpu && c <= kCpuRows; ++c) {
         for (int e : used) {
-            const core::ExpertTier::Source src = tier_->locate(tl, e);
-            if (!src.pinned || (int) by[(size_t) e].size() != c || stays[(size_t) e]) continue;
+            const uint8_t* host = tier_->host_blob(tl, e);
+            if (!tier_->startup_pinned(tl, e) || host == nullptr || (int) by[(size_t) e].size() != c || stays[(size_t) e]) continue;
             if (s.cpu_rows + c > pinned - (int) s.jobs.size() - 1 || rows + c > prefillp::kShareRows) break;
             kernels::cpu::ExpertJobMulti j;
-            j.blob = src.pinned;
+            j.blob = host;
             j.nt = c;
             for (int i = 0; i < c; ++i) {
                 const int32_t p = by[(size_t) e][(size_t) i], t = p / K;
