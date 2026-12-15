@@ -54,7 +54,8 @@ private:
         count = std::min(count, N);
         if (count == 0) return 0;
         std::array<double, N> sorted = values;
-        std::sort(sorted.begin(), sorted.begin() + count);
+        for (size_t i = 1; i < count; ++i)
+            for (size_t j = i; j > 0 && sorted[j] < sorted[j - 1]; --j) std::swap(sorted[j], sorted[j - 1]);
         return sorted[count / 2];
     }
 
