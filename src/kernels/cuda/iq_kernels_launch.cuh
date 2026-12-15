@@ -64,18 +64,21 @@ inline thread_local bool t_dependents = true;
 // the most block rows a grouped call launches when its caller leaves grid_groups to it (more groups take the stride;
 // the same bits)
 constexpr int g_dec_gy = 24;
-// Whether the current device runs sm_90+ programmatic dependent launches and the TMA/mbarrier stream stages;
-// an sm_89 (-DPEER_ADA=ON) or sm_86/sm_80 (-DPEER_AMPERE=ON) peer card takes plain launches and the tile kernels.
-bool sm90_usable() {
+// Whether the current device and the stream kernel's compiled image both support sm_90+ programmatic dependent
+// launches and TMA/mbarrier stream stages; an sm_89 (-DPEER_ADA=ON) or sm_86/sm_80 (-DPEER_AMPERE=ON) peer card
+// takes plain launches and the tile kernels.
+bool sm90_usable(const void* func) {
     static std::atomic<int> ok[64];   // per device: 0 unknown, 1 yes, 2 no
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
     int v = ok[dev].load(std::memory_order_acquire);
     if (v == 0) {
         int major = 0;
-        const bool q = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess;
+        cudaFuncAttributes fa{};
+        const bool q = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                       major >= 9 && cudaFuncGetAttributes(&fa, func) == cudaSuccess;
         if (!q) (void) cudaGetLastError();
-        v = q && major >= 9 ? 1 : 2;
+        v = q && fa.ptxVersion >= 90 && fa.binaryVersion >= 90 ? 1 : 2;
         ok[dev].store(v, std::memory_order_release);
     }
     return v == 1;
