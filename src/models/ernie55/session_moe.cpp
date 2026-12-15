@@ -395,6 +395,8 @@ bool ErnieSession::moe_group(int l, int moe_l, int T, const float* lat_norm, std
     const int K = g_.n_used, L = g_.n_latent;
     const int entries = T * K;
     if (!join_moe(err)) return false;   // the layer before this one's rows land before its expert slots are reused
+    // A layer with file reads leaves its background copies for the next prepared peer pump.
+    const bool deferred_copies = pend_.host_join && pend_.reading;
     pend_ = Pending{};
     pend_.on = true;
     pend_card_ = card_;
@@ -405,7 +407,8 @@ bool ErnieSession::moe_group(int l, int moe_l, int T, const float* lat_norm, std
     pend_.host_join = peer && platform::kPreferPeerHostJoin;
     if (peer) {
         if (!peer->prepare_for_copy_pump(err)) return false;
-        tier->pump(moe_l, 2 + T);
+        const int background = pend_.host_join && !deferred_copies ? 0 : 2 + T;
+        tier->pump(moe_l, background);
         if (!peer->arm(dec_layout_, st.h_x, T, K, core::policy::peer_groups(T), err, pend_.host_join)) return false;
         pend_.peer = peer;
     } else {
@@ -514,9 +517,10 @@ bool ErnieSession::moe_group(int l, int moe_l, int T, const float* lat_norm, std
     after_join();   // the sum starts plainly: it follows a wait for another thread's writes
     const float* const* rows = (const float* const*) ((uint8_t*) d_ex_plan_ + offsetof(WindowPut, rows));
     rms_norm_q8_ptrs(rows, lat_norm, T, L, g_.rms_eps, nullptr, d_xq_, stream_, d_exp_w_, K);
-    // Peer copies are pumped at the next layer after prepare_for_copy_pump.
+    // After a host join, queue promotions behind the fused sum to overlap the next layer's attention.
+    // With a device join, keep peer transfers at the next layer, after prepare_for_copy_pump.
     if (pend_.host_join || (!peer && !pend_.reading)) tier->mark_gap(stream_);
-    if (!peer && !pend_.reading) tier->pump(-1, 2 + T);
+    if ((!peer || pend_.host_join) && !pend_.reading) tier->pump(-1, 2 + T);
     // the rows land and the word is written on the joiner thread while this one queues the next layer's work; a
     // layer with experts still being read from the file is joined here, once the next layer's graphs are out
     if (pend_.word && !pend_.reading) {
