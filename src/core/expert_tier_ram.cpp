@@ -349,9 +349,14 @@ bool ExpertTier::land_ram(std::string& err) {
             basalt::log::info(s_.area.c_str(), "RAM expert tier: %.2f GiB CUDA-pinned through host VMM", host_pinned / 1073741824.0);
         int unpinned = 0;
         for (const core::RamPin& p : ram_pins_) unpinned += p.registered_bytes == 0;
-        if (unpinned > 0)
-            basalt::log::warn(s_.area.c_str(), "RAM expert tier: %d of %d layers not pinned, locked: %s", unpinned, n_layers_,
+        if (unpinned > 0) {
+            std::string first_ref;
+            for (const core::RamPin& p : ram_pins_)
+                if (p.registered_bytes == 0 && !p.refused.empty()) { first_ref = p.refused; break; }
+            basalt::log::warn(s_.area.c_str(), "RAM expert tier: %d of %d layers not pinned, refused: %s, locked: %s",
+                              unpinned, n_layers_, first_ref.c_str(),
                               ram_pins_[(size_t) n_layers_ - 1].lock_note.c_str());
+        }
         // Pinned past what the driver backs, the runtime stops answering on every card, and returning the pages does not
         // bring it back: the start ends here rather than at the first request.
         std::vector<int> cards{-1};   // the main card is the current one
