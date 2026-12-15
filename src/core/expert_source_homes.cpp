@@ -234,6 +234,10 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
     uint64_t room = ram_tier_room(avail, reserve + margin, pin);
     if (idle_refill)
         room = std::min(room, ram_tier_room(hm.available, guard + (1ull << 30), pin));
+    if (!room || !want) return 0;
+    std::string pin_note;
+    uint64_t allowance = 0;
+    if (idle_refill && pin && host_pin_budget(allowance, pin_note)) room = std::min(room, allowance);
     // hottest first, as many as fit
     std::vector<std::pair<int32_t, int32_t>> pick;
     std::vector<uint64_t> at;
@@ -299,6 +303,8 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
         return 0;
     }
     if (max_bytes != ~0ull) {
+        if (pinned_ok && !pin_note.empty())
+            basalt::log::info("basalt", "AutoRAM: before refill: %s", pin_note.c_str());
         homes_next_ = std::max(homes_next_, homes_start());
         homes_.push_back({homes_next_, total, arena, device, locked, pinned_ok, true});
         for (size_t k = 0; k < pick.size(); ++k)

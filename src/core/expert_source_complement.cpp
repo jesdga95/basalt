@@ -393,12 +393,21 @@ bool FileExpertSource::plan_cache_complement(
         std::sort(starts.begin(), starts.end());
         starts.push_back(ranked_bytes);
         homes_next_ = bytes;
+        // Leave the swap arena's registration room until its reads land.
+        uint64_t allowance = ~0ull;
+        std::string why;
+        if (uint64_t available; host_pin_budget(available, why)) {
+            const uint64_t pending = register_arena && !allocation.allocation_pinned() ? ram_padded(bytes) : 0;
+            allowance = available - std::min(available, pending);
+            basalt::log::info("basalt", "AutoRAM: %s, startup blocks allowed %llu MiB", why.c_str(),
+                              (unsigned long long)(allowance >> 20));
+        }
         size_t first = 0;
         while (first + 1 < starts.size()) {
             const size_t end = resident_blocks::next_boundary(starts, first);
             const uint64_t span = starts[end] - starts[first];
             const uint64_t avail = platform::pinnable_memory();
-            if (!avail || span > ram_tier_room(avail, headroom_bytes + bytes, true)) break;
+            if (span > allowance || !avail || span > ram_tier_room(avail, headroom_bytes + bytes, true)) break;
             detail::HomeRegion r;
             r.base = homes_next_;
             r.bytes = span;
@@ -413,6 +422,7 @@ bool FileExpertSource::plan_cache_complement(
             }
             r.device = (const uint8_t*) alias;
             homes_.push_back(r);
+            allowance -= span;
             homes_next_ += span;
             first = end;
         }
