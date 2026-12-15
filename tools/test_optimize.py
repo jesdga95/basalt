@@ -235,6 +235,11 @@ def test_launcher_binary():
         assert "--engine-bin" in argv and "--bench-bin" in argv
         assert str(d / "m.basalt") in argv
 
+        r2 = subprocess.run([str(launcher), "--models", "m.basalt", "--python", str(stub), "--run"], cwd=d, capture_output=True, text=True)
+        assert r2.returncode == 0, r2.stderr
+        argv2 = out.read_text().splitlines()
+        assert "--model" in argv2 and str(d / "m.basalt") in argv2
+
 
 def test_drafter_gating_and_hy4_kv():
     probe = _sample_probe()

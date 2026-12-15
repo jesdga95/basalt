@@ -152,7 +152,7 @@ def _validate_config(engine_bin: str, cfg_path: Path) -> bool:
 def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="basalt-optimize", description="DoE-driven parameter optimizer for Basalt")
     ap.add_argument("model_pos", nargs="?", help="Path to .basalt model file")
-    ap.add_argument("--model", dest="model_flag", default="", help="Path to .basalt model file")
+    ap.add_argument("--model", "--models", dest="model_flag", default="", help="Path to .basalt model file")
     ap.add_argument("--auto", action="store_true", help="Autonomous one-command tune (single + ceiling probe + save config & report)")
     ap.add_argument("--run", action="store_true", help="Execute live benchmark sweeps")
     ap.add_argument("--plan-only", "--dry-run", dest="plan_only", action="store_true", help="Print probe & experiment plan only (no GPU runs)")

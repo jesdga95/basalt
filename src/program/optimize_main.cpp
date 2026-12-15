@@ -12,7 +12,7 @@
 namespace {
 
 bool is_path_flag(const std::string& a) {
-    return a == "--model" || a == "--out" || a == "--resume" || a == "--html" ||
+    return a == "--model" || a == "--models" || a == "--out" || a == "--resume" || a == "--html" ||
            a == "--config-out" || a == "--instant-config" || a == "--community-dir";
 }
 
@@ -57,8 +57,8 @@ int main(int argc, char** argv) {
             continue;
         }
         if (is_path_flag(a) && i + 1 < argc) {
-            if (a == "--model") have_model = true;
-            forwarded.push_back(a);
+            if (a == "--model" || a == "--models") have_model = true;
+            forwarded.push_back(a == "--models" ? "--model" : a);
             forwarded.push_back(resolve_arg(argv[++i]));
             continue;
         }
