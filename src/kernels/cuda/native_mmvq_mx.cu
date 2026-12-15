@@ -30,13 +30,22 @@ __host__ __device__ constexpr int64_t row_bytes(int n_in) {
     return TY == 46 ? (int64_t) n_in / 128 * kMxBlock : (int64_t) n_in * 2;
 }
 
-int device_sms() {
+int device_sms(cudaStream_t stream) {
     static std::atomic<int> known[64];
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+    int dev = -1;
+#if CUDART_VERSION >= 12080
+    if (stream != nullptr && cudaStreamGetDevice(stream, &dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        dev = -1;
+    }
+#else
+    (void) stream;
+#endif
+    if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
         (void) cudaGetLastError();
         return 0;
     }
+    if (dev < 0 || dev >= 64) return 0;
     int v = known[dev].load(std::memory_order_acquire);
     if (v == 0) {
         int sms = 0;
@@ -263,7 +272,7 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
     const auto* x = static_cast<const uint32_t*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     if constexpr (TY == 46) {
-        const int sms = device_sms();
+        const int sms = device_sms(s);
         const bool wide_warps = ct <= 2 && nb >= 128 && sms > 0 && row_blocks <= 2 * sms;
         if (ct == 1) {
             if (wide_warps) launch_pdl(mx_mmvq_kernel<46, 1, 32, false>, grid, dim3(1024), 0, s, w, x, y, n_in, n_out, ncols);
@@ -311,13 +320,13 @@ void launch_pair(const void* weights0, const void* weights1, const void* x_q8_1,
     const int ct = ncols <= 8 ? 1 : ncols <= 16 ? 2 : 4;
     const int row_blocks = n_out / kRowsPerBlock;
     const int nb = n_in / 32;
-    const int sms = device_sms();
+    const auto s = static_cast<cudaStream_t>(stream);
+    const int sms = device_sms(s);
     const bool wide_warps = ct <= 2 && nb >= 128 && sms > 0 && 2 * row_blocks <= 2 * sms;
     const dim3 grid((unsigned) row_blocks, 2u, (unsigned) ((ncols + 8 * ct - 1) / (8 * ct)));
     const auto* w0 = static_cast<const uint8_t*>(weights0);
     const auto* w1 = static_cast<const uint8_t*>(weights1);
     const auto* x = static_cast<const uint32_t*>(x_q8_1);
-    const auto s = static_cast<cudaStream_t>(stream);
     if (ct == 1) {
         if (wide_warps)
             launch_pdl(mx_mmvq_pair_kernel<TY, 1, 32>, grid, dim3(1024), 0, s, w0, w1, x, y0, y1, n_in, n_out, ncols);
