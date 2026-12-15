@@ -1,6 +1,7 @@
 #include "gpu.hpp"
 
 #include "basalt/core/card_link.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/multi_gpu.hpp"
@@ -35,6 +36,7 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     const std::vector<bp::GpuCard> visible = bp::visible_gpus(known);
     bp::GpuChoice choice = bp::choose_gpus(spec, mode, o.gpu_share, visible, known);
     if (choice.error.empty() && adapter != nullptr) choice.error = bp::check_gpu_modes(choice, o.model_name, adapter->gpu_modes(), visible);
+    basalt::core::vmm::set_host_all_devices(choice.mode == bp::GpuMode::Split || choice.mode == bp::GpuMode::Tensor);
     // the cards the load receives: with several (and for the dry run), each one's free memory before anything is loaded;
     // the shares as given
     auto take_cards = [&](bool read_free) -> bool {

@@ -42,6 +42,9 @@ bool host_mappable(int dev);
 /// split's later stages read the RAM copy's device aliases on their own cards).  Returns the padded mapping size for
 /// free_host; no portable registration is involved.
 uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped);
+/// Give host VMM ranges access on every host-mappable GPU (a layer split needs this); peer mode keeps them on the
+/// allocating card only, since mapping tens of GiB into a peer exhausts its WDDM host-mapping budget.
+void set_host_all_devices(bool on);
 void free_host(uint8_t* ptr, uint64_t mapped);
 /// Reserves `bytes` of address space (a multiple of the granularity); null on failure.
 uint8_t* reserve(uint64_t bytes);

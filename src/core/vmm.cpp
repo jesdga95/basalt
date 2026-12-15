@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 #include <cuda.h>
 #include <algorithm>
+#include <atomic>
 #include <vector>
 
 namespace basalt::core::vmm {
@@ -118,9 +119,12 @@ namespace {
 // memory.  The device aliases of a host VMM range are read by more than the card that made it: a layer split's later
 // stage with experts out of VRAM stages its PCIe groups out of the experts' RAM copy with a copy kernel on its own
 // card, and a card left out of the access list faults on that read (an illegal memory access that ends the engine).
+std::atomic<bool> g_host_all_devices{false};
+
 std::vector<CUmemAccessDesc> host_access(const CUmemLocation& host, int dev) {
     std::vector<CUmemAccessDesc> a = {{host, CU_MEM_ACCESS_FLAGS_PROT_READWRITE},
                                       {{CU_MEM_LOCATION_TYPE_DEVICE, dev}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE}};
+    if (!g_host_all_devices.load(std::memory_order_relaxed)) return a;
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess) { (void) cudaGetLastError(); return a; }
     for (int d = 0; d < count; ++d)
@@ -129,6 +133,8 @@ std::vector<CUmemAccessDesc> host_access(const CUmemLocation& host, int dev) {
     return a;
 }
 }  // namespace
+
+void set_host_all_devices(bool on) { g_host_all_devices.store(on, std::memory_order_relaxed); }
 
 uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped) {
     mapped = 0;
