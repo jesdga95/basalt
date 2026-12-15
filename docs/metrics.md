@@ -67,8 +67,10 @@ The marks are sampled once a second and at every scrape, so a burst shorter than
 weights by where they live, every slot's live and last-request figures, and the hardware the cards and the host report.
 Not everything the console shows is a metric — the console composes some figures in the browser from the requests
 history — but everything below is rendered by the server itself. These gauges read like the console at the scrape's
-instant; the counters and histograms accumulate since the server started (`basalt_uptime_seconds` and
-`basalt_cost_usd_total` follow the totals window instead). A figure the engine never reported stays out of the output
+instant; the counters and histograms accumulate since the server started, but the token counters
+(`basalt_prompt_tokens_total`, `basalt_generation_tokens_total`, `basalt_prefix_cache_hit_tokens_total` and
+`basalt_prefix_cache_query_tokens_total`), `basalt_cost_usd_total` and `basalt_uptime_seconds` follow the totals
+window instead. A figure the engine never reported stays out of the output
 rather than reading as a zero of its own; which families appear depends on the model and the hardware, as each row
 says. The hardware block is emitted once per scrape, from the first model entry the scrape processes.
 
@@ -90,7 +92,7 @@ Session figures, the console's top bar and Stats pane:
 | `basalt_model_load_progress` | gauge | Weight-load progress, a 0 to 1 ratio. Only while the weights load. |
 | `basalt_requests_waiting_prompt_tokens` | gauge | Prompt tokens of the requests waiting, for a slot or their model's turn. Zero with an empty queue. |
 | `basalt_requests_waiting_longest_seconds` | gauge | How long the longest-waiting request has waited, in seconds. Zero with an empty queue. |
-| `basalt_cost_usd_total` | counter | What the totals window's work would cost at the configured prices, in US dollars. Zero when no prices are configured. |
+| `basalt_cost_usd_total` | counter | The cost of the work in the current totals window at the configured prices, in US dollars. Zero when no prices are configured. Window-scoped: the value can step down when totals are reset — Reset totals, the `/api/totals-reset` API or the `totals-reset` start setting — or when a start has no persisted totals to pick up. |
 | `basalt_model_weight_bytes{location}` | gauge | The model's weight bytes by where they live: `gpu`, `host`, `host_embedding`, `host_vision`, or `ssd` for the spilled experts. A location appears when the engine reports it. |
 
 Slots, the console's Slots pane. Every slot carries `model_name` and `slot`; a pool numbers its slots across its

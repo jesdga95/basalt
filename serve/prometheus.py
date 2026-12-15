@@ -9,6 +9,7 @@ import math
 import threading
 import time
 
+from serve.service_core import MIN_PP_RATE_TOKENS
 from serve.util.telemetry import THROTTLE_REASONS
 
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
@@ -25,9 +26,6 @@ QUEUE_BUCKETS = (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 3
 KV_REFUSALS = ("admit", "grow")
 STATES = ("idle", "reading", "generating", "loading", "asleep", "unloaded")
 SLOT_STATES = ("idle", "prefill", "decoding", "preempted")
-# a request's prefill rate is worth showing only from this many newly read tokens on (the console's MIN_READ,
-# service_core's MIN_PP_RATE_TOKENS): the last-request prefill metric follows the same rule
-LAST_REQUEST_MIN_READ = 512
 MIB = 1048576
 
 
@@ -342,9 +340,13 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
         for st in STATES:
             b.add("basalt_model_state", "gauge", "Current model state (1 for active state).",
                   ml + [("state", st)], 1 if cur_state == st else 0)
-        b.add("basalt_decode_tokens_per_second", "gauge", "Current live decode throughput in tokens per second.",
+        b.add("basalt_decode_tokens_per_second", "gauge",
+              "Live decode throughput in tokens per second: the tokens of the last 2 s summed over every "
+              "generating request of this model. Zero when it generates none.",
               ml, float(live.get("tok_s") or 0.0))
-        b.add("basalt_prefill_tokens_per_second", "gauge", "Current live prefill throughput in tokens per second.",
+        b.add("basalt_prefill_tokens_per_second", "gauge",
+              "Live prefill throughput in tokens per second: the engine's mean over the tokens read past the "
+              "prefix cache in the current prompt read. Zero when the model is idle.",
               ml, float(live.get("prefill_tok_s_mean") or 0.0))
         b.add("basalt_max_context_tokens", "gauge", "Configured maximum context length in tokens.",
               ml, int(engine.get("max_context") or 0))
@@ -521,8 +523,10 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
         cost = totals.get("cost_usd")
         if isinstance(cost, (int, float)):
             b.add("basalt_cost_usd_total", "counter",
-                  "What the session's work would cost at the configured prices, in US dollars.", ml, float(cost))
-
+                  "The cost of the work in the current totals window at the configured prices, in US dollars. "
+                  "Zero when no prices are configured. The value can decrease when totals are reset or when "
+                  "the server starts without persisted totals.",
+                  ml, float(cost))
         # ---- a dense model's weights by where they live (the console's weights column) ----
         for loc, key in (("gpu", "gpu_weight_bytes"), ("host", "host_weight_bytes"),
                          ("host_embedding", "host_embedding_bytes"), ("host_vision", "host_vision_bytes")):
@@ -594,11 +598,12 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
                           "Share of the slot's last finished request's prompt tokens the prefix cache served, 0 to 1.",
                           sl, float(reused) / float(prompt))
                 # the rate of the tokens the cache did not serve: the console's per-request prefill figure, shown
-                # from LAST_REQUEST_MIN_READ newly read tokens on; a field the engine never reported, a
-                # non-positive read time or a smaller read stays out, never a zero of its own
+                # from MIN_PP_RATE_TOKENS newly read tokens on — the threshold shared with the server and the
+                # console; a field the engine never reported, a non-positive read time or a smaller read stays
+                # out, never a zero of its own
                 read = (float(prompt) - float(reused)
                         if isinstance(prompt, (int, float)) and isinstance(reused, (int, float)) else None)
-                if read is not None and read >= LAST_REQUEST_MIN_READ and isinstance(ms, (int, float)) and ms > 0:
+                if read is not None and read >= MIN_PP_RATE_TOKENS and isinstance(ms, (int, float)) and ms > 0:
                     b.add("basalt_slot_last_request_prefill_tokens_per_second", "gauge",
                           "Mean prefill rate of the slot's last finished request, in tokens per second.",
                           sl, read / (float(ms) / 1000))
