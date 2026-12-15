@@ -193,10 +193,16 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     bool to_disk = false, written = false, beside_failed = false;
     const bool stored = !to_ram && keep && disk.enabled() && disk_has(ids, imgs, cks, cvec);
     if (!to_ram && !stored && keep && disk.enabled() && tokens >= disk_min_floor()) {
+        bool refused_before = false;
         if (session().streams_cells()) {
             std::string se;
-            written = write_streamed(ids, imgs, cks, cvec, guard, "disk write", se, true, in_window_ ? nullptr : &beside_failed);
-        } else if (disk.fits(est, disk_queue_cap()) && disk.takes(est, disk_queue_cap()) && capture_admit(est, guard)) {
+            written = write_streamed(ids, imgs, cks, cvec, guard, "disk write", se, true,
+                                     in_window_ ? nullptr : &beside_failed, &refused_before);
+        }
+        // a model that copies its cells gets the image, and so does a stream refused before it began: the route of
+        // the single way Basalt had before --conversation-cache-park-mode
+        if (!written && (!session().streams_cells() || basalt::program::serve::park_asks_other_route(written, refused_before)) &&
+            disk.fits(est, disk_queue_cap()) && disk.takes(est, disk_queue_cap()) && capture_admit(est, guard)) {
             basalt::core::SavedConversation image;
             std::string e;
             if (capture(image, ids, imgs, {}, cvec, e)) {

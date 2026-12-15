@@ -5,6 +5,7 @@
 #include "batch_plan.hpp"
 #include "console_stats.hpp"
 #include "decode_gaps.hpp"
+#include "park_route.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/conversation_prefault.hpp"
@@ -347,12 +348,19 @@ public:
     using ParkMode = basalt::program::CommonOptions::ConversationParkMode;
     // --conversation-cache-park-mode: whether the disk tier takes parks even where RAM could hold one.
     bool park_prefers_stream() const { return o.conversation_cache_park_mode == ParkMode::Stream; }
-    /// whether a park leaves the card written from the session instead of as a whole image held in RAM:
-    /// the RAM tier could never hold it, RAM cannot admit its image, or the mode says the disk tier takes parks.
-    bool park_streams(bool tier_refuses, bool ram_admits) const {
-        if (o.conversation_cache_park_mode == ParkMode::Image) return false;
-        if (park_prefers_stream()) return true;
-        return tier_refuses || !ram_admits;
+    /// --conversation-cache-park-mode, in the terms park_route chooses between.
+    basalt::program::serve::ParkModeRoute park_mode_route() const {
+        switch (o.conversation_cache_park_mode) {
+            case ParkMode::Image: return basalt::program::serve::ParkModeRoute::Image;
+            case ParkMode::Stream: return basalt::program::serve::ParkModeRoute::Stream;
+            case ParkMode::Auto: break;
+        }
+        return basalt::program::serve::ParkModeRoute::Auto;
+    }
+    /// which route this park asks for first: written from the session, or held as a whole image for the writer.
+    /// `tier_refuses` is the RAM tier's verdict on a park of this size, `ram_admits` whether RAM admits its image.
+    basalt::program::serve::ParkRoute chosen_park_route(bool can_stream, bool tier_refuses, bool ram_admits) const {
+        return basalt::program::serve::park_route(park_mode_route(), can_stream, tier_refuses, ram_admits);
     }
     /// what the boot line says the mode is.
     const char* park_mode_text() const {

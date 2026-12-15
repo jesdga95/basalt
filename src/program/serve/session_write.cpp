@@ -167,9 +167,11 @@ bool SessionRuntime::write_beside(basalt::core::ConversationSource& src, std::st
 /// one at a time, and making room would wait for that one.  `failed` as write_from_session's.
 bool SessionRuntime::write_streamed(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                     const std::vector<ConvCheckpoint>& cks, bool cvec, uint64_t floor, const char* what, std::string& e,
-                    bool say, bool* failed) {
+                    bool say, bool* failed, bool* refused_before) {
+    if (refused_before) *refused_before = false;
     if (disk.writing_here()) {
         e = "a write from a session is going on";
+        if (refused_before) *refused_before = true;
         return false;
     }
     const size_t least = least_written((int64_t) ids.size());
@@ -177,6 +179,7 @@ bool SessionRuntime::write_streamed(const std::vector<int32_t>& ids, const std::
         if (say)
             basalt::log::info("basalt serve", "conversation cache: %zu tokens not written to disk (%zu MiB do not fit "
                               "the disk tier)", ids.size(), least >> 20);
+        if (refused_before) *refused_before = true;
         return false;
     }
     // the write's buffers and the running state, which is copied out first
@@ -184,6 +187,7 @@ bool SessionRuntime::write_streamed(const std::vector<int32_t>& ids, const std::
     basalt::core::Admission why;
     if (!admit_streamed(need, floor, &why)) {
         if (say) refuse_parking(why, what, ids.size(), need);
+        if (refused_before) *refused_before = true;
         return false;
     }
     parking_admitted();
@@ -253,21 +257,31 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
                               basalt::core::ConversationCache::Room::None;
     // RAM does not admit the whole image: what the disk tier takes is written from the session instead, before the
     // RAM tier makes room for an image that will not come
-    if (disk_wants && session().streams_cells() && park_streams(tier_refuses, capture_admit(estimate, floor))) {
+    if (disk_wants && chosen_park_route(session().streams_cells(), tier_refuses, capture_admit(estimate, floor)) ==
+                      basalt::program::serve::ParkRoute::Stream) {
         const auto t0 = Clock::now();
         std::string se;
-        bool failed = false;
-        const bool stored = write_streamed(live, live_imgs, checks, cvec_cached, guard, "parking", se, true, &failed);
+        bool failed = false, refused_before = false;
+        const bool stored = write_streamed(live, live_imgs, checks, cvec_cached, guard, "parking", se, true, &failed,
+                                           &refused_before);
         if (failed) {   // as a failed window beside a prompt read: the request ends
             err = se;
             return false;
         }
-        basalt::log::info("basalt serve", "conversation cache: %s %zu tokens in %.1f ms; parked=%zu bytes=%zu "
-                          "evictions=%zu (to disk, written from the session)", stored ? "parked" : "skipped",
-                          live.size(), std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
-                          conversations->size(), conversations->bytes(), conversations->evictions());
-        report_conversations();
-        return true;
+        if (!basalt::program::serve::park_asks_other_route(stored, refused_before)) {
+            basalt::log::info("basalt serve", "conversation cache: %s %zu tokens in %.1f ms; parked=%zu bytes=%zu "
+                              "evictions=%zu (to disk, written from the session)", stored ? "parked" : "skipped",
+                              live.size(), std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                              conversations->size(), conversations->bytes(), conversations->evictions());
+            report_conversations();
+            return true;
+        }
+        // Refused before it began - a write from a session already going on, the disk tier's own byte check, or RAM
+        // for the write's buffers - so nothing was written and no admission was spent: the routes below are the ones
+        // the whole image would have been offered, which is why a park the stream could not make is not a park lost.
+        basalt::log::info("basalt serve", "conversation cache: %zu tokens not written from the session (%s); the park "
+                          "is offered to the RAM tier and the writer's queue instead", live.size(),
+                          se.empty() ? "the disk tier or RAM would not take the write" : se.c_str());
     }
     const bool ram_room = !to_disk && conversations->make_room(estimate, held, warm_credit);
     if (!to_disk && !ram_room && disk_wants) to_disk = true;

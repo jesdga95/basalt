@@ -5,6 +5,7 @@ int run_conv_cache_test();
 int run_prefix_anchor_test();
 int run_prompt_parts_test();
 int run_batch_plan_test();
+int run_park_route_test();
 
 int main(int argc, char** argv) {
     return basalt::test::run_suite("program_header", {
@@ -13,5 +14,6 @@ int main(int argc, char** argv) {
         {"prefix_anchor", run_prefix_anchor_test},
         {"prompt_parts", run_prompt_parts_test},
         {"batch_plan", run_batch_plan_test},
+        {"park_route", run_park_route_test},
     }, argc, argv);
 }

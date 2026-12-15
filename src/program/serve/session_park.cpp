@@ -24,14 +24,21 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
         if (session().streams_cells() && !capture_admit(snapshot, floor)) {
             const auto t0 = Clock::now();
             std::string se;
-            if (!write_streamed(ids, imgs, cks, cvec, std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve()), "disk write", se)) return;
-            // between requests the caller goes on while one was written: only what it will not find to write again
-            if (at_exit || disk_has(ids, imgs, cks, cvec)) ++written;
-            if (!at_exit)
-                basalt::log::info("basalt serve", "conversation cache: %zu tokens to disk between requests "
-                                  "(written from the session in %.0f ms)", ids.size(),
-                                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
-            return;
+            bool refused_before = false;
+            const bool stored = write_streamed(ids, imgs, cks, cvec,
+                                               std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve()),
+                                               "disk write", se, true, nullptr, &refused_before);
+            if (!stored && !basalt::program::serve::park_asks_other_route(stored, refused_before)) return;
+            if (stored) {
+                // between requests the caller goes on while one was written: only what it will not find to write again
+                if (at_exit || disk_has(ids, imgs, cks, cvec)) ++written;
+                if (!at_exit)
+                    basalt::log::info("basalt serve", "conversation cache: %zu tokens to disk between requests "
+                                      "(written from the session in %.0f ms)", ids.size(),
+                                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                return;
+            }
+            // refused before it began: the image route below is the one the routes of auto would have offered
         }
         if (!disk.fits(snapshot, disk_queue_cap())) return;   // no copy the writer drops
         if (!disk.takes(snapshot, disk_queue_cap())) return;   // nor one its queue refuses now (the next idle spell asks again)
@@ -142,10 +149,20 @@ bool SessionRuntime::park_idle_slot(int b) {
     if (keep && !to_ram && !on_disk && disk.enabled() && positions >= disk_min_floor() && session().streams_cells()) {
         std::string se;
         written_bytes = least_written(positions);
+        bool refused_before = false;
         written = write_streamed(ids, imgs, cks, cvec, std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve()), "disk write", se,
-                                 noted != since);
+                                 noted != since, nullptr, &refused_before);
         on_disk = written;
         if (!written && why_disk.empty()) why_disk = se.empty() ? "the disk tier would not take it" : se;
+        if (basalt::program::serve::park_asks_other_route(written, refused_before) && conversations->enabled()) {
+            // refused before it began: the RAM tier is asked for the image it would have held had the park not been
+            // routed through the session, which is the park auto would have made
+            to_ram = capture_admit(cell_est - std::min(cell_est, warm_credit) + park_prefault_inflight_bytes(), floor);
+            if (!to_ram) {
+                shed_park_pool();
+                to_ram = capture_admit_shedding(cell_est + park_prefault_inflight_bytes(), floor);
+            }
+        }
     }
     if (!to_ram && !on_disk && keep) {
         if (noted != since) {
