@@ -279,9 +279,11 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     }
     ahead_primed_ = false;
     if (ahead_) return routed_ahead(il, T, x, ids, w, out, st, err);
+    bool has_pre_ev = false;
     if (ids_staged_layer_ == il && ids_staged_tokens_ == T) {
         cudaEventSynchronize(ids_ev_out_);
         ids_staged_layer_ = -1;
+        has_pre_ev = true;
     } else {
         cudaStreamSynchronize(st);
         basalt::core::device_copy(h_ids_, ids, (size_t) T * K * 4, cudaMemcpyDeviceToHost);
@@ -301,7 +303,8 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     for (int e = 0; e < g_.n_expert; ++e)
         if (!by[(size_t) e].empty()) used.push_back(e);
     Share share;
-    if (tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err)) return false;
+    if (tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err, has_pre_ev ? (void*) ids_ev_in_ : nullptr))
+        return false;
 
     const bool zero_copy = mmq::read_past_bytes(el.gu_type, g_.n_embd) == 0 &&
                            mmq::read_past_bytes(el.d_type, g_.n_ff_exp) == 0;
