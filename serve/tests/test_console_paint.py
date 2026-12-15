@@ -83,6 +83,12 @@ class ConsoleStyling(unittest.TestCase):
         self.assertEqual(raw_legend, "[server] legend   pp=prompt read")
         self.assertEqual(self.paint(raw_legend), f"{PREFIX}{BOLD}legend{RESET}   {GRAY}pp={RESET}prompt read")
 
+        peak = "Measured peak for pinned expert RAM: 36.32 GiB"
+        self.assertEqual(self.paint(tagged("ram", peak)), f"{PREFIX}{GREEN}ram{RESET}      {peak}")
+        layers = "Pinned expert layers: 22 out of 41 (33.86 GiB)."
+        self.assertEqual(self.paint(tagged("ram", layers)), f"{PREFIX}{GREEN}ram{RESET}      {layers}")
+        self.assertNotIn(GREEN, self.paint(tagged("ram", peak.replace("Measured", "Cached"))))
+        self.assertNotIn(GREEN, self.paint(tagged("ram", peak.replace("36.32", "0.00"))))
         self.assertEqual(self.paint(tagged("ready", "url")), f"{PREFIX}{GREEN}ready{RESET}    url")
         self.assertEqual(self.paint(tagged("loaded", "30GiB")), f"{PREFIX}{GREEN}loaded{RESET}   30GiB")
         self.assertEqual(self.paint("[server] planning weight allocation"),

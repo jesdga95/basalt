@@ -64,6 +64,19 @@ class PinCalibration(unittest.TestCase):
         pin.calibrated_start("basalt", [pin.REUSE, "true"] if reuse else [], None, None,
                              self.log, 15, self.launch)
 
+    def test_calibration_status_and_retry_severity(self):
+        self.launch.side_effect = [EngineStartError("out of memory"), None]
+        with patch("builtins.print") as output:
+            self.start()
+        lines = [call.args[0] for call in output.call_args_list]
+        self.assertTrue(lines[0].startswith("[server] ram      Measuring pinned expert RAM"))
+        self.assertEqual(lines[1], "[server] ram      Measured peak for pinned expert RAM: 35.00 GiB")
+        self.assertTrue(lines[2].startswith("[server] warning: Allocation failed"))
+        log = Path(self.log).read_text(encoding="utf-8")
+        self.assertEqual(log.count("warning:"), 1)
+        self.assertIn("basalt memory: Measured peak", log)
+        self.assertNotIn("\x1b", log)
+
     def test_default_measures_every_launch(self):
         self.start()
         self.start()

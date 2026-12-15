@@ -517,6 +517,26 @@ class LoadProgress(unittest.TestCase):
                                            "[server] kv       1.0GiB cuda1 tokens=262144",
                                            "[server] kv       0.0/2.0GiB cuda2 elastic ceiling=150000"])
 
+    def test_pinning_summary_is_info_and_pageable_layers_warn(self):
+        from serve.engine.progress import narrate_start
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "engine.log")
+            messages = ["Expert pin limit: 36.32 GiB", "Pinned expert layers: 23 out of 41 (35.40 GiB)."]
+            warning = "RAM expert tier: 18 of 41 layers kept pageable by the pin limit."
+            with open(log, "w") as f:
+                for msg in messages:
+                    print("basalt memory: " + msg, file=f)
+                print("basalt memory: warning: " + warning, file=f)
+                print("basalt memory: warning: RAM expert tier: unexpected failure", file=f)
+            done = threading.Event()
+            done.set()
+            out = io.StringIO()
+            narrate_start(log, 0, done, out=out)
+            for msg in messages:
+                self.assertIn("[server] ram      " + msg, out.getvalue())
+            self.assertIn("[server] warning: " + warning, out.getvalue())
+            self.assertIn("[server] warning: RAM expert tier: unexpected failure", out.getvalue())
+
     def test_expert_pinning_is_shown_for_each_tier(self):
         from serve.engine.progress import narrate_start
         with tempfile.TemporaryDirectory() as d:

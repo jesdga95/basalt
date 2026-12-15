@@ -13,6 +13,7 @@ import tempfile
 import time
 
 from serve import flag_table
+from serve.util.console import tagged
 from serve.engine import lifeline
 from serve.engine.errors import EngineStartError
 from serve.engine.flags import flag_value
@@ -167,11 +168,12 @@ def calibrated_start(binary, args, cwd, env, log, timeout, launch):
     """Retry a failed allocation once, in a new engine, using a fresh measurement."""
     path = Path(log).with_suffix(".pin.json") if log else None
 
-    def note(message):
-        print(f"[server] warning: {message}", flush=True)
+    def note(message, *, warning=False):
+        print(f"[server] warning: {message}" if warning else tagged("ram", message), flush=True)
         if log:
             with open(log, "a", encoding="utf-8") as out:
-                out.write(time.strftime("%m-%d %H:%M:%S ") + "basalt memory: warning: " + message + "\n")
+                marker = "warning: " if warning else ""
+                out.write(time.strftime("%m-%d %H:%M:%S ") + "basalt memory: " + marker + message + "\n")
 
     key = identity(binary, args, env)
     peak = read_peak(path, key) if flag_value(args, REUSE) == "true" else None
@@ -201,12 +203,12 @@ def calibrated_start(binary, args, cwd, env, log, timeout, launch):
             invalidate()
             if attempt:
                 raise
-            note("Allocation failed. Recalibrating pinned expert RAM before one retry.")
+            note("Allocation failed. Recalibrating pinned expert RAM before one retry.", warning=True)
             peak = None
             continue
         if not cached and path and key:
             try:
                 save_peak(path, key, peak)
             except OSError as e:
-                note(f"Cannot cache pinned expert RAM measurement: {e}")
+                note(f"Cannot cache pinned expert RAM measurement: {e}", warning=True)
         return
