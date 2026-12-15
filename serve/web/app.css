@@ -496,6 +496,8 @@ table.mini td { padding: 4px 8px 4px 0; line-height: 16px; border-top: 1px solid
   .sl .rw { --cols: 112px 68px minmax(0, 1fr) 94px 108px 52px; }
   .sl .rw, .sl.dense .rw { column-gap: 10px; }
 }
+/* The selectors below match the exact inline styles from slotRows() in console-panes.js.
+   Keep grid-column:4 (output) and grid-column:6 (acceptance) in sync, including whitespace. */
 @container (max-width: 580px) {
   .sl .rw { --cols: 108px 68px minmax(0, 1fr) 0 100px 48px; }
   .rw > [style*="grid-column:4"], .rw .sk { display: none; }
