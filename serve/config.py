@@ -12,7 +12,8 @@ from pathlib import Path
 
 from serve import ROOT, flag_table
 from serve.engine.image_source import parse_url_host
-from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE, vision_mode
+from serve.engine.vision import (IMAGE_MAX_PIXELS, IMAGE_MIN_PIXELS, VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE,
+                                 vision_mode)
 from serve.util.config_json import load_config_json
 from serve.util.console import tagged
 from serve.util.parallel import parallel_map
@@ -699,6 +700,19 @@ def cost_rate(text: str) -> float:
     return v
 
 
+def vision_max_pixels(text: str) -> int:
+    """argparse type: an image pixel cap, 0 (off) or a whole number from IMAGE_MIN_PIXELS to IMAGE_MAX_PIXELS."""
+    try:
+        n = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"expected 0 or a whole number from {IMAGE_MIN_PIXELS} to {IMAGE_MAX_PIXELS}, not {text!r}") from None
+    if n != 0 and not IMAGE_MIN_PIXELS <= n <= IMAGE_MAX_PIXELS:
+        raise argparse.ArgumentTypeError(
+            f"expected 0 or a whole number from {IMAGE_MIN_PIXELS} to {IMAGE_MAX_PIXELS}, not {n}")
+    return n
+
+
 def video_tokens(text: str) -> int:
     """argparse type: a video's token budget, a whole number from 64 to 262144."""
     try:
@@ -712,8 +726,8 @@ def video_tokens(text: str) -> int:
 
 # the converters a server option's `type` names in the flag table
 CONVERTERS = {"int": int, "float": float, "lower": str.lower, "running-count": running_count, "kv-pool": kv_pool_setting,
-              "vision": vision_setting, "image-url-host": image_url_host, "budget": budget_count, "answer-room": answer_room,
-              "cost": cost_rate, "video-tokens": video_tokens}
+              "vision": vision_setting, "vision-max-pixels": vision_max_pixels, "image-url-host": image_url_host,
+              "budget": budget_count, "answer-room": answer_room, "cost": cost_rate, "video-tokens": video_tokens}
 ACTIONS = {"switch": "store_true", "append": "append", "on-off": argparse.BooleanOptionalAction}
 
 
