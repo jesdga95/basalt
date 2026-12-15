@@ -149,7 +149,7 @@ int resident_load(Context& context) {
                 basalt::log::info("basalt generate", "resident RAM mode: %.2f GiB of experts in RAM (%s), %lld in the GPU "
                                      "cache; adaptive swaps %s",
                              (double) src.resident_bytes() / 1073741824.0,
-                             src.complement_pinned() ? "page-locked" : src.locked_bytes() > 0 ? "locked" : "pageable",
+                             src.pinned_bytes() > 0 ? "page-locked" : src.locked_bytes() > 0 ? "locked" : "pageable",
                              (long long) xcache.resident(),
                              o.adapt_every > 0 && o.adapt_swaps > 0 ? "on" : "off");
                 measure_pinned_share();   // the loans sized from here on see the pinned complement

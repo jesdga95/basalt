@@ -270,6 +270,7 @@ uint64_t Engine::retreat_resident(const char* phase, bool in_prompt) {
         return basalt::core::resident_blocks::retreat(free, reserve, src.elastic_top_up_bytes());
     };
     if (!wanted(basalt::platform::available_memory())) return 0;
+    const auto started = Clock::now();
     if (in_prompt) {
         if (loan_return_.state.active() || !pending.empty() || !pending_spare.empty() || xq_stage != 0) return 0;
     } else if (!drain_resident_users()) return 0;
@@ -282,8 +283,10 @@ uint64_t Engine::retreat_resident(const char* phase, bool in_prompt) {
         basalt::platform::watch_resident_ram(true, src.resident_bytes());
         basalt::platform::ram_guard_refresh();
         report_expert_tiers();
-        basalt::log::info("basalt serve", "RAM -> file: %llu MiB (%s), resident %llu MiB",
-                          (unsigned long long)(freed >> 20), phase, (unsigned long long)(src.resident_bytes() >> 20));
+        basalt::log::info("basalt serve", "RAM -> file: %llu MiB (%s), resident %llu MiB, pinned %llu MiB, %.1f ms",
+                          (unsigned long long)(freed >> 20), phase, (unsigned long long)(src.resident_bytes() >> 20),
+                          (unsigned long long)(src.pinned_bytes() >> 20),
+                          std::chrono::duration<double, std::milli>(Clock::now() - started).count());
     }
     return freed;
 }
@@ -326,7 +329,12 @@ int Engine::init_memory() {
         if (add > 0) {
             const auto total = src.resident_bytes() + (idle ? 0 : add);
             basalt::platform::watch_resident_ram(true, total);
-            basalt::log::info("basalt generate", "RAM top-up: +%.2f GiB, %lld experts (total %.2f GiB)",
+            if (idle)
+                basalt::log::info("basalt generate", "RAM top-up: +%llu MiB, %lld experts, resident %llu MiB, pinned %llu MiB, %.1f ms",
+                             (unsigned long long)(add >> 20), (long long)n_top, (unsigned long long)(total >> 20),
+                             (unsigned long long)(src.pinned_bytes() >> 20),
+                             std::chrono::duration<double, std::milli>(Clock::now() - last_ram_top_up_).count());
+            else basalt::log::info("basalt generate", "RAM top-up: +%.2f GiB, %lld experts (total %.2f GiB)",
                          (double) add / 1073741824.0, (long long) n_top,
                          (double) total / 1073741824.0);
         }
