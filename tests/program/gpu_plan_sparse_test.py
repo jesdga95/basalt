@@ -41,6 +41,10 @@ def plan(basalt, model, env=None, *args):
 def qwen_kv_bytes(basalt, model, env, resident, slots=1):
     p = plan(basalt, model, env, "--gpu", "0", "--kv", "int8", "--spec", "0", "--max-running", str(slots),
              "--max-context", "262144", "--kv-resident", str(resident))
+    # The alternative formats inherit the requested window. K8V4 cannot stream.
+    k8v4 = p["memory"]["largest_context"]["k8v4"]
+    if resident > 0 and (k8v4["starts"] or k8v4["fits"]):
+        raise SystemExit(f"FAIL {model}: --kv-resident {resident} offered K8V4 contexts {k8v4}")
     return sum(c["kv"]["bytes"] for c in p["memory"]["cards"])
 
 
@@ -80,6 +84,14 @@ def main():
             else:
                 print(f"ok {pack}: {m['verdict']}, weights {[c['weights'] for c in m['cards']]}")
                 if sparse["arch"] == "qwen4exp":
+                    args = ("--gpu", "0", "--kv", "k8v4", "--spec", "0", "--max-context", "262144", "--kv-resident")
+                    if plan(basalt, copy, env, *args, "0")["memory"] is None:
+                        print(f"FAIL {pack}: K8V4 without streaming has no plan")
+                        failed += 1
+                    invalid = plan(basalt, copy, env, *args, "65536")
+                    if invalid["memory"] is not None or "--kv-resident" not in invalid["memory_reason"]:
+                        print(f"FAIL {pack}: K8V4 with streaming should be unavailable")
+                        failed += 1
                     # Two positive windows keep elastic KV out of the comparison.
                     streamed = qwen_kv_bytes(basalt, copy, env, 65536)
                     full = qwen_kv_bytes(basalt, copy, env, 262144)

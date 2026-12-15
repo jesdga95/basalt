@@ -270,6 +270,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = "qwen4exp: the dry run covers the chosen cards, not --diag-gpu-same";
         return;
     }
+    if (const char* reason = cli::kv_streaming_error(ask.kv, o.kv_resident)) {
+        p.reason = std::string("qwen4exp: ") + reason;
+        return;
+    }
     // every size below is the asked KV format's: the sessions', the floor's conversations' (read by plan_kv_floor) and the
     // drafter's
     const KvSwitches kv_switches(ask.kv, o.kv_resident);
