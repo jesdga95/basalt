@@ -558,10 +558,10 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
                       "The slot's current request's time to first token in seconds.", sl, float(row["ttft_s"]))
             if isinstance(row.get("drafts_offered"), int):
                 b.add("basalt_slot_draft_tokens_offered", "gauge",
-                      "Draft tokens the slot's last request offered.", sl, int(row["drafts_offered"]))
+                      "Draft tokens the slot's running or last request offered.", sl, int(row["drafts_offered"]))
             if isinstance(row.get("drafts_accepted"), int):
                 b.add("basalt_slot_draft_tokens_accepted", "gauge",
-                      "Draft tokens the slot's last request accepted.", sl, int(row["drafts_accepted"]))
+                      "Draft tokens the slot's running or last request accepted.", sl, int(row["drafts_accepted"]))
             hit = row.get("hit") or {}
             for tier, key in (("total", "lookups_s"), ("peer", "peer_s"), ("ram", "ram_s")):
                 if isinstance(hit.get(key), (int, float)):
