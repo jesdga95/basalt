@@ -13,6 +13,9 @@ Tensor-file SHA256: `cd1328a223cf9e8b30da5f44c8b051d909de5a1e7e6abf6f1cc3fb963c9
 The loader validates nested configuration, tensor shapes, finite values and the trained pass limit.
 Legacy checkpoint schemas, nonzero LoRA B matrices and nonzero LoopCD guidance are refused rather than approximated.
 The released file has 202 LoRA pairs whose B matrices are exactly zero; their updates are skipped.
+Tensors named `dflash_bridges.*` are read and discarded: they are zero-initialised low-rank taps for a
+block-diffusion draft model, and in the published implementations their output goes only to captured draft
+features, never to the layer state the loop carries; no path here consumes them yet.
 
 ## Arithmetic
 

@@ -383,6 +383,23 @@ void test_published_shape() {
           "T_max alone is accepted with max_trained_passes defaulting: " + err);
     check(read(d.single("mt_only", ts, "F32", with_loop_key(published_meta(false, "\"prev\""), "\"max_trained_passes\"", "3")), 0, mt_only, err),
           "max_trained_passes alone is accepted with T_max defaulting: " + err);
+
+    // The published file also carries the DFlash2 draft taps: nine tensors, three layers, shapes
+    // [2560] / [64, 2560] / [2560, 64].  They must read and fold away without touching any table.
+    Tensors bridges_ts = ts;
+    bridges_ts["dflash_bridges.layer_3.norm.weight"] = Tensor{{kHcd}, std::vector<float>((size_t) kHcd, 0.5f)};
+    bridges_ts["dflash_bridges.layer_3.proj_a"] = Tensor{{64, kHcd}, std::vector<float>((size_t) 64 * kHcd, 0.25f)};
+    bridges_ts["dflash_bridges.layer_3.proj_b"] = Tensor{{kHcd, 64}, std::vector<float>((size_t) kHcd * 64, 0.0f)};
+    lp::Checkpoint bridges;
+    check(read(d.single("bridges", bridges_ts, "F32", published_meta(false, "\"prev\"")), 0, bridges, err),
+          "dflash_bridges tensors are accepted: " + err);
+    check(same_checkpoint(explicit_ck, bridges), "dflash_bridges tensors fold to the same tables as without them");
+    Tensors bad_ts = ts;
+    bad_ts["dflash_bridges2.layer_3.proj_a"] = Tensor{{64, kHcd}, std::vector<float>((size_t) 64 * kHcd, 0.25f)};
+    lp::Checkpoint bad;
+    check(!read(d.single("bad_prefix", bad_ts, "F32", published_meta(false, "\"prev\"")), 0, bad, err) &&
+          err.find("dflash_bridges2") != std::string::npos,
+          "a near-miss prefix is still refused by name: " + err);
 }
 
 void test_wrong_values_refused() {

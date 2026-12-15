@@ -408,6 +408,12 @@ bool read_v3_gated_workspace(const Json& js, Tensors& ts, int passes, const Mode
         const bool core = split_index(name, "core_steps.", i, rest);
         const bool cd = !core && split_index(name, "coda.", i, rest);
         if (name.rfind("workspace_entry.", 0) == 0) continue;
+        // dflash_bridges.* are the zero-initialised low-rank taps of a block-diffusion draft model: in the
+        // published implementations the bridge output goes only to captured drafter features (the layer's h is
+        // returned unchanged), and neither sibling engine reads these tensors at all.  This engine has no such
+        // drafter, so they are read and discarded here; the name must still start with the exact prefix, so
+        // dflash_bridges2.* or a stray tap for a layer outside the file stays refused below.
+        if (name.rfind("dflash_bridges.", 0) == 0) continue;
         if (core && i >= 0 && i < CL && rest.rfind("mixer.", 0) == 0 && c.has_mixer(c.core_lb + i)) continue;
         bool ok = (core && i >= 0 && i < CL && rest.rfind("layer.", 0) == 0) || (cd && i >= 0 && i < c.coda);
         if (ok) {
