@@ -114,7 +114,8 @@ VIDEO_OPTIONS = ("fps", "max_frames")         # a video part's own sampling, as 
 # client spellings of a thinking level -> minimal, low, medium, high, max or none; a dialect says what its template takes
 # for each (minimal is thinking off for a template with no such level: Service.thinking_kwargs)
 EFFORT = {"none": None, "off": None, "minimal": "minimal", "disabled": None, "false": None, "no_think": None,
-          "low": "low", "medium": "medium", "high": "high", "xhigh": "max", "max": "max", "maximum": "max"}
+          "low": "low", "medium": "medium", "high": "high", "xhigh": "max", "max": "max", "maximum": "max",
+          "extreme": "max"}
 EFFORT_TIERS = ("max", "xhigh", "high", "medium", "low", "minimal")   # the tiers a client names, highest first
 
 
@@ -754,6 +755,10 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     if kwargs.get("enable_thinking") is False:
         kwargs = {"enable_thinking": False}
     kwargs.update(preserve_kwargs(template_kw.get("preserve_reasoning")))
+    if "terse" in template_kw:                       # Qwen4: the Sharp terse block (on by default), off per request
+        if not isinstance(template_kw["terse"], bool):
+            raise ValueError(f"chat_template_kwargs.terse: expected true or false, not {template_kw['terse']!r}")
+        kwargs["terse"] = template_kw["terse"]
     return _late_system_to_user(messages), tools, kwargs
 
 

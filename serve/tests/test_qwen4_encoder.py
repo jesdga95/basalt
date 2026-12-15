@@ -13,6 +13,7 @@ from serve.frontend import TemplateRequestError, openai_to_messages
 from serve.models import CHAT_PROTOCOL_KEY, dialect_for
 from serve.models.qwen import Qwen
 from serve.models.qwen4 import QWEN4_PROTOCOL, Qwen4, Qwen4Template
+from serve.models.qwen4_encoding import Qwen4ChatEncoder
 from serve.prompt import PromptText
 from serve.service import Service
 from serve.tests.test_qwen4_dialect import controls
@@ -63,6 +64,7 @@ class PromptTest(unittest.TestCase):
                 messages, tools, kwargs = openai_to_messages(req)
                 want = "".join(text for text, _ in case["segments"])
                 kwargs = svc.thinking_kwargs(kwargs)
+                kwargs = dict(kwargs, terse=False)     # the reference encoder has no terse block
                 if not case["generation_prompt"]:
                     kwargs = dict(kwargs, add_generation_prompt=False)
                 prompt, plain, cuts = svc.render_text(messages, tools, kwargs)
@@ -158,11 +160,23 @@ class ControlsTest(unittest.TestCase):
         self.assertTrue(self.render(reasoning_effort="off").endswith("<think></think>"))
         self.assertTrue(self.render().endswith("<|im_start|>assistant\n<think>"))
 
-    def test_conflicting_or_unknown_settings_are_request_errors(self):
-        for kw in ({"enable_thinking": False, "reasoning_effort": "high"}, {"enable_thinking": True, "reasoning_effort": "off"},
-                   {"reasoning_effort": "maximum"}, {"enable_thinking": "no"}, {"preserve_thinking": "no"}):
+    def test_unknown_settings_are_request_errors(self):
+        for kw in ({"reasoning_effort": "ultra"}, {"enable_thinking": "no"}, {"preserve_thinking": "no"}):
             with self.subTest(kw), self.assertRaises(TemplateRequestError):
                 self.render(**kw)
+
+    def test_effort_aliases_are_case_insensitive(self):
+        for given, named in (("none", "off"), ("disabled", "off"), ("off", "off"), ("low", "low"), ("medium", "high"),
+                             ("high", "high"), ("max", "xhigh"), ("maximum", "xhigh"), ("extreme", "xhigh"),
+                             ("xhigh", "xhigh"), (" Medium ", "high")):
+            with self.subTest(given):
+                self.assertIn(f"Reasoning effort is set to {named}.", self.render(reasoning_effort=given))
+
+    def test_thinking_off_wins_over_an_effort(self):
+        for kw in ({"enable_thinking": False, "reasoning_effort": "high"},
+                   {"enable_thinking": True, "reasoning_effort": "off"}):
+            with self.subTest(kw):
+                self.assertIn("Reasoning effort is set to off.", self.render(**kw))
 
     def test_a_refused_message_is_a_request_error(self):
         t = Qwen4Template()
@@ -174,6 +188,37 @@ class ControlsTest(unittest.TestCase):
         d = Qwen4()
         self.assertEqual([d.effort_level(x) for x in ("low", "medium", "high", "xhigh", "max")],
                          ["low", "high", "high", "xhigh", "xhigh"])
+
+
+class TerseTest(unittest.TestCase):
+    """The terse block is on by default, appended to the last leading system message (its own system turn when none
+    leads), off with terse=False."""
+
+    def render(self, messages, **kw):
+        return Qwen4Template().render(messages, **kw)
+
+    def test_on_by_default_after_the_effort_line(self):
+        block = Qwen4ChatEncoder.TERSE_INSTRUCTIONS
+        prompt = self.render([{"role": "user", "content": "x"}])
+        self.assertIn(block, prompt)
+        self.assertLess(prompt.find("Reasoning effort is set to high."), prompt.find(block))
+        self.assertLess(prompt.find(block), prompt.find("<|im_start|>user"))
+
+    def test_off_is_the_prompt_without_the_block(self):
+        block = Qwen4ChatEncoder.TERSE_INSTRUCTIONS
+        on = self.render([{"role": "user", "content": "x"}])
+        off = self.render([{"role": "user", "content": "x"}], terse=False)
+        self.assertNotIn(block, off)
+        self.assertEqual(on, off.replace("Reasoning effort is set to high.", "Reasoning effort is set to high.\n" + block))
+
+    def test_goes_on_the_last_leading_system_message(self):
+        block = Qwen4ChatEncoder.TERSE_INSTRUCTIONS
+        prompt = self.render([{"role": "system", "content": "be brief"}, {"role": "user", "content": "x"}])
+        self.assertIn("be brief\n" + block, prompt)
+
+    def test_present_with_thinking_off(self):
+        block = Qwen4ChatEncoder.TERSE_INSTRUCTIONS
+        self.assertIn(block, self.render([{"role": "user", "content": "x"}], enable_thinking=False))
 
 
 class GrammarTest(unittest.TestCase):
