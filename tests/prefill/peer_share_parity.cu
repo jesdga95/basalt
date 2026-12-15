@@ -445,6 +445,59 @@ int main() {
                 std::printf("peer share duplicate-tok guard: active=%d (want 0)\n", (int) red_dup.active);
                 if (red_dup.active) ++fail;
             }
+
+            // Deep staging ring (stage_bufs > kMaxBufs) with prepare() and an explicit input_ready_event
+            // recorded before unrelated work on main_stream.
+            {
+                basalt::prefill::PeerShare::Dims dd = d;
+                dd.stage_bufs = 0;
+                basalt::prefill::PeerShare bad_share;
+                std::string bad_err;
+                if (bad_share.open(0, 1, dd, bad_err) || bad_err.empty()) ++fail;
+                dd.stage_bufs = basalt::prefill::PeerShare::kMaxStageBufs + 1;
+                bad_err.clear();
+                if (bad_share.open(0, 1, dd, bad_err) || bad_err.empty()) ++fail;
+
+                dd.stage_bufs = 6;
+                basalt::prefill::PeerShare deep;
+                if (!deep.open(0, 1, dd, err)) throw std::runtime_error(err);
+                if (deep.stage_capacity() != dd.stage_bufs * dd.launch_experts) ++fail;
+                cudaEvent_t ev_ready = nullptr;
+                ck(cudaEventCreateWithFlags(&ev_ready, cudaEventDisableTiming), "ev_ready");
+                float* dscratch = nullptr;
+                ck(cudaMalloc(&dscratch, (size_t) T * N * 4), "dscratch");
+                bool deep_active = false;
+                for (int rep = 0; rep < 2; ++rep) {
+                    deep.prepare(Lz, ex);
+                    cudaMemsetAsync(dacc, 0, (size_t) T * N * 4, st);
+                    ck(cudaEventRecord(ev_ready, st), "record ev_ready");
+                    // Enqueue unrelated work on st after ev_ready; PeerShare waits on ev_ready, not st tail.
+                    cudaMemsetAsync(dscratch, 0, (size_t) T * N * 4, st);
+                    basalt::prefill::PeerShare::Reduce red_deep{dw, (int64_t) T * K, dacc, false};
+                    if (!deep.run(Lz, dx, T, ex, ddst, st, err, &red_deep, ev_ready)) throw std::runtime_error(err);
+                    if (!deep.join(st, err)) throw std::runtime_error(err);
+                    deep_active = red_deep.active;
+                }
+                ck(cudaStreamSynchronize(st), "deep share");
+                deep.release_reduce();
+                cudaFree(dscratch);
+                cudaEventDestroy(ev_ready);
+                std::vector<float> got_deep((size_t) T * N);
+                cudaMemcpy(got_deep.data(), dacc, got_deep.size() * 4, cudaMemcpyDeviceToHost);
+                double dmax_abs = 0, dmax_rel = 0;
+                for (int t = 0; t < T; ++t) {
+                    double nrm = 0;
+                    for (int c = 0; c < N; ++c) nrm = std::max(nrm, (double) std::fabs(got_acc[(size_t) t * N + c]));
+                    for (int c = 0; c < N; ++c) {
+                        const double df = std::fabs((double) got_deep[(size_t) t * N + c] - (double) got_acc[(size_t) t * N + c]);
+                        dmax_abs = std::max(dmax_abs, df);
+                        dmax_rel = std::max(dmax_rel, df / std::max(nrm, 1e-30));
+                    }
+                }
+                std::printf("peer share deep ring (stage_bufs=%d, cap=%d, active=%d) + input_ready_event: max abs %.3g, max rel %.3g\n",
+                            dd.stage_bufs, deep.stage_capacity(), (int) deep_active, dmax_abs, dmax_rel);
+                if (!deep_active || dmax_rel > 1e-5) ++fail;
+            }
             cudaFree(dw);
             cudaFree(dacc);
         }

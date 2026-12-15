@@ -111,6 +111,32 @@ int main() {
         CHECK(p_cap.none_seconds == hand_cap);
         CHECK(peer_take(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, 0, -1.0, act_bytes, out_cap) ==
               p_cap.take);
+
+        // peer_lead = 0 and negative values match the default; positive peer_lead discounts peer staging time
+        const SharePlan p_cap0 =
+            peer_plan(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, 0, -1.0, act_bytes, out_cap, 0.0);
+        const SharePlan p_cap_neg =
+            peer_plan(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, 0, -1.0, act_bytes, out_cap, -0.5);
+        CHECK(p_cap0.take == p_cap.take && p_cap0.none_seconds == p_cap.none_seconds);
+        CHECK(p_cap_neg.take == p_cap.take && p_cap_neg.none_seconds == p_cap.none_seconds);
+
+        const double peer_lead = 0.5 * (double) ram_rows.size() * blob / r.link1;
+        const double p_link_lead = std::max(0.0, (double) ram_rows.size() * blob / r.link1 - peer_lead);
+        const double hand_lead = std::max(std::max(m_bytes_cap / r.link0, m_rows / r.rows0),
+                                          t_in + std::max(p_link_lead, p_rows / r.rows1) + t_ret);
+        const SharePlan p_lead =
+            peer_plan(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, 0, -1.0, act_bytes, out_cap, peer_lead);
+        CHECK(p_lead.none_seconds == hand_lead);
+        CHECK(p_lead.none_seconds < p_cap.none_seconds);
+        CHECK(peer_take(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, 0, -1.0, act_bytes, out_cap, peer_lead) ==
+              p_lead.take);
+
+        // when the second card is link-bound, pre-staging lead lets it take at least as many RAM experts
+        const ShareRates link_bound{30e9, 30e9, 1e12, 1e12};
+        const std::vector<int64_t> many_ram(16, 100);
+        const int k_no_lead = peer_take(link_bound, many_ram, 100, 0, 0, blob, in_row, out_row, 0.0, -1.0, act_bytes, out_cap, 0.0);
+        const int k_with_lead = peer_take(link_bound, many_ram, 100, 0, 0, blob, in_row, out_row, 0.0, -1.0, act_bytes, out_cap, 4.0 * blob / link_bound.link1);
+        CHECK(k_with_lead > k_no_lead);
     }
 
     if (g_fail == 0) std::printf("share_rates_test: ok\n");
