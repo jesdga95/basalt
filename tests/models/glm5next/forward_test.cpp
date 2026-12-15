@@ -345,8 +345,6 @@ int main() {
         draft_after(777u, 4, 5, 6, 5, id_b, conf_b);
         draft_fresh(id_b, conf_b);
         draft_fresh(id_c, conf_c);
-        if (!(id_c == id_a && std::memcmp(&conf_c, &conf_a, sizeof(float)) == 0))
-            std::printf("  fresh drafts: %d %.9g vs %d %.9g\n", id_a, (double) conf_a, id_c, (double) conf_c);
         check(id_c == id_a && std::memcmp(&conf_c, &conf_a, sizeof(float)) == 0,
               "a fresh conversation drafts the same after any conversation");
     }
