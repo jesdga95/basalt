@@ -623,7 +623,8 @@ class LocalBounds(unittest.TestCase):
         for allowed in (LOCAL, remote((f"127.0.0.1:{port}",))):
             with self.subTest(local=allowed.local), mock.patch.object(image_source, "IMAGE_READ_S", 0.3):
                 base = sum(t.name == "image-read" for t in threading.enumerate())
-                with self.assertRaisesRegex(ValueError, "did not answer within"):
+                # the request's deadline and the connection's own (both IMAGE_READ_S) race: either one ends it
+                with self.assertRaisesRegex(ValueError, "did not answer within|could not be read|could not be fetched"):
                     load_image(f"https://127.0.0.1:{port}/x", allowed)
                 self._no_read_threads_left(base)
 
