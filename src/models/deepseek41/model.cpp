@@ -243,6 +243,13 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     }
     s.diag_tier_ram = diag_tier_ram_;
     s.diag_tier_vram = diag_tier_vram_;
+    s.diag_tier_homes = tiers_.diag_tier_homes;
+    s.diag_tier_package = tiers_.diag_tier_package;
+    s.diag_tier_guard = tiers_.diag_tier_guard;
+    s.diag_tier_trace = tiers_.diag_tier_trace;
+    if (cards() > 1 && !s.diag_tier_trace.empty()) s.diag_tier_trace += ".card" + std::to_string(card);
+    s.diag_tier_trace_stride = tiers_.diag_tier_trace_stride;
+    s.diag_tier_trace_events = tiers_.diag_tier_trace_events;
     s.diag_tier_frozen = tiers_.diag_tier_frozen;
     s.route_tail_skip = tiers_.route.tail_skip;
     s.route_prior = tiers_.route.prior;
@@ -739,6 +746,9 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     if (!req.kv.empty() && !ctxp::cache_format(req.kv, fmt)) return {model::Status::Error, "deepseek41: --kv " + req.kv + ": fp8 or fp16"};
     set_cache_format(fmt);
     set_diag_dump(req.diag_dump);
+    router_trace_path_ = req.diag_router_trace;
+    router_trace_limit_ = req.diag_router_trace_limit;
+    router_context_dimensions_ = req.diag_router_context;
     set_diag_tier(req.diag_tier_ram, req.diag_tier_vram);
     set_tiers(req);
     {

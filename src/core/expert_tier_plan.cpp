@@ -617,11 +617,13 @@ void ExpertTier::grow() {
     promoted_ = promoted;
 }
 
-bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
+bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, int32_t* victims, std::string& err) {
     if (!await_reads(err)) return false;
     const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
     const size_t base = (size_t) layer * n_expert_;
     blobs_.clear();
+    std::vector<double> scores;
+    if (victims) std::fill(victims, victims + k, -1);
     for (int i = 0; i < k; ++i) {
         reading[i] = false;
         const int e = ids[i];
@@ -629,21 +631,42 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             for (int j = 0; j < i; ++j) reading[i] = reading[i] || (reading[j] && ids[j] == e);
             continue;
         }
-        const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
-        if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
+        const int v = learned_.enabled() && policy_active_ ? policy_victim(layer, ids, k, scores)
+                                                           : core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
+        if (v < 0) continue;
         ram_idx_[base + e] = ram_idx_[base + v];
         ram_idx_[base + v] = -1;
         blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e),
                           ram_[(size_t) layer] + (size_t) ram_idx_[base + e] * el.blob_bytes});
         reading[i] = true;
+        if (victims) victims[i] = v;
     }
     if (blobs_.empty()) return true;
     read_ += (int64_t) blobs_.size();
     reads_.start(blobs_);
+    if (trace_ && trace_sample_) {
+        trace_read_pending_ = true;
+        trace_read_layer_ = layer;
+        trace_read_count_ = (uint32_t) blobs_.size();
+        trace_read_bytes_ = 0;
+        for (const core::FileReads::Blob& b : blobs_) trace_read_bytes_ += b.bytes;
+        trace_add(TraceReadStart, layer, -1, -1, (uint32_t) ExpertHome::File, (uint32_t) ExpertHome::Ram,
+                  0, trace_read_count_, trace_read_bytes_);
+    }
     return true;
 }
 
-bool ExpertTier::await_reads(std::string& err) { return reads_.wait(err); }
+bool ExpertTier::await_reads(std::string& err) {
+    const bool traced = trace_ && trace_read_pending_ && reads_.busy();
+    const uint64_t wait0 = traced ? trace_time_ns() : 0;
+    const bool ok = reads_.wait(err);
+    if (traced) {
+        trace_add(TraceReadDone, trace_read_layer_, -1, -1, (uint32_t) ExpertHome::File, (uint32_t) ExpertHome::Ram,
+                  ok ? 0u : 1u, trace_read_count_, trace_read_bytes_, trace_time_ns() - wait0);
+        trace_read_pending_ = false;
+    }
+    return ok;
+}
 
 uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
     uint64_t closed = 0;
@@ -676,6 +699,13 @@ void ExpertTier::report(const char* tag) const {
     if (reads_.is_open())
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into the RAM tier (%s)", tag, (long long) read_,
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");
+    if (learned_.enabled())
+        basalt::log::info(s_.area.c_str(), "POLICY %s: package %s, %llu layers %.3f us/layer, %llu victim evaluations %.3f us/evaluation; projection %.3f ms, %llu candidate scores; timed total %.3f ms; guard fallbacks %u",
+                          tag, learned_.architecture().c_str(), (unsigned long long) policy_layers_,
+                          policy_layer_ns_ / 1000.0 / std::max<uint64_t>(policy_layers_, 1), (unsigned long long) policy_victims_,
+                          policy_victim_ns_ / 1000.0 / std::max<uint64_t>(policy_victims_, 1), policy_projection_ns_ / 1e6,
+                          (unsigned long long) policy_scores_, (policy_layer_ns_ + policy_victim_ns_ + policy_projection_ns_) / 1e6,
+                          guard_.fallbacks());
     unsigned long long c[8] = {};
     if (route_counts_ != nullptr && basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)
         for (const std::string& line : route_report(c, route_tail_skip_, route_prior_))

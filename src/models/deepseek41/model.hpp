@@ -111,6 +111,9 @@ public:
     /// Diagnostics (off by default): replay recorded expert outputs; dump per-layer tensors.
     const std::string& diag_dump() const { return diag_dump_; }
     void set_diag_dump(std::string dump) { diag_dump_ = std::move(dump); }
+    const std::string& router_trace_path() const { return router_trace_path_; }
+    int router_trace_limit() const { return router_trace_limit_; }
+    int router_context_dimensions() const { return router_context_dimensions_; }
     /// Fixed expert-tier sizes per layer for repeatable runs (-1 = sized from free memory).
     int diag_tier_ram() const { return diag_tier_ram_; }
     int diag_tier_vram() const { return diag_tier_vram_; }
@@ -219,7 +222,8 @@ private:
     Pack pack_;
     model::ModelDesc desc_;
     std::map<std::string, DevTensor> dev_;
-    std::string diag_dump_, path_;
+    std::string diag_dump_, path_, router_trace_path_;
+    int router_trace_limit_ = 65536, router_context_dimensions_ = 0;
     int diag_tier_ram_ = -1, diag_tier_vram_ = -1;
     model::GpuCards gpus_;                    ///< the cards the load received
     int device_ = 0, cut_ = 0, second_ = -1;  ///< the split: card 1's first layer and its CUDA device (-1: no split)

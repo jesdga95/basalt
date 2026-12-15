@@ -1,0 +1,40 @@
+{
+  "format": 1,
+  "module": "training.py",
+  "entry_point": "train",
+  "base": {
+    "context_dimensions": 16,
+    "prompt_dimensions": 56,
+    "width": 16,
+    "hidden": 32,
+    "optimizer": "AdamW",
+    "learning_rate": 0.001,
+    "epochs": 5,
+    "loss": "next_layer + next_token + 0.5 * multi_horizon_reuse"
+  },
+  "residual": {
+    "optimizer": "RMSprop",
+    "learning_rate": 0.001,
+    "alpha": 0.99,
+    "mode": "dark_experience_replay",
+    "replay_capacity": 8192,
+    "replay_dtype": "float16",
+    "reservoir": "uniform",
+    "new_batch": 512,
+    "replay_ratio": 0.1,
+    "sample_stride": 16,
+    "pending_label_capacity": 524288,
+    "anchor_task_count": 2,
+    "reset_optimizer_on_source_change": true,
+    "runtime_online_learning": false
+  },
+  "evaluation": {
+    "split_unit": "whole_request",
+    "selection": "held_out_reads_then_measured_model_cost",
+    "required_before_adoption": [
+      "greedy_identity",
+      "cold_ABBA",
+      "resource_bounds"
+    ]
+  }
+}

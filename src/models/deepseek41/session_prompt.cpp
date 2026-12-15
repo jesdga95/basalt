@@ -33,6 +33,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 in_prompt_ = false;
                 return {model::Status::Error, err};
             }
+            complete_policy_prompt(r.more);
             return {};
         }
         {
@@ -55,6 +56,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                         in_prompt_ = false;
                         return {model::Status::Error, err};
                     }
+                    complete_policy_prompt(r.more);
                     return {};
                 }
                 err.clear();
@@ -82,6 +84,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 close_prompt_path(/*reset_prompt=*/false);
             }
         }
+        complete_policy_prompt(r.more);
         return {};
     }
     // a short tail of a read in chunks takes the decode path on the whole tier, as after a read that closed for the windows
@@ -93,6 +96,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             return {model::Status::Error, err};
         }
     }
+    complete_policy_prompt(r.more);
     return {};
 }
 
@@ -390,10 +394,22 @@ void Session::settle_tier() {
 
 // A prompt starts, which may change the topic: the lookup counts that pick each card's main card victims start
 // again (core::ExpertTier::forget_use; the slots keep their experts).
+void Session::complete_policy_prompt(bool more) {
+    if (more || !context_policy()) return;
+    std::vector<int32_t> special = {0, 1, 2};
+    special.reserve((size_t) (g_.n_vocab - 128000) + 3);
+    for (int32_t i = 128000; i < (int32_t) g_.n_vocab; ++i) special.push_back(i);
+    std::string err;
+    if (!policy_prompt_.open(hist_.data(), hist_.size(), 128803, 128804, std::move(special), err))
+        basalt::log::warn("basalt deepseek41", "context expert policy stays on LRU: %s", err.c_str());
+}
+
 void Session::forget_tier_use() {
+    policy_prompt_ = core::PromptFeatures{};
     std::string e;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
+        if (op_[(size_t) c]) op_[(size_t) c]->set_policy_features(nullptr, false);
         if (core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) t->forget_use();
     }
 }

@@ -1,0 +1,23 @@
+{
+  "format": 1,
+  "module": "training.py",
+  "entry_point": "train",
+  "modes": ["base", "residual", "export"],
+  "base": {
+    "optimizer": "AdamW",
+    "learning_rate": 0.001,
+    "context_dimensions": 16,
+    "prompt_dimensions": 56,
+    "horizons": [1, 4, 16, 64]
+  },
+  "residual": {
+    "optimizer": "RMSprop",
+    "learning_rate": 0.001,
+    "replay_capacity": 8192,
+    "new_batch": 512,
+    "replay_batch": 56,
+    "sample_stride": 16,
+    "pending_label_capacity": 524288,
+    "runtime_online_learning": false
+  }
+}

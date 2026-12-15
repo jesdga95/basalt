@@ -2,8 +2,8 @@
 //
 // An expert's home is a slot of the main card, a slot of a second card, the pinned RAM tier or the pack file mapped
 // read-only (core::policy::Homes); the routing order deals them out at the start. With experts left in the file, the RAM tier
-// is also a cache of it: a lookup reads the file experts it routes to into the places of the layer's least recently used
-// pinned ones (FileReads), and the CPU computes them from there. The main card's other slots (shared
+// is also a cache of it: a lookup reads the file experts it routes to into places of pinned experts chosen by LRU or an
+// opt-in policy package (FileReads), and the CPU computes them from there. The main card's other slots (shared
 // core::ExpertCache storage) hold copies of pinned experts; its homes and copies share a per-layer LRU, and a home that
 // loses its slot, on either card, goes to RAM, into the place of the expert taking the slot. The GPUs compute the experts they
 // hold; the CPU pool computes the rest from RAM or the mapped file while the GPUs work, and the pinned experts it
@@ -13,6 +13,8 @@
 #include <vector>
 
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/expert_policy_package.hpp"
+#include "basalt/core/policy_guard.hpp"
 #include "basalt/core/expert_map.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/loader.hpp"
@@ -33,6 +35,7 @@
 #include <atomic>
 #include <cstdint>
 #include <chrono>
+#include <cstdio>
 #include <functional>
 #include <memory>
 #include <string>
@@ -69,6 +72,11 @@ struct ExpertTierSpec {
     /// block of layers, dealt by model::PeerHooks.
     model::GpuCards gpus;
     int diag_tier_ram = -1, diag_tier_vram = -1;   ///< fixed experts per layer (-1: sized from free memory)
+    int diag_tier_homes = -1;
+    std::string diag_tier_package;
+    bool diag_tier_guard = false;
+    std::string diag_tier_trace;
+    int diag_tier_trace_stride = 1, diag_tier_trace_events = 65536;
     bool diag_tier_frozen = false;
     int vram_reserve_mib = 0, peer_reserve_mib = 600;
     /// The bytes of a KV floor (--kv-pool full|N) held on the main card before the tier is sized, and of one conversation of
@@ -262,13 +270,18 @@ public:
     /// land layer by layer: each before its layer's next lookup (`pump`), so what a lookup finds depends only on the
     /// routing history, as if every copy had landed at the window's start.
     void begin_token(int n_tokens = 1);
+    void set_policy_context(bool active, const float* prompt_features);
+    bool policy_active() const { return policy_active_; }
+    void note_policy_overhead(uint64_t ns) { policy_projection_ns_ += ns; }
     /// A prompt starts, which may change the topic: the use counts that pick the main card's victims start again (with
     /// ExpertTierSpec::victim_half_life; the slots keep their experts).
     void forget_use();
     /// Looks up `ids[0..k)` of `layer` and stamps them as used; `layer`'s queued copies land first. The file experts
     /// among them start reading into the RAM tier (`reading`). An id of -1 (route_tail_skip dropped it) is `dropped`: no
     /// source, no stamp, and fetch, promote and the CPU's share pass it by.
-    bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err);
+    bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err,
+                const float* router_logits = nullptr, const float* router_bias = nullptr, bool scalar_window = false,
+                const float* router_context = nullptr);
     /// The reads the last lookup started have landed.
     bool await_reads(std::string& err);
     /// The CPU's share: the experts of `lk` without a device blob, over the activation `x` (n_embd floats, host).
@@ -483,7 +496,22 @@ private:
                            float* rows, bool reading);
     /// Gives the file experts of `ids` the RAM places of the layer's least recently used pinned experts outside `ids`
     /// and starts reading them there; `reading[i]` marks those of `ids`.
-    bool read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err);
+    bool read_misses(int layer, const int32_t* ids, int k, bool* reading, int32_t* victims, std::string& err);
+    int policy_victim(int layer, const int32_t* ids, int k, std::vector<double>& scores);
+    enum TraceKind : uint32_t { TraceBegin = 1, TraceLookup, TraceReadStart, TraceReadDone, TraceBoundary, TraceReset };
+    struct TraceEvent {
+        uint64_t sequence = 0, token = 0, time_ns = 0;
+        uint32_t kind = 0;
+        int32_t layer = -1, expert = -1, victim = -1;
+        uint32_t before = 0, after = 0, flags = 0, count = 0;
+        uint64_t bytes = 0, wait_ns = 0;
+    };
+    bool trace_open(std::string& err);
+    uint64_t trace_time_ns() const;
+    void trace_add(uint32_t kind, int layer = -1, int expert = -1, int victim = -1, uint32_t before = 0,
+                   uint32_t after = 0, uint32_t flags = 0, uint32_t count = 0, uint64_t bytes = 0, uint64_t wait_ns = 0);
+    void trace_flush();
+    void trace_close();
     const uint8_t* blob_of(int layer, int e) const;
     const uint8_t* slot_ptr(int32_t slot) const;
     uint64_t slot_total() const { return (uint64_t) (base_slots() + (int64_t) n_layers_ * ext_per_layer_); }   ///< slot numbers in use
@@ -619,6 +647,15 @@ private:
     platform::MappedFile file_;             ///< the experts section
     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them
     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup
+    std::FILE* trace_ = nullptr;
+    std::chrono::steady_clock::time_point trace_t0_{};
+    std::vector<TraceEvent> trace_events_;
+    uint64_t trace_sequence_ = 0, trace_written_ = 0, trace_window_ = 0;
+    uint64_t trace_read_bytes_ = 0;
+    uint32_t trace_read_count_ = 0;
+    bool trace_sample_ = true;
+    int trace_read_layer_ = -1;
+    bool trace_read_pending_ = false, trace_full_noted_ = false;
     std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open
     int64_t read_ = 0;                      ///< experts read into the RAM tier
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took
@@ -656,6 +693,15 @@ private:
     unsigned long long* route_counts_ = nullptr;
     float* zero_row_ = nullptr;
 
+    ExpertPolicyPackage learned_;
+    bool policy_active_ = true;
+    uint64_t context_token_ = 0;
+    std::vector<float> policy_prompt_;
+    PolicyGuard guard_;
+    std::chrono::steady_clock::time_point guard_started_{};
+    uint64_t guard_policy_ns_ = 0, guard_read_ = 0;
+    uint64_t policy_layer_ns_ = 0, policy_victim_ns_ = 0, policy_projection_ns_ = 0;
+    uint64_t policy_layers_ = 0, policy_victims_ = 0, policy_scores_ = 0;
     core::ExpertMapTally map_;              ///< the expert map's cells, counted from the first expert_pairs()
     int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0;
 };

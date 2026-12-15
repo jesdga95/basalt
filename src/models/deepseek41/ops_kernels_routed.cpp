@@ -349,8 +349,11 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     }
     if (shared_out) await_ids(st, K);
     else core::window_sync::host_sync(st);
+    if (!write_router_trace(il, err)) return false;
     core::ExpertTier::Lookup lk;
-    if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
+    if (!tier_->lookup(tl, h_ids_, K, lk, err, router_runtime_ ? router_logits_host_[il] : nullptr,
+                       router_runtime_ ? router_bias_host_[il] : nullptr, true,
+                       context_runtime_ ? context_values_.data() : nullptr)) return false;
     const int n_fetched = tier_->fetch(tl, lk);
     // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
     // experts it fetched over its own link are planned beside the ones it holds

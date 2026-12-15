@@ -163,6 +163,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     ops_->stage_rows(T, normed_, row_st_);
     DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
     router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
+    ops_->stage_router_scores(il, T, rlogits_, wf(il, "exp_probs_b.bias"), st);
     if (lossy_ && lossy_->route_tail_skip() > 0)
         kernels::route_tail_skip(ids_, rw_, ra.held, T * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
                                  lossy_->route_counts(), st);
@@ -248,6 +249,12 @@ void Session::sync_rewind(int64_t pos) {
 
 // `T` rows at pos..; with T > 1 every row's pick lands in next[T] and the rows stay until a later call drops those past it.
 bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out) {
+    if (context_policy() && T == 1) {
+        float features[56];
+        const bool active = policy_prompt_.features(pos, tokens[0], features);
+        for (int c = 0; c < nc_; ++c)
+            if (op_[(size_t) c]) op_[(size_t) c]->set_policy_features(active ? features : nullptr, active);
+    }
     const size_t n = (size_t) g_.n_embd;
     struct EndOnFirst {   // every entry point is served from the first card: the window ends where it began
         Session& s;
