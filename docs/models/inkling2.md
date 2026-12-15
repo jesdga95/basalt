@@ -246,6 +246,9 @@ checkerboard (8 x 8 squares of 204 and 153), as the model saw in training; the m
 
 ## Chat, thinking and tools
 
+The default thinking budget is 4096 tokens. A launch or request budget overrides it, including `0` to remove the fixed
+limit. `answer-room` remains `auto`. See [thinking settings](../configuration/sampling.md#thinking) for overrides.
+
 - **Template:** the release's Jinja template, with `<|message_*|>` roles and content blocks.
 - **Thinking:** the template writes an effort level into a system message: `reasoning_effort` `none` (0), `minimal` (0.1),
   `low` (0.2), `medium` (0.7), `high` (0.9, the template's default), `xhigh` and `max` (0.99), or a number from 1 to 100 as

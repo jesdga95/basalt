@@ -639,8 +639,8 @@ reasoning-effort.flag = {type = "lower", choices = ["none", "low", "medium", "hi
 reasoning-effort.help = "default reasoning effort for requests that name none (no effort, thinking switch or budget); unset, the model's template decides"
 reasoning-effort.doc = {type = "`none`, `low`, `medium`, `high`, `xhigh` or `max`", default = "unset (the template's default)", text = "Reasoning effort for requests that name no effort, thinking switch or budget. See [sampling](sampling.md)."}
 reasoning-budget-tokens.flag = {value = "N", type = "budget", scope = "entry"}
-reasoning-budget-tokens.help = "default thinking budget for requests that leave reasoning_budget_tokens out (0 = none): at the budget the thinking is closed and the answer starts, so set it below the request's max_tokens"
-reasoning-budget-tokens.doc = {type = "integer", default = "`0`", text = "Thinking budget for requests that name none. A request's own value wins."}
+reasoning-budget-tokens.help = "thinking budget for requests that leave reasoning_budget_tokens out (default: the model's budget, else 0; 0 = none): at the budget the thinking is closed and the answer starts, so set it below the request's max_tokens"
+reasoning-budget-tokens.doc = {type = "integer", default = "4096 for Hy4-flash and Inkling 2 Mini, else `0`", text = "Thinking budget for requests that name none. A request's own value wins. Explicit `0` disables the thinking budget; `answer-room` still applies."}
 thinking-loop-tokens.flag = {value = "N", type = "budget", default = 256, scope = "entry"}
 thinking-loop-tokens.help = "end the thinking and let the model answer when it repeats one token this many times in a row inside the thinking (0 = never)"
 thinking-loop-tokens.doc = {type = "integer", default = "`256`", text = "End thinking when one token repeats this many times in a row; `0` turns it off."}

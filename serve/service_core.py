@@ -300,7 +300,8 @@ class ServiceCore:
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = False, grammar: bool = GRAMMAR_DEFAULT, grammar_engine: bool = True,
                  dialect: Dialect | None = None, video_max_tokens: int = VIDEO_MAX_TOKENS,
-                 more_samplers: bool = False, gbnf_grammar: bool = False):
+                 more_samplers: bool = False, gbnf_grammar: bool = False,
+                 reasoning_budget_tokens: int | None = None):
         self.engine, self.model, self.vision = engine, model_name, vision
         # the tokenizer and the chat template may be `Lazy`: built by the first request that needs one (a start with
         # many models builds none), and so are the control texts read from the tokenizer
@@ -372,7 +373,8 @@ class ServiceCore:
         self.min_free_vram_mib = 0
         self.before_load = None
         self.vram_reserve = None                         # last POST /v1/vram reserve (None: the start's)
-        self.reasoning_budget_tokens = 0                 # default thinking budget (0: none)
+        self.reasoning_budget_tokens = self.dialect.default_reasoning_budget_tokens if reasoning_budget_tokens is None \
+            else reasoning_budget_tokens
         self.answer_room: str | int = "auto"             # answer reserve when thinking: "auto" or a fixed token count (0: none)
         self.reasoning_effort: str | None = None         # effort for a request that names none (None: the template's)
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
