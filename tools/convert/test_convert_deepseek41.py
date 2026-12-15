@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import convert  # noqa: E402
 import verify_pack  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
-from model_file import SECTION_ALIGN, ModelFile  # noqa: E402
+from model_file import SECTION_ALIGN, ModelFile, resplit  # noqa: E402
 
 N_EXPERT, N_LAYERS, ROWS = 4, 2, 5
 TOKENS = ["a", "b", "c", "d"]
@@ -362,6 +362,26 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertEqual(pack.read_bytes(), once)
         convert.add_dspark(self.into_args(undo_dir=undo_a, roll_back=True))
         self.assertEqual(pack.read_bytes(), original)
+
+    def test_replace_dspark_resplit_copy_preserves_sections(self):
+        old_drafter = self.drafter()
+        new_drafter = self.drafter(name="corrected.gguf", fill=b"\x13")
+        convert.convert(self.args(dspark=str(old_drafter)))
+        pack = self.t / "out.basalt"
+        convert.add_dspark(self.into_args(dspark=str(new_drafter), replace_dspark=True))
+        replaced = ModelFile(str(pack))
+        out = self.t / "resplit"
+        out.mkdir()
+        limit = 17 << 20
+        parts = resplit(str(pack), str(out), limit)
+        self.assertEqual(len(parts), 2)
+        self.assertTrue(all(Path(part).stat().st_size <= limit for part in parts))
+        copied = ModelFile(parts[0])
+        self.assertEqual(set(copied.names()), set(replaced.names()))
+        for name in copied.names():
+            self.assertTrue(copied.verify(name), name)
+            self.assertEqual(copied.read(name), replaced.read(name), name)
+        self.assertEqual(copied.read("dspark/gguf"), new_drafter.read_bytes())
 
     def test_foreign_mmproj_is_refused(self):
         with self.assertRaises(SystemExit):
