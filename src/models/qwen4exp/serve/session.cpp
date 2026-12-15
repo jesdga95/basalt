@@ -749,11 +749,12 @@ bool Session::wants_ram_ticks() const {
 }
 
 void Session::maintain_ram(bool idle) {
-    if (!wants_ram_ticks() || e_.slots_running_ > 1) return;
-    e_.reading_claims.reclaim_if_no_read([&] {
-        if (idle) e_.init_memory();
-        else e_.retreat_resident("decode/admission", false);
-    });
+    // Only the single-slot dispatcher can admit a read here. A beside worker
+    // needs another running slot. Skip open reads between chunks as well.
+    if (!wants_ram_ticks() || e_.slots_running_ > 1 || basalt::model::batch_capture_held().load() ||
+        !e_.reading_claims.empty()) return;
+    if (idle) e_.init_memory();
+    else e_.retreat_resident("decode/admission", false);
 }
 
 Session::ExpertCounts Session::expert_counts() const {

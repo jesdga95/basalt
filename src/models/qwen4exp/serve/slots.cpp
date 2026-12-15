@@ -747,8 +747,6 @@ bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t 
     const int W = mtp_on || df_on || read_others_ ? S : std::max(S, ver.solo_max_t());
     std::vector<int32_t> win((size_t) W), nxt((size_t) W);
     for (int64_t q = a; q < b;) {
-        if (o.resident_budget && o.batch <= 1 && !multi_gpu && basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Ok)
-            retreat_resident("short prefill", false);
         if (r.stop && r.stop()) { e = "cancelled"; return false; }
         const int T = (int) std::min<int64_t>(W, b - q);
         for (int t = 0; t < T; ++t) {
@@ -780,7 +778,11 @@ bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t 
         q += T;
         if (r.progress) r.progress((int) (q - a));
     }
-    return ver.wait_commit(e);
+    // Settle the last window once. Keep prompt loans intact and skip pending moves.
+    if (!ver.wait_commit(e)) return false;
+    if (o.resident_budget && o.batch <= 1 && !multi_gpu && basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Ok)
+        retreat_resident("short prefill", true);
+    return true;
 }
 
 bool Engine::read_finish(int b, std::vector<uint32_t>& hist, int64_t& hist_tokens, std::string& e) {

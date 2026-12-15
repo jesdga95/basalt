@@ -83,7 +83,7 @@ int resident_load(Context& context) {
             const uint64_t room_total = basalt::core::ram_tier_room(physical, resident_headroom, o.resident_pin);
             const uint64_t requested = o.resident_budget > 0 ? std::min(o.resident_budget, complement) : 0;
             // The configured budget is a ceiling. Leave room for warm-up and grow after the engine is idle.
-            if (reclaimable) load_budget = std::min(load_budget, room_avail);
+            if (reclaimable) load_budget = basalt::core::detail::pinned_arena_roof(std::min(load_budget, room_avail), total);
             const uint64_t copy = o.resident_budget > 0 ? std::min(requested, load_budget)
                                                         : std::min({auto_resident_bytes, complement, room_avail});
             const uint64_t file_bytes = complement - std::min(copy, room_total);
@@ -106,12 +106,15 @@ int resident_load(Context& context) {
         std::vector<std::pair<int32_t, int32_t>> gpu_only = peer_only;
         gpu_only.insert(gpu_only.end(), stage_held.begin(), stage_held.end());
         const auto& rank = stages.empty() ? profile : profile_all;
-        // Zero normally requests the entire complement. Keep an empty mapped source eligible for later refills.
-        if (reclaimable && !load_budget) load_budget = basalt::core::FileExpertSource::kResidentWhatFits;
+        // Zero asks for the whole complement. A sub-blob budget ranks no experts
+        // and leaves a mapped source eligible for bounded refills.
+        if (reclaimable && !load_budget) load_budget = 1;
         if (o.serve) basalt::platform::stop_memory_watchdog();
         bool resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, lend_from,
                                                      resident_headroom, load_budget, &rank, reclaimable, reclaimable);
         std::string whole_err;
+        // Reclaimable plans already keep a partial (even empty) tier on pin failure.
+        // A whole-arena retry would discard the explicit cap and block ownership.
         if (!resident_ok && o.resident_soft && !reclaimable) {
             whole_err = err;
             resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, -1, resident_headroom,

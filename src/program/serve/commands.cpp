@@ -185,7 +185,8 @@ Flow Runtime::dispatch() {
                 else finish_park_prefault(true);
             }
             if (!next_batch_window()) return Flow::error;
-            if (park_pool_active()) shed_if_low();
+            if (park_pool_active() || (basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Ok && wants_ram_ticks()))
+                shed_if_low();
             // a slot that ended its request has its last figures out with its BDONE
             stats_tick(active != (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; }));
             if (!batch_on()) stats_peer_slots();

@@ -281,6 +281,7 @@ uint64_t Engine::retreat_resident(const char* phase, bool in_prompt) {
         last_ram_top_up_ = Clock::now();
         basalt::platform::watch_resident_ram(true, src.resident_bytes());
         basalt::platform::ram_guard_refresh();
+        report_expert_tiers();
         basalt::log::info("basalt serve", "RAM -> file: %llu MiB (%s), resident %llu MiB",
                           (unsigned long long)(freed >> 20), phase, (unsigned long long)(src.resident_bytes() >> 20));
     }
@@ -307,7 +308,8 @@ int Engine::init_memory() {
             retreat_resident("idle", false);
             return 0;
         }
-        limit = basalt::core::resident_blocks::growth(free_now, reserve, o.resident_budget, src.resident_bytes());
+        const auto cap = basalt::core::detail::pinned_arena_roof(o.resident_budget, basalt::platform::total_physical_memory());
+        limit = basalt::core::resident_blocks::growth(free_now, reserve, cap, src.resident_bytes());
         const auto now = Clock::now();
         const auto cooldown = std::chrono::seconds(free_now >= reserve + (2ull << 30) ? 1 : 3);
         if (!limit || now - last_ram_top_up_ < cooldown) return 0;
@@ -319,6 +321,7 @@ int Engine::init_memory() {
         const uint64_t add = src.top_up(stages.empty() ? profile : profile_all, [&](int32_t l, int32_t e) {
             return host_res[(size_t) l * g.n_expert + (size_t) e] >= 0 || (peer.valid() && peer.has(l, e));
         }, o.resident_pin, n_top, limit);
+        // A retreat reports its own change. A no-op tick changes no tier.
         if (idle && !add) return 0;
         if (add > 0) {
             const auto total = src.resident_bytes() + (idle ? 0 : add);

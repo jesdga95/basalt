@@ -5,9 +5,6 @@
 
 namespace basalt::core::resident_blocks {
 inline constexpr uint64_t block = 256ull << 20;
-inline bool can_finish_chunk(uint64_t free, uint64_t hard, uint64_t held, int64_t elapsed_ms) {
-    return hard && free && free < hard && free >= hard / 2 && held >= hard - free && elapsed_ms < 4000;
-}
 // Sorted expert starts plus an end sentinel. Never split a variable-sized blob.
 template<class Starts>
 inline std::size_t next_boundary(const Starts& starts, std::size_t first) {
