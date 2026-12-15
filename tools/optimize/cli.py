@@ -488,6 +488,8 @@ def main(argv: list[str] | None = None) -> int:
                     bench_bin, str(Path(model_path).resolve()),
                     picks["max_context"]["config"], probe, uc, max_ctx_cap=a.max_ctx, timeout_s=a.timeout,
                 )
+                if ceiling_info and float(ceiling_info.get("spot_tg_tps", 0) or 0) <= 0:
+                    ceiling_info["spot_tg_tps"] = float(picks["max_context"].get("tg_tps", 0) or 0)
 
     oob_final = detect_out_of_bounds(factors, all_trials)
     uc_final = USE_CASES[uc_names[-1]]
@@ -503,6 +505,9 @@ def main(argv: list[str] | None = None) -> int:
 
     picks = select_picks(all_trials, metric_key=uc_final.objective)
     best = picks.get("balanced") or picks.get("fastest")
+    mc_pick = picks.get("max_context")
+    if best and mc_pick and float(mc_pick.get(uc_final.objective, 0) or 0) >= float(best.get(uc_final.objective, 0) or 0) * 0.97:
+        best = mc_pick
     cfg_path: Path | None = None
     if best:
         cfg_path = write_basalt_config(a.config_out or (out_dir / "basalt_config.json"), best["config"], str(Path(model_path).resolve()), probe)
