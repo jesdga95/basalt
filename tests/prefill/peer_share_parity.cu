@@ -431,6 +431,20 @@ int main() {
             std::printf("peer share reduced+zero_copy (active=%d, %.0f us): max abs %.3g, max rel %.3g\n",
                         (int) active, red_ms * 1e3, rmax_abs, rmax_rel);
             if (!active || rmax_rel > 1e-5) ++fail;
+
+            // Duplicate token index within one expert must disable peer-side reduction and fall back cleanly.
+            if (E > 0 && tok[0].size() >= 2) {
+                std::vector<int32_t> dup_tok = tok[0];
+                dup_tok[1] = dup_tok[0];
+                std::vector<basalt::prefill::PeerShare::Expert> ex_dup = ex;
+                ex_dup[0].tok = dup_tok.data();
+                basalt::prefill::PeerShare::Reduce red_dup{dw, (int64_t) T * K, dacc, true};
+                if (!share.run(Lz, dx, T, ex_dup, ddst, st, err, &red_dup)) throw std::runtime_error(err);
+                if (!share.join(st, err)) throw std::runtime_error(err);
+                ck(cudaStreamSynchronize(st), "share dup fallback");
+                std::printf("peer share duplicate-tok guard: active=%d (want 0)\n", (int) red_dup.active);
+                if (red_dup.active) ++fail;
+            }
             cudaFree(dw);
             cudaFree(dacc);
         }
