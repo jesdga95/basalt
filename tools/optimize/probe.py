@@ -64,6 +64,7 @@ class PackInfo:
     context_source: str = ""
     total_bytes: int = 0
     has_ple: bool = False
+    has_vision: bool = False
     has_drafter: bool = False
     has_mtp: bool = False
     has_dflash2: bool = False
@@ -474,7 +475,8 @@ def _probe_pack(model_path: Path) -> PackInfo:
     if info.context_length > 0:
         info.context_source = "pack"
     names = set(mf.names())
-    info.has_ple = any(k in n for n in names for k in ("ple", "ngram", "engram"))
+    info.has_ple = arch in ("qwen4exp", "deepseek41", "hy4flash") or any(k in n for n in names for k in ("ple", "ngram", "engram"))
+    info.has_vision = any(k in n for n in names for k in ("vision", "mmproj"))
     info.has_mtp = "mtp/dense" in names
     info.has_dflash2 = "dflash2" in names
     info.has_dmtp = "dmtp" in names

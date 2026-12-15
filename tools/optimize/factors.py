@@ -302,15 +302,16 @@ def build_factor_space(
         if prof.ram_tier in ("tight", "mid") or (host_expert_mib > 0 and ram_avail_mib < host_expert_mib * 1.4):
             factors.append(Factor("peer_exclusive", [False, True], footprint_relevant=True, description="Hold peer experts only on peer GPU"))
 
+    if _flag_supported_for_arch("ple-io", probe) and probe.pack.has_ple:
+        if prof.ram_tier != "tight" and ram_avail_mib > host_total_mib + 16384:
+            factors.append(Factor("ple_io", ["direct", "ram"], footprint_relevant=True, description="PLE n-gram table I/O"))
+        else:
+            factors.append(Factor("ple_io", ["direct"], footprint_relevant=True, description="PLE n-gram table I/O"))
+    if _flag_supported_for_arch("ple-row-cache", probe) and probe.pack.has_ple:
+        prc_levels = [1048576, 8000000, 24000000] if ram_avail_mib > 16384 else [1048576, 8000000]
+        factors.append(Factor("ple_row_cache", prc_levels, footprint_relevant=True, description="PLE n-gram row cache"))
+
     if experts_total > 0 and verdict == "ram":
-        if _flag_supported_for_arch("ple-io", probe) and probe.pack.has_ple:
-            if prof.ram_tier != "tight" and ram_avail_mib > host_total_mib + 16384:
-                factors.append(Factor("ple_io", ["direct", "ram"], footprint_relevant=True, description="PLE n-gram table I/O"))
-            else:
-                factors.append(Factor("ple_io", ["direct"], footprint_relevant=True, description="PLE n-gram table I/O"))
-        if _flag_supported_for_arch("ple-row-cache", probe) and probe.pack.has_ple:
-            prc_levels = [1048576, 8000000, 24000000] if ram_avail_mib > 16384 else [1048576, 8000000]
-            factors.append(Factor("ple_row_cache", prc_levels, footprint_relevant=True, description="PLE n-gram row cache"))
         if _flag_supported_for_arch("resident-budget-gib", probe) and (prof.ram_tier == "tight" or (host_total_mib > 0 and host_total_mib > ram_avail_mib * 0.75)):
             avail_gib = max(4, int((ram_avail_mib - 6144) // 1024))
             roof_45_gib = max(4, int((probe.hardware.ram_total_mib * 0.45) // 1024)) if probe.hardware.ram_total_mib > 0 else avail_gib
@@ -515,20 +516,36 @@ def config_to_basalt_config(cfg: dict[str, Any], model_path: str, probe: ProbeRe
         entry["max-context"] = int(cfg["max_context"])
     if cfg.get("max_running") and int(cfg["max_running"]) > 0:
         entry["max-running"] = int(cfg["max_running"])
+    if cfg.get("kv_pool"):
+        entry["kv-pool"] = True
     if cfg.get("pool_workers") and int(cfg["pool_workers"]) > 0:
         entry["pool-workers"] = int(cfg["pool_workers"])
     if cfg.get("relaxed_drafting") and float(cfg["relaxed_drafting"]) > 0:
         entry["relaxed-drafting"] = float(cfg["relaxed_drafting"])
     if cfg.get("fit_max_tokens"):
         entry["fit-max-tokens"] = True
+    if cfg.get("vision"):
+        entry["vision"] = str(cfg["vision"])
+        if cfg.get("media_cache"):
+            entry["media-cache"] = True
+    if cfg.get("reasoning_budget_tokens") and int(cfg["reasoning_budget_tokens"]) > 0:
+        entry["reasoning-budget-tokens"] = int(cfg["reasoning_budget_tokens"])
+    if cfg.get("answer_room") is not None:
+        entry["answer-room"] = cfg["answer_room"]
     if cfg.get("conversation_cache_mib") and int(cfg["conversation_cache_mib"]) > 0:
         entry["conversation-cache-mib"] = int(cfg["conversation_cache_mib"])
+        if cfg.get("conversation_cache_min_tokens") and int(cfg["conversation_cache_min_tokens"]) > 0:
+            entry["conversation-cache-min-tokens"] = int(cfg["conversation_cache_min_tokens"])
         entry["conversation-cache-eviction"] = str(cfg.get("conversation_cache_eviction", "value"))
+
+    server_sec: dict[str, Any] = {"host": "127.0.0.1", "port": 8080}
+    if cfg.get("max_running") and int(cfg["max_running"]) > 1:
+        server_sec["max-payload-mib"] = 2048
 
     doc: dict[str, Any] = {
         "version": 2,
         "models": [entry],
-        "server": {"host": "127.0.0.1", "port": 8080},
+        "server": server_sec,
     }
     engine_sec: dict[str, Any] = {}
     if cfg.get("vram_reserve_mib") and int(cfg["vram_reserve_mib"]) > 0:
@@ -570,24 +587,30 @@ def recommend_instant_config(
     largest = get_largest_context(probe.gpu_plan)
     model_max = resolve_model_max_context(probe, 0)
 
-    # Topology: use peer if baseline recommends it or VRAM is tight/ram and peer is valid
+    # Topology: keep single when the model already fits on the main GPU; use peer/split only when needed
     topo = "single"
-    if baseline.recommended_gpu_mode in probe.valid_modes and baseline.recommended_gpu_mode != "single":
-        topo = baseline.recommended_gpu_mode
-    elif verdict == "ram" and "peer" in probe.valid_modes:
-        topo = "peer"
+    if verdict != "fits":
+        if baseline.recommended_gpu_mode in probe.valid_modes and baseline.recommended_gpu_mode != "single":
+            topo = baseline.recommended_gpu_mode
+        elif verdict == "ram" and "peer" in probe.valid_modes:
+            topo = "peer"
 
-    # KV: pick near-lossless by default, or compact on tight VRAM if needed
+    # KV: pick near-lossless by default, or compact on tight VRAM / high-ctx concurrent server
     kv_levels = _filter_kv_levels(probe, "auto", False, use_case_name=use_case.name, model_max=model_max)
     kv = baseline.recommended_kv if baseline.recommended_kv in kv_levels else (kv_levels[0] if kv_levels else "fp16")
     if prof.vram_tier in ("tight", "mid") and "int8" in kv_levels:
         kv = "int8"
     elif use_case.name == "max-context":
         kv = max(kv_levels, key=lambda k: int((largest.get(k) or {}).get("starts", 0) or 0))
+    elif use_case.driver == "server" and model_max >= 524288:
+        for pref in ("nvfp4", "int8", "fp8"):
+            if pref in kv_levels:
+                kv = pref
+                break
 
     kv_starts = int((largest.get(kv) or {}).get("starts", 0) or model_max)
     target_ctx = min(model_max, kv_starts)
-    if use_case.name != "max-context":
+    if use_case.name not in ("max-context", "agents", "multi-user"):
         target_ctx = min(target_ctx, max(use_case.ctx_floor, 32768))
     target_ctx = max(use_case.ctx_floor, (target_ctx // 1024) * 1024)
 
@@ -596,20 +619,44 @@ def recommend_instant_config(
         "kv": kv,
         "max_context": target_ctx,
     }
+    if use_case.driver == "server":
+        cfg["max_running"] = use_case.parallel
+        if _flag_supported_for_arch("kv-pool", probe):
+            cfg["kv_pool"] = True
+        cfg["fit_max_tokens"] = True
+        if probe.hardware.ram_available_mib >= 131072:
+            cfg["conversation_cache_mib"] = 32768
+            cfg["conversation_cache_min_tokens"] = 8192
+            cfg["conversation_cache_eviction"] = "value"
+        elif probe.hardware.ram_available_mib >= 49152:
+            cfg["conversation_cache_mib"] = 13312
+            cfg["conversation_cache_min_tokens"] = 8192
+            cfg["conversation_cache_eviction"] = "value"
+    if probe.pack.arch in ("hy4flash", "inkling2"):
+        cfg["answer_room"] = "auto"
+        cfg["reasoning_budget_tokens"] = 4096
+    else:
+        cfg["answer_room"] = 0
+    if probe.pack.has_vision:
+        cfg["vision"] = "dynamic"
+        cfg["media_cache"] = True
     if _flag_supported_for_arch("spec", probe) and probe.gpu_plan.get("spec"):
         cfg["spec"] = int(probe.gpu_plan["spec"])
     if topo in ("peer", "split") and len(probe.hardware.gpus) >= 2 and prof.heterogeneous_gpus:
         cfg["gpu_share"] = _vram_share_ratio(probe, prof.peer_gpus if topo == "peer" else prof.split_gpus)
     if topo == "peer" and prof.ram_tier in ("tight", "mid") and _flag_supported_for_arch("peer-exclusive", probe):
         cfg["peer_exclusive"] = True
-    if verdict == "ram" and _flag_supported_for_arch("ple-io", probe) and probe.pack.has_ple:
+    if _flag_supported_for_arch("ple-io", probe) and probe.pack.has_ple:
         cfg["ple_io"] = "direct" if prof.ram_tier in ("tight", "mid") else "ram"
         if cfg["ple_io"] == "direct" and _flag_supported_for_arch("ple-row-cache", probe) and probe.hardware.ram_available_mib > 16384:
             cfg["ple_row_cache"] = 24000000 if probe.hardware.ram_available_mib >= 24576 else 8000000
     if prof.ram_tier == "tight" and probe.hardware.os_name in ("Windows", "WSL2") and _flag_supported_for_arch("ram-reserve-mib", probe):
         cfg["ram_reserve_mib"] = 4096
-    if prof.vram_tier in ("tight", "mid") and _flag_supported_for_arch("vram-reserve-mib", probe):
-        cfg["vram_reserve_mib"] = 512 if probe.hardware.os_name in ("Windows", "WSL2") else 256
+    if _flag_supported_for_arch("vram-reserve-mib", probe):
+        if prof.vram_tier in ("tight", "mid"):
+            cfg["vram_reserve_mib"] = 512 if probe.hardware.os_name in ("Windows", "WSL2") else 256
+        else:
+            cfg["vram_reserve_mib"] = 500
     return cfg
 
 
