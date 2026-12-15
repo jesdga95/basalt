@@ -36,7 +36,7 @@ Inputs
   --verify PACK      read PACK back against its source --gguf: every section's SHA-256, and every source tensor's
                      bytes (type, shape and SHA-256) at the place the pack's index and layout name; writes nothing.
                      A pack made with --nvfp4 is checked by repeating its roundings
-  --dspark FILE      deepseek41 only: the DSpark drafter GGUF, stored whole as the dspark/gguf section
+  --dspark FILE|DIR  deepseek41 only: the drafter GGUF or the matching release directory with its mtp.* shards
   --mtp-source DIR   the draft layer's BF16 tensors from `mtp_fetch.py fetch --out DIR`; without it there is no drafter
   --mtp-dense FILE   a tuned `mtp/dense` section (raw bytes, same layout as the source; needs --mtp-source); the packs
                      with a self-distilled MTP layer carry one. Its size is checked and its SHA-256 goes to meta.mtp.
@@ -272,10 +272,12 @@ def convert(a) -> None:
     if arch.needs_hf_dir != (hf_dir is not None):
         die(f"{arch.name} packs {'need' if arch.needs_hf_dir else 'take no'} --hf-dir")
     dspark = Path(a.dspark) if getattr(a, "dspark", None) else None
+    draft_dir = dspark is not None and dspark.is_dir()
     if dspark is not None:
         if not arch.dspark_ok:
             die(f"{arch.name} packs take no --dspark drafter")
-        check_dspark(dspark)
+        if not draft_dir:
+            check_dspark(dspark)
     vision = arch.side_sections and not a.no_vision
     if arch.mmproj_only and a.mmproj and not a.no_vision:
         vision = True
@@ -362,6 +364,10 @@ def convert(a) -> None:
             print("planning sections:" if dry else "writing sections:", flush=True)
             for p in export_tokenizer(model.paths[0], Path(tmp)):
                 job.file(f"tokenizer/{p.name}", p)
+            draft_sources = []
+            if draft_dir:
+                import checkpoint_deepseek41 as D
+                draft_sources = D.write_dspark(job, dspark, kv, a.name, a.workers, source_record)
             job.chunks("dense", dense.chunks())
             job.bytes("dense.index", dense.index_text())
             if experts is not None:
@@ -465,10 +471,11 @@ def convert(a) -> None:
                         job.bytes(name, data)
                     else:
                         job.file(name, src, off, size)
-            if dspark is not None:
+            if dspark and not draft_dir:
                 job.file("dspark/gguf", dspark)
+                draft_sources.append(source_record(dspark))
 
-            sources = [source_record(p) for p in model.paths + ([mmproj] if vision and base is None else []) + ([dspark] if dspark else [])]
+            sources = [source_record(p) for p in model.paths + ([mmproj] if vision and base is None else [])] + draft_sources
             meta = {
                 "format": "basalt", "version": 2, "name": a.name,
                 "converter": {"tool": "tools/convert/convert.py"},
@@ -486,7 +493,7 @@ def convert(a) -> None:
                                                             if mtp.tuned else {"tuning": None})},
                 "vision": base_meta.get("vision") if base is not None else None if not vision else {"mmproj": "vision/mmproj", "mmproj_bytes": mmproj.stat().st_size,
                                                     "extra": [v[0] for v in vision_extra]},
-                **({"dspark": dspark_record(dspark)} if dspark else {}),
+                **({"dspark": dspark_record(dict(job.rows)["dspark/gguf"])} if dspark else {}),
                 **({"dspark": base_meta["dspark"]} if base is not None and "dspark" in base_meta else {}),
                 **({"dfly2": base_meta["dfly2"]} if base is not None and "dfly2" in base_meta else {}),
                 **({"dflash2": base_meta["dflash2"]} if base is not None and "dflash2" in base_meta else {}),
@@ -572,7 +579,7 @@ def main():
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
     ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
-    ap.add_argument("--dspark", metavar="FILE", help="deepseek41: the DSpark drafter GGUF, stored whole as dspark/gguf")
+    ap.add_argument("--dspark", metavar="FILE|DIR", help="deepseek41: DSpark GGUF or (with --gguf) the matching release directory")
     ap.add_argument("--dfly", metavar="FILE", help="hy4flash: the DFly2 drafter's safetensors (model.dfly_layers.*), stored whole as dfly")
     ap.add_argument("--experts-mxfp8", metavar="LAYERS",
                     help="the layers (e.g. 0,5,10-12) whose routed experts are MXFP8, rounded once from BF16: with a gemma4 "
