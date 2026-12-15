@@ -144,6 +144,11 @@ void down_stream(int64_t cap_entries, cudaStream_t s, bool chain, const unsigned
 void iq_set_old_kernels(bool old) { g_old_kernels = old; }
 int native_grouped_gu2() { return g_gu2; }
 void native_grouped_set_gu2(int mode) { g_gu2 = mode; }
+bool native_grouped_set_dependents(bool on) {
+    const bool prev = t_dependents;
+    t_dependents = on;
+    return prev;
+}
 bool iq_old_kernels() { return g_old_kernels; }
 void iq_set_mmvq_mma(bool on) { g_mmvq_mma = on; g_mmvq_mma_min_t = 1; }   // tests: every column count
 bool iq_mmvq_mma() { return g_mmvq_mma; }
@@ -440,7 +445,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
     const auto* X = (const block_q8_1*) x_q8_1;
     const bool v1 = g_grouped_v1;
-    const bool chain = g_gu2 >= 2 && !v1 && !g_old_kernels;   // SwiGLU and down as dependents
+    const bool chain = g_gu2 >= 2 && !v1 && !g_old_kernels && t_dependents;   // SwiGLU and down as dependents
     int64_t gy = (v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
     if (chain && grid_groups <= 0 && g_dec_gy > 0 && gy > g_dec_gy) gy = g_dec_gy;
     const dim3 ggu((unsigned) ((2 * L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
