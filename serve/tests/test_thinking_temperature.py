@@ -36,6 +36,30 @@ class ThinkingTemperatureKeys(unittest.TestCase):
     def test_no_thinking_field_is_absent(self):
         self.assertEqual(self.keys({"temperature": 0.7}), ["temperature=0.7"])
 
+    def test_think_close_seq_valid_and_invalid(self):
+        checked_sampling({"think_close": -1})
+        checked_sampling({"think_close": 0})
+        checked_sampling({"think_close_seq": "623,411,30"})
+        checked_sampling({"think_close_seq": "1,2,3,4"})
+        self.assertIn(
+            "think_close_seq=623,411,30",
+            self.keys({"thinking_temperature": 0.9, "think_close": 100, "think_close_seq": "623,411,30"}),
+        )
+        for bad_tc in (-2, "100", True, 1.5):
+            with self.subTest(think_close=bad_tc):
+                with self.assertRaises(ValueError):
+                    checked_sampling({"think_close": bad_tc})
+        for bad_seq in ("100\nQUIT", "100\r\nSTOP", "100 200", "", "1,2,3,4,5", "-1", [100, 200], 100):
+            with self.subTest(think_close_seq=bad_seq):
+                with self.assertRaises(ValueError):
+                    checked_sampling({"think_close_seq": bad_seq})
+                emitted = ProcessEngine.sampling_keys(
+                    {"thinking_temperature": 0.9, "think_close": 100, "think_close_seq": bad_seq}
+                )
+                self.assertNotIn("think_close_seq=", emitted)
+                self.assertNotIn("\n", emitted)
+                self.assertNotIn("\r", emitted)
+
 
 if __name__ == "__main__":
     unittest.main()

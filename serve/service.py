@@ -51,7 +51,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         this updates, and the answer-now signal that closes the thinking at its next clean point. A request with
         logprobs also gets ("logprobs", (channel, entry, index)) for each generated token ahead of the events of its
         text: channel "reasoning", "content" or "tool" (call `index`'s tokens), entry in OpenAI's shape
-        (serve/api/logprobs.py).
+        (serve/api/logprobs.py)."""
         # A request that runs its thinking at its own temperature needs the tag that ends it: the engine reads the
         # reply's picks, so the serve sends the token id, or the ordinary tokens that spell it.
         if sampling is not None and sampling.get("thinking_temperature") is not None:
@@ -59,7 +59,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
             sampling.setdefault("think_close", self.think_close_id())
             seq = self.think_close_seq()
             if 1 < len(seq) <= 4:
-                sampling.setdefault("think_close_seq", ",".join(str(i) for i in seq))"""
+                sampling.setdefault("think_close_seq", ",".join(str(i) for i in seq))
         if live is not None:
             live.thinking = bool(thinking)
         spec = (sampling or {}).get(GRAMMAR_KEY)

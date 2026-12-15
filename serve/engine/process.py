@@ -60,6 +60,7 @@ import json
 import math
 import os
 import queue
+import re
 import signal
 import subprocess
 import threading
@@ -785,7 +786,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         if _number(tt) and _number(tc) and float(tt) >= 0.0 and int(tc) >= 0:
             keys += f" think_temp={float(tt)!r} think_close={int(tc)}"
             seq = sampling.get("think_close_seq")
-            if seq:
+            if isinstance(seq, str) and re.fullmatch(r"\d{1,10}(,\d{1,10}){0,3}", seq):
                 keys += f" think_close_seq={seq}"
         seed = sampling.get("seed")
         if _number(seed) and seed == int(seed):
@@ -831,8 +832,11 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         rk = f" reply={int(reply)}" if _number(reply) and int(reply) > 0 else ""   # the ids past it are the reply so far
         sf_mode = sampling.get("script_filter")
         sfk = f" script_filter={sf_mode}" if sf_mode in ("off", "auto", "ban-cjk", "ban-latin") else ""
-        return keys + ProcessEngine.projection_key(sampling) + bias_key(sampling.get(BIAS_KEY)) \
+        out = keys + ProcessEngine.projection_key(sampling) + bias_key(sampling.get(BIAS_KEY)) \
             + gram + gp + rk + sfk + logprobs_key(sampling.get(LOGPROBS_KEY))
+        if "\r" in out or "\n" in out or "\0" in out:
+            raise ValueError("engine sampling keys must not contain line breaks or NUL bytes")
+        return out
 
     @staticmethod
     def projection_key(sampling: dict) -> str:

@@ -532,6 +532,10 @@ def more_samplers_on(req: dict) -> list[str]:
     return on
 
 
+# 1 to 4 comma-separated non-negative token ids (the engine reads at most 4)
+THINK_CLOSE_SEQ_RE = re.compile(r"\d{1,10}(,\d{1,10}){0,3}")
+
+
 def checked_sampling(req: dict) -> None:
     """A request's sampling fields against SAMPLING_KEYS (the model file's rules): ValueError naming the first one out
     of range, so the request gets a 400 before streaming; a field left out or null takes the defaults.  A value is
@@ -540,6 +544,12 @@ def checked_sampling(req: dict) -> None:
         value = req.get(key)
         if value is not None and not ok(value):
             raise ValueError(f"{key}: expected {expected}, not {value!r}")
+    tc = req.get("think_close")
+    if tc is not None and not (_whole(tc) and tc >= -1):
+        raise ValueError(f"think_close: expected an integer >= -1, not {tc!r}")
+    tcs = req.get("think_close_seq")
+    if tcs is not None and not (isinstance(tcs, str) and THINK_CLOSE_SEQ_RE.fullmatch(tcs)):
+        raise ValueError(f"think_close_seq: expected 1 to 4 comma-separated token ids, not {tcs!r}")
     rd = req.get("relaxed_drafting")
     if rd is not None and rd is not False and not (_num(rd) and 0 <= rd <= 1):
         raise ValueError(f"relaxed_drafting: expected false or a number 0..1, not {rd!r}")
