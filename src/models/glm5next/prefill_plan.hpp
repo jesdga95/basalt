@@ -19,7 +19,7 @@
 
 namespace basalt::models::glm5next::prefillp {
 
-constexpr int kMaxChunk = 8192;            // past this, a chunk is limited by the memory bound anyway
+constexpr int kMaxChunk = 16896;            // upper bound on a single prefill chunk width
 constexpr int kMlaRows = 64;               // the rows one sparse-attention read covers: its workspace is a few MB a
                                            // row, so a window reads its attention this many rows at a time
 constexpr int kKdaRows = 256;              // the tokens one KDA run gathers and scans in a launch
@@ -51,51 +51,53 @@ inline uint64_t window_units(const Geometry& g, uint64_t context, int tokens) {
     auto pad512 = [](uint64_t c) { return (c + 511) / 512 * 512; };
     const uint64_t K = (uint64_t) g.n_used, F = (uint64_t) g.n_ff_exp;
 
-    const uint64_t per_token = 2ull * 4 * E                            // the streams, both buffers
-                             + 3ull * E                                // collapsed, normed, head-collapsed
-                             + 3ull * D                                // the KDA front's q|k|v (three D-wide slabs)
-                             + 4ull * D                                // decay, out gate, read, normed read
-                             + 2ull * g.kda_head_dim                   // the f and g paths' first projection
-                             + (uint64_t) g.n_head                     // the beta projection
-                             + (uint64_t) g.q_lora * 2                 // the low-rank query and its norm
-                             + (uint64_t) g.n_head * g.qk_dim          // the query, per head
-                             + 2ull * g.n_head * g.kv_lora             // the absorbed query, the attention's output
-                             + (uint64_t) g.n_head *               // the per-head products' head-major copy, as wide as
-                                   (g.qk_dim > g.kv_lora ? g.qk_dim : g.kv_lora)  // the wider of the two products' inputs
-                             + (g.kv_lora > g.v_dim ? g.kv_lora : g.v_dim)  // one head's product rows, staged before they
-                                                                            // join the token-major row the next stage reads
-                             + (uint64_t) g.kv_lora * 2                // the latent rows and their norm
-                             + 3ull * idw                              // indexer keys, their norm, compressor gates
-                             + (uint64_t) g.idx_heads * idw            // the indexer's query
-                             + (uint64_t) g.idx_heads                  // the indexer's query weights
-                             + wider                                   // a product's second home
-                             + 2ull * idw                              // the pools this window stages to compress
-                             + 2ull * E                                // the attention's and the FFN's output
-                             + (g.nextn > 0 ? 3ull * E : 0ull)         // the drafter's block, when the pack carries
-                                                                        // one: the next token's embedding and the
-                                                                        // [2E] row eh_proj reads
-                             + 3ull * wide                             // the dense MLP's gate, up, activation
-                             + 3ull * sh                               // the shared experts' gate, up, activation
-                             + (uint64_t) g.n_expert                   // the router's logits
-                             + 2ull * g.n_used                         // the router's ids and weights
-                             + n_top + (2 * n_top + 1) + 3             // chosen pools, cells, counts, positions, lengths
-                             + pend                                    // the tail cells
-                             + 24 * 2                                  // the two sublayers' mixes
-                             + 8 * 25                                  // the mixes' workspace (8 splits of coef+1)
-                             + 8                                       // the two constant collapse rows
-                             + K * E + 3 * K                           // a prompt's expert rows, row map, identity, tokens
-                             + 3 * F                                   // ... a launch's gate/up and SwiGLU rows
-                             + (2 * pad512(E) + pad512(F)) * 9 / 32 + 2;  // ... and chunk + launch q8_1 activations
-    // ... and the rows a window holds once, per window rather than per token
-    const uint64_t per_window = 4 * D + g.n_head                        // the recurrence's inputs for one token
-                              + 4 * g.kpool * idw                      // the pool staging's slack
-                              + kPromptTile + 3 * 4608 + 9 * 64;       // the prompt path's tile slack, its q8_1 blocks'
-                                                                        // fixed part and its blocks' rounding
-    // The per-token score row and the pool member table: what the context, not the chunk, decides.
-    const uint64_t context_rows = n_pool * (T + (uint64_t) g.kpool);
-    // cudaMalloc's per-block rounding, counted for every block grow() asks for.
-    const uint64_t rounding = (T + 1 + (g.nextn > 0 ? 2 : 0)) * 64;
-    return T * (per_token + n_pool) + context_rows + per_window + rounding;
+    // Dedicated buffers live across sublayers (streams, mHC, shared expert, router, attention cell lists, MTP)
+    const uint64_t per_token_ded = 2ull * 4 * E                        // the streams, both buffers
+                                 + 3ull * E                            // collapsed, normed, head-collapsed
+                                 + 2ull * E                            // the attention's and the FFN's output
+                                 + (g.nextn > 0 ? 3ull * E : 0ull)     // drafter block
+                                 + 3ull * sh                           // shared experts gate, up, activation
+                                 + (uint64_t) g.n_expert               // router logits
+                                 + 2ull * g.n_used                     // router ids and weights
+                                 + n_top + (2 * n_top + 1) + 3         // chosen pools, cells, counts, positions, lengths
+                                 + pend                                // tail cells
+                                 + 24 * 2 + 8 * 25 + 8                 // mHC mixes, workspace, collapse rows
+                                 + 3 * K;                              // prompt row map, identity, tokens
+    // Mutually-exclusive sublayer slabs aliased onto one shared sublayer arena in GlmForward::grow():
+    auto align64 = [](uint64_t n) { return (n + 63ull) & ~63ull; };
+    const uint64_t arena_kda = align64(T * 3ull * D) + align64(T * 2ull * g.kda_head_dim)
+                             + 4ull * align64(T * D) + align64(T * (uint64_t) g.n_head);
+    const uint64_t head_w = g.kv_lora > g.v_dim ? g.kv_lora : g.v_dim;
+    const uint64_t ht_w = g.qk_dim > g.kv_lora ? g.qk_dim : g.kv_lora;
+    const uint64_t stage_n = ((T / (uint64_t) (g.kpool > 0 ? g.kpool : 1)) + 2ull) * (uint64_t) g.kpool * idw;
+    const uint64_t mla_slot_a = (align64(T * (uint64_t) g.n_head * g.qk_dim) + align64(T * n_pool)) >
+                                 align64(T * (uint64_t) g.n_head * g.kv_lora)
+                              ? (align64(T * (uint64_t) g.n_head * g.qk_dim) + align64(T * n_pool))
+                              : align64(T * (uint64_t) g.n_head * g.kv_lora);
+    const uint64_t mla_slot_b = align64(T * (uint64_t) g.n_head * g.kv_lora) > align64(T * wider)
+                              ? align64(T * (uint64_t) g.n_head * g.kv_lora)
+                              : align64(T * wider);
+    const uint64_t arena_mla = 2ull * align64(T * (uint64_t) g.q_lora) + 2ull * align64(T * (uint64_t) g.kv_lora)
+                             + align64(T * 3ull * idw)
+                             + align64(T * (uint64_t) g.idx_heads * idw) + align64(T * (uint64_t) g.idx_heads)
+                             + mla_slot_a + mla_slot_b
+                             + align64(T * (uint64_t) g.n_head * ht_w) + align64(T * head_w)
+                             + 2ull * align64(stage_n);
+    const uint64_t arena_dmlp = 3ull * align64(T * wide);
+    const uint64_t arena_moe = align64(T * E)                          // preserves s->g_d[0..T*E) for shared_rows!
+                             + align64(T * K * E) + align64(T * 2ull * F) + align64(T * F)
+                             + align64(T * pad512(E) * 9 / 32 + 4608 + 64)
+                             + align64(T * pad512(E) * 9 / 32 + 4608 + 64)
+                             + align64(T * pad512(F) * 9 / 32 + 4608 + 64);
+    uint64_t arena_max = arena_kda;
+    if (arena_mla > arena_max) arena_max = arena_mla;
+    if (arena_dmlp > arena_max) arena_max = arena_dmlp;
+    if (arena_moe > arena_max) arena_max = arena_moe;
+    const uint64_t per_window = 4 * D + g.n_head                        // recurrence inputs for one token
+                              + kPromptTile + 16 * 64;                  // tile slack + alignment slack
+    const uint64_t pool_table = n_pool * (uint64_t) g.kpool;
+    const uint64_t rounding = (T + 32 + (g.nextn > 0 ? 2 : 0)) * 64;
+    return T * per_token_ded + arena_max + pool_table + per_window + rounding;
 }
 
 /// The 4-byte units a window of `tokens` takes for its KDA runs: kKdaRows tokens' conv rows and fronts at most, and

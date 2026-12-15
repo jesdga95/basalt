@@ -583,8 +583,10 @@ model::Result GlmSession::prefill_chunk(const model::PrefillRequest& r) {
         // a new conversation may change the topic: the counts that pick the card's victims start again
         if (core::ExpertTier* t = model_.tier()) t->forget_use();
     }
-    for (int done = 0; done < r.n_tokens; done += cap) {
-        const int piece = std::min(cap, r.n_tokens - done);
+    const int n_chunks = (r.n_tokens + cap - 1) / cap;
+    const int chunk = (r.n_tokens + n_chunks - 1) / n_chunks;
+    for (int done = 0; done < r.n_tokens; done += chunk) {
+        const int piece = std::min(chunk, r.n_tokens - done);
         if (!f->run(0, r.tokens + done, piece, r.pos + done, err)) return {model::Status::Error, err};
         if (r.progress) r.progress(done + piece);
         // The read ends here and cannot be continued, which is all `stop` asks of a model that finishes a window.
@@ -604,8 +606,9 @@ void GlmSession::open_ring(GlmForward* f, int total) {
     const uint64_t own = own_all > held ? own_all - held : 0, scratch = f->scratch_units() * 4ull;
     core::ExpertTier* t = model_.tier();
     if (t && t->partial_lend()) {
-        // the longest chunk the prompt can use whose room the tier can give, halving down to the ring's shortest
-        for (int want = std::min(total, prefillp::kMaxChunk); want >= kRingTokens; want /= 2) {
+        // Step down by 512 tokens above 4096 so intermediate chunk widths that fit are not skipped down to 4096.
+        const int top = std::min(total, prefillp::kMaxChunk);
+        for (int want = top; want >= kRingTokens; want = (want > 4096) ? std::max(4096, ((want - 1) / 512) * 512) : want / 2) {
             const uint64_t need = pm->ring_bytes() + window_cost(g, context_, want) + own + prefillp::kMargin;
             const int64_t had = t->slots();
             if (t->lend(need > scratch ? need - scratch : 0)) {

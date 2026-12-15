@@ -387,44 +387,19 @@ bool GlmForward::grow(int max_tokens, std::string& err) {
     good &= alloc(&s->hc_ws, kernels::hc_mixes_workspace_floats(T), "mHC workspace");
     good &= alloc(&s->hc_head, (size_t) T * kHcMult, "the head collapse");
     good &= alloc(&s->hsum, TE, "head collapse");
-    good &= alloc(&s->qkv, (size_t) 3 * T * D, "KDA q|k|v");   // three D-wide slabs: the front strides by T*D, not T*E
-    good &= alloc(&s->a_mid, (size_t) T * HD * 2, "KDA gate projections");
-    s->z_mid = s->a_mid + (size_t) T * HD;
-    good &= alloc(&s->a, TD, "KDA decay");
-    good &= alloc(&s->z, TD, "KDA out gate");
-    good &= alloc(&s->b_raw, (size_t) T * nH, "KDA beta");
+    // Dedicated buffers that persist across sublayers
     good &= alloc(&s->front, (size_t) D * 4 + nH, "KDA recurrence inputs");
-    good &= alloc(&s->kda_o, TD, "KDA read");
-    good &= alloc(&s->kda_n, TD, "KDA normed read");
-    good &= alloc(&s->q_lat, (size_t) T * geo_.q_lora, "MLA query latent");
-    good &= alloc(&s->q_norm, (size_t) T * geo_.q_lora, "MLA normed query latent");
-    good &= alloc(&s->lat_norm, (size_t) T * KV, "MLA normed latent");
-    good &= alloc(&s->q, (size_t) T * nH * geo_.qk_dim, "MLA query");
-    good &= alloc(&s->latent_row, (size_t) T * KV, "MLA latent");
-    good &= alloc(&s->ik, (size_t) T * IDD * 3, "indexer keys and gates");
-    s->ln_key = s->ik + (size_t) T * IDD; s->ig = s->ik + (size_t) T * IDD * 2;
-    good &= alloc(&s->iq, (size_t) T * geo_.idx_heads * IDD, "indexer query");
-    good &= alloc(&s->iw, (size_t) T * geo_.idx_heads, "indexer query weights");
-    good &= alloc(&s->q_abs, (size_t) T * nH * KV, "MLA absorbed query");
-    good &= alloc(&s->attn_h, (size_t) T * nH * KV, "MLA attention");
-    good &= alloc(&s->head_t, (size_t) T * nH * std::max(geo_.qk_dim, KV), "MLA head-major rows");
-    head_wide_ = std::max(KV, geo_.v_dim);
-    good &= alloc(&s->head_out, (size_t) T * head_wide_, "MLA per-head product rows");
-    good &= alloc(&s->tmp, (size_t) T * wider, "scratch rows");
     if (T > 1) {
         const size_t R = (size_t) std::min(T, prefillp::kKdaRows);
         good &= alloc(&s->kda_ext, ((size_t) geo_.conv - 1 + R) * 3 * D, "KDA conv rows");
         good &= alloc(&s->kda_fr, R * (4 * (size_t) D + 2 * (size_t) nH), "KDA fronts");
     }
-    good &= alloc(&s->stage_k, ((size_t) T / KP + 2) * KP * IDD, "pool staging");
-    good &= alloc(&s->stage_g, ((size_t) T / KP + 2) * KP * IDD, "pool staging");
     good &= alloc(&s->mla_ws, mla_sparse_workspace_floats(std::min(T, prefillp::kMlaRows), nH, n_sel_max), "MLA workspace");
     good &= alloc(&s->attn_out, TE, "attention output");
     good &= alloc(&s->ffn_out, TE, "FFN output");
     if (drafts_) {
         good &= alloc(&s->mtp_e, TE, "drafter embeddings");
         good &= alloc(&s->mtp_cat, TE * 2, "drafter merge rows");
-        // The cells of the window's last row outlive the window in `mtp_prev_ids_`, at the same row stride.
         if (mtp_sel_stride_ != n_sel_max) {
             cudaFree(mtp_prev_ids_);
             mtp_prev_ids_ = nullptr;
@@ -438,16 +413,12 @@ bool GlmForward::grow(int max_tokens, std::string& err) {
                 good = false;
         }
     }
-    good &= alloc(&s->g_d, (size_t) T * wide, "MLP gate");
-    good &= alloc(&s->u_d, (size_t) T * wide, "MLP up");
-    good &= alloc(&s->h_d, (size_t) T * wide, "MLP activation");
     good &= alloc(&s->sh_g, (size_t) T * sh, "shared expert gate");
     good &= alloc(&s->sh_u, (size_t) T * sh, "shared expert up");
     good &= alloc(&s->sh_h, (size_t) T * sh, "shared expert activation");
     good &= alloc(&s->rlogits, (size_t) T * geo_.n_expert, "router logits");
     good &= alloc(&s->rweights, (size_t) T * geo_.n_used, "router weights");
     good &= alloc_i(&s->rids, (size_t) T * geo_.n_used, "expert ids");
-    good &= alloc(&s->scores, (size_t) T * n_pool_max, "indexer scores");
     good &= alloc_i(&s->sel_pools, (size_t) T * n_top_max, "chosen pools");
     good &= alloc_i(&s->ids, (size_t) T * n_sel_max, "attended cells");
     good &= alloc_i(&s->out_n, (size_t) T, "chosen pool counts");
@@ -455,9 +426,83 @@ bool GlmForward::grow(int max_tokens, std::string& err) {
     good &= alloc_i(&s->cache_len, (size_t) T, "cache lengths");
     good &= alloc_i(&s->pool_idxs, (size_t) KP * n_pool_max, "pool members");
     good &= alloc_i(&s->tail_idxs, (size_t) std::max(1, KP - 1) * T, "tail cells");
-    // a prompt chunk's routed experts, batched per expert: a decode window never takes that path
-    if (good && prompt_ && T > kExpertRows)
-        good = prompt_->size(T, [&](void** p, uint64_t units) { return alloc(reinterpret_cast<float**>(p), units, "prompt experts"); });
+
+    // Mutually-exclusive sublayer slabs (KDA, MLA, DenseMLP, PromptMoe) aliased onto one shared arena
+    auto align64 = [](size_t n) { return (n + 63u) & ~size_t(63u); };
+    head_wide_ = std::max(KV, geo_.v_dim);
+    const size_t stage_n = ((size_t) T / KP + 2) * KP * IDD;
+    const size_t arena_kda = align64((size_t) 3 * T * D) + align64((size_t) T * HD * 2) + 4 * align64(TD) + align64((size_t) T * nH);
+    const size_t mla_slot_a = std::max(align64((size_t) T * nH * geo_.qk_dim) + align64((size_t) T * n_pool_max),
+                                       align64((size_t) T * nH * KV));
+    const size_t mla_slot_b = std::max(align64((size_t) T * nH * KV), align64((size_t) T * wider));
+    const size_t arena_mla = 2 * align64((size_t) T * geo_.q_lora) + 2 * align64((size_t) T * KV)
+                           + align64((size_t) T * IDD * 3)
+                           + align64((size_t) T * geo_.idx_heads * IDD) + align64((size_t) T * geo_.idx_heads)
+                           + mla_slot_a + mla_slot_b
+                           + align64((size_t) T * nH * std::max(geo_.qk_dim, KV)) + align64((size_t) T * head_wide_)
+                           + 2 * align64(stage_n);
+    const size_t arena_dmlp = 3 * align64((size_t) T * wide);
+    size_t arena_moe = 0;
+    if (prompt_ && T > kExpertRows) arena_moe = align64(TE) + prompt_->arena_units(T);
+    const size_t arena_max = std::max({arena_kda, arena_mla, arena_dmlp, arena_moe});
+    float* arena = nullptr;
+    good &= alloc(&arena, arena_max, "sublayer arena");
+    if (good) {
+        auto carve = [&](size_t& off, size_t n) -> float* {
+            float* p = arena + off;
+            off += align64(n);
+            return p;
+        };
+        // KDA slab
+        size_t off = 0;
+        s->qkv = carve(off, (size_t) 3 * T * D);
+        s->a_mid = carve(off, (size_t) T * HD * 2);
+        s->z_mid = s->a_mid + (size_t) T * HD;
+        s->a = carve(off, TD);
+        s->z = carve(off, TD);
+        s->b_raw = carve(off, (size_t) T * nH);
+        s->kda_o = carve(off, TD);
+        s->kda_n = carve(off, TD);
+        // MLA slab (attn_h aliases dead q+scores; tmp aliases dead q_abs)
+        off = 0;
+        s->q_lat = carve(off, (size_t) T * geo_.q_lora);
+        s->q_norm = carve(off, (size_t) T * geo_.q_lora);
+        s->lat_norm = carve(off, (size_t) T * KV);
+        s->latent_row = carve(off, (size_t) T * KV);
+        s->ik = carve(off, (size_t) T * IDD * 3);
+        s->ln_key = s->ik + (size_t) T * IDD;
+        s->ig = s->ik + (size_t) T * IDD * 2;
+        s->iq = carve(off, (size_t) T * geo_.idx_heads * IDD);
+        s->iw = carve(off, (size_t) T * geo_.idx_heads);
+        float* slot_a = carve(off, mla_slot_a);
+        s->q = slot_a;
+        s->scores = slot_a + align64((size_t) T * nH * geo_.qk_dim);
+        s->attn_h = slot_a;
+        float* slot_b = carve(off, mla_slot_b);
+        s->q_abs = slot_b;
+        s->tmp = slot_b;
+        s->head_t = carve(off, (size_t) T * nH * std::max(geo_.qk_dim, KV));
+        s->head_out = carve(off, (size_t) T * head_wide_);
+        s->stage_k = carve(off, stage_n);
+        s->stage_g = carve(off, stage_n);
+        // Dense MLP slab (g_d[0..TE) also holds shared_rows output during MoE!)
+        off = 0;
+        s->g_d = carve(off, (size_t) T * wide);
+        s->u_d = carve(off, (size_t) T * wide);
+        s->h_d = carve(off, (size_t) T * wide);
+        // PromptMoe slab (starts past g_d[0..TE) so shared_rows output stays intact!)
+        if (prompt_ && T > kExpertRows) {
+            size_t moff = align64(TE);
+            good = prompt_->size_aliased(
+                T,
+                [&](void** p, uint64_t units) { return alloc(reinterpret_cast<float**>(p), units, "prompt experts"); },
+                [&](void** p, uint64_t units) {
+                    *p = arena + moff;
+                    moff += align64((size_t) units);
+                    return moff <= arena_max;
+                });
+        }
+    }
     if (!good) { free_scratch(); return false; }
 
     // The head takes the unweighted mean of the four streams: the pack carries no head mix of its own because there is
