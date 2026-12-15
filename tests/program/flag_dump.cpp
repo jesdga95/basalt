@@ -67,6 +67,7 @@ void dump_common(const CommonOptions& o) {
     put("more_samplers", o.more_samplers); put("kv_floor", o.kv_floor); put("batch", o.batch);
     put("max_running", o.max_running); put("resident_budget_given", o.resident_budget_given); put("pool_affinity_given", o.pool_affinity_given);
     put("pool_workers_given", o.pool_workers_given); put("stop_eos", o.stop_eos); put("ram_reserve_mib", o.ram_reserve_mib);
+    put("commit_reserve_mib", o.commit_reserve_mib); put("commit_budget_physical_only", o.commit_budget_physical_only);
     put("eos_ids", o.eos_ids); put("gpu", o.gpu); put("gpu_mode", o.gpu_mode);
     put("gpu_share", o.gpu_share); put("gpu_plan", o.gpu_plan); put("arch", o.arch);
     put("ppl_base", o.ppl_base); put("ppl_out", o.ppl_out); put("spec", o.spec);

@@ -398,13 +398,15 @@ Basalt refuses settings that would leave the machine without memory, and never s
   other programs, or the engine's own RAM (then lower `--resident-budget-gib`). `--ram-reserve-mib 0` turns the guard off.
 - `--commit-reserve-mib` (default 0, off) is a system commit headroom checked at admission time. Windows charges GPU
   allocations and page-locked RAM to the system commit limit (RAM plus the page file), so before a start and before a
-  request that backs KV and prompt buffers, Basalt compares the headroom now with the reserve and refuses when it is
+  fresh prompt that backs KV and prompt buffers, Basalt compares the headroom now with the reserve and refuses when it is
   already below it: a start exits with a resource-unavailable error and a request returns the figures while the engine
   stays up. This is not a prediction or reservation of the allocation that follows, and it does not guarantee the
-  headroom afterwards. `--commit-budget-mode system` (default) measures the OS commit limit; `physical-only` uses the
-  smaller of it and physical RAM. Only Windows has these counters (`GetPerformanceInfo`); elsewhere the check is off with
-  one warning. Pagefile-backed headroom does not mean those pages are in active use: the check bounds the commit charge,
-  not paging.
+  headroom afterwards. It is a best-effort gate for fresh prompts: parked-conversation restoration and load-time
+  peer-tier openings are not individually checked, and concurrent requests can collectively cross the reserve because
+  headroom is read at one point. `--commit-budget-mode system` (default) measures the OS commit limit; `physical-only`
+  uses the smaller of it and physical RAM. Only Windows has these counters (`GetPerformanceInfo`); elsewhere the check is
+  off with one warning. Pagefile-backed headroom does not mean those pages are in active use: the check bounds the
+  commit charge, not paging.
 - Experts on the SSD give one warning, the same for every model: `N experts on SSD (X GiB) · free X GiB RAM`. The console
   repeats it and the stats page adds an SSD tier and turns its Experts heading amber.
 - The disk tier keeps its floor a GiB above the reserve.

@@ -16,6 +16,18 @@ inline int resolve_batch_slots(int max_running, bool serve, bool pooled) {
     return serve && pooled ? 1 : 0;
 }
 
+/// The flag parser's CountMib limit (src/model/flag_table.cpp), in MiB: the largest --commit-reserve-mib the CLI
+/// accepts.  A direct caller past it saturates instead of letting the byte conversion wrap to zero.
+inline constexpr int64_t kMaxCommitReserveMib = INT64_MAX / (1 << 20);
+
+/// The byte figure of a --commit-reserve-mib value.  Values past the parser's limit saturate at UINT64_MAX rather than
+/// wrapping, so a direct caller cannot silently turn the check off; the parser already refuses those values.
+inline uint64_t commit_reserve_bytes(int64_t reserve_mib) {
+    if (reserve_mib <= 0) return 0;
+    if (reserve_mib > kMaxCommitReserveMib) return UINT64_MAX;
+    return (uint64_t) reserve_mib << 20;
+}
+
 /// The refusal `--commit-reserve-mib` words for a budget: "" when the reserve is off, the budget is unknown, or the
 /// admission-time headroom is enough.  The start (arguments.cpp) and a request (serve/request_image.cpp) both use this
 /// rule, so the figure they refuse on cannot drift.  It is a check of the current headroom, not a prediction of the
@@ -24,7 +36,7 @@ inline std::string commit_reserve_problem(const basalt::platform::CommitBudget& 
                                           bool physical_only) {
     if (reserve_mib <= 0 || !budget.known) return {};
     const uint64_t headroom = basalt::platform::commit_headroom(budget, physical_only);
-    if (headroom >= (uint64_t) reserve_mib << 20) return {};
+    if (headroom >= commit_reserve_bytes(reserve_mib)) return {};
     return "--commit-reserve-mib " + std::to_string(reserve_mib) + ": the system commit headroom is " +
            std::to_string(headroom >> 20) + " MiB, below the reserve (" +
            (physical_only ? "physical-only" : "system") + " budget)";

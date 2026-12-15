@@ -1,5 +1,6 @@
 // tests/platform/commit_budget_test.cpp - the --commit-reserve-mib budget arithmetic and its protocol line.
 #include "basalt/platform/memory.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/protocol.hpp"
 
@@ -85,6 +86,58 @@ int main() {
         check(!commit_check_applies(0, false), "commit check off at reserve 0");
         check(commit_check_applies(2048, false), "commit check applies to a real start");
         check(!commit_check_applies(2048, true), "--gpu-plan is a planning query: no commit admission check");
+    }
+    // The byte conversion and the flag parser's CountMib bound: 2^44 MiB used to shift to zero and disable the check.
+    {
+        using basalt::program::commit_reserve_bytes;
+        using basalt::program::kMaxCommitReserveMib;
+        check(commit_reserve_bytes(0) == 0, "reserve 0 is 0 bytes");
+        check(commit_reserve_bytes(1) == (1ull << 20), "1 MiB is one mebibyte");
+        check(commit_reserve_bytes(kMaxCommitReserveMib) == ((uint64_t) kMaxCommitReserveMib << 20),
+              "the parser's largest reserve converts exactly");
+        check(commit_reserve_bytes(kMaxCommitReserveMib + 1) == UINT64_MAX, "one past the parser limit saturates");
+        check(commit_reserve_bytes(int64_t(1) << 44) == UINT64_MAX, "2^44 MiB saturates rather than wrapping to zero");
+        check(commit_reserve_bytes(INT64_MAX) == UINT64_MAX, "an out-of-range direct call saturates");
+        CommitBudget s;
+        s.known = true;
+        s.limit = 75ull << 30;
+        s.committed = 60ull << 30;
+        s.physical = 64ull << 30;
+        check(!basalt::program::commit_reserve_problem(s, int64_t(1) << 44, false).empty(),
+              "2^44 MiB refuses instead of disabling the check");
+    }
+    // The flag parser's CountMib bound, checked here because Windows builds do not include the flag_dump binary
+    // (tests/program/flag_table_test.py runs the same boundary through it on the Linux CI).
+    {
+        using basalt::model::FlagArgs;
+        using basalt::model::FlagValue;
+        using basalt::model::find_flag;
+        using basalt::model::read_flag;
+        const auto* row = find_flag("--commit-reserve-mib", nullptr);
+        check(row != nullptr, "the commit reserve flag row exists");
+        if (row != nullptr) {
+            const auto parse = [&](const char* text, bool& ok, int& code, long long& number) {
+                char name[] = "--commit-reserve-mib";
+                char value[32];
+                std::snprintf(value, sizeof value, "%s", text);
+                char* argv[] = {name, value};
+                int i = 0;
+                FlagValue v;
+                FlagArgs args(2, argv, i);
+                code = 0;
+                ok = read_flag(*row, nullptr, args, v, code);
+                number = v.number;
+            };
+            bool ok = false;
+            int code = 0;
+            long long number = 0;
+            parse("8796093022207", ok, code, number);
+            check(ok && code == 0 && number == 8796093022207LL, "the parser accepts the CountMib upper bound");
+            parse("8796093022208", ok, code, number);
+            check(!ok && code == 2, "the parser refuses one past the CountMib upper bound");
+            parse("17592186044416", ok, code, number);
+            check(!ok && code == 2, "the parser refuses 2^44 MiB");
+        }
     }
 
     // The protocol line is one complete line: the server reads stdout by lines, so the last byte is its newline.

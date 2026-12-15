@@ -39,6 +39,11 @@ CASES = [
     ("-", ["--conversation-cache-slots", "7"], None, "conversation_cache_slots=7"),   # a count: digits only
     ("-", ["--conversation-cache-slots", "7x"], 2, "--conversation-cache-slots needs a nonnegative integer within range"),
     ("-", ["--ram-reserve-mib", "9999999999999"], 2, "--ram-reserve-mib needs a nonnegative integer within range"),
+    ("-", ["--commit-reserve-mib", "0"], None, "commit_reserve_mib=0"),
+    ("-", ["--gpu-plan", "--commit-reserve-mib", "8796093022207"], None, "commit_reserve_mib=8796093022207"),
+    ("-", ["--gpu-plan", "--commit-reserve-mib", "8796093022208"], 2, "--commit-reserve-mib needs a nonnegative integer within range"),
+    ("-", ["--commit-reserve-mib", "17592186044416"], 2, "--commit-reserve-mib needs a nonnegative integer within range"),
+    ("-", ["--commit-budget-mode", "physical-only"], None, "commit_budget_physical_only=true"),
     ("-", ["--grammar", "on"], None, "grammar=true"),                                 # one of the flag's words
     ("-", ["--grammar", "maybe"], 2, "--grammar: on or off"),
     ("-", ["--pool-affinity", "cores"], 2, "basalt generate: error: unknown --pool-affinity value 'cores' (expected auto, p-cores, or all)"),

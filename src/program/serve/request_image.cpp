@@ -1,6 +1,7 @@
 // src/program/serve/request_image.cpp - what every model checks once the prompt's images are placed.
 #include "basalt/protocol.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/program/flag_rules.hpp"
 #include "request.hpp"
 
 namespace basalt::program::serve {
@@ -55,7 +56,7 @@ Flow Request::prepare_prompt() {
     if (runtime_.o.commit_reserve_mib > 0) {
         const basalt::platform::CommitBudget budget = basalt::platform::commit_budget();
         if (budget.known) {
-            const uint64_t reserve = (uint64_t) runtime_.o.commit_reserve_mib << 20;
+            const uint64_t reserve = basalt::program::commit_reserve_bytes(runtime_.o.commit_reserve_mib);
             const uint64_t headroom =
                 basalt::platform::commit_headroom(budget, runtime_.o.commit_budget_physical_only);
             if (headroom < reserve) {
