@@ -115,8 +115,7 @@ bool host_mappable(int dev) {
 }
 
 namespace {
-// Who may read and write a host VMM piece: the host, the current card, and every other card that can map host VMM
-// memory.  The device aliases of a host VMM range are read by more than the card that made it: a layer split's later
+// The host and the current card always have access. Other mappable cards need it for shared ranges: a layer split's later
 // stage with experts out of VRAM stages its PCIe groups out of the experts' RAM copy with a copy kernel on its own
 // card, and a card left out of the access list faults on that read (an illegal memory access that ends the engine).
 std::atomic<bool> g_host_all_devices{false};

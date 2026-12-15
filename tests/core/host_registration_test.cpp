@@ -4,6 +4,7 @@
 #include "basalt/platform/memory.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include <cuda_runtime.h>
+#include <cuda.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -125,6 +126,8 @@ int main() {
     basalt::platform::free_aligned(host);
 
     // Both tier layouts use the same owner, including ordinary registration and move/cleanup of a loaded span.
+    // These roundtrips and the cross-boundary kernel below exercise a split's shared mappings.
+    vmm::set_host_all_devices(true);
     std::vector<RamAllocation> allocations(2);
     require(allocations[0].allocate(chunk + 1), "allocate shared expert span");
     require(allocations[1].allocate(chunk + 1, false), "allocate ordinary fallback span");
@@ -192,6 +195,27 @@ int main() {
             std::printf("host VMM roundtrip %d\n", i);
             roundtrip(p, chunk + 1, cards);
             vmm::free_host(p, mapped);
+        }
+        vmm::set_host_all_devices(false);
+        if (host_vmm) {
+            // Inspect permissions rather than faulting a second card by reading a peer-mode range.
+            decltype(&cuMemGetAccess) access = nullptr;
+            require(vmm::driver_entry("cuMemGetAccess", access), "query host mapping permissions");
+            ck(cudaSetDevice(0));
+            uint64_t extent = 0;
+            uint8_t* local = vmm::alloc_host(chunk, extent);
+            require(local != nullptr, "card-local host mapping");
+            std::memset(local, 0x31, chunk);
+            roundtrip(local, chunk, 1);
+            for (int d = 0; d < cards; ++d) {
+                if (!vmm::host_mappable(d)) continue;
+                CUmemLocation location{CU_MEM_LOCATION_TYPE_DEVICE, d};
+                unsigned long long flags = 0;
+                require(access(&flags, &location, (CUdeviceptr) local) == CUDA_SUCCESS, "read host access");
+                require(flags == (d == 0 ? CU_MEM_ACCESS_FLAGS_PROT_READWRITE : CU_MEM_ACCESS_FLAGS_PROT_NONE),
+                        "card-local host access");
+            }
+            vmm::free_host(local, extent);
         }
         uint64_t mapped = 99;
         require(vmm::alloc_host(0, mapped) == nullptr && mapped == 0, "empty host mapping");

@@ -65,8 +65,9 @@ inline size_t integrated_free_bytes(size_t runtime_free, size_t total, uint64_t 
 ///
 /// A discrete card whose driver pages device memory out to system memory reports a per-process runtime budget rather
 /// than the card's own free memory: it can underreport an idle card by the fallback reserve and overreport when other
-/// processes already hold VRAM. NVML reports the card's own free memory, so that reading, at most the total, is what a
-/// plan can spend; without NVML, and everywhere else, the card is reported as the runtime reports it.
+/// processes already hold VRAM. Cap the plan at both the runtime budget and NVML's card-wide free memory, never above
+/// total. This can leave space unused on an idle card, but planning above either limit can make the load fail.
+/// Without NVML or paging, keep the runtime reading.
 ///
 /// An integrated GPU with a carve-out of its own, which the OS does not see, has its size in NVML: cudaMemGetInfo adds
 /// a shared segment of the OS's RAM to it and leaves out what the virtual memory API maps, so each figure is at most NVML's.

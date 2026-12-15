@@ -38,8 +38,8 @@ uint64_t granularity();
 uint64_t host_granularity();
 /// Whether GPU `dev` can be given access to host VMM memory.
 bool host_mappable(int dev);
-/// CUDA-pinned system memory accessible to the CPU, the current GPU and every other GPU host_mappable names (a layer
-/// split's later stages read the RAM copy's device aliases on their own cards).  Returns the padded mapping size for
+/// CUDA-pinned system memory accessible to the CPU and the current GPU. With all-device access enabled, later stages
+/// can also read the range on every other host-mappable GPU. Returns the padded mapping size for
 /// free_host; no portable registration is involved.
 uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped);
 /// Give host VMM ranges access on every host-mappable GPU (a layer split needs this); peer mode keeps them on the
