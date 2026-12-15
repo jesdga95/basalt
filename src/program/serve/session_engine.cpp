@@ -21,6 +21,12 @@ int SessionRuntime::init_before_input() {
     }
     conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots,
                           o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value);
+    if (o.conversation_cache_total_mib > 0) {
+        conversations->total_cap((size_t) o.conversation_cache_total_mib << 20);
+        basalt::log::info("basalt serve", "conversation cache: all parked RAM stays under %lld MiB, the idle slots' "
+                          "conversations included; the arriving one is kept",
+                          (long long) o.conversation_cache_total_mib);
+    }
     if (o.conversation_cache_mib > 0 && o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value)
         basalt::log::info("basalt serve", "conversation cache: value eviction, the least expected prefill saved per MiB leaves first");
     // Parked conversations are the one host region here nothing else pins, so left alone the OS compresses them

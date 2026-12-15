@@ -31,6 +31,7 @@ inline constexpr int prompt_cache = 6;
 inline constexpr int64_t checkpoint_pool_mib = 4096;
 inline constexpr int64_t conversation_cache_mib = 0;
 inline constexpr int64_t conversation_cache_prefault_mib = 0;
+inline constexpr int64_t conversation_cache_total_mib = 0;
 inline constexpr int conversation_cache_slots = 4;
 inline constexpr int64_t conversation_cache_min_free_mib = 2560;
 inline constexpr int64_t ram_reserve_mib = 2048;
