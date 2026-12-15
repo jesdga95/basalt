@@ -85,7 +85,12 @@ void DsparkDrafter::Impl::run_body() {
 void DsparkDrafter::Impl::run_head(int n, bool draw_stochastic) {
     const size_t V = (size_t) main.geo().n_vocab;
     kernels::native_quantize_q8_1(normed, xq, kN, n, st);
-    kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, n, st);
+    const void* vp = head_on_main ? main.vhead_proxy() : owned_vproxy;
+    if (vp && vhead_ws && kernels::q6k_vhead_supported(kN, (int) V, n)) {
+        kernels::q6k_vhead(vp, head.p, xq, logits, kN, (int) V, n, vhead_ws, st);
+    } else {
+        kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, n, st);
+    }
     const int32_t* tok0 = dtok;   // [0] = anchor, [i + 1] = the token of row i
     for (int i = 0; i < n; ++i) {
         float* wi = w1p + (size_t) i * kMarkovR;
@@ -228,7 +233,12 @@ void DsparkDrafter::Impl::run_head_batch(int S, int n, bool draw_stochastic) {
         head_in = cur;
     }
     kernels::native_quantize_q8_1(head_in, xq, kN, total_n, st);
-    kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, total_n, st);
+    const void* vp = head_on_main ? main.vhead_proxy() : owned_vproxy;
+    if (vp && vhead_ws && kernels::q6k_vhead_supported(kN, (int) V, total_n)) {
+        kernels::q6k_vhead(vp, head.p, xq, logits, kN, (int) V, total_n, vhead_ws, st);
+    } else {
+        kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, total_n, st);
+    }
     for (int i = 0; i < n; ++i) {
         float* wi = w1p + (size_t) i * S * kMarkovR;
         dspark_markov_gather_batch(w1, dtok_b, kT + 1, i, S, wi, st);
