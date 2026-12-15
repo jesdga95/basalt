@@ -153,6 +153,7 @@ Without a session ID, the server prefers the replica with the longest recently s
 yield when the preferred replica has at least two more outstanding requests than the least busy replica. Each response
 is generated on one GPU, so higher throughput comes from concurrent requests. `/metrics` reports the aggregate generation rate and each replica's
 GPU and state. When the router switches to another configured model, it waits for requests on every replica to finish.
+Detaching, attaching, promoting a replica, and loading another pack into a pool are [pool controls](pool.md).
 
 ## Shares
 

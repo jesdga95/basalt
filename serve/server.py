@@ -11,6 +11,7 @@ context are rejected with a 400, never truncated.
 """
 from __future__ import annotations
 
+import copy
 import faulthandler
 import json
 import math
@@ -697,7 +698,8 @@ def main() -> int:
                           int(flag_value(cli_engine, "--max-context") or flag_value(file_engine, "--max-context") or 0))
                          for m, _, file_engine, cli_engine in settings])
     router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
-                    queue_timeout=a.queue_timeout)
+                    queue_timeout=a.queue_timeout, allow_dynamic_models=a.allow_dynamic_models,
+                    dynamic_model_dirs=tuple(a.dynamic_model_dir or ()))
     httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port)
     page_host, page_port = (web_host, a.web_port) if split else (a.host, a.port)
     here, page = url_host(a.host), f"http://{url_host(page_host)}:{page_port}/"
@@ -773,10 +775,54 @@ def main() -> int:
         from serve.totals import totals_path_of, totals_path_for_model, totals_reset_file
         pricing_cli = getattr(a, "pricing_cli", set())
         totals_owner: dict[str, str] = {}
+        build_ctx: dict = {}
+
+        def pool_builder(primary, gpu, pack, generation, ram_share):
+            """One pool replica as a single-GPU Service: the pool's own model, or `pack` when a dynamic pack is asked
+            for. The replica carries its own RAM table share, conversation folder and engine log."""
+            ctx = build_ctx[primary]
+            m, file_engine, cli_engine, used = ctx["m"], ctx["file_engine"], ctx["cli_engine"], ctx["used"]
+            known, logs = ctx["known"], ctx["logs"]
+            m_obj = copy.copy(m)
+            model_path = m.model
+            if pack is not None and pack != m.model:
+                m_obj.model = pack
+                model_path = pack
+                if not m_obj.alias:
+                    m_obj.alias = primary.model   # keep the pool's name: the replica is not renamed to the pack's
+            m_obj.max_running_cards = None   # a single-GPU build carries one slot count, not the per-card list
+            m_obj.gpu_mode = None            # a replica is one card: no pool, peer or split mode
+            m_obj.gpu_share = None
+            try:
+                if m_obj.mock_engine:
+                    replica = build_model(m_obj, ctx["cfg"], logs, True, known)
+                    replica.gpu_indices = [gpu]
+                    replica.gpu_index = gpu
+                else:
+                    plan = model_plan(m_obj.engine_bin, model_path, str(gpu), file_engine + cli_engine)
+                    cfg = check_model(m_obj, file_engine, cli_engine, used, known, plan)
+                    suffix = f"gpu-{gpu}"
+                    args = list(cfg["args"])
+                    where = flag_value(args, "--conversation-cache-dir")
+                    if where:
+                        args += ["--conversation-cache-dir", str(Path(where) / f"{suffix}-g{generation}")]
+                    log = cfg.get("log")
+                    cfg = {**cfg, "args": args, "ram_table_share": ram_share,
+                           "log": str(Path(log).with_stem(f"{Path(log).stem}-{suffix}")) if log else log}
+                    replica = build_model(m_obj, cfg, logs, True, known)
+            except (ValueError, ModelError) as e:
+                raise ValueError(f"pool replica on GPU {gpu}: {e}") from None
+            replica.start_idle_unload(unloader=lambda idle_for=None, r=replica: router.unload(r, idle_for=idle_for))
+            replica.start_idle_sleep(announce=not ctx["shared_sleep"], name=primary.model if ctx["multi"] else None)
+            replica.on_loaded = announcer(replica, m_obj)
+            replica.telemetry = getattr(router.shared, "telemetry", None)
+            return replica
+
+        router.pool_builder = pool_builder
         for i in ok:
             if stopped.is_set():
                 return
-            m = checked[i][0]
+            m, used, file_engine, cli_engine = checked[i]
             cfgs[i]["shared_items"], cfgs[i]["name_width"] = shared_items, width
             try:
                 configs = replica_configs(cfgs[i])
@@ -811,6 +857,13 @@ def main() -> int:
                 replica.start_idle_unload(unloader=lambda idle_for=None, r=replica: router.unload(r, idle_for=idle_for))
                 replica.start_idle_sleep(announce=not shared_sleep, name=s.model if multi else None)
                 replica.on_loaded = announcer(replica, m)
+            if pool:
+                build_ctx[s] = {"m": m, "file_engine": file_engine, "cli_engine": cli_engine, "used": used,
+                                "known": known, "logs": logs, "cfg": cfgs[i], "shared_sleep": shared_sleep,
+                                "multi": multi}
+                if m.model:
+                    router.pool_pack[s] = router.pool_origin_pack[s] = os.path.realpath(m.model)
+                router.pool_ram_share[s] = configs[0].get("ram_table_share")
             router.add_service(s, i, pool)
         services = list(router.services)
         if not services:

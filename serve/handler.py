@@ -16,8 +16,8 @@ from serve.api.logs import stream_logs
 from serve.api.responses import error_body as responses_error_body
 from serve import ROOT
 from serve.api.documents import sources as document_sources
-from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
-                                 ModelUnavailable, QueueFull, QueueTimeout, ServerStarting)
+from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStartError, EngineStarting, EngineStuck,
+                                 GpuBusy, ModelBusy, ModelUnavailable, QueueFull, QueueTimeout, ServerStarting)
 from serve.security import (host_allowed, host_names_for, key_matches, origin_allowed, page_origin, peer_of,
                             remote_reason, url_host)
 from serve.live import AnswerNowRefused
@@ -72,6 +72,9 @@ OWN_PAGE_ROUTES = {
     "/v1/vram": "the VRAM reserve can be changed",
     "/v1/trace": "a trace dump can be written",
     "/v1/cache/clear": "the conversation cache can be emptied",
+    "/v1/pool/detach": "a pool replica can be detached from its pool",
+    "/v1/pool/attach": "a pool replica can be attached to its pool",
+    "/v1/pool/promote": "a staged pool replica can be promoted",
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 TURN_POLL_S = 0.5                           # how soon a request waiting for its turn notices its client left
@@ -83,6 +86,9 @@ TURN_POLL_S = 0.5                           # how soon a request waiting for its
 HTTP_BODY_S = 60.0
 # A refusal's drain holds the connection this long for a body that stops arriving, as _control_body does.
 DRAIN_BODY_S = 2.0
+# The longest a pool control's timeout_s may ask to wait: a day. The range check compares int against int, so a
+# huge JSON integer is refused by comparison, never by an OverflowError from float(); float() runs only after.
+MAX_POOL_TIMEOUT_S = 86400
 # Anthropic clients add /v1/messages to their base URL themselves, so a base URL that already ends in /v1 makes them
 # post /v1/v1/messages. These two paths mean the same as the real ones; nothing else is aliased.
 V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_tokens": "/v1/messages/count_tokens"}
@@ -97,6 +103,7 @@ WEB_PATHS = frozenset({
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
     "/load", "/unload", "/sleep", "/wake", "/models/load", "/models/unload",
     "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
+    "/v1/pool", "/v1/pool/detach", "/v1/pool/attach", "/v1/pool/promote",
 })
 WEB_PREFIXES = ("/web/", "/fonts/")
 BOTH_PATHS = frozenset({"/health", "/api/health", "/openapi.json", "/docs", "/redoc"})
@@ -490,13 +497,19 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     return self._json(503, {"status": "starting", "service": "basalt", "api_key": bool(shared.api_key),
                                             "startup": router.registry.status()}, {"Retry-After": str(RETRY_AFTER_S)})
                 shown = router.shown()
-                load = shown.load_progress()
-                body = {"status": "ok", "max_context": shown.engine.max_context, "model": shown.model,
-                        "images": shown.vision is not None, "api_key": bool(shared.api_key),
-                        "loaded": shown.loaded(), "loading": shown.loading, "service": "basalt",
+                base = router._report_base(shown)
+                replicas = router.claimed_replicas(shown)
+                loaded = bool(base is not None and base.loaded())
+                loading = any(r.loading for r in replicas)
+                loader = next((r for r in replicas if r.loading), base or shown)
+                load = loader.load_progress()
+                view = base or shown
+                body = {"status": "ok", "max_context": view.engine.max_context, "model": shown.model,
+                        "images": view.vision is not None, "api_key": bool(shared.api_key),
+                        "loaded": loaded, "loading": loading, "service": "basalt",
                         "percent": load.get("percent") if load else None, "swap": router.swap_status(),
                         **router.extra_fields()}
-                if shown.loading and getattr(shared, "health_loading_503", False):
+                if loading and (not loaded or shown not in router.pools) and getattr(shared, "health_loading_503", False):
                     # --health-loading 503: a proxy in front takes any 200 as ready; this is the load, in the shape it reads
                     pct = body["percent"]
                     message = {"ngram": "loading the n-gram table", "wake": "waking the model"}.get(
@@ -550,10 +563,21 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     self._json(200, router.slot_rows(router.shown()))
             elif path == "/v1/status":
                 if self._authorized():
-                    status = router.shown().v1_status() if router.services else {"service": "basalt"}
+                    status = router.v1_status(router.shown()) if router.services else {"service": "basalt"}
                     startup = {"startup": router.registry.status()} if router.registry is not None else {}
                     self._json(200, {**status, "models": router.models(), "swap": router.swap_status(), **startup,
                                      **router.extra_fields()})
+            elif path == "/v1/pool":
+                if self._authorized():
+                    name = parse_qs(urlsplit(self.path).query).get("model", [None])[0]
+                    if name is not None:
+                        target = router.service_for(name)
+                        if target is None or target not in router.pools:
+                            return self._json(404, {"error": {"message": f"model {name!r} is not a GPU pool"}})
+                        return self._json(200, router.pool_status(target))
+                    if not router.pools:
+                        return self._json(404, {"error": {"message": "no GPU pools configured"}})
+                    return self._json(200, router.pool_status())
             elif path in POST_ONLY_PATHS:
                 self._json(405, {"error": {"type": "invalid_request_error",
                                            "message": f"{path} answers a POST, not a GET"}}, headers={"Allow": "POST"})
@@ -663,7 +687,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         finally:
                             target.fifo.release()
                         result = "loaded"
-                    self._json(200, {"status": result, **target.v1_status()})
+                    self._json(200, {"status": result, **router.v1_status(target)})
                     return
                 if path == "/api/pricing":
                     shown = router.shown()
@@ -743,6 +767,61 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     except ValueError as e:
                         self._json(409, {"error": {"type": "server_error", "message": str(e)}})
+                    return
+                if path in ("/v1/pool/detach", "/v1/pool/attach", "/v1/pool/promote"):
+                    try:
+                        if req.get("model") is not None:
+                            router.await_model(req["model"])
+                            target = router.service_for(req["model"])
+                        else:
+                            target = router.shown()
+                        if target is None or target not in router.pools:
+                            self._json(404, {"error": {"message": "model is not a GPU pool"}})
+                            return
+                        gpu = req.get("gpu")
+                        if not isinstance(gpu, int) or isinstance(gpu, bool):
+                            raise ValueError("gpu: an integer GPU index")
+                        for key in ("sleep", "wait", "force", "stage", "promote", "roll"):
+                            if key in req and not isinstance(req[key], bool):
+                                raise ValueError(f"{key}: a boolean")
+                        timeout_s = req.get("timeout_s")
+                        if timeout_s is not None:
+                            if (isinstance(timeout_s, bool)
+                                    or not isinstance(timeout_s, (int, float))
+                                    or (isinstance(timeout_s, float) and not math.isfinite(timeout_s))
+                                    or timeout_s <= 0 or timeout_s > MAX_POOL_TIMEOUT_S):
+                                raise ValueError(f"timeout_s: a positive number of seconds up to {MAX_POOL_TIMEOUT_S}")
+                            timeout_s = float(timeout_s)
+                        pack = req.get("pack")
+                        if pack is not None and (not isinstance(pack, str) or not pack):
+                            raise ValueError("pack: a non-empty string")
+                        wait_kw = {} if timeout_s is None else {"timeout_s": timeout_s}
+                        if path == "/v1/pool/detach":
+                            out = router.pool_detach(target, gpu, sleep=req.get("sleep", False),
+                                                     wait=req.get("wait", True), force=req.get("force", False),
+                                                     **wait_kw)
+                            code = 202 if out.get("status") == "draining" else 200
+                        elif path == "/v1/pool/attach":
+                            out = router.pool_attach(target, gpu, pack=pack, stage=req.get("stage", False),
+                                                     promote=req.get("promote", False),
+                                                     roll=req.get("roll", True), **wait_kw)
+                            code = 200
+                        else:
+                            out = router.pool_promote(target, gpu, roll=req.get("roll", True), **wait_kw)
+                            code = 200
+                        self._json(code, out)
+                    except KeyError as e:
+                        self._json(404, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                    except PermissionError as e:
+                        self._json(403, {"error": {"type": "permission_error", "message": str(e)}})
+                    except TimeoutError as e:
+                        self._json(504, {"error": {"type": "server_error", "message": str(e)}})
+                    except ModelBusy as e:
+                        self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
+                    except (EngineStartError, GpuBusy, EngineDied, EngineStuck) as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    except ValueError as e:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                     return
                 requested = req.get("model")
                 # llama.cpp's tokenizer and template routes name no model: the shown one's tokenizer, as /props describes it

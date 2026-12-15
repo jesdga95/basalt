@@ -567,6 +567,12 @@ max-queue.doc = {type = "integer", default = "off", text = "The most requests wa
 queue-timeout.flag = {value = "SECONDS", type = "float", default = 0}
 queue-timeout.help = "the longest a request waits for its model's turn; then it gets a 503 with Retry-After (0 = no limit, the default)"
 queue-timeout.doc = {type = "seconds", default = "off", text = "The longest a request waits for its model's turn; then it gets a 503 with `Retry-After`. [models](models.md#queue-limits)"}
+allow-dynamic-models.flag = {action = "switch"}
+allow-dynamic-models.help = "let a pool replica load a model pack other than its own --model file (POST /v1/pool/attach with \"pack\"); off, a replica loads only its own model"
+allow-dynamic-models.doc = {type = "switch", default = "off", text = "Let `POST /v1/pool/attach` load a model pack other than the model's own `model` file. Off: a pool replica loads only its own model. [pool](pool.md)"}
+dynamic-model-dir.flag = {value = "DIR", action = "append", path = true}
+dynamic-model-dir.help = "a directory a pool replica may load a pack from (repeatable); packs under it are allowed without --allow-dynamic-models"
+dynamic-model-dir.doc = {type = "directory, repeatable", default = "none", text = "A directory `POST /v1/pool/attach` may load a pack from, repeatable. Packs under it are allowed without `allow-dynamic-models`. [pool](pool.md)"}
 idle-sleep.flag = {value = "SECONDS", type = "float", scope = "entry"}
 idle-sleep.help = "put the model to sleep after this many seconds without requests: its VRAM is freed, its RAM copy, conversations and learned expert placement stay, and the next request wakes it in a few seconds (Linux; the driver suspends the engine's GPU state)"
 idle-sleep.doc = {type = "seconds", default = "off", text = "Sleep after this long idle: VRAM freed, RAM kept, wake in seconds. Linux only. [running](../running.md#sleep---idle-sleep)"}

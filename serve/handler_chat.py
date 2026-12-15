@@ -47,7 +47,13 @@ class ChatRoutes:
         stop_strings(req)                                 # likewise a bad stop
         self._open_live("chatcmpl-" + uuid.uuid4().hex[:24], req)
         req[LOGPROBS_KEY] = checked_logprobs(req)         # and a bad logprobs / top_logprobs
+        pre_dialect = self.svc.dialect
         self._take_turn(bool(req.get("stream")), messages=messages)
+        if self.svc.dialect is not pre_dialect:          # the turn bound a replica of another dialect
+            tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
+            self.svc.require_grammar(req.get("response_format"))
+            req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
+                tools, req.get("tool_choice"), req.get("tools"), req.get("response_format")))
         self.svc.load()
         req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
         ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
@@ -238,7 +244,16 @@ class ChatRoutes:
         except ValueError as e:
             raise ResponsesError(str(e), "stop") from None
         self._open_live(responses_api.new_id("resp"), req)
+        pre_dialect = self.svc.dialect
         self._take_turn(bool(req.get("stream")), messages=messages)
+        if self.svc.dialect is not pre_dialect:          # the turn bound a replica of another dialect
+            tools, force = forced_call(choice, tools, self.svc.dialect.forced_opening)
+            try:
+                self.svc.require_grammar(responses_api.text_format(req))
+            except ValueError as e:
+                raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
+            req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
+                tools, choice, req.get("tools"), responses_api.text_format(req)))
         self.svc.load()
         try:
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, req.get("max_output_tokens") or 0, force=force,
@@ -271,7 +286,17 @@ class ChatRoutes:
         req[LOGPROBS_KEY] = checked_logprobs(req)         # Basalt's logprobs, as Chat Completions takes them
         stop_strings(req)                                 # likewise a bad stop
         self._open_live("msg_" + uuid.uuid4().hex[:24], req)
+        pre_dialect = self.svc.dialect
         self._take_turn(bool(req.get("stream")), messages=messages)
+        if self.svc.dialect is not pre_dialect:          # the turn bound a replica of another dialect
+            tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
+            try:
+                self.svc.require_grammar(response_format)
+            except ValueError as e:
+                raise ValueError(str(e).replace("response_format json_schema and json_object",
+                                                "output_config.format json_schema")) from None
+            req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
+                tools, req.get("tool_choice"), req.get("tools"), response_format))
         self.svc.load()
         ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
                                              image_access=self._image_access())
