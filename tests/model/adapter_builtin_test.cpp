@@ -151,6 +151,22 @@ int main(int argc, char** argv) {
         return o->lossy;
     };
     if (const model::ModelAdapter* q = model::find_adapter("qwen4exp")) {
+        const auto o = q->make_options();
+        o->spec_given = true;
+        o->spec = 1;
+        check(q->planned_spec(*o) == 0, "qwen4exp plans plain decode with --spec 1");
+        o->spec = 2;
+        check(q->planned_spec(*o) == 4, "qwen4exp plans two extra rows for prompt lookup");
+        o->spec = 7;
+        check(q->planned_spec(*o) == 8, "qwen4exp caps the lookup window at the verifier width");
+        o->spec = 6;
+        o->suffix_draft = 0;
+        check(q->planned_spec(*o) == 6, "qwen4exp keeps --spec without prompt lookup");
+        o->suffix_draft = 3;
+        o->mtp_max_t = 4;
+        check(q->planned_spec(*o) == 6, "qwen4exp keeps --spec with a separate MTP cap");
+
+
 #ifdef BASALT_MODEL_QWEN4EXP
         models::qwen4exp::Options loop;
         loop.serve = true;
@@ -370,3 +386,4 @@ int main(int argc, char** argv) {
     }
     return failures ? 1 : 0;
 }
+

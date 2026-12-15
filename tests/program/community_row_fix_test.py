@@ -95,30 +95,11 @@ with tempfile.TemporaryDirectory() as d:
     odd = os.path.join(d, "odd.json")
     cb.write_text(odd, cb.canonical_row(row(True)))
     files = real_files + [odd]
+    ran = subprocess.run([exe, "--ids", "-"], input="\n".join(files) + "\n", capture_output=True, text=True, encoding="utf-8")
     want = [cb.row_id(json.loads(cb.read_text(f))) for f in files]
-    # Windows limits a command line to 32767 characters and the run folder has ~450 rows, so the ids go in
-    # chunks and are concatenated; the duplicate check below is global for the same reason.
-    def chunked(seq, size=200):
-        return [seq[i:i + size] for i in range(0, len(seq), size)]
-
-    got, failed_run = [], None
-    for chunk in chunked(files):
-        r = subprocess.run([exe, "--ids", *chunk], capture_output=True, text=True)
-        if r.returncode != 0:
-            failed_run = r
-            break
-        got.extend(r.stdout.split())
-    report(f"ids of {len(files)} files match row_id", failed_run is None and got == want,
-           (failed_run.stdout if failed_run else "")[:200], (failed_run.stderr if failed_run else ""))
-
-    dup_ok = len(set(want)) == len(want)   # the ids are the setup ids, so uniqueness is the duplicate rule
-    for chunk in chunked(real_files):
-        r = subprocess.run([exe, "--dup", *chunk], capture_output=True, text=True)
-        if r.returncode != 0 or r.stdout.strip():
-            dup_ok = False
-            break
-    report("the real runs hold no duplicate setup", dup_ok and check(os.path.join(root, "docs", "community"))[0] == 0,
-           "" if dup_ok else "a chunked --dup run reported duplicates or failed")
+    report(f"ids of {len(files)} files match row_id", ran.returncode == 0 and ran.stdout.split() == want, ran.stdout[:200], ran.stderr)
+    ran = subprocess.run([exe, "--dup", "-"], input="\n".join(real_files) + "\n", capture_output=True, text=True, encoding="utf-8")
+    report("the real runs hold no duplicate setup", ran.returncode == 0 and ran.stdout.strip() == "" and check(os.path.join(root, "docs", "community"))[0] == 0, ran.stdout)
 
     # the setup rule: (name, change, same setup?); C++ and Python agree on each, and the checker refuses the pairs that
     # have two ids (a row that lacks a field matches the row that has it)

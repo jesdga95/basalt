@@ -64,6 +64,10 @@ public:
     int64_t max_cells() const { return pages_ * page_cells_; }
     /// The cells every array has backed now (a whole number of pages).
     int64_t cells() const { return cells_; }
+    /// What an array of `pages` pages of `page_bytes` (`page_cells` cells each) and a tail of `tail_bytes` maps to back the
+    /// first `cells` cells and `margin_cells` past them: whole pages and whole granules of `gran` bytes, at most the array.
+    static uint64_t array_bytes(uint64_t page_bytes, uint64_t tail_bytes, int64_t pages, int64_t page_cells, int64_t margin_cells,
+                                uint64_t gran, int64_t cells);
     /// VRAM backing the arrays now, and what backing the first `cells` cells takes.
     uint64_t mapped_bytes() const;
     uint64_t bytes_for(int64_t cells) const;

@@ -142,6 +142,25 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
 
 ExpertCache::~ExpertCache() { close(); }
 
+ExpertCache::Segments ExpertCache::segments(uint64_t want, int64_t seg_bytes, int64_t tail_bytes, uint64_t g) {
+    Segments sg;
+    sg.total = (want + g - 1) / g * g;
+    // uniform segments (--vram-elastic), or large head segments then granule-sized ones over the elastic tail
+    const uint64_t seg = seg_bytes > 0 ? ((uint64_t) seg_bytes + g - 1) / g * g : g;
+    const uint64_t tail = std::min<uint64_t>(sg.total, (uint64_t) std::max<int64_t>(tail_bytes, 0) / g * g);
+    const uint64_t head_end = seg_bytes > 0 ? 0 : sg.total - tail;
+    const uint64_t head_seg = std::max<uint64_t>(g, (1ull << 30) / g * g);
+    sg.seg = (int64_t) seg;
+    sg.head_end = (int64_t) head_end;
+    for (uint64_t at = 0; at < sg.total;) {
+        const uint64_t n = at < head_end ? std::min(head_seg, head_end - at) : std::min(seg, sg.total - at);
+        sg.off.push_back((int64_t) at);
+        sg.size.push_back((int64_t) n);
+        at += n;
+    }
+    return sg;
+}
+
 // ---- the segmented arena (--vram-elastic, and the tail the elastic KV pools borrow).  One address range for the
 // whole arena, backed by physical segments (vmm.hpp), and the tail's segments unmapped / mapped again later.  Nothing
 // here runs unless a segment size or an elastic tail was set.
@@ -156,34 +175,24 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
         err = "ExpertCache: cannot read the driver's allocation granularity";
         return false;
     }
-    const uint64_t total = (want + g - 1) / g * g;
-    // uniform segments (--vram-elastic), or large head segments then granule-sized ones over the elastic tail
-    const uint64_t seg = seg_req_ > 0 ? ((uint64_t) seg_req_ + g - 1) / g * g : g;
-    const uint64_t tail = std::min<uint64_t>(total, (uint64_t) std::max<int64_t>(tail_req_, 0) / g * g);
-    const uint64_t head_end = seg_req_ > 0 ? 0 : total - tail;
-    const uint64_t head_seg = std::max<uint64_t>(g, (1ull << 30) / g * g);
-    seg_ = (int64_t) seg;
-    head_end_ = (int64_t) head_end;
-    base_ = vmm::reserve(total);
+    const Segments sg = segments(want, seg_req_, tail_req_, g);
+    seg_ = sg.seg;
+    head_end_ = sg.head_end;
+    base_ = vmm::reserve(sg.total);
     if (base_ == nullptr) {
         err = "ExpertCache: cannot reserve the address range of the segmented expert cache";
         return false;
     }
-    reserved_ = total;
-    for (uint64_t at = 0; at < total;) {
-        const uint64_t n = at < head_end ? std::min(head_seg, head_end - at) : std::min(seg, total - at);
-        segs_.push_back(0);
-        seg_off_.push_back((int64_t) at);
-        seg_size_.push_back((int64_t) n);
-        at += n;
-    }
+    reserved_ = sg.total;
+    layout_ = sg;
+    segs_.assign(layout_.off.size(), 0);
     for (size_t i = 0; i < segs_.size(); ++i) {
-        segs_[i] = vmm::map(base_ + seg_off_[i], (uint64_t) seg_size_[i]);
+        segs_[i] = vmm::map(base_ + layout_.off[i], (uint64_t) layout_.size[i]);
         if (segs_[i] == 0) {
             char buf[200];
             std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc failed: segment %zu of %zu (%.2f GiB) of the "
                           "segmented cache could not be allocated", i + 1, segs_.size(),
-                          (double) seg_size_[i] / 1073741824.0);
+                          (double) layout_.size[i] / 1073741824.0);
             err = buf;   // "cudaMalloc failed": the auto cache's smaller-retry path reads it as an allocation failure
             release_segmented();
             return false;
@@ -196,11 +205,10 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
 void ExpertCache::release_segmented() {
     if (base_ != nullptr) cudaDeviceSynchronize();
     for (size_t i = 0; i < segs_.size(); ++i)
-        if (segs_[i] != 0) vmm::unmap(base_ + seg_off_[i], (uint64_t) seg_size_[i], segs_[i]);
+        if (segs_[i] != 0) vmm::unmap(base_ + layout_.off[i], (uint64_t) layout_.size[i], segs_[i]);
     if (base_ != nullptr && reserved_ > 0) vmm::release_range(base_, reserved_);
     segs_.clear();
-    seg_off_.clear();
-    seg_size_.clear();
+    layout_ = Segments{};
     mapped_segs_ = 0;
     reserved_ = 0;
     base_ = nullptr;
@@ -208,7 +216,7 @@ void ExpertCache::release_segmented() {
 
 int64_t ExpertCache::mapped_bytes() const {
     if (segs_.empty()) return base_ != nullptr ? full_bytes() : 0;
-    return mapped_segs_ > 0 ? seg_off_[(size_t) mapped_segs_ - 1] + seg_size_[(size_t) mapped_segs_ - 1] : 0;
+    return mapped_segs_ > 0 ? layout_.off[(size_t) mapped_segs_ - 1] + layout_.size[(size_t) mapped_segs_ - 1] : 0;
 }
 
 int64_t ExpertCache::slots_within(int64_t bytes) const {
@@ -219,29 +227,35 @@ int64_t ExpertCache::slots_within(int64_t bytes) const {
     return (int64_t) (std::upper_bound(off_.begin() + 1, off_.end(), (uint64_t) bytes) - (off_.begin() + 1));
 }
 
-int64_t ExpertCache::slots_after_shrink(int64_t keep_bytes) const {
+int64_t ExpertCache::Segments::kept_after_shrink(int64_t keep_bytes, int64_t mapped) const {
     int64_t keep = 0;
-    while (keep < (int64_t) segs_.size() && seg_off_[(size_t) keep] < keep_bytes) ++keep;
-    if (segs_.empty() || keep >= mapped_segs_) return slots();
-    const int64_t kept = keep > 0 ? seg_off_[(size_t) keep - 1] + seg_size_[(size_t) keep - 1] : 0;
-    return slots_within(kept);
+    while (keep < (int64_t) off.size() && off[(size_t) keep] < keep_bytes) ++keep;
+    if (off.empty() || keep >= mapped) return -1;
+    return keep > 0 ? off[(size_t) keep - 1] + size[(size_t) keep - 1] : 0;
+}
+
+int64_t ExpertCache::Segments::start_below(int64_t pos, int64_t mapped) const {
+    if (off.empty() || pos <= 0) return -1;
+    const int64_t n = std::min<int64_t>((int64_t) off.size(), mapped);   // starts at or past the mapped end are no candidates
+    int64_t lo = 0, hi = n;   // the count of mapped starts below `pos`; the offsets are ascending (segments() lays them out in order)
+    while (lo < hi) {
+        const int64_t mid = lo + (hi - lo) / 2;
+        if (off[(size_t) mid] < pos) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo > 0 ? off[(size_t) (lo - 1)] : -1;
+}
+
+int64_t ExpertCache::slots_after_shrink(int64_t keep_bytes) const {
+    const int64_t kept = layout_.kept_after_shrink(keep_bytes, mapped_segs_);
+    return kept < 0 ? slots() : slots_within(kept);
 }
 
 // The largest segment start below `pos` among the segments mapped now: `shrink` keeps the segments whose
 // start is below the keep, so this is the boundary a keep at `pos` would stop at - the last mapped
 // segment's own start when `pos` is the mapped end.  -1 when there is none (not segmented, or one segment).
-// Read-only; the same `seg_off_[i] < pos` rule `shrink` and `slots_after_shrink` select with.
-int64_t ExpertCache::seg_start_below(int64_t pos) const {
-    if (segs_.empty() || pos <= 0) return -1;
-    const int64_t n = std::min<int64_t>((int64_t) segs_.size(), mapped_segs_);   // starts at or past the mapped end are no candidates
-    int64_t lo = 0, hi = n;   // the count of mapped starts below `pos`; seg_off_ is ascending (open_segmented lays them out in order)
-    while (lo < hi) {
-        const int64_t mid = lo + (hi - lo) / 2;
-        if (seg_off_[(size_t) mid] < pos) lo = mid + 1;
-        else hi = mid;
-    }
-    return lo > 0 ? seg_off_[(size_t) (lo - 1)] : -1;
-}
+// Read-only; the same `layout_.off[i] < pos` rule `shrink` and `slots_after_shrink` select with.
+int64_t ExpertCache::seg_start_below(int64_t pos) const { return layout_.start_below(pos, mapped_segs_); }
 
 bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
     if (segs_.empty()) {
@@ -249,7 +263,7 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
         return false;
     }
     int64_t keep = 0;   // the segments [0, keep) hold the first keep_bytes
-    while (keep < (int64_t) segs_.size() && seg_off_[(size_t) keep] < keep_bytes) ++keep;
+    while (keep < (int64_t) segs_.size() && layout_.off[(size_t) keep] < keep_bytes) ++keep;
     if (keep >= mapped_segs_) return true;
     if (cudaDeviceSynchronize() != cudaSuccess) {
         err = std::string("the device failed before the cache shrank: ") + cudaGetErrorString(cudaGetLastError());
@@ -266,7 +280,7 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
             }
     };
     for (int64_t i = mapped_segs_ - 1; i >= keep; --i) {
-        if (!vmm::unmap(base_ + seg_off_[(size_t) i], (uint64_t) seg_size_[(size_t) i], segs_[(size_t) i])) {
+        if (!vmm::unmap(base_ + layout_.off[(size_t) i], (uint64_t) layout_.size[(size_t) i], segs_[(size_t) i])) {
             err = "the driver refused to release an expert-cache segment";
             retire();
             return false;
@@ -286,9 +300,9 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
         return false;
     }
     while (mapped_segs_ < (int64_t) segs_.size() &&
-           seg_off_[(size_t) mapped_segs_] + seg_size_[(size_t) mapped_segs_] <= want_bytes) {
+           layout_.off[(size_t) mapped_segs_] + layout_.size[(size_t) mapped_segs_] <= want_bytes) {
         const size_t i = (size_t) mapped_segs_;
-        segs_[i] = vmm::map(base_ + seg_off_[i], (uint64_t) seg_size_[i]);
+        segs_[i] = vmm::map(base_ + layout_.off[i], (uint64_t) layout_.size[i]);
         if (segs_[i] == 0) {
             (void) cudaGetLastError();
             err = "the driver has no VRAM for another expert-cache segment";

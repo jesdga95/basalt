@@ -7,6 +7,7 @@ import time
 
 from serve.engine.mock import Engine
 from serve.frontend import LITERAL_TAGS, ChatTemplate
+from serve.prompt import CTX_SLACK
 from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
 from serve.util.lazy import Lazy
@@ -35,6 +36,9 @@ WRAP_SOFT_MAX = 32          # tokens a budget wrap that stops the engine softly 
 QUOTE_CONTINUE_MAX = 8      # markers the answer may end on inside a quote that the reply goes on past
 QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep-alive this often
 KEEPALIVE_S = 10.0          # a stream quiet this long (a held-back tool argument) gets a keep-alive
+# the engine ended a running request with finish `room`: the KV pool could not back its next tokens
+KV_GROW_ERR = ("the KV pool had no room for this conversation to grow while every running request waited for room; "
+               "the conversation is kept, so asking again continues it")
 # live tok/s is a windowed rate: a mean since the first token spikes at the start of an answer
 RATE_WINDOW_S = 2.0
 RATE_SAMPLES = 1024         # (time, generated) samples kept per request: the window at up to ~500 tok/s, one per token
@@ -73,6 +77,31 @@ def prompt_tokens_seen(prompt_tokens: int, last: dict) -> int:
     if read is None or last.get("finish") != "cancel":
         return prompt_tokens
     return min(prompt_tokens, int(last.get("reused") or 0) + int(read))
+
+
+def pass_effective(engine, pass_last0, cap: int, max_new: int, n: int, seg_len: int,
+                   *, rest_of_ctx: bool = False, drained: bool = False, live: bool = False) -> tuple[int, int, bool]:
+    """Effective pass cap, remaining physical room, and whether the pass reached its cap."""
+    run_last = getattr(engine, "last", None)
+    fresh_last = run_last if isinstance(run_last, dict) and run_last is not pass_last0 else None
+    pp = engine.prompt_progress() if hasattr(engine, "prompt_progress") else {}
+    last_cap = fresh_last.get("effective_cap") if fresh_last is not None else None
+    last_prompt = fresh_last.get("effective_prompt") if fresh_last is not None else None
+    eff_cap = (pp.get("cap") or last_cap) if live else (last_cap or pp.get("cap"))
+    eff_prompt = (pp.get("prompt") or last_prompt) if live else (last_prompt or pp.get("prompt"))
+    pass_cap = min(cap, int(eff_cap)) if eff_cap and int(eff_cap) > 0 else cap
+    ctx_now = getattr(engine, "max_context", 0) or getattr(engine, "known_ctx", 0)
+    room_left = max_new - n
+    if pass_cap < cap:
+        room_left = min(room_left, pass_cap - seg_len)
+    if rest_of_ctx and eff_prompt and ctx_now > 0:
+        room_left = min(room_left, ctx_now - CTX_SLACK - int(eff_prompt) - seg_len)
+    room_left = max(0, room_left)
+    hit_cap = (
+        room_left == 0
+        or (drained and fresh_last is not None and fresh_last.get("finish") == "length")
+    )
+    return pass_cap, room_left, hit_cap
 
 
 READ_PRINT_EVERY = 5.0      # seconds between the prompt-reading lines

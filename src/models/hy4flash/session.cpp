@@ -1,5 +1,7 @@
 // src/models/hy4flash/session.cpp - Session construction and card setup, the solo graphs, slot state release, and the card store, load and switch.
 #include "models/hy4flash/session_internal.hpp"
+#include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/vmm.hpp"
 
 namespace basalt::models::hy4flash {
 
@@ -175,13 +177,8 @@ bool Session::init_card(int card, std::string& err) {
     }
     {
         const auto aligned = [](uint64_t b) { return (b + 255) & ~(uint64_t) 255; };
-        uint64_t bytes = 0;
-        for (int l = 0; l < g_.n_layers; ++l)
-            if (m_.card_of(l) == card) bytes += g_.swa[(size_t) l] ? aligned(ring_bytes()) : 2 * aligned(raw_bytes());
         const uint64_t logits_b = card == head ? aligned((uint64_t) kMaxWindow * g_.n_vocab * 4) : 0;
-        const uint64_t lp_b = card == head ? aligned(((uint64_t) bk::row_logprobs_scratch_floats(kMaxWindow, (int) g_.n_vocab) +
-                                                      (uint64_t) kMaxWindow * (bk::kLogprobStride + 1)) * 4) : 0;
-        uint8_t* at = (uint8_t*) pk.add_fixed(bytes + logits_b + lp_b, err);
+        uint8_t* at = (uint8_t*) pk.add_fixed(m_.slot_fixed_bytes(card), err);
         if (!at) return false;
         for (int l = 0; l < g_.n_layers; ++l) {
             if (m_.card_of(l) != card) continue;
@@ -373,6 +370,49 @@ void Session::set_card(int to) {
 std::unique_ptr<model::ModelSession> make_session(Hy4Model& model, std::string& err) {
     auto s = std::make_unique<Session>(model);
     if (!s->init(err)) return nullptr;
+    return s;
+}
+
+uint64_t Hy4Model::cache_row_bytes() const { return cache_fp8() ? kFp8RowBytes : (uint64_t) kRowWidth * (cache_f32() ? 4 : 2); }
+
+uint64_t Hy4Model::ring_bytes() const { return (uint64_t) (pack_.geo.window + kSwaStep) * kRowWidth * (cache_f32() ? 4 : 2); }
+
+uint64_t Hy4Model::raw_bytes() const { return (uint64_t) kRawRing * pack_.geo.idx_dim * 4; }
+
+uint64_t Hy4Model::slot_buffer_bytes(int card) const {
+    const auto take = [](uint64_t b) { return core::cuda_malloc_bytes(std::max<uint64_t>(b, 16)); };   // core::device_take
+    const bool head = card == head_card();
+    return take(8) + (head ? take((uint64_t) kMaxWindow * pack().geo.n_embd * 4) + take(4 * 32) : 0);   // ra_mark_; fin_, pick_
+}
+
+uint64_t Hy4Model::slot_fixed_bytes(int card) const {
+    const Geometry& g = pack_.geo;
+    const auto aligned = [](uint64_t b) { return (b + 255) & ~(uint64_t) 255; };
+    uint64_t bytes = 0;
+    for (int l = 0; l < g.n_layers; ++l)
+        if (card_of(l) == card) bytes += g.swa[(size_t) l] ? aligned(ring_bytes()) : 2 * aligned(raw_bytes());
+    if (card == head_card())
+        bytes += aligned((uint64_t) kMaxWindow * g.n_vocab * 4) +
+                 aligned(((uint64_t) bk::row_logprobs_scratch_floats(kMaxWindow, (int) g.n_vocab) + (uint64_t) kMaxWindow * (bk::kLogprobStride + 1)) * 4);
+    return bytes;
+}
+
+core::KvFloorShape Hy4Model::kv_floor_shape(int card) const {
+    const Geometry& g = pack_.geo;
+    const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
+    const uint64_t fixed = slot_fixed_bytes(card), row = cache_row_bytes(), key = pool_key_bytes();
+    int sparse = 0;   // the card's sparse layers: each a latent cache and a pooled-key cache over the whole context
+    for (int l = 0; l < g.n_layers; ++l) sparse += card_of(l) == card && !g.swa[(size_t) l];
+    const int64_t ctx = context();
+    core::KvFloorShape s;
+    s.label = cards() > 1 ? "CUDA" + std::to_string(card_device(card)) : std::string();
+    s.plan.slots = sessions();
+    s.plan.context = ctx;
+    s.plan.conv = [=](int64_t p) {
+        const uint64_t q = (uint64_t) std::min(p, ctx);
+        return core::kv_pages(fixed, gran) + (uint64_t) sparse * (core::kv_pages(q * row, gran) + core::kv_pages(q * key, gran));
+    };
+    s.after = core::ExpertTier::least_free(tier_spec(card), expert_tier_reserve());   // the tier's staging is pinned host memory
     return s;
 }
 

@@ -90,6 +90,10 @@ int64_t choose_resident_room(const std::vector<uint64_t>& slot_bytes, uint64_t b
 /// and the budget keeps the hottest experts it holds with no lend region.
 uint64_t budget_lend_room(uint64_t budget_bytes, uint64_t complement_bytes);
 
+/// The most one page-locked arena may take: the RAM room the machine offers, capped at 45% of its total RAM (0 total:
+/// no cap). The complement, the adaptive swaps' places and the prompt path's lend region all count against it.
+uint64_t pinned_arena_roof(uint64_t room, uint64_t total_ram);
+
 /// The adaptive tier swapped `in` into a GPU slot and `out` out of it: `out` takes `in`'s place in the compact copy
 /// (the caller copies out's bytes there).  False, and nothing changed, unless `in` is in the copy and `out` is not.
 bool exchange_cache_complement(std::vector<uint64_t>& offsets, size_t in, size_t out);
@@ -263,6 +267,9 @@ public:
     /// `budget_bytes` = `kResidentWhatFits` is that path sized by the RAM alone (ram_tier_room of the available RAM and
     /// the headroom) - the soft --resident-experts mode's second try when the whole complement does not fit; false when
     /// not even one expert fits.
+    /// `budget_bytes` = 0 with `pin` and a `rank`: the room is derived from available RAM, capped at 45% of total
+    /// RAM, and experts are taken in rank order to that room; false when not even one expert fits. With no rank,
+    /// a pinned budget-0 start keeps the whole complement, as before.
     static constexpr uint64_t kResidentWhatFits = ~0ull;
     bool pin_cache_complement(
         const ExpertCache& cache, std::string& err, bool pin = true,
