@@ -620,6 +620,8 @@ def add_dspark(a) -> None:
         print(f"done: {pack} is back to {pack.stat().st_size} bytes")
         return
     dspark = Path(a.dspark)
+    if not dspark.is_file():
+        die(f"missing input: {dspark}")
     check_dspark(dspark)
     m = ModelFile(str(pack))
     meta = json.loads(m.read("meta"))
@@ -628,8 +630,10 @@ def add_dspark(a) -> None:
     meta["dspark"] = dspark_record(dspark.stat().st_size)
     meta["sources"].append(source_record(dspark))
     try:
-        append_section(str(pack), "dspark/gguf", str(dspark), json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), a.undo_dir)
-    except (ValueError, FileExistsError) as e:
+        new_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        append_section(str(pack), "dspark/gguf", str(dspark), new_meta, a.undo_dir,
+                       replace=getattr(a, "replace_dspark", False))
+    except (ValueError, OSError) as e:
         die(str(e))
     m = ModelFile(str(pack))
     if not m.verify("dspark/gguf") or not m.verify("meta"):
