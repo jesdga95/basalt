@@ -46,7 +46,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         return bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err) &&
                bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err);
     };
-    (void) no_lora(core::kLoopO);   // the out-projection LoRA is staged in FP32 like the q/k/v products
+    // the out-projection LoRA is applied in the staged branch below, so this line must not refuse kLoopO
     if (m.qsa_bf16) {
         if (m.qsa_staging) {
             // the products in FP32, the LoRAs after their projection, one narrowing; the attention's pointers
@@ -321,7 +321,11 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (m.qsa_o_staging) {
         // the rows and their input are FP32, the delta lands after the projection, and the rows are narrowed
         // once into the BF16 bo the hyper-connection reads
-        for (int64_t i = 0; i < T * ZV; ++i) m.attn_h_f32[i] = __half2float(*reinterpret_cast<const __half*>(m.attn_h + i));
+        // The rows are widened by a kernel, not by a host loop: `attn_h_f32` is device memory (`Alloc::take`
+        // cudaMallocs the region), so walking T * ZV elements from the host would touch device memory that many
+        // times, and the bits of a widened row must not depend on the chunk's width.
+        if (!basalt::kernels::loop_f16_rows(m.attn_h, ZV, m.attn_h_f32, ZV, T, m.cs, err))
+            return false;
         if (!dense_proj(m.gemm, g.native_dense, v, m.attn_h, T, {{"attn_output.weight", wo, m.bo_f32}}, err,
                         i8::Epilogue::Store))
             return false;
