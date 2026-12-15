@@ -118,6 +118,7 @@ in slot 0. A field the engine never reported stays out:
 | `basalt_slot_last_request_prompt_tokens` | gauge | Prompt tokens of the slot's last finished request. |
 | `basalt_slot_last_request_prompt_duration_seconds` | gauge | Time that request spent reading its prompt, in seconds. |
 | `basalt_slot_last_request_prefix_cache_hit_ratio` | gauge | Share of its prompt tokens the prefix cache served, 0 to 1. A cache that served nothing reads 0; an engine that reported no reuse leaves it out. |
+| `basalt_slot_last_request_prefill_tokens_per_second` | gauge | Its prefill rate in tokens per second: the tokens the prefix cache did not serve (its prompt tokens minus `reused`) over the prompt read time (`prompt_ms`), the console's per-request figure. No sample below 512 newly read tokens, without the fields, or with a zero or negative read time — never a zero of its own. `prompt_ms` includes the cache lookup and restore time, as the engine measures the read phase. |
 | `basalt_slot_last_request_decode_tokens_per_second` | gauge | Its mean decode rate in tokens per second. A request that generated nothing has none. |
 
 Hardware, the console's Hardware pane. The GPU rows carry `gpu` and `name` (the card's model); the host rows carry neither.

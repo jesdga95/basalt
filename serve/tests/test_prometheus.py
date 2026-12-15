@@ -510,6 +510,106 @@ class LastRequestMetrics(unittest.TestCase):
         self.assertIn('basalt_slot_decode_tokens_per_second{model_name="M",slot="0"} 0', text)
         self.assertIn('basalt_slot_state{model_name="M",slot="0",state="idle"} 1', text)
 
+    # ---- the prefill rate: the tokens the prefix cache did not serve over the prompt read time, from 512 of them on ----
+
+    def test_a_read_below_the_console_threshold_stays_out(self):
+        # 300 new tokens: the console shows no rate for a read this small, so the family stays out while the
+        # request's other figures stand
+        text = self.metrics([self.idle_slot(0)], [
+            {"id": "r_0001", "slot": 0, "prompt_tokens": 300, "prompt_ms": 250.0, "reused": 0,
+             "output_tokens": 12, "decode_tok_s": 90.5, "duration_s": 1.4, "finish": "stop"}])
+        self.assertNotIn("basalt_slot_last_request_prefill_tokens_per_second", text)
+        self.assertEqual(len(self.last_request_lines(text)), 4)
+        self.assert_only_model_and_slot_labels(text)
+
+    def test_the_prefill_rate_of_a_real_read(self):
+        # (700 - 100) new tokens read in 500 ms: 1200 tok/s, the console's formula
+        text = self.metrics([self.idle_slot(0)], [
+            {"id": "r_0001", "slot": 0, "prompt_tokens": 700, "prompt_ms": 500.0, "reused": 100,
+             "output_tokens": 12, "decode_tok_s": 90.5, "duration_s": 1.4, "finish": "stop"}])
+        self.assertIn('basalt_slot_last_request_prefill_tokens_per_second{model_name="M",slot="0"} 1200', text)
+        self.assertEqual(len(self.last_request_lines(text)), 5)
+        self.assert_only_model_and_slot_labels(text)
+
+    def test_the_prefill_rate_never_counts_the_cached_tokens(self):
+        # the cached 100 tokens are out of the count: the rate is not the whole prompt over the time (1400)
+        text = self.metrics([self.idle_slot(0)], [
+            {"id": "r_0001", "slot": 0, "prompt_tokens": 700, "prompt_ms": 500.0, "reused": 100, "decode_tok_s": 1.0}])
+        self.assertIn('basalt_slot_last_request_prefill_tokens_per_second{model_name="M",slot="0"} 1200', text)
+        self.assertNotIn('basalt_slot_last_request_prefill_tokens_per_second{model_name="M",slot="0"} 1400', text)
+
+    def test_all_tokens_reused_has_no_prefill_rate(self):
+        # the cache served the whole prompt: no new token was read, so there is no rate; the ratio reads 1
+        text = self.metrics([self.idle_slot(0)], [
+            {"id": "r_0001", "slot": 0, "prompt_tokens": 600, "prompt_ms": 300.0, "reused": 600, "decode_tok_s": 80.0}])
+        self.assertNotIn("basalt_slot_last_request_prefill_tokens_per_second", text)
+        self.assertIn('basalt_slot_last_request_prefix_cache_hit_ratio{model_name="M",slot="0"} 1', text)
+        self.assertEqual(len(self.last_request_lines(text)), 4)
+
+    def test_the_threshold_is_512_new_tokens(self):
+        # 511 new tokens stay out, 512 come in (the console's MIN_READ)
+        text = self.metrics([self.idle_slot(0), self.idle_slot(1)], [
+            {"id": "r_0002", "slot": 1, "prompt_tokens": 612, "prompt_ms": 500.0, "reused": 100, "decode_tok_s": 1.0},
+            {"id": "r_0001", "slot": 0, "prompt_tokens": 611, "prompt_ms": 500.0, "reused": 100, "decode_tok_s": 1.0}])
+        self.assertNotIn('basalt_slot_last_request_prefill_tokens_per_second{model_name="M",slot="0"}', text)
+        self.assertIn('basalt_slot_last_request_prefill_tokens_per_second{model_name="M",slot="1"} 1024', text)
+
+    def test_a_non_positive_prompt_ms_stays_out(self):
+        # a rate needs a positive read time: zero, negative and missing alike stay out
+        text = self.metrics([self.idle_slot(0), self.idle_slot(1), self.idle_slot(2)], [
+            {"id": "r_0003", "slot": 2, "prompt_tokens": 1000, "prompt_ms": None, "reused": 0, "decode_tok_s": 1.0},
+            {"id": "r_0002", "slot": 1, "prompt_tokens": 1000, "prompt_ms": -50.0, "reused": 0, "decode_tok_s": 1.0},
+            {"id": "r_0001", "slot": 0, "prompt_tokens": 1000, "prompt_ms": 0, "reused": 0, "decode_tok_s": 1.0}])
+        self.assertNotIn("basalt_slot_last_request_prefill_tokens_per_second", text)
+
+    def test_missing_prompt_tokens_stay_out(self):
+        # no prompt count (none, none positive or none numeric): no rate can be computed, however big the read time
+        text = self.metrics([self.idle_slot(0), self.idle_slot(1), self.idle_slot(2)], [
+            {"id": "r_0003", "slot": 2, "prompt_tokens": "700", "prompt_ms": 500.0, "reused": 0, "decode_tok_s": 1.0},
+            {"id": "r_0002", "slot": 1, "prompt_tokens": None, "prompt_ms": 500.0, "reused": 0, "decode_tok_s": 1.0},
+            {"id": "r_0001", "slot": 0, "prompt_tokens": 0, "prompt_ms": 500.0, "reused": 0, "decode_tok_s": 1.0}])
+        self.assertNotIn("basalt_slot_last_request_prefill_tokens_per_second", text)
+
+    def test_missing_reused_stays_out(self):
+        # without the reuse count the read cannot be computed: the rate stays out even with a big prompt
+        text = self.metrics([self.idle_slot(0), self.idle_slot(1)], [
+            {"id": "r_0002", "slot": 1, "prompt_tokens": 1000, "prompt_ms": 500.0, "reused": "100", "decode_tok_s": 1.0},
+            {"id": "r_0001", "slot": 0, "prompt_tokens": 1000, "prompt_ms": 500.0, "reused": None, "decode_tok_s": 1.0}])
+        self.assertNotIn("basalt_slot_last_request_prefill_tokens_per_second", text)
+
+    def test_an_idle_slot_keeps_its_prefill_rate(self):
+        # the request ended and the slot is idle: its last request's prefill rate stands, beside the live rate's zero
+        text = self.metrics([self.idle_slot(0)], [
+            {"id": "r_0001", "slot": 0, "prompt_tokens": 700, "prompt_ms": 500.0, "reused": 100, "decode_tok_s": 90.5}])
+        self.assertIn('basalt_slot_last_request_prefill_tokens_per_second{model_name="M",slot="0"} 1200', text)
+        self.assertIn('basalt_slot_decode_tokens_per_second{model_name="M",slot="0"} 0', text)
+        self.assertIn('basalt_slot_state{model_name="M",slot="0",state="idle"} 1', text)
+
+    def test_the_newest_request_of_a_slot_gives_the_rate(self):
+        # three requests of one slot, newest first: the rate is the newest's, the older ones never show
+        text = self.metrics([self.idle_slot(0)], [
+            {"id": "r_0003", "slot": 0, "prompt_tokens": 700, "prompt_ms": 500.0, "reused": 100, "decode_tok_s": 90.5},
+            {"id": "r_0002", "slot": 0, "prompt_tokens": 900, "prompt_ms": 300.0, "reused": 0, "decode_tok_s": 10.0},
+            {"id": "r_0001", "slot": 0, "prompt_tokens": 100, "prompt_ms": 50.0, "reused": 25, "decode_tok_s": 1.0}])
+        self.assertCountEqual(self.last_request_lines(text), [
+            'basalt_slot_last_request_prompt_tokens{model_name="M",slot="0"} 700',
+            'basalt_slot_last_request_prompt_duration_seconds{model_name="M",slot="0"} 0.5',
+            'basalt_slot_last_request_prefix_cache_hit_ratio{model_name="M",slot="0"} 0.14285714285714285',
+            'basalt_slot_last_request_prefill_tokens_per_second{model_name="M",slot="0"} 1200',
+            'basalt_slot_last_request_decode_tokens_per_second{model_name="M",slot="0"} 90.5'])
+        self.assert_only_model_and_slot_labels(text)
+
+    def test_a_cancelled_read_keeps_the_tokens_it_read(self):
+        # cancelled mid-read: the history's prompt_tokens is what got through (reused + read), so the rate is over
+        # the tokens actually read; below the threshold it stays out like any other small read
+        text = self.metrics([self.idle_slot(0), self.idle_slot(1)], [
+            {"id": "r_0002", "slot": 1, "prompt_tokens": 300, "prompt_ms": 100.0, "reused": 100,
+             "output_tokens": 0, "decode_tok_s": None, "finish": "cancel"},
+            {"id": "r_0001", "slot": 0, "prompt_tokens": 800, "prompt_ms": 250.0, "reused": 200,
+             "output_tokens": 0, "decode_tok_s": None, "finish": "cancel"}])
+        self.assertNotIn('basalt_slot_last_request_prefill_tokens_per_second{model_name="M",slot="1"}', text)
+        self.assertIn('basalt_slot_last_request_prefill_tokens_per_second{model_name="M",slot="0"} 2400', text)
+
 
 class SingleModelMetrics(unittest.TestCase):
     def setUp(self):
@@ -610,14 +710,49 @@ class SingleModelMetrics(unittest.TestCase):
                 self.assertIn("basalt_slot_state", fams)
                 self.assertIn("basalt_cost_usd_total", fams)
                 # the slot's LAST REQUEST: the completed request's prompt tokens, on the slot it ran in. The mock
-                # reports no timings, so the request's other figures stay out, as they must
+                # reports no timings, so the request's other figures stay out, as they must — the prefill rate
+                # needs a read time it does not have
                 self.assertIn("basalt_slot_last_request_prompt_tokens", fams)
+                self.assertNotIn("basalt_slot_last_request_prefill_tokens_per_second", fams)
                 status, _, raw = self.request("GET", "/metrics")
                 self.assertEqual(status, 200)
                 shown = json.loads(raw)["requests"][0]
                 slot = shown["slot"] if shown["slot"] is not None else 0
                 self.assertIn(f'basalt_slot_last_request_prompt_tokens{{model_name="TestModel",slot="{slot}"}} '
                               f'{shown["prompt_tokens"]}', text)
+
+    def test_the_last_request_prefill_rate_over_http(self):
+        # a request whose engine run reported its read figures: the family appears on /metrics with the rate the
+        # history's own fields give. The 700-byte prompt is long enough to pass the 512-new-token threshold
+        generate = self.engine.generate
+
+        def generate_with_read(*args, **kwargs):
+            try:
+                yield from generate(*args, **kwargs)
+            finally:  # the service closes the generator on the end token
+                self.engine.last = {"generated": 4, "prompt_ms": 500.0, "decode_ms": 40.0,
+                                    "finish": "stop", "reused": 100}
+
+        self.engine.generate = generate_with_read
+        st, _, _ = self.request("POST", "/v1/chat/completions", {
+            "model": "TestModel",
+            "messages": [{"role": "user", "content": "x" * 700}],
+            "max_tokens": 8,
+        })
+        self.assertEqual(st, 200)
+        status, _, raw = self.request("GET", "/metrics")
+        self.assertEqual(status, 200)
+        shown = json.loads(raw)["requests"][0]
+        read = shown["prompt_tokens"] - shown["reused"]
+        self.assertGreaterEqual(read, 512)          # the threshold: this prompt reads enough past the cache
+        status, _, text = self.request("GET", "/metrics?format=prometheus")
+        self.assertEqual(status, 200)
+        assert_valid_prometheus(self, text)
+        slot = shown["slot"] if shown["slot"] is not None else 0
+        lines = [ln for ln in text.splitlines() if ln.startswith(
+            f'basalt_slot_last_request_prefill_tokens_per_second{{model_name="TestModel",slot="{slot}"}}')]
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(float(lines[0].rsplit(" ", 1)[1]), read / (shown["prompt_ms"] / 1000))
 
     def test_raw_completions_record_request_metrics(self):
         generate = self.engine.generate

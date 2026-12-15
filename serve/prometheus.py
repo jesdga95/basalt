@@ -25,6 +25,9 @@ QUEUE_BUCKETS = (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 3
 KV_REFUSALS = ("admit", "grow")
 STATES = ("idle", "reading", "generating", "loading", "asleep", "unloaded")
 SLOT_STATES = ("idle", "prefill", "decoding", "preempted")
+# a request's prefill rate is worth showing only from this many newly read tokens on (the console's MIN_READ,
+# service_core's MIN_PP_RATE_TOKENS): the last-request prefill metric follows the same rule
+LAST_REQUEST_MIN_READ = 512
 MIB = 1048576
 
 
@@ -590,6 +593,15 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
                     b.add("basalt_slot_last_request_prefix_cache_hit_ratio", "gauge",
                           "Share of the slot's last finished request's prompt tokens the prefix cache served, 0 to 1.",
                           sl, float(reused) / float(prompt))
+                # the rate of the tokens the cache did not serve: the console's per-request prefill figure, shown
+                # from LAST_REQUEST_MIN_READ newly read tokens on; a field the engine never reported, a
+                # non-positive read time or a smaller read stays out, never a zero of its own
+                read = (float(prompt) - float(reused)
+                        if isinstance(prompt, (int, float)) and isinstance(reused, (int, float)) else None)
+                if read is not None and read >= LAST_REQUEST_MIN_READ and isinstance(ms, (int, float)) and ms > 0:
+                    b.add("basalt_slot_last_request_prefill_tokens_per_second", "gauge",
+                          "Mean prefill rate of the slot's last finished request, in tokens per second.",
+                          sl, read / (float(ms) / 1000))
                 rate = last.get("decode_tok_s")
                 if isinstance(rate, (int, float)):
                     b.add("basalt_slot_last_request_decode_tokens_per_second", "gauge",
