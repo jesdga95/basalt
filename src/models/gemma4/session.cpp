@@ -1,6 +1,7 @@
 // src/models/gemma4/session.cpp - a Gemma 4 session's setup: the forward scratch its sessions share, the session's own
 // buffers, and make_session.
 #include "models/gemma4/session_internal.hpp"
+#include "basalt/core/alloc_granule.hpp"
 
 namespace basalt::models::gemma4 {
 
@@ -9,16 +10,108 @@ Shared::~Shared() {
     for (void* p : bufs) cudaFree(p);
 }
 
-bool Shared::init(const Gemma4Model& m, int rows, bool main, std::string& err) {
-    R = rows;
-    const Geometry& g = m.geo();
-    const int64_t E = g.n_embd, F = m.n_ff_pad();
+namespace {
+
+// The forward's scratch of `R` rows, one allocation each through `a` (bytes -> pointer, null once one failed): what
+// Shared::init allocates and what attach_bytes counts. `blog`: the batch windows' logits.
+template <class A>
+void lay_shared(Shared& s, const Geometry& g, int64_t F, bool mlp_nvfp4, int64_t R, bool blog, A&& a) {
+    const int64_t E = g.n_embd;
     int64_t qmax = 0, kmax = 0;
     for (int l = 0; l < g.n_layers; ++l) {
-        const LayerShape s = g.shape(l);
-        qmax = std::max<int64_t>(qmax, (int64_t) s.n_head * s.hd);
-        kmax = std::max<int64_t>(kmax, (int64_t) s.n_kv * s.hd);
+        const LayerShape sh = g.shape(l);
+        qmax = std::max<int64_t>(qmax, (int64_t) sh.n_head * sh.hd);
+        kmax = std::max<int64_t>(kmax, (int64_t) sh.n_kv * sh.hd);
     }
+    auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
+    s.x = f(R * E), s.tmp = f(R * E), s.mlp = f(R * E), s.xr = f(R * E), s.xn = f(R * E);
+    s.q = f(R * qmax), s.k = f(R * kmax), s.v = f(R * kmax), s.qp = f(R * qmax);
+    s.g_alloc(f, R, F);
+    s.act = a(wg::act_bytes(std::max({E, qmax, F})));
+    s.attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, std::max(g.hd_swa, g.hd_full)));   // (attn_rows' groups)
+    s.blog = blog ? f(R * g.n_vocab) : nullptr;   // a batch window's logits (the side scratch reads prompts: no head)
+    s.io = (int32_t*) a(2 * R * 4);
+    mlp_workspace(g, F, mlp_nvfp4, s.ws.partial_floats, s.ws.tickets_n);
+    if (s.ws.tickets_n) {
+        s.ws.partial = f((int64_t) s.ws.partial_floats);
+        s.ws.tickets = (int32_t*) a(s.ws.tickets_n * 4);
+    }
+    if (g.moe()) {
+        const int64_t P = R * g.n_used;
+        s.rlog = f(R * g.n_expert), s.rw = f(P);
+        s.ids = (int32_t*) a((size_t) P * 4);
+        s.xq = a((size_t) R * (E / 32) * 36);   // q8_1 blocks of 32 values
+        s.ex_ptr = (unsigned long long*) a((size_t) P * 8);
+        s.ex_start = (int32_t*) a((size_t) (P + 2) * 4);
+        s.ex_ng = (int32_t*) a(4);
+        s.ex_dst = (int32_t*) a((size_t) P * 4);
+        s.ex_tok = (int32_t*) a((size_t) P * 4);
+        s.ex_scr = a(bk::native_expert_scratch_bytes(P, g.n_ff_exp));
+        s.ex_rows = f(P * E);
+    }
+}
+
+// A session's own buffers beside the pool, one allocation each through `a`: the drafter's chain (`d`: its widths, none
+// without a drafter), the picks and the logprobs' rows. What Session::init allocates and what attach_bytes counts.
+struct DraftWidths {
+    int64_t n_embd = 0, n_ff_pad = 0, qmax = 0;
+    int n_head = 0;
+};
+template <class A>
+void lay_own(Drafts& ds, int32_t*& pick, float*& lp, const Geometry& g, const DraftWidths* d, A&& a) {
+    if (d) {
+        const int64_t E = g.n_embd, DE = d->n_embd, F = d->n_ff_pad, qmax = d->qmax;
+        auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
+        ds.in = f(2 * E), ds.hs = f(DE), ds.q = f(qmax), ds.qp = f(qmax), ds.att = f(qmax), ds.tmp = f(DE), ds.xn = f(DE);
+        ds.gt = f(F), ds.up = f(F), ds.h = f(F), ds.mlp = f(DE), ds.logits = f(g.n_vocab);
+        ds.lp = f((int64_t) kRows * bk::kLogprobStride), ds.lp_scr = f((int64_t) bk::row_logprobs_scratch_floats(1, g.n_vocab));
+        ds.attn_scr = f((int64_t) attn_scratch_floats(1, d->n_head, std::max(g.hd_swa, g.hd_full)));
+        ds.act = a(wg::act_bytes(std::max({2 * E, qmax, F})));
+        ds.io = (int32_t*) a((2 + kRows + 1) * 4);
+    }
+    pick = (int32_t*) a(4 * 32);
+    lp = (float*) a((bk::row_logprobs_scratch_floats(kRows, g.n_vocab) + (size_t) kRows * bk::kLogprobStride) * 4);
+}
+
+}  // namespace
+
+uint64_t attach_bytes(const Pack& pack, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool drafter, int sessions) {
+    const Geometry& g = pack.geo;
+    uint64_t sum = 0;
+    alignas(16) static uint8_t mark[16];
+    const auto count = [&](size_t bytes) -> void* {   // core::device_take's and Shared's least
+        sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
+        return mark;
+    };
+    {
+        Shared s;
+        lay_shared(s, g, n_ff_pad, mlp_nvfp4, window_rows(sessions, true), sessions > 1, count);
+        if (sessions > 1) lay_shared(s, g, n_ff_pad, mlp_nvfp4, kRows, false, count);   // the side scratch
+    }
+    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, n_ff_pad, mlp_nvfp4, context, kv, mxfp8));
+    DraftWidths d;
+    if (drafter) {
+        const DrafterGeometry& dg = g.drafter;
+        const TensorRef* t = pack.find("assistant.blk.0.ffn_down.weight");
+        d.n_embd = dg.n_embd;
+        d.n_ff_pad = t && t->shape.size() == 2 ? (int64_t) t->shape[0] : 0;
+        d.n_head = dg.n_head;
+        int last_swa = -1, last_full = -1;
+        for (int l = 0; l < g.n_layers; ++l) (g.swa[(size_t) l] ? last_swa : last_full) = l;
+        for (int l = 0; l < dg.n_layers; ++l) {
+            const int src = dg.swa[(size_t) l] ? last_swa : last_full;
+            if (src >= 0) d.qmax = std::max<int64_t>(d.qmax, (int64_t) dg.n_head * g.shape(src).hd);
+        }
+    }
+    Drafts ds;
+    int32_t* pick = nullptr;
+    float* lp = nullptr;
+    for (int i = 0; i < std::max(sessions, 1); ++i) lay_own(ds, pick, lp, g, drafter ? &d : nullptr, count);
+    return sum;
+}
+
+bool Shared::init(const Gemma4Model& m, int rows, bool main, std::string& err) {
+    R = rows;
     bool ok = true;
     auto a = [&](size_t bytes) -> void* {
         void* p = nullptr;
@@ -29,34 +122,8 @@ bool Shared::init(const Gemma4Model& m, int rows, bool main, std::string& err) {
         bufs.push_back(p);
         return p;
     };
-    auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
-    x = f(R * E), tmp = f(R * E), mlp = f(R * E), xr = f(R * E), xn = f(R * E);
-    q = f(R * qmax), k = f(R * kmax), v = f(R * kmax), qp = f(R * qmax);
-    g_alloc(f, R, F);
-    act = a(wg::act_bytes(std::max({E, qmax, F})));
-    attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, std::max(g.hd_swa, g.hd_full)));   // (attn_rows' groups)
-    // a batch window's logits (the side scratch reads prompts: no head)
-    blog = main && m.sessions() > 1 ? f(R * g.n_vocab) : nullptr;
-    io = (int32_t*) a(2 * R * 4);
-    mlp_workspace(g, F, m.mlp_nvfp4(), ws.partial_floats, ws.tickets_n);
-    if (ws.tickets_n) {
-        ws.partial = f((int64_t) ws.partial_floats);
-        ws.tickets = (int32_t*) a(ws.tickets_n * 4);
-        if (ok && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
-    }
-    if (g.moe()) {
-        const int64_t P = R * g.n_used;
-        rlog = f(R * g.n_expert), rw = f(P);
-        ids = (int32_t*) a((size_t) P * 4);
-        xq = a((size_t) R * (E / 32) * 36);   // q8_1 blocks of 32 values
-        ex_ptr = (unsigned long long*) a((size_t) P * 8);
-        ex_start = (int32_t*) a((size_t) (P + 2) * 4);
-        ex_ng = (int32_t*) a(4);
-        ex_dst = (int32_t*) a((size_t) P * 4);
-        ex_tok = (int32_t*) a((size_t) P * 4);
-        ex_scr = a(bk::native_expert_scratch_bytes(P, g.n_ff_exp));
-        ex_rows = f(P * E);
-    }
+    lay_shared(*this, m.geo(), m.n_ff_pad(), m.mlp_nvfp4(), R, main && m.sessions() > 1, a);
+    if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (!ok) {
         cudaGetLastError();
         err = "out of device memory for the forward's scratch";
@@ -90,7 +157,6 @@ bool Session::init(std::string& err) {
     }
     bool ok = true;
     caches_.assign((size_t) g_.n_layers, SegKv{});
-    const int eb = kv_elem_bytes(m_.kv_type());
     // with the KV pool the caches come from it as the conversation grows: the full layers' cells side by side in one
     // range of the context, the window layers' rings side by side in one range of the ring (mapped as far as the
     // conversation reaches, like vLLM's sliding-window blocks); the logits are a fixed region, mapped while the session
@@ -101,22 +167,12 @@ bool Session::init(std::string& err) {
     int64_t full_cs = 0, ring_cs = 0, ring_cap = 0;
     size_t full_next = 0, ring_next = 0;
     {
-        fixed = (uint8_t*) pooled_.add_fixed(logit_bytes + tap_bytes + 1024, err);
+        fixed = (uint8_t*) pooled_.add_fixed(pool_fixed_bytes(g_, m_.drafter() != nullptr), err);
         if (!fixed) return false;
         std::vector<uint64_t> full, ring;
-        for (int l = 0; l < g_.n_layers; ++l) {
-            const LayerShape s = g_.shape(l);
-            const uint64_t cell = (uint64_t) s.n_kv * s.hd * eb;
-            std::vector<uint64_t>& to = s.window > 0 ? ring : full;
-            to.push_back(cell);
-            if (!s.one) to.push_back(cell);
-            if (s.window > 0) {
-                if (ring_cap != 0 && ring_cap != (int64_t) s.window + kChunk) {
-                    err = "gemma4: window layers of different windows";
-                    return false;
-                }
-                ring_cap = (int64_t) s.window + kChunk;
-            }
+        if (!pool_cells(g_, m_.kv_type(), full, ring, ring_cap)) {
+            err = "gemma4: window layers of different windows";
+            return false;
         }
         if (!full.empty() && (full_cs = pooled_.add_cells(full, m_.context(), full_at, err)) == 0) return false;
         if (!ring.empty() && (ring_cs = pooled_.add_cells(ring, ring_cap, ring_at, err)) == 0) return false;
@@ -145,31 +201,27 @@ bool Session::init(std::string& err) {
         pooled_.set_unmapped(kSessionGraphs);
         m_.set_least(pooled_.least_backing());
     }
+    DraftWidths dwid;
     if (const DrafterWeights* dw = m_.drafter()) {
         tap_ = (float*) carve(tap_bytes);
-        const int64_t E = g_.n_embd, DE = dw->n_embd, F = dw->n_ff_pad;
-        int64_t qmax = 0;
-        for (const DrafterLayer& l : dw->layers) qmax = std::max<int64_t>(qmax, (int64_t) l.sh.n_head * l.sh.hd);
-        auto f = [&](int64_t n) { return (float*) alloc((size_t) n * 4, ok); };
-        ds_.in = f(2 * E), ds_.hs = f(DE), ds_.q = f(qmax), ds_.qp = f(qmax), ds_.att = f(qmax), ds_.tmp = f(DE), ds_.xn = f(DE);
-        ds_.gt = f(F), ds_.up = f(F), ds_.h = f(F), ds_.mlp = f(DE), ds_.logits = f(g_.n_vocab);
-        ds_.lp = f((int64_t) kRows * bk::kLogprobStride), ds_.lp_scr = f((int64_t) bk::row_logprobs_scratch_floats(1, g_.n_vocab));
-        ds_.attn_scr = f((int64_t) attn_scratch_floats(1, dw->layers[0].sh.n_head, std::max(g_.hd_swa, g_.hd_full)));
-        ds_.act = alloc(wg::act_bytes(std::max({2 * E, qmax, F})), ok);
-        ds_.io = (int32_t*) alloc((2 + kRows + 1) * 4, ok);
+        dwid.n_embd = dw->n_embd;
+        dwid.n_ff_pad = dw->n_ff_pad;
+        dwid.n_head = dw->layers[0].sh.n_head;
+        for (const DrafterLayer& l : dw->layers) dwid.qmax = std::max<int64_t>(dwid.qmax, (int64_t) l.sh.n_head * l.sh.hd);
+    }
+    lay_own(ds_, pick_, lp_, g_, m_.drafter() ? &dwid : nullptr, [&](size_t bytes) { return alloc(bytes, ok); });
+    if (m_.drafter()) {
         if (ok && cudaMallocHost((void**) &ds_.io_h, (2 + kRows + 1) * 4) != cudaSuccess) ok = false;
         else if (ok) pinned_.push_back(ds_.io_h);
         if (ok && cudaMallocHost((void**) &ds_.lp_h, (size_t) kRows * bk::kLogprobStride * 4) != cudaSuccess) ok = false;
         else if (ok) pinned_.push_back(ds_.lp_h);
     }
-    pick_ = (int32_t*) alloc(4 * 32, ok);
     draws_.init((int) g_.n_vocab, [this](size_t bytes) {
         bool took = true;
         void* p = alloc(bytes, took);
         if (!took) cudaGetLastError();
         return p;
     });
-    lp_ = (float*) alloc((bk::row_logprobs_scratch_floats(kRows, g_.n_vocab) + (size_t) kRows * bk::kLogprobStride) * 4, ok);
     if (ok && cudaMallocHost((void**) &pick_h_, 4 * 32) != cudaSuccess) ok = false;
     else if (ok) pinned_.push_back(pick_h_);
     if (ok && cudaMallocHost((void**) &io_h_, (size_t) kStage * 2 * kBatchRows * 4) != cudaSuccess) ok = false;

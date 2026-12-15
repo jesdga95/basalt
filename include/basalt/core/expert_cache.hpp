@@ -151,6 +151,20 @@ public:
     void set_elastic_tail(int64_t tail_bytes) { tail_req_ = tail_bytes > 0 ? tail_bytes : 0; }
     /// The bytes of the granule-sized tail (0 when there is none).
     int64_t elastic_bytes() const;
+    /// The physical segments a segmented arena of `want` bytes is opened with (set_segment_bytes' `seg_bytes`,
+    /// set_elastic_tail's `tail_bytes`, the driver's granularity `gran`): each one's offset and size, in order. Pure: what
+    /// the open maps, and what --gpu-plan cuts the cache along.
+    struct Segments {
+        uint64_t total = 0;
+        int64_t seg = 0, head_end = 0;
+        std::vector<int64_t> off, size;
+        /// The bytes a shrink to `keep_bytes` keeps (the segments starting below it) with the first `mapped` mapped; -1 when
+        /// it keeps every mapped one.
+        int64_t kept_after_shrink(int64_t keep_bytes, int64_t mapped) const;
+        /// The largest start below `pos` among the first `mapped` segments; -1 when there is none.
+        int64_t start_below(int64_t pos, int64_t mapped) const;
+    };
+    static Segments segments(uint64_t want, int64_t seg_bytes, int64_t tail_bytes, uint64_t gran);
     bool segmented() const { return !segs_.empty(); }
     int64_t segment_bytes() const { return seg_; }
     /// Bytes of the arena backed by VRAM now (a whole number of segments; the arena when not segmented).
@@ -162,7 +176,7 @@ public:
     /// `slots()` after `shrink(keep_bytes)`, without shrinking.
     int64_t slots_after_shrink(int64_t keep_bytes) const;
     /// The largest segment start below `pos` among the segments mapped now (the last mapped segment's own
-    /// start when `pos` is the mapped end), or -1 when there is none.  The same `seg_off_[i] < pos` rule
+    /// start when `pos` is the mapped end), or -1 when there is none.  The same `layout_.off[i] < pos` rule
     /// `shrink` selects with.  Read-only.
     int64_t seg_start_below(int64_t pos) const;
     /// Maps segments again up to `want_bytes` (rounded DOWN to a segment, at most the arena; the last, shorter
@@ -250,8 +264,7 @@ private:
     int64_t seg_ = 0;   // the segment size used (a multiple of the driver's granularity)
     uint64_t reserved_ = 0;   // the reserved address range's size
     std::vector<unsigned long long> segs_;   // each segment's physical handle (0: unmapped)
-    std::vector<int64_t> seg_size_;   // each segment's size (the last one may be shorter)
-    std::vector<int64_t> seg_off_;    // each segment's offset in the arena
+    Segments layout_;   // the segments: each one's offset and size in the arena (the last may be shorter)
     int64_t tail_req_ = 0;   // the elastic tail asked for (0: none)
     int64_t head_end_ = 0;   // where the granule-sized tail segments start
     int64_t mapped_segs_ = 0;   // segments [0, mapped_segs_) are backed

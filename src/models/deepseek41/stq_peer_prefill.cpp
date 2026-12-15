@@ -10,9 +10,11 @@
 // fused-plan and token-index staging (host writes, streams read) - no in-flight staging is ever overwritten.
 #include "models/deepseek41/stq_peer_prefill.hpp"
 
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"   // gather_f32_to_f16, swiglu_interleaved_clamped_f16
+#include "models/deepseek41/prefill_plan.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -29,9 +31,9 @@ namespace {
 
 using basalt::core::OnDevice;
 
-constexpr int kFusedRows = 24;    // experts with at most this many rows run fused exl3_expert_grouped
-constexpr int64_t kChunkCandidates[3] = {2048, 1024, 512};
-constexpr uint64_t kSlackBytes = 64ull << 20;   // headroom for streams, events and driver overhead
+constexpr int kFusedRows = prefillp::kStqPeerFusedRows;
+constexpr int64_t kChunkCandidates[3] = {2048, 1024, prefillp::kStqPeerMinChunkRows};
+constexpr uint64_t kSlackBytes = prefillp::kStqPeerSlackBytes;
 
 // The fused plan the grouped kernel reads: one group of rows over one blob, its entries writing contiguously.
 struct alignas(32) FusedPlan {
@@ -42,25 +44,23 @@ struct alignas(32) FusedPlan {
 
 constexpr size_t kFusedPlanBytes = 2 * sizeof(FusedPlan);
 
+prefillp::StqPeerDims to_plan_dims(const StqPeerPrefill::Dims& d) {
+    prefillp::StqPeerDims pd;
+    pd.n_embd = d.n_embd;
+    pd.n_ff = d.n_ff;
+    pd.max_tokens = d.max_tokens;
+    pd.max_rows = d.max_rows;
+    pd.max_blob_bytes = d.max_blob_bytes;
+    pd.fused_scratch_bytes =
+        (d.n_embd > 0 && d.n_ff > 0) ? (uint64_t) basalt::kernels::exl3_expert_scratch_bytes(kFusedRows, d.n_embd, d.n_ff) : 0;
+    pd.fused_plan_bytes = kFusedPlanBytes;
+    return pd;
+}
+
 // The exact device footprint one chunk_rows configuration costs on the peer card (clamped to max_rows): every buffer
 // open() allocates there. The pinned host staging is host RAM, not peer VRAM, and does not count here.
 uint64_t footprint(const StqPeerPrefill::Dims& d, int64_t chunk_rows) {
-    const int64_t cr = std::max<int64_t>(1, std::min<int64_t>(chunk_rows, std::max<int64_t>(d.max_rows, 1)));
-    const int64_t n = d.n_embd, ff = d.n_ff;
-    uint64_t b = 0;
-    b += (uint64_t) d.max_tokens * (uint64_t) n * 4;                                  // d_x_
-    b += (uint64_t) d.max_rows * 4;                                                   // d_tok_
-    b += (uint64_t) cr * 4;                                                           // d_ident_
-    b += (uint64_t) cr * (uint64_t) n * 2;                                            // d_xq1_
-    b += (uint64_t) cr * (uint64_t) ff * 2;                                           // d_xq2_
-    b += (uint64_t) cr * 2 * (uint64_t) ff * 4;                                       // d_gu_
-    b += 2 * (uint64_t) d.max_blob_bytes;                                             // d_blob_[2]
-    b += 2 * 2 * (uint64_t) ff * (uint64_t) n * 2;                                    // dq_gu_[2]
-    b += 2 * (uint64_t) n * (uint64_t) ff * 2;                                        // dq_dn_[2]
-    b += 2 * (uint64_t) cr * (uint64_t) n * 4;                                        // d_out_[2]
-    b += (uint64_t) basalt::kernels::exl3_expert_scratch_bytes(kFusedRows, n, ff);    // d_fused_scr_
-    b += kFusedPlanBytes;                                                             // d_fused_plan_[2]
-    return b;
+    return prefillp::stq_peer_footprint(to_plan_dims(d), chunk_rows);
 }
 
 }  // namespace
@@ -167,8 +167,8 @@ struct StqPeerPrefill::Impl {
         size_t free_b = 0, total_b = 0;
         {
             OnDevice od(peer_device);
-            if (cudaMemGetInfo((size_t*) &free_b, &total_b) != cudaSuccess) {
-                err = "deepseek41: stq peer prefill: cudaMemGetInfo failed on the peer card";
+            if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+                err = "deepseek41: stq peer prefill: gpu_mem_info failed on the peer card";
                 return false;
             }
         }
@@ -515,6 +515,10 @@ StqPeerPrefill::~StqPeerPrefill() {
         delete m_;
         m_ = nullptr;
     }
+}
+
+uint64_t StqPeerPrefill::min_reserve_bytes(const Dims& d) {
+    return prefillp::stq_peer_reserve_bytes(to_plan_dims(d));
 }
 
 bool StqPeerPrefill::is_open() const { return m_ && m_->open_; }
