@@ -96,6 +96,13 @@ for quick checks and reproducing those numbers.
   (used from 1,024-token chunks) and split prompt across cards the gate does not reach; those are measured separately
   ([Flash-Next prefill](qwen38-flash-next.md#prefill)). Inkling 2 Mini's halves run its FP4 experts.
 - **Determinism:** two runs of one build match row for row, with the tiers pinned (see [greedy identity](#greedy-identity)).
+- **Batch slots:** `tools/ppl_gate.py --parallel N` scores the chunks N at a time in batch slots (waves of `BGEN` requests with
+  `--max-running N`, a waited slot resubmitted as slots free) instead of one solo request at a time, so a setting that costs
+  accuracy only under real concurrency is judged under that concurrency. The rows land in the same `rows.tsv` as a solo run.
+- **Paired report:** `tools/concurrent_kld.py suite OUT.json` writes the fixed-window manifest (the bench fixtures plus
+  degenerate controls, deterministic by seed), and `concurrent_kld.py report --base DIR --arm NAME=DIR` summarises each arm's
+  `rows.tsv` paired against the base run on their common rows (the paired row count, the mean paired |ΔKLD| and the identical-row
+  percentage beside each arm's own summary).
 
 ### The BF16 reference
 
