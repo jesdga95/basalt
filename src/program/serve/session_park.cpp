@@ -19,9 +19,11 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
         if (at_exit) disk.flush();   // one image in RAM at a time
         const int64_t positions = (int64_t) ids.size();
         const uint64_t snapshot = session().running_bytes() + session().cells_bytes(positions);
-        // RAM does not admit the image: written from the session, with no image of it in RAM; the writer's queue
-        // holds none of it, so its cap does not apply (write_streamed asks the disk tier whether it takes it)
-        if (session().streams_cells() && !capture_admit(snapshot, floor)) {
+        // RAM does not admit the image, or the image is past the staging cap: written from the session, with no image
+        // of it in RAM; the writer's queue holds none of it, so its cap does not apply (write_streamed asks the disk
+        // tier whether it takes it)
+        const bool over_staging = disk_staging_cap() > 0 && snapshot > disk_staging_cap();
+        if (session().streams_cells() && (over_staging || !capture_admit(snapshot, floor))) {
             const auto t0 = Clock::now();
             std::string se;
             if (!write_streamed(ids, imgs, cks, cvec, std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve()), "disk write", se)) return;
@@ -29,7 +31,8 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
             if (at_exit || disk_has(ids, imgs, cks, cvec)) ++written;
             if (!at_exit)
                 basalt::log::info("basalt serve", "conversation cache: %zu tokens to disk between requests "
-                                  "(written from the session in %.0f ms)", ids.size(),
+                                  "(written from the session%s in %.0f ms)", ids.size(),
+                                  over_staging ? ", past the staging cap" : "",
                                   std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
             return;
         }

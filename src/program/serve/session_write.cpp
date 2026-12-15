@@ -266,6 +266,26 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     }
     const bool ram_room = !to_disk && conversations->make_room(estimate, held, warm_credit);
     if (!to_disk && !ram_room && disk_wants) to_disk = true;
+    // The disk tier takes a conversation past the staging cap from the session, not as a captured image: the write
+    // holds a buffer at a time, and the queue's cap (which a captured image must fit) does not apply to it.
+    const bool over_staging = disk_staging_cap() > 0 && estimate > disk_staging_cap();
+    if (to_disk && over_staging && session().streams_cells()) {
+        const auto t0 = Clock::now();
+        std::string se;
+        bool failed = false;
+        const bool stored = write_streamed(live, live_imgs, checks, cvec_cached, guard, "parking", se, true, &failed);
+        if (failed) {   // as a failed window beside a prompt read: the request ends
+            err = se;
+            return false;
+        }
+        basalt::log::info("basalt serve", "conversation cache: %s %zu tokens in %.1f ms; parked=%zu bytes=%zu "
+                          "evictions=%zu (to disk, written from the session, past the staging cap)",
+                          stored ? "parked" : "skipped", live.size(),
+                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                          conversations->size(), conversations->bytes(), conversations->evictions());
+        report_conversations();
+        return true;
+    }
     size_t disk_estimate = estimate + (o.conversation_cache_prefault_mib > 0
         ? conversations->segment_pool().bytes() - warm_credit : 0);
     if (to_disk && disk_estimate > estimate &&
