@@ -273,6 +273,17 @@ class Glm5NextNvfp4CheckpointTest(unittest.TestCase):
                 G._index_safetensors(ck, {s2.name})
             self.assertIn("out of bounds", str(got.exception))
 
+    def test_index_safetensors_refuses_unknown_dtype(self):
+        with tempfile.TemporaryDirectory(prefix="basalt-glm5next-baddtype-") as td:
+            ck = Path(td)
+            s = ck / "unknown_dtype.safetensors"
+            hdr = json.dumps({"suh": {"dtype": "F8_E9M9", "shape": [4], "data_offsets": [0, 4]}}).encode()
+            s.write_bytes(struct.pack("<Q", len(hdr)) + hdr + b"\x00" * 4)
+            with self.assertRaises(ConvertError) as got:
+                G._index_safetensors(ck, {s.name})
+            self.assertIn("F8_E9M9", str(got.exception))
+            self.assertIn("does not know the size of", str(got.exception))
+
     def test_exl3_chat_template_override(self):
         import exl3 as X
         with tempfile.TemporaryDirectory(prefix="basalt-glm5next-exl3-tpl-") as td:

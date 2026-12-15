@@ -39,7 +39,7 @@ def _nvfp4_row_bytes(cols: int) -> int:
 
 
 _DTYPE_BYTES = {
-    "BOOL": 1, "U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1,
+    "BOOL": 1, "U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1, "F8_E8M0": 1,
     "I16": 2, "U16": 2, "F16": 2, "BF16": 2,
     "I32": 4, "U32": 4, "F32": 4,
     "I64": 8, "U64": 8, "F64": 8,
@@ -71,10 +71,11 @@ def _index_safetensors(ck_dir: pathlib.Path, needed_shards: set[str]) -> dict[st
             if off0 < 0 or off1 < off0 or data_base + off1 > file_size:
                 raise S.ConvertError(f"{name}: data_offsets [{off0}, {off1}] out of bounds for {p.name} ({file_size} B)")
             esz = _DTYPE_BYTES.get(dtype)
-            if esz is not None:
-                want = math.prod(shape) * esz
-                if off1 - off0 != want:
-                    raise S.ConvertError(f"{name}: extent {off1 - off0} B != expected {want} B for {dtype} {shape}")
+            if esz is None:
+                raise S.ConvertError(f"{name} in {p.name} is {dtype}, a type this converter does not know the size of")
+            want = math.prod(shape) * esz
+            if off1 - off0 != want:
+                raise S.ConvertError(f"{name}: extent {off1 - off0} B != expected {want} B for {dtype} {shape}")
             out[name] = (p, data_base + off0, dtype, shape)
     return out
 
