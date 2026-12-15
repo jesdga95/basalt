@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -210,7 +211,11 @@ def main(argv: list[str] | None = None) -> int:
 
     model_path = a.model_flag or a.model_pos or ""
     if not model_path:
-        candidates = discover_models([Path.cwd(), Path.cwd() / "models", repo_root / "models", repo_root.parent / "models"])
+        env_dir = os.environ.get("BASALT_MODELS_DIR", "").strip()
+        search_dirs = [Path.cwd(), Path.cwd() / "models", repo_root / "models", repo_root.parent / "models", Path.home() / "models"]
+        if env_dir:
+            search_dirs.insert(0, Path(env_dir))
+        candidates = discover_models(search_dirs)
         if len(candidates) == 1:
             model_path = str(candidates[0])
             print(f"Auto-selected model: {model_path}")
@@ -227,7 +232,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.instant_config:
         inst_uc = USE_CASES["single" if a.use_case in ("auto", "all") else a.use_case]
-        inst_cfg = recommend_instant_config(probe, baseline, inst_uc)
+        inst_fit = None if a.no_fit_prune else FitCache(engine_bin, str(Path(model_path).resolve()), probe)
+        inst_cfg = recommend_instant_config(
+            probe,
+            baseline,
+            inst_uc,
+            max_ctx_cap=a.max_ctx,
+            parallel_override=a.parallel or None,
+            min_kv=a.min_kv,
+            fit_cache=inst_fit,
+        )
         out_p = write_basalt_config(a.instant_config, inst_cfg, str(Path(model_path).resolve()), probe)
         _validate_config(engine_bin, out_p)
         if a.json:

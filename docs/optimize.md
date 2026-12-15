@@ -49,8 +49,9 @@ Every factor is gated by `basalt --list-flags`, `data/flags.toml`, `basalt --gpu
 - **Hardware-adaptive RAM/VRAM knobs**: `vram_reserve_mib` (OS/VRAM-tier aware), `peer_exclusive` (on 32–64 GiB RAM multi-GPU), `ple_io` (pinned `direct` on 32 GiB RAM), and `resident_budget_gib` (auto-capped when host RAM is tight).
 - **KV streaming (`kv_resident`)**: Swept when supported and the model is under VRAM pressure (`verdict == "ram"` or `max-context`); automatically omitted for `k8v4`/`k8v5`.
 - **Speculation (`spec`, `drafter`, `draft_experts`, `suffix_draft`)**: `drafter` is included only when multiple drafter sections (`dmtp`, `dflash2`, `mtp`) exist in the pack, and constrained to `mtp` under `gpu-mode split`.
-- **MoE / RAM-tier (`ple_io`, `prefill_cpu_share`, `pool_affinity`, `adapt_every`, `adapt_swaps`)**: Swept when experts spill to RAM (`verdict == "ram"`).
-- **Server concurrency (`max_running`, `kv_pool`, `prompt_cache`)**: Swept for `agents` and `multi-user`.
+- **MoE / RAM-tier (`ple_io`, `ple_row_cache`, `prefill_cpu_share`, `pool_affinity`, `pool_workers`, `adapt_every`, `adapt_swaps`)**: Swept when experts spill to RAM (`verdict == "ram"`); `ple_io` and `ple_row_cache` also apply when an n-gram table is present.
+- **Server concurrency (`max_running`, `kv_pool`, `prompt_cache`, `conversation_cache_mib`)**: Swept and sized for `agents` and `multi-user`, alongside `fit-max-tokens`, `vision`/`media-cache`, and model-appropriate `answer-room` / `reasoning-budget-tokens` defaults.
+- **Instant config (`--instant-config`)**: Honors `--max-ctx`, `--parallel`, and `--min-kv`, and validates fit with `FitCache` (`basalt --gpu-plan`) before writing `basalt_config.json`.
 - **Lossy routing/drafting (`relaxed_drafting`, `route_tail_skip`)**: Off by default; enabled only with `--allow-lossy`.
 
 ## Validity, safety, and outputs

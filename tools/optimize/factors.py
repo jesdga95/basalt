@@ -206,8 +206,13 @@ def build_factor_space(
 
     # 1. GPU topology & share
     topo_levels = ["single"]
+    slow_pcie_peer = len(probe.hardware.gpus) >= 2 and any(
+        0.0 < g.h2d_gbps < 10.0 for i, g in enumerate(probe.hardware.gpus) if i != prof.main_gpu
+    )
     for m in probe.valid_modes:
         if m == "pool" and use_case.driver != "server":
+            continue
+        if m == "split" and slow_pcie_peer and verdict == "fits":
             continue
         if m not in topo_levels:
             topo_levels.append(m)
@@ -579,13 +584,18 @@ def recommend_instant_config(
     probe: ProbeResult,
     baseline: BaselineSummary,
     use_case: UseCaseSpec,
+    *,
+    max_ctx_cap: int = 0,
+    parallel_override: int | None = None,
+    min_kv: str = "auto",
+    fit_cache: FitCache | None = None,
 ) -> dict[str, Any]:
-    """Derive a safe, hardware-tailored config from probe + baseline with zero benchmark runs."""
+    """Derive a safe, hardware-tailored config from probe + baseline with optional FitCache validation."""
     prof = probe.profile
     mem = probe.gpu_plan.get("memory") or {}
     verdict = str(mem.get("verdict", "fits"))
     largest = get_largest_context(probe.gpu_plan)
-    model_max = resolve_model_max_context(probe, 0)
+    model_max = resolve_model_max_context(probe, max_ctx_cap)
 
     # Topology: keep single when the model already fits on the main GPU; use peer/split only when needed
     topo = "single"
@@ -596,7 +606,7 @@ def recommend_instant_config(
             topo = "peer"
 
     # KV: pick near-lossless by default, or compact on tight VRAM / high-ctx concurrent server
-    kv_levels = _filter_kv_levels(probe, "auto", False, use_case_name=use_case.name, model_max=model_max)
+    kv_levels = _filter_kv_levels(probe, min_kv, False, use_case_name=use_case.name, model_max=model_max)
     kv = baseline.recommended_kv if baseline.recommended_kv in kv_levels else (kv_levels[0] if kv_levels else "fp16")
     if prof.vram_tier in ("tight", "mid") and "int8" in kv_levels:
         kv = "int8"
@@ -612,7 +622,9 @@ def recommend_instant_config(
     target_ctx = min(model_max, kv_starts)
     if use_case.name not in ("max-context", "agents", "multi-user"):
         target_ctx = min(target_ctx, max(use_case.ctx_floor, 32768))
-    target_ctx = max(use_case.ctx_floor, (target_ctx // 1024) * 1024)
+    if max_ctx_cap > 0:
+        target_ctx = min(target_ctx, max_ctx_cap)
+    target_ctx = max(min(use_case.ctx_floor, target_ctx), (target_ctx // 1024) * 1024)
 
     cfg: dict[str, Any] = {
         "gpu_topology": topo,
@@ -620,7 +632,7 @@ def recommend_instant_config(
         "max_context": target_ctx,
     }
     if use_case.driver == "server":
-        cfg["max_running"] = use_case.parallel
+        cfg["max_running"] = parallel_override or use_case.parallel
         if _flag_supported_for_arch("kv-pool", probe):
             cfg["kv_pool"] = True
         cfg["fit_max_tokens"] = True
@@ -657,6 +669,25 @@ def recommend_instant_config(
             cfg["vram_reserve_mib"] = 512 if probe.hardware.os_name in ("Windows", "WSL2") else 256
         else:
             cfg["vram_reserve_mib"] = 500
+    if fit_cache is not None and not fit_cache.check(cfg).ok:
+        compact_order = [k for k in ("int8", "fp8", "nvfp4", "k8v4") if k in kv_levels and k != cfg["kv"]]
+        for alt_kv in compact_order:
+            cand = dict(cfg)
+            cand["kv"] = alt_kv
+            if fit_cache.check(cand).ok:
+                cfg = cand
+                break
+        else:
+            ctx_try = int(cfg["max_context"])
+            while ctx_try > use_case.ctx_floor:
+                ctx_try = max(use_case.ctx_floor, ((ctx_try // 2) // 1024) * 1024)
+                cand = dict(cfg)
+                cand["max_context"] = ctx_try
+                if fit_cache.check(cand).ok:
+                    cfg = cand
+                    break
+                if ctx_try == use_case.ctx_floor:
+                    break
     return cfg
 
 

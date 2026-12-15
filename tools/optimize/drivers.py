@@ -360,6 +360,8 @@ def run_server_trial(
         min_s = round(min(stream_tps), 2)
         med_s = round(statistics.median(stream_tps), 2)
         ttft_ms = round(statistics.median([float(r["ttft_s"]) * 1000.0 for r in ok_streams]), 1)
+        cold_ttft_ms = round(float(ok_streams[0]["ttft_s"]) * 1000.0, 1)
+        warm_ttft_ms = round(statistics.median([float(r["ttft_s"]) * 1000.0 for r in ok_streams[1:]]), 1) if len(ok_streams) > 1 else cold_ttft_ms
 
         if min_tgs > 0 and min_s < min_tgs:
             return {"status": "SLOW", "tg_tps": med_s, "agg_tps": agg_tps, "min_stream_tps": min_s, "pp_tps": 0.0, "elapsed_s": round(time.monotonic() - t0, 1), "error": f"min_stream_tps {min_s} < {min_tgs}"}
@@ -370,6 +372,8 @@ def run_server_trial(
             "agg_tps": agg_tps,
             "min_stream_tps": min_s,
             "ttft_ms": ttft_ms,
+            "cold_ttft_ms": cold_ttft_ms,
+            "warm_ttft_ms": warm_ttft_ms,
             "pp_tps": 0.0,
             "streams_ok": len(ok_streams),
             "streams_total": n_streams,
