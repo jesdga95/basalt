@@ -402,6 +402,16 @@ class Run(unittest.TestCase):
         self.assertEqual(merged(events), [("reasoning", "Look."), ("content", "On it."), ("args", '{"city":"Paris"}'),
                                           ("call", "get_weather", {"city": "Paris"})])
 
+    def test_json_schema_grammar_think_flag(self):
+        schema = {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}
+        for thinking, want in ((True, {"kind": "json_schema", "schema": schema}),
+                               (False, {"kind": "json_schema", "schema": schema, "think": False})):
+            svc = service('{"a":1}')
+            svc.grammar_engine = True
+            list(svc.run(svc.tok.encode("x"), thinking, None, 64,
+                         {"_grammar": {"kind": "json_schema", "schema": schema}}, threading.Event()))
+            self.assertEqual(svc.engine.requests[-1][1]["_grammar"], want, thinking)
+
 
 if __name__ == "__main__":
     unittest.main()

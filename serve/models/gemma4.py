@@ -407,6 +407,7 @@ class Gemma4(Dialect):
     name = "gemma4"
     stop_texts = (END_TURN, EOS, RESPONSE)  # the turn's end, the end of text, and the wait for the calls' results
     reasoning_close = CLOSE
+    grammar_bans_thinking = True        # with thinking off the prompt holds the empty channel; forbid reopening it
     call_newlines = 0                   # a call follows the thinking's close or the answer directly
     image_pad = IMAGE_PAD
     image_start = IMAGE
