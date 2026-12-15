@@ -146,6 +146,41 @@ bool text_union(const JsonValue* ps, const JsonValue* root) {
     return has_text;
 }
 
+// A union whose every branch is only a type ({"anyOf":[{"type":"number"},{"type":"string"}]}) is the type list it
+// spells (["number","string"]), and takes raw text like that list (is_text_type) when one of its types is "string".
+// Clients that cannot send type arrays write every type list this way. Any other key in a branch (enum, items, a
+// bound) keeps the union a JSON value. The parser decodes the raw text as JSON when it parses.
+bool bare_type_union(const JsonValue* ps, const JsonValue* root) {
+    if (!ps || !ps->is(Type::Object) || ps->get("type") || ps->get("enum") || ps->get("const") ||
+        ps->get("properties") || ps->get("items") || ps->get("allOf"))
+        return false;
+    const JsonValue* one = ps->get("oneOf");
+    const JsonValue* any = ps->get("anyOf");
+    if ((one != nullptr) == (any != nullptr)) return false;
+    const JsonValue* u = one ? one : any;
+    if (!u->is(Type::Array) || u->items.empty()) return false;
+    bool has_text = false;
+    for (const JsonValue& item : u->items) {
+        const JsonValue* b = deref(root, &item);
+        if (!b || !b->is(Type::Object)) return false;
+        for (const auto& m : b->members)
+            if (m.first != "type" && m.first != "title" && m.first != "description") return false;
+        const JsonValue* t = b->get("type");
+        if (!t) return false;
+        if (t->is(Type::String)) {
+            if (t->s == "string") has_text = true;
+        } else if (t->is(Type::Array) && !t->items.empty()) {
+            for (const JsonValue& v : t->items) {
+                if (!v.is(Type::String)) return false;
+                if (v.s == "string") has_text = true;
+            }
+        } else {
+            return false;
+        }
+    }
+    return has_text;
+}
+
 // A union of finite string literal branches takes the same raw form as an all-string enum.
 std::vector<std::string> string_choice_union(const JsonValue& schema) {
     const JsonValue* one = schema.get("oneOf");
@@ -600,7 +635,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                     }
                 } else if (ty && is_text_type(*ty)) {
                     raw = true;
-                } else if (text_union(ps, params)) {
+                } else if (text_union(ps, params) || bare_type_union(ps, params)) {
                     raw = true;
                 } else if (!ty && !typed) {
                     raw = true;

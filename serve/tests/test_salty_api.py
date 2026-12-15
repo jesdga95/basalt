@@ -13,7 +13,7 @@ from pathlib import Path
 from serve import ROOT
 from serve.frontend import ChatTemplate
 from serve.config import settings_view
-from serve.docs_api import SKIP, TOP, _snippet, query_terms, READ_CAP, DocsError, DocsIndex, split_sections
+from serve.docs_api import LOW, SKIP, TOP, _snippet, query_terms, READ_CAP, DocsError, DocsIndex, split_sections
 from serve.handler import serve
 from serve.service import Service
 from serve.tests.test_server import CTX, RecordingEngine
@@ -49,18 +49,17 @@ def _reference_search(base: Path, query: str) -> list[dict]:
                                               or pats[t].search(s["file"])) for s in sections)]}
     scored = []
     for s in sections:
-        score, hits = 0.0, 0
+        score = 0.0
         for t in terms:
             p = pats[t]
             tf = len(p.findall(s["text"])) + 6 * bool(p.search(s["hay"])) + 3 * bool(p.search(s["file"]))
             if not tf:
                 continue
-            hits += 1
             score += idf[t] * tf * 2.2 / (tf + 1.2 * (0.7 + 0.3 * s["words"] / avg))
         if s["path"].startswith("changelog/"):
             score *= 0.5
-        if hits:
-            scored.append((-hits, -score, s["path"], s["heading"], s))
+        if score:
+            scored.append((s["path"].startswith(LOW), -score, s["path"], s["heading"], s))
     scored.sort(key=lambda x: x[:4])
     return [{"path": s["path"], "heading": s["heading"], "snippet": _snippet(s["body"], terms)}
             for *_, s in scored[:TOP]]
@@ -227,6 +226,25 @@ class RealDocs(unittest.TestCase):
         self.assertTrue(all(len(x["snippet"]) <= 310 for x in INDEX.search("kv")))
         self.assertFalse(any(p.startswith(("community/", "img/", "assets/")) for q in ("peer", "kv", "run") for p, _ in top(q)))
 
+    def test_questions_find_their_section(self):
+        from serve.docs_api import INDEX
+        asked = [
+            ("Which model should I run on my card?", "models/qwen4-35b-a3b.md", "Memory and cards"),
+            ("How can I tell when the model has finished loading?", "running.md", "Start-up"),
+            ("Which KV format should I use for Qwen4-35B-A3B?", "models/qwen4-35b-a3b.md", "Settings"),
+            ("How do I turn speculative drafting off?", "configuration/index.md", "Drafting"),
+            ("What settings should I use for a low-VRAM card?", "configuration/examples.md", "A low-VRAM card"),
+            ("Is my decode speed normal or is something slow?", "models/qwen4-35b-a3b.md", "Speed"),
+        ]
+        for q, path, heading in asked:
+            with self.subTest(q=q):
+                self.assertIn((path, heading), [(x["path"], x["heading"]) for x in INDEX.search(q)])
+
+    def test_low_pages_rank_last(self):
+        from serve.docs_api import INDEX
+        hits = [x["path"].startswith(LOW) for x in INDEX.search("kv cache")]
+        self.assertEqual(hits, sorted(hits))
+
     def test_equivalence_with_reference(self):
         docs = ROOT / "docs"
         idx = DocsIndex(docs)
@@ -268,7 +286,7 @@ class Routes(unittest.TestCase):
     def test_search_and_read(self):
         code, body = self.get("/api/docs/search?q=" + urllib.parse.quote("gpu-mode peer"))
         self.assertEqual(code, 200)
-        self.assertLessEqual(len(body["results"]), 5)
+        self.assertLessEqual(len(body["results"]), TOP)
         self.assertEqual(set(body["results"][0]), {"path", "heading", "snippet"})
         code, body = self.get("/api/docs/read?path=configuration/gpus.md&section=Peer%20mode")
         self.assertEqual(code, 200)
@@ -289,7 +307,8 @@ class Routes(unittest.TestCase):
 
     def test_config(self):
         self.assertEqual(self.get("/api/salty/config")[0], 409)            # nothing recorded (a server records it at start)
-        with tempfile.TemporaryDirectory() as d:
+        # The path may contain the same text as a redacted option.
+        with tempfile.TemporaryDirectory(suffix="-s8") as d:
             path = os.path.join(d, "basalt.json")
             with open(path, "w") as f:
                 f.write('{"version": 2, // a comment\n "server": {"port": 9000, "api-key": "s1"},'
@@ -304,7 +323,6 @@ class Routes(unittest.TestCase):
                                 "config": {"version": 2, "server": {"port": 9000}, "engine": {"kv": "int8"},
                                            "models": [{"model": "/m/x.gguf", "alias": "a", "max-tokens": 5,
                                                        "nested": {"keep": [{"n": 1}]}}]}})
-        self.assertNotRegex(json.dumps(body), r"s[1-9]\b")
         # no config file: the command line alone
         self.svc.settings_view = settings_view(None, ["--model", "/m/x.gguf", "--api-key", "s1", "--kv", "int8"])
         self.assertEqual(self.get("/api/salty/config"), (200, {"command_line": ["--model", "/m/x.gguf", "--kv", "int8"]}))

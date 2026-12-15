@@ -1,7 +1,9 @@
 // core::ElasticArray: growing by steps keeps every byte already backed at its address, zeroes the new bytes, and `growth`
-// names exactly what a grow maps; a trim followed by a grow zeroes again. Needs a CUDA device; skips (77) without one.
+// names exactly what a grow maps; a trim followed by a grow zeroes again; a grow or a session's back that fails part way
+// gives back what it mapped. Needs a CUDA device; skips (77) without one.
 #include "basalt/core/elastic_array.hpp"
 #include "basalt/core/kv_reservoir.hpp"
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/vmm.hpp"
 
 #include <cuda_runtime.h>
@@ -68,6 +70,7 @@ int main() {
         want.resize(a.backed(), (uint8_t) k);
         check(cudaMemcpy(base + before, want.data() + before, step, cudaMemcpyHostToDevice) == cudaSuccess, "write the new step");
     }
+    check(a.span(step + 1) == 2 * step && a.growth(step + 1) == 0 && a.span(0) == 0, "span counts from nothing, growth from what is backed");
     // trim: whole steps past `bytes` go, the range stays; a grow again gives zeroed bytes at the same addresses
     a.trim(step * 3);
     want.resize(step * 3);
@@ -104,6 +107,50 @@ int main() {
         bool zeroed = !z.empty();
         for (uint8_t x : z) zeroed = zeroed && x == 0;
         check(zeroed, "reused pages are zeroed again");
+    }
+    // a page source that creates `left` pages, then fails as a card out of memory does
+    int left = 0;
+    basalt::core::PageSource scarce;
+    scarce.create = [&left](uint64_t bytes, bool* oom) -> unsigned long long {
+        if (left <= 0) {
+            if (oom) *oom = true;
+            return 0;
+        }
+        --left;
+        return basalt::core::vmm::create(bytes, oom);
+    };
+    scarce.release = [](unsigned long long h) { basalt::core::vmm::release(h); };
+    {   // a grow the reservoir cannot finish gives back every page it took and backs nothing
+        basalt::core::KvReservoir res;
+        ElasticArray d;
+        check(res.open(gran, scarce) && d.open(gran * 8, err, 1), "open a reservoir that runs out and an array");
+        left = 3;
+        check(!d.ensure(gran * 5, 0, err, nullptr, &res) && d.out_of_memory(), "a grow past the pages the card gives fails");
+        check(d.backed() == 0 && d.usable() && res.owned_pages() == 0, "the pages it took went back and were released");
+        left = 8;
+        check(d.ensure(gran * 5, 0, err, nullptr, &res) && d.backed() == gran * 5, "the grow succeeds once the pages come");
+        d.trim(0, &res);
+        check(res.owned_pages() == 0, "a trim releases them");
+    }
+    {   // a session's back that maps its first cache and fails on its second gives the first one's pages back, so nothing
+        // stays pinned that a trim could not reach; pages_growth counts from nothing, growth from what is backed
+        basalt::core::SharedKvPool shared;
+        constexpr uint64_t kBudget = 1ull << 40;
+        shared.pool.set_budget(kBudget);
+        check(shared.reservoir.open(gran, scarce), "open the pool's reservoir");
+        basalt::core::PooledKv pk;
+        check(pk.add(gran, 64, err) != nullptr && pk.add(gran, 64, err) != nullptr, "two caches of a granule a position");
+        left = 4;
+        bool refused = false;
+        check(!pk.back(4, shared, nullptr, refused, err) && refused, "the second cache cannot be mapped");
+        check(pk.backed() == 0 && pk.backing() == 0, "the first cache gave its pages back");
+        check(shared.pool.free() == kBudget && shared.reservoir.owned_pages() == 0, "the pool and the reservoir count nothing");
+        left = 1 << 20;
+        check(pk.back(4, shared, nullptr, refused, err) && pk.backing() == 8 * gran, "the back succeeds once the pages come");
+        check(pk.pages_growth(4) == 8 * gran && pk.pages_growth(6) == 12 * gran, "pages_growth counts from nothing");
+        check(pk.growth(6) == 4 * gran, "growth counts from what is backed");
+        pk.trim(0, shared);
+        check(pk.backing() == 0 && shared.pool.free() == kBudget && shared.reservoir.owned_pages() == 0, "trim(0) gives everything back");
     }
     check(cudaGetLastError() == cudaSuccess, "no sticky error");
     std::printf(fails == 0 ? "elastic_array_test: ok\n" : "elastic_array_test: %d failures\n", fails);

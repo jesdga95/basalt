@@ -30,8 +30,11 @@ from serve.engine.errors import (EngineDied, EngineStartError, EngineStuck, GpuB
                                  QueueTimeout, ServerStarting)
 from serve.live import LiveRequests
 from serve.parking import ModelCache
-from serve.service import Outcome, available_ram_mib
+from serve.prometheus import Peaks, note_peaks
+from serve.service_core import Outcome
+from serve.service_sleep import available_ram_mib
 from serve.service_core import REQUESTS_SHOWN
+from serve.service_status import pool_kv
 from serve.startup import FAILED, READY, REGISTER_WAIT_S, STARTING
 from serve.util.console import tagged
 
@@ -124,6 +127,7 @@ class Router:
         self.stopping = False
         self.worker = None
         self.live = LiveRequests()                      # the running requests, for answer now
+        self.peaks = Peaks()                            # each model's high-water marks since start, for /metrics
 
     def replicas_for(self, svc):
         return self.pools.get(svc, (svc,))
@@ -336,8 +340,10 @@ class Router:
             lead = min(live, key=lambda r: LIVE_ORDER.index(r["state"]))
             m["live"].update(lead)
             m["live"]["slots"] = {key: sum(r["slots"][key] for r in live) for key in ("total", "active", "queue_depth")}
-            # Engines number their own slots from zero. Keep that identity in shared history, and
-            # give rows and request cards one set of display numbers across the pool.
+            m["live"]["kv"] = pool_kv([r["kv"] for r in live])
+            said = [r["preempted"] for r in live if r["preempted"] is not None]
+            m["live"]["preempted"] = sum(said) if said else None
+            # Keep each engine's slot identity in history and use pool-wide slot numbers for display.
             offsets = self._slot_offsets(svc)
             if include_slots:
                 m["slots"] = [row for replica, snapshot in zip(self.pools[svc], replicas)
@@ -347,6 +353,13 @@ class Router:
             m["live"]["queue"] = [q for r in live for q in r["queue"]]
             rates = [r["tok_s"] for r in live if r["tok_s"] is not None]
             m["live"]["tok_s"] = round(sum(rates), 1) if rates else None
+            if model_queue:
+                m["engine"] = dict(m["engine"])
+                for key in ("ram_experts_mib", "resident_budget_requested_bytes"):
+                    values = [replica["engine"].get(key) for replica in replicas]
+                    reported = [value for value in values if type(value) is int and value >= 0]
+                    if reported:
+                        m["engine"][key] = sum(reported)
         if combined and self.max_loaded > 1:
             with self.cv:
                 others = [r for s in self.active if s is not svc for r in self.replicas_for(s)]
@@ -407,6 +420,9 @@ class Router:
                 (sum(x[j][0] for x in acc if j < len(x)), sum(x[j][1] for x in acc if j < len(x)))
                 for j in range(n)
             ]
+        pre = [s["preemptions"] for s in snaps if isinstance(s.get("preemptions"), dict)]
+        if pre:
+            snap["preemptions"] = {"count": sum(x["count"] for x in pre), "seconds": sum(x["seconds"] for x in pre)}
         ct = [s["conversation_totals"] for s in snaps if isinstance(s.get("conversation_totals"), dict)]
         if ct:
             snap["conversation_totals"] = {
@@ -693,13 +709,34 @@ class Router:
         """POST /v1/trace: the shown model's flight recorder dump."""
         return self.shown().trace()
 
+    def clear_cache(self) -> dict:
+        """POST /v1/cache/clear: every loaded model's engine empties its conversation cache. The totals are over the
+        models that answered; `models` has each one's figures, or the reason it did not answer."""
+        active = self.shown()
+        with self.cv:
+            others = [s for s in self.active if s is not active] if len(self.active) > 1 else []
+        rows, totals = [], {"conversations": 0, "ram_mib": 0, "disk_conversations": 0, "disk_mib": 0}
+        for svc in (active, *others):
+            for r in self.replicas_for(svc):
+                try:
+                    got = r.clear_cache()
+                except (ValueError, EngineDied, TimeoutError) as e:
+                    if r is active and not others:
+                        raise
+                    rows.append({"model": r.model, "status": "error", "error": str(e)})
+                    continue
+                rows.append({"model": r.model, "status": "ok", **got})
+                for k in totals:
+                    totals[k] += int(got.get(k) or 0)
+        return {"status": "ok", **totals, "models": rows}
+
     def start_telemetry(self) -> None:
         """One hardware sampler over the cards of every model; the speeds are the shown model's."""
         current = getattr(self.shared, "telemetry", None)
         if current is None or current.stopped():
             from serve.util.telemetry import Telemetry
             cards = list(dict.fromkeys(i for svc in self.engines for i in (getattr(svc, "gpu_indices", None) or [0])))
-            sampler = Telemetry(extra=self.telemetry_extra, gpu_indices=cards)
+            sampler = Telemetry(extra=self.telemetry_extra, gpu_indices=cards, tick=lambda: note_peaks(self))
             for svc in [*self.engines, self.shared]:
                 svc.telemetry = sampler
 
@@ -732,7 +769,10 @@ class Router:
     def _grant(self, turn: Turn) -> None:
         replicas = self.pools.get(turn.svc)
         if replicas and turn.generation:
-            least = min(replicas, key=self.in_flight.__getitem__)
+            # The least loaded replica by how full it is (requests over its slots), so a card with fewer slots
+            # ("max-running": "16,8") gets its share and not half; ties go to the one with more slots. With equal
+            # slots this orders exactly as the raw request count did.
+            least = min(replicas, key=lambda r: (self.in_flight[r] / self._replica_slots(r), -self._replica_slots(r)))
             preferred = None
             if turn.session:
                 sessions = self.pool_sessions[turn.svc]
