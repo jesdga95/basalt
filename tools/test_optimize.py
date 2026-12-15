@@ -207,7 +207,7 @@ def test_measurement_validity_and_ledger():
     ])
     assert med == 123.0 and rej == 1 and spread > 0
 
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         l1 = TrialLedger(td)
         l1.record_pending("t1", "k1", {"kv": "int8"})
         l2 = TrialLedger(td)
@@ -221,7 +221,7 @@ def test_launcher_binary():
     launcher = ROOT / "bin" / "basalt-optimize"
     if not launcher.is_file():
         return
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         d = Path(td).resolve()
         (d / "m.basalt").write_text("")
         out = d / "argv.txt"
@@ -354,7 +354,7 @@ def test_multi_hardware_profiles_and_largest_context():
 
 
 def test_discover_models_instant_config_and_nvidia_smi():
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         d = Path(td)
         (d / "a.basalt").write_text("")
         (d / "b-01.basalt").write_text("")

@@ -44,7 +44,7 @@
 Every factor is gated by `basalt --list-flags`, `data/flags.toml`, `basalt --gpu-plan`, and the pack's own sections:
 
 - **Topology (`gpu_topology`, `gpu_share`)**: `single` plus valid multi-GPU modes (`peer`, `split`, and `pool` for server use cases), with automatic Blackwell main-GPU selection and VRAM-proportional `--gpu-share` ratios.
-- **KV cache (`kv`)**: Filtered from `gpu_plan.kv.supported`. Under `--min-kv auto` (default), keeps near-lossless (`fp16`, `int8`, `fp8`) on 24–96+ GiB cards and automatically unlocks compact formats (`k8v4`, `nvfp4`) on 8–16 GiB cards or when needed to reach higher context.
+- **KV precision (`kv`)**: Filtered from `gpu_plan.kv.supported`. Under `--min-kv auto` (default), keeps near-lossless (`fp16`, `int8`, `fp8`) on 24–96+ GiB cards and automatically unlocks compact variants (`k8v4`, `nvfp4`) on 8–16 GiB cards or when needed to reach higher context.
 - **Context (`max_context`)**: Adaptive grid from the use-case floor up to the model's native max context (capped by `--max-ctx` when non-zero, default `0` = model native max).
 - **Hardware-adaptive RAM/VRAM knobs**: `vram_reserve_mib` (OS/VRAM-tier aware), `peer_exclusive` (on 32–64 GiB RAM multi-GPU), `ple_io` (pinned `direct` on 32 GiB RAM), and `resident_budget_gib` (auto-capped when host RAM is tight).
 - **KV streaming (`kv_resident`)**: Swept when supported and the model is under VRAM pressure (`verdict == "ram"` or `max-context`); automatically omitted for `k8v4`/`k8v5`.
