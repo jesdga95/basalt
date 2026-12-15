@@ -172,7 +172,9 @@ private:
                    std::string& err);
     /// The drafter's cache rows a window completes: every position whose next token the window carries, plus the one
     /// the pass kept from the window before. Without these the block's attention would read cache it never wrote.
-    bool mtp_rows(const int32_t* tokens, int T, int64_t pos, std::string& err);
+    /// `emb_next` is the staged [T][E] embeddings of the positions pos..pos+T-1 (token or image rows alike): draft
+    /// row p is the block over (hidden p-1, embedding p), so row 0 has no pair to write from and `reset` zeroes it.
+    bool mtp_rows(const float* emb_next, int T, int64_t pos, std::string& err);
     /// The block's index, and whether the pack, the card and the tier all let this pass run it.
     int mtp_layer() const { return geo_.n_layers - geo_.nextn; }
     bool drafts_ = false;

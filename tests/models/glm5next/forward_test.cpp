@@ -251,6 +251,106 @@ int main() {
         check(again_in_place == next, "and picks what a fresh conversation picks");
     }
 
+    // --- drafting after an image. An image window carries embeddings, not token ids, and used to skip the
+    // drafter's row hook entirely: the drafter's latents at image positions, and the tail hidden the next window
+    // drafts from, stayed whatever the previous conversation left, so the first draft of an image conversation
+    // read stale cache. Row 0 has no (hidden, embedding) pair to be written from at all, so reset zeroes it. One
+    // session throughout: a conversation that drafts identically before and after a different one proves nothing
+    // stale survived into the repeat.
+    {
+        const int64_t E = model.desc().n_embd;
+        // One conversation: two text tokens, an image, one more token, then a draft off the token after it.
+        auto draft_after = [&](unsigned img_seed, int32_t t0, int32_t t1, int32_t t2, int n_img, int32_t& id,
+                               float& conf) {
+            const int64_t text_after = 2 + n_img;
+            std::vector<float> img((size_t) n_img * (size_t) E);
+            unsigned s = img_seed;
+            for (float& v : img) {
+                s = s * 1664525u + 1013904223u;
+                v = ((float) ((s >> 8) & 0xffffffu) / 16777216.f) * 2.f - 1.f;
+            }
+            const int32_t head[2] = {(int32_t) (t0 % vocab), (int32_t) (t1 % vocab)};  // the tiny pack's vocab is a handful
+            basalt::model::PrefillRequest pr;
+            pr.tokens = head;
+            pr.n_tokens = 2;
+            pr.pos = 0;
+            pr.total_tokens = (int) (text_after + 1);
+            const auto p = sess->prefill_chunk(pr);
+            check(p.ok(), "the text before the image reads");
+            if (!p.ok()) std::printf("  prefill: %s\n", p.message.c_str());
+            const auto im = sess->prefill_embeddings(img.data(), n_img, 2, {});
+            check(im.ok(), "the image embedding block reads");
+            if (!im.ok()) std::printf("  image: %s\n", im.message.c_str());
+            std::vector<float> lg((size_t) vocab, 0.f);
+            int32_t pick = -1;
+            int32_t last = (int32_t) (t2 % vocab);
+            basalt::model::DecodeRequest dr;
+            dr.tokens = &last;
+            dr.n_tokens = 1;
+            dr.pos = text_after;
+            dr.logits = lg.data();
+            dr.next_token = &pick;
+            const auto d = sess->decode_window(dr);
+            check(d.ok(), "the token after the image runs");
+            if (!d.ok()) std::printf("  decode: %s\n", d.message.c_str());
+            const auto b = sess->draft_begin(pick, text_after + 1, 1);
+            check(b.ok(), "the drafter runs after an image");
+            if (!b.ok()) std::printf("  draft: %s\n", b.message.c_str());
+            int n = -1;
+            id = -1;
+            conf = 0.f;
+            const auto e = sess->draft_end(&id, &conf, 1, n, {});
+            check(e.ok() && n == 1, "the drafter returns one draft after an image");
+            if (!e.ok()) std::printf("  draft_end: %s\n", e.message.c_str());
+        };
+        // The shortest fresh conversation there is: one token at position 0, drafted off its pick.
+        auto draft_fresh = [&](int32_t& id, float& conf) {
+            std::vector<float> lg((size_t) vocab, 0.f);
+            int32_t pick = -1;
+            basalt::model::DecodeRequest dr;
+            dr.tokens = one.data();
+            dr.n_tokens = 1;
+            dr.pos = 0;
+            dr.logits = lg.data();
+            dr.next_token = &pick;
+            check(sess->decode_window(dr).ok(), "the fresh conversation runs");
+            check(sess->draft_begin(pick, 1, 1).ok(), "the drafter runs on a fresh conversation");
+            int n = -1;
+            id = -1;
+            conf = 0.f;
+            check(sess->draft_end(&id, &conf, 1, n, {}).ok() && n == 1,
+                  "the drafter returns one draft at position 0");
+        };
+
+        int32_t id_a = -1, id_b = -1, id_c = -1;
+        float conf_a = 0.f, conf_b = 0.f, conf_c = 0.f;
+        draft_after(12345u, 1, 2, 3, 4, id_a, conf_a);
+        check(id_a >= 0 && id_a < vocab, "the draft after the image is a token id in the vocab");
+        check(conf_a > 0.f && conf_a <= 1.f, "the draft after the image carries its chance");
+        // A different conversation in between must leave nothing behind that the repeat can read: the image rows'
+        // latents and the tail hidden are this conversation's own, written by its own windows.
+        draft_after(99991u, 7, 8, 9, 3, id_b, conf_b);
+        draft_after(12345u, 1, 2, 3, 4, id_c, conf_c);
+        check(id_c == id_a && std::memcmp(&conf_c, &conf_a, sizeof(float)) == 0,
+              "the draft after an image is the same after another conversation");
+        // Position 0's draft row is never written by a pair, only zeroed by reset: two fresh conversations draft
+        // alike whatever ran before them.
+        draft_fresh(id_a, conf_a);
+        // The first fresh draft after other work can differ in its last bits (the expert tier settles its
+        // residency as it runs), so each side is warmed up with one draft of its own: what is compared is two
+        // settled fresh conversations, and a stale row 0 - never rewritten by any conversation - would still
+        // show, because the warm-up cannot heal it.
+        draft_fresh(id_b, conf_b);
+        draft_fresh(id_a, conf_a);
+        draft_after(777u, 4, 5, 6, 5, id_b, conf_b);
+        draft_fresh(id_b, conf_b);
+        draft_fresh(id_c, conf_c);
+        if (!(id_c == id_a && std::memcmp(&conf_c, &conf_a, sizeof(float)) == 0))
+            std::printf("  fresh drafts: %d %.9g vs %d %.9g\n", id_a, (double) conf_a, id_c, (double) conf_c);
+        check(id_c == id_a && std::memcmp(&conf_c, &conf_a, sizeof(float)) == 0,
+              "a fresh conversation drafts the same after any conversation");
+    }
+
     // --- a drafted window's rows. The engine verifies a draft by running it beside the token it came from, which is
     // sound only if a row picks the same token whatever stands around it; a fresh session reads its first row here,
     // the same one the single-token window above computed alone.
