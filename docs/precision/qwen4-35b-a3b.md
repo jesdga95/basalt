@@ -17,9 +17,8 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
   width; a pack with BF16 hc matrices takes its BF16 read. Only the drafts depend on these cells: the target verifies
   every draft, so the output is unchanged.
 - **Prompt attention:** eight adjacent queries walk the union of their selected blocks once (FP16 MMAs, FP32
-  accumulation) when that union holds at most 2,048 blocks and the tile's last query reads at most 32,768 cells; any
-  other tile takes split-D per query, which sums in another order. A query's bits depend on its tile alone;
-  `qsa_prompt_union_parity` bounds both kernels against FP64.
+  accumulation) when that union holds at most 2,048 blocks; any other tile takes split-D per query, which sums in
+  another order. A query's bits depend on its tile alone; `qsa_prompt_union_parity` bounds both kernels against FP64.
 - **Batching:** every slot's tokens are bitwise its tokens alone (`tools/batch_identity.py` at 2, 8, 16 and 64 slots).
 
 ## Where each stage rounds
