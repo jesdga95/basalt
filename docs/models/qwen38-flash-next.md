@@ -66,14 +66,16 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
 
 ## Drafting
 
-On when the pack has the MTP drafter. `--spec N` sets the window (default 8: the last accepted token plus up to 7 drafts).
+On when the pack has a drafter. `--spec N` sets the window (default 8: the last accepted token plus up to 7 drafts).
 `--spec 0` turns it off. `--suffix-draft` (default 3) also fills a window from an earlier repeat in the context. Output is exactly
 plain decoding's ([precision](../precision/qwen38-flash-next.md#drafting-does-not-change-output)). Structured output drafts best
 and prose least.
 
 For DMTP, use a pack with native MTP and the matching
 [Next-120B draft](https://huggingface.co/Piggy12/Qwen3.8-next-120b-dmtp), not the Qwen4-35B-A3B draft.
-Append it to a copy of the pack, then select it explicitly:
+Append it to a copy of the pack. When the pack contains both native MTP and the DMTP section, the server
+selects DMTP automatically on one card or in peer mode, where one card runs the whole stack.
+Use `--drafter dmtp` to select it explicitly or `--drafter mtp` to keep native MTP. A layer split does not run DMTP.
 
     python tools/convert/convert.py --dmtp DRAFT_DIRECTORY --into COPY.basalt --undo-dir UNDO_DIRECTORY
     basalt serve COPY.basalt --drafter dmtp --spec 8

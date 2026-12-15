@@ -1,7 +1,8 @@
 """--dmtp DIR --into PACK.basalt: the DMTP block drafter joins a qwen4exp pack as the `dmtp` section.
 
-DIR holds the drafter's model.safetensors (a DFlash2DraftModel over hyper-connections, with an attention output gate,
-the T1 prefix conditioner and the candidate selector: BF16 tensors) and its config.json.  The file is stored whole;
+DIR holds the matching drafter's model.safetensors (BF16 tensors) and config.json. The Qwen4 draft uses
+hyper-connections and a learned T1 prefix conditioner; the Flash-Next draft uses layer-output means and
+projects the sum of the separately normalized T1 embedding and MTP hidden state. The file is stored whole;
 meta.dmtp records where each tensor lies (offsets from the start of the section) and the settings the engine runs it by:
 the block width, the mask token, the target layers whose outputs it reads, the sliding window, the hyper-connection
 widths, the conditioner and the selector's rank and candidates.  The embedding and the head are the target's.  It sits
