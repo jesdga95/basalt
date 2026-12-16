@@ -143,6 +143,7 @@ def verify_orthogonality(arr: np.ndarray) -> bool:
 def select_orthogonal_array(
     factors: list[Factor],
     max_levels: int | None = None,
+    defaults: dict[str, Any] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Select the smallest orthogonal array covering `factors` and map to unique configs."""
     active = [f for f in factors if len(f.levels) > 1]
@@ -169,20 +170,36 @@ def select_orthogonal_array(
         candidates.sort(key=lambda x: x[0])
         _, oa_name, mat = candidates[0]
 
+    defs = defaults or {}
     n_cols = mat.shape[1]
     swept = active[:n_cols]
     overflow = active[n_cols:]
     for f in overflow:
-        pinned[f.name] = f.levels[0]
+        pinned[f.name] = defs[f.name] if f.name in defs else f.levels[0]
 
-    # Precompute endpoint-preserving level maps so upper levels (e.g. 1M ctx, spec=8) are never dropped.
+    # Pick levels: center-outward around known default for categoricals (so peer/int8 aren't dropped),
+    # endpoint-preserving spread for wide numeric ladders (e.g. max_context).
     col_maps: list[list[Any]] = []
     for c, f in enumerate(swept):
         col_k = int(mat[:, c].max()) + 1
         lvls = f.levels
         if len(lvls) > col_k and col_k >= 2:
-            idxs = [round(j * (len(lvls) - 1) / (col_k - 1)) for j in range(col_k)]
-            col_maps.append([lvls[i] for i in idxs])
+            is_numeric_ladder = all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in lvls)
+            if not is_numeric_ladder:
+                center = lvls.index(defs[f.name]) if f.name in defs and defs[f.name] in lvls else min(1, len(lvls) - 1)
+                picked_idx = [center]
+                step = 1
+                while len(picked_idx) < col_k:
+                    if center - step >= 0 and len(picked_idx) < col_k:
+                        picked_idx.append(center - step)
+                    if center + step < len(lvls) and len(picked_idx) < col_k:
+                        picked_idx.append(center + step)
+                    step += 1
+                picked_idx.sort()
+                col_maps.append([lvls[i] for i in picked_idx])
+            else:
+                idxs = [round(j * (len(lvls) - 1) / (col_k - 1)) for j in range(col_k)]
+                col_maps.append([lvls[i] for i in idxs])
         else:
             col_maps.append([lvls[j % len(lvls)] for j in range(col_k)])
 

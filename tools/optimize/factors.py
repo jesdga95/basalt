@@ -345,19 +345,23 @@ def build_factor_space(
         if _flag_supported_for_arch("adapt-swaps", probe):
             factors.append(Factor("adapt_swaps", [48, 96, 192], footprint_relevant=False, description="Max experts swapped per round"))
 
-    # 10. Server concurrency knobs
+    # 10. Server concurrency knobs (prioritized ahead of fine CPU/MoE knobs so they never overflow L27)
     if use_case.driver == "server":
+        srv_factors: list[Factor] = []
         par = parallel_override or use_case.parallel
         if _flag_supported_for_arch("max-running", probe):
             mr_levels = sorted({max(1, par), max(1, par * 2)})
             if len(mr_levels) > 1:
-                factors.append(Factor("max_running", mr_levels, footprint_relevant=True, description="Max concurrent slots"))
+                srv_factors.append(Factor("max_running", mr_levels, footprint_relevant=True, description="Max concurrent slots"))
         if _flag_supported_for_arch("kv-pool", probe):
-            factors.append(Factor("kv_pool", ["on", "full"], footprint_relevant=True, description="KV pool allocation policy"))
+            srv_factors.append(Factor("kv_pool", ["on", "full"], footprint_relevant=True, description="KV pool allocation policy"))
         if _flag_supported_for_arch("prompt-cache", probe):
-            factors.append(Factor("prompt_cache", [0, 6, 12], footprint_relevant=False, description="Conversation checkpoints"))
+            srv_factors.append(Factor("prompt_cache", [0, 6, 12], footprint_relevant=False, description="Conversation checkpoints"))
         if prof.ram_tier in ("high", "massive") and _flag_supported_for_arch("conversation-cache-mib", probe):
-            factors.append(Factor("conversation_cache_mib", [0, 4096, 8192], footprint_relevant=False, description="Parked conversation RAM budget"))
+            srv_factors.append(Factor("conversation_cache_mib", [0, 4096, 8192], footprint_relevant=False, description="Parked conversation RAM budget"))
+        # Insert server knobs right after core topology/KV/context/drafter knobs
+        insert_at = min(len(factors), 6)
+        factors[insert_at:insert_at] = srv_factors
 
     # 11. Opt-in lossy knobs
     if allow_lossy:
@@ -541,6 +545,14 @@ def config_to_basalt_config(cfg: dict[str, Any], model_path: str, probe: ProbeRe
         entry["max-running"] = int(cfg["max_running"])
     if cfg.get("kv_pool"):
         entry["kv-pool"] = True
+    if cfg.get("spec") is not None and int(cfg["spec"]) >= 0 and _flag_supported_for_arch("spec", probe):
+        entry["spec"] = int(cfg["spec"])
+    if cfg.get("drafter") and _flag_supported_for_arch("drafter", probe):
+        entry["drafter"] = "mtp" if (topo == "split" and str(cfg["drafter"]) == "dmtp") else str(cfg["drafter"])
+    if cfg.get("suffix_draft") is not None and _flag_supported_for_arch("suffix-draft", probe):
+        entry["suffix-draft"] = int(cfg["suffix_draft"])
+    if cfg.get("prompt_cache") is not None and _flag_supported_for_arch("prompt-cache", probe):
+        entry["prompt-cache"] = int(cfg["prompt_cache"])
     if cfg.get("pool_workers") and int(cfg["pool_workers"]) > 0:
         entry["pool-workers"] = int(cfg["pool_workers"])
     if cfg.get("relaxed_drafting") and float(cfg["relaxed_drafting"]) > 0:
@@ -594,6 +606,16 @@ def config_to_basalt_config(cfg: dict[str, Any], model_path: str, probe: ProbeRe
     if topo == "peer" and cfg.get("peer_reserve_mib"):
         pr = cfg["peer_reserve_mib"]
         engine_sec["peer-reserve-mib"] = int(pr) if isinstance(pr, int) or (isinstance(pr, str) and pr.isdigit()) else str(pr)
+    if cfg.get("prefill") and _flag_supported_for_arch("prefill", probe):
+        engine_sec["prefill"] = str(cfg["prefill"])
+    if cfg.get("prefill_cpu_share") is not None and _flag_supported_for_arch("prefill-cpu-share", probe):
+        engine_sec["prefill-cpu-share"] = float(cfg["prefill_cpu_share"])
+    if cfg.get("pool_affinity") and _flag_supported_for_arch("pool-affinity", probe):
+        engine_sec["pool-affinity"] = str(cfg["pool_affinity"])
+    if cfg.get("adapt_every") is not None and _flag_supported_for_arch("adapt-every", probe):
+        engine_sec["adapt-every"] = int(cfg["adapt_every"])
+    if cfg.get("adapt_swaps") is not None and _flag_supported_for_arch("adapt-swaps", probe):
+        engine_sec["adapt-swaps"] = int(cfg["adapt_swaps"])
     if engine_sec:
         doc["engine"] = engine_sec
     return doc

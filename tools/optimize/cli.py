@@ -463,7 +463,7 @@ def main(argv: list[str] | None = None) -> int:
         # Taguchi OA + iterative refinement
         cur_factors = factors
         for _ in range(max(1, a.iterate)):
-            _, cfgs = select_orthogonal_array(cur_factors, max_levels=max_levels)
+            _, cfgs = select_orthogonal_array(cur_factors, max_levels=max_levels, defaults=anchor)
             for c in cfgs:
                 if a.max_runs > 0 and trial_counter >= a.max_runs:
                     break
@@ -488,8 +488,8 @@ def main(argv: list[str] | None = None) -> int:
                     bench_bin, str(Path(model_path).resolve()),
                     picks["max_context"]["config"], probe, uc, max_ctx_cap=a.max_ctx, timeout_s=a.timeout,
                 )
-                if ceiling_info and float(ceiling_info.get("spot_tg_tps", 0) or 0) <= 0:
-                    ceiling_info["spot_tg_tps"] = float(picks["max_context"].get("tg_tps", 0) or 0)
+                if ceiling_info and float(ceiling_info.get("spot_tg", 0) or 0) <= 0:
+                    ceiling_info["spot_tg"] = float(picks["max_context"].get("tg_tps", 0) or 0)
 
     oob_final = detect_out_of_bounds(factors, all_trials)
     uc_final = USE_CASES[uc_names[-1]]

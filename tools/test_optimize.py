@@ -480,3 +480,30 @@ def test_dflash2_on_split_and_no_prompt_split_gating():
     inst["peer_reserve_mib"] = "450,2600"
     assert "--peer-reserve-mib" in config_to_engine_flags(inst, p)
     assert config_to_basalt_config(inst, "/tmp/m.basalt", p)["engine"]["peer-reserve-mib"] == "450,2600"
+
+
+def test_center_outward_categorical_and_overflow_defaults():
+    factors = [
+        Factor("gpu_topology", ["single", "peer", "split", "pool"]),
+        Factor("kv", ["fp16", "int8", "fp8", "nvfp4"]),
+        *[Factor(f"f{i}", [1, 2, 3]) for i in range(13)],
+    ]
+    oa_name, cfgs = select_orthogonal_array(factors, defaults={"gpu_topology": "peer", "kv": "int8", "f12": 3})
+    assert oa_name == "L27"
+    assert "peer" in {c["gpu_topology"] for c in cfgs}
+    assert "int8" in {c["kv"] for c in cfgs}
+    assert {c["f12"] for c in cfgs} == {3}
+
+    p = _sample_probe()
+    fs_agents = build_factor_space(p, match_baseline(p, ROOT / "docs" / "community"), USE_CASES["agents"])
+    names = [f.name for f in fs_agents]
+    assert names.index("max_running") < 13 and names.index("kv_pool") < 13 and names.index("prompt_cache") < 13
+
+    bcfg = config_to_basalt_config(
+        {"kv": "int8", "max_context": 262144, "spec": 8, "drafter": "dflash2", "suffix_draft": 3, "prompt_cache": 6, "adapt_every": 4, "adapt_swaps": 96},
+        "/tmp/m.basalt",
+        p,
+    )
+    assert bcfg["models"][0]["spec"] == 8 and bcfg["models"][0]["drafter"] == "dflash2"
+    assert bcfg["models"][0]["suffix-draft"] == 3 and bcfg["models"][0]["prompt-cache"] == 6
+    assert bcfg["engine"]["adapt-every"] == 4 and bcfg["engine"]["adapt-swaps"] == 96
