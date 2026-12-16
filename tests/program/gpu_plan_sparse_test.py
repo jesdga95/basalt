@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """tests/program/gpu_plan_sparse_test.py - --gpu-plan's memory section reads only a pack's header, meta and small
 sections: `gpu_plan_sparse_test.py BASALT READ_GUARD_SO PACK...` copies each pack's header, meta, dense.index,
-experts.layout and tokenizer sections into a sparse file of the same size (every other byte a hole), runs
+experts.layout, the MTP drafter's index and draft vocabulary and the tokenizer sections into a sparse file of the same size (every other byte a hole), runs
 `BASALT --model COPY --serve --gpu-plan` on it under read_guard.c (which ends the process on a read of any other byte),
-and checks that the memory section is there and lays out the same weights as the plan of the whole pack. Exit 77 skips
-(no pack given)."""
+and checks that the memory section is there and lays out the same weights as the plan of the whole pack, and that the
+run read each kept section a few times at most (the start's own reads and the planner's once, not once per plan of the
+largest-context search). Exit 77 skips (no pack given)."""
 import json
 import os
 import struct
@@ -12,9 +13,12 @@ import subprocess
 import sys
 import tempfile
 
-KEEP = ("meta", "dense.index", "experts.layout")
+KEEP = ("meta", "dense.index", "experts.layout", "mtp/dense.index", "mtp/draft_vocab")
 HEADER = 65536
 ALIGN = 4096
+# the times over a kept section's bytes a plan may read: the start's identification of the pack, the plan's own open and
+# the planner's read, with room; a planner that reads the pack for every plan of the search reads it dozens of times
+MOST_READS = 8
 
 
 def sections(path):
@@ -34,7 +38,19 @@ def plan(basalt, model, env=None):
     r = subprocess.run([basalt, "--model", model, "--serve", "--gpu-plan"], capture_output=True, text=True, env=env, timeout=300)
     if r.returncode != 0:
         raise SystemExit(f"--gpu-plan on {model} exited {r.returncode}: {r.stderr.strip()[-2000:]}")
-    return json.loads(r.stdout)
+    return json.loads(r.stdout), r.stderr
+
+
+def over_read(stderr):
+    """The kept ranges read_guard's tally shows read more than MOST_READS times over."""
+    out = []
+    for line in stderr.splitlines():
+        if line.startswith("read_guard tally: "):
+            span, n = line[len("read_guard tally: "):].split()
+            a, b = (int(x) for x in span.split("-"))
+            if int(n) > MOST_READS * (b - a):
+                out.append(f"{a}-{b} read {int(n)} bytes")
+    return out
 
 
 def main():
@@ -58,10 +74,11 @@ def main():
                         dst.write(src.read(size))
                         # a direct read rounds its end up to the I/O block: the padding after a section, never another's bytes
                         keep.append((off, (off + size + ALIGN - 1) // ALIGN * ALIGN))
-            env = dict(os.environ, LD_PRELOAD=guard, READ_GUARD_FILE=copy,
+            env = dict(os.environ, LD_PRELOAD=guard, READ_GUARD_FILE=copy, READ_GUARD_TALLY="1",
                        READ_GUARD_RANGES=",".join(f"{a}-{b}" for a, b in keep))
-            sparse = plan(basalt, copy, env)
-            whole = plan(basalt, pack)
+            sparse, log = plan(basalt, copy, env)
+            whole, _ = plan(basalt, pack)
+            over = over_read(log)
             m, w = sparse.get("memory"), whole.get("memory")
             if m is None:
                 print(f"FAIL {pack}: no memory section on the sparse copy: {sparse.get('memory_reason')}")
@@ -69,6 +86,12 @@ def main():
             elif w is None or [c["weights"] for c in m["cards"]] != [c["weights"] for c in w["cards"]] or \
                     m["largest_context"].keys() != w["largest_context"].keys():
                 print(f"FAIL {pack}: the sparse copy's plan differs from the whole pack's")
+                failed += 1
+            elif "read_guard tally: " not in log:
+                print(f"FAIL {pack}: read_guard printed no tally")
+                failed += 1
+            elif over:
+                print(f"FAIL {pack}: the plan read a section more than {MOST_READS} times over: {'; '.join(over)}")
                 failed += 1
             else:
                 print(f"ok {pack}: {m['verdict']}, weights {[c['weights'] for c in m['cards']]}")
