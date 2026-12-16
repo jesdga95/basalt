@@ -313,6 +313,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             else:
                 data = b"data: " + json.dumps({"error": err}, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n"
             self.wfile.write(data)
+            self.wfile.flush()
 
         def _queue_refused(self, e) -> None:
             """A queue limit's answer, in the shape of the API called: 429 for a full queue, 503 for a wait that ran

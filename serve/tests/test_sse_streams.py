@@ -255,5 +255,38 @@ class UIStateWorkerResilience(unittest.TestCase):
         self.assertIs(state.worker, live)
 
 
+class StreamErrorFlushTests(unittest.TestCase):
+    def test_stream_error_flushes_for_all_apis(self):
+        from serve.handler import make_handler
+        from serve.router import Router
+
+        class CountingWriter:
+            def __init__(self):
+                self.chunks = []
+                self.flushes = 0
+
+            def write(self, data):
+                self.chunks.append(data)
+
+            def flush(self):
+                self.flushes += 1
+
+        router = Router([], shared=FakeService())
+        Handler = make_handler(router)
+        for path, expected in (
+            ("/v1/chat/completions", b"data: [DONE]\n\n"),
+            ("/v1/messages", b"event: error\n"),
+            ("/v1/responses", b"event: error\n"),
+        ):
+            with self.subTest(path=path):
+                h = Handler.__new__(Handler)
+                h.path = path
+                h.wfile = CountingWriter()
+                h._stream_error({"error": {"type": "server_error", "message": "RAM critical"}})
+                self.assertEqual(h.wfile.flushes, 1)
+                self.assertIn(b"RAM critical", b"".join(h.wfile.chunks))
+                self.assertIn(expected, b"".join(h.wfile.chunks))
+
+
 if __name__ == "__main__":
     unittest.main()

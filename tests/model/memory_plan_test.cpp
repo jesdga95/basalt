@@ -69,6 +69,38 @@ public:
     }
 };
 
+// the made-up model with its planner reading the pack through the ask's PackReads: the read it counts runs once for
+// every plan of a memory_json, and each plan sees the object it filled
+class ReadPlanner final : public ModelAdapter {
+public:
+    const char* arch() const override { return "made-up"; }
+    std::string validate(const basalt::GgufFile&) const override { return {}; }
+    ModelDesc describe(const basalt::GgufFile&) const override { return {}; }
+    TokenizerSpec tokenizer_spec() const override { return {}; }
+    int max_slots() const override { return 1; }
+    basalt::program::GpuModes gpu_modes() const override { return {}; }
+    TokenNames token_names() const override { return {}; }
+    PreTokenizer pretokenizer() const override { return {}; }
+    basalt::program::grammar::ToolForm tool_form() const override { return {}; }
+    KvFormats kv_formats() const override { return planner_.kv_formats(); }
+    void plan_memory(const MemoryAsk& ask, MemoryPlan& p) const override {
+        struct Read {
+            int n = 0;
+        };
+        const Read& r = ask.reads->get<Read>([this](Read& t) { t.n = ++reads; });
+        ++plans;
+        if (r.n != reads) {
+            p.reason = "made-up: another read's object";
+            return;
+        }
+        planner_.plan_memory(ask, p);
+    }
+    mutable int reads = 0, plans = 0;
+
+private:
+    Planner planner_;
+};
+
 MemoryAsk ask(const std::string& kv, int64_t context) {
     MemoryAsk a;
     a.kv = kv;
@@ -285,6 +317,15 @@ int main() {
         reclaim(r, 4096 * kMiB);
         CHECK(r.free == 16384 * kMiB && r.reclaimed == 1384 * kMiB);
         CHECK(has(memory_json(planner, ask("fp16", 32768)), "\"reclaimed\":0,"));
+    }
+    // the planner reads its pack once for the asked plan and every plan of the largest-context search, and the answer is
+    // the one it gives reading for each; a new ask reads again
+    {
+        const ReadPlanner rp;
+        const std::string j = memory_json(rp, ask("fp16", 32768));
+        CHECK(j == memory_json(planner, ask("fp16", 32768)));
+        CHECK(rp.reads == 1 && rp.plans > 2);
+        CHECK(memory_json(rp, ask("fp16", 98304)) == memory_json(planner, ask("fp16", 98304)) && rp.reads == 2);
     }
     // one the card cannot hold: refused, in the planner's words
     {

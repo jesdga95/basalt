@@ -224,6 +224,12 @@ if(BUILD_TESTING)
   basalt_embed_manifest(file_expert_source_test)
   basalt_cpu_test(NAME file_expert_source_test COMMAND file_expert_source_test)
   set_tests_properties(file_expert_source_test PROPERTIES TIMEOUT 60)
+  # the victim quota reserve: prompt-lend experts left unbacked stay promotion victims (GPU)
+  add_executable(victim_quota_test tests/core/victim_quota_test.cpp)
+  target_link_libraries(victim_quota_test PRIVATE model_qwen4exp_engine)
+  basalt_embed_manifest(victim_quota_test)
+  basalt_gpu_test(NAME victim_quota_test COMMAND victim_quota_test)
+  set_tests_properties(victim_quota_test PROPERTIES TIMEOUT 60)
   endif()
 
   add_executable(peer_reassign_test tests/core/peer_reassign_test.cpp)
@@ -294,7 +300,9 @@ if(BUILD_TESTING)
     tests/core/conversation_store_tier_cases.cpp)
   target_link_libraries(conversation_store_test PRIVATE model_qwen4exp_engine)
   basalt_cpu_test(NAME conversation_store_test COMMAND conversation_store_test)
-  set_tests_properties(conversation_store_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
+  # The tier and write cases do real file I/O. CI: 23 s on ubuntu-24.04, 27 s on windows-11-arm, and over the
+  # two minutes this used to allow on the windows-2022 runner, which is the slowest of the three at new small files.
+  set_tests_properties(conversation_store_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 600)
   # The transfer-failure paths are reached by GNU ld's --wrap, which symbolizes the runtime calls. The Windows
   # linker has no equivalent, so that one program is not built here; the same source builds the ordinary snapshot
   # test above, which does port.

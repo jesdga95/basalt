@@ -7,6 +7,8 @@
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/vmm.hpp"
 
+#include <memory>
+
 namespace basalt::models::qwen35 {
 
 // gpu-mode split (plan_cards, split_spec): the layers cut by the shares over each layer's weights and cells, every card
@@ -60,7 +62,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         return;
     }
     std::string err;
-    const GgufFile gg(req.paths.front());
+    struct Read {
+        std::unique_ptr<const GgufFile> gg;
+    };
+    const GgufFile& gg = *ask.reads->get<Read>([&](Read& r) { r.gg = std::make_unique<const GgufFile>(req.paths.front()); }).gg;
     dense::Geometry g = geometry(gg, err);
     if (!err.empty()) {
         p.reason = err;

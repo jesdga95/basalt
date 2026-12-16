@@ -112,10 +112,16 @@ int64_t Engine::cache_floor_slots_side(const KvSide& sd) {
     const PfPart* part = nullptr;
     for (const PfPart& p : pf_parts)
         if (p.cache == sd.cache) part = &p;
-    if (!part) return cache_floor_slots();
-    if (part->first < 0) return 0;
-    const basalt::core::OnDevice on(part->dev);
-    return lend_floor_slots(*part, min_loan_chunk(), *sd.cache);
+    int64_t floor = 0;
+    if (!part) floor = cache_floor_slots();
+    else if (part->first >= 0) {
+        const basalt::core::OnDevice on(part->dev);
+        floor = lend_floor_slots(*part, min_loan_chunk(), *sd.cache);
+    }
+    // The victim quota's reserved slots (CUDA0's cache only) must survive reclaim: regrow restores only
+    // RAM-backed experts, so shrinking past them would lose the reserve the quota exists to keep.
+    if (sd.cache == &xcache && src.complement_ready()) floor = std::max(floor, src.quota_floor_slots());
+    return floor;
 }
 
 // The elastic KV's sides.  Side 0 is CUDA0's cache over the layers before the first stage (no device switch: the callers
@@ -375,7 +381,15 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
     for (const auto& [i, slot] : *sd.evicted) {
         if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
         const int64_t layer = i / g.n_expert;
-        int64_t pick = (usable(i) && fits_slot(slot, layer, i % g.n_expert)) ? i : -1;
+        // A reserve slot's unbacked occupant (whoever adaptive swaps put there) may refill its own slot
+        // unbacked from the file: it is the victim pool. Backed occupants self-refill via usable().
+        const bool self_ok = usable(i) ||
+                             (host_res[(size_t) i] < 0 && slot < src.quota_floor_slots() &&
+                              !src.has_resident(layer, i % g.n_expert));
+        int64_t pick = (self_ok && fits_slot(slot, layer, i % g.n_expert)) ? i : -1;
+        // Below the victim quota's floor, only the slot's own expert may refill it: a backed
+        // substitute would spend the reserve, and the reserved (unbacked) occupants cannot regrow.
+        if (pick < 0 && slot < src.quota_floor_slots()) { keep_out.emplace_back(i, slot); continue; }
         if (pick < 0) {
             float best = -1.0f;
             for (int64_t ex = 0; ex < g.n_expert; ++ex) {

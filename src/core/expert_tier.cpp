@@ -647,9 +647,18 @@ int ExpertTier::peer_take(int layer, const std::vector<int64_t>& ram_rows, int64
     if (rates_.empty()) return 0;
     const prefill::ShareRates& r = rates_[(size_t) layer];
     const double lead = r.sm_hz0 > 0 ? (double) tokens * pre_route_cycles / r.sm_hz0 : 0;
+    const double in_row = (double) (prefill::mmq::q8_bytes(2, s_.n_embd) - prefill::mmq::q8_bytes(1, s_.n_embd));
+    const double out_row = 4.0 * (double) s_.n_embd;
+    const double act_bytes = tokens > 0 ? (double) tokens * in_row : -1.0;
+    const prefill::PeerShare* sh = share_for(layer);
+    const double out_cap = (tokens > 0 && sh && sh->can_reduce(tokens)) ? (double) tokens * out_row : -1.0;
     return prefill::peer_take(r, ram_rows, main_rows, main_bytes, peer_rows, (double) s_.layers[(size_t) layer].blob_bytes,
-                              (double) (prefill::mmq::q8_bytes(2, s_.n_embd) - prefill::mmq::q8_bytes(1, s_.n_embd)),
-                              4.0 * (double) s_.n_embd, lead);
+                              in_row, out_row, lead, -1.0, act_bytes, out_cap);
+}
+
+void ExpertTier::release_peer_reduce() {
+    for (auto& sh : shares_)
+        if (sh) sh->release_reduce();
 }
 
 // Second card `card`'s prompt share takes its buffers before the card's slots are sized, and the prices of its layers.
