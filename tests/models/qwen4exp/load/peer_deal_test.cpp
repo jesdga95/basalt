@@ -4,6 +4,7 @@
 // adds, and a main card that holds every expert still gets copies dealt (the peer holds copies only).
 #include "basalt/model/multi_gpu.hpp"
 #include "models/qwen4exp/load/peer_deal.hpp"
+#include "models/qwen4exp/decode/verify/peer_coverage.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -102,9 +103,29 @@ void each_card_counts_its_own_copies() {
     CHECK(peer_pick(d, owner, 2).experts.empty());
 }
 
+void coverage_tracks_loans_and_duplicate_slots() {
+    using basalt::core::verify_detail::peer_coverage;
+    int32_t main[] = {0, 1, -1, -1};
+    std::vector<int32_t> peer = {-1, 0, 1, 2};
+    CHECK(peer_coverage(main, peer, 4));
+    main[1] = -1;   // lent to KV, but still on the peer
+    CHECK(peer_coverage(main, peer, 4));
+    main[0] = -1;
+    CHECK(!peer_coverage(main, peer, 4));
+    main[0] = 0;
+    CHECK(peer_coverage(main, peer, 4));
+    main[1] = 1;
+    peer[3] = -1;   // four slots for four experts, but one is a duplicate
+    CHECK(!peer_coverage(main, peer, 4));
+    CHECK(!peer_coverage(main, peer, 3));
+    CHECK(!peer_coverage(nullptr, peer, 4));
+    CHECK(!peer_coverage(main, {}, 0));
+}
+
 }  // namespace
 
 int main() {
+    coverage_tracks_loans_and_duplicate_slots();
     own_lead_and_copies_follow_coldest_first();
     no_copies_when_exclusive();
     copies_alone_when_the_main_card_holds_every_expert();
