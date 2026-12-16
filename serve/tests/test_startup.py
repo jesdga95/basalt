@@ -3,6 +3,7 @@ tokenizers and the parallel engine probes."""
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import subprocess
 import sys
@@ -332,6 +333,63 @@ class Probes(unittest.TestCase):
         self.assertEqual([m[0].skipped for m in out], [[], [], ["--spec"]])
         self.assertEqual(out[2][2], ["--kv", "int8"])
         self.assertEqual(out[0][2], ["--kv", "int8", "--spec", "3"])
+
+
+class GpuPlanStartup(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.pack = root / "model.basalt"
+        self.pack.touch()
+        self.out = self.enterContext(mock.patch.object(sys, "stdout", new_callable=io.StringIO))
+        self.err = self.enterContext(mock.patch.object(sys, "stderr", new_callable=io.StringIO))
+        self.enterContext(mock.patch.object(server, "serve", side_effect=AssertionError("opened the API")))
+        self.argv = ["server", "--engine-bin", "engine", "--host", "127.0.0.1", "--port", "0"]
+
+    def test_explicit_plan_prints_native_json_with_serving_options(self):
+        plan = {"error": "", "memory": {"verdict": "fits"}}
+        args = [*self.argv, "--model", str(self.pack), "--vision", "dynamic", "--kv", "int8", "--max-context", "196608",
+                "--ple-io", "ram", "--gpu", "1,0", "--gpu-mode", "peer", "--gpu-share", "3,1", "--gpu-plan"]
+        done = subprocess.CompletedProcess([], 0, json.dumps(plan) + "\n", "")
+        with mock.patch.object(sys, "argv", args), mock.patch("serve.engine.vision.subprocess.run", return_value=done) as run:
+            self.assertEqual(server.main(), 0)
+        self.assertEqual(self.out.getvalue().splitlines(), [json.dumps(plan)])
+        self.assertEqual(self.err.getvalue(), "")
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0],
+                         ["engine", "--model", str(self.pack), "--serve", "--kv", "int8", "--max-context", "196608",
+                          "--ple-io", "ram", "--vision", "--gpu-plan", "--gpu", "1,0", "--gpu-mode", "peer",
+                          "--gpu-share", "3,1"])
+
+    def test_planner_error_has_no_startup_or_model_load_message(self):
+        done = subprocess.CompletedProcess([], 2, '{"error":"gpu: no GPU is visible"}\n', "")
+        args = [*self.argv, "--model", str(self.pack), "--gpu-plan"]
+        with mock.patch.object(sys, "argv", args), mock.patch("serve.engine.vision.subprocess.run", return_value=done):
+            with self.assertRaises(SystemExit) as exc:
+                server.main()
+        self.assertEqual(exc.exception.code, 2)
+        self.assertEqual(self.out.getvalue(), "")
+        self.assertEqual(self.err.getvalue(), "[server] error: gpu: no GPU is visible\n")
+
+    def test_dry_runs_are_not_forwarded_from_model_settings(self):
+        config_path = self.pack.with_name("settings.json")
+        config_path.write_text(json.dumps({"version": 2, "models": [{"model": self.pack.name, "gpu-plan": True}]}),
+                               encoding="utf-8")
+        with mock.patch.object(sys, "argv", [*self.argv, "--config", str(config_path)]), \
+             mock.patch("serve.engine.vision.subprocess.run") as run:
+            with self.assertRaises(SystemExit) as exc:
+                server.main()
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn("--gpu-plan is a command-line dry run for one explicit model", self.err.getvalue())
+        run.assert_not_called()
+
+    def test_dry_run_refuses_pool_placement_without_running_the_engine(self):
+        args = [*self.argv, "--model", str(self.pack), "--gpu", "1,0", "--gpu-mode", "pool", "--gpu-plan"]
+        with mock.patch.object(sys, "argv", args), mock.patch("serve.engine.vision.subprocess.run") as run:
+            with self.assertRaises(SystemExit) as exc:
+                server.main()
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn("without --config, --mock-engine or --gpu-mode pool", self.err.getvalue())
+        run.assert_not_called()
 
 
 class ListFlags(unittest.TestCase):
