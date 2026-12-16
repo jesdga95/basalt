@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 98ca1295b8a0f70e5f97c3cd885f48bc087bb17eeea0f1e52f89a518db560033
+// table sha256 52786b3c6acd46071fc6b2147b26b2154f0ac24c6aee49611a91973b0b24b4d5
 // models sha256 b6a633d48d79129d35a72ae7ac2c9c867488e9c1d1d69cf73d87f6997808e1b4
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -96,6 +96,7 @@ BASALT_FLAG(no_prompt_skip, "--no-prompt-skip", Switch, false, false, 0x2, 0x0, 
 BASALT_FLAG(peer_adapt_swaps, "--peer-adapt-swaps", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(peer_exclusive, "--peer-exclusive", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(peer_reserve_mib, "--peer-reserve-mib", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(plan_reclaim_mib, "--plan-reclaim-mib", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(ple_delay_us, "--ple-delay-us", F64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(ple_inflight, "--ple-inflight", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(ple_io, "--ple-io", String, false, false, 0x13, 0x0, 0, "", "", "basalt")
@@ -123,7 +124,7 @@ BASALT_FLAG(rope_scale, "--rope-scale", F64, false, false, 0xd, 0x0, 0, "", "", 
 BASALT_FLAG(rope_scaling, "--rope-scaling", String, false, false, 0xd, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(route_prior, "--route-prior", Custom, false, false, 0x53, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(route_tail_skip, "--route-tail-skip", Custom, false, false, 0x53, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(script_filter, "--script-filter", Choice, true, false, 0x0, 0x0, 0, "auto|ban-cjk|off", "--script-filter: auto, ban-cjk or off", "basalt")
+BASALT_FLAG(script_filter, "--script-filter", Choice, true, false, 0x0, 0x0, 0, "auto|ban-cjk|ban-latin|off", "--script-filter: auto, ban-cjk, ban-latin or off", "basalt")
 BASALT_FLAG(seed, "--seed", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(serve, "--serve", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(shared_expert_arena, "--shared-expert-arena", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
