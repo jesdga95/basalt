@@ -857,6 +857,24 @@ static void test_schema_regressions() {
     }
 }
 
+// Strict free text applies only to a parameter whose value is free text; an enum keeps its listed values.
+static void test_strict_keeps_required_enum() {
+    std::string err;
+    auto g = Grammar::parse(tool_call_gbnf(R"([{"name":"f","parameters":{"type":"object","properties":{"unit":{"type":"string","enum":["c","f"]},"city":{"type":"string"}},"required":["unit","city"]}}])",
+                                           ToolGrammarOptions{}, err), err);
+    CHECK(g);
+    if (!g) return;
+    const std::string head = "<tool_call>\n<function=f>\n";
+    const std::string tail = "</function>\n</tool_call>";
+    auto par = [](const std::string& k, const std::string& v) {
+        return "<parameter=" + k + ">\n" + v + "\n</parameter>\n";
+    };
+    CHECK(call_ok(g, head + par("unit", "c") + par("city", "Paris") + tail));
+    CHECK(call_ok(g, head + par("city", "Paris") + par("unit", "f") + tail));
+    CHECK(!pre(g, head + par("unit", "k")));
+    CHECK(!pre(g, head + par("city", "Paris") + par("unit", "k")));
+}
+
 }  // namespace grammar_schema_test
 
 using namespace grammar_schema_test;
@@ -883,6 +901,7 @@ int run_grammar_schema_test() {
     test_schema_regressions();
     test_unordered_nested_objects();
     test_mixed_union_and_param_close_exclusion();
+    test_strict_keeps_required_enum();
     if (g_fail) { std::printf("grammar_schema_test: %d failures\n", g_fail); return 1; }
     std::printf("grammar_schema_test: ok\n");
     return 0;

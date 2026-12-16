@@ -629,16 +629,14 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                 const bool is_req = required.count(m.first) != 0;
                 if (is_req) {   // the same item with the strict text rule, used where more required parameters follow
                     std::string item_strict = item_rule;
-                    if (raw || mixed_split) {
+                    if ((raw && value == text_rule) || mixed_split) {
                         if (text_rule_strict.empty()) text_rule_strict = free_text_rule(c, form.text_end, form.param_close, form.param_open, form.fn_close, true);
                         if (text_rule_strict.empty()) text_rule_strict = text_rule;
-                        const std::string value_s = raw ? text_rule_strict : value;
                         item_strict = mixed_split
                             ? "(" + literal(form.param_open + m.first + form.param_mid_text) + " " + text_rule_strict + " " + literal(tclose) +
                                   " | " + literal(form.param_open + m.first + form.param_mid_value) + " " + value + " " +
                                   literal(form.param_close) + ")"
-                            : literal(form.param_open + m.first + (raw ? form.param_mid_text : form.param_mid_value)) + " " + value_s + " " +
-                                  literal(pclose);
+                            : literal(form.param_open + m.first + form.param_mid_text) + " " + text_rule_strict + " " + literal(pclose);
                     }
                     req_items_strict.push_back(item_strict);
                 }
