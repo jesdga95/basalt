@@ -801,7 +801,12 @@ private:
             if (rc < 0) return false;
             if (rc > 0) {
                 il0 = pipe_p;
-                if (pipe_p == yl && yl + 1 < n_run) pipe_up = yl + 1;
+                // BASALT_EXP_PIPE_UPPER=0: the layers past the skip layer run plain (A/B against the balance there)
+                static const bool upper = [] {
+                    const char* e = std::getenv("BASALT_EXP_PIPE_UPPER");
+                    return !(e && e[0] == '0');
+                }();
+                if (upper && pipe_p == yl && yl + 1 < n_run) pipe_up = yl + 1;
             }
         }
         for (int il = il0; il < n_run; ++il) {
