@@ -127,6 +127,22 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
     const uint64_t now = ++tick_;
     lk.k = k;
     if (reads_.is_open() && !read_misses(layer, ids, k, lk.reading, err)) return false;
+    // EXPERIMENT: BASALT_EXP_PEER_COPIES_DECODE=F in (0, 1): experts both cards hold go to the main card while it
+    // has under F of the lookup's experts, the rest to the second card; F >= 1 always the main card, 0 never
+    int64_t quota = 0;
+    if (peer_copies_ && copies_frac_ > 0.0) {
+        if (copies_frac_ >= 1.0) {
+            quota = k;
+        } else {
+            int64_t main_only = 0;
+            for (int i = 0; i < k; ++i) {
+                const int e = ids[i];
+                if (e < 0 || e >= n_expert_) continue;
+                if (res_[(size_t) layer * n_expert_ + e] >= 0 && (pinned(layer, e) || !peer_for(layer)->slot_ptr(layer, e))) ++main_only;
+            }
+            quota = std::max<int64_t>(0, (int64_t) (copies_frac_ * k + 0.5) - main_only);
+        }
+    }
     for (int i = 0; i < k; ++i) {
         const int e = ids[i];
         lk.experts[i] = e;
@@ -145,8 +161,14 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         stamp_[idx] = now;
         map_.note(layer, e);
         if (!looks_.empty()) core::policy::count_look(looks_[idx]);
-        const int32_t s = res_[idx];
+        int32_t s = res_[idx];
         lk.peer[i] = nullptr;
+        // EXPERIMENT (BASALT_EXP_PEER_COPIES): a token keeps the second card's home of an expert both cards hold,
+        // unless BASALT_EXP_PEER_COPIES_DECODE=1 (the main card's copy measured 8% slower on IQ1_M conv)
+        if (s >= 0 && peer_copies_ && !pinned(layer, e) && peer_for(layer)->slot_ptr(layer, e)) {
+            if (quota > 0) --quota;
+            else s = -1;
+        }
         if (s >= 0) {
             lk.dev[i] = slot_ptr(s);
             lk.host[i] = nullptr;
@@ -209,6 +231,12 @@ ExpertTier::Source ExpertTier::locate(int layer, int e) const {
     Source r;
     const int32_t s = res_[(size_t) layer * n_expert_ + e];
     if (s >= 0) {
+        if (peer_copies_ && !peers_.empty())
+            if (const uint8_t* home = peer_for(layer)->slot_ptr(layer, e)) {
+                r.peer = home;
+                r.main_copy = slot_ptr(s);
+                return r;
+            }
         r.dev = slot_ptr(s);
         return r;
     }
@@ -515,7 +543,7 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
         return slot;
     }
     if (home) pieces(ram_[(size_t) layer] + (size_t) place * slot_stride, dst, home_bytes, cudaMemcpyDeviceToHost);
-    pieces(dst, src, bytes, cudaMemcpyHostToDevice);
+    pieces(dst, src, bytes, claim_kind_);
     cudaEventRecord(events_[(size_t) ev], stream);
     pending_.push_back({layer, e, slot, ev, home ? o : -1, place});
     return slot;

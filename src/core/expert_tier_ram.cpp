@@ -7,6 +7,7 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 
+#include <cstdlib>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -187,6 +188,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
 bool ExpertTier::attach(std::string& err) {
     if (!land_ram(err)) return false;
     if (homes_.main == 0) seed_copies(0, /*base_shares=*/true);
+    seed_peer_copies();
     promoted_ = 0;
     if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
     open_fetch_scratch();
@@ -611,6 +613,61 @@ void ExpertTier::seed_copies(int64_t n_each, bool base_shares) {
     if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess)
         basalt::log::error(s_.area.c_str(), "tier seed sync: %s", cudaGetErrorString(ce));
     land_all();
+}
+
+void ExpertTier::seed_peer_copies() {
+    static const int on = [] {
+        const char* v = std::getenv("BASALT_EXP_PEER_COPIES");
+        return v != nullptr ? std::atoi(v) : 0;
+    }();
+    if (on <= 0 || peers_.empty() || homes_.main > 0) return;
+    peer_copies_ = true;
+    copies_cap_ = on > 1 ? on : 0;
+    if (const char* v = std::getenv("BASALT_EXP_PEER_COPIES_DECODE")) copies_frac_ = std::atof(v);
+    const int64_t nb = base_slots();
+    const bool sized = !base_cap_.empty() || !ext_cap_.empty();
+    int64_t placed_all = 0;
+    claim_kind_ = cudaMemcpyDefault;
+    for (int l = 0; l < n_layers_; ++l) {
+        const int64_t lo = base_lo_[(size_t) l], xlo = nb + (int64_t) l * ext_per_layer_;
+        const auto empty_for = [&](int e) {
+            const uint64_t need = blob_bytes_at(l, e);
+            for (int64_t s = lo; s < lo + live_n(l); ++s)
+                if (owner_[(size_t) s] < 0 && (!sized || slot_cap(l, (int32_t) s) >= need)) return true;
+            for (int64_t s = xlo; ext_per_layer_ && s < xlo + ext_per_layer_; ++s)
+                if (owner_[(size_t) s] < 0 && (!sized || slot_cap(l, (int32_t) s) >= need)) return true;
+            return false;
+        };
+        int64_t have = 0;   // the layer's copies already there (a reclaim keeps some)
+        for (int e = 0; e < n_expert_; ++e)
+            have += !pinned(l, e) && res_[(size_t) l * n_expert_ + e] >= 0;
+        for (int64_t r = 0; r < n_expert_; ++r) {
+            if (copies_cap_ > 0 && have >= copies_cap_) break;
+            const int e = ranked(l, (int) r);
+            if (pinned(l, e) || res_[(size_t) l * n_expert_ + e] >= 0) continue;
+            const uint8_t* home = peer_for(l)->slot_ptr(l, e);
+            if (!home) continue;
+            if (!empty_for(e)) {
+                if (sized) continue;
+                break;
+            }
+            ++tick_;
+            if (claim(l, e, home, copy_stream_) < 0) {
+                cudaStreamSynchronize(copy_stream_);
+                land_all();
+                ++tick_;
+                if (claim(l, e, home, copy_stream_) < 0) break;
+            }
+            ++placed_all;
+            ++have;
+        }
+    }
+    claim_kind_ = cudaMemcpyHostToDevice;
+    if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess)
+        basalt::log::error(s_.area.c_str(), "tier peer copies sync: %s", cudaGetErrorString(ce));
+    land_all();
+    basalt::log::info(s_.area.c_str(), "peer copies: %lld of the second card's experts copied into empty main card slots",
+                      (long long) placed_all);
 }
 
 }  // namespace basalt::core

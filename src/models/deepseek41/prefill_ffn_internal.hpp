@@ -239,6 +239,9 @@ private:
     cudaStream_t bal_st_ = nullptr;
     cudaEvent_t bal_ev_[kBalMax] = {}, bal_done_ = nullptr;
     bool bal_buffers();
+    const void** bal_ptrs_ = nullptr;   // [2 kBalMax] gate/up then down pointers of the moved experts' main card copies
+    std::vector<const void*> bal_h_ptrs_;
+    bool bal_ptrs();
     void bal_release();
     int64_t issued_ = 0, consumed_ = 0;
     Stage dstage_[prefillp::kAheadSlots];

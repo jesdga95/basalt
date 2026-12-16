@@ -526,6 +526,19 @@ bool PrefillFfnImpl::bal_buffers() {
     return true;
 }
 
+bool PrefillFfnImpl::bal_ptrs() {
+    if (bal_ptrs_) return true;
+    if (bal_off_) return false;
+    if (cudaMalloc((void**) &bal_ptrs_, 2 * (size_t) kBalMax * sizeof(void*)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        bal_ptrs_ = nullptr;
+        bal_off_ = true;
+        return false;
+    }
+    basalt::log::info("basalt deepseek41", "balance: the main card's copies of the second card's experts, in place");
+    return true;
+}
+
 void PrefillFfnImpl::bal_release() {
     if (!bal_buf_) return;
     if (bal_st_) cudaStreamSynchronize(bal_st_);
@@ -590,7 +603,14 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
         const char* v = std::getenv("BASALT_EXP_BALANCE");
         return v != nullptr ? std::atof(v) : 0.0;
     }();
-    if (balance > 0 && !peer.empty() && bal_buffers()) {
+    // BASALT_EXP_PEER_COPIES: only experts the main card holds a copy of move, read in place through pointer tables
+    static const bool copies = [] {
+        const char* v = std::getenv("BASALT_EXP_PEER_COPIES");
+        return v != nullptr && std::atoi(v) > 0;
+    }();
+    const bool ptr_mode = copies && mmq::read_past_bytes(el.gu_type, g_.n_embd) == 0 &&
+                          mmq::read_past_bytes(el.d_type, g_.n_ff_exp) == 0;
+    if (balance > 0 && !peer.empty() && (ptr_mode ? bal_ptrs() : bal_buffers())) {
         int64_t m_rows = 0, p_rows = 0;
         for (int e = 0; e < NE; ++e) m_rows += here(e);
         for (int e : peer) p_rows += (int64_t) by[(size_t) e].size();
@@ -598,12 +618,12 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
         std::vector<int> cand;
         for (size_t i = std::min(kKeep, peer.size()); i < peer.size(); ++i) {
             const core::ExpertTier::Source src = tier_->locate(il - tier_lo_, peer[i]);
-            if (src.peer && !src.dev && !by[(size_t) peer[i]].empty()) cand.push_back(peer[i]);
+            if (src.peer && !src.dev && !by[(size_t) peer[i]].empty() && (!copies || src.main_copy)) cand.push_back(peer[i]);
         }
         std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return by[(size_t) a].size() > by[(size_t) b].size(); });
         for (int e : cand) {
             const int64_t r = (int64_t) by[(size_t) e].size();
-            if ((int) moved.size() == bal_n_) break;
+            if ((int) moved.size() == (ptr_mode ? kBalMax : bal_n_)) break;
             if ((double) (m_rows + r) > balance * (double) (p_rows - r)) continue;
             moved.push_back(e);
             m_rows += r;
@@ -613,15 +633,30 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
             std::vector<uint8_t> out((size_t) NE, 0);
             for (int e : moved) out[(size_t) e] = 1;
             peer.erase(std::remove_if(peer.begin(), peer.end(), [&](int e) { return out[(size_t) e] != 0; }), peer.end());
-            {
+            if (ptr_mode) {
+                bal_h_ptrs_.assign(2 * (size_t) kBalMax, nullptr);
+                for (size_t i = 0; i < moved.size(); ++i) {
+                    const uint8_t* c = tier_->locate(il - tier_lo_, moved[i]).main_copy;
+                    bal_h_ptrs_[i] = c;
+                    bal_h_ptrs_[(size_t) kBalMax + i] = c + L.down_off;
+                }
+                cudaMemcpyAsync(bal_ptrs_, bal_h_ptrs_.data(), 2 * (size_t) kBalMax * sizeof(void*), cudaMemcpyHostToDevice, st);
+            } else if (copies) {   // in place is not possible for this type: a local copy, on the main card
+                cudaStreamWaitEvent(bal_st_, bal_done_, 0);
+                for (size_t i = 0; i < moved.size(); ++i) {
+                    cudaMemcpyAsync(bal_buf_ + staged_stride(el) * i, tier_->locate(il - tier_lo_, moved[i]).main_copy, el.blob_bytes,
+                                    cudaMemcpyDeviceToDevice, bal_st_);
+                    cudaEventRecord(bal_ev_[i], bal_st_);
+                }
+            } else {
                 cudaPointerAttributes pa{};
                 if (cudaPointerGetAttributes(&pa, tier_->locate(il - tier_lo_, moved[0]).peer) == cudaSuccess) bal_src_dev_ = pa.device;
-            }
-            cudaStreamWaitEvent(bal_st_, bal_done_, 0);   // the last layer's moved products have read the buffer
-            for (size_t i = 0; i < moved.size(); ++i) {   // one event per blob: each launch waits for its own
-                cudaMemcpyPeerAsync(bal_buf_ + staged_stride(el) * i, bal_dev_, tier_->locate(il - tier_lo_, moved[i]).peer,
-                                    bal_src_dev_, el.blob_bytes, bal_st_);
-                cudaEventRecord(bal_ev_[i], bal_st_);
+                cudaStreamWaitEvent(bal_st_, bal_done_, 0);   // the last layer's moved products have read the buffer
+                for (size_t i = 0; i < moved.size(); ++i) {   // one event per blob: each launch waits for its own
+                    cudaMemcpyPeerAsync(bal_buf_ + staged_stride(el) * i, bal_dev_, tier_->locate(il - tier_lo_, moved[i]).peer,
+                                        bal_src_dev_, el.blob_bytes, bal_st_);
+                    cudaEventRecord(bal_ev_[i], bal_st_);
+                }
             }
         }
     }
@@ -777,13 +812,16 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
     }
     if (!mranges.empty()) {   // EXPERIMENT (BASALT_EXP_BALANCE): the moved experts, once their blobs have landed
         for (const MRange& rg : mranges) {
-            cudaStreamWaitEvent(st, bal_ev_[rg.b - 1], 0);
+            if (!ptr_mode) cudaStreamWaitEvent(st, bal_ev_[rg.b - 1], 0);
             const int64_t r0 = (int64_t) moved_at + mstart[rg.a];
             const int32_t* const bnd_d = bnd_all_ + rg.bnd_off;
-            uint8_t* blobs = bal_buf_ + staged_stride(el) * rg.a;
+            uint8_t* blobs = ptr_mode ? nullptr : bal_buf_ + staged_stride(el) * rg.a;
+            const void* const* w_gu = ptr_mode ? (const void* const*) (bal_ptrs_ + rg.a) : nullptr;
+            const void* const* w_dn = ptr_mode ? (const void* const*) (bal_ptrs_ + kBalMax + rg.a) : nullptr;
             mmq::gather_q8(xq_tok_, T, tok_all_ + r0, xq1_, rg.rows, g_.n_embd, st);
             mmq::Product p;
             p.w = blobs;
+            p.w_ptrs = w_gu;
             p.type = el.gu_type;
             p.w_rows = 2 * (int64_t) g_.n_ff_exp;
             p.w_cols = g_.n_embd;
@@ -797,10 +835,11 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
             p.dst = gu_;
             p.ld_dst = p.w_rows;
             ctx_.run(p, st);
-            const mmq::ClampedTails tails = clamped_tails_of(el, nullptr, blobs, bnd_d, (int) (rg.b - rg.a));
+            const mmq::ClampedTails tails = clamped_tails_of(el, w_gu, blobs, bnd_d, (int) (rg.b - rg.a));
             mmq::swiglu_clamped_quantize(gu_, nullptr, xq2_, el.d_type, rg.rows, g_.n_ff_exp, g_.clamp_exp[(size_t) il], st, &tails);
             mmq::Product d;
-            d.w = blobs + L.down_off;
+            d.w = ptr_mode ? nullptr : blobs + L.down_off;
+            d.w_ptrs = w_dn;
             d.type = el.d_type;
             d.w_rows = g_.n_embd;
             d.w_cols = g_.n_ff_exp;
@@ -815,7 +854,7 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
             d.ld_dst = g_.n_embd;
             ctx_.run(d, st);
         }
-        cudaEventRecord(bal_done_, st);
+        if (bal_done_) cudaEventRecord(bal_done_, st);
     }
     if (!peer.empty() && !active_share(il - tier_lo_)->join(st, err)) return false;
     weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st, peer_acc);

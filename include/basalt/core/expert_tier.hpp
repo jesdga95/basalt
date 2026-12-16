@@ -329,6 +329,9 @@ public:
         const uint8_t* dev = nullptr;
         const uint8_t* peer = nullptr;
         const uint8_t* pinned = nullptr;
+        /// EXPERIMENT (BASALT_EXP_PEER_COPIES): a second card's home that the main card also holds a copy of comes
+        /// back as `peer`, with the main card's copy here, so a prompt can run it on either card.
+        const uint8_t* main_copy = nullptr;
     };
     Source locate(int layer, int e) const;
     /// The host bytes of (layer, e): its pinned RAM place, else the mapped file when the file holds experts; null when
@@ -469,6 +472,13 @@ private:
     bool load_rank(std::string& err);
     /// `n` copies in each layer, or with `base_shares` each layer's base arena share (base_n).
     void seed_copies(int64_t n, bool base_shares = false);
+    /// EXPERIMENT (BASALT_EXP_PEER_COPIES=1): fills the main card's still empty slots with copies of the second
+    /// card's homes, the profile's busiest first, card to card. RAM-homed copies keep the slots they have.
+    void seed_peer_copies();
+    bool peer_copies_ = false;
+    double copies_frac_ = 0.0;   ///< BASALT_EXP_PEER_COPIES_DECODE
+    int64_t copies_cap_ = 0;   ///< most copies a layer (BASALT_EXP_PEER_COPIES=N > 1), 0 all
+    cudaMemcpyKind claim_kind_ = cudaMemcpyHostToDevice;   ///< of claim()'s source; card to card while seeding
     /// [layer] the experts a shrink, lend or lend_all took off the card that no restore has put back, the most recently used
     /// first; `recall` adds the owners of slots [lo, lo + n) of `layer` (call before they are cleared).
     std::vector<std::vector<int32_t>> recall_;
