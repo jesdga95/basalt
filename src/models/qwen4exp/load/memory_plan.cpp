@@ -53,7 +53,7 @@ struct KvSwitches {
     ~KvSwitches() {
         basalt::core::qsa_set_kv_int8(false);
         basalt::core::qsa_set_kv_fp4(false);
-        basalt::core::qsa_set_kv_fp4_rot(false);
+        basalt::core::qsa_set_kv_fp4_rot(true);
         basalt::core::qsa_set_indexer_fp8(false);
         basalt::core::qsa_set_kv_hybrid(false);
         basalt::core::qsa_set_kv_k8v5(false);
