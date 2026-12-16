@@ -325,7 +325,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_topk: %s", cudaGetErrorString(e)); std::exit(1); }
 }
 
-// ==== The selection watch (BASALT_QSA_WATCH_BLOCK): see qsa_select.hpp.  The kernel re-reads what the
+// ==== The selection watch (--diag-qsa-watch): see qsa_select.hpp.  The kernel re-reads what the
 // scorer and the selection of the same call wrote - the scores row, the step counts, the ids - and derives
 // the watched block's rank and the cut from them; it writes nothing but its own mapped pinned rows. ====
 namespace {
@@ -410,6 +410,7 @@ struct WatchState {
     int64_t block = -1;
     bool tried = false;            // the allocation attempted once
     bool configured = false;       // qsa_watch_configure ran (a negative block keeps the watch off)
+    bool said_refused = false;     // the too-wide window logged its refusal once
     bool verbose = false;          // --diag-qsa-watch-scores: every row, not the last one per layer
 };
 
@@ -452,10 +453,20 @@ int64_t qsa_watch_block() {
 void qsa_block_watch(int64_t layer, int64_t slot0, const float* scores, const int32_t* steps, const int32_t* ids,
                      int64_t nq, int64_t max_blocks, int64_t cap, void* stream) {
     if (!qsa_watch_on() || scores == nullptr || ids == nullptr || nq <= 0 || nq > WATCH_ROWS || layer < 0 ||
-        layer >= WATCH_LAYERS || slot0 < 0 || slot0 + nq > WATCH_ROWS ||
-        (slot0 < kQsaWatchPrefillSlot && slot0 + nq > kQsaWatchPrefillSlot))
+        layer >= WATCH_LAYERS || slot0 < 0 || slot0 + nq > WATCH_ROWS)
         return;
     WatchState& w = watch_state();
+    if (slot0 < kQsaWatchPrefillSlot && slot0 + nq > kQsaWatchPrefillSlot) {
+        // the prompt path's slot sits inside the row file: a window that would reach it goes unwatched, and
+        // says so once (the rows are [0, 31) for the decode calls; --spec 32 and the widest batch windows
+        // land here)
+        if (!w.said_refused) {
+            w.said_refused = true;
+            basalt::log::info("basalt qsa watch", "a window of %lld rows does not fit the watch's rows [0, %d): its windows go unwatched",
+                              (long long) nq, (int) kQsaWatchPrefillSlot);
+        }
+        return;
+    }
     block_watch_kernel<<<(unsigned) nq, TOPK_T, 0, (cudaStream_t) stream>>>(scores, steps, ids, max_blocks, cap,
                                                                             w.block, layer, slot0, nq,
                                                                             w.dev + (std::size_t) layer * WATCH_ROWS);
