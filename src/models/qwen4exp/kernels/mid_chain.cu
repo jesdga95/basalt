@@ -692,8 +692,11 @@ int mid_chain_ring_slots(int type_q, int type_z, int type_o) { return make_geo(t
 
 #ifndef MID_VARIANT
 // the out phase adds a row as dense_tc_one does (a Q8_0 row too long for the tile's smem part: as the two-warp-group
-// 1024-value chunks)
+// 1024-value chunks). dense_tc runs the int8-row form as dense_sk wherever dense_sk takes the shape, on every card, and
+// at n_in 4096 dense_sk adds an int8-row row in dense_tc_one's order, so there the int8-row form needs no particular
+// layout. At n_in 2048 dense_sk adds in the pair kernel's order instead, which the out phase does not.
 bool mid_chain_out_exact(int type_o, const void* wo, int n_in, int n_out) {
+    if (type_o == kNativeI8Row && n_in == 4096 && dense_sk_supported(n_in, kMidChainMaxT, n_out, 0, wo, nullptr, nullptr)) return true;
     return dense_tc_layout(type_o, n_in, n_out, wo) == (type_o == 8 && n_in > 512 * O_Q8_SMEM_CH ? DenseTcLayout::split2 : DenseTcLayout::one);
 }
 #endif
