@@ -41,9 +41,10 @@ constexpr uint64_t kMiB = 1ull << 20;
 
 // The session sizes use the same KV format and resident window as run_engine. Clear both on the way out.
 struct KvSwitches {
-    KvSwitches(const std::string& kv, int64_t resident) {
+    KvSwitches(const std::string& kv, int64_t resident, bool indexer_fp8 = false) {
         basalt::core::qsa_set_kv_int8(kv == "int8");
         basalt::core::qsa_set_kv_fp4(kv == "nvfp4");
+        basalt::core::qsa_set_indexer_fp8(indexer_fp8);
         basalt::core::qsa_set_kv_hybrid(kv == "k8v4");
         basalt::core::qsa_set_kv_k8v5(kv == "k8v5");
         basalt::core::qsa_set_kv_resident(resident);
@@ -51,6 +52,7 @@ struct KvSwitches {
     ~KvSwitches() {
         basalt::core::qsa_set_kv_int8(false);
         basalt::core::qsa_set_kv_fp4(false);
+        basalt::core::qsa_set_indexer_fp8(false);
         basalt::core::qsa_set_kv_hybrid(false);
         basalt::core::qsa_set_kv_k8v5(false);
         basalt::core::qsa_set_kv_resident(0);
@@ -433,7 +435,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     // every size below is the asked KV format's: the sessions', the floor's conversations' (read by plan_kv_floor) and the
     // drafter's
-    const KvSwitches kv_switches(ask.kv, o.kv_resident);
+    const KvSwitches kv_switches(ask.kv, o.kv_resident, o.indexer_fp8);
     const PlanPack& k = ask.reads->get<PlanPack>([&](PlanPack& t) { read_pack(ask, o, split, t); });
     if (!k.reason.empty()) {
         p.reason = k.reason;
