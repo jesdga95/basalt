@@ -7,6 +7,8 @@
 // chunk's buffers (from row r0 * n_used on), so one sub-chunk's next layer never writes what the other still reads.
 #include "models/deepseek41/prefill_ffn_internal.hpp"
 
+#include <cstdlib>
+
 namespace basalt::models::deepseek41 {
 
 bool PrefillFfnImpl::pipe_open(int T, int r, int layers) {
@@ -109,7 +111,54 @@ bool PrefillFfnImpl::pipe_route(int il, int sub, const float* x, const float* w,
     const std::vector<int> peer = peer_order(tl);
     P.peer = false;
     P.peer_acc = nullptr;
-    if (!peer.empty()) {
+    static const bool joint_env = [] {
+        const char* e = std::getenv("BASALT_EXP_PIPE_JOINT");
+        return e && e[0] == '1';
+    }();
+    const int Tj = pipe_[0].n + pipe_[1].n;
+    if (sub == 0) {
+        joint_ = false;
+        if (joint_env && !peer.empty() && pipe_[1].r0 == P.r0 + P.n && active_share(tl)->can_reduce(Tj)) {
+            const size_t need = (size_t) Tj * (size_t) g_.n_embd * 4;
+            if (joint_cap_ < need) {
+                if (joint_acc_) cudaFree(joint_acc_);
+                joint_acc_ = nullptr;
+                joint_cap_ = 0;
+                if (cudaMalloc((void**) &joint_acc_, need) == cudaSuccess) joint_cap_ = need;
+                else cudaGetLastError();
+            }
+            joint_ = joint_acc_ != nullptr;
+        }
+    }
+    if (joint_ && sub == 0) {   // the second card runs this sub-chunk's pairs with the next one's
+        joint_by_.assign((size_t) NE, {});
+        for (int e : peer) {
+            joint_by_[(size_t) e] = by[(size_t) e];
+            for (int32_t p : by[(size_t) e]) map_h[(size_t) p] = -1;
+        }
+        P.peer = true;
+        P.peer_acc = joint_acc_;
+    } else if (joint_) {
+        const int64_t off = (int64_t) pipe_[0].n * K;
+        std::vector<std::vector<int32_t>> both((size_t) NE);
+        for (int e : peer) {
+            std::vector<int32_t>& b = both[(size_t) e];
+            b = joint_by_[(size_t) e];
+            for (int32_t p : by[(size_t) e]) b.push_back((int32_t) (p + off));
+        }
+        std::vector<int32_t> map_j((size_t) Tj * (size_t) K, 0);
+        int64_t end = 0;
+        const PipeSub& A = pipe_[0];
+        if (!start_peer(il, Tj, x + (size_t) A.r0 * (size_t) g_.n_embd, w + A.base, both, peer, 0, end, map_j.data(),
+                        P.peer_acc, st, err, joint_acc_))
+            return false;
+        for (int e : peer)
+            for (int32_t p : by[(size_t) e]) map_h[(size_t) p] = -1;
+        P.peer = true;
+        P.peer_acc = joint_acc_ + (size_t) A.n * (size_t) g_.n_embd;
+        P.peer_set = active_share(tl)->last_set();
+        pipe_[0].peer_set = P.peer_set;
+    } else if (!peer.empty()) {
         int64_t end = 0;
         if (!start_peer(il, T, x + (size_t) P.r0 * (size_t) g_.n_embd, w + P.base, by, peer, P.base + tok_n, end, map_h,
                         P.peer_acc, st, err))
@@ -118,7 +167,9 @@ bool PrefillFfnImpl::pipe_route(int il, int sub, const float* x, const float* w,
         P.peer_set = active_share(tl)->last_set();
     }
     // the second sub-chunk takes the same experts of this layer; after it, the next layer's
-    if (sub == 0) prepare_peer(il);
+    if (sub == 0) {
+        if (!joint_) prepare_peer(il);
+    }
     else if (tl + 1 < run_layers_) prepare_peer(il + 1);
 
     P.granges.assign((size_t) G, {});

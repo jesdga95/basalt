@@ -165,7 +165,7 @@ private:
     prefill::PeerShare::Layer share_layer(int il) const;
     bool start_peer(int il, int T, const float* x, const float* w, const std::vector<std::vector<int32_t>>& by,
                     const std::vector<int>& peer, int64_t at, int64_t& end, int32_t* map_h, const float*& peer_acc,
-                    void* stream, std::string& err);
+                    void* stream, std::string& err, float* acc_at = nullptr);
     std::vector<int> peer_order(int tl) const;
     void prepare_peer(int il);
     int peer_count(int layer, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes, int64_t peer_rows,
@@ -307,6 +307,12 @@ private:
     int pipe_tokens_ = 0;
     bool pipe_on_ = false;   // pipe_open took the chunk under way
     bool pipe_plan_ = false;   // start_ahead plans a pipelined chunk
+    // BASALT_EXP_PIPE_JOINT=1: one second-card run per layer for both sub-chunks, started with the second, so its RAM
+    // experts cross its link once; the first sub-chunk's pairs wait in joint_by_, the sum lands in joint_acc_
+    bool joint_ = false;
+    std::vector<std::vector<int32_t>> joint_by_;
+    float* joint_acc_ = nullptr;
+    size_t joint_cap_ = 0;
     int64_t plan_ram_ = 0, plan_take_ = 0;   // a pipelined plan_peer: RAM experts, and those priced for the second card
     size_t bnd_cap_ = 0;   // one per second card (--gpu-mode peer); null where open failed
 };

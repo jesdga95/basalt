@@ -14,6 +14,7 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     for (cudaEvent_t e : bal_ev_)
         if (e) cudaEventDestroy(e);
     if (bal_done_) cudaEventDestroy(bal_done_);
+    if (joint_acc_) cudaFree(joint_acc_);
     if (copy_) cudaStreamSynchronize(copy_);
     if (dq_st_) cudaStreamSynchronize(dq_st_);
     if (ids_st_) cudaStreamSynchronize(ids_st_);

@@ -58,7 +58,7 @@ prefill::PeerShare::Layer PrefillFfnImpl::share_layer(int il) const {
 // fill the layer's rows from `at` on (or reduce into `rows_ + at * n_embd`, setting `peer_acc`). Returns end in `end`.
 bool PrefillFfnImpl::start_peer(int il, int T, const float* x, const float* w, const std::vector<std::vector<int32_t>>& by,
                                 const std::vector<int>& peer, int64_t at, int64_t& end, int32_t* map_h,
-                                const float*& peer_acc, void* stream, std::string& err) {
+                                const float*& peer_acc, void* stream, std::string& err, float* acc_at) {
     peer_acc = nullptr;
     const int K = g_.n_used;
     const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
@@ -86,12 +86,16 @@ bool PrefillFfnImpl::start_peer(int il, int T, const float* x, const float* w, c
         x1.n = (int) tok[i].size();
         ex.push_back(x1);
     }
-    float* const dst = rows_ + (size_t) at * (size_t) g_.n_embd;
+    float* const dst = acc_at ? acc_at : rows_ + (size_t) at * (size_t) g_.n_embd;
     prefill::PeerShare::Reduce red;
     red.w_main = w;
     red.w_count = (int64_t) T * K;
     red.acc_dst = dst;
     if (!sh->run(share_layer(il), x, T, ex, dst, stream, err, w ? &red : nullptr)) return false;
+    if (acc_at && !red.active) {
+        err = "deepseek41: a joint second-card run got no reduction";
+        return false;
+    }
     if (red.active) {
         peer_acc = dst;
         for (size_t i = 0; i < peer.size(); ++i)
