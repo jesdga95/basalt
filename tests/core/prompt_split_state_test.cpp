@@ -104,8 +104,9 @@ bool range_is(const std::vector<uint8_t>& got, const std::vector<uint8_t>& want,
 // qsa_state_copy_cells' storage-domain guard, direct: a copy across the domains (rotated against unrotated
 // NVFP4, fp8 against FP32 pooled keys) must refuse before queuing anything, with both sides' bytes pinned,
 // and a matching pair must still copy bitwise. The snapshot test asserts the restore's format refusals
-// (rotated/unrotated INT8, nvfp4 4/6, fp8/fp32, each direction); the state copy's own guard had no direct
-// test of its four cross-domain combinations.
+// (rotated/unrotated INT8, nvfp4 4/6, fp8/fp32, each direction); the copy's own guard is pinned here across
+// every clause - each storage format against the others, the parked and streamed-without-host modes, and
+// the extent refusals.
 void copy_cells_domains() {
     const ModelGeometry g;
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
@@ -219,6 +220,127 @@ void copy_cells_domains() {
         Side a = make(false, true, false), b = make(false, true, false);
         copies("fp32 pooled keys into fp32", b, a);
     }
+    // the guard's remaining clauses: the other storage formats' mismatches (one side carries a flag the
+    // other does not), a parked state and a streamed state without its host copy, and the extent refusals.
+    // A single device array per side is enough - the mismatch and the extent are refused before any copy
+    // reads the arrays.
+    auto make_flags = [&](bool int8, bool hybrid, bool k8v5) {
+        Side sd;
+        sd.st.kv_int8 = int8;
+        sd.st.kv_hybrid = hybrid;
+        sd.st.kv_k8v5 = k8v5;
+        sd.st.max_cells = cells;
+        sd.st.n_pages = pages;
+        sd.st.n_slots = pages;
+        sd.st.k_q4 = static_cast<uint8_t*>(sd.take(kv_bytes));
+        sd.st.idx_pooled_rows = (int64_t) pooled_rows;
+        sd.st.idx_pooled_stride = (int64_t) s.idx_dim;
+        sd.st.idx_pooled = static_cast<float*>(sd.take(pooled_rows * (size_t) g.idx_key_dim * 4));
+        sd.st.idx_tail = static_cast<float*>(sd.take((size_t)(s.idx_block - 1) * g.idx_key_dim * 4));
+        sd.st.idx_dead = static_cast<float*>(sd.take((size_t) g.idx_key_dim * 4));
+        sd.st.idx_block_pos = static_cast<int32_t*>(sd.take(4));
+        for (auto& [p, n] : sd.mem) fill(p, n);
+        cudaDeviceSynchronize();
+        return sd;
+    };
+    {
+        Side i8 = make_flags(true, false, false), f16 = make_flags(false, false, false);
+        refuses("int8 into fp16", f16, i8);
+        refuses("fp16 into int8", i8, f16);
+    }
+    {
+        Side hy = make_flags(false, true, false), f16 = make_flags(false, false, false);
+        refuses("hybrid into fp16", f16, hy);
+        refuses("fp16 into hybrid", hy, f16);
+    }
+    {
+        Side k5 = make_flags(false, false, true), f16 = make_flags(false, false, false);
+        refuses("k8v5 into fp16", f16, k5);
+    }
+    {
+        Side q40 = make(false, false, false);   // q4_0: q4 rows without the fp4 flag
+        q40.st.kv_q4 = true;
+        Side f16 = make(false, false, false);
+        refuses("q4_0 into fp16", f16, q40);
+        refuses("fp16 into q4_0", q40, f16);
+    }
+    {
+        Side parked = make(false, false, false);
+        parked.st.kv_mode = 2;   // a parked state is never a copy's side
+        Side whole = make(false, false, false);
+        refuses("a parked state into a whole one", whole, parked);
+        Side streamed = make(false, false, false);
+        streamed.st.kv_mode = 1;   // streamed, but no host copy: the guard wants each side whole or hosted
+        refuses("a streamed state without its host copy", whole, streamed);
+    }
+    {
+        Side a = make(false, true, false), b = make(false, true, false);
+        auto refuses_extent = [&](const char* what, int64_t c0, int64_t c1) {
+            std::string err;
+            const std::vector<std::vector<uint8_t>> d = bytes_of(a), sp = bytes_of(b);
+            CHECK(!qsa_state_copy_cells(a.st, b.st, g, c0, c1, copy, err, copy_2d));
+            cudaDeviceSynchronize();
+            CHECK(err.find("past a state's cells") != std::string::npos);
+            CHECK(bytes_of(a) == d && bytes_of(b) == sp);
+            std::printf("  copy cells %s: refused, both sides' bytes pinned\n", what);
+        };
+        refuses_extent("past the state's cells", 3, cells + 1);
+        refuses_extent("from before cell 0", -1, 9);
+        refuses_extent("an inverted range", 9, 3);
+        std::string err;   // the empty range is a successful no-op
+        const std::vector<std::vector<uint8_t>> d = bytes_of(a), sp = bytes_of(b);
+        CHECK(qsa_state_copy_cells(a.st, b.st, g, 9, 9, copy, err, copy_2d));
+        cudaDeviceSynchronize();
+        CHECK(bytes_of(a) == d && bytes_of(b) == sp);
+        std::printf("  copy cells an empty range: succeeds, no bytes move\n");
+    }
+    cudaGetLastError();   // nothing here may leave an error for the callers after this function
+}
+
+// The state's rotation domain as qsa_state_init derives it from the format globals and the fp4-rotation
+// flag (qsa_set_kv_fp4_rot): the one expression the kernel parity tests never see (they set the kernel
+// args straight) and the snapshot fixtures bypass (they hand-build their states).  Every format the
+// setters can reach, each with the rotation flag it is meant to carry.
+void init_domains() {
+    const ModelGeometry g;
+    std::string err;
+    ConversationStateSizes z;
+    CHECK(conversation_state_sizes(g, z, err));
+    const int64_t cells = 2600, K = 10;
+    const uint64_t sbytes = session_bytes(g, cells, K);
+    void* sb = nullptr;
+    cudaSetDevice(0);
+    CHECK(cudaMalloc(&sb, sbytes) == cudaSuccess);
+    struct Combo {
+        const char* name;
+        bool int8, fp4, hybrid, k8v5, rot_flag, want;
+    };
+    const Combo combos[] = {
+        {"fp16", false, false, false, false, true, false},
+        {"int8", true, false, false, false, true, false},
+        {"hybrid K8V4", false, false, true, false, true, false},
+        {"K8V5", false, false, false, true, true, true},
+        {"nvfp4", false, true, false, false, true, true},
+        {"nvfp4-direct", false, true, false, false, false, false},
+    };
+    SessionState ss;
+    for (const Combo& c : combos) {
+        qsa_set_kv_int8(c.int8);
+        qsa_set_kv_fp4(c.fp4);
+        qsa_set_kv_hybrid(c.hybrid);
+        qsa_set_kv_k8v5(c.k8v5);
+        qsa_set_kv_fp4_rot(c.rot_flag);
+        CHECK(session_init(g, cells, K, sb, ss) > 0);
+        const QsaState& st = ss.qsa_states[ss.qsa_primary()];
+        CHECK(st.kv_rot == c.want);
+        std::printf("  init %s: kv_rot %d\n", c.name, (int) st.kv_rot);
+    }
+    qsa_set_kv_int8(false);
+    qsa_set_kv_fp4(false);
+    qsa_set_kv_hybrid(false);
+    qsa_set_kv_k8v5(false);
+    qsa_set_kv_fp4_rot(true);
+    cudaFree(sb);
     cudaGetLastError();   // nothing here may leave an error for the callers after this function
 }
 
@@ -382,6 +504,7 @@ int main() {
         return 77;
     }
     copy_cells_domains();
+    init_domains();
     for (int dev : {0, n > 1 ? 1 : 0}) {
         run_format("fp16", false, false, false, dev);
         run_format("int8", true, false, false, dev);

@@ -579,10 +579,13 @@ void grouped_indexer_state(bool fp8) {
                 std::memcpy(out.data() + d, &v, 4);
             }
     };
-    auto kv_page = [&](std::vector<uint8_t>& out, int64_t t, int64_t p) {
+    // K and V carry different bytes (the page's formula under the array's tag), so a k/v swap or a stride
+    // mixup between the two arrays cannot compare byte-exact
+    auto kv_page = [&](std::vector<uint8_t>& out, int64_t t, int64_t p, uint8_t tag) {
         out.resize(page_kv);
-        for (size_t j = 0; j < page_kv; ++j) out[j] = (uint8_t)(t * 11 + p * 5 + (int64_t) j * 3 + 2);
+        for (size_t j = 0; j < page_kv; ++j) out[j] = (uint8_t)((uint8_t)(t * 11 + p * 5 + (int64_t) j * 3 + 2) ^ tag);
     };
+    constexpr uint8_t kTagK = 0x11, kTagV = 0x22;
     auto state_at = [&](int64_t t) {
         QsaState st{};
         st.kv_q4 = true; st.kv_fp4 = true; st.kv_rot = true;
@@ -606,8 +609,9 @@ void grouped_indexer_state(bool fp8) {
                                   e.data(), e.size(), cudaMemcpyHostToDevice));
         }
         for (int64_t p = 0; p < pages; ++p) {
-            kv_page(e, t, p);
+            kv_page(e, t, p, kTagK);
             cuda_check(cudaMemcpy(kv1 + (size_t) t * page_kv + (size_t) p * kv_pitch, e.data(), page_kv, cudaMemcpyHostToDevice));
+            kv_page(e, t, p, kTagV);
             cuda_check(cudaMemcpy(kv2 + (size_t) t * page_kv + (size_t) p * kv_pitch, e.data(), page_kv, cudaMemcpyHostToDevice));
         }
     };
@@ -635,14 +639,15 @@ void grouped_indexer_state(bool fp8) {
                 check(got == e, (std::string(what) + ": the state's own pooled row is byte-exact").c_str());
             }
         }
-        for (int64_t p = 0; p < n_pages; ++p) for (uint8_t* kv : {kv1, kv2}) {
+        for (int64_t p = 0; p < n_pages; ++p) for (int vi = 0; vi < 2; ++vi) {
+            uint8_t* const kv = vi == 0 ? kv1 : kv2;
             got.resize(page_kv);
             cuda_check(cudaMemcpy(got.data(), kv + (size_t) at * page_kv + (size_t) p * kv_pitch, page_kv, cudaMemcpyDeviceToHost));
             if (zeroed)
                 check(std::all_of(got.begin(), got.end(), [](uint8_t b) { return b == 0; }),
                       (std::string(what) + ": the state's own KV page is zero").c_str());
             else {
-                kv_page(e, ct, p);
+                kv_page(e, ct, p, vi == 0 ? kTagK : kTagV);
                 check(got == e, (std::string(what) + ": the state's own KV page is byte-exact").c_str());
             }
         }
@@ -695,10 +700,11 @@ void grouped_indexer_state(bool fp8) {
                   (tag + ": the image's pooled row comes off the state's bytes at the grouped pitch").c_str());
         }
         for (int64_t p = 0; p < image_pages; ++p) {
-            kv_page(e, tenant, p);
             got.resize(page_kv);
-            check(a.k.read(got.data(), (size_t) p * page_kv, page_kv) && got == e &&
-                  a.v.read(got.data(), (size_t) p * page_kv, page_kv) && got == e,
+            kv_page(e, tenant, p, kTagK);
+            const bool k_ok = a.k.read(got.data(), (size_t) p * page_kv, page_kv) && got == e;
+            kv_page(e, tenant, p, kTagV);
+            check(k_ok && a.v.read(got.data(), (size_t) p * page_kv, page_kv) && got == e,
                   "the image's KV pages are the state's pages at the grouped pitch");
         }
     }
