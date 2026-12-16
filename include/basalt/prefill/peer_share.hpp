@@ -31,7 +31,7 @@ public:
         int n_expert = 0;              ///< experts per layer
         int launch_experts = 6;        ///< experts staged together, the most one launch covers
         int64_t launch_rows = 1024;    ///< rows of one launch; a group with more takes several
-        int stage_bufs = kMaxBufs;     ///< groups staged at once (1 to 3)
+        int stage_bufs = 2;            ///< groups staged at once (1 to 3)
         int bufs = kMaxBufs;           ///< launches in flight (2 or 3)
     };
     /// Device bytes on the second card, and pinned host bytes, `open` takes.
@@ -52,7 +52,7 @@ public:
         const int32_t* tok = nullptr;             ///< device: the token of each of the launch's rows
         const int32_t* bounds = nullptr;          ///< device: n + 1 row bounds, relative to the launch's first row
         int64_t rows = 0, max_rows = 0;           ///< its rows, and the most one expert has
-        const void* act = nullptr;                ///< the layer's activations (mapped host memory)
+        const void* act = nullptr;                ///< the layer's activations (second card)
         int n_tokens = 0;
         float* out = nullptr;                     ///< rows x n_embd results
     };
@@ -65,6 +65,9 @@ public:
         size_t up_at = 0;
         size_t blob_bytes = 0, stride = 0;        ///< staging by copies: blob i of a group at stage + i stride
         size_t gu_stride = 0, down_off = 0, d_stride = 0;
+        /// Peer-resident blobs can be read in place via Product::w_ptrs without a device-to-device copy when `stage` is
+        /// empty and `act` does not read weight tails out of `Launch::stage`.
+        bool zero_copy = false;
         /// Second card: a group's blobs into its staged buffer; empty: copies of blob_bytes each.
         std::function<void(const std::vector<std::pair<const uint8_t*, bool>>& blobs, uint8_t* stage, void* stream)> stage;
         /// The step between the MMQ products: gu [rows][2 n_ff] -> h [rows][n_ff].
@@ -76,16 +79,32 @@ public:
         const uint8_t* blob = nullptr;
         bool on_peer = false;
         const int32_t* tok = nullptr;
+        const int32_t* pair = nullptr;            ///< optional: index into Reduce::w_main for each of the expert's n rows
         int n = 0;
         bool group = false;
     };
+    /// Optional peer-side FP32 weighted-sum reduction: when `acc_dst` and `w_main` are set, the second card has headroom
+    /// for a temporary [n_tokens, n_embd] accumulator, and the layer sends more than `n_tokens` rows, `run` accumulates
+    /// each expert's weighted rows on the second card and transfers only the reduced [n_tokens, n_embd] sum into `acc_dst`,
+    /// setting `active = true`. Tokens within each Expert must be unique.
+    struct Reduce {
+        const float* w_main = nullptr;            ///< main card: routing weights indexed by Expert::pair
+        int64_t w_count = 0;                      ///< floats in w_main (<= Dims::max_rows)
+        float* acc_dst = nullptr;                 ///< main card: [n_tokens, n_embd] reduced sum destination
+        bool active = false;                      ///< out: true when this run uses peer-side reduction
+    };
+    /// Whether the second card currently has free headroom for a temporary [n_tokens, n_embd] FP32 reduction buffer.
+    bool can_reduce(int n_tokens) const;
+    /// Frees any temporary peer-side reduction buffer so idle / decode paths retain full free VRAM.
+    void release_reduce();
     /// Starts staging the first groups of the next `run`, whose experts (in that order) are known before its routing:
     /// their copies go on while the main card reads the layer's attention. `run` then takes the same experts, in order.
     void prepare(const Layer& L, const std::vector<Expert>& experts);
     /// Starts one layer: x [n_tokens][n_embd] (main card) is ready on `main_stream`; the experts' rows, in order, land in
-    /// the consecutive rows of `dst` (main card, n_embd floats a row). False only on a bad argument.
+    /// the consecutive rows of `dst` (main card, n_embd floats a row), or in `reduce->acc_dst` when peer reduction activates.
+    /// False only on a bad argument.
     bool run(const Layer& L, const float* x, int n_tokens, const std::vector<Expert>& experts, float* dst, void* main_stream,
-             std::string& err);
+             std::string& err, Reduce* reduce = nullptr);
     /// `stream` (main card) waits for the rows of the last `run`. The host waits only until the second card's calls are
     /// issued (a thread of its own issues them). False when one of them failed.
     bool join(void* stream, std::string& err);
@@ -126,6 +145,9 @@ inline ShareRates share_rates(double link0, double sm_hz0, double link1, double 
 /// second card's own experts. `blob`: an expert's bytes; `in_row`, `out_row`: the bytes of one row crossing to the second
 /// card and back (the second card's link carries both, the main card's the way back); `lead`: the main card's head start.
 /// `peer_blob`: the bytes of one expert the second card pays itself; negative means `blob`.
+/// `act_bytes`: when non-negative, the layer's activations cross to the second card once (`min(act_bytes, p_rows * in_row)`),
+/// overlapping full-duplex with the return rows (`max(rx, tx)`). Negative keeps per-row half-duplex accounting.
+/// `out_cap_bytes`: when non-negative, peer-side reduction caps return bytes at `min(out_cap_bytes, p_rows * out_row)`.
 struct SharePlan {
     int take = 0;               ///< the winning `k` (rows taken from the front of `ram_rows`)
     double best_seconds = 0;    ///< the minimum of the layer's time over all `k`
@@ -133,7 +155,7 @@ struct SharePlan {
 };
 inline SharePlan peer_plan(const ShareRates& r, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes,
                            int64_t peer_rows, double blob, double in_row, double out_row, double lead = 0,
-                           double peer_blob = -1.0) {
+                           double peer_blob = -1.0, double act_bytes = -1.0, double out_cap_bytes = -1.0) {
     // Non-positive rates: nothing is taken and no `t` is computed, so every field is 0 - including `none_seconds`,
     // which would be the `k = N` corner's time had the loop run.
     if (r.link0 <= 0 || r.link1 <= 0 || r.rows0 <= 0 || r.rows1 <= 0) return {0, 0, 0};
@@ -144,13 +166,31 @@ inline SharePlan peer_plan(const ShareRates& r, const std::vector<int64_t>& ram_
     double best_t = 0;
     double none_t = 0;
     int64_t taken = 0;
+    const double p_blob = peer_blob < 0.0 ? blob : peer_blob;
     for (size_t k = 0; k <= N; ++k) {
         if (k > 0) taken += ram_rows[k - 1];
         const int64_t p_rows = peer_rows + taken, m_rows = main_rows + (all - taken);
-        const double m_bytes = main_bytes + (double) (N - k) * blob + (double) p_rows * out_row;
-        const double p_bytes = (double) k * (peer_blob < 0.0 ? blob : peer_blob) + (double) p_rows * (in_row + out_row);
-        const double t = std::max(std::max(m_bytes / r.link0 - lead, (double) m_rows / r.rows0),
-                                  std::max(p_bytes / r.link1, (double) p_rows / r.rows1));
+        const double ret_bytes =
+            out_cap_bytes >= 0.0 ? std::min(out_cap_bytes, (double) p_rows * out_row) : (double) p_rows * out_row;
+        const double m_bytes = main_bytes + (double) (N - k) * blob + ret_bytes;
+        double t_peer = 0.0;
+        if (act_bytes >= 0.0) {
+            if (p_rows > 0) {
+                const double in_b = std::min(act_bytes, (double) p_rows * in_row);
+                const double t_in = in_b / r.link0 + in_b / r.link1;
+                if (out_cap_bytes >= 0.0) {
+                    const double t_ret = ret_bytes / std::min(r.link0, r.link1);
+                    t_peer = t_in + std::max((double) k * p_blob / r.link1, (double) p_rows / r.rows1) + t_ret;
+                } else {
+                    const double p_bytes = std::max((double) k * p_blob, ret_bytes);
+                    t_peer = t_in + std::max(p_bytes / r.link1, (double) p_rows / r.rows1);
+                }
+            }
+        } else {
+            const double p_bytes = (double) k * p_blob + (double) p_rows * in_row + ret_bytes;
+            t_peer = std::max(p_bytes / r.link1, (double) p_rows / r.rows1);
+        }
+        const double t = std::max(std::max(m_bytes / r.link0 - lead, (double) m_rows / r.rows0), t_peer);
         if (k == 0 || t < best_t) {
             best_t = t;
             best = (int) k;
@@ -162,8 +202,11 @@ inline SharePlan peer_plan(const ShareRates& r, const std::vector<int64_t>& ram_
 
 /// The winning `k` of `peer_plan` - the second card's share of the layer's RAM experts, from the front.
 inline int peer_take(const ShareRates& r, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes,
-                     int64_t peer_rows, double blob, double in_row, double out_row, double lead = 0, double peer_blob = -1.0) {
-    return peer_plan(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, lead, peer_blob).take;
+                     int64_t peer_rows, double blob, double in_row, double out_row, double lead = 0, double peer_blob = -1.0,
+                     double act_bytes = -1.0, double out_cap_bytes = -1.0) {
+    return peer_plan(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, lead, peer_blob, act_bytes,
+                     out_cap_bytes)
+        .take;
 }
 
 }  // namespace basalt::prefill

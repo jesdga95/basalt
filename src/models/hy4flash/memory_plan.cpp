@@ -36,6 +36,8 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     m.tier_lo_ = {g.n_dense, g.n_dense};
     m.tier_n_ = {g.n_layers - g.n_dense, g.n_layers - g.n_dense};
     const bool fp8 = ask.kv == "fp8";
+    m.fp8_ = fp8;
+    m.f32_ = ask.kv == "f32";
     const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
     p.kv = ask.kv;
     p.context = want;
@@ -91,6 +93,16 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const core::ExpertTierSpec spec = m.tier_spec(0);
     const core::ExpertTier::Reserve r = session_bufs_detail::expert_tier_reserve();
     model::TierAsk t;
+    // the KV floor (--kv-pool full|N), held before the tier out of the pool's budget (what the weights and the first session
+    // leave above the reserve and kPoolKeep) and what the tier's least placement leaves
+    if (p.why.empty()) {
+        const uint64_t free_now = c.free > c.weights ? c.free - c.weights : 0, keep = c.reserve + kPoolKeep;
+        std::vector<model::KvFloorLaid> laid;
+        const uint64_t slots = (uint64_t) (std::max(req.sessions, 1) - 1) * m.slot_buffer_bytes(0);   // out of the budget, as the start takes them
+        p.why = model::plan_kv_floor(req.kv_floor, {{m.kv_floor_shape(0), free_now > c.kv ? free_now - c.kv : 0, free_now > keep ? free_now - keep : 0, slots, c.kv}},
+                                     laid);
+        model::lay_kv_floor(c, laid[0], &t);
+    }
     for (const core::ExpertTierSpec::Layer& l : spec.layers) t.blob.push_back(l.blob_bytes);
     t.n_expert = g.n_expert;
     t.top_k = g.n_used;

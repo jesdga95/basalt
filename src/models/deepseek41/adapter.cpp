@@ -107,7 +107,7 @@ public:
         }
         core::ModelFile file;
         std::string err;
-        const bool opened = !o.model.empty() && file.open(o.model, err);
+        const bool opened = !o.model.empty() && file.open(o.model, err, true);
         const bool drafter = opened && file.find("dspark/gguf") != nullptr;
         // the pack's drafter offers a whole block (the window policy takes the rows that pay) unless --spec caps it;
         // a token file drafts in its place

@@ -52,7 +52,25 @@ PeerPlacement deal_peers(const GpuCards& c, const PeerSpec& s, const std::vector
     } else if (s.deal == PeerDeal::Experts) {
         std::vector<uint64_t> net;
         for (size_t i = 0; i < rooms.size(); ++i) net.push_back(rooms[i] > reserves[i] ? rooms[i] - reserves[i] : 0);
-        const std::vector<int> owner = deal_experts(s.unit, net, peer_shares(c, ShareUse::Experts));
+        std::vector<double> shares = peer_shares(c, ShareUse::Experts);
+        // no gpu-share, and a measured link on every peer: the experts follow the links. A failed probe leaves the
+        // free-VRAM shares. A peer still has to hold something.
+        if (c.given.empty() && s.link_gbps.size() == n) {
+            std::vector<double> w;
+            bool measured = true;
+            for (size_t i = 1; i < n; ++i) {
+                if (s.link_gbps[i] <= 0.0) measured = false;
+                w.push_back(s.link_gbps[i]);
+            }
+            if (measured) {
+                double sum = 0;
+                for (double v : w) sum += v;
+                if (sum > 0.0)
+                    for (double& v : w) v /= sum;
+                shares = std::move(w);
+            }
+        }
+        const std::vector<int> owner = deal_experts(s.unit, net, shares);
         p.owner.assign(owner.size(), -1);
         p.held.assign(n, 0);
         p.bytes.assign(n, 0);

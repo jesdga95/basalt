@@ -22,6 +22,8 @@ import json
 import os
 import shutil
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +31,23 @@ MIN_PYTHON = (3, 12)
 UV_URL = "https://docs.astral.sh/uv/getting-started/installation/"
 DISK_WARN_BYTES = 10 << 30                  # less free space than this where the models live is a warning
 PROBLEMS = 3                                # the exit code that says the problems were named; src/program/cli/doctor_run.cpp
+
+
+def serves_basalt(host: str, port: int) -> bool:
+    """Whether what listens on host:port is a Basalt server: its /health says `"service": "basalt"` (also while it starts, 503)."""
+    target = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+    url = f"http://[{target}]:{port}/health" if ":" in target else f"http://{target}:{port}/health"
+    try:
+        with urllib.request.urlopen(url, timeout=2) as r:
+            body = r.read(1 << 16)
+    except urllib.error.HTTPError as e:
+        body = e.read(1 << 16)
+    except (OSError, ValueError):
+        return False
+    try:
+        return json.loads(body).get("service") == "basalt"
+    except (ValueError, AttributeError):
+        return False
 
 
 def sync_fix(root: Path = ROOT) -> str:
@@ -114,8 +133,11 @@ def settings_checks(argv: list[str]) -> list[Check]:
     except ValueError as e:
         checks.append(("port", False, str(e)))
     except OSError as e:
-        checks.append(("port", False, f"port {a.port} on {a.host} is not free ({e.strerror or e}): stop what holds it, "
-                                      "or give another with --port N"))
+        if serves_basalt(a.host, a.port):           # a Basalt server already runs there: the port is in the right hands
+            checks.append(("port", True, f"port {a.port} on {a.host}: this server"))
+        else:
+            checks.append(("port", False, f"port {a.port} on {a.host} is not free ({e.strerror or e}): stop what holds it, "
+                                          "or give another with --port N"))
     else:
         checks.append(("port", True, f"port {a.port} on {a.host} is free"))
     try:

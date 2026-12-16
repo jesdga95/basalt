@@ -344,6 +344,7 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
     dims.max_rows = total_rows;
     dims.max_blob_bytes = max_blob;
     dims.peer_reserve_bytes = 0;
+    dims.enable_reduce = true;
     std::string perr;
     const bool opened = sp.open(dims, perr);
     if (!opened) std::printf("StqPeerPrefill open failed: %s\n", perr.c_str());
@@ -421,6 +422,89 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
                 v.expect(max_abs < 1e-4, "all-large FP16 x matches single-card reference");
             }
         }
+        // (3) Peer-side weighted-sum reduction + on_main VRAM P2P blob staging + weighted_sum_tokens(..., peer_acc)
+        v.expect(sp.has_reduce(), "StqPeerPrefill allocates peer reduction buffer");
+        if (sp.has_reduce()) {
+            // Experts 0,1,2,4,5 have rows <= 64 < T2 with gcd(13, T2) == 1 -> strictly unique token ids per expert.
+            const int red_idx[5] = {0, 1, 2, 4, 5};
+            uint8_t* main_blob5 = nullptr;
+            check(cudaMalloc(&main_blob5, pes[5].L.bytes), "on_main blob alloc");
+            check(cudaMemcpy(main_blob5, pes[5].blob.data(), pes[5].L.bytes, cudaMemcpyHostToDevice), "on_main blob copy");
+            std::vector<int32_t> pair_buf;
+            std::vector<float> h_w((size_t) total_rows);
+            for (int64_t r = 0; r < total_rows; ++r) h_w[(size_t) r] = 0.05f + 0.01f * (float) (r % 17);
+            Dev<float> dw_main(h_w), d_peer_acc((size_t) T2 * H);
+            std::vector<StqPeerPrefill::Expert> red_ex;
+            std::vector<size_t> pair_off;
+            for (int idx : red_idx) {
+                const PE& pe = pes[(size_t) idx];
+                pair_off.push_back(pair_buf.size());
+                for (int r = 0; r < pex[idx].rows; ++r) pair_buf.push_back((int32_t) (pe.row_off + r));
+            }
+            for (size_t k = 0; k < 5; ++k) {
+                const int idx = red_idx[k];
+                const PE& pe = pes[(size_t) idx];
+                StqPeerPrefill::Expert xe;
+                if (idx == 5) {
+                    xe.blob = main_blob5;
+                    xe.on_main = true;
+                } else {
+                    xe.blob = pex[idx].on_peer ? pe.peer_blob : pe.pin_blob;
+                    xe.on_peer = pex[idx].on_peer;
+                }
+                xe.L = pe.L;
+                xe.ebytes = pe.L.bytes;
+                xe.tok = pe.tok.data();
+                xe.pair = pair_buf.data() + pair_off[k];
+                xe.n = pex[idx].rows;
+                red_ex.push_back(xe);
+            }
+            const std::vector<float> ref_rows = ref_out.down();
+            std::vector<float> ref_acc((size_t) T2 * H, 0.0f);
+            for (int idx : red_idx) {
+                const PE& pe = pes[(size_t) idx];
+                for (int r = 0; r < pex[idx].rows; ++r) {
+                    const float wt = h_w[(size_t) (pe.row_off + r)];
+                    const int t = pe.tok[(size_t) r];
+                    for (int c = 0; c < H; ++c) {
+                        const size_t oi = (size_t) t * H + c;
+                        ref_acc[oi] = std::fmaf(wt, ref_rows[(size_t) (pe.row_off + r) * H + c], ref_acc[oi]);
+                    }
+                }
+            }
+            for (int pass = 0; pass < 2; ++pass) {
+                if (!sp.run(dx2.p, T2, kLimit2, red_ex, d_peer_acc.p, st2, perr, dx2_f16.p, dw_main.p, (int) total_rows) ||
+                    !sp.join(st2, perr)) {
+                    std::printf("StqPeerPrefill reduce pass %d failed: %s\n", pass, perr.c_str());
+                    v.expect(false, "StqPeerPrefill reduce path");
+                    break;
+                }
+                check(cudaStreamSynchronize(st2), "peer reduce sync");
+                const dstest::Err er = dstest::compare(d_peer_acc.down(), ref_acc);
+                std::printf("stq peer prefill reduce+on_main pass %d: max abs %.2e max rel %.2e\n", pass, er.max_abs, er.max_rel);
+                v.expect(er.max_abs < 1e-4, "peer reduced accumulator matches reference");
+            }
+            // Combine peer_acc with weighted_sum_tokens (slot 0 from main ref_out, slot 1 masked -1 for peer)
+            std::vector<int32_t> h_map((size_t) T2 * 2, -1);
+            std::vector<float> h_ws((size_t) T2 * 2, 0.0f);
+            std::vector<float> ref_comb = ref_acc;
+            for (int t = 0; t < T2; ++t) {
+                h_map[(size_t) t * 2] = t;
+                h_ws[(size_t) t * 2] = 0.25f;
+                for (int c = 0; c < H; ++c) {
+                    const size_t oi = (size_t) t * H + c;
+                    ref_comb[oi] = std::fmaf(0.25f, ref_rows[(size_t) t * H + c], ref_comb[oi]);
+                }
+            }
+            Dev<int32_t> d_map(h_map);
+            Dev<float> d_ws(h_ws), d_comb((size_t) T2 * H);
+            weighted_sum_tokens(ref_out.p, d_map.p, d_ws.p, T2, 2, H, d_comb.p, st2, d_peer_acc.p);
+            check(cudaStreamSynchronize(st2), "wsum peer_acc sync");
+            const dstest::Err er_c = dstest::compare(d_comb.down(), ref_comb);
+            std::printf("weighted_sum_tokens+peer_acc: max abs %.2e max rel %.2e\n", er_c.max_abs, er_c.max_rel);
+            v.expect(er_c.max_abs < 1e-4, "weighted_sum_tokens with peer_acc matches reference");
+            check(cudaFree(main_blob5), "on_main blob free");
+        }
         sp.close();
     }
 
@@ -439,7 +523,9 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
         sp2.close();   // a clean no-op on a refused open
         std::string e3;
         d2.peer_reserve_bytes = 0;
+        d2.enable_reduce = false;
         v.expect(sp2.open(d2, e3), "the refused instance opens cleanly afterwards");
+        v.expect(!sp2.has_reduce(), "enable_reduce=false skips peer reduction buffer");
         sp2.close();
     }
 
