@@ -9,6 +9,7 @@ works against Basalt.
 | Anthropic Messages | `{"type": "document", "source": {...}, "title": "...", "context": "..."}` | `source` of type `base64` (PDF or text), `text`, `content` or `url` |
 | Chat Completions | `{"type": "file", "file": {"filename": "...", "file_data": "data:application/pdf;base64,..."}}` | `file_data` |
 | Responses | `{"type": "input_file", "filename": "...", "file_data": "data:application/pdf;base64,..."}` | `file_data` or `file_url` |
+| Gemini | `{"inlineData": {"mimeType": "application/pdf", "data": "..."}}` | `inlineData`, or `fileData` with a `data:` URI, an upload, a URL or a path |
 
 A `url` source or a `file_url` is an `http(s)` URL, a `file:` URL or a path, read under the same rules as an image named that way
 ([image sources](image-sources.md)): from this machine any of them, from elsewhere only hosts and directories the server allows. A
