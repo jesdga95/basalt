@@ -147,17 +147,15 @@ With `basalt serve --gpu 0,1 --gpu-mode pool`, the server runs one single-GPU en
 set `"gpu": "0,1", "gpu-mode": "pool"` in the model entry. `gpu: all` uses every visible card. Each card needs room for
 its own model and KV cache. The slot limit `max-running` applies per replica; a list gives each card its own, in the
 order of `gpu` (`"max-running": "16,8"` runs 16 slots on the first card and 8 on the second), for cards of different
-sizes. Pool mode has no `gpu-share` setting. Separately, `pool-weights` (`"pool-weights": "6,6,2"`) steers the request
-share per card in the order of `gpu` without changing any replica's slot count, for cards of different speeds.
+sizes; `pool-weights` (`"6,6,2"`) steers request share per card in `gpu` order, slots unchanged. Pool mode has no `gpu-share` setting.
 
 Clients use the same model alias for every request. The server sends each request to the least full replica (its
-outstanding requests over its slots, or over its pool weight when one is set; with equal denominators, the one with
-the fewest) when it has no affinity, and never to a full replica while another has a slot free. A session ID keeps the conversation on the last replica that served it.
+outstanding requests over its slots, or over its pool weight when set; ties favor the larger denominator) when it has no affinity. A session ID keeps the conversation on the last replica that served it.
 Without a session ID, the default is to prefer the replica with the longest recently seen prompt prefix. Both preferences use a
 less busy replica when the preferred replica is full and the other has room.
 
-With `--pool-spread` (config `"pool-spread": true` in `server`), requests without a session ID go to the replica
-with the fewest outstanding requests. If loads are equal, the longest shared prefix still wins. Session routing
+With `--pool-spread` (config `"pool-spread": true` in `server`), requests without a session ID go to the least full
+replica by the same denominator (pool weight when set, else slots); if loads are equal, the longest shared prefix still wins. Session routing
 uses the same policy with or without this option. Spreading can require reading a prompt again on a colder replica.
 
 Each response is generated on one GPU. `/metrics` reports the aggregate generation rate and each replica's GPU and
