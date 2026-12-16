@@ -3,9 +3,11 @@
 namespace Q4_NS {
 namespace {
 
-// This template serves K8V4 and K8V5; int8 and fp16 KV are `prompt_attn_warp_kernel`'s.
+// This template serves K8V4, K8V5 and nvfp4-direct; int8, fp16 and rotated nvfp4 KV are `prompt_attn_warp_kernel`'s.
 // KV_MODE 3 (hybrid K8V4): K as int8 codes with an fp16 scale per 64 values, V from q4_0 blocks dequantized to fp16 at
 // gather; the caller un-rotates the output.
+// KV_MODE 5 (nvfp4-direct): K and V are unrotated E2M1 codes with an E4M3 scale per 16 values, decoded to exact fp16
+// pairs at gather; the caller neither rotates q nor un-rotates the output.
 // KV_MODE 7 (K8V5): K's Q8_0 blocks enter as exact int8 with their per-32 scale, V's Q5_1 blocks are dequantized to
 // fp16 tiles (d*code + m); the caller rotates q and un-rotates the output (kv_k8v5.hpp).
 template <int KV_MODE>
@@ -39,7 +41,7 @@ struct Smem {
 // GATE: the output gated by q_full's gate half straight into the fp16 rows (o16), gate_attn's expression - the fp32
 // rows in attn are not written then
 template <int KV_MODE, bool GATE = false>
-__global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __restrict__ q, QsaAttnPools p,
+__global__ void __launch_bounds__(THREADS, KV_MODE == 5 ? 2 : 1) prompt_attn_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                  const int32_t* __restrict__ ids,
                                                                  const int32_t* __restrict__ steps, int n_kv_heads,
                                                                  int page_size, float scale_log2,
