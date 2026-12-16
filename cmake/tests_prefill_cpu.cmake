@@ -24,10 +24,10 @@ if(BUILD_TESTING)
   target_link_libraries(peer_share_parity PRIVATE peer_share core ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME peer_share_parity COMMAND peer_share_parity)
   set_tests_properties(peer_share_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
-  if(BASALT_PEER_ARCH_FLAGS)
-    # its SwiGLU runs on the second card, which may be an older peer
+  if(BASALT_PEER_TURING_FLAGS)
+    # its SwiGLU runs on the second card, which may be an older peer (not sm_75: the MMQ products are not built for it)
     set_property(SOURCE tests/prefill/peer_share_parity.cu APPEND PROPERTY COMPILE_OPTIONS
-                 ${BASALT_PEER_ARCH_FLAGS})
+                 ${BASALT_PEER_TURING_FLAGS})
   endif()
   if(BASALT_MODEL_QWEN4EXP)
   add_executable(prefill_pinned_copy_test tests/models/qwen4exp/prefill/prefill_pinned_copy_test.cpp)

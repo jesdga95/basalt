@@ -50,7 +50,7 @@ gpu 1,0: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be sm_120
 ```
 
 - The main card must be sm_120. Split and tensor need every card sm_120. Peer also takes an sm_89 card in a `-DPEER_ADA=ON` build,
-  or an sm_86 or sm_80 card in a `-DPEER_AMPERE=ON` build, and only for a model whose `GpuModes::peer_ada` is true (its peer
+  an sm_86 or sm_80 card in a `-DPEER_AMPERE=ON` build, or an sm_75 card in a `-DPEER_TURING=ON` build, and only for a model whose `GpuModes::peer_ada` is true (its peer
   kernels are among those that build compiles for the older card).
 - The `--vision` sidecar may be an older card too, in a build whose encoder is compiled for it: like the peer, it runs no model
   layers, so the main card and every split and tensor card stay sm_120.
@@ -230,7 +230,7 @@ KLD, not a bug.
 
 ## Adding a mode to a model
 
-1. State `gpu_modes()` (the most cards per mode, 0 for a mode it lacks; `peer_ada` only if the peer kernels are built for sm_89).
+1. State `gpu_modes()` (the most cards per mode, 0 for a mode it lacks; `peer_ada` only if the peer kernels are built for an older card).
 2. Derive the hooks of the mode and write the contract above; keep what a card computes in the model, leave the deal, cut,
    shares, refusals and start line to the shared layer. If another model already deals the same thing, reuse its driver input
    (`Blocks` or `Experts`) rather than a new deal.

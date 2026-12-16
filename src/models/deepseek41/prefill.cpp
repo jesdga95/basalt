@@ -278,6 +278,12 @@ public:
                 std::string te;
                 if (const core::ExpertTier* t = op_[c] ? op_[c]->expert_tier(te) : nullptr; t && t->peer()) continue;
                 const int p = 1 - c;
+                // the share's products are the MMQ kernels, which are not built below sm_80
+                int major = 0, minor = 0;
+                if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev_[p]) == cudaSuccess &&
+                    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev_[p]) == cudaSuccess &&
+                    major * 10 + minor < 80)
+                    continue;
                 StqPeerPrefill::Dims d;
                 d.main_device = dev_[c];
                 d.peer_device = dev_[p];
@@ -344,6 +350,12 @@ public:
         for (int c = 0; c < 2; ++c) {
             std::string te;
             if (const core::ExpertTier* t = op_[c] ? op_[c]->expert_tier(te) : nullptr; t && t->peer_share()) continue;
+            // the share's products are the MMQ kernels, which are not built below sm_80
+            int major = 0, minor = 0;
+            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev_[1 - c]) == cudaSuccess &&
+                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev_[1 - c]) == cudaSuccess &&
+                major * 10 + minor < 80)
+                continue;
             if (!try_open(c, 2048, 3)) (void) try_open(c, 1024, 2);
         }
         if (split_share_[0] || split_share_[1])
