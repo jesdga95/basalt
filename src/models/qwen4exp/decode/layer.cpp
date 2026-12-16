@@ -179,7 +179,7 @@ uint64_t qsa_kv_floor_bytes(const ModelGeometry& g, int64_t max_cells, int64_t s
     }
     bool grouped = !draft;
     for (int64_t n : per) grouped = grouped && n == per[0];
-    const uint64_t row = (uint64_t) s.idx_dim * 4, rope_row = (uint64_t) (s.n_rot / 2) * 4;
+    const uint64_t row = (uint64_t) s.idx_dim * (g_idx_fp8 ? 1 : 4), rope_row = (uint64_t) (s.n_rot / 2) * 4;
     const bool pooled_grouped = grouped && s.page_size == s.idx_block;
     uint64_t b = 0;
     if (grouped) {

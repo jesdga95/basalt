@@ -513,12 +513,23 @@ void elastic_backing() {
     check(conversation_kv_restore(image,f.state,f.g,3,true,err)==false,"a shorter extent than the image is incompatible");
     f.state.kv_arena=nullptr;
 }
+void indexer_fp8_floor() {
+    const ModelGeometry g;
+    qsa_set_kv_int8(true);
+    const uint64_t fp32 = qsa_kv_floor_bytes(g, 4096, 1, true, 4096, 4096, false);
+    qsa_set_indexer_fp8(true);
+    const uint64_t fp8 = qsa_kv_floor_bytes(g, 4096, 1, true, 4096, 4096, false);
+    qsa_set_indexer_fp8(false);
+    qsa_set_kv_int8(false);
+    check(fp32 > 0 && fp8 > 0 && fp8 < fp32, "the elastic KV floor prices --indexer-fp8 pooled rows at one byte");
+}
 }
 
 int main() {
     int devices=0;
     if (cudaGetDeviceCount(&devices)!=cudaSuccess || !devices) return 77;
     elastic_backing();
+    indexer_fp8_floor();
     ring_pages();
     grouped_streams(false);
     grouped_streams(true);
