@@ -373,16 +373,17 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
         const uint64_t end = sl + 1 < xc.full_slots() ? soff[sl + 1] : (uint64_t) xc.full_bytes();
         return lay.blob_size(l, ex) <= end - soff[sl];
     };
+    const bool allow_file = !src.complement_ready() || (basalt::core::current_device_integrated() && srcp == &src);
     // what a slot of the main card gains from an expert: its routing, less where a peer already serves it
     auto gain = [&](int64_t j) {
         const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) j];
         return peer.valid() && peer.has(j / g.n_expert, j % g.n_expert) ? u * kPeerHeldWeight : u;
     };
     auto choose = [&](int32_t i, int32_t slot, const std::vector<char>& queued) -> int64_t {
-        // no GPU holds it, no refill of this pass takes it already, and RAM has it
+        // no GPU holds it, no refill of this pass takes it already, and RAM has it (or file refill is allowed)
         auto usable = [&](int64_t j) {
             const int64_t l = j / g.n_expert, ex = j % g.n_expert;
-            return host_res[(size_t) j] < 0 && !queued[(size_t) j] && (!src.complement_ready() || src.has_resident(l, ex));
+            return host_res[(size_t) j] < 0 && !queued[(size_t) j] && (allow_file || src.has_resident(l, ex));
         };
         const int64_t layer = i / g.n_expert;
         // A reserve slot's unbacked occupant (whoever adaptive swaps put there) may refill its own slot
