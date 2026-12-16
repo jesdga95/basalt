@@ -86,6 +86,15 @@ noise:
 
 Paired by chunk, the KLD difference is +0.00016 (95% CI -0.00113 to +0.00145) and top-1 -0.05 points (-0.24 to +0.14).
 
+On one discrete card without `--reproducible`, non-read-ahead prompt chunks of at least 128 tokens also split pinned RAM experts
+between the GPU (q8_1 MMQ) and the CPU expert pool (Q8_K), using the same CPU rounding as decode. The split is chosen once per
+process from per-format CPU calibration and card link/SM rates, so a fixed process repeats exactly while `--reproducible` keeps
+the legacy small-row threshold (`<= 8` rows). Read-ahead prompt chunks (`T * k >= 50,000`) and decode do not use this split and
+remain bitwise identical. Paired against GPU-only prefill on 1214 UD-IQ1_M (one card at 600 W, pinned 233 VRAM / 151 RAM experts,
+64 held-out continuation tokens per prompt, top-256 logits): mean KLD is 0.0020–0.0040 at 1,024 tokens (top-1 64/64, PPL ratio
+0.9997–1.0024) and 0.0020–0.0029 at 4,096 tokens (top-1 63/64, PPL ratio 0.9826–0.9836); 10,240-token read-ahead prefill and
+150-token decode score KLD 0.000000 (top-1 64/64 and 150/150, bitwise identical).
+
 ### Prompt skip
 
 Past layer 20, a row reads only its own 127-position window and layer 20's compressed rows. A row more than 2,668 positions from the
