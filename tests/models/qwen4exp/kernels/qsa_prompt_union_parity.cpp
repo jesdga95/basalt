@@ -357,7 +357,7 @@ double reference(const Call& c, const Pools& p, const std::vector<float>& q, int
     return big;
 }
 
-enum class Expect { Both, Depth, SplitOnly, Any };
+enum class Expect { Both, SplitOnly, Any };
 
 // checks 1-3 on one synthetic call
 bool check(const char* name, int64_t ctx, int64_t nq, bool aligned, Expect expect, int samples, bool fp4 = false) {
@@ -417,7 +417,7 @@ bool check(const char* name, int64_t ctx, int64_t nq, bool aligned, Expect expec
         bad += std::isfinite(h2f(h)) ? 0 : 1;
     }
     const bool both = !on_union.empty() && !on_split.empty();
-    const bool covered = expect == Expect::Any || ((expect == Expect::Both || expect == Expect::Depth) && both) ||
+    const bool covered = expect == Expect::Any || (expect == Expect::Both && both) ||
                          (expect == Expect::SplitOnly && on_union.empty());
     const double us = d.time_gated(p, nq, 5);
     const bool ok = err[0] <= 1.5e-3 * scale && err[1] <= 1.5e-3 * scale && same_parts && covered && bad == 0;
