@@ -469,3 +469,8 @@ def test_dflash2_on_split_and_no_prompt_split_gating():
     assert inst.get("gpu_topology") == "peer" and inst.get("no_prompt_split") is True
     assert "--no-prompt-split" in config_to_engine_flags(inst, p)
     assert config_to_basalt_config(inst, "/tmp/m.basalt", p)["engine"]["no-prompt-split"] is True
+
+    p.supported_flags.append("--peer-reserve-mib")
+    inst["peer_reserve_mib"] = "450,2600"
+    assert "--peer-reserve-mib" in config_to_engine_flags(inst, p)
+    assert config_to_basalt_config(inst, "/tmp/m.basalt", p)["engine"]["peer-reserve-mib"] == "450,2600"

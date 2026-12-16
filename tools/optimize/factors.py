@@ -446,6 +446,8 @@ def config_to_engine_flags(cfg: dict[str, Any], probe: ProbeResult) -> list[str]
         flags.append("--peer-exclusive")
     if topo == "peer" and cfg.get("no_prompt_split") and _flag_supported_for_arch("no-prompt-split", probe):
         flags.append("--no-prompt-split")
+    if topo == "peer" and cfg.get("peer_reserve_mib") and _flag_supported_for_arch("peer-reserve-mib", probe):
+        flags.extend(["--peer-reserve-mib", str(cfg["peer_reserve_mib"])])
 
     rb = cfg.get("resident_budget_gib")
     if rb and str(rb) != "auto" and _flag_supported_for_arch("resident-budget-gib", probe):
@@ -586,6 +588,9 @@ def config_to_basalt_config(cfg: dict[str, Any], model_path: str, probe: ProbeRe
         engine_sec["peer-exclusive"] = True
     if topo == "peer" and cfg.get("no_prompt_split"):
         engine_sec["no-prompt-split"] = True
+    if topo == "peer" and cfg.get("peer_reserve_mib"):
+        pr = cfg["peer_reserve_mib"]
+        engine_sec["peer-reserve-mib"] = int(pr) if isinstance(pr, int) or (isinstance(pr, str) and pr.isdigit()) else str(pr)
     if engine_sec:
         doc["engine"] = engine_sec
     return doc
@@ -726,7 +731,7 @@ class FitCache:
         footprint_value_flags = {
             "--gpu", "--gpu-mode", "--gpu-share", "--kv", "--max-context", "--kv-resident",
             "--draft-experts", "--ple-io", "--max-running", "--kv-pool",
-            "--vram-reserve-mib", "--resident-budget-gib",
+            "--vram-reserve-mib", "--peer-reserve-mib", "--resident-budget-gib",
         }
         footprint_switches = {"--peer-exclusive"}
         out: list[str] = []
