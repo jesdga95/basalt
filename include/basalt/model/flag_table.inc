@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 772d36a114caede36102a1980b3259cc64dcb535bddde286398cd70c06aac7c9
+// table sha256 2bb0f7fe811fbcefc37b1b851c3002f03f4c28085403994f66c7bdd5e335e679
 // models sha256 27409313a9addd8fc6878fe9d43672ffdec8bb84d9696dfe6da0c7adc59bfab1
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -41,6 +41,8 @@ BASALT_FLAG(diag_gpu_same, "--diag-gpu-same", Switch, true, false, 0x0, 0x0, 0, 
 BASALT_FLAG(diag_gpu_trace, "--diag-gpu-trace", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_logits, "--diag-logits", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_main_card_bits, "--diag-main-card-bits", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(diag_qsa_watch, "--diag-qsa-watch", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(diag_qsa_watch_scores, "--diag-qsa-watch-scores", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_rows, "--diag-rows", Int, false, false, 0x50, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_serial_prompt, "--diag-serial-prompt", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_sleep_refuse, "--diag-sleep-refuse", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")

@@ -427,7 +427,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         return false;
     }
     if (!ar_plan_intact(err)) return false;
-    qsa_watch_flush(T, "verify");   // the selection watch's rows (no-op unless BASALT_QSA_WATCH_BLOCK is set)
+    qsa_watch_flush(T, "verify");   // the selection watch's rows (no-op unless --diag-qsa-watch is on)
     if (fl_.do_ple && ple_dev_ != nullptr) {   // --exp ple_dev=2: the device's rows against the host's
         const size_t nf = (size_t) T * (size_t) g.n_embd;
         std::vector<float> dv(nf);

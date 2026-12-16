@@ -10,6 +10,7 @@
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
@@ -275,6 +276,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::qsa_set_indexer_fp8(o.indexer_fp8);
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
     basalt::core::qsa_set_kv_resident(o.kv_resident);
+    // the selection watch (--diag-qsa-watch): its mapped rows must never be allocated inside a graph
+    // capture, so the allocation's first-use gate is armed here, before any capture can run
+    basalt::kernels::qsa_watch_configure(o.diag_qsa_watch_block, o.diag_qsa_watch_scores);
     const bool no_spec = cli::normalize_speculation_options(o);
     basalt::core::layer_set_shared_early(true);
     {

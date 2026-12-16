@@ -7,6 +7,7 @@
 #include <algorithm>
 
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/quantize_act.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
@@ -64,6 +65,7 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
                 err = std::string("session_capture: stream create failed");
                 return false;
             }
+            basalt::kernels::qsa_watch_on();   // the watch's mapped rows, before capture
             if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
                 cudaStreamDestroy(cs);
                 err = "session_capture: begin failed at layer " + std::to_string(l);

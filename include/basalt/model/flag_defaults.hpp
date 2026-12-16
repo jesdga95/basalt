@@ -61,6 +61,7 @@ inline constexpr int peer_adapt_swaps = -1;
 inline constexpr int pool_workers = 0;
 inline constexpr int diag_drafter_gpu = -1;
 inline constexpr int diag_gpu_cut = 0;
+inline constexpr int diag_qsa_watch = -1;
 inline constexpr int diag_rows = 0;
 inline constexpr int diag_tier_ram = -1;
 inline constexpr int diag_tier_vram = -1;

@@ -408,8 +408,9 @@ struct WatchState {
     QsaWatchOut* host = nullptr;   // mapped pinned: the device writes, the host reads after the window's sync
     QsaWatchOut* dev = nullptr;
     int64_t block = -1;
-    bool tried = false;            // the env var parsed once
-    bool verbose = false;          // BASALT_QSA_WATCH_SCORES=1: every row, not the last one per layer
+    bool tried = false;            // the allocation attempted once
+    bool configured = false;       // qsa_watch_configure ran (a negative block keeps the watch off)
+    bool verbose = false;          // --diag-qsa-watch-scores: every row, not the last one per layer
 };
 
 WatchState& watch_state() {
@@ -419,15 +420,18 @@ WatchState& watch_state() {
 
 }  // namespace
 
+void qsa_watch_configure(int64_t block, bool verbose) {
+    WatchState& w = watch_state();
+    w.block = block;
+    w.verbose = verbose;
+    w.configured = true;
+}
+
 bool qsa_watch_on() {
     WatchState& w = watch_state();
     if (w.tried) return w.host != nullptr;
     w.tried = true;
-    const char* e = std::getenv("BASALT_QSA_WATCH_BLOCK");
-    if (e == nullptr) return false;
-    w.block = std::atoll(e);
-    w.verbose = std::getenv("BASALT_QSA_WATCH_SCORES") != nullptr &&
-                std::getenv("BASALT_QSA_WATCH_SCORES")[0] == '1';
+    if (!w.configured || w.block < 0) return false;
     if (cudaHostAlloc((void**) &w.host, (size_t) WATCH_SLOTS * sizeof(QsaWatchOut), cudaHostAllocMapped) != cudaSuccess ||
         cudaHostGetDevicePointer((void**) &w.dev, w.host, 0) != cudaSuccess) {
         basalt::log::error("basalt qsa watch", "the mapped watch rows failed: %s", cudaGetErrorString(cudaGetLastError()));
@@ -448,7 +452,8 @@ int64_t qsa_watch_block() {
 void qsa_block_watch(int64_t layer, int64_t slot0, const float* scores, const int32_t* steps, const int32_t* ids,
                      int64_t nq, int64_t max_blocks, int64_t cap, void* stream) {
     if (!qsa_watch_on() || scores == nullptr || ids == nullptr || nq <= 0 || nq > WATCH_ROWS || layer < 0 ||
-        layer >= WATCH_LAYERS || slot0 < 0 || slot0 + nq > WATCH_ROWS)
+        layer >= WATCH_LAYERS || slot0 < 0 || slot0 + nq > WATCH_ROWS ||
+        (slot0 < kQsaWatchPrefillSlot && slot0 + nq > kQsaWatchPrefillSlot))
         return;
     WatchState& w = watch_state();
     block_watch_kernel<<<(unsigned) nq, TOPK_T, 0, (cudaStream_t) stream>>>(scores, steps, ids, max_blocks, cap,

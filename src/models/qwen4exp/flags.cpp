@@ -38,6 +38,8 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::indexer_fp8: o.indexer_fp8 = true; break;
     case Flag::diag_main_card_bits: diag.main_card_bits = true; break;
     case Flag::diag_fixed_experts: o.diag_fixed_experts = true; break;
+    case Flag::diag_qsa_watch: o.diag_qsa_watch_block = value.number; break;
+    case Flag::diag_qsa_watch_scores: o.diag_qsa_watch_scores = true; break;
     case Flag::stage_timing: o.stage_timing = true; break;
     case Flag::graph_only: o.graph_only = true; o.generates = false; break;
     case Flag::gpu_only_full: o.gpu_only_full = true; break;
