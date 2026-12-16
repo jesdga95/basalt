@@ -372,15 +372,18 @@ bool GlmForward::mtp_rows(const float* emb_next, int T, int64_t pos, std::string
     if (T > 1 && !mtp_block(s->hsum, emb_next + (size_t) E, T - 1, pos + 1, s->ids, last_n_sel_, err)) return false;
 
     // Keep this window's last rows for the one after it - and for a draft that follows a rejected draft, whose anchor
-    // is the row before the last one the pass ran.
+    // is the row before the last one the pass ran. The pass packs its cells at the indexer's own choice
+    // (`last_n_sel_`), which a short context makes narrower than the kept rows' stride: pitch the copy from the packed
+    // stride into the retained one, or the tail keeps unwritten cells the next drafter call reads.
     const int n = T < kMtpKeep ? T : kMtpKeep;
     if (!ck(cudaMemcpyAsync(mtp_prev_h_, s->hsum + (size_t) (T - n) * E, (size_t) n * E * sizeof(float),
                             cudaMemcpyDeviceToDevice, session_.stream()), "drafter hidden", err))
         return false;
-    if (!ck(cudaMemcpyAsync(mtp_prev_ids_, s->ids + (size_t) (T - n) * mtp_sel_stride_,
-                            (size_t) n * mtp_sel_stride_ * sizeof(int32_t), cudaMemcpyDeviceToDevice,
-                            session_.stream()),
-                    "drafter cells", err))
+    if (n > 0 && last_n_sel_ > 0 && !ck(cudaMemcpy2DAsync(
+            mtp_prev_ids_, (size_t) mtp_sel_stride_ * sizeof(int32_t),
+            s->ids + (size_t) (T - n) * last_n_sel_, (size_t) last_n_sel_ * sizeof(int32_t),
+            (size_t) last_n_sel_ * sizeof(int32_t), (size_t) n, cudaMemcpyDeviceToDevice, session_.stream()),
+            "drafter cells", err))
         return false;
     for (int i = 0; i < kMtpKeep; ++i) mtp_prev_n_sel_[i] = i < n ? last_n_sel_ : 0;
     mtp_keep_ = n;
