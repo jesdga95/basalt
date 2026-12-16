@@ -40,7 +40,9 @@ namespace {
 using basalt::models::glm5next::VisionEncoder;
 using basalt::models::glm5next::VisionPlan;
 
-constexpr int E = 1024, F = 4096, H = 16, D = 64, QKV = 3 * E, PV = 588, PROJ = 1024, LAYERS = 2;
+// PROJ differs from E on purpose: the merger's projection and context widths are separate strides, and equal widths
+// would let a swapped proj/ctx indexing pass numerical parity.
+constexpr int E = 1024, F = 4096, H = 16, D = 64, QKV = 3 * E, PV = 588, PROJ = 768, LAYERS = 2;
 constexpr float EPS = 1e-6f, THETA = 10000.f;
 
 int g_fail = 0;
