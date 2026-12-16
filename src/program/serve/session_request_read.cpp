@@ -330,7 +330,13 @@ Flow SessionRequest::read_to(int64_t to) {
             std::printf("ERR %s\n", r.message.c_str());
             return Flow::error;
         }
-        if (runtime_.halted()) { cancelled = true; return Flow::quit; }
+        if (runtime_.halted()) {
+            // STOP, EOF and critical RAM are otherwise silent: say which one ended the read
+            basalt::log::info("basalt serve", "a prompt read was halted: stop %d, stdin lost %d, ram %d",
+                              (int) runtime_.stop_req.load(), (int) runtime_.stdin_lost.load(), (int) runtime_.ram_stop.load());
+            cancelled = true;
+            return Flow::quit;
+        }
         runtime_.pp_reached = std::max(runtime_.pp_reached, at);
         progress_line("PP", at);
         // The full projected block has landed. Keep the image and its state together.
@@ -466,6 +472,9 @@ Flow SessionRequest::complete_begin() {
 Flow SessionRequest::read_windows(int64_t to, int fw) {
     int32_t pick = 0;
     basalt::model::ModelSession* s = &rt_.session();
+    // Return any open prompt-path cache loan before running verifier windows (mirrors slot_read's read_window path),
+    // so folded prompt tail tokens run with the full resident expert cache instead of spilling to the doorbell graph.
+    if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;
     while (at < to) {
         int keep = (int) std::min<int64_t>(fw, to - at);
         basalt::model::DecodeRequest d;

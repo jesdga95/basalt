@@ -1,0 +1,35 @@
+{
+  "submitter": "pelepelin",
+  "date": "2026-12-14",
+  "commit": "fc721dec25",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5060",
+      "vram_gib": 8,
+      "power_w": 145,
+      "pcie": "3.0 x8"
+    }
+  ],
+  "ram_gib": 31,
+  "cpu": "AMD Ryzen 5 5600G, 6 cores",
+  "ram_gbps": 48.8,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 2909.8,
+  "prefill_64k_tps": 3491.8,
+  "decode_tps": 155.8,
+  "decode_conv_tps": 82.0,
+  "decode_struct_tps": 223.4,
+  "decode_prose_tps": 81.0,
+  "accept_conv_pct": 68.8,
+  "accept_struct_pct": 94.3,
+  "accept_prose_pct": 62.5,
+  "draft_len_conv": 2.3,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

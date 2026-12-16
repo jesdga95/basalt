@@ -146,14 +146,15 @@ bool Runtime::capture_admit(uint64_t need, uint64_t floor, basalt::core::Admissi
 bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor, basalt::core::Admission* verdict) {
     basalt::core::Admission why;
     if (capture_admit(need, floor, &why)) return true;
-    if (!conversations) {
+    if (!conversations || why.check == basalt::core::AdmitCheck::NoTelemetry) {
         if (verdict) *verdict = why;
         return false;
     }
     (void) shed_park_pool();
-    // Not a shortage: no telemetry, or the RAM guard alone is below its floor and no parked conversation changes that.
-    const bool short_ram = why.check == basalt::core::AdmitCheck::Short || why.check == basalt::core::AdmitCheck::BelowGuard;
-    if (!short_ram) {
+    basalt::platform::release_free_heap();
+    if (capture_admit(need, floor, &why)) return true;
+    // Physical-pressure eviction can also drop idle slots, but never the retained reuse buffers.
+    if (!why.may_admit_after_reclaim(conversations->evictable_bytes() + conversations->slot_bytes())) {
         if (verdict) *verdict = why;
         return false;
     }
