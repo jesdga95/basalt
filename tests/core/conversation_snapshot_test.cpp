@@ -541,6 +541,13 @@ static void compact_index() {
     f.fill(5);
     check(conversation_kv_restore(a,f.state,f.g,65,true,err), "compact restore");
     check(conversation_kv_save(b,f.state,f.g,65,true,err) && equal(a,b), "compact snapshot roundtrip");
+    // Even a zero-length copy must validate both formats before it can return success.
+    Fixture peer(kKvQ4,1);
+    check(!qsa_state_copy_cells(peer.state,f.state,f.g,0,0,{},err), "reject a mixed index copy");
+    peer.state.idx_pooled_stride=64;
+    check(qsa_state_copy_cells(peer.state,f.state,f.g,0,0,{},err), "matching compact copy formats");
+    peer.state.kv_fp4=false;
+    check(!qsa_state_copy_cells(peer.state,f.state,f.g,0,0,{},err), "reject a mixed KV copy");
     f.state.idx_pooled_stride=128;
     check(!conversation_kv_restore(a,f.state,f.g,65,true,err), "reject compact snapshot in FP32");
 }

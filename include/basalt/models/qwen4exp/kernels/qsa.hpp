@@ -77,22 +77,10 @@
 // The raw tail and the scoring-time dead row remain FP32.
 #pragma once
 
+#include "basalt/models/qwen4exp/kernels/qsa_pool_layout.hpp"
 #include <cstdint>
 
 namespace basalt::kernels {
-
-// All pooled strides count 32-bit words. Stride 64 is reserved for a packed 128-wide FP16 row.
-// Ordinary and interleaved FP32 rows have a stride at least as wide as the key.
-#ifdef __CUDACC__
-__host__ __device__
-#endif
-inline constexpr bool qsa_pooled_fp16(int64_t dim, int64_t stride) {
-    return dim == 128 && stride == 64;
-}
-
-inline constexpr uint64_t qsa_pooled_row_bytes(int64_t dim, int64_t stride) {
-    return uint64_t(dim) * (qsa_pooled_fp16(dim, stride) ? sizeof(uint16_t) : sizeof(float));
-}
 
 /// Geometry of one QSA layer.  The real artifact: n_head 24, n_head_kv 2, head_dim 256, n_rot 64,
 /// idx_n_head 4, idx_dim 128, idx_block 4, idx_top_k 2048, freq_base 1e7, rms_eps 1e-6.

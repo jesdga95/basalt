@@ -59,14 +59,14 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
     // (NVFP4 is always rotated: nothing to tell apart; without the rotation the format is the one it always was.)
     const int rotated = st.kv_rot && !st.kv_q4 && !st.kv_hybrid && !st.kv_k8v5 ? 16 : 0;
     // Keep incompatible index encodings out of each other's saved conversations.
-    const bool packed = index && basalt::kernels::qsa_pooled_fp16(g.idx_key_dim, st.idx_pooled_stride);
-    l = {(st.kv_k8v5 ? 5 : st.kv_hybrid ? 3 : st.kv_fp4 ? 4 : qsa_kv_format(st)) + rotated + (packed ? 32 : 0),
+    const auto layout = basalt::kernels::qsa_pool_layout(g.idx_key_dim, st.idx_pooled_stride);
+    l = {(st.kv_k8v5 ? 5 : st.kv_hybrid ? 3 : st.kv_fp4 ? 4 : qsa_kv_format(st)) + rotated + (index ? layout.snapshot_tag() : 0),
          cells, pooled, s.page_size, 0, 0, 0, 0, 0};
     using conversation_detail::product;
     if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per}) ||
         !product(l.scales, {(uint64_t) cells, (uint64_t) g.n_head_kv,
                            int8_keys && !st.kv_q4 ? (uint64_t) (g.head_dim / 64) * 2 : 0}) ||
-        !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, packed ? sizeof(uint16_t) : sizeof(float)})) {
+        !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, layout.element_bytes()})) {
         error = "conversation snapshot: K/V byte count overflow";
         return false;
     }
@@ -186,7 +186,7 @@ bool paged_transfer(bool to_dev, void* dev, size_t page, size_t stride, void* im
 void page_span(const QsaState& st, const Layout& l, size_t bytes, size_t i, size_t& page, size_t& stride) {
     if (i == 4) {
         page = l.pooled_rows > 0 && bytes ? bytes / (size_t) l.pooled_rows : 0;
-        stride = page != 0 ? (size_t) st.idx_pooled_stride * sizeof(float) : 0;
+        stride = page != 0 ? basalt::kernels::qsa_pool_pitch_bytes(st.idx_pooled_stride) : 0;
         return;
     }
     page = l.cells > 0 && bytes ? bytes / (size_t) (l.cells / l.page_size) : 0;

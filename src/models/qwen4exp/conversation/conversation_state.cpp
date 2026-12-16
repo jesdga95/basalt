@@ -67,7 +67,7 @@ bool checkpoint_targets(const SessionState& ss, const ModelGeometry& g, size_t t
             st.max_cells < 0 || tokens > (uint64_t) st.max_cells ||
             (tokens && tokens / (uint64_t) block >= (uint64_t) std::max<int64_t>(0, st.idx_pooled_rows)) ||
             !product(pooled_bytes, {tokens / (uint64_t) block + 1, (uint64_t) g.idx_key_dim,
-                basalt::kernels::qsa_pooled_fp16(g.idx_key_dim, st.idx_pooled_stride) ? sizeof(uint16_t) : sizeof(float)}))
+                basalt::kernels::qsa_pool_layout(g.idx_key_dim, st.idx_pooled_stride).element_bytes()}))
             return fail(error, "invalid indexer running-state target");
     }
     return true;

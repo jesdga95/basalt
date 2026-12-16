@@ -84,11 +84,16 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     }
     return p;
 }
+// Elastic arenas always hold FP32 here, including grouped tenant rows.
+constexpr basalt::kernels::QsaPoolLayout resident_pool{basalt::kernels::QsaPoolStorage::FP32};
+
 // Only the streamed A3B NVFP4 path opts in. Both planning and carving use this stride in 32-bit words.
 int64_t pooled_words(const QsaShapes& s, const KvPlan& p) {
     const bool compact = p.mode == 1 && g_kv_q4 && g_kv_fp4 && s.n_head == 16 && s.idx_dim == 128 &&
                          s.idx_block == 4 && exp_flag("qsa_index_fp16") == 1;
-    return compact ? s.idx_dim / 2 : s.idx_dim;
+    using basalt::kernels::QsaPoolStorage;
+    const basalt::kernels::QsaPoolLayout layout{compact ? QsaPoolStorage::FP16 : QsaPoolStorage::FP32};
+    return (int64_t) (layout.row_bytes(s.idx_dim) / sizeof(float));
 }
 // A state is elastic when the process asks for it and its K/V is whole in VRAM: the K/V pools, the indexer's pooled
 // keys and the rope tables then live in the state's arena, backed by prefix.  The pooled keys are one row per
@@ -235,7 +240,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                     // the layers' pooled indexer keys, a row of each layer every page (two spare rows of each past the last)
                     const bool pooled_rows = s.page_size == s.idx_block;
                     if (pooled_rows) {
-                        const uint64_t prow = (uint64_t) s.idx_dim * 4 * (uint64_t) grp->layers;
+                        const uint64_t prow = resident_pool.pitch_bytes(s.idx_dim, grp->layers);
                         stride.push_back(prow);
                         tails.push_back(2 * prow);
                     }
@@ -274,7 +279,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         const bool grouped = grp != nullptr && !grp->refused && grp->arena != nullptr && tenant[0] >= 0;
         // the indexer's pooled keys (one row per idx_block cells, two spare rows past the last block): a tenant of the
         // group's interleaved range, or this state's own; then, for the state that owns the rope table, its cos and sin rows
-        const uint64_t row = (uint64_t) s.idx_dim * 4, rope_row = (uint64_t) (s.n_rot / 2) * 4;
+        const uint64_t row = resident_pool.row_bytes(s.idx_dim), rope_row = (uint64_t) (s.n_rot / 2) * 4;
         const bool pooled_grouped = grouped && grp->pooled >= 0;
         if (pooled_grouped && grp->pooled_taken >= grp->layers) {
             basalt::log::error("basalt", "elastic KV: a state's pooled keys do not fit the session's shared range");
@@ -544,7 +549,7 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const KvArena* pooled_in = st.idx_pooled_stride > s.idx_dim ? st.kv_group : st.kv_arena;   // the range backing them
     const int64_t pooled_rows =
         pooled_in != nullptr ? std::min(st.idx_pooled_rows, pooled_in->cells() / s.idx_block + 2) : st.idx_pooled_rows;
-    cudaMemset2DAsync(st.idx_pooled, (size_t) st.idx_pooled_stride * 4, 0,
+    cudaMemset2DAsync(st.idx_pooled, basalt::kernels::qsa_pool_pitch_bytes(st.idx_pooled_stride), 0,
                       basalt::kernels::qsa_pooled_row_bytes(s.idx_dim, st.idx_pooled_stride), (size_t) pooled_rows, cs);
 }
 
@@ -628,8 +633,10 @@ void qsa_prompt_state_clear(const QsaState& st, const ModelGeometry& g, void* st
 bool qsa_state_copy_cells(QsaState& dst, const QsaState& src, const ModelGeometry& g, int64_t cell0, int64_t cell1,
                           const DeviceCopy& copy, std::string& err, const DeviceCopy2D& copy_2d) {
     const QsaShapes s = qsa_shapes(g);
-    const size_t row = basalt::kernels::qsa_pooled_row_bytes(s.idx_dim, src.idx_pooled_stride);
-    if (row != basalt::kernels::qsa_pooled_row_bytes(s.idx_dim, dst.idx_pooled_stride) ||
+    const auto layout = basalt::kernels::qsa_pool_layout(s.idx_dim, src.idx_pooled_stride);
+    const size_t row = layout.row_bytes(s.idx_dim);
+    if (layout.storage != basalt::kernels::qsa_pool_layout(s.idx_dim, dst.idx_pooled_stride).storage ||
+        dst.kv_fp4 != src.kv_fp4 ||
         dst.kv_mode == 2 || src.kv_mode == 2 || (dst.kv_mode == 1 && !dst.host.present()) ||
         (src.kv_mode == 1 && !src.host.present()) || dst.kv_int8 != src.kv_int8 || dst.kv_q4 != src.kv_q4 ||
         dst.kv_hybrid != src.kv_hybrid || dst.kv_k8v5 != src.kv_k8v5) {
@@ -692,7 +699,8 @@ bool qsa_state_copy_cells(QsaState& dst, const QsaState& src, const ModelGeometr
     if (r1 > r0) {
         float* dp = dst.idx_pooled + (size_t) r0 * dst.idx_pooled_stride;
         const float* sp = src.idx_pooled + (size_t) r0 * src.idx_pooled_stride;
-        const size_t dpitch = (size_t) dst.idx_pooled_stride * 4, spitch = (size_t) src.idx_pooled_stride * 4;
+        const size_t dpitch = basalt::kernels::qsa_pool_pitch_bytes(dst.idx_pooled_stride);
+        const size_t spitch = basalt::kernels::qsa_pool_pitch_bytes(src.idx_pooled_stride);
         if (dpitch == row && spitch == row) ok = ok && copy(dp, sp, (uint64_t) (r1 - r0) * row);
         else if (copy_2d) ok = ok && copy_2d(dp, dpitch, sp, spitch, (size_t) row, (size_t) (r1 - r0));
         else
