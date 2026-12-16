@@ -172,6 +172,13 @@ public:
                                       std::string& err) = 0;
     /// True when attention, the staging and shared_expert only enqueue work on the stream (graph capturable).
     virtual bool graph_capable() const { return false; }
+
+    // Opt-in graph extension for a decode window whose expert addresses are all stable.
+    virtual bool prepare_routes(int, void*, std::string&) { return true; }
+    virtual bool device_routes() const { return false; }
+    virtual void stage_device_rows(int, const float*, void*) {}
+    virtual bool device_experts(int, int, const float*, const int32_t*, const float*, float*, float*, void*,
+                                std::string&) { return false; }
 };
 
 /// Ops built from the kernel groups' entry points (ops_kernels.cpp). With gpu-mode split, `card` says which card's layers

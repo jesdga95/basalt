@@ -30,12 +30,64 @@ T* mapped(size_t n, T** dev) {
     return h;
 }
 
+// Compare all live plan fields with a scalar regrouping. The pointer values are opaque
+// labels here. No expert arithmetic is involved. Include empty shares and repeated experts.
+void check_routes(dstest::Verdict& v, cudaStream_t st) {
+    std::mt19937 rng(41);
+    for (int mode = 0; mode < 4; ++mode) {
+        std::vector<RouteHome> homes(384);
+        for (size_t e = 0; e < homes.size(); ++e) {
+            const bool far = mode == 2 || (mode == 3 && (rng() & 1));
+            const auto ptr = 0x123456780000ull + e * 256;
+            homes[e] = far ? RouteHome{0, ptr} : RouteHome{ptr, 0};
+        }
+        Dev<RouteHome> table(homes);
+        Dev<DeviceRoutePlan> local(1), peer(1);
+        for (int T = 1; T <= kMaxT; ++T) {
+            const int k = 6, n = T * k;
+            std::vector<int32_t> ids(n);
+            for (int j = 0; j < n; ++j) ids[j] = j % k == 0 ? 383 : (int) (rng() % 383);
+            Dev<int32_t> dids(ids);
+            auto run = [&](void* s) { plan_routes(dids.p, table.p, n, k, local.p, mode ? peer.p : nullptr, s); };
+            run(st);
+            check(cudaStreamSynchronize(st), "route plan");
+            size_t written = 0;
+            for (int far = 0; far <= (mode != 0); ++far) {
+                const DeviceRoutePlan plan = (far ? peer : local).down()[0];
+                int g = 0, at = 0;
+                for (int e = 0; e < (int) homes.size(); ++e) {
+                    const auto p = far ? homes[e].peer : homes[e].local;
+                    if (!p) continue;
+                    const int start = at;
+                    for (int j = 0; j < n; ++j) {
+                        if (ids[j] != e) continue;
+                        v.expect(plan.dst[at] == (far ? at : j) && plan.tok[at] == j / k &&
+                                 (!far || plan.row[at] == j), "route destination and token");
+                        ++at;
+                    }
+                    if (at == start) continue;
+                    v.expect(plan.ptr[g] == p && plan.start[g] == start, "route group");
+                    ++g;
+                }
+                v.expect(plan.start[g] == at && plan.counts[0] == g && plan.counts[1] == at, "route counts");
+                written += g * 12 + at * (far ? 12 : 8) + 12;
+            }
+            if (T == 6 && (mode == 0 || mode == 3)) {
+                // Logical bytes requested per share, both destinations on the same test GPU.
+                dstest::bench_line(mode ? "plan_routes T=6 two shares" : "plan_routes T=6 one share",
+                                   dstest::bench_stream_us(run), written + (mode ? 2 : 1) * n * 12);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
     dstest::Verdict v;
     cudaStream_t st;
     check(cudaStreamCreate(&st), "stream");
+    check_routes(v, st);
     float* dxh = nullptr;
     float* xh = mapped<float>((size_t) kMaxT * kN, &dxh);
     int32_t* dwh = nullptr;

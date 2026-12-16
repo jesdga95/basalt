@@ -421,6 +421,8 @@ diag-serial-prompt.doc = {binary = "CLI", text = "Run the prompt one token a ste
 diag-teacher.flag = {models = ["deepseek41", "hy4flash", "glm5next"]}
 diag-teacher.doc = {binary = "CLI", text = "DeepSeek with `--spec-oracle`: teacher-forces the file's tokens and counts differing picks."}
 diag-tier-frozen.doc = {binary = "CLI, serve", text = "Expert tier: no bus fetches and no promotions, so which experts run on the card never changes after load. A repeatability knob for reproducing or bisecting a run, not a way to fit more or go faster. One flag for every model."}
+diag-device-route.flag = {models = ["deepseek41"]}
+diag-device-join.flag = {models = ["deepseek41"]}
 diag-sleep-refuse.flag = {}
 diag-tier-ram.flag = {value = "N", type = "int", default = -1}
 diag-tier-ram.doc = {binary = "CLI, serve", default = "off", text = "Hold N experts per layer in the RAM tier, and at most N per layer in the VRAM tier, whatever fits. For reproducing and bisecting placements."}

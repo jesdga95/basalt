@@ -275,6 +275,11 @@ public:
                                std::string& err) override;
     bool routed_and_shared_staged(int il, const float*, const int32_t*, const float* w, float* out, float* shared_out,
                                   void* stream, std::string& err) override;
+    bool prepare_routes(int T, void* stream, std::string& err) override;
+    bool device_routes() const override { return route_active_; }
+    void stage_device_rows(int T, const float* x, void* stream) override;
+    bool device_experts(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, float* shared,
+                        void* stream, std::string& err) override;
     // ops_kernels_routed.cpp
     bool routed_shared_window(int il, int T, const float* w, float* out, float* shared_out, void* stream,
                               std::string& err) override;
@@ -337,6 +342,18 @@ private:
     uint32_t *h_join_ = nullptr, *d_join_ = nullptr;   // the word a layer's weighted sum waits for (mapped)
     int64_t staged_pos_ = -1;
     std::shared_ptr<core::ExpertTier> tier_;
+    bool route_active_ = false;
+    std::vector<RouteHome> route_next_, route_uploaded_;
+    RouteHome* route_table_ = nullptr;
+    struct RoutePeer {
+        int dev = -1;
+        cudaEvent_t ready = nullptr, done = nullptr;
+        cudaStream_t stream = nullptr;
+        DeviceRoutePlan* plan = nullptr;
+        void *q8 = nullptr, *scratch = nullptr;
+        float* rows = nullptr;
+        ~RoutePeer();
+    } route_peer_;
     static constexpr int kMaxK = 8;                 // routed experts of a token
     float *sh_g_ = nullptr, *sh_u_ = nullptr, *sh_h_ = nullptr;
     void *sh_q1_ = nullptr, *sh_q2_ = nullptr;

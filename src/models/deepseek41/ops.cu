@@ -11,6 +11,50 @@
 namespace basalt::models::deepseek41 {
 namespace {
 
+// One block per card. Sort the live entries by (expert, original position) and
+// count group starts before each entry. The downstream reduction still walks router order.
+__global__ void k_plan_routes(const int32_t* ids, const RouteHome* homes, int n, int k,
+                              DeviceRoutePlan* local, DeviceRoutePlan* peer) {
+    const int i = threadIdx.x;
+    DeviceRoutePlan* plan = blockIdx.x ? peer : local;
+    __shared__ int key[DeviceRoutePlan::cap], first[DeviceRoutePlan::cap];
+    const int e = i < n ? ids[i] : -1;
+    const auto p = e < 0 ? 0ull : blockIdx.x ? homes[e].peer : homes[e].local;
+    key[i] = p ? e : -1;
+    __syncthreads();
+    bool head = p != 0;
+    int at = 0;
+    for (int j = 0; j < n; ++j) {
+        const int x = key[j];
+        if (x == e && j < i) head = false;
+        at += x >= 0 && (x < e || (x == e && j < i));
+    }
+    first[i] = head;
+    __syncthreads();
+    if (head || i == 0) {
+        int g = 0, groups = 0, entries = 0;
+        for (int j = 0; j < n; ++j) {
+            g += first[j] && key[j] < e;
+            groups += first[j];
+            entries += key[j] >= 0;
+        }
+        if (head) {
+            plan->ptr[g] = p;
+            plan->start[g] = at;
+        }
+        if (i == 0) {
+            plan->start[groups] = entries;
+            plan->counts[0] = groups;
+            plan->counts[1] = entries;
+        }
+    }
+    if (p) {
+        plan->dst[at] = blockIdx.x ? at : i;
+        plan->tok[at] = i / k;
+        if (blockIdx.x) plan->row[at] = i;
+    }
+}
+
 __global__ void k_add(const float* a, const float* b, float* out, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = a[i] + b[i];
@@ -131,6 +175,11 @@ __global__ void k_argmax(const float* x, int n, int* out, ArgmaxWs* ws) {
 }
 
 }  // namespace
+
+void plan_routes(const int32_t* ids, const RouteHome* homes, int entries, int k, DeviceRoutePlan* local,
+                 DeviceRoutePlan* peer, void* stream) {
+    k_plan_routes<<<peer ? 2 : 1, DeviceRoutePlan::cap, 0, (cudaStream_t) stream>>>(ids, homes, entries, k, local, peer);
+}
 
 size_t argmax_workspace_bytes() { return sizeof(ArgmaxWs); }
 

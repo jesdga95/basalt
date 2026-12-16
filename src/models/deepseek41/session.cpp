@@ -160,7 +160,7 @@ bool Session::init_card(int card, std::string& err) {
             return false;
         }
     const size_t n = (size_t) g_.n_embd;
-    head_g_.assign((size_t) g_.n_layers * 2 * kMaxWindow * 2, nullptr);   // [lossy][T - 1][layer][with previous tail]
+    head_g_.assign((size_t) g_.n_layers * 2 * kMaxWindow * (m_.tiers().diag_device_route ? 3 : 2), nullptr);   // [normal/lossy/resident][T - 1][layer][with previous tail]
     tail_g_.assign((size_t) g_.n_layers * kMaxWindow, nullptr);
     constexpr int W = kMaxWindow;
     // the session's own rows that live with its conversation, in the card's region of it: the logits on the head card,

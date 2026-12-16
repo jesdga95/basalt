@@ -341,10 +341,12 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     PeerArm armed;
     if (peer && !peer->prepare_for_copy_pump(err)) return false;
     tier_->pump(tl, 0);
+    const bool direct = m_.tiers().diag_device_join && shared_out && peer && !per_expert &&
+                        !layer_is_exl3(el) && peer->can_scatter_to_current();
     if (peer) {
         kernels::NativeExpertLayout limited = L;
         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
-        if (!peer->arm(limited, h_x_, 1, K, core::policy::peer_groups(1), err)) return false;
+        if (!peer->arm(limited, h_x_, 1, K, core::policy::peer_groups(1), err, direct ? ex_rows_ : nullptr)) return false;
         armed.peer = peer;
     }
     if (shared_out) await_ids(st, K);
@@ -546,12 +548,17 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     }
     // the second card's fetched experts run once their copies land, long after these launches
     if (peer && !peer->run_fetched(err)) return false;
-    // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
-    // launch and the next layer's are off the path from the last rows to the sum
+    // Hits scatter to disjoint router slots on the main card. Fetched peer rows still use mapped memory.
     RowPtrs rp{};
-    for (int k = 0; k < K; ++k)
-        rp.p[k] = lk.dev[k] ? ex_rows_ + (size_t) k * g_.n_embd : lk.dropped[k] ? tier_->zero_row() : d_rows_ + (size_t) k * g_.n_embd;
-    if (cpu || reading || on_peer) {
+    bool stream_join = direct && on_peer && !cpu && !reading && !n_fetched;
+    for (int k = 0; k < K; ++k) {
+        if (lk.fetched[k]) stream_join = false;
+        const bool local = lk.dev[k] || (direct && lk.peer[k] && !lk.fetched[k]);
+        rp.p[k] = lk.dropped[k] ? tier_->zero_row() : (local ? ex_rows_ : d_rows_) + (size_t) k * g_.n_embd;
+    }
+    if (stream_join) {
+        if (!peer->join_direct(st, err)) return false;
+    } else if (cpu || reading || on_peer) {
         jw.word = h_join_;
         jw.value = ++sc_->join_seq;
         jw.armed = true;
@@ -567,7 +574,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         join.now();
     }
     if (cpu || reading) tier_->promote(tl, lk);
-    if (peer && !peer->finish(nullptr, err)) return false;
+    if (peer && !stream_join && !peer->finish(nullptr, err)) return false;
     jw.raise();
     tier_->mark_gap(st);
     tier_->pump(-1, 3);

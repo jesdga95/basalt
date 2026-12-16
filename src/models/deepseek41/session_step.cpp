@@ -96,7 +96,8 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     // Only adjacent post/pre pairs share registers. Engram writes the four streams before the collapse.
     const bool collapse = compact && with_prev_tail && !engram_at(il);
     if (with_prev_tail && !enqueue_tail(il - 1, pos, st, T, collapse ? cur_ : nullptr)) return false;
-    if (with_prev_tail && engram_ahead(il)) {
+    const bool first_engram = m_.tiers().diag_device_join && fused_ && T == 1 && !split_ && il == 1 && engram_at(il);
+    if (first_engram || (with_prev_tail && engram_ahead(il))) {
         const std::vector<int>& el = m_.pack().engram.layers;
         for (size_t k = 0; k < el.size(); ++k) {
             if (el[k] != il) continue;
@@ -104,6 +105,8 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
             if (!gw) return fail("layer " + std::to_string(il) + " has no Engram tensors");
             EngramArgs ea;
             ea.n_embd = (int) n;
+            if (first_engram && !engram_project_of(il, T, st, erow_d_[k], eq8_[k], ekv_[k]))
+                return fail("first Engram projection failed");
             engram_apply(ekv_[k], (const float*) gw->ptr, nullptr, T, ea, x_, st);
         }
     }
@@ -169,7 +172,9 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     // the routed experts' rows go out beside the router; the ids follow both
     DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
     DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
-    ops_->stage_rows(T, normed_, row_st_);
+    const bool resident = fused_ && !lossy_ && ops_->device_routes();
+    if (resident) ops_->stage_device_rows(T, normed_, row_st_);
+    else ops_->stage_rows(T, normed_, row_st_);
     DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
     router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
     if (lossy_ && lossy_->route_tail_skip() > 0)
@@ -179,8 +184,9 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     dump("ffn_moe_topk", il, pos, ids_, (size_t) g_.n_used * sizeof(int32_t));
     dump("ffn_moe_weights_scaled", il, pos, rw_, (size_t) g_.n_used * sizeof(float));
     DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
-    ops_->stage_ids(T, ids_, st);
-    if (!compact) DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
+    if (!resident) ops_->stage_ids(T, ids_, st);
+    if (!compact || resident) DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
+    if (resident) return ops_->device_experts(il, T, normed_, ids_, rw_, ffn_sum_, sh_out_, st, err_);
     // it needs no routing: it runs while the host finds the routed experts' places
     if (!fused_) return true;
     const bool ok = T == 1 ? ops_->shared_expert(il, normed_, sh_out_, st, err_)
@@ -205,8 +211,9 @@ bool Session::enqueue_tail(int il, int64_t pos, void* st, int T, float* collapse
 }
 
 bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T) {
-    const size_t lossy = lossy_ ? (size_t) g_.n_layers * 2 * kMaxWindow : 0;
-    return run_graph(head_g_[lossy + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)],
+    const size_t mode = lossy_ ? 1 : ops_->device_routes() ? 2 : 0;
+    const size_t offset = mode * g_.n_layers * 2 * kMaxWindow;
+    return run_graph(head_g_[offset + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)],
                      [&]() { return enqueue_head(il, pos, token, stream_, with_prev_tail, T); });
 }
 
@@ -276,6 +283,11 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         for (int c = 0; c < nc_; ++c) op_[(size_t) c]->reset();
         if (drafter_) drafter_->reset(dwin_);
     }
+    const int from = take_row0(tokens[0], pos) ? 1 : 0;
+    // Only the previous tokens contribute to engram_prev. Give the first SSD read the staging and
+    // embedding time too. Leave later reads until layer 1 so they cannot compete with this ticket.
+    const bool early = m_.tiers().diag_device_join && T == 1 && !split_ && !from && engram_at(1);
+    if (early) engram_issue(tokens, T, pos, 0, 1, true);
     {
         std::string se;
         for (int c = 0; c < nc_; ++c)
@@ -286,9 +298,14 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     const bool graphs =
         dump_dir_.empty() && op_[(size_t) 0]->graph_capable() && (!split_ || op_[(size_t) head_]->graph_capable());
     fused_ = graphs;
+    if (graphs && m_.tiers().diag_device_route) {
+        for (int c = 0; c < nc_; ++c) {
+            ToCard here(*this, c);
+            if (!lossy_ && !ops_->prepare_routes(T, stream_, err_)) return false;
+        }
+    }
 
     // embeddings, each repeated into the four streams; row 0's may have been made while the drafter ran
-    const int from = take_row0(tokens[0], pos) ? 1 : 0;
     for (int t = from; t < T; ++t) {
         float* row = h_emb4_ + (size_t) t * kHcMult * n;
         std::string e;
@@ -309,7 +326,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     const auto engram_ask = [&](bool first) {
         if (!en.layers.empty() && from < T) engram_issue(tokens + from, T - from, pos + from, from, 1, first);
     };
-    engram_ask(true);
+    if (!early) engram_ask(true);
 
     const int32_t token = tokens[0];
     bool tail_pending = false;
@@ -356,6 +373,8 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
             }
             const DevTensor* gw = m_.tensor(il, "engram_gate.weight");
             if (!engram_rows(k)) return fail(err);
+            // The first projection and gate now launch inside the layer head graph.
+            if (m_.tiers().diag_device_join && graphs && T == 1 && !split_ && il == 1) continue;
             dump("engram_rows", il, pos, erow_d_[k], (size_t) n_cols * T * 256 * sizeof(float));
             if (!gw || !engram_project(k, il, st)) return fail("layer " + std::to_string(il) + " has no Engram tensors");
             dump("engram_kv", il, pos, ekv_[k], 5 * n * sizeof(float));
@@ -374,7 +393,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
             if (!enqueue_tail(il, pos, st)) return false;
         } else {
             if (!run_head(il, pos, token, tail_pending, T)) return false;
-            if (il == 0) engram_ask(false);
+            if (il == (early ? 1 : 0)) engram_ask(false);
             if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(pos, T);
             tail_pending = true;
             if (drafter_ && il == feat_last_) {   // every target row of the window is in the drafter's rows: their latents are made beside it
@@ -404,6 +423,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
                     DS_CUDA(cudaEventRecord(eng_ev_[k], eng_st_));
                 }
             }
+            if (!lossy_ && ops_->device_routes()) continue;   // already in the head graph
             if (T == 1 ? !ops_->routed_and_shared_staged(il, normed_, ids_, rw_, ffn_sum_, sh_out_, st, err_)
                        : !ops_->routed_shared_window(il, T, rw_, ffn_sum_, sh_out_, st, err_))
                 return false;

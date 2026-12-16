@@ -236,6 +236,8 @@
     "diag-serial-prompt": {"type": "boolean", "description": "Run the prompt one token a step through the decode path."},
     "diag-teacher": {"type": "boolean", "description": "DeepSeek with `--spec-oracle`: teacher-forces the file's tokens and counts differing picks."},
     "diag-tier-frozen": {"type": "boolean", "description": "Expert tier: no bus fetches and no promotions, so which experts run on the card never changes after load. A repeatability knob for reproducing or bisecting a run, not a way to fit more or go faster. One flag for every model."},
+    "diag-device-route": {"type": "boolean"},
+    "diag-device-join": {"type": "boolean"},
     "diag-sleep-refuse": {"type": "boolean"},
     "diag-tier-ram": {"type": ["string", "number"], "description": "Hold N experts per layer in the RAM tier, and at most N per layer in the VRAM tier, whatever fits. For reproducing and bisecting placements."},
     "diag-tier-vram": {"type": ["string", "number"], "description": "Hold N experts per layer in the RAM tier, and at most N per layer in the VRAM tier, whatever fits. For reproducing and bisecting placements."},

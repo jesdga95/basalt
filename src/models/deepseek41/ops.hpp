@@ -6,6 +6,20 @@
 
 namespace basalt::models::deepseek41 {
 
+/// A single decode window, at most eight rows of eight routes. The peer writes compact
+/// rows first, then scatters them to their original routing positions on the main card.
+struct DeviceRoutePlan {
+    static constexpr int cap = 64;
+    unsigned long long ptr[cap];
+    int32_t start[cap + 1], counts[2], dst[cap], tok[cap], row[cap];
+};
+struct RouteHome {
+    unsigned long long local, peer;
+    bool operator==(const RouteHome& other) const { return local == other.local && peer == other.peer; }
+};
+void plan_routes(const int32_t* ids, const RouteHome* homes, int entries, int k, DeviceRoutePlan* local,
+                 DeviceRoutePlan* peer, void* stream);
+
 /// out[t][i] = x[t][i] / sqrt(mean(x[t]^2) + eps) * w[i] for n_tokens rows of n floats (out may alias x).
 void rms_norm(const float* x, const float* w, int n_tokens, int n, float eps, float* out, void* stream, void* q8 = nullptr);
 

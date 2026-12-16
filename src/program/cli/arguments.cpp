@@ -53,6 +53,8 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::diag_dump: o.diag_dump = text; break;
     case Flag::diag_tier_ram: o.diag_tier_ram = (int) v.number; break;
     case Flag::diag_tier_vram: o.diag_tier_vram = (int) v.number; break;
+    case Flag::diag_device_route: o.diag_device_route = true; break;
+    case Flag::diag_device_join: o.diag_device_join = true; break;
     case Flag::diag_tier_frozen: o.diag_tier_frozen = true; break;
     case Flag::diag_sleep_refuse: o.diag_sleep_refuse = true; break;
     case Flag::diag_serial_prompt: o.diag_serial_prompt = true; break;

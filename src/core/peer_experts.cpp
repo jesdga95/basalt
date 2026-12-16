@@ -72,6 +72,7 @@ void PeerExperts::close() {
         if (scratch_base_) cudaFree(scratch_base_);
         if (d_fplan_) cudaFree(d_fplan_);
         if (h_fplan_) cudaFreeHost(h_fplan_);
+        if (scatter_done_) cudaEventDestroy(scatter_done_);
         if (fetch_ev_) cudaEventDestroy(fetch_ev_);
         if (fetch_) cudaStreamDestroy(fetch_);
     }
@@ -82,6 +83,9 @@ void PeerExperts::close() {
     scratch_ptr_.clear();
     scratch_used_ = 0;
     fetch_ = nullptr;
+    scatter_done_ = nullptr;
+    scatter_device_ = -1;
+    scatter_enabled_ = false;
     fetch_ev_ = nullptr;
     h_fplan_ = fplan_map_ = d_fplan_ = nullptr;
     fetched_groups_ = fetched_rows_ = 0;
@@ -416,6 +420,34 @@ bool PeerExperts::idle(std::string& err) {
     }
     ms_wait += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     queued_ = false;
+    return true;
+}
+
+bool PeerExperts::can_scatter_to_current() {
+    int main = -1;
+    if (cudaGetDevice(&main) != cudaSuccess || main == device_) return false;
+    if (scatter_device_ != main) {
+        On on(device_);
+        scatter_device_ = main;
+        const cudaError_t e = cudaDeviceEnablePeerAccess(main, 0);
+        scatter_enabled_ = e == cudaSuccess || e == cudaErrorPeerAccessAlreadyEnabled;
+        if (e != cudaSuccess) (void) cudaGetLastError();
+    }
+    return scatter_enabled_;
+}
+
+bool PeerExperts::join_direct(cudaStream_t main, std::string& err) {
+    if (!launched_rows_) return true;
+    {
+        On on(device_);
+        if (!scatter_done_ &&
+            !ck(cudaEventCreateWithFlags(&scatter_done_, cudaEventDisableTiming), "scatter event", err)) return false;
+        if (!ck(cudaEventRecord(scatter_done_, stream_), "record scatter", err)) return false;
+    }
+    if (!ck(cudaStreamWaitEvent(main, scatter_done_, 0), "join scatter", err)) return false;
+    // Leave queued_ set: prepare_for_copy_pump still protects the mapped plan and scratch on reuse,
+    // after the next head has already gone out.
+    launched_rows_ = 0;
     return true;
 }
 

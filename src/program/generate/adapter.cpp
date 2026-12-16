@@ -438,6 +438,8 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.drafter_device = o.drafter_device;
     lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
     lreq.draft_experts = o.draft_experts;
+    lreq.diag_device_route = o.diag_device_route;
+    lreq.diag_device_join = o.diag_device_join;
     lreq.diag_tier_frozen = o.diag_tier_frozen;
     lreq.kv = o.kv;
     lreq.ple_io = o.ple_io;

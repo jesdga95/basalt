@@ -415,6 +415,8 @@ public:
     int64_t file_lookups() const { return file_hits_; }
     /// True when every expert of every layer in this tier currently resides on the main card.
     bool all_on_main() const;
+    /// An address snapshot must not race a promotion or a pending exchange.
+    bool placement_idle() const { return pending_.empty() && queue_.empty() && peer_moves_.empty(); }
     /// The experts only the file holds.
     program::ExpertSpill spill() const;
     /// The tier's pairs (layer-major) with each one's home (core::ExpertHome) and its lookups since the last call (the first
