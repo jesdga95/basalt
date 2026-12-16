@@ -131,7 +131,7 @@ refused with the modes it runs.
 
 - **Peer:** the shared expert tier as DeepSeek's: each peer holds the experts of one block of layers, sized to its free memory (or by
   `gpu-share`), computes them in every decode window and takes its share of each prompt chunk. A peer that would hold nothing is
-  refused. An sm_89 peer is taken in a `-DPEER_ADA=ON` build ([older peer card](../configuration/gpus.md#an-older-peer-card)). Best for
+  refused. An sm_89 peer is taken in a `-DPEER_ADA=ON` build, and an sm_86 or sm_80 peer in a `-DPEER_AMPERE=ON` build ([older peer card](../configuration/gpus.md#an-older-peer-card)). Best for
   asymmetric pairs (such as a 32 GB main card paired with a 16 GB peer) or three to four cards. On STQ `v8` packs the peer holds its
   experts in compact per-expert slots, and prompt chunks of 64 rows or more run `StqPeerPrefill`: the peer computes its own experts
   plus a share of the RAM ones priced by the measured link and compute rates — taking the chunk's activations in FP16 when every

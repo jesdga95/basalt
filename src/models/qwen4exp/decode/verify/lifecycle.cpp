@@ -215,20 +215,20 @@ void Verifier::give_back() {
     if (arena_) { cudaFree(arena_); arena_ = nullptr; }
 }
 
-void Verifier::size_window(int64_t n_vocab, const ModelGeometry& g, const SessionState& ss, int max_t) {
+void Verifier::size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_cells, int64_t k, int max_t) {
     n_vocab_ = n_vocab;
     const basalt::kernels::QsaShapes s = shapes_of(g);
     cap_ = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
-    max_blocks_ = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
+    max_blocks_ = max_cells / s.idx_block + 2;
     attn_scratch_floats_ = (int64_t) basalt::kernels::qsa_decode_attn_scratch_floats(cap_, s);
     // the GPU plan's words: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)
-    const int64_t cap = (int64_t) max_t * ss.k;
+    const int64_t cap = (int64_t) max_t * k;
     plan_i32_ = ((4 + (cap + 1) + cap + cap + 1) & ~1ll) + 4 * cap + (cap + 1) + 1;
 }
 
-uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, const SessionState& ss, int max_t) {
+uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int max_t) {
     const basalt::kernels::QsaShapes s = shapes_of(g);
-    const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
+    const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) k;
     const uint64_t C = (uint64_t) g.ssm_conv_channels, ZV = (uint64_t) g.ssm_value_dim, HV = (uint64_t) g.ssm_v_heads;
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
     const uint64_t IQ = (uint64_t) g.idx_q_heads, ID = (uint64_t) g.idx_key_dim;
@@ -277,12 +277,12 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, const SessionSta
     sh_gate_ = b.take<float>(T * (uint64_t) g.ffn_width());
     sh_up_ = b.take<float>(T * (uint64_t) g.ffn_width()); sh_g_ = b.take<float>(T + 4);
     head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
-    if (head_ != nullptr && head_->vproxy() != nullptr) {
+    if (head_on_ && head_form_.vproxy_bytes > 0) {
         vhead_scratch_ = b.take<uint8_t>(basalt::kernels::q6k_vhead_scratch_bytes());
         head_from_d_ = b.take<int32_t>(4);
     }
-    if (head_ != nullptr && head_->screened()) {
-        vhead_scratch_ = b.take<uint8_t>(head_->i8p() != nullptr ? basalt::kernels::i8p_vhead_scratch_bytes()
+    if (head_on_ && head_form_.screened()) {
+        vhead_scratch_ = b.take<uint8_t>(head_form_.i8 ? basalt::kernels::i8p_vhead_scratch_bytes()
                                                                    : basalt::kernels::q80p_vhead_scratch_bytes());
         head_keep_d_ = b.take<int32_t>(1);
     }
@@ -305,21 +305,20 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, const SessionSta
     return b.used;
 }
 
-int Verifier::plan_rows(const ModelGeometry& g, const SessionState& ss, int max_t) {
-    if (!g.dense() && ss.k > 0 && (int64_t) max_t * ss.k > basalt::kernels::kResidentPlanEntries)
-        return std::max(2, basalt::kernels::kResidentPlanEntries / (int) ss.k);
+int Verifier::plan_rows(const ModelGeometry& g, int64_t k, int max_t) {
+    if (!g.dense() && k > 0 && (int64_t) max_t * k > basalt::kernels::kResidentPlanEntries)
+        return std::max(2, basalt::kernels::kResidentPlanEntries / (int) k);
     return max_t;
 }
 
-uint64_t Verifier::arena_bytes(const WeightTable& wt, const ModelGeometry& g, const SessionState& ss, const NativeHead* head,
-                               int max_t) {
-    const WeightRef* wo = wt.find("output.weight");
-    if (wo == nullptr) return 0;
-    max_t = plan_rows(g, ss, max_t);
+uint64_t Verifier::arena_bytes(const ModelGeometry& g, const NativeHead::Form* head, int64_t n_vocab, int64_t k,
+                               int64_t max_cells, int max_t) {
+    max_t = plan_rows(g, k, max_t);
     Verifier v;
-    v.head_ = head;
-    v.size_window(wo->ne1, g, ss, max_t);
-    return v.carve(nullptr, g, ss, max_t);
+    v.head_on_ = head != nullptr;
+    if (head != nullptr) v.head_form_ = *head;
+    v.size_window(n_vocab, g, max_cells, k, max_t);
+    return v.carve(nullptr, g, k, max_t);
 }
 
 void Verifier::prepare_device() {
@@ -346,7 +345,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     home_ss_ = &ss;
     hits_ = hits;
     head_ = head;
-    max_t = plan_rows(g, ss, max_t);
+    head_on_ = head != nullptr;
+    head_form_ = head != nullptr ? head->form() : NativeHead::Form{};
+    max_t = plan_rows(g, ss.k, max_t);
     max_t_ = max_t;
     sampling_.greedy = true;      // a fresh verifier samples greedily until set_sampling says otherwise
     sampling_.temperature = 0.0f;
@@ -379,7 +380,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     const WeightRef* wo = wt.find("output.weight");
     if (wo == nullptr) { err = "verify: output.weight is missing"; return false; }
-    size_window(wo->ne1, g, ss, max_t);
+    size_window(wo->ne1, g, ss.qsa_states[ss.qsa_primary()].max_cells, ss.k, max_t);
 
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, K = (uint64_t) ss.k;
     const uint64_t NH = (uint64_t) g.n_head, NKV = (uint64_t) g.n_head_kv, IQ = (uint64_t) g.idx_q_heads;
@@ -430,7 +431,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
 
     // ---- the device arena: the same sequence counted, then carved
-    const uint64_t arena_b = carve(nullptr, g, ss, max_t);
+    const uint64_t arena_b = carve(nullptr, g, ss.k, max_t);
     arena_held_ = arena_b;
     if (cudaMalloc(&arena_, arena_b) != cudaSuccess) {
         err = "verify: the device arena (" + std::to_string(arena_b >> 20) + " MiB) does not fit";
@@ -450,7 +451,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (cudaMalloc((void**) &prof_, np * 8) != cudaSuccess) { prof_on_ = false; prof_ = nullptr; cudaGetLastError(); }
         else { cudaMemset(prof_, 0, np * 8); prof_h_.assign(np, 0); }
     }
-    carve((uint8_t*) arena_, g, ss, max_t);
+    carve((uint8_t*) arena_, g, ss.k, max_t);
     if (v8_descs_ != nullptr) {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         std::vector<basalt::kernels::Exl3ExpertDesc> hd((size_t) g.n_layers * (size_t) g.n_expert);

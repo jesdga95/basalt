@@ -15,7 +15,8 @@ from serve.engine.errors import EngineStuck
 from serve.frontend import ChatTemplate
 from serve.parking import ModelCache
 from serve.router import Router
-from serve.service import RamShort, Service
+from serve.service_core import RamShort
+from serve.service import Service
 from serve.tests.test_router import Base, SwapEngine, TEMPLATE
 from serve.util.text import ByteTokenizer
 
@@ -361,7 +362,7 @@ class FloorRefusal(unittest.TestCase):
         svc = Service.__new__(Service)
         with mock.patch.object(Service, "_sleep_fits", return_value=None), \
                 mock.patch.object(Service, "_gpu_state_mib", return_value=3000), \
-                mock.patch("serve.service.available_ram_mib", return_value=100):
+                mock.patch("serve.service_sleep.available_ram_mib", return_value=100):
             why = svc.park_refusal(3072)
         self.assertIsInstance(why, RamShort)
         self.assertEqual(why.fields, {"ram_free_mib": 100, "state_mib": 3000, "keep_mib": 3072})

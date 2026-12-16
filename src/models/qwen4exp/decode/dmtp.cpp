@@ -96,12 +96,13 @@ void DmtpDrafter::case_note(int lane, int row0, int n, int64_t pos, cudaStream_t
     case_n_ += n;
 }
 
-uint64_t DmtpDrafter::bind_bytes(const NativeHead& head, int64_t n_vocab) const {
-    const int B = c_.block;
-    if (head.i8p() != nullptr && n_embd_ == kernels::head_topk::kHidden && c_.top_k <= kernels::head_topk::kTop)
-        return Dflash2VocabMap::plan_bytes(vocab_, n_vocab, c_.top_k, B);
-    if (head.type() == kGgmlQ8_0 && (!head.planes() || n_embd_ == 2048) && kernels::q80_screen_supported((int) n_embd_))
-        return kernels::q80_screen_bytes((int) n_embd_, n_vocab) + kernels::q80_screen_topk_scratch_bytes(n_vocab, B);
+uint64_t DmtpDrafter::bind_bytes(const DmtpConfig& c, const FileRange& vocab, int64_t n_embd, const NativeHead::Form& head,
+                                 int64_t n_vocab) {
+    const int B = c.block;
+    if (head.i8 && n_embd == kernels::head_topk::kHidden && c.top_k <= kernels::head_topk::kTop)
+        return Dflash2VocabMap::plan_bytes(vocab, n_vocab, c.top_k, B);
+    if (head.type == kGgmlQ8_0 && (!head.planes || n_embd == 2048) && kernels::q80_screen_supported((int) n_embd))
+        return kernels::q80_screen_bytes((int) n_embd, n_vocab) + kernels::q80_screen_topk_scratch_bytes(n_vocab, B);
     return (uint64_t) B * (uint64_t) n_vocab * 4 + kernels::row_logprobs_scratch_floats(B, (int) n_vocab) * 4;
 }
 
