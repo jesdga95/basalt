@@ -149,6 +149,10 @@ struct CommonOptions {
     std::string diag_dump;                 ///< --diag-dump DIR: a model's per-layer tensors, off by default
     /// --diag-tier-ram / --diag-tier-vram: fixed expert-tier sizes
     int diag_tier_ram = model::flag_default::diag_tier_ram, diag_tier_vram = model::flag_default::diag_tier_vram;
+    std::string diag_tier_trace;
+    int diag_tier_trace_stride = 1, diag_tier_trace_events = 65536;
+    std::string diag_router_trace;
+    int diag_router_trace_limit = 65536, diag_router_context = 0;
     bool diag_serial_prompt = false;       ///< --diag-serial-prompt: an adapter model reads its prompt one decode step at a time
     std::string diag_logits;               ///< --diag-logits FILE: an adapter model writes the logits of each decoded row
     bool diag_batch_check = false;         ///< --diag-batch-check: the batch conformance check over --max-running N sessions (model/batch_check.hpp)

@@ -74,6 +74,7 @@ ExpertTier::~ExpertTier() {
     cudaFreeHost(held_pin_);
     cudaFree(route_counts_);
     cudaFree(zero_row_);
+    trace_close();
 }
 
 uint64_t ExpertTier::least_free(const ExpertTierSpec& spec, const Reserve& reserve) {
@@ -90,6 +91,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     device_ = dev;
     n_layers_ = s_.n_layers;
     n_expert_ = s_.n_expert;
+    if (!trace_open(err)) return false;
     uint64_t one_each = 0, one_each_ram = 0, max_blob = 0;   // bytes of one slot in every layer, of one RAM place in every layer
     bool any_per_expert = false;
     uint64_t compact_ram_total = 0;

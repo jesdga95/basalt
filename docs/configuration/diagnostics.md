@@ -83,6 +83,12 @@ other slots' work and must not be summed across slots.
 |---|---|---|---|
 | `--ple-delay-us U` | engine | 0 | Fault injection: each n-gram row read completes no earlier than U microseconds. Settings of the table's reads (`ple-io`, `ple-row-cache`, `ple-inflight`) are in [configuration](index.md#expert-cache-and-memory). |
 | `--diag-tier-ram N`, `--diag-tier-vram N` | CLI, serve | off | Hold N experts per layer in the RAM tier, and at most N per layer in the VRAM tier, whatever fits. For reproducing and bisecting placements. |
+| `--diag-tier-trace FILE` | CLI, serve | off | DeepSeek: write bounded expert routing and file-read events to FILE. Explicit diagnostic writes only. |
+| `--diag-tier-trace-stride N` | CLI, serve | 1 | DeepSeek: after the first 64 windows, record one window in N. |
+| `--diag-tier-trace-events N` | CLI, serve | 65536 | DeepSeek: stop the expert trace after N events. |
+| `--diag-router-trace FILE` | CLI, serve | off | DeepSeek: write bounded raw router logits and selection bias for scalar decode rows. |
+| `--diag-router-trace-limit N` | CLI, serve | 65536 | DeepSeek: stop the router trace after N layer records. |
+| `--diag-router-context N` | CLI, serve | 0 | DeepSeek: add an N-dimensional router-input projection to the router trace (16 or 32). |
 
 ## Quality suite, KLD gate and bench
 

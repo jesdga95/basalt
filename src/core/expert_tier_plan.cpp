@@ -617,11 +617,12 @@ void ExpertTier::grow() {
     promoted_ = promoted;
 }
 
-bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
+bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, int32_t* victims, std::string& err) {
     if (!await_reads(err)) return false;
     const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
     const size_t base = (size_t) layer * n_expert_;
     blobs_.clear();
+    if (victims) std::fill(victims, victims + k, -1);
     for (int i = 0; i < k; ++i) {
         reading[i] = false;
         const int e = ids[i];
@@ -636,14 +637,34 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e),
                           ram_[(size_t) layer] + (size_t) ram_idx_[base + e] * el.blob_bytes});
         reading[i] = true;
+        if (victims) victims[i] = v;
     }
     if (blobs_.empty()) return true;
     read_ += (int64_t) blobs_.size();
     reads_.start(blobs_);
+    if (trace_ && trace_sample_) {
+        trace_read_pending_ = true;
+        trace_read_layer_ = layer;
+        trace_read_count_ = (uint32_t) blobs_.size();
+        trace_read_bytes_ = 0;
+        for (const core::FileReads::Blob& b : blobs_) trace_read_bytes_ += b.bytes;
+        trace_add(TraceReadStart, layer, -1, -1, (uint32_t) ExpertHome::File, (uint32_t) ExpertHome::Ram,
+                  0, trace_read_count_, trace_read_bytes_);
+    }
     return true;
 }
 
-bool ExpertTier::await_reads(std::string& err) { return reads_.wait(err); }
+bool ExpertTier::await_reads(std::string& err) {
+    const bool traced = trace_ && trace_read_pending_ && reads_.busy();
+    const uint64_t wait0 = traced ? trace_time_ns() : 0;
+    const bool ok = reads_.wait(err);
+    if (traced) {
+        trace_add(TraceReadDone, trace_read_layer_, -1, -1, (uint32_t) ExpertHome::File, (uint32_t) ExpertHome::Ram,
+                  ok ? 0u : 1u, trace_read_count_, trace_read_bytes_, trace_time_ns() - wait0);
+        trace_read_pending_ = false;
+    }
+    return ok;
+}
 
 uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
     uint64_t closed = 0;
