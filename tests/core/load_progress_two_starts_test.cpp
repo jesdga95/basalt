@@ -13,7 +13,7 @@
 
 using basalt::core::LoadProgress;
 
-int main() {
+int run_load_progress_two_starts_test() {
     const std::string path = (std::filesystem::current_path() / "load_progress_two_starts_test.txt").string();
     if (std::freopen(path.c_str(), "w", stderr) == nullptr) return 1;
     LoadProgress::placed(7);                     // outside a start: not counted

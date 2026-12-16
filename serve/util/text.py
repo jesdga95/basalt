@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import codecs
+import re
 
 
 IM_END = "<|im_end|>"
@@ -18,7 +19,8 @@ class ByteTokenizer:
     def control_tokens(self):
         return [s for s in self.SPECIALS if s not in self.ALWAYS]
 
-    def encode(self, text, parse_special=False, plain=()):
+    def encode(self, text, parse_special=False, plain=(), cuts=()):
+        # one id per byte: a cut changes nothing
         out, i = [], 0
         while i < len(text):
             for k, s in enumerate(self.SPECIALS):
@@ -50,10 +52,12 @@ def control_literals(tok) -> list[str]:
 
 class Detokenizer:
     """Constant-time incremental decode: token bytes go through an incremental UTF-8 decoder that holds a split
-    multi-byte character. A tokenizer without `token_bytes` re-decodes instead."""
+    multi-byte character. A tokenizer without `token_bytes` re-decodes instead. `marks` ({id: text}): control tokens
+    written as a mark of their own, so a parser tells the token from ordinary text that spells it."""
 
-    def __init__(self, tok):
+    def __init__(self, tok, marks=None):
         self.tok, self.ids, self.sent = tok, [], 0
+        self.marks = marks or {}
         self.inc = codecs.getincrementaldecoder("utf-8")(errors="replace") if hasattr(tok, "token_bytes") else None
 
     def pending(self) -> bool:
@@ -63,6 +67,13 @@ class Detokenizer:
         return self.tok.decode(self.ids).endswith("\ufffd")
 
     def push(self, t: int) -> str:
+        mark = self.marks.get(t)
+        if mark is not None:                # a split character before it is cut there
+            if self.inc is not None:
+                return self.inc.decode(b"", final=True) + mark
+            held = self.tok.decode(self.ids)[self.sent:]
+            self.ids, self.sent = [], 0
+            return held + mark
         if self.inc is not None:
             return self.inc.decode(self.tok.token_bytes(t))
         self.ids.append(t)
@@ -100,28 +111,37 @@ class StopMatcher:
 
     def __init__(self, stops: list[str]):
         self.stops, self.held, self.hit = stops, "", None
+        unique = list(dict.fromkeys(stops))
+        self._search = re.compile("|".join(map(re.escape, unique))).search if unique else None
+        buckets: dict[str, set[str]] = {}
+        for s in unique:
+            for k in range(1, len(s)):
+                p = s[:k]
+                buckets.setdefault(p[-1], set()).add(p)
+        self._prefixes = {ch: tuple(sorted(ps, key=len, reverse=True)) for ch, ps in buckets.items()}
 
     def push(self, text: str) -> str:
         """Return the text safe to send; after a match self.hit is the stop string and nothing more comes."""
         if self.hit is not None:
             return ""
-        buf = self.held + text
-        first = None
-        for s in self.stops:
-            i = buf.find(s)
-            if i >= 0 and (first is None or i < first[0]):
-                first = (i, s)
-        if first is not None:
-            self.held, self.hit = "", first[1]
-            return buf[:first[0]]
-        keep = 0                                      # longest end of buf that starts a stop string
-        for s in self.stops:
-            for k in range(min(len(s) - 1, len(buf)), keep, -1):
-                if buf.endswith(s[:k]):
-                    keep = k
-                    break
-        self.held = buf[len(buf) - keep:] if keep else ""
-        return buf[:len(buf) - keep]
+        buf = self.held + text if self.held else text
+        if self._search is None:
+            self.held = ""
+            return buf
+        m = self._search(buf)
+        if m is not None:
+            self.held, self.hit = "", m.group(0)
+            return buf[:m.start()]
+        if self._prefixes and buf:
+            bucket = self._prefixes.get(buf[-1])
+            if bucket is not None:
+                for p in bucket:
+                    if buf.endswith(p):
+                        cut = len(buf) - len(p)
+                        self.held = buf[cut:]
+                        return buf[:cut]
+        self.held = ""
+        return buf
 
     def flush(self) -> str:
         held, self.held = self.held, ""

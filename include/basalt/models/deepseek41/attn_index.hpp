@@ -7,12 +7,17 @@
 // may be null. Exact layouts are in the comments below; the cache rows are what the attend kernel reads.
 #pragma once
 
+#include "basalt/model/batch_rows.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
 namespace basalt::models::deepseek41 {
 
-constexpr int kMaxT = 8;                ///< tokens per call
+constexpr int kMaxT = 8;                ///< tokens per call (a session's own window)
+constexpr int kMaxRows = 64;            ///< the widest batch window: the sessions' windows side by side, each of at most kMaxT
+/// Rows of the batch windows of `sessions` sessions (model::batch_window_rows).
+constexpr int window_rows(int sessions) { return model::batch_window_rows(sessions, kMaxT, kMaxRows); }
 constexpr int kLatent = 512;            ///< KV latent width (K = V, one head); the last kRopeDim dims are rotated
 constexpr int kRopeDim = 64;
 constexpr int kWindow = 128;            ///< a query attends positions [max(0, p-127), p]
@@ -63,6 +68,17 @@ void rope_freq_table(const RopeParams& p, float* out);
 /// kv_raw is wkv . x, [T][512]. pos[T] int32.
 void kv_window(const float* kv_raw, const float* norm_w, const int32_t* pos, int n_tokens, float rms_eps,
                const float* rope_freq, float* kv_out, uint8_t* ring, CacheFormat fmt, void* stream);
+
+/// Per-segment ring buffers for ragged multi-segment kv_window_batch (1..kMaxRows rows).
+struct KvWindowBatch {
+    uint8_t* ring[kMaxRows] = {};                      ///< per-segment ring pointer
+    uint8_t row_seg[kMaxRows] = {};                    ///< segment index of row r
+};
+static_assert(sizeof(KvWindowBatch) <= 4096, "KvWindowBatch must fit comfortably in CUDA kernel parameter space");
+
+/// Batched kv_window across ragged segments in one launch; bitwise identical to calling kv_window() per segment.
+void kv_window_batch(const float* kv_raw, const float* norm_w, const int32_t* pos, int n_rows, float rms_eps,
+                     const float* rope_freq, const KvWindowBatch& batch, CacheFormat fmt, void* stream);
 
 // ---- compressor (kv-source layers) ----------------------------------------------------------------------------
 

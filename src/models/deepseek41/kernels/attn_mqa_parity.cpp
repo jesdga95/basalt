@@ -7,6 +7,7 @@
 #include "test_util.hpp"
 
 #include <cuda_fp16.h>
+#include <deque>
 
 using namespace basalt::models::deepseek41;
 using dstest::Dev;
@@ -134,9 +135,11 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
     dstest::check(cudaStreamSynchronize(s), "run");
     const auto got = dout.down();
     const auto e = dstest::compare(got, ref, 1e-2);
-    // the same values as fp32 rows give the same bits
+    const bool tc_path = (c.wt == LatentType::Fp8 && (c.n_sel == 0 || c.ct == LatentType::Fp4)) ||
+                         (c.wt == LatentType::F16 && (c.n_sel == 0 || c.ct == LatentType::F16));
+    // the same values as fp32 rows give the same bits on the exact FP32 path
     bool same_f32 = true;
-    if (c.wt != LatentType::F32 || c.ct != LatentType::F32) {
+    if (!tc_path && (c.wt != LatentType::F32 || c.ct != LatentType::F32)) {
         MqaArgs b = a;
         b.win = wf.p; b.win_type = LatentType::F32; b.comp = cf.p; b.comp_type = LatentType::F32;
         Dev<float> o2((size_t) c.T * 64 * 512);
@@ -171,8 +174,8 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
     uint64_t hash = 1469598103934665603ull;   // FNV-1a of the output bits: equal across kernel versions = bitwise
     for (float f : got) { uint32_t u; std::memcpy(&u, &f, 4); hash = (hash ^ u) * 1099511628211ull; }
     std::printf("%-26s T=%d sel=%3d win=%3d  max_abs %.2e  rms_rel %.2e  token-independent %s  = fp32 rows %s  bits %016llx\n",
-                name, c.T, c.n_sel, c.win_n[0], e.max_abs, e.rms_rel, same ? "yes" : "NO", same_f32 ? "yes" : "NO",
-                (unsigned long long) hash);
+                name, c.T, c.n_sel, c.win_n[0], e.max_abs, e.rms_rel, same ? "yes" : "NO",
+                tc_path ? "tc" : (same_f32 ? "yes" : "NO"), (unsigned long long) hash);
     cudaStreamDestroy(s);
     return {e.max_abs, e.rms_rel, same && same_f32};
 }
@@ -199,8 +202,10 @@ int main() {
         if (std::string(r.name) == "nothing visible T2") {
             r.c.masked_ids = true;
         }
+        const bool tc_path = (r.c.wt == LatentType::Fp8 && (r.c.n_sel == 0 || r.c.ct == LatentType::Fp4)) ||
+                             (r.c.wt == LatentType::F16 && (r.c.n_sel == 0 || r.c.ct == LatentType::F16));
         const auto res = run(r.c, 100 + (uint32_t) (&r - &rows[0]), false, r.name);
-        v.expect(res.rms_rel < 2e-6, r.name);
+        v.expect(res.rms_rel < (tc_path ? 5e-4 : 2e-6), r.name);
         v.expect(res.token_independent, "token independence, packed rows equal fp32 rows");
     }
     run(rows[0].c, 7, true, "mqa T1 sel512 win128 f32");
@@ -209,6 +214,10 @@ int main() {
     run(h, 9, true, "mqa T1 sel512 win128 fp8/fp4");
     h.T = 4; h.win_n = {128, 128, 128, 128};
     run(h, 10, true, "mqa T4 sel512 win128 fp8/fp4");
+    h.T = 6; h.win_n = std::vector<int>(6, 128);
+    run(h, 11, true, "mqa T6 sel512 win128 fp8/fp4");
+    h.T = 8; h.win_n = std::vector<int>(8, 128);
+    run(h, 12, true, "mqa T8 sel512 win128 fp8/fp4");
     // RoPE: forward then inverse restores the rows; forward against the CPU rotation
     {
         const RopeTable rope = rope_table_compressed();
@@ -240,6 +249,97 @@ int main() {
         const RopeTable w = rope_table_window();
         std::printf("rope steps: window[0]=%g [31]=%g, compressed[0]=%g [31]=%g mscale %g\n", w.step[0], w.step[31],
                     rope.step[0], rope.step[31], rope.mscale);
+    }
+    // Ragged multi-segment batch: sparse_mqa_batch (ws_cap=8 and ws_cap=32) bitwise equal to per-segment sparse_mqa
+    {
+        constexpr int kSegs = 8;
+        const int nr[kSegs] = {1, 6, 3, 8, 2, 5, 4, 7};
+        int row0[kSegs], R = 0;
+        for (int i = 0; i < kSegs; ++i) { row0[i] = R; R += nr[i]; }
+        constexpr int kSel = 512, kComp = 700;
+        const RopeTable rope = rope_table_compressed();
+        auto q = dstest::randn((size_t) R * kAttnHeads * kAttnHeadDim, 91);
+        auto sinks = dstest::randn(kAttnHeads, 92, 2.f);
+        std::vector<int32_t> sel((size_t) R * kSel), qpos(R);
+        std::mt19937 rng(93);
+        std::deque<Dev<uint8_t>> dwin, dcomp;
+        std::deque<Dev<int32_t>> ddpos;
+        for (int i = 0; i < kSegs; ++i) {
+            auto w_raw = dstest::randn((size_t) kWindowSlots * kAttnHeadDim, 100u + (uint32_t) i);
+            auto c_raw = dstest::randn((size_t) kComp * kAttnHeadDim, 200u + (uint32_t) i);
+            dwin.emplace_back(device_rows(w_raw, LatentType::Fp8));
+            dcomp.emplace_back(device_rows(c_raw, LatentType::Fp4));
+            std::vector<int32_t> dp(4 * kMaxT, 0);
+            const int base_pos = 150 + i * 73;
+            for (int t = 0; t < nr[i]; ++t) {
+                dp[t] = base_pos + t;
+                dp[kMaxT + t] = std::max(0, dp[t] - (kAttnWindow - 1));
+                dp[2 * kMaxT + t] = dp[t] - dp[kMaxT + t] + 1;
+                dp[3 * kMaxT + t] = std::min(kComp, (dp[t] + 1) / 2);
+                qpos[row0[i] + t] = dp[t];
+                for (int j = 0; j < kSel; ++j)
+                    sel[(size_t) (row0[i] + t) * kSel + j] = (j % 17 == 0) ? -1 : (int32_t) (rng() % (kComp + 20));
+            }
+            ddpos.emplace_back(dp);
+        }
+        Dev<float> dq(q), dsinks(sinks), out_ref((size_t) R * kAttnHeads * kAttnHeadDim),
+            out_b8((size_t) R * kAttnHeads * kAttnHeadDim), out_b32((size_t) R * kAttnHeads * kAttnHeadDim);
+        Dev<int32_t> dsel(sel), dqpos(qpos);
+        Dev<float> ws8(sparse_mqa_workspace_floats(kMaxT, kSel)), ws32(sparse_mqa_workspace_floats(32, kSel));
+        for (int i = 0; i < kSegs; ++i) {
+            MqaArgs a;
+            a.n_tokens = nr[i];
+            a.q = dq.p + (size_t) row0[i] * kAttnHeads * kAttnHeadDim;
+            a.win = dwin[i].p; a.win_type = LatentType::Fp8; a.win_cap = kWindowSlots;
+            a.win_start = ddpos[i].p + kMaxT; a.win_n = ddpos[i].p + 2 * kMaxT;
+            a.comp = dcomp[i].p; a.comp_type = LatentType::Fp4;
+            a.sel = dsel.p + (size_t) row0[i] * kSel; a.n_sel = kSel; a.comp_limit = ddpos[i].p + 3 * kMaxT;
+            a.sinks = dsinks.p; a.pos = ddpos[i].p; a.rope = rope;
+            a.out = out_ref.p + (size_t) row0[i] * kAttnHeads * kAttnHeadDim;
+            sparse_mqa(a, ws8.p, nullptr);
+        }
+        MqaBatchArgs ba;
+        ba.n_rows = R; ba.n_segs = kSegs; ba.pos_stride = kMaxT; ba.win_cap = kWindowSlots;
+        ba.win_type = LatentType::Fp8; ba.comp_type = LatentType::Fp4; ba.n_sel = kSel;
+        ba.q = dq.p; ba.sel = dsel.p; ba.sinks = dsinks.p; ba.qpos = dqpos.p; ba.rope = rope;
+        for (int i = 0; i < kSegs; ++i) {
+            ba.seg[i] = {dwin[i].p, dcomp[i].p, ddpos[i].p};
+            for (int t = 0; t < nr[i]; ++t) { ba.row_seg[row0[i] + t] = (uint8_t) i; ba.row_local[row0[i] + t] = (uint8_t) t; }
+        }
+        ba.out = out_b8.p;
+        sparse_mqa_batch(ba, kMaxT, ws8.p, nullptr);
+        ba.out = out_b32.p;
+        sparse_mqa_batch(ba, 32, ws32.p, nullptr);
+        cudaDeviceSynchronize();
+        const auto r_ref = out_ref.down(), r_b8 = out_b8.down(), r_b32 = out_b32.down();
+        const bool ok8 = std::memcmp(r_ref.data(), r_b8.data(), r_ref.size() * sizeof(float)) == 0;
+        const bool ok32 = std::memcmp(r_ref.data(), r_b32.data(), r_ref.size() * sizeof(float)) == 0;
+        std::printf("ragged batch 8 segs R=%d fp8/fp4: ws8=%s ws32=%s\n", R, ok8 ? "bitwise" : "DIFF", ok32 ? "bitwise" : "DIFF");
+        v.expect(ok8 && ok32, "ragged sparse_mqa_batch bitwise parity");
+
+        const double bytes = (double) R * (kAttnWindow * kWinRowBytes + kSel * kCompRowBytes + 2 * kAttnHeads * kAttnHeadDim * 4);
+        dstest::bench_line("mqa 8-seg seq R=36 fp8/fp4", dstest::bench_us([&] {
+            for (int i = 0; i < kSegs; ++i) {
+                MqaArgs a;
+                a.n_tokens = nr[i];
+                a.q = dq.p + (size_t) row0[i] * kAttnHeads * kAttnHeadDim;
+                a.win = dwin[i].p; a.win_type = LatentType::Fp8; a.win_cap = kWindowSlots;
+                a.win_start = ddpos[i].p + kMaxT; a.win_n = ddpos[i].p + 2 * kMaxT;
+                a.comp = dcomp[i].p; a.comp_type = LatentType::Fp4;
+                a.sel = dsel.p + (size_t) row0[i] * kSel; a.n_sel = kSel; a.comp_limit = ddpos[i].p + 3 * kMaxT;
+                a.sinks = dsinks.p; a.pos = ddpos[i].p; a.rope = rope;
+                a.out = out_ref.p + (size_t) row0[i] * kAttnHeads * kAttnHeadDim;
+                sparse_mqa(a, ws8.p, nullptr);
+            }
+        }, 100), bytes);
+        dstest::bench_line("mqa 8-seg batch ws8 R=36 fp8/fp4", dstest::bench_us([&] {
+            ba.out = out_b8.p;
+            sparse_mqa_batch(ba, kMaxT, ws8.p, nullptr);
+        }, 100), bytes);
+        dstest::bench_line("mqa 8-seg batch ws32 R=36 fp8/fp4", dstest::bench_us([&] {
+            ba.out = out_b32.p;
+            sparse_mqa_batch(ba, 32, ws32.p, nullptr);
+        }, 100), bytes);
     }
     std::printf(v.failures ? "FAILED\n" : "PASSED\n");
     return v.failures ? 1 : 0;

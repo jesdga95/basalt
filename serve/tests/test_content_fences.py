@@ -89,6 +89,16 @@ class VisibleAnswer(unittest.TestCase):
 class FenceTheThinkingEndedInside(unittest.TestCase):
     """A fence the thinking ends inside still holds the answer, so the answer's fence lines pair up as written."""
 
+    def test_an_inherited_fence_does_not_hide_the_answer_s_call(self):
+        # the thinking left a fence open and the answer never closes it: that fence pairs the answer's fence lines,
+        # but it does not turn a call the model wrote in its answer into text
+        text = ("Let me sketch:\n```python\nx = 1\n" + THINK_END + "\nSure, running bash now:\n" + CALL)
+        for width in WIDTHS:
+            for st in (True, False):
+                with self.subTest(width=width, stream_tools=st):
+                    evs = parse(text, width, SCHEMA, st)
+                    self.assertEqual(calls(evs), ["write"])
+
     def test_a_call_after_it_is_a_call(self):
         # the model ends its thinking inside a code block, then closes the block in its answer and makes a call
         text = ("looking at the loop\n```python\nif t in self.stop_ids:\n" + THINK_END + "\n    break\n```\n\n"
@@ -102,10 +112,75 @@ class FenceTheThinkingEndedInside(unittest.TestCase):
 
     def test_a_quoted_call_inside_it_stays_text(self):
         # and a call written inside that block is still an example
-        text = ("looking at it\n```\n" + CALL + "\n```\n" + THINK_END + "\n\nDone.")
+        text = "looking at it\n```\n" + CALL + "\n```\n" + THINK_END + "\n\nDone."
         for width in WIDTHS:
             with self.subTest(width=width):
                 self.assertEqual(calls(parse(text, width)), [])
+
+
+class TheAnswerSOwnBlock(unittest.TestCase):
+    """A block the answer opens has an info string or not; the thinking's abandoned fence must not confuse the two."""
+
+    def test_the_answer_s_own_block_replaces_the_fence_the_thinking_left_open(self):
+        # ```python carries an info string, so it cannot close the thinking's fence: it opens the answer's own block,
+        # whose closing ``` ends it, and a call after it is a call
+        text = ("Let me sketch:\n```python\nx = 1\n" + THINK_END + "\nHere is the snippet:\n```python\n"
+                "print('hi')\n```\nNow running bash:\n" + CALL)
+        for width in WIDTHS:
+            for st in (True, False):
+                with self.subTest(width=width, stream_tools=st):
+                    self.assertEqual(calls(parse(text, width, SCHEMA, st)), ["write"])
+
+    def test_a_quoted_example_in_the_answer_s_own_block_stays_text(self):
+        # the mirror: the answer's ```xml block quotes a call, and the thinking's stray fence must not turn it into one
+        text = ("sketch:\n```python\nx = 1\n" + THINK_END + "\nformat example:\n```xml\n" + CALL + "\n```\nDone.")
+        for width in WIDTHS:
+            with self.subTest(width=width):
+                self.assertEqual(calls(parse(text, width)), [])
+
+    def test_a_call_right_after_it_is_a_call(self):
+        # the thinking is cut inside a code block (its budget, or the model moving on) and the answer is the call,
+        # alone or behind a sentence: the block the thinking left open quotes nothing
+        cut = "the check becomes\n```python\nif is_scalar(other):\n   \n\nI have thought about this long enough."
+        for lead in ("", "\n\n", "No network, so I build it by hand.", "A cleaner design:\n\n"):
+            for width in WIDTHS:
+                for st in (True, False):
+                    with self.subTest(lead=lead, width=width, stream_tools=st):
+                        evs = parse(cut + THINK_END + lead + CALL, width, SCHEMA, st)
+                        self.assertEqual(calls(evs), ["write"])
+                        self.assertNotIn("<tool_call>", "".join(e.text or "" for e in evs if e.kind == "content"))
+
+    def test_a_block_of_the_answer_then_a_call(self):
+        # the answer does not go on in the thinking's block: it writes one of its own, whole, then calls
+        text = ("so far\n```python\nx = 1\n" + THINK_END + "\n\nThe plan:\n```\nstep one\n```\n\n" + CALL)
+        for width in WIDTHS:
+            with self.subTest(width=width):
+                self.assertEqual(calls(parse(text, width)), ["write"])
+
+    def test_a_closing_fence_on_the_last_line_closes_it(self):
+        # the thinking's last line is its block's closing fence, with no newline before the tag: nothing is left
+        # open, so a call the answer quotes in a block of its own is still an example
+        thinking = "the loop\n```python\nbreak\n```"
+        for width in WIDTHS:
+            with self.subTest(width=width):
+                self.assertEqual(calls(parse(thinking + THINK_END + "\n\n" + CALL, width)), ["write"])
+                self.assertEqual(calls(parse(thinking + THINK_END + "\n\nFor example:\n```\n" + RM + "\n```\n", width)), [])
+
+    def test_a_call_quoted_in_a_block_of_the_answer_stays_text(self):
+        # the thinking ends inside a block it never closes; the answer opens a block of its own and quotes a call in
+        # it: that call is an example, as it is when the thinking closed its block
+        open_backticks = "so far\n```\nx = 1\n" + THINK_END + "\n\n"
+        open_tildes = "so far\n~~~\nx = 1\n" + THINK_END + "\n\n"
+        for text in (open_backticks + "Example:\n~~~text\n" + RM + "\n~~~\nDone.",
+                     open_backticks + "Example:\n```\n" + RM + "\n```\nDone.",
+                     open_backticks + "Example:\n\n```\n" + RM + "\n```\nok",
+                     open_tildes + "```python\n" + RM + "\n```\nok"):
+            for width in WIDTHS:
+                for st in (True, False):
+                    with self.subTest(text=text[-40:], width=width, stream_tools=st):
+                        evs = parse(text, width, SCHEMA, st)
+                        self.assertEqual(calls(evs), [])
+                        self.assertIn(RM, "".join(e.text or "" for e in evs if e.kind == "content"))
 
 
 class OverHttp(unittest.TestCase):

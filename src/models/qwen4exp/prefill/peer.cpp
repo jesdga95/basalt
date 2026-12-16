@@ -49,7 +49,7 @@ void Prefill::set_stage(int64_t layer_begin, int64_t layer_end, Prefill* next) {
 static PeerShare::Dims share_dims(int64_t Tp, int64_t G, const MmqPlan& mp) {
     PeerShare::Dims d;
     d.n_embd = N;
-    d.n_ff = 640;
+    d.n_ff = FF;
     d.group_bytes = peer_down_at(mp) + MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES;
     d.act_bytes = mmq::q8_bytes(Tp, N);
     d.max_tokens = (int) Tp;
@@ -84,7 +84,12 @@ bool Prefill::set_peer(core::PeerExperts* peer, std::string& err) {
     // The peer takes the rows of the routed-only chunks (below stream_all_min()) up to kPeerSlowRows tokens
     // (kPeerNoFp4Rows for an NVFP4 pack on a card without FP4 tensor cores): the activations and result rows cross
     // through host staging (cudaMemcpyPeerAsync) and the streamed ring stays off.
-    if (!mmq_plan().any) { err = "prefill peer: needs the MMQ prompt path"; return false; }
+    if (!mmq_plan().any) {
+        m.pp.reset();
+        if (mmq_plan().mx8_any) return true;   // MXFP8 runs on CUDA0, reading peer/RAM blobs via staging
+        err = "prefill peer: needs the MMQ prompt path";
+        return false;
+    }
     auto pp = std::make_unique<PeerPrefill>();
     pp->peer = peer;
     pp->T_max = peer_tokens(m.T_max, peer->device());

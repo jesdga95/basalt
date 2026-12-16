@@ -1,5 +1,6 @@
 // src/core/graph.cpp - the GraphRegistry implementation.
 #include "basalt/core/graph.hpp"
+#include "basalt/core/window_clock.hpp"
 
 #include "basalt/platform/compiler.hpp"
 
@@ -75,6 +76,8 @@ bool CapturedGraph::end(void* stream, std::string& err) {
 
 bool CapturedGraph::launch(void* stream, std::string& err) const {
     if (!exec_) { err = "launch: not recorded"; return false; }
+    // replay only: a capture goes through begin/end with the launches of its body, never through here
+    window_clock::Timer t(window_clock::Part::launch);
     cudaError_t e = cudaGraphLaunch(exec_, (cudaStream_t) stream);
     if (e != cudaSuccess) return fail(err, "cudaGraphLaunch", e);
     e = cudaEventRecord(done_, (cudaStream_t) stream);
@@ -92,6 +95,8 @@ bool CapturedGraph::wait_ms(int timeout_ms) const {
     // The deadline is a REAL CLOCK, not a count of pause instructions: `_mm_pause` is a few cycles, so
     // counting pauses as microseconds would make the timeout tens of times longer than the caller asked for -
     // a timeout that does not time out is worse than none, because it reports a hang as a pass.
+    // the host-blocking wait of this class is this spin on the event query: timed as gpu_wait for its whole span
+    window_clock::Timer t(window_clock::Part::gpu_wait);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     for (;;) {
         const cudaError_t q = cudaEventQuery(done_);

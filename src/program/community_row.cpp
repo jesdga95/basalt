@@ -81,49 +81,12 @@ std::string cpu_label(const std::string& raw_name, int physical_cores) {
     return out;
 }
 
-std::string pack_quant_label(const std::string& name) {
-    size_t b = 0, e = name.size();
-    while (b < e && std::isspace((unsigned char) name[b])) ++b;
-    while (e > b && std::isspace((unsigned char) name[e - 1])) --e;
-    const std::string t = name.substr(b, e - b);
-    const size_t sp = t.rfind(' ');
-    if (sp == std::string::npos) return "unknown";   // a name without a space carries no quant label
-    std::string q = t.substr(sp + 1);
-    const auto strip = [&q](const char* pre) {   // the prefix in any case, the rest of the label as it is written
-        const size_t n = std::strlen(pre);
-        if (q.size() < n) return;
-        for (size_t i = 0; i < n; ++i)
-            if (std::tolower((unsigned char) q[i]) != std::tolower((unsigned char) pre[i])) return;
-        q.erase(0, n);
-    };
-    for (size_t before = 0; q.size() != before;) {   // repeatedly, in any order, until neither prefix matches
-        before = q.size();
-        for (const char* pre : {"NVIDIA-", "UD-"}) strip(pre);
-    }
-    // a quant label starts with a letter and carries a digit (NVFP4, Q4_K_M, IQ1_M, BF16); a last word without a digit
-    // ("Mini") or starting with one (a size or a version: "12B", "4") is part of the model's name
-    const bool digit = std::any_of(q.begin(), q.end(), [](char c) { return std::isdigit((unsigned char) c) != 0; });
-    const auto all_digits = [](const std::string& s, size_t from, size_t to) {
-        if (from >= to) return false;
-        for (size_t i = from; i < to; ++i)
-            if (std::isdigit((unsigned char) s[i]) == 0) return false;
-        return true;
-    };
-    // an active-parameter tag ("A4B", the 26B A4B's) is a size too; a bit width ("8bit", "4bit") is a label
-    const bool active = q.size() >= 3 && (q.front() == 'A' || q.front() == 'a') && (q.back() == 'B' || q.back() == 'b') &&
-                        all_digits(q, 1, q.size() - 1);
-    size_t k = 0;
-    while (k < q.size() && std::isdigit((unsigned char) q[k]) != 0) ++k;
-    const bool bits = k > 0 && q.size() == k + 3 && (q.compare(k, 3, "bit") == 0 || q.compare(k, 3, "BIT") == 0 || q.compare(k, 3, "Bit") == 0);
-    const bool letter = !q.empty() && std::isalpha((unsigned char) q.front()) != 0;
-    return digit && !active && (letter || bits) ? q : "unknown";
-}
-
 std::string community_row_text(const CommunityRow& r) {
     std::string t = "{\n";
     t += "  \"submitter\": " + json_quote(r.submitter) + ",\n";
     t += "  \"date\": " + json_quote(r.date) + ",\n";
     t += "  \"commit\": " + json_quote(r.commit) + ",\n";
+    if (!r.engine_version.empty()) t += "  \"engine_version\": " + json_quote(r.engine_version) + ",\n";
     t += "  \"preset\": " + json_quote(r.preset) + ",\n";
     t += "  \"model\": " + json_quote(r.model) + ",\n";
     t += "  \"gpus\": [\n";
@@ -283,6 +246,7 @@ bool community_parse_row(const std::string& text, CommunityRow& row, std::string
             else if (key == "power_w") g.power_w = number;
         } else if (ind == 2) {
             if (key == "submitter") row.submitter = s;
+            else if (key == "engine_version") row.engine_version = s;
             else if (key == "model") row.model = s;
             else if (key == "quant") row.quant = s;
             else if (key == "os") row.os = s;

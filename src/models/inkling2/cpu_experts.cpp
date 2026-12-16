@@ -4,6 +4,7 @@
 #include "models/inkling2/cpu_expert_drain.hpp"
 
 #include "basalt/core/progress.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -266,6 +267,10 @@ std::unique_ptr<CpuExperts> CpuExperts::make(const InklingModel& m, std::string&
         const LayerWeights& w = m.layer(l);
         cpu::NativeFmt f;
         if (!cpu::native_fmt(w.gu_type, w.d_type, g.n_embd, g.n_ff_exp, f, err)) return nullptr;
+        if (cpu::q2_native_kernels(w.gu_type)) {   // the pool's Q2_0 gate/up rows take the plain SwiGLU, not the softcap
+            err = "layer " + std::to_string(l) + ": Q2_0 gate/up experts have no softcapped CPU rows";
+            return nullptr;
+        }
         if (f.bytes > w.blob_bytes) {
             err = "an expert's CPU form is larger than its blob";
             return nullptr;
@@ -302,7 +307,11 @@ std::unique_ptr<CpuExperts> CpuExperts::make(const InklingModel& m, std::string&
     }
     const model::LoadRequest& fl = m.flags();
     const cpu::PoolAffinity affinity = fl.pool_affinity_given ? fl.pool_affinity : cpu::PoolAffinity::All;
-    p.pool = std::make_unique<cpu::ExpertPool>(cpu::start_pool_workers(fl.pool_workers, fl.pool_affinity_given, affinity), affinity);
+    cpu::PoolCount count = cpu::start_pool_workers(fl.pool_workers, fl.pool_affinity_given, affinity);
+    // This pool never runs the count measurement (run_split_multi_native without `decode`), so it starts at the
+    // smaller count rather than holding the larger one unmeasured.
+    if (count.low > 0) count = {count.low};
+    p.pool = std::make_unique<cpu::ExpertPool>(count, affinity);
     *p.bell = CpuBell{};
     p.server = std::thread([&p] { p.serve(); });
     {   // published once everything it touches is live

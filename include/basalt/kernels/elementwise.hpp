@@ -102,6 +102,10 @@ void signal_flag(uint32_t* flag, uint32_t value, void* stream);
 /// device memory with a kernel, so the handoff stays on the compute queue (a memcpy node is a copy-engine
 /// operation, which is submitted separately and costs a flush per node).
 void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream);
+/// Copies `rows` contiguous rows of `cols` floats from `src` into strided `dst` (`dst + r * dst_ld`), where `dst` may
+/// be device memory or a mapped portable host pointer.  `cols` and `dst_ld` must be multiples of 4 and both pointers
+/// 16-byte aligned (float4 transfer).  Launched as a normal kernel node so it stays graph-safe.
+void copy_2d_to_mapped(float* dst, int64_t dst_ld, const float* src, int64_t cols, int64_t rows, void* stream);
 /// `rows` rows of `width` floats from mapped memory, except the rows listed in hit_rows[0, *count) (device),
 /// which are written +0.0 instead (a verify window's GPU-computed entries: the pool leaves zeros there).
 /// multi-GPU: dst[rows[r] * width ..] = src[r * width ..] for r < n (float4; dst may be mapped host memory).  With
@@ -110,6 +114,10 @@ void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t
                       const int32_t* count = nullptr);
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
                            const int32_t* count, void* stream);
+/// Accumulates `acc[tok[r]] += w[pair[r]] * rows[r]` for `r` in `[0, rows_n)` (`width` floats per row, multiple of 4).
+/// The caller must ensure `tok[0..rows_n)` has no duplicates so writes need no atomics.
+void accum_weighted_rows(float* acc, const float* rows, const int32_t* tok, const float* w, const int32_t* pair,
+                         int64_t rows_n, int64_t width, void* stream);
 
 /// The doorbell's payload and its ring in ONE kernel.  Copies `x` (n floats), `ids` and `weights`
 /// (k each) into the mapped host regions, fences, and increments the mapped sequence number - replacing three
@@ -125,5 +133,18 @@ void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* str
 /// Three such copies in one launch (sizes n0, n1, n2; a size may be 0).
 void copy_i32x3_from_mapped(int32_t* d0, const int32_t* s0, int64_t n0, int32_t* d1, const int32_t* s1, int64_t n1,
                             int32_t* d2, const int32_t* s2, int64_t n2, void* stream);
+/// Up to kMappedSegs such copies in one launch, every word read by its own thread at once (a read of mapped memory
+/// crosses the link: the launch costs one round trip, not one per segment).
+inline constexpr int kMappedSegs = 6;
+struct MappedSegs {
+    int32_t* dst[kMappedSegs];
+    const int32_t* src[kMappedSegs];
+    int n[kMappedSegs];
+    int count = 0;
+    void add(int32_t* d, const int32_t* s, int64_t k) {
+        dst[count] = d; src[count] = s; n[count] = (int) k; ++count;
+    }
+};
+void copy_i32_segs_from_mapped(const MappedSegs& s, void* stream);
 
 }  // namespace basalt::kernels

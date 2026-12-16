@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include <string>
 #include <future>
 
@@ -18,6 +19,8 @@ int Prefill::Run::Chunk::finish() {
         owner.stats_.experts_dma += iss_dma;
     }
     owner.stats_.tokens += T;
+    // the rows leave the chunk in FP32: to the next stage, to the chunk callback, or kept for the next run
+    if (owner.next_ != nullptr || owner.on_chunk) r_widen(m.Rb, T * D, m.cs);
     core::progress_at("reading the prompt (batched): finishing the chunk from token", p0);
     if (owner.next_ != nullptr && owner.keep_last_ && c0 + T >= n) return 0;   // kept: its later layers run on this card next
     if (owner.next_ != nullptr && owner.keep_last_ && owner.keep_here && owner.keep_here(p0 + T)) return 1;   // kept, and the run ends with it
@@ -40,6 +43,8 @@ int Prefill::Run::Chunk::finish() {
         owner.next_err_.clear();
         owner.next_->hand_in_ = h;
         owner.next_->single_chunk_ = single_chunk;
+        if (!owner.df_layers_.empty() && owner.df_taps_ != nullptr) owner.next_->df_taps_ = owner.df_taps_;
+        if (!owner.df_taps_ring_.empty()) owner.df_tap_slot_ = (owner.df_tap_slot_ + 1) % owner.df_taps_ring_.size();
         owner.next_run_ = std::async(std::launch::async, [&owner = owner, tokens = tokens, c0 = c0, T = T, p0 = p0] {
             return owner.next_->run_impl(tokens + c0, T, p0, owner.next_err_);
         });

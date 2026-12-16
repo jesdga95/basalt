@@ -1,0 +1,35 @@
+{
+  "submitter": "qu1ck",
+  "date": "2026-12-05",
+  "commit": "fe03cb21aa",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "3.0 x16",
+      "h2d_gbps": 14.2
+    }
+  ],
+  "ram_gib": 63,
+  "cpu": "AMD Ryzen 9 3900X, 12 cores",
+  "ram_gbps": 52.5,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 7796.2,
+  "prefill_64k_tps": 8901.3,
+  "decode_tps": 465.5,
+  "decode_conv_tps": 271.9,
+  "decode_struct_tps": 622.1,
+  "decode_prose_tps": 255.6,
+  "accept_conv_pct": 71.5,
+  "accept_struct_pct": 96.2,
+  "accept_prose_pct": 62.8,
+  "draft_len_conv": 1.9,
+  "draft_len_struct": 6.4,
+  "draft_len_prose": 1.5,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

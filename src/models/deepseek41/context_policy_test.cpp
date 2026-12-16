@@ -23,7 +23,7 @@ Plan plan_context_f(int64_t requested, int64_t native, uint64_t free_bytes, cons
     return plan_context(requested, native, free_bytes, ratios, basalt::models::deepseek41::CacheFormat::Fp8);
 }
 
-// ops_kernels.cpp's layer role: the kv source whose compressed rows a layer reads.
+// ops_kernels_internal.hpp's layer role: the kv source whose compressed rows a layer reads.
 int kv_source(int il) {
     if (il < 2) return -1;
     if (il < 8) return 2;
@@ -96,6 +96,27 @@ int main() {
     CHECK(drafter_card(16, 16, 3, 4, 2, 4, 0, 3, false) == 1);
     // neither card can hold it: the head card keeps it and the run's own fit refuses
     CHECK(drafter_card(8, 8, 5, 5, 2, 2, 4, 4, false) == 1);
+
+    // mean_expert_slot_bytes with heterogeneous per-layer expert sizes (layout v8):
+    // heavier upper layers shift the drafter to card 0 on symmetric cards; uniform rates keep the head card
+    {
+        const auto run_avg = [&](uint64_t r0_mib, uint64_t r1_mib, uint64_t b0_mib, uint64_t b1_mib,
+                                 const std::vector<uint64_t>& avg_bytes, bool same = false) {
+            uint64_t slots[2] = {0, 0};
+            mean_expert_slot_bytes(avg_bytes, 20, slots);
+            const uint64_t room[2] = {r0_mib * M, r1_mib * M};
+            const uint64_t base[2] = {b0_mib * M, b1_mib * M};
+            return choose_drafter_card(room, base, slots, 3461ull * M, 3983ull * M, same);
+        };
+        std::vector<uint64_t> uniform(40, 8ull * M);
+        std::vector<uint64_t> heavy_upper(40, 8ull * M);
+        for (int l = 24; l < 40; ++l) heavy_upper[(size_t) l] = 12ull * M;
+        CHECK(run_avg(15000, 15000, 3900, 4450, uniform) == 1);
+        CHECK(run_avg(15000, 15000, 3900, 4450, heavy_upper) == 0);
+        CHECK(run_avg(31000, 15000, 3900, 4450, heavy_upper) == 0);
+        CHECK(run_avg(15000, 31000, 3900, 4450, heavy_upper) == 1);
+        CHECK(run_avg(15000, 15000, 3900, 4450, heavy_upper, /*same=*/true) == 1);
+    }
 
     // the shared default and an explicit value are honoured from kMinContext up to the model's maximum
     Plan p = plan_context_f(basalt::program::kDefaultContext, kNative, 20 * GiB, ratios);

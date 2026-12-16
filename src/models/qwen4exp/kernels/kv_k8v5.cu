@@ -44,30 +44,38 @@ __device__ __forceinline__ void store_value(uint8_t* base, long long row, int b,
 
 // One block = one 32-value group of one KV head of K (blockIdx.z = 0) or V (1); 32 threads.
 __global__ void kv_append_k8v5_kernel(uint8_t* __restrict__ k_q80, uint8_t* __restrict__ v_q51,
+                                      uint8_t* __restrict__ hk_q80, uint8_t* __restrict__ hv_q51,
                                       const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                                       const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
                                       int head_dim, int page_size) {
     const long long pos = (long long) __ldg(step + kStepPos);
     const int h = blockIdx.x, b = blockIdx.y, lane = threadIdx.x;
     const bool is_v = blockIdx.z == 1;
-    const int page = table[pos / page_size];
-    if (page < 0) return;   // not resident (KV streaming); K8V5 runs mode 0 only
+    const long long blk = pos / page_size;
+    const int page = table[blk];
+    const bool write_host = is_v ? (hv_q51 != nullptr) : (hk_q80 != nullptr);
+    if (page < 0 && !write_host) return;
     const long long row = ((long long) page * kv_heads + h) * page_size + (pos % page_size);
+    const long long hrow = (blk * kv_heads + h) * page_size + (pos % page_size);
     const float x = (is_v ? vcur : kcur)[h * head_dim + b * K8V5_BLOCK + lane];
     if (is_v) {
         uint16_t d, m;
         uint32_t qh;
         const uint8_t byte = kv8_q5_lane(x, d, m, qh);
-        store_value(v_q51, row, b, lane, d, m, qh, byte, head_dim);
+        if (page >= 0) store_value(v_q51, row, b, lane, d, m, qh, byte, head_dim);
+        if (hv_q51 != nullptr) store_value(hv_q51, hrow, b, lane, d, m, qh, byte, head_dim);
     } else {
         uint16_t d;
         const int8_t q = kv8_q8_lane(x, d);
-        store_key(k_q80, row, b, lane, d, q, head_dim);
+        if (page >= 0) store_key(k_q80, row, b, lane, d, q, head_dim);
+        if (hk_q80 != nullptr) store_key(hk_q80, hrow, b, lane, d, q, head_dim);
     }
 }
 
 // The prompt form: grid (T, kv_heads, 2 * blocks), one 32-value group per block, K then V.
 __global__ void kv_append_k8v5_batch_kernel(uint8_t* __restrict__ k_q80, uint8_t* __restrict__ v_q51,
+                                            uint8_t* __restrict__ hk_q80, uint8_t* __restrict__ hv_q51,
+                                            uint8_t* __restrict__ sk_q80, uint8_t* __restrict__ sv_q51,
                                             const int32_t* __restrict__ table, int64_t pos0,
                                             const float* __restrict__ K, const float* __restrict__ V, int kv_heads,
                                             int head_dim, int page_size) {
@@ -76,20 +84,28 @@ __global__ void kv_append_k8v5_batch_kernel(uint8_t* __restrict__ k_q80, uint8_t
     const int b = blockIdx.z - (is_v ? blocks : 0);
     const int h = blockIdx.y, lane = threadIdx.x;
     const long long pos = pos0 + blockIdx.x;
-    const int page = table[pos / page_size];
-    if (page < 0) return;
+    const long long blk = pos / page_size;
+    const int page = table[blk];
+    const bool write_host = is_v ? (hv_q51 != nullptr) : (hk_q80 != nullptr);
+    const bool write_stage = is_v ? (sv_q51 != nullptr) : (sk_q80 != nullptr);
+    if (page < 0 && !write_host && !write_stage) return;
     const long long row = ((long long) page * kv_heads + h) * page_size + (pos % page_size);
+    const long long hrow = (blk * kv_heads + h) * page_size + (pos % page_size);
     const float* src = is_v ? V : K;
     const float x = src[(blockIdx.x * kv_heads + h) * head_dim + b * K8V5_BLOCK + lane];
     if (is_v) {
         uint16_t d, m;
         uint32_t qh;
         const uint8_t byte = kv8_q5_lane(x, d, m, qh);
-        store_value(v_q51, row, b, lane, d, m, qh, byte, head_dim);
+        if (page >= 0) store_value(v_q51, row, b, lane, d, m, qh, byte, head_dim);
+        if (hv_q51 != nullptr) store_value(hv_q51, hrow, b, lane, d, m, qh, byte, head_dim);
+        if (sv_q51 != nullptr) store_value(sv_q51, hrow, b, lane, d, m, qh, byte, head_dim);
     } else {
         uint16_t d;
         const int8_t q = kv8_q8_lane(x, d);
-        store_key(k_q80, row, b, lane, d, q, head_dim);
+        if (page >= 0) store_key(k_q80, row, b, lane, d, q, head_dim);
+        if (hk_q80 != nullptr) store_key(hk_q80, hrow, b, lane, d, q, head_dim);
+        if (sk_q80 != nullptr) store_key(sk_q80, hrow, b, lane, d, q, head_dim);
     }
 }
 
@@ -142,21 +158,23 @@ __global__ void kv_gather_k8v5_kernel(const uint8_t* __restrict__ k_q80, const u
 }  // namespace
 
 void kv_append_k8v5_step(uint8_t* k_q80, uint8_t* v_q51, const int32_t* page_table, const int32_t* step,
-                         const float* kcur, const float* vcur, const QsaShapes& s, void* stream) {
+                         const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
+                         uint8_t* hk_q80, uint8_t* hv_q51) {
     validate(s, "kv_append_k8v5");
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / K8V5_BLOCK), 2);
     kv_append_k8v5_kernel<<<grid, K8V5_BLOCK, 0, (cudaStream_t) stream>>>(
-        k_q80, v_q51, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
+        k_q80, v_q51, hk_q80, hv_q51, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
     check("kv_append_k8v5 launch");
 }
 
 void kv_append_k8v5(uint8_t* k_q80, uint8_t* v_q51, const int32_t* page_table, int64_t pos0, int64_t T,
-                    const float* K, const float* V, const QsaShapes& s, void* stream) {
+                    const float* K, const float* V, const QsaShapes& s, void* stream,
+                    uint8_t* hk_q80, uint8_t* hv_q51, uint8_t* sk_q80, uint8_t* sv_q51) {
     if (T <= 0) return;
     validate(s, "kv_append_k8v5");
     const dim3 grid((unsigned) T, (unsigned) s.n_head_kv, (unsigned) (2 * (s.head_dim / K8V5_BLOCK)));
     kv_append_k8v5_batch_kernel<<<grid, K8V5_BLOCK, 0, (cudaStream_t) stream>>>(
-        k_q80, v_q51, page_table, pos0, K, V, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
+        k_q80, v_q51, hk_q80, hv_q51, sk_q80, sv_q51, page_table, pos0, K, V, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
     check("kv_append_k8v5 batch launch");
 }
 

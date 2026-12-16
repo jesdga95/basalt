@@ -14,6 +14,12 @@ struct WindowParts {
     double cpu_offload_ms = 0;  ///< host computing offloaded work (CPU experts)
     double host_ms = 0;         ///< host work between GPU steps (the GPU idles)
     double launch_ms = 0;       ///< host time launching graphs/kernels
+    // the two below are side time: work done outside any window's Owner scope, on another thread or on the serve
+    // thread between windows (the owner thread's own KV-room sync before the window or drafter launch after it too).
+    // The t_owner flag decides it, not which thread runs, so it is not part of the window's own time: it never counts
+    // into the parts above and never picks a gap cause
+    double side_gpu_wait_ms = 0;  ///< waiting for the GPU outside any Owner scope
+    double side_cpu_ms = 0;       ///< offload and launch work outside any Owner scope
 };
 
 }  // namespace basalt::core

@@ -1,8 +1,9 @@
 // tests/kernels/bf16_chunk_test.cpp - the prompt chunk's BF16 entry points (the BF16 residual stream and activations)
 // give, bitwise, what the FP32 kernels give on the same values widened, rounded once to BF16 where the output is BF16:
 // fp8 rms_norm_quantize and the StoreBf16 / AddBf16 epilogues, fp4_dense rms_norm_quantize, product_bf16 and
-// product_add_bf16, gdn_gating_proj, gdn_conv, gdn_recurrence_bf16 (E4M3 and BF16 out), attn_qk_prepare_bf16,
-// attn_gate_e4m3 and attn_gate_bf16.  A BF16 output's row amax is the largest |value| as stored.
+// product_add_bf16, gdn_gating_proj, attn_qk_prepare_bf16, attn_gate_e4m3 and attn_gate_bf16.  A BF16 output's row amax
+// is the largest |value| as stored.  gdn_recurrence_bf16 (E4M3 and BF16 out) rounds its conv output to BF16, so it is
+// checked close to the FP32 path, its history bitwise.
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
@@ -111,6 +112,20 @@ bool all_finite_bf16(const std::vector<uint8_t>& b) {
         if (!std::isfinite(from_bf(u))) return false;
     }
     return true;
+}
+// FP32 arrays within tol of each other, relative to the larger one's largest |value|
+bool close(const char* what, const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, float tol) {
+    float m = 0.0f, d = 0.0f;
+    for (size_t i = 0; i + 4 <= a.size() && i + 4 <= b.size(); i += 4) {
+        float x, y;
+        std::memcpy(&x, &a[i], 4);
+        std::memcpy(&y, &b[i], 4);
+        m = std::max({m, std::fabs(x), std::fabs(y)});
+        d = std::max(d, std::fabs(x - y));
+    }
+    const bool ok = a.size() == b.size() && d <= tol * m;
+    std::printf("%s: %s (max diff %.3g of %.3g)\n", what, ok ? "close" : "DIFFER", d, m);
+    return ok;
 }
 bool report(const char* what, bool same) {
     std::printf("%s: %s\n", what, same ? "bitwise" : "DIFFER");
@@ -224,21 +239,10 @@ int main() {
         std::normal_distribution<float> nd(0.0f, 0.3f);
         for (auto& v : cw) v = nd(rng);
         for (auto& v : hist) v = nd(rng);
-        float *h1 = dev(hist), *h2 = dev(hist), *dcw = dev(cw);
-        float* hc1 = dev_n<float>((size_t) T * C);
-        uint16_t* hc2 = dev_n<uint16_t>((size_t) T * C);
-        k::gdn_conv(h1, dev(qf), dcw, hc1, T, nullptr);
-        k::gdn_conv(h2, dev(qb), dcw, hc2, T, nullptr);
-        const auto hc1h = host(hc1, (size_t) T * C * 4), hc2h = host(hc2, (size_t) T * C * 2);
-        const auto h1h = host(h1, C * 12);
-        ok &= report("gdn_conv of BF16 rows",
-                     all_finite_f32(hc1h) && all_finite_bf16(hc2h) && all_finite_f32(h1h) && round_rows(hc1h) == hc2h &&
-                         h1h == host(h2, C * 12));
-        // the recurrence: FP32 inputs = the BF16 conv output and z widened
-        std::vector<float> hcw((size_t) T * C);
-        {
-            for (size_t i = 0; i < hcw.size(); ++i) { uint16_t b; std::memcpy(&b, &hc2h[2 * i], 2); hcw[i] = from_bf(b); }
-        }
+        float *dcw = dev(cw);
+        // the recurrence (with its conv): the FP32 path on the BF16 qkv rows widened, the BF16 path on the rows.  The BF16
+        // path rounds the conv output to BF16 where the FP32 path keeps it, so the two agree closely, not bitwise; the
+        // history after the chunk is its last three inputs, bitwise.
         std::vector<uint16_t> zb;
         std::vector<float> zf;
         pair((size_t) T * VD, 1.0f, zb, zf);
@@ -248,29 +252,39 @@ int main() {
         std::normal_distribution<float> ns(0.0f, 0.05f);
         for (auto& v : st0) v = ns(rng);
         float *s1 = dev(st0), *s2 = dev(st0), *dg = dev(gate), *db = dev(beta), *gm = dev(std::vector<float>(S, 1.0f));
+        float *h1 = dev(hist), *h2 = dev(hist);
         float* y = dev_n<float>((size_t) T * VD);
         void* work = dev_n<uint8_t>(k::gdn_work_bytes(T));
         void *e1 = dev_n<uint8_t>(fp8::act_bytes(T, VD)), *e2 = dev_n<uint8_t>(fp8::act_bytes(T, VD));
-        k::gdn_recurrence(s1, dev(hcw), dg, db, dev(zf), gm, 1e-6f, work, y, nullptr, T, nullptr, k::GdnGate::Silu, nullptr,
+        const float* q1 = dev(qf);
+        const uint16_t* q2 = dev(qb);
+        k::gdn_recurrence(s1, h1, q1, dcw, dg, db, dev(zf), gm, 1e-6f, work, y, nullptr, T, nullptr, k::GdnGate::Silu, nullptr,
                           (uint8_t*) e1, fp8::act_scales(e1, T, VD));
-        k::gdn_recurrence_bf16(s2, hc2, dg, db, dev(zb), gm, 1e-6f, work, y, T, nullptr, k::GdnGate::Silu, (uint8_t*) e2,
+        k::gdn_recurrence_bf16(s2, h2, q2, dcw, dg, db, dev(zb), gm, 1e-6f, work, y, T, nullptr, k::GdnGate::Silu, (uint8_t*) e2,
                                fp8::act_scales(e2, T, VD));
-        const auto s1h = host(s1, st0.size() * 4);
-        ok &= report("gdn_recurrence_bf16 (E4M3 out, state)",
-                     all_finite_f32(s1h) && host(e1, fp8::act_bytes(T, VD)) == host(e2, fp8::act_bytes(T, VD)) &&
-                         s1h == host(s2, st0.size() * 4));
-        float *s3 = dev(st0), *s4 = dev(st0);
+        const auto s1h = host(s1, st0.size() * 4), h1h = host(h1, C * 12);
+        ok &= report("gdn_recurrence_bf16 history", all_finite_f32(h1h) && h1h == host(h2, C * 12));
+        ok &= close("gdn_recurrence_bf16 (E4M3 out) state", s1h, host(s2, st0.size() * 4), 2e-2f) && all_finite_f32(s1h);
+        ok &= close("gdn_recurrence_bf16 (E4M3 out) scales", host(fp8::act_scales(e1, T, VD), T * 4),
+                    host(fp8::act_scales(e2, T, VD), T * 4), 2e-2f);
+        float *s3 = dev(st0), *s4 = dev(st0), *h3 = dev(hist), *h4 = dev(hist);
         float* yn1 = dev_n<float>((size_t) T * VD);
         uint16_t* yn2 = dev_n<uint16_t>((size_t) T * VD);
         float* ymax = dev_n<float>(T);
-        k::gdn_recurrence(s3, dev(hcw), dg, db, dev(zf), gm, 1e-6f, work, y, nullptr, T, nullptr, k::GdnGate::Silu, yn1);
-        k::gdn_recurrence_bf16(s4, hc2, dg, db, dev(zb), gm, 1e-6f, work, y, T, nullptr, k::GdnGate::Silu, nullptr, nullptr, yn2,
-                               ymax);
+        k::gdn_recurrence(s3, h3, q1, dcw, dg, db, dev(zf), gm, 1e-6f, work, y, nullptr, T, nullptr, k::GdnGate::Silu, yn1);
+        k::gdn_recurrence_bf16(s4, h4, q2, dcw, dg, db, dev(zb), gm, 1e-6f, work, y, T, nullptr, k::GdnGate::Silu, nullptr, nullptr,
+                               yn2, ymax);
         const auto yn1h = host(yn1, (size_t) T * VD * 4), yn2h = host(yn2, (size_t) T * VD * 2);
-        const auto s3h = host(s3, st0.size() * 4);
-        ok &= report("gdn_recurrence_bf16 (BF16 out, row amax, state)",
-                     all_finite_f32(yn1h) && all_finite_bf16(yn2h) && all_finite_f32(s3h) && round_rows(yn1h) == yn2h &&
-                         row_amax(yn2h, T, VD) == host(ymax, T * 4) && s3h == host(s4, st0.size() * 4));
+        ok &= report("gdn_recurrence_bf16 (BF16 out) row amax as stored",
+                     all_finite_f32(yn1h) && all_finite_bf16(yn2h) && row_amax(yn2h, T, VD) == host(ymax, T * 4));
+        std::vector<uint8_t> yn2w(yn1h.size());
+        for (size_t i = 0; i < yn2h.size() / 2; ++i) {
+            uint16_t bb;
+            std::memcpy(&bb, &yn2h[2 * i], 2);
+            const float f = from_bf(bb);
+            std::memcpy(&yn2w[4 * i], &f, 4);
+        }
+        ok &= close("gdn_recurrence_bf16 (BF16 out) rows", yn1h, yn2w, 3e-2f);
     }
     {   // attention: q/k norm + rope into the int8 cache from BF16 q_full / k / v, and the gate to E4M3
         const int NH = 24, NKV = 4, HD = 256;

@@ -3,7 +3,7 @@
 //
 //   - top_k, router, combine, group: against their definitions on the CPU.
 //   - the tensor-core gate_up and down (W4A16): against the dequantized weights with the activations rounded to f16 as the
-//     kernels read them; a pair's rows are bitwise the same alone and in windows of 8 to 128 rows (both tile shapes).
+//     kernels read them; a pair's rows are bitwise the same alone and in windows of 8 to 128 rows.
 //   - router and top_k: a token's rows are bitwise the same in a window of 1, 8 and 12 rows and at any position in it.
 //   - a microbench line per kernel: microseconds per call, and the weight bytes the pairs read per second.
 #include "basalt/kernels/expert_plan.hpp"
@@ -302,10 +302,9 @@ int main() {
         // rows t0 .. t0 + n of gx with the choices gi: y [n * K][H], h by pair [n * K][F] (unscrambled)
         auto run = [&](int t0, int n, const std::vector<int32_t>& gi, std::vector<float>& y, std::vector<float>& hp) {
             int32_t* dgi = up(gi);
-            moe::expert_rows(dgx + (size_t) t0 * H, n, H, xh, nullptr);
             basalt::kernels::moe_plan(dgi, n, K, E, dtb, tptr, tst, tng, tdst, ttok, nullptr);
             const moe::TilePlan tp{tptr, tst, tng, tdst, ttok, n * K};
-            moe::gate_up_tile(ex, tp, xh, th, nullptr);
+            moe::gate_up_tile(ex, tp, dgx + (size_t) t0 * H, n, xh, th, nullptr);
             moe::down_tile(ex, tp, th, ty, nullptr);
             CK(cudaDeviceSynchronize());
             y = down_(ty, (size_t) n * K * H);
@@ -358,7 +357,7 @@ int main() {
             report("gate_up_tile", "double, f16 activations", sh, 2e-3, hmax);
             report("down_tile", "double, the kernel's f16 h", sy, 1e-4, ymax);
         }
-        // invariance: row 5 alone, then inside windows of 8, 31 (below and at the wide tile shape's pairs) and 128 rows
+        // invariance: row 5 alone, then inside windows of 8, 31, 64 and 128 rows
         int bad_t = 0;
         for (const int spread : {E, 12}) {
             const auto all = choices(RW, spread);
@@ -375,15 +374,14 @@ int main() {
             }
         }
         fails += bad_t != 0;
-        std::printf("microbench, tile (expert_rows + moe_plan included), per call:\n");
+        std::printf("microbench, tile (moe_plan included), per call:\n");
         for (const auto& [rows, spread] : {std::pair<int, int>{1, E}, {2, E}, {8, E}, {16, E}, {32, E}, {64, E}, {128, E}, {64, 24}}) {
             const auto gi = choices(rows, spread);
             int32_t* dgi = up(gi);
             const moe::TilePlan tp{tptr, tst, tng, tdst, ttok, rows * K};
             auto fn = [&] {
-                moe::expert_rows(dgx, rows, H, xh, nullptr);
                 basalt::kernels::moe_plan(dgi, rows, K, E, dtb, tptr, tst, tng, tdst, ttok, nullptr);
-                moe::gate_up_tile(ex, tp, xh, th, nullptr);
+                moe::gate_up_tile(ex, tp, dgx, rows, xh, th, nullptr);
                 moe::down_tile(ex, tp, th, ty, nullptr);
             };
             for (int i = 0; i < 5; ++i) fn();
@@ -408,7 +406,7 @@ int main() {
                 cudaEventElapsedTime(&t, a, b);
                 return 10.0 * t;
             };
-            const double tg = time1([&] { moe::gate_up_tile(ex, tp, xh, th, nullptr); });
+            const double tg = time1([&] { moe::gate_up_tile(ex, tp, dgx, rows, xh, th, nullptr); });
             const double td = time1([&] { moe::down_tile(ex, tp, th, ty, nullptr); });
             std::printf("  %3d rows, experts from %3d: %8.1f us  %7.1f GB/s of expert weights (gate_up %.1f us %.0f GB/s, down %.1f us %.0f GB/s)\n",
                         rows, spread, 10.0 * ms, distinct * 3 * mat_bytes / (10.0 * ms) * 1e-3, tg, distinct * 2 * mat_bytes / tg * 1e-3, td,

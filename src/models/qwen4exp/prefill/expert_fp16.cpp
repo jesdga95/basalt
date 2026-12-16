@@ -28,11 +28,12 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
         // so a launch covering four experts keeps the machine busy instead of running a wave and a tail.
         if (lay.native) {
             const auto& f = lay.fmt[(size_t) l];
-            if (basalt::kernels::cpu::exl3_supported(f.gu_type)) {
-                // EXL3: both transforms and the scale vectors go into the fp16 weights, so the inputs stay as they are.
-                // The trellis is turned into fp16 by the dequantizer on its own stream, so the GEMMs of the batch
-                // before still reading their half of the ring run beside it instead of ahead of it.
-                const auto L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+            const int gt = lay.gu_type(l, e), dt = lay.d_type(l, e);
+            if (basalt::kernels::cpu::exl3_supported(gt) || basalt::kernels::cpu::stq_pair_supported(gt)) {
+                // EXL3 / STQ-PAIR1: both transforms and the scale vectors go into the fp16 weights, so the inputs stay
+                // as they are. The trellis is turned into fp16 by the dequantizer on its own stream, so the GEMMs of
+                // the batch before still reading their half of the ring run beside it instead of ahead of it.
+                const auto L = basalt::kernels::exl3_expert_layout(gt, dt, f.n_embd, f.n_ff);
                 if (!m.dq_live) {
                     if (cudaStreamCreateWithFlags(&m.dq_s, cudaStreamNonBlocking) != cudaSuccess) return false;
                     for (int i = 0; i < DQ; ++i)
@@ -44,6 +45,8 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
                 const void* bd[DQB] = {blob_dev};
                 int run = 1;
                 while (run < DQB && j + (size_t) run < order.size() && stage_of[j + run] < 0) {
+                    const int32_t ne = order[j + (size_t) run];
+                    if (lay.gu_type(l, ne) != gt || lay.d_type(l, ne) != dt) break;
                     const uint8_t* nb = resident_blob(j + (size_t) run);
                     if (nb == nullptr) break;
                     bd[run++] = nb;
@@ -82,9 +85,9 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
     if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
     if (m.dq_live) cudaStreamWaitEvent(m.cs, m.dq_done[q], 0);   // this slot's fp16 weights are made
     const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
-    m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * 1280, ne, 1280, N);
-    swiglu_interleaved(m.GU + o0 * 1280, m.Hh + o0 * 640, ne, m.cs);
-    m.gemm.f16(m.Hh + o0 * 640, m.dq_d[q], m.Dm + o0 * N, ne, N, 640);
+    m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * 2 * FF, ne, 2 * FF, N);
+    swiglu_interleaved(m.GU + o0 * 2 * FF, m.Hh + o0 * FF, ne, m.cs);
+    m.gemm.f16(m.Hh + o0 * FF, m.dq_d[q], m.Dm + o0 * N, ne, N, FF);
     if (m.dq_live) cudaEventRecord(m.dq_free[q], m.cs);   // both of this slot's weights are read
     return true;
 }

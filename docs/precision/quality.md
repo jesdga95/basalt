@@ -37,7 +37,8 @@ Each model's page has the measured cost and speed: [Flash-Next](qwen38-flash-nex
 ## Greedy identity
 
 Pin the placement first, or experts moving between the CPU pool and the GPUs will round differently: `--adapt-swaps 0 --peer-adapt-swaps 0`,
-a fixed `--expert-cache N`, and a fixed peer tier.
+a fixed `--expert-cache N`, and a fixed peer tier. On Flash-Next the pinned setting also returns the prompt's expert-cache loan
+before the next decode window.
 
 Forced-window identity (the same window width must give the same rows):
 
@@ -56,6 +57,18 @@ bin/basalt --serve --model MODEL.basalt {--spec 0 | --spec 7} --expert-cache N -
 ```
 
 After `READY`, `GEN 256 temperature=0 ID,ID,...` on stdin returns `T ID` lines and ends with `DONE`; `QUIT` ends the session. `LH` hash lines on stderr. Compare per position, matching rows by position.
+
+Batch slots against solo requests, one build: each fixture prompt solo, alone in every slot, and all prompts together
+with the prompt-to-slot order rotated, token by token against the solo run (drafting off):
+
+```sh
+python3 tools/greedy_identity.py --slots bin/basalt --model PACK.basalt -- --expert-cache N --kv int8
+```
+
+A row's bits do not depend on its slot, its place in the window or the window's width, solo or batched. What can differ
+is the prompt read: a solo request reads a part of up to `--short-read` tokens through decode windows, a slot reads it
+batched, and the two are different computations ([prefill](qwen38-flash-next.md#prefill)). The check therefore runs
+with `--short-read 0`.
 
 ## Wikitext KLD
 

@@ -20,6 +20,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <string>
@@ -454,6 +455,30 @@ int bf16_decode_check() {
     return bad ? 1 : 0;
 }
 
+// A one-tensor GGUF holding the n-gram table as N Q8_0 rows of random values.
+void write_q8_table(const std::string& path, uint32_t N, std::mt19937& rng) {
+    std::vector<uint8_t> b;
+    put<uint32_t>(b, 0x46554747u);   // "GGUF"
+    put<uint32_t>(b, 3);
+    put<uint64_t>(b, 1);             // tensors
+    put<uint64_t>(b, 0);             // metadata
+    const std::string name = "per_layer_token_embd.weight";
+    put<uint64_t>(b, name.size());
+    b.insert(b.end(), name.begin(), name.end());
+    put<uint32_t>(b, 2);
+    put<uint64_t>(b, k::PLE_HEAD_DIM);
+    put<uint64_t>(b, N);
+    put<uint32_t>(b, 8);             // Q8_0
+    put<uint64_t>(b, 0);
+    b.resize((b.size() + 31) / 32 * 32);
+    for (uint32_t r = 0; r < N; ++r)
+        for (int blk = 0; blk < k::PLE_HEAD_DIM / 32; ++blk) {
+            put<uint16_t>(b, (uint16_t) (0x2800 + rng() % 0x800));   // a finite scale
+            for (int i = 0; i < 32; ++i) put<uint8_t>(b, (uint8_t) rng());
+        }
+    std::ofstream(path, std::ios::binary).write((const char*) b.data(), (std::streamsize) b.size());
+}
+
 // PleTable::warm_rows on a synthetic one-tensor GGUF (Q8_0 rows): rows read ahead come back byte-identical to the
 // mapped table's, are served from the row cache (a read held back by injected delay is not waited for), and in
 // Mmap mode the call does nothing.
@@ -461,28 +486,7 @@ int warm_rows_check(const std::string& dir) {
     constexpr uint32_t N = 20000;
     const std::string path = dir + "/ple_warm_rows_selftest.gguf";
     std::mt19937 rng(5);
-    {
-        std::vector<uint8_t> b;
-        put<uint32_t>(b, 0x46554747u);   // "GGUF"
-        put<uint32_t>(b, 3);
-        put<uint64_t>(b, 1);             // tensors
-        put<uint64_t>(b, 0);             // metadata
-        const std::string name = "per_layer_token_embd.weight";
-        put<uint64_t>(b, name.size());
-        b.insert(b.end(), name.begin(), name.end());
-        put<uint32_t>(b, 2);
-        put<uint64_t>(b, k::PLE_HEAD_DIM);
-        put<uint64_t>(b, N);
-        put<uint32_t>(b, 8);             // Q8_0
-        put<uint64_t>(b, 0);
-        b.resize((b.size() + 31) / 32 * 32);
-        for (uint32_t r = 0; r < N; ++r)
-            for (int blk = 0; blk < k::PLE_HEAD_DIM / 32; ++blk) {
-                put<uint16_t>(b, (uint16_t) (0x2800 + rng() % 0x800));   // a finite scale
-                for (int i = 0; i < 32; ++i) put<uint8_t>(b, (uint8_t) rng());
-            }
-        std::ofstream(path, std::ios::binary).write((const char*) b.data(), (std::streamsize) b.size());
-    }
+    write_q8_table(path, N, rng);
     std::string err;
     k::PleTable mm, direct;
     k::PleIoOptions mo, dopt;
@@ -532,6 +536,158 @@ int warm_rows_check(const std::string& dir) {
     return g_fail ? 1 : 0;
 }
 
+// PleTable::prefetch_batch (a window's tokens as one reader request) on the synthetic table: gather_batch of the
+// window returns the mapped table's values whether the ring was empty, started with the window's tokens (prefetched
+// one by one, as drafted), held other tokens, held more tokens than the window, or the window is longer than the
+// ring; and the same beside a thread reading prompt chunks through gather_rows.
+int window_prefetch_check(const std::string& dir) {
+    constexpr uint32_t N = 50000;
+    const std::string path = dir + "/ple_window_prefetch_selftest.gguf";
+    std::mt19937 rng(9);
+    write_q8_table(path, N, rng);
+    const int fail0 = g_fail;
+    std::string err;
+    k::PleTable mm;
+    k::PleIoOptions mo;
+    mo.mode = k::PleIo::Mmap;
+    CHECK(mm.open(path, err, mo), "mmap open: %s", err.c_str());
+    auto rows_of = [&](size_t T) {
+        std::vector<uint32_t> r(T * k::PLE_N_HEADS);
+        for (auto& x : r) x = (rng() & 127) == 0 ? N + rng() % 9 : (uint32_t) (rng() % N);
+        return r;
+    };
+    auto same = [&](const std::vector<uint32_t>& rows, size_t T, const std::vector<float>& got, const char* what) {
+        std::vector<float> want(T * k::NG_N_EMBD);
+        std::string e;
+        CHECK(mm.gather_rows(rows.data(), T, want.data(), e), "mmap gather: %s", e.c_str());
+        CHECK(!std::memcmp(want.data(), got.data(), T * k::NG_N_EMBD * sizeof(float)), "%s (T=%zu) differs from the mapped table",
+              what, T);
+    };
+    for (uint64_t cache : {0ull, 1ull << 16}) {
+        k::PleTable direct;
+        k::PleIoOptions dopt;
+        dopt.cache_rows = cache;
+        CHECK(direct.open(path, err, dopt), "direct open: %s", err.c_str());
+        for (const int tokens : {1, 2, 3, 7, 16, 40, 64}) {
+            const size_t T = (size_t) tokens;
+            std::vector<float> got(T * k::NG_N_EMBD);
+            // the ring empty
+            std::vector<uint32_t> rows = rows_of(T);
+            direct.prefetch_batch(rows.data(), T);
+            CHECK(direct.gather_batch(rows.data(), T, got.data(), err), "gather_batch: %s", err.c_str());
+            same(rows, T, got, "window");
+            // the first tokens already prefetched one by one
+            rows = rows_of(T);
+            const size_t pre = (T + 1) / 2;
+            for (size_t t = 0; t < pre; ++t) direct.prefetch_rows(rows.data() + t * k::PLE_N_HEADS);
+            direct.prefetch_batch(rows.data(), T);
+            CHECK(direct.gather_batch(rows.data(), T, got.data(), err), "gather_batch: %s", err.c_str());
+            same(rows, T, got, "window after drafted tokens");
+            // other tokens in the ring
+            rows = rows_of(T);
+            const std::vector<uint32_t> other = rows_of(2);
+            direct.prefetch_rows(other.data());
+            direct.prefetch_rows(other.data() + k::PLE_N_HEADS);
+            direct.prefetch_batch(rows.data(), T);
+            CHECK(direct.gather_batch(rows.data(), T, got.data(), err), "gather_batch: %s", err.c_str());
+            same(rows, T, got, "window after other tokens");
+            // a window shorter than what was prefetched
+            if (T > 1) {
+                rows = rows_of(T);
+                direct.prefetch_batch(rows.data(), T);
+                CHECK(direct.gather_batch(rows.data(), T - 1, got.data(), err), "gather_batch: %s", err.c_str());
+                same(rows, T - 1, got, "shorter window");
+            }
+            // tokens prefetched one by one only
+            rows = rows_of(T);
+            for (size_t t = 0; t < std::min<size_t>(T, 16); ++t) direct.prefetch_rows(rows.data() + t * k::PLE_N_HEADS);
+            CHECK(direct.gather_batch(rows.data(), T, got.data(), err), "gather_batch: %s", err.c_str());
+            same(rows, T, got, "window of single-token prefetches");
+        }
+        {   // other tokens' reads still outstanding: the window's prefetch returns without waiting for them
+            const std::vector<uint32_t> other = rows_of(3), rows = rows_of(4);
+            std::vector<float> got(4 * k::NG_N_EMBD);
+            direct.set_injected_delay_us(200000);
+            for (size_t t = 0; t < 3; ++t) direct.prefetch_rows(other.data() + t * k::PLE_N_HEADS);
+            const double t0 = now_us();
+            direct.prefetch_batch(rows.data(), 4);
+            const double t_hint = now_us() - t0;
+            CHECK(t_hint < 50000, "prefetch_batch waited %.0f us for other tokens' reads", t_hint);
+            CHECK(direct.gather_batch(rows.data(), 4, got.data(), err), "gather_batch: %s", err.c_str());
+            direct.set_injected_delay_us(0);
+            same(rows, 4, got, "window after other tokens' outstanding reads");
+            // a partial match ([A, B] prefetched, window [A, C]) is not drained by the hint either
+            std::vector<uint32_t> ac = rows_of(2);
+            const std::vector<uint32_t> b = rows_of(1);
+            direct.set_injected_delay_us(200000);
+            direct.prefetch_rows(ac.data());
+            direct.prefetch_rows(b.data());
+            const double t1 = now_us();
+            direct.prefetch_batch(ac.data(), 2);
+            CHECK(now_us() - t1 < 50000, "prefetch_batch waited %.0f us on a partial match", now_us() - t1);
+            std::vector<float> got2(2 * k::NG_N_EMBD);
+            CHECK(direct.gather_batch(ac.data(), 2, got2.data(), err), "gather_batch: %s", err.c_str());
+            direct.set_injected_delay_us(0);
+            same(ac, 2, got2, "window after a partial match");
+        }
+        {   // longer than the ring: read by gather_batch itself
+            const size_t T = 65;
+            const std::vector<uint32_t> rows = rows_of(T);
+            std::vector<float> got(T * k::NG_N_EMBD);
+            direct.prefetch_batch(rows.data(), T);
+            CHECK(direct.gather_batch(rows.data(), T, got.data(), err), "gather_batch: %s", err.c_str());
+            same(rows, T, got, "window longer than the ring");
+        }
+        {   // a decode thread beside a prompt thread
+            std::atomic<bool> stop{false};
+            std::atomic<uint64_t> n_dec{0}, n_pre{0};
+            std::mutex ref_mu;   // the mapped table's gather is not used concurrently
+            auto same_locked = [&](const std::vector<uint32_t>& rows, size_t T, const std::vector<float>& got, const char* what) {
+                std::lock_guard<std::mutex> lk(ref_mu);
+                same(rows, T, got, what);
+            };
+            std::thread dec([&] {
+                std::mt19937_64 r(3);
+                while (!stop.load()) {
+                    const size_t T = 1 + r() % 12;
+                    std::vector<uint32_t> rows(T * k::PLE_N_HEADS);
+                    for (auto& x : rows) x = (uint32_t) (r() % N);
+                    std::vector<float> got(T * k::NG_N_EMBD);
+                    std::string e;
+                    direct.prefetch_batch(rows.data(), T);
+                    if (!direct.gather_batch(rows.data(), T, got.data(), e)) { CHECK(false, "decode: %s", e.c_str()); break; }
+                    same_locked(rows, T, got, "decode beside a prompt");
+                    ++n_dec;
+                }
+            });
+            std::thread pre([&] {
+                std::mt19937_64 r(4);
+                while (!stop.load()) {
+                    const size_t T = 32 + r() % 96;
+                    std::vector<uint32_t> rows(T * k::PLE_N_HEADS);
+                    for (auto& x : rows) x = (uint32_t) (r() % N);
+                    std::vector<float> got(T * k::NG_N_EMBD);
+                    std::string e;
+                    if (!direct.gather_rows(rows.data(), T, got.data(), e)) { CHECK(false, "prompt: %s", e.c_str()); break; }
+                    same_locked(rows, T, got, "prompt beside a decode");
+                    ++n_pre;
+                }
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(700));
+            stop.store(true);
+            dec.join();
+            pre.join();
+            CHECK(n_dec.load() > 0 && n_pre.load() > 0, "decode %llu, prompt %llu gathers", (unsigned long long) n_dec.load(),
+                  (unsigned long long) n_pre.load());
+        }
+        direct.close();
+    }
+    mm.close();
+    std::filesystem::remove(path);
+    std::printf("PleTable::prefetch_batch: %s\n", g_fail != fail0 ? "FAILED" : "OK");
+    return g_fail != fail0 ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -568,8 +724,9 @@ int main(int argc, char** argv) {
         const int q5_1 = q5_1_decode_check();
         const int bf16 = bf16_decode_check();
         const int warm = warm_rows_check(dir);
+        const int window = window_prefetch_check(dir);
         return r90 != 0 ? r90 : r110 != 0 ? r110 : r120 != 0 ? r120 : r170 != 0 ? r170 : r320 != 0 ? r320
-               : r176 != 0 ? r176 : q8 != 0 ? q8 : q5_1 != 0 ? q5_1 : bf16 != 0 ? bf16 : warm;
+               : r176 != 0 ? r176 : q8 != 0 ? q8 : q5_1 != 0 ? q5_1 : bf16 != 0 ? bf16 : warm != 0 ? warm : window;
     }
     if (!gguf.empty()) return real(gguf, rows, tokens, inflight, direct_first, direct_only, stress_secs);
     std::fprintf(stderr, "nothing to do\n");

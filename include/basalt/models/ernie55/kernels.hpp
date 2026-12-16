@@ -137,6 +137,8 @@ constexpr int kAttnPartFloats = 2 + 512;   ///< a split's running max, sum and u
 constexpr int kAttnSplitSlots = 32;        ///< rows x splits at most (a window of up to 8 rows)
 /// The splits of a window of `rows` rows (rows <= 8).
 inline int attn_splits(int rows) { return rows <= 2 ? 16 : rows <= 4 ? 8 : 4; }
+/// Opts in extended dynamic shared memory for Tensor-Core split HCA decode on the current device (call outside graph capture).
+void hca_attention_split_prepare(bool fp8);
 /// hca_attention for a window of up to 8 rows and head_dim 512, the positions split across blocks: `part` holds
 /// kAttnSplitSlots * n_heads * kAttnPartFloats floats.
 void hca_attention_split(const float* q, const uint8_t* comp_cache, const uint8_t* win_cache, const float* kv_rot,
@@ -257,12 +259,17 @@ void dsa_indexer_prepare(float* iq, float* ik, const float* k_norm_w, const floa
                          int n_tokens, int idx_heads, int idx_dim, int rope_dim, float eps, const RopeTable& rt,
                          uint8_t* idx_k_cache, bool fp8, void* stream);
 
+/// Workspace bytes needed by multi-block decode top-K selection for up to `max_tokens` tokens (pass as `sel_ws`).
+size_t dsa_indexer_select_workspace_bytes(int max_tokens);
+
 /// Scores older tokens [0 .. pos - win) with Lightning Indexer (ReLU(iq . ik) * weights), selects top-K, and merges
 /// with the trailing sliding window [max(0, pos - win + 1) .. pos] into `out_idx [n_tokens, top_k + win]`.
 /// `scores_buf` (stride `scores_stride >= max(pos) + 1` per token) caches scores for radix top-K selection.
+/// When `sel_ws` is provided (sized by `dsa_indexer_select_workspace_bytes`), decode windows use multi-block selection.
 void dsa_indexer_topk_merge(const float* iq, const float* iweights, const uint8_t* idx_k_cache, const int32_t* pos,
                             int n_tokens, int idx_heads, int idx_dim, int top_k, int win_size, bool fp8,
-                            int32_t* out_idx, void* stream, float* scores_buf, int scores_stride);
+                            int32_t* out_idx, void* stream, float* scores_buf, int scores_stride,
+                            void* sel_ws = nullptr);
 
 /// Dequantizes `n_keys` rows of `idx_k_cache` starting at `k0` (MXFP4 when fp8, else FP16) into BF16 `[n_keys, idx_dim]`.
 void dsa_dequant_idx_k_bf16(const uint8_t* idx_k_cache, int k0, int n_keys, int idx_dim, bool fp8, uint16_t* k_bf16,
@@ -274,9 +281,10 @@ void dsa_indexer_reduce_tile(const float* dots, const float* iweights, const int
                              int idx_dim, int top_k, int win_size, int k0, int tile_k, float* scores_buf,
                              int scores_stride, void* stream);
 
-/// Runs exact 256-bin radix top-K + sliding-window merge on precomputed `scores_buf [n_tokens, scores_stride]`.
+/// Runs exact radix top-K + sliding-window merge on precomputed `scores_buf [n_tokens, scores_stride]`.
+/// When `sel_ws` is provided (sized by `dsa_indexer_select_workspace_bytes`), runs multi-block selection across SMs.
 void dsa_indexer_select_cached(const float* scores_buf, int scores_stride, const int32_t* pos, int n_tokens, int top_k,
-                               int win_size, int32_t* out_idx, void* stream);
+                               int win_size, int32_t* out_idx, void* stream, void* sel_ws = nullptr);
 
 /// Sparse MLA attention over selected positions `sel_idx [n_tokens, width]` with `attn_sink[n_heads]`,
 /// reading `kv_b` (Q8_0 [n_heads * (qk_nope + v_dim), kv_lora]) or pre-expanded per-head K/V, writing

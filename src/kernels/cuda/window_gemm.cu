@@ -82,14 +82,17 @@ __global__ void __launch_bounds__(256) pack_vec4_kernel(const float4* __restrict
 __device__ __forceinline__ float widen(float v) { return v; }
 __device__ __forceinline__ float widen(uint16_t v) { return __bfloat162float(__ushort_as_bfloat16(v)); }
 
-// Vectorized norm_pack for BF16 residual rows when K is a multiple of 8 (e.g. K = 5120 -> 640 uint4s, 256 threads).
-constexpr int kPackVecThreads = 256;
-constexpr int kPackVecMaxChunks = 4;   // up to 256 * 4 * 8 = 8192 elements held in registers
+// Vectorized norm_pack for BF16 residual rows when K is a multiple of 8 (e.g. K = 5120 -> 640 uint4s, 512 threads).
+// Loads and stores are 16 bytes a thread; the sum of squares still runs in rms_norm_rows' order (thread t takes
+// elements t, t + 512, ...), read back from a shared copy of the row.
+constexpr int kPackVecThreads = kPackThreads;
+constexpr int kPackVecMaxChunks = 2;   // up to 512 * 2 * 8 = 8192 elements
 __global__ void __launch_bounds__(kPackVecThreads) norm_pack_bf16_vec8_kernel(const uint4* __restrict__ x,
                                                                               const float4* __restrict__ w, float eps,
                                                                               int64_t K, uint4* __restrict__ out,
                                                                               float4* __restrict__ xn) {
-    __shared__ float red[16];
+    __shared__ float red[kPackVecThreads / 32];
+    __shared__ uint16_t row[kPackVecMaxChunks * kPackVecThreads * 8];
     pdl_launch_dependents();
     const int tid = threadIdx.x;
     const int n8 = (int) (K >> 3);
@@ -124,11 +127,13 @@ __global__ void __launch_bounds__(kPackVecThreads) norm_pack_bf16_vec8_kernel(co
             const float2 f3 = __bfloat1622float2(b3);
             xv[j][0] = f0.x; xv[j][1] = f0.y; xv[j][2] = f1.x; xv[j][3] = f1.y;
             xv[j][4] = f2.x; xv[j][5] = f2.y; xv[j][6] = f3.x; xv[j][7] = f3.y;
-            ss = fmaf(f0.x, f0.x, ss); ss = fmaf(f0.y, f0.y, ss);
-            ss = fmaf(f1.x, f1.x, ss); ss = fmaf(f1.y, f1.y, ss);
-            ss = fmaf(f2.x, f2.x, ss); ss = fmaf(f2.y, f2.y, ss);
-            ss = fmaf(f3.x, f3.x, ss); ss = fmaf(f3.y, f3.y, ss);
+            reinterpret_cast<uint4*>(row)[tid + j * kPackVecThreads] = raw;
         }
+    }
+    __syncthreads();
+    for (int c = tid; c < K; c += kPackVecThreads) {
+        const float v = widen(row[c]);
+        ss = fmaf(v, v, ss);
     }
     const float inv = rsqrtf(block_sum(ss, red) / (float) K + eps);
 #pragma unroll
@@ -265,6 +270,17 @@ const Kernel& kernel_for(const Call& c, int nt) {
     if (c.fmt == Format::Q8) return detail::q8(nt);
     return swiglu ? detail::nvfp4_swiglu(nt) : detail::nvfp4(nt);
 }
+
+}  // namespace
+
+int k_chunk(Format f) {
+    if (f == Format::F8) return detail::f8(2, 1).ch;   // the fewest warps, the narrowest K an F8 call can take
+    Call c{};
+    c.fmt = f;
+    return kernel_for(c, 1).ch;
+}
+
+namespace {
 
 // The slice count from the call's shapes and the device alone (the T = 1..8 kernel's residency for every T and one group of
 // rows): the fewest rounds of items over the resident blocks times the chunks an item streams, plus its share of the

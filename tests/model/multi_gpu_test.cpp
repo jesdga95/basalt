@@ -336,6 +336,63 @@ int main() {
         CHECK_EQ(err, "gpu-mode peer: GPU 1 (RTX 5060 Ti) would hold nothing: the main card holds every expert; use gpu 0");
     }
     {
+        // a peer beside a main card that holds every expert takes copies alone; the refusal stays for a peer with no room
+        // (the deal's order and each card's pick: tests/models/qwen4exp/load/peer_deal_test.cpp)
+        PeerSpec s;
+        s.deal = PeerDeal::Experts;
+        s.unit.assign(20, GiB);
+        s.reserve = GiB / 2;
+        std::string err;
+        PeerPlacement p = deal_peers(two(GpuMode::Peer), s, {0, 6 * GiB}, err);
+        CHECK(err.empty() && p.held[1] == 5 && p.owner[4] == 1 && p.owner[5] == -1);
+        // a room that is not a whole number of experts leaves the remainder free
+        p = deal_peers(two(GpuMode::Peer), s, {0, 6 * GiB + GiB / 2 - 1}, err);
+        CHECK(err.empty() && p.held[1] == 5);
+        // a peer with no room is refused with the room's reason, as without copies
+        p = deal_peers(two(GpuMode::Peer), s, {0, GiB / 2}, err);
+        CHECK_EQ(err, "gpu-mode peer: GPU 1 (RTX 5060 Ti) would hold nothing: no room for an expert; use gpu 0");
+        err.clear();
+        p = deal_peers(two(GpuMode::Peer), s, {0, 0}, err);
+        CHECK_EQ(err, "gpu-mode peer: GPU 1 (RTX 5060 Ti) would hold nothing: no room for an expert; use gpu 0");
+        {
+        // measured links replace the free-VRAM shares: the fast peer takes its link's fraction, the slow peer keeps
+        // its own, and a given gpu-share or a failed probe leaves the shares alone
+        GpuCards c = two(GpuMode::Peer, 15 * GiB, 15 * GiB);
+        GpuCards::Card k;
+        k.device = 2;
+        k.index = 2;
+        k.info.smi = 2;
+        k.info.name = "RTX 5060 Ti";
+        k.info.mem_gbps = 448;
+        k.label = "GPU 2 (RTX 5060 Ti)";
+        k.free = 15 * GiB;
+        c.cards.push_back(k);
+        PeerSpec s;
+        s.deal = PeerDeal::Experts;
+        s.unit.assign(100, 1);
+        s.link_gbps = {0, 20.0, 2.0};
+        std::string err;
+        PeerPlacement p = deal_peers(c, s, {0, 1000, 1000}, err);
+        CHECK(err.empty() && p.held[1] + p.held[2] == 100 && p.held[2] > 0 && p.held[1] > p.held[2] * 5);
+        c.given = {0.34, 0.33, 0.33};
+        p = deal_peers(c, s, {0, 1000, 1000}, err);
+        CHECK(err.empty() && p.held[1] == 50 && p.held[2] == 50);
+        c.given.clear();
+        s.link_gbps = {0, 20.0, 0};
+        p = deal_peers(c, s, {0, 1000, 1000}, err);
+        CHECK(err.empty() && p.held[1] == 50 && p.held[2] == 50);
+        // a link vector that does not cover every peer is no measurement: the free-VRAM shares stand
+        s.link_gbps = {0, 20.0};
+        p = deal_peers(c, s, {0, 1000, 1000}, err);
+        CHECK(err.empty() && p.held[1] == 50 && p.held[2] == 50);
+        // one expert and a slow peer: the deal leaves it holding nothing, and the start refuses it
+        s.unit.assign(1, 1);
+        s.link_gbps = {0, 10000.0, 1.0};
+        p = deal_peers(c, s, {0, 1000, 1000}, err);
+        CHECK_EQ(err, "gpu-mode peer: GPU 2 (RTX 5060 Ti) would hold nothing: no room for an expert; leave it out of gpu");
+        }
+    }
+    {
         // the driver: every peer card opened, then the rooms, the deal and the placement; each card's part after; stages
         FakePeer f;
         f.rooms = {0, 50 + 3 * 1000};

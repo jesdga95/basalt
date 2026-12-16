@@ -7,10 +7,12 @@ import unittest
 from pathlib import Path
 
 from serve.engine.mock import MockEngine
+from serve.engine.process import ProcessEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
 from serve.prompt import CTX_SLACK, PromptText
-from serve.service import WRAP_SOFT_MAX, Service
+from serve.service_core import WRAP_SOFT_MAX
+from serve.service import Service
 from serve.util.text import ByteTokenizer
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -30,6 +32,7 @@ class WindowEngine(MockEngine):
     def __init__(self, tok, soft=True):
         super().__init__(tok, "x", max_context=CTX)
         self.passes = []
+        self.continuations = []
         self.soft = soft
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None):
@@ -43,6 +46,8 @@ class WindowEngine(MockEngine):
             ids.set_counted(n, max_new)
             yield None
             ids = ids.ids()
+        else:
+            self.continuations.append(ProcessEngine.sampling_keys(sampling or {}).split())
         prompt = list(ids)
         text = self.tok.decode(prompt)
         if text.endswith("</think>\n\n"):
@@ -112,12 +117,16 @@ class BudgetWrap(unittest.TestCase):
 
     def test_the_first_pass_stops_on_the_budget_token(self):
         self.start(WindowEngine)
-        code, b = self.chat(max_tokens=300)                     # answer room auto: budget 150, not a window multiple
+        budget = 150 - self.svc.wrap_up_cost()                  # answer room auto: half the cap less the wrap-up
+        self.assertNotEqual(budget % WindowEngine.WINDOW, 0)    # not a window multiple
+        code, b = self.chat(max_tokens=300)
         self.assertEqual(code, 200, b)
         msg = b["choices"][0]["message"]
-        self.assertEqual(self.thinking(msg), WindowEngine.THOUGHT[:150])
+        self.assertEqual(self.thinking(msg), WindowEngine.THOUGHT[:budget])
         self.assertEqual(msg["content"], WindowEngine.ANSWER)
-        self.assertEqual(len(self.engine.passes[0][1]) - len(self.engine.passes[0][0]), 150, "the pass was capped")
+        self.assertEqual(len(self.engine.passes[0][1]) - len(self.engine.passes[0][0]), budget, "the pass was capped")
+        self.assertTrue(self.engine.continuations)
+        self.assertTrue(all("clip=1" not in keys for keys in self.engine.continuations))
         self.assert_extends()
 
     def test_a_clipped_cap_stops_soon_and_keeps_the_window(self):
@@ -130,6 +139,8 @@ class BudgetWrap(unittest.TestCase):
         msg = b["choices"][0]["message"]
         self.assertEqual(msg["content"], WindowEngine.ANSWER)
         self.assertEqual(b["choices"][0]["finish_reason"], "stop")
+        self.assertTrue(self.engine.continuations)
+        self.assertTrue(all("clip=1" in keys for keys in self.engine.continuations))
         self.assert_extends()
 
     def test_a_cap_over_the_context_is_a_400_before_any_token(self):
@@ -154,7 +165,7 @@ class BudgetWrap(unittest.TestCase):
         code, b = self.chat()
         self.assertEqual(code, 200, b)
         msg = b["choices"][0]["message"]
-        self.assertEqual(msg["reasoning_content"], self.engine.THOUGHT[:self.clipped_budget()] + "\n")
+        self.assertEqual(self.thinking(msg), self.engine.THOUGHT[:self.clipped_budget()])
         self.assertEqual(msg["content"], WindowEngine.ANSWER)
         self.assertEqual(b["choices"][0]["finish_reason"], "stop")
 

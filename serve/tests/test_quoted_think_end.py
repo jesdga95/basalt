@@ -143,5 +143,36 @@ class QuoteBeforeTheTag(MentionCase):
                    "plan\n" + mention + "\ndone\n", "answer")
 
 
+class FenceBehindTheTag(MentionCase):
+    """An answer that opens a code block right behind the tag: the tag's own line ends in a fence, so the backtick
+    before it pairs with the one the answer's fence starts with and the whole answer read as a mention."""
+
+    CASES = (   # shapes from live turns: the thinking's last line ends inline code, or a fence it closes
+        ("We need crontab line: `30 2 * * 0 /opt/backup.sh`", "```\n30 2 * * 0 /opt/backup.sh\n```"),
+        ("Commands:\n```\nadb shell pm uninstall --user 0 x\n```", "```\nadb shell pm uninstall --user 0 x\n```"),
+        ("That's it.\n```", "```bash\nadb shell pm list packages -3\n```"),
+    )
+
+    def test_a_fence_behind_the_tag_starts_the_answer(self):
+        for thought, answer in self.CASES:
+            with self.subTest(thought=thought[-24:]):
+                self.check(thought + THINK_END + answer, thought, answer)
+
+    def test_a_pair_of_backticks_around_the_tag_is_still_a_mention(self):
+        # one backtick behind and one ahead: the model writing the tag inside a pair of quotes, the run behind it
+        # stopping at the second backtick, short of a fence
+        mention = "the marker `" + THINK_END + "` appears once"
+        self.check("plan\n" + mention + "\ndone\n" + THINK_END + "\n\nanswer",
+                   "plan\n" + mention + "\ndone\n", "answer")
+
+    def test_a_single_backtick_behind_the_tag_holds_until_the_rest_arrives(self):
+        # at width 1 the backticks behind the tag arrive one at a time; the decision waits for the third
+        for width in WIDTHS:
+            with self.subTest(width=width):
+                r, c = split("plan\n```" + THINK_END + "```\ncode\n```", width)
+                self.assertEqual(r, "plan\n```")
+                self.assertEqual(c, "```\ncode\n```")
+
+
 if __name__ == "__main__":
     unittest.main()

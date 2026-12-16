@@ -13,8 +13,8 @@
 // in a scattered order and kept at most `max_inflight` deep, so a chunk's reads can run while the previous chunk
 // computes.
 //
-// THE ROW CACHE IS NOT THE TABLE. It keeps rows this process has already fetched (90 bytes each, bounded,
-// clock eviction). Within one long prompt a fraction of rows recur. Capacity 0 disables it.
+// The cache allocates eight bytes of index per slot up front and row data in blocks of up to 4096 slots on demand.
+// Each set evicts its least recently used row. Capacity rounds down to a multiple of eight. Zero disables it.
 #pragma once
 
 #include "basalt/platform/direct_file.hpp"
@@ -61,20 +61,14 @@ public:
     /// `row_bytes`: one row's size in the file (90 IQ4_NL, 160 FP8), at most one page.
     bool open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
               uint64_t cache_rows, std::string& err, uint32_t row_bytes = ROW_BYTES);
-    /// Opens the table through a read-only memory map (`--ple-io ram`) instead of unbuffered SSD reads. With `lock`
-    /// true, calls `lock_ram()` immediately; with `lock` false, maps the range so callers can account for `ram_bytes()`
-    /// while sizing other host tiers and call `lock_ram()` afterwards. `issue` copies straight from the map.
-    bool open_ram(const std::string& path, uint64_t table_offset, uint64_t n_rows, std::string& err,
-                  uint32_t row_bytes = ROW_BYTES, bool lock = true);
-    /// Locks every page of the RAM-mapped table via `platform::lock_view` (reporting progress under `ngram`), and
-    /// touches any remaining pages into the OS page cache if locking is refused or incomplete. No-op in direct mode.
-    void lock_ram();
+    /// Rows of a table held whole in memory (`--ple-io ram`) instead of per-lookup SSD reads: `rows` is the table,
+    /// `n_rows` rows of `row_bytes`, which the opener keeps in memory until close() and fills before the first
+    /// issue() (core::RamTable takes the memory and queues the fill in the start's one pass).
+    bool open_ram(const uint8_t* rows, uint64_t n_rows, std::string& err, uint32_t row_bytes);
     uint32_t row_bytes() const;
     void close();
     bool is_open() const;
-    /// Whether `lock_ram` locked every page of the table in RAM. False in direct mode or when locking was incomplete.
-    bool locked() const;
-    /// Table bytes held in RAM by `open_ram` (0 in direct mode or when closed).
+    /// Bytes of the table `open_ram` reads from memory (0 in direct mode or when closed).
     uint64_t ram_bytes() const;
 
     /// Start fetching `n` rows; row i's raw bytes land at `out_raw + row_bytes * i`. `out_raw` must stay valid

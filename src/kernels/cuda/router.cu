@@ -111,51 +111,78 @@ router_logits_kernel(const float* __restrict__ x, const W* __restrict__ gate, in
                       n_expert, row, red);
 }
 
-// The same logits, G gate rows a block: a token's float4 is read once for the G rows. Each (row, token) sum runs in exactly
-// router_logits_row's order (thread columns, then the warp tree, then the warps in order), so the bits are the same; for
-// n_embd = 4 * NV * kLogitThreads.
-template <typename W, int NV, int G>
-__global__ void __launch_bounds__(kLogitThreads)
-router_logits_rows_kernel(const float* __restrict__ x, const W* __restrict__ gate, int n_embd, int n_expert, int n_tokens,
-                          float* __restrict__ logits) {
-    __shared__ float red[G][kMaxTok * (kLogitThreads / 32)];
-    const int r0 = blockIdx.x * G, t0 = blockIdx.y * kMaxTok, nt = min(kMaxTok, n_tokens - t0);
+// The same logits, MT token vectors held in registers per thread while sweeping e_per_block gate rows from L2:
+// x is read once (or a few times for smaller T) instead of once per small expert group. Each (row, token) sum runs in
+// router_logits_row's exact order (thread columns, then the warp tree, then the warps in order), so the bits match.
+template <typename W, int NV, int MT>
+__device__ void router_logits_xreg_stage(const float* __restrict__ x, const W* __restrict__ gate, int n_embd,
+                                         int n_expert, int n_tokens, int e_per_block, int bx, int by,
+                                         float* __restrict__ logits, float (*red)[kLogitThreads / 32][32]) {
+    constexpr int kWarps = kLogitThreads / 32;
+    constexpr int kBatchE = 32;
+    static_assert(MT <= kWarps && kBatchE <= 32, "router_logits_xreg_stage epilogue assumes MT <= kWarps and kBatchE <= 32");
+
+    const int e0 = bx * e_per_block;
+    const int e1 = min(e0 + e_per_block, n_expert);
+    const int t0 = by * MT;
+    const int nt = min(MT, n_tokens - t0);
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    float4 w[G][NV];
+
+    float4 xv[MT][NV];
 #pragma unroll
-    for (int g = 0; g < G; ++g)
+    for (int t = 0; t < MT; ++t) {
+        if (t < nt) {
+            const float4* xr = reinterpret_cast<const float4*>(x + (size_t) (t0 + t) * n_embd);
 #pragma unroll
-        for (int c = 0; c < NV; ++c) w[g][c] = load_w4(gate + (size_t) (r0 + g) * n_embd, threadIdx.x + c * kLogitThreads);
-    for (int t = 0; t < nt; ++t) {
-        const float4* xv = reinterpret_cast<const float4*>(x + (size_t) (t0 + t) * n_embd);
-        float acc[G];
+            for (int c = 0; c < NV; ++c) xv[t][c] = xr[threadIdx.x + c * kLogitThreads];
+        } else {
 #pragma unroll
-        for (int g = 0; g < G; ++g) acc[g] = 0.f;
+            for (int c = 0; c < NV; ++c) xv[t][c] = make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+    }
+
+    for (int eb = e0; eb < e1; eb += kBatchE) {
+        const int ne = min(kBatchE, e1 - eb);
+        for (int g = 0; g < ne; ++g) {
+            const W* ge = gate + (size_t) (eb + g) * n_embd;
+            float acc[MT];
 #pragma unroll
-        for (int c = 0; c < NV; ++c) {
-            const float4 v = xv[threadIdx.x + c * kLogitThreads];
+            for (int t = 0; t < MT; ++t) acc[t] = 0.f;
 #pragma unroll
-            for (int g = 0; g < G; ++g) {
-                acc[g] = fmaf(w[g][c].x, v.x, acc[g]);
-                acc[g] = fmaf(w[g][c].y, v.y, acc[g]);
-                acc[g] = fmaf(w[g][c].z, v.z, acc[g]);
-                acc[g] = fmaf(w[g][c].w, v.w, acc[g]);
+            for (int c = 0; c < NV; ++c) {
+                const float4 wc = load_w4(ge, threadIdx.x + c * kLogitThreads);
+#pragma unroll
+                for (int t = 0; t < MT; ++t) {
+                    acc[t] = fmaf(wc.x, xv[t][c].x, acc[t]);
+                    acc[t] = fmaf(wc.y, xv[t][c].y, acc[t]);
+                    acc[t] = fmaf(wc.z, xv[t][c].z, acc[t]);
+                    acc[t] = fmaf(wc.w, xv[t][c].w, acc[t]);
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < MT; ++t) {
+                const float sum = warp_sum(acc[t]);
+                if (lane == 0) red[t][warp][g] = sum;
             }
         }
+        __syncthreads();
+        if (warp < nt && lane < ne) {
+            float s = 0.f;
 #pragma unroll
-        for (int g = 0; g < G; ++g) {
-            const float sum = warp_sum(acc[g]);
-            if (lane == 0) red[g][t * (kLogitThreads / 32) + warp] = sum;
+            for (int i = 0; i < kWarps; ++i) s += red[warp][i][lane];
+            logits[(size_t) (t0 + warp) * n_expert + eb + lane] = s;
         }
+        if (eb + kBatchE < e1) __syncthreads();
     }
-    __syncthreads();
-    const int g = threadIdx.x / kMaxTok, t = threadIdx.x % kMaxTok;
-    if (g < G && t < nt) {
-        float s = 0.f;
-#pragma unroll
-        for (int i = 0; i < kLogitThreads / 32; ++i) s += red[g][t * (kLogitThreads / 32) + i];
-        logits[(size_t) (t0 + t) * n_expert + r0 + g] = s;
-    }
+}
+
+template <typename W, int NV, int MT>
+__global__ void __launch_bounds__(kLogitThreads)
+router_logits_xreg_kernel(const float* __restrict__ x, const W* __restrict__ gate, int n_embd, int n_expert,
+                          int n_tokens, int e_per_block, float* __restrict__ logits) {
+    __shared__ float red[MT][kLogitThreads / 32][32];
+    router_logits_xreg_stage<W, NV, MT>(x, gate, n_embd, n_expert, n_tokens, e_per_block, (int) blockIdx.x,
+                                        (int) blockIdx.y, logits, red);
 }
 
 __device__ __forceinline__ float sqrt_softplus(float x) {
@@ -424,21 +451,26 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
         throw std::invalid_argument("router: unsupported geometry");
     cudaStream_t st = (cudaStream_t) stream;
     constexpr int kLaunchTok = kMaxTok * 65535;   // grid.y limit
-    // a prompt's many tokens: gate rows four to a block where a thread's columns fit (the same bits, a quarter of the reads of x)
-    constexpr int kRowsG = 4;
-    const bool rows4 = n_tokens >= kRowsMinTok && a.n_embd == 4 * 3 * kLogitThreads && a.n_expert % kRowsG == 0;
-    const bool rows4w = n_tokens >= kRowsMinTok && a.n_embd == 4 * 5 * kLogitThreads && a.n_expert % kRowsG == 0;
+    // a prompt's many tokens: cache kXregTok token vectors in registers and sweep experts from L2
+    constexpr int kXregTok = 4;
+    const bool xreg3 = a.n_embd == 4 * 3 * kLogitThreads;
+    const bool xreg5 = a.n_embd == 4 * 5 * kLogitThreads;
     const bool rows2_2304 = n_tokens >= 2 && a.n_embd == 2304 && a.n_expert % 2 == 0;
     for (int t0 = 0; t0 < n_tokens; t0 += kLaunchTok) {
         const int nt = n_tokens - t0 < kLaunchTok ? n_tokens - t0 : kLaunchTok;
-        if (rows4) {
-            router_logits_rows_kernel<W, 3, kRowsG><<<dim3(a.n_expert / kRowsG, (nt + kMaxTok - 1) / kMaxTok), kLogitThreads, 0, st>>>(
-                x + (size_t) t0 * a.n_embd, gate, a.n_embd, a.n_expert, nt, logits + (size_t) t0 * a.n_expert);
-            continue;
-        }
-        if (rows4w) {
-            router_logits_rows_kernel<W, 5, kRowsG><<<dim3(a.n_expert / kRowsG, (nt + kMaxTok - 1) / kMaxTok), kLogitThreads, 0, st>>>(
-                x + (size_t) t0 * a.n_embd, gate, a.n_embd, a.n_expert, nt, logits + (size_t) t0 * a.n_expert);
+        if (nt >= kRowsMinTok && (xreg3 || xreg5)) {
+            const int blocks_e = nt >= 1024 ? 1 : nt >= 512 ? 2 : nt >= 256 ? 4 : 8;
+            const int e_per_block = (a.n_expert + blocks_e - 1) / blocks_e;
+            const int gx = (a.n_expert + e_per_block - 1) / e_per_block;
+            const dim3 grid(gx, (nt + kXregTok - 1) / kXregTok);
+            if (xreg3)
+                router_logits_xreg_kernel<W, 3, kXregTok><<<grid, kLogitThreads, 0, st>>>(
+                    x + (size_t) t0 * a.n_embd, gate, a.n_embd, a.n_expert, nt, e_per_block,
+                    logits + (size_t) t0 * a.n_expert);
+            else
+                router_logits_xreg_kernel<W, 5, kXregTok><<<grid, kLogitThreads, 0, st>>>(
+                    x + (size_t) t0 * a.n_embd, gate, a.n_embd, a.n_expert, nt, e_per_block,
+                    logits + (size_t) t0 * a.n_expert);
             continue;
         }
         if constexpr (std::is_same_v<W, float>) {

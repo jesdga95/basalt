@@ -38,7 +38,8 @@ def engine_key(bias: dict[int, float] | None) -> str:
     `normalize` makes it, is sent: a request body (whose JSON keys are strings) cannot carry one."""
     if not bias or not all(isinstance(i, int) and isinstance(b, float) for i, b in bias.items()):
         return ""
-    return " logit_bias=" + ",".join(f"{i}:{b:g}" for i, b in sorted(bias.items()))
+    # Default :g rounds -99.99999 to -100, which the engine treats as a token ban.
+    return " logit_bias=" + ",".join(f"{i}:{b:.9g}" for i, b in sorted(bias.items()))
 
 
 def checked(req: dict, engine) -> dict[int, float]:
@@ -52,6 +53,6 @@ def checked(req: dict, engine) -> dict[int, float]:
     bias = normalize(req.get("logit_bias"), vocab if known else None)
     if bias and started and not known:
         raise ValueError("logit_bias: this engine build cannot apply token biases")
-    if bias and getattr(engine, "batch", 0):
-        raise ValueError("logit_bias: not supported with parallel slots (--parallel)")
+    if bias and getattr(engine, "batch", 0) and not (isinstance(info, dict) and info.get("slot_bias")):
+        raise ValueError("logit_bias: not supported beside other slots on this model")
     return bias

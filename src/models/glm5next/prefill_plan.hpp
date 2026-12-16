@@ -85,11 +85,11 @@ inline uint64_t window_units(const Geometry& g, uint64_t context, int tokens) {
                              + 8                                       // the two constant collapse rows
                              + K * E + 3 * K                           // a prompt's expert rows, row map, identity, tokens
                              + 3 * F                                   // ... a launch's gate/up and SwiGLU rows
-                             + (pad512(E) + pad512(F)) * 9 / 32 + 1;   // ... and both products' q8_1 activations
+                             + (2 * pad512(E) + pad512(F)) * 9 / 32 + 2;  // ... and chunk + launch q8_1 activations
     // ... and the rows a window holds once, per window rather than per token
     const uint64_t per_window = 4 * D + g.n_head                        // the recurrence's inputs for one token
                               + 4 * g.kpool * idw                      // the pool staging's slack
-                              + kPromptTile + 2 * 4608 + 8 * 64;       // the prompt path's tile slack, its q8_1 blocks'
+                              + kPromptTile + 3 * 4608 + 9 * 64;       // the prompt path's tile slack, its q8_1 blocks'
                                                                         // fixed part and its blocks' rounding
     // The per-token score row and the pool member table: what the context, not the chunk, decides.
     const uint64_t context_rows = n_pool * (T + (uint64_t) g.kpool);

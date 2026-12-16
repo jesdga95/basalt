@@ -1,4 +1,6 @@
-"""Shared helpers for quality suite v2: token roles from Gemma 4 chat markup, reference-file IO."""
+"""Shared helpers for quality suite v2: the chat family of a checkpoint, token roles from its chat markup (Gemma 4, Qwen4),
+reference-file IO."""
+import json, os
 import numpy as np
 
 # role codes per token: 0 = BOS/none, 1 = assistant (generated, scored headline), 2 = user/system/template/tool-response
@@ -53,6 +55,53 @@ def token_roles(ids, S, model_id):
             continue
         i += 1
     return roles
+
+
+def chat_family(model_dir):
+    """The chat markup a checkpoint uses, from its config.json model_type: "gemma4" or "qwen4"."""
+    mt = json.load(open(os.path.join(model_dir, "config.json"))).get("model_type", "")
+    for fam in ("gemma4", "qwen4"):
+        if mt.startswith(fam): return fam
+    raise SystemExit(f"{model_dir}: model_type {mt!r} has no chat markup in tools/quality_suite (Gemma 4 and Qwen4 do)")
+
+
+def qwen4_special_ids(tok):
+    n = ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "<|endoftext|>"]
+    return {k: tok.convert_tokens_to_ids(k) for k in n}
+
+
+def qwen4_roles(ids, S, assistant_id):
+    """Role per token for Qwen4's chat encoding. Assistant span: after "<|im_start|> assistant \n" and the prefilled think
+    block ("<think></think>" with thinking off) up to and including "<|im_end|>"; a tool call ("<tool_call>" ...
+    "</tool_call>") is generated text and the "<|im_end|>" after it is the stop that hands over to the tool. Tool results are
+    their own "<|im_start|>tool" turn, role 2 like the system and user turns and the newline after each "<|im_end|>"."""
+    roles = np.full(len(ids), ROLE_OTHER, dtype=np.uint8)
+    i, n = 0, len(ids)
+    while i < n:
+        if ids[i] == S["<|im_start|>"] and i + 1 < n and ids[i + 1] == assistant_id:
+            j = i + 3  # role name and newline
+            if j < n and ids[j] == S["<think>"]:
+                while j < n and ids[j] != S["</think>"]:
+                    j += 1
+                j += 1
+            while j < n:
+                roles[j] = ROLE_ASSISTANT
+                j += 1
+                if ids[j - 1] == S["<|im_end|>"]:
+                    break
+            i = j
+            continue
+        i += 1
+    return roles
+
+
+def chat_roles(family, tok):
+    """roles(ids) for a checkpoint's chat family (token_roles for Gemma 4, qwen4_roles for Qwen4)."""
+    if family == "qwen4":
+        S, aid = qwen4_special_ids(tok), tok.tokenize_segment("assistant")[0]
+        return lambda ids: qwen4_roles(ids, S, aid)
+    S, model_id = special_ids(tok), tok.encode("model", add_special_tokens=False)[0]
+    return lambda ids: token_roles(ids, S, model_id)
 
 
 def smoke_convs(conv_off, stride=20, max_len=5000):

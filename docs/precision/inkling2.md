@@ -131,6 +131,11 @@ PPL 7.0714. transformers' implementation on the CPU agrees with it (chunks 0 and
 | MX8 pack, 100 chunks, the sm_120 prompt and decode kernels | 0.00441 | 97.22% | 7.0647 |
 | MX8 pack, 100 chunks, `--kv fp8`, pinned `--expert-cache 900` (RTX 5070, 250 W; 52.4% VRAM hits) | 0.00452 | 97.20% | 7.0688 (base 7.0633) |
 | MX8 pack, 100 chunks, `--kv nvfp4`, pinned `--expert-cache 900` (RTX 5070, 250 W; 52.4% VRAM hits) | 0.00673 | 96.30% | 7.0823 (base 7.0633) |
+| MX8 pack, 100 chunks, T 1, base rebuilt with llama.cpp b12777 (RTX 5090, 600 W) | 0.00285 | 97.65% | 7.0734 (base 7.0617) |
+| GSQ-RCO IQ3_S pack (ISTA-DASLab's GGUF, converted by `tools/convert/inkling2_gguf.py`), the same run | 0.04001 | 91.84% | 7.2764 (base 7.0617) |
+
+The GSQ-RCO pack keeps ISTA-DASLab's IQ1_S to IQ3_S gate/up and Q2_0/IQ4_NL down experts as stored, so its cost is the
+quantization's own: it is an opt-in pack for cards the release pack does not fit, not a default.
 
 Which RAM experts have a card copy changes their arithmetic (the card's q8_1 activations against the CPU's Q8_0), so
 placement is part of the result. With copies ranked by lookups per token and

@@ -42,6 +42,8 @@ jobs:
           DRY_RUN_INPUT: ${{ inputs.dry_run }}
         with:
           script: |
+            // every call takes the current REST API version: the 2022-11-28 default marks issues.update deprecated
+            github.hook.before('request', (options) => { options.headers['x-github-api-version'] = '2026-03-10'; });
             const MAINTAINERS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
             const SKIP_LABEL = 'keep-open';
             const MESSAGE = "This issue was closed because of inactivity. If it's still happening, reply here with the details and we'll reopen it.";

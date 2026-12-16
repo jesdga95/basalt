@@ -5,7 +5,7 @@ import argparse, json, sys, time, hashlib, os
 import numpy as np
 from safetensors.numpy import save_file
 from transformers import AutoTokenizer
-from common import special_ids, token_roles
+from common import chat_family, chat_roles
 
 ap = argparse.ArgumentParser()
 ap.add_argument("corpus"); ap.add_argument("out")
@@ -21,16 +21,18 @@ if not os.path.isdir(args.model): ap.error(f"--model {args.model}: not a directo
 if not os.path.isfile(args.corpus): ap.error(f"{args.corpus}: no such corpus file")
 corpus, out, limit, MODEL_DIR = args.corpus, args.out, args.limit, args.model
 CUM_STOP, CAP = 1 - 1e-6, 256
-tok = AutoTokenizer.from_pretrained(MODEL_DIR)
-S = special_ids(tok); model_id = tok.encode("model", add_special_tokens=False)[0]
+FAMILY = chat_family(MODEL_DIR)
+tok = AutoTokenizer.from_pretrained(MODEL_DIR, trust_remote_code=FAMILY == "qwen4")  # Qwen4's tokenizer is the checkpoint's own code
+roles_of = chat_roles(FAMILY, tok)
 recs = [json.loads(l) for l in open(corpus)][:limit]
 for r in recs:
     r["ids"] = np.array(r["ids"], dtype=np.int32)
-    r["roles"] = token_roles(r["ids"].tolist(), S, model_id)
+    r["roles"] = roles_of(r["ids"].tolist())
 
 import vllm
 from vllm import LLM, SamplingParams
 _kw = dict(moe_backend=args.moe_backend) if args.moe_backend else {}
+if FAMILY == "qwen4": _kw["trust_remote_code"] = True
 llm = LLM(MODEL_DIR, dtype="bfloat16", cpu_offload_gb=args.offload_gb, max_model_len=args.max_model_len, max_num_seqs=64, gpu_memory_utilization=0.92,
           max_num_batched_tokens=4096, enable_prefix_caching=False, max_logprobs=CAP, seed=0, **_kw)
 sp = SamplingParams(temperature=0, max_tokens=1, prompt_logprobs=CAP, detokenize=False)

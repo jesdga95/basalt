@@ -71,6 +71,27 @@ void native_q8_0_mmvq_segments(const void* weights, const Q80Segments& seg, int 
 void native_q8_0_mmvq_heads(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int n_heads,
                             void* stream);
 
+// The int8-row form (kNativeI8Row as a native type): int8 codes [n_out][n_in], then one FP32 scale per row (the pack's
+// dense_i8 copies). The planes' chain (native_q8_planes_mmvq) with every block's d_w 1, then the sum times the row's
+// scale: bitwise the same at every column count, and segments the same as their own calls. n_in a multiple of 256.
+constexpr int kNativeI8Row = 1001;
+void native_i8row_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+/// native_swiglu_quantize_q8_1 of gate/up and then native_i8row_mmvq of it in one launch (each block quantizes the
+/// input into its shared memory): the same bits as the two.  1 to 3 columns, n_in a multiple of 512 up to 8192.
+bool native_i8row_swiglu_down_supported(int n_in, int ncols, const void* weights);
+void native_i8row_swiglu_down(const float* gate, const float* up, const void* weights, float* y, int n_in, int n_out,
+                              int ncols, void* stream);
+/// Up to 3 int8-row matrices of one input (each its own allocation, 16-byte aligned) in one launch where the columns are
+/// at most 3 and n_in a multiple of 512, else a native_i8row_mmvq each: the same bits as native_i8row_mmvq either way.
+struct I8RowMat {
+    const void* w;
+    float* y;
+    int n_out;
+};
+void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, int n_in, int ncols, void* stream);
+void native_i8row_mmvq_segments(const void* weights, int total_rows, const Q80Segments& seg, int n_in, int ncols,
+                                void* stream);
+
 // Q8_0 MMVQ over plane-separated weights (wgemm::q8_planes: int8 codes [total_rows][n_in], then fp16 scales
 // [total_rows][n_in / 32]; shares the code plane zero-copy with prefill::q8), n_in a multiple of 128. One summation order
 // at every column count (each block's exact integer dot, then one fp32 chain over the blocks in order), so a column's
@@ -113,6 +134,15 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
 void native_q6_k_mmvq_rows(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in, int n_out,
                            void* stream);
 
+/// The shared expert of one token on Q6_K gate/up/down in three launches: out = (down . q8_1(silu(gate . q8_1(x)) *
+/// (up . q8_1(x)))) * sigmoid(w_gate_inp . x), every value the bits of native_quantize_q8_1, native_mmvq,
+/// native_swiglu_quantize_q8_1, native_mmvq, bf16_gemv_fp32_mmvf and the sigmoid scale run one after the other.
+/// x_q8_1: x's q8_1 rows; gate, up: n_ff floats each; g: one float. native_shexp_q6k_ok says whether the types and widths qualify.
+bool native_shexp_q6k_ok(int gate_type, int up_type, int down_type, int n_embd, int n_ff);
+void native_shexp_q6k(const float* x, void* x_q8_1, const void* w_gate, const void* w_up, const void* w_down,
+                      const uint16_t* w_gate_inp, float* gate, float* up, float* g, float* out, int n_embd, int n_ff,
+                      void* stream);
+
 void native_q4_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream);
 
@@ -130,6 +160,18 @@ void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
 // Q6_K=14, IQ4_NL=20, IQ4_XS=23, Q2_0=42. Unsupported IDs throw in the byte-count
 // and launch helpers; only the
 // capability query returns false.
+/// MXFP8 (type 46: block_mxfp8 rows, 4 UE8M0 scales then 128 E4M3 codes in 132 bytes per 128 values; n_in a multiple of
+/// 128) and BF16 (type 30: rows of n_in BF16 values, n_in a multiple of 32, the weights 8-byte aligned) on tensor cores:
+/// each 32-value block's exact dot with the Q8_1 block on mma.m16n8k16 (E4M3 and int8 as f16; BF16 and int8 as bf16),
+/// times d_x d_w into fp32, in one fixed order (src/kernels/cuda/native_mmvq_mx.cu). n_out a multiple of 16, any ncols;
+/// every column bitwise equal to a single-column call.
+void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+/// Two equal-shape MXFP8 matrices sharing one Q8_1 activation buffer in one launch: each output is bitwise equal to its
+/// own native_mxfp8_mmvq call.
+void native_mxfp8_mmvq_pair(const void* weights0, const void* weights1, const void* x_q8_1, float* y0, float* y1,
+                            int n_in, int n_out, int ncols, void* stream);
+void native_bf16_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+
 bool native_mmvq_supported(int ggml_type) noexcept;
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,

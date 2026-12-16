@@ -1,0 +1,34 @@
+{
+  "submitter": "juncodiego",
+  "date": "2026-12-07",
+  "commit": "bf55f01d0f",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "5.0 x8"
+    }
+  ],
+  "ram_gib": 48,
+  "cpu": "Intel Core i7-14700KF, 20 cores",
+  "ram_gbps": 50.3,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 7851.2,
+  "prefill_64k_tps": 8545.0,
+  "decode_tps": 287.7,
+  "decode_conv_tps": 173.6,
+  "decode_struct_tps": 391.0,
+  "decode_prose_tps": 142.5,
+  "accept_conv_pct": 65.9,
+  "accept_struct_pct": 93.3,
+  "accept_prose_pct": 58.8,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.6,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

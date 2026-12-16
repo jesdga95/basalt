@@ -35,7 +35,7 @@ bool is_nan_bits(uint32_t u) { return (u & 0x7fffffffu) > 0x7f800000u; }
 
 }  // namespace
 
-int main() {
+int run_bf16_bits_test() {
     unsigned long long vs_ggml = 0, vs_previous = 0, nan_lost = 0, nan_inputs = 0, previous_masked = 0;
     uint32_t first_bad = 0;
     bool have_bad = false;

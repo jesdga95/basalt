@@ -1,0 +1,42 @@
+{
+  "submitter": "wadeubuntu",
+  "date": "2026-12-05",
+  "commit": "68f775b3c5",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.7
+    },
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 21.8
+    }
+  ],
+  "ram_gib": 91,
+  "cpu": "Intel Core Ultra 5 250K Plus, 18 cores",
+  "ram_gbps": 83.1,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 5321.8,
+  "prefill_64k_tps": 6689.7,
+  "decode_tps": 304.0,
+  "decode_conv_tps": 200.4,
+  "decode_struct_tps": 378.5,
+  "decode_prose_tps": 179.3,
+  "accept_conv_pct": 73.3,
+  "accept_struct_pct": 98.6,
+  "accept_prose_pct": 65.3,
+  "draft_len_conv": 2.5,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 66661 --kv int8"
+}

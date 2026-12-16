@@ -1,6 +1,6 @@
 // tests/model/stage_tuner_test.cpp - the stage cut that follows a read: a read the stage card is the long pole of moves the cut
 // toward the main card, a balanced read and matched cards keep it, the cut never gives the stage more than the shares did,
-// a short read or a given share changes nothing.
+// a short read, a given share or --reproducible changes nothing.
 #include "basalt/model/stage_tuner.hpp"
 
 #include <algorithm>
@@ -81,6 +81,22 @@ int main() {
         measure(given, 32, end, 0.07, 0.28, chunks, total, stage);
         CHECK(!given.observe(32, chunks, total, stage));
         CHECK(given.cut() == 32);
+    }
+    // the run's rule: the default shares and one stage tune the cut, a given share, more stages or --reproducible keep it
+    {
+        CHECK(basalt::model::stage_tuning_on(false, 1, false));
+        CHECK(!basalt::model::stage_tuning_on(true, 1, false));
+        CHECK(!basalt::model::stage_tuning_on(false, 2, false));
+        CHECK(!basalt::model::stage_tuning_on(false, 1, true));
+        for (const bool repro : {false, true}) {   // the same slow-stage reads move the cut only without --reproducible
+            StageTuner t(end, 32, basalt::model::stage_tuning_on(false, 1, repro));
+            double total, stage;
+            for (const double b : {0.28, 0.5}) {
+                measure(t, t.cut(), end, 0.07, b, chunks, total, stage);
+                t.observe(t.cut(), chunks, total, stage);
+            }
+            CHECK(repro ? t.cut() == 32 : t.cut() > 32);
+        }
     }
     // link_stage_cuts: symmetric links and bandwidth-limited peers keep the bandwidth cut unchanged
     {

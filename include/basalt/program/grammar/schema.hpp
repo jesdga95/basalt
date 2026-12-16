@@ -43,7 +43,7 @@ struct RequestGrammar {
     std::vector<std::string> call_names;      ///< the tools the reply may call, when the request lists them
     bool must_call = false;                   ///< tool_choice "required": a block that opens must be a call
     bool calls = true;                        ///< {"kind":"text"} without "calls": false: every block of the reply is text
-    bool think = true;                        ///< "think": false, the request's thinking is off (a reply of blocks)
+    bool think = true;                        ///< "think": false, the request's thinking is off
 };
 
 /// Builds the grammar from the request's "grammar" JSON object:

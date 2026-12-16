@@ -16,6 +16,20 @@
 
 namespace basalt::program::grammar {
 
+/// Splits str at every occurrence of delimiter (an empty str gives one empty part).
+inline std::vector<std::string> split(const std::string& str, const std::string& delimiter) {
+    std::vector<std::string> parts;
+    size_t start = 0;
+    size_t end = str.find(delimiter);
+    while (end != std::string::npos) {
+        parts.push_back(str.substr(start, end - start));
+        start = end + delimiter.length();
+        end = str.find(delimiter, start);
+    }
+    parts.push_back(str.substr(start));
+    return parts;
+}
+
 /// Unescapes one RFC 6901 JSON Pointer reference token (~1 -> /, ~0 -> ~) in a single left-to-right pass.
 inline bool json_pointer_unescape(std::string_view token, std::string& out) {
     out.clear();
@@ -91,6 +105,7 @@ struct SchemaNode {
     std::vector<SchemaProperty> properties;
     SchemaPtr additional_properties;   ///< null when not allowed
     bool keys_in_order = false;        ///< the keys come in the listed order, the required ones in place
+    bool keys_any_order = false;       ///< keys may come in any order (tool-call objects without a fixed key order)
 };
 
 struct SchemaDocument {
@@ -111,8 +126,14 @@ public:
 
     /// Adds a rule (the name is made safe; an existing rule with other content gets a numeric suffix); returns the name.
     std::string add_rule(const std::string& name, const std::string& rule);
+    /// Adds an XML tool parameter name rule that excludes the schema's declared names.
+    std::string add_extra_parameter_name(const std::string& name, const JsonValue* properties);
     /// Adds the rules for a schema under `name` ("" for the root) and returns the rule name.
     std::string add_schema(const std::string& name, const SchemaNode& schema);
+    /// Excludes `tag` (a tool parameter's closing delimiter) from JSON string terminals emitted by subsequent
+    /// add_schema() calls; an empty string (or a tag containing a character already forbidden raw in JSON strings)
+    /// restores the standard JSON string rules.
+    void set_excluded_string_tag(const std::string& tag);
     /// Throws std::invalid_argument when the schema produced errors.
     void check_errors();
     std::string format_grammar() const;

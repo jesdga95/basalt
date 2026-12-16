@@ -148,6 +148,28 @@ inline const char* ggml_type_name(uint32_t t) {
         return "EXL3R_7";
     case 188:
         return "EXL3R_8";
+    // STQ-Trellis PAIR1 experts (kernels/cpu/exl3_cpu.hpp): 192 + (n - 24) / 2
+    case 192: return "STQ_P1_N24";
+    case 193: return "STQ_P1_N26";
+    case 194: return "STQ_P1_N28";
+    case 195: return "STQ_P1_N30";
+    case 196: return "STQ_P1_N32";
+    case 197: return "STQ_P1_N34";
+    case 198: return "STQ_P1_N36";
+    case 199: return "STQ_P1_N38";
+    case 200: return "STQ_P1_N40";
+    case 201: return "STQ_P1_N42";
+    case 202: return "STQ_P1_N44";
+    case 203: return "STQ_P1_N46";
+    case 204: return "STQ_P1_N48";
+    case 205: return "STQ_P1_N50";
+    case 206: return "STQ_P1_N52";
+    case 207: return "STQ_P1_N54";
+    case 208: return "STQ_P1_N56";
+    case 209: return "STQ_P1_N58";
+    case 210: return "STQ_P1_N60";
+    case 211: return "STQ_P1_N62";
+    case 212: return "STQ_P1_N64";
     default:
         return "?";
     }
@@ -452,10 +474,13 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
 
 // A GGUF-shaped view of a file that is not a GGUF: the metadata and the tensor directory come from elsewhere
 // (a .basalt model file's `meta` section) and every tensor offset is an absolute file offset.  Registered under the
-// file's path, so everything that opens `GgufFile(path)` reads the tensors in place from it.
+// file's path, so everything that opens `GgufFile(path)` reads the tensors in place from it.  A pack in parts is
+// registered under its first part's path, and `data_path` names the part whose bytes the offsets index (the one that
+// holds the `gguf` section).
 struct VirtualGguf {
     std::map<std::string, MetaValue> meta;
-    std::vector<TensorInfo> tensors;   // offset: absolute, from the start of the file
+    std::vector<TensorInfo> tensors;   // offset: absolute, from the start of the data file
+    std::string data_path;             // the file the offsets index; empty: the path it is registered under
 };
 
 inline std::map<std::string, std::shared_ptr<const VirtualGguf>>& gguf_virtual_registry() {
@@ -514,7 +539,10 @@ private:
         // A read-only view: the pages are the cache manager's or page cache's, demand faulted, and nothing here writes
         // to them.
         std::string why;
-        auto m = platform::MappedFile::open_ro(path_, &why);
+        const auto& reg = gguf_virtual_registry();
+        const auto it = range_bytes_ ? reg.end() : reg.find(path_);
+        const bool is_virtual = it != reg.end();
+        auto m = platform::MappedFile::open_ro(is_virtual && !it->second->data_path.empty() ? it->second->data_path : path_, &why);
         if (!m) throw std::runtime_error(why);
         map_ = std::move(*m);
         base_ = map_.data();
@@ -526,9 +554,7 @@ private:
             parse();
             return;
         }
-        const auto& reg = gguf_virtual_registry();
-        const auto it = reg.find(path_);
-        if (it != reg.end()) {
+        if (is_virtual) {
             virtual_ = true;
             meta_ = it->second->meta;
             tensors_ = it->second->tensors;

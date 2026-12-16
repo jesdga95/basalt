@@ -1,4 +1,4 @@
-"""docs/models/models.json, which other sites read: well formed, and one entry for every model name the engine reports."""
+"""docs/models/models.json, which other sites read: well formed, and one entry for every model of the engine's model registry."""
 import json
 import re
 from pathlib import Path
@@ -9,12 +9,8 @@ KEYS = {"id", "name", "type", "maxContext", "input", "maxGpus", "expertsInRam", 
 
 
 def engine_names():
-    names = set()
-    for adapter in (ROOT / "src/models").glob("*/adapter.cpp"):
-        body = re.search(r"model_name\(const core::Json&[^)]*\) const override \{(.*?)\}", adapter.read_text(encoding="utf-8"), re.S)
-        assert body, f"{adapter}: no model_name"
-        names |= set(re.findall(r'"([A-Z][\w.-]*)"', body.group(1)))
-    return names
+    table = (ROOT / "src/models/registry_table.cpp").read_text(encoding="utf-8").split("// registry:begin", 1)[1].split("// registry:end", 1)[0]
+    return set(re.findall(r'^\s*\{"([^"]+)", "', table, re.M))
 
 
 def test_one_entry_per_engine_model():

@@ -20,8 +20,10 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 
 import checkpoint_ernie55 as E  # noqa: E402
+import checkpoint_experts as X  # noqa: E402
 import model_sections as S  # noqa: E402
 from model_file import ModelFile  # noqa: E402
+from test_checkpoint import needs_regex  # noqa: E402
 
 
 def write_safetensors(path: pathlib.Path, tensors: dict[str, tuple[str, np.ndarray]]) -> None:
@@ -281,7 +283,7 @@ class TestCheckpointErnie55(unittest.TestCase):
         rows, cols = 17, 128
         codes = rng.integers(0, 256, size=(rows, cols // 2), dtype=np.uint8)
         scales = rng.integers(100, 140, size=(rows, cols // 32), dtype=np.uint8)
-        packed = E.mxfp4_rows(codes, scales)
+        packed = X.mxfp4_rows(codes, scales)
         got = E.mxfp4_dequant(packed, cols)
         # Reference directly from HF paired nibbles
         nib = np.empty((rows, cols), dtype=np.uint8)
@@ -291,6 +293,7 @@ class TestCheckpointErnie55(unittest.TestCase):
         want = E.MXFP4_VALUES[nib] * sc
         np.testing.assert_array_equal(got, want)
 
+    @needs_regex
     def test_end_to_end_convert_and_verify(self):
         rng = np.random.default_rng(42)
         with tempfile.TemporaryDirectory() as td:
@@ -329,7 +332,7 @@ class TestCheckpointErnie55(unittest.TestCase):
             exp_raw = mf.read("experts")
             c_w1, s_w1 = ref["model.layers.1.block_sparse_moe.experts.0.w1"]
             got_w1 = E.mxfp4_dequant(np.frombuffer(exp_raw[:128 * 4 * 17], dtype=np.uint8), 128)
-            want_w1 = E.mxfp4_dequant(E.mxfp4_rows(c_w1, s_w1), 128)
+            want_w1 = E.mxfp4_dequant(X.mxfp4_rows(c_w1, s_w1), 128)
             np.testing.assert_array_equal(got_w1, want_w1)
 
             # Verify gguf tensors: shapes, types, transforms, and numerical fidelity

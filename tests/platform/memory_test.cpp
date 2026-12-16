@@ -1,8 +1,11 @@
 // tests/platform/memory_test.cpp - lock_resident on 256 MiB (or what the locked-memory limit allows), the RAM floor, the
 // file cache decisions and the read-ahead hint on a mapped file view (CPU only, no GPU, no model; one temp file).
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/working_set.hpp"
 
 #include "basalt/platform/file.hpp"
+
+#include "memory_test_fixture.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -21,12 +24,12 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
 
-namespace {
-uint64_t gib(double g) { return (uint64_t) (g * 1073741824.0); }
+namespace memory_test {
 
 // The file tier's unbuffered choice (true = the file cache keeps its reads, so they stay buffered)
 int file_cache_keeps_cases() {
@@ -571,6 +574,8 @@ int stop_message_cases() {
         {"stalls, other programs", 2.5, stalled, 3.0, 0.5, "and the system stalls on memory (some 75%, full 45%)", false},
         {"no stall reading, the engine grew", 3139.0 / 1024, none, 0.5, 1.5, "RAM low (3139 MiB free < 3161 MiB guard)", true},
         {"other programs' share named", 0.9, calm, 2.0, 0.1, "other programs took 2048 MiB", false},
+        {"engine grew 222 MiB of a 1399 MiB drop", 0.9, calm, 1177.0 / 1024, 222.0 / 1024, "other programs took 1177 MiB", false},
+        {"engine grew 600 MiB of an 800 MiB drop", 0.9, calm, 200.0 / 1024, 600.0 / 1024, "lower --resident-budget-gib", true},
         {"nothing measured", 0.9, calm, 0.0, 0.0, "request stopped", false},
     };
     for (const Case& c : cases) {
@@ -627,55 +632,55 @@ uint64_t lock_test_bytes(bool& reduced) {
     return half >= 16 * page ? half : 0;
 #endif
 }
-// The transparent-hugepage hint on aligned, small, unaligned and null ranges. Whether the OS actually promotes pages
-// depends on kernel policy and is not what the seam promises, so this asserts every shape returns without faulting
-// and leaves bytes intact.
-int hugepages_hint_cases() {
-    using namespace basalt::platform;
+#if !defined(_WIN32)
+// A child process with the given locked-memory limits locks 64 MiB: a soft limit below a hard one that holds the
+// region is raised and the lock completes; a hard limit below the region stops it with the limit and the fix named.
+int memlock_limit_cases() {
     int fail = 0;
-    constexpr uint64_t kHuge = 2ull << 20;
-    constexpr uint64_t kBytes = 2 * kHuge;
-
-    advise_hugepages(nullptr, kHuge);
-    std::printf("hugepages hint %-54s -> returned\n", "null pointer");
-
-    std::vector<uint8_t> small(4096, 0x5a);
-    advise_hugepages(small.data(), 0);
-    advise_hugepages(small.data(), small.size());
-    advise_hugepages(small.data(), kHuge - 1);
-    bool small_ok = true;
-    for (uint8_t b : small) small_ok &= b == 0x5a;
-    std::printf("hugepages hint %-54s -> %s%s\n", "small ranges (< 2 MiB)", small_ok ? "bytes intact" : "bytes CHANGED",
-                small_ok ? "" : "   <-- WRONG");
-    fail |= !small_ok;
-
-    auto* buf = (uint8_t*) alloc_aligned((size_t) kBytes, (size_t) kHuge);
-    if (buf == nullptr) {
-        std::printf("hugepages hint %-54s   <-- alloc_aligned failed\n", "4 MiB aligned allocation");
-        return fail | 1;
+    struct Case { const char* name; uint64_t soft, hard; bool want_ok; };
+    const uint64_t MiB = 1ull << 20;
+    const Case cases[] = {{"soft 8 MiB, hard unlimited", 8 * MiB, ~0ull, true},
+                          {"soft and hard 8 MiB", 8 * MiB, 8 * MiB, false}};
+    for (const Case& c : cases) {
+        const pid_t pid = fork();
+        if (pid == 0) {
+            struct rlimit rl {};
+            rl.rlim_cur = c.soft == ~0ull ? RLIM_INFINITY : (rlim_t) c.soft;
+            rl.rlim_max = c.hard == ~0ull ? RLIM_INFINITY : (rlim_t) c.hard;
+            if (setrlimit(RLIMIT_MEMLOCK, &rl) != 0) _exit(3);   // the parent's own hard limit is below the case
+            const uint64_t bytes = 64 * MiB;
+            void* p = std::malloc(bytes);
+            std::memset(p, 1, bytes);
+            const basalt::platform::LockResult r = basalt::platform::lock_resident(p, bytes);
+            std::printf("memlock %-28s -> ok=%d locked=%llu MiB (%s)\n", c.name, (int) r.ok,
+                        (unsigned long long) (r.locked_bytes >> 20), r.note.c_str());
+            std::fflush(stdout);
+            const bool good = c.want_ok ? (r.ok && r.locked_bytes == bytes)
+                                        : (r.locked_bytes < bytes && r.note.find("ulimit -l") != std::string::npos &&
+                                           r.note.find("LimitMEMLOCK") != std::string::npos);
+            _exit(good ? 0 : 1);
+        }
+        int st = 0;
+        waitpid(pid, &st, 0);
+        const int code = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+        if (code == 3) { std::printf("memlock %-28s -> SKIPPED (this process's hard limit is lower)\n", c.name); continue; }
+        if (code != 0) { std::printf("memlock %-28s -> WRONG\n", c.name); fail = 1; }
     }
-    // Hint before first touch, matching alloc_ram, then verify data survives a second hint and an unaligned interior hint.
-    advise_hugepages(buf, kBytes);
-    for (uint64_t i = 0; i < kBytes; i += 4096) buf[i] = (uint8_t) ((i >> 12) * 17u + 3u);
-    buf[kBytes - 1] = 0xc3;
-    advise_hugepages(buf, kBytes);
-    advise_hugepages(buf + 123, kHuge);
-    bool intact = buf[kBytes - 1] == 0xc3;
-    for (uint64_t i = 0; i < kBytes; i += 4096)
-        intact &= buf[i] == (uint8_t) ((i >> 12) * 17u + 3u);
-    std::printf("hugepages hint %-54s -> %s%s\n", "4 MiB 2 MiB-aligned range", intact ? "bytes intact" : "bytes CHANGED",
-                intact ? "" : "   <-- WRONG");
-    fail |= !intact;
-    free_aligned(buf);
     return fail;
 }
-}  // namespace
+#endif
+}  // namespace memory_test
+
+using namespace memory_test;
 
 int main() {
     int fail_keeps = file_cache_keeps_cases() | ram_reserve_cases() | read_ahead_cases() | drop_view_cases() |
-                    guard_reclaim_cases() | reclaim_due_cases() | exhausted_message_cases() | ram_level_cases() |
+                    working_set_ledger_cases() | guard_reclaim_cases() | reclaim_due_cases() | exhausted_message_cases() | ram_level_cases() |
                     admit_wait_cases() | guard_pause_cases() | stall_parse_cases() | stop_message_cases() |
-                    hugepages_hint_cases();
+#if !defined(_WIN32)
+                    memlock_limit_cases() |
+#endif
+                    hugepages_hint_cases() | thp_defrag_cases() | thp_budget_cases() | collapse_cases();
     bool reduced = false;
     const uint64_t bytes = lock_test_bytes(reduced);
     if (bytes == 0) {
@@ -693,7 +698,6 @@ int main() {
     std::printf("lock_resident: ok=%d locked=%llu KiB of %llu KiB (%s)\n", (int) r.ok,
                 (unsigned long long) (r.locked_bytes >> 10), (unsigned long long) (bytes >> 10), r.note.c_str());
     int fail = !(r.ok && r.locked_bytes == bytes) || fail_keeps;
-    basalt::platform::unlock_resident(p, bytes);
 #if defined(_WIN32)
     // A successful lock proves nothing on its own: an elevated token locks the region with a soft minimum too. The
     // flag readback is what shows the quota call set the minimum as hard, and only a hard minimum keeps the locked
@@ -705,6 +709,17 @@ int main() {
     std::printf("working set: min=%llu KiB max=%llu KiB hard-min=%d%s\n", (unsigned long long) (ws_min >> 10),
                 (unsigned long long) (ws_max >> 10), (int) hard_min, hard_min ? "" : "   <-- WRONG");
     fail |= r.ok && !hard_min;
+#endif
+    basalt::platform::unlock_resident(p, bytes);
+#if defined(_WIN32)
+    // Released, the process's own minimum is back: the locked bytes took their room with them.
+    SIZE_T back_min = 0, back_max = 0;
+    DWORD back_flags = 0;
+    const bool restored = GetProcessWorkingSetSizeEx(GetCurrentProcess(), &back_min, &back_max, &back_flags) &&
+                          back_min < ws_min && !(back_flags & QUOTA_LIMITS_HARDWS_MIN_ENABLE);
+    std::printf("working set after unlock: min=%llu KiB%s\n", (unsigned long long) (back_min >> 10),
+                restored ? "" : "   <-- WRONG");
+    fail |= !restored;
 #endif
     // With a progress callback the lock runs in chunks: the counts only rise and the last one is the whole region.
     std::vector<uint64_t> seen;

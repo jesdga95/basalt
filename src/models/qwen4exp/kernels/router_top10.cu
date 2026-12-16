@@ -57,7 +57,7 @@ constexpr int RT_MAX_THREADS = 512;
 /// One BLOCK per token, so the reductions have somewhere to happen.  `n_tokens` is 1 in decode; the grid keeps
 /// the batch case working without a second code path.
 __global__ void router_top10_kernel(const float* __restrict__ logits, int n_tokens, int n_expert, int k,
-                                    int* __restrict__ ids, float* __restrict__ weights) {
+                                    int* __restrict__ ids, float* __restrict__ weights, bool renorm) {
     // **`s_taken` IS FIRST SO THE OTHER TWO KEEP THEIR ALIGNMENT WITHOUT AN OFFSET PARAMETER**, and `s_p`'s
     // existing `s_ex + n_expert` stays correct because it is relative to `s_ex`.  One byte per expert.
     extern __shared__ unsigned char s_raw[];
@@ -173,7 +173,7 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
     __syncthreads();
 
     // ---- renormalise, with ggml's lower clamp.  Order preserved.
-    if (tid == 0) {
+    if (renorm && tid == 0) {
         double s = 0.0;
         for (int i = 0; i < k; ++i) s += (double) weights[(size_t) t * k + i];
         const double sc = fmax(s, 6.103515625e-05);       // 2**-14
@@ -188,7 +188,7 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
 }  // namespace
 
 void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
-                  void* stream) {
+                  void* stream, bool renorm) {
     if (n_tokens <= 0 || n_expert <= 0 || k <= 0) return;
     if (k > 64) {
         basalt::log::error("basalt", "router_top10: k %d exceeds the kernel's 64", k);
@@ -220,7 +220,7 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
         }
     }
     router_top10_kernel<<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
-        logits, n_tokens, n_expert, k, ids, weights);
+        logits, n_tokens, n_expert, k, ids, weights, renorm);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "router_top10 launch: %s", cudaGetErrorString(e));

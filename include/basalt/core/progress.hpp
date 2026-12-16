@@ -8,6 +8,7 @@
 #pragma once
 
 #include "basalt/log.hpp"
+#include "basalt/platform/process.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -67,7 +68,8 @@ struct GpuLeftRunningExit {
         basalt::log::error("basalt", "the GPU did not finish its work: ending without the CUDA teardown");
         last_look("error");   // the recorder's last look, before the process is gone
         std::fflush(stdout);
-        std::_Exit(1);
+        std::fflush(basalt::log::stream());
+        basalt::platform::hard_exit(1);
     }
 };
 
@@ -99,7 +101,7 @@ constexpr int kStallExit = 70;
     release_gpu_waits(basalt::log::stream());
     std::fflush(stdout);
     std::fflush(basalt::log::stream());
-    std::_Exit(code);
+    basalt::platform::hard_exit(code);
 }
 
 }  // namespace basalt::core

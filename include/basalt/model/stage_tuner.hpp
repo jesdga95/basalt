@@ -35,6 +35,12 @@ private:
     bool active_ = false;
 };
 
+/// Whether a run's reads move the cut: only with the default shares and one stage card, and not under --reproducible
+/// (whose cut must not follow measured times).
+inline bool stage_tuning_on(bool shares_given, int stages, bool reproducible) {
+    return !shares_given && stages == 1 && !reproducible;
+}
+
 /// Caps each peer's prompt-stage layer share to the smaller of its VRAM-bandwidth share (`bw_shares`) and its measured
 /// host-to-device link share (`link_gbps`, card 0 = main). A link-capped peer whose effective share cannot justify at
 /// least two layers receives 0 layers (stays experts-only for decode). Returns `first` of size `n` where card `i`

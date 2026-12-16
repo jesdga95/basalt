@@ -36,8 +36,8 @@ card; the routed experts are 78.0 GiB (about 6 MiB each) and live in RAM, with t
 `--spec` is not raised for this model: it stays at 0, so the pack's next-n block (`blk.45`) drafts only when
 asked, as `--spec 5`. It reads the model's own indexer cells and its
 own latents, and its experts get a tier of their own; a card that cannot compute them warns at load and runs
-every token as a full forward rather than failing the start. `--batch` takes one slot: there is no batch window,
-and the KDA state and conv window belong to one sequence, so a start asking for more is refused.
+every token as a full forward rather than failing the start. The model runs one slot: there is no batch window,
+and the KDA state and conv window belong to one sequence, so it takes no slot flag (`--max-running`).
 
 Drafting does not pay while the routed experts live in CPU RAM. With the UD-IQ3_XXS pack, `--gpu-mode peer` and
 `--max-context 32768`, `--spec 2` gives 31.7 / 35.6 tok/s on the `conv` / `prose` fixtures against 35.5 / 40.7 without

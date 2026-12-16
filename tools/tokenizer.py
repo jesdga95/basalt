@@ -6,6 +6,7 @@ chat template), so no weights are needed. Any byte maps to a printable character
 """
 from __future__ import annotations
 
+import bisect
 import json
 import pathlib
 import sys
@@ -80,7 +81,7 @@ PRE_PATTERNS = {"joyai-llm": JOYAI_PATTERNS, "hy_v4": JOYAI_PATTERNS, "inkling2"
 PRE_SOURCES = {"joyai-llm": "JOYAI_LLM", "hy_v4": "HY_V4", "inkling2": "GPT4O", "glm4": "CHATGLM4", "glm5": "CHATGLM4"}
 # pre-tokenizers whose checkpoint sets Hugging Face BPE's ignore_merges: a piece that is a vocabulary entry is that token
 # (llama.cpp sets ignore_merges for the same pre-types)
-IGNORE_MERGES = {"inkling2", "glm4", "glm5"}
+IGNORE_MERGES = {"inkling2", "glm4", "glm5", "qwen4"}   # qwen4: the qwen35 split, tiktoken-encoded
 # SentencePiece-style BPE (its normalizer turns a space into U+2581, with byte fallback), as the engine's tokenizer runs it
 # for these models: a span between special tokens is one piece; a piece starts from its characters, each a one-character
 # entry or else its bytes' fallback tokens (<0xNN>, GGUF type 6), U+2581 read as a space; then the merges by rank
@@ -290,11 +291,22 @@ class Tokenizer:
                 out.extend(self.byte_tokens[b] for b in raw)
         return out
 
-    def _encode_matching(self, text: str, pat, plain=()) -> list[int]:
+    def _encode_run(self, text: str, a: int, b: int, cuts: list[int]) -> list[int]:
+        """`text[a:b]` BPE-d, pre-tokenized afresh at each of the sorted `cuts` inside it."""
+        out: list[int] = []
+        for c in cuts[bisect.bisect_right(cuts, a):bisect.bisect_left(cuts, b)]:
+            out.extend(self._encode_plain(text[a:c]))
+            a = c
+        out.extend(self._encode_plain(text[a:b]))
+        return out
+
+    def _encode_matching(self, text: str, pat, plain=(), cuts=()) -> list[int]:
         """Encode `text`, emitting literal `pat` matches as single tokens and BPE-ing the rest. The split is on raw
-        text; matches inside `plain` spans are left to the text around them."""
+        text; matches inside `plain` spans are left to the text around them; the text between two `cuts` is
+        pre-tokenized on its own."""
+        cuts = sorted(cuts)
         if pat is None:
-            return self._encode_plain(text)
+            return self._encode_run(text, 0, len(text), cuts)
         spans: list[tuple[int, int]] = []
         if plain:
             for a, b in sorted((a, b) for a, b in plain if a < b):
@@ -315,17 +327,18 @@ class Tokenizer:
                 if j < n_spans and spans[j][0] <= start:
                     continue
             if start > pos:
-                out.extend(self._encode_plain(text[pos:start]))
+                out.extend(self._encode_run(text, pos, start, cuts))
             out.append(self.special_tokens[m.group(0)])
             pos = m.end()
         if pos < len(text):
-            out.extend(self._encode_plain(text[pos:]))
+            out.extend(self._encode_run(text, pos, len(text), cuts))
         return out
 
-    def encode(self, text: str, parse_special: bool = False, plain=()) -> list[int]:
+    def encode(self, text: str, parse_special: bool = False, plain=(), cuts=()) -> list[int]:
         """Tokenize `text`. `parse_special` governs only type-3 CONTROL literals; type-4 USER_DEFINED ones always match.
-        `plain`: (start, end) spans that stay ordinary text even where they spell a literal."""
-        return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain)
+        `plain`: (start, end) spans that stay ordinary text even where they spell a literal. `cuts`: offsets where
+        pre-tokenizing starts afresh, as if the text on each side were tokenized on its own (an encoder's segments)."""
+        return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain, cuts)
 
     def token_bytes(self, i: int) -> bytes:
         """The raw bytes of one token (a multi-byte character can be split across tokens)."""

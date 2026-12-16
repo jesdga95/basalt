@@ -18,11 +18,12 @@ void add(const float* a, const float* b, float* out, int n, void* stream);
 /// dst[0..n_words) = src[0..n_words) as a kernel, so mapped host memory reaches the device without a copy-engine job.
 void copy_words(const void* src, void* dst, int n_words, void* stream);
 
-/// Most words put_words carries.
+/// Words one put_words launch carries; a longer put takes the wide launch (kPutWordsWide words a launch).
 constexpr int kPutWords = 256;
+constexpr int kPutWordsWide = 3072;
 
-/// dst[0..n_words) = src[0..n_words) (n_words <= kPutWords) for `src` in host memory: the words travel in the kernel's
-/// parameters, so the device never reads host memory, which a busy bus makes slow.
+/// dst[0..n_words) = src[0..n_words) for `src` in host memory: the words travel in the kernel's parameters, so the device
+/// never reads host memory, which a busy bus makes slow.
 void put_words(const void* src, void* dst, int n_words, void* stream);
 
 /// dst[0..n) = src[0..n) (n a multiple of 4, device rows to mapped host memory or back), as a kernel of one vector move
@@ -39,9 +40,10 @@ struct RowPtrs {
 void weighted_sum_row_ptrs(const RowPtrs& rows, const float* w, int n_rows, int n, float* out, void* stream,
                            const float* add = nullptr);
 
-/// Row pointers of a window: token t's k-th routed expert is p[t * n_rows + k].
+/// Row pointers of a window: token t's k-th routed expert is p[t * n_rows + k] (a window of up to kWindowRowPtrs entries).
+constexpr int kWindowRowPtrs = 512;
 struct WindowRowPtrs {
-    const float* p[48];
+    const float* p[kWindowRowPtrs];
 };
 
 /// out[t][i] = sum_k w[t * n_rows + k] * r.p[t * n_rows + k][i] (+ add[t][i]), for t < n_tokens; each token sums in the

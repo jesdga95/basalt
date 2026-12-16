@@ -1,5 +1,6 @@
 // tests/program/grammar_schema_test.cpp - schema-to-GBNF and the tool-call grammar, checked by running JSON text and
 // tool-call text through the parsed grammar.
+#include "grammar_schema_fixture.hpp"
 #include "tool_form_fixture.hpp"
 #include "basalt/program/grammar/grammar.hpp"
 #include "basalt/program/grammar/schema.hpp"
@@ -7,32 +8,8 @@
 #include <cstdio>
 #include <string>
 
-using namespace basalt::program::grammar;
+namespace grammar_schema_test {
 
-static int g_fail = 0;
-#define CHECK(c)                                                              \
-    do {                                                                      \
-        if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; } \
-    } while (0)
-
-static std::shared_ptr<const Grammar> build(const std::string& schema) {
-    std::string err;
-    std::string gbnf = json_schema_to_gbnf(schema, err);
-    if (gbnf.empty()) { std::printf("schema error: %s\n", err.c_str()); return nullptr; }
-    auto g = Grammar::parse(gbnf, err);
-    if (!g) std::printf("grammar error: %s\n--- grammar ---\n%s\n", err.c_str(), gbnf.c_str());
-    return g;
-}
-static bool ok(const std::shared_ptr<const Grammar>& g, const std::string& text) {
-    GrammarState s(g);
-    for (char c : text) if (!s.accept(std::string_view(&c, 1))) return false;
-    return s.accepting();
-}
-static bool pre(const std::shared_ptr<const Grammar>& g, const std::string& text) {
-    GrammarState s(g);
-    for (char c : text) if (!s.accept(std::string_view(&c, 1))) return false;
-    return true;
-}
 
 static void test_scalars() {
     auto b = build(R"({"type":"boolean"})");
@@ -115,8 +92,6 @@ static const char* kTools = R"([
   {"type":"function","function":{"name":"set_flag","parameters":{"type":"object","properties":{"on":{"type":"boolean"},"note":{}},"required":["on"]}}}
 ])";
 
-static bool call_ok(const std::shared_ptr<const Grammar>& g, const std::string& t) { return ok(g, t); }
-
 static void test_tools() {
     std::string err;
     std::string gbnf = tool_call_gbnf(kTools, ToolGrammarOptions{}, err);
@@ -185,6 +160,56 @@ static void test_tools() {
     CHECK(tool_call_gbnf("[{\"parameters\":{}}]", ToolGrammarOptions{}, err).empty());
 }
 
+// A union of bare types is the type list it spells: the same raw values pass or fail in both spellings, so a raw date
+// passes when one of the types is "string". A constrained branch keeps the union a JSON value, also in a tool open to
+// other parameters, whose extra-parameter rule must not take a declared name (#2206).
+static void test_bare_type_unions() {
+    std::string err;
+    auto tool = [&](const std::string& params) {
+        return Grammar::parse(tool_call_gbnf(R"([{"name":"log","parameters":)" + params + "}]", ToolGrammarOptions{}, err), err);
+    };
+    auto closed = [&](const std::string& p) {
+        return tool(R"({"type":"object","properties":{"day":)" + p + R"(},"required":["day"]})");
+    };
+    auto open = [&](const std::string& p) {
+        return tool(R"({"type":"object","properties":{"day":)" + p +
+                    R"(,"note":{"type":"string"}},"additionalProperties":true})");
+    };
+    const std::string head = "<tool_call>\n<function=log>\n";
+    const std::string tail = "</function>\n</tool_call>";
+    auto par = [](const std::string& k, const std::string& v) {
+        return "<parameter=" + k + ">\n" + v + "\n</parameter>\n";
+    };
+    const std::pair<const char*, const char*> spellings[] = {
+        {R"({"anyOf":[{"type":"number"},{"type":"string"}],"description":"YYYY-MM-DD"})", R"({"type":["number","string"]})"},
+        {R"({"oneOf":[{"type":"string"},{"type":"integer"}]})", R"({"type":["string","integer"]})"},
+        {R"({"anyOf":[{"type":"boolean"},{"type":"string","title":"text"}]})", R"({"type":["boolean","string"]})"},
+        {R"({"anyOf":[{"type":"number"},{"type":["string","null"]}]})", R"({"type":["number","string","null"]})"},
+        {R"({"anyOf":[{"type":"number"},{"type":"integer"}]})", R"({"type":["number","integer"]})"},
+    };
+    for (const auto& [u, l] : spellings) {
+        auto gu = closed(u), gl = closed(l), ou = open(u), ol = open(l);
+        CHECK(gu && gl && ou && ol);
+        if (!gu || !gl || !ou || !ol) continue;
+        for (const char* v : {"2026-12-10", "2026", "1.5", "true", "\"x\"", "null"}) {
+            const std::string call = head + par("day", v) + tail;
+            CHECK(call_ok(gu, call) == call_ok(gl, call));
+            CHECK(call_ok(ou, call) == call_ok(ol, call));
+        }
+    }
+    auto date = closed(spellings[0].first);
+    CHECK(date && call_ok(date, head + par("day", "2026-12-10") + tail));
+    for (const char* p : {R"({"anyOf":[{"type":"number"},{"type":"string","enum":["today","yesterday"]}]})",
+                          R"({"anyOf":[{"type":"number"},{"type":"string","maxLength":4}]})"}) {
+        for (const auto& g : {closed(p), open(p)}) {
+            CHECK(g);
+            if (!g) continue;
+            CHECK(!pre(g, head + "<parameter=day>\n2026-12-10"));
+            CHECK(call_ok(g, head + par("day", "2026") + tail));
+        }
+    }
+}
+
 static void test_text_unions() {
     std::string err;
     auto tool = [&](const std::string& param) {
@@ -209,11 +234,21 @@ static void test_text_unions() {
         CHECK(call_ok(g, head + "nope\nline 2 <b>" + tail));
         CHECK(!pre(g, head + "a</parameter>\n<parameter=q>"));      // the closing tag still ends the value
     }
-    // not a plain string: stays the JSON value
-    for (const char* form : {R"({"anyOf":[{"type":"string"},{"type":"integer"}]})",
-                             R"({"anyOf":[{"type":"integer"},{"type":"null"}]})",
+    // A finite union of text choices uses the same raw literals as a string enum, not free text.
+    for (const char* form : {
+             R"({"anyOf":[{"type":"string","enum":["pending","completed"]},{"type":"string","const":"deleted"}]})",
+             R"({"oneOf":[{"enum":["pending","completed"]},{"const":"deleted"}]})"}) {
+        auto choices = tool(form);
+        CHECK(choices && call_ok(choices, head + "pending" + tail) && call_ok(choices, head + "deleted" + tail) &&
+              !call_ok(choices, head + "\"deleted\"" + tail) && !call_ok(choices, head + "other" + tail));
+    }
+    // not a plain string: stays the JSON value (a union of bare types naming a string is raw text like its type list:
+    // test_bare_type_unions)
+    for (const char* form : {R"({"anyOf":[{"type":"integer"},{"type":"null"}]})",
                              R"({"anyOf":[{"type":"string","enum":["a","b"]},{"type":"null"}]})",
                              R"({"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]})",
+                             R"({"anyOf":[{"const":7},{"const":"notes/x.txt"}]})",
+                             R"({"oneOf":[{"const":"notes/x.txt"},{"enum":["notes/x.txt","x"]}]})",
                              R"({"allOf":[{"type":"string"},{"minLength":1}]})"}) {
         auto g = tool(form);
         CHECK(g);
@@ -233,6 +268,15 @@ static void test_text_unions() {
     auto ref = Grammar::parse(tool_call_gbnf(R"([{"name":"w","parameters":{"type":"object","properties":{"p":{"$ref":"#/$defs/s"}},
         "required":["p"],"$defs":{"s":{"type":"string"}}}}])", ToolGrammarOptions{}, err), err);
     CHECK(ref && call_ok(ref, head + "notes/x.txt" + tail));
+    // a $ref into a $defs the schema does not carry (a client dropped it): the branch is any JSON value, so the
+    // tool stays callable and the other parameters keep their constraints
+    auto dangling = tool(R"({"anyOf":[{"$ref":"#/$defs/s"},{"type":"null"}]})");
+    CHECK(dangling);
+    if (dangling) {
+        CHECK(call_ok(dangling, head + "\"png\"" + tail));
+        CHECK(call_ok(dangling, head + "null" + tail));
+        CHECK(!pre(dangling, head + "png"));
+    }
 }
 
 // Parameters sent as a union of objects ({"properties":{},"oneOf":[...]}): the parameters of every variant are allowed,
@@ -441,68 +485,6 @@ static void test_boolean_schemas() {
           err.find("false") != std::string::npos);
 }
 
-// A form with JSON arguments, each call its own block opened by a header that a text block shares.
-static void test_json_args() {
-    ToolForm f;
-    f.call_open = "<|m|>";
-    f.fn_mid = "<|j|>{\"name\":{name},\"args\":";
-    f.fn_close = "}";
-    f.call_close = "<|e|>";
-    f.json_args = true;
-    f.trigger_pattern = "<\\|m\\|>[^<]";
-    const ToolForm saved = tool_form();
-    set_tool_form(f);
-    std::string err;
-    const char* tools = R"([{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"]}},{"name":"ping"}])";
-    auto g = Grammar::parse(tool_call_gbnf(tools, ToolGrammarOptions{}, err), err);
-    CHECK(g);
-    if (g) {
-        const std::string head = "<|m|>get_weather<|j|>{\"name\":\"get_weather\",\"args\":";
-        CHECK(call_ok(g, head + "{\"city\":\"Paris\"}}<|e|>"));
-        CHECK(call_ok(g, head + "{\"city\":\"Paris\",\"days\":3}}<|e|>"));
-        CHECK(!pre(g, head + "{\"days\":3}"));                                  // city is required
-        CHECK(!pre(g, head + "{\"city\":3"));                                   // a string
-        CHECK(!pre(g, "<|m|>get_weather<|j|>{\"name\":\"ping\""));              // the name repeats the call's
-        CHECK(call_ok(g, "<|m|>ping<|j|>{\"name\":\"ping\",\"args\":{}}<|e|>"));
-        CHECK(call_ok(g, head + "{\"city\":\"Oslo\"}}<|e|><|m|>ping<|j|>{\"name\":\"ping\",\"args\":{\"x\":[1]}}<|e|>"));
-    }
-    auto r = grammar_from_request(R"({"kind":"tools","tool_choice":"auto","tools":[{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}}}]})", err);
-    CHECK(r.grammar && r.triggers.patterns.size() == 1 && r.triggers.words.empty());
-    if (r.grammar) {
-        GrammarState s(r.grammar, r.triggers);
-        CHECK(s.accept("<|m|>") && s.accept("<|t|>Let me check.<|e|>") && !s.active());   // a text block: no call
-        CHECK(s.accept("<|m|>") && s.accept("ping") && s.active());
-        CHECK(s.accept("<|j|>{\"name\":\"ping\",\"args\":{\"n\":5}}<|e|>") && s.accepting());
-        GrammarState t(r.grammar, r.triggers);
-        CHECK(t.accept("<|m|>") && !t.allows("pong<|j|>"));
-    }
-    // A model that writes the argument keys sorted: they come in that order, the required ones in place.
-    f.sorted_args = true;
-    set_tool_form(f);
-    const char* sorted = R"([{"name":"search","parameters":{"type":"object","properties":{"query":{"type":"string"},"num_results":{"type":"integer"}},"required":["query"]}},)"
-                         R"({"name":"window","parameters":{"type":"object","properties":{"time_min":{"type":"string"},"time_max":{"type":"string"}}}},)"
-                         R"({"name":"doc","parameters":{"type":"object","properties":{"title":{"type":"string"},"content":{"type":"string"},"folder":{"type":"string"}},"required":["title","content"]}}])";
-    auto sg = Grammar::parse(tool_call_gbnf(sorted, ToolGrammarOptions{}, err), err);
-    CHECK(sg);
-    if (sg) {
-        const std::string s = "<|m|>search<|j|>{\"name\":\"search\",\"args\":";
-        CHECK(call_ok(sg, s + "{\"num_results\":3,\"query\":\"x\"}}<|e|>"));
-        CHECK(call_ok(sg, s + "{\"query\":\"x\"}}<|e|>"));
-        CHECK(!pre(sg, s + "{\"num_results\":3}"));                             // query is required
-        CHECK(!pre(sg, s + "{\"query\":\"x\",\"num_results\""));               // out of order
-        const std::string w = "<|m|>window<|j|>{\"name\":\"window\",\"args\":";
-        CHECK(call_ok(sg, w + "{\"time_max\":\"b\",\"time_min\":\"a\"}}<|e|>"));
-        CHECK(call_ok(sg, w + "{\"time_min\":\"a\"}}<|e|>"));
-        CHECK(call_ok(sg, w + "{}}<|e|>"));
-        CHECK(!pre(sg, w + "{\"time_min\":\"a\",\"time_max\""));
-        const std::string d = "<|m|>doc<|j|>{\"name\":\"doc\",\"args\":";
-        CHECK(call_ok(sg, d + "{\"content\":\"c\",\"folder\":\"f\",\"title\":\"t\"}}<|e|>"));
-        CHECK(call_ok(sg, d + "{\"content\":\"c\",\"title\":\"t\"}}<|e|>"));
-        CHECK(!pre(sg, d + "{\"folder\":\"f\",\"title\""));                      // content is required
-        CHECK(!ok(sg, d + "{\"content\":\"c\"}}<|e|>"));                         // title is required
-    }
-    set_tool_form(saved);
-}
 
 static void test_schema_regressions() {
     std::string err;
@@ -843,123 +825,22 @@ static void test_schema_regressions() {
         CHECK(dgg && ok(dgg, "<tool_call>\n<function=f>\n<parameter=x>\n42\n</parameter>\n</function>\n</tool_call>") &&
               !pre(dgg, "<tool_call>\n<function=f>\n<parameter=x>\nhello"));
     }
+
+    // Large array maxItems wraps a >kMaxRepetition group in (...)? and must parse cleanly
+    for (const char* schema_json : {
+             R"({"type":"array","items":{"type":"string"},"maxItems":2000})",
+             R"({"type":"array","items":{"type":"string"},"maxItems":2001})",
+         }) {
+        auto arr = build(schema_json);
+        CHECK(arr && ok(arr, "[]") && ok(arr, R"(["a"])") && ok(arr, R"(["a","b"])") && !ok(arr, "[1]"));
+    }
 }
 
-static void test_ernie55_tool_form() {
-    ToolForm saved = tool_form();
-    ToolForm ef;
-    ef.call_open = "<ernie:tool_call>\n";
-    ef.call_close = "\n</ernie:tool_call>";
-    ef.fn_open = "<invoke name=\"";
-    ef.fn_mid = "\">";
-    ef.fn_close = "</invoke>";
-    ef.param_open = "<parameter name=\"";
-    ef.param_mid_text = "\">";
-    ef.param_mid_value = "\">";
-    ef.param_close = "</parameter>";
-    ef.text_end = "</parameter>";
-    ef.calls_share_block = true;
-    ef.trigger = "<ernie:tool_call>";
-    set_tool_form(ef);
+}  // namespace grammar_schema_test
 
-    std::string err;
-    const std::string tools = R"([
-        {"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"}},"required":["command"]}},
-        {"name":"ping","parameters":{"type":"object","properties":{}}}
-    ])";
-    auto g = Grammar::parse(tool_call_gbnf(tools, ToolGrammarOptions{}, err), err);
-    set_tool_form(saved);
-    CHECK(g && err.empty());
-    if (!g) return;
+using namespace grammar_schema_test;
 
-    // Single call, multi-param call, zero-param call, and parallel calls in one shared block.
-    CHECK(call_ok(g, "<ernie:tool_call>\n<invoke name=\"bash\"><parameter name=\"command\">ls -la</parameter></invoke>\n</ernie:tool_call>"));
-    CHECK(call_ok(g, "<ernie:tool_call>\n<invoke name=\"bash\"><parameter name=\"command\">ls</parameter><parameter name=\"timeout\">30</parameter></invoke>\n</ernie:tool_call>"));
-    CHECK(call_ok(g, "<ernie:tool_call>\n<invoke name=\"ping\"></invoke>\n</ernie:tool_call>"));
-    CHECK(call_ok(g, "<ernie:tool_call>\n<invoke name=\"bash\"><parameter name=\"command\">pwd</parameter></invoke>\n<invoke name=\"ping\"></invoke>\n</ernie:tool_call>"));
-    // Reject spurious newlines after <invoke name="..."> or </parameter>.
-    CHECK(!pre(g, "<ernie:tool_call>\n<invoke name=\"bash\">\n<parameter name=\"command\">ls</parameter></invoke>\n</ernie:tool_call>"));
-    CHECK(!pre(g, "<ernie:tool_call>\n<invoke name=\"bash\"><parameter name=\"command\">ls</parameter>\n</invoke>\n</ernie:tool_call>"));
-}
-
-static void test_shared_block_tool_form() {
-    // calls_share_block = true accepts adjacent and newline-separated calls inside one block
-    const ToolForm saved = tool_form();
-    ToolForm hf;
-    hf.call_open = "<tool_calls:opensource>";
-    hf.call_close = "</tool_calls:opensource>";
-    hf.fn_open = "<tool_call:opensource>";
-    hf.fn_close = "</tool_call:opensource>";
-    hf.param_open = "<arg_key:opensource>";
-    hf.param_mid_text = "</arg_key:opensource><arg_value:opensource>";
-    hf.param_mid_value = "</arg_key:opensource><arg_value:opensource>";
-    hf.param_close = "</arg_value:opensource>";
-    hf.text_end = "</arg_value:opensource>";
-    hf.calls_share_block = true;
-    hf.trigger = "<tool_calls:opensource>";
-    set_tool_form(hf);
-    std::string err;
-    std::string hg = tool_call_gbnf(R"([{"name":"ping","parameters":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}}])",
-                                    ToolGrammarOptions{}, err);
-    set_tool_form(saved);
-    auto hgg = Grammar::parse(hg, err);
-    CHECK(hgg);
-    const std::string c1 = "<tool_call:opensource>ping<arg_key:opensource>n</arg_key:opensource><arg_value:opensource>1</arg_value:opensource></tool_call:opensource>";
-    const std::string c2 = "<tool_call:opensource>ping<arg_key:opensource>n</arg_key:opensource><arg_value:opensource>2</arg_value:opensource></tool_call:opensource>";
-    CHECK(hgg && ok(hgg, "<tool_calls:opensource>" + c1 + "</tool_calls:opensource>"));
-    CHECK(hgg && ok(hgg, "<tool_calls:opensource>" + c1 + c2 + "</tool_calls:opensource>"));          // adjacent
-    CHECK(hgg && ok(hgg, "<tool_calls:opensource>" + c1 + "\n" + c2 + "</tool_calls:opensource>"));   // newline-separated
-    CHECK(hgg && !ok(hgg, "<tool_calls:opensource>" + c1 + "</tool_calls:opensource><tool_calls:opensource>" + c2 + "</tool_calls:opensource>"));
-}
-
-// A tool whose parameter schema is open takes <parameter=NAME> items it does not declare, as the JSON-schema path does:
-// additionalProperties true (free text), a schema (a value of it), or a schema that declares no properties at all.
-// A tool that declares properties and says nothing about additionalProperties stays closed (#995).
-static void test_open_parameters() {
-    std::string err;
-    auto tool = [&](const std::string& params) {
-        return Grammar::parse(tool_call_gbnf(R"([{"name":"run","parameters":)" + params + "}]", ToolGrammarOptions{}, err), err);
-    };
-    const std::string head = "<tool_call>\n<function=run>\n";
-    const std::string tail = "</function>\n</tool_call>";
-    auto par = [](const std::string& k, const std::string& v) {
-        return "<parameter=" + k + ">\n" + v + "\n</parameter>\n";
-    };
-    // {"type":"object"} declares no properties: any parameter, any value
-    auto any = tool(R"({"type":"object"})");
-    CHECK(any && call_ok(any, head + par("action", "list") + tail));
-    CHECK(any && call_ok(any, head + par("action", "list") + par("filter", "a b") + tail));
-    CHECK(any && call_ok(any, head + tail));
-    // the same when it says additionalProperties: true explicitly
-    auto open = tool(R"({"type":"object","properties":{},"additionalProperties":true})");
-    CHECK(open && call_ok(open, head + par("anything", "goes") + tail));
-    // declared parameters first, then the ones it does not declare
-    auto declared_open = tool(R"({"type":"object","properties":{"mode":{"type":"string"}},"required":["mode"],
-        "additionalProperties":true})");
-    CHECK(declared_open && call_ok(declared_open, head + par("mode", "x") + tail));
-    CHECK(declared_open && call_ok(declared_open, head + par("mode", "x") + par("detail", "all of it") + tail));
-    CHECK(declared_open && !pre(declared_open, head + par("detail", "early")));
-    // a schema for additionalProperties types the values it takes
-    auto typed = tool(R"({"type":"object","additionalProperties":{"type":"integer"}})");
-    CHECK(typed && call_ok(typed, head + par("start", "3") + par("count", "10") + tail));
-    CHECK(typed && !pre(typed, head + par("start", "three")));
-    // a "properties" key, even {}, keeps it closed, as in the JSON path: the tool takes no parameter
-    auto empty = tool(R"({"type":"object","properties":{}})");
-    CHECK(empty && call_ok(empty, head + tail));
-    CHECK(empty && !pre(empty, head + par("action", "list")));
-    // ... unless it says additionalProperties: true
-    auto empty_open = tool(R"({"type":"object","properties":{},"additionalProperties":true})");
-    CHECK(empty_open && call_ok(empty_open, head + par("action", "list") + tail));
-    // closed when it declares properties and additionalProperties: false, or declares properties and says nothing
-    auto closed = tool(R"({"type":"object","properties":{"mode":{"type":"string"}},"required":["mode"],
-        "additionalProperties":false})");
-    CHECK(closed && call_ok(closed, head + par("mode", "x") + tail));
-    CHECK(closed && !pre(closed, head + par("mode", "x") + par("extra", "1")));
-    auto declared = tool(R"({"type":"object","properties":{"mode":{"type":"string"}},"required":["mode"]})");
-    CHECK(declared && !pre(declared, head + par("mode", "x") + par("extra", "1")));
-}
-
-int main() {
+int run_grammar_schema_test() {
     set_test_tool_form();
     test_json_args();
     test_request();
@@ -972,12 +853,15 @@ int main() {
     test_ernie55_tool_form();
     test_shared_block_tool_form();
     test_text_unions();
+    test_bare_type_unions();
     test_union_parameters();
     test_open_parameters();
     test_control_escapes();
     test_multibyte_text_end();
     test_boolean_schemas();
     test_schema_regressions();
+    test_unordered_nested_objects();
+    test_mixed_union_and_param_close_exclusion();
     if (g_fail) { std::printf("grammar_schema_test: %d failures\n", g_fail); return 1; }
     std::printf("grammar_schema_test: ok\n");
     return 0;

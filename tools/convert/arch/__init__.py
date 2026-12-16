@@ -48,6 +48,10 @@ class Arch:
         """A quantized tensor the engine reads from the source bytes as they are."""
         return self.form_of(name) is None
 
+    def split_source(self, model, kv: dict) -> None:
+        """Rewrites the source model's tensor table before anything reads it (a weight a converter stored merged is two tensors
+        of the pack)."""
+
     def mtp_layers(self, kv: dict) -> list[int]:
         """Layers of the source that are the drafter's: written to mtp/* sections instead of the main ones."""
         return []
@@ -68,6 +72,9 @@ class Arch:
 
     def check(self, kv: dict, own: dict) -> None:
         """Raise ConvertError when the source does not fit this architecture."""
+
+    def check_tensors(self, tensors: dict) -> None:
+        """Raise ConvertError when any source tensor's type or layout does not fit this architecture."""
 
 
 REGISTRY: dict[str, Arch] = {}

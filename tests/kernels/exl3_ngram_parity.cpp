@@ -504,7 +504,10 @@ int main() {
     check_geometry();
     {
         const k::PleConsts d = k::PleIoOptions{}.consts, a = k::ple_artifact_consts();
-        if (std::memcmp(&d, &a, sizeof d) != 0) fail("PleIoOptions::consts defaults to something else than the artifact's", 0);
+        // field by field: the struct has padding after eos, which memcmp would read
+        const bool same = std::memcmp(d.mult, a.mult, sizeof d.mult) == 0 && std::memcmp(d.vocab, a.vocab, sizeof d.vocab) == 0 &&
+                          std::memcmp(d.offset, a.offset, sizeof d.offset) == 0 && d.eos == a.eos;
+        if (!same) fail("PleIoOptions::consts defaults to something else than the artifact's", 0);
     }
     std::printf("row geometry 2 + 20 K bytes vs gguf_reader block_geometry (types 181 .. 188): %s\n", g_bad ? "DIFFER" : "equal");
     std::printf("row decoder vs the format oracle (fp32, bit for bit):\n");

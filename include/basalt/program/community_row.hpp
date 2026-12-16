@@ -22,7 +22,7 @@ struct CommunityTest {
 };
 
 struct CommunityRow {
-    std::string submitter, date, commit, preset, model, os, quant, kv, notes;   // notes is omitted when empty
+    std::string submitter, date, commit, engine_version, preset, model, os, quant, kv, notes;   // notes is omitted when empty
     // model: the adapter's model_name; kv: the KV cache format the engine reported ("int8", "fp16")
     std::vector<CommunityGpu> gpus;
     std::string cpu;           ///< "AMD Ryzen 9 9950X, 16 cores"; omitted when empty
@@ -38,10 +38,6 @@ inline constexpr const char* kCommunityTestNames[3] = {"conv", "struct", "prose"
 /// The cpu field from the OS's processor string and physical core count: trademark marks, the clock, "N-Core
 /// Processor" and the like are dropped, then ", N cores" is added. Empty when the name is empty.
 std::string cpu_label(const std::string& raw_name, int physical_cores);
-
-/// The quant label of a pack from its name: the last word, without the publisher's prefixes; "unknown" when empty or when that word is no format
-/// name, which starts with a letter and carries a digit (the model's adapter names the quant then, see community_quant).
-std::string pack_quant_label(const std::string& pack_name);
 
 /// A JSON string literal, quoted the way json.dumps(ensure_ascii=False) does.
 std::string json_quote(const std::string& s);

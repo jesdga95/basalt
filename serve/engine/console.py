@@ -3,9 +3,11 @@
 
     XSLOT <slot> <windows> <tokens> <hits> <lookups> <offloaded> <files> <accepted>/<offered>,...
         the counts of the slot's current or last request run, from its start
-    XMAP <total> <homes> <routed>,...
-        the expert map's sample: one home digit per sampled expert (0 VRAM, 1 peer card, 2 RAM, 3 file) and its
-        lookups since the last XMAP line
+    XMAP <kind> <total> <homes> <routed>,...
+        the map's cells (576, or one per pair when fewer): one home digit per cell (0 VRAM, 1 peer card, 2 RAM,
+        3 file) and its lookups since the last XMAP line.  kind "experts": a cell is a slice of the model's
+        (layer, expert) pairs, its home the slowest tier serving over a quarter of its lookups; kind "weights" (a
+        dense model): a slice of the layers' weight bytes, its home where most of them live, all counts 0
     XGAP v=1 enabled=... bar_ms=... now_ms=... start_ms=... counts=... gap_max_ms=... decode_busy_s=...
         decode_tokens=... last=... slots=...
         the decode-gap warnings (src/program/serve/decode_gaps.hpp): the over-bar gap counts by cause, the latest
@@ -45,17 +47,22 @@ def parse_xslot(line: str) -> tuple[int, dict] | None:
         return None
 
 
-def parse_xmap(line: str) -> tuple[int, list[int], list[int]] | None:
-    """An XMAP line as (total, homes, routed); None when it is not one."""
+MAP_KINDS = ("experts", "weights")
+
+
+def parse_xmap(line: str) -> tuple[str, int, list[int], list[int]] | None:
+    """An XMAP line as (kind, total, homes, routed); None when it is not one.  The kind is "experts" (total pairs,
+    routed their lookups) or "weights" (a dense model: total bytes of its layers, routed all 0)."""
     f = line.split()
-    if len(f) < 4 or f[0] != "XMAP":
+    if len(f) < 5 or f[0] != "XMAP" or f[1] not in MAP_KINDS:
         return None
     try:
-        homes = [int(c) for c in f[2]]
-        routed = [int(x) for x in f[3].split(",")]
+        homes = [int(c) for c in f[3]]
+        routed = [int(x) for x in f[4].split(",")]
+        total = int(f[2])
     except ValueError:
         return None
-    return (int(f[1]), homes, routed) if len(homes) == len(routed) else None
+    return (f[1], total, homes, routed) if len(homes) == len(routed) else None
 
 
 def parse_xgap(line: str) -> dict | None:
@@ -112,6 +119,9 @@ class ConsoleLines:
         self.per_s: dict[int, collections.deque] = {}       # slot -> (second, d tokens, d windows)
         self.map: dict | None = None
         self.gap: tuple[dict, float] | None = None       # the latest XGAP and the time it was received
+        self._expert_totals = {"vram": 0, "peer": 0, "ram": 0, "ssd": 0}
+        self._has_expert_lookups = False
+        self._accept_pos: list[list[int]] = []           # [accepted, offered] per 0-based draft position
 
     def feed(self, line: str) -> bool:
         """Take an XSLOT, XMAP or XGAP line; False for any other line."""
@@ -138,12 +148,29 @@ class ConsoleLines:
             prev = self.slots.get(b)
             # an engine run starts from zero: its first line counts from there
             runs = self.runs.setdefault(b, collections.deque(maxlen=16))
-            if prev is None or c["windows"] < prev["windows"]:
+            new_run = prev is None or c["windows"] < prev["windows"] or any(c[k] < prev[k] for k in COUNTS)
+            prev_acc = [] if new_run else (prev.get("accept") or [])
+            if new_run:
                 prev = dict.fromkeys(COUNTS, 0)
                 runs.append((now, c))
             else:
                 runs[-1] = (runs[-1][0], c)
-            d = {k: c[k] - prev[k] for k in COUNTS}
+            d = {k: max(0, c[k] - prev[k]) for k in COUNTS}
+            if d["lookups"] + d["offloaded"] > 0:
+                self._has_expert_lookups = True
+                miss = max(0, d["lookups"] - d["hits"])
+                ssd = min(d["files"], miss)
+                self._expert_totals["vram"] += d["hits"]
+                self._expert_totals["peer"] += d["offloaded"]
+                self._expert_totals["ssd"] += ssd
+                self._expert_totals["ram"] += max(0, miss - ssd)
+            acc = c.get("accept") or ()
+            if len(acc) > len(self._accept_pos):
+                self._accept_pos.extend([0, 0] for _ in range(len(acc) - len(self._accept_pos)))
+            for j, (a, o) in enumerate(acc):
+                pa, po = prev_acc[j] if j < len(prev_acc) else (0, 0)
+                self._accept_pos[j][0] += max(0, a - pa)
+                self._accept_pos[j][1] += max(0, o - po)
             self.slots[b] = c
             self.deltas.setdefault(b, collections.deque(maxlen=16)).append((now, d))
             if d["windows"] > 0:
@@ -154,7 +181,7 @@ class ConsoleLines:
                 else:
                     q.append((sec, d["tokens"], d["windows"]))
 
-    def _map(self, total: int, homes: list[int], routed: list[int], now: float) -> None:
+    def _map(self, kind: str, total: int, homes: list[int], routed: list[int], now: float) -> None:
         with self.lock:
             m = self.map
             if m is None or len(m["recent"]) != len(routed):
@@ -165,7 +192,7 @@ class ConsoleLines:
                 recent = [r * k for r in m["recent"]]
             lines = m["lines"] if m is not None and len(m["recent"]) == len(routed) else collections.deque(maxlen=16)
             lines.append((now, dt, routed))
-            self.map = {"t": now, "total": total, "homes": homes, "lines": lines,
+            self.map = {"t": now, "kind": kind, "total": total, "homes": homes, "lines": lines,
                         "recent": [r + n for r, n in zip(recent, routed)]}
 
     def slot(self, b: int, since: float | None = None) -> dict:
@@ -222,7 +249,7 @@ class ConsoleLines:
             m = self.map
             if m is None:
                 return None
-            t_map, total, homes, recent = m["t"], m["total"], list(m["homes"]), list(m["recent"])
+            t_map, kind, total, homes, recent = m["t"], m["kind"], m["total"], list(m["homes"]), list(m["recent"])
             lines = list(m["lines"])
         age = max(0.0, now - t_map)
         k = DECAY ** age
@@ -235,9 +262,17 @@ class ConsoleLines:
                     break
                 span += dt
                 sums = [a + n for a, n in zip(sums, routed)]
-        return {"total": total, "window_s": 1, "tier": homes,
+        return {"kind": kind, "total": total, "window_s": 1, "tier": homes,
                 "routed": [round(n / span, 2) if span > 0 else 0 for n in sums],
                 "recent": [round(r * k, 2) for r in recent]}
+
+    def prom_totals(self) -> dict:
+        """Cumulative expert lookup tiers and per-position draft acceptance since the engine started."""
+        with self.lock:
+            return {
+                "expert_lookups": dict(self._expert_totals) if self._has_expert_lookups else None,
+                "accept_pos": [(a, o) for a, o in self._accept_pos] if self._accept_pos else None,
+            }
 
     def gaps(self) -> dict | None:
         """The decode-gap warnings of the latest XGAP, its steady-clock times placed on the server's clock with the
@@ -327,7 +362,7 @@ def engine_facts(info: dict) -> tuple[dict, list[list[int]]]:
 def hardware_view(now: dict, static: dict, info: dict, cards: dict, l3: list[list[int]]) -> dict:
     """The sampler's reading with what needs the engine: each card's experts, measured link and VRAM split (the expert
     slots, the KV cache when the engine says, and the rest of what is in use: weights, workspaces, other processes), the
-    load of each L3 group of processors (a CCD), and RAM split into the engine's expert tier, the page cache and the rest."""
+    load of each L3 group of processors (a CCD), and used RAM split into the engine's expert tier and the rest."""
     hw = dict(now)
     bus = {g.get("index"): norm_bus(g.get("bus")) for g in static.get("gpus") or []}
     gpus = []

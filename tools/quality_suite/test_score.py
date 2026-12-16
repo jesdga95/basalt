@@ -1,5 +1,5 @@
 """Tests for tools/quality_suite: the scorer's KLD, top-1 and PPL on a toy reference with known values, the Basalt rows
-reader, the role masks and the smoke slice. CPU only; vLLM is not needed."""
+reader, the role masks (Gemma 4, Qwen4) and the smoke slice. CPU only; vLLM is not needed."""
 import json
 import subprocess
 import sys
@@ -206,6 +206,47 @@ class ScorerTest(unittest.TestCase):
         np.testing.assert_allclose(got["kld"], want, rtol=1e-5)
         self.assertEqual(list(d["ttop1"]), [10] * 5)
 
+    def named(self, d, convs):
+        """basalt_score.py's files for `convs` in d: conv_N.txt, the reference's own probabilities on every row."""
+        d.mkdir(exist_ok=True)
+        files = []
+        for c in convs:
+            f = d / f"conv_{c:04d}.txt"
+            f.write_text("".join(f"{r - int(CONV_OFF[c])} {int(TOKENS[r + 1])} 0.0 0.0 10:{np.log(0.6):.9f} 11:{np.log(0.3):.9f}\n"
+                                 for r in ROWS if CONV_OFF[c] <= r < CONV_OFF[c + 1]))
+            files.append(str(f))
+        return files
+
+    def test_named_files_select_their_conversations_in_any_order(self):
+        # basalt_score.py skipped conversation 0 (too long): conv_0001.txt alone scores conversation 1
+        one = self.named(Path(self.dir.name) / "a", [1])
+        self.assertEqual(score.load_basalt(str(self.ref), one)["rows"].tolist(), [4, 5])
+        both = self.named(Path(self.dir.name) / "b", [1, 0])
+        d = score.load_basalt(str(self.ref), both)
+        self.assertEqual(d["rows"].tolist(), ROWS)
+        self.assertAlmostEqual(self.stats(d)[1]["KLD"][0], 0.0, places=6)
+
+    def test_named_files_must_cover_the_selection(self):
+        one = self.named(Path(self.dir.name) / "a", [1])
+        with self.assertRaisesRegex(ValueError, r"missing \[0\], not selected \[1\]"):
+            score.load_basalt(str(self.ref), one, sel=[0])
+        twice = one + [str(Path(self.dir.name) / "conv_1.txt")]
+        Path(twice[1]).write_text(Path(one[0]).read_text())
+        with self.assertRaisesRegex(ValueError, "conversation 1 has more than one file"):
+            score.load_basalt(str(self.ref), twice)
+
+    def test_paired_runs_of_different_conversations_are_refused(self):
+        a, b = self.named(Path(self.dir.name) / "a", [0, 1]), self.named(Path(self.dir.name) / "b", [1])
+        r = subprocess.run([sys.executable, str(Path(score.__file__)), str(self.ref), "--basalt", *a, "--basalt2", *b, "--boot", "50"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("A and B cover different conversations (2 and 1)", r.stderr)
+        r = subprocess.run([sys.executable, str(Path(score.__file__)), str(self.ref), "--basalt", *b, "--basalt2", *b, "--boot", "50"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("rows=2 conversations=1", r.stdout)
+        self.assertIn("note: scoring the 1 of 2 conversations the files name", r.stderr)
+
     def test_smoke_paired_reads_test2_on_the_slice(self):
         # the smoke slice of the toy reference is conversation 0 (rows 0, 1, 2); both files cover only those rows
         a, b, out = Path(self.dir.name) / "a.bin", Path(self.dir.name) / "b.bin", Path(self.dir.name) / "out.json"
@@ -235,6 +276,20 @@ class RolesTest(unittest.TestCase):
         self.assertEqual(roles[13:16], [1, 1, 1])             # text and the generated tool-response stop token
         self.assertEqual(roles[16:19], [2, 2, 2])             # the injected response
         self.assertEqual(roles[19:], [1, 1])                  # text and the end of turn
+
+    def test_qwen4_assistant_spans_tool_call_and_tool_turn(self):
+        Q = {"<|im_start|>": 1, "<|im_end|>": 2, "<think>": 3, "</think>": 4, "<tool_call>": 5, "<|endoftext|>": 6}
+        A, NL, TC_CLOSE = 50, 9, 8
+        # system and user turns, assistant turn with the prefilled empty think block, text, a tool call and its <|im_end|>,
+        # the tool turn, a second assistant turn
+        ids = [1, 40, NL, 41, 2, NL, 1, 42, NL, 43, 2, NL, 1, A, NL, 3, 4, 60, Q["<tool_call>"], 61, TC_CLOSE, 2, NL,
+               1, 44, NL, 70, NL, 2, NL, 1, A, NL, 3, 4, 62, 2, NL]
+        roles = common.qwen4_roles(ids, Q, A).tolist()
+        self.assertTrue(all(r == 2 for r in roles[:17]))       # system, user, the assistant header and the empty think block
+        self.assertEqual(roles[17:22], [1] * 5)                # text, the tool call and the <|im_end|> that hands over
+        self.assertTrue(all(r == 2 for r in roles[22:35]))     # newline, the tool turn, the next header and think block
+        self.assertEqual(roles[35:37], [1, 1])                 # text and the end of turn
+        self.assertEqual(roles[37], 2)                         # the newline after <|im_end|>
 
     def test_smoke_slice(self):
         off = np.cumsum([0] + [100] * 41 + [6000])             # 42 conversations, the last one long

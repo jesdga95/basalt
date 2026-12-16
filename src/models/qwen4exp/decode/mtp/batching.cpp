@@ -5,7 +5,7 @@ namespace basalt::core {
 using namespace mtp_detail;
 
 const float* MtpDrafter::keep_rows(const float* R_rows, int rows, std::string& err) {
-    if (rkeep_ == nullptr || rows > kKeepRows) { err = "mtp: no room to keep the window rows"; return nullptr; }
+    if (rkeep_ == nullptr || rows > basalt::kernels::kVerifyMaxT) { err = "mtp: no room to keep the window rows"; return nullptr; }
     const OnDevice on_device(device_);
     if (cudaMemcpyAsync(rkeep_, R_rows, (size_t) rows * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
                         cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {

@@ -2,14 +2,19 @@
 // NVFP4 planes: against a double-precision reference on the fp16-packed activations, each row of a window bitwise the
 // same whatever the window's rows (1..16) and whatever the other rows hold, the Add, AddBf16 and SwiGLU epilogues, a call of
 // several matrices, an F8 matrix with a scale per row (the head's; its leading rows alone too, as the block drafter reads
-// them), and the fused packs against rms_norm_rows / attn_gate followed by pack.
-// --bench: us per call and GB/s of weights, the weights rotated through copies larger than L2.  Exit 77 without a GPU.
+// them), and the fused packs against rms_norm_rows / attn_gate followed by pack.  A block drafter's BF16 projections rounded
+// at load (Q8_0 to Q8 planes, and on to NVFP4 planes) at the Qwen4 DFlash 2 widths, against the BF16 product, and its
+// rounded feed-forward chain (SwiGLU bf16 rows into down) against the double chain.
+// --bench: us per call and GB/s of weights, the weights rotated through copies larger than L2 (--bench-dflash2: the
+// Qwen4 DFlash 2 drafter's products in each format).  Exit 77 without a GPU.
+#include "basalt/core/loader.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -115,9 +120,11 @@ const Shape kShapes[] = {{wg::Format::F8, 10240, 5120, "F8 GDN qkv 10240x5120"},
                          {wg::Format::Bf16, 256, 5120, "BF16 selector 256x5120"}};
 
 wg::Workspace ws;
-void need(const wg::Call& c) {
+void need(const wg::Call& c, int groups = 1) {   // groups: of kRows rows each
     size_t p, t;
     wg::workspace_need(c, p, t);
+    p *= (size_t) groups;
+    t *= (size_t) groups;
     if (p > ws.partial_floats || t > ws.tickets_n) {
         cudaDeviceSynchronize();
         cudaFree(ws.partial);
@@ -514,6 +521,206 @@ void parity_row_scales(int64_t rows, int64_t K) {
     cudaFree(d_w); cudaFree(d_x); cudaFree(d_rs); cudaFree(d_sc); cudaFree(d_rs1); cudaFree(act); cudaFree(d_y); cudaFree(d_y2);
 }
 
+// BF16 weights (rows x K) rounded as the block drafter rounds them at load: Q8_0 (quantize_bf16_q8_0) as Q8 planes, and those
+// Q8_0 blocks on to NVFP4 planes (from_q8).  Each product against the double product of (a) the BF16 weights, the rounding's
+// cost, and (b) the rounded weights' own values (Q8: within the kernel's bf16 rounding of code x scale); rows bitwise
+// across T, past kRows too.
+void parity_drafter_rounding(int64_t rows, int64_t K, const char* name) {
+    std::normal_distribution<float> nd;
+    std::vector<uint16_t> w16((size_t) rows * K);
+    for (size_t i = 0; i < w16.size(); ++i) w16[i] = bf16_of(0.02f * nd(rng) * (i % 97 == 0 ? 8.0f : 1.0f));   // a few outliers
+    std::vector<uint8_t> blk((size_t) rows * (K / 32) * 34);
+    basalt::core::quantize_bf16_q8_0(w16.data(), w16.size(), blk.data());
+    uint8_t* d_blk = up(blk);
+    uint8_t *d_q8, *d_fp4;
+    float* d_sc;
+    cudaMalloc(&d_q8, blk.size());
+    cudaMalloc(&d_fp4, np::bytes(rows, K));
+    cudaMalloc(&d_sc, 16);
+    wg::q8_planes(d_blk, rows, K, d_q8, nullptr);
+    np::from_q8(d_blk, rows, K, d_fp4, d_sc, nullptr);
+    Mat fp4{wg::Format::Nvfp4, rows, K, down((const uint8_t*) d_fp4, np::bytes(rows, K))};
+    const float gs = down(d_sc, 1)[0];
+    const int TT = 3 * R + 5;   // a commit's rows: several groups
+    std::vector<float> x((size_t) TT * K);
+    for (int t = 0; t < TT; ++t)
+        for (int64_t k = 0; k < K; ++k) x[(size_t) t * K + k] = std::ldexp(1.0f, t % 7 - 3) * nd(rng);
+    float* d_x = up(x);
+    void* act;
+    cudaMalloc(&act, (size_t) TT * K * 2);
+    wg::pack(d_x, K, K, TT, act, nullptr);
+    const auto hx = bf16_rows(act, (size_t) TT * K);
+    float *d_y, *d_y2;
+    cudaMalloc(&d_y, (size_t) TT * rows * 4);
+    cudaMalloc(&d_y2, (size_t) TT * rows * 4);
+    // the BF16 weights through the window gemm's BF16 path (the drafter's opt-out) on the same rows
+    uint16_t* d_w16 = up(w16);
+    float* d_yb;
+    cudaMalloc(&d_yb, (size_t) TT * rows * 4);
+    {
+        wg::Call c;
+        c.fmt = wg::Format::Bf16;
+        c.K = K;
+        c.m[0] = {(const uint8_t*) d_w16, rows, nullptr, d_yb, rows};
+        need(c, (TT + R - 1) / R);
+        wg::gemm(c, act, TT, ws, nullptr);
+    }
+    const auto yb = down(d_yb, (size_t) TT * rows);
+    auto q8v = [&](int64_t r, int64_t k) {
+        const size_t b = ((size_t) r * K + k) / 32;
+        __half d;
+        std::memcpy(&d, &blk[b * 34], 2);
+        return (double) (int8_t) blk[b * 34 + 2 + k % 32] * (double) __half2float(d);
+    };
+    for (wg::Format f : {wg::Format::Q8, wg::Format::Nvfp4}) {
+        wg::Call c;
+        c.fmt = f;
+        c.K = K;
+        c.m[0] = {f == wg::Format::Q8 ? d_q8 : d_fp4, rows, f == wg::Format::Q8 ? nullptr : d_sc, d_y, rows};
+        need(c, (TT + R - 1) / R);
+        wg::gemm(c, act, TT, ws, nullptr);
+        const auto y = down(d_y, (size_t) TT * rows);
+        double vs_bf16 = 0, vs_own = 0, rms_e = 0, rms_y = 0, bf_gpu = 0, vs_bf_gpu = 0;
+        int nonfinite = 0;   // every returned value, not only the sampled ones
+        for (size_t i = 0; i < y.size(); ++i) nonfinite += !std::isfinite(y[i]) + !std::isfinite(yb[i]);
+        for (int t = 0; t < TT; t += 5)
+            for (int64_t r = 0; r < rows; r += 11) {
+                double sb = 0, so = 0, sa = 0;
+                for (int64_t k = 0; k < K; ++k) {
+                    const double xv = hx[(size_t) t * K + k];
+                    const double wb = bf16f(w16[(size_t) r * K + k]);
+                    sb += wb * xv;
+                    sa += std::fabs(wb * xv);
+                    so += (f == wg::Format::Q8 ? q8v(r, k) : (double) fp4.value(r, k) * gs) * xv;
+                }
+                const double yv = y[(size_t) t * rows + r];
+                const double ybv = yb[(size_t) t * rows + r];
+                bf_gpu = std::max(bf_gpu, std::fabs(ybv - sb) / std::max(sa, 1e-30));
+                vs_bf_gpu = std::max(vs_bf_gpu, std::fabs(yv - ybv) / std::max(sa, 1e-30));
+                vs_bf16 = std::max(vs_bf16, std::fabs(yv - sb) / std::max(sa, 1e-30));
+                vs_own = std::max(vs_own, std::fabs(yv - so) / std::max(sa, 1e-30));
+                rms_e += (yv - sb) * (yv - sb);
+                rms_y += sb * sb;
+            }
+        int diff = 0;
+        for (int T : {1, 8, 9, R, R + 1, 2 * R + 3}) {
+            cudaMemset(d_y2, 0xFF, (size_t) TT * rows * 4);
+            c.m[0].y = d_y2;
+            wg::gemm(c, act, T, ws, nullptr);
+            diff += std::memcmp(down(d_y2, (size_t) T * rows).data(), y.data(), (size_t) T * rows * 4) != 0;
+        }
+        const bool fp = f == wg::Format::Nvfp4;
+        // the rounding's cost bounds: Q8_0 half a step of 1/127 of a block's largest value, NVFP4 E2M1 steps
+        const bool ok = nonfinite == 0 && vs_own < (fp ? 5e-5 : 1e-2) && vs_bf16 < (fp ? 0.25 : 1e-2) && bf_gpu < 5e-5 &&
+                        diff == 0;
+        std::printf("%-24s %s: vs BF16 max %.3g (rms %.3g), vs the BF16 path %.3g (that path vs double %.3g), vs own values "
+                    "%.3g; rows bitwise across T to %d: %s%s\n", name, fp ? "NVFP4" : "Q8", vs_bf16,
+                    std::sqrt(rms_e / std::max(rms_y, 1e-30)), vs_bf_gpu, bf_gpu, vs_own, 2 * R + 3, diff ? "NO" : "yes",
+                    ok ? "" : "  FAIL");
+        if (!ok) ++fails;
+    }
+    cudaFree(d_blk); cudaFree(d_q8); cudaFree(d_fp4); cudaFree(d_sc); cudaFree(d_x); cudaFree(act); cudaFree(d_y); cudaFree(d_y2);
+    cudaFree(d_w16); cudaFree(d_yb);
+}
+
+// The block drafter's feed-forward as it runs rounded: gate and up (ff x N) as one NVFP4 SwiGLU call whose bf16 rows (and no
+// fp32 h) feed down (N x ff), each matrix rounded from its BF16 through Q8_0 with its own scale.  Against the double chain
+// on the rounded values (h rounded to bf16 as the epilogue rounds it); the output's rows bitwise across the block's rows.
+void parity_drafter_ffn(int64_t N, int64_t ff) {
+    std::normal_distribution<float> nd;
+    struct Rounded {
+        Mat m;
+        uint8_t* d = nullptr;
+        float* sc = nullptr;
+        float gs = 0;
+    };
+    auto rounded = [&](int64_t rows, int64_t K) {
+        std::vector<uint16_t> w16((size_t) rows * K);
+        for (auto& v : w16) v = bf16_of(0.03f * nd(rng));
+        std::vector<uint8_t> blk((size_t) rows * (K / 32) * 34);
+        basalt::core::quantize_bf16_q8_0(w16.data(), w16.size(), blk.data());
+        uint8_t* d_blk = up(blk);
+        Rounded o;
+        cudaMalloc(&o.d, np::bytes(rows, K));
+        cudaMalloc(&o.sc, 16);
+        np::from_q8(d_blk, rows, K, o.d, o.sc, nullptr);
+        o.m = Mat{wg::Format::Nvfp4, rows, K, down((const uint8_t*) o.d, np::bytes(rows, K))};
+        o.gs = down(o.sc, 1)[0];
+        cudaFree(d_blk);
+        return o;
+    };
+    const Rounded g = rounded(ff, N), u = rounded(ff, N), dn = rounded(N, ff);
+    const int B = 16;   // a block's rows
+    std::vector<float> x((size_t) B * N);
+    for (auto& v : x) v = nd(rng);
+    float* d_x = up(x);
+    void *act, *h16;
+    cudaMalloc(&act, wg::act_bytes(N));
+    cudaMalloc(&h16, wg::act_bytes(ff));
+    float* d_y;
+    cudaMalloc(&d_y, (size_t) B * N * 4);
+    wg::pack(d_x, N, N, B, act, nullptr);
+    wg::Call cs;
+    cs.fmt = wg::Format::Nvfp4;
+    cs.K = N;
+    cs.n = 2;
+    cs.epi = wg::Epilogue::SwiGLU;
+    cs.m[0] = {g.d, ff, g.sc, nullptr, ff};
+    cs.m[1] = {u.d, ff, u.sc, nullptr, ff};
+    cs.act_out = h16;
+    wg::Call cd;
+    cd.fmt = wg::Format::Nvfp4;
+    cd.K = ff;
+    cd.m[0] = {dn.d, N, dn.sc, d_y, N};
+    need(cs);
+    need(cd);
+    auto run = [&](int T) {
+        wg::gemm(cs, act, T, ws, nullptr);
+        wg::gemm(cd, h16, T, ws, nullptr);
+        return down(d_y, (size_t) T * N);
+    };
+    const auto y = run(B);
+    const auto hx = bf16_rows(act, (size_t) B * N);
+    double worst = 0;
+    int nonfinite = 0;   // every returned value, not only the sampled ones
+    for (float v : y) nonfinite += !std::isfinite(v);
+    std::vector<double> hb((size_t) ff);
+    for (int t = 0; t < B; t += 3) {
+        for (int64_t j = 0; j < ff; ++j) {
+            double sg = 0, su = 0;
+            for (int64_t k = 0; k < N; ++k) {
+                const double xv = hx[(size_t) t * N + k];
+                sg += (double) g.m.value(j, k) * xv;
+                su += (double) u.m.value(j, k) * xv;
+            }
+            const double gv = sg * g.gs, uv = su * u.gs;
+            hb[(size_t) j] = bf16f(bf16_of((float) (gv / (1.0 + std::exp(-gv)) * uv)));
+        }
+        for (int64_t r = 0; r < N; r += 7) {
+            double s = 0, a = 0;
+            for (int64_t j = 0; j < ff; ++j) {
+                const double w = (double) dn.m.value(r, j) * dn.gs;
+                s += w * hb[(size_t) j];
+                a += std::fabs(w * hb[(size_t) j]);
+            }
+            const double yv = y[(size_t) t * N + r];
+            worst = std::max(worst, std::fabs(yv - s) / std::max(a, 1e-30));
+        }
+    }
+    int diff = 0;
+    for (int T : {1, 2, 5, 8, 9, 15}) {
+        cudaMemset(d_y, 0xFF, (size_t) B * N * 4);
+        diff += std::memcmp(run(T).data(), y.data(), (size_t) T * N * 4) != 0;
+    }
+    // h's bf16 rounding can land a near-boundary value one step apart from the double chain's
+    const bool ok = nonfinite == 0 && worst < 4e-3 && diff == 0;
+    std::printf("%-24s gate+up SwiGLU -> down, NVFP4 rounded: vs double %.3g; rows bitwise across T: %s%s\n",
+                "drafter ffn 2048/6144", worst, diff ? "NO" : "yes", ok ? "" : "  FAIL");
+    if (!ok) ++fails;
+    for (const Rounded* r : {&g, &u, &dn}) { cudaFree(r->d); cudaFree(r->sc); }
+    cudaFree(d_x); cudaFree(act); cudaFree(h16); cudaFree(d_y);
+}
+
 void bench_call(const char* name, wg::Format fmt, int64_t rows, int64_t K, bool swiglu) {
     const size_t wb = fmt == wg::Format::F8 ? (size_t) rows * K : fmt == wg::Format::Bf16 ? (size_t) rows * K * 2
                       : fmt == wg::Format::Q8 ? (size_t) rows * K / 32 * 34 : np::bytes(rows, K);
@@ -593,6 +800,20 @@ int main(int argc, char** argv) {
         bench_call("FP4 down 5120x17408", wg::Format::Nvfp4, 5120, 17408, false);
         return 0;
     }
+    if (argc > 1 && std::strcmp(argv[1], "--bench-dflash2") == 0) {   // Qwen4 DFlash 2: width 2048, ff 6144, 5 taps
+        const struct { const char* name; int64_t rows, K; } mats[] = {
+            {"gate", 6144, 2048}, {"down", 2048, 6144}, {"q", 2048, 2048}, {"kv", 256, 2048}, {"conv", 512, 2048}, {"fc", 2048, 10240}};
+        const struct { wg::Format f; const char* name; } fmts[] = {
+            {wg::Format::Bf16, "BF16"}, {wg::Format::Q8, "Q8"}, {wg::Format::F8, "F8"}, {wg::Format::Nvfp4, "FP4"}};
+        for (const auto& fm : fmts)
+            for (const auto& m : mats) {
+                char nm[64];
+                std::snprintf(nm, sizeof nm, "%s %s %lldx%lld", fm.name, m.name, (long long) m.rows, (long long) m.K);
+                bench_call(nm, fm.f, m.rows, m.K, false);
+            }
+        bench_call("FP4 gate+up SwiGLU 6144", wg::Format::Nvfp4, 6144, 2048, true);
+        return 0;
+    }
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
         for (const Shape& sh : kShapes) bench_call(sh.name, sh.fmt, sh.rows, sh.K, false);
         bench_call("FP4 gate+up SwiGLU", wg::Format::Nvfp4, 17408, 5120, true);
@@ -606,6 +827,9 @@ int main(int argc, char** argv) {
     parity_multi();
     parity_row_scales(8192, 5120);
     parity_q8(5120, 5120);
+    parity_drafter_rounding(6144, 2048, "drafter gate 6144x2048");
+    parity_drafter_rounding(2048, 6144, "drafter down 2048x6144");
+    parity_drafter_ffn(2048, 6144);
     parity_packs();
     std::printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;

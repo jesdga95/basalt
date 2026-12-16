@@ -31,12 +31,19 @@ public:
     /// tokens and the stop (-1 unknown): rows further from it than the layers past the first ratio-1 layer can see stop at
     /// that layer's compressor. `hist` is the session's token history (extended here).
     virtual bool run(const int32_t* tokens, int n, int64_t pos0, int64_t rows_after, std::vector<int32_t>& hist,
-                     std::string& err) = 0;
+                     std::string& err, const int32_t* next_tokens = nullptr, int next_n = 0) = 0;
     /// The last run left rows short of the last layers.
     virtual bool left_rows() const = 0;
     /// The same for n rows of input embeddings [n][n_embd] (an encoded picture) in place of token embeddings. The
     /// rows take the image router bias and no Engram; they enter `hist` as -1 (a dead id for the n-gram hash).
     virtual bool run_embeddings(const float* rows, int n, int64_t pos0, std::vector<int32_t>& hist, std::string& err) = 0;
+    /// Drains and discards any prefetched next-chunk Engram reads (e.g. on prompt end, rewind or history restore).
+    virtual void cancel_ahead() {}
+    /// Opens temporary split-mode PeerShare helpers borrowing the idle partner GPU when free VRAM permits. Safe to
+    /// skip or fail softly: the run proceeds on a single card per half when VRAM is tight.
+    virtual void open_split_shares(int total_tokens) { (void) total_tokens; }
+    /// Closes any temporary split-mode PeerShare helpers so decode keeps 100% of VRAM.
+    virtual void close_split_shares() {}
 };
 
 /// `ops` and `stream` (a cudaStream_t) outlive the result.
