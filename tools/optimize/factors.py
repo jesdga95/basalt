@@ -324,8 +324,11 @@ def build_factor_space(
     if experts_total > 0 and verdict == "ram":
         if _flag_supported_for_arch("resident-budget-gib", probe) and (prof.ram_tier == "tight" or (host_total_mib > 0 and host_total_mib > ram_avail_mib * 0.75)):
             avail_gib = max(4, int((ram_avail_mib - 6144) // 1024))
-            roof_45_gib = max(4, int((probe.hardware.ram_total_mib * 0.45) // 1024)) if probe.hardware.ram_total_mib > 0 else avail_gib
-            safe_gib = min(avail_gib, roof_45_gib)
+            if probe.hardware.os_name in ("Windows", "WSL2") and probe.hardware.ram_total_mib > 0:
+                roof_45_gib = max(4, int((probe.hardware.ram_total_mib * 0.45) // 1024))
+                safe_gib = min(avail_gib, roof_45_gib)
+            else:
+                safe_gib = avail_gib
             factors.append(Factor("resident_budget_gib", ["auto", safe_gib], footprint_relevant=True, description="RAM expert budget (GiB)"))
         if _flag_supported_for_arch("prefill-cpu-share", probe):
             factors.append(Factor("prefill_cpu_share", [0.0, 0.3, 0.6, 0.8], footprint_relevant=False, description="CPU share of streamed prompt experts"))

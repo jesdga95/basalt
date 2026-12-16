@@ -407,6 +407,7 @@ def test_5090_1m_server_kv_unlock_and_45pct_ram_roof():
 
     p_ram = _sample_probe()
     p_ram.supported_flags.append("--resident-budget-gib")
+    p_ram.hardware.os_name = "Windows"
     p_ram.hardware.ram_total_mib = 32768
     p_ram.hardware.ram_available_mib = 28000
     p_ram.profile = classify_hardware(p_ram.hardware)
@@ -414,6 +415,11 @@ def test_5090_1m_server_kv_unlock_and_45pct_ram_roof():
     fs_ram = build_factor_space(p_ram, match_baseline(p_ram, ROOT / "docs" / "community"), USE_CASES["single"])
     rb_f = next(f for f in fs_ram if f.name == "resident_budget_gib")
     assert rb_f.levels[1] <= 14
+
+    p_ram.hardware.os_name = "Linux"
+    fs_ram_lin = build_factor_space(p_ram, match_baseline(p_ram, ROOT / "docs" / "community"), USE_CASES["single"])
+    rb_f_lin = next(f for f in fs_ram_lin if f.name == "resident_budget_gib")
+    assert rb_f_lin.levels[1] > 14
 
     p_ram.supported_flags.extend(["--ple-row-cache", "--ram-reserve-mib", "--checkpoint-pool-mib"])
     p_ram.hardware.os_name = "Windows"
