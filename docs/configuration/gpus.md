@@ -27,8 +27,8 @@ in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode poo
 gpus: peer; RTX 5090 (nvidia-smi 0) main, share 0.80; RTX 5060 Ti (nvidia-smi 1) peer, share 0.20 (bandwidth)
 ```
 
-The start prints this line before the load and each card's part after it. `--gpu-plan` prints the choice as JSON, with the mode and
-the shares, and checks the model's modes without loading it.
+The start prints this line before the load and each card's part after it. The direct engine's `--gpu-plan` checks the model's modes,
+prints the choice and shares as one JSON object, and exits. The `basalt serve` subcommand starts the Python server.
 
 ### What fits: the plan's memory section
 
@@ -38,6 +38,8 @@ would place there with the same sizes the start uses. No weight is read, so the 
 ranges. Pass the flags you would start with (`--max-context`, `--kv`, `--gpu`, `--gpu-mode`, `--ple-io`, `--vram-reserve-mib`,
 `--expert-cache`); the plan answers for them, and for every `--kv` value gives the largest context that starts and the largest that
 keeps all routed experts on the cards with the whole context in use.
+
+To plan the dynamic image reader, add the bare engine switch `--vision`. The server launcher spells it `--vision dynamic`.
 
 ```
 basalt --model pack.basalt --serve --kv int8 --max-context 262144 --gpu 1 --gpu-plan
@@ -70,10 +72,11 @@ The memory section of that answer on a 16 GB card, two of its five `largest_cont
 | `why` | For `no`, what is short, in the start's own words. |
 | `experts` | The model's routed experts and their bytes (0 for a dense model). |
 | `cards[]` | Each card in the start's order: `device` (the start's CUDA number, 0 the main card), `visible` (its place in the plan's `cards` list), `role` (`main`, `peer` for a card that holds experts beside it, `split` for a card that runs later layers). |
-| `free`, `total` | The card's memory as read before the start. |
+| `free`, `total` | The card's memory as read before the start, `free` with `reclaimed`. |
+| `reclaimed` | What `--plan-reclaim-mib` counted free on the card on top of the driver's figure (0 without it). |
 | `reserve` | What the start keeps free on it: the VRAM reserve, and for a KV pool the spare it leaves beside it. |
 | `weights` | Dense weights and the copies the start makes of them: int8 and FP8 forms, the head, the drafter, the decode windows' copies. |
-| `kv.bytes`, `kv.per_token`, `kv.full` | The KV and recurrent state the start backs, what one more position adds, and the whole context's. A KV pool backs nothing at start and grows as a conversation does; an elastic KV backs its first cells and takes the rest from the expert cache's last slots. |
+| `kv.bytes`, `kv.per_token`, `kv.full` | The KV and recurrent state the start backs, what one more position adds, and the whole context's. A KV pool backs nothing at start and grows as a conversation does; an elastic KV backs its first cells and takes the rest from the expert cache's last slots. With `--kv-pool full` or a count of tokens (and `--max-running` slots) the start holds the floor up front, so `kv.bytes` is that floor on each card, laid out as the start lays it out: `full` is every slot at the whole context (`kv.full` for one slot), a count is whole conversations of the context and the rest in one. The experts, the verdict and `largest_context` are counted after it, and a floor the card cannot hold is verdict `no` with the start's own refusal and the count of tokens that does fit. |
 | `workspace` | The prompt and decode-window buffers held beside the caches. |
 | `runtime` | What the start allocates after it sizes the expert cache: graphs, the CUDA runtime's own memory, the mapping of page-locked RAM, what the first requests add. |
 | `vision` | The image encoder on the card. |
@@ -104,6 +107,19 @@ The other modes and models answer `null` with the reason, Qwen3.8-27B's peer mod
 The plan of a split is the start's cut: a card's `kv` is the cells the cut makes room for, which the start backs as conversations
 use them.
 
+#### A start that replaces a running server
+
+A server already running on the cards holds memory that its own restart frees. To plan the start that replaces it, pass that
+memory per card with `--plan-reclaim-mib`, in MiB and by `--gpu` number; the plan counts it as free everywhere it reads a card's
+free memory (the cards' figures, the verdict, `largest_context`, the split's cut), up to the card's total, and reports it per card
+as `reclaimed`. The memory a server's processes hold is in `nvidia-smi --query-compute-apps=pid,gpu_uuid,used_memory`.
+
+```
+basalt --model pack.basalt --serve --kv int8 --gpu 0,1 --gpu-mode peer --plan-reclaim-mib 0:21504,1:3100 --gpu-plan
+```
+
+A card the plan does not use is left out; the flag is refused without `--gpu-plan`.
+
 ## Modes
 
 - **peer:** the main card runs every layer and decodes; the other cards help. What they do depends on the model: hold and compute
@@ -129,15 +145,21 @@ peer`. More cards than a mode takes is refused with the most it takes. One mode 
 
 With `basalt serve --gpu 0,1 --gpu-mode pool`, the server runs one single-GPU engine per selected card. In a config file
 set `"gpu": "0,1", "gpu-mode": "pool"` in the model entry. `gpu: all` uses every visible card. Each card needs room for
-its own model and KV cache. The slot limit `max-running` applies per replica. Pool mode has no
-`gpu-share` setting.
+its own model and KV cache. The slot limit `max-running` applies per replica; a list gives each card its own, in the
+order of `gpu` (`"max-running": "16,8"` runs 16 slots on the first card and 8 on the second), for cards of different
+sizes. Pool mode has no `gpu-share` setting.
 
-Clients use the same model alias for every request. The server sends each request to the replica with the fewest
-outstanding requests when it has no affinity. A session ID keeps the conversation on the last replica that served it.
-Without a session ID, the server prefers the replica with the longest recently seen prompt prefix. Both preferences
-yield when the preferred replica has at least two more outstanding requests than the least busy replica. Each response
-is generated on one GPU, so higher throughput comes from concurrent requests. `/metrics` reports the aggregate generation rate and each replica's
-GPU and state. When the router switches to another configured model, it waits for requests on every replica to finish.
+Clients use the same model alias for every request. The server sends each request to the least full replica (its
+outstanding requests over its slots; with equal slots, the one with the fewest) when it has no affinity. A session ID keeps the conversation on the last replica that served it.
+Without a session ID, the default is to prefer the replica with the longest recently seen prompt prefix. Both preferences use a
+less busy replica when the preferred replica is full and the other has room.
+
+With `--pool-spread` (config `"pool-spread": true` in `server`), requests without a session ID go to the replica
+with the fewest outstanding requests. If loads are equal, the longest shared prefix still wins. Session routing
+uses the same policy with or without this option. Spreading can require reading a prompt again on a colder replica.
+
+Each response is generated on one GPU. `/metrics` reports the aggregate generation rate and each replica's GPU and
+state. When the router switches to another configured model, it waits for requests on every replica to finish.
 
 ## Shares
 
@@ -146,7 +168,7 @@ Shares are normalized to sum to 1 and stay fixed for the run. What a share divid
 | Mode, part | What the share divides | Default without `gpu-share` |
 | --- | --- | --- |
 | split | each card's bytes: its layers' weights plus their KV and state at the context and slots, and what the card holds whatever its layers; the cut is the layer nearest the shares. Without `gpu-share`, a part that does not fit moves layers onto a card with room. With `gpu-share`, a part that does not fit is refused | free VRAM at start |
-| peer, experts | the experts the main card does not hold, dealt hottest first to the peers; the main card fills first. Flash-Next and Qwen4-35B-A3B then deal copies of the main card's coldest experts until the peers' room is gone | free VRAM of the peers |
+| peer, experts | the experts the main card does not hold, dealt hottest first to the peers; the main card fills first. Flash-Next and Qwen4-35B-A3B then deal copies of the main card's coldest experts until the peers' room is gone | the peers' measured host links when the model measured every peer, otherwise their free VRAM |
 | peer, prompt layers | the layers of a long prompt's chunk: the main card reads the first part, each card the next by share | memory bandwidth |
 | peer, the main card's hot share | only with `gpu-share`: Flash-Next interleaves the hottest experts between the main card and a peer by share | off: the main card keeps the hottest |
 
@@ -199,8 +221,11 @@ main card that holds every expert a peer holds copies only.
   its slots again, at a lower weight than ones nothing holds. The start line says how many there are (`peer GPU 1: N experts, ...
   M of them copies`). Copies come from the RAM copy, so there are none with `peer-exclusive`. A peer shared with another service
   needs a larger `peer-reserve-mib`, since the start fills the card to it.
-- **Tuning:** `peer-reserve-mib` (default 600) is the VRAM a peer keeps free beside its experts and prompt buffers; `peer-exclusive`
-  keeps the peer's experts out of RAM when RAM is short; `gpu 0` keeps everything on the main card.
+- **Tuning:** `peer-reserve-mib` (default 600) is the VRAM each peer keeps free beside its experts and prompt buffers: one value
+  for every peer, or a comma-separated list (a JSON array in a config file) with one value per peer in `gpu` order. `peer-exclusive`
+  keeps the peer's experts out of RAM when RAM is short; `no-prompt-split` gives the peer no prompt layers at all — long prompts
+  read entirely on the main card while the peer still computes its experts' rows, for a rig where the stage costs more than the
+  layers it takes; `gpu 0` keeps everything on the main card.
 
 What a peer does and does not change:
 

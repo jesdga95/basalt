@@ -23,6 +23,13 @@ inline int64_t max_blocks(int64_t rows, int n) { return (rows + kBlockTokens - 1
 void quantize_tokens(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
 /// Quantizes `rows` FP16 rows (`ld` halfs apart) into MXFP8 activation planes.
 void quantize_f16(const uint16_t* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
+/// Quantizes `rows` FP32 rows: row r of the planes from row ids[r] of x (`ld` floats apart; ids on the device, or null for
+/// row r).
+void quantize_rows(const float* x, const int32_t* ids, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
+/// The clamped SwiGLU h = silu(min(g, limit)) * clamp(u, -limit, limit) (fast exp) of `rows` rows quantized into planes of
+/// n_ff values (n_ff a multiple of 128): gate [rows][2 n_ff] (gate, then up) when up is null, else gate and up [rows][n_ff].
+void swiglu_clamped_quantize(const float* gate, const float* up, int64_t rows, int64_t n_ff, float limit, void* act,
+                             void* stream);
 /// Quantizes FP32 rows [*first, *end) of x (`ld` floats apart; first and end on the device, end - first <= max_rows)
 /// into the same rows of planes holding `act_rows` rows: the rows a product wrote, where the host does not know them.
 void quantize_range(const float* x, int64_t cols, int64_t ld, void* act, int64_t act_rows, const int32_t* first,

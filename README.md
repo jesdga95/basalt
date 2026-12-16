@@ -41,14 +41,16 @@ uv sync                                 # .venv with the packages uv.lock pins, 
 Or build from source, which also makes `.venv` (and fetches uv when it is not installed):
 
 ```sh
-git clone https://github.com/jesdga95/basalt && cd basalt
+git clone https://github.com/jesdga95/basalt
+cd basalt
 cmake --workflow --preset release       # every model: bin/basalt, bin/basalt-bench, bin/basalt-vision, and .venv
 ```
 
 Optional, to build only some models:
 
 ```sh
-cmake --preset release -DBASALT_MODELS=qwen4exp && cmake --build --preset release
+cmake --preset release -DBASALT_MODELS=qwen4exp
+cmake --build --preset release
 ```
 
 The preset builds with Ninja on Linux and with Visual Studio on Windows, so no Developer prompt is needed. A build of
@@ -62,6 +64,8 @@ it could not load:
 ```sh
 bin/basalt doctor
 ```
+
+On Windows, run `.\bin\basalt.exe doctor` from PowerShell.
 
 This example uses one Blackwell card. From the Basalt folder, download the [Qwen4 NVFP4 pack](docs/models/qwen4-35b-a3b.md):
 
@@ -136,7 +140,7 @@ How a request names a video, and the limits: [video](docs/running.md#video).
 ## Documentation
 
 - **About:** [what Basalt is and who makes it](docs/about.md).
-- **Run:** [running](docs/running.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
+- **Run:** [running](docs/running.md), [metrics for sizing](docs/metrics.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
   [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md),
   [documents](docs/configuration/documents.md),
   [diagnostics](docs/configuration/diagnostics.md), [platforms](docs/platforms.md).

@@ -235,12 +235,39 @@ bool PromptMoe::start_peer(int il, int T, const float* x, const std::vector<int>
     sl.gu_stride = stride_;
     sl.down_off = m_.expert_layout(il).down_off;
     sl.d_stride = stride_;
-    sl.act = [F, clamp](const float* gu, float* h, const prefill::PeerShare::Launch& l, void* stream) {
-        if (clamp > 0.f)
-            kernels::swiglu_clamped(gu, gu + F, clamp, h, l.rows, F, 2 * (int64_t) F, stream);
-        else
-            kernels::swiglu_scaled(gu, gu + F, nullptr, nullptr, h, l.rows, F, 2 * (int64_t) F, stream);
-    };
+    const bool nvfp4 = el.gu_type == GGML_TYPE_NVFP4;
+    const int d_type = el.d_type;
+    const size_t stride = stride_, tail_off = el.blob_bytes - kernels::cpu::kNvfp4Tail;
+    if ((F % 4) == 0) {
+        sl.act_quant = [F, clamp, nvfp4, d_type, stride, tail_off](
+                           const float* gu, void* hq, const prefill::PeerShare::Launch& l, void* stream) {
+            mmq::ClampedTails tails;
+            if (nvfp4) {
+                tails.blobs = l.stage + stride * (size_t) l.q0;
+                tails.stride = stride;
+                tails.tail_off = tail_off;
+                tails.bounds = l.bounds;
+                tails.n = l.n;
+            }
+            mmq::swiglu_clamped_quantize(gu, nullptr, hq, d_type, l.rows, F, clamp, stream,
+                                         nvfp4 ? &tails : nullptr, /*exact_exp=*/clamp <= 0.f);
+        };
+    } else {
+        sl.act = [F, clamp, nvfp4, stride, tail_off](const float* gu, float* h, const prefill::PeerShare::Launch& l,
+                                                     void* stream) {
+            if (nvfp4 && clamp <= 0.f) {
+                mmq::SwigluForm form;
+                form.tail_stride = stride;
+                mmq::swiglu(gu, h, l.rows, F, /*interleaved=*/false, stream,
+                            reinterpret_cast<const float*>(l.stage + stride * (size_t) l.q0 + tail_off), l.bounds, l.n,
+                            form);
+            } else if (clamp > 0.f) {
+                kernels::swiglu_clamped(gu, gu + F, clamp, h, l.rows, F, 2 * (int64_t) F, stream);
+            } else {
+                kernels::swiglu_scaled(gu, gu + F, nullptr, nullptr, h, l.rows, F, 2 * (int64_t) F, stream);
+            }
+        };
+    }
     return tier->share_for(il)->run(sl, x, T, ex, rows_ + (size_t) first * g.n_embd, stream_, err);
 }
 
@@ -417,7 +444,7 @@ void PromptMoe::products(int il, int T, const uint8_t* blobs, const void* const*
     p.dst = gu_;
     p.ld_dst = p.w_rows;
     ctx_.run(p, stream_);
-    if (clamp > 0.f && (F % 4) == 0) {
+    if ((F % 4) == 0) {
         mmq::ClampedTails tails;
         const bool nvfp4 = el.gu_type == GGML_TYPE_NVFP4;
         if (nvfp4) {
@@ -428,7 +455,8 @@ void PromptMoe::products(int il, int T, const uint8_t* blobs, const void* const*
             tails.bounds = bounds;
             tails.n = nb;
         }
-        mmq::swiglu_clamped_quantize(gu_, nullptr, xq2_, el.d_type, rows, F, clamp, stream_, nvfp4 ? &tails : nullptr);
+        mmq::swiglu_clamped_quantize(gu_, nullptr, xq2_, el.d_type, rows, F, clamp, stream_, nvfp4 ? &tails : nullptr,
+                                     /*exact_exp=*/clamp <= 0.f);
     } else {
         if (clamp > 0.f)
             kernels::swiglu_clamped(gu_, gu_ + F, clamp, h_, rows, F, 2 * (int64_t) F, stream_);

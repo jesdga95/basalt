@@ -30,7 +30,7 @@ std::optional<int> resolve_adapter(const std::string& path, const model::ModelAd
                                    program::PackIdentity& identity, bool quiet = false) {
     basalt::core::ModelFile file;
     std::string err;
-    if (!file.open(path, err) || !file.load_meta(err)) {
+    if (!file.open(path, err, true) || !file.load_meta(err)) {
         if (quiet) return std::nullopt;
         basalt::log::error("basalt", "--model: %s", err.c_str());
         return 2;
@@ -71,7 +71,7 @@ void pack_tokens(const model::ModelAdapter& adapter, CommonOptions& o) {
     std::string err;
     std::vector<uint8_t> text;
     basalt::core::Json vocab;
-    if (!file.open(o.model, err) || !file.load_meta(err) || !basalt::core::read_range(file.range("tokenizer/vocab.json"), text, err) ||
+    if (!file.open(o.model, err, true) || !file.load_meta(err) || !basalt::core::read_range(file.range("tokenizer/vocab.json"), text, err) ||
         !basalt::core::parse_json((const char*) text.data(), text.size(), vocab, err)) {
         basalt::log::warn("basalt", "the pack's vocabulary cannot be read (%s): no end-of-turn or turn token", err.c_str());
         return;
@@ -151,17 +151,19 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
         if (const auto code = parse_options(argc, argv, *out, adapter)) return *code;
     }
     CommonOptions& o = *out;
-    if (adapter != nullptr) {
-        if (o.gpu_plan) o.plan_spec = adapter->planned_spec(o);
+    // the dry run (--gpu-plan) generates nothing: no token ids and no grammar forms
+    if (adapter != nullptr && o.gpu_plan) {
+        o.plan_spec = adapter->planned_spec(o);
+    } else if (adapter != nullptr) {
         pack_tokens(*adapter, o);
         // nothing would end a reply
-        if (o.eos_ids.empty() && o.generates && !o.gpu_plan && (o.serve || (o.max_new > 0 && o.stop_eos))) {
+        if (o.eos_ids.empty() && o.generates && (o.serve || (o.max_new > 0 && o.stop_eos))) {
             basalt::log::error("basalt", "this pack names no end-of-text token: give --eos-ids");
             return 2;
         }
         basalt::core::ModelFile file;
         std::string ferr;
-        const bool file_ok = !o.model.empty() && file.open(o.model, ferr) && file.load_meta(ferr);
+        const bool file_ok = !o.model.empty() && file.open(o.model, ferr, true) && file.load_meta(ferr);
         basalt::program::grammar::set_tool_form(file_ok ? adapter->tool_form(file) : adapter->tool_form());
         basalt::program::grammar::set_reply_form(file_ok ? adapter->reply_form(file) : adapter->reply_form());
     }

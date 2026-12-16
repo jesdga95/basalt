@@ -752,6 +752,30 @@ class SessionAffinity(PickSlot):
         self.assertEqual(e.pick_slot(meet, 1250, "s"), 1)  # a different prompt with only the shared head
         self.assertEqual(e.pick_slot([1216, 0, 0], 1250, "s", turns=turns), 1)  # the slot changed
 
+    def test_a_move_off_the_sessions_slot_is_logged(self):
+        # #2885: a turn that parts from its own slot inside the slot's last reply, with no turn checkpoint there, goes
+        # to an empty slot and reads everything again; the server log says so and why.
+        e = self.engine(3)
+        e.claim_slot(0, "s")
+        e._send = lambda line: None
+        e._drain_control = lambda *a, **kw: "PMATCH 1 584157:585600 0:0 0:0"
+        meet, turns = e._meet(1, born=1)
+        self.assertEqual(e.pick_slot(meet, 587182, "s", turns=turns), 1)
+        # the engine marks the slot's turn when the prompt keeps the chain's anchor (the user turn's end): it stays
+        e._drain_control = lambda *a, **kw: "PMATCH 1 584157:585600:turn 0:0 0:0"
+        meet_t, turns_t = e._meet(1, born=1)
+        self.assertEqual(e.pick_slot(meet_t, 587182, "s", turns=turns_t), 0)
+        self.assertIsNone(e.slot_choice_note(0, meet_t, 587182, "s", turns_t))
+        note = e.slot_choice_note(1, meet, 587182, "s", turns)
+        self.assertIn("slot 0 holds 584157 of them (585600 held)", note)
+        self.assertIn("no turn checkpoint", note)
+        self.assertIsNone(e.slot_choice_note(0, meet, 587182, "s", turns))      # its own slot: nothing to say
+        e.slot_busy[0] = True
+        self.assertIn("it is busy", e.slot_choice_note(1, meet, 587182, "s", turns))
+        e.slot_busy[0] = False
+        self.assertIsNone(e.slot_choice_note(1, meet, 587182, "t", turns))      # another session's slot: kept by design
+        self.assertIsNone(e.slot_choice_note(1, [1000, 0, 0], 1050, "s"))       # a short shared head: no line
+
     def test_a_repeated_session_takes_its_own_slot(self):
         e = self.engine(3)
         self.hold(e, [[1, 2, 3, 4], [1, 2], [9, 9]])
