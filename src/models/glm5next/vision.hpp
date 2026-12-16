@@ -4,6 +4,7 @@
 #include "basalt/vision/mmproj.hpp"
 #include "basalt/vision/preprocess.hpp"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -66,5 +67,9 @@ public:
 private:
     std::unique_ptr<Impl> impl_;
 };
+
+/// What an image request takes on the card beside its plan, priced at load time so the expert tier can leave room for
+/// it when homes are placed: the encoder's uploaded weights and its worst-case work buffers at the token cap.
+uint64_t vision_card_bytes(const basalt::vision::Hparams& hp, int ctx_dim);
 
 }  // namespace basalt::models::glm5next

@@ -372,7 +372,22 @@ bool GlmModel::ensure_tier(core::LoadPlan& reads, std::string& err) {
     // window goes on top of them. Leave the card room for the pass and a window, or the first request runs out of
     // memory part way through the layers while the tier sits on the room they needed.
     const int own_mib = (int) (footprint_ / (1ull << 20));
-    const program::VramReserve reserve = program::resolve_vram_reserve(req_.vram_reserve_given, req_.vram_reserve_mib, models::kGlm5nextReserve.mib, kScratchReserveMib + own_mib);
+    // Vision keeps its uploaded weights and the encoder's worst-case work buffers on the card beside a window; the
+    // homes must leave that room too, or a placement made now survives lend_all() and an image request OOMs part way
+    // through the encode. Priced from the pack's own projector header when the start asked for vision.
+    int vision_mib = 0;
+    if (req_.vision && pack_.vision.bytes > 0) {
+        basalt::vision::Mmproj mp;
+        std::string verr;
+        if (open_mmproj(mp, verr)) {
+            const auto* gate = mp.find("mm.gate.weight");
+            const int ctx_dim = (gate && gate->ne.size() == 2) ? (int) gate->ne[1] : mp.hp().proj;
+            vision_mib = (int) (vision_card_bytes(mp.hp(), ctx_dim) / (1ull << 20));
+        } else {
+            basalt::log::warn("basalt glm5next", "the tier cannot price the vision reserve: %s", verr.c_str());
+        }
+    }
+    const program::VramReserve reserve = program::resolve_vram_reserve(req_.vram_reserve_given, req_.vram_reserve_mib, models::kGlm5nextReserve.mib, kScratchReserveMib + own_mib + vision_mib);
     program::log_vram_reserve("basalt glm5next", reserve);
     req_.vram_reserve_mib = reserve.mib;
     basalt::log::info("basalt glm5next", "the pass holds %d MiB on the card outside a window, so the tier leaves at least %d MiB free",

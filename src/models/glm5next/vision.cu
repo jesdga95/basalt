@@ -626,6 +626,25 @@ struct VisionEncoder::Impl {
     }
 };
 
+uint64_t vision_card_bytes(const basalt::vision::Hparams& hp, int ctx_dim) {
+    // The uploaded weights: the dequantized copies the card holds — f32 norms/biases and the patch/merger projections,
+    // bf16 products — summed over the encoder's own tensor list; the NVFP4 file bytes are not the footprint. E/F/QKV/D
+    // are the encoder's own constants, the same ones its work buffers are priced with.
+    const int L = hp.layers, P = hp.proj, M = std::max(1, hp.merge);
+    uint64_t b = (uint64_t) L * ((3 * E + QKV + 2 * D + 3 * F) * sizeof(float) +
+                                 ((size_t) E * QKV + (size_t) E * E + 3 * (size_t) E * F) * sizeof(__nv_bfloat16));
+    b += ((size_t) P * 4 * E + 3 * (size_t) P) * sizeof(float);                    // wds, bds, mnorm_w/b
+    b += ((size_t) P * P + 3 * (size_t) P * ctx_dim) * sizeof(__nv_bfloat16);      // wfc, mgate, mup, mdown
+    b += ((size_t) E * kVisionPatchValues + 2 * (size_t) E) * sizeof(float);       // wpatch, bpatch, postw
+    // The work buffers at the token cap: the largest image the plan allows, merge-squared patches to a token.
+    const size_t NG = kVisionMaxTokens, N = NG * (size_t) M * M, S_rows = std::min<size_t>(N, kAttnChunk);
+    b += N * (kVisionPatchValues + 6 * E + std::max(QKV, F) + F + S_rows) * sizeof(float) +
+         N * F * sizeof(__nv_bfloat16) +
+         NG * ((size_t) std::max(P, ctx_dim) + ctx_dim + P) * sizeof(float) +
+         NG * ((size_t) std::max(P, ctx_dim) + P) * sizeof(__nv_bfloat16);
+    return b;
+}
+
 VisionEncoder::VisionEncoder() : impl_(new Impl) {}
 VisionEncoder::~VisionEncoder() = default;
 int VisionEncoder::width() const { return impl_->proj; }
