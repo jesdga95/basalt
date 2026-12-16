@@ -13,6 +13,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/vision_geometry.hpp"
+#include "image_refusal.hpp"
 #include "session.hpp"
 
 #include <cstring>
@@ -255,7 +256,8 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
     PfPart& p = pf_parts[0];
     for (const PfPart& q : pf_parts)
         if (!q.lent.empty()) { e = "a prompt's loan is still out (transient; the next read returns it)"; return false; }
-    const int64_t k = serve_loans::cache_slots_for(*p.cache, vis_enc.arena_bytes(tokens));
+    const uint64_t need = vis_enc.arena_bytes(tokens);
+    const int64_t k = serve_loans::cache_slots_for(*p.cache, need);
     // The room: the main card's cache tail down to the first slot whose expert has no RAM copy to refill it from.  A
     // layer split keeps only its own layers in this cache (the others' host_res values are another cache's slot
     // numbers), so the floor is read over this card's rows alone.
@@ -275,8 +277,7 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
     const int64_t lend_first = p.first >= 0 ? p.first : p.cache->slots();
     const int64_t room = p.cache->slots() - std::min<int64_t>(floor, lend_first);
     if (k <= 0 || k > room) {
-        e = "the image needs " + std::to_string((long long) k) + " expert-cache slots and " + std::to_string((long long) room) +
-            " can be lent";
+        e = image_lend_refusal(k, room, need, p.cache->slots(), p.cache->bytes());
         return false;
     }
     const int32_t first = (int32_t) (p.cache->slots() - k);

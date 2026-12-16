@@ -179,8 +179,8 @@ void Dflash2Drafter::kv_project(Lane& ln, int T, int l0, int l1, cudaStream_t s)
     gemm(w.data(), r.data(), y.data(), (int) m, n_embd_, ln.act, T, ln.ws, s);
 }
 
-uint64_t Dflash2Drafter::ring_set_bytes() const {
-    return (uint64_t) c_.layers * 2 * (uint64_t) cap_ * (uint64_t) c_.n_kv * (uint64_t) c_.head_dim * 2;
+uint64_t Dflash2Drafter::ring_set_bytes(const Dflash2Config& c) {
+    return (uint64_t) c.layers * 2 * (uint64_t) ring_cells(c) * (uint64_t) c.n_kv * (uint64_t) c.head_dim * 2;
 }
 
 void Dflash2Drafter::forget_before(int sess, int64_t pos) {

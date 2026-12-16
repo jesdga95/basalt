@@ -382,6 +382,35 @@ class EngineSlots:
             return best(unowned)
         return best(mine or free)
 
+    def slot_choice_note(self, slot: int, meet: list[int], size: int, session: str | None = None,
+                         turns=()) -> str | None:
+        """Why a prompt of `size` tokens went to `slot` while another slot of this session (or one no session owns) holds
+        a longer start of it (at least SHARED_HEAD_MIN tokens), else None. Moving off that slot reads the start again unless the engine can copy it
+        from there, so the server log says which rule moved it."""
+        if not meet:
+            return None
+        best = max(range(len(meet)), key=lambda b: meet[b])
+        m = meet[best]
+        if best == slot or m < SHARED_HEAD_MIN or m <= meet[slot]:
+            return None
+        held = self.slot_held[best]
+        owner = self.slot_owner.get(best)
+        if owner is not None and owner != session:
+            return None   # another session's conversation: kept, by design
+        if self.slot_busy[best]:
+            why = "it is busy"
+        elif m < held and best not in turns:
+            why = f"the prompt parts from it at token {m} of {held} and no turn checkpoint of it ends there"
+        else:
+            why = "a slot that holds less of it ranks first"
+        return (f"slot {slot} takes a prompt of {size} tokens (holds {meet[slot]} of it); slot {best} holds {m} of "
+                f"them ({held} held) but is not continued: {why}")
+
+    def note_slot_choice(self, slot: int, meet: list[int], size: int, session: str | None = None, turns=()) -> None:
+        line = self.slot_choice_note(slot, meet, size, session, turns)
+        if line is not None:
+            print(f"[server] {line}", flush=True)
+
     def claim_slot(self, slot: int, session: str | None) -> None:
         """Bind `slot` to `session` (caller holds slot_cv), dropping whoever held it: one slot, one owner.  A session
         keeps every slot it took: its agents' conversations may run in several at once."""

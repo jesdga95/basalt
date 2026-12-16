@@ -183,6 +183,13 @@ def origin_allowed(origin: str, host, names, origins=()) -> bool:
     return bool(name) and (name in LOOPBACK_NAMES or name.endswith(".localhost") or _name_in(name, names))
 
 
+def frame_ancestors(trusted_origins=()) -> str:
+    """The CSP that lets only this server's own origin, pages on this PC and the trusted origins frame a page of it;
+    any other site's page is refused, so its visitor cannot be made to click the page's controls (clickjacking)."""
+    local = [f"{scheme}://{name}:*" for scheme in ("http", "https") for name in ("localhost", "127.0.0.1")]
+    return "frame-ancestors " + " ".join(["'self'", *local, *(o.strip().rstrip("/") for o in trusted_origins)])
+
+
 def page_origin(origin, host, names, port) -> bool:
     """Whether `origin` is this server's page on its own listener at `port` (split ports): http(s), that port, and the
     name the request came to (`host`, its Host header), a loopback name or a name this server answers to."""
