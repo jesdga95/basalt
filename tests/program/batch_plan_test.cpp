@@ -3,6 +3,7 @@
 #include "program/serve/batch_plan.hpp"
 #include "program/serve/prompt_window.hpp"
 #include "basalt/model/prefill_yield.hpp"
+#include "basalt/kernels/sampler.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -173,6 +174,22 @@ void tail_window() {
     check(!tail_in_first_window(-1, -1, 9, 10, 10), "tail: turn_at -1 rejected");
     check(!tail_in_first_window(4, 5, 9, 10, 8), "tail: at != turn_at rejected");
     check(!tail_in_first_window(8, 8, 9, 10, 1), "tail: rows 1 rejected");
+
+    using basalt::program::serve::window_counter;
+    bool counters = true;
+    for (const uint64_t d : {uint64_t(0), uint64_t(7)})
+        for (const int e0 : {0, 4, 15}) counters = counters && window_counter(d, e0) + (uint64_t) e0 == d;
+    check(counters, "a folded row's counter plus its forced rows is the draw index");
+
+    // a prompt of 12 tokens, its tail from 5 folded into one window: the last row sees what plain decode of the last token sees
+    const int32_t prompt[12] = {3, 9, 4, 9, 7, 1, 9, 4, 2, 8, 6, 9};
+    const int n = 12, at = 5, T = n - at, h = 6;
+    int32_t folded[T * h], plain[h];
+    basalt::kernels::penalty_rows(prompt, at, prompt + at, T, h, folded);
+    basalt::kernels::penalty_rows(prompt, n - 1, prompt + n - 1, 1, h, plain);
+    bool same = true;
+    for (int j = 0; j < h; ++j) same = same && folded[(T - 1) * h + j] == plain[j];
+    check(same, "the folded tail's last row counts the history plain decode counts for the last prompt token");
 }
 
 void prompt_yield() {

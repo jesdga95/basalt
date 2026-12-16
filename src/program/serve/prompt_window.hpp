@@ -81,6 +81,10 @@ bool prompt_read_queue(std::deque<std::string>& lines, std::vector<Slot>& slots)
     return false;
 }
 
+/// The sampler counter of a window whose first `forced` rows are prompt rows: the sampler adds the row, so row `forced`
+/// draws index `drawn`.
+inline uint64_t window_counter(uint64_t drawn, int forced) { return drawn - (uint64_t) forced; }
+
 /// A prompt's tail past its turn checkpoint, `at` == `turn_at`, read whole by the first decode window: it ends the
 /// prompt (`to` == `n` - 1, past `at`) and fits in `rows`.
 inline bool tail_in_first_window(int64_t at, int64_t turn_at, int64_t to, int64_t n, int64_t rows) {
