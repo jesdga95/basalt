@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
+import pytest
+
 from tools.optimize.baselines import match_baseline
-from tools.optimize.cli import discover_models
+from tools.optimize.cli import _build_anchor, _parse_kv_pairs, discover_models, main
 from tools.optimize.doe import (
     ARRAYS,
     analyze_morris,
@@ -18,9 +21,10 @@ from tools.optimize.doe import (
     pareto_frontier,
     select_orthogonal_array,
     taguchi_main_effects,
+    verify_mapped_orthogonality,
     verify_orthogonality,
 )
-from tools.optimize.drivers import probe_context_ceiling, validate_measurements
+from tools.optimize.drivers import probe_context_ceiling, run_bench_trial, validate_measurements
 from tools.optimize.factors import (
     USE_CASES,
     Factor,
@@ -28,6 +32,7 @@ from tools.optimize.factors import (
     build_factor_space,
     config_to_basalt_config,
     config_to_engine_flags,
+    config_to_server_flags,
     recommend_instant_config,
 )
 from tools.optimize.probe import (
@@ -38,6 +43,7 @@ from tools.optimize.probe import (
     _detect_quant,
     _kv_by_suffix,
     _lookup_models_json_max_context,
+    _parse_hardware_output,
     classify_hardware,
     get_largest_context,
     parse_nvidia_smi_csv,
@@ -219,26 +225,50 @@ def test_measurement_validity_and_ledger():
 
 def test_launcher_binary():
     launcher = ROOT / "bin" / "basalt-optimize"
-    if not launcher.is_file():
-        return
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
-        d = Path(td).resolve()
+        td_path = Path(td).resolve()
+        if not launcher.is_file():
+            gxx = shutil.which("g++")
+            if not gxx:
+                pytest.skip("g++ is required to build basalt-optimize")
+            platform_sources = [
+                "file", "memory", "memory_advise", "memory_available", "direct_file",
+                "process", "mapped_file", "cpu", "system", "dynlib", "shared_memory",
+            ]
+            sources = [ROOT / "src" / "program" / "optimize_main.cpp"]
+            sources.extend(ROOT / "src" / "platform" / f"{name}.cpp" for name in platform_sources)
+            if not all(p.is_file() for p in sources):
+                pytest.skip("platform launcher sources are missing")
+            build_dir = td_path / "bin"
+            build_dir.mkdir(parents=True, exist_ok=True)
+            launcher = build_dir / "basalt-optimize"
+            cmd = [gxx, "-std=c++20", "-O0", "-I", str(ROOT / "include"), *map(str, sources), "-ldl", "-pthread", "-o", str(launcher)]
+            built = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+            assert built.returncode == 0, built.stderr
+        d = td_path / "work"
+        d.mkdir()
         (d / "m.basalt").write_text("")
         out = d / "argv.txt"
         stub = d / "py"
         stub.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{out}"\n')
         stub.chmod(0o755)
+
         r = subprocess.run([str(launcher), "m.basalt", "--python", str(stub), "--run"], cwd=d, capture_output=True, text=True)
         assert r.returncode == 0, r.stderr
         argv = out.read_text().splitlines()
         assert argv[:2] == ["-m", "tools.optimize"]
-        assert "--engine-bin" in argv and "--bench-bin" in argv
-        assert str(d / "m.basalt") in argv
+        assert "--engine-bin" in argv and "--bench-bin" in argv and "--device-bin" in argv
+        assert "--model" in argv and str(d / "m.basalt") in argv
 
-        r2 = subprocess.run([str(launcher), "--models", "m.basalt", "--python", str(stub), "--run"], cwd=d, capture_output=True, text=True)
+        r2 = subprocess.run([str(launcher), "--run", "--python", "py", "m.basalt"], cwd=d, capture_output=True, text=True)
         assert r2.returncode == 0, r2.stderr
         argv2 = out.read_text().splitlines()
         assert "--model" in argv2 and str(d / "m.basalt") in argv2
+
+        r3 = subprocess.run([str(launcher), "--run", "--python=py", "--model=m.basalt"], cwd=d, capture_output=True, text=True)
+        assert r3.returncode == 0, r3.stderr
+        argv3 = out.read_text().splitlines()
+        assert f"--model={d / 'm.basalt'}" in argv3
 
 
 def test_drafter_gating_and_hy4_kv():
@@ -272,6 +302,7 @@ def test_quant_detection_variants():
     assert _detect_quant(FakeMF(["experts.layout"], "0 40 40 0 1769488\n"), {}, Path("m.basalt")) == "NVFP4"
     assert _detect_quant(FakeMF(["experts.layout"], "0 46 46 0 3244032\n"), {}, Path("m.basalt")) == "MXFP8"
     assert _detect_quant(FakeMF(["experts.layout"], "e 0 0 192 192 192 6680064\n"), {}, Path("m.basalt")) == "STQ"
+    assert _detect_quant(FakeMF(["experts.layout"], "e 0 0 46 40 40 1000\n"), {}, Path("m.basalt")) == "NVFP4"
     dense_meta = {"tensors": {"w": {"type": "NVFP4_PLANES", "bytes": 1000}, "emb": {"type": "BF16", "bytes": 5000}}}
     assert _detect_quant(FakeMF(["gguf"]), dense_meta, Path("m.basalt")) == "NVFP4"
 
@@ -358,7 +389,8 @@ def test_multi_hardware_profiles_and_largest_context():
     assert "2,1" in gs_f.levels
 
 
-def test_discover_models_instant_config_and_nvidia_smi():
+def test_discover_models_instant_config_and_nvidia_smi(monkeypatch):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         d = Path(td)
         (d / "a.basalt").write_text("")
@@ -520,3 +552,374 @@ def test_confounder_aware_oob_spares_innocent_levels():
     oob = detect_out_of_bounds(factors, trials)
     assert oob.get("gpu_topology") == ["split"]
     assert "kv" not in oob
+
+
+def test_server_flags_config_roundtrip_and_validation():
+    p = _sample_probe()
+    p.supported_flags.extend([
+        "--fit-max-tokens", "--vision", "--media-cache", "--reasoning-budget-tokens", "--answer-room",
+        "--conversation-cache-mib", "--conversation-cache-min-tokens", "--conversation-cache-eviction",
+        "--draft-experts", "--route-tail-skip", "--resident-budget-gib",
+    ])
+    cfg = {
+        "gpu_topology": "single",
+        "kv": "int8",
+        "max_context": 32768,
+        "max_running": 4,
+        "kv_pool": "on",
+        "fit_max_tokens": True,
+        "vision": "dynamic",
+        "media_cache": True,
+        "reasoning_budget_tokens": 4096,
+        "answer_room": "auto",
+        "conversation_cache_mib": 13312,
+        "conversation_cache_min_tokens": 8192,
+        "conversation_cache_eviction": "value",
+        "draft_experts": 64,
+        "route_tail_skip": 6,
+        "resident_budget_gib": 12,
+        "adapt_every": 4,
+    }
+    flags = config_to_server_flags(cfg, p)
+    for flag in ("--fit-max-tokens", "--media-cache", "--vision", "--reasoning-budget-tokens", "--answer-room", "--draft-experts", "--route-tail-skip", "--resident-budget-gib", "--kv-pool"):
+        assert flag in flags
+    assert flags[flags.index("--vision") + 1] == "dynamic"
+    assert flags[flags.index("--answer-room") + 1] == "auto"
+    assert flags[flags.index("--kv-pool") + 1] == "on"
+    assert flags[flags.index("--route-tail-skip") + 1] == "6"
+    assert flags[flags.index("--resident-budget-gib") + 1] == "12"
+
+    bcfg = config_to_basalt_config(cfg, "/tmp/fake.basalt", p)
+    entry = bcfg["models"][0]
+    assert entry["kv-pool"] is True and entry["fit-max-tokens"] is True
+    assert entry["vision"] == "dynamic" and entry["media-cache"] is True
+    assert entry["reasoning-budget-tokens"] == 4096 and entry["answer-room"] == "auto"
+    assert entry["conversation-cache-mib"] == 13312 and entry["conversation-cache-min-tokens"] == 8192
+    assert entry["conversation-cache-eviction"] == "value"
+    assert entry["draft-experts"] == 64 and entry["route-tail-skip"] == 6
+    assert bcfg["engine"]["resident-budget-gib"] == 12 and bcfg["engine"]["adapt-every"] == 4
+
+    assert "--kv-pool" not in config_to_engine_flags({"kv_pool": False}, p)
+    assert "--kv-pool" not in config_to_engine_flags({"kv_pool": "off"}, p)
+    flags_true = config_to_engine_flags({"kv_pool": True}, p)
+    assert flags_true[flags_true.index("--kv-pool") + 1] == "on"
+    assert config_to_basalt_config({"kv_pool": True}, "/tmp/fake.basalt", p)["models"][0]["kv-pool"] is True
+    assert "adapt-every" not in config_to_basalt_config({"adapt_every": 1}, "/tmp/fake.basalt", p).get("engine", {})
+
+    parsed = _parse_kv_pairs(["one=true", "two=false", "three=yes", "vals=1,2.5"])
+    assert parsed["one"] == [True] and parsed["two"] == [False]
+    assert parsed["three"] == ["yes"] and parsed["vals"] == [1, 2.5]
+    b = match_baseline(p, ROOT / "docs" / "community")
+    with pytest.raises(ValueError):
+        build_factor_space(p, b, USE_CASES["single"], factor_overrides={"not_a_factor": [1]})
+    with pytest.raises(ValueError):
+        build_factor_space(p, b, USE_CASES["single"], pins={"spec": 99})
+    pinned_pool = build_factor_space(p, b, USE_CASES["agents"], pins={"kv_pool": True})
+    assert next(f for f in pinned_pool if f.name == "kv_pool").levels == ["on"]
+
+
+def test_instant_config_fit_fallback_and_failure():
+    p = _sample_probe()
+    b = match_baseline(p, ROOT / "docs" / "community")
+    base = recommend_instant_config(p, b, USE_CASES["single"])
+    base_kv = base["kv"]
+
+    class FakeFit:
+        def __init__(self, ok_fn):
+            self.ok_fn = ok_fn
+
+        def check(self, cfg):
+            ok = self.ok_fn(cfg)
+            return type("V", (), {"ok": ok, "verdict": "fits" if ok else "no", "why": "" if ok else "too large"})()
+
+    fit = FakeFit(lambda c: c["kv"] == base_kv and int(c["max_context"]) <= 16384)
+    out = recommend_instant_config(p, b, USE_CASES["single"], fit_cache=fit)
+    assert out["max_context"] == 16384 and out["kv"] == base_kv
+
+    with pytest.raises(RuntimeError):
+        recommend_instant_config(p, b, USE_CASES["single"], fit_cache=FakeFit(lambda c: False))
+
+
+def test_plan_anchor_and_json_stdout(monkeypatch, capsys, tmp_path):
+    p = _sample_probe()
+    b = match_baseline(p, ROOT / "docs" / "community")
+    factors_mc = build_factor_space(p, b, USE_CASES["max-context"], min_kv="any")
+    inst_mc = recommend_instant_config(p, b, USE_CASES["max-context"], min_kv="any")
+    anchor_mc = _build_anchor(factors_mc, {"spec": 6}, b, inst_mc, p, USE_CASES["max-context"], 0)
+    assert anchor_mc["spec"] == 6 and anchor_mc["kv"] == "int8" and anchor_mc["max_context"] == 262144
+    assert set(anchor_mc).issubset({f.name for f in factors_mc})
+
+    monkeypatch.setattr("tools.optimize.cli.probe_system", lambda *a, **k: p)
+    model = tmp_path / "m.basalt"
+    model.write_text("")
+    rc = main([str(model), "--plan-only", "--json"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert captured.out.lstrip().startswith("{")
+    doc = json.loads(captured.out)
+    assert doc["mode"] == "plan-only" and "anchor" in doc
+    factors = build_factor_space(p, b, USE_CASES["single"])
+    inst = recommend_instant_config(p, b, USE_CASES["single"])
+    assert doc["anchor"] == _build_anchor(factors, {}, b, inst, p, USE_CASES["single"], 0)
+
+    rc_bad = main([str(model), "--plan-only", "--json", "--factor", "bogus=1,2"])
+    assert rc_bad == 2
+    captured_bad = capsys.readouterr()
+    assert captured_bad.out == "" and "unknown factor" in captured_bad.err
+
+
+def test_oa_mapped_orthogonality_and_compatible_selection():
+    factors = [Factor("kv", ["fp16", "int8"]), Factor("max_context", [16384, 65536, 262144])]
+    oa_name, cfgs = select_orthogonal_array(factors)
+    assert oa_name == "L4" and len(cfgs) == 4
+    assert verify_mapped_orthogonality(factors, cfgs)
+    assert len({c["kv"] for c in cfgs}) == 2 and len({c["max_context"] for c in cfgs}) == 2
+
+    factors3 = [Factor("a", [1, 2, 3]), Factor("b", [10, 20, 30]), Factor("c", ["x", "y", "z"])]
+    oa3, cfgs3 = select_orthogonal_array(factors3)
+    assert oa3 == "L9" and len(cfgs3) == 9 and verify_mapped_orthogonality(factors3, cfgs3)
+
+    factors_div = [Factor("a", [1, 2, 3, 4]), Factor("b", [1, 2, 3, 4])]
+    oa_div, cfgs_div = select_orthogonal_array(factors_div, max_levels=3)
+    assert len(cfgs_div) == 9 and verify_mapped_orthogonality(factors_div, cfgs_div)
+    assert all(len({c["a"] for c in cfgs_div}) == 3 for _ in [0])
+
+    bad_cfgs = [
+        {"a": 1, "b": "x"}, {"a": 1, "b": "x"},
+        {"a": 2, "b": "y"}, {"a": 2, "b": "y"},
+    ]
+    assert not verify_mapped_orthogonality([Factor("a", [1, 2]), Factor("b", ["x", "y"])], bad_cfgs)
+
+
+def test_ceiling_margin_and_no_shrink_on_timeout(monkeypatch):
+    p = _sample_probe()
+    p.pack.context_length = 262144
+    p.gpu_plan["largest_context"] = {"int8": {"starts": 262144, "fits": 131072}}
+
+    calls = []
+
+    def fake_bench(bench_bin, model_path, cfg, probe, uc, **kw):
+        calls.append(cfg["max_context"])
+        if cfg["max_context"] > 131072:
+            return {"status": "OOM", "tg_tps": 0.0}
+        return {"status": "OK", "tg_tps": 200.0}
+
+    monkeypatch.setattr("tools.optimize.drivers.run_bench_trial", fake_bench)
+    res = probe_context_ceiling(
+        "bin/basalt-bench", "/tmp/m.basalt", {"kv": "int8", "max_context": 65536}, p, USE_CASES["max-context"]
+    )
+    assert calls[0] == 262144
+    assert 65536 < res["ceiling_ctx"] <= 131072
+    expected_rec = max(65536, (int(res["ceiling_ctx"] * 0.95) // 1024) * 1024)
+    assert res["recommended_ctx"] == expected_rec
+    assert res["recommended_ctx"] < res["ceiling_ctx"]
+    assert res["config"]["max_context"] == res["recommended_ctx"]
+
+    def timeout_bench(bench_bin, model_path, cfg, probe, uc, **kw):
+        return {"status": "TIMEOUT", "tg_tps": 0.0}
+
+    monkeypatch.setattr("tools.optimize.drivers.run_bench_trial", timeout_bench)
+    res2 = probe_context_ceiling(
+        "bin/basalt-bench", "/tmp/m.basalt", {"kv": "int8", "max_context": 65536}, p, USE_CASES["max-context"]
+    )
+    assert res2["ceiling_ctx"] == 65536 and res2["recommended_ctx"] == 65536
+    assert res2["config"]["max_context"] == 65536
+
+
+def test_bench_pp_depth_and_oserror(monkeypatch):
+    p = _sample_probe()
+
+    def fake_run(cmd, capture_output=True, text=True, timeout=None):
+        payload = {"results": [
+            {"test": "pp16384", "engine_tok_s": 9000, "prompt_tokens": 16384, "wall_s": 2.0},
+            {"test": "pp16384", "engine_tok_s": 11000, "prompt_tokens": 16384, "wall_s": 1.6},
+            {"test": "pp65536", "engine_tok_s": 5000, "prompt_tokens": 65536, "wall_s": 13.5},
+            {"test": "tg conv", "repetition": 1, "tokens": 256, "decode_ms": 1000},
+        ]}
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+
+    monkeypatch.setattr("tools.optimize.drivers.subprocess.run", fake_run)
+    res = run_bench_trial(
+        "bin/basalt-bench", "/tmp/m.basalt", {"kv": "int8", "max_context": 131072}, p, USE_CASES["max-context"]
+    )
+    assert res["status"] == "OK"
+    assert res["pp_tps"] == 10000.0
+    assert res["pp_by_depth"] == {"16384": 10000.0, "65536": 5000.0}
+
+    def fake_run_no_16k(cmd, capture_output=True, text=True, timeout=None):
+        payload = {"results": [
+            {"test": "pp65536", "engine_tok_s": 5000, "prompt_tokens": 65536, "wall_s": 13.5},
+            {"test": "tg conv", "repetition": 1, "tokens": 256, "decode_ms": 1000},
+        ]}
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+
+    monkeypatch.setattr("tools.optimize.drivers.subprocess.run", fake_run_no_16k)
+    res_no = run_bench_trial(
+        "bin/basalt-bench", "/tmp/m.basalt", {"kv": "int8", "max_context": 131072}, p, USE_CASES["max-context"]
+    )
+    assert res_no["pp_tps"] == 5000.0 and res_no["pp_by_depth"] == {"65536": 5000.0}
+
+    def fake_run_error(cmd, capture_output=True, text=True, timeout=None):
+        raise OSError("missing binary")
+
+    monkeypatch.setattr("tools.optimize.drivers.subprocess.run", fake_run_error)
+    res_err = run_bench_trial(
+        "bin/basalt-bench", "/tmp/m.basalt", {"kv": "int8", "max_context": 131072}, p, USE_CASES["max-context"]
+    )
+    assert res_err["status"] == "ERROR" and "missing binary" in res_err["error"]
+
+
+def test_nvidia_smi_visibility_and_hardware_name_matching():
+    hw = HardwareInfo(gpus=[
+        GpuInfo(index=0, name="NVIDIA GeForce RTX 5090", arch="12.0", vram_mib=32607, smi_index=1),
+    ])
+    csv = (
+        "0, NVIDIA GeForce RTX 5060 Ti, 16303, 15000, 4, 8, 180.00, 620.1\n"
+        "1, NVIDIA GeForce RTX 5090, 32607, 30000, 5, 16, 575.00, 620.1\n"
+    )
+    parse_nvidia_smi_csv(csv, hw)
+    assert len(hw.gpus) == 1
+    assert hw.gpus[0].free_vram_mib == 30000 and hw.gpus[0].power_limit_w == 575.0
+    assert hw.gpus[0].pcie == "5.0 x16"
+
+    hw2 = HardwareInfo(gpus=[
+        GpuInfo(index=0, name="RTX 5090", arch="12.0", vram_mib=32607),
+        GpuInfo(index=1, name="RTX 5060 Ti", arch="12.0", vram_mib=8151),
+    ])
+    out = (
+        "GPU RTX 5060 Ti  PCIe 4.0 x4  host-to-device 6.8 GB/s\n"
+        "GPU RTX 5090  PCIe 5.0 x16  host-to-device 26.0 GB/s\n"
+    )
+    _parse_hardware_output(out, hw2)
+    assert hw2.gpus[0].pcie == "5.0 x16" and hw2.gpus[0].h2d_gbps == 26.0
+    assert hw2.gpus[1].pcie == "4.0 x4" and hw2.gpus[1].h2d_gbps == 6.8
+
+
+def test_baseline_topology_filter_and_no_fallback(tmp_path):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    base = {
+        "model": "Qwen4-35B-A3B", "quant": "NVFP4", "kv": "int8",
+        "decode_tps": 120, "prefill_16k_tps": 1200,
+        "ram_gib": 128, "ram_gbps": 60, "os": "Linux",
+    }
+    peer_row = {**base, "gpus": [
+        {"name": "RTX 5090", "vram_gib": 32}, {"name": "RTX 5060 Ti", "vram_gib": 16},
+    ], "engine_args": "--gpu 0,1 --gpu-mode peer"}
+    single_row = {**base, "decode_tps": 90, "gpus": [{"name": "RTX 5090", "vram_gib": 32}], "engine_args": "--gpu 0"}
+    (runs / "peer.json").write_text(json.dumps(peer_row))
+    (runs / "single.json").write_text(json.dumps(single_row))
+
+    p = _sample_probe()
+    summary = match_baseline(p, tmp_path)
+    assert summary.top_matches and all(m.gpu_mode == "peer" for m in summary.top_matches)
+
+    p.gpu_plan["memory"]["verdict"] = "fits"
+    summary_fit = match_baseline(p, tmp_path)
+    assert summary_fit.top_matches and all(m.gpu_mode == "single" for m in summary_fit.top_matches)
+
+    summary_none = match_baseline(p, tmp_path, gpu_mode_filter="split")
+    assert summary_none.top_matches == [] and summary_none.expected_decode_tps == 0.0
+
+
+def test_fitcache_pool_footprint():
+    p = _sample_probe()
+    fc = FitCache("bin/basalt", "/tmp/fake.basalt", p)
+    cfg_on = {"gpu_topology": "pool", "kv": "int8", "max_context": 32768, "max_running": 8, "kv_pool": "on"}
+    flags = config_to_server_flags(cfg_on, p)
+    assert flags[flags.index("--gpu-mode") + 1] == "pool"
+    assert flags[flags.index("--kv-pool") + 1] == "on"
+    footprint = fc.footprint_flags_for(cfg_on, p)
+    assert "--kv-pool" in footprint and "on" in footprint
+    assert "--gpu-mode" not in footprint and "pool" not in footprint
+    cfg_full = dict(cfg_on, kv_pool="full")
+    assert fc.cache_key(cfg_on) != fc.cache_key(cfg_full)
+    assert fc.cache_key(cfg_on) != fc.cache_key(dict(cfg_on, max_running=4))
+
+
+def test_fitcache_pool_plans_each_card_and_rejects_engine_failures(tmp_path):
+    p = _sample_probe()
+    log = tmp_path / "args.log"
+    ok_engine = tmp_path / "ok-engine"
+    ok_engine.write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "$@" >> "{log}"\n'
+        'echo \'{"memory": {"verdict": "fits", "cards": [{"free": 2048, "used": 1024}]}}\'\n'
+    )
+    ok_engine.chmod(0o755)
+    fc = FitCache(str(ok_engine), "/tmp/m.basalt", p)
+    cfg = {"gpu_topology": "pool", "kv": "int8", "max_context": 32768, "max_running": 8, "kv_pool": "on"}
+    verdict = fc.check(cfg)
+    assert verdict.ok and verdict.verdict == "fits"
+    lines = log.read_text().splitlines()
+    assert lines.count("--gpu-plan") == 2
+    assert "--gpu-mode" not in lines
+    gpu_vals = [lines[i + 1] for i, tok in enumerate(lines) if tok == "--gpu"]
+    assert gpu_vals == ["0", "1"]
+
+    fail_engine = tmp_path / "fail-engine"
+    fail_engine.write_text("#!/bin/sh\necho 'fatal: cannot load model' >&2\nexit 1\n")
+    fail_engine.chmod(0o755)
+    failed = FitCache(str(fail_engine), "/tmp/m.basalt", p).check({"kv": "int8", "max_context": 32768})
+    assert not failed.ok and "cannot load model" in failed.why
+
+    err_engine = tmp_path / "err-engine"
+    err_engine.write_text('#!/bin/sh\necho \'{"error": "gpu-mode pool: expected peer, split or tensor"}\'\n')
+    err_engine.chmod(0o755)
+    errored = FitCache(str(err_engine), "/tmp/m.basalt", p).check({"kv": "int8", "max_context": 32768})
+    assert not errored.ok and "gpu-mode pool" in errored.why
+
+
+def test_instant_config_pin_validation_and_application(monkeypatch, tmp_path):
+    p = _sample_probe()
+    monkeypatch.setattr("tools.optimize.cli.probe_system", lambda *a, **k: p)
+    model = tmp_path / "m.basalt"
+    model.write_text("")
+    engine = tmp_path / "engine"
+    engine.write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = "config" ]; then exit 0; fi\n'
+        'echo \'{"memory": {"verdict": "fits", "cards": []}}\'\n'
+    )
+    engine.chmod(0o755)
+    out = tmp_path / "out.json"
+    rc = main([str(model), "--instant-config", str(out), "--pin", "kv=fp16", "--engine-bin", str(engine)])
+    assert rc == 0
+    assert json.loads(out.read_text())["models"][0]["kv"] == "fp16"
+
+    out_bad = tmp_path / "bad.json"
+    rc_bad = main([str(model), "--instant-config", str(out_bad), "--pin", "bogus=1", "--no-fit-prune", "--engine-bin", str(engine)])
+    assert rc_bad == 2 and not out_bad.exists()
+
+
+def test_anchor_ignores_out_of_grid_baseline_values():
+    p = _sample_probe()
+    b = match_baseline(p, ROOT / "docs" / "community")
+    b.anchor_config["kv"] = "nvfp4"
+    factors = build_factor_space(p, b, USE_CASES["single"], min_kv="int8")
+    inst = recommend_instant_config(p, b, USE_CASES["single"], min_kv="int8")
+    anchor = _build_anchor(factors, {}, b, inst, p, USE_CASES["single"], 0)
+    kv_levels = next(f for f in factors if f.name == "kv").levels
+    assert anchor["kv"] in kv_levels
+
+
+def test_nvidia_smi_hidden_cards_and_misassignment_guard(monkeypatch):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    csv = (
+        "0, NVIDIA GeForce RTX 5060 Ti, 16303, 15000, 4, 8, 180.00, 620.1\n"
+        "1, NVIDIA GeForce RTX 5090, 32607, 30000, 5, 16, 575.00, 620.1\n"
+    )
+    hw = HardwareInfo(gpus=[GpuInfo(index=0, name="RTX 5090", arch="12.0", vram_mib=32607, smi_index=-1)])
+    parse_nvidia_smi_csv(csv, hw)
+    assert hw.gpus[0].free_vram_mib == 0 and hw.gpus[0].power_limit_w == 0.0
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    hw2 = HardwareInfo(gpus=[GpuInfo(index=0, name="RTX 5090", arch="12.0", vram_mib=32607, smi_index=-1)])
+    parse_nvidia_smi_csv(csv, hw2)
+    assert hw2.gpus[0].free_vram_mib == 30000 and hw2.gpus[0].power_limit_w == 575.0
+
+    hw3 = HardwareInfo()
+    parse_nvidia_smi_csv(csv, hw3)
+    assert len(hw3.gpus) == 1
+    assert hw3.gpus[0].name == "NVIDIA GeForce RTX 5090"
+    assert hw3.gpus[0].index == 0 and hw3.gpus[0].smi_index == 1
+    assert hw3.gpus[0].free_vram_mib == 30000
