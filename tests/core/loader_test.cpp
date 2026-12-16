@@ -208,7 +208,8 @@ void ram_table_shared(const TestFile& f) {
     std::string attach_err;
     bool attach_ok = false;
     std::thread t([&] {
-        attach_ok = attacher.open_shared(f.path, off, bytes, RamTable::kNgramPart, attach_plan, group, attach_err);
+        attach_ok = attacher.open_shared(f.path, off, bytes, RamTable::kNgramPart, attach_plan, group, attach_err,
+                                         /*defer_attach=*/true);
     });
 
     Loader loader;
