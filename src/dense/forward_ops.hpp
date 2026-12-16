@@ -490,7 +490,9 @@ static inline void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
     }
     const bool all_wg = on_wg(L.gate.type) && L.up.type == L.gate.type;
     const void* xq = wnorm(m, b.x, L.ffn_norm, all_wg ? nullptr : b.xn, L.gate.type, H, T, g.eps, s);
-    if (on_wg(L.down.type)) {   // h straight into the down product's bf16 rows
+    // h straight into the down product's bf16 rows -- except a folded ternary down (type 42): its weights carry the
+    // Hadamard fold, so its rows go through wact's fold (the signs, then the rotation) like the GDN out's do
+    if (on_wg(L.down.type) && L.down.type != 42) {
         prod_swiglu(m, L.gate, L.up, all_wg ? nullptr : b.xn, xq, nullptr, T, s, b.hq);
         prod_add(m, L.down, b.hq, b.x, T, s);
         return;
