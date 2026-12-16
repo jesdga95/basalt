@@ -2,6 +2,7 @@
 #pragma once
 
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <cuda_runtime.h>
 
@@ -11,12 +12,6 @@
 #include <random>
 #include <string>
 #include <vector>
-
-#ifndef _WIN32
-#include <unistd.h>
-#else
-#include <process.h>
-#endif
 
 namespace loader_test {
 
@@ -29,12 +24,8 @@ inline void check(bool ok, const char* what) {
 }
 
 inline std::string test_file_path() {
-#ifdef _WIN32
-    const int pid = _getpid();
-#else
-    const int pid = ::getpid();
-#endif
-    return (std::filesystem::current_path() / ("loader_test-" + std::to_string(pid) + ".bin")).string();
+    return (std::filesystem::current_path() /
+            ("loader_test-" + std::to_string(basalt::platform::process_id()) + ".bin")).string();
 }
 
 struct TestFile {
