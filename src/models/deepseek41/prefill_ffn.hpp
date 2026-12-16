@@ -93,6 +93,12 @@ public:
         (void) n_tokens; (void) r; (void) layers;
         return false;
     }
+    /// Later layers of the same chunk run pipelined over rows [c0, n_tokens) only, split at c0 + r (the read-ahead
+    /// goes on). False, with nothing changed, unless pipe_open took this chunk.
+    virtual bool pipe_rows(int c0, int r) {
+        (void) c0; (void) r;
+        return false;
+    }
     virtual void pipe_ids(int sub, const int32_t* ids, void* stream) { (void) sub; (void) ids; (void) stream; }
     virtual bool pipe_route(int layer, int sub, const float* x, const float* w, void* stream, std::string& err) {
         (void) layer; (void) sub; (void) x; (void) w; (void) stream; (void) err;

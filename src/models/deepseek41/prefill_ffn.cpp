@@ -207,6 +207,7 @@ void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
     }
     run_layers_ = (int) tokens.size();
     layer_tokens_ = tokens;
+    pipe_on_ = false;
 }
 
 void PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x) {

@@ -18,7 +18,8 @@ bool PrefillFfnImpl::pipe_open(int T, int r, int layers) {
         tier_ = ops_.expert_tier(terr);
     }
     // the Engram scratch of a sub-chunk lives in its rows (pipe_scratch): five rows of n_embd per token
-    if (!tier_ || has_stq_ || tier_lo_ != 0 || K < 5 || layers < 1 || layers > run_layers_ || r <= 0 || r >= T ||
+    layers = std::min(layers, run_layers_);
+    if (!tier_ || has_stq_ || tier_lo_ != 0 || K < 5 || layers < 1 || r <= 0 || r >= T ||
         (int64_t) T * K < prefillp::kAheadPairs || !has_share())
         return false;
     for (int il = 0; il < layers; ++il)
@@ -43,6 +44,20 @@ bool PrefillFfnImpl::pipe_open(int T, int r, int layers) {
     pipe_[0].n = r;
     pipe_[1].r0 = r;
     pipe_[1].n = T - r;
+    for (PipeSub& p : pipe_) p.base = (int64_t) p.r0 * K;
+    pipe_on_ = true;
+    return true;
+}
+
+bool PrefillFfnImpl::pipe_rows(int c0, int r) {
+    if (!pipe_on_ || !ahead_ || c0 < 0 || r <= 0 || c0 + r >= pipe_tokens_) return false;
+    const int K = g_.n_used;
+    pipe_[0] = PipeSub{};
+    pipe_[1] = PipeSub{};
+    pipe_[0].r0 = c0;
+    pipe_[0].n = r;
+    pipe_[1].r0 = c0 + r;
+    pipe_[1].n = pipe_tokens_ - c0 - r;
     for (PipeSub& p : pipe_) p.base = (int64_t) p.r0 * K;
     return true;
 }

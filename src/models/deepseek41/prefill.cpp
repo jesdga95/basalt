@@ -792,10 +792,25 @@ private:
 
         // a host function queued after each layer reports the layers done when the GPU gets there: no synchronization
         ticks_.resize((size_t) n_run);
-        const int il0 = pipe_layers(T, pos0, off, n_run, yl, cut, embd != nullptr, tokens, hca, ra, stage_ahead, stage_one,
-                                    stage_wait, staged, held, pre_prev);
-        if (il0 < 0) return false;
+        // BASALT_EXP_PIPE: the layers before the skip layer (every row), then those past it (the rows from the cut on)
+        const int pipe_p = yl > 0 ? std::min(yl, n_run) : n_run;
+        int il0 = 0, pipe_up = -1;
+        {
+            const int rc = pipe_layers(0, pipe_p, 0, true, T, pos0, off, n_run, embd != nullptr, hca, ra, stage_ahead,
+                                       stage_one, stage_wait, staged, held, pre_prev);
+            if (rc < 0) return false;
+            if (rc > 0) {
+                il0 = pipe_p;
+                if (pipe_p == yl && yl + 1 < n_run) pipe_up = yl + 1;
+            }
+        }
         for (int il = il0; il < n_run; ++il) {
+            if (il == pipe_up) {
+                const int rc = pipe_layers(il, n_run, cut, false, T, pos0, off, n_run, embd != nullptr, hca, ra, stage_ahead,
+                                           stage_one, stage_wait, staged, held, pre_prev);
+                if (rc < 0) return false;
+                if (rc > 0) break;
+            }
             const int card = m_.card_of(il);
             core::OnDevice here(dev_[(size_t) card]);
             Card& cd = cd_[(size_t) card];
@@ -961,39 +976,38 @@ private:
         return on;
     }
 
-    // BASALT_EXP_PIPE=1: layers 0..P-1 of a long chunk on one main card beside a peer card run as two interleaved
-    // sub-chunks A (rows [0, r)) and B (rows [r, T)), r a multiple of the attention's 1024-row sub-chunks. Per layer:
-    // A up to its routing (its peer share starts), B's previous layer's end, B up to its routing (its share starts while
-    // A's is computing), the main card's experts of both, A's end. The peer computes one sub-chunk's experts while the
-    // main card reads the other's attention. P is the skip layer (every row runs the layers before it), else every layer.
-    // Returns the first layer the plain loop runs (0: none pipelined), -1 on failure.
+    // BASALT_EXP_PIPE=1: layers l0..l1-1 of a long chunk on one main card beside a peer card run as two interleaved
+    // sub-chunks A (rows [c0, c0 + r)) and B (rows [c0 + r, T)), r a multiple of the attention's 1024-row sub-chunks.
+    // Per layer: A up to its routing (its peer share starts), B's previous layer's end, B up to its routing (its share
+    // starts while A's is computing), the main card's experts of both, A's end. The peer computes one sub-chunk's experts
+    // while the main card reads the other's attention. The chunk's first segment (`open`) starts the FFN's pipelined
+    // read-ahead; a later one (past the skip layer, from the cut on) takes the rows it still runs.
+    // 1: the layers ran pipelined; 0: they did not (nothing done); -1: failure.
     template <class StageAhead, class StageOne, class StageWait>
-    int pipe_layers(int T, int64_t pos0, int off, int n_run, int yl, int cut, bool pictures, const int32_t* tokens,
+    int pipe_layers(int l0, int l1, int c0, bool open, int T, int64_t pos0, int off, int n_run, bool pictures,
                     const HcArgs& hca, const RouterArgs& ra, const StageAhead& stage_ahead, const StageOne& stage_one,
                     const StageWait& stage_wait, const std::vector<uint8_t>& staged, bool* held, float*& pre_prev) {
-        (void) tokens;
-        (void) cut;
         if (!pipe_env() || nc_ != 1 || pictures || !dump_dir_.empty() || !cd_[0].ffn) return 0;
-        const int P = yl > 0 ? std::min(yl, n_run) : n_run;
-        const int r = ((T / 2 + 512) / 1024) * 1024;
-        if (P < 2 || r < 1024 || T - r < 1024) return 0;
+        const int Tc = T - c0;
+        const int r = ((Tc / 2 + 512) / 1024) * 1024;
+        if (l1 - l0 < 2 || r < 1024 || Tc - r < 1024 || Tc - r < kDsparkWindow) return 0;
         Card& cd = cd_[0];
         cudaStream_t st = st_[0];
         core::OnDevice here(dev_[0]);
-        if (T - r < kDsparkWindow || !cd.ffn->pipe_open(T, r, P)) {
-            basalt::log::info("basalt deepseek41", "prefill chunk of %d tokens: not pipelined", T);
+        if (open ? !cd.ffn->pipe_open(T, r, n_run) : !cd.ffn->pipe_rows(c0, r)) {
+            basalt::log::info("basalt deepseek41", "prefill chunk of %d tokens: layers %d..%d not pipelined", T, l0, l1 - 1);
             return 0;
         }
-        basalt::log::info("basalt deepseek41", "prefill chunk of %d tokens: layers 0..%d pipelined as %d + %d rows", T, P - 1,
-                          r, T - r);
+        basalt::log::info("basalt deepseek41", "prefill chunk of %d tokens: layers %d..%d pipelined as %d + %d rows", T, l0,
+                          l1 - 1, r, Tc - r);
         const size_t n = (size_t) g_.n_embd;
         const int K = g_.n_used, NE = g_.n_expert;
         const EngramInfo& en = m_.pack().engram;
         const int n_cols = en.hash.n_cols();
         std::string err;
         auto rows_of = [&](int s, int& r0, int& Tx) {
-            r0 = s ? r : 0;
-            Tx = s ? T - r : r;
+            r0 = s ? c0 + r : c0;
+            Tx = s ? Tc - r : r;
         };
         // sub-chunk s of layer il up to its routing: Engram, attention, the FFN's mix and norm, router, shared, its
         // peer share started
@@ -1044,7 +1058,8 @@ private:
                          cd.normed + (size_t) r0 * n, st);
             }
             if (s == 0) cudaEventRecord(ev_[(size_t) il * 3], st);
-            if (!op_[0]->attention_part(il, pos0, T, r0, Tx, cd.normed + (size_t) r0 * n, cd.attn + (size_t) r0 * n, st, err))
+            if (!op_[0]->attention_part(il, pos0 + c0, Tc, r0 - c0, Tx, cd.normed + (size_t) r0 * n, cd.attn + (size_t) r0 * n,
+                                        st, err))
                 return fail(err);
             hc_post(cd.attn + (size_t) r0 * n, x, cd.coef_a + (size_t) r0 * kHcCoef, kHcCoef, Tx, (int) n,
                     cd.x2 + (size_t) r0 * 4 * n, st);
@@ -1077,10 +1092,10 @@ private:
                     Tx, (int) n, cd.x + (size_t) r0 * 4 * n, st);
             return true;
         };
-        for (int il = 0; il < P; ++il) {
+        for (int il = l0; il < l1; ++il) {
             if (!pictures && !stage_ahead(il)) return -1;
             if (!front(il, 0)) return -1;
-            if (il > 0 && !back(il - 1, 1)) return -1;
+            if (il > l0 && !back(il - 1, 1)) return -1;
             if (!front(il, 1)) return -1;
             cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
             if (!cd.ffn->pipe_products(il, cd.normed, st, err)) {
@@ -1094,10 +1109,10 @@ private:
                 cudaLaunchHostFunc(st, &PrefillImpl::tick, &ticks_[(size_t) il]);
             }
         }
-        if (!back(P - 1, 1)) return -1;
-        cudaEventRecord(ev_[(size_t) (P - 1) * 3 + 2], st);
-        pre_prev = cd.coef_f[(P - 1) & 1];
-        return P;
+        if (!back(l1 - 1, 1)) return -1;
+        cudaEventRecord(ev_[(size_t) (l1 - 1) * 3 + 2], st);
+        pre_prev = cd.coef_f[(l1 - 1) & 1];
+        return 1;
     }
 
     // dev rows [T][width] -> `<dir>/<name>.<layer>.<pos>.bin` per token, as the single-token loop writes them

@@ -107,6 +107,7 @@ public:
     bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) override;
     // prefill_ffn_pipe.cpp
     bool pipe_open(int n_tokens, int r, int layers) override;
+    bool pipe_rows(int c0, int r) override;
     void pipe_ids(int sub, const int32_t* ids, void* stream) override;
     bool pipe_route(int layer, int sub, const float* x, const float* w, void* stream, std::string& err) override;
     bool pipe_products(int layer, const float* x, void* stream, std::string& err) override;
@@ -291,6 +292,7 @@ private:
     };
     PipeSub pipe_[2];
     int pipe_tokens_ = 0;
+    bool pipe_on_ = false;   // pipe_open took the chunk under way
     size_t bnd_cap_ = 0;   // one per second card (--gpu-mode peer); null where open failed
 };
 
