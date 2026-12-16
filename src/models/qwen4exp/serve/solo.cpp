@@ -7,6 +7,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/platform/system.hpp"
 #include "session.hpp"
 
 #include <utility>
@@ -311,14 +312,28 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
         draw.pos0 = pos;
         draw_ptr = &draw;
     }
-    if (!dflash2.draft(sess, anchor, pos, s, e, draw_ptr))
+    // Under the Windows driver model (Windows / WSL2), launching ~87 eager draft kernels carries measurable WDDM
+    // overhead, so route single-session drafting through draft_batch to reuse its captured CUDA graph. On native Linux
+    // the eager path stays faster, so keep it as the default (override with --exp df2_solo_graph=0|1).
+    const bool use_batch_graph =
+        basalt::core::exp_flag("df2_solo_graph", basalt::platform::gpu_memory_pages() ? 1.0 : 0.0) != 0.0;
+    uint64_t batch_gen = 0;
+    if (use_batch_graph) {
+        if (!dflash2.draft_batch(&sess, &anchor, &pos, 1, s, e, draw_ptr))
+            return {Status::Error, e};
+        batch_gen = dflash2.launch_gen();
+    } else if (!dflash2.draft(sess, anchor, pos, s, e, draw_ptr)) {
         return {Status::Error, e};
+    }
     using Host = basalt::core::DecodeHostTiming;
     Host::mark(Host::kDraftLaunch);
     const bool flushed = ver.commit_flush(ce);
     if (solo_hook_ != nullptr) (*solo_hook_)();
     if (!flushed) return {Status::Error, ce};
-    if (!dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e)) {
+    const bool took = use_batch_graph
+                          ? dflash2.take_batch(batch_gen, 0, s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e)
+                          : dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e);
+    if (!took) {
         clear_solo_proposal();
         return {Status::Error, e};
     }
