@@ -83,22 +83,36 @@ int64_t media_prefix_boundary(const std::vector<ImageKey>& imgs, int64_t floor, 
     return at > floor && at < below ? at : -1;
 }
 
-/// The oldest non-root checkpoint, leaving retained media boundaries in place while turn ends rotate.
+/// The oldest non-root checkpoint, leaving retained media boundaries and the chain's anchor (the turn end the next user
+/// turn resumes from, ConversationCheckpoint::anchor) in place while turn ends rotate.  With nothing else left, the
+/// oldest that is not the root.
 template <class Checkpoint>
 size_t slot_checkpoint_victim(const std::vector<Checkpoint>& checks, int64_t media_a = -1, int64_t media_b = -1) {
     size_t root = 0;
     for (size_t i = 1; i < checks.size(); ++i)
         if (checks[i].ids.size() < checks[root].ids.size()) root = i;
-    size_t oldest = checks.size();
-    for (size_t i = 0; i < checks.size(); ++i)
-        if (i != root && (int64_t) checks[i].ids.size() != media_a && (int64_t) checks[i].ids.size() != media_b &&
+    size_t oldest = checks.size(), any = checks.size();
+    for (size_t i = 0; i < checks.size(); ++i) {
+        if (i == root) continue;
+        if (any == checks.size() || checks[i].ids.size() < checks[any].ids.size()) any = i;
+        if ((int64_t) checks[i].ids.size() != media_a && (int64_t) checks[i].ids.size() != media_b && !checks[i].anchor &&
             (oldest == checks.size() || checks[i].ids.size() < checks[oldest].ids.size())) oldest = i;
-    return oldest;
+    }
+    return oldest < checks.size() ? oldest : any;
+}
+
+/// The turn checkpoint at `to` becomes the chain's anchor (ConversationCheckpoint::anchor), the only one: its request did
+/// not continue the conversation the chain holds token for token, so a run of exact continuations (tool calls) starts at
+/// it.  A request that continues the held conversation exactly leaves the anchor where it is.
+template <class Checkpoint>
+void mark_turn_anchor(std::vector<Checkpoint>& checks, int64_t to) {
+    for (Checkpoint& c : checks) c.anchor = (int64_t) c.ids.size() == to && c.source == Checkpoint::kTurnEnd;
 }
 
 /// The checkpoints a batch slot keeps at admission, moved out of `checks`: the conversation's shortest (the system prompt,
 /// which other requests may share) and its longest ones, conv_cache::kSlotCheckpoints in all (its next turn, and the
-/// turn before it, where the next turn resumes when a side request ran in between).  Includes a checkpoint whose length
+/// turn before it, where the next turn resumes when a side request ran in between), and the anchor (one more), where
+/// the next user turn resumes after tool calls whose reasoning its history drops.  Includes a checkpoint whose length
 /// equals `live.size()`, which is where `in_slot` admissions leave `live` when the turn checkpoint sits at `n - 1`
 /// before any decode step runs.  `out` takes them shortest first, as a chain holds them (conv_cache.hpp); the others
 /// stay in `checks`, in their order. Optional media boundaries share the existing pool budget.
@@ -116,14 +130,19 @@ void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<
     if (on.empty()) return;
     std::stable_sort(on.begin(), on.end(),
                      [&](size_t a, size_t b) { return checks[a].ids.size() < checks[b].ids.size(); });
-    constexpr size_t most = basalt::program::conv_cache::kSlotCheckpoints;
-    std::vector<size_t> keep{on.front()};   // the root, then the longest ones
+    // the root and the longest ones; with an anchor past the root, one more
+    const bool anchored = std::any_of(on.begin() + 1, on.end(), [&](size_t i) { return checks[i].anchor; });
+    const size_t most = basalt::program::conv_cache::kSlotCheckpoints + (anchored ? 1 : 0);
+    std::vector<size_t> keep{on.front()};
     for (size_t k = on.size() > most ? on.size() - (most - 1) : 1; k < on.size(); ++k) keep.push_back(on[k]);
     // Optional media anchors share the existing checkpoint pool; pressure may evict them as usual.
     for (const size_t i : on)
         if (((int64_t) checks[i].ids.size() == media_a || (int64_t) checks[i].ids.size() == media_b) &&
             std::find(keep.begin(), keep.end(), i) == keep.end())
             keep.push_back(i);
+    // the anchor too: the next user turn resumes from it once the tool calls past it are dropped from the history
+    for (const size_t i : on)
+        if (checks[i].anchor && std::find(keep.begin(), keep.end(), i) == keep.end()) keep.push_back(i);
     std::sort(keep.begin(), keep.end(), [&](size_t a, size_t b) { return checks[a].ids.size() < checks[b].ids.size(); });
     for (const size_t i : keep) out.push_back(std::move(checks[i]));
     std::sort(keep.begin(), keep.end());

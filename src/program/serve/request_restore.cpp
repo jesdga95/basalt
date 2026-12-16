@@ -492,6 +492,9 @@ Flow Request::restore() {
         runtime_.checks.clear();
     }
     draft_begin();
+    // a request that continues the conversation it found exactly (tool calls: the client sends every reply back as it
+    // came, reasoning and all) leaves the anchor where the run began; any other starts a run at its own turn end
+    turn_anchor = !from_live || resume == 0 || (slot_source >= 0 && slot_ck != nullptr);
     read_from = resume;
     drop_stale_reuse();   // another session may have overwritten the cells since
     runtime_.conversations->limit_reuse(read_from);
@@ -506,7 +509,8 @@ Flow Request::restore() {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }
-    std::printf("RESUME %lld\n", (long long) resume);   // before reading: this many prompt tokens are reused
+    const long long eff_cap = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : (long long) max_new;
+    std::printf("RESUME %lld %lld %lld\n", (long long) resume, (long long) n, eff_cap);   // reused, effective prompt, effective cap
     basalt::core::progress_at("reading the prompt, from token", read_from);
     std::fflush(stdout);
 

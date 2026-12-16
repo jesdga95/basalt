@@ -24,7 +24,8 @@ from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
 from serve.router import POOL_PREFIX_CHARS, Router
 from serve.startup import RETRY_AFTER_S
-from serve.service import QUEUE_BEAT_S, Service
+from serve.service_core import QUEUE_BEAT_S
+from serve.service import Service
 from serve.util.ui_state import UIState, stream_state
 from serve.handler_body import BadBody, body_reading
 from serve.handler_chat import ChatRoutes
@@ -312,6 +313,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             else:
                 data = b"data: " + json.dumps({"error": err}, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n"
             self.wfile.write(data)
+            self.wfile.flush()
 
         def _queue_refused(self, e) -> None:
             """A queue limit's answer, in the shape of the API called: 429 for a full queue, 503 for a wait that ran
@@ -449,7 +451,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     qs = parse_qs(urlsplit(self.path).query)
                     name = qs.get("model", [None])[0]
                     fmt = qs.get("format", [None])[0]
-                    from serve.prometheus import CONTENT_TYPE as PROM_CT, render_prometheus, wants_prometheus
+                    from serve.prometheus import (CONTENT_TYPE as PROM_CT, prom_entries, render_prometheus,
+                                                  wants_prometheus)
                     if wants_prometheus(self.headers.get("Accept"), fmt):
                         if name is not None:
                             svcs = [router.service_for(name)]
@@ -458,9 +461,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                                 return
                         else:
                             svcs = list(router.services) if hasattr(router, "services") else [router.shown()]
-                        snap_of = router.prom_snapshot if hasattr(router, "prom_snapshot") else lambda s: s.prom_snapshot()
-                        entries = [(router.metrics(s, model_queue=True), snap_of(s)) for s in svcs]
-                        body = render_prometheus(entries).encode("utf-8")
+                        body = render_prometheus(prom_entries(router, svcs)).encode("utf-8")
                         self.send_response(200)
                         self.send_header("Content-Type", PROM_CT)
                         self.send_header("Cache-Control", "no-cache")

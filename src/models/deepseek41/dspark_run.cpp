@@ -66,8 +66,12 @@ void DsparkDrafter::Impl::run_body() {
         const int32_t* live = l == kStages - 1 ? dlive : nullptr;
         dspark_moe_gate_up(s.gate_exps.p, s.up_exps.p, kN, kFF, sh_q1, ids, kT, kUsed, 10.f, live, moe_hq, st);
         dspark_moe_down(s.down_exps.p, kFF, kN, moe_hq, ids, kT, kUsed, live, moe_d, st);
-        kernels::native_mmvq(s.sh_gate.type, s.sh_gate.p, sh_q1, sh_g, kN, kFF, kT, br_st);
-        kernels::native_mmvq(s.sh_up.type, s.sh_up.p, sh_q1, sh_u, kN, kFF, kT, br_st);
+        if (s.sh_gate.type == 46 && s.sh_up.type == 46) {
+            kernels::native_mxfp8_mmvq_pair(s.sh_gate.p, s.sh_up.p, sh_q1, sh_g, sh_u, kN, kFF, kT, br_st);
+        } else {
+            kernels::native_mmvq(s.sh_gate.type, s.sh_gate.p, sh_q1, sh_g, kN, kFF, kT, br_st);
+            kernels::native_mmvq(s.sh_up.type, s.sh_up.p, sh_q1, sh_u, kN, kFF, kT, br_st);
+        }
         kernels::swiglu_clamped(sh_g, sh_u, 10.f, sh_h, 1, kT * kFF, kT * kFF, br_st);
         kernels::native_quantize_q8_1(sh_h, sh_q2, kFF, kT, br_st);
         kernels::native_mmvq(s.sh_down.type, s.sh_down.p, sh_q2, sh_out, kFF, kN, kT, br_st);
@@ -85,7 +89,12 @@ void DsparkDrafter::Impl::run_body() {
 void DsparkDrafter::Impl::run_head(int n, bool draw_stochastic) {
     const size_t V = (size_t) main.geo().n_vocab;
     kernels::native_quantize_q8_1(normed, xq, kN, n, st);
-    kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, n, st);
+    const void* vp = head_on_main ? main.vhead_proxy() : owned_vproxy;
+    if (vp && vhead_ws && kernels::q6k_vhead_supported(kN, (int) V, n)) {
+        kernels::q6k_vhead(vp, head.p, xq, logits, kN, (int) V, n, vhead_ws, st);
+    } else {
+        kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, n, st);
+    }
     const int32_t* tok0 = dtok;   // [0] = anchor, [i + 1] = the token of row i
     for (int i = 0; i < n; ++i) {
         float* wi = w1p + (size_t) i * kMarkovR;
@@ -163,8 +172,12 @@ void DsparkDrafter::Impl::run_stage_post_ffn_batch(int S, int l) {
     dspark_moe_gate_up(s.gate_exps.p, s.up_exps.p, kN, kFF, sh_q1, ids, rows, kUsed, 10.f, live_ptr, moe_hq, st,
                        live_stride);
     dspark_moe_down(s.down_exps.p, kFF, kN, moe_hq, ids, rows, kUsed, live_ptr, moe_d, st, live_stride);
-    kernels::native_mmvq(s.sh_gate.type, s.sh_gate.p, sh_q1, sh_g, kN, kFF, rows, br_st);
-    kernels::native_mmvq(s.sh_up.type, s.sh_up.p, sh_q1, sh_u, kN, kFF, rows, br_st);
+    if (s.sh_gate.type == 46 && s.sh_up.type == 46) {
+        kernels::native_mxfp8_mmvq_pair(s.sh_gate.p, s.sh_up.p, sh_q1, sh_g, sh_u, kN, kFF, rows, br_st);
+    } else {
+        kernels::native_mmvq(s.sh_gate.type, s.sh_gate.p, sh_q1, sh_g, kN, kFF, rows, br_st);
+        kernels::native_mmvq(s.sh_up.type, s.sh_up.p, sh_q1, sh_u, kN, kFF, rows, br_st);
+    }
     kernels::swiglu_clamped(sh_g, sh_u, 10.f, sh_h, 1, rows * kFF, rows * kFF, br_st);
     kernels::native_quantize_q8_1(sh_h, sh_q2, kFF, rows, br_st);
     kernels::native_mmvq(s.sh_down.type, s.sh_down.p, sh_q2, sh_out, kFF, kN, rows, br_st);
@@ -228,7 +241,12 @@ void DsparkDrafter::Impl::run_head_batch(int S, int n, bool draw_stochastic) {
         head_in = cur;
     }
     kernels::native_quantize_q8_1(head_in, xq, kN, total_n, st);
-    kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, total_n, st);
+    const void* vp = head_on_main ? main.vhead_proxy() : owned_vproxy;
+    if (vp && vhead_ws && kernels::q6k_vhead_supported(kN, (int) V, total_n)) {
+        kernels::q6k_vhead(vp, head.p, xq, logits, kN, (int) V, total_n, vhead_ws, st);
+    } else {
+        kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, total_n, st);
+    }
     for (int i = 0; i < n; ++i) {
         float* wi = w1p + (size_t) i * S * kMarkovR;
         dspark_markov_gather_batch(w1, dtok_b, kT + 1, i, S, wi, st);

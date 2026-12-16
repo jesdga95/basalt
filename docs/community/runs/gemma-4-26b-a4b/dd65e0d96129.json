@@ -1,0 +1,35 @@
+{
+  "submitter": "pelepelin",
+  "date": "2026-12-14",
+  "commit": "fc721dec25",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Gemma-4-26B-A4B",
+  "gpus": [
+    {
+      "name": "RTX 5060",
+      "vram_gib": 8,
+      "power_w": 145,
+      "pcie": "3.0 x8"
+    }
+  ],
+  "ram_gib": 31,
+  "cpu": "AMD Ryzen 5 5600G, 6 cores",
+  "ram_gbps": 49.7,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "fp16",
+  "prefill_16k_tps": 1041.8,
+  "prefill_64k_tps": 966.7,
+  "decode_tps": 60.0,
+  "decode_conv_tps": 32.9,
+  "decode_struct_tps": 83.8,
+  "decode_prose_tps": 26.7,
+  "accept_conv_pct": 48.8,
+  "accept_struct_pct": 98.3,
+  "accept_prose_pct": 42.6,
+  "draft_len_conv": 4.6,
+  "draft_len_struct": 5.9,
+  "draft_len_prose": 3.2,
+  "engine_args": "--gpu 0 --max-context 65361"
+}
