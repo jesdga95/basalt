@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,26 @@ struct CardRoom {
 /// `bytes` more of the card counted free, up to its total.
 void reclaim(CardRoom& r, uint64_t bytes);
 
+/// What a planner reads from the pack, kept for every plan of one ask and its copies: memory_json plans the asked flags,
+/// then each KV format's largest contexts over the same pack, flags and cards, so a planner reads and parses its inputs
+/// (header, metadata, index sections) on the first plan and takes them as they are in the rest. Holds one object of the
+/// planner's own type, made on first use.
+class PackReads {
+public:
+    /// The object `read(T&)` filled on the first call; the same one after.
+    template <class T, class Read> const T& get(Read&& read) {
+        if (!held_) {
+            auto t = std::make_shared<T>();
+            read(*t);
+            held_ = std::move(t);
+        }
+        return *static_cast<const T*>(held_.get());
+    }
+
+private:
+    std::shared_ptr<const void> held_;
+};
+
 /// What the dry run is asked: the flags as the start reads them, the request a session model's start is handed, and the
 /// rooms. `kv` and `context` are what to plan for (the flags' values, or one of the driver's alternatives); a planner reads
 /// them instead of the flags'.
@@ -46,6 +67,8 @@ struct MemoryAsk {
     uint64_t host_available = 0;   ///< RAM available now (platform::available_memory)
     std::string kv;
     int64_t context = 0;
+    /// The planner's reads of the pack, shared by this ask's copies (the driver's alternatives).
+    std::shared_ptr<PackReads> reads = std::make_shared<PackReads>();
 };
 
 /// One card's part of the start.

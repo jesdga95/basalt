@@ -138,9 +138,9 @@ int cache_size(Context& context) {
             ((!o.mtp.empty() && (multi_gpu ? mtp_head : native_head).loaded())
                  ? (int64_t) basalt::core::MtpDrafter::bind_bytes(basalt::core::MtpFiles::from(*context.srcs), g.n_embd, o.spec,
                                                                   draft_form, n_vocab) : 0) +
-            ((o.serve && *context.df_on && native_head.loaded())
+            ((o.serve && *context.df_on && (multi_gpu ? mtp_head : native_head).loaded())
                  ? (int64_t) basalt::core::Dflash2Drafter::bind_bytes(context.dflash2->config(), context.srcs->mtp_draft_vocab,
-                                                                      g.n_embd, std::max(o.batch, 1), head_form, n_vocab) : 0) +
+                                                                      g.n_embd, std::max(o.batch, 1), draft_form, n_vocab) : 0) +
             ((o.serve && *context.dm_on && native_head.loaded())
                  ? (int64_t) basalt::core::DmtpDrafter::bind_bytes(context.dmtp->config(), context.srcs->mtp_draft_vocab, g.n_embd,
                                                                    head_form, n_vocab) : 0);
