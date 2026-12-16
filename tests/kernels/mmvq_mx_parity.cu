@@ -466,9 +466,9 @@ void capture_case() {
         cudaStreamCaptureMode mode;
         const char* name;
     } modes[] = {
-        {cudaStreamCaptureModeRelaxed, "Relaxed"},
-        {cudaStreamCaptureModeThreadLocal, "ThreadLocal"},
         {cudaStreamCaptureModeGlobal, "Global"},
+        {cudaStreamCaptureModeThreadLocal, "ThreadLocal"},
+        {cudaStreamCaptureModeRelaxed, "Relaxed"},
     };
     std::vector<std::vector<float>> cap_y0, cap_p0, cap_p1;
     std::vector<std::string> cap_notes;
@@ -516,13 +516,13 @@ void capture_case() {
                 cudaGraph_t junk = nullptr;
                 (void) cudaStreamEndCapture(st, &junk);
                 if (junk) cudaGraphDestroy(junk);
-                (void) cudaGetLastError();
             }
         } else {
             note = std::string("begin capture: ") + cudaGetErrorString(cudaGetLastError());
         }
         if (ge) cudaGraphExecDestroy(ge);
         if (g) cudaGraphDestroy(g);
+        (void) cudaGetLastError();
         cap_notes[mi] = note;
     }
 

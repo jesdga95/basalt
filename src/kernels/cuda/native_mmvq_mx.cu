@@ -34,7 +34,7 @@ int device_sms(cudaStream_t stream) {
     static std::atomic<int> known[64];
     int dev = -1;
 #if CUDART_VERSION >= 12080
-    if (stream != nullptr) {
+    if (stream != nullptr && stream != cudaStreamLegacy && stream != cudaStreamPerThread) {
         // cudaStreamGetDevice is disallowed on a capturing stream (even under Relaxed mode) and invalidates the
         // capture; fall through to cudaGetDevice while capturing.
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
