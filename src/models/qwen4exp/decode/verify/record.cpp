@@ -36,10 +36,10 @@ bool Verifier::WindowRecorder::run() {
     if (!inputs()) return false;
     fuse_head_gr = (v_.le_ == g.n_layers) && (v_.head_ != nullptr && v_.head_->loaded()) &&
                               !cvec().covers(g.n_layers - 1);
-    if (!pre(v_.lb_)) return false;
-    for (int64_t l = v_.lb_; l < v_.le_; ++l) {
-        if (!post(l)) return false;
-        if (l + 1 < v_.le_ && !pre(l + 1)) return false;
+    if (!pre(0)) return false;
+    for (size_t k = 0; k < steps.size(); ++k) {
+        if (!post(k)) return false;
+        if (k + 1 < steps.size() && !pre(k + 1)) return false;
     }
     if (lz_open) cudaStreamWaitEvent(cs, v_.lz_join_, 0);
     if (v_.le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head

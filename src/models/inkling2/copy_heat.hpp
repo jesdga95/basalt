@@ -3,6 +3,8 @@
 // lookups seen the rank is the spill order itself.
 #pragma once
 
+#include "basalt/core/tier_policy.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -20,23 +22,20 @@ public:
     /// The profile's order as a tie-break: pair order[i] outranks order[i + 1] while both are unseen, and every tie-break
     /// value stays below this share of the smallest weight, so one looked-up pair outranks any unseen one.
     static constexpr float kPriorShare = 0.5f;
-    /// A layer run v times a token weighs its counts by v^-kVisitPower: below 1, so a looped layer keeps part of the
-    /// credit for serving every one of its visits (deep caches leave few copies, and its visits wait for the CPU too).
-    static constexpr double kVisitPower = 0.75;
-
     /// `order`: the RAM experts, the most routed first, as (layer, expert); `pairs` = layers * n_expert; `visits`: [layer]
     /// how many times a token runs it. A visit waits for its RAM experts only while their CPU work outlasts the card's, so
     /// a copy is worth about its lookups per visit: a layer that runs several times a token counts each of them, and its
-    /// counts are discounted by its visits (kVisitPower).
+    /// counts are discounted by its visits (basalt::core::policy::visit_weights).
     void start(size_t pairs, int n_expert, const std::vector<std::pair<int32_t, int32_t>>& order, const std::vector<int>& visits) {
         heat_.assign(pairs, 0.0f);
         prior_.assign(pairs, 0.0f);
         per_visit_.assign(pairs, 1.0f);
+        const std::vector<float> w = basalt::core::policy::visit_weights(visits);
         float least = 1.0f;
         for (size_t i = 0; i < pairs; ++i) {
             const size_t l = i / (size_t) n_expert;
-            if (l < visits.size() && visits[l] > 1) {
-                per_visit_[i] = (float) std::pow((double) visits[l], -kVisitPower);
+            if (l < w.size()) {
+                per_visit_[i] = w[l];
                 least = std::min(least, per_visit_[i]);
             }
         }

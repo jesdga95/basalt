@@ -102,11 +102,15 @@ float* grp_scales(uint8_t* grp_d);
 void take_stage(Alloc& o, const core::SessionState& ss, const basalt::kernels::QsaShapes& s,
                 basalt::kernels::KvHostPools& st, bool& ok);
 basalt::kernels::QsaAttnPools pools_of(const basalt::kernels::KvHostPools& h, const int32_t* table);
-uint64_t gdn_set_bytes(size_t T);
+uint64_t gdn_set_bytes(size_t T, bool native_dense, bool gdn_lora);
+// `gdn_lora`: the GDN LoRA route's staging (see `gdn_lora_staging` in layout.cpp): the products and
+// the norm's rows FP32 instead of their BF16 images, plus the FP16 rows its out projection quantizes.
 uint64_t hc_set_bytes(size_t T, bool hc_bf16, uint64_t moe_bytes);
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
-                       const basalt::kernels::QsaShapes& s);
-uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused = false);
+                       const basalt::kernels::QsaShapes& s, bool lora, bool o);
+// `sh_lora`: the shared-expert LoRA route's staging (see `sh_lora_staging` in layout.cpp: the q8_1
+// plane and the FP32 span of the down product's rows instead of their BF16 image).
+uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused = false, bool sh_lora = false);
 bool fused_layout(size_t T, bool src);
 bool fp4_fused_layout(size_t T, bool src);
 bool fp4_pack();
