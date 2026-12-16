@@ -79,7 +79,8 @@ TURN_POLL_S = 0.5                           # how soon a request waiting for its
 # connection died without a close (a laptop sleeping, a link dropping mid-body) left the thread blocked in
 # rfile.read() for the life of the server: the request never reached the engine and the thread was lost. It is a
 # per-read deadline, not a total one - a slow client that keeps sending bytes is never cut off. A header read that
-# expires is ended by handle_one_request itself; a body that stops arriving is the 408 in _body.
+# expires is ended by handle_one_request itself; a body that stops arriving is the 408 in _body. The request line and
+# headers, which come before any authentication, also have a total deadline (handler_body.HTTP_HEAD_S).
 HTTP_BODY_S = 60.0
 # A refusal's drain holds the connection this long for a body that stops arriving, as _control_body does.
 DRAIN_BODY_S = 2.0
@@ -354,17 +355,19 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             """Read and drop a body this route will not read, up to the control-body cap: a connection closed
             with unread bytes in its receive buffer is reset on Windows, and the client can lose the answer
             owed to it; a body above the cap is left unread rather than held. A body already read is not read
-            again, and a body that stops arriving holds the refusal for the control-body deadline, not the
-            socket's."""
+            again, and a body that stops arriving, or drips, holds the refusal for the control-body deadline in all,
+            not the socket's."""
             if getattr(self, "_body_read", False):
                 return
             timeout = self.connection.gettimeout()
             self.connection.settimeout(DRAIN_BODY_S)
+            self.rfile.raw.deadline = time.monotonic() + DRAIN_BODY_S
             try:
                 self._body(limit=CONTROL_BODY_MAX)
             except (BadBody, OSError, ValueError):
                 self.close_connection = True
             finally:
+                self.rfile.raw.deadline = None
                 self.connection.settimeout(timeout)
 
         def _authorized(self) -> bool:
