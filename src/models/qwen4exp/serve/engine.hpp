@@ -277,6 +277,9 @@ private:
     basalt::core::Verifier ver_b{};   // pipelined windows: the second chain over the same sessions (stage 0)
     std::vector<float*> hand_hosts{};
     float* hb_host{};
+    std::vector<float*> df_tap_hosts{};
+    float* df_tap_dev[2]{};
+    std::vector<float*> df_pf_tap_dev{};
     int n_stages{};
     bool pipe_batch_on{};   ///< chain B for batch windows: ver_b and stages[0]->ver_b, no pair (the batch excludes the solo pipe)
     basalt::core::PoolMultiFn win_pool_fn{};

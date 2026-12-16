@@ -646,12 +646,17 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = "gemma4: the dry run covers one card";
         return;
     }
-    Pack pack;
-    std::string err;
-    if (!open_pack(req.paths.front(), pack, err)) {
-        p.reason = "gemma4: " + err;
+    struct Read {
+        Pack pack;
+        std::string err;
+        bool ok = false;
+    };
+    const Read& read = ask.reads->get<Read>([&](Read& r) { r.ok = open_pack(req.paths.front(), r.pack, r.err); });
+    if (!read.ok) {
+        p.reason = "gemma4: " + read.err;
         return;
     }
+    const Pack& pack = read.pack;
     const Geometry& g = pack.geo;
     const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
     const KvType kv = ask.kv == "fp8" ? KvType::F8 : KvType::F16;
