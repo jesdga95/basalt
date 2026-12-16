@@ -261,8 +261,6 @@ private:
     float *hx_ = nullptr, *hrows_ = nullptr;
     cudaEvent_t cpu_x_ev_ = nullptr, cpu_hrows_done_ev_ = nullptr;
     bool cpu_hrows_pending_ = false;
-    bool gpu_rates_probed_ = false;
-    double gpu_link0_ = 0.0, gpu_rows0_ = 0.0;
     int32_t* map_ = nullptr;                 // [pair] the row of the layer's rows that holds it
     int32_t *h_ids_ = nullptr, *h_tok_[2] = {nullptr, nullptr}, *h_map_[2] = {nullptr, nullptr}, *h_bnd_[2] = {nullptr, nullptr};
     cudaEvent_t h_done_[2] = {nullptr, nullptr};

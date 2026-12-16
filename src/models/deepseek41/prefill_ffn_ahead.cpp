@@ -192,9 +192,9 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
     if (!share_buffers(err)) return false;
     std::vector<uint8_t> stays((size_t) g_.n_expert, 0);
     std::vector<int> cpu_experts;
-    const bool use_adaptive = T >= kAdaptiveCpuMinTokens && !ram_experts.empty() && active_share(tl) == nullptr &&
-                              !m_.tiers().reproducible && !core::any_integrated_device() &&
-                              T <= m_.prompt_host().share_rows;
+    const bool use_adaptive = m_.cards() == 1 && T >= kAdaptiveCpuMinTokens && !ram_experts.empty() &&
+                              active_share(tl) == nullptr && !m_.tiers().reproducible &&
+                              !core::any_integrated_device() && T <= m_.prompt_host().share_rows;
     prefillp::CpuPrefillRates cr;
     if (use_adaptive && ensure_cpu_rates(il, cr)) {
         const ExpertLayer& el = m_.pack().experts[(size_t) il];

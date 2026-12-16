@@ -4,15 +4,28 @@
 
 namespace basalt::models::deepseek41 {
 
-// Combines per-device driver PCIe/SM rates with per-format CPU pool throughput calibrated once per process on
-// PromptHost (across non-zero activations and distinct pinned RAM experts to avoid quantizer short-circuits and L3
-// residency bias).
+// Combines per-device driver PCIe/SM rates with per-format CPU pool throughput calibrated once per model instance
+// (per format and active worker count) on PromptHost across non-zero activations and distinct pinned RAM experts to
+// avoid quantizer short-circuits and L3 residency bias.
 bool PrefillFfnImpl::ensure_cpu_rates(int il, prefillp::CpuPrefillRates& out) {
     PromptHost& host = m_.prompt_host();
-    if (!tier_ || !tier_->pool() || tier_->pool()->active_workers() < 2) return false;
+    if (!tier_ || !tier_->pool()) return false;
+    const int cur_workers = tier_->pool()->active_workers();
+    if (cur_workers < 2) return false;
     if (m_.tiers().reproducible || core::any_integrated_device()) return false;
 
-    if (!gpu_rates_probed_) {
+    double gpu_link0 = 0.0;
+    double gpu_rows0 = 0.0;
+    bool found_gpu = false;
+    for (const PromptHost::GpuDeviceRates& g : host.gpu_rates) {
+        if (g.device == device_) {
+            gpu_link0 = g.link0;
+            gpu_rows0 = g.rows0;
+            found_gpu = true;
+            break;
+        }
+    }
+    if (!found_gpu) {
         const core::DeviceRates dr = core::device_rates(device_);
         double sm_hz = dr.sm_hz;
         if (sm_hz <= 0.0) {
@@ -23,18 +36,18 @@ bool PrefillFfnImpl::ensure_cpu_rates(int il, prefillp::CpuPrefillRates& out) {
                 cudaGetLastError();
         }
         // Effective pinned H2D/D2H bandwidth (~90% of wire PCIe rate after TLP overhead, matching qwen4exp).
-        gpu_link0_ = 0.90 * dr.link_bytes;
-        gpu_rows0_ = sm_hz * prefill::kMmqMacsPerSmCycle / (3.0 * (double) g_.n_embd * (double) g_.n_ff_exp);
-        gpu_rates_probed_ = true;
+        gpu_link0 = 0.90 * dr.link_bytes;
+        gpu_rows0 = sm_hz * prefill::kMmqMacsPerSmCycle / (3.0 * (double) g_.n_embd * (double) g_.n_ff_exp);
+        host.gpu_rates.push_back({device_, gpu_link0, gpu_rows0});
     }
-    if (gpu_link0_ <= 0.0 || gpu_rows0_ <= 0.0) return false;
+    if (gpu_link0 <= 0.0 || gpu_rows0 <= 0.0) return false;
 
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     const uint32_t fmt_key = ((uint32_t) el.gu_type << 16) | ((uint32_t) el.d_type & 0xffffu);
     auto fill_out = [&](const PromptHost::CpuFormatRates& cf) -> bool {
         if (!cf.valid) return false;
-        out.link0 = gpu_link0_;
-        out.rows0 = gpu_rows0_;
+        out.link0 = gpu_link0;
+        out.rows0 = gpu_rows0;
         out.batch_base_s = cf.batch_base_s;
         out.batch_row_s = cf.batch_row_s;
         out.quant_tok_s = cf.quant_tok_s;
@@ -42,7 +55,7 @@ bool PrefillFfnImpl::ensure_cpu_rates(int il, prefillp::CpuPrefillRates& out) {
         return true;
     };
     for (const PromptHost::CpuFormatRates& e : host.cpu_rates) {
-        if (e.fmt_key == fmt_key) return fill_out(e);
+        if (e.fmt_key == fmt_key && e.active_workers == cur_workers) return fill_out(e);
     }
 
     std::string ignored;
@@ -62,11 +75,19 @@ bool PrefillFfnImpl::ensure_cpu_rates(int il, prefillp::CpuPrefillRates& out) {
         const ExpertLayer& lel = m_.pack().experts[(size_t) (tier_lo_ + l)];
         if (lel.gu_type != el.gu_type || lel.d_type != el.d_type) continue;
         for (int e = 0; e < g_.n_expert && (int) blobs.size() < kProbeMax; ++e) {
-            if (const uint8_t* p = tier_->locate(l, e).pinned) blobs.push_back(p);
+            // pinned_blob() sees every RAM-backed expert regardless of transient VRAM residency.
+            if (const uint8_t* p = tier_->pinned_blob(l, e)) blobs.push_back(p);
         }
     }
     const int n_probe = std::min<int>((int) blobs.size(), host.hrows_cap / kernels::cpu::MAXT);
-    if (n_probe < kMinBlobs) return false;
+    if (n_probe < kMinBlobs) {
+        PromptHost::CpuFormatRates cf;
+        cf.fmt_key = fmt_key;
+        cf.active_workers = cur_workers;
+        cf.valid = false;
+        host.cpu_rates.push_back(cf);
+        return false;
+    }
 
     if (cpu_hrows_pending_) {
         cudaEventSynchronize(cpu_hrows_done_ev_);
@@ -138,16 +159,17 @@ bool PrefillFfnImpl::ensure_cpu_rates(int il, prefillp::CpuPrefillRates& out) {
 
     PromptHost::CpuFormatRates cf;
     cf.fmt_key = fmt_key;
+    cf.active_workers = cur_workers;
     cf.valid = (base_s > 0.0 || row_s > 0.0);
     cf.batch_base_s = base_s;
     cf.batch_row_s = row_s;
     cf.quant_tok_s = q_s[1] / (double) n_q;
     host.cpu_rates.push_back(cf);
     basalt::log::info("basalt deepseek41",
-                      "prefill cpu calibration (fmt %d/%d, %d blobs): link %.1f GB/s, cpu %.1f us/batch + %.1f us/row, "
-                      "quant %.2f us/tok",
-                      el.gu_type, el.d_type, n_probe, gpu_link0_ * 1e-9, cf.batch_base_s * 1e6, cf.batch_row_s * 1e6,
-                      cf.quant_tok_s * 1e6);
+                      "prefill cpu calibration (fmt %d/%d, %d workers, %d blobs): link %.1f GB/s, cpu %.1f us/batch + "
+                      "%.1f us/row, quant %.2f us/tok",
+                      el.gu_type, el.d_type, cur_workers, n_probe, gpu_link0 * 1e-9, cf.batch_base_s * 1e6,
+                      cf.batch_row_s * 1e6, cf.quant_tok_s * 1e6);
     return fill_out(cf);
 }
 
