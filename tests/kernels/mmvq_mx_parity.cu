@@ -22,7 +22,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -539,6 +541,141 @@ void mmq_case(int rows, int cols, int T, bool bench) {
     cudaStreamDestroy(s);
 }
 
+void capture_case() {
+    const int n_out = 512, n_in = 5120, T = 6;
+    const Matrix m0 = make_matrix(46, n_out, n_in, 41);
+    const Matrix m1 = make_matrix(46, n_out, n_in, 42);
+    std::mt19937 rng(43);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> x((size_t) T * n_in);
+    for (float& f : x) f = nd(rng);
+    uint8_t *d_w0 = dev(m0.bytes), *d_w1 = dev(m1.bytes);
+    float* d_x = dev(x);
+    const size_t qrow = basalt::kernels::native_q8_1_bytes(n_in, 1);
+    void* d_q = nullptr;
+    ck(cudaMalloc(&d_q, qrow * T), "malloc q");
+    const size_t n = (size_t) n_out * T;
+    const size_t ybytes = sizeof(float) * n;
+    float *d_r0 = nullptr, *d_r1 = nullptr, *d_y0 = nullptr, *d_p0 = nullptr, *d_p1 = nullptr;
+    ck(cudaMalloc(&d_r0, ybytes), "malloc r0");
+    ck(cudaMalloc(&d_r1, ybytes), "malloc r1");
+    ck(cudaMalloc(&d_y0, ybytes), "malloc y0");
+    ck(cudaMalloc(&d_p0, ybytes), "malloc p0");
+    ck(cudaMalloc(&d_p1, ybytes), "malloc p1");
+    cudaStream_t st = nullptr, br = nullptr;
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "stream st");
+    ck(cudaStreamCreateWithFlags(&br, cudaStreamNonBlocking), "stream br");
+    ck(cudaEventCreateWithFlags(&ev0, cudaEventDisableTiming), "event ev0");
+    ck(cudaEventCreateWithFlags(&ev1, cudaEventDisableTiming), "event ev1");
+
+    native_quantize_q8_1(d_x, d_q, n_in, T, st);
+    ck(cudaStreamSynchronize(st), "quantize");
+
+    const struct {
+        cudaStreamCaptureMode mode;
+        const char* name;
+    } modes[] = {
+        {cudaStreamCaptureModeGlobal, "Global"},
+        {cudaStreamCaptureModeThreadLocal, "ThreadLocal"},
+        {cudaStreamCaptureModeRelaxed, "Relaxed"},
+    };
+    std::vector<std::vector<float>> cap_y0, cap_p0, cap_p1;
+    std::vector<std::string> cap_notes;
+    cap_y0.resize(3);
+    cap_p0.resize(3);
+    cap_p1.resize(3);
+    cap_notes.resize(3);
+    for (size_t mi = 0; mi < 3; ++mi) {
+        const auto& mc = modes[mi];
+        ck(cudaMemsetAsync(d_y0, 0, ybytes, st), "zero y0");
+        ck(cudaMemsetAsync(d_p0, 0, ybytes, st), "zero p0");
+        ck(cudaMemsetAsync(d_p1, 0, ybytes, st), "zero p1");
+        ck(cudaStreamSynchronize(st), "zero sync");
+
+        std::string note;
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        if (cudaStreamBeginCapture(st, mc.mode) == cudaSuccess) {
+            try {
+                native_mmvq(46, d_w0, d_q, d_y0, n_in, n_out, T, st);
+                if (cudaEventRecord(ev0, st) != cudaSuccess || cudaStreamWaitEvent(br, ev0, 0) != cudaSuccess) {
+                    throw std::runtime_error("fork event failed");
+                }
+                native_mxfp8_mmvq_pair(d_w0, d_w1, d_q, d_p0, d_p1, n_in, n_out, T, br);
+                if (cudaEventRecord(ev1, br) != cudaSuccess || cudaStreamWaitEvent(st, ev1, 0) != cudaSuccess) {
+                    throw std::runtime_error("join event failed");
+                }
+                const cudaError_t ce = cudaStreamEndCapture(st, &g);
+                if (ce != cudaSuccess) {
+                    note = std::string("end capture: ") + cudaGetErrorString(ce);
+                } else {
+                    const cudaError_t ci = cudaGraphInstantiateWithFlags(&ge, g, 0);
+                    if (ci != cudaSuccess) {
+                        note = std::string("instantiate: ") + cudaGetErrorString(ci);
+                    } else if (cudaGraphLaunch(ge, st) != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess) {
+                        note = std::string("replay: ") + cudaGetErrorString(cudaGetLastError());
+                    } else {
+                        cap_y0[mi] = host(d_y0, n);
+                        cap_p0[mi] = host(d_p0, n);
+                        cap_p1[mi] = host(d_p1, n);
+                    }
+                }
+            } catch (const std::exception& ex) {
+                note = ex.what();
+                cudaGraph_t junk = nullptr;
+                (void) cudaStreamEndCapture(st, &junk);
+                if (junk) cudaGraphDestroy(junk);
+            }
+        } else {
+            note = std::string("begin capture: ") + cudaGetErrorString(cudaGetLastError());
+        }
+        if (ge) cudaGraphExecDestroy(ge);
+        if (g) cudaGraphDestroy(g);
+        (void) cudaGetLastError();
+        cap_notes[mi] = note;
+    }
+
+    // Plain (non-capturing) reference after capture exercises the cudaStreamGetDevice path too.
+    native_mmvq(46, d_w0, d_q, d_r0, n_in, n_out, T, st);
+    native_mmvq(46, d_w1, d_q, d_r1, n_in, n_out, T, st);
+    ck(cudaStreamSynchronize(st), "plain ref");
+    const std::vector<float> r0 = host(d_r0, n), r1 = host(d_r1, n);
+
+    for (size_t mi = 0; mi < 3; ++mi) {
+        const auto& mc = modes[mi];
+        std::string note = cap_notes[mi];
+        bool ok = false;
+        if (note.empty()) {
+            ok = std::memcmp(cap_y0[mi].data(), r0.data(), ybytes) == 0 &&
+                 std::memcmp(cap_p0[mi].data(), r0.data(), ybytes) == 0 &&
+                 std::memcmp(cap_p1[mi].data(), r1.data(), ybytes) == 0;
+            if (!ok) note = "output mismatch";
+        }
+        char what[160];
+        if (note.empty()) {
+            std::snprintf(what, sizeof what, "MXFP8 graph capture (%s, direct + forked pair): bitwise equal", mc.name);
+        } else {
+            std::snprintf(what, sizeof what, "MXFP8 graph capture (%s): %s", mc.name, note.c_str());
+        }
+        check(ok, what);
+    }
+
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    cudaStreamDestroy(st);
+    cudaStreamDestroy(br);
+    cudaFree(d_w0);
+    cudaFree(d_w1);
+    cudaFree(d_x);
+    cudaFree(d_q);
+    cudaFree(d_r0);
+    cudaFree(d_r1);
+    cudaFree(d_y0);
+    cudaFree(d_p0);
+    cudaFree(d_p1);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -549,6 +686,7 @@ int main(int argc, char** argv) {
         return 77;
     }
     std::printf("native_mmvq MXFP8 / BF16 (tensor cores, Q8_1 activations)\n");
+    capture_case();
     // DeepSeek-V4.1's projections: q_a [1280 x 5120], kv [512 x 5120], q_b [32768 x 1280], o_b [5120 x 8192]
     native_case(make_matrix(46, 1280, 5120, 1), 40, bench);
     native_case(make_matrix(46, 512, 5120, 2), 17, bench);

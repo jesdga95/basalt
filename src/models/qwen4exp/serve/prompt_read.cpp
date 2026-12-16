@@ -280,6 +280,8 @@ bool Engine::finish_loan_return(bool wait, std::string& e) {
 // full ring depth): the free memory it wants beyond what the card has.  0 where lend would not take memory of its own.
 uint64_t Engine::read_room_wanted(int64_t tokens) {
     if (tokens <= 0 || pf_parts.size() != 1 || !stages.empty() || pf_parts[0].first < 0) return 0;
+    // a part the verify windows read (slot_read's short read) lays out no prompt buffers: no room is wanted for them
+    if (tokens <= o.short_read) return 0;
     static const bool keep_loan = basalt::core::exp_flag("beside_loan", 0) == 1;
     if (keep_loan) return 0;
     // with a KV floor held (--kv-pool full|N) and no page out above it, an idle conversation's cells go back to the floor,
