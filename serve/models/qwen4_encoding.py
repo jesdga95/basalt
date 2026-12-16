@@ -70,17 +70,30 @@ class Qwen4ChatEncoder:
         for effort_level in SUPPORTED_REASONING_EFFORTS
     }
     # Qwen Sharp v22.5.0 terse block, verbatim: https://huggingface.co/peculiar-ragdoll/Qwen-Sharp-Chat-Templates
-    # (qwen4/chat_template.jinja, Apache-2.0). Appended to the LAST LEADING system message (its own system turn when
-    # none leads), as the Sharp template does. Opt in per request with chat_template_kwargs: {"terse": true}.
+    # (qwen4/chat_template.jinja, Apache-2.0). The block is the lead (thinking off or on) plus the shared
+    # instructions; joined as the template joins it: on the LAST LEADING system message, (trimmed content, two
+    # newlines, block), or its own system turn when none leads. Opt in per request with
+    # chat_template_kwargs: {"terse": true}.
+    TERSE_LEAD_OFF: ClassVar[str] = (
+        "Answer directly and concisely. Give the answer with only what it needs to be correct and usable."
+    )
+    TERSE_LEAD: ClassVar[str] = (
+        "Answer directly, after thinking. Lead with the answer, then only what it needs to be correct and usable."
+    )
     TERSE_INSTRUCTIONS: ClassVar[str] = (
         "Never: open with preamble or pleasantries; restate the question; add filler transitions; hedge with "
         "niceties; or repeat a point you've already made.\n"
-        "Always: keep essential steps, caveats, uncertainties, and specifics â€” never drop correctness or a needed "
-        "warning for brevity. Keep the final answer lean. Use the least structure that conveys it (plain prose "
-        "when short; lists or code only when they earn their place). If genuinely uncertain, say so and explain "
-        "why â€” never omit uncertainty for the sake of brevity.\n"
+        "Always: keep essential steps, caveats, uncertainties, and specifics \u2014 never drop correctness or a "
+        "needed warning for brevity. Keep the final answer lean. Use the least structure that conveys it (plain "
+        "prose when short; lists or code only when they earn their place). If genuinely uncertain, say so and "
+        "explain why \u2014 never omit uncertainty for the sake of brevity.\n"
         "If a user request is genuinely ambiguous, ask a sharp question, don't guess."
     )
+
+    @classmethod
+    def terse_text(cls, reasoning_effort: ReasoningEffortType) -> str:
+        """The full Sharp terse block for an effort: the lead line, a newline, the shared instructions."""
+        return (cls.TERSE_LEAD_OFF if reasoning_effort == "off" else cls.TERSE_LEAD) + "\n" + cls.TERSE_INSTRUCTIONS
     # Sharp's effort aliases (case-insensitive); unknown values still raise
     EFFORT_ALIASES: ClassVar[dict[str, ReasoningEffortType]] = {
         "none": "off", "disabled": "off", "off": "off",
@@ -182,6 +195,45 @@ class Qwen4ChatEncoder:
             msgs = self._reorder_tool_results(msgs)
         return msgs
 
+    @staticmethod
+    def _terse_system_content(content, terse_text: str):
+        """A leading system message's content as the Sharp template writes it with the terse block: the rendered
+        content trimmed (as Jinja's `trim`), two newlines, the block. A list keeps its parts; whitespace is trimmed
+        from the text at the two ends."""
+        def is_text(p):
+            return isinstance(p, str) or (isinstance(p, dict) and p.get("type") == "text")
+
+        def text_of(p):
+            return p if isinstance(p, str) else (p.get("text") or "")
+
+        def with_text(p, t):
+            return t if isinstance(p, str) else dict(p, text=t)
+
+        if content is None:
+            return terse_text
+        if isinstance(content, str):
+            return content.strip() + "\n\n" + terse_text
+        if isinstance(content, list):
+            parts = list(content)
+            for i, p in enumerate(parts):                    # the leading text run's whitespace
+                if not is_text(p):
+                    break
+                t = text_of(p).lstrip()
+                parts[i] = with_text(p, t)
+                if t:
+                    break
+            for i in range(len(parts) - 1, -1, -1):          # and the trailing text run's
+                p = parts[i]
+                if not is_text(p):
+                    break
+                t = text_of(p).rstrip()
+                parts[i] = with_text(p, t)
+                if t:
+                    break
+            parts.append({"type": "text", "text": "\n\n" + terse_text})
+            return parts
+        return str(content).strip() + "\n\n" + terse_text
+
     def encode(
         self,
         messages: list[dict],
@@ -210,6 +262,7 @@ class Qwen4ChatEncoder:
 
         # the Sharp terse block: appended to the last leading system message, or its own system turn when none leads
         if terse:
+            terse_text = self.terse_text(reasoning_effort)
             last_sys = -1
             for i, m in enumerate(msgs):
                 if m.get("role") == "system":
@@ -217,15 +270,10 @@ class Qwen4ChatEncoder:
                 else:
                     break
             if last_sys < 0:
-                msgs.insert(0, {"role": "system", "content": self.TERSE_INSTRUCTIONS})
+                msgs.insert(0, {"role": "system", "content": terse_text})
             else:
                 m = msgs[last_sys]
-                c = m.get("content")
-                if isinstance(c, list):
-                    new_c = c + [{"type": "text", "text": "\n" + self.TERSE_INSTRUCTIONS}]
-                else:
-                    new_c = ((c or "") + "\n" + self.TERSE_INSTRUCTIONS)
-                msgs[last_sys] = dict(m, content=new_c)
+                msgs[last_sys] = dict(m, content=self._terse_system_content(m.get("content"), terse_text))
 
         # decide where tools go, synthesising a leading system turn if needed.
         tools_target = None
