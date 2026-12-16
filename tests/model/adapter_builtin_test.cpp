@@ -99,6 +99,9 @@ int main(int argc, char** argv) {
 #endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
     if (const model::ModelAdapter* ds = model::find_adapter("deepseek41")) {
+        const program::GpuModes gm = ds->gpu_modes();
+        check(gm.peer == 6 && gm.split == 2 && gm.tensor == 0 && gm.peer_ada,
+              "peer takes the main card and five peers, split two cards");
         model::Started started;
         check(ds->start({}, started).status == model::Status::Error, "deepseek41 start without a path is an error");
         const auto o = ds->make_options();
