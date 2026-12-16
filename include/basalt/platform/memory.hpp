@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -216,6 +217,9 @@ uint64_t pinnable_memory();
 /// <limit> (RAM plus page file), <ram> of RAM".  Windows charges GPU allocations and page-locked RAM to that limit, so
 /// the note tells a full commit charge from a lack of RAM.  Empty where allocations are not charged to a commit limit.
 std::string commit_headroom_note();
+/// Commit charge still available to allocate (RAM plus page file less committed bytes), or nullopt where allocations
+/// are not charged to a commit limit or the reading fails.
+std::optional<uint64_t> available_commit();
 
 /// The RAM left free for the rest of the system (--ram-reserve-mib): the expert tiers leave it, and while serving the
 /// RAM guard holds that line.  0: nothing is kept and the guard is off.
