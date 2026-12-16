@@ -332,6 +332,30 @@ int main() {
         CHECK(holds_exact(5, 8, 0));                                              // base alone above the count
     }
 
+    // homes beside a prompt's staging of each expert they leave off the card: one reading sizes both, the most homes
+    // that fit with it; with no staging it is slots_beside
+    {
+        constexpr uint64_t one = 3000, per_off = 200, keep = 5000;
+        constexpr int64_t n = 128;
+        CHECK(homes_beside(100000, keep, one, 0, n) == slots_beside(100000, keep, one, n));
+        CHECK(homes_beside(1000000, keep, one, one, n) == 0);
+        CHECK(homes_beside(1000000, keep, one, per_off, 0) == 0);
+        for (uint64_t free_b = 0; free_b < keep + (uint64_t) n * one + 10000; free_b += 37) {
+            const uint64_t h = (uint64_t) homes_beside(free_b, keep, one, per_off, n);
+            CHECK(h <= (uint64_t) n);
+            if (h > 0) CHECK(h * one + ((uint64_t) n - h) * per_off + keep <= free_b);
+            if (h < (uint64_t) n) CHECK((h + 1) * one + ((uint64_t) n - h - 1) * per_off + keep > free_b);
+        }
+        // #2120: the plan reads 64 more free than the tier. With the plan's staging as a fixed reserve the tier places a
+        // home fewer than that staging assumes; sized from the tier's reading, the staging holds what its homes leave off
+        const uint64_t plan_free = keep + (uint64_t) n * per_off + 50 * (one - per_off) + 10, tier_free = plan_free - 64;
+        const int64_t h_plan = homes_beside(plan_free, keep, one, per_off, n);
+        CHECK(h_plan == 50);
+        CHECK(slots_beside(tier_free, keep + (uint64_t) (n - h_plan) * per_off, one, n) == h_plan - 1);
+        const int64_t h = homes_beside(tier_free, keep, one, per_off, n);
+        CHECK(h == 49 && tier_free - (uint64_t) h * one - keep >= (uint64_t) (n - h) * per_off);
+    }
+
     // the admission threshold is a parameter: k uses admit, and the count starts over
     for (int k : {1, 2, 3}) {
         uint16_t uses = 0;
