@@ -280,7 +280,7 @@ class Glm5Next(Dialect):
     in_engine_vision = True
     image_pad = "<|image|>"                       # the pad the template's emit_image() writes, between its own pair
     image_start = "<|begin_of_image|>"
-    video_pad = "<|video|>"
+    video_pad = ""                                # images only: <|video|> would advertise an encoder this session does not have
     video_marker = "<|begin_of_video|><|video|><|end_of_video|>"   # the template's emit_video()
     # chat_template.jinja: tools and several calls per turn, a leading system turn, and a `reasoning_effort` of only
     # `low` and `high` (anything else is the template's own `max`), which it states in its first line itself. Its
