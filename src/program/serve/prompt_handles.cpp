@@ -1,5 +1,6 @@
 // src/program/serve/prompt_handles.cpp - prompts held by handle, and what the idle slots hold of them (the slots).
 #include "prefix_anchor.hpp"
+#include "prompt_parts.hpp"
 #include "state.hpp"
 
 namespace basalt::program::serve {
@@ -28,6 +29,9 @@ std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& p
         const auto& cks = b == 0 && slot0_solo() && live_ok && !live.empty() ? checks : bs[b].checks;
         for (const ConvCheckpoint& c : cks) {
             const int64_t cl = (int64_t) c.ids.size();
+            // a prompt that parts from the conversation inside a message is another version of it: where its start can be
+            // copied into another slot, it names this one no more than a shared system prompt does, and both are kept
+            if (is_stride(c) && checkpoint_copies((int) b, cl)) continue;
             if (cl > match && cl <= shared && cl < n &&
                 basalt::core::conversation_ids_equal(c.ids.data(), c.ids.size(), prompt.data()))
                 match = cl;

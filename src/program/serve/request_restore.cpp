@@ -345,7 +345,6 @@ Flow Request::restore() {
     const bool untiered = runtime_.bs.size() == 1 && !runtime_.conversations->enabled() && !runtime_.disk.enabled();
     const bool skip_untiered = untiered && incoming && runtime_.live_ok && incoming->cvec == runtime_.cvec_cached &&
         basalt::core::untiered_shares_turn(runtime_.checks, incoming->checkpoints, ids32, runtime_.req_imgs, in_tokens);
-    // slot_ck stays valid: the ckd_finish at the read's start drained every save, none starts before here, a failed one leaves every chain
     if (!skip_untiered && (!from_live || incoming || slot_source >= 0) &&
         !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
         std::printf("ERR %s\n", runtime_.err.c_str());
@@ -353,7 +352,17 @@ Flow Request::restore() {
     }
     if (slot_source >= 0) {
         const auto t0 = Clock::now();
-        if (!runtime_.copy_from_slot(slot_source, slot_ck, runtime_.err)) {
+        bool held = true;
+        if (slot_ck != nullptr) {   // a window beside the park may have moved or dropped its chain's checkpoints
+            const std::vector<ConvCheckpoint>& chain = slot_chain != nullptr ? *slot_chain : runtime_.bs[(size_t) slot_source].checks;
+            const auto ck = std::find_if(chain.begin(), chain.end(), [&](const ConvCheckpoint& c) {
+                return (int64_t) c.ids.size() == slot_tokens && starts_with(c.ids, c.imgs);
+            });
+            held = ck != chain.end();
+            slot_ck = held ? &*ck : nullptr;
+            if (!held) runtime_.err = "its checkpoint is gone";
+        }
+        if (!held || !runtime_.copy_from_slot(slot_source, slot_ck, runtime_.err)) {
             // the main session may be half written: read this prompt from the start
             basalt::log::warn("basalt batch", "restoring slot %d failed (%s); reading the prompt",
                          slot_source, runtime_.err.c_str());
@@ -372,7 +381,7 @@ Flow Request::restore() {
             if (slot_ck == nullptr && runtime_.bs[(size_t) slot_source].partial && runtime_.admit_slot == slot_source) {
                 resumed_from0 = runtime_.bs[(size_t) slot_source].partial_from0;
                 resumed_chunk = runtime_.bs[(size_t) slot_source].partial_chunk;
-                for (const ConvCheckpoint& c : runtime_.bs[(size_t) slot_source].checks) runtime_.checks.push_back(c);
+                runtime_.checks = share_chain(runtime_.bs[(size_t) slot_source].checks);
                 runtime_.bs[(size_t) slot_source].partial = false;
             }
             // the slot's root comes along (slot_root_checkpoint), ahead of the point the resume starts at; a read
@@ -416,12 +425,12 @@ Flow Request::restore() {
     }
     if (incoming && incoming_lent) {
         // another conversation that shares this prompt's start: the request takes copies of the checkpoints up to
-        // where it leaves, and the conversation goes back to the cache if it has room
+        // where it leaves (of the strides the one it resumes at), and the conversation goes back to the cache if it has room
         runtime_.live = incoming->live.ids;
         runtime_.live_imgs = incoming->live.imgs;
         runtime_.checks.clear();
         for (const ConvCheckpoint& c : incoming->checkpoints)
-            if ((int64_t) c.ids.size() <= in_tokens) runtime_.checks.push_back(c);
+            if (is_stride(c) ? (int64_t) c.ids.size() == in_tokens : (int64_t) c.ids.size() <= in_tokens) runtime_.checks.push_back(c);
         runtime_.cvec_cached = incoming->cvec;
         resume = in_tokens;
         from_live = in_live;
@@ -491,6 +500,7 @@ Flow Request::restore() {
         if (!session_reset()) return Flow::error;
         runtime_.checks.clear();
     }
+    runtime_.trim_check_pool(/*strides_only=*/true);   // the copies a slot or a parked conversation gave count too
     draft_begin();
     // a request that continues the conversation it found exactly (tool calls: the client sends every reply back as it
     // came, reasoning and all) leaves the anchor where the run began; any other starts a run at its own turn end

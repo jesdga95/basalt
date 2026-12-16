@@ -42,9 +42,11 @@ with a 400 that names the length.
 
 Each slot keeps three checkpoints (end of the system prompt, last two turns), so requests that share a long system prompt read it once,
 and a turn that follows a client's side request in the same slot (a guess at the next message, sent with the chat so far) resumes
-from the turn before it. With one slot and no conversation cache (`--conversation-cache-mib 0`, the default), a request on another
-prefix moves the conversation it displaces to RAM, one at a time, if free RAM stays above the larger of
-`--conversation-cache-min-free-mib` (default 2560) and `--ram-reserve-mib`. The conversation's
+from the turn before it. Where the expert cache holds every expert, Flash-Next and Qwen4-35B-A3B also keep up to four checkpoints inside a long message, at multiples of
+`--prompt-cache-every` (default 16384): the same document with another question or a changed line is read again only from the checkpoint
+before the change. They take what the checkpoint pool has left and are the first to leave it. With one slot and no conversation cache (`--conversation-cache-mib 0`, the default), a request on another prefix
+moves the conversation it displaces to RAM, one at a time, if free RAM stays above the larger of `--conversation-cache-min-free-mib`
+(default 2560) and `--ram-reserve-mib`. The conversation's
 next turn resumes from it.
 
 A park the RAM tier has no room for sheds parked conversations first, the ones the eviction policy picks, until its own physical-RAM
