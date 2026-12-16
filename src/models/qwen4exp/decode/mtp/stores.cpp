@@ -56,6 +56,14 @@ uint64_t MtpDrafter::store_floor_bytes(const ModelGeometry& g, int64_t max_cells
     return l.page_bytes ? KvArena::array_bytes(l.page_bytes, 0, l.pages, l.page_cells, l.ahead, gran, positions) : 0;
 }
 
+uint64_t MtpDrafter::stores_bytes(const ModelGeometry& g, int64_t max_cells, int64_t cells, int stores, int max_t, int64_t window) {
+    if (stores <= 0) return 0;
+    const uint64_t gran = KvArena::map_granularity();
+    const int64_t every = int64_t{1} << 40;   // past any ring: load maps a store's every page (map(max_cells()))
+    return (uint64_t) stores * store_floor_bytes(g, max_cells, cells, max_t, window, gran, every) +
+           store_floor_bytes(g, max_cells, -1, max_t, window, gran, every);
+}
+
 uint64_t MtpDrafter::store_floor_bytes(int id, uint64_t gran, int64_t positions) const {
     if (store_arena(id) == nullptr) return 0;
     const int64_t cells = id < n_stores_ && (size_t) id < store_cells_.size() ? store_cells_[(size_t) id] : -1;

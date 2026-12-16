@@ -6,7 +6,7 @@ import time
 import uuid
 
 from serve.engine.errors import ClientGone
-from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
+from serve.api.grammar import GBNF_MAX_GROUP_DEPTH, REQUEST_KEY as GRAMMAR_KEY, gbnf_group_depth
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
 from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
@@ -31,6 +31,8 @@ class RawRoutes:
         if text is not None:
             if not isinstance(text, str) or not text.strip():
                 raise ValueError("grammar: a GBNF string")
+            if gbnf_group_depth(text) > GBNF_MAX_GROUP_DEPTH:
+                raise ValueError(f"grammar: groups nested more than {GBNF_MAX_GROUP_DEPTH} deep")
             return {"kind": "gbnf", "bnf": text}
         if isinstance(schema, str):
             try:

@@ -52,7 +52,7 @@ bool Engine::zero_slot(int b, std::string& e) {
     for (size_t k = 0; k <= stages.size(); ++k) {
         basalt::core::SessionState& u = stage_state(k, b);
         const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
-        if (&u == &ss || bslot_ss.empty()) basalt::core::session_zero(u, g, nullptr, k == 0 ? main_cs : (void*) stages[k - 1]->stream);
+        if (&u == (k == 0 ? &ss : &stages[k - 1]->ss) || bslot_ss.empty()) basalt::core::session_zero(u, g, nullptr, k == 0 ? main_cs : (void*) stages[k - 1]->stream);
         else basalt::core::slot_state_zero(u, g, k == 0 ? main_cs : (void*) stages[k - 1]->stream);
         if (cudaStreamSynchronize(k == 0 ? main_stream : stages[k - 1]->stream) != cudaSuccess) {
             e = std::string("zeroing slot ") + std::to_string(b) + "'s state: " + cudaGetErrorString(cudaGetLastError());
@@ -88,6 +88,9 @@ int64_t Engine::slot_cells(const basalt::core::SessionState& u, int64_t position
 }
 
 Result Engine::slot_kv_back(int b, int64_t positions) {
+    // the slot backs cells again: a trim still held back for it would take them; the others' free room first
+    if ((size_t) b < trim_due_.size()) trim_due_[(size_t) b] = -1;
+    trims_due_apply();
     // a slot's first request brings its drafter ring set at admission: short of room it waits or is refused like its KV
     if (std::string re; !df_rings(b, re)) return {kv_short ? Status::Refused : Status::Error, re};
     if (kv_floor <= 0) return {};
@@ -145,6 +148,17 @@ void Engine::slot_kv_trim(int b, int64_t positions) {
     std::string e;
     if (positions <= 0 && !mrope_host.empty()) vis_set(b, {}, false, e);
     if (kv_floor <= 0) return;
+    // A prompt's loan is out (a read between its batched part and its window part, which parks idle conversations for
+    // it): the KV cannot move until the loan is back. The trim waits for it (trims_due_apply), so a parked conversation's
+    // cells go back to the expert cache then instead of staying backed for a conversation the slot no longer holds.
+    bool lent = false;
+    for (const PfPart& p : pf_parts) lent = lent || !p.lent.empty();
+    if (b >= 0 && lent) {
+        if (trim_due_.size() <= (size_t) b) trim_due_.resize((size_t) b + 1, -1);
+        trim_due_[(size_t) b] = positions;
+        return;
+    }
+    if ((size_t) b < trim_due_.size()) trim_due_[(size_t) b] = -1;
     for (int k = 0; k <= (int) stages.size(); ++k) {
         e.clear();
         basalt::core::SessionState& u = stage_state((size_t) k, b);
@@ -160,6 +174,18 @@ void Engine::slot_kv_trim(int b, int64_t positions) {
 }
 
 // the cache maps its tail again where the cells left room, on every side (best effort: a side that fails is logged, the others still map)
+// the trims a loan held back, once it is back (between rounds and before a slot backs cells)
+void Engine::trims_due_apply() {
+    for (const PfPart& p : pf_parts)
+        if (!p.lent.empty()) return;
+    for (size_t b = 0; b < trim_due_.size(); ++b) {
+        if (trim_due_[b] < 0) continue;
+        const int64_t keep = trim_due_[b];
+        trim_due_[b] = -1;
+        slot_kv_trim((int) b, keep);
+    }
+}
+
 void Engine::room_take() {
     if (loan_return_.state.active()) return;   // keep the return's slot addresses fixed until it lands
     if (!stages.empty() && !pending.empty()) return;   // a swap in flight owns its slot: regrow after it lands (regrow_due_ stays set)
@@ -655,7 +681,7 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     } mixed_rows_guard{*this, r, has_mixed_images};
     const bool own_table = vis_rope_offset(b) != 0;
     if (mtp_on) mtp.set_rope_offset(mtp.main_store(), vis_rope_offset(b));   // vis_set sets the slot store's offset
-    read_no_split_ = own_table || sp.embd_rows != nullptr || (r.between && peer.valid());
+    read_no_split_ = own_table || sp.embd_rows != nullptr;
     make_view(view, b);
     sp.set_session(view);   // (it waits for the last read's warm-up of the PLE rows: the tokens below may go)
     // a layer split's later stages read into the slot's own state on their cards too, not their solo session
