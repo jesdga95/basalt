@@ -2,7 +2,9 @@
 // same experts on the main card's MMQ products and a double-precision CPU reference, at the routed-expert geometry of a
 // large MoE (4096 x 2048, six experts a token). Half the experts sit in the second card's memory, half in pinned host
 // memory. Checks every row, the rows' independence from how the share cuts its launches, and prints the products' rates
-// on each card. Exit 77 without two GPUs.
+// on each card. Where the cards reach each other's memory, every share runs twice, through host memory
+// (BASALT_EXP_P2P=0) and card to card, and the two must give the same bits. Exit 77 without two GPUs.
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/ggml/ggml.h"
@@ -15,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <stdexcept>
@@ -26,6 +29,15 @@ namespace mmq = basalt::prefill::mmq;
 
 constexpr int N = 4096, FF = 2048, K = 6, E = 48, T = 2048;
 constexpr ggml_type kGu = GGML_TYPE_Q2_K, kDown = GGML_TYPE_Q3_K;
+
+// route 0: through host memory; route 1: card to card where the cards reach each other's memory (the engine's default)
+void set_route(int route) {
+#ifdef _WIN32
+    _putenv_s("BASALT_EXP_P2P", route == 0 ? "0" : "1");
+#else
+    setenv("BASALT_EXP_P2P", route == 0 ? "0" : "1", 1);
+#endif
+}
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
@@ -210,6 +222,10 @@ int main() {
         return 77;
     }
     try {
+        int tried = 0;
+        const bool p2p = basalt::core::enable_peer_access(2, tried) == 2;
+        const int routes = p2p ? 2 : 1;
+        std::printf("peer access both ways: %s\n", p2p ? "yes, both routes checked" : "no, the host route alone");
         std::mt19937 rng(7);
         const Geo g;
         std::vector<std::vector<uint8_t>> blobs;
@@ -315,8 +331,10 @@ int main() {
         int fail = 0;
         double peer_ms = 0;
         struct Cut { int experts; int64_t rows; };
-        std::vector<float> first;
-        for (const Cut c : {Cut{8, 2048}, Cut{3, 700}}) {
+        std::vector<float> first, host_got;
+        for (const Cut c : {Cut{8, 2048}, Cut{3, 700}})
+        for (int route = 0; route < routes; ++route) {
+            set_route(route);
             basalt::prefill::PeerShare::Dims d;
             d.n_embd = N;
             d.n_ff = FF;
@@ -330,6 +348,7 @@ int main() {
             basalt::prefill::PeerShare share;
             std::string err;
             if (!share.open(0, 1, d, err)) throw std::runtime_error(err);
+            if (share.direct() != (route == 1)) throw std::runtime_error("peer share: not on the route asked for");
             cudaEvent_t a, b;
             cudaEventCreate(&a);
             cudaEventCreate(&b);
@@ -343,7 +362,7 @@ int main() {
             ck(cudaStreamSynchronize(st), "share");
             float t = 0;
             cudaEventElapsedTime(&t, a, b);
-            if (c.experts == 8) peer_ms = t;
+            if (c.experts == 8 && route == 0) peer_ms = t;
             cudaEventDestroy(a);
             cudaEventDestroy(b);
             // the share's rows lie expert by expert; put each at its pair
@@ -352,9 +371,17 @@ int main() {
             size_t r = 0;
             for (int e = 0; e < E; ++e)
                 for (int32_t p : rt.pairs[(size_t) e]) std::memcpy(got.data() + (size_t) p * N, block.data() + N * r++, (size_t) N * 4);
+            if (route == 1) {   // card to card against the host route of the same cut: the same bits
+                const bool same = std::memcmp(got.data(), host_got.data(), got.size() * 4) == 0;
+                std::printf("peer share (%d experts, %lld rows a launch) card to card vs through host memory: %s (%.0f us)\n",
+                            c.experts, (long long) c.rows, same ? "bitwise identical" : "DIFFER", t * 1e3);
+                if (!same) ++fail;
+                continue;
+            }
+            host_got = got;
             const Err m = compare(got, ref, rt);
-            std::printf("peer share (%d experts, %lld rows a launch) vs main card MMQ: %lld/%lld rows bitwise, max abs %.3g, max rel %.3g\n",
-                        c.experts, (long long) c.rows, (long long) m.same, (long long) m.n, m.max_abs, m.max_rel);
+            std::printf("peer share (%d experts, %lld rows a launch) vs main card MMQ: %lld/%lld rows bitwise, max abs %.3g, max rel %.3g (%.0f us)\n",
+                        c.experts, (long long) c.rows, (long long) m.same, (long long) m.n, m.max_abs, m.max_rel, t * 1e3);
             if (m.max_rel > 1e-2) ++fail;
             if (first.empty()) {
                 first = got;
@@ -367,10 +394,13 @@ int main() {
         }
 
         // peer-side FP32 weighted-sum reduction + zero-copy peer-resident experts against weighted sum of `first`
+        std::vector<float> host_acc, rw((size_t) T * K);
         {
-            std::vector<float> rw((size_t) T * K);
             std::uniform_real_distribution<float> ud(0.05f, 0.35f);
             for (float& v : rw) v = ud(rng);
+        }
+        for (int route = 0; route < routes; ++route) {
+            set_route(route);
             float* dw = nullptr;
             float* dacc = nullptr;
             ck(cudaMalloc(&dw, rw.size() * 4), "rw");
@@ -389,6 +419,7 @@ int main() {
             basalt::prefill::PeerShare share;
             std::string err;
             if (!share.open(0, 1, d, err)) throw std::runtime_error(err);
+            if (share.direct() != (route == 1)) throw std::runtime_error("peer share: not on the route asked for");
             basalt::prefill::PeerShare::Layer Lz = L;
             Lz.zero_copy = (mmq::read_past_bytes(kGu, N) == 0 && mmq::read_past_bytes(kDown, FF) == 0);
             cudaEvent_t a, b;
@@ -428,8 +459,15 @@ int main() {
                     rmax_rel = std::max(rmax_rel, df / std::max(nrm, 1e-30));
                 }
             }
-            std::printf("peer share reduced+zero_copy (active=%d, %.0f us): max abs %.3g, max rel %.3g\n",
-                        (int) active, red_ms * 1e3, rmax_abs, rmax_rel);
+            std::printf("peer share reduced+zero_copy, %s (active=%d, %.0f us): max abs %.3g, max rel %.3g\n",
+                        route == 1 ? "card to card" : "through host memory", (int) active, red_ms * 1e3, rmax_abs, rmax_rel);
+            if (route == 0) {
+                host_acc = got_acc;
+            } else {
+                const bool same = std::memcmp(got_acc.data(), host_acc.data(), got_acc.size() * 4) == 0;
+                std::printf("peer share reduced, card to card vs through host memory: %s\n", same ? "bitwise identical" : "DIFFER");
+                if (!same) ++fail;
+            }
             if (!active || rmax_rel > 1e-5) ++fail;
 
             // Duplicate token index within one expert must disable peer-side reduction and fall back cleanly.

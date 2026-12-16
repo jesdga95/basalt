@@ -11,6 +11,9 @@
 //   out      (second card): copy the result rows into mapped host memory;
 //   rows     (main card):   a kernel on a high-priority stream reads them into the caller's block. Neither the activations
 //                           nor the rows queue behind the expert copies on a copy engine.
+// Where the cards reach each other's memory, nothing goes through the host: the main card's copy engine writes the
+// quantized activations and router weights straight into the second card's buffers, and the out stream writes the rows
+// (or the reduced block) straight into the caller's block on the main card.
 // Events order the reuse of each buffer, so no host thread waits; the host's per-layer tables alternate between two sets,
 // which the caller's next-but-one layer may rewrite only after `join` (each layer starts after the main card's stream
 // reached it).
@@ -18,13 +21,13 @@
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/log.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <condition_variable>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -67,8 +70,10 @@ struct PeerShare::Impl {
     // second card
     cudaStream_t s_stage = nullptr, s_prod = nullptr, s_out = nullptr;
     cudaEvent_t ev_xin = nullptr, ev_acc_out = nullptr;
-    // EXPERIMENT (rent-p2p): with peer access both ways the activations and result rows move card to card directly;
-    // ev_act_free marks the second card's last read of d_act for a layer. BASALT_EXP_P2P=0 keeps the host route.
+    // Where the cards reach each other's memory, the activations, the router weights and the result rows move card to
+    // card (the main card writes d_act and w_dev, the second card writes the rows into the caller's block) and the
+    // mapped host buffers stay idle; ev_act_free marks the second card's last read of d_act and w_dev for a layer.
+    // BASALT_EXP_P2P=0 keeps the host route on such cards too (A/B).
     bool p2p = false;
     cudaEvent_t ev_act_free = nullptr;
     cudaEvent_t ev_staged[kMaxBufs] = {}, ev_free[kMaxBufs] = {}, ev_done[kMaxBufs] = {}, ev_out[kMaxBufs] = {};
@@ -459,13 +464,17 @@ bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::strin
         const char* env = std::getenv("BASALT_EXP_P2P");
         const bool off = env != nullptr && std::strcmp(env, "0") == 0;
         m->p2p = a && b && !off;
-        std::fprintf(stderr, "basalt exp: peer share %d->%d: %s (can access %d/%d, BASALT_EXP_P2P=%s)\n", main_device,
-                     peer_device, m->p2p ? "direct P2P" : "host staging", a, b, env ? env : "unset");
+        basalt::log::info("basalt prefill", "peer share %d->%d: %s (peer access %d/%d%s)", main_device, peer_device,
+                          m->p2p ? "card to card" : "through host memory", a, b, off ? ", BASALT_EXP_P2P=0" : "");
     }
     Impl* w = m.get();
     m->worker = std::thread([w] { w->work(); });
     m_ = std::move(m);
     return true;
+}
+
+bool PeerShare::direct() const {
+    return m_ && m_->p2p;
 }
 
 bool PeerShare::can_reduce(int n_tokens) const {
@@ -615,7 +624,8 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
         take(cudaStreamWaitEvent(m.s_rows, m.ev_x, 0));
         take(cudaStreamWaitEvent(m.s_main, m.p2p ? m.ev_act_free : m.ev_xin, 0));
         if (use_reduce)
-            take(cudaMemcpyAsync(m.hw, reduce->w_main, (size_t) w_count * 4, cudaMemcpyDeviceToHost, m.s_main));
+            take(cudaMemcpyAsync(m.p2p ? (void*) m.w_dev : (void*) m.hw, reduce->w_main, (size_t) w_count * 4,
+                                 m.p2p ? cudaMemcpyDefault : cudaMemcpyDeviceToHost, m.s_main));
         // block column kb of row r lies at (kb n_tokens + r) blocks: a piece's rows are a strided copy
         const size_t kb = (size_t) mmq::q8_blocks(d.n_embd);
         const size_t bb = (mmq::q8_bytes(1, d.n_embd) - mmq::q8_bytes(0, d.n_embd)) / kb;   // bytes of one block
@@ -663,7 +673,7 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
                 m.note_err(cudaStreamWaitEvent(ps, m.ev_out[0], 0));
             }
             m.note_err(cudaStreamWaitEvent(ps, m.ev_xq, 0));
-            if (use_reduce) m.note_err(cudaMemcpyAsync(m.w_dev, m.hw, (size_t) w_count * 4, cudaMemcpyHostToDevice, ps));
+            if (use_reduce && !m.p2p) m.note_err(cudaMemcpyAsync(m.w_dev, m.hw, (size_t) w_count * 4, cudaMemcpyHostToDevice, ps));
             if (act_copy > 0 && !m.p2p) m.note_err(cudaMemcpyAsync(m.d_act, m.hxq, act_copy, cudaMemcpyHostToDevice, ps));
             m.note_err(cudaEventRecord(m.ev_xin, ps));
             m.flush_stream(ps);

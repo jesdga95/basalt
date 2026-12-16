@@ -96,6 +96,9 @@ public:
         float* acc_dst = nullptr;                 ///< main card: [n_tokens, n_embd] reduced sum destination
         bool active = false;                      ///< out: true when this run uses peer-side reduction
     };
+    /// Whether the activations and rows move card to card (both cards reach each other's memory), not through mapped
+    /// host memory.
+    bool direct() const;
     /// Whether the second card currently has free headroom for a temporary [n_tokens, n_embd] FP32 reduction buffer.
     bool can_reduce(int n_tokens) const;
     /// Frees any temporary peer-side reduction buffer so idle / decode paths retain full free VRAM.
