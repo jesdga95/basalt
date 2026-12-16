@@ -154,12 +154,12 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
         const float4 qb = __ldg(reinterpret_cast<const float4*>(q + (size_t) (kvh * G + h) * HD + lane * 8 + 4));
         qr[h][0] = qa.x; qr[h][1] = qa.y; qr[h][2] = qa.z; qr[h][3] = qa.w;
         qr[h][4] = qb.x; qr[h][5] = qb.y; qr[h][6] = qb.z; qr[h][7] = qb.w;
+    }
     if constexpr (KV_MODE == 6) {   // the fp4 keys decode as code x 2^-14 (k8_from): the 2^14 lands on the queries
 #pragma unroll
         for (int h = 0; h < G; ++h)
 #pragma unroll
             for (int e = 0; e < 8; ++e) qr[h][e] *= 16384.0f;
-    }
     }
     const int n_here = min(CHUNK, n_ids - c0);
     if (n_here <= 0) return;   // the merge reads only the chunks the width reaches
