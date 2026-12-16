@@ -730,8 +730,9 @@ class Router(RouterStatus):
             # free, whatever its weight. Once every replica is full the queue follows slots, so a weight cannot
             # strand requests on one card while a sibling's slot sits idle. Ties go to the larger denominator.
             # With equal denominators this orders exactly as the raw request count did.
+            any_free = any(self.in_flight[x] < self._replica_slots(x) for x in replicas)
             def _denom(r):
-                if any(self.in_flight[x] < self._replica_slots(x) for x in replicas):
+                if any_free:
                     w = getattr(r, "pool_weight", None)
                     return w if isinstance(w, int) and w > 0 else self._replica_slots(r)
                 return self._replica_slots(r)
@@ -751,7 +752,17 @@ class Router(RouterStatus):
                     return (room, idle, -busy, length) if self.pool_spread else (length, idle, -busy)
 
                 best, candidate = max(((affinity(r), r) for r in replicas), key=lambda item: item[0])
-                if self.pool_spread:
+                if self.pool_spread and any(isinstance(getattr(r, "pool_weight", None), int) and r.pool_weight > 0
+                                            for r in replicas):
+                    # spread by weighted fullness: the free-slot tier and the weight denominator apply as in
+                    # the load selector above, with the shared prefix breaking ratio ties
+                    def spread_key(r):
+                        length = max((prefix_length(turn.prefix, p) for p in self.pool_prefixes[r]), default=0)
+                        return (self.in_flight[r] >= self._replica_slots(r), reading[r] > 0,
+                                self.in_flight[r] / _denom(r), -length, -_denom(r))
+
+                    least = min(replicas, key=spread_key)
+                elif self.pool_spread:
                     least = candidate
                 elif best[0] and not (reading[candidate] and not reading[least]):
                     # a prompt head is a weak hint of where the K/V sits: it does not hold a turn behind a read
