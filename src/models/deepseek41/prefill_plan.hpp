@@ -2,6 +2,7 @@
 // compressed caches give memory back. Free of CUDA so a CPU test can drive it.
 #pragma once
 
+#include "basalt/kernels/mhc.hpp"
 #include "models/deepseek41/context_policy.hpp"
 
 #include <algorithm>
@@ -56,15 +57,21 @@ struct Dims {
     uint64_t stq_dq_bytes = 0;        // double-buffered FP16 dequant weights + cuBLAS room for STQ/EXL3 packs (0 otherwise)
 };
 
+/// The residual streams and the routed expert products occupy the same storage at different points in a layer.
+inline uint64_t residual_or_expert_floats(int64_t n_embd, int64_t n_used) {
+    return (uint64_t) n_embd * (uint64_t) std::max<int64_t>(kernels::kHcMult, n_used);
+}
+
 /// Device bytes that grow with the chunk: streams and scratch rows, router outputs, the expert inputs, the experts' rows
 /// with their row map, the chunk's q8 input buffer, and the attention's positions and selected rows.
 inline uint64_t per_token_bytes(const Dims& d) {
     const uint64_t n = (uint64_t) d.n_embd;
-    // 11*n = x (4n) + kv_dev/x2/attn/moe (5n) + cur/sh (1n) + normed/sum (1n), matching prefill.cpp's aliased scratch.
+    // Beside the shared rows: kv_dev/x2/attn/moe (5n), cur/sh (n) and normed/sum (n).
     // STQ/EXL3 packs pre-convert x to FP16 (2*n) instead of MMQ's q8_1 buffer (n*36/32).
     const uint64_t tok_act = d.stq_dq_bytes > 0 ? 2 * n : n * 36 / 32;
-    return 4 * (11 * n + (uint64_t) d.hc_coef * 3 + (uint64_t) d.n_expert + 16 + (uint64_t) d.engram_cols +
-                (uint64_t) d.n_used * (n + 2) + (uint64_t) d.hc_splits * (uint64_t) (d.hc_coef + 1)) +
+    return 4 * (7 * n + residual_or_expert_floats(d.n_embd, d.n_used) + (uint64_t) d.hc_coef * 3 +
+                (uint64_t) d.n_expert + 16 + (uint64_t) d.engram_cols + (uint64_t) d.n_used * 2 +
+                (uint64_t) d.hc_splits * (uint64_t) (d.hc_coef + 1)) +
            tok_act + d.attn_token_bytes + d.engram_row_bytes;
 }
 
