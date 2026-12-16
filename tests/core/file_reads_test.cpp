@@ -67,6 +67,18 @@ int main() {
     CHECK(std::memcmp(again.data(), data.data() + 10, 5000) == 0);
     CHECK(reads.wait(err));   // nothing out: returns at once
 
+    // Split refills prefer to bypass the cache. The last unaligned piece can be a short read at EOF.
+    {
+        FileReads split;
+        CHECK(split.open(path, fd, err, /*cache_mapped=*/false));
+        std::printf("file_reads_test: split refills %s\n", split.unbuffered() ? "unbuffered" : "through the file cache");
+        std::vector<uint8_t> tail(2500000);
+        const size_t off = kBytes - tail.size();
+        split.start({{off, tail.size(), tail.data()}});
+        CHECK(split.wait(err));
+        CHECK(std::memcmp(tail.data(), data.data() + off, tail.size()) == 0);
+    }
+
     // the direct path: 4096-aligned offsets, lengths and destinations land in place, no staging copy
     const std::string apath = std::string(BASALT_TEST_TMPDIR) + "/file_reads_test_aligned.bin";
     constexpr size_t kABytes = 6u << 20;   // a whole number of pages: every blob can go direct
@@ -80,7 +92,7 @@ int main() {
     const int afd = basalt::platform::open_fd_utf8(apath);
     CHECK(afd >= 0);
     FileReads areads;
-    CHECK(areads.open(apath, afd, err));
+    CHECK(areads.open(apath, afd, err, /*cache_mapped=*/false));
     const uint64_t aoffs[] = {0, 4096, 1u << 20, kABytes - (2u << 20)};
     const uint64_t alens[] = {4096, (1u << 20) + 4096, 2u << 20, 2u << 20};   // multiples of 4096; the last ends at EOF
     std::vector<uint8_t*> adst;

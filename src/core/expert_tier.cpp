@@ -203,13 +203,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // comes only when experts may stay in the file.
     platform::HostMemory hm;
     uint64_t free_raw = 0;
-    // A split tier's sibling plans before this one and its spans commit only when the load reads them, so the OS still
-    // shows the RAM they will take: the free RAM a tier sizes itself against is less what the tiers before this one
-    // planned (0 for the first tier, so a single tier's own reading is unchanged).
+    // Earlier split stages still need room for the pages the loader will touch for the first time.
     auto available = [&] {
         const uint64_t free_now = platform::host_available_memory(hm) ? hm.pinnable : 0;
         free_raw = free_now;
-        return free_now > reads.planned_ram_bytes ? free_now - reads.planned_ram_bytes : 0;
+        return free_now > reads.pending_ram_bytes ? free_now - reads.pending_ram_bytes : 0;
     };
     uint64_t tier_reserve = ram_reserve;   // and the file cache's floor once experts stay in the file
     // the image encoder's cuBLAS handle takes host memory when created, so it is taken before the reading
@@ -352,16 +350,14 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         use_compact_est ? ((homes_.main + homes_.peer) > 0 ? cold_ram_bytes(homes_.main + homes_.peer) : compact_ram_total)
                         : (uint64_t) (homes_.ram + 1) * one_each_ram;
     const uint64_t ram_floor = tier_reserve + (homes_.ram > 0 ? core::pin_tracking_bytes(est_ram_bytes) : 0);
-    // What the tiers' plans add up to against the free RAM the machine showed: a split's tiers plan one after another
-    // against the same RAM, and the load commits the sum, so a sum past the free RAM runs the guard down mid-load
-    const uint64_t planned_before = reads.planned_ram_bytes;
-    reads.planned_ram_bytes += est_ram_bytes;
-    if (reads.planned_ram_bytes > free_raw)
+    // Compare this tier and any outstanding reads from earlier tiers with the current free RAM.
+    const uint64_t planned = reads.pending_ram_bytes + est_ram_bytes;
+    if (planned > free_raw)
         basalt::log::warn("basalt generate",
                           "the expert tiers plan %lld MiB of RAM between them; %lld MiB is free - the load will run "
-                          "past the free RAM and the guard will stop it (%lld MiB planned before this tier)",
-                          (long long) (reads.planned_ram_bytes >> 20), (long long) (free_raw >> 20),
-                          (long long) (planned_before >> 20));
+                          "past the free RAM and the guard will stop it (%lld MiB pending from earlier tiers)",
+                          (long long) (planned >> 20), (long long) (free_raw >> 20),
+                          (long long) (reads.pending_ram_bytes >> 20));
     // the base arena (homes, or copies a long prompt borrows) leaves its reserve free; plan_ext() sizes what fills it
     // beside a short prompt
     reserve_ = reserve.beside_homes;
@@ -518,7 +514,10 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
 
     if (!load_ram(reads, err)) return false;
     if (homes_.file > 0 && cover_ > 0) {
-        if (!reads_.open(s_.path, s_.fd, err)) return false;
+        // Automatically sized split stages fill the available RAM together. Caching refills a second time can
+        // exhaust their reserve. Keep concurrent cached reads for explicit budgets and non-split tiers.
+        const bool cache_mapped = ram_given || !split_stage();
+        if (!reads_.open(s_.path, s_.fd, err, cache_mapped)) return false;
         uses_.assign((size_t) n_layers_ * n_expert_, 0);
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);

@@ -359,12 +359,12 @@ RamAllocation& RamAllocation::operator=(RamAllocation&& other) noexcept {
     return *this;
 }
 
-bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge) {
+bool RamAllocation::allocate(uint64_t bytes, Pin pin, bool huge) {
     reset();
     if (!bytes) return true;
     if (bytes > SIZE_MAX - ((2ull << 20) - 1)) return false;
     if constexpr (platform::kPreferHostVmm) {
-        if (pin) {
+        if (pin != Pin::None) {
             std::lock_guard<std::mutex> lk(g_host_vmm_mu);
             uint64_t budget = 0;
             std::string why;
@@ -384,7 +384,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge) {
             // Track cumulative host-VMM allocations against the WDDM cap so multi-layer loops cannot
             // overshoot shared-memory commit when DXGI CurrentUsage lags allocation.
             if (!known || bytes <= remaining) {
-                data_ = vmm::alloc_host(bytes, capacity_);
+                data_ = vmm::alloc_host(bytes, capacity_, pin == Pin::AllDevices);
                 if (data_ != nullptr) {
                     allocation_pinned_ = true;
                     g_host_vmm_pinned += capacity_;

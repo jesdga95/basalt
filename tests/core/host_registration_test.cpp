@@ -127,7 +127,7 @@ int main() {
     // Both tier layouts use the same owner, including ordinary registration and move/cleanup of a loaded span.
     std::vector<RamAllocation> allocations(2);
     require(allocations[0].allocate(chunk + 1), "allocate shared expert span");
-    require(allocations[1].allocate(chunk + 1, false), "allocate ordinary fallback span");
+    require(allocations[1].allocate(chunk + 1, RamAllocation::Pin::None), "allocate ordinary fallback span");
     require(!allocations[1].allocation_pinned(), "pageable allocation became allocation-pinned");
     for (auto& span : allocations) std::memset(span.data(), 0x71, (size_t) span.bytes());
     auto pins = pin_ram_spans(allocations, false);
@@ -168,8 +168,7 @@ int main() {
             require(spanning.allocate(boundary + chunk) && spanning.allocation_pinned(), "multi-piece host mapping");
             std::memset(spanning.data() + boundary - chunk, 0x2b, 2 * chunk);
             roundtrip(spanning.data() + boundary - chunk, 2 * chunk, cards);
-            // A kernel on every card that can map host VMM memory reads the range, not only the card that made it: a
-            // layer split's later stages read the experts' RAM copy on their own cards.
+            // Shared expert arenas must remain readable on every card that can map host VMM memory.
             const auto* src = spanning.data() + boundary - 64;
             for (int d = 0; d < cards; ++d) {
                 if (!vmm::host_mappable(d)) continue;

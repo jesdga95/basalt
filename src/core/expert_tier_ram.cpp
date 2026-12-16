@@ -141,15 +141,18 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         ram_total += core::ram_padded(span);
     }
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
+    const auto pin = split_stage() ? RamAllocation::Pin::CurrentDevice : RamAllocation::Pin::AllDevices;
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
         const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
-        if (!ram_allocations_[(size_t) l].allocate(span, true, huge)) {
+        auto& allocation = ram_allocations_[(size_t) l];
+        if (!allocation.allocate(span, pin, huge)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
         }
-        ram_[(size_t) l] = ram_allocations_[(size_t) l].data();
+        ram_[(size_t) l] = allocation.data();
+        if (!allocation.allocation_pinned()) plan.pending_ram_bytes += span;
     }
     // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's
     // share is not read)

@@ -7,7 +7,9 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 
+#include <cuda.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -32,6 +34,24 @@ static int g_fail = 0;
 namespace {
 
 constexpr int kLayers = 3, kExperts = 48, kSlots = 8, kDim = 256, kQ4K = 12;
+
+// Inspect permissions without launching a kernel on a card that must not read the range.
+void check_split_access(const core::ExpertTier& stage, int owner) {
+    decltype(&cuMemGetAccess) access = nullptr;
+    CHECK(core::vmm::driver_entry("cuMemGetAccess", access));
+    if (!access) return;
+    for (int layer = 0; layer < kLayers; ++layer) {
+        const auto* p = stage.pinned_blob(layer, 0);
+        CHECK(p != nullptr);
+        if (!p) continue;
+        for (int dev : {0, 1}) {
+            CUmemLocation loc{CU_MEM_LOCATION_TYPE_DEVICE, dev};
+            unsigned long long flags = 0;
+            CHECK(access(&flags, &loc, (CUdeviceptr) p) == CUDA_SUCCESS);
+            CHECK(flags == (owner == dev ? CU_MEM_ACCESS_FLAGS_PROT_READWRITE : CU_MEM_ACCESS_FLAGS_PROT_NONE));
+        }
+    }
+}
 
 struct Lcg {
     uint64_t s;
@@ -899,6 +919,8 @@ int main() {
                     sp.area = "basalt test";
                     sp.name = "split-card-test";
                     sp.n_layers = kLayers;
+                    sp.profile_layers = 2 * kLayers;
+                    sp.profile_layer_lo = dev * kLayers;
                     sp.n_expert = kExperts;
                     sp.top_k = 1;
                     sp.n_embd = kDim;
@@ -917,17 +939,34 @@ int main() {
                     return sp;
                 };
                 core::ExpertTier t0(make_split_spec(0)), t1(make_split_spec(1));
-                core::LoadPlan pl0, pl1;
+                core::LoadPlan split_plan;
                 core::ExpertTier::Reserve r0, r1;
                 std::string e0, e1;
                 CHECK(cudaSetDevice(0) == cudaSuccess);
-                bool ok0 = t0.open(r0, h_rows, pl0, e0);
-                if (ok0) { core::Loader ld; ok0 = ld.run(pl0, e0) && t0.attach(e0); }
+                bool ok0 = t0.open(r0, h_rows, split_plan, e0);
+                const uint64_t pending0 = split_plan.pending_ram_bytes;
                 CHECK(cudaSetDevice(1) == cudaSuccess);
-                bool ok1 = t1.open(r1, h_rows, pl1, e1);
-                if (ok1) { core::Loader ld; ok1 = ld.run(pl1, e1) && t1.attach(e1); }
+                bool ok1 = t1.open(r1, h_rows, split_plan, e1);
+                if (ok0 && ok1) {
+                    core::Loader ld;
+                    CHECK(cudaSetDevice(0) == cudaSuccess);
+                    ok0 = ld.run(split_plan, e0) && t0.attach(e0);
+                    CHECK(cudaSetDevice(1) == cudaSuccess);
+                    ok1 = ok0 && t1.attach(e1);
+                }
                 CHECK(ok0 && ok1);
                 if (ok0 && ok1) {
+                    // Allocation-backed pins already reduce available RAM. Ordinary spans are still pending.
+                    if constexpr (platform::kPreferHostVmm) {
+                        if (core::vmm::host_mappable(0) && core::vmm::host_mappable(1)) {
+                            CHECK(pending0 == 0 && split_plan.pending_ram_bytes == 0);
+                            check_split_access(t0, 0);
+                            check_split_access(t1, 1);
+                        }
+                    } else {
+                        const uint64_t pending = kLayers * (kExperts + 1) * blob;
+                        CHECK(pending0 == pending && split_plan.pending_ram_bytes == 2 * pending);
+                    }
                     for (int active : {0, 1}) {
                         CHECK(cudaSetDevice(active) == cudaSuccess);
                         const auto c0 = t0.slots_by_card();

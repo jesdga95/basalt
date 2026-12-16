@@ -1,9 +1,8 @@
 // include/basalt/core/file_reads.hpp - expert blobs read from the pack into RAM places, off the caller's thread.
 //
 // A lookup that routes to experts only the file holds reads each one whole into a place of the RAM tier. The reads go
-// around the OS file cache (platform::DirectFile): an aligned piece lands straight in its slot, a misaligned one
-// through a staging buffer, so the CPU never faults the file in a page at a time and the file cache does not compete
-// with the RAM tier for memory. A file system that refuses unbuffered reads is read through the file cache instead.
+// through platform::DirectFile: an aligned piece lands straight in its slot, a misaligned one through a staging
+// buffer. A file system that refuses unbuffered reads is read through the file cache instead.
 #pragma once
 
 #include "basalt/platform/direct_file.hpp"
@@ -31,10 +30,10 @@ public:
     FileReads& operator=(const FileReads&) = delete;
 
     /// `path` is the file, `fd` a descriptor of it that reads through the file cache.
-    bool open(const std::string& path, int fd, std::string& err);
+    /// Allow cached reads of a mapped pack for concurrency. Clear `cache_mapped` to prefer bounded memory use.
+    bool open(const std::string& path, int fd, std::string& err, bool cache_mapped = true);
     bool is_open() const { return thread_.joinable(); }
-    /// Whether the reads go around the file cache: not on Windows, where the file is also mapped, so its reads are cached
-    /// there too (the reads are asynchronous either way); a file that refused the direct open reads through `fd`.
+    /// Whether the open handle bypasses the file cache. A failed direct open falls back to `fd`.
     bool unbuffered() const { return direct_.bypasses_cache(); }
 
     /// Starts reading `blobs` (the previous batch was waited for). Their destinations stay untouched by the caller until `wait`.

@@ -47,9 +47,10 @@ public:
     RamAllocation& operator=(RamAllocation&& other) noexcept;
     RamAllocation(const RamAllocation&) = delete;
     RamAllocation& operator=(const RamAllocation&) = delete;
-    /// `pin` permits allocation-backed pinning; ordinary memory is registered separately after the read.  `huge`: back
-    /// ordinary memory with transparent huge pages (see pin_reaches_cma).
-    bool allocate(uint64_t bytes, bool pin = true, bool huge = true);
+    /// Which devices need the allocation-backed pin. Ordinary memory is registered separately after the read.
+    enum class Pin { None, CurrentDevice, AllDevices };
+    /// `huge` permits transparent huge pages for ordinary memory (see pin_reaches_cma).
+    bool allocate(uint64_t bytes, Pin pin = Pin::AllDevices, bool huge = true);
     void reset();
     uint8_t* data() const { return data_; }
     uint64_t bytes() const { return bytes_; }

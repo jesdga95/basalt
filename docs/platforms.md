@@ -112,8 +112,12 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
 
 - Portable host registrations stay within the visible adapters' DXGI non-local allowances, leaving driver headroom.
   Whole-expert slices retain their own device aliases; the unregistered tail is locked in the working set.
-  Qwen and DeepSeek's resident RAM tiers share CUDA host VMM when supported, with ordinary registration as the fallback.
-  Allocation-backed pins stay in RAM across SLEEP/WAKE; the expert caches can still return their VRAM.
+  Qwen and DeepSeek use CUDA host VMM when supported, with ordinary registration as the fallback. A split stage's
+  private expert spans grant access to the CPU and the GPU running those layers. Shared arenas grant access to all
+  capable GPUs. Allocation-backed pins stay in RAM across SLEEP/WAKE while the expert caches can return their VRAM.
+- Automatically sized split stages prefer unbuffered expert refills to keep the system file cache from consuming
+  the shared RAM reserve. A failed direct read falls back to cached I/O. With an explicit RAM budget the stages
+  keep concurrent cached reads, so leave room for the file cache when choosing the budget.
 - The driver charges every GPU allocation and all page-locked RAM to the commit charge (RAM plus page file), so a model
   with experts in RAM can need more commit than it uses RAM. A load that cannot pin its memory says how much commit was
   free; when that is near zero, a larger page file lets it load.
