@@ -35,7 +35,6 @@ struct TestRuntime final : Runtime {
     bool next_batch_window() override { return false; }
     bool vram_command(const std::string&, std::string&, bool, std::string*) override { return false; }
     void sleep_command(bool, std::string&, std::string&) override {}
-    void between_requests(const std::string&) override {}
     Flow run_request() override { return Flow::quit; }
     bool park_current(size_t, int64_t) override { return false; }
     bool copy_from_slot(int, const ConvCheckpoint*, std::string&) override { return false; }

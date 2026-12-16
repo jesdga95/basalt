@@ -190,14 +190,10 @@ int cache_size(Context& context) {
         // A cache with the elastic KV's tail gives a later allocation its room (Engine::graph_room).  Any other cannot
         // shrink, so the room is left now for what the slots' first use allocates: the graphs of the row counts the start
         // did not capture, and the other slots' drafter rings
-        if (o.serve && o.batch >= 2 && kv_floor <= 0) {
-            const int64_t reserve = basalt::core::Verifier::batch_graph_count(rows) * kBatchGraphReservePerCount;
-            if (slot_windows && reserve > o.window_graph_bytes) first_b += reserve - o.window_graph_bytes;
-            if (batch_windows && *context.df_on) {
-                const uint64_t gran = std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
-                first_b += (int64_t) ((context.dflash2->ring_set_bytes() + gran - 1) / gran * gran) * (o.batch - 1);
-            }
-        }
+        if (o.serve && kv_floor <= 0)
+            first_b += (int64_t) batch_first_bytes(slot_windows, rows, (uint64_t) o.window_graph_bytes, o.batch,
+                                                   batch_windows && *context.df_on ? context.dflash2->ring_set_bytes() : 0,
+                                                   basalt::core::vmm::granularity());
         if (rows < want)
             basalt::log::info("basalt generate", "batch windows: %d rows (%d would leave experts out of VRAM)", rows, want);
         const int64_t base_b = reserve_b + ((int64_t) prefill_mib << 20) + (int64_t) lb.held() + gs_b + first_b;

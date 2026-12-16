@@ -207,7 +207,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     }
     if (failed) *failed = beside_failed;
     const bool on_disk = stored || written || to_disk;
-    if (yield && keep && !to_ram && !on_disk) {
+    if (yield && keep && !to_ram && !on_disk && !idle_expired(b)) {
         set_active(active);
         double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
         const double since = b >= 0 ? bs[(size_t) b].idle_busy : solo_idle_busy;
@@ -280,13 +280,13 @@ bool SessionRuntime::pool_yield(int b, int64_t positions, bool solo, bool& faile
     const double now = busy_now();
     std::vector<std::pair<double, int>> idle;
     for (const auto& it : pool_idle(b, solo))
-        if (now - it.first >= kParkAfterBusy) idle.push_back(it);
+        if (now - it.first >= kParkAfterBusy || idle_expired(it.second)) idle.push_back(it);
     if (idle.empty()) return false;
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
     int parked = 0;
     for (const auto& it : idle) {
         if (s.kv_room_wanted(positions) == 0) break;
-        if (park_refused(it.second)) continue;
+        if (park_refused(it.second) && !idle_expired(it.second)) continue;
         bool beside_failed = false;
         if (pool_park(it.second, true, &beside_failed)) ++parked;
         failed = beside_failed;
@@ -312,7 +312,7 @@ bool SessionRuntime::pool_yield_read(int b, int64_t tokens) {
         // the same grace as pool_yield: a conversation idle for less than kParkAfterBusy keeps its KV, and the read borrows the
         // experts' slots for its buffers as it does with no idle conversation beside it (a request's first read is a few tokens:
         // evicting for it cost the other session a restore at every turn)
-        if (park_refused(it.second) || busy_now() - it.first < kParkAfterBusy) continue;
+        if (!idle_expired(it.second) && (park_refused(it.second) || busy_now() - it.first < kParkAfterBusy)) continue;
         bool beside_failed = false;
         const bool left = pool_park(it.second, true, &beside_failed);
         ok = !beside_failed;
@@ -323,6 +323,25 @@ bool SessionRuntime::pool_yield_read(int b, int64_t tokens) {
         basalt::log::info("basalt serve", "KV pool: %d idle conversations left VRAM for a read of %lld tokens (%s)", parked,
                           (long long) tokens, s.kv_pool_line().c_str());
     return ok;
+}
+
+/// Idle conversations without a turn for --conversation-idle-seconds leave VRAM: to a tier that takes them, else
+/// dropped (pool_park). pool_idle offers every model's, where idle_slots needs a session that reports kv_above_base.
+/// True when one left.
+bool SessionRuntime::expire_idle_conversations() {
+    if (o.conversation_idle_seconds <= 0) return false;
+    int left = 0;
+    for (const auto& it : pool_idle(-1, true)) {
+        const int b = it.second;
+        if (!idle_expired(b)) continue;
+        basalt::log::info("basalt serve", "KV pool: %s's idle conversation had no turn for %.0f s",
+                          b >= 0 ? ("slot " + std::to_string(b)).c_str() : "the solo session", idle_wall_s(b));
+        bool failed = false;
+        if (pool_park(b, false, &failed)) ++left;
+        if (failed) break;
+    }
+    if (left > 0) kv_ceiling_note();
+    return left > 0;
 }
 
 /// The active slots that sat out the last round for want of room (none: a new batch request is admitted).
