@@ -329,10 +329,14 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         if (!dense_proj(m.gemm, g.native_dense, v, m.attn_h, T, {{"attn_output.weight", wo, m.bo_f32}}, err,
                         i8::Epilogue::Store))
             return false;
-        if (!lora(core::kLoopO, m.attn_h_f32, ZV, m.bo_f32, ZV))
+        // the product wrote `wo->ne1 = N` wide rows (DenseOut.ldy 0: the weight's row count,
+        // common.hpp:85-91) and the hyper-connection reads `bo[t * N + d]` (kernels_body_hc.inc:608):
+        // the delta, the narrowing and the copy carry the same N, not ZV, or the delta lands on the
+        // token's rows at half the token index and the copy overruns the T * N `bo` (layout.cpp:455).
+        if (!lora(core::kLoopO, m.attn_h_f32, ZV, m.bo_f32, N))
             return false;
-        r_narrow((uint16_t*) m.bo_f32, T * ZV, m.cs);
-        if (cudaMemcpyAsync(m.bo, m.bo_f32, (size_t) T * ZV * sizeof(uint16_t), cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess)
+        r_narrow((uint16_t*) m.bo_f32, T * N, m.cs);
+        if (cudaMemcpyAsync(m.bo, m.bo_f32, (size_t) T * N * sizeof(uint16_t), cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess)
             return false;
         if (cudaGetLastError() != cudaSuccess) return false;
     } else if (!dense_proj(m.gemm, g.native_dense, v, rows_i8 ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, m.bo}}, err,

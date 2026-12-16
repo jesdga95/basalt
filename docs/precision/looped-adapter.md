@@ -36,6 +36,10 @@ Grouped normalization and RMS matching use epsilon 1e-6 independently for each o
   its projection, and narrows the out rows back to BF16 once), the router, the shared expert's gate/up/down,
   and the QSA q/k/v, in the BF16 layout too (the products are staged in FP32 and narrowed once). A checkpoint
   with a LoRA on `self_attn.o_proj` is still refused there.
+- The QSA out projection (loop target `o`, staged route `qsa.cpp:321`) is not that refusal: for the
+  210 rank-16 LoRA pairs `tests/models/qwen4exp/prefill/prefill_qsa_lora_parity_test.cpp` proves it
+  bit-for-bit against the FP32 reference (q, v and the bo delta, deltas included) at chunk 256 and 128,
+  and `hooks.cpp` now sets `nonzero_lora = true` so the prompt route applies it.
 - One pass dispatches the original path, with no bridge operations or extra state.
 
 ## Validation

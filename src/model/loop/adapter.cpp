@@ -21,6 +21,7 @@ void Adapter::release() {
     arena_ = nullptr;
     device_ = -1;
     bytes_ = 0;
+    (void) core::cuda_drain_error("loop adapter release");
     entry_.clear();
     mixer_.clear();
     lora_.clear();

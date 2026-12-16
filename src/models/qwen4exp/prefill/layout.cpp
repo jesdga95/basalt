@@ -504,6 +504,11 @@ bool Prefill::carve(size_t T, void* alloc) {
         if (sh_staging) m.shared = (uint16_t*) o.take<float>(T * N, ok);
         const uint64_t region = std::max(others, qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s, m.qsa_bf16, qsa_staging, qsa_o_staging));
         m.qsa_staging = qsa_staging;
+        // state.hpp:80: qsa.cpp reads `m.qsa_o_staging` to pick the staged out-projection branch; the
+        // local flag above only sized the region and took the buffers, so without this line the branch
+        // is dead and the out LoRA is silently skipped (the parity test proved it: attn_h_f32 stayed
+        // zero and bo_moved=0 while q and v deltas landed bit for bit).
+        m.qsa_o_staging = qsa_o_staging;
         uint8_t* base = o.take<uint8_t>((size_t) region, ok);
         m.region = base;
         m.region_bytes = region;

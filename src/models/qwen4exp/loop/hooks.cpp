@@ -36,7 +36,9 @@ model::loop::ModelSpec loop_model_spec(const ModelGeometry& g) {
         const bool qsa = is_qsa_layer(g, layer);
         return !(loop_target_qsa(t) && !qsa) && !(loop_target_gdn(t) && qsa);
     };
-    s.nonzero_lora = false;
+    // nonzero so the prompt route's staged out-projection LoRA is applied (qsa.cpp:321);
+    // without it layout sized the region but never stored the flag and the o delta was skipped
+    s.nonzero_lora = true;
     return s;
 }
 
