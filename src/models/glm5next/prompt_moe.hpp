@@ -11,7 +11,9 @@
 
 #include <cstdint>
 #include <string>
+#include <future>
 #include <vector>
+#include "basalt/prefill/peer_share.hpp"
 
 #include <cuda_runtime.h>
 
@@ -83,6 +85,8 @@ public:
     bool ring_on() const { return ring_ != nullptr; }
     /// A chunk of `T` tokens starts: the ring forgets the layers it held and starts copying the first routed layer's.
     void ring_begin(int T);
+    /// Non-blocking check: if layer `il`'s background SSD reads into pinned bounce are done, queue their H2D onto copy_.
+    void poll_file_copies(int il);
 
     /// out[t] = sum_k w[t][k] * expert(ids[t][k])(x[t]) over T <= cap() tokens of model layer `layer`: `x` and `w` on
     /// the device, `ids` on the host. Queued on the pass's stream.
@@ -102,9 +106,13 @@ private:
     void ring_start(int il, int T);
     bool routed_ring(int il, int T, const float* x, const int32_t* ids, const float* w, float clamp, float* out,
                      std::string& err);
+    static constexpr double kPreRouteCycles = 1.7e6;
+    prefill::PeerShare::Layer make_share_layer(int il, float clamp) const;
+    void stage_away(int il);
     /// The second card's share of a layer: `experts` (with rows), its rows from row `at` of rows_ on.
-    bool start_peer(int il, int T, const float* x, const std::vector<int>& experts, int64_t& at, float clamp,
-                    std::string& err);
+    /// Sets `peer_acc` when PeerShare reduces the peer's weighted rows on the second card.
+    bool start_peer(int il, int T, const float* x, const float* w, const std::vector<int>& experts, int64_t& at,
+                    float clamp, const float*& peer_acc, std::string& err);
     void group_pairs(int T, const int32_t* ids);
     /// Queues the copy of (il, e) to `dst` on the copy stream, from wherever the tier keeps it.
     bool copy_expert(int il, int e, uint8_t* dst, std::string& err);
@@ -113,7 +121,7 @@ private:
     void products(int il, int T, const uint8_t* blobs, const void* const* w_gu, const void* const* w_d,
                   const int32_t* bounds, int nb, int64_t pos, int64_t rows, int64_t max_rows, float clamp);
     /// The second card's rows joined, the map uploaded and the weighted sum queued.
-    bool finish(int il, int T, const float* w, float* out, bool peer, std::string& err);
+    bool finish(int il, int T, const float* w, float* out, bool peer, const float* peer_acc, std::string& err, bool map_uploaded = false);
 
     struct Stage {
         uint8_t* blobs = nullptr;      // kPromptStageExperts staged experts, stride_ apart, then a zeroed tail
@@ -150,11 +158,21 @@ private:
     int32_t* map_pin_ = nullptr;  // pinned [kMaxChunk * K]: the layer's pair -> row map
     std::vector<int32_t> start_, fill_, pairs_;   // the layer's pairs grouped by expert
     std::vector<std::vector<int32_t>> peer_tok_;  // the second card's experts' row tokens
+    std::vector<std::vector<int32_t>> peer_pair_; // router pair indices into w_main for peer reduction
     // the ring
     uint8_t* ring_ = nullptr;
     int ring_cap_ = 0;                            // experts a slot holds
     int ring_layer_[2] = {-1, -1};
     bool ring_has_copy_[2] = {false, false};
+    struct RingFileJob { int e; uint8_t* dst; uint64_t off; uint64_t bytes; };
+    uint8_t* file_bounce_[2] = {nullptr, nullptr};
+    size_t file_bounce_cap_[2] = {0, 0};
+    cudaEvent_t bounce_copied_[2] = {nullptr, nullptr};
+    bool bounce_in_use_[2] = {false, false};
+    std::vector<RingFileJob> ring_file_[2];
+    std::vector<std::future<bool>> file_futs_[2];
+    void drain_file_jobs(int slot);
+    bool finish_file_copies(int slot, std::string& err);
     std::vector<int32_t> ring_pos_[2];            // [slot][expert] its place in the slot, -1 not in ring_
     std::vector<const uint8_t*> ring_ptr_[2];     // [slot][expert] device blob pointer (src.dev or ring_ slot)
     std::vector<uint8_t> ring_away_[2];           // [slot][expert] the second card computes it

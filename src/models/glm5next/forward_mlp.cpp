@@ -97,6 +97,7 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
     // one a glm5next pack can reach. DeepSeek 4.1, which shares this router, leaves the default sqrt-softplus because
     // that is its model's gate.
     ra.gate = kernels::RouterGate::Sigmoid;
+    if (prompt_ && T > kExpertRows && layer != mtp_layer()) prompt_->poll_file_copies(layer);
     kernels::router(normed, gate, bias, T, ra, s->rlogits, s->rids, s->rweights, session_.stream());
     // A prompt chunk: the experts batched per expert on the cards (prompt_moe.hpp), the ids read on the host on a
     // non-blocking stream while the shared expert runs on the main stream; the weights stay on the card for the sum.
@@ -232,6 +233,7 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
             fetched.ng[0] = ngf;
             tier->await_fetch(session_.stream());   // the copies the fetch started, now landed
             if (ngf) gpu_share(fetched, ngf, nef, plan_dev_[1]);
+            tier->release_fetch(session_.stream());
         }
         // The experts the peer is fetching into its own scratch slots go behind their copies, on its card.
         if (peer && !peer->run_fetched(err)) return false;
