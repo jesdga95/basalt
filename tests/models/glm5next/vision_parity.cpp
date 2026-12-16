@@ -479,7 +479,14 @@ int run_real(int argc, char** argv) {
         range = file.range("vision/mmproj");
     }
     basalt::vision::Mmproj mp;
-    if (!mp.open(range, err, "glm5next")) { std::printf("projector: %s\n", err.c_str()); return 2; }
+    if (!mp.open(range, err, "glm5v")) {
+        std::string err2;
+        if (!mp.open(range, err2, "glm5next")) {
+            std::printf("projector: %s (also tried glm5next: %s)\n", err.c_str(), err2.c_str());
+            return 2;
+        }
+        err.clear();
+    }
     basalt::models::glm5next::VisionBlas blas;
     VisionEncoder enc;
     if (!enc.init(mp, blas, err)) { std::printf("init: %s\n", err.c_str()); return 2; }
