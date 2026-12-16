@@ -18,8 +18,8 @@ from serve import ROOT
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
                                  ModelUnavailable, QueueFull, QueueTimeout, ServerStarting)
-from serve.security import (host_allowed, host_names_for, key_matches, origin_allowed, page_origin, peer_of,
-                            remote_reason, url_host)
+from serve.security import (frame_ancestors, host_allowed, host_names_for, key_matches, origin_allowed, page_origin,
+                            peer_of, remote_reason, url_host)
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
 from serve.router import POOL_PREFIX_CHARS, Router
@@ -386,6 +386,15 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
             return False
 
+        def _html(self, body: bytes) -> None:
+            """A page of this server. Another site's page may not frame it: its buttons control the model."""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Security-Policy", frame_ancestors(shared.trusted_origins))
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         @starting_guard
         def do_GET(self):
             path = request_path(self.path)
@@ -428,23 +437,12 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 version = (getattr(shown.engine, "info", {}) or {}).get("version") if shown else None
                 return self._json(200, openapi_spec(str(version) if version else None))
             if path in ("/docs", "/redoc"):
-                body = docs_page(path).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
+                return self._html(docs_page(path).encode())
             if path in ("", "/api-monitor"):                # one shell serves both views; it is inert without the data, so it needs no key
                 body = (ROOT / "serve" / "web" / "index.html").read_bytes()
                 if api_script:                              # split ports: before any script, where the client APIs are
                     body = body.replace(b"<script", api_script + b"<script", 1)
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
+                return self._html(body)
             if path == "/api/monitor":
                 if not self._authorized():
                     return
