@@ -1,0 +1,35 @@
+{
+  "submitter": "Sacred",
+  "date": "2026-12-05",
+  "commit": "c4f6454bc6",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX PRO 4000 Blackwell",
+      "vram_gib": 24,
+      "power_w": 145,
+      "pcie": "3.0 x16",
+      "h2d_gbps": 12.4
+    }
+  ],
+  "ram_gib": 189,
+  "cpu": "Intel Xeon CPU E5-2680 v4, 28 cores",
+  "ram_gbps": 37.6,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 5240.7,
+  "prefill_64k_tps": 6667.7,
+  "decode_tps": 393.1,
+  "decode_conv_tps": 254.1,
+  "decode_struct_tps": 511.0,
+  "decode_prose_tps": 206.6,
+  "accept_conv_pct": 67.3,
+  "accept_struct_pct": 93.7,
+  "accept_prose_pct": 59.6,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 6.7,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

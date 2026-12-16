@@ -58,6 +58,12 @@ int main(int argc, char** argv) {
     ck(cudaStreamCreate(&s), "stream");
     k::native_quantize_q8_1(x, xq, n_in, MT, s);
     int fail = 0;
+    // The 2-bit copy is built for 2560 only, while the plain head takes any 256-multiple: a 2048 head once took the
+    // copy and its packing overran the rows.
+    if (!k::q5k_proxy_supported(2560) || k::q5k_proxy_supported(2048) || !k::q5k_head_supported(2048, 1)) {
+        std::printf("proxy width gate wrong\n");
+        fail = 1;
+    }
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0);
     cudaEventCreate(&e1);

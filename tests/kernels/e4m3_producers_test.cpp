@@ -1,9 +1,10 @@
 // tests/kernels/e4m3_producers_test.cpp - the prompt chunk's producers that round their rows to E4M3 for an F8 output
 // projection themselves (kernels::attn_gate_e4m3, gdn_recurrence's y8) give prefill::fp8::quantize's codes and scales
-// of the rows they would have written, bitwise.
+// of the rows they would have written, bitwise; gdn_recurrence's yq gives prefill::i8::quantize's plane of its y16 rows.
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/prefill/fp8_gemm.hpp"
+#include "basalt/prefill/i8_gemm.hpp"
 
 #include <cuda_runtime.h>
 
@@ -13,6 +14,7 @@
 #include <vector>
 
 namespace fp8 = basalt::prefill::fp8;
+namespace i8 = basalt::prefill::i8;
 namespace k = basalt::kernels;
 
 namespace {
@@ -64,7 +66,9 @@ int main() {
         const int64_t T = 300, HV = 48, S = 128, C = 2 * 16 * S + HV * S, VD = HV * S;
         if (!k::gdn_prompt_supported((int) S, 16, (int) HV, 4)) return 77;
         const std::vector<float> st0 = randn((size_t) S * HV * S, rng, 0.05f);
-        float* h = dev(randn((size_t) T * C, rng, 0.5f));
+        float *qkv = dev(randn((size_t) T * C, rng, 0.5f)), *cw = dev(randn((size_t) C * 4, rng, 0.5f));
+        const std::vector<float> hist0 = randn((size_t) C * 3, rng, 0.5f);
+        float* hist = dev(hist0);
         std::vector<float> gate((size_t) T * HV), beta((size_t) T * HV);
         std::uniform_real_distribution<float> u(0.0f, 1.0f);
         for (size_t i = 0; i < gate.size(); ++i) {
@@ -85,14 +89,38 @@ int main() {
         bool same = true;
         for (k::GdnGate act : {k::GdnGate::Sigmoid, k::GdnGate::Silu}) {
             cudaMemcpy(s1, s2, st0.size() * 4, cudaMemcpyDeviceToDevice);
-            k::gdn_recurrence(s1, h, dg, db, z, gm, 1e-6f, work, y, nullptr, T, nullptr, act, yn);
+            cudaMemcpy(hist, hist0.data(), hist0.size() * 4, cudaMemcpyHostToDevice);
+            k::gdn_recurrence(s1, hist, qkv, cw, dg, db, z, gm, 1e-6f, work, y, nullptr, T, nullptr, act, yn);
             fp8::quantize(yn, T, VD, VD, a1, nullptr);
             cudaMemcpy(s1, s2, st0.size() * 4, cudaMemcpyDeviceToDevice);
-            k::gdn_recurrence(s1, h, dg, db, z, gm, 1e-6f, work, y, nullptr, T, nullptr, act, nullptr, (uint8_t*) a2,
+            cudaMemcpy(hist, hist0.data(), hist0.size() * 4, cudaMemcpyHostToDevice);
+            k::gdn_recurrence(s1, hist, qkv, cw, dg, db, z, gm, 1e-6f, work, y, nullptr, T, nullptr, act, nullptr, (uint8_t*) a2,
                               fp8::act_scales(a2, T, VD));
             same = same && cudaDeviceSynchronize() == cudaSuccess && host(a1, fp8::act_bytes(T, VD)) == host(a2, fp8::act_bytes(T, VD));
         }
         std::printf("gdn_recurrence y8: %s\n", same ? "bitwise yn + quantize (sigmoid and silu gates)" : "DIFFER");
+        ok = ok && same;
+        uint16_t* y16;
+        void *p1, *p2;
+        const size_t pb = i8::plane_bytes(T, VD);
+        cudaMalloc(&y16, (size_t) T * VD * 2);
+        cudaMalloc(&p1, pb);
+        cudaMalloc(&p2, pb);
+        cudaMemset(p1, 0, pb);
+        cudaMemset(p2, 0, pb);
+        same = true;
+        for (k::GdnGate act : {k::GdnGate::Sigmoid, k::GdnGate::Silu}) {
+            cudaMemcpy(s1, s2, st0.size() * 4, cudaMemcpyDeviceToDevice);
+            cudaMemcpy(hist, hist0.data(), hist0.size() * 4, cudaMemcpyHostToDevice);
+            k::gdn_recurrence(s1, hist, qkv, cw, dg, db, z, gm, 1e-6f, work, y, y16, T, nullptr, act);
+            i8::quantize(y16, i8::In::F16, T, VD, VD, p1, nullptr);
+            cudaMemcpy(s1, s2, st0.size() * 4, cudaMemcpyDeviceToDevice);
+            cudaMemcpy(hist, hist0.data(), hist0.size() * 4, cudaMemcpyHostToDevice);
+            k::gdn_recurrence(s1, hist, qkv, cw, dg, db, z, gm, 1e-6f, work, y, nullptr, T, nullptr, act, nullptr, nullptr, nullptr,
+                              (int) HV, (int8_t*) p2, i8::plane_scales(p2, T, VD));
+            same = same && cudaDeviceSynchronize() == cudaSuccess && host(p1, pb) == host(p2, pb);
+        }
+        std::printf("gdn_recurrence yq: %s\n", same ? "bitwise y16 + i8 quantize (sigmoid and silu gates)" : "DIFFER");
         ok = ok && same;
     }
     std::printf("%s\n", ok ? "e4m3 producers ok" : "FAIL");

@@ -15,7 +15,8 @@ from serve.engine.mock import MockEngine  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.handler import serve  # noqa: E402
 from serve.live import AnswerNowRefused, LiveRequests  # noqa: E402
-from serve.service import REASONING_CLOSE, Service  # noqa: E402
+from serve.service_core import REASONING_CLOSE  # noqa: E402
+from serve.service import Service  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -341,6 +342,14 @@ class Inkling2AnswerNow(unittest.TestCase):
         class InkEngine(MockEngine):
             def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None):
                 prompt = self.tok.decode(ids)
+                if prompt.endswith(END + HEADER) and THINK in prompt:
+                    # the wrap opened the model turn: the answer block follows the header already in the prompt
+                    seq = self.tok.encode(TEXT + "4." + END + END_TURN, parse_special=True)
+                    for t in seq[:max_new]:
+                        if cancel.is_set():
+                            return
+                        yield t
+                    return
                 if prompt.endswith(END) and THINK in prompt:
                     seq = self.tok.encode(HEADER + TEXT + "4." + END + END_TURN, parse_special=True)
                     for t in seq[:max_new]:

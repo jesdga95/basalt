@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <istream>
 #include <mutex>
@@ -8,7 +9,7 @@
 
 namespace basalt::core {
 
-// Host physical memory in bytes, not swap/commit or a container/job memory reservation.
+// Available RAM in bytes, capped by any visible Linux cgroup memory limit (matching platform::available_memory()).
 // Unknown telemetry is deliberately distinct from a measured zero.
 std::optional<uint64_t> conversation_available_memory();
 std::optional<uint64_t> conversation_mem_available(std::istream& meminfo);
@@ -28,6 +29,14 @@ struct Admission {
     uint64_t floor = 0;        // what stays free after it
     uint64_t guard_floor = 0;  // the RAM guard's floor
     explicit operator bool() const { return check == AdmitCheck::Admitted; }
+
+    /// Optimistic bound for a shedding retry: even if it frees every byte, both floors still apply.
+    bool may_admit_after_reclaim(uint64_t bytes) const {
+        if (check == AdmitCheck::NoTelemetry) return false;
+        const uint64_t after = available + std::min(bytes, UINT64_MAX - available);
+        return (check != AdmitCheck::BelowGuard || after >= guard_floor) &&
+               conversation_memory_admit(after, need, floor);
+    }
 };
 
 /// The verdict on a capture: no telemetry, the RAM guard below its floor (`guard_ok` false), or less free than need + floor.

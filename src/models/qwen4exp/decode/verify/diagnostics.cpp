@@ -163,7 +163,7 @@ void Verifier::diag(std::FILE* f) const {
                     "served %u, plan (A) %u, copies (B) %u, hand-off %u\n", current ? "" : " (last window, not the current stage)",
                  (long long) lb_, (long long) (le_ - 1), device_, last_t_, (long long) last_pos0_, cur_layer_ + 1, rd(h_seq_), rd(h_flag_),
                  rd(h_flagA_), rd(h_flagB_), rd(h_flag_ + 12));
-    if (dm_ != nullptr) std::fprintf(f, "  %s\n", dm_note().c_str() + 2);
+    if (tail_on()) std::fprintf(f, "  %s\n", dm_note().c_str() + 2);
 }
 
 }  // namespace basalt::core

@@ -5,6 +5,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/program/options.hpp"
@@ -34,76 +35,65 @@ public:
         return {key + ".prof"};
     }
 
-    // <ernie:tool_call>\n<invoke name="N">\n<parameter name="P">V</parameter>\n</invoke>\n</ernie:tool_call>
+    // <ernie:tool_call>\n<invoke name="N"><parameter name="P">V</parameter></invoke>\n</ernie:tool_call>
     program::grammar::ToolForm tool_form() const override {
         program::grammar::ToolForm f;
         f.call_open = "<ernie:tool_call>\n";
         f.call_close = "\n</ernie:tool_call>";
         f.fn_open = "<invoke name=\"";
-        f.fn_mid = "\">\n";
+        f.fn_mid = "\">";
         f.fn_close = "</invoke>";
         f.param_open = "<parameter name=\"";
         f.param_mid_text = "\">";
         f.param_mid_value = "\">";
-        f.param_close = "</parameter>\n";
+        f.param_close = "</parameter>";
         f.text_end = "</parameter>";
         f.calls_share_block = true;
+        f.sorted_args = true;
         f.trigger = "<ernie:tool_call>";
         return f;
     }
 
-    PreTokenizer pretokenizer() const override { return {"ernie55", pretok_ernie55}; }
-    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 0, 0}; }
-    int max_slots() const override { return 8; }   // the batch slots it took before the per-model caps
-    const char* model_name() const override { return "ERNIE-5.5-Flash"; }
-    const char* community_kv() const override { return "fp8"; }
-
-    bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
-        if (model::parse_route_flag(a, args, o.route, code)) return true;
-        if (a == "--kv") {
-            o.kv = args.next("--kv");
-            return true;
-        }
-        if (a == "--spec") {
-            o.spec = std::atoi(args.next("--spec"));
-            o.spec_given = true;
-            return true;
-        }
-        if (a == "--draft-log") {
-            basalt::core::diagnostics().draft_log = args.next("--draft-log");
-            return true;
-        }
-        if (a == "--diag-rows") {
-            o.diag_rows = std::atoi(args.next("--diag-rows"));
-            return true;
-        }
-        if (a == "--draft-experts") {
-            o.draft_experts = std::atoi(args.next("--draft-experts"));
-            draft_experts_given_ = true;
-            return true;
-        }
-        return false;
+    program::grammar::ReplyForm reply_form() const override {
+        program::grammar::ReplyForm f;
+        f.think_open = "<ernie:think>";
+        f.think_close = "</ernie:think>";
+        return f;
     }
 
+    PreTokenizer pretokenizer() const override { return {"ernie55", pretok_ernie55}; }
+    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0}; }
+    void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { ErnieModel::plan_memory(ask, out); }
+    int max_slots() const override { return 1; }   // one slot: no slot flags
+
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
+        if (row.id != model::Flag::draft_experts) return false;
+        o.draft_experts = value.number < 0 ? -1 : (int) value.number;   // any negative is the auto probe's sentinel; 0..128 is the user's number
+        draft_experts_given_ = true;
+        return true;
+    }
+
+    model::KvFormats kv_formats() const override { return {{"fp8"}, {"fp16"}}; }
+
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        // The drafter's GPU cache of hot experts (slots per stage): off unless requested, leaving that VRAM for the
-        // main model's expert tier and avoiding pageable host copies on the drafter's stream.
-        if (!draft_experts_given_) o.draft_experts = 0;
-        if (o.kv.empty()) o.kv = "fp8";
+        // The drafter's GPU cache of hot experts (slots per stage): auto by the head card's free VRAM unless given
+        // (-1), so a roomy card caches hot draft experts while a small one leaves every byte to the main model's
+        // expert tier, and the draft stays off pageable host copies on the drafter's stream either way.
+        if (!draft_experts_given_) o.draft_experts = -1;
+        if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt ernie55")) return code;
+        if (o.kv.empty()) o.kv = model::kv_default(kv_formats());
         ctxp::CacheFormat fmt = ctxp::CacheFormat::Fp8;
-        if (!ctxp::cache_format(o.kv, fmt)) {
-            basalt::log::error("basalt ernie55", "--kv %s: ERNIE-5.5 supports fp8 (default) or fp16", o.kv.c_str());
-            return 2;
-        }
+        (void) ctxp::cache_format(o.kv, fmt);   // the list took the name
         core::ModelFile file;
         std::string err;
         const bool opened = !o.model.empty() && file.open(o.model, err);
         const bool drafter = opened && file.find("dspark") != nullptr;
         if (!o.spec_given) {
-            o.spec = drafter ? kDsparkBlock + 1 : 0;
-            if (opened && !drafter) basalt::log::info("basalt ernie55", "no dspark section: plain decode");
+            o.spec = (drafter || o.suffix_draft > 0) ? kDsparkBlock + 1 : 0;
+            if (opened && !drafter)
+                basalt::log::info("basalt ernie55", "no dspark section: %s", o.spec >= 2 ? "prompt lookup" : "plain decode");
         }
-        if (o.spec >= 2 && o.spec_oracle.empty() && !drafter) {
+        if (o.spec >= 2 && o.spec_oracle.empty() && !drafter && o.suffix_draft <= 0) {
             basalt::log::warn("basalt ernie55", "--spec %d off: the pack has no dspark section", o.spec);
             o.spec = 0;
         }
@@ -117,7 +107,7 @@ public:
     }
 
     model::TokenNames token_names() const override {
-        return {{"<|ernie:im_end|>", "<|ERNIE_MASK|>"}, "<|ernie:im_start|>", "", "", "assistant"};
+        return {{"<|ernie:im_end|>", "<|ERNIE_MASK|>"}, "<|ernie:im_start|>", "", "", "assistant", ""};
     }
 
 private:

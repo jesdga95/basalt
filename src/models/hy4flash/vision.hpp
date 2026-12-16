@@ -70,6 +70,7 @@ public:
     int32_t next() const { return cells_.empty() ? 0 : cells_.back().last() + 1; }
     /// Forgets the cells from `pos` on.
     void rewind(int64_t pos) {
+        if (pos < 0) pos = 0;
         if ((size_t) pos < cells_.size()) cells_.resize((size_t) pos);
         if (first_image_ >= 0 && first_image_ >= (int64_t) cells_.size()) first_image_ = -1;
     }
@@ -94,12 +95,5 @@ private:
     std::vector<RopePos> cells_;
     int64_t first_image_ = -1;
 };
-
-/// The tokens of the pack's vocabulary the layout uses (the pack's meta.hf_config).
-struct VisionTokens {
-    int32_t image_start = -1, image_pad = -1, image_end = -1, image_newline = -1;
-};
-/// Reads them from the pack's `meta`; false with `err` when it names none (a pack made without the HF config).
-bool read_vision_tokens(const core::Json& meta, VisionTokens& t, std::string& err);
 
 }  // namespace basalt::models::hy4flash

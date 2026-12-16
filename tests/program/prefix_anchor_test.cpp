@@ -2,6 +2,7 @@
 // the bytes the prompt spells (header-only, CPU).
 #include "program/serve/prefix_anchor.hpp"
 
+#include <climits>
 #include <cstdio>
 #include <map>
 #include <string>
@@ -9,7 +10,8 @@
 
 using basalt::program::serve::HeldMeet;
 using basalt::program::serve::meet_held;
-using basalt::program::serve::respell_fits;
+using basalt::program::serve::respell_before_media;
+using basalt::program::serve::respell_cap;
 using basalt::program::serve::shared_start;
 using basalt::program::serve::slot_cover;
 using basalt::program::serve::splice_held;
@@ -38,7 +40,7 @@ int64_t cover(const Ids& prompt, const Ids& held, bool respell = true) {
 }
 }  // namespace
 
-int main() {
+int run_prefix_anchor_test() {
     {   // the model wrote a, b; the prompt reads ab: the slot's ids stand for the prompt's
         const Ids held = {10, 11, 1, 2}, prompt = {10, 11, 3, 4, 5, 6};
         const HeldMeet m = meet(prompt, held);
@@ -46,6 +48,18 @@ int main() {
         Ids out;
         splice_held(held.data(), m, prompt.data(), (int64_t) prompt.size(), out);
         check(out == Ids({10, 11, 1, 2, 4, 5, 6}), "the prompt becomes the held ids, then its own tokens from the boundary");
+    }
+    {
+        // The reply's text is respelled, then an image is added later in the prompt.
+        const Ids held = {10, 11, 1, 2}, prompt = {10, 11, 3, 4, 5, 12, 6};
+        const HeldMeet m = meet(prompt, held);
+        check(m.held == 4 && m.resume == 3 && m.respelled(), "a held text reply meets before the later image");
+        check(respell_before_media(m, 5) && respell_before_media(m, 3) && respell_before_media(m, -1),
+              "an image at or after the resume boundary does not block respelling");
+        check(!respell_before_media(m, 2), "an image before the resume boundary blocks respelling");
+        Ids out;
+        splice_held(held.data(), m, prompt.data(), (int64_t) prompt.size(), out);
+        check(out == Ids({10, 11, 1, 2, 4, 5, 12, 6}), "respelling preserves the later image and the text after it");
     }
     {   // two tokens of the model's one newline pair against the tokenizer's one token
         const Ids held = {10, 5, 5}, prompt = {10, 7, 6};
@@ -59,6 +73,17 @@ int main() {
         Ids out;
         splice_held(held.data(), m, prompt.data(), (int64_t) prompt.size(), out);
         check(out == Ids({10, 1, 2, 6, 7, 4}), "the held ids replace the prompt's tokens of the same bytes");
+    }
+    {   // a reply respelled a turn back, then the template's markers (ids without bytes) and the next turn
+        const Ids held = {10, 1, 2, 13, 14, 11, 6, 2}, prompt = {10, 3, 13, 14, 11, 6, 2, 13, 14, 6};
+        const HeldMeet m = meet(prompt, held);
+        check(m.held == 8 && m.resume == 7 && m.respelled(), "an earlier respelled reply stays respelled past the turn markers");
+        Ids out;
+        splice_held(held.data(), m, prompt.data(), (int64_t) prompt.size(), out);
+        check(out == Ids({10, 1, 2, 13, 14, 11, 6, 2, 13, 14, 6}), "the held ids, then the prompt from the boundary");
+        check(meet({10, 3, 14, 13, 11, 6, 2, 4}, held).held == 0, "markers in another order: the prompt is as it is");
+        check(meet({10, 3, 13, 11, 6, 2, 4}, held).held == 0, "a marker the prompt lacks: the prompt is as it is");
+        check(meet({10, 1, 6, 13, 14, 11, 6, 2, 4}, held).held == 0, "other bytes before a marker: the prompt is as it is");
     }
     check(meet({10, 11, 3, 4}, {10, 11, 1, 6}).held == 0, "other bytes: the prompt is as it is");
     check(meet({10, 11, 3, 4}, {10, 11, 1}).held == 0, "a prompt token across the held ids' end: the prompt is as it is");
@@ -74,6 +99,18 @@ int main() {
     check(meet({10, 11, 3, 4}, {10, 11, 1, 2}, false).held == 0, "without a tokenizer table only a prefix meets");
     check(meet({10, 11, 3, 4}, {10, 11, 1, 12}).held == 0, "an id without bytes (a picture's): the prompt is as it is");
     check(meet({10, 11, 12, 4}, {10, 11, 1, 2}).held == 0, "a prompt id without bytes: the prompt is as it is");
+    {   // a respelled reply from an earlier turn, followed by a turn marker (no bytes) and another turn
+        const Ids held = {10, 11, 1, 2, 12, 6}, prompt = {10, 11, 3, 12, 6, 4};
+        const HeldMeet m = meet(prompt, held);
+        check(m.held == 6 && m.resume == 5 && m.respelled(), "an earlier respelled reply stays respelled past turn markers");
+        Ids out;
+        splice_held(held.data(), m, prompt.data(), (int64_t) prompt.size(), out);
+        check(out == Ids({10, 11, 1, 2, 12, 6, 4}), "the held ids, then the prompt from the boundary");
+        // a different marker id (13 != 12) does not match
+        check(meet({10, 11, 3, 13, 6, 4}, held).held == 0, "a different id without bytes does not match");
+        // a marker at the end of held still leaves room for the prompt's last token
+        check(meet({10, 11, 3, 12}, {10, 11, 1, 2, 12}).held == 0, "a trailing marker at the prompt's end does not meet");
+    }
     {   // a reply of 1<<17 + 1 pieces is another conversation, not a reply sent back
         Ids held = {10, 11}, prompt = {10, 11};
         for (int i = 0; i < (1 << 17) + 1; ++i) held.push_back(5);
@@ -99,8 +136,16 @@ int main() {
         check(cover({3, 4, 5}, {1, 2}) == 0, "another conversation covers nothing");
         check(cover({10, 11, 1, 6, 5, 4}, {10, 11, 1, 2}, false) == 0, "without a tokenizer table only a whole prefix continues");
     }
-    check(respell_fits(7, 6, 16, 8 + 7 + 16), "a longer prompt that leaves max_new room is taken");
-    check(!respell_fits(7, 6, 16, 8 + 6 + 16), "a longer prompt that leaves no max_new room is not");
-    check(respell_fits(6, 6, 16, 8 + 6 + 16 - 100), "a prompt that does not grow always fits");
+    constexpr int64_t ctx = 8 + 6 + 16;
+    check(respell_cap(7, 6, 16, ctx + 1, false) == 16, "a longer prompt that leaves max_new room is taken");
+    check(respell_cap(7, 6, 16, ctx, false) == 0, "a fixed answer that filled the context keeps the original prompt");
+    check(respell_cap(7, 6, 16, ctx, true) == 15, "a wrap-up pass asking for the rest follows the new room");
+    check(respell_cap(10, 6, 15, ctx, true) == 0, "a pass capped below the room keeps its whole budget");
+    check(respell_cap(21, 6, 16, ctx, true) == 1, "one token of answer still fits");
+    check(respell_cap(22, 6, 16, ctx, true) == 0, "a respell cannot take the last answer token");
+    check(respell_cap(5, 6, 16, ctx, true) == 16, "a shorter spelling never raises a cap");
+    check(respell_cap(6, 6, 16, ctx, false) == 16, "the same length keeps the admitted cap");
+    check(respell_cap(7, 6, LLONG_MAX, 1024, true) == 0, "a large cap does not overflow the fit check");
+    check(respell_cap(7, 6, 1, 4, true) == 0, "the eight free context positions stay free");
     return failures == 0 ? 0 : 1;
 }

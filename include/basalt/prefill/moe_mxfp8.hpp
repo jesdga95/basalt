@@ -23,10 +23,32 @@ inline int64_t max_blocks(int64_t rows, int n) { return (rows + kBlockTokens - 1
 void quantize_tokens(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
 /// Quantizes `rows` FP16 rows (`ld` halfs apart) into MXFP8 activation planes.
 void quantize_f16(const uint16_t* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
+/// Quantizes `rows` FP32 rows: row r of the planes from row ids[r] of x (`ld` floats apart; ids on the device, or null for
+/// row r).
+void quantize_rows(const float* x, const int32_t* ids, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
+/// The clamped SwiGLU h = silu(min(g, limit)) * clamp(u, -limit, limit) (fast exp) of `rows` rows quantized into planes of
+/// n_ff values (n_ff a multiple of 128): gate [rows][2 n_ff] (gate, then up) when up is null, else gate and up [rows][n_ff].
+void swiglu_clamped_quantize(const float* gate, const float* up, int64_t rows, int64_t n_ff, float limit, void* act,
+                             void* stream);
+/// Quantizes FP32 rows [*first, *end) of x (`ld` floats apart; first and end on the device, end - first <= max_rows)
+/// into the same rows of planes holding `act_rows` rows: the rows a product wrote, where the host does not know them.
+void quantize_range(const float* x, int64_t cols, int64_t ld, void* act, int64_t act_rows, const int32_t* first,
+                    const int32_t* end, int64_t max_rows, void* stream);
+
+/// Expert blob addresses a write_table launch carries in its arguments.
+constexpr int kTableMax = 128;
+struct BlobTable {
+    int n = 0;
+    const uint8_t* blob[kTableMax] = {};
+};
+/// dst[0, t.n) = t.blob with a one-block kernel on `stream`: the table travels in the launch's arguments, so it never
+/// queues behind the copy engine's expert copies (as a host-to-device copy would).
+void write_table(const BlobTable& t, unsigned long long* dst, void* stream);
 
 struct Product {
     const uint8_t* base = nullptr;      ///< expert 0's blob; expert j is at base + j * stride
     size_t stride = 0;
+    const unsigned long long* blobs = nullptr;   ///< in place of base + j * stride: expert j's blob at blobs[j] (device [n])
     size_t w_off = 0;
     int64_t w_rows = 0, w_cols = 0;     ///< w_rows a multiple of 128, w_cols a multiple of 128
     int n = 0;                          ///< number of experts (<= 1024)
@@ -41,6 +63,7 @@ struct Product {
     uint16_t* dst_f16 = nullptr;        ///< optional FP16 output (replaces dst)
     int64_t ld_dst = 0;
     bool swiglu = false;                ///< fused gate/up + SwiGLU (w_rows = 2 * F, outputs F values per row)
+    bool gelu = false;                  ///< with swiglu: the GELU (tanh form) gate, h = gelu(g) u (not with the softcaps)
     float gate_softcap = 0.0f;          ///< > 0: cg * tanh(g / cg) * sigmoid(g) * cu * tanh(u / cu)
     float up_softcap = 0.0f;
 };

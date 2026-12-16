@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Speculative multi-slot serving (`--serve --batch 2/4/8 --spec 8`) matches `--batch 1` token for token.
+"""Speculative multi-slot serving (`--serve` with 2/4/8 slots, `--spec 8`) matches one slot token for token.
 
     batch_spec_identity_test.py ENGINE MODEL.basalt [ENGINE ARGS...]
 
 Runs the model's benchmark token fixtures (`conv`, `struct`, `prose`) under greedy decoding (`--spec 8 --prompt-cache 0`)
-first in a single-slot engine (`--serve --batch 1`), then in `--serve --batch B` for B in (2, 4, 8):
-  1. Each slot's prompt run alone in slot 0 must match the `--batch 1` reference.
-  2. All B slots run concurrently (cold / graph-capture pass) must match the `--batch 1` reference.
+first in a single-slot engine, then in one of B slots for B in (2, 4, 8) (`--max-running`):
+  1. Each slot's prompt run alone in slot 0 must match the one-slot reference.
+  2. All B slots run concurrently (cold / graph-capture pass) must match the one-slot reference.
   3. All B slots run concurrently a second time in the same engine (warm / graph-replay pass) must match the reference.
 """
 from __future__ import annotations
@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
 
 ROOT = Path(__file__).resolve().parents[2]
 PROMPTS = ("conv", "struct", "prose")
@@ -113,12 +114,13 @@ def main() -> int:
         extra = ["--spec", "8", *extra]
 
     fixtures = Path(args.fixtures) if args.fixtures else default_fixtures(args.model)
+    flag = "--max-running"
     slot_counts = [int(x) for x in args.slots.split(",") if x.strip()]
 
     with tempfile.TemporaryDirectory(prefix="basalt_batch_spec_") as tmp:
         tmp_dir = Path(tmp)
         ref_eng = Engine(
-            [args.engine, "--model", args.model, "--serve", "--batch", "1", "--prompt-cache", "0", *extra],
+            [args.engine, "--model", args.model, "--serve", flag, "1", "--prompt-cache", "0", *extra],
             tmp_dir / "ref.log",
         )
         try:
@@ -130,7 +132,7 @@ def main() -> int:
         for n in slot_counts:
             ids = [fixture_ids(fixtures, PROMPTS[j % len(PROMPTS)]) for j in range(n)]
             eng = Engine(
-                [args.engine, "--model", args.model, "--serve", "--batch", str(n), "--prompt-cache", "0", *extra],
+                [args.engine, "--model", args.model, "--serve", flag, str(n), "--prompt-cache", "0", *extra],
                 tmp_dir / f"batch_{n}.log",
             )
             try:
@@ -148,13 +150,13 @@ def main() -> int:
                 if not (ok_alone and ok_cold and ok_warm):
                     failures += 1
                     print(
-                        f"FAIL --batch {n} slot {b} ({PROMPTS[b % len(PROMPTS)]}): "
+                        f"FAIL {flag} {n} slot {b} ({PROMPTS[b % len(PROMPTS)]}): "
                         f"alone={'ok' if ok_alone else 'DIFF'} "
                         f"cold={'ok' if ok_cold else 'DIFF'} "
                         f"warm={'ok' if ok_warm else 'DIFF'}"
                     )
             if failures == 0:
-                print(f"--batch {n} ({args.tokens} tok/slot, alone + cold + warm): IDENTICAL")
+                print(f"{flag} {n} ({args.tokens} tok/slot, alone + cold + warm): IDENTICAL")
 
     if failures:
         print(f"batch_spec_identity_test: {failures} slot failures")

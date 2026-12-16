@@ -21,7 +21,7 @@ struct Image {
 struct Geometry {
     int patch = 16;          ///< pixels per patch side
     int merge = 2;           ///< patches per merged token side
-    int min_tokens = 8;      ///< merged tokens
+    int min_tokens = 64;     ///< merged tokens (the Qwen3-VL processors' shortest_edge, 65,536 pixels)
     int max_tokens = 4096;
 };
 
@@ -50,7 +50,7 @@ Size fit_size(int w, int h, const Geometry& g);
 /// The picture resized to the `target` canvas, each side on its own (no padding).
 Image to_canvas(const Image& src, Size target);
 
-/// The canvas as planar float [3][h][w], (v / 255 - 0.5) / 0.5.
+/// The canvas as planar float [3][h][w], (v - 127.5) / 127.5: the processor's fused rescale and normalise with mean and std 0.5.
 void normalize_planar(const Image& canvas, std::vector<float>& out);
 
 /// Patch rows [n_patches][3 * patch * patch] (channel, row, column order), the patches in merge order: for each

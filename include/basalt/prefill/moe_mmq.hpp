@@ -12,7 +12,8 @@ namespace basalt::prefill::mmq {
 
 /// This build has the MMQ path (the ggml sources were available to the build).
 bool built();
-/// MMQ covers this ggml type (the i-quants, Q2_0, NVFP4, the K-quants Q2_K to Q6_K, and Q5_0 / Q5_1 / Q8_0).
+/// MMQ covers this ggml type (the i-quants, Q2_0, NVFP4, MXFP4, the K-quants Q2_K to Q6_K, and Q5_0 / Q5_1 / Q8_0), and
+/// MXFP8 (type 46) on prefill/moe_mxfp8.hpp's FP8 block-scaled GEMM: its activations are MXFP8 planes in the same buffers.
 bool supported(int ggml_type);
 /// `supported`, and on every visible GPU llama.cpp's MMQ has a tile for this type and a weight matrix of
 /// `w_rows` rows that fits the card's shared memory - the same test its tile choice makes, which aborts the process
@@ -61,12 +62,32 @@ struct Product {
     int64_t ld_dst = 0;
     /// The rows MMQ sizes its tile against (it takes its smallest tile of at least this many); 0: max_rows.
     int64_t opt_rows = 0;
+    /// Optional device array of `n` weight matrix pointers (one per expert); when set, overrides `w` + `expert_bytes`.
+    const void* const* w_ptrs = nullptr;
 };
+
+/// Optional per-expert NVFP4 FP32 scale tails {s_gate, s_up, s_down, 0} for `swiglu_clamped_quantize`.
+struct ClampedTails {
+    const uint8_t* const* ptrs = nullptr;
+    const uint8_t* blobs = nullptr;
+    size_t stride = 0, tail_off = 0;
+    const int32_t* bounds = nullptr;
+    int n = 0;
+};
+
+/// Fused clamped SwiGLU + q8_1 MMQ quantization (requires `n_ff % 4 == 0`): if `up == nullptr`, `gate` is split
+/// [rows][2 * n_ff] (gate then up); otherwise `gate` and `up` are separate [rows][n_ff] matrices. Output `xq` is
+/// quantized for weights of `d_type`. Set `exact_exp = true` for IEEE `expf` (and unclamped when `limit <= 0`).
+void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d_type, int64_t rows, int64_t n_ff,
+                             float limit, void* stream, const ClampedTails* tails = nullptr, bool exact_exp = false);
 
 /// Readies on the current device every tile `Context::run` may launch for weights of `ggml_type` with `w_rows` rows (its
 /// kernels loaded, their shared memory limit raised): done at a tile's first launch, that waits for the copies queued on
 /// the card.
 void load(int ggml_type, int64_t w_rows);
+
+/// The most matrices one MXFP8 product takes.
+constexpr int kMxfp8Experts = 1024;
 
 /// The launch context (llama.cpp's MMQ keeps a small scratch pool for its stream-k fixup).  One per prompt path.
 class Context {
@@ -79,6 +100,7 @@ public:
 
 private:
     void* ctx_ = nullptr;
+    void* blk_off_ = nullptr;   // MXFP8 products' block plan (kMxfp8Experts + 1 entries)
 };
 
 /// A GGUF-native expert (gate at `gate`, up at `up`, down at `down`, each its GGUF rows) into a group buffer's
@@ -100,6 +122,11 @@ struct GatherGroup {
 bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gate_bytes, size_t down_off, size_t d_bytes,
                          void* gu_dst, size_t gu_stride, void* d_dst, size_t d_stride, void* stream,
                          size_t tail_off = 0, void* tail_dst = nullptr, size_t up_bytes = 0);
+/// The MMQ group's experts [first, n) read in place (Product::w_ptrs): expert q's gate matrix pointer to ptrs[q], its up
+/// matrix's (+up_off) to ptrs[kGatherGroupMax + q] and its down matrix's (+down_off) to ptrs[2 kGatherGroupMax + q], in ONE
+/// launch.  With `tail_dst`, expert q's 16-byte scale tail (at +tail_off in its blob) goes to tail_dst + 16 q.
+void point_group(const GatherGroup& g, size_t up_off, size_t down_off, const void** ptrs, void* stream,
+                 size_t tail_off = 0, void* tail_dst = nullptr);
 /// A the engine-pack Q2_0 expert blob (codes and fp16 scales in separate planes, gate/up rows interleaved) into GGUF
 /// Q2_0 blocks: gate/up [1280, 2560] at `gu_dst` (rows stay interleaved), down [2560, 640] at `d_dst`.  Same values.
 void gather_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stream);

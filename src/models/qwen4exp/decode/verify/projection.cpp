@@ -20,13 +20,15 @@ void note_fallback(const char* what, int a, int b) {
         basalt::log::warn("basalt verify", "fallback: %s (types %d / %d)", what, a, b);
 }
 // a dense projection of the window: dense_tc where dense_tc_mask has the projection's bit and the type, else
-// native_mmvq (either one for every window width, so a column's value never depends on T)
+// native_mmvq (either one for every window width, so a column's value never depends on T).  A 2048-wide model also
+// takes the GDN z and the QSA k/v projections on dense_tc: its batch windows run them faster there.
 void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int n_in, int n_out, int n, void* s) {
-    if ((kernels::dense_tc_mask() & bit) && kernels::dense_tc_supported(type, n_in, n_out, w) &&
+    const int mask = kernels::dense_tc_mask() | (n_in == 2048 ? 2 | 32 : 0);
+    if ((mask & bit) && kernels::dense_tc_supported(type, n_in, n_out, w) &&
         kernels::dense_tc_type_on(type))
         kernels::dense_tc(type, w, xq, y, n_in, n_out, n, s);
     else {
-        if (kernels::dense_tc_mask() & bit) note_fallback("dense_tc projection on native_mmvq", bit, type);
+        if (mask & bit) note_fallback("dense_tc projection on native_mmvq", bit, type);
         kernels::native_mmvq(type, w, xq, y, n_in, n_out, n, s);
     }
 }

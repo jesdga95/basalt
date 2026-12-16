@@ -96,22 +96,41 @@ avoids the fused-MoE JIT (it can start many compiler processes and fill RAM): `-
 Generation is limited by the KV cache and, with offload, by PCIe; extraction is prefill only and runs faster per token.
 `extract.py --model-name` and `--model-sha` set the name and checkpoint hash recorded in the metadata.
 
-The corpus builder and the role masks read Gemma 4's chat markup (turn, thought-channel and tool-response tokens, and its tool-call
-format). Another model family needs its own markup in `common.py` and `gen.py` before it can have a reference.
+The corpus builder and the role masks read the chat markup of the checkpoint's family, picked from its `config.json` `model_type`:
+Gemma 4 (turn, thought-channel and tool-response tokens, and its tool-call format, from the chat template) and Qwen4 (the
+checkpoint's own encoder, `encoding_qwen4.py`, with reasoning effort off: the empty `<think></think>` is part of the prompt, a tool
+call ends its turn with `<|im_end|>` and the canned response is a `tool` turn). Another model family needs its own markup in
+`common.py` and `gen.py` before it can have a reference. A Qwen4 checkpoint needs a vLLM with Qwen4 support (vLLM PR #71659 or later),
+run with `VLLM_ENABLE_V1_MULTIPROCESSING=0` (CUDA is already initialized when its engine process would be forked).
 
 ## Score a Basalt pack
 
-The engine scores a token stream itself. `--ppl-out FILE` names the rows file, and `GEN 1 score=N score_top=K IDS` on `--serve`
-teacher-forces the whole stream: ids 0 to N are the prompt and every later row (the distribution over the next token) is written with
-its K likeliest ids (K is 0 to 256; 0 writes the whole row, binary). `basalt_score.py` drives it, one request per conversation:
+Run the quality suite directly through `basalt-bench`:
+
+```sh
+basalt-bench --model PACK.basalt --quality ref.safetensors [--smoke] [--quality-top 256] [--quality-role assistant] [--quality-max-context 5120] [--quality-boot 2000]
+```
+
+Alone, `--quality` runs only the quality suite; with `-p` or `-t` it runs after them. `--quality-max-context` (default 5,120) sets
+`--max-context` for the engine (unless overridden after `--`) and skips conversations longer than that; raise it to cover the long
+ones. Add `-o json` for machine-readable output under the `"quality"` key.
+
+Under the hood, the engine scores each conversation itself: `--ppl-out FILE` names the rows file, and `GEN 1 score=N score_top=K IDS`
+on `--serve` teacher-forces the whole stream (ids 0 to N are the prompt and every later row is written with its K likeliest ids, K in
+0..256; 0 writes the whole row, binary). For offline scoring or paired A/B comparisons, `basalt_score.py` and `score.py` drive the
+same protocol and save per-conversation row files:
 
 ```sh
 python3 tools/quality_suite/basalt_score.py --pack PACK.basalt --ref ref.safetensors --out DIR [--smoke]
 python3 tools/quality_suite/score.py ref.safetensors --basalt DIR/conv_*.txt [--smoke]
 ```
 
-The script's `--max-context` (default 5,120) skips the longer conversations; raise it to cover the long ones. `--engine` defaults to
-`bin/basalt` in the repository and `--gpu` picks the card.
+`basalt_score.py` skips conversations longer than its `--max-context` (default 5,120 tokens). `score.py` reads the conversation
+from each file's name, `conv_N.txt`, so it scores the conversations that ran. With `--smoke`, the files must be exactly the smoke
+slice. In a paired comparison, both builds must cover the same conversations, so score both with the same `--max-context`.
+
+The scorer checks each scored row's target token against the reference. If repeated tokens make the position convention ambiguous,
+pass `--basalt-position source` for the position before the target or `--basalt-position target` for the target's position.
 
 Which models: any model whose session returns head logits (`copy_logits`), which every model in the tree does. The request goes
 through the shared serving loop and the same teacher-forced path as the wikitext gate (`ppl=K`), so the model plugs in nothing of
@@ -143,10 +162,12 @@ python3 tools/quality_suite/score.py ref.safetensors test.bin [--role assistant|
 
 ```sh
 python3 tools/quality_suite/score.py ref.safetensors a.bin --test2 b.bin
+python3 tools/quality_suite/score.py ref.safetensors --basalt A/conv_*.txt --basalt2 B/conv_*.txt [--smoke]
 ```
 
-Reports A, B and A minus B on the same positions, with the paired and the unpaired error bar. A difference smaller than the paired
-error bar is noise.
+`--basalt2` takes the second build's `basalt_score.py` row files as `--basalt` takes the first's; either form of A pairs with
+either form of B. Reports A, B and A minus B on the same positions, with the paired and the unpaired error bar. A difference
+smaller than the paired error bar is noise.
 
 ## Bias check
 
@@ -157,7 +178,7 @@ measures the error bars at smaller subsamples.
 
 ## Smoke slice
 
-`--smoke` (in `score.py`, `make_req.py` and `basalt_score.py`) selects every 20th conversation shorter than 5,000 tokens: 21
+`--smoke` (in `basalt-bench --quality`, `score.py`, `make_req.py` and `basalt_score.py`) selects every 20th conversation shorter than 5,000 tokens: 21
 conversations, 14,226 tokens, 11,864 assistant rows, a mix of chat, code, reasoning, multilingual and tool conversations. The test inputs
 must cover exactly those conversations. It is a quick check of a change, not the gate. `gen.py --smoke` writes a corpus of two
 conversations per kind (no long ones) to try the settings and the speed.

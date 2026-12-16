@@ -3,12 +3,13 @@
 //   community_row_test                    the built-in cases
 //   community_row_test --apply DIR CASE   writes the case row's run file under DIR and prints its path (community_row_fix_test.py
 //                                         compares the file and its path with what tools/check_benchmarks.py spells)
-//   community_row_test --ids FILE...      prints the id of each row file (the checker's row_id must agree)
+//   community_row_test --ids FILE...      prints the id of each row file (the checker's row_id must agree); "-" reads paths from stdin
 //   community_row_test --dup FILE...      prints "I J" for each row file I that has the setup of an earlier one J (the first such J),
-//                                         for community_row_fix_test.py to compare with the checker
+//                                         for community_row_fix_test.py to compare with the checker; "-" reads paths from stdin
 #include "basalt/program/community_row.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/program/host_rates.hpp"
+#include "basalt_version.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -28,7 +29,7 @@ void check(bool ok, const std::string& what, const std::string& got = "") {
 
 CommunityRow plain_row() {
     CommunityRow r;
-    r.submitter = "tester"; r.date = "2026-10-24"; r.commit = "abc1234"; r.preset = "community-1";
+    r.submitter = "tester"; r.date = "2026-10-24"; r.commit = "abc1234"; r.engine_version = BASALT_VERSION; r.preset = "community-1";
     r.model = "Qwen3.8-Flash-Next"; r.kv = "int8";
     r.gpus = {{"RTX 5090", 32, 400, "5.0 x16", 55.3}, {"RTX 5060 Ti", 16, 180, "5.0 x8", 27.9}};
     r.cpu = "Test CPU 9, 16 cores";
@@ -64,12 +65,23 @@ bool read_all(const char* path, std::string& s) {
 
 int main(int argc, char** argv) {
     if (argc >= 2 && (std::strcmp(argv[1], "--dup") == 0 || std::strcmp(argv[1], "--ids") == 0)) {
+        std::vector<std::string> paths;
+        if (argc == 3 && std::strcmp(argv[2], "-") == 0) {
+            char line[4096];
+            while (std::fgets(line, sizeof line, stdin)) {
+                size_t len = std::strlen(line);
+                while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) --len;
+                if (len > 0) paths.emplace_back(line, len);
+            }
+        } else {
+            for (int k = 2; k < argc; ++k) paths.emplace_back(argv[k]);
+        }
         std::vector<CommunityRow> rows;
-        for (int k = 2; k < argc; ++k) {
+        for (const std::string& path : paths) {
             std::string text, err;
             rows.emplace_back();
-            if (!read_all(argv[k], text) || !community_parse_row(text, rows.back(), err)) {
-                std::printf("community_row: %s: %s\n", argv[k], err.c_str());
+            if (!read_all(path.c_str(), text) || !community_parse_row(text, rows.back(), err)) {
+                std::printf("community_row: %s: %s\n", path.c_str(), err.c_str());
                 return 1;
             }
         }
@@ -112,7 +124,7 @@ int main(int argc, char** argv) {
     }
 
     const std::string one =
-        "{\n  \"submitter\": \"tester\",\n  \"date\": \"2026-10-24\",\n  \"commit\": \"abc1234\",\n"
+        "{\n  \"submitter\": \"tester\",\n  \"date\": \"2026-10-24\",\n  \"commit\": \"abc1234\",\n  \"engine_version\": \"" BASALT_VERSION "\",\n"
         "  \"preset\": \"community-1\",\n  \"model\": \"Qwen3.8-Flash-Next\",\n  \"gpus\": [\n    {\n      \"name\": \"RTX 5090\",\n"
         "      \"vram_gib\": 32,\n      \"power_w\": 400,\n      \"pcie\": \"5.0 x16\",\n      \"h2d_gbps\": 55.3\n    },\n    {\n      \"name\": \"RTX 5060 Ti\",\n"
         "      \"vram_gib\": 16,\n      \"power_w\": 180,\n      \"pcie\": \"5.0 x8\",\n      \"h2d_gbps\": 27.9\n    }\n  ],\n  \"ram_gib\": 64,\n"
@@ -156,7 +168,7 @@ int main(int argc, char** argv) {
         check(ok && !e.replaced && e.path == dir + "/runs/qwen3.8-flash-next/" + community_run_id(r) + ".json" && read_all(e.path.c_str(), text) &&
                   text == one + "\n", "a run is written as its own file with a final newline", err + text);
         CommunityRow back;
-        check(community_parse_row(text, back, err) && back.submitter == "tester" && back.model == "Qwen3.8-Flash-Next" && back.gpus.size() == 2 &&
+        check(community_parse_row(text, back, err) && back.submitter == "tester" && back.engine_version == BASALT_VERSION && back.model == "Qwen3.8-Flash-Next" && back.gpus.size() == 2 &&
                   back.gpus[1].power_w == 180 && back.ram_gib == 64 && back.cpu == "Test CPU 9, 16 cores" && back.notes.empty() &&
                   community_run_id(back) == community_run_id(r), "the file reads back to the same setup and id", err);
         r.notes = "hand \"written\"\n\x08\x0c \xE2\x82\xAC\xF0\x9F\x98\x80";
@@ -203,27 +215,41 @@ int main(int argc, char** argv) {
     check(cpu_label("Intel Pentium Dual-Cores", 2) == "Intel Pentium Duals, 2 cores", "cpu_label: plural s kept without a count");
     check(cpu_label("AMD Phenom II X6 Hexa-Core", 6) == "AMD Phenom II X6 Hexa, 6 cores" &&
               cpu_label("Foo Hexa-Corex", 6) == "Foo Hexax, 6 cores", "cpu_label: tag without a count");
-    check(pack_quant_label("Qwen3.8-Flash-Next NVIDIA-NVFP4") == "NVFP4" && pack_quant_label("DeepSeek-V4.1-Flash-1017 UD-IQ1_M") == "IQ1_M" &&
-              pack_quant_label("") == "unknown", "pack_quant_label");
-    check(pack_quant_label("Qwen3.8-Flash-Next") == "unknown" && pack_quant_label("Qwen3.8-Flash-Next UD-Q4_K_XL") == "Q4_K_XL" &&
-              pack_quant_label("Qwen3.8-Flash-Next UD-IQ3_XXS") == "IQ3_XXS", "pack_quant_label: a name without a space is unknown");
-    check(pack_quant_label("Qwen3.8-Flash-Next ud-q4_k_m") == "q4_k_m" &&
-              pack_quant_label("Qwen3.8-Flash-Next Q4_K_M ") == "Q4_K_M" &&
-              pack_quant_label("Qwen3.8-Flash-Next nvidia-NVFP4-DQ8") == "NVFP4-DQ8" &&
-              pack_quant_label(" Qwen3.8-Flash-Next Huihui-Abliterated-V2\t") == "Huihui-Abliterated-V2" &&
-              pack_quant_label("  Qwen3.8-Flash-Next  ") == "unknown",
-          "pack_quant_label: edge spaces trimmed, prefixes stripped in any case, the label keeps its own case");
-    check(pack_quant_label("Qwen3.8-Flash-Next UD-NVIDIA-Q4_K_XL") == "Q4_K_XL" &&
-              pack_quant_label("Qwen3.8-Flash-Next UD-UD-Q4") == "Q4",
-          "pack_quant_label: prefixes stripped repeatedly in any order");
-    check(pack_quant_label("Inkling 2 Mini") == "unknown" && pack_quant_label("Hy4-flash NVFP4") == "NVFP4" &&
-              pack_quant_label("Foo Q8_0") == "Q8_0" && pack_quant_label("Foo BF16") == "BF16" && pack_quant_label("Foo UD-Mini") == "unknown",
-          "pack_quant_label: a last word without a digit is no quant label");
     check(cpu_label("", 8).empty() && cpu_label("X", 0) == "X", "cpu_label: empty name, unknown cores");
 
     const auto links = parse_link_rates("noise\npcie_h2d 0000:01:00.0 55.3\npcie_h2d 0000:02:00.0 bad\npcie_h2d 0000:03:00.0 27.9\n");
     check(links.size() == 2 && links[0].second == 55.3 && normalize_bus_id(links[1].first) == normalize_bus_id("00000000:03:00.0"),
           "parse_link_rates keeps the good lines, bus ids compare across domain widths");
+    {
+        const std::string mixed =
+            "noise\n"
+            "integrated 0000:0A:00.0\r\n"
+            "pcie_h2d 0000:0A:00.0 59.3\n"
+            "integrated 00000000:0a:00.0\n"
+            "integrated 01:00.0\n"
+            "integrated\n"
+            "integrated   \n"
+            "integrated notabus\n"
+            "integrated 0000\n"
+            "integrated :\n"
+            "integrated ::\n"
+            "integrated 0000:\n"
+            "integrated :00\n"
+            "integrated 0000:02:00.0 extra\n"
+            "integrat 0000:03:00.0\n"
+            "pcie_h2d 0000:04:00.0 27.9\n"
+            "integrated 0000:04:00.0\n";
+        const auto mixed_links = parse_link_rates(mixed);
+        check(mixed_links.size() == 2 && mixed_links[0].second == 59.3 && mixed_links[1].second == 27.9,
+              "parse_link_rates ignores integrated lines");
+        const auto integ = parse_integrated_devices(mixed);
+        check(integ.size() == 3 && integ[0] == normalize_bus_id("0000:0a:00.0") &&
+                  integ[1] == normalize_bus_id("01:00.0") && integ[2] == normalize_bus_id("0000:04:00.0"),
+              "parse_integrated_devices normalizes, deduplicates and skips malformed lines");
+        check(parse_integrated_devices("pcie_h2d 0000:01:00.0 55.3\npcie_h2d 0000:02:00.0 27.9\n").empty(),
+              "parse_integrated_devices is empty on discrete-only output");
+        check(parse_integrated_devices("").empty(), "parse_integrated_devices is empty on empty input");
+    }
 
     // the setup rule: a row with no figure of its own matches (an old row lacks cpu), a different system does not
     {

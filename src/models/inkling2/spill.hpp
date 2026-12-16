@@ -28,9 +28,11 @@ struct SpillPlan {
     /// Empty for a layer that keeps every expert.
     std::vector<std::vector<int32_t>> slot;
     std::vector<int32_t> n_spill;   ///< [layer] experts in RAM
+    /// The (layer, expert) pairs in RAM, the most routed first: the order they left in, reversed.
+    std::vector<std::pair<int32_t, int32_t>> ram;
     uint64_t staging = 0;           ///< bytes of the shared staging allocation (0: nothing leaves)
     uint64_t device = 0;            ///< device bytes of every layer's experts, the staging included
-    uint64_t full = 0;              ///< what they take with every expert on the card
+    uint64_t full = 0;              ///< what they take with every expert on the card (each layer's resident bytes)
     int64_t spilled = 0;            ///< experts in RAM, over all layers
     bool any() const { return spilled > 0; }
 };
@@ -38,11 +40,13 @@ struct SpillPlan {
 /// The experts that leave so that at least `need` device bytes are freed (`need` 0 and `keep` < 0: none leave), or so
 /// that at most `keep` experts stay on the card (`keep` >= 0, a diagnostic; `need` must be met too). `rank`: every
 /// (layer, expert) pair, the most routed first (the shipped profile); empty: each layer gives up its highest numbered
-/// experts in turn. `stride`: [layer] an expert's bytes on the card; `gran`: the allocation granularity. False with `err`
-/// when even every expert in RAM does not free `need`.
+/// experts in turn, fewer-visit layers before looped ones when `visits` ([layer] visits per token) is given. `stride`:
+/// [layer] an expert's bytes on the card; `gran`: the allocation granularity; `resident`: [layer] the bytes a layer
+/// that keeps every expert maps, as its loader rounds them (empty: its experts' bytes), so the bytes a spill frees are
+/// counted as the caller charged them. False with `err` when even every expert in RAM does not free `need`.
 bool plan_spill(int n_layers, int n_expert, const std::vector<uint64_t>& stride, uint64_t gran,
                 const std::vector<std::pair<int32_t, int32_t>>& rank, uint64_t need, int64_t keep, SpillPlan& out,
-                std::string& err);
+                std::string& err, const std::vector<int>& visits = {}, const std::vector<uint64_t>& resident = {});
 
 /// One step of a prompt chunk's staging of a spilled layer: `n` RAM slots from `slot` (0 = the layer's first RAM slot)
 /// copied from their adjacent RAM blobs, one slot copied from its card copy, or the zeroed guard at one slot's start.

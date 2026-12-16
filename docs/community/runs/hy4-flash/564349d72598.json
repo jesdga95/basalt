@@ -1,0 +1,34 @@
+{
+  "submitter": "HyacinthLo",
+  "date": "2026-12-02",
+  "commit": "cfe1bc2dd7",
+  "preset": "community-1",
+  "model": "Hy4-flash",
+  "gpus": [
+    {
+      "name": "GB10",
+      "vram_gib": 122,
+      "power_w": 140,
+      "h2d_gbps": 58.9
+    }
+  ],
+  "ram_gib": 122,
+  "cpu": "10x Cortex-A725 + 10x Cortex-X925, 20 cores",
+  "ram_gbps": 106.2,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "fp16",
+  "prefill_16k_tps": 835.8,
+  "prefill_64k_tps": 842.2,
+  "decode_tps": 47.2,
+  "decode_conv_tps": 31.4,
+  "decode_struct_tps": 58.2,
+  "decode_prose_tps": 27.7,
+  "accept_conv_pct": 62.2,
+  "accept_struct_pct": 99.0,
+  "accept_prose_pct": 54.9,
+  "draft_len_conv": 2.0,
+  "draft_len_struct": 5.4,
+  "draft_len_prose": 1.5,
+  "engine_args": "--gpu 0 --max-context 56544"
+}

@@ -1,5 +1,6 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt_version.h"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {

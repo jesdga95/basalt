@@ -24,19 +24,13 @@ Result ModelAdapter::start(const LoadRequest& req, Started& out) const {
     std::vector<std::unique_ptr<ModelSession>> sessions;
     // destroyed before the model and the sessions: a start that left GPU work unconfirmed ends here, before their CUDA
     // teardown waits for that work
-    struct GpuLeftRunningExit {
-        ~GpuLeftRunningExit() {
-            if (!core::gpu_left_running().load()) return;
-            basalt::log::error("basalt start", "the GPU did not confirm the start's work: ending without the CUDA teardown");
-            std::fflush(stdout);
-            std::_Exit(1);
-        }
-    } left_running;
+    const core::GpuLeftRunningExit left_running;
     core::LoadProgress::planning();
     if (Result r = m->plan(req, reads, sessions); !r.ok()) return r;
     if (!core::place_start(loader, reads, err)) return {Status::Error, std::string(arch()) + ": reading the model failed: " + err};
     if (Result r = m->attach(req, sessions); !r.ok()) return r;
-    if (sessions.size() != (size_t) std::max(req.sessions, 1))
+    // a model whose slots fill the memory left may make fewer than asked, never none or more
+    if (sessions.empty() || sessions.size() > (size_t) std::max(req.sessions, 1))
         return {Status::Error, std::string(arch()) + ": the start made " + std::to_string(sessions.size()) + " sessions"};
     core::LoadProgress::complete();
     out.model = std::move(m);

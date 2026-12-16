@@ -2,6 +2,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/cuda_cc.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/platform/dynlib.hpp"
 
 #include <cuda_runtime.h>
@@ -10,6 +11,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 namespace basalt::core {
 
@@ -91,6 +93,16 @@ bool device_pci_bus_id(int ordinal, std::string& id) {
     return true;
 }
 
+bool device_is_integrated(int ordinal) {
+    if (ordinal < 0) return false;
+    int integrated = 0;
+    if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, ordinal) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    return integrated != 0;
+}
+
 DeviceRates device_rates(int ordinal) {
     DeviceRates r;
     std::string bus;
@@ -113,7 +125,12 @@ DeviceRates device_rates(int ordinal) {
     if (by_bus(bus.c_str(), &h) == 0) {
         // per lane and direction, after line encoding: 8b/10b to generation 2, 128b/130b from generation 3 on
         static constexpr double kLaneBytes[] = {0, 0.25e9, 0.5e9, 0.985e9, 1.969e9, 3.938e9, 7.877e9};
-        if (gen && width && gen(h, &g) == 0 && width(h, &w) == 0 && g >= 1 && g <= 6) r.link_bytes = kLaneBytes[g] * w;
+        // an integrated GPU hangs off no PCIe link, yet its driver answers generation 1 at width x1, both with
+        // NVML_SUCCESS: a plan built on that 0.25 GB/s "link" is worse off than on nothing, which is what a card
+        // NVML cannot open leaves as unknown.
+        const bool on_link = !device_is_integrated(ordinal);
+        if (on_link && gen && width && gen(h, &g) == 0 && width(h, &w) == 0 && g >= 1 && g <= 6)
+            r.link_bytes = kLaneBytes[g] * w;
         if (clk && clk(h, 1 /* NVML_CLOCK_SM */, &mhz) == 0) r.sm_hz = (double) sms * mhz * 1e6;
     }
     if (shut) shut();
@@ -178,6 +195,12 @@ bool devices_allocate(const std::vector<int>& ordinals, std::string& why) {
 }
 
 double device_h2d_gbps(int ordinal) {
+    // The timed rate does not change in a run: probe once per card.
+    static std::atomic<double> cached[64];
+    if (ordinal >= 0 && ordinal < 64) {
+        const double rate = cached[ordinal].load(std::memory_order_relaxed);
+        if (rate > 0.0) return rate;
+    }
     constexpr size_t kBytes = 256ull << 20;
     constexpr int kCopies = 6;
     int prev = 0;
@@ -215,6 +238,7 @@ double device_h2d_gbps(int ordinal) {
     if (host) cudaFreeHost(host);
     cudaGetLastError();
     cudaSetDevice(prev);
+    if (best > 0.0 && ordinal >= 0 && ordinal < 64) cached[ordinal].store(best, std::memory_order_relaxed);
     return best;
 }
 
@@ -265,6 +289,8 @@ DeviceInfo device_info(int ordinal) {
     // The binary holds code for one compute capability only; a card of another compute capability is refused here rather than failing
     // at its first kernel launch.
     if (!cuda_cc_is_ours(d.cc_major, d.cc_minor)) {
+        const std::string hint = cuda_cc_package_hint(d.cc_major, d.cc_minor, kCudaCC);
+        if (!hint.empty()) throw CudaError("device " + d.name + " is " + hint, -1);
         throw CudaError("device " + d.name + " reports compute capability " + std::to_string(d.cc_major) + "." +
                             std::to_string(d.cc_minor) + "; this build needs an NVIDIA GPU of compute capability " +
                             cuda_cc_dotted(),
@@ -281,23 +307,32 @@ DeviceArena::DeviceArena(uint64_t bytes, int ordinal, bool poison)
     // happens once, here, before anything depends on it.
     check(cudaMalloc(&base_, (size_t) bytes), "cudaMalloc");
     if (poison_) {
-        const int threads = 256;
-        const uint64_t n = bytes / sizeof(float);
-        const uint64_t blocks = (n + threads - 1) / threads;
-        // gridDim.x is 32-bit, so a large region needs a loop.  12 GB of floats is 3e9 elements = 1.2e7
-        // blocks, which fits, but the loop keeps it correct for any size rather than for today's sizes.
-        const uint64_t max_blocks = 0x7FFFFFFFull;
-        for (uint64_t b = 0; b < blocks; b += max_blocks) {
-            const uint64_t chunk = (blocks - b < max_blocks) ? (blocks - b) : max_blocks;
-            poison_kernel<<<(unsigned) chunk, threads>>>((float*) base_ + b * threads, n - b * threads);
-            check(cudaGetLastError(), "poison_kernel");
+        try {
+            const int threads = 256;
+            const uint64_t n = bytes / sizeof(float);
+            const uint64_t blocks = (n + threads - 1) / threads;
+            // gridDim.x is 32-bit, so a large region needs a loop.  12 GB of floats is 3e9 elements = 1.2e7
+            // blocks, which fits, but the loop keeps it correct for any size rather than for today's sizes.
+            const uint64_t max_blocks = 0x7FFFFFFFull;
+            for (uint64_t b = 0; b < blocks; b += max_blocks) {
+                const uint64_t chunk = (blocks - b < max_blocks) ? (blocks - b) : max_blocks;
+                poison_kernel<<<(unsigned) chunk, threads>>>((float*) base_ + b * threads, n - b * threads);
+                check(cudaGetLastError(), "poison_kernel");
+            }
+            check(cudaDeviceSynchronize(), "poison sync");
+        } catch (...) {
+            (void) cudaDeviceSynchronize();
+            cudaFree(base_);
+            base_ = nullptr;
+            throw;
         }
-        check(cudaDeviceSynchronize(), "poison sync");
     }
 }
 
 DeviceArena::~DeviceArena() {
-    if (base_) cudaFree(base_);          // best effort: a destructor must not throw
+    if (!base_) return;
+    const OnDevice on(ordinal_);
+    cudaFree(base_);          // best effort: a destructor must not throw
 }
 
 void* DeviceArena::alloc(uint64_t bytes, uint64_t align) {
@@ -305,14 +340,15 @@ void* DeviceArena::alloc(uint64_t bytes, uint64_t align) {
     if (align == 0 || (align & (align - 1)) != 0) {
         throw CudaError("DeviceArena::alloc alignment must be a power of two", -1);
     }
-    const uint64_t start = (used_ + align - 1) & ~(align - 1);
-    if (start + bytes > capacity_) {
+    const bool align_overflow = used_ > std::numeric_limits<uint64_t>::max() - (align - 1);
+    const uint64_t start = align_overflow ? 0 : (used_ + align - 1) & ~(align - 1);
+    if (align_overflow || start > capacity_ || bytes > capacity_ - start) {
         char msg[256];
         std::snprintf(msg, sizeof(msg),
                       "DeviceArena out of memory: asked for %llu B at offset %llu (align %llu) in a %llu B "
                       "region - the memory plan did not close",
-                      (unsigned long long) bytes, (unsigned long long) start, (unsigned long long) align,
-                      (unsigned long long) capacity_);
+                      (unsigned long long) bytes, (unsigned long long) (align_overflow ? used_ : start),
+                      (unsigned long long) align, (unsigned long long) capacity_);
         throw CudaError(msg, -1);
     }
     used_ = start + bytes;

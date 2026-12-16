@@ -1,0 +1,42 @@
+{
+  "submitter": "DaHoodie",
+  "date": "2026-11-30",
+  "commit": "111b050dac",
+  "preset": "community-1",
+  "model": "DeepSeek-V4.1-Flash",
+  "gpus": [
+    {
+      "name": "RTX PRO 4500 Blackwell",
+      "vram_gib": 32,
+      "power_w": 200,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.2
+    },
+    {
+      "name": "RTX PRO 4500 Blackwell",
+      "vram_gib": 32,
+      "power_w": 200,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.3
+    }
+  ],
+  "ram_gib": 499,
+  "cpu": "AMD Ryzen Threadripper PRO 5975WX, 31 cores",
+  "ram_gbps": 114.7,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "fp8+fp4",
+  "prefill_16k_tps": 1345.4,
+  "prefill_64k_tps": 1698.0,
+  "decode_tps": 45.3,
+  "decode_conv_tps": 20.0,
+  "decode_struct_tps": 55.9,
+  "decode_prose_tps": 40.7,
+  "accept_conv_pct": 84.4,
+  "accept_struct_pct": 98.7,
+  "accept_prose_pct": 70.2,
+  "draft_len_conv": 1.0,
+  "draft_len_struct": 4.7,
+  "draft_len_prose": 0.9,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 61709 --kv fp8"
+}

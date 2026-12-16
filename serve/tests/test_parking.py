@@ -15,6 +15,7 @@ from serve.engine.errors import EngineStuck
 from serve.frontend import ChatTemplate
 from serve.parking import ModelCache
 from serve.router import Router
+from serve.service_core import RamShort
 from serve.service import Service
 from serve.tests.test_router import Base, SwapEngine, TEMPLATE
 from serve.util.text import ByteTokenizer
@@ -178,6 +179,13 @@ class Parking(Base):
         self.assertEqual(self.events.count(("end", "A")), 1)
         self.assertIn("not parked: A: RAM: 100 MiB free, ended", self.out.getvalue())
 
+    def test_a_floor_refusal_names_the_floor(self):
+        self.REFUSE = {"A": RamShort(100, 3000, self.FLOOR, floor=True)}
+        self.chat("A")
+        self.chat("B")
+        self.assertIn("not parked: A: RAM: 100 MiB free, 3000 MiB of GPU state to hold and the 3072 MiB floor to keep, ended",
+                      self.out.getvalue())
+
     def test_low_ram_ends_the_least_recently_used_parked_model(self):
         for name in ("A", "B", "C"):
             self.chat(name)
@@ -286,9 +294,17 @@ class Parking(Base):
         self.assertEqual(self.chat("B")[0], 200)
 
     def test_unloading_the_active_model_clears_current(self):
+        def wait_for_turn_to_end(model):
+            # The HTTP body can arrive before the handler releases its router turn.
+            svc = self.svcs[model]
+            with self.router.cv:
+                self.assertTrue(self.router.cv.wait_for(lambda: self.router.busy[svc] == 0, timeout=5.0),
+                                f"{model} still has a request turn")
+
         self.assertEqual(self.chat("A")[0], 200)
         self.assertEqual(self.chat("B")[0], 200)
         self.assertIs(self.router.current, self.svcs["B"])
+        wait_for_turn_to_end("B")
         status, body = self.post("/v1/unload", {"model": "B"})
         self.assertEqual(status, 200, body)
         self.assertEqual(json.loads(body)["status"], "unloaded")
@@ -301,6 +317,7 @@ class Parking(Base):
         self.assertEqual(self.chat("C")[0], 200)
         self.assertIs(self.router.current, self.svcs["C"])
         self.assertEqual(self.events.count(("end", "B")), 1)
+        wait_for_turn_to_end("C")
         status, body = self.post("/unload", {})
         self.assertEqual(status, 200, body)
         self.assertEqual(json.loads(body)["status"], "unloaded")
@@ -336,6 +353,20 @@ class Parking(Base):
         self.engines["C"].close.assert_not_called()
         self.assertEqual(self.parked(), [])
         self.assertIs(self.router.current, self.svcs["B"])
+
+
+class FloorRefusal(unittest.TestCase):
+    """Service.park_refusal itself: below the RAM floor the refusal names the floor, not only the margin."""
+
+    def test_a_refusal_below_the_floor_names_the_floor(self):
+        svc = Service.__new__(Service)
+        with mock.patch.object(Service, "_sleep_fits", return_value=None), \
+                mock.patch.object(Service, "_gpu_state_mib", return_value=3000), \
+                mock.patch("serve.service_sleep.available_ram_mib", return_value=100):
+            why = svc.park_refusal(3072)
+        self.assertIsInstance(why, RamShort)
+        self.assertEqual(why.fields, {"ram_free_mib": 100, "state_mib": 3000, "keep_mib": 3072})
+        self.assertIn("MiB floor", str(why))
 
 
 class Off(Base):

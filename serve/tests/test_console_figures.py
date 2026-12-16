@@ -102,6 +102,29 @@ class Lifetime(unittest.TestCase):
         engine.proc.stdin.flush()
         self.wait(engine, {"parked": 5, "bytes": 12000000000, "evictions": 1, "restored": 187342, "restored_ms": 912.3})
 
+    def test_restore_totals_accumulate_without_double_counting_parks(self):
+        engine = self.start(log=True)
+        self.assertIsNone(engine.conversation_totals)
+        self.park(engine)
+        self.wait(engine, {"parked": 6, "bytes": 13314398618, "evictions": 3})
+        self.assertIsNone(engine.conversation_totals)
+        engine.proc.stdin.write("PARK2\n")
+        engine.proc.stdin.flush()
+        self.wait(engine, {"parked": 5, "bytes": 12000000000, "evictions": 1, "restored": 187342, "restored_ms": 912.3})
+        # A subsequent park must NOT double-count the previous restore
+        self.park(engine)
+        self.wait(engine, {"parked": 6, "bytes": 13314398618, "evictions": 3, "restored": 187342, "restored_ms": 912.3})
+        self.assertEqual(engine.conversation_totals, {"restores": 1, "restored_tokens": 187342, "restored_ms": 912.3})
+        # A second restore accumulates on top
+        engine.proc.stdin.write("PARK2\n")
+        engine.proc.stdin.flush()
+        self.wait(engine, {"parked": 5, "bytes": 12000000000, "evictions": 1, "restored": 187342, "restored_ms": 912.3})
+        self.assertEqual(engine.conversation_totals["restores"], 2)
+        self.assertEqual(engine.conversation_totals["restored_tokens"], 187342 * 2)
+        self.assertAlmostEqual(engine.conversation_totals["restored_ms"], 912.3 * 2)
+        engine.unload()
+        self.assertIsNone(engine.conversation_totals)
+
     def test_a_conv_line_is_not_a_reply_line_and_stays_out_of_the_log(self):
         engine = self.start(log=True)
         self.park(engine)

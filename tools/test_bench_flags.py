@@ -7,14 +7,16 @@ import os
 import re
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 ENGINE = Path(os.environ.get("BASALT_BIN", ROOT / "bin" / "basalt"))
 BENCH = Path(os.environ.get("BASALT_BENCH_BIN", ROOT / "bin" / "basalt-bench"))
+TABLE = tomllib.loads((ROOT / "data/flags.toml").read_text(encoding="utf-8"))
 # bench's own options that share an engine flag's name
-BENCH_OWNED = {"--help", "--model", "--engine", "--spec", "--set", "--seed", "--gpu", "--gpu-mode", "--gpu-share"}
+BENCH_OWNED = {"--" + key for key in TABLE["bench"] if key in TABLE["engine"]}
 
 
 def engine_flags() -> list[str]:
@@ -42,17 +44,26 @@ class BenchFlags(unittest.TestCase):
         return r.stdout.split()
 
     def test_the_flag_list_is_found(self):
-        # Every flag the help lists is one the engine parser accepts; an empty or cut-short list would make the
-        # per-flag test vacuous.
+        # Every flag the help lists is one the engine's table declares (data/flags.toml: the parser reads its rows);
+        # an empty or cut-short list would make the per-flag test vacuous.
         flags = engine_flags()
-        sources = [ROOT / "src/program/cli/arguments.cpp", ROOT / "src/model/rope_flags.cpp", ROOT / "src/model/route_flags.cpp",
-                   *sorted((ROOT / "src/models").glob("*/flags.cpp")),
-                   *sorted((ROOT / "src/models").glob("*/adapter.cpp"))]
-        parsed = {f for s in sources for f in re.findall(r'a == "(--[a-z0-9-]+)"', s.read_text())}
+        parsed = {"--" + key for key in TABLE["engine"]}
         self.assertTrue(parsed)
         self.assertEqual(sorted(set(flags) - parsed), [])
         for known in ("--spec", "--kv", "--max-context", "--gpu", "--gpu-mode", "--gpu-share"):
             self.assertIn(known, flags)
+
+    def test_the_benchs_own_options_are_the_tables(self):
+        # the words bench_options.cpp compares an argument with are the [bench] entries, and each has its line of help
+        source = (ROOT / "src/program/bench_options.cpp").read_text(encoding="utf-8")
+        words = set(re.findall(r'\ba == "(-[^"]+)"', source.split("bool parse_args(")[1])) - {"--"}
+        table = {key if key.startswith("-") else "--" + key for key in TABLE["bench"]} | {"-h"}
+        self.assertEqual(sorted(words ^ table), [])
+        self.assertEqual(BENCH_OWNED, {"--help", "--model", "--spec", "--seed", "--gpu", "--gpu-mode", "--gpu-share"})
+        help_text = subprocess.run([str(BENCH), "--help"], capture_output=True, text=True).stdout
+        for key, entry in TABLE["bench"].items():
+            if "help" in entry:
+                self.assertRegex(help_text, rf"(?m)^  {re.escape(key if key.startswith('-') else '--' + key)}\b", key)
 
     def test_every_engine_flag_reaches_the_engine(self):
         for flag in engine_flags():
@@ -92,6 +103,19 @@ class BenchFlags(unittest.TestCase):
         self.assertNotIn("--spec", cmd)
         self.assertNotIn("--kv", cmd)
         self.assertNotIn("--resident-experts", cmd)
+        self.assertNotIn("--grammar", cmd)
+
+    def test_grammar_fixture_enables_grammar_and_stays_opt_in(self):
+        self.assertNotIn("--grammar", self.command("-t", "conv,struct,prose"))
+        cmd = self.command("-t", "grammar")
+        self.assertEqual(cmd[cmd.index("--grammar") + 1], "on")
+        cmd_off = self.command("-t", "grammar", "--grammar", "off")
+        self.assertEqual(cmd_off.count("--grammar"), 1)
+        self.assertEqual(cmd_off[cmd_off.index("--grammar") + 1], "off")
+        r = subprocess.run([str(BENCH), "--model", "m.basalt", "--community", "-t", "grammar"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("incomparable", r.stderr)
 
     def test_spec_zero_is_passed_when_given(self):
         cmd = self.command("--spec", "0")
@@ -108,7 +132,10 @@ class BenchFlags(unittest.TestCase):
         return r.stdout.split()
 
     def test_community_refuses_anything_that_changes_the_workload(self):
-        for extra in (["--spec", "0"], ["--kv", "int8"], ["-t", "conv"], ["-p", "16384"], ["-r", "2"], ["--quality"], ["--seed", "7"],
+        for extra in (["--spec", "0"], ["--kv", "int8"], ["-t", "conv"], ["-p", "16384"], ["-r", "2"],
+                      ["--quality", "ref.safetensors"], ["--kld"], ["--smoke"], ["--quality-top", "64"],
+                      ["--quality-role", "all"], ["--quality-max-context", "4096"], ["--quality-boot", "100"],
+                      ["--kld-base", "base.kld"], ["--kld-t", "5"], ["--seed", "7"],
                       ["--set", "--kv int8"], ["-o", "json"], ["--engine", "x"], ["--", "--spec", "3"]):
             with self.subTest(extra=extra):
                 r = subprocess.run([str(BENCH), "--model", "m.basalt", "--community", *extra],
@@ -148,6 +175,42 @@ class BenchFlags(unittest.TestCase):
         r = subprocess.run([str(BENCH), "--help", "--engine", str(ENGINE)], capture_output=True, text=True)
         self.assertIn("Engine flags (passed to basalt):", r.stdout)
         self.assertIn("--max-context", r.stdout)
+        self.assertIn("--quality FILE", r.stdout)
+        self.assertIn("--smoke", r.stdout)
+        self.assertIn("--quality-top", r.stdout)
+        self.assertIn("--quality-role", r.stdout)
+        self.assertIn("--quality-max-context", r.stdout)
+        self.assertIn("--quality-boot", r.stdout)
+        self.assertIn("--kld [N]", r.stdout)
+        self.assertIn("--kld-base FILE", r.stdout)
+        self.assertIn("--kld-t T", r.stdout)
+        self.assertNotIn("--quality-t ", r.stdout)
+
+    def test_quality_and_kld_flag_validation(self):
+        # --quality requires a reference file path and defaults --max-context to 5120
+        cmd = self.command("--quality", "ref.safetensors")
+        self.assertEqual(cmd[cmd.index("--max-context") + 1], "5120")
+        self.assertEqual(cmd[cmd.index("--prompt-cache") + 1], "0")
+        cmd = self.command("--quality", "ref.safetensors", "--", "--prompt-cache", "2")
+        self.assertEqual(cmd[cmd.index("--prompt-cache") + 1], "2")
+        cmd = self.command("--quality", "ref.safetensors", "--quality-max-context", "8192")
+        self.assertEqual(cmd[cmd.index("--max-context") + 1], "8192")
+        cmd = self.command("--quality", "ref.safetensors", "--", "--max-context", "16384")
+        self.assertEqual(cmd[cmd.index("--max-context") + 1], "16384")
+        for bad in (["--quality"], ["--quality", "ref.safetensors", "--quality-role", "bogus"],
+                    ["--quality", "ref.safetensors", "--quality-top", "0"],
+                    ["--quality", "ref.safetensors", "--quality-top", "257"],
+                    ["--quality", "ref.safetensors", "--quality-boot", "-1"],
+                    ["--kld", "--kld-t", "0"]):
+            with self.subTest(bad=bad):
+                r = subprocess.run([str(BENCH), "--engine", str(ENGINE), "--model", "m.basalt", *bad],
+                                   capture_output=True, text=True)
+                self.assertEqual(r.returncode, 2)
+        # --kld without --kld-base is refused
+        r = subprocess.run([str(BENCH), "--engine", str(ENGINE), "--model", "m.basalt", "--kld"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--kld-base", r.stderr)
 
 
 if __name__ == "__main__":

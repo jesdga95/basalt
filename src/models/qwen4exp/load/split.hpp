@@ -1,4 +1,4 @@
-// src/models/qwen4exp/load/split.hpp - Flash-Next's gpu-mode split (model::SplitHooks, docs/design/multi-gpu.md): each card
+// src/models/qwen4exp/load/split.hpp - Flash-Next's gpu-mode split (model::SplitHooks, docs/architecture/multi-gpu.md): each card
 // after the main one runs a block of later layers as a stage with its own dense weights, session and expert cache. The
 // shared driver cuts the layers by the shares over the bytes stated here (or at --diag-gpu-cut) and writes each card's
 // part of the start line; this states the bytes and takes the cut and the stages' devices.
@@ -7,6 +7,7 @@
 #include "basalt/core/weights.hpp"
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "dense_i8.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -16,6 +17,11 @@
 
 namespace basalt::models::qwen4exp::engine_local {
 
+/// What the cut counts a stage holding past its layers before the sessions exist (layer_plan, and the dry run): verify
+/// windows on a later card, the drafter (MTP or DFlash 2) and its copy of the head on the first, the head on the last,
+/// and a later card's share of chain B's pair.
+inline constexpr int64_t kSplitWindowMib = 96, kSplitDrafterMib = 1000, kSplitHeadMib = 600, kSplitPairLaterMib = 160;
+
 class LayerSplit final : public basalt::model::SplitHooks {
 public:
     /// What the bytes are counted over, once the geometry is known.
@@ -24,6 +30,7 @@ public:
         const std::vector<std::string>* native_shards = nullptr;
         const std::set<std::string>* skip = nullptr;    ///< tensors no card loads
         const basalt::core::ModelGeometry* g = nullptr;
+        const DenseI8* dense_i8 = nullptr;              ///< the int8 projections by layer
         int64_t k = 0, max_context = 0;
         std::function<uint64_t(size_t card)> room;      ///< per card: its free memory past its reserves
         std::vector<int64_t>* split_at = nullptr;       ///< out: each later stage's first layer
@@ -33,6 +40,8 @@ public:
     void set_open(const Open& in) { in_ = in; }
     /// Each card's part beside its layers, once its expert cache is filled.
     std::function<std::string(size_t card)> part;
+    /// The bytes the cut divides (split_spec), for the dry run.
+    basalt::model::SplitSpec bytes(const basalt::model::GpuCards& c) const { return split_spec(c); }
 
 protected:
     basalt::model::SplitSpec split_spec(const basalt::model::GpuCards& c) const override;

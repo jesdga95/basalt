@@ -21,7 +21,7 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
     if (tid < n) {
         const int32_t e = s_ids[tid];
         // an id past the table or repeated within its token goes to the CPU pool: a device group then holds at most
-        // one entry per token (kDmMaxEnt, the persistent kernels' shared rows)
+        // one entry per token (at most the window rows; the persistent kernels run a longer group as tiles)
         bool ok = e >= 0 && e < a.n_expert;
         for (int j = tid - tid % a.k; ok && j < tid; ++j) ok = s_ids[j] != e;
         s_kind[tid] = ok ? dm_tier(a, e) : -1;
@@ -43,7 +43,6 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
         if (pe && rank >= a.peer_cap) s_kind[tid] = -1;
         __syncthreads();
     }
-    dm_stage_split(a, s_ids, s_kind, n, tid, s_first);
     if (tid < n) {
         if (s_kind[tid] < 0) atomicAdd(&s_ncpu, 1);
         else if (s_kind[tid] == 2) atomicAdd(&s_npeer, 1);
@@ -118,8 +117,12 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
         void* xq = plan ? a.xq : a.xq_pub;
         if (i < nv) {   // n_embd is a multiple of 256: whole warps
             const float xi = a.x[i];
-            if (plan || npeers > 0 || a.rows) q8_1_store(xi, (block_q8_1*) xq, i);
+            if (plan || ((npeers > 0 || a.rows) && !a.xh)) q8_1_store(xi, (block_q8_1*) xq, i);
             if (pub && s_ncpu > 0) a.x_m[i] = xi;
+            // the peers' f16 rows: the first eight values of a 16-value group write its pairs (v_j, v_{j+8})
+            if (pub && a.xh && (npeers > 0 || a.rows) && (i & 15) < 8)
+                ((uint32_t*) a.xh_m)[(i >> 4) * 8 + (i & 7)] =
+                    pack_half2(xi, a.x[i + 8]);
         }
         if (plan && a.sh_gw != nullptr) {   // the shared expert's gate: this block's 256 products, warps summed in order
             __shared__ float s_gp[kDmThreads / 32];
@@ -135,7 +138,7 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
                 a.sh_part[blockIdx.x - 1] = gs;
             }
         }
-        if (pub && (npeers > 0 || a.rows)) {
+        if (pub && !a.xh && (npeers > 0 || a.rows)) {
             __syncthreads();
             // this block's 8 q8_1 blocks (288 bytes) to mapped memory, 16 bytes per thread
             const long long b0 = (long long) (blockIdx.x - 1) * (kDmThreads / 32);
@@ -162,62 +165,6 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
             *(volatile uint32_t*) a.host_seq_m = a.ring;
             __threadfence_system();
         }
-    }
-}
-
-// The staged share's copy and plan (dec_moe_stage): every block derives the layer's kinds (the ring's on a card without
-// peers) and the split, then copies its part of each staged blob from host RAM into its staging slot, whole 128-byte
-// lines (a blob starts 16-byte aligned: its first line holds the bytes before it); block 0 writes the staged groups.
-constexpr int kDmStageUnroll = 4;
-__global__ void __launch_bounds__(kDmThreads) dm_stage_kernel(DmRouteArgs a, uint8_t* staging, long long stride,
-                                                              long long blob) {
-    __shared__ int32_t s_ids[kDmCap], s_kind[kDmCap], s_first[kDmCap], s_cnt[kDmCap], s_gstart[kDmCap];
-    __shared__ int32_t s_gidx[kDmCap], s_pos[kDmCap], s_start[kDmCap + 1];
-    __shared__ int32_t s_ng, s_ne;
-    __shared__ unsigned long long s_src[kDmStageMax];
-    const int tid = threadIdx.x, n = a.n_tok * a.k;
-    if (tid < n) s_ids[tid] = __ldcg(a.ids + tid);
-    __syncthreads();
-    if (tid < n) {
-        const int32_t e = s_ids[tid];
-        bool ok = e >= 0 && e < a.n_expert;
-        for (int j = tid - tid % a.k; ok && j < tid; ++j) ok = s_ids[j] != e;
-        s_kind[tid] = ok && a.res0[e] >= 0 ? 0 : -1;
-    }
-    __syncthreads();
-    dm_stage_split(a, s_ids, s_kind, n, tid, s_first);
-    dm_group(s_ids, s_kind, n, 1, tid, s_first, s_cnt, s_gstart, s_gidx, s_pos, s_start, &s_ng, &s_ne);
-    const int ng = min(s_ng, kDmStageMax);
-    if (tid < n && s_first[tid] && s_gidx[tid] < kDmStageMax) s_src[s_gidx[tid]] = a.stage_src[s_ids[tid]];
-    __syncthreads();
-    if (blockIdx.x == 0) {
-        DmPlan* p = a.plan;
-        if (tid < n && s_kind[tid] == 1 && s_pos[tid] >= 0) {
-            p->sdst[s_pos[tid]] = tid;
-            p->stok[s_pos[tid]] = tid / a.k;
-        }
-        if (tid <= ng) p->sstart[tid] = s_start[tid];
-        if (tid < ng) p->sptr[tid] = (unsigned long long) (staging + (long long) tid * stride) + (s_src[tid] & 127ull);
-        if (tid == 0) {
-            p->scounts[0] = ng;
-            p->scounts[1] = s_ne;
-        }
-    }
-    const long long step = (long long) gridDim.x * kDmThreads;
-    for (int g = 0; g < ng; ++g) {
-        const unsigned long long src = s_src[g];
-        const uint4* s = (const uint4*) (src & ~127ull);
-        uint4* d = (uint4*) (staging + (long long) g * stride);
-        const long long chunks = (long long) ((src + (unsigned long long) blob + 127ull) / 128ull - src / 128ull) * 8;
-        long long i = (long long) blockIdx.x * kDmThreads + tid;
-        for (; i + (kDmStageUnroll - 1) * step < chunks; i += kDmStageUnroll * step) {
-            uint4 v[kDmStageUnroll];
-#pragma unroll
-            for (int u = 0; u < kDmStageUnroll; ++u) v[u] = __ldcv(s + i + u * step);
-#pragma unroll
-            for (int u = 0; u < kDmStageUnroll; ++u) d[i + u * step] = v[u];
-        }
-        for (; i < chunks; i += step) d[i] = __ldcv(s + i);
     }
 }
 

@@ -53,7 +53,7 @@ int run(DraftPolicy& p, float stated, float q, int rounds, double (*c)(int)) {
 }
 }  // namespace
 
-int main() {
+int run_draft_policy_test() {
     std::printf("draft_policy_test\n");
     {
         DraftPolicy p(6);
@@ -217,6 +217,36 @@ int main() {
             same = same && x.lookup == y.lookup && x.t == y.t;
         }
         check(same, "untimed: the picks do not depend on the round times");
+    }
+    {   // resident vs spilled prior: on-card placement flattens unmeasured row cost; spilled matches the CPU-spilled shape
+        DraftPolicy def(DraftPolicy::kMaxT), res(DraftPolicy::kMaxT, 0.03, true, 0.0);
+        DraftPolicy spilled(DraftPolicy::kMaxT, 0.03, true, 0.45);
+        bool exact = true;
+        for (int t = 1; t <= DraftPolicy::kMaxT; ++t) exact = exact && def.cost_ms(t) == spilled.cost_ms(t);
+        check(exact, "spill prior: spilled off-card share matches the CPU-spilled shape");
+        check(res.cost_ms(1) == def.cost_ms(1) && res.cost_ms(8) < spilled.cost_ms(8),
+              "spill prior: on-card placement has a flatter unmeasured row cost than spilled");
+        const float block[4] = {0.78f, 0.50f, 0.81f, 0.97f};
+        check(res.window(block, 4) > spilled.window(block, 4),
+              "spill prior: non-monotonic block drafts take a wider window when resident");
+        const int learned = run(res, 0.6f, 0.6f, 300, ds_cost);
+        check(learned <= 3, "spill prior: measured round times still govern once observed");
+    }
+    {
+        // observe_cost calibrates window cost ratios without altering drafter confidence bins.
+        DraftPolicy p(16, 0.03, true, 0.0), cold(16, 0.03, true, 0.0);
+        const double q0 = p.chance_rate(0.05f);
+        cold.observe_cost(1, 12.0);
+        p.observe_cost(1, 12.0);
+        for (int i = 0; i < 24; ++i) {
+            p.observe_cost(1, 12.0);
+            p.observe_cost(3, 12.4);
+            p.observe_cost(8, 13.1);
+        }
+        check(p.cost_ms(8) / p.cost_ms(1) < cold.cost_ms(8) / cold.cost_ms(1) &&
+                  p.cost_ms(8) < p.cost_ms(1) * 1.25,
+              "observe_cost: learns flat resident cost curve across early windows");
+        check(p.chance_rate(0.05f) == q0, "observe_cost: leaves drafter confidence bins untouched");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

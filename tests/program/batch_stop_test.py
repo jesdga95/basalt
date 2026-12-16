@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A batch slot stopped by its client holds what the client saw (`--serve --batch 2 --spec 1 --prompt-cache 1`).
+"""A batch slot stopped by its client holds what the client saw (`--serve` with two slots, `--spec 1 --prompt-cache 1`).
 
     batch_stop_test.py ENGINE MODEL.basalt [ENGINE ARGS...]
 
@@ -96,8 +96,8 @@ def main() -> int:
 
     failures = 0
     with tempfile.TemporaryDirectory(prefix="basalt_batch_stop_") as tmp:
-        eng = Engine([args.engine, "--model", args.model, "--serve", "--batch", "2", "--spec", "1", "--prompt-cache", "1",
-                      "--max-context", "4096", *extra], Path(tmp) / "engine.log")
+        eng = Engine([args.engine, "--model", args.model, "--serve", "--max-running", "2", "--spec", "1",
+                      "--prompt-cache", "1", "--max-context", "4096", *extra], Path(tmp) / "engine.log")
         try:
             for j in STOPS:
                 toks, _ = admit(eng, prompt, 512)

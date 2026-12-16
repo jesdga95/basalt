@@ -42,13 +42,14 @@ struct DecMoe {
     basalt::kernels::DmRing* h_ring = nullptr; basalt::kernels::DmRing* m_ring = nullptr;
     float* h_x = nullptr; float* m_x = nullptr;
     uint8_t* h_xq = nullptr; uint8_t* m_xq = nullptr;
+    uint8_t* h_xh = nullptr; uint8_t* m_xh = nullptr;   ///< the peers' f16 rows when they run the tensor-core experts (ptile)
     uint32_t* h_w = nullptr; uint32_t* m_w = nullptr;
     float* h_rows = nullptr; float* m_rows = nullptr;
     bool tag = false;       ///< the combine polls the peer's rows (each dword not yet written holds the tag word)
     bool tags = false;      ///< the combine waits for the CPU pool's word itself: no wait launch (without --wait-stats)
     size_t rows_words = 0;
     bool tag_dirty = false; ///< a released window may have left written rows behind
-    size_t x_stride = 0, xq_stride = 0;      ///< per ring, floats / bytes
+    size_t x_stride = 0, xq_stride = 0, xh_stride = 0;      ///< per ring, floats / bytes / bytes
     // the peer card
     int pdev = -1;
     cudaStream_t ps = nullptr;
@@ -60,6 +61,7 @@ struct DecMoe {
     int8_t* rq = nullptr;   ///< the warm-up's predictor: every layer's router in int8, one scale per 32 values (rs)
     float* rs = nullptr;
     bool pq2 = false;   // a layer's gate/up is Q2_0: the peer kernel's Q2_0 build
+    bool ptile = false; // every layer is NVFP4 on the tiles and every peer card runs them: the peers' rows are f16 and their kernel the tile build
     bool peer_live = false;                  ///< a peer window was launched and not yet waited for
     /// a further peer card: its own residency, ring, doorbell and done word ([0], [16], [32] of h_w as the first's)
     /// and its own persistent window; the FFN input's q8_1 rows and the rows it writes are the first peer's.  With
@@ -82,17 +84,6 @@ struct DecMoe {
         bool live = false;
     };
     std::vector<XPeer> xp;
-    // the staged share (a card without peers): every expert's host-RAM address (device alias) or 0, its host copy and
-    // the source's places it was read at, the staged count per count of distinct CPU misses, the copy's own stream
-    unsigned long long* stage_src = nullptr;
-    unsigned long long* stage_host = nullptr;
-    uint64_t stage_gen = 0;
-    int32_t* stage_k = nullptr;
-    cudaStream_t st_s = nullptr;
-    cudaEvent_t st_fork = nullptr, st_join = nullptr;
-    int64_t stage_stride = 0;
-    int stage_blocks = 0;
-    int stage_min = 0;   // the fewest distinct CPU misses a layer stages a share of
     // pinned staging of the residency uploads: the copies take their source from here, so the call does
     // not wait for the stream; a ring of slots, each reused only after the window's stream sync
     uint8_t* pin = nullptr;

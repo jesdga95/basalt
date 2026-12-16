@@ -1,0 +1,35 @@
+{
+  "submitter": "WilliamWang",
+  "date": "2026-12-06",
+  "commit": "bf55f01d0f",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 500,
+      "pcie": "5.0 x8"
+    }
+  ],
+  "ram_gib": 62,
+  "cpu": "AMD Ryzen 7 7700X, 8 cores",
+  "ram_gbps": 63.2,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 15702.4,
+  "prefill_64k_tps": 22168.7,
+  "decode_tps": 813.1,
+  "decode_conv_tps": 396.1,
+  "decode_struct_tps": 1177.7,
+  "decode_prose_tps": 404.8,
+  "accept_conv_pct": 61.5,
+  "accept_struct_pct": 93.8,
+  "accept_prose_pct": 61.1,
+  "draft_len_conv": 1.6,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "4 runs on this setup: decode 813-878 (CV 2.8%), struct CV 0.4%"
+}

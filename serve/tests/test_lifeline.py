@@ -33,6 +33,16 @@ SERVER = textwrap.dedent("""
 """)
 
 
+class Reap(unittest.TestCase):
+    def test_reap_ends_a_child_that_ignores_terminate(self):
+        stubborn = [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(600)"]
+        child = lifeline.popen(stubborn)
+        time.sleep(0.5)
+        self.assertGreaterEqual(lifeline.reap(grace=1.0), 1)
+        self.assertIsNotNone(child.poll())
+        self.assertEqual(lifeline.reap(grace=1.0), 0)
+
+
 class Flags(unittest.TestCase):
     """What the Popen gets on each platform, without starting anything."""
 

@@ -3,7 +3,7 @@
 //     build/route_prior_parity [--bench]
 //
 // Random logits for windows of 1..kVerifyMaxT tokens (512 experts, top 10), random residency on 1..4 tables.
-// lambda 0 must equal native_router_top10_multi bit for bit. For lambda > 0 the picked experts must be the ten
+// lambda 0 must equal native_router_multi bit for bit. For lambda > 0 the picked experts must be the ten
 // highest probability * exp(lambda) (held experts) in a double-precision reference, in that order, and the weights the
 // unbiased probabilities of the picks renormalised over the ten (to 1e-5); windows whose tenth and eleventh scores
 // are closer than 1e-4 are skipped as ties. The counters must match the reference.
@@ -67,7 +67,7 @@ int main(int argc, char** argv) {
         cudaMemcpy(d_l, lg.data(), lg.size() * 4, cudaMemcpyHostToDevice);
         cudaMemset(d_cnt, 0, 8 * 8);
         route_prior_top10(d_l, held, lambda, d_ids, d_w, nt, d_cnt, s);
-        native_router_top10_multi(d_l, d_ids0, d_w0, nt, s);
+        native_router_multi(d_l, d_ids0, d_w0, nt, 512, 10, s);
         cudaStreamSynchronize(s);
         std::vector<int32_t> gi(nt * K), gi0(nt * K);
         std::vector<float> gw(nt * K), gw0(nt * K);
@@ -130,15 +130,15 @@ int main(int argc, char** argv) {
         cudaEventCreate(&a);
         cudaEventCreate(&b);
         for (int pass = 0; pass < 2; ++pass) {
-            for (int i = 0; i < 100; ++i) pass ? route_prior_top10(d_l, held, 1.5f, d_ids, d_w, MAXT, d_cnt, s) : native_router_top10_multi(d_l, d_ids, d_w, MAXT, s);
+            for (int i = 0; i < 100; ++i) pass ? route_prior_top10(d_l, held, 1.5f, d_ids, d_w, MAXT, d_cnt, s) : native_router_multi(d_l, d_ids, d_w, MAXT, 512, 10, s);
             cudaStreamSynchronize(s);
             cudaEventRecord(a, s);
-            for (int i = 0; i < kRuns; ++i) pass ? route_prior_top10(d_l, held, 1.5f, d_ids, d_w, MAXT, d_cnt, s) : native_router_top10_multi(d_l, d_ids, d_w, MAXT, s);
+            for (int i = 0; i < kRuns; ++i) pass ? route_prior_top10(d_l, held, 1.5f, d_ids, d_w, MAXT, d_cnt, s) : native_router_multi(d_l, d_ids, d_w, MAXT, 512, 10, s);
             cudaEventRecord(b, s);
             cudaEventSynchronize(b);
             float ms = 0;
             cudaEventElapsedTime(&ms, a, b);
-            std::printf("route_prior_parity: bench %d tokens, %s: %.2f us per launch\n", MAXT, pass ? "route_prior_top10 (4 tables, counters)" : "native_router_top10_multi", 1000.0 * ms / kRuns);
+            std::printf("route_prior_parity: bench %d tokens, %s: %.2f us per launch\n", MAXT, pass ? "route_prior_top10 (4 tables, counters)" : "native_router_multi", 1000.0 * ms / kRuns);
         }
     }
     return bad == 0 && swapped > 0 ? 0 : 1;

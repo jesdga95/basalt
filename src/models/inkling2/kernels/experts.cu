@@ -116,12 +116,52 @@ __global__ void __launch_bounds__(256) finish_rows_kernel(Finish f, int n_segs) 
     }
 }
 
-// The tile shapes by the call's pairs: few pairs (a single conversation's window) take 8-entry tiles of 64 rows and
-// three stages; more take 16-entry tiles of 128 rows; a wide batch 32-entry tiles of 128 rows NVFP4 (an item reads its
-// entries' activations once for twice the weight rows), 64 MXFP8. Every shape gives an entry the same bits. MXFP8 rows
-// are twice the bytes: two stages for the wider tiles.
-constexpr int kSmallPairs = 128, kWidePairs = 1024;
-template<int TY, int K> using Small = xt::Cfg<TY, K, 8, 64, 3>;
+// The finish of a window of few rows, all rows at once: a block a row and 256 channels, each thread forming the sums of
+// the rows its convolution reads as finish does (the bits of finish_rows_kernel).
+__global__ void __launch_bounds__(256) finish_row_kernel(Finish f) {
+    const int r = (int) blockIdx.x, c = (int) blockIdx.y * 256 + (int) threadIdx.x;
+    const MoeFinish& a = f.a;
+    float tap[kConv];   // weights: read before the wait
+#pragma unroll
+    for (int j = 0; j < kConv; ++j) tap[j] = a.taps[c * kConv + (kConv - 1 - j)];
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const int s = f.seg(r);
+    int r0, r1;
+    f.span(s, r0, r1);
+    const bk::WindowSegs& at = seg_table(a.seg);
+    float* const ring = at.n > 0 ? a.seg.c[s].m_ring : a.ring;
+    float acc = 0.f, x0 = 0.f;
+#pragma unroll
+    for (int j = 0; j < kConv; ++j) {
+        float x;
+        if (r - j >= r0) {
+            x = 0.f;
+            for (int q = 0; q < a.k; ++q) x = fmaf(a.w[(r - j) * a.k + q], __ldcg(a.rows + ((size_t) (r - j) * a.k + q) * kWidth + c), x);
+        } else {
+            const int p = a.pos[r] - j;
+            x = p < 0 ? 0.f : ring[(size_t) (p % kConvRing) * kWidth + c];
+        }
+        if (j == 0) x0 = x;
+        acc = fmaf(tap[j], x, acc);
+    }
+    const size_t i = (size_t) r * kWidth + c;
+    const float y = __fmul_rn(acc + x0, rsqrtf((float) kConv + 1.f)) + a.resid[i];
+    a.out[i] = y;
+    if (a.tap) a.tap[i] = y;
+    ring[(size_t) (a.pos[r] % kConvRing) * kWidth + c] = x0;   // a window's slots: none its rows read before it
+}
+
+// The tile shapes by the call's pairs (rows x the experts a row takes). Few pairs (a single conversation's window) take
+// 8-entry tiles, whose weights are most of the bytes: the fewest pairs (kNarrowPairs) take the shallow tiles that keep
+// up with so few experts' weights, more take deeper pipelines (NVFP4 gate/up) or wider items (MXFP8) so more weight
+// bytes are in flight. More pairs take 16-entry tiles; a wide batch 32-entry tiles (NVFP4: an item reads its entries'
+// activations once for twice the weight rows). Every shape gives an entry the same bits. MXFP8 rows are twice the
+// bytes: two stages for the wider tiles.
+constexpr int kNarrowPairs = 24, kSmallPairs = 128, kWidePairs = 1024;
+template<int TY, int K> using Narrow = xt::Cfg<TY, K, 8, 64, 3>;
+template<int TY, int K> using Small = xt::Cfg<TY, K, 8, TY == xt::kNvfp4 ? 64 : 128, 3>;
+template<int TY, int K> using SmallGu = xt::Cfg<TY, K, 8, TY == xt::kNvfp4 ? 64 : 128, TY == xt::kNvfp4 ? 8 : 3>;
 template<int TY, int K> using Mid = xt::Cfg<TY, K, 16, 128, 2>;
 template<int TY, int K> using Wide = xt::Cfg<TY, K, 32, TY == xt::kNvfp4 ? 128 : 64, 2>;
 
@@ -184,9 +224,12 @@ void experts_gate_up(const ExpertCall& e, void* stream) {
     check_call(e, "experts_gate_up");
     cudaStream_t s = (cudaStream_t) stream;
     const bool mx = e.L.gu_type == xt::kMxfp8;
-    if (e.pairs < kSmallPairs) {
-        if (mx) gate_up_one<xt::kMxfp8, Small<xt::kMxfp8, kWidth>>(e, s);
-        else gate_up_one<xt::kNvfp4, Small<xt::kNvfp4, kWidth>>(e, s);
+    if (e.pairs < kNarrowPairs) {
+        if (mx) gate_up_one<xt::kMxfp8, Narrow<xt::kMxfp8, kWidth>>(e, s);
+        else gate_up_one<xt::kNvfp4, Narrow<xt::kNvfp4, kWidth>>(e, s);
+    } else if (e.pairs < kSmallPairs) {
+        if (mx) gate_up_one<xt::kMxfp8, SmallGu<xt::kMxfp8, kWidth>>(e, s);
+        else gate_up_one<xt::kNvfp4, SmallGu<xt::kNvfp4, kWidth>>(e, s);
     } else if (e.pairs < kWidePairs) {
         if (mx) gate_up_one<xt::kMxfp8, Mid<xt::kMxfp8, kWidth>>(e, s);
         else gate_up_one<xt::kNvfp4, Mid<xt::kNvfp4, kWidth>>(e, s);
@@ -210,6 +253,14 @@ Finish finish_of(const ExpertCall& e, const MoeFinish& mf, int rows) {
 
 void experts_finish(const ExpertCall& e, const MoeFinish& mf, int rows, void* stream) {
     if (rows <= 0 || rows > kBatchRows || mf.k * rows != e.pairs) throw std::runtime_error("inkling2 experts_finish: rows");
+    // two to a few rows: a block a row (the rows side by side); one row, or more: a block a segment's channels (each
+    // row's sum formed once; a single row gains nothing from the row split)
+    if (e.pairs < kSmallPairs && rows > 1) {
+        bk::launch_pdl(finish_row_kernel, dim3((unsigned) rows, kWidth / 256), dim3(256), 0, (cudaStream_t) stream,
+                       finish_of(e, mf, rows));
+        check("experts_finish");
+        return;
+    }
     const int n_segs = mf.seg.at.n > 0 ? mf.seg.at.n : mf.seg.n_segs > 0 ? mf.seg.n_segs : 1;
     bk::launch_pdl(finish_rows_kernel, dim3((unsigned) n_segs, kWidth / 256), dim3(256), 0, (cudaStream_t) stream,
                    finish_of(e, mf, rows), n_segs);
@@ -223,9 +274,10 @@ void down_any(const ExpertCall& e, const MoeFinish& mf, int rows, bool fin, void
     cudaStream_t s = (cudaStream_t) stream;
     const Finish f = finish_of(e, mf, rows);
     const bool mx = e.L.gu_type == xt::kMxfp8;
-    if (e.pairs < kSmallPairs) {
-        if (mx) down_one<xt::kMxfp8, Small<xt::kMxfp8, kFf>>(e, f, fin, s);
-        else down_one<xt::kNvfp4, Small<xt::kNvfp4, kFf>>(e, f, fin, s);
+    if (e.pairs < kSmallPairs) {   // the NVFP4 down's small shape is the narrow one
+        if (!mx) down_one<xt::kNvfp4, Small<xt::kNvfp4, kFf>>(e, f, fin, s);
+        else if (e.pairs < kNarrowPairs) down_one<xt::kMxfp8, Narrow<xt::kMxfp8, kFf>>(e, f, fin, s);
+        else down_one<xt::kMxfp8, Small<xt::kMxfp8, kFf>>(e, f, fin, s);
     } else if (e.pairs < kWidePairs) {
         if (mx) down_one<xt::kMxfp8, Mid<xt::kMxfp8, kFf>>(e, f, fin, s);
         else down_one<xt::kNvfp4, Mid<xt::kNvfp4, kFf>>(e, f, fin, s);

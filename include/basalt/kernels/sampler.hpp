@@ -1,9 +1,15 @@
 // include/basalt/kernels/sampler.hpp - the sampler chain, host-callable.
 //
-//     penalties -> top_k -> top_p -> min_p -> temperature -> pick
+//     penalties -> top_k -> top_a -> tfs -> typical -> top_p -> min_p -> temperature -> xtc -> pick
 //
-// llama.cpp's default chain: ONE penalties stage, first, and temperature AFTER the truncation filters;
-// top_p cuts before min_p.  `src/kernels/cuda/sampler.cu` has the details and `sampler_parity` pins them.
+// koboldcpp's default chain (SampleLogits): ONE penalties stage, first; top_a, tfs and typical over the
+// top_k survivors; top_p cuts before min_p; the temperature stage; xtc last, reading that stage's
+// probabilities (llama_sample_xtc_apply: it drops the tokens at or above the threshold but the least likely
+// of them).  The temperature stage is temperature, or koboldcpp's dynatemp + smoothing when their keys are
+// set (the temperature-0 greedy path never reaches the tail).  tfs/typical/top_a/xtc are list-scoped
+// like koboldcpp's: they run on the top_k survivors, so they need top_k <= 64 (the narrow path) and are
+// refused wider.  `src/kernels/cuda/sampler.cu` has the details; `sampler_parity` pins the chain and
+// `tools/koboldcpp_sampler_reference.py` measures its distributions against koboldcpp's definitions.
 #pragma once
 
 #include <algorithm>
@@ -22,22 +28,52 @@ struct SamplerParams {
     float top_p = 0.95f;         // 1.0 disables the filter
     float min_p = 0.0f;          // 0 disables; keeps tokens with p >= min_p * p_max (a prefix of the top_k list)
     float temperature = 1.0f;    // <= 0 means greedy
+    // Per-phase sampling (serve's `thinking_temperature`): while the reply is inside its thinking block the
+    // sampler draws at think_temperature, and think_close_id - the `</think>` token - ends it, after which
+    // `temperature` applies.  A negative value disables the phase (the plain single-temperature path).
+    float think_temperature = -1.0f;
+    int32_t think_close_id = -1;   // a single-token closing tag (a special token), when the vocabulary has one
+    int32_t think_close_seq[4] = {-1, -1, -1, -1};   // or the closing tag spelled as ordinary tokens
+    int32_t think_close_seq_n = 0;                   // (e.g. "</", "think", ">"); 0 disables the sequence
+
     int min_keep = 1;            // top_p keeps at least this many
+    // The horde/koboldcpp truncation filters, list-scoped (the top_k survivors, in selection order).  All off
+    // at 0 (or typical at >= 1, tfs at >= 1).  xtc runs after the temperature stage, as in koboldcpp: with
+    // chance xtc_prob it drops the tokens whose probability is at least xtc_thresh but the least likely of
+    // them (llama_sample_xtc_apply), its draw from a Philox stream tagged apart from the pick's.  typical
+    // keeps the tokens nearest the list's entropy; they need the narrow path (k <= 64).
+    float tfs_z = 0.0f;          // tail-free sampling's z: cut where the normalized second-derivative mass passes z
+                                // (koboldcpp's default 1 is off; 0 too)
+    float typical_p = 0.0f;      // locally typical: keep the smallest shifted-score set holding this much mass
+    float top_a = 0.0f;          // keep p >= top_a * p_max^2
+    float xtc_prob = 0.0f;       // chance of dropping the top tokens at/above xtc_thresh (0..0.5)
+    float xtc_thresh = 0.1f;
+    // The temperature stage, koboldcpp's dynamic temperature and smoothing (sample_entropy/sample_temperature):
+    // dynatemp off when dyna_low == dyna_high; else temp' = low + (high-low) * (normalized list entropy)^exp.
+    // smoothing then reshapes the divided logits: l' = -(k*sf*(l-h)^2) + (s*sf*(l-h)^3) + h, h their max,
+    // k = (3-curve)/2, s = (curve-1)/2, and the pick softmaxes those.  temperature 0 (greedy) never reaches here.
+    float dyna_low = 0.0f;
+    float dyna_high = 0.0f;
+    float dyna_exp = 1.0f;
+    float smooth_factor = 0.0f;  // 0 disables the smoothing transform
+    float smooth_curve = 1.0f;
     int penalty_last_n = 0;      // 0 disables; the window over `history` to count occurrences in
     float penalty_repeat = 1.0f;
     float penalty_freq = 0.0f;
     float penalty_present = 0.0f;
     uint64_t seed = 0;           // drives Philox, which is counter-based on (seed, token index)
     uint64_t counter = 0;        // absolute draw index of row 0; advance across decode calls
+    const int32_t* row_offsets = nullptr;   // optional device array [n_tokens] of draw offsets (tree depth) instead of row index
     bool greedy = false;
     const float* logit_bias = nullptr;   // optional device array [n_vocab] added to the logits first; -inf bans
+    const uint32_t* allow_mask = nullptr;   // optional device bitmask [(n_vocab + 31) / 32]: bit (v & 31) of word (v >> 5) == 0 bans (-inf)
     int* top_ids = nullptr;      // optional device array [n_tokens][n_top]: the sampled path's kept list, best first,
     int n_top = 0;               // -1 after it (0..32 ids per row; the greedy path leaves it unwritten)
     // Drawn drafts (speculative sampling), device arrays: rows t < n_drawn carry the draft drafts[t] (the token after
     // row t), drawn from the proposal q_p[t][j] over the ids q_ids[t][j], j < q_n.  Such a row keeps its draft with
     // probability min(1, p(d) / q(d)) and otherwise draws from max(p - q, 0) renormalized: its token has the row's
-    // distribution p exactly and is the draft whenever the draft is kept.  The sampled path's narrow lists only (64 or
-    // fewer); the greedy path ignores them.
+    // distribution p exactly and is the draft whenever the draft is kept.  Supported on both narrow and wide lists;
+    // the greedy path ignores them.
     // The request lets its drafter draw drafts for the rows above.  The reply then has the model's distribution, but which
     // tokens come out depends on the windows the draft policy picked, so a request that fixes its seed (a reproducible
     // reply) leaves this off and its drafts are kept only where the row's own draw is the draft.
@@ -77,6 +113,16 @@ void sample_tokens_probe(const float* logits, int n_tokens, int n_vocab, const i
 void sample_tokens_split(int split, const float* logits, int n_tokens, int n_vocab, const int* history,
                          int history_len, const SamplerParams& p, int* out, const int* query, int n_query, float* qprob,
                          void* stream);
+
+// One launch for the sampled rows of a batch window, each row its own SamplerParams (seed, draw counter, top_k, penalties
+// ..) and so bit for bit the one-row sample_tokens call of that row: `host_params` (copied to the stream; it must stay readable until the call returns) is one entry per row, row t
+// reads logits[t], history[t] (a row whose params carry penalty_last_n 0 ignores it) and writes out[t].  A greedy row (or
+// temperature <= 0) is left to the caller.  sample_rows_supported says (from the host copy of the params) whether the
+// launch can take these rows: no more than the split's rows, a list of 32 or fewer, no drawn drafts, the stream not
+// capturing; when false the caller samples row by row.
+bool sample_rows_supported(const SamplerParams* host, int n_rows, int n_vocab, void* stream);
+void sample_rows_sorted(const float* logits, int n_rows, int n_vocab, const int* history, int history_len,
+                        const SamplerParams* host_params, int* out, void* stream);
 
 // The wide path's buffers on `stream` (about 16 bytes per vocabulary entry plus the sort's), made now: false when the
 // memory cannot be had.  A request that samples a list longer than 64 entries reserves them before its first window.

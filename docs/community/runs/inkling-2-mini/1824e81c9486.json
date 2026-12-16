@@ -1,0 +1,34 @@
+{
+  "submitter": "sweatybridge",
+  "date": "2026-11-29",
+  "commit": "111b050dac",
+  "preset": "community-1",
+  "model": "Inkling-2-Mini",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "5.0 x16"
+    }
+  ],
+  "ram_gib": 31,
+  "cpu": "AMD Ryzen 7 9800X3D, 8 cores",
+  "ram_gbps": 58.5,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 8241.7,
+  "prefill_64k_tps": 8915.2,
+  "decode_tps": 300.0,
+  "decode_conv_tps": 183.8,
+  "decode_struct_tps": 387.0,
+  "decode_prose_tps": 157.5,
+  "accept_conv_pct": 64.9,
+  "accept_struct_pct": 89.6,
+  "accept_prose_pct": 46.9,
+  "draft_len_conv": 1.5,
+  "draft_len_struct": 6.5,
+  "draft_len_prose": 1.3,
+  "engine_args": "--gpu 0 --max-context 63233 --kv int8"
+}

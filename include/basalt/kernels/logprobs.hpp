@@ -23,7 +23,7 @@
 
 namespace basalt::kernels {
 
-constexpr int kLogprobMaxTop = 20;
+constexpr int kLogprobMaxTop = 64;
 constexpr int kLogprobStride = 2 + 2 * kLogprobMaxTop;
 constexpr int kLogprobChunk = 2048;
 

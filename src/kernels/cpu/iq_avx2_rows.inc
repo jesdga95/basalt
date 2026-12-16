@@ -82,6 +82,15 @@ inline float hsum8(__m256 v) {
     return _mm_cvtss_f32(s);
 }
 
+// ggml_cpu_dots.c's hsum_float_8, bit for bit: used by the exact multi-token down rows.
+inline float hsum8_ggml(__m256 v) {
+    __m128 r = _mm256_extractf128_ps(v, 1);
+    r = _mm_add_ps(r, _mm256_castps256_ps128(v));
+    r = _mm_add_ps(r, _mm_movehl_ps(r, r));
+    r = _mm_add_ss(r, _mm_movehdup_ps(r));
+    return _mm_cvtss_f32(r);
+}
+
 // The int16 products of a maddubs times a scale, summed in pairs into the int32 accumulator: one `madd` and one `add`,
 // or the single AVX-VNNI instruction that is exactly that (no saturation in either).
 inline __m256i iq_acc(__m256i acc, __m256i prod16, __m256i scale16) {
@@ -118,7 +127,7 @@ template <int TY> struct Fmt32;
 template <> struct Fmt32<16> {   // IQ2_XXS: d, qs[32] u16
     static constexpr int bytes = 66;
     static constexpr float K = 0.125f;
-    static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
+    BASALT_FORCEINLINE static void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
         const uint8_t* q = b + 2 + 16 * j + 8 * half;
         const uint32_t w0 = u32(q), w1 = u32(q + 4);
         g = _mm256_set_epi64x((long long) iq2xxs_grid[w0 >> 24], (long long) iq2xxs_grid[(w0 >> 16) & 255],
@@ -132,7 +141,7 @@ template <> struct Fmt32<16> {   // IQ2_XXS: d, qs[32] u16
 template <> struct Fmt32<17> {   // IQ2_XS: d, qs[32] u16 (9-bit grid index + 7-bit sign index), scales[8]
     static constexpr int bytes = 74;
     static constexpr float K = 0.125f;
-    static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
+    BASALT_FORCEINLINE static void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
         uint16_t v[8];
         std::memcpy(v, b + 2 + 16 * j, 16);
         const int o = 4 * half;
@@ -149,7 +158,7 @@ template <> struct Fmt32<17> {   // IQ2_XS: d, qs[32] u16 (9-bit grid index + 7-
 template <> struct Fmt32<22> {   // IQ2_S: d, qs[64] (32 grid bytes, 32 sign bytes), qh[8], scales[8]
     static constexpr int bytes = 82;
     static constexpr float K = 0.125f;
-    static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
+    BASALT_FORCEINLINE static void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
         const uint8_t* qs = b + 2 + 8 * j + 4 * half;
         const uint8_t h = b[66 + 2 * j + half];
 #if BASALT_IQ_BMI2
@@ -170,7 +179,7 @@ template <> struct Fmt32<22> {   // IQ2_S: d, qs[64] (32 grid bytes, 32 sign byt
 template <> struct Fmt32<18> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 7-bit sign index + 4-bit scale)
     static constexpr int bytes = 98;
     static constexpr float K = 0.25f;
-    static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
+    BASALT_FORCEINLINE static void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
         const uint8_t* q = b + 2 + 16 * j + 8 * half;
         g = _mm256_set_epi32((int) iq3xxs_grid[q[7]], (int) iq3xxs_grid[q[6]], (int) iq3xxs_grid[q[5]], (int) iq3xxs_grid[q[4]],
                              (int) iq3xxs_grid[q[3]], (int) iq3xxs_grid[q[2]], (int) iq3xxs_grid[q[1]], (int) iq3xxs_grid[q[0]]);
@@ -184,7 +193,7 @@ template <> struct Fmt32<18> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 
 template <> struct Fmt32<21> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4]
     static constexpr int bytes = 110;
     static constexpr float K = 1.0f;
-    static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
+    BASALT_FORCEINLINE static void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
         const uint8_t* q = b + 2 + 16 * j + 8 * half;
         const uint32_t h = b[66 + 2 * j + half];
 #if BASALT_IQ_BMI2
@@ -211,53 +220,87 @@ template <> struct Fmt32<23> {   // IQ4_XS: d, scales_h, scales_l[4], qs[128] - 
     // becoming a float multiply per sub-block, and the codebook sign is carried the way iq4nl_rows does it.
     static constexpr int bytes = 136;
     static constexpr float K = 1.0f;
-    static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
+    BASALT_FORCEINLINE static void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
         const int H = 2 * j + half;   // the eight 32-value sub-blocks, in the order the activation bytes come
-        const __m128i values = _mm_loadu_si128((const __m128i*) kvalues_iq4nl);
-        const __m128i bits = _mm_loadu_si128((const __m128i*) (b + 8 + 16 * H));
-        const __m128i m4 = _mm_set1_epi8(0x0f);
-        const __m256i q4 = _mm256_inserti128_si256(
-            _mm256_castsi128_si256(_mm_shuffle_epi8(values, _mm_and_si128(bits, m4))),
-            _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(bits, 4), m4)), 1);
-        g   = _mm256_sign_epi8(q4, q4);                       // |w|, the unsigned operand of maddubs
-        sgn = _mm256_sign_epi8(_mm256_set1_epi8(1), q4);      // w's sign, applied to the activation
+        const __m256i values = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kvalues_iq4nl));
+        const __m256i m4 = _mm256_set1_epi8(0x0f);
+        const __m256i nibble = _mm256_setr_epi32(0, 0, 0, 0, 4, 4, 4, 4);
+        const __m256i bits = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) (b + 8 + 16 * H)));
+        const __m256i q4 = _mm256_shuffle_epi8(values, _mm256_and_si256(_mm256_srlv_epi32(bits, nibble), m4));
+        g   = _mm256_abs_epi8(q4);   // |w|, the unsigned operand of maddubs (kvalues_iq4nl has no -128)
+        sgn = q4;                    // kvalues_iq4nl has no 0, so vpsignb(yv, q4) applies w's sign directly
         const int ls = ((b[4 + (H >> 1)] >> (4 * (H & 1))) & 0xf) | (((u16(b + 2) >> (2 * H)) & 3) << 4);
         sc = _mm256_set1_epi16((short) (ls - 32));
     }
 };
 
-template <int TY, int NT>
+template <int TY, int NT, int Half>
+BASALT_FORCEINLINE void row_dot_half(const uint8_t* blk, int j, const block_q8_K* const* y, int i,
+                                     __m256i (&acci)[NT][2]) {
+    __m256i g, sgn, sc;
+    Fmt32<TY>::decode(blk, j, Half, g, sgn, sc);
+    const int off = 64 * j + 32 * Half;
+    for (int t = 0; t < NT; ++t) {
+        const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off));
+        const __m256i ys = _mm256_sign_epi8(yv, sgn);
+        acci[t][Half] = iq_acc(acci[t][Half], _mm256_maddubs_epi16(g, ys), sc);
+    }
+}
+
+template <int TY, int NT, bool Exact = false>
 inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
+    constexpr int kAcc = NT <= 2 ? 2 : 1;
     __m256 accf[NT];
     for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
     for (int i = 0; i < nblocks; ++i) {
         const uint8_t* blk = row + (size_t) i * Fmt32<TY>::bytes;
         rows_ahead(blk + prefetch_ahead);
-        __m256i acci[NT];
-        for (int t = 0; t < NT; ++t) acci[t] = _mm256_setzero_si256();
-        for (int j = 0; j < 4; ++j) {
-            for (int half = 0; half < 2; ++half) {
-                __m256i g, sgn, sc;
-                Fmt32<TY>::decode(blk, j, half, g, sgn, sc);
-                const int off = 64 * j + 32 * half;
-                for (int t = 0; t < NT; ++t) {
-                    const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off));
-                    const __m256i ys = _mm256_sign_epi8(yv, sgn);
-                    acci[t] = iq_acc(acci[t], _mm256_maddubs_epi16(g, ys), sc);
+        __m256i acci[NT][kAcc];
+        for (int t = 0; t < NT; ++t) {
+            acci[t][0] = _mm256_setzero_si256();
+            if constexpr (kAcc == 2) acci[t][1] = _mm256_setzero_si256();
+        }
+        if constexpr (kAcc == 2) {
+            for (int j = 0; j < 4; ++j) {
+                row_dot_half<TY, NT, 0>(blk, j, y, i, acci);
+                row_dot_half<TY, NT, 1>(blk, j, y, i, acci);
+            }
+        } else {
+            for (int j = 0; j < 4; ++j) {
+                for (int half = 0; half < 2; ++half) {
+                    __m256i g, sgn, sc;
+                    Fmt32<TY>::decode(blk, j, half, g, sgn, sc);
+                    const int off = 64 * j + 32 * half;
+                    for (int t = 0; t < NT; ++t) {
+                        const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off));
+                        const __m256i ys = _mm256_sign_epi8(yv, sgn);
+                        acci[t][0] = iq_acc(acci[t][0], _mm256_maddubs_epi16(g, ys), sc);
+                    }
                 }
             }
         }
-        const float dx = h2f(u16(blk)) * Fmt32<TY>::K;
-        for (int t = 0; t < NT; ++t)
-            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(acci[t]), accf[t]);
+        const float dx = Exact ? h2f(u16(blk)) : h2f(u16(blk)) * Fmt32<TY>::K;
+        for (int t = 0; t < NT; ++t) {
+            if constexpr (kAcc == 2) {
+                accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d),
+                                          _mm256_cvtepi32_ps(_mm256_add_epi32(acci[t][0], acci[t][1])), accf[t]);
+            } else {
+                accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(acci[t][0]), accf[t]);
+            }
+        }
     }
-    for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
+    if constexpr (Exact) {
+        for (int t = 0; t < NT; ++t) res[t] = Fmt32<TY>::K * hsum8_ggml(accf[t]);
+    } else {
+        for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
+    }
 }
 
 // ---- IQ3_S (21), IQ3_XXS (18) and IQ2_S (22) a 64-value group at a time: both halves' grid indices in one
 // vector, their grid rows gathered, sign bytes broadcast from the block, the block's scales decoded once, the halves
-// into two accumulators.  The int32 lane sums are row_dot's, added in another order, so every float operation and its
-// operands are unchanged and the output is bitwise row_dot's.
+// into two accumulators at NT <= 2 or two sequential half-sweeps into a single accumulator at NT >= 3.  The int32 lane
+// sums are row_dot's, added in another order, so every float operation and its operands are unchanged and the output is
+// bitwise row_dot's.
 
 // 32 sign bits at p -> 32 bytes of -1 (bit set) / +1, as sgn_vec
 inline __m256i sgn_at(const uint8_t* p, __m256i spread, __m256i bsel, __m256i one8) {
@@ -273,10 +316,20 @@ struct SgnConsts {
     __m256i one8 = _mm256_set1_epi8(1);
 };
 
-// one 64-value group's two halves for every token: g the grid magnitudes, s the signs, c the int16 scales
+// one 32-value half for every token into the single int32 accumulator (NT >= 3)
 template <int NT>
-inline void group_tokens(__m256i (&acc)[NT][2], const block_q8_K* const* y, int i, int off, __m256i g0, __m256i s0,
-                         __m256i c0, __m256i g1, __m256i s1, __m256i c1) {
+BASALT_FORCEINLINE void half_tokens(__m256i (&acc)[NT][1], const block_q8_K* const* y, int i, int off, __m256i g,
+                                    __m256i s, __m256i c) {
+    for (int t = 0; t < NT; ++t) {
+        const int8_t* yq = y[t][i].qs + off;
+        acc[t][0] = iq_acc(acc[t][0], _mm256_maddubs_epi16(g, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) yq), s)), c);
+    }
+}
+
+// one 64-value group's two halves for every token into dual int32 accumulators (NT <= 2)
+template <int NT>
+BASALT_FORCEINLINE void group_tokens(__m256i (&acc)[NT][2], const block_q8_K* const* y, int i, int off, __m256i g0,
+                                     __m256i s0, __m256i c0, __m256i g1, __m256i s1, __m256i c1) {
     for (int t = 0; t < NT; ++t) {
         const int8_t* yq = y[t][i].qs + off;
         acc[t][0] = iq_acc(acc[t][0], _mm256_maddubs_epi16(g0, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) yq), s0)), c0);
@@ -284,15 +337,21 @@ inline void group_tokens(__m256i (&acc)[NT][2], const block_q8_K* const* y, int 
     }
 }
 
-template <int NT>
-inline void block_finish(__m256 (&accf)[NT], const __m256i (&acc)[NT][2], const block_q8_K* const* y, int i, float dx) {
-    for (int t = 0; t < NT; ++t)
-        accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(_mm256_add_epi32(acc[t][0], acc[t][1])),
-                                  accf[t]);
+template <int NT, int kAcc>
+inline void block_finish(__m256 (&accf)[NT], const __m256i (&acc)[NT][kAcc], const block_q8_K* const* y, int i, float dx) {
+    for (int t = 0; t < NT; ++t) {
+        if constexpr (kAcc == 2) {
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d),
+                                      _mm256_cvtepi32_ps(_mm256_add_epi32(acc[t][0], acc[t][1])), accf[t]);
+        } else {
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(acc[t][0]), accf[t]);
+        }
+    }
 }
 
-template <int NT>
+template <int NT, bool Exact = false>
 inline void row_dot_iq3s(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
+    constexpr int kAcc = NT <= 2 ? 2 : 1;
     const SgnConsts k;
     const __m256i shl = _mm256_setr_epi32(8, 7, 6, 5, 4, 3, 2, 1), shr = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
     const __m256i bit8 = _mm256_set1_epi32(0x100);
@@ -307,8 +366,11 @@ inline void row_dot_iq3s(const uint8_t* row, int nblocks, const block_q8_K* cons
         const __m128i s = _mm_cvtsi32_si128((int) u32(blk + 106));
         const __m128i nib = _mm_unpacklo_epi8(_mm_and_si128(s, m4), _mm_and_si128(_mm_srli_epi16(s, 4), m4));
         _mm_store_si128((__m128i*) scl, _mm_cvtepu8_epi16(_mm_add_epi8(_mm_add_epi8(nib, nib), m1)));
-        __m256i acc[NT][2];
-        for (int t = 0; t < NT; ++t) acc[t][0] = acc[t][1] = _mm256_setzero_si256();
+        __m256i acc[NT][kAcc];
+        for (int t = 0; t < NT; ++t) {
+            acc[t][0] = _mm256_setzero_si256();
+            if constexpr (kAcc == 2) acc[t][1] = _mm256_setzero_si256();
+        }
         for (int j = 0; j < 4; ++j) {
             const uint8_t* q = blk + 2 + 16 * j;
             // bit k of qh[2j] (qh[2j + 1]) is bit 8 of index k of the first (second) half
@@ -319,24 +381,39 @@ inline void row_dot_iq3s(const uint8_t* row, int nblocks, const block_q8_K* cons
                                                _mm256_and_si256(_mm256_srlv_epi32(hw, shr), bit8));
             const __m256i g0 = _mm256_i32gather_epi32((const int*) iq3s_grid, i0, 4);
             const __m256i g1 = _mm256_i32gather_epi32((const int*) iq3s_grid, i1, 4);
-            group_tokens<NT>(acc, y, i, 64 * j, g0, sgn_at(blk + 74 + 8 * j, k.spread, k.bsel, k.one8),
-                             _mm256_set1_epi16(scl[2 * j]), g1, sgn_at(blk + 78 + 8 * j, k.spread, k.bsel, k.one8),
-                             _mm256_set1_epi16(scl[2 * j + 1]));
+            if constexpr (kAcc == 2) {
+                group_tokens<NT>(acc, y, i, 64 * j, g0, sgn_at(blk + 74 + 8 * j, k.spread, k.bsel, k.one8),
+                                 _mm256_set1_epi16(scl[2 * j]), g1, sgn_at(blk + 78 + 8 * j, k.spread, k.bsel, k.one8),
+                                 _mm256_set1_epi16(scl[2 * j + 1]));
+            } else {
+                half_tokens<NT>(acc, y, i, 64 * j, g0, sgn_at(blk + 74 + 8 * j, k.spread, k.bsel, k.one8),
+                                _mm256_set1_epi16(scl[2 * j]));
+                half_tokens<NT>(acc, y, i, 64 * j + 32, g1, sgn_at(blk + 78 + 8 * j, k.spread, k.bsel, k.one8),
+                                _mm256_set1_epi16(scl[2 * j + 1]));
+            }
         }
-        block_finish<NT>(accf, acc, y, i, h2f(u16(blk)) * Fmt32<21>::K);
+        block_finish<NT, kAcc>(accf, acc, y, i, Exact ? h2f(u16(blk)) : h2f(u16(blk)) * Fmt32<21>::K);
     }
-    for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
+    if constexpr (Exact) {
+        for (int t = 0; t < NT; ++t) res[t] = Fmt32<21>::K * hsum8_ggml(accf[t]);
+    } else {
+        for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
+    }
 }
 
-template <int NT>
+template <int NT, bool Exact = false>
 inline void row_dot_iq3xxs(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
+    constexpr int kAcc = NT <= 2 ? 2 : 1;
     __m256 accf[NT];
     for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
     for (int i = 0; i < nblocks; ++i) {
         const uint8_t* blk = row + (size_t) i * Fmt32<18>::bytes;
         rows_ahead(blk + prefetch_ahead);
-        __m256i acc[NT][2];
-        for (int t = 0; t < NT; ++t) acc[t][0] = acc[t][1] = _mm256_setzero_si256();
+        __m256i acc[NT][kAcc];
+        for (int t = 0; t < NT; ++t) {
+            acc[t][0] = _mm256_setzero_si256();
+            if constexpr (kAcc == 2) acc[t][1] = _mm256_setzero_si256();
+        }
         for (int j = 0; j < 4; ++j) {
             const uint8_t* q = blk + 2 + 16 * j;
             const uint32_t w0 = u32(blk + 66 + 8 * j), w1 = u32(blk + 70 + 8 * j);   // the halves' sign/scale words
@@ -346,22 +423,34 @@ inline void row_dot_iq3xxs(const uint8_t* row, int nblocks, const block_q8_K* co
                                                       _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) (q + 8))), 4);
             const __m256i s0 = _mm256_set_epi64x((long long) even_signs.v[(w0 >> 21) & 127], (long long) even_signs.v[(w0 >> 14) & 127],
                                                  (long long) even_signs.v[(w0 >> 7) & 127], (long long) even_signs.v[w0 & 127]);
-            const __m256i s1 = _mm256_set_epi64x((long long) even_signs.v[(w1 >> 21) & 127], (long long) even_signs.v[(w1 >> 14) & 127],
-                                                 (long long) even_signs.v[(w1 >> 7) & 127], (long long) even_signs.v[w1 & 127]);
-            group_tokens<NT>(acc, y, i, 64 * j, g0, s0, sc32(2 * (int) (w0 >> 28) + 1), g1, s1, sc32(2 * (int) (w1 >> 28) + 1));
+            if constexpr (kAcc == 2) {
+                const __m256i s1 = _mm256_set_epi64x((long long) even_signs.v[(w1 >> 21) & 127], (long long) even_signs.v[(w1 >> 14) & 127],
+                                                     (long long) even_signs.v[(w1 >> 7) & 127], (long long) even_signs.v[w1 & 127]);
+                group_tokens<NT>(acc, y, i, 64 * j, g0, s0, sc32(2 * (int) (w0 >> 28) + 1), g1, s1, sc32(2 * (int) (w1 >> 28) + 1));
+            } else {
+                half_tokens<NT>(acc, y, i, 64 * j, g0, s0, sc32(2 * (int) (w0 >> 28) + 1));
+                const __m256i s1 = _mm256_set_epi64x((long long) even_signs.v[(w1 >> 21) & 127], (long long) even_signs.v[(w1 >> 14) & 127],
+                                                     (long long) even_signs.v[(w1 >> 7) & 127], (long long) even_signs.v[w1 & 127]);
+                half_tokens<NT>(acc, y, i, 64 * j + 32, g1, s1, sc32(2 * (int) (w1 >> 28) + 1));
+            }
         }
-        block_finish<NT>(accf, acc, y, i, h2f(u16(blk)) * Fmt32<18>::K);
+        block_finish<NT, kAcc>(accf, acc, y, i, Exact ? h2f(u16(blk)) : h2f(u16(blk)) * Fmt32<18>::K);
     }
-    for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
+    if constexpr (Exact) {
+        for (int t = 0; t < NT; ++t) res[t] = Fmt32<18>::K * hsum8_ggml(accf[t]);
+    } else {
+        for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
+    }
 }
 
-template <int NT>
+template <int NT, bool Exact = false>
 inline void row_dot_iq2s(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     static const uint8_t k_sc[128] = {   // half H -> scale bytes 2H (lanes 0-7), 2H+1 (lanes 8-15)
         0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
         4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7,
         8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11,
         12, 12, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13, 13, 13, 13, 14, 14, 14, 14, 14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15 };
+    constexpr int kAcc = NT <= 2 ? 2 : 1;
     const SgnConsts k;
     // lanes 0-3 take the first half's qh byte, 4-7 the second's; index k's bits 8-9 are bits 2k, 2k+1 of it
     const __m256i hsel = _mm256_setr_epi32(0, 0, 0, 0, 8, 8, 8, 8), hsh = _mm256_setr_epi32(8, 6, 4, 2, 8, 6, 4, 2);
@@ -375,23 +464,39 @@ inline void row_dot_iq2s(const uint8_t* row, int nblocks, const block_q8_K* cons
         __m128i st = _mm_set1_epi64x((long long) u64(blk + 74));
         st = _mm_unpacklo_epi8(_mm_and_si128(st, m4), _mm_and_si128(_mm_srli_epi16(st, 4), m4));
         const __m128i scales = _mm_add_epi8(_mm_slli_epi16(st, 1), m1);
-        __m256i acc[NT][2];
-        for (int t = 0; t < NT; ++t) acc[t][0] = acc[t][1] = _mm256_setzero_si256();
+        __m256i acc[NT][kAcc];
+        for (int t = 0; t < NT; ++t) {
+            acc[t][0] = _mm256_setzero_si256();
+            if constexpr (kAcc == 2) acc[t][1] = _mm256_setzero_si256();
+        }
         for (int j = 0; j < 4; ++j) {
             const __m256i hw = _mm256_srlv_epi32(_mm256_set1_epi32((int) u16(blk + 66 + 2 * j)), hsel);
             const __m256i idx = _mm256_or_si256(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) (blk + 2 + 8 * j))),
                                                 _mm256_and_si256(_mm256_sllv_epi32(hw, hsh), m300));
             const __m256i g0 = _mm256_i32gather_epi64((const long long*) iq2s_grid, _mm256_castsi256_si128(idx), 8);
             const __m256i g1 = _mm256_i32gather_epi64((const long long*) iq2s_grid, _mm256_extracti128_si256(idx, 1), 8);
-            group_tokens<NT>(acc, y, i, 64 * j,
-                             g0, sgn_at(blk + 34 + 8 * j, k.spread, k.bsel, k.one8),
-                             _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, _mm_loadu_si128((const __m128i*) k_sc + 2 * j))),
-                             g1, sgn_at(blk + 38 + 8 * j, k.spread, k.bsel, k.one8),
-                             _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, _mm_loadu_si128((const __m128i*) k_sc + 2 * j + 1))));
+            if constexpr (kAcc == 2) {
+                group_tokens<NT>(acc, y, i, 64 * j,
+                                 g0, sgn_at(blk + 34 + 8 * j, k.spread, k.bsel, k.one8),
+                                 _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, _mm_loadu_si128((const __m128i*) k_sc + 2 * j))),
+                                 g1, sgn_at(blk + 38 + 8 * j, k.spread, k.bsel, k.one8),
+                                 _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, _mm_loadu_si128((const __m128i*) k_sc + 2 * j + 1))));
+            } else {
+                half_tokens<NT>(acc, y, i, 64 * j,
+                                g0, sgn_at(blk + 34 + 8 * j, k.spread, k.bsel, k.one8),
+                                _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, _mm_loadu_si128((const __m128i*) k_sc + 2 * j))));
+                half_tokens<NT>(acc, y, i, 64 * j + 32,
+                                g1, sgn_at(blk + 38 + 8 * j, k.spread, k.bsel, k.one8),
+                                _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, _mm_loadu_si128((const __m128i*) k_sc + 2 * j + 1))));
+            }
         }
-        block_finish<NT>(accf, acc, y, i, h2f(u16(blk)) * Fmt32<22>::K);
+        block_finish<NT, kAcc>(accf, acc, y, i, Exact ? h2f(u16(blk)) : h2f(u16(blk)) * Fmt32<22>::K);
     }
-    for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
+    if constexpr (Exact) {
+        for (int t = 0; t < NT; ++t) res[t] = Fmt32<22>::K * hsum8_ggml(accf[t]);
+    } else {
+        for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
+    }
 }
 
 // ---- IQ2_XS (17) with ggml's vectorized sign decode (arch/x86/quants.c, ggml_vec_dot_iq2_xs_q8_K):
@@ -399,8 +504,8 @@ inline void row_dot_iq2s(const uint8_t* row, int nblocks, const block_q8_K* cons
 // shifts, a xor and ggml's bit_helper pshufb) and the per-half sign vectors come out of shuffles of one
 // 32-byte load.  The 8 scale bytes become all 16 half-scales with ggml's unpack trick.  The grid lookups
 // stay scalar loads into set_epi64x (ggml does the same).  Every token still only pays a load, a sign,
-// a maddubs, a madd and an add per half, into alternating accumulators.
-template <int NT>
+// a maddubs, a madd and an add per half, into alternating accumulators (a single accumulator at NT >= 3).
+template <int NT, bool Exact = false>
 inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     static const uint8_t bit_sel[32] = {
         1, 2, 4, 8, 16, 32, 64, (uint8_t) 0x80, 1, 2, 4, 8, 16, 32, 64, (uint8_t) 0x80,
@@ -442,8 +547,10 @@ inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* con
         __m128i st = _mm_set1_epi64x((long long) u64(blk + 66));
         st = _mm_unpacklo_epi8(_mm_and_si128(st, m4), _mm_and_si128(_mm_srli_epi16(st, 4), m4));
         const __m128i scales = _mm_add_epi8(_mm_slli_epi16(st, 1), m1);
-        __m256i acc[NT][2];
-        for (int t = 0; t < NT; ++t) acc[t][0] = acc[t][1] = _mm256_setzero_si256();
+        constexpr int kAcc = NT <= 2 ? 2 : 1;
+        __m256i acc[NT][kAcc];
+        for (int t = 0; t < NT; ++t)
+            for (int c = 0; c < kAcc; ++c) acc[t][c] = _mm256_setzero_si256();
         for (int jj = 0; jj < 2; ++jj) {   // 128 values (16 u16) per step
             const __m256i q2 = _mm256_loadu_si256((const __m256i*) (blk + 2 + 32 * jj));
             const __m256i p7 = _mm256_srli_epi16(q2, 9);              // 7 sign bits per u16, even bytes
@@ -466,28 +573,34 @@ inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* con
                 const __m256i sc = _mm256_cvtepi8_epi16(
                     _mm_shuffle_epi8(scales, _mm_loadu_si128((const __m128i*) k_sc_shuffle + H)));
                 const int off = 128 * jj + 32 * h;
+                const int slot = kAcc == 2 ? (h & 1) : 0;
                 for (int t = 0; t < NT; ++t) {
                     const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off));
                     const __m256i ys = _mm256_sign_epi8(yv, sgn);
-                    acc[t][h & 1] = iq_acc(acc[t][h & 1], _mm256_maddubs_epi16(g, ys), sc);
+                    acc[t][slot] = iq_acc(acc[t][slot], _mm256_maddubs_epi16(g, ys), sc);
                 }
             }
         }
-        const float dx = h2f(u16(blk)) * 0.125f;
-        for (int t = 0; t < NT; ++t)
-            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d),
-                _mm256_cvtepi32_ps(_mm256_add_epi32(acc[t][0], acc[t][1])), accf[t]);
+        const float dx = Exact ? h2f(u16(blk)) : h2f(u16(blk)) * 0.125f;
+        for (int t = 0; t < NT; ++t) {
+            const __m256i sum = kAcc == 2 ? _mm256_add_epi32(acc[t][0], acc[t][1]) : acc[t][0];
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(sum), accf[t]);
+        }
     }
-    for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
+    if constexpr (Exact) {
+        for (int t = 0; t < NT; ++t) res[t] = 0.125f * hsum8_ggml(accf[t]);
+    } else {
+        for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
+    }
 }
 
-template <int TY, int NT, int M>
+template <int TY, int NT, int M, bool Exact = false>
 inline void row_dot_any(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
-    if constexpr (TY == 17)                 row_dot_iq2xs<NT>(row, nblocks, y, res);
-    else if constexpr (TY == 21 && M == 1) row_dot_iq3s<NT>(row, nblocks, y, res);
-    else if constexpr (TY == 18 && M == 1) row_dot_iq3xxs<NT>(row, nblocks, y, res);
-    else if constexpr (TY == 22 && M == 1) row_dot_iq2s<NT>(row, nblocks, y, res);
-    else                                    row_dot<TY, NT>(row, nblocks, y, res);
+    if constexpr (TY == 17)                 row_dot_iq2xs<NT, Exact>(row, nblocks, y, res);
+    else if constexpr (TY == 21 && M == 1) row_dot_iq3s<NT, Exact>(row, nblocks, y, res);
+    else if constexpr (TY == 18 && M == 1) row_dot_iq3xxs<NT, Exact>(row, nblocks, y, res);
+    else if constexpr (TY == 22 && M == 1) row_dot_iq2s<NT, Exact>(row, nblocks, y, res);
+    else                                    row_dot<TY, NT, Exact>(row, nblocks, y, res);
 }
 
 // Gathered grid rows pay on Intel performance cores and lose on efficient ones (core type 0x20 in CPUID leaf 0x1a) and on
@@ -539,13 +652,13 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
     }
 }
 
-template <int TY, int NT, int M>
+template <int TY, int NT, int M, bool Exact = false>
 void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     float res[NT];
     for (int r = r0; r < r1; ++r) {
-        row_dot_any<TY, NT, M>(w + (size_t) r * row_bytes, n / QK_K, y, res);
+        row_dot_any<TY, NT, M, Exact>(w + (size_t) r * row_bytes, n / QK_K, y, res);
         for (int t = 0; t < NT; ++t) out[t][r] = res[t];
     }
 }
@@ -553,7 +666,10 @@ void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act,
 template <int TY, int M>
 void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                 float* const* ff, int r0, int r1) {
-    for (int t0 = 0; t0 < nt; t0 += 8) {
+    if (nt <= 0 || r0 >= r1) return;
+    // Eight tokens a pass decode each weight block once for all of them (a window's tokens, or a prompt's, on the
+    // pool's eight-token jobs); a narrower tile decodes it again for the next tokens.
+    for (int t0 = 0; t0 < nt;) {
         const int k = nt - t0 < 8 ? nt - t0 : 8;
         switch (k) {
             case 1: gu_rows<TY, 1, M>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
@@ -566,21 +682,31 @@ void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n
             case 8: gu_rows<TY, 8, M>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
             default: break;
         }
+        t0 += k;
     }
 }
 
-template <int TY, int M>
+template <int TY, int M, bool Exact = false>
 void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0,
                  int r1) {
-    for (int t0 = 0; t0 < nt; t0 += 4) {
-        const int k = nt - t0 < 4 ? nt - t0 : 4;
+    if (nt <= 0 || r0 >= r1) return;
+    // Eight tokens a pass decode each weight block once for all of them; single int32 accumulators at NT >= 3
+    // keep the inner token sweep in registers through NT = 8 for both M == 0 and M == 1.
+    for (int t0 = 0; t0 < nt;) {
+        const int rem = nt - t0;
+        const int k = rem > 8 ? 8 : rem;
         switch (k) {
-            case 1: dot_rows<TY, 1, M>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
-            case 2: dot_rows<TY, 2, M>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
-            case 3: dot_rows<TY, 3, M>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
-            case 4: dot_rows<TY, 4, M>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+            case 1: dot_rows<TY, 1, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+            case 2: dot_rows<TY, 2, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+            case 3: dot_rows<TY, 3, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+            case 4: dot_rows<TY, 4, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+            case 5: dot_rows<TY, 5, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+            case 6: dot_rows<TY, 6, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+            case 7: dot_rows<TY, 7, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+            case 8: dot_rows<TY, 8, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
             default: break;
         }
+        t0 += k;
     }
 }
 
@@ -616,33 +742,62 @@ inline void iq4nl_pass(const uint8_t* row0, size_t row_bytes, int nb, const bloc
     __m256 acc[R][NT];
     for (int i = 0; i < R; ++i)
         for (int t = 0; t < NT; ++t) acc[i][t] = _mm256_setzero_ps();
-    for (int ib = 0; ib < nb; ++ib) {
-        for (const uint8_t* lim = row0 + (size_t) (ib + 1) * R * sizeof(block_iq4_nl) + prefetch_ahead; pf < lim; pf += 64)
-            _mm_prefetch((const char*) pf, _MM_HINT_T0);
-        __m256i q8[NT];
-        __m256 dyv[NT];
-        for (int t = 0; t < NT; ++t) {
-            q8[t] = _mm256_loadu_si256((const __m256i*) y[t][ib].qs);
-            dyv[t] = _mm256_broadcast_ss(dy + t * iq4nl_max_blocks + ib);
-        }
-        for (int i = 0; i < R; ++i) {
-            const uint8_t* blk = row0 + (size_t) i * row_bytes + (size_t) ib * sizeof(block_iq4_nl);
+    if constexpr (R == 1) {
+        (void) row_bytes;
+        for (int ib = 0; ib < nb; ++ib) {
+            for (const uint8_t* lim = row0 + (size_t) (ib + 1) * sizeof(block_iq4_nl) + prefetch_ahead; pf < lim; pf += 64)
+                _mm_prefetch((const char*) pf, _MM_HINT_T0);
+            const uint8_t* blk = row0 + (size_t) ib * sizeof(block_iq4_nl);
             const __m256i bits = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) (blk + 2)));
             const __m256i q4 = _mm256_shuffle_epi8(values, _mm256_and_si256(_mm256_srlv_epi32(bits, nibble), m4b));
             // lane 0 of the conversion is d; the other lanes hold nibble bytes and are not used
             const __m256 dx = _mm256_broadcastss_ps(_mm_cvtph_ps(_mm_loadl_epi64((const __m128i*) blk)));
 #if BASALT_IQ_VNNI
             for (int t = 0; t < NT; ++t) {
-                const __m256i p = _mm256_dpbusd_avx_epi32(seed[t * iq4nl_max_blocks + ib], q4, q8[t]);
-                acc[i][t] = _mm256_fmadd_ps(_mm256_mul_ps(dx, dyv[t]), _mm256_cvtepi32_ps(p), acc[i][t]);
+                const __m256i q8_t = _mm256_loadu_si256((const __m256i*) y[t][ib].qs);
+                const __m256 dyv_t = _mm256_broadcast_ss(dy + t * iq4nl_max_blocks + ib);
+                const __m256i p = _mm256_dpbusd_avx_epi32(seed[t * iq4nl_max_blocks + ib], q4, q8_t);
+                acc[0][t] = _mm256_fmadd_ps(_mm256_mul_ps(dx, dyv_t), _mm256_cvtepi32_ps(p), acc[0][t]);
             }
 #else
             const __m256i aq = _mm256_sign_epi8(q4, q4);   // |w|: the unsigned operand of maddubs
             for (int t = 0; t < NT; ++t) {
-                const __m256i p = iq_dot4(aq, _mm256_sign_epi8(q8[t], q4));
-                acc[i][t] = _mm256_fmadd_ps(_mm256_mul_ps(dx, dyv[t]), _mm256_cvtepi32_ps(p), acc[i][t]);
+                const __m256i q8_t = _mm256_loadu_si256((const __m256i*) y[t][ib].qs);
+                const __m256 dyv_t = _mm256_broadcast_ss(dy + t * iq4nl_max_blocks + ib);
+                const __m256i p = iq_dot4(aq, _mm256_sign_epi8(q8_t, q4));
+                acc[0][t] = _mm256_fmadd_ps(_mm256_mul_ps(dx, dyv_t), _mm256_cvtepi32_ps(p), acc[0][t]);
             }
 #endif
+        }
+    } else {
+        for (int ib = 0; ib < nb; ++ib) {
+            for (const uint8_t* lim = row0 + (size_t) (ib + 1) * R * sizeof(block_iq4_nl) + prefetch_ahead; pf < lim; pf += 64)
+                _mm_prefetch((const char*) pf, _MM_HINT_T0);
+            __m256i q8[NT];
+            __m256 dyv[NT];
+            for (int t = 0; t < NT; ++t) {
+                q8[t] = _mm256_loadu_si256((const __m256i*) y[t][ib].qs);
+                dyv[t] = _mm256_broadcast_ss(dy + t * iq4nl_max_blocks + ib);
+            }
+            for (int i = 0; i < R; ++i) {
+                const uint8_t* blk = row0 + (size_t) i * row_bytes + (size_t) ib * sizeof(block_iq4_nl);
+                const __m256i bits = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) (blk + 2)));
+                const __m256i q4 = _mm256_shuffle_epi8(values, _mm256_and_si256(_mm256_srlv_epi32(bits, nibble), m4b));
+                // lane 0 of the conversion is d; the other lanes hold nibble bytes and are not used
+                const __m256 dx = _mm256_broadcastss_ps(_mm_cvtph_ps(_mm_loadl_epi64((const __m128i*) blk)));
+#if BASALT_IQ_VNNI
+                for (int t = 0; t < NT; ++t) {
+                    const __m256i p = _mm256_dpbusd_avx_epi32(seed[t * iq4nl_max_blocks + ib], q4, q8[t]);
+                    acc[i][t] = _mm256_fmadd_ps(_mm256_mul_ps(dx, dyv[t]), _mm256_cvtepi32_ps(p), acc[i][t]);
+                }
+#else
+                const __m256i aq = _mm256_sign_epi8(q4, q4);   // |w|: the unsigned operand of maddubs
+                for (int t = 0; t < NT; ++t) {
+                    const __m256i p = iq_dot4(aq, _mm256_sign_epi8(q8[t], q4));
+                    acc[i][t] = _mm256_fmadd_ps(_mm256_mul_ps(dx, dyv[t]), _mm256_cvtepi32_ps(p), acc[i][t]);
+                }
+#endif
+            }
         }
     }
     for (int i = 0; i < R; ++i)
@@ -673,7 +828,9 @@ void iq4nl_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* con
     const uint8_t* pf = (const uint8_t*) ((uintptr_t) (w + (size_t) r0 * row_bytes + prefetch_ahead) & ~(uintptr_t) 63);
     int r = r0;
     for (; r + R <= r1; r += R) iq4nl_pass<R, NT>(w + (size_t) r * row_bytes, row_bytes, nb, y, dy, seed, out, r, pf);
-    for (; r < r1; ++r) iq4nl_pass<1, NT>(w + (size_t) r * row_bytes, row_bytes, nb, y, dy, seed, out, r, pf);
+    if constexpr (R > 1) {
+        for (; r < r1; ++r) iq4nl_pass<1, NT>(w + (size_t) r * row_bytes, row_bytes, nb, y, dy, seed, out, r, pf);
+    }
 }
 
 }  // namespace
@@ -722,6 +879,23 @@ void BASALT_IQ_EXPORT(iq256_rows_mode)(int mode, int type, const uint8_t* w, siz
     }
 }
 
+void BASALT_IQ_EXPORT(iq_exact_256_rows)(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act,
+                                         int nt, float* const* out, int r0, int r1) {
+    const int m = (type == 18 || type == 21 || type == 22) ? rows_mode() : 0;
+    switch (type * 4 + m) {
+        case 16 * 4: dot_rows_nt<16, 0, true>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case 17 * 4: dot_rows_nt<17, 0, true>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case 18 * 4: dot_rows_nt<18, 0, true>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case 18 * 4 + 1: dot_rows_nt<18, 1, true>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case 21 * 4: dot_rows_nt<21, 0, true>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case 21 * 4 + 1: dot_rows_nt<21, 1, true>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case 22 * 4: dot_rows_nt<22, 0, true>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case 22 * 4 + 1: dot_rows_nt<22, 1, true>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case 23 * 4: dot_rows_nt<23, 0, true>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        default: break;
+    }
+}
+
 void BASALT_IQ_EXPORT(iq4nl256_down_rows)(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt, float* const* out,
                         int r0, int r1) {
     if (nt <= 0) return;
@@ -731,15 +905,19 @@ void BASALT_IQ_EXPORT(iq4nl256_down_rows)(const uint8_t* w, size_t row_bytes, in
                            iq4nl_max_blocks * QK4_NL, QK4_NL);
         std::exit(1);
     }
-    for (int t0 = 0; t0 < nt; t0 += 4) {
-        const int k = nt - t0 < 4 ? nt - t0 : 4;
-        const block_q8_0* y[4];
+    for (int t0 = 0; t0 < nt; t0 += 8) {
+        const int k = nt - t0 < 8 ? nt - t0 : 8;
+        const block_q8_0* y[8];
         for (int t = 0; t < k; ++t) y[t] = (const block_q8_0*) hq[t0 + t];
         switch (k) {
             case 1: iq4nl_rows<4, 1>(w, row_bytes, n, y, out + t0, r0, r1); break;
             case 2: iq4nl_rows<2, 2>(w, row_bytes, n, y, out + t0, r0, r1); break;
             case 3: iq4nl_rows<2, 3>(w, row_bytes, n, y, out + t0, r0, r1); break;
             case 4: iq4nl_rows<1, 4>(w, row_bytes, n, y, out + t0, r0, r1); break;
+            case 5: iq4nl_rows<1, 5>(w, row_bytes, n, y, out + t0, r0, r1); break;
+            case 6: iq4nl_rows<1, 6>(w, row_bytes, n, y, out + t0, r0, r1); break;
+            case 7: iq4nl_rows<1, 7>(w, row_bytes, n, y, out + t0, r0, r1); break;
+            case 8: iq4nl_rows<1, 8>(w, row_bytes, n, y, out + t0, r0, r1); break;
             default: break;
         }
     }

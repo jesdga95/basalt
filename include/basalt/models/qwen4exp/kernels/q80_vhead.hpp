@@ -1,7 +1,7 @@
-// include/basalt/models/qwen4exp/kernels/q80_vhead.hpp - a Q8_0 output head (n_in 2560) held as bit planes, its exact kernels and its
+// include/basalt/models/qwen4exp/kernels/q80_vhead.hpp - a Q8_0 output head (n_in 2560 or 2048) held as bit planes, its exact kernels and its
 // two-stage verify head.
 //
-// The planes: a row keeps its 2720 bytes, laid out as the 80 block scales (fp16), then for every code u = q + 128 its
+// The planes: a row keeps its bytes (34 per block), laid out as the block scales (fp16), then for every code u = q + 128 its
 // bits 2..5 (a nibble plane), its bits 6..7 and its bits 0..1 (two 2-bit planes).  The exact kernels read the planes
 // back into the Q8_0 codes and run native_mmvq's arithmetic: a logit is the same bits as the Q8_0 head's.
 //
@@ -19,10 +19,10 @@
 namespace basalt::kernels {
 
 bool q80p_supported(int n_in, int ncols);
-/// Rows [0, n) of a Q8_0 head (2720 bytes each) rewritten as planes, in place.
-void q80p_pack(void* rows, int64_t n, void* stream);
+/// Rows [0, n) of a Q8_0 head of n_in values a row rewritten as planes, in place.
+void q80p_pack(void* rows, int n_in, int64_t n, void* stream);
 /// Planes back to Q8_0 rows, in place.
-void q80p_unpack(void* rows, int64_t n, void* stream);
+void q80p_unpack(void* rows, int n_in, int64_t n, void* stream);
 /// Every row exact: y[j * n_out + r] = row r . column j, the bits of native_mmvq on the Q8_0 rows.
 void q80p_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 /// One column: y[r] = row rows[r] . x, the same bits; a negative entry reads row 0.

@@ -190,7 +190,7 @@ static void verify_failure(const char * grammar_bytes) {
     assert(result.rules.empty() && "should have failed");
 }
 
-int main()
+int run_grammar_llama_parser_test()
 {
     verify_failure(R"""(
         root ::= "a"{,}"

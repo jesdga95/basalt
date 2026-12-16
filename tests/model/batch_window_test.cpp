@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -49,5 +50,12 @@ int main() {
     check(lru.find({1}) && **lru.find({1}) == 1, "a composition found");
     lru.insert({3}, std::make_unique<int>(3));   // {2} was used longest ago
     check(lru.size() == 2 && lru.find({2}) == nullptr && lru.find({1}) && lru.find({3}), "the least recently used goes");
+    lru.find({1});
+    lru.make_room();   // {3} was used longest ago
+    check(lru.size() == 1 && lru.find({3}) == nullptr && lru.find({1}), "room for one more before an insert");
+    check(lru.evict_oldest() && lru.size() == 0 && !lru.evict_oldest(), "the last entry goes, then none");
+    basalt::model::GraphLru<int, std::pair<uint64_t, uint64_t>> pairs(1);
+    pairs.insert({1, 2}, 12);
+    check(pairs.find({1, 2}) && *pairs.find({1, 2}) == 12 && !pairs.find({2, 1}), "a fixed key compared whole");
     return failures ? 1 : 0;
 }

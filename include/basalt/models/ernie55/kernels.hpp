@@ -52,6 +52,11 @@ void mhc_pre_norm(const float* x, const float* hc_fn, const float* hc_scale, con
 /// `wts`, the rows normalized are weighted_sum_f32(x, wts, top_k)'s. cols a multiple of 1024 up to 8192.
 void rms_norm_q8(const float* x, const float* w, int n_tokens, int cols, float eps, float* out, void* xq, void* stream,
                  const float* wts = nullptr, int top_k = 0);
+/// The same weighted sum, norm and quantization with the pair rows read through `rows`: a device array of n_tokens * top_k
+/// row pointers (each device or mapped host memory), row t * top_k + j standing where x's would. The same bits as
+/// rms_norm_q8 over those rows.
+void rms_norm_q8_ptrs(const float* const* rows, const float* w, int n_tokens, int cols, float eps, float* out, void* xq,
+                      void* stream, const float* wts, int top_k);
 /// situ_glu_f32 then native_quantize_q8_1 of its output into xq.
 void situ_glu_q8(const float* gate, const float* up, int n_tokens, int n_ff, float beta, float linear_beta, void* xq,
                  void* stream);
@@ -76,14 +81,31 @@ void multimax_f32(float* logits, const float* ranges, const float* ts, int n_tok
 void situ_glu_f32(const float* gate, const float* up, int n_tokens, int n_ff, float beta, float linear_beta,
                   float* out, void* stream);
 
-/// Up to kL2Spans device ranges (16-byte aligned) to pull into L2 ahead of their use, by one small kernel.
-constexpr int kL2Spans = 8;
-struct L2Spans {
-    const void* ptr[kL2Spans] = {};
-    uint32_t bytes[kL2Spans] = {};
-    int n = 0;
+/// Up to kL2Ranges device ranges (16-byte aligned, 16-byte multiples) in the order the kernels after a wait read them.
+constexpr int kL2Ranges = 2;
+struct L2Ranges {
+    const void* p[kL2Ranges] = {};
+    uint64_t n[kL2Ranges] = {};
 };
-void l2_prefetch(const L2Spans& spans, void* stream);
+
+/// Split decode graphs: the plan and row pointers a host window fills between two graphs, the wait for its rows, and
+/// the L2 read ahead that covers the wait (basalt/kernels/pdl.hpp aside: these launch plainly).
+
+/// Most words put_words carries: a decode window's expert plan and its row pointers (the kernel's parameters stay under 4 KB).
+constexpr int kPutWords = 1024;
+/// dst[0..n_words) = src[0..n_words) for `src` in host memory, n_words <= kPutWords: the words travel in the kernel's
+/// parameters, so a plan reaches the device in stream order without a copy-engine job (which would queue behind the tier's
+/// copies) and the host may reuse `src` at once.
+void put_words(const void* src, void* dst, int n_words, void* stream);
+
+/// Holds the stream until *word (mapped host memory the host writes) equals `value`, fences, then stores `value` in mark[0]
+/// (device memory), which an l2_read_ahead on another stream stops at.
+void wait_word_mark(const uint32_t* word, uint32_t value, uint32_t* mark, void* stream);
+
+/// Requests the ranges into L2, in order, until mark[0] equals `value` (mark: 2 words of device memory; mark[1] is scratch
+/// the kernel never writes in practice). Reads only: nothing queued after it waits for it.
+void l2_read_ahead(const L2Ranges& r, uint32_t* mark, uint32_t value, void* stream);
+
 /// BF16 bits -> F32 (exact), n values.
 void bf16_widen_f32(const uint16_t* in, float* out, int64_t n, void* stream);
 
@@ -115,6 +137,8 @@ constexpr int kAttnPartFloats = 2 + 512;   ///< a split's running max, sum and u
 constexpr int kAttnSplitSlots = 32;        ///< rows x splits at most (a window of up to 8 rows)
 /// The splits of a window of `rows` rows (rows <= 8).
 inline int attn_splits(int rows) { return rows <= 2 ? 16 : rows <= 4 ? 8 : 4; }
+/// Opts in extended dynamic shared memory for Tensor-Core split HCA decode on the current device (call outside graph capture).
+void hca_attention_split_prepare(bool fp8);
 /// hca_attention for a window of up to 8 rows and head_dim 512, the positions split across blocks: `part` holds
 /// kAttnSplitSlots * n_heads * kAttnPartFloats floats.
 void hca_attention_split(const float* q, const uint8_t* comp_cache, const uint8_t* win_cache, const float* kv_rot,
@@ -123,33 +147,15 @@ void hca_attention_split(const float* q, const uint8_t* comp_cache, const uint8_
 /// dsa_mla_attention for a window of up to 8 rows, the selected positions split across blocks: `part` as above and
 /// `q_lat` 8 * n_heads * kv_lora floats. With an FP8 cache and the rows' positions `pos` (device), the first
 /// min(pos + 1, sel_width) entries of a row's selection are its positions (dsa_indexer_topk_merge packs them) and they
-/// spread evenly over the splits. False (nothing launched) for a geometry it does not cover.
+/// spread evenly over the splits; and W_UK and W_UV are read once for the whole window (one absorb and one W_UV
+/// kernel for all rows), the reduce writing its o_lat back into `q_lat`, dead once the attention kernel is done.
+/// False (nothing launched) for a geometry it does not cover.
 bool dsa_mla_attention_split(const float* q, const uint8_t* kv_cache, const void* kv_b_q8, const float* attn_sink,
                              const int32_t* sel_idx, const int32_t* pos, int n_tokens, int n_heads, int qk_nope,
                              int qk_rope, int kv_lora, int v_dim, int sel_width, bool fp8, float* out, float* part,
                              float* q_lat, void* stream);
 
-// ---- decode windows' routed experts (moe_dec.cu, models/ernie55/decode_moe.hpp) -------------------------------
-
-/// Doorbell words in mapped host memory, accessed atomically at system scope: the ring's release publishes the rows,
-/// the choices and a nonzero visit ticket; the host takes the ticket, clears the ring and computes its pairs, and its
-/// release store to `done` publishes those rows with that ticket. `abort` is sticky: a visit that sees it does not
-/// publish, and a waiting merge gives up.
-struct MoeBell {
-    alignas(64) uint32_t ring;
-    uint32_t ticket;
-    alignas(64) uint32_t done;
-    uint32_t abort;
-};
-constexpr int kMoeDecPairs = 128;   ///< a window's (row, slot) pairs at most
-constexpr int kMoeHintK = 16;       ///< the experts a hint names per row, the likeliest first
-constexpr int kMoeHintRows = 8;     ///< a decode window's rows at most
-/// A layer's routing predicted while the layer before it runs (moe_dec_hint), in mapped host memory: `word` is
-/// sequence << 16 | layer << 8 | rows, stored with release after the ids of slot `sequence & 1` (row r's at r * kMoeHintK).
-struct MoeHint {
-    alignas(64) uint32_t word;
-    alignas(64) int32_t ids[2][kMoeHintRows * kMoeHintK];
-};
+// ---- decode windows' Q8_0 products (q8x.cu) ---------------------------------------------------------------------
 
 /// A decode window's Q8_0 products (kernels/q8x.cu): matrix i, W [n_out][n_in] in ggml Q8_0 blocks, against the
 /// window's `ncols` (1..8) activation columns in Q8_1 at x (column j at block j * n_in / 32), into y (column j at
@@ -167,25 +173,6 @@ void q8x_mmvq(const Q8xMat* mats, int n, int n_in, int ncols, void* stream);
 /// The same products by q8x_mmvq where it is the faster, else native_q8_0_mmvq a matrix at a time (the same bits either
 /// way). Called right after a kernel on `stream` (q8x starts as its programmatic dependent).
 void q8_mmvq(const Q8xMat* mats, int n, int n_in, int ncols, void* stream);
-
-/// The grouped expert kernel's plan from the router's choices: group g is an expert the main card holds (its blob at
-/// tab[e], 0 when it does not) and its entries are the pairs that chose it, in row order; entry j reads token tok[j]
-/// and writes row dst[j] = r * k + slot. Pairs off the card and dropped ones (id < 0) are left out. With `log`, the
-/// choices are copied there too. n_expert <= 512, rows * k <= kMoeDecPairs.
-void moe_dec_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned long long* tab,
-                  unsigned long long* ptr, int32_t* start, int32_t* n_groups, int32_t* dst, int32_t* tok,
-                  int32_t* log, void* stream);
-/// When any pair's expert is off the card: advances `seq` (device), publishes the choices to ids_m, the rows with such
-/// a pair to x_m (width floats each) and the ticket, then raises the ring with `layer` and `rows`.
-void moe_dec_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width,
-                  int layer, float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream);
-/// Pair p off the card takes row p of `host_rows` (mapped) into row p of `out` once the bell's done matches `seq`; a
-/// dropped pair's row is zeroed; the card's pairs stay.
-/// The predicted choices `ids` (rows * kMoeHintK, device) of `layer` into `hint`, then its word; `hseq` (device) counts
-/// the hints.
-void moe_dec_hint(const int32_t* ids, int rows, int layer, MoeHint* hint, uint32_t* hseq, void* stream);
-void moe_dec_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows,
-                   float* out, int width, MoeBell* bell, const uint32_t* seq, void* stream);
 
 void weighted_sum_f32(const float* exp_out, const float* weights, int n_tokens, int top_k, int dim, float* out,
                       void* stream);
@@ -272,12 +259,17 @@ void dsa_indexer_prepare(float* iq, float* ik, const float* k_norm_w, const floa
                          int n_tokens, int idx_heads, int idx_dim, int rope_dim, float eps, const RopeTable& rt,
                          uint8_t* idx_k_cache, bool fp8, void* stream);
 
+/// Workspace bytes needed by multi-block decode top-K selection for up to `max_tokens` tokens (pass as `sel_ws`).
+size_t dsa_indexer_select_workspace_bytes(int max_tokens);
+
 /// Scores older tokens [0 .. pos - win) with Lightning Indexer (ReLU(iq . ik) * weights), selects top-K, and merges
 /// with the trailing sliding window [max(0, pos - win + 1) .. pos] into `out_idx [n_tokens, top_k + win]`.
 /// `scores_buf` (stride `scores_stride >= max(pos) + 1` per token) caches scores for radix top-K selection.
+/// When `sel_ws` is provided (sized by `dsa_indexer_select_workspace_bytes`), decode windows use multi-block selection.
 void dsa_indexer_topk_merge(const float* iq, const float* iweights, const uint8_t* idx_k_cache, const int32_t* pos,
                             int n_tokens, int idx_heads, int idx_dim, int top_k, int win_size, bool fp8,
-                            int32_t* out_idx, void* stream, float* scores_buf, int scores_stride);
+                            int32_t* out_idx, void* stream, float* scores_buf, int scores_stride,
+                            void* sel_ws = nullptr);
 
 /// Dequantizes `n_keys` rows of `idx_k_cache` starting at `k0` (MXFP4 when fp8, else FP16) into BF16 `[n_keys, idx_dim]`.
 void dsa_dequant_idx_k_bf16(const uint8_t* idx_k_cache, int k0, int n_keys, int idx_dim, bool fp8, uint16_t* k_bf16,
@@ -289,9 +281,10 @@ void dsa_indexer_reduce_tile(const float* dots, const float* iweights, const int
                              int idx_dim, int top_k, int win_size, int k0, int tile_k, float* scores_buf,
                              int scores_stride, void* stream);
 
-/// Runs exact 256-bin radix top-K + sliding-window merge on precomputed `scores_buf [n_tokens, scores_stride]`.
+/// Runs exact radix top-K + sliding-window merge on precomputed `scores_buf [n_tokens, scores_stride]`.
+/// When `sel_ws` is provided (sized by `dsa_indexer_select_workspace_bytes`), runs multi-block selection across SMs.
 void dsa_indexer_select_cached(const float* scores_buf, int scores_stride, const int32_t* pos, int n_tokens, int top_k,
-                               int win_size, int32_t* out_idx, void* stream);
+                               int win_size, int32_t* out_idx, void* stream, void* sel_ws = nullptr);
 
 /// Sparse MLA attention over selected positions `sel_idx [n_tokens, width]` with `attn_sink[n_heads]`,
 /// reading `kv_b` (Q8_0 [n_heads * (qk_nope + v_dim), kv_lora]) or pre-expanded per-head K/V, writing
@@ -342,5 +335,17 @@ void dspark_markov_multimax_argmax(const float* base_logits, const float* markov
 /// Computes DSpark confidence `sigmoid(dot(conf_w[0:n_embd], hcout_row) + dot(conf_w[n_embd:], markov_embed))`.
 void dspark_confidence(const float* conf_w, const float* hcout_row, const float* markov_embed, int n_embd, int rank,
                        float* out_conf, void* stream);
+
+/// The confidence's head side for each of the `n_gen` block rows: `out_conf_h[i] = dot(conf_w[0..n_embd), hcout
+/// row i)`. The markov tail's `dot(conf_w[n_embd..], markov_embed)` joins it on the host with the previous token's
+/// row, so a markov step's confidence costs no launch. `out_conf_h` holds `n_gen` floats.
+void dspark_conf_h(const float* conf_w, const float* hcout, int n_gen, int n_embd, float* out_conf_h, void* stream);
+
+/// The markov chain's step fused: `argmax(multimax(base_logits[i] + dot(markov_embed[0..rank), markov_w2 Q8_0 row
+/// i)))` with the bias never materialized to global (`markov_embed` device, rank a multiple of 32). The same
+/// multimax and argmax (lowest index a tie) as dspark_markov_multimax_argmax; `scratch_val`/`scratch_idx` >= 256.
+void dspark_markov_q8_multimax_argmax(const float* base_logits, const void* mw2_q8, const float* markov_embed,
+                                      const float* mmr, const float* mmt, int n_vocab, int rank, float* scratch_val,
+                                      int32_t* scratch_idx, int32_t* out_tok, void* stream);
 
 }  // namespace basalt::models::ernie55

@@ -1,0 +1,34 @@
+{
+  "submitter": "Megumeow",
+  "date": "2026-11-30",
+  "commit": "23d0d815c2",
+  "preset": "community-1",
+  "model": "Inkling-2-Mini",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "4.0 x8"
+    }
+  ],
+  "ram_gib": 31,
+  "cpu": "Intel Core i5-14400F, 10 cores",
+  "ram_gbps": 44.4,
+  "os": "Linux",
+  "quant": "v3",
+  "kv": "int8",
+  "prefill_16k_tps": 4066.4,
+  "prefill_64k_tps": 3436.6,
+  "decode_tps": 167.8,
+  "decode_conv_tps": 104.9,
+  "decode_struct_tps": 208.2,
+  "decode_prose_tps": 89.1,
+  "accept_conv_pct": 60.9,
+  "accept_struct_pct": 90.5,
+  "accept_prose_pct": 45.5,
+  "draft_len_conv": 1.8,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 1.5,
+  "engine_args": "--gpu 0 --max-context 63233 --kv int8"
+}

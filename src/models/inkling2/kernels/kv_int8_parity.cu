@@ -1,6 +1,8 @@
 // src/models/inkling2/kernels/kv_int8_parity.cu - INT8 KV writer and scalar/MMA reader parity against CPU references.
 // With --bench, also time decode window attention over every cache format at the model's depths. With --reduced, check only
 // a short list of MMA cases and one replayed decode graph (for a race checker).
+#include "kv_int8_parity_common.hpp"
+
 #include "basalt/core/device_copy.hpp"
 #include "prep.cuh"
 #include "basalt/kernels/pdl.hpp"
@@ -17,28 +19,6 @@
 #include <random>
 #include <vector>
 
-namespace ink = basalt::models::inkling2;
-constexpr int kKeys100Ki = 100 * 1024;
-// Rows near this depth take all 64 slices, so any smaller slice count slices them differently.
-constexpr int kKeysAllSlices = 130000;
-constexpr int kKeysPartTail = 128 * 1024 - 1000;   // a deep row whose last slice is partly filled
-
-static const char* mma_ring_name(const ink::Int8MmaPlanInfo& info) {
-    return info.stages == 0 ? "direct" : info.ping_pong ? "ping-pong-ring" : "ring";
-}
-
-static const char* mma_plan_name(ink::Int8MmaPlan plan) {
-    switch (plan) {
-        case ink::Int8MmaPlan::Auto: return "auto";
-        case ink::Int8MmaPlan::TwoStageRing: return "two-stage-ring";
-        case ink::Int8MmaPlan::ThreeStageRing: return "three-stage-ring";
-        case ink::Int8MmaPlan::OneStagePingPong: return "one-stage-ping-pong";
-        case ink::Int8MmaPlan::NarrowRing: return "narrow-ring";
-        case ink::Int8MmaPlan::Direct: return "direct";
-    }
-    return "unknown";
-}
-
 __global__ void encode_rows(const float* input, uint8_t* output, int rows) {
     const int row = blockIdx.x;
     const int lane = threadIdx.x;
@@ -52,210 +32,6 @@ __global__ void encode_rows(const float* input, uint8_t* output, int rows) {
     for (int u = 0; u < 4; ++u)
         ink::prep::store_kv(output + (size_t) row * ink::kKvInt8RowBytes, false, true,
                             (size_t) lane * 4 + u, v[u], scale, lane);
-}
-
-static bool check_cuda(cudaError_t e, const char* what) {
-    if (e == cudaSuccess) return true;
-    std::fprintf(stderr, "kv_int8_parity: %s: %s\n", what, cudaGetErrorString(e));
-    return false;
-}
-
-// A decode window of `rows` rows (positions depth - rows ..) over one visit's cache in each format: a sliding-window ring
-// (the fused kernel) and a full cache at each depth (prepare + split attention). us a call, and the K and V bytes one row
-// reads over that time (the cache's own bytes: every row of a window reads them, from L2 after the first).
-static bool bench_attention() {
-    struct Fmt { const char* name; bool fp8, int8; };
-    const Fmt fmts[] = {{"fp16", false, false}, {"e4m3", true, false}, {"int8", false, true}};
-    const int64_t depths[] = {0, 8192, 32768, 65536, 98304, kKeys100Ki, 120000, kKeysPartTail, 131072, 196608, 250000, 262144};
-    const int widths[] = {1, 2, 3, 5, 6, 7, 8};
-    int dev = 0;
-    cudaDeviceProp prop{};
-    if (!check_cuda(cudaGetDevice(&dev), "bench device") ||
-        !check_cuda(cudaGetDeviceProperties(&prop, dev), "bench device properties")) return false;
-    std::printf("kv bench: device=%s SMs=%d L2=%d shared_per_SM=%zu\n",
-                prop.name, prop.multiProcessorCount, prop.l2CacheSize, prop.sharedMemPerMultiprocessor);
-    float *y = nullptr, *taps = nullptr, *qs = nullptr, *rs = nullptr, *kr = nullptr, *vr = nullptr, *table = nullptr;
-    float *q = nullptr, *r = nullptr, *sink = nullptr;
-    int32_t* pos = nullptr;
-    uint8_t* q8 = nullptr;
-    void* scr = nullptr;
-    const auto alloc = [](auto** p, size_t n, const char* what) {
-        return check_cuda(cudaMalloc((void**) p, n), what) && check_cuda(cudaMemset(*p, 0, n), what);
-    };
-    bool ok = alloc(&y, (size_t) ink::kDecodeRows * ink::kProj * 4, "y") && alloc(&taps, 1024 * ink::kConv * 4, "taps") &&
-              alloc(&qs, ink::kHeads * ink::kHeadDim * 4, "q scales") && alloc(&rs, ink::kHeads * ink::kRel * 4, "r scales") &&
-              alloc(&kr, (size_t) ink::kConvRing * 1024 * 4, "k ring") && alloc(&vr, (size_t) ink::kConvRing * 1024 * 4, "v ring") &&
-              alloc(&table, (size_t) ink::kRel * ink::kExtent * 4, "table") &&
-              alloc(&q, (size_t) ink::kDecodeRows * ink::kHeads * ink::kHeadDim * 4, "q") &&
-              alloc(&r, (size_t) ink::kDecodeRows * ink::kHeads * ink::kRel * 4, "r") && alloc(&sink, (size_t) ink::kDecodeRows * ink::kHeads * 4, "sink") &&
-              alloc(&pos, ink::kDecodeRows * 4, "pos") && alloc(&q8, (size_t) ink::kDecodeRows * ink::kHeads * ink::kHeadDim / 32 * 36, "q8") &&
-              alloc(&scr, ink::attention_decode_scratch(ink::kDecodeRows, 1 << 20), "scratch");
-    cudaEvent_t t0{}, t1{};
-    ok = ok && check_cuda(cudaEventCreate(&t0), "event") && check_cuda(cudaEventCreate(&t1), "event");
-    for (const Fmt& f : fmts)
-        for (const int64_t depth : depths) {
-            if (!f.int8 && depth != 0 && depth != 8192 && depth != 65536 && depth != 131072 && depth != 262144) continue;
-            const bool window = depth == 0;
-            const int64_t cap = window ? ink::kExtent + ink::kDecodeRows : depth;
-            const size_t row_bytes = (size_t) ink::kv_cache_row_bytes(f.fp8, f.int8), cache = (size_t) cap * ink::kKvHeads * row_bytes;
-            uint8_t *kc = nullptr, *vc = nullptr;
-            if (!ok || !check_cuda(cudaMalloc(&kc, cache), "k cache") || !check_cuda(cudaMalloc(&vc, cache), "v cache")) {
-                ok = false;
-                break;
-            }
-            cudaMemset(kc, 0x11, cache);
-            cudaMemset(vc, 0x11, cache);
-            for (const int rows : widths) {
-                const bool compare = f.int8 && depth >= 32768;
-                if (!compare && rows != 1 && rows != 3 && rows != 8) continue;
-                const int64_t p0 = (window ? 8192 : depth) - rows;
-                std::vector<int32_t> hp(rows);
-                for (int i = 0; i < rows; ++i) hp[i] = (int32_t) (p0 + i);
-                basalt::core::device_copy(pos, hp.data(), rows * 4, cudaMemcpyHostToDevice);
-                ink::AttnPrep pa;
-                pa.yq = y; pa.yk = y + ink::kProjQ; pa.yv = y + ink::kProjQ + ink::kProjKV; pa.ldq = pa.ldk = pa.ldv = ink::kProj;
-                pa.pos = pos; pa.full = !window; pa.k_conv = taps; pa.v_conv = taps; pa.q_scale = qs; pa.r_scale = rs;
-                pa.k_ring = kr; pa.v_ring = vr; pa.k_cache = kc; pa.v_cache = vc; pa.cap = cap; pa.fp8 = f.fp8; pa.int8 = f.int8;
-                pa.q = q; pa.r = r; pa.sink = sink;
-                ink::AttnArgs aa;
-                aa.q = q; aa.r = r; aa.sink = sink; aa.rel_table = table; aa.pos = pos; aa.k_cache = kc; aa.v_cache = vc; aa.cap = cap;
-                aa.fp8 = f.fp8; aa.int8 = f.int8; aa.window = window ? ink::kExtent : 0; aa.gate = y + ink::kOffGate; aa.gate_ld = ink::kProj;
-                aa.q8 = q8;
-                aa.min_full_keys = window ? 0 : p0 + 1;
-                const int64_t keys = window ? ink::kExtent : depth;
-                constexpr int reps = 50;
-                ink::attention_window(pa, aa, rows, keys, scr, nullptr);
-                cudaEventRecord(t0);
-                for (int i = 0; i < reps; ++i) ink::attention_window(pa, aa, rows, keys, scr, nullptr);
-                cudaEventRecord(t1);
-                float ms = 0.f;
-                ok = check_cuda(cudaEventSynchronize(t1), "bench") && check_cuda(cudaEventElapsedTime(&ms, t0, t1), "bench");
-                const double us = (double) ms * 1000. / reps, kv = 2. * (double) keys * ink::kKvHeads * (double) row_bytes;
-                std::printf("kv bench: %s %-7s %d rows: %8.1f us a window's attention, %6.0f GB/s of one row's K and V\n",
-                            window ? "window ring" : "full cache ", f.name, rows, us, kv / us / 1000.);
-                if (window) continue;
-                const auto read_us = [&](bool mma, bool prepared_pdl = false, ink::Int8MmaPlan plan = ink::Int8MmaPlan::Auto,
-                                         ink::Int8MmaPlanInfo* info = nullptr, ink::Int8MmaShards shards = ink::Int8MmaShards::Auto,
-                                         const ink::AttnArgs* args = nullptr, int64_t bound = 0) {
-                    const auto launch = [&](ink::Int8MmaPlanInfo* selected = nullptr) {
-                        basalt::kernels::PdlScope pdl(prepared_pdl, true);
-                        if (prepared_pdl) ink::decode_prepare(pa, rows, nullptr);
-                        if (compare)
-                            return ink::attention_decode_int8_test(args ? *args : aa, rows, bound ? bound : keys, scr, nullptr,
-                                                                   nullptr, mma, plan, selected, shards);
-                        ink::attention_decode(aa, rows, keys, scr, nullptr, nullptr);
-                        return true;
-                    };
-                    if (!launch(info)) return 0.;
-                    cudaEventRecord(t0);
-                    for (int i = 0; i < reps; ++i) launch();
-                    cudaEventRecord(t1);
-                    float elapsed = 0.f;
-                    ok = check_cuda(cudaEventSynchronize(t1), "bench read") &&
-                         check_cuda(cudaEventElapsedTime(&elapsed, t0, t1), "bench elapsed") && ok;
-                    return (double) elapsed * 1000. / reps;
-                };
-                double us2 = read_us(false);
-                if (compare) {
-                    ink::Int8MmaPlanInfo chosen;
-                    const double first = read_us(true, false, ink::Int8MmaPlan::Auto, &chosen);
-                    const double second = read_us(true);
-                    us2 = (us2 + read_us(false)) / 2.;
-                    const double mma_us = (first + second) / 2.;
-                    std::printf("kv bench: depth %-6lld int8    %d rows: %8.1f us MMA read alone, %6.0f GB/s of one row's K and V "
-                                "shards=%d waves=%.3f\n", (long long) depth, rows, mma_us, kv / mma_us / 1000.,
-                                chosen.shards, (double) chosen.blocks / chosen.slots);
-                    // The shard rule against the halving rule it falls back to, interleaved: at the cell's own bound, then at
-                    // the serving graph's bucket bound with its proven lower bound (session.cpp's full_keys_of and its use).
-                    using Shards = ink::Int8MmaShards;
-                    const auto pair = [&](const ink::AttnArgs* args, int64_t bound, ink::Int8MmaPlanInfo& automatic,
-                                          ink::Int8MmaPlanInfo& previous, double& auto_us, double& previous_us) {
-                        const double a1 = read_us(true, false, ink::Int8MmaPlan::Auto, &automatic, Shards::Auto, args, bound);
-                        const double b1 = read_us(true, false, ink::Int8MmaPlan::Auto, &previous, Shards::Previous, args, bound);
-                        const double b2 = read_us(true, false, ink::Int8MmaPlan::Auto, nullptr, Shards::Previous, args, bound);
-                        const double a2 = read_us(true, false, ink::Int8MmaPlan::Auto, nullptr, Shards::Auto, args, bound);
-                        auto_us = (a1 + a2) / 2.;
-                        previous_us = (b1 + b2) / 2.;
-                    };
-                    ink::Int8MmaPlanInfo ca, cp, ba, bp;
-                    double ca_us = 0., cp_us = 0., ba_us = 0., bp_us = 0.;
-                    pair(nullptr, 0, ca, cp, ca_us, cp_us);
-                    std::printf("kv MMA cell: depth=%lld T=%d plan=%s stages=%d resident=%d slots=%d auto=%.1f us shards=%d "
-                                "waves=%.3f busy=%.3f units=%.2f previous=%.1f us shards=%d waves=%.3f busy=%.3f units=%.2f "
-                                "(%+.1f%%)\n", (long long) depth, rows, mma_ring_name(ca), ca.stages, ca.resident, ca.slots,
-                                ca_us, ca.shards, (double) ca.blocks / ca.slots, (double) ca.busy / ca.slots, ca.units, cp_us,
-                                cp.shards, (double) cp.blocks / cp.slots, (double) cp.busy / cp.slots, cp.units,
-                                100. * (ca_us / cp_us - 1.));
-                    int64_t bucket = 1024;
-                    while (bucket < depth) bucket <<= 1;
-                    int64_t below = bucket / 2;
-                    if (rows == 1 && bucket == ink::kMmaDeepMinKeys) {
-                        bucket *= 2;
-                        below = ink::kMmaDeepMinKeys - 1;
-                    }
-                    ink::AttnArgs served = aa;
-                    served.min_full_keys = below + 2 - rows;
-                    served.cap = bucket;   // a context of at least the bucket; the rows read only the cache's first depth cells
-                    pair(&served, bucket, ba, bp, ba_us, bp_us);
-                    std::printf("kv MMA bucket: depth=%lld T=%d bound=%lld fewest=%lld auto=%.1f us shards=%d waves=%.3f "
-                                "previous=%.1f us shards=%d waves=%.3f (%+.1f%%)\n", (long long) depth, rows,
-                                (long long) bucket, (long long) served.min_full_keys, ba_us, ba.shards,
-                                (double) ba.blocks / ba.slots, bp_us, bp.shards, (double) bp.blocks / bp.slots,
-                                100. * (ba_us / bp_us - 1.));
-                }
-                std::printf("kv bench: depth %-6lld %-7s %d rows: %8.1f us the read alone,    %6.0f GB/s of one row's K and V\n",
-                            (long long) depth, f.name, rows, us2, kv / us2 / 1000.);
-                const auto bench_plans = [&](std::initializer_list<ink::Int8MmaPlan> plans) {
-                    struct Sample {
-                        ink::Int8MmaPlan plan;
-                        ink::Int8MmaPlanInfo info;
-                        double us;
-                    };
-                    std::vector<Sample> samples;
-                    for (auto plan : plans) {
-                        ink::Int8MmaPlanInfo info;
-                        const double us = read_us(true, false, plan, &info);
-                        samples.push_back({plan, info, us});
-                    }
-                    for (auto it = samples.rbegin(); it != samples.rend(); ++it)
-                        if (it->info.resident != 0)
-                            it->us = (it->us + read_us(true, false, it->plan)) / 2.;
-                    for (const auto& sample : samples) {
-                        const auto& info = sample.info;
-                        const char* name = mma_plan_name(sample.plan);
-                        if (info.resident == 0)
-                            std::printf("kv MMA plan: depth=%lld T=%d %s unavailable\n", (long long) depth, rows, name);
-                        else
-                            std::printf("kv MMA plan: depth=%lld T=%d %s %.1f us %.0f GB/s stages=%d ping_pong=%d shared=%zu "
-                                        "resident=%d slots=%d shards=%d waves=%.3f busy=%.3f units=%.2f\n", (long long) depth,
-                                        rows, name, sample.us, kv / sample.us / 1000., info.stages, info.ping_pong, info.shared,
-                                        info.resident, info.slots, info.shards, (double) info.blocks / info.slots,
-                                        (double) info.busy / info.slots, info.units);
-                    }
-                };
-                using Plan = ink::Int8MmaPlan;
-                if (compare && rows >= 6 && depth >= kKeysPartTail)
-                    bench_plans({Plan::Auto, Plan::TwoStageRing, Plan::ThreeStageRing, Plan::OneStagePingPong});
-                if (compare && rows == 1 && depth >= 65536)
-                    bench_plans({Plan::NarrowRing, Plan::Direct});
-                if (compare && rows <= 2) {
-                    const double scalar_a = read_us(false, true);
-                    const double mma_b = read_us(true, true);
-                    const double mma_c = read_us(true, true);
-                    const double scalar_d = read_us(false, true);
-                    std::printf("kv bench: depth %-6lld int8    %d rows: %8.1f -> %8.1f us scalar -> MMA prepare+read (PDL)\n",
-                                (long long) depth, rows, (scalar_a + scalar_d) / 2., (mma_b + mma_c) / 2.);
-                }
-            }
-            cudaFree(kc);
-            cudaFree(vc);
-        }
-    if (t0) cudaEventDestroy(t0);
-    if (t1) cudaEventDestroy(t1);
-    for (void* p : {(void*) y, (void*) taps, (void*) qs, (void*) rs, (void*) kr, (void*) vr, (void*) table, (void*) q, (void*) r,
-                    (void*) sink, (void*) pos, (void*) q8, scr})
-        if (p) cudaFree(p);
-    return ok;
 }
 
 // Repeat random cache records over a prime period so the CPU can fold the far keys by multiplicity.
@@ -424,11 +200,12 @@ static bool check_attention_mma(bool reduced) {
         depths.push_back(4096);
         for (const int boundary : {32768, 65536, kKeys100Ki, 131072, 196608, 262144})
             depths.insert(depths.end(), {boundary - 1, boundary, boundary + 1});
+        depths.push_back(kKeysBetween);
         depths.push_back(kKeysAllSlices);
         std::sort(depths.begin(), depths.end());
     }
     bool schedules_ok = true;
-    bool reported[static_cast<int>(ink::Int8MmaPlan::Direct) + 1] = {};
+    bool reported[static_cast<int>(ink::Int8MmaPlan::SharedRing) + 1] = {};
     for (const int depth : depths) {
         if (!ok) break;
         int32_t pos[rows];
@@ -566,7 +343,7 @@ static bool check_attention_mma(bool reduced) {
                 singleton_schedule[j] &= matches_plan(j, 1, ink::Int8MmaPlan::Direct, bound, singleton[j]);
             }
         }
-        for (const int width : {1, 2, 3, 5, 6, 7, 8}) {
+        for (const int width : {1, 2, 3, 4, 5, 6, 7, 8}) {
             if (!ok) break;
             const int first = 3 - (width - 1) / 2;
             DecodeResult scalar, mma, padded, automatic, auto_padded, segmented, separate;
@@ -581,6 +358,10 @@ static bool check_attention_mma(bool reduced) {
                     for (const int count : {1, 2, 3, 4, 8, 16, 21, 32, 64})
                         shard_invariant &= matches_plan(first, width, ink::Int8MmaPlan::Auto, bound, mma,
                                                         ink::Int8MmaShards::Auto, count);
+                    if (width >= 2)
+                        for (const auto plan : {ink::Int8MmaPlan::SharedRing, ink::Int8MmaPlan::RegisterRing,
+                                                ink::Int8MmaPlan::RegisterPingPong})
+                            schedule &= matches_plan(first, width, plan, bound, mma);
                     if (width >= 6) {
                         schedule &= matches_plan(first, width, ink::Int8MmaPlan::TwoStageRing, bound, mma);
                         schedule &= matches_plan(first, width, ink::Int8MmaPlan::ThreeStageRing, bound, mma);
@@ -588,7 +369,9 @@ static bool check_attention_mma(bool reduced) {
                     }
                 }
             }
-            if (ok && width == rows)
+            // a batch window of two segments, rows [0, 5) and [5, width) of the window, each its own cache
+            const bool batched = width > 5;
+            if (ok && batched)
                 ok = run(first, width, Reader::Auto, segmented, true) &&
                      run(first + 5, width - 5, Reader::Auto, separate, false, true);
             if (!ok) break;
@@ -596,7 +379,7 @@ static bool check_attention_mma(bool reduced) {
                 const bool invariant = same_output(mma, j, singleton[first + j], 0) && same_output(mma, j, padded, j);
                 const auto& expected = pos[first + j] + 1 >= mma_min_keys ? mma : scalar;
                 const bool dispatched = same_output(automatic, j, expected, j) && same_output(auto_padded, j, expected, j);
-                const bool batch_invariant = width != rows ||
+                const int batch_invariant = !batched ? -1 :
                     (j < 5 ? same_output(automatic, j, segmented, j) : same_output(separate, j - 5, segmented, j));
                 report(width, first, j, scalar, mma, invariant, dispatched, batch_invariant,
                        schedule && singleton_schedule[first + j], shard_invariant);
@@ -715,10 +498,13 @@ static bool check_decode_graph(bool reduced) {
               alloc(&scratch, ink::attention_decode_scratch(rows, cap)) &&
               check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "graph stream");
     bool pass = true;
-    for (const Shape& shape : shapes) {
+    // Each shape under the serving plan and under the shared ring (the narrow ring, which copies its first tile before the
+    // preparation's wait), each reporting the plan it took and the keys it primed.
+    for (const Shape& shape : shapes)
+    for (const ink::Int8MmaPlan plan : {ink::Int8MmaPlan::Auto, ink::Int8MmaPlan::SharedRing}) {
         if (!ok) break;
         const int pos0 = shape.depth - rows;   // the last row reads `depth` keys
-        int64_t bucket = 1024;                 // the serving graph's key bound (session.cpp full_keys_of)
+        int64_t bucket = 1024;                 // the serving graph's key bound (session_forward.cpp full_keys_of)
         while (bucket < shape.depth) bucket <<= 1;
         const int64_t fewest = shape.tight ? pos0 + 1 : bucket / 2 + 2 - rows;
         const int32_t pos[rows] = {pos0, pos0 + 1};
@@ -742,7 +528,8 @@ static bool check_decode_graph(bool reduced) {
                 // The preparation follows the poisoning copies (a plain launch); the reader and the merge may start early.
                 basalt::kernels::PdlScope scope(pdl, true);
                 ink::decode_prepare(pa, rows, stream);
-                ink::attention_decode(aa, rows, bucket, scratch, dout, stream);
+                if (plan == ink::Int8MmaPlan::Auto) ink::attention_decode(aa, rows, bucket, scratch, dout, stream);
+                else ink::attention_decode_int8_test(aa, rows, bucket, scratch, dout, stream, true, plan);
             };
             // A shape's first window runs directly, as the session's does, before its graph is captured.
             ok = ok && check_cuda(basalt::core::device_copy(dy, ys[replays].data(), ys[replays].size() * 4, cudaMemcpyHostToDevice), "graph y");
@@ -779,14 +566,22 @@ static bool check_decode_graph(bool reduced) {
         for (const auto& out : fp32)
             for (const float x : out) finite &= std::isfinite(x);
         const bool identical = fp32[0] == fp32[1] && q8[0] == q8[1];
-        // The reader's prefix slice: whole passes of its block, at most the card's slice count, for the proven bound's keys.
-        const int64_t slices = ink::attention_decode_int8_slices();
-        const int64_t units = (fewest + 128 * slices - 1) / (128 * slices);
-        const int prime_span = (int) std::max<int64_t>(units, 1) * 128;
-        std::printf("kv MMA graph: depth=%d T=%d replays=%d prime_span=%d identical=%d bound=%lld fewest=%lld finite=%d "
-                    "pdl_launches=%ld\n", shape.depth, rows, replays, prime_span, identical, (long long) bucket,
-                    (long long) fewest, finite, pdl_launches);
-        pass &= identical && finite && pdl_launches > 0;
+        // the plan this chain's reader takes and its priming, from the chain with PDL on, run directly: the preparation
+        // first, then the reader, as the captured chain and the serving window queue them
+        ink::Int8MmaPlanInfo info;
+        {
+            basalt::kernels::PdlScope scope(true, true);
+            ink::decode_prepare(pa, rows, stream);
+            ok = ok && ink::attention_decode_int8_test(aa, rows, bucket, scratch, dout, stream, true, plan, &info) &&
+                 check_cuda(cudaStreamSynchronize(stream), "graph plan");
+        }
+        // the shared ring takes its narrow form at two rows, which primes
+        const bool primed = plan != ink::Int8MmaPlan::SharedRing || info.prime_span > 0;
+        std::printf("kv MMA graph: depth=%d T=%d %s plan=%s replays=%d prime_span=%d identical=%d bound=%lld fewest=%lld "
+                    "finite=%d pdl_launches=%ld\n", shape.depth, rows, mma_plan_name(plan),
+                    info.stages == 0 ? (info.ping_pong ? "registers-ping-pong" : "registers") : mma_ring_name(info), replays,
+                    info.prime_span, identical, (long long) bucket, (long long) fewest, finite, pdl_launches);
+        pass &= identical && finite && pdl_launches > 0 && primed;
     }
     if (stream) cudaStreamDestroy(stream);
     for (void* p : {(void*) dy, (void*) dtaps, (void*) dqs, (void*) drs, (void*) dkr, (void*) dvr, (void*) dtable, (void*) dq,
@@ -798,8 +593,9 @@ static bool check_decode_graph(bool reduced) {
 int main(int argc, char** argv) {
     const bool bench = argc == 2 && std::strcmp(argv[1], "--bench") == 0;
     const bool reduced = argc == 2 && std::strcmp(argv[1], "--reduced") == 0;
+    if (argc == 2 && std::strcmp(argv[1], "--bench-ring") == 0) return bench_register_ring() ? 0 : 1;
     if (argc > 2 || (argc == 2 && !bench && !reduced)) {
-        std::fprintf(stderr, "usage: inkling2_kv_int8_parity [--bench | --reduced]\n");
+        std::fprintf(stderr, "usage: inkling2_kv_int8_parity [--bench | --reduced | --bench-ring]\n");
         return 2;
     }
 

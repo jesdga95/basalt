@@ -6,6 +6,8 @@
 //   - dspark_confidence: sigmoid(dot(conf_w, [hcout; markov_embed]))
 #include "basalt/models/ernie55/kernels.hpp"
 
+#include "basalt/kernels/pdl.hpp"
+
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -17,6 +19,8 @@
 namespace basalt::models::ernie55 {
 namespace {
 
+namespace bk = basalt::kernels;
+
 constexpr int kRopeDim = 64;
 constexpr int kRopePairs = 32;
 constexpr int kArgmaxBlocks = 256;
@@ -24,6 +28,12 @@ constexpr int kArgmaxBlocks = 256;
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
     for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    return v;
+}
+
+__device__ __forceinline__ float warp_max(float v) {
+#pragma unroll
+    for (int m = 16; m; m >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, m));
     return v;
 }
 
@@ -63,6 +73,7 @@ __global__ void mhc_stream_mean_kernel(const float* __restrict__ res, int n_toke
 __global__ void dspark_kv_ctx_store_kernel(const float* __restrict__ kv_in, const float* __restrict__ norm_w,
                                            int64_t pos0, int head_dim, int win_cap, float rms_eps, RopeTable rt,
                                            uint16_t* __restrict__ ctx_ring_f16) {
+    bk::pdl_wait();
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     extern __shared__ float sh[];   // [head_dim + 16]
@@ -106,6 +117,7 @@ __global__ void dspark_swa_block_attn_kernel(const float* __restrict__ q, const 
                                              const float* __restrict__ block_kv, const float* __restrict__ attn_sink,
                                              int64_t pos0, int64_t ctx_start, int n_block, int n_heads, int head_dim,
                                              int win_size, int win_cap, float* __restrict__ out) {
+    bk::pdl_wait();
     const int h = blockIdx.x;
     const int r = blockIdx.y;
     const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, nw = blockDim.x >> 5;
@@ -147,13 +159,28 @@ __global__ void dspark_swa_block_attn_kernel(const float* __restrict__ q, const 
     }
     __syncthreads();
 
-    // the sink's mass exp(sink - m) with V = 0, beside every key's
-    float m = attn_sink[h];
-    for (int j = 0; j < n_keys; ++j) m = fmaxf(m, sc[j]);
-    float l = expf(attn_sink[h] - m);
-    for (int j = 0; j < n_keys; ++j) l += expf(sc[j] - m);
-    const float inv_l = 1.0f / l;
+    // the sink's mass exp(sink - m) with V = 0, beside every key's: max and sum block-parallel (deterministic:
+    // a fixed per-thread order, then warps in order), the same softmax as the serial loop's to the exponentials
+    float mpart = -INFINITY;
+    for (int j = tid; j < n_keys; j += blockDim.x) mpart = fmaxf(mpart, sc[j]);
+    mpart = warp_max(mpart);
+    __shared__ float sm[8], sl[8];
+    if ((lane == 0)) sm[wid] = mpart;
     __syncthreads();
+    float m = attn_sink[h];
+    for (int w = 0; w < nw; ++w) m = fmaxf(m, sm[w]);
+    float lpart = 0.0f;
+    for (int j = tid; j < n_keys; j += blockDim.x) lpart += expf(sc[j] - m);
+    lpart = warp_sum(lpart);
+    if ((lane == 0)) sl[wid] = lpart;
+    __syncthreads();
+    if (tid == 0) {
+        float l = expf(attn_sink[h] - m);
+        for (int w = 0; w < nw; ++w) l += sl[w];
+        sm[0] = 1.0f / l;
+    }
+    __syncthreads();
+    const float inv_l = sm[0];
     for (int j = tid; j < n_keys; j += blockDim.x) sc[j] = expf(sc[j] - m) * inv_l;
     __syncthreads();
 
@@ -224,6 +251,7 @@ __global__ void dspark_markov_multimax_argmax_p1(const float* __restrict__ base_
 __global__ void dspark_markov_multimax_argmax_p2(const float* __restrict__ blk_val,
                                                  const int32_t* __restrict__ blk_idx, int n_blocks,
                                                  int32_t* __restrict__ out_tok) {
+    bk::pdl_wait();
     float v = threadIdx.x < n_blocks ? blk_val[threadIdx.x] : -INFINITY;
     int32_t id = threadIdx.x < n_blocks ? blk_idx[threadIdx.x] : 0x7fffffff;
     warp_argmax(v, id);
@@ -260,6 +288,157 @@ __global__ void dspark_confidence_kernel(const float* __restrict__ conf_w, const
     }
 }
 
+// The confidence's head side: out_conf_h[i] = dot(conf_w[0..n_embd), hcout row i), so the markov tail's part joins
+// it on the host with the previous token's own markov row (which the host already holds) - the per-token
+// confidence then costs no GPU launch of its own.
+__global__ void dspark_conf_h_kernel(const float* __restrict__ conf_w, const float* __restrict__ hcout, int n_embd,
+                                     float* __restrict__ out_conf_h) {
+    const int i = blockIdx.x;
+    bk::pdl_wait();
+    const float* row = hcout + (size_t) i * n_embd;
+    float s = 0.0f;
+    for (int c = threadIdx.x; c < n_embd; c += blockDim.x) s += conf_w[c] * row[c];
+    s = warp_sum(s);
+    __shared__ float sh[8];
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = s;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < blockDim.x / 32; ++w) tot += sh[w];
+        out_conf_h[i] = tot;
+    }
+}
+
+// Dequantize one Q8_0 row (block_size = 32, 34 bytes/block) dot a float vector (mla_dsa.cu's layout: the 32 terms
+// of a block in order, the block products accumulated in order).
+__device__ __forceinline__ float q8_0_row_dot(const uint8_t* row, const float* x, int cols) {
+    const int nb = cols >> 5;
+    float acc = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = row + (size_t) b * 34;
+        const float d = __half2float(*reinterpret_cast<const __half*>(blk));
+        const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+        float s = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 32; ++k) s = fmaf((float) qs[k], x[b * 32 + k], s);
+        acc = fmaf(d, s, acc);
+    }
+    return acc;
+}
+
+// The markov chain's step, fused: x[i] = base_logits[i] + dot(markov_embed, markov_w2 row i) with the Q8_0 rows read
+// in 32-row coalesced uint4 tiles into shared memory (bias never materialized to global), the multimax bend and the
+// argmax of dspark_markov_multimax_argmax_p1's bits. rank % 32 == 0.
+__global__ void dspark_markov_q8_multimax_argmax_p1(const float* __restrict__ base_logits,
+                                                    const uint8_t* __restrict__ mw2_q8,
+                                                    const float* __restrict__ markov_embed,
+                                                    const float* __restrict__ mmr, const float* __restrict__ mmt,
+                                                    int n_vocab, int rank, float* __restrict__ blk_val,
+                                                    int32_t* __restrict__ blk_idx) {
+    bk::pdl_wait();
+    constexpr int kTileRows = 32;   // 256 threads = 32 rows x 8 threads/row (1 Q8_0 block/thread for rank == 256)
+    extern __shared__ uint8_t smem_raw[];
+    float* sm_me = reinterpret_cast<float*>(smem_raw);   // [rank], 16B-aligned
+    uint8_t* sw = smem_raw + (((size_t) rank * sizeof(float) + 15u) & ~size_t(15u));
+    const int tid = threadIdx.x;
+    for (int j = tid; j < rank; j += blockDim.x) sm_me[j] = markov_embed[j];
+    __syncthreads();
+    const float r0 = mmr[0], r1 = mmr[1], r2 = mmr[2], r3 = mmr[3];
+    const float t0 = mmt[0], t1 = mmt[1], t2 = mmt[2], t3 = mmt[3];
+    const int nb = rank >> 5;
+    const int row_bytes = nb * 34;
+
+    float best_v = -INFINITY;
+    int32_t best_i = 0;
+
+    if (nb <= 8) {
+        const int r = tid >> 3;          // 0..31
+        const int sub = tid & 7;         // 0..7 (Q8_0 block index)
+        const int base = (tid & 31) & ~7;
+        const int tile_u4 = (kTileRows * row_bytes) >> 4;   // 32 * 34 * nb is always divisible by 16
+        const int tile_stride = gridDim.x * kTileRows;
+        for (int i0 = blockIdx.x * kTileRows; i0 < n_vocab; i0 += tile_stride) {
+            const int nr = min(kTileRows, n_vocab - i0);
+            const uint8_t* src_b = mw2_q8 + (size_t) i0 * row_bytes;
+            if (nr == kTileRows) {
+                const uint4* src = reinterpret_cast<const uint4*>(src_b);
+                uint4* dst = reinterpret_cast<uint4*>(sw);
+                for (int k = tid; k < tile_u4; k += blockDim.x) dst[k] = __ldcs(src + k);
+            } else {
+                const int nbytes = nr * row_bytes;
+                for (int k = tid; k < nbytes; k += blockDim.x) sw[k] = src_b[k];
+            }
+            __syncthreads();
+            float d_val = 0.0f, s_val = 0.0f;
+            if (r < nr && sub < nb) {
+                const uint8_t* blk = sw + r * row_bytes + sub * 34;
+                d_val = __half2float(*reinterpret_cast<const __half*>(blk));
+                const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+                const float* mx = sm_me + sub * 32;
+#pragma unroll
+                for (int k = 0; k < 32; ++k) s_val = fmaf((float) qs[k], mx[k], s_val);
+            }
+            float mb = 0.0f;
+            for (int bb = 0; bb < nb; ++bb) {
+                const float db = __shfl_sync(0xffffffffu, d_val, base | bb);
+                const float sb = __shfl_sync(0xffffffffu, s_val, base | bb);
+                mb = fmaf(db, sb, mb);
+            }
+            if (r < nr && sub == 0) {
+                const int i = i0 + r;
+                float x = base_logits[i] + mb;
+                if (!isinf(x)) {
+                    const float d0 = fmaxf(r0 - x, 0.0f);
+                    const float d1 = fmaxf(x - r1, 0.0f);
+                    const float d2 = fmaxf(r2 - x, 0.0f);
+                    const float d3 = fmaxf(x - r3, 0.0f);
+                    x = x + t0 * d0 + t1 * d1 + t2 * d2 * d2 + t3 * d3 * d3;
+                }
+                if (x > best_v || (x == best_v && i < best_i)) {
+                    best_v = x;
+                    best_i = i;
+                }
+            }
+            __syncthreads();
+        }
+    } else {
+        const int stride = gridDim.x * blockDim.x;
+        for (int i = blockIdx.x * blockDim.x + tid; i < n_vocab; i += stride) {
+            float x = base_logits[i] + q8_0_row_dot(mw2_q8 + (size_t) i * row_bytes, sm_me, rank);
+            if (!isinf(x)) {
+                const float d0 = fmaxf(r0 - x, 0.0f);
+                const float d1 = fmaxf(x - r1, 0.0f);
+                const float d2 = fmaxf(r2 - x, 0.0f);
+                const float d3 = fmaxf(x - r3, 0.0f);
+                x = x + t0 * d0 + t1 * d1 + t2 * d2 * d2 + t3 * d3 * d3;
+            }
+            if (x > best_v || (x == best_v && i < best_i)) {
+                best_v = x;
+                best_i = i;
+            }
+        }
+    }
+
+    warp_argmax(best_v, best_i);
+    __shared__ float sv[8];
+    __shared__ int32_t si[8];
+    const int wid = tid >> 5;
+    if ((tid & 31) == 0) {
+        sv[wid] = best_v;
+        si[wid] = best_i;
+    }
+    __syncthreads();
+    if (tid < 32) {
+        float v = tid < (blockDim.x >> 5) ? sv[tid] : -INFINITY;
+        int32_t id = tid < (blockDim.x >> 5) ? si[tid] : n_vocab;
+        warp_argmax(v, id);
+        if (tid == 0) {
+            blk_val[blockIdx.x] = v;
+            blk_idx[blockIdx.x] = id;
+        }
+    }
+}
+
 }  // namespace
 
 void mhc_stream_mean(const float* res, int n_tokens, int n_embd, float* out, int out_stride, void* stream) {
@@ -272,8 +451,8 @@ void dspark_kv_ctx_store(const float* kv_in, const float* kv_norm_w, int64_t pos
                          int win_cap, float rms_eps, const RopeTable& rt, uint16_t* ctx_ring_f16, void* stream) {
     if (n_tokens <= 0) return;
     const size_t smem = (size_t) (head_dim + 16) * sizeof(float);
-    dspark_kv_ctx_store_kernel<<<n_tokens, 256, smem, (cudaStream_t) stream>>>(kv_in, kv_norm_w, pos0, head_dim,
-                                                                               win_cap, rms_eps, rt, ctx_ring_f16);
+    bk::launch_pdl(dspark_kv_ctx_store_kernel, dim3((unsigned) n_tokens), dim3(256), smem, (cudaStream_t) stream,
+                   kv_in, kv_norm_w, pos0, head_dim, win_cap, rms_eps, rt, ctx_ring_f16);
 }
 
 void dspark_swa_block_attn(const float* q, const uint16_t* ctx_ring_f16, const float* block_kv, const float* attn_sink,
@@ -282,8 +461,9 @@ void dspark_swa_block_attn(const float* q, const uint16_t* ctx_ring_f16, const f
     if (n_block <= 0) return;
     if (head_dim % 64) throw std::runtime_error("ernie55 dspark_swa_block_attn: head_dim");
     const size_t smem = (size_t) (head_dim + win_size + n_block) * sizeof(float);
-    dspark_swa_block_attn_kernel<<<dim3(n_heads, n_block), 256, smem, (cudaStream_t) stream>>>(
-        q, ctx_ring_f16, block_kv, attn_sink, pos0, ctx_start, n_block, n_heads, head_dim, win_size, win_cap, out);
+    bk::launch_pdl(dspark_swa_block_attn_kernel, dim3(n_heads, n_block), dim3(256), smem, (cudaStream_t) stream,
+                   q, ctx_ring_f16, block_kv, attn_sink, pos0, ctx_start, n_block, n_heads, head_dim, win_size,
+                   win_cap, out);
 }
 
 void dspark_markov_multimax_argmax(const float* base_logits, const float* markov_bias, const float* mmr,
@@ -299,6 +479,27 @@ void dspark_confidence(const float* conf_w, const float* hcout_row, const float*
                        float* out_conf, void* stream) {
     dspark_confidence_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(conf_w, hcout_row, markov_embed, n_embd, rank,
                                                                    out_conf);
+}
+
+void dspark_conf_h(const float* conf_w, const float* hcout, int n_gen, int n_embd, float* out_conf_h, void* stream) {
+    if (n_gen <= 0) return;
+    bk::launch_pdl(dspark_conf_h_kernel, dim3((unsigned) n_gen), dim3(256), 0, (cudaStream_t) stream, conf_w, hcout,
+                   n_embd, out_conf_h);
+}
+
+void dspark_markov_q8_multimax_argmax(const float* base_logits, const void* mw2_q8, const float* markov_embed,
+                                      const float* mmr, const float* mmt, int n_vocab, int rank, float* scratch_val,
+                                      int32_t* scratch_idx, int32_t* out_tok, void* stream) {
+    if (rank <= 0 || rank % 32) throw std::invalid_argument("ernie55 dspark_markov_q8_multimax_argmax: rank");
+    cudaStream_t st = (cudaStream_t) stream;
+    const int nb = rank >> 5;
+    const size_t me_bytes = ((size_t) rank * sizeof(float) + 15u) & ~size_t(15u);
+    const size_t smem = me_bytes + (nb <= 8 ? (size_t) 32 * (size_t) nb * 34u : 0u);
+    bk::launch_pdl(dspark_markov_q8_multimax_argmax_p1, dim3(kArgmaxBlocks), dim3(256), smem,
+                   st, base_logits, (const uint8_t*) mw2_q8, markov_embed, mmr, mmt, n_vocab, rank, scratch_val,
+                   scratch_idx);
+    bk::launch_pdl(dspark_markov_multimax_argmax_p2, dim3(1), dim3(kArgmaxBlocks), 0, st, scratch_val, scratch_idx,
+                   kArgmaxBlocks, out_tok);
 }
 
 }  // namespace basalt::models::ernie55

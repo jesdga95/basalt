@@ -37,12 +37,12 @@ int main() {
     CHECK(logprob_fields(r.data(), 7, 2) == " 7 -0.250000 7:-0.250000 9:-1.500000");
     CHECK(logprob_fields(r.data(), 7, 5) == " 7 -0.250000 7:-0.250000 9:-1.500000 3:-2.000000");   // fewer than asked
     std::vector<std::pair<int32_t, float>> many;
-    for (int i = 0; i < 25; ++i) many.push_back({i, -0.1f * (float) i});
+    for (int i = 0; i < kMaxTopLogprobs + 5; ++i) many.push_back({i, -0.1f * (float) i});
     const auto m = row(-1.0f, many);
     const std::string all = logprob_fields(m.data(), 4, 99);
     int n = 0;
     for (char c : all) n += c == ':';
-    CHECK(n == kMaxTopLogprobs);   // clamped to 20
+    CHECK(n == kMaxTopLogprobs);   // clamped to kMaxTopLogprobs
     const auto masked = row(-INFINITY, {{1, -INFINITY}});
     CHECK(logprob_fields(masked.data(), 5, 1) == " 5 -9999.000000 1:-9999.000000");
     if (g_fail) { std::printf("%d failures\n", g_fail); return 1; }

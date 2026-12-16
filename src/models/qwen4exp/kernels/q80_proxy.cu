@@ -5,7 +5,7 @@
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/head_proxy.cuh"
-#include "q80p.cuh"
+#include "basalt/kernels/q80p.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -207,6 +207,36 @@ void q80_mmvq_rows(const void* weights, const int32_t* rows, const void* x_q8_1,
     launch_pdl(q80_rows_kernel, dim3((unsigned) ((n_out + kRowWarps - 1) / kRowWarps)), dim3(kRowWarps * WARP), 0,
                (cudaStream_t) stream, (const uint8_t*) weights, rows, (const Q81Block*) x_q8_1, y, n_out);
     check("q80_mmvq_rows");
+}
+
+namespace {
+__global__ void q80_to_q40_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, long long n_blocks) {
+    const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= n_blocks) return;
+    const uint8_t* in = src + b * 34;
+    uint8_t* out = dst + b * 18;
+    const float d8 = __half2float(*(const __half*) in);
+    const int8_t* q = (const int8_t*) (in + 2);
+    float amax = 0.0f, mx = 0.0f;
+    for (int j = 0; j < 32; ++j) {
+        const float v = d8 * (float) q[j];
+        if (fabsf(v) > amax) { amax = fabsf(v); mx = v; }
+    }
+    const float d = mx / -8.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    *(__half*) out = __float2half(d);
+    for (int j = 0; j < 16; ++j) {
+        const int x0 = min(15, (int) (d8 * (float) q[j] * id + 8.5f));
+        const int x1 = min(15, (int) (d8 * (float) q[j + 16] * id + 8.5f));
+        out[2 + j] = (uint8_t) (x0 | (x1 << 4));
+    }
+}
+}  // namespace
+
+void q80_to_q40(const void* q80, void* q40, int64_t n_blocks, void* stream) {
+    if (n_blocks <= 0) return;
+    q80_to_q40_kernel<<<(unsigned) ((n_blocks + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        (const uint8_t*) q80, (uint8_t*) q40, (long long) n_blocks);
 }
 
 }  // namespace basalt::kernels

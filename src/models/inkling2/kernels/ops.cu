@@ -1,8 +1,10 @@
 // src/models/inkling2/kernels/ops.cu - Inkling 2's block-residual mixes, loop-controller glue, attention preparation
 // (short convolutions, clips, cache writes), output gate, post-sublayer convolutions, expert plan and sum, and softcap.
 #include "basalt/kernels/doorbell.cuh"
+#include "basalt/kernels/expert_plan.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
+#include "prep.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -11,55 +13,15 @@
 #include <cmath>
 #include <stdexcept>
 
+// One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
+// any of its kernels (the engine loads kernels lazily).  The .cuh parts are this file's sections by role, included
+// where the section stands; a part built as a .cu of its own would load at its own first use, which can fall inside
+// a decode window.
+
+#include "ops_common.cuh"
+
 namespace basalt::models::inkling2 {
 namespace {
-
-namespace bk = basalt::kernels;
-
-constexpr int kThreads = 256;
-constexpr int kPerThread = kWidth / kThreads;   // 9
-static_assert(kWidth % kThreads == 0, "the width splits evenly over a block");
-
-void check(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("inkling2 ") + what + ": " + cudaGetErrorString(e));
-}
-
-__device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
-    return v;
-}
-__device__ __forceinline__ void int8_scales(const float (&v)[4], float f, int lane, float (&scale)[2]) {
-    float a = 0.f;
-#pragma unroll
-    for (int u = 0; u < 4; ++u) a = fmaxf(a, fabsf(v[u] * f));
-#pragma unroll
-    for (int m = 8; m; m >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, m));
-    scale[lane >> 4] = __half2float(__float2half_rn(a / 127.f));
-}
-
-// Sums of N values per thread over a block of kThreads, in a fixed order; every thread gets the N results.
-template <int N>
-__device__ __forceinline__ void block_sums(float (&v)[N], float* red) {
-#pragma unroll
-    for (int i = 0; i < N; ++i) v[i] = warp_sum(v[i]);
-    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    if (lane == 0)
-#pragma unroll
-        for (int i = 0; i < N; ++i) red[i * (kThreads / 32) + w] = v[i];
-    __syncthreads();
-#pragma unroll
-    for (int i = 0; i < N; ++i) {
-        float s = 0.f;
-#pragma unroll
-        for (int j = 0; j < kThreads / 32; ++j) s += red[i * (kThreads / 32) + j];
-        v[i] = s;
-    }
-    __syncthreads();
-}
-
-__device__ __forceinline__ float sigmoidf_(float v) { return 1.f / (1.f + expf(-v)); }
 
 // ---- block residuals ---------------------------------------------------------------------------------------------------
 
@@ -299,9 +261,13 @@ __global__ void __launch_bounds__(kThreads) attn_prepare_kernel(AttnPrep a) {
         const float f = which == 0 ? fminf(a.qk_clip / (sqrtf(ss) + 1e-6f), 1.f) : rsqrtf(ss / (float) kHeadDim + a.eps);
         float scale[2] = {};
         const int64_t cell = p % a.cap;
-        const size_t row_bytes = a.fp8 ? kHeadDim : a.int8 ? kKvInt8RowBytes : 2 * kHeadDim;
+        const size_t row_bytes = (size_t) kv_cache_row_bytes(a.fp8, a.int8, a.nvfp4);
         void* cache = which ? a.v_cache : a.k_cache;
-        if (a.int8) {
+        if (a.nvfp4) {
+            float val[4] = {val0, val1, val2, val3};
+            void* row = static_cast<uint8_t*>(cache) + ((size_t) cell * kKvHeads + w) * row_bytes;
+            prep::store_kv_nvfp4(row, val, f, which == 0, lane);
+        } else if (a.int8) {
             float val[4] = {val0, val1, val2, val3};
             int8_scales(val, f, lane, scale);
             void* row = static_cast<uint8_t*>(cache) + ((size_t) cell * kKvHeads + w) * row_bytes;
@@ -324,8 +290,10 @@ __global__ void __launch_bounds__(kThreads) attn_prepare_kernel(AttnPrep a) {
         ss = fmaf(q3, q3, ss);
         ss = warp_sum(ss);
         const float f = fminf(a.qk_clip / (sqrtf(ss) + 1e-6f), 1.f) * tau;
+        float qf[4] = {__fmul_rn(q0, f), __fmul_rn(q1, f), __fmul_rn(q2, f), __fmul_rn(q3, f)};
+        if (a.nvfp4) prep::hadamard128_warp(qf, lane);
         *reinterpret_cast<float4*>(a.q + ((size_t) r * kHeads + h) * kHeadDim + i) =
-            make_float4(q0 * f, q1 * f, q2 * f, q3 * f);
+            make_float4(qf[0], qf[1], qf[2], qf[3]);
         // the relative state: 16 values, lanes 0..15
         const float rv = lane < kRel ? yq[kOffR + h * kRel + lane] * a.r_scale[h * kRel + lane] : 0.f;
         const float rs = warp_sum(rv * rv);
@@ -423,119 +391,6 @@ __global__ void __launch_bounds__(kPostConvThreads)
 }
 
 // ---- experts -----------------------------------------------------------------------------------------------------------
-
-// One block of kPlanThreads, a thread an expert: the (row, slot) pairs counted by expert (the experts on the card); every
-// warp scans its experts' counts at once and adds the warps' before it, giving each used expert its group and first entry;
-// each pair then takes its place in its group after the pairs before it that chose the same expert (plan_entries). The
-// blob table (constant) is staged in shared memory before pdl_wait, the pairs' choices after it.
-constexpr int kPlanThreads = 256;
-
-// The entries of the pairs sid[0..n) whose expert has a blob: pair i takes first[x] plus the pairs before it on the same
-// expert x (dst = i, tok = i / k). NT pairs at a time: a warp finds its pairs on one expert with __match_any_sync and adds the
-// counts of the warps before it (wcnt [NT / 32][n_expert], zero on entry and on return); first[] advances past each chunk.
-template<int NT>
-__device__ __forceinline__ void plan_entries(const int32_t* sid, int n, int k, int n_expert, const unsigned long long* blob,
-                                             int32_t* first, int32_t* wcnt, int32_t* __restrict__ dst, int32_t* __restrict__ tok) {
-    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
-    for (int base = 0; base < n; base += NT) {
-        const int i = base + tid;
-        int x = i < n ? sid[i] : -1;
-        if (x >= 0 && !blob[x]) x = -1;
-        const unsigned m = __match_any_sync(0xffffffffu, x);
-        const int lower = __popc(m & ((1u << lane) - 1u));
-        if (x >= 0 && lower == 0) wcnt[w * n_expert + x] = __popc(m);
-        __syncthreads();
-        if (x >= 0) {
-            int p = first[x] + lower;
-            for (int v = 0; v < w; ++v) p += wcnt[v * n_expert + x];
-            dst[p] = i;
-            tok[p] = i / k;
-        }
-        __syncthreads();
-        for (int e = tid; e < n_expert; e += NT) {
-            int t = 0;
-            for (int v = 0; v < NT / 32; ++v) {
-                t += wcnt[v * n_expert + e];
-                wcnt[v * n_expert + e] = 0;
-            }
-            first[e] += t;
-        }
-        __syncthreads();
-    }
-}
-
-__global__ void __launch_bounds__(kPlanThreads) moe_plan_kernel(const int32_t* __restrict__ ids, int n, int n_expert,
-                                                                 const unsigned long long* __restrict__ blobs, unsigned long long* __restrict__ ptr,
-                                                                 int32_t* __restrict__ start, int32_t* __restrict__ n_groups,
-                                                                 int32_t* __restrict__ dst, int32_t* __restrict__ tok, int k,
-                                                                 uint32_t* __restrict__ tally, unsigned long long* __restrict__ rec_blobs,
-                                                                 int32_t* __restrict__ rec_n) {
-    extern __shared__ unsigned long long smb[];
-    unsigned long long* blob = smb;                                // [n_expert]
-    unsigned long long* gblob = smb + n_expert;                    // [n_expert]: group g's blob
-    int32_t* count = reinterpret_cast<int32_t*>(smb + 2 * n_expert);   // [n_expert]
-    int32_t* first = count + n_expert;                             // [n_expert]: the expert's first entry
-    int32_t* wcnt = first + n_expert;                              // [kPlanThreads / 32][n_expert]: plan_entries' counts
-    int32_t* sid = wcnt + kPlanThreads / 32 * n_expert;            // [n]: the pairs' experts
-    __shared__ int wsum[kPlanThreads / 32][2];                     // each warp's entries and groups
-    __shared__ int groups;
-    const int e = threadIdx.x, w = e >> 5, lane = e & 31;
-    if (e < n_expert) {
-        blob[e] = blobs[e];
-        count[e] = 0;
-    }
-    for (int j = e; j < kPlanThreads / 32 * n_expert; j += kPlanThreads) wcnt[j] = 0;
-    bk::pdl_wait();
-    bk::pdl_launch_dependents();
-    __syncthreads();
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const int x = ids[i];
-        sid[i] = x;
-        if (blob[x]) atomicAdd(&count[x], 1);
-    }
-    __syncthreads();
-    const int c = e < n_expert ? count[e] : 0;
-    int s = c, used = c > 0;
-#pragma unroll
-    for (int o = 1; o < 32; o <<= 1) {
-        const int t = __shfl_up_sync(0xffffffffu, s, o), u = __shfl_up_sync(0xffffffffu, used, o);
-        if (lane >= o) {
-            s += t;
-            used += u;
-        }
-    }
-    if (lane == 31) {
-        wsum[w][0] = s;
-        wsum[w][1] = used;
-    }
-    __syncthreads();
-    int at = 0, g = 0;
-    for (int j = 0; j < w; ++j) {
-        at += wsum[j][0];
-        g += wsum[j][1];
-    }
-    if (e < n_expert) first[e] = at + s - c;
-    if (c > 0) {
-        gblob[g + used - 1] = blob[e];
-        ptr[g + used - 1] = blob[e];
-        start[g + used - 1] = at + s - c;
-    }
-    if (e == kPlanThreads - 1) {   // the totals
-        start[g + used] = at + s;
-        start[g + used + 1] = at + s;
-        *n_groups = g + used;
-        groups = g + used;
-    }
-    __syncthreads();
-    if (rec_blobs && e < kAheadExperts) {   // the window's first groups, for the next window's read-ahead
-        const int ng = groups;
-        rec_blobs[e] = e < ng ? gblob[e] : 0ull;
-        if (e == 0) *rec_n = ng < kAheadExperts ? ng : kAheadExperts;
-    }
-    if (tally && c)   // a reduction (its result unused), so no thread waits on the load a plain add would make
-        atomicAdd(&tally[e], (uint32_t) c);
-    plan_entries<kPlanThreads>(sid, n, k, n_expert, blob, first, wcnt, dst, tok);
-}
 
 // One block classifies rows before touching the sequence or mapped memory. A RAM visit reserves a ticket even if
 // aborted, so its merge cannot match an earlier visit's completion.
@@ -805,6 +660,24 @@ void moe_cpu_merge(const int32_t* ids, int rows, int k, const unsigned long long
     check("moe_cpu_merge");
 }
 
+// Every 16 bytes of [p, p + bytes) read once through L2 (not L1), so the range has passed through L2 when the kernel ends;
+// later traffic can still evict it. The loads fold into one word per thread, stored (atomically, so any number of threads
+// may) only when it equals a fixed constant, so they are kept.
+__global__ void __launch_bounds__(256) l2_fill_kernel(const uint4* __restrict__ p, uint64_t n, uint32_t* __restrict__ sink) {
+    uint32_t acc = 0;
+    for (uint64_t i = (uint64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (uint64_t) gridDim.x * blockDim.x) {
+        const uint4 w = __ldcg(p + i);
+        acc ^= w.x ^ w.y ^ w.z ^ w.w;
+    }
+    if (acc == 0x9e3779b9u) atomicExch(sink, acc);
+}
+
+void l2_fill(const void* p, uint64_t bytes, int blocks, uint32_t* sink, void* stream) {
+    if (bytes == 0 || bytes % 16 || blocks <= 0) throw std::runtime_error("inkling2 l2_fill: bytes or blocks");
+    l2_fill_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>((const uint4*) p, bytes / 16, sink);
+    check("l2_fill");
+}
+
 void expert_read_ahead(const unsigned long long* blobs, const int32_t* n, uint64_t bytes, void* stream) {
     if (bytes == 0 || bytes % 16) throw std::runtime_error("inkling2 expert_read_ahead: bytes");
     expert_read_ahead_kernel<<<kAheadBlocks, 32, 0, (cudaStream_t) stream>>>(blobs, n, bytes);
@@ -818,245 +691,11 @@ void expert_prefetch(const int32_t* ids, int n, const unsigned long long* blobs,
     check("expert_prefetch");
 }
 
-// Fused sigmoid router_select + moe_plan for single-token decode (rows == 1, n_expert == 128) in one 128-thread block.
-// Eliminates router_select launch, 128-way shared atomicAdd, count atomicAdd, and ids HBM round-trip (bitwise match).
-__global__ void __launch_bounds__(128)
-router_select_plan_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int k,
-                          float weight_scale, int32_t* __restrict__ ids, float* __restrict__ weights,
-                          const unsigned long long* __restrict__ blobs, unsigned long long* __restrict__ ptr,
-                          int32_t* __restrict__ start, int32_t* __restrict__ n_groups, int32_t* __restrict__ dst,
-                          int32_t* __restrict__ tok, uint32_t* __restrict__ tally,
-                          unsigned long long* __restrict__ rec_blobs, int32_t* __restrict__ rec_n) {
-    constexpr int NE = 128;
-    __shared__ unsigned long long blob[NE];
-    __shared__ unsigned long long gblob[NE];
-    __shared__ float sb[NE];
-    __shared__ float sel[16];
-    __shared__ int32_t first[NE];
-    __shared__ int32_t sid[16];
-    __shared__ int wsum[4][2];
-    __shared__ int groups;
-    const int e = threadIdx.x, w = e >> 5, lane = e & 31;
-    const unsigned long long my_blob = blobs[e];
-    blob[e] = my_blob;
-    const float my_bias = bias[e];
-    bk::pdl_wait();
-    bk::pdl_launch_dependents();
+}  // namespace basalt::models::inkling2
 
-    const float sc = 1.f / (1.f + expf(-logits[e]));
-    const float b = sc + my_bias;
-    sb[e] = b;
-    __syncthreads();
+#include "ops_router.cuh"
 
-    int rank = 0;
-#pragma unroll 8
-    for (int j = 0; j < NE; ++j) {
-        const float bj = sb[j];
-        rank += (bj > b) | ((bj == b) & (j < e));
-    }
-    int c = 0;
-    if (rank < k) {
-        sel[rank] = sc;
-        ids[rank] = e;
-        sid[rank] = e;
-        if (my_blob) c = 1;
-    }
-    __syncthreads();
-
-    if (e == 0) {
-        float sum = 0.f;
-        for (int r = 0; r < k; ++r) sum += sel[r];
-        const float denom = sum + 1e-20f;
-        for (int r = 0; r < k; ++r) weights[r] = sel[r] / denom * weight_scale;
-    }
-
-    int sv = c;
-#pragma unroll
-    for (int o = 1; o < 32; o <<= 1) {
-        const int tv = __shfl_up_sync(0xffffffffu, sv, o);
-        if (lane >= o) sv += tv;
-    }
-    if (lane == 31) wsum[w][0] = sv;
-    __syncthreads();
-
-    int at = 0;
-    for (int j = 0; j < w; ++j) at += wsum[j][0];
-    first[e] = at + sv - c;
-    if (c > 0) {
-        gblob[at + sv - 1] = my_blob;
-        ptr[at + sv - 1] = my_blob;
-        start[at + sv - 1] = at + sv - 1;
-    }
-    if (e == NE - 1) {
-        start[at + sv] = at + sv;
-        start[at + sv + 1] = at + sv;
-        *n_groups = at + sv;
-        groups = at + sv;
-    }
-    __syncthreads();
-
-    if (rec_blobs && e < kAheadExperts) {
-        const int ng = groups;
-        rec_blobs[e] = e < ng ? gblob[e] : 0ull;
-        if (e == 0) *rec_n = ng < kAheadExperts ? ng : kAheadExperts;
-    }
-    if (tally && c) atomicAdd(&tally[e], 1u);
-    if (e < k) {
-        const int x = sid[e];
-        if (blob[x]) {
-            const int pos = first[x];
-            dst[pos] = e;
-            tok[pos] = 0;
-        }
-    }
-}
-
-// Fused sigmoid router_select + moe_plan for multi-row windows (rows = 2..kBatchRows, n_expert == 128, k <= 16).
-// Eight warps select Top-k per row in registers (zero per-row barriers), then build the exact moe_plan group tables.
-__global__ void __launch_bounds__(256)
-router_select_plan_multi_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int rows, int k,
-                                float weight_scale, int32_t* __restrict__ ids, float* __restrict__ weights,
-                                const unsigned long long* __restrict__ blobs, unsigned long long* __restrict__ ptr,
-                                int32_t* __restrict__ start, int32_t* __restrict__ n_groups, int32_t* __restrict__ dst,
-                                int32_t* __restrict__ tok, uint32_t* __restrict__ tally,
-                                unsigned long long* __restrict__ rec_blobs, int32_t* __restrict__ rec_n) {
-    constexpr int NE = 128;
-    __shared__ unsigned long long blob[NE];
-    __shared__ unsigned long long gblob[NE];
-    __shared__ float sbias[NE];
-    __shared__ int32_t count[NE];
-    __shared__ int32_t first[NE];
-    __shared__ int32_t sid[kMaxPairs];
-    __shared__ int32_t wcnt[8 * NE];
-    __shared__ int wsum[4][2];
-    __shared__ int groups;
-
-    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
-    if (tid < NE) {
-        blob[tid] = blobs[tid];
-        sbias[tid] = bias[tid];
-        count[tid] = 0;
-    }
-    for (int j = tid; j < 8 * NE; j += 256) wcnt[j] = 0;
-    bk::pdl_wait();
-    bk::pdl_launch_dependents();
-    __syncthreads();
-
-    float bias_reg[4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) bias_reg[j] = sbias[lane + 32 * j];
-
-    for (int r = w; r < rows; r += 8) {
-        const float* rl = logits + (size_t) r * NE;
-        float sc[4], b[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float lg = rl[lane + 32 * j];
-            sc[j] = 1.f / (1.f + expf(-lg));
-            b[j] = sc[j] + bias_reg[j];
-        }
-        int sel_id = 0;
-        float sel_s = 0.f;
-        for (int rank = 0; rank < k; ++rank) {
-            float bv = b[0], bs = sc[0];
-            int bi = lane;
-#pragma unroll
-            for (int j = 1; j < 4; ++j) {
-                const int idx = lane + 32 * j;
-                if (b[j] > bv || (b[j] == bv && idx < bi)) {
-                    bv = b[j];
-                    bi = idx;
-                    bs = sc[j];
-                }
-            }
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) {
-                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-                const float os = __shfl_xor_sync(0xffffffffu, bs, o);
-                if (ov > bv || (ov == bv && oi < bi)) {
-                    bv = ov;
-                    bi = oi;
-                    bs = os;
-                }
-            }
-            if (lane == rank) {
-                sel_id = bi;
-                sel_s = bs;
-            }
-#pragma unroll
-            for (int j = 0; j < 4; ++j)
-                if (bi == lane + 32 * j) b[j] = -INFINITY;
-        }
-        float sum = 0.f;
-        for (int rank = 0; rank < k; ++rank) sum += __shfl_sync(0xffffffffu, sel_s, rank);
-        if (lane < k) {
-            const int i = r * k + lane;
-            ids[i] = sel_id;
-            sid[i] = sel_id;
-            weights[i] = sel_s / (sum + 1e-20f) * weight_scale;
-            if (blob[sel_id]) atomicAdd(&count[sel_id], 1);
-        }
-    }
-    __syncthreads();
-
-    if (tid < NE) {
-        const int c = count[tid];
-        int s = c, used = c > 0;
-#pragma unroll
-        for (int o = 1; o < 32; o <<= 1) {
-            const int t = __shfl_up_sync(0xffffffffu, s, o), u = __shfl_up_sync(0xffffffffu, used, o);
-            if (lane >= o) {
-                s += t;
-                used += u;
-            }
-        }
-        if (lane == 31) {
-            wsum[w][0] = s;
-            wsum[w][1] = used;
-        }
-    }
-    __syncthreads();
-
-    if (tid < NE) {
-        const int c = count[tid];
-        int s = c, used = c > 0;
-#pragma unroll
-        for (int o = 1; o < 32; o <<= 1) {
-            const int t = __shfl_up_sync(0xffffffffu, s, o), u = __shfl_up_sync(0xffffffffu, used, o);
-            if (lane >= o) {
-                s += t;
-                used += u;
-            }
-        }
-        int at = 0, g = 0;
-        for (int j = 0; j < w; ++j) {
-            at += wsum[j][0];
-            g += wsum[j][1];
-        }
-        first[tid] = at + s - c;
-        if (c > 0) {
-            gblob[g + used - 1] = blob[tid];
-            ptr[g + used - 1] = blob[tid];
-            start[g + used - 1] = at + s - c;
-        }
-        if (tid == NE - 1) {
-            start[g + used] = at + s;
-            start[g + used + 1] = at + s;
-            *n_groups = g + used;
-            groups = g + used;
-        }
-        if (tally && c) atomicAdd(&tally[tid], (uint32_t) c);
-    }
-    __syncthreads();
-
-    if (rec_blobs && tid < kAheadExperts) {
-        const int ng = groups;
-        rec_blobs[tid] = tid < ng ? gblob[tid] : 0ull;
-        if (tid == 0) *rec_n = ng < kAheadExperts ? ng : kAheadExperts;
-    }
-    plan_entries<256>(sid, rows * k, k, NE, blob, first, wcnt, dst, tok);
-}
+namespace basalt::models::inkling2 {
 
 void router_select_plan(const float* logits, const float* bias, int rows, int k, int n_expert, float weight_scale,
                         int32_t* ids, float* weights, const unsigned long long* blobs, unsigned long long* ptr,
@@ -1075,20 +714,6 @@ void router_select_plan(const float* logits, const float* bias, int rows, int k,
     check("router_select_plan");
 }
 
-void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned long long* blobs, unsigned long long* ptr,
-              int32_t* start, int32_t* n_groups, int32_t* dst, int32_t* tok, void* stream, uint32_t* tally,
-              unsigned long long* rec_blobs, int32_t* rec_n) {
-    const int n = rows * k;
-    if (n <= 0) return;
-    if (n > kMaxPairs) throw std::runtime_error("inkling2 moe_plan: more pairs than a batch visit has");
-    if (n_expert > kPlanThreads) throw std::runtime_error("inkling2 moe_plan: more experts than a block's threads");
-    bk::launch_pdl(moe_plan_kernel, dim3(1), dim3(kPlanThreads),
-                   (size_t) n_expert * (2 * sizeof(unsigned long long) + (2 + kPlanThreads / 32) * sizeof(int32_t)) + (size_t) n * sizeof(int32_t),
-                   (cudaStream_t) stream,
-                   ids, n, n_expert, blobs, ptr, start, n_groups, dst, tok, k, tally, rec_blobs, rec_n);
-    check("moe_plan");
-}
-
 void moe_combine(const float* out, const float* w, int rows, int k, float* y, void* stream, const int32_t* ids) {
     if (rows <= 0) return;
     moe_combine_kernel<<<dim3((kWidth + 255) / 256, (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(out, w, k, y, ids);
@@ -1096,7 +721,7 @@ void moe_combine(const float* out, const float* w, int rows, int k, float* y, vo
 }
 
 void softcap(float* x, int rows, int n, int64_t ld, float cap, void* stream) {
-    if (rows <= 0 || n <= 0) return;
+    if (rows <= 0 || n <= 0 || cap <= 0.f) return;
     bk::launch_pdl(softcap_kernel, dim3(256, (unsigned) rows), dim3(256), 0, (cudaStream_t) stream, x, n, ld, cap);
     check("softcap");
 }

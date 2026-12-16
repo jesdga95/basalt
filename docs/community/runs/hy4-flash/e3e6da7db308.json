@@ -1,0 +1,40 @@
+{
+  "submitter": "Kemipso",
+  "date": "2026-12-02",
+  "commit": "407aaf23db",
+  "preset": "community-1",
+  "model": "Hy4-flash",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 480,
+      "pcie": "4.0 x16"
+    },
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "4.0 x8"
+    }
+  ],
+  "ram_gib": 189,
+  "cpu": "AMD Ryzen Threadripper 3970X, 32 cores",
+  "ram_gbps": 72.3,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "fp16",
+  "prefill_16k_tps": 3480.2,
+  "prefill_64k_tps": 3684.8,
+  "decode_tps": 151.3,
+  "decode_conv_tps": 93.2,
+  "decode_struct_tps": 188.3,
+  "decode_prose_tps": 96.5,
+  "accept_conv_pct": 74.9,
+  "accept_struct_pct": 99.0,
+  "accept_prose_pct": 56.6,
+  "draft_len_conv": 1.3,
+  "draft_len_struct": 5.1,
+  "draft_len_prose": 1.3,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 56544"
+}
