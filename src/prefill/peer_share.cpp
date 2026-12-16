@@ -67,6 +67,8 @@ struct PeerShare::Impl {
     // main card
     cudaStream_t s_main = nullptr, s_rows = nullptr;
     cudaEvent_t ev_x = nullptr, ev_xq = nullptr, ev_end = nullptr, ev_rows[kMaxBufs] = {};
+    cudaEvent_t ev_end_set[2] = {};   // the end of the last run that used each table set (join_set)
+    int last_set = 0;
     // second card
     cudaStream_t s_stage = nullptr, s_prod = nullptr, s_out = nullptr;
     cudaEvent_t ev_xin = nullptr, ev_acc_out = nullptr;
@@ -315,7 +317,7 @@ struct PeerShare::Impl {
             const core::OnDevice od(main);
             for (cudaStream_t s : {s_main, s_rows})
                 if (s) cudaStreamDestroy(s);
-            for (cudaEvent_t e : {ev_x, ev_xq, ev_end})
+            for (cudaEvent_t e : {ev_x, ev_xq, ev_end, ev_end_set[0], ev_end_set[1]})
                 if (e) cudaEventDestroy(e);
             for (cudaEvent_t e : ev_rows)
                 if (e) cudaEventDestroy(e);
@@ -428,7 +430,9 @@ bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::strin
              cudaStreamCreateWithPriority(&m->s_rows, cudaStreamNonBlocking, hi) == cudaSuccess &&
              cudaEventCreateWithFlags(&m->ev_x, cudaEventDisableTiming) == cudaSuccess &&
              cudaEventCreateWithFlags(&m->ev_xq, cudaEventDisableTiming) == cudaSuccess &&
-             cudaEventCreateWithFlags(&m->ev_end, cudaEventDisableTiming) == cudaSuccess;
+             cudaEventCreateWithFlags(&m->ev_end, cudaEventDisableTiming) == cudaSuccess &&
+             cudaEventCreateWithFlags(&m->ev_end_set[0], cudaEventDisableTiming) == cudaSuccess &&
+             cudaEventCreateWithFlags(&m->ev_end_set[1], cudaEventDisableTiming) == cudaSuccess;
         for (int b = 0; ok && b < kMaxBufs; ++b) ok = cudaEventCreateWithFlags(&m->ev_rows[b], cudaEventDisableTiming) == cudaSuccess;
         ok = ok && cudaMalloc(&m->dxq, mmq::q8_bytes(kQuantRows, d.n_embd)) == cudaSuccess;
         layout(d, [](size_t) {}, [&](size_t b) {
@@ -527,9 +531,13 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
             err = "peer share: the experts differ from the prepared ones";
             return false;
         }
+    // A run posted while the last one is still unissued would bind its waits on ev_act_free / ev_xin to that run's
+    // previous records: the worker issues the last run first.
+    m.drain();
     // the groups and their launches: this layer's table set, rows launch by launch in expert order
     const int s = m.set;
     m.set ^= 1;
+    m.last_set = s;
     int32_t* tok = m.tok_h[s];
     int32_t* pair = m.pair_h[s];
     int32_t* bounds = m.bounds_h[s];
@@ -657,7 +665,7 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
             for (size_t i = groups[gi].i0; i < groups[gi].i1; ++i) blobs[gi].emplace_back(experts[i].blob, experts[i].on_peer);
     }
     Impl* w = &m;
-    m.post([w, L, n_tokens, act_copy, acc_bytes, use_reduce, w_count, acc_dst, dst, r, nb, tok, pair, bounds, prepared,
+    m.post([w, L, s, n_tokens, act_copy, acc_bytes, use_reduce, w_count, acc_dst, dst, r, nb, tok, pair, bounds, prepared,
             groups = std::move(groups), nums = std::move(nums), blobs = std::move(blobs)] {
         Impl& m = *w;
         const Dims& d = m.d;
@@ -796,9 +804,29 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
         }
         const core::OnDevice od(m.main);
         m.note_err(cudaEventRecord(m.ev_end, mr));
+        m.note_err(cudaEventRecord(m.ev_end_set[s], mr));
         m.flush_stream(mr);
         m.note_err(cudaGetLastError());
     });
+    return true;
+}
+
+int PeerShare::last_set() const { return m_->last_set; }
+
+bool PeerShare::join_set(int set, void* stream, std::string& err) {
+    m_->drain();
+    if (m_->err != cudaSuccess) {
+        const cudaError_t e = m_->err;
+        m_->err = cudaSuccess;
+        err = std::string("peer share: ") + cudaGetErrorString(e);
+        return false;
+    }
+    const core::OnDevice od(m_->main);
+    const cudaError_t we = cudaStreamWaitEvent((cudaStream_t) stream, m_->ev_end_set[set & 1], 0);
+    if (we != cudaSuccess) {
+        err = std::string("peer share: ") + cudaGetErrorString(we);
+        return false;
+    }
     return true;
 }
 

@@ -105,6 +105,13 @@ public:
     void set_split_share(prefill::PeerShare* share, const prefill::ShareRates& rates) override;
     void set_split_stq(StqPeerPrefill* peer, const prefill::ShareRates& rates) override;
     bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) override;
+    // prefill_ffn_pipe.cpp
+    bool pipe_open(int n_tokens, int r, int layers) override;
+    void pipe_ids(int sub, const int32_t* ids, void* stream) override;
+    bool pipe_route(int layer, int sub, const float* x, const float* w, void* stream, std::string& err) override;
+    bool pipe_products(int layer, const float* x, void* stream, std::string& err) override;
+    bool pipe_finish(int layer, int sub, const float* w, float* out, void* stream, std::string& err) override;
+    float* pipe_scratch(int sub) override;
 private:
     // prefill_ffn_stq.cpp
     bool routed_stq(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, cudaStream_t st,
@@ -266,7 +273,25 @@ private:
     size_t stq_v8_plan_words_ = 0;
     int64_t stq_v8_max_rows_ = 0;
     uint64_t stq_stage_seq_ = 0, stq_dq_seq_ = 0;
-    std::vector<std::unique_ptr<StqPeerPrefill>> stq_peers_;   // one per second card (--gpu-mode peer); null where open failed
+    std::vector<std::unique_ptr<StqPeerPrefill>> stq_peers_;
+    // the two sub-chunks of a pipelined chunk (pipe_open): rows [r0, r0 + n), rows_/map_/tok_all_ from base on
+    struct PipeRange {
+        int q0 = 0, q1 = 0;
+        int64_t rows = 0, max_rows = 0;
+        size_t bnd_off = 0;
+    };
+    struct PipeSub {
+        int r0 = 0, n = 0;
+        int64_t base = 0;                              // r0 * n_used: its first pair, row of rows_ and entry of tok_all_
+        std::vector<int64_t> start;                    // [expert] its first main row, relative to base
+        std::vector<std::vector<PipeRange>> granges;   // [group] the launches of its main rows
+        bool peer = false;
+        int peer_set = 0;
+        const float* peer_acc = nullptr;
+    };
+    PipeSub pipe_[2];
+    int pipe_tokens_ = 0;
+    size_t bnd_cap_ = 0;   // one per second card (--gpu-mode peer); null where open failed
 };
 
 }  // namespace basalt::models::deepseek41

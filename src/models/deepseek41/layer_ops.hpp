@@ -69,6 +69,14 @@ public:
                                       std::string& err);
     virtual bool shared_expert_batch(int layer, int64_t pos0, int n_tokens, const float* x, float* out, int n_embd,
                                      void* stream, std::string& err);
+    /// attention_batch over rows [r0, r0 + n) of a chunk of chunk_n tokens at chunk_pos0 (x, out: those rows), the
+    /// chunk's other rows running this layer before or after (AttnBatch::run_part). False where not batched.
+    virtual bool attention_part(int layer, int64_t chunk_pos0, int chunk_n, int r0, int n, const float* x, float* out,
+                                void* stream, std::string& err) {
+        (void) layer; (void) chunk_pos0; (void) chunk_n; (void) r0; (void) n; (void) x; (void) out; (void) stream;
+        err = "deepseek41: this layer ops implementation has no batched attention";
+        return false;
+    }
     /// Only what later layers read of T tokens' attention at `layer`: the compressed latents and index keys, in place of
     /// attention_batch for rows no later token's attention can reach.
     virtual bool compress_batch(int layer, int64_t pos0, int n_tokens, const float* x, void* stream, std::string& err) {

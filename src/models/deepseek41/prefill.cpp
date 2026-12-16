@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstdio>
 #include <thread>
 #include <type_traits>
@@ -765,7 +766,10 @@ private:
 
         // a host function queued after each layer reports the layers done when the GPU gets there: no synchronization
         ticks_.resize((size_t) n_run);
-        for (int il = 0; il < n_run; ++il) {
+        const int il0 = pipe_layers(T, pos0, off, n_run, yl, cut, embd != nullptr, tokens, hca, ra, stage_ahead, stage_one,
+                                    staged, held, pre_prev);
+        if (il0 < 0) return false;
+        for (int il = il0; il < n_run; ++il) {
             const int card = m_.card_of(il);
             core::OnDevice here(dev_[(size_t) card]);
             Card& cd = cd_[(size_t) card];
@@ -893,6 +897,16 @@ private:
                 rest_ms += t;
             }
             const float pass_ms = n_run > 1 ? rest_ms * (float) n_run / (float) (n_run - 1) : all_ms;
+            if (pipe_log() && nc_ == 1) {   // each layer's end from the last one's (a pipelined layer: its first sub-chunk's)
+                std::string line;
+                for (int il = 1; il < n_run; ++il) {
+                    char b[24];
+                    std::snprintf(b, sizeof b, "%s%.1f", il > 1 ? " " : "",
+                                  elapsed_ms(ev_[(size_t) (il - 1) * 3 + 2], ev_[(size_t) il * 3 + 2]));
+                    line += b;
+                }
+                basalt::log::info("basalt deepseek41", "prefill layer ms (layers 1..%d): %s", n_run - 1, line.c_str());
+            }
             char far_note[48] = "";   // not `far`: a macro on Windows
             if (cut > 0) std::snprintf(far_note, sizeof far_note, ", %d of them to layer %d", cut, yl);
             basalt::log::info("basalt deepseek41", "prefill chunk of %d tokens%s: attention %.0f ms, ffn %.0f ms, engram %.0f ms "
@@ -902,6 +916,152 @@ private:
         }
         rollback.commit = true;
         return true;
+    }
+
+    static bool pipe_env() {
+        static const bool on = [] {
+            const char* e = std::getenv("BASALT_EXP_PIPE");
+            return e && e[0] == '1';
+        }();
+        return on;
+    }
+    static bool pipe_log() {
+        static const bool on = [] {
+            const char* e = std::getenv("BASALT_EXP_PIPE_LOG");
+            return e && e[0] == '1';
+        }();
+        return on;
+    }
+
+    // BASALT_EXP_PIPE=1: layers 0..P-1 of a long chunk on one main card beside a peer card run as two interleaved
+    // sub-chunks A (rows [0, r)) and B (rows [r, T)), r a multiple of the attention's 1024-row sub-chunks. Per layer:
+    // A up to its routing (its peer share starts), B's previous layer's end, B up to its routing (its share starts while
+    // A's is computing), the main card's experts of both, A's end. The peer computes one sub-chunk's experts while the
+    // main card reads the other's attention. P is the skip layer (every row runs the layers before it), else every layer.
+    // Returns the first layer the plain loop runs (0: none pipelined), -1 on failure.
+    template <class StageAhead, class StageOne>
+    int pipe_layers(int T, int64_t pos0, int off, int n_run, int yl, int cut, bool pictures, const int32_t* tokens,
+                    const HcArgs& hca, const RouterArgs& ra, const StageAhead& stage_ahead, const StageOne& stage_one,
+                    const std::vector<uint8_t>& staged, bool* held, float*& pre_prev) {
+        (void) tokens;
+        (void) cut;
+        if (!pipe_env() || nc_ != 1 || pictures || layer_tap || !dump_dir_.empty() || !cd_[0].ffn) return 0;
+        const int P = yl > 0 ? std::min(yl, n_run) : n_run;
+        const int r = ((T / 2 + 512) / 1024) * 1024;
+        if (P < 2 || r < 1024 || T - r < 1024) return 0;
+        Card& cd = cd_[0];
+        cudaStream_t st = st_[0];
+        core::OnDevice here(dev_[0]);
+        if (!cd.ffn->pipe_open(T, r, P)) return 0;
+        const size_t n = (size_t) g_.n_embd;
+        const int K = g_.n_used, NE = g_.n_expert;
+        const EngramInfo& en = m_.pack().engram;
+        const int n_cols = en.hash.n_cols();
+        std::string err;
+        auto rows_of = [&](int s, int& r0, int& Tx) {
+            r0 = s ? r : 0;
+            Tx = s ? T - r : r;
+        };
+        // sub-chunk s of layer il up to its routing: Engram, attention, the FFN's mix and norm, router, shared, its
+        // peer share started
+        const auto front = [&](int il, int s) -> bool {
+            int r0, Tx;
+            rows_of(s, r0, Tx);
+            float* const x = cd.x + (size_t) r0 * 4 * n;
+            for (size_t k = 0; k < en.layers.size(); ++k) {
+                if (en.layers[k] != il) continue;
+                if (s == 0) {
+                    if (!staged[k] && !stage_one(k)) return false;   // the reads had not landed yet: wait here
+                    cudaEventRecord(cd.wait_ev[2 * k], st);
+                    if (cudaStreamWaitEvent(st, cd.stage_ready, 0) != cudaSuccess) return fail("cannot wait for the Engram rows");
+                    cudaEventRecord(cd.wait_ev[2 * k + 1], st);
+                }
+                const DevTensor* kvw = m_.tensor(il, "engram_kv.weight");
+                const DevTensor* gw = m_.tensor(il, "engram_gate.weight");
+                if (!kvw || !gw) return fail("layer " + std::to_string(il) + " has no Engram tensors");
+                const int in = n_cols * 256;
+                float* const kv = cd.ffn->pipe_scratch(s);
+                const float* const rows = cd.rows_all + (size_t) r0 * in;
+                if (!cd.ffn->dense_rows(kvw->ptr, kvw->type, (int) (5 * n), in, rows, Tx, kv, st))
+                    for (int t0 = 0; t0 < Tx; t0 += 8) {
+                        const int nc = std::min(8, Tx - t0);
+                        dense_f32(*kvw, rows + (size_t) t0 * in, cd.q8, kv + (size_t) t0 * 5 * n, in, (int) (5 * n), nc, st);
+                    }
+                EngramArgs ea;
+                ea.n_embd = (int) n;
+                engram_apply(kv, (const float*) gw->ptr, nullptr, Tx, ea, x, st);
+                if (s == 1) {
+                    if (cudaEventRecord(cd.stage_free, st) != cudaSuccess) return fail("cannot record the Engram rows' use");
+                    held[0] = false;
+                    if (!stage_ahead(il)) return false;
+                }
+            }
+            hc_mixes_prompt(x, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"), wf(il, "hc_attn_base.weight"), Tx,
+                            hca, cd.hc_ws, cd.coef_a + (size_t) r0 * kHcCoef, st);
+            if (il > 0) {
+                hc_pre_rms_norm(x, cd.coef_f[(il - 1) & 1] + (size_t) r0 * kHcCoef, kHcCoef, wf(il, "attn_norm.weight"), Tx,
+                                (int) n, g_.rms_eps, cd.cur + (size_t) r0 * n, cd.normed + (size_t) r0 * n, st);
+            } else {   // the first layer's collapse input is each token's stream 0
+                cudaMemcpy2DAsync(cd.cur + (size_t) r0 * n, n * sizeof(float), x, 4 * n * sizeof(float), n * sizeof(float),
+                                  (size_t) Tx, cudaMemcpyDeviceToDevice, st);
+                rms_norm(cd.cur + (size_t) r0 * n, wf(il, "attn_norm.weight"), Tx, (int) n, g_.rms_eps,
+                         cd.normed + (size_t) r0 * n, st);
+            }
+            if (s == 0) cudaEventRecord(ev_[(size_t) il * 3], st);
+            if (!op_[0]->attention_part(il, pos0, T, r0, Tx, cd.normed + (size_t) r0 * n, cd.attn + (size_t) r0 * n, st, err))
+                return fail(err);
+            hc_post(cd.attn + (size_t) r0 * n, x, cd.coef_a + (size_t) r0 * kHcCoef, kHcCoef, Tx, (int) n,
+                    cd.x2 + (size_t) r0 * 4 * n, st);
+            float* const coef_f = cd.coef_f[il & 1] + (size_t) r0 * kHcCoef;
+            hc_mixes_prompt(cd.x2 + (size_t) r0 * 4 * n, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"),
+                            wf(il, "hc_ffn_base.weight"), Tx, hca, cd.hc_ws, coef_f, st);
+            hc_pre_rms_norm(cd.x2 + (size_t) r0 * 4 * n, cd.coef_a + (size_t) r0 * kHcCoef, kHcCoef, wf(il, "ffn_norm.weight"),
+                            Tx, (int) n, g_.rms_eps, cd.cur + (size_t) r0 * n, cd.normed + (size_t) r0 * n, st);
+            const float* bias = wf(il, "exp_probs_b.bias");
+            const float* nx = cd.normed + (size_t) r0 * n;
+            if (Tx >= 256 && n % 32 == 0) {
+                kernels::f32_rows_dot(nx, wf(il, "ffn_gate_inp.weight"), cd.rlogits + (size_t) r0 * NE, Tx, NE, (int64_t) n, st);
+                router_select(cd.rlogits + (size_t) r0 * NE, bias, Tx, ra, cd.ids + (size_t) r0 * K, cd.rw + (size_t) r0 * K, st);
+            } else {
+                router(nx, wf(il, "ffn_gate_inp.weight"), bias, Tx, ra, cd.rlogits + (size_t) r0 * NE, cd.ids + (size_t) r0 * K,
+                       cd.rw + (size_t) r0 * K, st);
+            }
+            cd.ffn->pipe_ids(s, cd.ids, st);
+            if (!cd.ffn->shared(il, Tx, nx, cd.sh + (size_t) r0 * n, st, err)) return fail(err);
+            if (!cd.ffn->pipe_route(il, s, cd.normed, cd.rw, st, err)) return fail(err);
+            return true;
+        };
+        // sub-chunk s of layer il from its experts' sum on: the layer's output rows
+        const auto back = [&](int il, int s) -> bool {
+            int r0, Tx;
+            rows_of(s, r0, Tx);
+            if (!cd.ffn->pipe_finish(il, s, cd.rw, cd.moe, st, err)) return fail(err);
+            add(cd.moe + (size_t) r0 * n, cd.sh + (size_t) r0 * n, cd.sum + (size_t) r0 * n, (int) (Tx * n), st);
+            hc_post(cd.sum + (size_t) r0 * n, cd.x2 + (size_t) r0 * 4 * n, cd.coef_f[il & 1] + (size_t) r0 * kHcCoef, kHcCoef,
+                    Tx, (int) n, cd.x + (size_t) r0 * 4 * n, st);
+            return true;
+        };
+        for (int il = 0; il < P; ++il) {
+            if (!pictures && !stage_ahead(il)) return -1;
+            if (!front(il, 0)) return -1;
+            if (il > 0 && !back(il - 1, 1)) return -1;
+            if (!front(il, 1)) return -1;
+            cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
+            if (!cd.ffn->pipe_products(il, cd.normed, st, err)) {
+                fail(err);
+                return -1;
+            }
+            if (!back(il, 0)) return -1;
+            cudaEventRecord(ev_[(size_t) il * 3 + 2], st);
+            if (live && il + 1 < n_run) {
+                ticks_[(size_t) il] = {&live, off + (int) ((int64_t) T * (il + 1) / n_run)};
+                cudaLaunchHostFunc(st, &PrefillImpl::tick, &ticks_[(size_t) il]);
+            }
+        }
+        if (!back(P - 1, 1)) return -1;
+        cudaEventRecord(ev_[(size_t) (P - 1) * 3 + 2], st);
+        pre_prev = cd.coef_f[(P - 1) & 1];
+        return P;
     }
 
     // dev rows [T][width] -> `<dir>/<name>.<layer>.<pos>.bin` per token, as the single-token loop writes them

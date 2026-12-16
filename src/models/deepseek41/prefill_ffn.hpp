@@ -82,6 +82,32 @@ public:
     /// instead of a matrix-vector product per 8 tokens. False, with nothing done, when MMQ does not cover W's format.
     virtual bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int n_tokens, float* out,
                             void* stream) = 0;
+
+    /// Two interleaved sub-chunks over the first `layers` layers of a long chunk of `n_tokens` (BASALT_EXP_PIPE): the
+    /// second card computes one sub-chunk's experts while the main card reads the other's attention. Rows [0, r) are
+    /// sub-chunk 0, [r, n_tokens) sub-chunk 1. Per layer: pipe_ids + pipe_route for each sub-chunk once its routing is
+    /// on the device, pipe_products once both are routed (each staged group of experts serves both), then pipe_finish
+    /// for each. Every pointer is the chunk's own base ([n_tokens] rows); `sub`'s rows are found from `r`. True when the
+    /// chunk runs this way (the read-ahead started over); false, with nothing changed, when it cannot.
+    virtual bool pipe_open(int n_tokens, int r, int layers) {
+        (void) n_tokens; (void) r; (void) layers;
+        return false;
+    }
+    virtual void pipe_ids(int sub, const int32_t* ids, void* stream) { (void) sub; (void) ids; (void) stream; }
+    virtual bool pipe_route(int layer, int sub, const float* x, const float* w, void* stream, std::string& err) {
+        (void) layer; (void) sub; (void) x; (void) w; (void) stream; (void) err;
+        return false;
+    }
+    virtual bool pipe_products(int layer, const float* x, void* stream, std::string& err) {
+        (void) layer; (void) x; (void) stream; (void) err;
+        return false;
+    }
+    virtual bool pipe_finish(int layer, int sub, const float* w, float* out, void* stream, std::string& err) {
+        (void) layer; (void) sub; (void) w; (void) out; (void) stream; (void) err;
+        return false;
+    }
+    /// Device scratch of 5 n_embd floats per row of `sub`, free from its pipe_finish to its next pipe_route.
+    virtual float* pipe_scratch(int sub) { (void) sub; return nullptr; }
 };
 
 /// FFN built over `ops`' expert tier (layer_ops.hpp). With gpu-mode split, `card` says which card's layers it runs: its

@@ -219,6 +219,10 @@ public:
     void end_window() override {
         if (tier_) tier_->pump(-1, core::ExpertTier::kAllPieces);
     }
+    bool attention_part(int il, int64_t pos0, int T, int r0, int n, const float* x, float* out, void* stream,
+                        std::string& err) override {
+        return ensure_positions(pos0 + T, err) && batch_open(err) && batch_->run_part(il, pos0, T, r0, n, x, out, stream, err);
+    }
     bool attention_batch(int il, int64_t pos0, int n_tokens, const int32_t*, const float* x, float* out, int,
                          void* stream, std::string& err) override;
     bool open_batch(int max_tokens, std::string& err) override;

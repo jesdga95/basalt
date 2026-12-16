@@ -114,6 +114,10 @@ public:
     /// `stream` (main card) waits for the rows of the last `run`. The host waits only until the second card's calls are
     /// issued (a thread of its own issues them). False when one of them failed.
     bool join(void* stream, std::string& err);
+    /// The table set the last `run` took (runs alternate two). With two runs in flight, `join_set` makes `stream` wait
+    /// for the rows of the run that took `set` only, where `join` waits for the last one.
+    int last_set() const;
+    bool join_set(int set, void* stream, std::string& err);
 
 private:
     struct Impl;
