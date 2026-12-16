@@ -30,6 +30,7 @@ namespace {
 
 namespace mmq = basalt::prefill::mmq;
 using basalt::kernels::native_mmvq;
+using basalt::kernels::native_mxfp8_mmvq_grouped;
 using basalt::kernels::native_mxfp8_mmvq_pair;
 using basalt::kernels::native_quantize_q8_1;
 
@@ -318,6 +319,115 @@ void pair_case(int n_out, int n_in, int max_cols, bool bench) {
     cudaStreamDestroy(s);
 }
 
+void grouped_case(int n_groups, int n_out, int n_in, int max_cols, bool bench) {
+    if (bench) max_cols = std::max(max_cols, 16);
+    const Matrix m = make_matrix(46, n_groups * n_out, n_in, 100 + n_groups * 17 + n_out);
+    std::mt19937 rng(70 + n_in + n_groups);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    const int total_in = n_groups * n_in, total_out = n_groups * n_out;
+    std::vector<float> x((size_t) max_cols * total_in);
+    for (float& f : x) f = nd(rng);
+    uint8_t* d_w = dev(m.bytes);
+    float* d_x = dev(x);
+    const size_t qgrp = basalt::kernels::native_q8_1_bytes(n_in, 1);
+    const size_t wgrp = m.bytes.size() / (size_t) n_groups;
+    void* d_q = nullptr;
+    ck(cudaMalloc(&d_q, qgrp * (size_t) n_groups * max_cols), "malloc q");
+    float *d_y = nullptr, *d_y1 = nullptr;
+    ck(cudaMalloc(&d_y, sizeof(float) * (size_t) total_out * max_cols), "malloc y");
+    ck(cudaMalloc(&d_y1, sizeof(float) * (size_t) n_out), "malloc y1");
+    cudaStream_t s;
+    ck(cudaStreamCreate(&s), "stream");
+    native_quantize_q8_1(d_x, d_q, total_in, max_cols, s);
+    ck(cudaStreamSynchronize(s), "quantize");
+    const std::vector<uint8_t> q = host((const uint8_t*) d_q, qgrp * (size_t) n_groups * max_cols);
+    std::vector<double> xv((size_t) max_cols * total_in);
+    for (int c = 0; c < max_cols; ++c)
+        for (int b = 0; b < total_in / 32; ++b) {
+            const uint8_t* blk = q.data() + ((size_t) c * n_groups * (n_in / 32) + b) * 36;
+            const double d = half_lo(blk);
+            for (int k = 0; k < 32; ++k) xv[(size_t) c * total_in + 32 * b + k] = d * (int8_t) blk[4 + k];
+        }
+    std::vector<std::vector<float>> single(max_cols, std::vector<float>(total_out));
+    for (int c = 0; c < max_cols; ++c) {
+        for (int g = 0; g < n_groups; ++g) {
+            native_mmvq(46, d_w + (size_t) g * wgrp,
+                        (const uint8_t*) d_q + ((size_t) c * n_groups + g) * qgrp, d_y1, n_in, n_out, 1, s);
+            const auto yh = host(d_y1, n_out);
+            std::copy(yh.begin(), yh.end(), single[c].begin() + (size_t) g * n_out);
+        }
+    }
+    bool same = true;
+    double ref_max_abs = 0.0, ref_max_rel = 0.0;
+    double cpu_max_abs = 0.0, cpu_max_rel = 0.0;
+    for (int T : {1, 2, 3, 6, 8, 9, 16, 17, 31, 32, 33, 40}) {
+        if (T > max_cols) continue;
+        native_mxfp8_mmvq_grouped(d_w, d_q, d_y, n_in, n_out, n_groups, T, s);
+        const std::vector<float> y = host(d_y, (size_t) total_out * T);
+        for (int c = 0; c < T; ++c) {
+            const float* yc = y.data() + (size_t) c * total_out;
+            if (std::memcmp(yc, single[c].data(), 4 * (size_t) total_out) != 0) same = false;
+            for (int i = 0; i < total_out; ++i) {
+                const double ad = std::fabs((double) yc[i] - (double) single[c][i]);
+                ref_max_abs = std::max(ref_max_abs, ad);
+                ref_max_rel = std::max(ref_max_rel, ad / std::max(std::fabs((double) single[c][i]), 1e-30));
+            }
+        }
+        if (T == max_cols || (T == 8 && max_cols >= 8)) {
+            const int row_step = std::max(1, n_out / 32);
+            for (int c = 0; c < T; ++c)
+                for (int g = 0; g < n_groups; ++g)
+                    for (int r = 0; r < n_out; r += row_step) {
+                        double sum = 0.0, mag = 0.0;
+                        const size_t wrow = (size_t) (g * n_out + r) * n_in;
+                        const size_t xoff = (size_t) c * total_in + (size_t) g * n_in;
+                        for (int k = 0; k < n_in; ++k) {
+                            const double p = m.v[wrow + k] * xv[xoff + k];
+                            sum += p;
+                            mag += std::fabs(p);
+                        }
+                        const float got = y[(size_t) c * total_out + (size_t) g * n_out + r];
+                        const double ad = std::isfinite(got) ? std::fabs((double) got - sum) : 1e9;
+                        cpu_max_abs = std::max(cpu_max_abs, ad);
+                        cpu_max_rel = std::max(cpu_max_rel, ad / std::max(mag, 1e-30));
+                    }
+        }
+    }
+    char what[192];
+    std::snprintf(what, sizeof what,
+                  "MXFP8 grouped %dx[%d x %d]: bitwise vs single (max abs %.1e rel %.1e)",
+                  n_groups, n_out, n_in, ref_max_abs, ref_max_rel);
+    check(same, what);
+    std::snprintf(what, sizeof what,
+                  "MXFP8 grouped %dx[%d x %d] vs fp64 CPU (max abs %.2e, rel %.2e)",
+                  n_groups, n_out, n_in, cpu_max_abs, cpu_max_rel);
+    check(cpu_max_rel < std::ldexp(1.0, -20), what);
+    if (bench) {
+        for (int T : {1, 2, 4, 6, 8, 16}) {
+            if (T > max_cols) continue;
+            const double us_g = cold_us([&] {
+                native_mxfp8_mmvq_grouped(d_w, d_q, d_y, n_in, n_out, n_groups, T, s);
+            }, s);
+            const double us_s = cold_us([&] {
+                for (int c = 0; c < T; ++c)
+                    for (int g = 0; g < n_groups; ++g)
+                        native_mmvq(46, d_w + (size_t) g * wgrp,
+                                    (const uint8_t*) d_q + ((size_t) c * n_groups + g) * qgrp,
+                                    d_y + (size_t) c * total_out + (size_t) g * n_out, n_in, n_out, 1, s);
+            }, s);
+            std::printf("  bench MXFP8 grouped %dx[%4d x %4d] T=%2d  %6.1f us (%6.1f GB/s) vs fallback %6.1f us (%6.1f GB/s, %.2fx)\n",
+                        n_groups, n_out, n_in, T, us_g, (double) m.bytes.size() / (us_g * 1e3),
+                        us_s, (double) m.bytes.size() / (us_s * 1e3), us_s / us_g);
+        }
+    }
+    cudaFree(d_w);
+    cudaFree(d_x);
+    cudaFree(d_q);
+    cudaFree(d_y);
+    cudaFree(d_y1);
+    cudaStreamDestroy(s);
+}
+
 // --------------------------------------------------------------------------- prefill::mmq 46
 size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * cols + 15) & ~(size_t) 15; }
 
@@ -449,6 +559,8 @@ int main(int argc, char** argv) {
     native_case(make_matrix(30, 256, 4192, 10), 17, false);      // 32-warp BF16 with non-multiple-of-32 block tail
     pair_case(2304, 5120, 40, bench);                             // shared-expert gate + up (32-warp CT<=2, 8-warp CT=4)
     pair_case(512, 256, 33, false);                               // 8-warp pair path across CT=1,2,4
+    grouped_case(3, 64, 256, 40, false);
+    grouped_case(8, 1024, 4096, 33, bench);
     if (bench) {
         native_case(make_matrix(46, 32768, 1280, 5), 1, true);
         native_case(make_matrix(46, 5120, 8192, 6), 1, true);

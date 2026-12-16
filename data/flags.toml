@@ -354,11 +354,11 @@ peer-exclusive.flag = {models = ["qwen4exp"]}
 peer-exclusive.help = "with --resident-experts: experts on the peer are held only there, not\nalso in RAM (less RAM).  The peer is filled from the file; swaps move\npeer-held experts between the GPUs and RAM through host memory.  Auto when not set\n(on only when it keeps every expert off the SSD)."
 no-prompt-split.flag = {models = ["qwen4exp"]}
 no-prompt-split.help = "peer mode: the peer takes no prompt layers; long prompts are read\nentirely on the main card.  The peer still computes its experts' rows."
-peer-reserve-mib.flag = {value = "N", type = "int", default = 600}
+peer-reserve-mib.flag = {value = "N[,N..]", form = "list", type = "custom", default = 600}
 peer-reserve-mib.help = [
-  {usage = "--peer-reserve-mib N", text = "VRAM the peer tier leaves free on its card (default {default})", pad = 2},
+  {usage = "--peer-reserve-mib N[,N..]", text = "VRAM each peer leaves free on its card; a list gives one value per peer in --gpu order (default {default})", pad = 2},
 ]
-peer-reserve-mib.doc = {type = "MiB", default = "600", text = "VRAM the second card keeps free after its experts and prompt buffers. Raise it when the start says the peer's buffers do not fit. [GPUs](gpus.md#two-16-gb-cards)"}
+peer-reserve-mib.doc = {type = "MiB, or a list", default = "600", text = "VRAM each peer card keeps free (a list gives one value per peer, in `gpu` order) after its experts and prompt buffers. Raise it when the start says the peer's buffers do not fit. [GPUs](gpus.md#two-16-gb-cards)"}
 adapt-every.flag = {value = "N", type = "int", default = 4, models = ["qwen4exp"]}
 adapt-every.help = "adaptive expert tier: a round every N decode windows (default 1 for a\nserver, with or without the peer tier; 4 with the layers split over GPUs\nand outside --serve; 0 = the VRAM experts stay as loaded)"
 adapt-every.doc = {type = "windows", default = "1 on a server, 4 with `gpu-mode split` (`0` = off)", text = "Flash-Next only. An adaptive round every N windows. [adaptive](adaptive.md)"}
