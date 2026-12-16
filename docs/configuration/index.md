@@ -271,11 +271,21 @@ Diagnostic flags: [diagnostics](diagnostics.md).
 A GGUF control vector added to the residual stream. The server's `sampling.experimental_speed_projection` switches it for
 its requests: `false` runs them as the stock model, bit for bit. One engine has one switch, which every running slot shares.
 A split or a peer's prompt stage keeps it on every card: each stage applies the vector to the steered layers it reads.
+A direction one stream wide (`n_embd`) applies to each hyper-connection stream on its own. On Qwen4-35B-A3B a direction
+of every stream's width (`n_embd` times the streams, 8,192) takes a token's streams as one vector, stream-major, with one
+dot product for the whole token.
+
+A [GLP](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md) file (a control vector GGUF with `glp.*` keys,
+spec version 1) is applied only as it says: its `glp.mode` must be the `cvec-mode`, its hook point
+`residual_stream_post_layer`, rank 1, every direction F32, unit length, one width, named `direction.N` with N from 1 and
+matching `glp.layer_ids_zero_based`, and `glp.content_sha256`, when present, must match. `control-vector` without a scale
+takes the file's `glp.alpha_default`. A project file is not merged with another vector, and on Qwen4-35B-A3B a direction
+one stream wide (the streams' mean in GLP) is refused. A file that breaks a rule does not start the engine.
 
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `control-vector` | entry or engine | file | off | Flash-Next only. A vector at scale 1. |
+| `control-vector` | entry or engine | file | off | Flash-Next only. A vector at scale 1, or a GLP file at its `glp.alpha_default`. |
 | `control-vector-scaled` | entry or engine | `FILE:SCALE[,...]` | off | Flash-Next only. Vectors with their scales. |
 | `control-vector-layer-range` | entry or engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
 | `cvec-mode` | entry or engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |

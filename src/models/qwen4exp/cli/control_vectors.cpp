@@ -2,6 +2,7 @@
 #include "control_vectors.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/artifact/glp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/log.hpp"
@@ -18,10 +19,14 @@ namespace basalt::models::qwen4exp::cli {
 // summed; layer 0 has none) and `llama_adapter_cvec::apply` with the projection-mode patch (project: the unit
 // direction and its norm as the scale), into the tables `cvec_upload` takes.  `summary` is what INFO reports.
 bool load_control_vectors(const Options& o, const basalt::core::ModelGeometry& g, std::string& summary, std::string& err) {
-    const int64_t L = g.n_layers, N = g.n_embd;
-    std::vector<float> data((size_t) (L * N), 0.0f);
+    // A direction is one stream wide (n_embd: every hyper-connection stream on its own), or all hc streams wide
+    // (n_embd * hc: a token's streams as one stream-major vector, as a GLP file's residual_stream_post_layer
+    // directions are).  Every file must use the same width.
+    const int64_t L = g.n_layers, E = g.n_embd;
+    int64_t N = 0;
+    std::vector<float> data;
     std::vector<bool> have((size_t) L, false);
-    for (const auto& [path, scale] : o.cvec_files) {
+    for (const auto& [path, given] : o.cvec_files) {
         try {
             basalt::GgufFile f(path);
             const basalt::MetaValue* arch = f.get("general.architecture");
@@ -32,13 +37,36 @@ bool load_control_vectors(const Options& o, const basalt::core::ModelGeometry& g
             const basalt::MetaValue* hint = f.get("controlvector.model_hint");
             if (hint != nullptr && hint->s != "qwen4exp")
                 basalt::log::warn("basalt generate", "%s was made for '%s', not qwen4exp", path.c_str(), hint->s.c_str());
+            basalt::GlpInfo glp;
+            if (!basalt::glp_check(f, o.cvec_mode == 0 ? "project" : "add", glp, err)) { err = path + ": " + err; return false; }
+            if (glp.glp && glp.mode == "project" && o.cvec_files.size() > 1) {
+                err = path + ": a GLP project file is not merged with another control vector";
+                return false;
+            }
+            if (glp.glp && g.hc > 1 && glp.width == (uint64_t) E) {
+                err = path + ": a GLP direction one stream wide means the streams' mean on this model, which is not applied here; "
+                             "a direction of every stream's width (" + std::to_string((long long) (E * g.hc)) + ") is";
+                return false;
+            }
+            // --control-vector FILE (no scale) takes a GLP file's own alpha
+            const float scale = !std::isnan(given) ? given : glp.has_alpha ? (float) glp.alpha : 1.0f;
             int found = 0;
             for (const basalt::TensorInfo& t : f.tensors()) {
                 if (t.name.rfind("direction.", 0) != 0) continue;
                 const long l = std::strtol(t.name.c_str() + 10, nullptr, 10);
+                if (glp.glp && l >= L) {
+                    err = path + ": " + t.name + " is past the model's " + std::to_string((long long) L) + " layers";
+                    return false;
+                }
                 if (l < 1 || l >= L) continue;   // layer 0 has no vector; past the model is ignored, as in llama.cpp
-                if (t.type != 0 || t.elements() != (uint64_t) N) {
-                    err = path + ": " + t.name + " must be " + std::to_string((long long) N) + " f32";
+                const uint64_t n = t.elements();
+                if (N == 0 && t.type == 0 && (n == (uint64_t) E || n == (uint64_t) (E * g.hc))) {
+                    N = (int64_t) n;
+                    data.assign((size_t) (L * N), 0.0f);
+                }
+                if (t.type != 0 || n != (uint64_t) N || N == 0) {
+                    err = path + ": " + t.name + " must be " + std::to_string((long long) (N ? N : E)) + " f32" +
+                          (N ? "" : " (or " + std::to_string((long long) (E * g.hc)) + " for all streams)");
                     return false;
                 }
                 const float* src = reinterpret_cast<const float*>(f.tensor_data(t));
@@ -79,8 +107,8 @@ bool load_control_vectors(const Options& o, const basalt::core::ModelGeometry& g
         ++steered;
     }
     if (steered == 0) { err = "the control vector has no direction in layers " + std::to_string(first) + ".." + std::to_string(last); return false; }
-    if (!basalt::kernels::cvec_upload(dir, s, o.cvec_mode, first, last, N, g.hc, err)) return false;
-    summary = std::string(o.cvec_mode == 0 ? "project" : "add") + ":" + std::to_string(first) + "-" + std::to_string(last) +
+    if (!basalt::kernels::cvec_upload(dir, s, o.cvec_mode, first, last, E, g.hc, N == E * g.hc && g.hc > 1, err)) return false;
+    summary = std::string(o.cvec_mode == 0 ? "project" : "add") + (N == E ? "" : ":joint") + ":" + std::to_string(first) + "-" + std::to_string(last) +
               (single >= 0 ? ":single" + std::to_string(single) : "");
     // the line llama.cpp's patched build prints, so a log shows the same thing
     basalt::log::info("basalt generate", "control vector mode = %s, dir = %s, layers %d..%d (%d steered)",

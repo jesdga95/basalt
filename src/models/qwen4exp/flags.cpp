@@ -8,6 +8,7 @@
 #include "basalt/model/route_flags.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 
+#include <cmath>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -81,7 +82,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::drafter: o.drafter = text; break;
     case Flag::dmtp_weights: o.dmtp_weights = text; break;
     case Flag::mtp_max_t: o.mtp_max_t = (int) value.number; break;
-    case Flag::control_vector: o.cvec_files.push_back({text, 1.0f}); break;
+    case Flag::control_vector: o.cvec_files.push_back({text, std::nanf("")}); break;   // no scale: 1, or a GLP file's alpha
     case Flag::control_vector_scaled: {
         // FILE:SCALE, comma-separated; the LAST colon splits
         std::stringstream list(args.next(row.name));
