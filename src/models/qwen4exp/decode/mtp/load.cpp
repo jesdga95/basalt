@@ -70,7 +70,7 @@ uint64_t MtpDrafter::carve_buffers(uint8_t* base, const ModelGeometry& g, uint64
     Bump b;
     b.base = base;
 
-        tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(R2 * 4); pos_ = b.take<int32_t>(R2 * NH); row_ = b.take<int32_t>(4 + kDraftRuleWords);
+        tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(R2 * 4); pos_ = b.take<int32_t>(R2 * NH); row_ = b.take<int32_t>(5 + kDraftRuleWords);
         ident_ = b.take<int32_t>(T * (uint64_t) cap_);
         Rin_ = b.take<float>(T * HC * N); R_ = b.take<float>(T * HC * N);
         emb_ = b.take<float>(T * N); en_ = b.take<float>(T * N); e2_ = b.take<float>(T * N);
