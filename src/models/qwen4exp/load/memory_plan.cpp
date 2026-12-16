@@ -239,8 +239,8 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
         m.runtime = extra[i];
         const int end = i + 1 < cut.first.size() ? cut.first[i + 1] : (int) g.n_layers;
         // The cut estimates a layer at a time. Size the whole stage now that its range is known.
-        // On a split even slot 0 has its own state beside the stage's solo session.
-        if (floor == 0) size_sessions(m, g, want, floor, o.serve ? o.batch : 0, cut.first[i], end);
+        // Slot 0 is each stage's own session, as on one card (sessions.cpp): the slots after it have state of their own.
+        if (floor == 0) size_sessions(m, g, want, floor, o.serve ? std::max(o.batch - 1, 0) : 0, cut.first[i], end);
         const int64_t mine = (int64_t) (end - cut.first[i]) * g.n_expert;
         const int64_t room = (int64_t) spec.room[i] - (int64_t) (m.weights + m.kv);
         const int64_t slots = std::min<int64_t>(std::max<int64_t>(room, 0) / (int64_t) slot, mine);
