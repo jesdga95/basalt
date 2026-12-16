@@ -775,9 +775,12 @@ class Router(RouterStatus):
     def _parallel_loads_admitted(self, new, replicas) -> bool:
         """Whether this cold pool load may start its replicas at once: Linux, no terminal narrator, no
         before_load hooks, and effective available memory (host MemAvailable, capped by this process's
-        cgroup remaining headroom) covering a private copy of the model file per replica (the worst
-        case if sharing fails). Anything else keeps the serial loop below, whose per-replica RAM
-        estimates stay accurate because each predecessor has already taken its share."""
+        cgroup remaining headroom) covering the shared pack plus a private allowance per extra
+        replica. Pool replicas share the pack file's pages, the RAM table and the RAM expert
+        complement, so the pack counts once; each further replica adds only its private host
+        footprint (staging, host buffers and process), estimated below. Anything else keeps
+        the serial loop below, whose per-replica RAM estimates stay accurate because each
+        predecessor has already taken its share."""
         if len(replicas) < 2 or not sys.platform.startswith("linux") or sys.stderr.isatty():
             return False
         if any(getattr(replica, "before_load", None) for replica in replicas):
@@ -795,7 +798,9 @@ class Router(RouterStatus):
         capped = _cgroup_remaining_mib()
         if capped is not None:
             avail = capped if avail is None else min(avail, capped)
-        return avail is not None and avail * 1048576 >= each * len(replicas)
+        private_each = max(each // 6, 1 << 30)
+        needed = each + private_each * (len(replicas) - 1)
+        return avail is not None and avail * 1048576 >= needed
 
     def _load_replicas_parallel(self, replicas) -> None:
         """Load every replica at once. All attempts settle before any rollback; on failure every entered
