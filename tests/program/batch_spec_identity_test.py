@@ -39,10 +39,13 @@ class Engine:
     def __init__(self, cmd: list[str], log_path: Path):
         self.log = open(log_path, "w")
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True, bufsize=1)
+        self.info = set()
         while True:
             line = self.p.stdout.readline()
             if not line:
                 raise RuntimeError(f"engine exited before READY (see {log_path})")
+            if line.startswith("INFO "):
+                self.info.update(line.split()[1:])
             if line.startswith("READY"):
                 break
 
