@@ -176,6 +176,11 @@ struct PleTable::Impl {
     PleIo mode = PleIo::Mmap;
     basalt::ngram::PleReader reader;
     basalt::core::RamTable ram;   // --ple-io ram: the table whole in memory
+    // --ple-io vram: the gather that decodes the rows from the table's copy on the GPU (set_device_gather)
+    PleTable::DeviceGather dev_fn = nullptr;
+    const void* dev_ctx = nullptr;
+    // whether a row read may touch the mapped file: not once the table is held in RAM or on the GPU
+    bool prefetch_mapped() const { return !locked && ram.data() == nullptr && dev_fn == nullptr; }
     // `ring_mu` guards the single-token slot (ticket, pending, rows) and the prefetch ring (n_prefetch,
     // prefetch_tickets, prefetch_keys). It is held only to read or change those fields, never across a reader
     // wait or an SSD read. The ring and the slot belong to the decode path; the prompt path uses `gather_rows`.
@@ -404,7 +409,7 @@ void PleTable::wait_prefetches() {
 
 void PleTable::prefetch_rows(const uint32_t* rows16) {
     if (impl_->mode != PleIo::Direct) {
-        if (!impl_->locked && impl_->ram.data() == nullptr)
+        if (impl_->prefetch_mapped())
             basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows16, PLE_N_HEADS);
         return;
     }
@@ -425,7 +430,7 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
 
 void PleTable::prefetch_batch(const uint32_t* rows, size_t n_tokens) {
     if (impl_->mode != PleIo::Direct) {
-        if (!impl_->locked && impl_->ram.data() == nullptr)
+        if (impl_->prefetch_mapped())
             basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows, n_tokens * PLE_N_HEADS);
         return;
     }
@@ -445,6 +450,8 @@ void PleTable::close() {
     impl_->ram.close();
     impl_->pending = false;
     impl_->locked = false;
+    impl_->dev_fn = nullptr;
+    impl_->dev_ctx = nullptr;
     impl_->mode = PleIo::Mmap;
     delete impl_->file;
     impl_->file = nullptr;
@@ -467,6 +474,12 @@ const char* PleTable::format() const {
            : impl_->fmt == PleFormat::BF16 ? "BF16" : "IQ4_NL";
 }
 PleIo PleTable::mode() const { return impl_->mode; }
+
+void PleTable::set_device_gather(DeviceGather fn, const void* ctx) {
+    impl_->dev_fn = fn;
+    impl_->dev_ctx = ctx;
+}
+bool PleTable::device_held() const { return impl_->dev_fn != nullptr; }
 
 bool PleTable::host_view(PleHostView& v) const {
     if (impl_->mode != PleIo::Mmap || impl_->data == nullptr) return false;
@@ -522,7 +535,7 @@ bool PleTable::issue(const uint32_t* rows16) {
         std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
         impl_->pending = true;
     }
-    if (!impl_->locked && impl_->ram.data() == nullptr)
+    if (impl_->prefetch_mapped())
         basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows16, PLE_N_HEADS);
     return true;
 }
@@ -542,6 +555,7 @@ bool PleTable::collect(float* out2560, std::string& err) {
         impl_->bytes_read += (uint64_t) PLE_N_HEADS * impl_->rb;
         return true;
     }
+    if (impl_->dev_fn != nullptr) return gather_rows(impl_->rows, 1, out2560, err);
     for (int h = 0; h < PLE_N_HEADS; ++h) read_row(impl_->rows[h], out2560 + (size_t) h * impl_->hd);
     return true;
 }
@@ -641,6 +655,11 @@ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, st
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }
+    if (impl_->dev_fn != nullptr) {   // --ple-io vram: decoded from the table's copy on the GPU
+        if (!impl_->dev_fn(impl_->dev_ctx, rows, n_tokens, out, err)) return false;
+        impl_->bytes_read += (uint64_t) n * impl_->rb;
+        return true;
+    }
     if ((impl_->locked || impl_->ram.data() != nullptr) && impl_->data != nullptr && n >= 1024) {
         struct Ctx { const Impl* im; const uint32_t* rows; float* out; size_t n; } ctx{impl_, rows, out, n};
         constexpr size_t kChunk = 128;
@@ -658,7 +677,7 @@ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, st
     constexpr size_t kStep = 256;
     for (size_t i0 = 0; i0 < n; i0 += kStep) {
         const size_t k = std::min(kStep, n - i0);
-        if (!impl_->locked && impl_->ram.data() == nullptr)
+        if (impl_->prefetch_mapped())
             basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows + i0, k);
         for (size_t j = 0; j < k; ++j) {
             const size_t i = i0 + j;
@@ -756,6 +775,14 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     // HEAD-SLOWEST, which is what `ggml_get_rows` does and what the source's own comment says: head h's 160
     // values occupy [h*160, (h+1)*160).  A head-fastest layout would put element (d, h) at d*16 + h and needs
     // a real transpose - a reshape of the same flat buffer compares equal and would make the check vacuous.
+    if (impl_->dev_fn != nullptr) {
+        std::string err;
+        if (!const_cast<PleTable*>(this)->gather_rows(rows16, 1, out2560, err)) {
+            basalt::log::error("basalt", "PleTable::gather: %s", err.c_str());
+            std::memset(out2560, 0, (size_t) PLE_N_HEADS * impl_->hd * sizeof(float));
+        }
+        return;
+    }
     if (!impl_->locked)
         basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows16, PLE_N_HEADS);
     for (int h = 0; h < PLE_N_HEADS; ++h) read_row(rows16[h], out2560 + (size_t) h * impl_->hd);

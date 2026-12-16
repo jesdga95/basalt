@@ -259,6 +259,14 @@ public:
     /// The table as host memory a device gather can read: false in Direct mode, or for a format with no device decode.
     bool host_view(PleHostView& v) const;
 
+    /// A gather of `n_tokens` tokens' rows (16 each, token-major) into `out`, as gather_rows, served from another copy
+    /// of the table: `--ple-io vram` sets one (ple_dev_hold_in_vram) that decodes the rows on the GPU. Once set, every
+    /// gather of a mapped table goes through it and no row is read or prefetched from the mapped file.
+    using DeviceGather = bool (*)(const void* ctx, const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
+    void set_device_gather(DeviceGather fn, const void* ctx);
+    /// Whether a device gather serves the rows (`--ple-io vram`).
+    bool device_held() const;
+
 private:
     struct Impl;
     Impl* impl_ = nullptr;
