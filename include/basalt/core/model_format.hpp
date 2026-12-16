@@ -12,8 +12,8 @@
 // the other parts (size and pack id) follows the section table.  Every other part starts with its own header (its
 // index in `part`, the same `pack_id`, a table of its own sections) and is refused as `--model`.  A section is never
 // split across files.  `pack_id` is the SHA-256 of the section table (names, parts, offsets, sizes, hashes) and is
-// zero in a one-file pack, in either version.  Every pack written now is version 3; version 2 packs (one file) still read.  An
-// engine that reads version 2 only refuses a version 3 pack as a newer format.
+// zero in a one-file pack, in either version. Writers use version 2 for one file and version 3 for parts. The engine
+// also reads existing single-file version 3 packs. An engine that reads version 2 only refuses version 3.
 //
 // A section's bytes are opaque to the container; what each one holds is listed below.  Text sections are UTF-8.
 // tools/model_file.py is the Python side of this layout and must stay byte-compatible with it.
@@ -45,8 +45,8 @@
 namespace basalt::core {
 
 constexpr char kModelMagic[8] = {'B', 'A', 'S', 'A', 'L', 'T', 'M', 'F'};
-constexpr uint32_t kModelVersion = 3;         ///< what a writer writes, one file or parts
-constexpr uint32_t kModelVersionV2 = 2;       ///< read too: a pack of one file, never parts
+constexpr uint32_t kModelVersion = 3;         ///< written for packs in parts
+constexpr uint32_t kModelVersionV2 = 2;       ///< written for packs of one file
 constexpr uint64_t kSectionAlign = 2ull << 20;
 constexpr uint64_t kHeaderBytes = 64ull << 10;
 constexpr uint64_t kTensorAlign = 4096;

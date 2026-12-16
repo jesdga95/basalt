@@ -4,9 +4,10 @@ One file holds everything the engine, the server and the vision sidecar load: we
 drafter, 8-bit hyper-connection copies, vision projector, and the GGUF metadata with default sampling. Flags and the expert profile are
 not in it.
 
-- **Layout:** a 64 KiB header (magic `BASALTMF`, version 3, up to 511 named sections with offset, size and SHA-256), then sections aligned
+- **Layout:** a 64 KiB header (magic `BASALTMF`, up to 511 named sections with offset, size and SHA-256), then sections aligned
   to 2 MiB; a pack too large for one file comes in [parts](#packs-in-parts). Authoritative: [model_format.hpp](../include/basalt/core/model_format.hpp).
-- **Versions:** every pack written now is version 3, in one file or in parts; the engine reads version 2 packs (one file) too. Version 1 files convert with
+- **Versions:** the converter writes version 2 for a single-file pack and version 3 for a pack in parts.
+  The engine also reads existing single-file version 3 packs. Version 1 files convert with
   [tools/migrations/basalt_v1_to_v2.py](../tools/migrations/README.md), without a download. What changed:
   [file format changes](basalt-file-changelog.md).
 

@@ -382,7 +382,7 @@ int main() {
                       "its tensors are read from the part that holds the gguf section");
             }
         }
-        // versions: every pack written now is version 3 (one file or parts); a version 2 pack of one file still reads
+        // Multipart packs use version 3. The reader accepts versions 2 and 3 for a pack of one file.
         {
             write_parts(first, secs, 2, 7);
             auto version_of = [](const std::string& path) {
@@ -391,7 +391,10 @@ int main() {
                 return h.version;
             };
             check(version_of(first) == 3 && version_of(second) == 3, "a pack in parts carries version 3 in every file");
-            check(version_of(write_model(pd / "v3.basalt", {{"meta", meta}})) == 3, "a one-file pack written now is version 3");
+            ModelFile v3m;
+            std::string v3e;
+            const std::string v3 = write_model(pd / "v3.basalt", {{"meta", meta}});
+            check(version_of(v3) == 3 && v3m.open(v3, v3e), "an existing version 3 one-file pack still reads: " + v3e);
             ModelFile v2m;
             std::string v2e;
             const std::string v2 = write_model(pd / "v2.basalt", {{"meta", meta}}, false, kModelVersionV2);

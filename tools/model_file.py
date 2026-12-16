@@ -25,8 +25,8 @@ import os
 import struct
 
 MAGIC = b"BASALTMF"
-VERSION = 3                                    # what a writer writes, one file or parts
-LEGACY_VERSION = 2                             # read too: a pack of one file, never parts
+VERSION = 3                                    # written for packs in parts
+LEGACY_VERSION = 2                             # written for single-file packs
 MIGRATION = "tools/migrations/basalt_v1_to_v2.py"
 SECTION_ALIGN = 2 << 20
 HEADER_BYTES = 64 << 10
@@ -72,7 +72,9 @@ def build_header(part: int, extra_parts: int, pack_id: bytes, file_bytes: int,
     in part 1, its own in a later part); `later` the sizes of parts 2.. (part 1 only)."""
     if len(table) > MAX_SECTIONS or HEADER.size + len(table) * ENTRY.size + len(later) * PART.size > HEADER_BYTES:
         raise ValueError("too many sections")
-    head = HEADER.pack(MAGIC, VERSION if version is None else version, len(table), file_bytes, part, extra_parts, b"\0" * 6, pack_id)
+    if version is None:
+        version = VERSION if extra_parts else LEGACY_VERSION
+    head = HEADER.pack(MAGIC, version, len(table), file_bytes, part, extra_parts, b"\0" * 6, pack_id)
     head += b"".join(ENTRY.pack(n.encode(), o, b, d, pt, b"\0" * 15) for n, pt, o, b, d in table)
     head += b"".join(PART.pack(n, pack_id) for n in later)
     return head + b"\0" * (HEADER_BYTES - len(head))
