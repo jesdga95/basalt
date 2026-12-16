@@ -728,8 +728,26 @@ private:
                 if (!staged[i]) return i;
             return en.layers.size();
         };
+        const auto stage_do = [&](size_t k) -> bool {
+            return stage_engram(k, m_.card_of(en.layers[k]), T, en, n_cols, cur, timing);
+        };
+        // BASALT_EXP_PIPE: a layer staged ahead is staged on a thread of its own, so the CPU's expansion of a format the
+        // card does not expand never holds back the queueing of the layers before it (the pipelined layers wait on
+        // the routing every half layer, so the host runs barely ahead of the card). Joined before the rows are read.
+        std::thread stage_th;
+        bool stage_th_ok = true;
+        struct StageJoin {
+            std::thread& t;
+            ~StageJoin() {
+                if (t.joinable()) t.join();
+            }
+        } stage_join{stage_th};
+        const auto stage_wait = [&]() -> bool {
+            if (stage_th.joinable()) stage_th.join();
+            return stage_th_ok;
+        };
         const auto stage_one = [&](size_t k) -> bool {
-            if (!stage_engram(k, m_.card_of(en.layers[k]), T, en, n_cols, cur, timing)) return false;
+            if (!stage_wait() || !stage_do(k)) return false;
             staged[k] = 1;
             return true;
         };
@@ -741,6 +759,13 @@ private:
             if (nk >= en.layers.size() || en.layers[nk] == il) return true;
             const int c = m_.card_of(en.layers[nk]);
             if (held[c] || !m_.engram_reader().ready(cur.tickets[nk])) return true;
+            if (pipe_env()) {
+                if (!stage_wait()) return false;
+                staged[nk] = 1;
+                held[c] = true;
+                stage_th = std::thread([&, nk] { stage_th_ok = stage_do(nk); });
+                return true;
+            }
             if (!stage_one(nk)) return false;
             held[c] = true;
             return true;
@@ -768,7 +793,7 @@ private:
         // a host function queued after each layer reports the layers done when the GPU gets there: no synchronization
         ticks_.resize((size_t) n_run);
         const int il0 = pipe_layers(T, pos0, off, n_run, yl, cut, embd != nullptr, tokens, hca, ra, stage_ahead, stage_one,
-                                    staged, held, pre_prev);
+                                    stage_wait, staged, held, pre_prev);
         if (il0 < 0) return false;
         for (int il = il0; il < n_run; ++il) {
             const int card = m_.card_of(il);
@@ -782,6 +807,7 @@ private:
             for (size_t k = 0; k < en.layers.size(); ++k) {
                 if (en.layers[k] != il || embd) continue;   // picture rows get no Engram contribution
                 if (!staged[k] && !stage_one(k)) return false;   // the reads had not landed yet: wait here
+                if (!stage_wait()) return false;
                 cudaEventRecord(cd.wait_ev[2 * k], st);
                 DS_CUDA(cudaStreamWaitEvent(st, cd.stage_ready, 0));   // the rows are whole before this layer reads them
                 cudaEventRecord(cd.wait_ev[2 * k + 1], st);
@@ -864,6 +890,7 @@ private:
                 cudaLaunchHostFunc(st, &PrefillImpl::tick, &ticks_[(size_t) il]);
             }
         }
+        if (!stage_wait()) return false;
         DS_CUDA(cudaStreamSynchronize(st_[0]));
         if (nc_ > 1) DS_CUDA(cudaStreamSynchronize(st_[1]));
         auto elapsed_ms = [](cudaEvent_t a, cudaEvent_t b) -> float {
@@ -940,10 +967,10 @@ private:
     // A's is computing), the main card's experts of both, A's end. The peer computes one sub-chunk's experts while the
     // main card reads the other's attention. P is the skip layer (every row runs the layers before it), else every layer.
     // Returns the first layer the plain loop runs (0: none pipelined), -1 on failure.
-    template <class StageAhead, class StageOne>
+    template <class StageAhead, class StageOne, class StageWait>
     int pipe_layers(int T, int64_t pos0, int off, int n_run, int yl, int cut, bool pictures, const int32_t* tokens,
                     const HcArgs& hca, const RouterArgs& ra, const StageAhead& stage_ahead, const StageOne& stage_one,
-                    const std::vector<uint8_t>& staged, bool* held, float*& pre_prev) {
+                    const StageWait& stage_wait, const std::vector<uint8_t>& staged, bool* held, float*& pre_prev) {
         (void) tokens;
         (void) cut;
         if (!pipe_env() || nc_ != 1 || pictures || !dump_dir_.empty() || !cd_[0].ffn) return 0;
@@ -978,6 +1005,7 @@ private:
                 if (en.layers[k] != il) continue;
                 if (s == 0) {
                     if (!staged[k] && !stage_one(k)) return false;   // the reads had not landed yet: wait here
+                    if (!stage_wait()) return false;
                     cudaEventRecord(cd.wait_ev[2 * k], st);
                     if (cudaStreamWaitEvent(st, cd.stage_ready, 0) != cudaSuccess) return fail("cannot wait for the Engram rows");
                     cudaEventRecord(cd.wait_ev[2 * k + 1], st);
