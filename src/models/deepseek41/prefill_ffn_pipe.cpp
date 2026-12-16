@@ -29,7 +29,9 @@ bool PrefillFfnImpl::pipe_open(int T, int r, int layers) {
         ids_staged_layer_ = -1;
     }
     stop_prefetch();
+    pipe_plan_ = true;
     ahead_ = start_ahead();
+    pipe_plan_ = false;
     if (!ahead_) return false;
     const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
     const int64_t target = std::min<int64_t>(prefillp::kAheadSlots, (int64_t) run_layers_ * G);

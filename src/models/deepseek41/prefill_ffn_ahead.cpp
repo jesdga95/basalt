@@ -317,8 +317,17 @@ void PrefillFfnImpl::plan_peer() {
                 if (!src.dev) main_bytes += (double) m_.pack().experts[(size_t) (tier_lo_ + l)].blob_bytes;
             }
         }
-        const int take = peer_count(l, std::vector<int64_t>(ram.size(), each), main_rows, main_bytes, peer_rows,
-                                    layer_tokens_[(size_t) l], /*use_lead=*/true);
+        int take = peer_count(l, std::vector<int64_t>(ram.size(), each), main_rows, main_bytes, peer_rows,
+                              layer_tokens_[(size_t) l], /*use_lead=*/true);
+        // BASALT_EXP_PIPE_PEER_RAM=F: a pipelined chunk's second card reads its RAM experts once per sub-chunk, the main
+        // card's ring once per layer; F scales the RAM experts the second card takes (experiment)
+        if (pipe_plan_) {
+            static const double f = [] {
+                const char* e = std::getenv("BASALT_EXP_PIPE_PEER_RAM");
+                return e ? std::atof(e) : 1.0;
+            }();
+            take = std::clamp((int) (take * f + 0.5), 0, take);
+        }
         for (int i = 0; i < take; ++i) on_peer_[(size_t) l][(size_t) ram[(size_t) i]] = 1;
     }
 }

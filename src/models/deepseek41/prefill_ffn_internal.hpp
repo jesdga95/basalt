@@ -306,6 +306,7 @@ private:
     PipeSub pipe_[2];
     int pipe_tokens_ = 0;
     bool pipe_on_ = false;   // pipe_open took the chunk under way
+    bool pipe_plan_ = false;   // start_ahead plans a pipelined chunk
     size_t bnd_cap_ = 0;   // one per second card (--gpu-mode peer); null where open failed
 };
 
