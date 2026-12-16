@@ -306,6 +306,8 @@ def build_factor_space(
     if "peer" in topo_levels and _flag_supported_for_arch("peer-exclusive", probe):
         if prof.ram_tier in ("tight", "mid") or (host_expert_mib > 0 and ram_avail_mib < host_expert_mib * 1.4):
             factors.append(Factor("peer_exclusive", [False, True], footprint_relevant=True, description="Hold peer experts only on peer GPU"))
+    if "peer" in topo_levels and _flag_supported_for_arch("no-prompt-split", probe) and (prof.heterogeneous_gpus or slow_pcie_peer):
+        factors.append(Factor("no_prompt_split", [False, True], footprint_relevant=False, description="Keep prompt layers on main GPU in peer mode"))
 
     if _flag_supported_for_arch("ple-io", probe) and probe.pack.has_ple:
         if prof.ram_tier == "massive" and ram_avail_mib > host_total_mib + 32768:
@@ -414,9 +416,9 @@ def config_to_engine_flags(cfg: dict[str, Any], probe: ProbeResult) -> list[str]
     if "spec" in cfg and _flag_supported_for_arch("spec", probe):
         flags.extend(["--spec", str(int(cfg["spec"]))])
 
-    # Constrained pair: dmtp and dflash2 do not run with gpu-mode split
+    # Constrained pair: dmtp does not run with gpu-mode split (dflash2 does as of 76923e54e)
     if "drafter" in cfg and cfg["drafter"] and _flag_supported_for_arch("drafter", probe):
-        drafter = "mtp" if topo == "split" else str(cfg["drafter"])
+        drafter = "mtp" if (topo == "split" and str(cfg["drafter"]) == "dmtp") else str(cfg["drafter"])
         flags.extend(["--drafter", drafter])
 
     if "draft_experts" in cfg and _flag_supported_for_arch("draft-experts", probe):
@@ -442,6 +444,8 @@ def config_to_engine_flags(cfg: dict[str, Any], probe: ProbeResult) -> list[str]
 
     if topo == "peer" and cfg.get("peer_exclusive") and _flag_supported_for_arch("peer-exclusive", probe):
         flags.append("--peer-exclusive")
+    if topo == "peer" and cfg.get("no_prompt_split") and _flag_supported_for_arch("no-prompt-split", probe):
+        flags.append("--no-prompt-split")
 
     rb = cfg.get("resident_budget_gib")
     if rb and str(rb) != "auto" and _flag_supported_for_arch("resident-budget-gib", probe):
@@ -580,6 +584,8 @@ def config_to_basalt_config(cfg: dict[str, Any], model_path: str, probe: ProbeRe
         engine_sec["idle-sleep"] = int(cfg["idle_sleep"])
     if topo == "peer" and cfg.get("peer_exclusive"):
         engine_sec["peer-exclusive"] = True
+    if topo == "peer" and cfg.get("no_prompt_split"):
+        engine_sec["no-prompt-split"] = True
     if engine_sec:
         doc["engine"] = engine_sec
     return doc
@@ -667,6 +673,11 @@ def recommend_instant_config(
         cfg["gpu_share"] = _vram_share_ratio(probe, prof.peer_gpus if topo == "peer" else prof.split_gpus)
     if topo == "peer" and prof.ram_tier in ("tight", "mid") and _flag_supported_for_arch("peer-exclusive", probe):
         cfg["peer_exclusive"] = True
+    slow_pcie_peer = len(probe.hardware.gpus) >= 2 and any(
+        0.0 < g.h2d_gbps < 10.0 for i, g in enumerate(probe.hardware.gpus) if i != prof.main_gpu
+    )
+    if topo == "peer" and (prof.heterogeneous_gpus or slow_pcie_peer) and _flag_supported_for_arch("no-prompt-split", probe):
+        cfg["no_prompt_split"] = True
     if _flag_supported_for_arch("ple-io", probe) and probe.pack.has_ple:
         cfg["ple_io"] = "direct" if prof.ram_tier in ("tight", "mid") else "ram"
         if cfg["ple_io"] == "direct" and _flag_supported_for_arch("ple-row-cache", probe) and probe.hardware.ram_available_mib > 16384:

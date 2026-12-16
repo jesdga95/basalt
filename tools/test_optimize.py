@@ -453,3 +453,19 @@ def test_oa_no_column_wrapping_and_endpoint_preservation():
     assert 16384 in ctxs and 1048576 in ctxs
     # Overflow factors past column 13 are pinned cleanly instead of aliased
     assert len({c["f14"] for c in cfgs}) == 1
+
+
+def test_dflash2_on_split_and_no_prompt_split_gating():
+    p = _sample_probe()
+    p.supported_flags.append("--no-prompt-split")
+    flags_df2 = config_to_engine_flags({"gpu_topology": "split", "drafter": "dflash2"}, p)
+    assert "--drafter" in flags_df2 and flags_df2[flags_df2.index("--drafter") + 1] == "dflash2"
+    flags_dmtp = config_to_engine_flags({"gpu_topology": "split", "drafter": "dmtp"}, p)
+    assert flags_dmtp[flags_dmtp.index("--drafter") + 1] == "mtp"
+
+    p.hardware.gpus.append(GpuInfo(1, "RTX 5060 Ti", "12.0", 8192, h2d_gbps=6.8))
+    p.profile = classify_hardware(p.hardware)
+    inst = recommend_instant_config(p, match_baseline(p, ROOT / "docs" / "community"), USE_CASES["single"])
+    assert inst.get("gpu_topology") == "peer" and inst.get("no_prompt_split") is True
+    assert "--no-prompt-split" in config_to_engine_flags(inst, p)
+    assert config_to_basalt_config(inst, "/tmp/m.basalt", p)["engine"]["no-prompt-split"] is True
