@@ -256,37 +256,60 @@ void copy_cells_domains() {
     {
         Side k5 = make_flags(false, false, true), f16 = make_flags(false, false, false);
         refuses("k8v5 into fp16", f16, k5);
+        refuses("fp16 into k8v5", k5, f16);
     }
     {
-        Side q40 = make(false, false, false);   // q4_0: q4 rows without the fp4 flag
+        // q4_0: q4 rows without the fp4 flag, and the rotation a real q4_0 state always carries
+        // ("q4_0 has no unrotated mode") - with kv_rot equal on both sides, the mismatch below can only
+        // fire the kv_q4 clause, not the rotation one
+        Side q40 = make(true, false, false);
         q40.st.kv_q4 = true;
         Side f16 = make(false, false, false);
         refuses("q4_0 into fp16", f16, q40);
         refuses("fp16 into q4_0", q40, f16);
+        // nvfp4 against q4_0: both are q4 rows with the same rotation, so kv_fp4 is the only differing
+        // field - the clause that keeps an fp4 state out of a q4_0 one
+        Side fp4 = make(true, true, false);
+        refuses("nvfp4 into q4_0", q40, fp4);
+        refuses("q4_0 into nvfp4", fp4, q40);
     }
     {
         Side parked = make(false, false, false);
-        parked.st.kv_mode = 2;   // a parked state is never a copy's side
+        parked.st.kv_mode = 2;   // a parked state is never a copy's side, in either direction
         Side whole = make(false, false, false);
         refuses("a parked state into a whole one", whole, parked);
+        refuses("a whole state into a parked one", parked, whole);
         Side streamed = make(false, false, false);
         streamed.st.kv_mode = 1;   // streamed, but no host copy: the guard wants each side whole or hosted
         refuses("a streamed state without its host copy", whole, streamed);
+        refuses("a whole state into one streamed without its host copy", streamed, whole);
     }
     {
-        Side a = make(false, true, false), b = make(false, true, false);
-        auto refuses_extent = [&](const char* what, int64_t c0, int64_t c1) {
+        auto refuses_extent = [&](const char* what, Side& dst, Side& src, int64_t c0, int64_t c1) {
             std::string err;
-            const std::vector<std::vector<uint8_t>> d = bytes_of(a), sp = bytes_of(b);
-            CHECK(!qsa_state_copy_cells(a.st, b.st, g, c0, c1, copy, err, copy_2d));
+            const std::vector<std::vector<uint8_t>> d = bytes_of(dst), sp = bytes_of(src);
+            CHECK(!qsa_state_copy_cells(dst.st, src.st, g, c0, c1, copy, err, copy_2d));
             cudaDeviceSynchronize();
             CHECK(err.find("past a state's cells") != std::string::npos);
-            CHECK(bytes_of(a) == d && bytes_of(b) == sp);
+            CHECK(bytes_of(dst) == d && bytes_of(src) == sp);
             std::printf("  copy cells %s: refused, both sides' bytes pinned\n", what);
         };
-        refuses_extent("past the state's cells", 3, cells + 1);
-        refuses_extent("from before cell 0", -1, 9);
-        refuses_extent("an inverted range", 9, 3);
+        Side a = make(false, true, false), b = make(false, true, false);
+        refuses_extent("past the state's cells", a, b, 3, cells + 1);
+        refuses_extent("from before cell 0", a, b, -1, 9);
+        refuses_extent("an inverted range", a, b, 9, 3);
+        Side short_src = make(false, true, false);   // the range fits the dst's cells but passes the src's own bound
+        short_src.st.max_cells = 20;
+        refuses_extent("past the source's cells", a, short_src, 3, 25);
+        Side short_dst = make(false, true, false);   // and the mirror: the dst's own bound refuses too
+        short_dst.st.max_cells = 20;
+        refuses_extent("past the destination's cells", short_dst, b, 3, 25);
+        {   // the bound is inclusive: cell1 == max_cells copies
+            Side ea = make(false, true, false), eb = make(false, true, false);
+            ea.st.max_cells = 29;
+            eb.st.max_cells = 29;
+            copies("cells ending at max_cells", eb, ea);
+        }
         std::string err;   // the empty range is a successful no-op
         const std::vector<std::vector<uint8_t>> d = bytes_of(a), sp = bytes_of(b);
         CHECK(qsa_state_copy_cells(a.st, b.st, g, 9, 9, copy, err, copy_2d));
@@ -334,6 +357,9 @@ void init_domains() {
         const QsaState& st = ss.qsa_states[ss.qsa_primary()];
         CHECK(st.kv_rot == c.want);
         std::printf("  init %s: kv_rot %d\n", c.name, (int) st.kv_rot);
+        session_release(ss);          // each init carves a fresh state; release before the next re-inits
+        delete[] ss.qsa_states;
+        ss.qsa_states = nullptr;
     }
     qsa_set_kv_int8(false);
     qsa_set_kv_fp4(false);
