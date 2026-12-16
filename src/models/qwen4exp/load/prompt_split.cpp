@@ -379,6 +379,9 @@ int prompt_split(Context& context) {
     if (split_stages == 0) peers.peer_drop_stages();   // the start line shows no prompt layers
     // ---- the start's one pass: every byte the phases queued lands, then what needs them landed runs
     if (!basalt::core::place_start(*context.loader, *context.reads, err)) return fatal_start_error("reading the model: " + err);
+    // a pool attacher's shared n-gram table was mapped at open but its owner's bytes are awaited only
+    // now, after this replica's own pass: nothing above read them, and nothing below may yet
+    if (context.ple_table && !context.ple_table->await_ready(err)) return fatal_start_error(err);
     for (auto& step : *context.after)
         if (!step(err)) return fatal_start_error(err);
     context.after->clear();

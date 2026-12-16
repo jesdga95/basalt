@@ -38,6 +38,12 @@ public:
     /// Same as open(), using `share_group` directly instead of reading BASALT_RAM_TABLE_SHARE (empty: private RAM).
     bool open_shared(const std::string& path, uint64_t offset, uint64_t bytes, const char* part, LoadPlan& plan,
                      const std::string& share_group, std::string& err);
+
+    /// Attacher only: wait for the shared owner to publish its bytes, falling back to a private copy
+    /// (read synchronously here) if the owner failed or timed out. Call before reading data() through
+    /// an attached table, late in the load: open_shared no longer blocks on the owner, so a sibling
+    /// engine can do its own load work while the owner populates the shared region. No-op otherwise.
+    bool await_ready(std::string& err);
     void close();
 
     const uint8_t* data() const { return data_; }
@@ -60,6 +66,10 @@ private:
     bool held_ = false;
     bool attached_ = false;
     std::unique_ptr<SharedImpl> shared_;
+    bool pending_attach_ = false;   // mapped attacher whose owner bytes are not yet awaited
+    std::string pending_path_;
+    std::string pending_part_;
+    uint64_t pending_offset_ = 0;
 };
 
 }  // namespace basalt::core

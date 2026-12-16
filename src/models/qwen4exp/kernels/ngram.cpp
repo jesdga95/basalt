@@ -457,6 +457,14 @@ void PleTable::close() {
     impl_->head_bias.clear();
 }
 
+bool PleTable::await_ready(std::string& err) {
+    if (impl_->mode != PleIo::Mmap) return true;   // Direct mode reads rows on demand; nothing was deferred
+    if (!impl_->ram.await_ready(err)) return false;
+    impl_->data = impl_->ram.data();   // a private fallback replaced the shared mapping
+    impl_->locked = impl_->ram.held();
+    return true;
+}
+
 bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
 bool PleTable::locked() const { return impl_->locked; }
 bool PleTable::ram_staged() const { return impl_->ram.data() != nullptr; }
