@@ -1,4 +1,5 @@
 // src/models/deepseek41/prefill_plan_test.cpp - the prompt chunk choice and the cache give-back rule (host only).
+#include "basalt/core/decode_slots.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 
 #include <cstdio>
@@ -15,6 +16,29 @@ static int g_fail = 0;
     } while (0)
 
 int main() {
+    {
+        constexpr uint64_t MiB = 1ull << 20;
+        std::vector<int64_t> sizes;
+        auto plan = [&](int free_mib, int reserve, int kv) {
+            return basalt::core::policy::decode_slots(free_mib * MiB, retained_margin(reserve * MiB) + kv * MiB,
+                4096, 40, 384, [](int l) { return l == 39 ? 30 : 27; }, [](int) { return 8ull << 20; }, sizes);
+        };
+        auto lo = plan(800, 0, 0);
+        CHECK(sizes.size() == 35 && lo.size() == 41 && lo.back() == 35);
+        CHECK(lo[39] == 34 && lo[40] == 35);
+        plan(800, 64, 128);
+        CHECK(sizes.size() == 11);
+        plan(800, 256, 64);
+        CHECK(sizes.empty());
+        plan(520, 0, 0);
+        CHECK(sizes.empty());   // read-past padding crosses the allocation boundary
+        plan(522, 0, 0);
+        CHECK(sizes.size() == 1);
+        lo = basalt::core::policy::decode_slots(100 * MiB, 0, 4096, 3, 4,
+            [](int l) { return l + 2; }, [](int l) { return (l + 1) * MiB; }, sizes);
+        CHECK((lo == std::vector<int64_t>{0, 2, 3, 3}));
+        CHECK((sizes == std::vector<int64_t>{MiB, MiB, 2 * MiB}));
+    }
     constexpr uint64_t GiB = 1ull << 30;
     // a read's rows left short: nothing from one window before its stop on reads one, at the last layer either
     {

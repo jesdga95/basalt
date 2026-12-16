@@ -242,6 +242,9 @@ public:
     /// Splits `grow` into async open/enqueue and final stream sync so multi-card callers can overlap cards.
     void grow_start();
     bool grow_finish();
+    /// Borrow spare memory for disposable copies until the next prompt or KV pressure.
+    bool grow_decode(uint64_t margin, uint64_t future_kv, std::string& err);
+    bool decode_expanded() const { return !decode_lo_.empty(); }
     /// A long prompt streams every expert to the main card and needs the card for its chunks: the slots that are
     /// copies go back whole, and reclaim() opens the same number again (an error if the card cannot hold them any
     /// more): empty, or with `restore` holding the experts the lend took off the card, the most recently used first,
@@ -387,7 +390,7 @@ public:
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
 
     /// The VRAM slots open now, every layer's.
-    int64_t slots() const { return live_base() + (int64_t) n_layers_ * ext_per_layer_; }
+    int64_t slots() const { return live_base() + ext_.slots(); }
     /// The experts the GPUs hold now: the main card's (the caller's device) and each second card's slots and the VRAM their
     /// slots take; and the slots' sum, what the engine reports as its expert slots.
     struct CardSlots { int device = 0; int64_t slots = 0; uint64_t bytes = 0; };
@@ -513,7 +516,7 @@ private:
     bool read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err);
     const uint8_t* blob_of(int layer, int e) const;
     const uint8_t* slot_ptr(int32_t slot) const;
-    uint64_t slot_total() const { return (uint64_t) (base_slots() + (int64_t) n_layers_ * ext_per_layer_); }   ///< slot numbers in use
+    uint64_t slot_total() const { return (uint64_t) (base_slots() + ext_.slots()); }   ///< slot numbers in use
     /// Copies (layer, e) from `src` into the least recently used free slot of the layer; the slot, or -1. With `homes_too`
     /// that slot may be a home's, when the layer has a free RAM place for it. `whole`: one copy, for a layer that waits
     /// on it; else pieces, which let a waited copy pass. With `later` the pieces wait in the queue for pump.
@@ -576,6 +579,9 @@ private:
     /// Moves the most recently used experts of each layer into its first keep[layer] base slots and clears the rest.
     void keep_hottest(const std::vector<int64_t>& keep);
     core::ExpertCache ext_;                 ///< slots beside the base arena, open only while no prompt workspace is
+    std::vector<int64_t> decode_lo_;   ///< optional nonuniform offsets for temporary slots
+    int64_t ext_lo(int l) const { return decode_lo_.empty() ? l * ext_per_layer_ : decode_lo_[(size_t) l]; }
+    int64_t ext_count(int l) const { return ext_lo(l + 1) - ext_lo(l); }
     int64_t ext_per_layer_ = 0;             ///< slots each layer owns in `ext_`
     /// [ext slot] byte capacity of each ext_ slot when multi-class mixed-rate sizing is active (empty = uniform max_blob).
     std::vector<uint64_t> ext_cap_;

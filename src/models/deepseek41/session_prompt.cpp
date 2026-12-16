@@ -122,6 +122,7 @@ void Session::end_prompt() {
         prefill_->cancel_ahead();
         close_prompt_path();
     }
+    if (!split_ && m_.single_session() && ops_) ops_->arm_decode_growth();
 }
 
 model::Result Session::set_logit_bias(const float* bias) {
@@ -408,6 +409,7 @@ void Session::open_prompt_path(int n_tokens) {
     // the tiers open at their normal size before anything else takes the cards; the workspaces size to what is left
     core::ExpertTier* t = ops_->expert_tier(e);
     if (!t || prefill_) return;
+    if (n_tokens <= prefillp::kShortPrompt && t->decode_expanded()) t->shrink();
     short_prompt_ = n_tokens <= prefillp::kShortPrompt;   // its workspaces fit beside the copies
     if (short_prompt_) return;
     for (int c = 0; c < nc_; ++c) {

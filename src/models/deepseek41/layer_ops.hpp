@@ -110,6 +110,7 @@ public:
     virtual void reset() {}
     /// Called once per token, or per window of `n_tokens`, before its layers run.
     virtual void begin_token(int64_t pos, int n_tokens = 1) { (void) pos; (void) n_tokens; }
+    virtual void arm_decode_growth() {}
     /// Uploads what the layers read from device memory for the `n_tokens` tokens at `pos` (positions and window bounds),
     /// so the per-layer calls need no host input and can be captured into graphs. Called after begin_token. The rows of
     /// an earlier window before `pos` are kept; the rest are dropped.

@@ -278,6 +278,12 @@ bool KernelOps::stage_token(int64_t pos, int T, void* stream, std::string& err) 
         tier_->grow();
     }
     if (!ensure_tier(err)) return false;
+    if (growth_delay_ && --growth_delay_ == 0) {
+        uint64_t future = fixed_.growth(1);
+        for (int il = 0; il < g_.n_layers; ++il)
+            if (!pk_[(size_t) il].empty()) future += pk_[(size_t) il].growth(rows_of(il, ctx_));
+        if (!tier_->grow_decode(prefillp::kRetainedMargin, future, err)) return false;
+    }
     commit_window(pos, stream);
     if (T > 1) {
         win_pos0_ = pos;

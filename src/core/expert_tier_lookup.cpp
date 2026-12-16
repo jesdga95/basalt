@@ -448,7 +448,7 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
     };
     if (homes_.main == 0 || (homes_too && spare_[(size_t) layer] >= 0))
         scan(base_lo_[(size_t) layer], live_n(layer));
-    if (ext_per_layer_) scan(base_slots() + (int64_t) layer * ext_per_layer_, ext_per_layer_);
+    if (ext_.slots()) scan(base_slots() + ext_lo(layer), ext_count(layer));
     if (slot < 0 && !looks_.empty()) best = tick_;
     return slot;
 }

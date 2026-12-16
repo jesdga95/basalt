@@ -153,6 +153,7 @@ public:
     /// The CUDA device the dense tensors live on.
     int device() const { return device_; }
     /// The cards the run splits its layers over: 1, or 2 with gpu-mode split.
+    bool single_session() const { return single_session_; }
     int cards() const { return cut_ > 0 ? 2 : 1; }
     /// The card that runs layer `l` and owns its caches (0 with one card).
     int card_of(int l) const { return cut_ > 0 && l >= cut_ ? 1 : 0; }
@@ -249,6 +250,7 @@ private:
     mutable model::BatchShared batch_;
     mutable std::array<core::SharedKvPool, 2> kv_pool_;
     mutable VisionBlas vision_blas_;
+    bool single_session_ = false;
     int64_t ctx_ = 0;
     uint64_t context_room_ = 0;
     static int64_t ctxp_default();

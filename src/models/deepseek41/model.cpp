@@ -826,6 +826,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         p.set_budget(p.budget() > took ? p.budget() - took : 0);
     }
     if (r.ok() && sessions.size() > 1) check_floors();
+    single_session_ = sessions.size() == 1;
     batch_.set_slots((int) sessions.size());
     planning_ = nullptr;
     return r;
