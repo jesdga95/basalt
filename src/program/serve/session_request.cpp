@@ -8,9 +8,11 @@ void SessionRequest::decode_state_begin() {
     draws_ = (uint64_t) reply_drawn();
     n_draft_ = 0;
     hybrid_drafts_ = false;
-    drafts_.assign((size_t) max_window(), 0);
-    conf_.assign((size_t) max_window(), 0.0f);
-    sbuf_.assign((size_t) max_window(), 0);
+    // a first window that reads a prompt's tail holds its rows too: n - fold_p0 is 1 otherwise
+    const size_t rows = (size_t) std::max<int64_t>(max_window(), n - fold_p0);
+    drafts_.assign(rows, 0);
+    conf_.assign(rows, 0.0f);
+    sbuf_.assign(rows, 0);
     if (rt_.sfx && (!in_slot || solo_req))
         rt_.sfx->sync(ids32.data(), ids32.size());
 }

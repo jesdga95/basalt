@@ -54,6 +54,7 @@ public:
     int max_window() const override {
         return block_ || drafter_ ? std::clamp(m_.o.spec, 1, kWindow) : 1;
     }
+    int first_window_rows() const override { return std::min(kWindow, kernels::kDecMaxT); }   // what the GDN window kernels take
 
     bool copy_drafts() const override { return max_window() > 1; }
     MtpHist* hist_out_ = nullptr;   // set by a batched settle: the drafter's history is collected here, not run

@@ -72,6 +72,8 @@ Its first stop must be the turn checkpoint within `prompt_fold_turn_limit`. A wi
 and the slot saves it before reading the reply header. Groups containing these prefix windows split at the model's
 preferred width for one slot (`round_rows(1)`) so the forced rows keep the same expert plan. With all experts
 resident the full batch still fits.
+A tail past the turn checkpoint that fits the model's `first_window_rows` (`tail_in_first_window`) is not read apart: the
+first decode window holds it whole, its rows before the last forced and the last one giving the first token.
 
 ## Shared code and what a model provides
 
