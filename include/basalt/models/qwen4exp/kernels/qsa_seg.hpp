@@ -53,7 +53,7 @@ struct QsaSegSlot {
     int32_t pooled_stride = 0;                        ///< floats from a pooled row to the next
     uint8_t *k_q4 = nullptr, *v_q4 = nullptr;   ///< NVFP4 pools; the host copies travel in `host`
     bool kv_fp4 = false;                        ///< the pools hold NVFP4 (E2M1 + E4M3/16)
-    bool kv_rot = false;                        ///< the NVFP4 codes are rotated (`--kv nvfp4`; false for nvfp4-direct)
+    bool kv_rot = true;                         ///< the NVFP4 codes are rotated (`--kv nvfp4`; false for nvfp4-direct)
 
     QSA_SEG_HD QsaAttnPools pools() const {
         QsaAttnPools p;
