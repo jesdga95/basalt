@@ -9,7 +9,8 @@ from serve.frontend import EFFORT_TIERS, effort_kwargs, images_of, mark_think_li
 from serve.prompt import CTX_SLACK, PromptText, overflow_error, room_error
 from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES
-from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT_EVERY, _refuse_images, slot_tag
+from serve.service_core import (EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT_EVERY, _refuse_images, info_line,
+                                slot_tag)
 
 
 class ServicePrompt:
@@ -373,7 +374,7 @@ class ServicePrompt:
             # the engine's average over the tokens it read for this request (a reused prefix is not in it)
             pp = getattr(self.engine, "prefill_tok_s_mean", None) if pr and pr[1] else None
             speed = f" {pp:.0f}t/s" if pp and pp > 0 else ""
-            print(f"[server] {slot_tag(slot)} read  pp={done}{speed} {now - started:.0f}s", flush=True)
+            info_line(f"[server] {slot_tag(slot)} read  pp={done}{speed} {now - started:.0f}s")
         else:
             with self.live_lock:
                 due = now - self.live_at >= LIVE_EVERY_S
@@ -381,7 +382,7 @@ class ServicePrompt:
                     self.live_at = now
             line = self.live_line(now) if due else None
             if line:
-                print(line, flush=True)
+                info_line(line)
         return now
 
     def _encode_media(self, media, images, videos, image_access) -> list:
@@ -437,6 +438,6 @@ class ServicePrompt:
             with self.images_lock:
                 self.images_waiting -= held
         tokens = sum(r for r in results if isinstance(r, int))
-        print(f"[server] images={len(images)} videos={len(videos)} image_tokens={tokens} "
-              f"vision_mode={self.vision.mode} media_ms={ms:.1f}", flush=True)
+        info_line(f"[server] images={len(images)} videos={len(videos)} image_tokens={tokens} "
+                  f"vision_mode={self.vision.mode} media_ms={ms:.1f}")
         return results

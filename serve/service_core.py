@@ -50,6 +50,19 @@ BEST_MIN_OUT = 256          # output tokens, for the best decode rate
 BEST_MIN_READ = 4096        # newly read prompt tokens, for the best prefill rate
 BEST_MAX_READ_TOK_S = 200000  # a prompt read faster than this pairs the wrong token count with the wrong time
 RATE_MIN_SPAN_S = 0.25      # below this span there is no rate yet: use the mean with the span floored
+# --quiet: the per-request lines (read progress, live rates, resolved budget, image counts, done summary)
+# skip stdout; server.py wires QUIET_SINK to the LogBuffer so they still reach the console's log page.
+QUIET = False
+QUIET_SINK = None           # the server sets it: the LogBuffer's add
+
+
+def info_line(text: str) -> None:
+    """A per-request line: stdout, or with QUIET only the log page (QUIET_SINK) and nowhere else."""
+    if QUIET:
+        if QUIET_SINK is not None:
+            QUIET_SINK(text)
+        return
+    print(text, flush=True)
 
 
 class Outcome(str):
@@ -508,7 +521,7 @@ class ServiceCore:
         if self.wrap_up_fits(max_new):
             room -= self.wrap_up_cost()
         if budget is None or budget > room:
-            print(f"[server] thinking budget {room} tokens, output cap {max_new} (answer-room {self.answer_room})",
-                  flush=True)
+            info_line(f"[server] thinking budget {room} tokens, output cap {max_new} "
+                      f"(answer-room {self.answer_room})")
             return room
         return budget

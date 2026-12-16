@@ -375,6 +375,9 @@ class Precedence(unittest.TestCase):
         self.assertTrue(parse([], {"server": {"lazy": True}})[0].lazy)
         self.assertFalse(parse([], {"server": {"lazy": False}})[0].lazy)
         self.assertTrue(parse(["--lazy"], {"server": {"lazy": False}})[0].lazy)
+        self.assertTrue(parse([], {"server": {"quiet": True}})[0].quiet)
+        self.assertFalse(parse([], None)[0].quiet)
+        self.assertTrue(parse(["--quiet"], {"server": {"quiet": False}})[0].quiet)
 
     def test_engine_flags(self):
         _, _, file_words, cli_words = parse(["--spec", "5", "--kv", "fp16", "--resident-experts"],

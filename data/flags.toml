@@ -551,6 +551,9 @@ debug.doc = {type = "switch", default = "off", text = "One log line per request,
 request-lines.flag = {action = "switch"}
 request-lines.help = "echo the engine's per-request summary on stdout, for a supervisor that only sees this output"
 request-lines.doc = {type = "switch", default = "off", text = "Echo the per-request summary on stdout."}
+quiet.flag = {action = "switch"}
+quiet.help = "the per-request lines (prompt-read progress, live rates, resolved thinking budget, image counts, done summary) go to the web console's log page only, not stdout; warnings and errors still print"
+quiet.doc = {type = "switch", default = "off", text = "The per-request lines (prompt-read progress, live rates, resolved thinking budget, image counts, done summary) skip stdout and appear only in the web console's log page. Warnings and errors still print."}
 lazy.flag = {action = "switch"}
 lazy.help = "start the API unloaded; load on first request; a sidecar image encoder is dropped, --vision dynamic stays"
 lazy.doc = {type = "switch", default = "off", text = "Start unloaded; load on the first request. Drops a sidecar encoder."}
