@@ -98,12 +98,20 @@ bool Prefill::set_peer(core::PeerExperts* peer, std::string& err) {
     // and its decode rows, and the main card with the RAM path read a prompt chunk's expert rows.
     {
         int major = 0, minor = 0;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, peer->device()) == cudaSuccess &&
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, peer->device()) == cudaSuccess &&
-            major * 10 + minor < 80) {
+        const bool have_cc = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, peer->device()) == cudaSuccess &&
+                             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, peer->device()) == cudaSuccess;
+        // a query that fails is the same as an unsupported card: the share would launch a kernel the card has no image for
+        if (!have_cc) (void) cudaGetLastError();
+        if (!have_cc || major * 10 + minor < 80) {
             m.pp.reset();
-            basalt::log::info("basalt prefill", "peer GPU %d is sm_%d%d: a prompt chunk's expert rows stay on the main card",
-                              peer->device(), major, minor);
+            if (have_cc)
+                basalt::log::info("basalt prefill",
+                                  "peer GPU %d is sm_%d%d: a prompt chunk's expert rows stay on the main card",
+                                  peer->device(), major, minor);
+            else
+                basalt::log::info("basalt prefill",
+                                  "peer GPU %d: compute capability unavailable; a prompt chunk's expert rows stay on the main card",
+                                  peer->device());
             return true;
         }
     }

@@ -114,22 +114,9 @@ __device__ __forceinline__ float q6k_row_one(const Q6KBlock* __restrict__ w, con
 }
 
 __device__ __forceinline__ void mma_s8(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    // m16n8k32 exists from sm_80. The fragments hold the same lanes' values as four m8n8k16: A word 0 and 1 are rows
-    // 0..7, words 2 and 3 rows 8..15, B word 0 is k 0..15 and word 1 k 16..31.
-    asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%4};\n"
-        : "=r"(c[0]), "=r"(c[1]) : "r"(a[0]), "r"(b0), "r"(0));
-    asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
-        : "+r"(c[0]), "+r"(c[1]) : "r"(a[1]), "r"(b1));
-    asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%4};\n"
-        : "=r"(c[2]), "=r"(c[3]) : "r"(a[2]), "r"(b0), "r"(0));
-    asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
-        : "+r"(c[2]), "+r"(c[3]) : "r"(a[3]), "r"(b1));
-#else
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
         : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0));
-#endif
 }
 
 // Copy layout, per tile of 16 rows and quad q of 32-weight groups (groups 4q..4q+3): one uint4 of levels per lane of
@@ -313,15 +300,7 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_kernel(const u
 #pragma unroll
         for (int i = 0; i < VHIST / 32; ++i) v[i] = __ldcg(&vs->hist[c][i * 32 + lane]);
 #pragma unroll
-        for (int i = 0; i < VHIST / 32; ++i) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-#pragma unroll
-            for (int m = 16; m; m >>= 1) v[i] += __shfl_xor_sync(0xffffffffu, v[i], m, 32);
-            tot[i] = v[i];
-#else
-            tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
-#endif
-        }
+        for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
         unsigned run = 0, row_v = 0;
         int row = -1;
 #pragma unroll
@@ -502,15 +481,7 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_wide_kernel(co
 #pragma unroll
         for (int i = 0; i < VHIST / 32; ++i) v[i] = __ldcg(&vs->hist[c][i * 32 + lane]);
 #pragma unroll
-        for (int i = 0; i < VHIST / 32; ++i) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-#pragma unroll
-            for (int m = 16; m; m >>= 1) v[i] += __shfl_xor_sync(0xffffffffu, v[i], m, 32);
-            tot[i] = v[i];
-#else
-            tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
-#endif
-        }
+        for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
         unsigned run = 0, row_v = 0;
         int row = -1;
 #pragma unroll

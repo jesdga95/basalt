@@ -199,6 +199,14 @@ bool parse_shares(const std::string& text, size_t n, std::vector<double>& out) {
 
 std::string arch_name(const GpuCard& c) { return "sm_" + std::to_string(c.cc_major) + std::to_string(c.cc_minor); }
 
+// The build flag that covers this card as a peer, if one would.
+std::string peer_flag_for(const GpuCard& g) {
+    if (g.cc_major == 8 && g.cc_minor == 9) return "-DPEER_ADA=ON";
+    if (g.cc_major == 8 && (g.cc_minor == 6 || g.cc_minor == 0)) return "-DPEER_AMPERE=ON";
+    if (g.cc_major == 7 && g.cc_minor == 5) return "-DPEER_TURING=ON";
+    return {};
+}
+
 }  // namespace
 
 // The main GPU runs the model's decode kernels (NVFP4 tensor cores, Blackwell instructions) — this build's compute capability only.
@@ -220,14 +228,6 @@ bool gpu_peer_supported(const GpuCard& c) {
     if (c.cc_major == 7 && c.cc_minor == 5) return true;
 #endif
     return false;
-}
-
-// The build flag that covers this card as a peer, if one would.
-std::string peer_flag_for(const GpuCard& g) {
-    if (g.cc_major == 8 && g.cc_minor == 9) return "-DPEER_ADA=ON";
-    if (g.cc_major == 8 && (g.cc_minor == 6 || g.cc_minor == 0)) return "-DPEER_AMPERE=ON";
-    if (g.cc_major == 7 && g.cc_minor == 5) return "-DPEER_TURING=ON";
-    return {};
 }
 
 std::string gpu_label(const std::vector<GpuCard>& visible, int index) {

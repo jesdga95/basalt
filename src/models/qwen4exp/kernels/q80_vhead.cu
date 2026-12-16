@@ -236,14 +236,14 @@ constexpr size_t kWideSmem = (size_t) kWideMt * 16 * (kTileStride<NB> + 4 * NB);
 __device__ __forceinline__ void mma_s8(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
                                        uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    // m16n8k32 exists from sm_80. The fragments hold the same lanes' values as four m8n8k16: A words 0 and 1 are rows
-    // 0..7, words 2 and 3 rows 8..15, B word 0 is k 0..15 and word 1 k 16..31.
+    // m16n8k32 exists from sm_80. Its A fragment's even words are row g and its odd words row g+8: word 0 is row g at
+    // k 0..15, word 1 row g+8 at k 0..15, word 2 row g at k 16..31, word 3 row g+8 at k 16..31. B word 0 is k 0..15.
     asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%4};"
                  : "=r"(d[0]), "=r"(d[1]) : "r"(a0), "r"(b0), "r"(0));
     asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
-                 : "+r"(d[0]), "+r"(d[1]) : "r"(a1), "r"(b1));
+                 : "+r"(d[0]), "+r"(d[1]) : "r"(a2), "r"(b1));
     asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%4};"
-                 : "=r"(d[2]), "=r"(d[3]) : "r"(a2), "r"(b0), "r"(0));
+                 : "=r"(d[2]), "=r"(d[3]) : "r"(a1), "r"(b0), "r"(0));
     asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
                  : "+r"(d[2]), "+r"(d[3]) : "r"(a3), "r"(b1));
 #else
@@ -533,9 +533,11 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
 #pragma unroll
         for (int i = 0; i < VHIST / 32; ++i) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+            // v[i] stays this lane's own bin count: the suffix scan below reads it back as row_v
+            unsigned s = v[i];
 #pragma unroll
-            for (int m = 16; m; m >>= 1) v[i] += __shfl_xor_sync(0xffffffffu, v[i], m, 32);
-            tot[i] = v[i];
+            for (int m = 16; m; m >>= 1) s += __shfl_xor_sync(0xffffffffu, s, m, 32);
+            tot[i] = s;
 #else
             tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
 #endif

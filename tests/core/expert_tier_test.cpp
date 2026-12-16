@@ -434,6 +434,12 @@ int main() {
                     peer_seen += src.peer != nullptr;
                 }
             CHECK(peer_seen > 0);
+            // an sm_75 peer takes the expert rows and no prompt share (share_max_tokens is set above)
+            int peer_major = 0, peer_minor = 0;
+            if (cudaDeviceGetAttribute(&peer_major, cudaDevAttrComputeCapabilityMajor, 1) == cudaSuccess &&
+                cudaDeviceGetAttribute(&peer_minor, cudaDevAttrComputeCapabilityMinor, 1) == cudaSuccess &&
+                peer_major * 10 + peer_minor < 80)
+                CHECK(tier.peer_share() == nullptr);
             std::printf("expert_tier_test: two cards, %lld second-card or bus-fetched lookups, %d experts held by the second card\n",
                         (long long) tier.offloaded(), peer_seen);
         }
