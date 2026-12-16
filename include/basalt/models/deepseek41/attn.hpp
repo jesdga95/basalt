@@ -110,6 +110,7 @@ struct MqaArgs {
     const int32_t* pos = nullptr;                      ///< [T] absolute positions (inverse RoPE)
     RopeTable rope;                                    ///< the layer's flavour (the window rows' and queries')
     float* out = nullptr;                              ///< [T][64][512], inverse RoPE applied
+    void* out_q8 = nullptr;                            ///< optional: out's q8_1 blocks too (native_quantize_q8_1's bits)
 };
 
 /// Floats of workspace sparse_mqa needs.
@@ -165,7 +166,8 @@ size_t attn_out_scratch_floats(int n_tokens);
 
 /// oa[t][g*1024 + r] = wo_a[g] . attn[t][g*4096 ..]; out = wo_b . oa. `xq_scratch`: attn_out_scratch_bytes,
 /// `oa_scratch`: attn_out_scratch_floats.
+/// `attn_q8`: xq_scratch already holds attn's q8_1 blocks (sparse_mqa's out_q8).
 void attn_out(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
-              float* out, void* stream);
+              float* out, void* stream, bool attn_q8 = false);
 
 }  // namespace basalt::models::deepseek41

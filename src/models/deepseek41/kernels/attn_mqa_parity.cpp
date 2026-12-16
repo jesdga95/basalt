@@ -2,6 +2,7 @@
 // 128 window rows and 512 selected rows, with the sink and the inverse RoPE), the packed cache rows bit for bit against
 // fp32 rows of their values, and the token's independence of the call's width. Prints microbench lines.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "test_util.hpp"
@@ -150,6 +151,22 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
         same_f32 = std::memcmp(v2.data(), got.data(), got.size() * 4) == 0;
     }
 
+    // out_q8: the same fp32 rows, and their q8_1 blocks the bytes native_quantize_q8_1 gives
+    bool same_q8 = true;
+    {
+        const size_t qb = basalt::kernels::native_q8_1_bytes(64 * 512, c.T);
+        Dev<uint8_t> q1(qb), q2(qb);
+        Dev<float> o3((size_t) c.T * 64 * 512);
+        MqaArgs b = a;
+        b.out = o3.p;
+        b.out_q8 = q1.p;
+        sparse_mqa(b, dws.p, s);
+        basalt::kernels::native_quantize_q8_1(dout.p, q2.p, 64 * 512, c.T, s);
+        dstest::check(cudaStreamSynchronize(s), "q8");
+        const auto v3 = o3.down();
+        same_q8 = std::memcmp(v3.data(), got.data(), got.size() * 4) == 0 && q1.down() == q2.down();
+    }
+
     // token t alone must give the same bits as inside the batch
     bool same = true;
     for (int t = 0; t < c.T && same; ++t) {
@@ -173,11 +190,11 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
     }
     uint64_t hash = 1469598103934665603ull;   // FNV-1a of the output bits: equal across kernel versions = bitwise
     for (float f : got) { uint32_t u; std::memcpy(&u, &f, 4); hash = (hash ^ u) * 1099511628211ull; }
-    std::printf("%-26s T=%d sel=%3d win=%3d  max_abs %.2e  rms_rel %.2e  token-independent %s  = fp32 rows %s  bits %016llx\n",
-                name, c.T, c.n_sel, c.win_n[0], e.max_abs, e.rms_rel, same ? "yes" : "NO",
+    std::printf("%-26s T=%d sel=%3d win=%3d  max_abs %.2e  rms_rel %.2e  token-independent %s  q8_1 %s  = fp32 rows %s  bits %016llx\n",
+                name, c.T, c.n_sel, c.win_n[0], e.max_abs, e.rms_rel, same ? "yes" : "NO", same_q8 ? "same" : "DIFFERS",
                 tc_path ? "tc" : (same_f32 ? "yes" : "NO"), (unsigned long long) hash);
     cudaStreamDestroy(s);
-    return {e.max_abs, e.rms_rel, same && same_f32};
+    return {e.max_abs, e.rms_rel, same && same_f32 && same_q8};
 }
 
 }  // namespace

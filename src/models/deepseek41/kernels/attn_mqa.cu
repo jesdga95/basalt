@@ -24,6 +24,7 @@
 #include "basalt/models/deepseek41/attn.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/kernels/mqa_chunk.cuh"
+#include "basalt/kernels/q8_1_fm.cuh"
 #include "cache_rows.cuh"
 #include "mqa_tc_helpers.cuh"
 
@@ -559,7 +560,7 @@ __global__ void __launch_bounds__(kBlockThreads) mqa_partial_batch_kernel(MqaBat
 
 __global__ void __launch_bounds__(256) mqa_merge_kernel(const float* o_part, const float* ml, int n_chunks,
                                                         const float* sinks, const int32_t* pos, RopeTable rope,
-                                                        float* out) {
+                                                        float* out, kernels::Q81Fm* out_q8) {
     const int h = blockIdx.x, t = blockIdx.y;
     const int tid = threadIdx.x;
     const size_t head = (size_t) t * kAttnHeads + h;
@@ -569,6 +570,23 @@ __global__ void __launch_bounds__(256) mqa_merge_kernel(const float* o_part, con
     const int d = 2 * tid;
     if (d >= kAttnNopeDim) rotate_pair(acc0, acc1, (float) pos[t], rope.step[(d - kAttnNopeDim) / 2], rope.mscale, true);
     reinterpret_cast<float2*>(out + head * kAttnHeadDim)[tid] = make_float2(acc0, acc1);
+    if (out_q8) {
+        // native_quantize_q8_1's block of 32 from 16 lanes of two values: its butterfly over lanes 16, 8, 4, 2 apart
+        // is lanes 8, 4, 2, 1 apart here, then the pair
+        using namespace kernels;
+        float am = fm_max(fm_abs(acc0), fm_abs(acc1)), s0 = acc0, s1 = acc1;
+#pragma unroll
+        for (int m = 8; m; m >>= 1) {
+            am = fm_max(am, __shfl_xor_sync(0xffffffffu, am, m));
+            s0 = fm_add(s0, __shfl_xor_sync(0xffffffffu, s0, m));
+            s1 = fm_add(s1, __shfl_xor_sync(0xffffffffu, s1, m));
+        }
+        const float d = q8_1_finite(fm_div(am, 127.0f));
+        Q81Fm& b = out_q8[head * (kAttnHeadDim / 32) + tid / 16];
+        b.qs[2 * (tid & 15)] = q8_1_code_fm(acc0, d, am);
+        b.qs[2 * (tid & 15) + 1] = q8_1_code_fm(acc1, d, am);
+        if ((tid & 15) == 0) b.ds = q8_1_ds(d, fm_add(s0, s1));
+    }
 }
 
 void check_launch(const char* what) {
@@ -661,7 +679,8 @@ void sparse_mqa(const MqaArgs& a, float* workspace, void* stream) {
     } else if (w == LatentType::F16 && c == LatentType::F32) launch_partial<RowF16, RowF32>(a, nw, n_chunks, o_part, ml, s);
     else if (w == LatentType::F32 && c == LatentType::F32) launch_partial<RowF32, RowF32>(a, nw, n_chunks, o_part, ml, s);
     else throw std::invalid_argument("sparse_mqa: latent types");
-    mqa_merge_kernel<<<dim3(kAttnHeads, a.n_tokens), 256, 0, s>>>(o_part, ml, n_chunks, a.sinks, a.pos, a.rope, a.out);
+    mqa_merge_kernel<<<dim3(kAttnHeads, a.n_tokens), 256, 0, s>>>(o_part, ml, n_chunks, a.sinks, a.pos, a.rope, a.out,
+                                                                  (kernels::Q81Fm*) a.out_q8);
     check_launch("mqa_merge");
 }
 
@@ -699,7 +718,7 @@ void sparse_mqa_batch(const MqaBatchArgs& a, int ws_cap, float* workspace, void*
         else if (w == LatentType::F32 && c == LatentType::F32) launch_partial_batch<RowF32, RowF32>(a, r0, tr, nw, n_chunks, o_part, ml, s);
         else throw std::invalid_argument("sparse_mqa_batch: latent types");
         mqa_merge_kernel<<<dim3(kAttnHeads, tr), 256, 0, s>>>(
-            o_part, ml, n_chunks, a.sinks, a.qpos + r0, a.rope, a.out + (size_t) r0 * kAttnHeads * kAttnHeadDim);
+            o_part, ml, n_chunks, a.sinks, a.qpos + r0, a.rope, a.out + (size_t) r0 * kAttnHeads * kAttnHeadDim, nullptr);
         check_launch("mqa_merge");
     }
 }

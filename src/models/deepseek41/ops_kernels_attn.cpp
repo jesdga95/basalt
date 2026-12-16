@@ -187,6 +187,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         a.pos = dp;
         a.rope = rope_[kind];
         a.out = attn_;
+        if (exp_fuse()) a.out_q8 = xq_;   // the output projection's input, quantized in the merge
         sparse_mqa(a, mws_, stream);
     } else {
         MqaBatchArgs ba;
@@ -217,7 +218,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     }
 
     AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
-    attn_out(attn_, ow, R, xq_, oa_, out, stream);
+    attn_out(attn_, ow, R, xq_, oa_, out, stream, n_segs == 1 && exp_fuse());
     return true;
 }
 
