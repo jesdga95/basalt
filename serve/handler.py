@@ -895,11 +895,13 @@ class Server(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
-def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0.0.1", web_port=None) -> ThreadingHTTPServer:
+def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0.0.1", web_port=None,
+          ui_poll_ms: int = 1000) -> ThreadingHTTPServer:
     """The listening server. With `web_port` apart from `port`, two listeners: the page and its data on
     `web_host`/`web_port`, the client APIs on `host`/`port`; the API-side server is returned, its `.web` holding the
     page-side one, and both end with it. Without `web_port`: one socket."""
     router = target if isinstance(target, Router) else Router([target])
+    router.ui_poll_ms = ui_poll_ms
     shared = router.shared
     split = web_port is not None
     names = host_names_for(host, shared.allowed_hosts, shared.trusted_origins)
@@ -910,7 +912,7 @@ def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0
         router.start_telemetry()
     if not split:
         httpd = Server((host, port), make_handler(router))
-        httpd.ui_state = UIState(router)
+        httpd.ui_state = UIState(router, poll_ms=ui_poll_ms)
     else:
         # the API on an address of its own is named to the page; on any address or the page's, the page uses its own host
         api_host = None if host in ("0.0.0.0", "", "::") or host == web_host else url_host(host)
@@ -921,7 +923,7 @@ def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0
         except OSError:
             httpd.server_close()
             raise
-        web.ui_state = UIState(router)
+        web.ui_state = UIState(router, poll_ms=ui_poll_ms)
         httpd.web = web
         threading.Thread(target=web.serve_forever, daemon=True).start()
     httpd.router = router

@@ -7,6 +7,8 @@ const { link, bar, kv, drawSlots, ctxHistory, lastList, cacheList, drawReq } = B
 const apiKey = () => BTLock.key();
 let M = null;          // the last combined state snapshot
 let active = false;    // shown: the only time anything here draws or runs
+// Time series cover the same 60 s at any --ui-poll-ms: the server names the rate in every frame, and keeps 60 s of samples
+const TS = () => num(M && M.ui_poll_ms) ? Math.max(10, Math.round(60000 / M.ui_poll_ms)) : 60;
 
 /* ---- fields the page draws once the server sends them. Each is read only through ahead(); until it arrives, its panel is
    hidden or shows what the server sends now, never a made-up figure. Keyed by where the field lives. ---- */
@@ -55,8 +57,8 @@ function drawHero(live, hist, reqs, best, slots, total) {
   html($("#dec-v"), num(dec) ? `${dec.toFixed(1)}<small>tok/s</small>` : "-");
   $("#dec-v").classList.toggle("idle", !liveDec);
   $("#dec-v").style.color = liveDec ? heatAt(Math.max(.56, clamp(dec / heatTop(best.decode && best.decode.tok_s, dec), 0, 1))) : "";
-  html($("#dec-chart"), miniChart(tail(hist.tok_s), liveDec ? "var(--accent)" : "var(--fg-2)", liveDec ? "rgba(255,122,61,.14)" : "rgba(154,164,173,.08)", dec));
-  hoverChart($("#dec-chart"), tail(hist.tok_s));
+  html($("#dec-chart"), miniChart(tail(hist.tok_s, TS()), liveDec ? "var(--accent)" : "var(--fg-2)", liveDec ? "rgba(255,122,61,.14)" : "rgba(154,164,173,.08)", dec));
+  hoverChart($("#dec-chart"), tail(hist.tok_s, TS()));
   const bd = best.decode, bp = bestRead(best, reqs), conv = M.conversation;
   const act = slots.filter(x => x.is_processing).length;
   text($("#dec-sub"), total > 1 ? act ? BTI18N.t('hero.slotsBusy', { total, active: act }) : BTI18N.t('hero.slotsIdle', { total }) : act ? BTI18N.t('hero.oneSlotBusy') : BTI18N.t('hero.oneSlotIdle'));
@@ -72,7 +74,7 @@ function drawHero(live, hist, reqs, best, slots, total) {
   html($("#pre-v"), num(pre) ? `${fmt(pre)}<small>tok/s</small>` : "-");
   $("#pre-v").classList.toggle("idle", !livePre);
   $("#pre-v").style.color = livePre ? heatAt(Math.max(.56, clamp(pre / heatTop(bp && bp.tok_s, pre), 0, 1))) : "";
-  const pa = tail(hist.prefill_tok_s_mean).map(v => v > 0 ? v : v === 0 ? 0 : null);
+  const pa = tail(hist.prefill_tok_s_mean, TS()).map(v => v > 0 ? v : v === 0 ? 0 : null);
   html($("#pre-chart"), miniChart(pa, livePre ? "var(--accent)" : "var(--fg-2)", "rgba(154,164,173,.08)", pre));
   hoverChart($("#pre-chart"), pa);
   const lp = r && num(r.prompt_tokens) ? { tokens: fmt(r.prompt_tokens), seconds: num(r.prompt_ms) ? (r.prompt_ms / 1000).toFixed(2) : null } : null;
@@ -436,7 +438,7 @@ const gpuMeta = g => `${num(g.temp) ? `<b>${Math.round(g.temp)}</b> °C` : ""}${
 const vramRow = g => `<div class="sb-met">${sbRow(esc(BTI18N.t('hardware.vram')), num(g.mem_used) ? `${gib(g.mem_used)} / ${gib(g.mem_total)}` : "-", "GiB")}${bar(num(g.mem_total) ? g.mem_used / g.mem_total : 0)}</div>`;
 function sbGpu(g, h, name, short, foot) {
   return `<div class="gpu"><div class="gh" title="${esc(name)}"><span class="gn">${esc(short || name)}</span><span class="gm">${gpuMeta(g)}</span></div>`
-    + vramRow(g) + `<div class="gch">${sbLoad(tail(h.util), g.util)}${sbPower(tail(h.power), g.power, g.power_limit)}${sbTemp(tail(h.temp), g.temp)}</div>`
+    + vramRow(g) + `<div class="gch">${sbLoad(tail(h.util, TS()), g.util)}${sbPower(tail(h.power, TS()), g.power, g.power_limit)}${sbTemp(tail(h.temp, TS()), g.temp)}</div>`
     + (foot ? `<div class="gfoot" title="${esc(BTI18N.t('hardware.gpuFootTitle'))}">${foot}</div>` : "") + `</div>`;
 }
 function sbTable(G, H, names) {
@@ -447,8 +449,8 @@ function sbTable(G, H, names) {
       + `<div class="c">${r0(g.power)}<span class="u">/${r0(g.power_limit)}</span></div><div class="c">${r0(g.temp)}</div><div class="c dim">${esc(link(g))}</div>`;
   });
   // the mean load and total power of all cards, sample by sample
-  const series = k => tail(H[0] ? H[0][k] : []).map((_, i) => {
-    const v = H.map(x => tail(x[k])[i]).filter(num);
+  const series = k => tail(H[0] ? H[0][k] : [], TS()).map((_, i) => {
+    const v = H.map(x => tail(x[k], TS())[i]).filter(num);
     return v.length ? v.reduce((t, x) => t + x, 0) / (k === "util" ? v.length : 1) : null;
   });
   const sum = k => G.reduce((t, g) => t + (num(g[k]) ? g[k] : 0), 0);
@@ -500,7 +502,7 @@ function gpuDetail(g) {
 }
 function gpuRich(g, h, name, cls) {
   return `<div class="gpu ${cls}"><div class="gh"><span class="gn">${esc(name)}</span><span class="gm">${gpuMeta(g)}</span></div>`
-    + `<div class="gch3">${sbLoad(tail(h.util), g.util)}${sbPower(tail(h.power), g.power, g.power_limit)}${sbTemp(tail(h.temp), g.temp)}</div>`
+    + `<div class="gch3">${sbLoad(tail(h.util, TS()), g.util)}${sbPower(tail(h.power, TS()), g.power, g.power_limit)}${sbTemp(tail(h.temp, TS()), g.temp)}</div>`
     + `<section class="vb"><h4>${esc(BTI18N.t('hardware.vram'))} <span>${gib(g.mem_used)} / ${gib(g.mem_total)} GiB</span></h4>${vramSplit(g, cls === "one" ? 960 : 455)}</section>${gpuDetail(g)}</div>`;
 }
 function gpuFoot(g) {
@@ -520,7 +522,7 @@ function drawHw(hw, st, hist, eng) {
   const ccd = (hw.cpu_ccd || []).map((v, i) => `<div class="ccd"><span>CCD ${i}</span>${bar(num(v) ? v / 100 : 0)}<b>${num(v) ? `${Math.round(v)}%` : "-"}</b></div>`).join("");
   const ram = R ? labelledBar([[esc(BTI18N.t('hardware.experts')), "var(--t-cpu)", R.experts], [esc(BTI18N.t('hardware.other')), "var(--raised)", R.other],
     [esc(BTI18N.t('hardware.available')), "var(--basalt-800)", T - hw.ram_used]], T, 340) : bar(num(hw.ram_total) ? hw.ram_used / T : 0);
-  const disk = dh ? `<div class="dsk">${spark(tail(dh), nice(Math.max(10, ...dh.filter(num))))}</div>` : "<span></span>";
+  const disk = dh ? `<div class="dsk">${spark(tail(dh, TS()), nice(Math.max(10, ...dh.filter(num))))}</div>` : "<span></span>";
   const held = num(eng.expert_slots) && num(eng.expert_total) && eng.expert_total > 0 ? `${fmt(Math.min(eng.expert_slots, eng.expert_total))} <span class="u">of ${fmt(eng.expert_total)}</span>` : null;
   // four blocks spread over the column's height, so a block without its pending rows leaves no hole
   const sys = `<div class="blk"><h4 title="${esc(st.cpu_name || "")}">${esc(shortCpu(st.cpu_name) || "CPU")} <span>${num(hw.cpu) ? `${Math.round(hw.cpu)}%` : ""}</span></h4>${ccd}</div>`
@@ -617,7 +619,7 @@ function draw() {
   // only the open pane is drawn; the others are drawn when opened
   if (tab === "req") drawReq(live, listed, total);
   else if (tab === "stats") drawStats(live, reqs);
-  else if (tab === "slots") drawSlots(slots, slots.map(s => tail((hist.slot_tok_s || [])[s.id])), reqs, total);
+  else if (tab === "slots") drawSlots(slots, slots.map(s => tail((hist.slot_tok_s || [])[s.id], TS())), reqs, total);
   else if (tab === "hw") drawHw(M.hardware || {}, M.hardware_static || {}, hist, eng);
 }
 

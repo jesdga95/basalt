@@ -2,7 +2,7 @@
 import unittest
 
 from serve.tests import test_metrics
-from serve.util.telemetry import HISTORY, Telemetry
+from serve.util.telemetry import WINDOW_S, Telemetry
 
 
 class GpuHistory(unittest.TestCase):
@@ -20,8 +20,8 @@ class GpuHistory(unittest.TestCase):
     def test_the_new_series_stay_bounded(self):
         tel = Telemetry(gpu_indices=[0], gpu_factory=test_metrics.FakeGpu)
         tel.stop()
-        for _ in range(HISTORY + 5):
+        for _ in range(WINDOW_S + 5):
             tel.record(tel.sample())
         card = tel.snapshot()["history"]["gpus"][0]
-        self.assertEqual(len(card["mem_used"]), HISTORY)
-        self.assertEqual(len(card["pcie_rx_mb"]), HISTORY)
+        self.assertEqual(len(card["mem_used"]), WINDOW_S)
+        self.assertEqual(len(card["pcie_rx_mb"]), WINDOW_S)

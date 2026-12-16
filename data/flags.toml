@@ -551,6 +551,9 @@ debug.doc = {type = "switch", default = "off", text = "One log line per request,
 request-lines.flag = {action = "switch"}
 request-lines.help = "echo the engine's per-request summary on stdout, for a supervisor that only sees this output"
 request-lines.doc = {type = "switch", default = "off", text = "Echo the per-request summary on stdout."}
+ui-poll-ms.flag = {value = "MS", type = "ui-poll-ms", default = 1000}
+ui-poll-ms.help = "longest wait between dashboard state frames and hardware samples, in ms, 100..5000; state changes publish sooner (default {default})"
+ui-poll-ms.doc = {type = "integer, `100..5000`", default = "`1000`", text = "Longest wait between dashboard state frames and hardware samples in milliseconds; state changes publish sooner."}
 lazy.flag = {action = "switch"}
 lazy.help = "start the API unloaded; load on first request; a sidecar image encoder is dropped, --vision dynamic stays"
 lazy.doc = {type = "switch", default = "off", text = "Start unloaded; load on the first request. Drops a sidecar encoder."}

@@ -94,6 +94,7 @@ class Router(RouterStatus):
         `max_loaded` is the most models loaded at once; `max_queue` the most requests waiting and `queue_timeout`
         the longest one waits (0: no limit)."""
         self.max_loaded, self.max_queue, self.queue_timeout = max_loaded, max_queue, queue_timeout
+        self.ui_poll_ms = 1000                          # the dashboard's rate: set by serve() before the sampler starts
         self.refused = {"full": 0, "timeout": 0}        # requests the queue limits answered, since start
         self.active: collections.OrderedDict = collections.OrderedDict()   # the loaded models, least recently used first
         self.busy = collections.Counter()               # each model's granted requests that have not left
@@ -609,7 +610,8 @@ class Router(RouterStatus):
         if current is None or current.stopped():
             from serve.util.telemetry import Telemetry
             cards = list(dict.fromkeys(i for svc in self.engines for i in (getattr(svc, "gpu_indices", None) or [0])))
-            sampler = Telemetry(extra=self.telemetry_extra, gpu_indices=cards, tick=lambda: note_peaks(self))
+            sampler = Telemetry(extra=self.telemetry_extra, gpu_indices=cards,
+                                interval=self.ui_poll_ms / 1000.0, tick=lambda: note_peaks(self))
             for svc in [*self.engines, self.shared]:
                 svc.telemetry = sampler
 
