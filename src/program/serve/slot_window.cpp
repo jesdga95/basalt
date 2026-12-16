@@ -490,6 +490,7 @@ void Runtime::end_slot(int b, const char* fin) {
     sl.cached = !was_swapped && o.prompt_cache > 0;
     if (!sl.cached) drop_slot(b);
     sl.idle_busy = busy_now();
+    sl.idle_wall = Clock::now();
     sl.guard.reset();
     sl.decode_timing.reset();
 }

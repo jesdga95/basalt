@@ -10,7 +10,7 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/requirements.cmake)
 basalt_check_build_tools()
 # Set the default after reading the toolchain and before enabling the languages.
 list(APPEND CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
-project(basalt VERSION 0.7.3 LANGUAGES C CXX CUDA)
+project(basalt VERSION 0.8.0 LANGUAGES C CXX CUDA)
 list(REMOVE_ITEM CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
 if("${CMAKE_PROJECT_TOP_LEVEL_INCLUDES}" STREQUAL "")
   unset(CMAKE_PROJECT_TOP_LEVEL_INCLUDES)
@@ -111,6 +111,8 @@ if(WIN32)
   endif()
 endif()
 
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/cuda_host_flags.cmake)
+
 # The `warnings` and `platform` targets, one file shared with the standalone `tools/vision` configuration.
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/platform.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/cublas.cmake)
@@ -161,6 +163,7 @@ endif()
 
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/model_libs.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/artifact_tools.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/expert_cache_tools.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/expert_policy.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/core_libs.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/programs.cmake)

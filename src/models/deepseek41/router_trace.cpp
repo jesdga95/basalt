@@ -1,6 +1,7 @@
 #include "models/deepseek41/router_trace.hpp"
 
 #include "basalt/log.hpp"
+#include "basalt/platform/file.hpp"
 
 #include <cmath>
 #include <cstring>
@@ -73,7 +74,7 @@ bool RouterScoreTrace::open(const std::string& path, int layers, int experts, in
         err = "router score trace: invalid geometry or record limit";
         return false;
     }
-    file_ = std::fopen(path.c_str(), "wb");
+    file_ = platform::open_file_utf8(path, "wb");
     if (file_ == nullptr) {
         err = "router score trace: cannot open " + path;
         return false;

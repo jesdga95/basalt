@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -121,6 +122,12 @@ int main() {
     std::printf("router_input_projection: double-reference max abs %.9g; %.3f us/call, %.2f GB/s input+weights\n",
                 max_error, us, bytes / us / 1000.0);
     check(!trace.open(path, 2, 0, 0, 2, err), "invalid geometry is refused");
+    const std::string utf8_path = std::string(BASALT_TEST_TMPDIR) + "/router_score_\xc5\xbe\xc5\x99.bin";
+    check(trace.open(utf8_path, 1, 4, 0, 1, err), "UTF-8 trace path opens");
+    trace.close();
+    const std::filesystem::path utf8_fs(std::u8string(utf8_path.begin(), utf8_path.end()));
+    check(std::filesystem::exists(utf8_fs), "UTF-8 trace file exists");
+    std::filesystem::remove(utf8_fs);
     std::remove(path.c_str());
     std::remove(context_path.c_str());
     if (failures == 0) std::puts("router_score_trace_test: OK");

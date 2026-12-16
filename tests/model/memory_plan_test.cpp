@@ -69,6 +69,38 @@ public:
     }
 };
 
+// the made-up model with its planner reading the pack through the ask's PackReads: the read it counts runs once for
+// every plan of a memory_json, and each plan sees the object it filled
+class ReadPlanner final : public ModelAdapter {
+public:
+    const char* arch() const override { return "made-up"; }
+    std::string validate(const basalt::GgufFile&) const override { return {}; }
+    ModelDesc describe(const basalt::GgufFile&) const override { return {}; }
+    TokenizerSpec tokenizer_spec() const override { return {}; }
+    int max_slots() const override { return 1; }
+    basalt::program::GpuModes gpu_modes() const override { return {}; }
+    TokenNames token_names() const override { return {}; }
+    PreTokenizer pretokenizer() const override { return {}; }
+    basalt::program::grammar::ToolForm tool_form() const override { return {}; }
+    KvFormats kv_formats() const override { return planner_.kv_formats(); }
+    void plan_memory(const MemoryAsk& ask, MemoryPlan& p) const override {
+        struct Read {
+            int n = 0;
+        };
+        const Read& r = ask.reads->get<Read>([this](Read& t) { t.n = ++reads; });
+        ++plans;
+        if (r.n != reads) {
+            p.reason = "made-up: another read's object";
+            return;
+        }
+        planner_.plan_memory(ask, p);
+    }
+    mutable int reads = 0, plans = 0;
+
+private:
+    Planner planner_;
+};
+
 MemoryAsk ask(const std::string& kv, int64_t context) {
     MemoryAsk a;
     a.kv = kv;
@@ -286,6 +318,15 @@ int main() {
         CHECK(r.free == 16384 * kMiB && r.reclaimed == 1384 * kMiB);
         CHECK(has(memory_json(planner, ask("fp16", 32768)), "\"reclaimed\":0,"));
     }
+    // the planner reads its pack once for the asked plan and every plan of the largest-context search, and the answer is
+    // the one it gives reading for each; a new ask reads again
+    {
+        const ReadPlanner rp;
+        const std::string j = memory_json(rp, ask("fp16", 32768));
+        CHECK(j == memory_json(planner, ask("fp16", 32768)));
+        CHECK(rp.reads == 1 && rp.plans > 2);
+        CHECK(memory_json(rp, ask("fp16", 98304)) == memory_json(planner, ask("fp16", 98304)) && rp.reads == 2);
+    }
     // one the card cannot hold: refused, in the planner's words
     {
         const std::string j = memory_json(planner, ask("fp16", 131072));
@@ -361,6 +402,22 @@ int main() {
         }
         CHECK(held <= 2000);
         if (p.cards.size() == 3) CHECK(p.cards[0].experts > p.cards[2].experts);
+    }
+    // --peer-reserve-mib 600,4096,600: each peer keeps its own reserve, so the one driving a display holds fewer experts
+    {
+        std::vector<CardRoom> rooms;
+        const GpuCards c = gpu_cards(basalt::program::GpuMode::Peer, {32, 16, 16, 16}, rooms);
+        PeerSpec s;
+        s.deal = PeerDeal::Experts;
+        s.reserve = 600 * kMiB;
+        s.reserves = {600 * kMiB, 4096 * kMiB, 600 * kMiB};
+        s.unit.assign(2000, 100 * kMiB);
+        MemoryPlan p;
+        plan_peers(c, rooms, s, std::vector<uint64_t>(4, 0), p);
+        CHECK(p.why.empty() && p.cards.size() == 3);
+        for (size_t i = 0; i < p.cards.size(); ++i)
+            CHECK(p.cards[i].reserve == s.reserves[i] && p.cards[i].used() + p.cards[i].reserve <= p.cards[i].free);
+        if (p.cards.size() == 3) CHECK(p.cards[1].experts < p.cards[0].experts && p.cards[1].experts < p.cards[2].experts);
     }
     // 8 cards, few experts: each of the seven peers takes some, all of them dealt
     {
@@ -472,6 +529,14 @@ int main() {
         CHECK(on_peers == 12 * 64 && p.host.experts == 0);
         CHECK(p.cards[1].experts > 0 && p.cards[2].experts > 0 && p.cards[3].experts > p.cards[1].experts);
         CHECK(p.cards[0].experts == 12 * 64);
+        // a reserve a peer: each peer card reports its own and stays within its room past it
+        peers.reserves = {128 * kMiB, 6 * kGiB, 128 * kMiB};
+        MemoryPlan q;
+        q.experts_total = 12 * 64;
+        plan_tier_card(c, t, 12, "made-up: not enough device memory for the expert tier", q, &peers);
+        CHECK(q.why.empty() && q.cards.size() == 4);
+        for (size_t i = 1; i < q.cards.size(); ++i)
+            CHECK(q.cards[i].reserve == peers.reserves[i - 1] && q.cards[i].used() + q.cards[i].reserve <= q.cards[i].free);
     }
     // the KV floor (--kv-pool): "on" backs what the start backs; "full" the slots' whole contexts; N tokens whole conversations
     // and the rest in one; a floor the card cannot hold is refused as the start refuses it, with the count that fits

@@ -47,7 +47,8 @@ class Limit(unittest.TestCase):
 
     def test_data_documents_and_binary_files_have_no_limit(self):
         files = [self.write(p, cfl.LIMIT * 5) for p in ("fixtures/golden.json", "docs/a.md", "data/vocab.txt",
-                                                        "docs/img/a.gif", "web/fonts/a.woff2", "THIRD_PARTY_LICENSES")]
+                                                        "docs/img/a.gif", "web/fonts/a.woff2", "policies/p/weights.rmodel",
+                                                        "THIRD_PARTY_LICENSES")]
         self.assertEqual(self.found(*files), [])
 
     def test_the_longest_file_comes_first(self):

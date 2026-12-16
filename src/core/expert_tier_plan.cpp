@@ -633,7 +633,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         }
         const int v = learned_.enabled() && policy_active_ ? policy_victim(layer, ids, k, scores)
                                                            : core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
-        if (v < 0) continue;
+        if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
         ram_idx_[base + e] = ram_idx_[base + v];
         ram_idx_[base + v] = -1;
         blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e),

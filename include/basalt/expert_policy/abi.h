@@ -3,11 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#ifdef _WIN32
-#define BASALT_EXPERT_POLICY_EXPORT __declspec(dllexport)
-#else
-#define BASALT_EXPERT_POLICY_EXPORT __attribute__((visibility("default")))
-#endif
+#include "basalt/platform/export.h"
 
 #ifdef __cplusplus
 extern "C" {

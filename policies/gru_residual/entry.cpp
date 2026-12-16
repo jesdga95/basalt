@@ -112,4 +112,4 @@ const BasaltExpertPolicyApiV1 kApi{
 
 }  // namespace
 
-extern "C" BASALT_EXPERT_POLICY_EXPORT const BasaltExpertPolicyApiV1* basalt_expert_policy_v1() { return &kApi; }
+extern "C" BASALT_EXPORT const BasaltExpertPolicyApiV1* basalt_expert_policy_v1() { return &kApi; }

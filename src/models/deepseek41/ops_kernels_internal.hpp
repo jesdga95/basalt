@@ -295,6 +295,7 @@ public:
 
 private:
     bool policy_inputs(std::string& err);
+    bool router_trace_inputs(std::string& err);
     bool write_router_trace(int layer, std::string& err);
     RouterScoreTrace trace_;
     RouterInputProjection context_projection_;
@@ -303,6 +304,7 @@ private:
     int64_t router_position_ = 0;
     int router_rows_ = 1;
     bool router_runtime_ = false, context_runtime_ = false;
+    int policy_router_dimensions_ = 0;
     bool policy_active_ = false;
     std::array<float, 56> policy_prompt_{};
     /// The rows layer `il`'s caches hold for `positions` positions.
