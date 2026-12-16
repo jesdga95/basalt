@@ -203,9 +203,10 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
             return;
         }
     }
-    if constexpr (TG == 39) {   // MXFP4 n_embd 2048 (64 blocks * 2 calls = 128): unrolled row + PDL launch dependents
-        if (!g_old_kernels && L.n_embd == 2048) {
-            native_gu_multi_kernel<39, false, 128><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+    if constexpr (TG == 39) {
+        if (allow_mma && !g_old_kernels && mxfp4_gu_cpasync_usable(L)) {
+            const dim3 g2((unsigned) ((2 * L.n_ff + 2 * GU_ROWS - 1) / (2 * GU_ROWS)), grid.y);
+            native_gu_mxfp4_cpasync_kernel<<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             return;
         }
     }
@@ -259,9 +260,15 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
         else native_down_sub8_kernel<TD><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     }
     else if constexpr (TD == 39) {
-        if (!g_grouped_v1 && L.n_ff == 2048) {
-            if (dep) launch_dependent(native_down_multi_kernel<39, true, 128>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-            else native_down_multi_kernel<39, false, 128><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        if (!g_grouped_v1 && mxfp4_down_cpasync_usable(L)) {
+            const dim3 gd16((unsigned) ((L.n_embd + 15) / 16), grid.y);
+            if (L.n_ff == 2304) {
+                if (dep) launch_dependent(native_down_mxfp4_cpasync_kernel<72, true>, gd16, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                else native_down_mxfp4_cpasync_kernel<72, false><<<gd16, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            } else {
+                if (dep) launch_dependent(native_down_mxfp4_cpasync_kernel<64, true>, gd16, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                else native_down_mxfp4_cpasync_kernel<64, false><<<gd16, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            }
             return;
         }
         if (dep) launch_dependent(native_down_multi_kernel<39, true>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
