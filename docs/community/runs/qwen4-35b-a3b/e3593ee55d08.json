@@ -1,0 +1,36 @@
+{
+  "submitter": "xuyao",
+  "date": "2026-12-11",
+  "commit": "c696074aa1",
+  "engine_version": "0.7.2",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "5.0 x16"
+    }
+  ],
+  "ram_gib": 32,
+  "cpu": "13th Gen Intel Core i5-13600KF, 14 cores",
+  "ram_gbps": 64.5,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 11359.7,
+  "prefill_64k_tps": 15185.1,
+  "decode_tps": 475.9,
+  "decode_conv_tps": 228.3,
+  "decode_struct_tps": 686.5,
+  "decode_prose_tps": 227.9,
+  "accept_conv_pct": 60.3,
+  "accept_struct_pct": 93.9,
+  "accept_prose_pct": 59.6,
+  "draft_len_conv": 1.8,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.5,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "abliterated fine-tune of Qwen4-35B-A3B; DFlash 2 drafter on; CPU has no AVX-512 so expert kernels run AVX-2; about 90 percent of the pack resident in VRAM at 300 W"
+}

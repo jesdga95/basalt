@@ -1,4 +1,5 @@
 #include "basalt/kernels/fp8_gemm.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "run.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
@@ -125,9 +126,8 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                         mixed32, mixed_bf, m.mixed_h, T, m.cs);
         if (tap >= 0) {   // the chunk's last rows
             const int64_t nt = owner.dflash2_tap_rows(T);
-            cudaMemcpy2DAsync(owner.df_taps_ + (size_t) tap * N, (size_t) owner.df_ld_ * sizeof(float),
-                              m.mixed + (size_t) (T - nt) * N, (size_t) N * sizeof(float), (size_t) N * sizeof(float),
-                              (size_t) nt, cudaMemcpyDeviceToDevice, m.cs);
+            basalt::kernels::copy_2d_to_mapped(owner.df_taps_ + (size_t) tap * N, owner.df_ld_,
+                                               m.mixed + (size_t) (T - nt) * N, N, nt, m.cs);
         }
 
         if (half == 0 && !core::is_qsa_layer(g, l)) {
@@ -176,9 +176,10 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     }
     // the block drafter's tap of the last layer: the chunk's final hc read over its last rows (the mix entering the
     // final norm), what the drafter's context rows hold at their positions
-    if (l + 1 == LE && owner.df_taps_ != nullptr)
+    // (the model's last layer, not this stage's: a prompt split's first stage ends at LE < n_layers, #2082)
+    if (owner.df_taps_ != nullptr)
         for (size_t k = 0; k < owner.df_layers_.size(); ++k)
-            if (owner.df_layers_[k] + 1 == LE) {
+            if ((int) k == last_layer_tap_slot(l, g.n_layers, owner.df_layers_)) {
                 const int64_t nt = owner.dflash2_tap_rows(T);
                 const core::WeightRef *hn = m.wt->find("output_hc_norm.weight"), *hd = m.wt->find("output_hc_down.weight"),
                                       *hu = m.wt->find("output_hc_up.weight");
@@ -187,6 +188,11 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                     uint16_t* rb = m.Rb + off;
                     const bool f8 = hd->fp8_scales != nullptr;
                     const bool bf = !f8 && hd->i8 == nullptr;
+                    // a pack with int8 or FP8 layer hc but BF16 output_hc has no bf16 scratch (g.hc_bf16 is false)
+                    if (bf && !output_hc_bf16_scratch(m.xn16, m.lo16, m.gated)) {
+                        err = "prefill: the drafter's last-layer tap needs the BF16 hc scratch, which a pack with int8 or FP8 hc matrices and BF16 output_hc does not have";
+                        return false;
+                    }
                     // output_hc has no inject matrix; pass m.mixed_bf as a valid device dummy for w_inj (m.inj is dead)
                     if (f8)
                         hc_read_f8(rb, nullptr, m.inj, (const float*) hn->data, m.mixed_bf, EPS, m.grs,
@@ -228,9 +234,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                             gr_up_mix_q(m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), nt, LR),
                                         (const int8_t*) hu->i8, (const float*) hu->i8_scales, rb, m.grs,
                                         (const float*) hn->data, mx, m.mixed_bf + (T - nt) * N, m.mixed_h + (T - nt) * N, nt, m.cs);
-                        cudaMemcpy2DAsync(owner.df_taps_ + (size_t) k * N, (size_t) owner.df_ld_ * sizeof(float), mx,
-                                          (size_t) N * sizeof(float), (size_t) N * sizeof(float), (size_t) nt,
-                                          cudaMemcpyDeviceToDevice, m.cs);
+                        basalt::kernels::copy_2d_to_mapped(owner.df_taps_ + (size_t) k * N, owner.df_ld_, mx, N, nt, m.cs);
                     }
                 }
                 break;

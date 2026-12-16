@@ -30,13 +30,21 @@
 namespace basalt::core {
 
 int Verifier::tile_type(int64_t l) const {
+    // NVFP4: CUDA0's groups run on the tiles whichever tier the window's other experts sit in (the CPU share runs the q8_1
+    // dot on its own rows). Beside a peer card or a layer split's stage, CUDA0 keeps the tiles for the all-resident graph.
+    const int t = tile_format(l);
+    const bool alone = peer_ == nullptr && xpeers_.empty() && lb_ == 0 && (le_ < 0 || le_ == g_->n_layers);
+    return t == 40 && !(ar_on() || alone) ? 0 : t;
+}
+
+int Verifier::tile_format(int64_t l) const {
     if (g_ == nullptr || g_->dense() || l < 0) return 0;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     if (!lay.native || (size_t) l >= lay.fmt.size() || lay.has_per_expert(l)) return 0;
     const auto& f = lay.fmt[(size_t) l];
     if (f.n_embd != 2048 || f.n_ff != 512 || f.up_type != f.gu_type || f.d_type != f.gu_type) return 0;
     const basalt::kernels::NativeExpertLayout L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
-    if (f.gu_type == 40 && L.bytes == basalt::kernels::moe::tail_offset(2048, 512) + 16) return ar_on() ? 40 : 0;
+    if (f.gu_type == 40 && L.bytes == basalt::kernels::moe::tail_offset(2048, 512) + 16) return 40;
     if (f.gu_type == 46 && L.bytes == lay.blob_bytes(l)) return 46;
     return 0;
 }
@@ -56,18 +64,18 @@ bool Verifier::dm_init(std::string& err) {
     const auto& lay = basalt::kernels::cpu::expert_layout();
     const char* why = nullptr;
     bool fine = false;   // the planner is off because nothing needs it
-    // the peer card's kernel holds kVerifyDmMaxT rows; CUDA0's own planners kDmCap entries
     const bool peers = peer_ != nullptr || !xpeers_.empty();
     const int64_t layer_end = le_ < 0 ? g.n_layers : le_;
     // a split stage's slot table covers its own cache, and the upload reads every layer's slot ids, so a width the
     // grouped kernels take on one card stays off here. 640-wide layers still join, as they do on a peer.
     const bool split = lb_ != 0 || layer_end != g.n_layers;
-    const int rows = peers ? (int) kVerifyDmMaxT : std::min((int) kVerifyDmMaxRows, (int) (kDmCap / std::max<int64_t>(1, ss_->k)));
-    // One card's whole model that starts with every expert in VRAM runs the zero-doorbell graph and takes the tail once
-    // some leave (refresh_ar), so its tail is built here all the same.  A stage of a layer split or beside a peer card
-    // keeps the host-planned doorbell graph for those windows (beside a peer the tail brings the head and mixer splits
-    // with it), and a forced zero-doorbell graph never leaves.
-    const bool leaves = !peers && !split && !ar_forced_;
+    // a window's rows: the same on one card and beside a peer (the peer's groups run in tiles), kDmCap entries at most
+    const int rows = (std::min)((int) kVerifyDmMaxRows, (int) (kDmCap / (std::max)((int64_t) 1, ss_->k)));
+    // A model that starts with every expert of its card in VRAM runs the zero-doorbell graph and takes the tail once
+    // some leave (refresh_ar), so its tail is built here all the same; beside a peer card the experts that leave are the
+    // ones the peer holds copies of, and the tail brings the head and mixer splits with it.  A stage of a layer split
+    // keeps the host-planned doorbell graph for those windows, and a forced zero-doorbell graph never leaves.
+    const bool leaves = !split && !ar_forced_;
     if (!lay.native) why = "the experts are not a native pack";
     else if (all_resident_ && !leaves) { why = "every expert is resident"; fine = true; }
     else if (hits_.h_res == nullptr) why = "no host residency table";
@@ -96,6 +104,7 @@ bool Verifier::dm_init(std::string& err) {
     d->rings = le_ - lb_;
     d->x_stride = (size_t) (T * N);
     d->xq_stride = (size_t) (T * (N / 32) * 36);
+    d->xh_stride = basalt::kernels::dec_moe_xh_bytes((int) N) / (size_t) kVerifyDmMaxRows * (size_t) T;
     bool ok = cudaMalloc((void**) &d->res0, (size_t) LE * 4) == cudaSuccess &&
               cudaMalloc((void**) &d->res1, (size_t) LE * 4) == cudaSuccess &&
               cudaMalloc((void**) &d->plan, sizeof(DmPlan)) == cudaSuccess &&
@@ -169,7 +178,21 @@ bool Verifier::dm_init(std::string& err) {
             ls[(size_t) l] = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
             d->pq2 |= f.gu_type == 42;
         }
-        d->pblocks = dec_moe_peer_blocks(d->pq2);
+        // the tensor-core experts: every layer NVFP4 2048 x 512 on the tiles (the main card's tile format), on every peer card
+        // that holds their kernel; the rows are then f16 for all of them
+        bool tile_all = !d->pq2 && dec_moe_peer_tile_ok();
+        for (int64_t l = 0; tile_all && l < g.n_layers; ++l) tile_all = tile_format(l) == 40;
+        for (PeerExperts* xpe : xpeers_) {
+            if (!tile_all || xpe == nullptr || !xpe->valid()) continue;
+            const OnDevice onx(xpe->device());
+            tile_all = dec_moe_peer_tile_ok();
+        }
+        d->ptile = tile_all;
+        d->pblocks = dec_moe_peer_blocks(d->pq2, d->ptile);
+        if (d->ptile && !mapped((size_t) d->rings * d->xh_stride, (void**) &d->h_xh, (void**) &d->m_xh)) {
+            err = "verify: device-planned MoE f16 rows";
+            return false;
+        }
         ok = d->pblocks > 0 && cudaStreamCreateWithFlags(&d->ps, cudaStreamNonBlocking) == cudaSuccess &&
              basalt::kernels::dec_moe_table_load(d->ps) &&
              cudaMalloc((void**) &d->ptab, (size_t) LE * 8) == cudaSuccess &&
@@ -211,7 +234,7 @@ bool Verifier::dm_init(std::string& err) {
             }
             {
                 const OnDevice onx(x.dev);
-                x.pblocks = std::max(1, dec_moe_peer_blocks(d->pq2) / sharing(x.dev));
+                x.pblocks = std::max(1, dec_moe_peer_blocks(d->pq2, d->ptile) / sharing(x.dev));
                 ok = ok && cudaStreamCreateWithFlags(&x.ps, cudaStreamNonBlocking) == cudaSuccess &&
                      basalt::kernels::dec_moe_table_load(x.ps) &&
                      cudaMalloc((void**) &x.ptab, (size_t) LE * 8) == cudaSuccess &&
@@ -246,6 +269,7 @@ bool Verifier::dm_init(std::string& err) {
         served = ", the peer card served by a persistent kernel (" + std::to_string(d->pblocks) + " blocks";
         for (const DecMoe::XPeer& x : d->xp) served += ", then " + std::to_string(x.pblocks) + " on CUDA" + std::to_string(x.dev);
         served += ")";
+        if (d->ptile) served += " on the 16-bit tiles";
     }
     basalt::log::info("basalt verify", "the MoE tail planned on the device%s%s", served.c_str(),
                  all_resident_ ? ", for the windows with experts out of VRAM" : "");
@@ -287,7 +311,7 @@ void Verifier::dm_free() {
         if (p) cudaFree(p);
     if (d->pin) cudaFreeHost(d->pin);
     if (d->landed_pin) cudaFreeHost(d->landed_pin);
-    for (void* h : {(void*) d->h_ring, (void*) d->h_x, (void*) d->h_xq, (void*) d->h_w, (void*) d->h_rows})
+    for (void* h : {(void*) d->h_ring, (void*) d->h_x, (void*) d->h_xq, (void*) d->h_xh, (void*) d->h_w, (void*) d->h_rows})
         if (h) cudaFreeHost(h);
     delete d;
     dm_ = nullptr;

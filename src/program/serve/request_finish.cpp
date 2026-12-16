@@ -98,8 +98,9 @@ Flow Request::complete() {
         basalt::platform::MemoryStalls stalls;
         (void) basalt::platform::ram_guard_level(&avail, &floor, &stalls);
         // what the engine grew by since it was ready, and what the rest of the drop in free RAM went to
-        const uint64_t rss = (uint64_t) basalt::platform::process_memory().rss_mib << 20;
-        const uint64_t own = rss > runtime_.ready_rss ? rss - runtime_.ready_rss : 0;
+        const uint64_t footprint = (uint64_t) basalt::platform::process_memory().footprint_mib << 20;
+        const uint64_t own = runtime_.ready_footprint > 0 && footprint > runtime_.ready_footprint
+                                 ? footprint - runtime_.ready_footprint : 0;
         const uint64_t drop = runtime_.ready_avail > avail ? runtime_.ready_avail - avail : 0;
         const std::string msg = basalt::platform::ram_stop_message(avail, floor, basalt::platform::ram_hard_floor(floor),
                                                                    stalls, drop > own ? drop - own : 0, own);
@@ -169,6 +170,7 @@ Flow Request::complete() {
             if (defer_read >= 0) {   // the slot reads the rest of the prompt in its windows, then takes the turn checkpoint
                 sl.pend.assign(ids32.begin() + defer_read + 1, ids32.begin() + n);
                 sl.pend_check = part_checkpoint(n - 1);
+                sl.pend_anchor = sl.pend_check && n - 1 == turn_at && turn_anchor;
             }
             sl.produced = batch_first ? 0 : 1;
             sl.drawn0 = reply_drawn();

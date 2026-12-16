@@ -1,0 +1,36 @@
+{
+  "submitter": "NEO-5080",
+  "date": "2026-12-12",
+  "commit": "fc721dec25",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "5.0 x16"
+    }
+  ],
+  "ram_gib": 31,
+  "cpu": "Intel Core Ultra 7 265K, 20 cores",
+  "ram_gbps": 75.8,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 12128.0,
+  "prefill_64k_tps": 16079.4,
+  "decode_tps": 493.9,
+  "decode_conv_tps": 293.1,
+  "decode_struct_tps": 654.0,
+  "decode_prose_tps": 225.6,
+  "accept_conv_pct": 67.4,
+  "accept_struct_pct": 92.7,
+  "accept_prose_pct": 62.0,
+  "draft_len_conv": 3.0,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Third-party uncensored coder finetune (Coder-Uncensored-Abliterated-NVFP4), not the official pack: speed is the engine and card, quality is not comparable."
+}

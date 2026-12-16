@@ -11,7 +11,7 @@ namespace basalt::models::qwen4exp::generate {
 /// to the device-planned MoE tail's row cap (bounded by slots x spec and a small share of available VRAM) so partial-
 /// resident cards do not throttle 2-8 slot rounds down to one window of solo rows.
 template<class WindowBytes>
-inline int auto_window_rows(int batch, int spec, int64_t k_routed, bool batch_windows, bool multi_gpu, bool peers,
+inline int auto_window_rows(int batch, int spec, int64_t k_routed, bool batch_windows, bool multi_gpu,
                             int64_t avail_bytes, int64_t expert_total_bytes, WindowBytes&& window_b) {
     using namespace basalt::kernels;
     const int want = verify_window_rows(batch, spec);
@@ -20,8 +20,7 @@ inline int auto_window_rows(int batch, int spec, int64_t k_routed, bool batch_wi
         if (avail_bytes - (int64_t) window_b(r) >= expert_total_bytes) return r;
     if (avail_bytes - (int64_t) window_b(min_floor) >= expert_total_bytes) return min_floor;
     if (!batch_windows || multi_gpu || spec <= 1) return min_floor;
-    const int dm_cap = peers ? kVerifyDmMaxT
-                             : std::min(kVerifyDmMaxRows, (int) (kDmCap / std::max<int64_t>(1, k_routed)));
+    const int dm_cap = std::min(kVerifyDmMaxRows, (int) (kDmCap / (std::max)((int64_t) 1, k_routed)));
     const int dm_want = std::min(want, std::max(1, batch) * spec);
     const int target = std::min(dm_want, std::max(min_floor, dm_cap));
     const int64_t base_b = (int64_t) window_b(min_floor);
