@@ -23,6 +23,7 @@ class _ListService:
     def __init__(self, items, model: str = "test-model"):
         self._items = items
         self.model = model
+        self.request_model = model
 
     def run(self, *args, **kwargs):
         yield from self._items

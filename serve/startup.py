@@ -45,9 +45,10 @@ class Slot:
     svc: object | None = None
     names: list[str] = field(default_factory=list)
     max_context: int = 0
+    context_aliases: dict[str, int] = field(default_factory=dict)
 
     def answers_to(self, name: str) -> bool:
-        return name == self.name or name == self.file or name in self.names
+        return name == self.name or name == self.file or name in self.names or name in self.context_aliases
 
 
 class Registry:

@@ -47,10 +47,14 @@ class EngineSolo:
         if text is not None and (embeddings or not self.info.get("text_prompt")):
             ids, max_new = text.resolve(int(max_new), self.max_context)    # this engine takes ids
             text = None
-        if getattr(self, "batch", 0):
-            yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings, session, stop_soon,
-                                             pin_session=pin_session, stamps=stamps)
+        if getattr(self, "batch", 0) or (text is not None and 0 < text.context < self.max_context):
+            yield from self.generate_held(ids, max_new, sampling, cancel, embeddings, session, stop_soon,
+                                          pin_session=pin_session, stamps=stamps)
             return
+        yield from self._generate_solo(ids, max_new, sampling, cancel, embeddings, stop_soon, stamps=stamps)
+
+    def _generate_solo(self, ids, max_new, sampling, cancel, embeddings, stop_soon, handle=None, stamps=None):
+        text = ids if isinstance(ids, PromptText) and handle is None else None
         self.progress = None
         self._reset_read()
         self.prefill_tok_s_mean = None
@@ -62,7 +66,8 @@ class EngineSolo:
         else:
             head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
                 f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
-            payload = f"{head} {','.join(str(int(t)) for t in ids)}\n"
+            body = f"#{handle}" if handle is not None else ','.join(str(int(t)) for t in ids)
+            payload = f"{head} {body}\n"
         proc, wlock = self.proc, self._wlock()
         try:
             with wlock:

@@ -256,9 +256,20 @@ class Router(RouterStatus):
         """What /v1/models lists: every configured model, loaded or not; while the server registers them, the ones
         not registered yet (or refused) come from the config alone."""
         if self.registry is not None:
-            return [self._row(slot.svc) if slot.state == READY else self.registry.placeholder(slot, self.created)
-                    for slot in list(self.registry.slots)]
-        return [self._row(svc) for svc in self.services]
+            rows = []
+            for slot in list(self.registry.slots):
+                if slot.state == READY:
+                    rows.extend(self._rows(self._row(slot.svc), slot.svc.context_aliases))
+                else:
+                    rows.extend(self._rows(self.registry.placeholder(slot, self.created), slot.context_aliases))
+            return rows
+        return [row for svc in self.services for row in self._rows(self._row(svc), svc.context_aliases)]
+
+    @staticmethod
+    def _rows(model, aliases):
+        yield model
+        for name, context in aliases.items():
+            yield dict(model, id=name, context_length=context, meta={**model["meta"], "n_ctx": context})
 
     def _row(self, svc) -> dict:
         model = svc.model_entry()
