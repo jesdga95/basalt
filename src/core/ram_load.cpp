@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -333,6 +334,13 @@ namespace {
 struct HostVmmTrack {
     uint64_t pinned = 0;
     uint64_t initial_budget = 0;
+    uint64_t initial_host_cap = ~uint64_t(0);
+    uint64_t initial_vram_cap = ~uint64_t(0);
+    uint64_t initial_nvml_free = ~uint64_t(0);
+    uint64_t initial_cuda_free = ~uint64_t(0);
+    bool initial_vram_ok = false;
+    bool initial_has_nvml = false;
+    std::string initial_why;
     bool budget_known = false;
     bool warned = false;
 };
@@ -383,7 +391,8 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
             const uint64_t safety =
                 shared ? (total_ram > 0 ? std::clamp<uint64_t>(total_ram / 12, 2ull << 30, 16ull << 30) : (4ull << 30))
                        : (3072ull << 20);
-            uint64_t cur_safe = known ? (budget > safety ? budget - safety : 0) : ~uint64_t(0);
+            const uint64_t host_cap = known ? (budget > safety ? budget - safety : 0) : ~uint64_t(0);
+            uint64_t cur_safe = host_cap;
             // On WDDM, mapping host VMM pages into a GPU context can hit a hidden local VidMm residency ceiling
             // that cudaMemGetInfo() does not deduct incrementally until it abruptly fails with code 2 (out of memory).
             // Bound cumulative host VMM per track from each mapped card's real free local VRAM (NVML when available,
@@ -431,11 +440,23 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                 return cuda_vf > kCudaHeadroom ? (cuda_vf - kCudaHeadroom) * 64ull : 0;
             };
             if (track.pinned == 0) {
+                track.initial_host_cap = host_cap;
+                track.initial_why = why;
+                track.initial_vram_cap = ~uint64_t(0);
+                track.initial_nvml_free = ~uint64_t(0);
+                track.initial_cuda_free = ~uint64_t(0);
+                track.initial_vram_ok = false;
+                track.initial_has_nvml = false;
                 if constexpr (platform::kBoundHostRegistration) {
                     uint64_t min_nvml_vf = ~uint64_t(0), min_cuda_vf = ~uint64_t(0);
                     bool has_nvml = false;
                     if (min_mapped_vram(min_nvml_vf, min_cuda_vf, has_nvml)) {
                         const uint64_t vram_cap = vram_cap_from(min_nvml_vf, min_cuda_vf, has_nvml);
+                        track.initial_vram_ok = true;
+                        track.initial_has_nvml = has_nvml;
+                        track.initial_nvml_free = min_nvml_vf;
+                        track.initial_cuda_free = min_cuda_vf;
+                        track.initial_vram_cap = vram_cap;
                         cur_safe = std::min(cur_safe, vram_cap);
                         track.budget_known = true;
                         track.initial_budget = cur_safe;
@@ -514,11 +535,30 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                 vmm_capped_ = true;
                 if (!track.warned) {
                     track.warned = true;
+                    auto fmt_gib = [](uint64_t v) -> std::string {
+                        if (v == ~uint64_t(0)) return "unbounded";
+                        char b[32];
+                        std::snprintf(b, sizeof b, "%.2f GiB", (double) v / 1073741824.0);
+                        return b;
+                    };
+                    std::string detail = "req " + fmt_gib(bytes) + ", host_cap " + fmt_gib(track.initial_host_cap);
+                    if (!track.initial_why.empty()) detail += " (" + track.initial_why + ")";
+                    if constexpr (platform::kBoundHostRegistration) {
+                        if (track.initial_vram_ok) {
+                            detail += ", nvml_free " +
+                                      (track.initial_has_nvml ? fmt_gib(track.initial_nvml_free) : std::string("n/a")) +
+                                      ", cuda_free " + fmt_gib(track.initial_cuda_free) + ", vram_cap " +
+                                      fmt_gib(track.initial_vram_cap);
+                        } else {
+                            detail += ", vram_cap query-failed";
+                        }
+                    }
                     basalt::log::warn(
                         "RAM allocation",
-                        "host VMM cap reached on %s (%.2f GiB pinned, %.2f GiB limit); keeping remaining spans pageable",
+                        "host VMM cap reached on %s (%.2f GiB pinned, %.2f GiB limit; %s); keeping remaining spans pageable",
                         track_name().c_str(), (double) track.pinned / 1073741824.0,
-                        (double) (track.budget_known ? track.initial_budget : cur_safe) / 1073741824.0);
+                        (double) (track.budget_known ? track.initial_budget : cur_safe) / 1073741824.0,
+                        detail.c_str());
                 }
             }
         }
