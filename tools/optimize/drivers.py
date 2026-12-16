@@ -304,6 +304,8 @@ def run_server_trial(
             st = time.monotonic()
             ttft = 0.0
             comp_toks = 0
+            prompt_toks = 0
+            cached_toks = 0
             chunks = 0
             try:
                 c.request("POST", "/v1/chat/completions", req_body, {"Content-Type": "application/json"})
@@ -323,7 +325,11 @@ def run_server_trial(
                     except ValueError:
                         continue
                     if j.get("usage"):
-                        comp_toks = int(j["usage"].get("completion_tokens") or comp_toks)
+                        u = j["usage"]
+                        comp_toks = int(u.get("completion_tokens") or comp_toks)
+                        prompt_toks = int(u.get("prompt_tokens") or prompt_toks)
+                        ptd = u.get("prompt_tokens_details") or {}
+                        cached_toks = int(ptd.get("cached_tokens") or cached_toks)
                     for ch in j.get("choices") or []:
                         delta = ch.get("delta") or {}
                         if delta.get("content") or delta.get("reasoning_content"):
@@ -336,6 +342,8 @@ def run_server_trial(
                 results[idx] = {
                     "ok": toks > 0,
                     "tokens": toks,
+                    "prompt_tokens": prompt_toks,
+                    "cached_tokens": cached_toks,
                     "wall_s": wall,
                     "ttft_s": ttft,
                     "tps": toks / gen_s,
@@ -385,6 +393,10 @@ def run_server_trial(
         if min_tgs > 0 and min_s < min_tgs:
             return {"status": "SLOW", "tg_tps": med_s, "agg_tps": agg_tps, "min_stream_tps": min_s, "pp_tps": 0.0, "elapsed_s": round(time.monotonic() - t0, 1), "error": f"min_stream_tps {min_s} < {min_tgs}"}
 
+        tot_prompt = sum(int(r.get("prompt_tokens", 0) or 0) for r in ok_streams)
+        tot_cached = sum(int(r.get("cached_tokens", 0) or 0) for r in ok_streams)
+        cache_hit_pct = round(100.0 * tot_cached / tot_prompt, 1) if tot_prompt > 0 else 0.0
+
         return {
             "status": "OK",
             "tg_tps": med_s,
@@ -393,6 +405,7 @@ def run_server_trial(
             "ttft_ms": ttft_ms,
             "ttft_min_ms": ttft_min_ms,
             "ttft_max_ms": ttft_max_ms,
+            "cache_hit_pct": cache_hit_pct,
             "pp_tps": 0.0,
             "streams_ok": len(ok_streams),
             "streams_total": n_streams,

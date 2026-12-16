@@ -507,3 +507,16 @@ def test_center_outward_categorical_and_overflow_defaults():
     assert bcfg["models"][0]["spec"] == 8 and bcfg["models"][0]["drafter"] == "dflash2"
     assert bcfg["models"][0]["suffix-draft"] == 3 and bcfg["models"][0]["prompt-cache"] == 6
     assert bcfg["engine"]["adapt-every"] == 4 and bcfg["engine"]["adapt-swaps"] == 96
+
+
+def test_confounder_aware_oob_spares_innocent_levels():
+    factors = [Factor("gpu_topology", ["single", "split"]), Factor("kv", ["fp16", "int8"])]
+    trials = [
+        {"status": "ERROR", "config": {"gpu_topology": "split", "kv": "fp16"}},
+        {"status": "ERROR", "config": {"gpu_topology": "split", "kv": "fp16"}},
+        {"status": "ERROR", "config": {"gpu_topology": "split", "kv": "int8"}},
+        {"status": "OK", "tg_tps": 300.0, "config": {"gpu_topology": "single", "kv": "int8"}},
+    ]
+    oob = detect_out_of_bounds(factors, trials)
+    assert oob.get("gpu_topology") == ["split"]
+    assert "kv" not in oob

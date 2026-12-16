@@ -399,16 +399,33 @@ def analyze_morris(
 
 
 def detect_out_of_bounds(factors: list[Factor], trials: list[dict[str, Any]]) -> dict[str, list[Any]]:
-    """Mark a level OOB if >=2 trials touched it and 100% failed with OOM/ERROR/SIGNAL/SKIP_PRED."""
+    """Mark a level OOB if >=2 trials touched it and 100% failed, unless another failing level explains all of them."""
     fail_statuses = {"OOM", "ERROR", "SIGNAL", "SKIP_PRED"}
+    cands: dict[tuple[str, Any], list[dict[str, Any]]] = {}
+    for f in factors:
+        if len(f.levels) <= 1:
+            continue
+        for lvl in f.levels:
+            touched = [t for t in trials if (t.get("config") or {}).get(f.name) == lvl]
+            if len(touched) >= 2 and all(t.get("status") in fail_statuses for t in touched):
+                cands[(f.name, lvl)] = touched
+
     oob: dict[str, list[Any]] = {}
     for f in factors:
         if len(f.levels) <= 1:
             continue
         bad_levels: list[Any] = []
         for lvl in f.levels:
-            touched = [t for t in trials if (t.get("config") or {}).get(f.name) == lvl]
-            if len(touched) >= 2 and all(t.get("status") in fail_statuses for t in touched):
+            touched = cands.get((f.name, lvl))
+            if not touched:
+                continue
+            explained_by_other = any(
+                of != f.name
+                and len(ot) > len(touched)
+                and all((t.get("config") or {}).get(of) == ol for t in touched)
+                for (of, ol), ot in cands.items()
+            )
+            if not explained_by_other:
                 bad_levels.append(lvl)
         if 0 < len(bad_levels) < len(f.levels):
             oob[f.name] = bad_levels
