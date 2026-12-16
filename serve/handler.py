@@ -56,6 +56,11 @@ def unimplemented_family(path: str) -> str | None:
     """The OpenAI family `path` belongs to that this server does not implement, or None.  Segment-wise: `/v1/files`
     answers for `/v1/files/file-1/content` and not for `/v1/filestore`."""
     return next((f for f in NOT_IMPLEMENTED_FAMILIES if path == f or path.startswith(f + "/")), None)
+# The model's routes outside /v1/: like /v1/*, a foreign page's POST to one is refused when the server has no API key
+MODEL_PATHS = frozenset({
+    "/tokenize", "/detokenize", "/apply-template", "/api/v1/generate", "/api/extra/generate/stream",
+    "/api/extra/tokencount",
+})
 # Routes that mutate server/model state: require JSON + same-origin (or trusted origin) before reading any body
 OWN_PAGE_ROUTES = {
     "/api/monitor/clear": "the request monitor can be cleared",
@@ -207,7 +212,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             return False
 
         def _foreign_page(self) -> bool:
-            """Without an API key, refuse a /v1 or tokenizer POST from another site's page: its Origin must be
+            """Without an API key, refuse a /v1 or MODEL_PATHS POST from another site's page: its Origin must be
             allowed (no Origin is fine) and, with one, the body must be JSON."""
             origin = self.headers.get("Origin")
             if shared.api_key or not origin:
@@ -576,7 +581,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 return self._json(404, {"error": {"message": "not found"}})
             if not self._authorized():
                 return
-            if (path.startswith("/v1/") or path in ("/tokenize", "/detokenize")) and self._foreign_page():
+            if (path.startswith("/v1/") or path in MODEL_PATHS) and self._foreign_page():
                 self._drain_body()
                 return
             # own page and JSON only before reading any body: a form POST from any site must not control the server
