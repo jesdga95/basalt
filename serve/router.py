@@ -50,6 +50,32 @@ POOL_PREFIX_LIMIT = 16
 POOL_PREFIX_CHARS = 4096
 
 
+def _cgroup_remaining_mib() -> int | None:
+    """MiB left under this process's cgroup v2 memory cap, or None when uncapped or unreadable.
+
+    Host MemAvailable alone over-admits inside a capped container (the native budget honors the cap);
+    parallel admission takes the minimum of the two. The cap is read at this process's own cgroup path
+    from /proc/self/cgroup, so a capped service sees its own remaining headroom, not the host's."""
+    try:
+        rel = ""
+        with open("/proc/self/cgroup", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.strip().split(":", 2)
+                if len(parts) == 3 and parts[0] == "0":
+                    rel = parts[2].lstrip("/")
+                    break
+        base = "/sys/fs/cgroup" + (f"/{rel}" if rel else "")
+        with open(f"{base}/memory.max", encoding="utf-8") as fh:
+            limit = fh.read().strip()
+        if limit == "max":
+            return None
+        with open(f"{base}/memory.current", encoding="utf-8") as fh:
+            current = int(fh.read().strip())
+        return max(0, (int(limit) - current) // 1048576)
+    except (OSError, ValueError):
+        return None
+
+
 def prefix_length(prompt: str, previous: str) -> int:
     """Find the shared prefix, ignoring short incidental matches."""
     if prompt == previous:
@@ -748,8 +774,9 @@ class Router(RouterStatus):
 
     def _parallel_loads_admitted(self, new, replicas) -> bool:
         """Whether this cold pool load may start its replicas at once: Linux, no terminal narrator, no
-        before_load hooks, and MemAvailable covering a private copy of the model file per replica (the
-        worst case if sharing fails). Anything else keeps the serial loop below, whose per-replica RAM
+        before_load hooks, and effective available memory (host MemAvailable, capped by this process's
+        cgroup remaining headroom) covering a private copy of the model file per replica (the worst
+        case if sharing fails). Anything else keeps the serial loop below, whose per-replica RAM
         estimates stay accurate because each predecessor has already taken its share."""
         if len(replicas) < 2 or not sys.platform.startswith("linux") or sys.stderr.isatty():
             return False
@@ -765,6 +792,9 @@ class Router(RouterStatus):
         if each is None:
             return False
         avail = available_ram_mib()
+        capped = _cgroup_remaining_mib()
+        if capped is not None:
+            avail = capped if avail is None else min(avail, capped)
         return avail is not None and avail * 1048576 >= each * len(replicas)
 
     def _load_replicas_parallel(self, replicas) -> None:

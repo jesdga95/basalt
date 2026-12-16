@@ -368,7 +368,8 @@ class PoolRouting(Base):
             path = fh.name
         self.addCleanup(os.unlink, path)
         new = types.SimpleNamespace(model=path)
-        with mock.patch("serve.router.available_ram_mib", return_value=10 ** 9):
+        with mock.patch("serve.router.available_ram_mib", return_value=10 ** 9), \
+                mock.patch("serve.router._cgroup_remaining_mib", return_value=None):
             self.assertTrue(self.router._parallel_loads_admitted(new, [primary, replica]))
             replica.before_load = "echo hook"
             try:
@@ -376,6 +377,10 @@ class PoolRouting(Base):
             finally:
                 replica.before_load = None
         with mock.patch("serve.router.available_ram_mib", return_value=0):
+            self.assertFalse(self.router._parallel_loads_admitted(new, [primary, replica]))
+        # a finite cgroup cap binds even when the host reports plenty
+        with mock.patch("serve.router.available_ram_mib", return_value=10 ** 9), \
+                mock.patch("serve.router._cgroup_remaining_mib", return_value=0):
             self.assertFalse(self.router._parallel_loads_admitted(new, [primary, replica]))
 
 
