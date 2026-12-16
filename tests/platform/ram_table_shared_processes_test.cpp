@@ -114,7 +114,9 @@ void ram_table_shared_processes_race(const TestFile& f) {
             ::close(go[1]);
             char c = 0;
             if (::read(go[0], &c, 1) != 1) ::_exit(6);
-            ::_exit(proc_child_table(f, off, bytes, group, results[i], 2));
+            // Hold the listener well past every attacher's connect window: under load a child descheduled
+            // past a short hold would arrive after the close and become a second owner by design.
+            ::_exit(proc_child_table(f, off, bytes, group, results[i], 30));
         }
         kids[i] = pid;
     }
