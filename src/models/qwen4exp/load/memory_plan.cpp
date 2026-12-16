@@ -203,7 +203,7 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
     // the KV floor (--kv-pool), held once everything else is placed: each card's layers' conversations beside the room its
     // cache leaves above the slots a token needs (the start's hold_pool_floor)
     std::vector<model::KvFloorLaid> laid(p.cards.size());
-    const uint64_t headroom = serve::pool_graph_headroom(o.batch > 0, cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident));
+    const uint64_t headroom = serve::pool_graph_headroom(o.batch > 0, cli::kv_has_batch_kernels(ask.kv, (int) o.kv_resident));
     if (o.kv_floor != 0 && floor > 0 && p.why.empty()) {
         std::vector<model::KvFloorAt> at;
         for (size_t i = 0; i < p.cards.size(); ++i) {
@@ -425,7 +425,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
 
     // what the start allocates after the cache, beside the reserve: cache_size's late terms, from the same functions
     // (late_bytes.hpp), at the window rows the start picks from the memory free when it sizes its cache
-    const bool slot_windows = o.batch > 0 && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+    const bool slot_windows = o.batch > 0 && cli::kv_has_batch_kernels(ask.kv, (int) o.kv_resident);
     const bool batch_windows = o.serve && o.batch >= 2 && !split;
     generate::LateAsk la;
     la.g = &g;
@@ -488,7 +488,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         // beside the room the cache leaves above the slots a token needs; the cells the start backs count toward it
         // (with the whole context backed at start, the floor is held already)
         const int64_t least = g.n_expert_used * g.n_layers;
-        const uint64_t headroom = serve::pool_graph_headroom(o.batch > 0, cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident));
+        const uint64_t headroom = serve::pool_graph_headroom(o.batch > 0, cli::kv_has_batch_kernels(ask.kv, (int) o.kv_resident));
         if (o.kv_floor != 0 && kv_floor_elastic > 0) {
             model::KvFloorAt fc = floor_at(o, g, draft_ptr, kv_floor_elastic, want, 0, -1, "");
             // the room the start's hold finds (pool_floor_room): its free memory above the reserve and the headroom, and the
