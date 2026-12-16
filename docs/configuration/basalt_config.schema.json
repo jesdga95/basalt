@@ -13,6 +13,7 @@
    "additionalProperties": false,
    "properties": {
     "mock-engine": {"type": "boolean", "description": "Run a scripted engine instead of a model, for clients and tests; `model` is not needed."},
+    "pool-spread": {"type": "boolean", "description": "In request pools, route requests without a session ID by load first, with prompt-prefix matching as the tie-break."},
     "image-url-host": {"anyOf": [{"type": ["string", "number"]}, {"type": "array", "items": {"type": ["string", "number"]}}], "description": "Allow `http(s)` image URLs on this host from other machines. [image sources](image-sources.md)"},
     "image-dir": {"anyOf": [{"type": ["string", "number"]}, {"type": "array", "items": {"type": ["string", "number"]}}], "description": "Allow image files under this directory from other machines. [image sources](image-sources.md)"},
     "image-remote-only": {"type": "boolean", "description": "Treat this machine's requests as remote too. [image sources](image-sources.md)"},
@@ -153,6 +154,7 @@
     "ram-reserve-mib": {"type": ["string", "number"], "description": "RAM left free for the rest of the system. The expert tiers take what is above it after the engine's own host buffers, and the serving RAM guard holds it. `0` keeps nothing and turns the guard off. [memory floors](../running.md#memory-floors)"},
     "conversation-cache-min-tokens": {"type": ["string", "number"], "description": "Park only conversations of at least this many tokens."},
     "park-after-busy": {"type": ["string", "number"], "description": "How long an idle conversation keeps its KV in VRAM while other requests run, before it leaves for RAM ahead of the expert cache (`0` = it leaves as soon as the room is wanted)."},
+    "conversation-idle-seconds": {"type": ["string", "number"], "description": "An idle conversation leaves VRAM once it has had no turn for this long: to RAM or the disk tier when one takes it, else it is dropped. Its cells go back to the KV pool and the expert cache. When a running request wants its room, an expired conversation no tier takes is dropped too, where without this setting it stays in VRAM."},
     "conversation-cache-disk-min-tokens": {"type": ["string", "number"], "description": "Store on disk only conversations of at least this many tokens; RAM parking is unchanged."},
     "conversation-cache-disk-mib": {"type": ["string", "number"], "description": "Disk budget for parked conversations. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib)"},
     "conversation-cache-disk-queue-mib": {"type": ["string", "number"], "description": "Most RAM the conversations on their way to the disk hold at one time; a conversation larger than this is not stored. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib)"},

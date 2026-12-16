@@ -186,6 +186,7 @@ struct CommonOptions {
     int conversation_cache_min_tokens = model::flag_default::conversation_cache_min_tokens;
     /// --serve: seconds an idle conversation keeps its KV in VRAM while other work runs (0 = it leaves at once)
     double park_after_busy = model::flag_default::park_after_busy;
+    int conversation_idle_seconds = model::flag_default::conversation_idle_seconds;   // 0: an idle conversation never expires
     /// --serve: the disk tier stores only conversations of at least N tokens (-1 = the model's own floor)
     int conversation_cache_disk_min_tokens = model::flag_default::conversation_cache_disk_min_tokens;
     /// --serve: the folder of the disk tier (the server names one inside the model cache folder): a conversation

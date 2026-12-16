@@ -1,4 +1,5 @@
 // src/program/serve/commands.cpp - scheduling and protocol command dispatch.
+#include "park_due.hpp"
 #include "state.hpp"
 #include "sleep_order.hpp"
 #include "trace_reply.hpp"
@@ -213,10 +214,12 @@ Flow Runtime::dispatch() {
         // lose goes to disk, then the idle conversations whose time is up leave VRAM, one at a time while no line
         // waits
         bool got = try_next_line(line), parking = true;
+        int park_wait_ms = 0;   // >0: the wait is open only until a conversation ripens for parking, and for that long
+        if (!got && !asleep) expire_idle_conversations();   // after the read: a turn already waiting keeps its KV
         if (!got && !asleep) prefault_during_idle();
         std::string pe;
-        while (!asleep && !got && (disk.enabled() || parking)) {
-            const int r = next_idle_line(1000);
+        while (!asleep && !got && (disk.enabled() || parking || park_wait_ms > 0)) {
+            const int r = next_idle_line(park_wait_ms > 0 ? park_wait_ms : 1000);
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
             got = r == 1;
             while (!got && !(got = try_next_line(line)) && disk.enabled()) {
@@ -224,14 +227,30 @@ Flow Runtime::dispatch() {
                 if (spill_to_disk(false, 1) == 0) break;
             }
             if (got) break;
-            if (parking) {
+            if (parking || park_wait_ms > 0) {
+                park_wait_ms = 0;
                 finish_park_prefault(true);
                 const BusyScope busy_scope("park idle");
                 parking = park_idle_engine(pe);
             }
             if (!pe.empty()) { std::printf("ERR %s\n", pe.c_str()); return Flow::error; }
             prefault_during_idle();
-            if (!parking) break;
+            // Nothing parked, but a conversation idle for less than the park's grace becomes parkable on its own:
+            // the wait stays open until it ripens, sized to exactly that, instead of the engine blocking on the pipe
+            // here - where a conversation that went quiet at the end of a turn, with no further command to wake the
+            // check, kept its KV until something else arrived.  A candidate that is ripe and still not taken (both
+            // tiers refused it) gives no reason to stay awake: due is 0, and the wait ends.
+            if (!parking) {
+                if ((park_wait_ms = park_wait_ms_for(next_park_due())) == 0) break;
+            }
+        }
+        // with --conversation-idle-seconds the wait wakes now and then, so an abandoned conversation expires on a quiet engine
+        while (!asleep && !got && o.conversation_idle_seconds > 0) {
+            const int r = next_idle_line(kExpireCheckMs);
+            if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+            if ((got = r == 1 || try_next_line(line))) break;
+            const BusyScope busy_scope("expire idle");
+            expire_idle_conversations();
         }
         if (!got && next_idle_line(-1) < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
     }
