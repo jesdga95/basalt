@@ -610,7 +610,8 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
     }();
     const bool ptr_mode = copies && mmq::read_past_bytes(el.gu_type, g_.n_embd) == 0 &&
                           mmq::read_past_bytes(el.d_type, g_.n_ff_exp) == 0;
-    if (balance > 0 && !peer.empty() && (ptr_mode ? bal_ptrs() : bal_buffers())) {
+    // in place, a copied expert needs no room; the others still go to the staging buffer
+    if (balance > 0 && !peer.empty() && (ptr_mode ? bal_ptrs() && (bal_buffers() || true) : bal_buffers())) {
         int64_t m_rows = 0, p_rows = 0;
         for (int e = 0; e < NE; ++e) m_rows += here(e);
         for (int e : peer) p_rows += (int64_t) by[(size_t) e].size();
@@ -618,25 +619,49 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
         std::vector<int> cand;
         for (size_t i = std::min(kKeep, peer.size()); i < peer.size(); ++i) {
             const core::ExpertTier::Source src = tier_->locate(il - tier_lo_, peer[i]);
-            if (src.peer && !src.dev && !by[(size_t) peer[i]].empty() && (!copies || src.main_copy)) cand.push_back(peer[i]);
+            if (src.peer && !src.dev && !by[(size_t) peer[i]].empty() && (!copies || ptr_mode || src.main_copy)) cand.push_back(peer[i]);
         }
         std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return by[(size_t) a].size() > by[(size_t) b].size(); });
+        int staged_n = 0;
+        const int stage_room = bal_buf_ ? bal_n_ : 0;
         for (int e : cand) {
             const int64_t r = (int64_t) by[(size_t) e].size();
             if ((int) moved.size() == (ptr_mode ? kBalMax : bal_n_)) break;
             if ((double) (m_rows + r) > balance * (double) (p_rows - r)) continue;
+            if (ptr_mode && !tier_->locate(il - tier_lo_, e).main_copy) {
+                if (staged_n == stage_room) continue;
+                ++staged_n;
+            }
             moved.push_back(e);
             m_rows += r;
             p_rows -= r;
         }
+        if (ptr_mode)   // the copies in place first: their products never wait for a staged blob
+            std::stable_partition(moved.begin(), moved.end(), [&](int e) { return tier_->locate(il - tier_lo_, e).main_copy != nullptr; });
         if (!moved.empty()) {
             std::vector<uint8_t> out((size_t) NE, 0);
             for (int e : moved) out[(size_t) e] = 1;
             peer.erase(std::remove_if(peer.begin(), peer.end(), [&](int e) { return out[(size_t) e] != 0; }), peer.end());
             if (ptr_mode) {
                 bal_h_ptrs_.assign(2 * (size_t) kBalMax, nullptr);
+                bal_wait_.assign(moved.size(), -1);
+                int j = 0, last = -1;
+                bool waited = false;
                 for (size_t i = 0; i < moved.size(); ++i) {
-                    const uint8_t* c = tier_->locate(il - tier_lo_, moved[i]).main_copy;
+                    const core::ExpertTier::Source src = tier_->locate(il - tier_lo_, moved[i]);
+                    const uint8_t* c = src.main_copy;
+                    if (!c) {   // staged card to card, as without copies
+                        if (!waited) cudaStreamWaitEvent(bal_st_, bal_done_, 0);
+                        waited = true;
+                        uint8_t* dst = bal_buf_ + staged_stride(el) * (size_t) j;
+                        cudaPointerAttributes pa{};
+                        if (cudaPointerGetAttributes(&pa, src.peer) == cudaSuccess) bal_src_dev_ = pa.device;
+                        cudaMemcpyPeerAsync(dst, bal_dev_, src.peer, bal_src_dev_, el.blob_bytes, bal_st_);
+                        cudaEventRecord(bal_ev_[j], bal_st_);
+                        last = j++;
+                        c = dst;
+                    }
+                    bal_wait_[i] = last;
                     bal_h_ptrs_[i] = c;
                     bal_h_ptrs_[(size_t) kBalMax + i] = c + L.down_off;
                 }
@@ -813,6 +838,7 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
     if (!mranges.empty()) {   // EXPERIMENT (BASALT_EXP_BALANCE): the moved experts, once their blobs have landed
         for (const MRange& rg : mranges) {
             if (!ptr_mode) cudaStreamWaitEvent(st, bal_ev_[rg.b - 1], 0);
+            else if (bal_wait_[rg.b - 1] >= 0) cudaStreamWaitEvent(st, bal_ev_[bal_wait_[rg.b - 1]], 0);
             const int64_t r0 = (int64_t) moved_at + mstart[rg.a];
             const int32_t* const bnd_d = bnd_all_ + rg.bnd_off;
             uint8_t* blobs = ptr_mode ? nullptr : bal_buf_ + staged_stride(el) * rg.a;

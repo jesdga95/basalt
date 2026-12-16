@@ -241,6 +241,7 @@ private:
     bool bal_buffers();
     const void** bal_ptrs_ = nullptr;   // [2 kBalMax] gate/up then down pointers of the moved experts' main card copies
     std::vector<const void*> bal_h_ptrs_;
+    std::vector<int> bal_wait_;   // [moved] the staged blob its launch waits for, -1 none
     bool bal_ptrs();
     void bal_release();
     int64_t issued_ = 0, consumed_ = 0;
