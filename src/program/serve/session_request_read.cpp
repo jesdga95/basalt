@@ -114,16 +114,19 @@ Flow SessionRequest::read_to(int64_t to) {
     if (at == read_from)
         for (next_block_ = 0; next_block_ < blocks_.size() && blocks_[next_block_].at < at;) ++next_block_;
     const int fw = rt_.session().prompt_fold_window();
-    if (fw > 1 && to == n - 1 && to > at && to - at <= kWindowReadMax && next_block_ >= blocks_.size() && ppl == nullptr) {
-        // the slot reads it in the batch windows, its turn checkpoint after them; slot 0 too, being the solo session
-        if (batch_first || (runtime_.slot0_solo() && runtime_.admit_slot == 0)) {
+    if (fw > 1 && to > at && n - 1 - at <= kWindowReadMax && next_block_ >= blocks_.size() && ppl == nullptr) {
+        // The slot reads the remaining text in batch windows, stopping at its turn checkpoint before the reply header.
+        const bool batch = batch_first || (runtime_.slot0_solo() && runtime_.admit_slot == 0);
+        if (batch && (to == n - 1 || fold_turn_prefix(at, to, turn_at, rt_.session().prompt_fold_turn_limit(),
+                                                      runtime_.bs.size(), runtime_.admit_hold || rt_.batch_running()))) {
             batch_first = true;
             defer_read = at;
             fold_p0 = at;
-            at = to;
+            at = n - 1;
             return Flow::proceed;
         }
-        if (const Flow flow = read_windows(to, fw); flow != Flow::proceed) return flow;
+        if (to == n - 1)
+            if (const Flow flow = read_windows(to, fw); flow != Flow::proceed) return flow;
     }
     // A fresh picture may have used the first turn to encode. Its short prompt can ask again after that.
     int yield_slot = runtime_.solo_slot;
