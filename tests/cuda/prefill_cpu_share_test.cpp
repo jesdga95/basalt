@@ -79,6 +79,16 @@ void check_cpu_inputs(cudaStream_t s) {
     std::vector<int32_t> all(n);
     for (size_t i = 0; i < n; ++i) all[i] = (int32_t) i;
     check_rows(all, all);
+
+    // A caller may supply first-use order directly. Keep each run and its destination in that order.
+    const std::vector<int32_t> order{95, 96, 2, 3, 0, 14};
+    std::fill_n(pinned, order.size() * N + 1, -1.f);
+    ck(basalt::prefill::copy_cpu_inputs(pinned, dx.as<float>(), N, order, s), "stage unsorted CPU inputs");
+    ck(cudaStreamSynchronize(s), "wait for unsorted CPU inputs");
+    for (size_t i = 0; i < order.size(); ++i)
+        if (std::memcmp(pinned + i * N, x.data() + (size_t) order[i] * N, N * sizeof(float)) != 0)
+            throw std::runtime_error("CPU copy changed input order");
+    if (pinned[order.size() * N] != -1.f) throw std::runtime_error("CPU copy past last unsorted slot");
 }
 
 struct Pair {
