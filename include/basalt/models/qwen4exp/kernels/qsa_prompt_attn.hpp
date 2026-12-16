@@ -11,14 +11,14 @@
 //   * q.k and p.v are m16n8k16 FP16 MMAs with FP32 accumulation over the 12 query heads of the KV head (+4 pad rows);
 //   * the stored values enter exactly: int8 codes are exact in FP16 and their per-64 scales are applied in FP32
 //     (to the q.k partial of each 64-dim group, and folded into p for p.v); FP16 KV is used as is;
-//   * Q4_0 KV: q and p are split into FP16 hi + lo parts (two MMAs each), so they keep ~22 bits: the
+//   * K8V4 and NVFP4: q and p are split into FP16 hi + lo parts (two MMAs each), so they keep ~22 bits: the
 //     result differs from the FP32 kernel by summation order and the exp2 rounding, not by an FP16 cast.
 //   * int8 and fp16 KV: one FP16 MMA with FP32 accumulation (q and p rounded to FP16; int8's V scale folded into the
 //     FP16 B operand, fp16 K and V used as stored). Each warp owns whole 16-cell tiles with its own online softmax and
 //     the four are merged once at the end, so there are no block syncs in the cell loop.
 // Not bitwise equal to `qsa_decode_attn_batch`; `qsa_prompt_attn_parity` bounds the difference and the prompt
-// quality gate (needles, teacher-forced top-1) checks it end to end. Q4_0 KV (mode 4): each block's codes enter
-// exactly as int8 and its scale (one per 32 values) in FP32, as int8 KV's do (PROMPT_ATTN_Q4=0: the old kernel).
+// quality gate (needles, teacher-forced top-1) checks it end to end. K8V4 values use Q4_0 blocks;
+// NVFP4 uses its own E2M1 codes and E4M3 scales in the packed block layout.
 #pragma once
 
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
@@ -46,7 +46,8 @@ bool qsa_prompt_attn_gated(const float* q, const QsaAttnPools& pools, const int3
 /// block_union, qsa_prompt_union.cu): eight adjacent queries of the call share one CTA per KV head that walks the union
 /// of their selections once. `q_full` non-null: the gated FP16 output into out16 (as qsa_prompt_attn_gated);
 /// null: FP32 rows into attn. `scratch` holds the unions (qsa_prompt_union_scratch_bytes). A query's bits depend on
-/// the other queries of its tile (call index / 8). A tile whose union is too wide takes split-D per query.
+/// the other queries of its tile (call index / 8). A tile whose union is too wide, or whose last query's context is
+/// deep (steps' n_kv), takes split-D per query.
 /// `q_codes` non-null (gated only): the epilogue also writes the rows' int8 image for an i8_gemm product
 /// (prefill/i8_rows.cuh: codes [n_q][n_head * 256], scales [n_q]), the bits of i8::quantize over out16.
 /// False (nothing usable launched) for another geometry or KV form.
@@ -62,6 +63,9 @@ bool qsa_prompt_attn_union_bf16(const uint16_t* q, const QsaAttnPools& pools, co
                                 int64_t cap, const QsaShapes& s, const uint16_t* q_full, uint16_t* out16, int64_t n_q,
                                 void* scratch, uint64_t scratch_bytes, void* stream, int8_t* q_codes = nullptr,
                                 float* q_scales = nullptr);
+
+/// Whether the direct-decode NVFP4 BF16 gated union kernel can launch on the active CUDA device.
+bool qsa_prompt_union_nvfp4_ready();
 
 /// Loads this file's kernels now (their first launch otherwise loads them, milliseconds, inside the first prompt).
 void qsa_prompt_union_warm();

@@ -5,7 +5,9 @@
 #pragma once
 
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/memory_plan.hpp"
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "models/ernie55/context_policy.hpp"
@@ -25,6 +27,13 @@ class ExpertPool;
 
 namespace basalt::models::ernie55 {
 
+/// The drafter's hot experts a stage caches on its card (--draft-experts auto) for `avail`, the card's memory once its
+/// sessions' startup caches and a GiB for the drafter's dense weights and scratch are counted: a 96 GB card caches 96, a
+/// 32 GB one 32, a 16 GB one none (there the main model's expert tier wants every byte).
+inline int dspark_auto_cache(uint64_t avail) {
+    return avail >= (72ull << 30) ? 96 : avail >= (48ull << 30) ? 64 : avail >= (20ull << 30) ? 32 : 0;
+}
+
 struct DevTensor {
     void* ptr = nullptr;
     int type = 0;
@@ -37,6 +46,9 @@ constexpr int kMaxSecondCards = 3;
 constexpr int64_t kDefaultContext = 8192;
 constexpr uint64_t kExpertLendSegment = 128ull << 20;
 constexpr uint64_t kEmbdMapAlign = 64ull << 10;   ///< a file view's offset alignment (a page on every system)
+
+/// The device bytes `name` takes as it loads (the tensor loop's own roundings: the Q8_0 head, the BF16 routers).
+uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t);
 
 class ErnieModel final : public model::LoadedModel, public model::SplitHooks {
 public:
@@ -78,6 +90,8 @@ public:
     /// ExpertTier descriptor for the 42 MXFP4 MoE layers (latent dim 2048, ff 2048, SiTU-GLU 4/25). With a layer
     /// split, card `card`'s own part of them: its MoE layers, whose first global layer tier_lo() names.
     core::ExpertTierSpec tier_spec(int card = 0) const;
+    /// The dry run of a start (memory_plan.hpp).
+    static void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
     /// The global layer index card `card`'s tier layer 0 covers (g.n_dense with one card).
     int tier_lo(int card = 0) const { return card > 0 && cards() > 1 ? cut_ : pack_.geo.n_dense; }
     /// The MoE layer count of card `card`'s tier (every MoE layer with one card).
@@ -98,6 +112,9 @@ public:
     SharedTier& shared_tier(int card = 0) const { return shared_tier_[(size_t) card]; }
 
     const model::LoadRequest& flags() const { return flags_; }
+    /// The pages of card `card`'s --kv-pool floor (core::KvReservoir): the elastic DSA caches' growth takes from it. Held by the
+    /// session, past the pool's usual role (ernie55 has no pool: its sessions' caches size by the tier's room).
+    core::SharedKvPool& kv_hold(int card) const { return kv_hold_[(size_t) card]; }
     int sessions() const { return std::max(flags_.sessions, 1); }
     const std::string& path() const { return path_; }
     int fd() const { return fd_; }
@@ -117,6 +134,7 @@ private:
     std::map<std::string, DevTensor> dev_;
     core::LoadPlan* planning_ = nullptr;
     mutable std::array<SharedTier, 2> shared_tier_;
+    mutable std::array<core::SharedKvPool, 2> kv_hold_;
     mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;   // gpu-mode split: one CPU pool both cards' tiers join
     std::unique_ptr<ErnieDsparkDrafter> dspark_;
     model::GpuCards gpus_;

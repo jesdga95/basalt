@@ -254,7 +254,7 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
     if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("device: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     PfPart& p = pf_parts[0];
     for (const PfPart& q : pf_parts)
-        if (!q.lent.empty()) { e = "a prompt's loan is still out"; return false; }
+        if (!q.lent.empty()) { e = "a prompt's loan is still out (transient; the next read returns it)"; return false; }
     const int64_t k = serve_loans::cache_slots_for(*p.cache, vis_enc.arena_bytes(tokens));
     // The room: the main card's cache tail down to the first slot whose expert has no RAM copy to refill it from.  A
     // layer split keeps only its own layers in this cache (the others' host_res values are another cache's slot
@@ -310,7 +310,7 @@ void Engine::vis_detach() {
     std::string e;
     for (const auto& [i, slot] : p.lent) {
         const uint8_t* b = srcp->blob(i / g.n_expert, i % g.n_expert);
-        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
+        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_size(i / g.n_expert, i % g.n_expert);
         if (b == nullptr || !p.cache->fill_slot_queued(slot, b, e, nb)) {
             basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
             return;
@@ -365,6 +365,7 @@ Result Session::encode_patches(const std::vector<float>& patches, int w, int h, 
 void Session::images_done() { e_.vis_detach(); }
 
 Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid) {
+    clear_drawn();
     reading_ = true;
     return e_.slot_embeddings(b_, rows, n_rows, pos, grid);
 }

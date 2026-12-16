@@ -11,6 +11,7 @@ from serve.frontend import openai_to_messages
 from serve.models import dialect_for
 from serve.models.inkling2 import END, END_TURN, HEADER, IMAGE, IMAGE_PAD, OWN_TOKENS, TEXT, THINK, TOOL_JSON, Inkling2, Inkling2Parser
 from serve.service import Service
+from serve.tests.support import merged
 from serve.util.text import ByteTokenizer
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -46,25 +47,6 @@ def parse(text, chunk=None, tools=OFFERED):
             events += p.feed(text[i:i + chunk])
     events += p.finish()
     return events
-
-
-def merged(events):
-    """Adjacent reasoning and content events joined, tool calls as (name, arguments), streamed argument text joined."""
-    out = []
-    for e in events:
-        if e.kind in ("reasoning", "content"):
-            if out and out[-1][0] == e.kind:
-                out[-1] = (e.kind, out[-1][1] + e.text)
-            else:
-                out.append((e.kind, e.text))
-        elif e.kind == "tool_call":
-            out.append(("call", e.call.name, e.call.arguments))
-        elif e.kind == "tool_args":
-            if out and out[-1][0] == "args":
-                out[-1] = ("args", out[-1][1] + e.text)
-            else:
-                out.append(("args", e.text))
-    return out
 
 
 class Reference(unittest.TestCase):
@@ -244,41 +226,50 @@ class Tokens(unittest.TestCase):
         self.assertEqual(d.forced_opening(None), HEADER)
 
     def test_thinking_budget_wrap_opens_model_turn_and_bans_thinking(self):
-        # Regression for #588: after reasoning_close (<|end_message|>), Inkling 2 opens <|message_model|>
-        # and bans <|content_thinking|> via per-request logit_bias so the model can still pick text or a tool call,
-        # without reopening thinking.
-        import threading
+        # The ban is safe in the solo engine and in a pool where each slot has its own bias map (#588, #2506).
+        for batch, capabilities, expect_ban in (
+            (0, None, True),
+            (0, {"context": 4096}, False),
+            (1, {"context": 4096, "logit_bias": 512, "slot_bias": 1}, True),
+            (4, {"context": 4096, "logit_bias": 512, "slot_bias": 1}, True),
+            (4, {"context": 4096, "logit_bias": 512}, False),
+            (4, {"context": 4096, "slot_bias": 1}, False),
+        ):
+            with self.subTest(batch=batch, capabilities=capabilities):
+                self.check_thinking_budget_wrap(batch, capabilities, expect_ban)
+
+    def check_thinking_budget_wrap(self, batch, capabilities, expect_ban):
         from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
         svc = service()
+        svc.engine.batch = batch
+        svc.engine.info = capabilities
         tok = svc.tok
-        lead_ids = tok.encode(HEADER, parse_special=True)
-        think_ids = tok.encode(THINK, parse_special=True)
-        thought_ids = tok.encode(HEADER + THINK + "pondering " * 30, parse_special=True)
-        reopen_ids = tok.encode(THINK + "still pondering " * 30, parse_special=True)
-        answer_ids = tok.encode(TEXT + "the answer" + END + END_TURN, parse_special=True)
-        prompts = []
+        close_ids = tok.encode(END + HEADER, parse_special=True)
+        think_id = tok.encode(THINK, parse_special=True)[0]
         samplings = []
 
         def scripted(ids, max_new, sampling, cancel, embeddings=None, session=None):
-            prompts.append(list(ids))
-            samplings.append(dict(sampling))
-            banned = (sampling.get(BIAS_KEY) or {}).get(think_ids[0]) == -100.0
-            seq = thought_ids if len(prompts) == 1 else (
-                answer_ids if list(ids)[-len(lead_ids):] == lead_ids and banned else reopen_ids)
-            for t in seq[:int(max_new)]:
-                yield t
+            closed = list(ids[-len(close_ids):]) == close_ids
+            bias = (sampling.get(BIAS_KEY) or {}).get(think_id)
+            samplings.append((closed, bias))
+            if len(samplings) == 1:
+                text = HEADER + THINK + "pondering " * 30
+            elif not closed:
+                text = "still pondering " * 30
+            elif bias == -100.0:
+                text = TEXT + "the answer" + END + END_TURN
+            else:
+                text = THINK + "again " * 30
+            yield from tok.encode(text, parse_special=True)[:int(max_new)]
 
         svc.engine.generate = scripted
         ids = svc.encode_prompt([{"role": "user", "content": "hi"}], None, {})
         evs = [x for k, x in svc.run(ids, True, None, 200, {"reasoning_budget_tokens": 10}, threading.Event())
                if k == "event"]
-        # The budget pass, then the wrap (a short pass that writes the close), then the answer pass: the last prompt
-        # carries the open model turn and the ban; nothing was banned before the wrap.
-        self.assertGreaterEqual(len(prompts), 2)
-        self.assertEqual(prompts[-1][-len(lead_ids):], lead_ids)
-        self.assertNotIn(BIAS_KEY, samplings[0])
-        self.assertEqual(samplings[-1][BIAS_KEY][think_ids[0]], -100.0)
-        self.assertIn(("content", "the answer"), merged(evs))
+        self.assertTrue(any(closed for closed, _ in samplings))
+        for closed, bias in samplings:
+            self.assertEqual(bias, -100.0 if closed and expect_ban else None)
+        self.assertEqual(("content", "the answer") in merged(evs), expect_ban)
 
     def test_message_text_cannot_write_the_models_tokens(self):
         svc = service()

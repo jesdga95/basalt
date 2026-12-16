@@ -80,12 +80,6 @@ std::optional<int> prepare_input_options(Options& o) {
         basalt::log::error("basalt generate", "invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us");
         return 2;
     }
-    if (o.kv.empty()) o.kv = "fp16";
-    if (o.kv == "q4") o.kv = "q4_0";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "nvfp4" && o.kv != "k8v4" && o.kv != "k8v5") {
-        basalt::log::error("basalt generate", "--kv must be fp16, int8, q4_0, nvfp4, k8v4 or k8v5");
-        return 2;
-    }
     return std::nullopt;
 }
 
@@ -144,6 +138,11 @@ std::optional<int> validate_kv_streaming(const Options& o) {
     return std::nullopt;
 }
 
+std::optional<int> lookup_window(const CommonOptions& o) {
+    if (o.suffix_draft <= 0 || o.spec < 2 || o.mtp_max_t != 0) return std::nullopt;
+    return std::min(o.spec, basalt::kernels::kVerifySegMaxT - 2) + 2;
+}
+
 bool normalize_speculation_options(Options& o) {
     // --serve with --spec 0 or 1: no speculation.  The drafter is not loaded, prompt lookup is off, and every step
     // is a one-token window through the verify path.
@@ -157,9 +156,9 @@ bool normalize_speculation_options(Options& o) {
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer (at most the verifier width); the draft policy (basalt/spec/draft_policy.hpp) takes one only where it pays.
     // --suffix-draft 0 turns it off.
-    if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
+    if (const auto width = lookup_window(o)) {
         o.mtp_max_t = o.spec;
-        o.spec = std::min(o.spec + 2, 8);   // kVerifySegMaxT
+        o.spec = *width;
     }
     return no_spec;
 }

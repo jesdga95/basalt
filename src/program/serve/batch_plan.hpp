@@ -123,6 +123,20 @@ inline int full_window_rows(int cap, int slots) {
     return even >= 2 && cap % n != 0 ? even + 1 : even;
 }
 
+/// The row cap of one job of a split pipeline's continuation (`job_slots` of `total_slots` in flight). A full draft model
+/// gives its job the whole batch: its windows are split over the job's own slots (pipeline_share_slots), not over the
+/// round's. Other models share the batch's rows over the round's slots.
+inline int pipeline_job_cap(int batch_rows, int job_slots, int total_slots, bool full_draft) {
+    if (full_draft) return batch_rows;
+    return std::max(job_slots, (batch_rows * job_slots + total_slots - 1) / total_slots);
+}
+
+/// The slots that share a job's rows (full_window_rows, and the drafts a job's slots may take): its own slots for a full
+/// draft model, else all the round's slots.
+inline int pipeline_share_slots(int job_slots, int total_slots, bool full_draft) {
+    return full_draft ? job_slots : total_slots;
+}
+
 /// The windows of `rows` packed into groups of at most `cap` rows and at most `max_segs` segments, first fit in slot
 /// order: each group starts at the first window not yet taken and takes every later one that still fits. Any window
 /// larger than `cap` runs alone in its own group rather than being dropped.

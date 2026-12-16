@@ -16,8 +16,10 @@ struct BatchCheck {
     int differ = 0;       ///< of them, those whose bits are not the solo window's
     int unstable = 0;     ///< windows a session's two runs alone from a fresh start gave different bits (check_batch)
     int control_differ = 0;   ///< windows of the control pass (the company pass run again) not bitwise the company pass's
+    int staged_differ = 0;    ///< windows of the staged pass (stage 0 then stage 1) not bitwise the company pass's
+    int overlap_differ = 0;   ///< windows of the overlapped pass (stage 0 beside the call before's stage 1) not bitwise the alone run's
     std::string report;   ///< one line per batch shape tried, and one per pass
-    bool failed() const { return differ > 0 || unstable > 0 || control_differ > 0; }
+    bool failed() const { return differ > 0 || unstable > 0 || control_differ > 0 || staged_differ > 0 || overlap_differ > 0; }
     std::string summary() const;   ///< the closing line: counts and PASSED or FAILED
 };
 
@@ -29,8 +31,10 @@ struct BatchCheck {
 /// `unstable` counts it), and then all sessions start fresh and the same windows run in company, in several compositions
 /// (all sessions in order, in reverse order: another leader and every segment elsewhere in the call, and each pair). Every
 /// row's pick and each window's logits must be bitwise the alone run's: a row's bits do not depend on the other rows of its
-/// call nor on its place among them. Then the control: the company pass again from a fresh start, which must be bitwise the
-/// first. Each session keeps its first pick after a window. Error: a session failed.
+/// call nor on its place among them. Then two more passes, each from a fresh start over the same calls in company: the
+/// control (the company pass again: must be bitwise the first) and, when the sessions split their pipeline, the staged pass
+/// (each call as stage 0 then stage 1: must be bitwise the company pass). When the sessions allow it (split_pipeline_overlap_check), a last pass runs two disjoint groups of sessions in turn, each call's stage 0 beside the stage 1 of the call before it on a second thread: each window must be bitwise the alone run's. Each session keeps its first pick after a window.
+/// Error: a session failed.
 Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& prompt, int steps, int64_t n_vocab, BatchCheck& out);
 
 /// The mixed-step check: a prompt read and decode windows in the same step. Session ss[0] reads a prompt of several chunks of
