@@ -141,10 +141,12 @@ class EngineBatch:
                     alone = not any(self.slot_busy) and self.waiting == 0 and (any_slot or not self.info.get("slot0_solo")) \
                         and not self.info.get("continuous")
                     if alone and left > 1 and any_slot:
-                        solo_slot = self.pick_slot(meets(), size(), session, pin_session, turns)
+                        solo_meets = meets()
+                        solo_slot = self.pick_slot(solo_meets, size(), session, pin_session, turns)
                         if solo_slot is None:
                             alone = False
                         else:
+                            self.note_slot_choice(solo_slot, solo_meets, size(), session, turns)
                             self.slot_busy[solo_slot] = True
                             self.claim_slot(solo_slot, session)
                             reserved, reserved_gen = solo_slot, self.gen
@@ -181,8 +183,10 @@ class EngineBatch:
                                     self._shorter_waiting(size(), 2 if solo_slot is None else 1)):
                                 if solo_slot is None:
                                     with self.slot_cv:      # slot the partial read will wait in
-                                        reserved = self.pick_slot(meets(), size(), session, pin_session, turns)
+                                        yield_meets = meets()
+                                        reserved = self.pick_slot(yield_meets, size(), session, pin_session, turns)
                                         if reserved is not None:
+                                            self.note_slot_choice(reserved, yield_meets, size(), session, turns)
                                             self.slot_busy[reserved] = True
                                             self.claim_slot(reserved, session)
                                             reserved_gen = self.gen
@@ -245,6 +249,7 @@ class EngineBatch:
                                         busy_sessions = {self.slot_owner[b] for b in self.slot_order
                                                          if self.slot_busy[b] and b in self.slot_owner}
                                         if self.admission.may_go(ticket, busy_sessions):
+                                            self.note_slot_choice(slot, cur_meets, size(), session, turns)
                                             self.slot_busy[slot] = True
                                             self.claim_slot(slot, session)
                                             slot_gen = self.gen
