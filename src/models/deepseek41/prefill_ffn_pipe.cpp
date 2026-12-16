@@ -237,6 +237,7 @@ bool PrefillFfnImpl::pipe_finish(int il, int sub, const float* w, float* out, vo
     if (P.peer && !active_share(il - tier_lo_)->join_set(P.peer_set, stream, err)) return false;
     weighted_sum_tokens(rows_, map_ + P.base, w + P.base, P.n, g_.n_used, g_.n_embd, out + (size_t) P.r0 * g_.n_embd,
                         stream, P.peer_acc);
+    if (sub == 1 && il == tier_lo_ + run_layers_ - 1) bal_release();   // the balance's room goes back after the chunk
     return true;
 }
 
