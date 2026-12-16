@@ -2,6 +2,8 @@
 // Host only. The text it produces is the house form tools/check_benchmarks.py enforces.
 #pragma once
 
+#include "basalt/artifact/sha256.hpp"
+
 #include <string>
 #include <vector>
 
@@ -54,8 +56,7 @@ std::vector<std::string> split_gpu_ids(const std::string& csv);
 /// not compared. tools/check_benchmarks.py (same_setup) applies the same rule and refuses two files holding such rows.
 bool community_same_setup(const CommunityRow& a, const CommunityRow& b);
 
-/// The lowercase hex SHA-256 of `data`.
-std::string sha256_hex(const std::string& data);
+using basalt::sha256_hex;
 
 /// The folder name of a model's runs: the model's name with its ASCII letters in lower case.
 std::string community_model_slug(const std::string& model);
