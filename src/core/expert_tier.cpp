@@ -122,11 +122,13 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             n = (int) std::max<int64_t>(n, fit_tiered_slots(room, reserve.copies, vram_floor, n_expert_));
         return n;
     };
+    // what the homes leave free: `reserve.homes` and the staging of each expert a layer leaves off the card
+    auto homes_room = [&](int homes) { return reserve.homes + (uint64_t) std::max(n_expert_ - homes, 0) * reserve.per_off; };
     auto main_homes_in = [&](uint64_t room) {
-        int n = slots_in(room, reserve.homes + vram_floor);
-        if (any_per_expert)
+        int n = (int) core::policy::homes_beside(room, reserve.homes + vram_floor, one_each, reserve.per_off, n_expert_);
+        if (any_per_expert)   // (sized for the staging of every expert: a tiered home's bytes vary)
             n = (int) std::max<int64_t>(
-                n, fit_tiered_slots(room, reserve.homes, vram_floor, n_expert_, /*allow_weighted=*/false));
+                n, fit_tiered_slots(room, homes_room(0), vram_floor, n_expert_, /*allow_weighted=*/false));
         return n;
     };
     auto main_homes_bytes = [&](int homes) -> uint64_t {
@@ -228,7 +230,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // physical pool: main_homes is not allocated yet, so subtract its planned bytes and full-context prompt reserve
     // before sizing the RAM tier, and keep homes on the GPU rather than duplicating every expert into copies-only.
     // Subtract only the excess of vram_floor over ram_reserve here since ram_tier_room subtracts ram_reserve itself.
-    const uint64_t unified_gpu_reserve = reserve.homes + (unified ? vram_floor - ram_reserve : 0);
+    const uint64_t unified_gpu_reserve = homes_room(main_homes) + (unified ? vram_floor - ram_reserve : 0);
     auto ram_avail_for = [&](uint64_t host_avail, int homes) -> uint64_t {
         return unified ? core::policy::unified_ram_available_bytes(host_avail, main_homes_bytes(homes), unified_gpu_reserve)
                        : host_avail;
@@ -313,9 +315,10 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                 core::file_cache_keep(ram_avail, ram_reserve, true,
                                       (uint64_t) (homes_.ram + homes_.file + 1) * one_each_ram, cache),
                 hm.available - hm.pinnable);
-            // On unified memory, reserve.homes is already left free in the same pool for prompts/page cache; only keep
-            // any file-cache requirement beyond reserve.homes.
-            const uint64_t extra = unified ? (keep > reserve.homes ? keep - reserve.homes : 0) : keep;
+            // On unified memory, what the homes leave free is already free in the same pool for prompts/page cache; only
+            // keep any file-cache requirement beyond it.
+            const uint64_t beside = homes_room(main_homes);
+            const uint64_t extra = unified ? (keep > beside ? keep - beside : 0) : keep;
             tier_reserve = ram_reserve + extra;
         }
         // On unified memory, carve a small pinned RAM LRU cache from main_homes when experts spill to the file so the
@@ -366,7 +369,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // beside a short prompt
     reserve_ = reserve.beside_homes;
     if (s_.kv_floor_bytes > 0) {
-        const uint64_t room = homes_.main > 0 ? floor_credit(reserve.homes) : floor_credit(reserve.copies);
+        const uint64_t room = homes_.main > 0 ? floor_credit(homes_room(homes_.main)) : floor_credit(reserve.copies);
         if (s_.kv_floor_bytes > room)
             basalt::log::info(s_.area.c_str(), "the KV floor's %.0f MiB: %.0f MiB (one conversation at most) in the caches' room beside the "
                               "expert slots, the base placement is sized from %.0f MiB less for the rest", (double) s_.kv_floor_bytes / 1048576.0, (double) room / 1048576.0,
