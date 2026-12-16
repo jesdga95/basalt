@@ -162,6 +162,19 @@ void prompt_windows() {
     }
 }
 
+void tail_window() {
+    using basalt::program::serve::tail_in_first_window;
+    // turn checkpoint at 5 in a prompt of 10 tokens: the tail 5..9 is 5 rows
+    check(tail_in_first_window(5, 5, 9, 10, 5), "tail: tail of exactly rows accepted");
+    check(!tail_in_first_window(5, 5, 9, 10, 4), "tail: rows+1 rejected");
+    check(tail_in_first_window(5, 5, 6, 7, 2), "tail: two-row tail accepted at rows 2");
+    check(!tail_in_first_window(5, 5, 8, 10, 8), "tail: a tail not ending at n-1 rejected");
+    check(!tail_in_first_window(0, 0, 9, 10, 10), "tail: turn_at 0 rejected");
+    check(!tail_in_first_window(-1, -1, 9, 10, 10), "tail: turn_at -1 rejected");
+    check(!tail_in_first_window(4, 5, 9, 10, 8), "tail: at != turn_at rejected");
+    check(!tail_in_first_window(8, 8, 9, 10, 1), "tail: rows 1 rejected");
+}
+
 void prompt_yield() {
     using basalt::program::serve::prompt_yield_queue;
     std::deque<std::string> commands = {"PMATCH 9", "BSTOP 2", "BYIELD 3", "QUIT"};
@@ -286,6 +299,7 @@ bool sound(const std::vector<int>& rows, const Groups& g, int cap) {
 int run_batch_plan_test() {
     prompt_windows();
     prompt_yield();
+    tail_window();
     using basalt::program::serve::batch_groups;
     using basalt::program::serve::batch_fair_shares;
     using basalt::program::serve::batch_shares;
