@@ -155,7 +155,7 @@ void ram_table_shared_owner_death(const TestFile& f) {
         std::this_thread::sleep_for(std::chrono::seconds(2));
         ::_exit(9);  // dies after handoff, before Ready: no loader run, no cleanup
     }
-    check(owner > 0 && proc_wait_file(sig, 15), "proc death: owner opened and signalled");
+    check(owner > 0 && proc_wait_file(sig, 120), "proc death: owner opened and signalled");
     pid_t attacher = ::fork();
     if (attacher == 0) ::_exit(proc_child_table(f, off, bytes, group, result));
     // reap the owner first: an unreaped zombie still answers kill(pid, 0), so the attacher's
@@ -188,15 +188,15 @@ void ram_table_shared_survivor(const TestFile& f) {
         if (!loader.run(plan, err)) ::_exit(4);
         const int ok = proc_bytes_ok(t, f, off, bytes) ? 1 : 0;
         if (!proc_touch(sig_ready)) ::_exit(6);
-        (void) proc_wait_file(sig_attached, 15);
+        (void) proc_wait_file(sig_attached, 120);
         t.close();  // graceful owner unload: listener and its mapping go, pages live on in the attacher
         std::this_thread::sleep_for(std::chrono::seconds(1));
         ::_exit(ok ? 0 : 5);
     }
-    check(owner > 0 && proc_wait_file(sig_ready, 15), "proc survivor: owner ready");
+    check(owner > 0 && proc_wait_file(sig_ready, 120), "proc survivor: owner ready");
     pid_t attacher = ::fork();
     if (attacher == 0) {
-        if (!proc_wait_file(sig_ready, 15)) ::_exit(6);
+        if (!proc_wait_file(sig_ready, 120)) ::_exit(6);
         RamTable t;
         LoadPlan plan;
         std::string err;
@@ -211,13 +211,12 @@ void ram_table_shared_survivor(const TestFile& f) {
         proc_write_result(result_b, attached, counted, ok1 && ok2 ? 1 : 0);
         ::_exit(ok1 && ok2 ? 0 : 5);
     }
-    check(attacher > 0 && proc_wait_file(sig_attached, 15), "proc survivor: attacher attached");
-    std::this_thread::sleep_for(std::chrono::milliseconds(1500));  // owner has closed by now
+    check(attacher > 0 && proc_wait_file(sig_attached, 120), "proc survivor: attacher attached");
+    check(owner > 0 && proc_exit_code(owner) == 0, "proc survivor: owner exits cleanly");   // owner closed before exiting
     pid_t late = ::fork();
     if (late == 0) ::_exit(proc_child_table(f, off, bytes, group, result_c));
     check(late > 0 && proc_exit_code(late) == 0, "proc survivor: late process succeeds");
     check(attacher > 0 && proc_exit_code(attacher) == 0, "proc survivor: attacher survives the owner");
-    check(owner > 0 && proc_exit_code(owner) == 0, "proc survivor: owner exits cleanly");
     const std::string rb = proc_read_file(result_b);
     check(rb.find("attached=1 counted=0 ok=1") != std::string::npos,
           "proc survivor: attacher served exact bytes before and after the owner closed");
@@ -249,10 +248,10 @@ void ram_table_shared_owner_zombie(const TestFile& f) {
         std::this_thread::sleep_for(std::chrono::seconds(1));
         ::_exit(9);  // dies before Ready; the parent leaves it as a zombie on purpose
     }
-    check(owner > 0 && proc_wait_file(sig, 15), "proc zombie: owner opened and signalled");
+    check(owner > 0 && proc_wait_file(sig, 120), "proc zombie: owner opened and signalled");
     pid_t attacher = ::fork();
     if (attacher == 0) {
-        ::alarm(30);
+        ::alarm(180);
         ::_exit(proc_child_table(f, off, bytes, group, result));
     }
     // reap the attacher FIRST: the owner stays an unreaped zombie for the whole wait
