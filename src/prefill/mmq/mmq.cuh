@@ -456,7 +456,7 @@ static __device__ __forceinline__ const char * mmq_load_x_ptr(const char * __res
     return xp;
 }
 
-template <ggml_type type, int J, bool fallback, bool has_x_ptrs = false>
+template <ggml_type type, int J, bool fallback, bool has_x_ptrs>
 __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback), ggml_cuda_mmq_get_occupancy(type, J, fallback))
 static __global__ void mul_mat_q(
         const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
@@ -830,7 +830,7 @@ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config) {
 }
 
 // Raises the tile's dynamic shared memory limit once per device (the launches and `mul_mat_q_load` share the flags).
-template <ggml_type type, int J, bool fallback, bool has_x_ptrs = false>
+template <ggml_type type, int J, bool fallback, bool has_x_ptrs>
 static void mul_mat_q_raise_smem(const int nbytes_shared) {
     CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, has_x_ptrs>), nbytes_shared);
 }
@@ -1030,8 +1030,11 @@ static void mul_mat_q_load_J(const size_t smpbo) {
         if constexpr (ggml_cuda_mmq_get_config(type, J, fallback).type != GGML_TYPE_COUNT) {   // a tile size with a config
             const int nbytes_shared = (int) mmq_get_nbytes_shared(ggml_cuda_mmq_get_config(type, J, fallback));
             if (nbytes_shared > 0 && (size_t) nbytes_shared <= smpbo) {
-                ggml_cuda_func_load((const void *) mul_mat_q<type, J, fallback>);
-                mul_mat_q_raise_smem<type, J, fallback>(nbytes_shared);
+                // Flat weights and per-expert pointers use distinct kernels but share the stream-k fixup.
+                ggml_cuda_func_load((const void *) mul_mat_q<type, J, fallback, false>);
+                mul_mat_q_raise_smem<type, J, fallback, false>(nbytes_shared);
+                ggml_cuda_func_load((const void *) mul_mat_q<type, J, fallback, true>);
+                mul_mat_q_raise_smem<type, J, fallback, true>(nbytes_shared);
                 if (ggml_cuda_mmq_get_stream_k(type, J, fallback))
                     ggml_cuda_func_load((const void *) mul_mat_q_stream_k_fixup<type, J, fallback>);
             }
