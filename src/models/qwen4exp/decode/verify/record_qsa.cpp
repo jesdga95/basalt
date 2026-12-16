@@ -338,8 +338,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     }
     stamp(l, 12);
     const QsaAttnPools pools = qsa_attn_pools(st);
-    // staged chunks and the gate in the merge, the same bits. An NVFP4 cache has rotated keys: the
-    // merge turns each head's output back by the same Hadamard before gating, so it takes these pools too.
+    // staged chunks and the gate in the merge, the same bits. An NVFP4 cache takes these pools too: the merge
+    // turns the output back only for a rotated cache; nvfp4-direct's unrotated keys skip that Hadamard.
     gated_merge = !st.kv_hybrid && qsa_dec_attn_supported(pools, s);
     chunk_attn = gated_merge || (fused_q4 && qsa_dec_attn_supported(pools, s));
     attn_q8 = gated_merge;
