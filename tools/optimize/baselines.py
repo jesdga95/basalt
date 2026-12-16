@@ -62,6 +62,8 @@ def _quant_tier(q: str) -> str:
         return "stq"
     if "q4" in ql:
         return "q4"
+    if "exl3" in ql:
+        return "exl3"
     if "q5" in ql or "q6" in ql:
         return "q56"
     return ql
@@ -114,7 +116,7 @@ def _score_row(row: dict[str, Any], probe: ProbeResult) -> tuple[float, Baseline
         rn_low = r_gpu_name.lower()
         if my_name and my_name == rn_low:
             score += 35.0
-        elif my_name and any(tok in rn_low for tok in ("5060 ti", "5070 ti", "5070", "5080", "5090", "4000", "4500", "5000", "6000", "gb10") if tok in my_name):
+        elif my_name and any(tok in rn_low for tok in ("5050", "5060 ti", "5060", "5070 ti", "5070", "5080", "5090", "1000", "2000", "4000", "4500", "5000", "6000", "gb10") if tok in my_name):
             score += 18.0
         my_vram_gib = main_gpu.vram_mib / 1024.0
         if r_vram > 0 and my_vram_gib > 0:
