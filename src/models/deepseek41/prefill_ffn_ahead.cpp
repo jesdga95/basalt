@@ -298,6 +298,7 @@ bool PrefillFfnImpl::finish_share(Share& s, void* stream, std::string& err) {
 // groups are staged before the routing is known). The card's layers, in its order: l is the tier's index too.
 void PrefillFfnImpl::plan_peer() {
     const int nl = run_layers_, K = g_.n_used, NE = g_.n_expert;
+    plan_ram_ = plan_take_ = 0;
     on_peer_.assign((size_t) nl, std::vector<uint8_t>((size_t) NE, 0));
     if (!has_share()) return;
     for (int l = 0; l < run_layers_; ++l) {
@@ -320,16 +321,21 @@ void PrefillFfnImpl::plan_peer() {
         int take = peer_count(l, std::vector<int64_t>(ram.size(), each), main_rows, main_bytes, peer_rows,
                               layer_tokens_[(size_t) l], /*use_lead=*/true);
         // BASALT_EXP_PIPE_PEER_RAM=F: a pipelined chunk's second card reads its RAM experts once per sub-chunk, the main
-        // card's ring once per layer; F scales the RAM experts the second card takes (experiment)
+        // card's ring once per layer; F scales the RAM experts the second card takes, up to all of them (experiment)
         if (pipe_plan_) {
             static const double f = [] {
                 const char* e = std::getenv("BASALT_EXP_PIPE_PEER_RAM");
                 return e ? std::atof(e) : 1.0;
             }();
-            take = std::clamp((int) (take * f + 0.5), 0, take);
+            plan_ram_ += (int64_t) ram.size();
+            plan_take_ += take;
+            take = std::clamp((int) (take * f + 0.5), 0, (int) ram.size());
         }
         for (int i = 0; i < take; ++i) on_peer_[(size_t) l][(size_t) ram[(size_t) i]] = 1;
     }
+    if (pipe_plan_ && std::getenv("BASALT_EXP_PIPE_LOG"))
+        basalt::log::info("basalt deepseek41", "peer plan: %lld RAM experts over %d layers, the second card priced at %lld",
+                          (long long) plan_ram_, nl, (long long) plan_take_);
 }
 
 // Brings the experts only the file holds, in the order the products take them, a ring's worth ahead of them into

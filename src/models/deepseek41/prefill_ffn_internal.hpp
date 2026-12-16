@@ -307,6 +307,7 @@ private:
     int pipe_tokens_ = 0;
     bool pipe_on_ = false;   // pipe_open took the chunk under way
     bool pipe_plan_ = false;   // start_ahead plans a pipelined chunk
+    int64_t plan_ram_ = 0, plan_take_ = 0;   // a pipelined plan_peer: RAM experts, and those priced for the second card
     size_t bnd_cap_ = 0;   // one per second card (--gpu-mode peer); null where open failed
 };
 
