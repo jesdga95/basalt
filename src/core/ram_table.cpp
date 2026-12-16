@@ -140,12 +140,12 @@ RamTable::RamTable() = default;
 RamTable::~RamTable() { close(); }
 
 bool RamTable::open(const std::string& path, uint64_t offset, uint64_t bytes, const char* part, LoadPlan& plan,
-                    std::string& err) {
-    return open_shared(path, offset, bytes, part, plan, env_share_group(), err);
+                    std::string& err, bool defer_attach) {
+    return open_shared(path, offset, bytes, part, plan, env_share_group(), err, defer_attach);
 }
 
 bool RamTable::open_shared(const std::string& path, uint64_t offset, uint64_t bytes, const char* part, LoadPlan& plan,
-                           const std::string& share_group, std::string& err) {
+                           const std::string& share_group, std::string& err, bool defer_attach) {
     close();
     uint64_t fsize = 0;
     if (!platform::file_size(path, fsize)) {
@@ -218,26 +218,43 @@ bool RamTable::open_shared(const std::string& path, uint64_t offset, uint64_t by
             const bool hdr_ok = (sh->hdr->magic == kSharedMagic && sh->hdr->version == kSharedVersion &&
                                  sh->hdr->file_size == fsize && sh->hdr->offset == offset && sh->hdr->bytes == bytes);
             if (hdr_ok) {
-                // Map now, wait later (await_ready): this engine's own load work overlaps the owner's
-                // populate pass instead of blocking here at planning time. Nothing reads data() until
-                // await_ready() has published the owner's bytes (or the private fallback below).
                 data_ = static_cast<uint8_t*>(sh->region->base()) + hdr_bytes;
                 bytes_ = bytes;
                 std::string held_how;
                 held_ = hold_ram(data_, bytes, held_how);
                 if (held_) hold_bytes_ = bytes;
                 shared_ = std::move(sh);
-                attached_ = false;   // pending until await_ready()
-                pending_attach_ = true;
-                pending_path_ = path;
-                pending_part_ = part;
-                pending_offset_ = offset;
-                basalt::log::info("basalt", "%s %.2f GiB: shared RAM mapped (key=%s) in %.1f s (%s), owner read pending",
-                                  part, gib, key.c_str(), seconds_since(t0), held_ ? held_how.c_str() : "shared resident");
-                return true;
+                if (defer_attach) {
+                    // Map now, wait later (await_ready): this engine's own load work overlaps the owner's
+                    // populate pass instead of blocking here at planning time. Nothing reads data() until
+                    // await_ready() has published the owner's bytes (or the private fallback there).
+                    attached_ = false;   // pending until await_ready()
+                    pending_attach_ = true;
+                    pending_path_ = path;
+                    pending_part_ = part;
+                    pending_offset_ = offset;
+                    basalt::log::info("basalt", "%s %.2f GiB: shared RAM mapped (key=%s) in %.1f s (%s), owner read pending",
+                                      part, gib, key.c_str(), seconds_since(t0), held_ ? held_how.c_str() : "shared resident");
+                    return true;
+                }
+                if (wait_for_ready(shared_->hdr, part)) {
+                    attached_ = true;
+                    basalt::log::info("basalt", "%s %.2f GiB: attached to shared RAM in %.1f s (%s), skipping duplicate read",
+                                      part, gib, seconds_since(t0), held_ ? held_how.c_str() : "shared resident");
+                    return true;
+                }
+                basalt::log::warn("basalt", "%s shared RAM attach failed; falling back to private RAM", part);
+                if (hold_bytes_ > 0) release_ram(data_, hold_bytes_);
+                shared_.reset();
+                data_ = nullptr;
+                hold_bytes_ = 0;
+                held_ = false;
+                attached_ = false;
+                bytes_ = 0;
+            } else {
+                basalt::log::warn("basalt", "%s shared RAM attach failed; falling back to private RAM", part);
+                sh->cleanup();
             }
-            basalt::log::warn("basalt", "%s shared RAM attach failed; falling back to private RAM", part);
-            sh->cleanup();
         }
     }
 

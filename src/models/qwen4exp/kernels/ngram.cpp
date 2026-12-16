@@ -369,7 +369,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->data = nullptr;
         core::LoadPlan own;
         if (!impl_->ram.open(gguf_path, table_offset, n_rows * (uint64_t) impl_->rb, core::RamTable::kNgramPart,
-                             io.reads != nullptr ? *io.reads : own, err)) {
+                             io.reads != nullptr ? *io.reads : own, err, /*defer_attach=*/true)) {
             close();
             return false;
         }
