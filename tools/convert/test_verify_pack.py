@@ -5,6 +5,7 @@ converted tensor checks, multi-chunk slices, expert-strided layouts, and worker 
 import contextlib
 import io
 import json
+import re
 import sys
 import tempfile
 import threading
@@ -412,6 +413,88 @@ class VerifyPackTest(unittest.TestCase):
             # 2 source shards + 1 pack file, all mapped on the main thread
             self.assertEqual(len(memmap_on_main), 3, req_workers)
             self.assertTrue(all(memmap_on_main), req_workers)
+
+
+def same_report(out: str) -> str:
+    """The report without the timing on its last line."""
+    return re.sub(r" in \d+ s$", "", out.rstrip("\n"))
+
+
+class BoundedPathTest(unittest.TestCase):
+    """--max-ram reads the tensors in slices instead of mapping the files; every check and line printed stays the same."""
+    setUp, tearDown = VerifyPackTest.setUp, VerifyPackTest.tearDown
+    _args, _build_pack = VerifyPackTest._args, VerifyPackTest._build_pack
+
+    def both(self, pack, gguf, workers=2):
+        ok_a, out_a = run_verify(pack, gguf, workers=workers)
+        real_memmap = np.memmap
+        maps = []
+
+        def no_memmap(*a, **kw):
+            maps.append(a)
+            return real_memmap(*a, **kw)
+
+        buf = io.StringIO()
+        with mock.patch.object(np, "memmap", side_effect=no_memmap), contextlib.redirect_stdout(buf):
+            ok_b = verify_pack.verify(str(pack), gguf, workers=workers, max_ram=256 << 20)
+        self.assertEqual(maps, [], "the bounded path maps no file")
+        self.assertEqual((ok_a, same_report(out_a)), (ok_b, same_report(buf.getvalue())))
+        return ok_a, out_a
+
+    def test_same_result_and_output_clean_and_corrupted(self):
+        for stem, big in (("bexp", False), ("bbig", True)):
+            gguf, pack = self._build_pack(stem, big_ple=big)
+            ok, out = self.both(pack, str(gguf))
+            self.assertTrue(ok, out)
+            m = ModelFile(str(pack))
+            meta = json.loads(m.read("meta"))
+            rows = verify_pack.parse_index(m.read("dense.index"))
+            conv = "blk.0.ffn_gate_inp.weight"
+            layers, _, _ = verify_pack.parse_layout(m.read("experts.layout"))
+            ple = meta["tensors"]["per_layer_token_embd.weight"]
+            flips = {
+                "gguf-start": ("gguf", ple["offset"]),
+                "gguf-end": ("gguf", ple["offset"] + ple["bytes"] - 1),
+                "dense-plain": ("dense", int(rows["blk.0.attn_q.weight"][3]) + 7),
+                "dense-converted": ("dense", int(rows[conv][3]) + 1),
+                "experts-middle": ("experts", layers[0][3] + 2 * layers[0][4] + 5),
+            }
+            if big:
+                flips["gguf-past-chunk"] = ("gguf", ple["offset"] + verify_pack.CMP_CHUNK + 17)
+            for label, (section, pos) in flips.items():
+                with self.subTest(pack=stem, flip=label):
+                    bad = self.t / f"{stem}-{label}.basalt"
+
+                    def mutate(name, data, section=section, pos=pos):
+                        if name != section:
+                            return data
+                        b = bytearray(data)
+                        b[pos] ^= 1
+                        return bytes(b)
+
+                    rewrite_pack(pack, bad, mutate)
+                    ok, out = self.both(bad, str(gguf))
+                    self.assertFalse(ok, out)
+                    self.assertIn("bytes differ from the source", out)
+
+    def test_workers_lowered_to_fit_and_size_parsing(self):
+        gguf, pack = self._build_pack("bw")
+        sizes = []
+        real_pool = verify_pack.ThreadPoolExecutor
+
+        def tracked_pool(max_workers=None, *a, **kw):
+            sizes.append(max_workers)
+            return real_pool(max_workers, *a, **kw)
+
+        with mock.patch.object(verify_pack, "ThreadPoolExecutor", side_effect=tracked_pool), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(verify_pack.verify(str(pack), str(gguf), workers=16, max_ram=3 * verify_pack.RAM_PER_WORKER))
+        self.assertEqual(sizes[-1], 3)
+        self.assertEqual(verify_pack.parse_size("4G"), 4 << 30)
+        self.assertEqual(verify_pack.parse_size("512MiB"), 512 << 20)
+        self.assertEqual(verify_pack.parse_size("1000"), 1000)
+        with self.assertRaises(ValueError):
+            verify_pack.parse_size("0")
 
 
 if __name__ == "__main__":

@@ -12,10 +12,12 @@ Writes nothing; returns True when everything agrees. Needs numpy.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import re
 import sys
+import threading
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -85,6 +87,89 @@ def _bytes_equal_2d(a: np.ndarray, b: np.ndarray) -> bool:
     return True
 
 
+def parse_size(text: str) -> int:
+    """'8G', '512M', '4096K' or a plain byte count -> bytes (binary units)."""
+    t = str(text).strip().upper().removesuffix("IB").removesuffix("B")
+    mult = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}.get(t[-1:], 1)
+    n = float(t[:-1] if mult > 1 else t)
+    if n <= 0:
+        raise ValueError(f"not a positive size: {text!r}")
+    return int(n * mult)
+
+
+# Per worker the bounded path holds two CMP_CHUNK read buffers and the arrays made from them; 64 MiB a worker
+# leaves room for numpy temporaries and the interpreter.
+RAM_PER_WORKER = 64 << 20
+
+
+class _Reader:
+    """Byte ranges read with plain file reads (no mapping), one handle per thread and file. The OS cache keeps the
+    pages, as reclaimable cache rather than process memory, so the process holds only the buffers it is using."""
+
+    def __init__(self):
+        self._local = threading.local()
+        self._all = []
+        self._lock = threading.Lock()
+
+    def read(self, path, off: int, n: int) -> np.ndarray:
+        files = getattr(self._local, "files", None)
+        if files is None:
+            files = self._local.files = {}
+        f = files.get(path)
+        if f is None:
+            f = files[path] = open(path, "rb", buffering=0)  # noqa: SIM115 (kept open for the run; close())
+            with self._lock:
+                self._all.append(f)
+        buf = bytearray(n)
+        f.seek(off)
+        got = f.readinto(buf)
+        return np.frombuffer(buf, dtype=np.uint8)[:got]
+
+    def equal(self, a, b, n: int) -> bool:
+        """a, b: (path, offset) of a file range or a 1D uint8 array; compares n bytes in CMP_CHUNK slices."""
+        for i in range(0, n, CMP_CHUNK):
+            k = min(CMP_CHUNK, n - i)
+            sa = a[i:i + k] if isinstance(a, np.ndarray) else self.read(a[0], a[1] + i, k)
+            sb = b[i:i + k] if isinstance(b, np.ndarray) else self.read(b[0], b[1] + i, k)
+            if not _bytes_equal(sa, sb):
+                return False
+        return True
+
+    def close(self):
+        for f in self._all:
+            f.close()
+
+
+@contextlib.contextmanager
+def _working_set_cap(max_bytes):
+    """On Windows, a hard maximum on the process working set (pages over it go to the standby list, which stays
+    available memory); restored on exit. Elsewhere, and when no cap is asked for, nothing."""
+    if max_bytes is None or sys.platform != "win32":
+        yield
+        return
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetCurrentProcess.restype = wintypes.HANDLE
+    size_t = ctypes.c_size_t
+    k32.GetProcessWorkingSetSizeEx.argtypes = [wintypes.HANDLE, ctypes.POINTER(size_t), ctypes.POINTER(size_t),
+                                               ctypes.POINTER(wintypes.DWORD)]
+    k32.SetProcessWorkingSetSizeEx.argtypes = [wintypes.HANDLE, size_t, size_t, wintypes.DWORD]
+    h = k32.GetCurrentProcess()
+    lo, hi, flags = size_t(), size_t(), wintypes.DWORD()
+    have_old = k32.GetProcessWorkingSetSizeEx(h, ctypes.byref(lo), ctypes.byref(hi), ctypes.byref(flags))
+    MIN_DISABLE, MAX_ENABLE, MAX_DISABLE = 0x2, 0x4, 0x8
+    capped = k32.SetProcessWorkingSetSizeEx(h, min(16 << 20, max_bytes // 2), max_bytes, MIN_DISABLE | MAX_ENABLE)
+    if not capped:
+        print(f"verify_pack: could not cap the working set (error {ctypes.get_last_error()}); "
+              "reads stay bounded", file=sys.stderr)
+    try:
+        yield
+    finally:
+        if capped and have_old:
+            k32.SetProcessWorkingSetSizeEx(h, lo.value, hi.value, MIN_DISABLE | MAX_DISABLE)
+
+
 def parse_layout(text: bytes):
     """-> {layer: (gate_type, up_type, down_type, offset, blob)}, n_expert, total"""
     lines = text.decode("utf-8").splitlines()
@@ -109,12 +194,24 @@ def parse_index(text: bytes) -> dict:
     return out
 
 
-def verify(pack: str, first_gguf, workers: int = 16) -> bool:
+def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None) -> bool:
+    """`max_ram` (bytes): bound the memory the byte comparison holds. The tensors are then read in CMP_CHUNK slices
+    with plain file reads instead of mapping the pack and the shards whole, the thread count is lowered to fit
+    (RAM_PER_WORKER each), and on Windows the process working set gets the same hard maximum. The checks and what
+    they print are the same either way."""
+    with _working_set_cap(max_ram):
+        return _verify(pack, first_gguf, workers, max_ram)
+
+
+def _verify(pack: str, first_gguf, workers: int, max_ram: int | None) -> bool:
     if "quantized_from" in json.loads(ModelFile(pack).read("meta")):
         import hy4flash_bf16
         return hy4flash_bf16.verify(pack, first_gguf, workers)
     t0 = time.time()
     w = max(1, int(workers))
+    bounded = max_ram is not None
+    if bounded:
+        w = min(w, max(1, int(max_ram) // RAM_PER_WORKER))
     problems: list[str] = []
 
     def bad(msg):
@@ -141,13 +238,14 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     # The pack names tensors as the converter saw them, after the arch split any the GGUF writes fused.
     arch.split_source(src, {k: v for g in src.files for k, v in g.metadata.items()})
     # Pre-warm shard memmaps on the main thread so worker threads only read src._maps.
-    for name, (_, _, p) in src.where.items():
-        if name not in src.short and p not in src._maps:
-            src._maps[p] = np.asarray(np.memmap(p, dtype=np.uint8, mode="r"))
+    if not bounded:
+        for name, (_, _, p) in src.where.items():
+            if name not in src.short and p not in src._maps:
+                src._maps[p] = np.asarray(np.memmap(p, dtype=np.uint8, mode="r"))
     conv = meta.get("conversions") or {}
     compat_bf16 = bool(conv.get("compat_bf16", False))
     converted = {r["name"]: r for r in conv.get("tensors", []) if isinstance(r, dict) and "name" in r}
-    file_maps = {q: np.asarray(np.memmap(q, dtype=np.uint8, mode="r")) for q in m.parts}
+    file_maps = {} if bounded else {q: np.asarray(np.memmap(q, dtype=np.uint8, mode="r")) for q in m.parts}
     print(f"{pack}: {len(m.names())} sections in {len(m.parts)} file(s), {m.total_bytes} bytes; source {len(paths)} GGUFs, {len(src.where)} tensors")
 
     # sections: alignment and checksums
@@ -161,7 +259,8 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
         if not ok:
             bad(f"section {name}: " + ("checksum differs" if not sums[name] else "not 2 MiB aligned"))
 
-    section_views = {n: file_maps[q][off:off + size] for n in m.sections for q, off, size in [m.at(n)]}
+    section_views = {} if bounded else \
+        {n: file_maps[q][off:off + size] for n in m.sections for q, off, size in [m.at(n)]}
 
     def section_view(name):
         return section_views[name]
@@ -280,7 +379,76 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
             return False
         return _bytes_equal(raw, sec[off:off + n])
 
+    reader = _Reader() if bounded else None
+    file_size = {}
+
+    def source_range(name):
+        """The bounded path's stand-in for src.bytes(name): (shard, offset, the bytes the shard really holds)."""
+        p, a, n = src.abs_range(name)
+        if p not in file_size:
+            file_size[p] = Path(p).stat().st_size
+        return p, a, max(0, min(n, file_size[p] - a))
+
+    def pack_range_equal(raw, loc) -> bool:
+        """pack_bytes_equal for the bounded path, with the same checks: `raw` is the source's (shard, offset, size) or
+        an array (a converted tensor); the pack side is read from its part file."""
+        q, sec_off, sec_size = m.at(loc[0])
+        raw_size = raw.size if isinstance(raw, np.ndarray) else raw[2]
+        a_src = raw if isinstance(raw, np.ndarray) else (raw[0], raw[1])
+        if loc[0] in ("experts", "mtp/experts"):
+            _, off, blob, n_exp, ro, per = loc
+            if off < 0 or blob < 0 or n_exp < 0 or ro < 0 or per < 0 or raw_size != n_exp * per:
+                return False
+            if n_exp == 0 or per == 0:
+                return True
+            if ro + per <= blob and off + n_exp * blob <= sec_size and blob <= CMP_CHUNK:
+                step = max(1, CMP_CHUNK // blob)
+                for e0 in range(0, n_exp, step):
+                    k = min(step, n_exp - e0)
+                    pk = reader.read(q, sec_off + off + e0 * blob, k * blob)
+                    sk = a_src[e0 * per:(e0 + k) * per] if isinstance(raw, np.ndarray) else \
+                        reader.read(raw[0], raw[1] + e0 * per, k * per)
+                    if pk.size != k * blob or sk.size != k * per or \
+                            not _bytes_equal_2d(sk.reshape(k, per), pk.reshape(k, blob)[:, ro:ro + per]):
+                        return False
+                return True
+            for e in range(n_exp):
+                a = off + e * blob + ro
+                src_e = a_src[e * per:] if isinstance(raw, np.ndarray) else (raw[0], raw[1] + e * per)
+                if a + per > sec_size or not reader.equal(src_e, (q, sec_off + a), per):
+                    return False
+            return True
+        off, n = loc[1], loc[2]
+        if off < 0 or n < 0 or raw_size != n or off + n > sec_size:
+            return False
+        return reader.equal(a_src, (q, sec_off + off), n)
+
+    def one_bounded(name):
+        if name in src.short:
+            return name, None
+        rng = source_range(name)
+        t = src.where[name][1]
+        raw = None                 # the whole tensor, read only for a converted entry
+        for loc in where[name]:
+            if loc[0] in ("dense", "mtp/dense") and name in converted:
+                if raw is None:
+                    raw = reader.read(*rng)
+                    got = S.convert_tensor(name, t.type_name, raw, compat_bf16, arch)
+                    if isinstance(got, str):
+                        return name, False
+                    exp_k, exp_len, exp_bytes = got[0], len(got[1]), np.frombuffer(got[1], dtype=np.uint8)
+                if loc[3] != exp_k or loc[2] != exp_len or not pack_range_equal(exp_bytes, loc):
+                    return name, False
+                src_sha = converted[name].get("source_sha256")
+                if src_sha is not None and src_sha != sha(raw):
+                    return name, False
+            elif not pack_range_equal(rng, loc):
+                return name, False
+        return name, True
+
     def one(name):
+        if bounded:
+            return one_bounded(name)
         if name in src.short:    # the shard stops after its header: the section was copied from --sections-from
             return name, None
         raw = np.asarray(src.bytes(name), dtype=np.uint8).reshape(-1)
@@ -321,6 +489,8 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
                 bad(f"{name}: bytes differ from the source")
             if done % 200 == 0:
                 print(f"  {done}/{len(todo)} tensors checked", flush=True)
+    if reader is not None:
+        reader.close()
     print(f"tensors: {len(todo)} checked, {len(mism)} differ, {len(skipped)} copied from --sections-from")
 
     # summary by role
@@ -376,10 +546,16 @@ def _main(argv=None) -> int:
     ap.add_argument("--gguf", action="append", metavar="FILE", required=True,
                     help="the source GGUF file(s), in shard order (repeat per shard)")
     ap.add_argument("--workers", type=int, default=16,
-                    help="threads for the hy4flash check (the standard path reads with its own pools)")
+                    help="threads that checksum the sections and compare the tensors (default 16; each compares one "
+                         "tensor at a time). Without --max-ram the pack and the source GGUFs are mapped whole, and on "
+                         "Windows the pages read stay in the process's memory until the run ends")
+    ap.add_argument("--max-ram", type=parse_size, metavar="SIZE",
+                    help="bound the memory the check holds, e.g. 4G: tensors are read in 8 MiB slices instead of "
+                         "mapped, --workers is lowered to at most one per 64 MiB, and on Windows the working set "
+                         "gets this as a hard maximum. Same checks and output")
     a = ap.parse_args(argv)
     try:
-        ok = verify(a.pack, a.gguf, a.workers)
+        ok = verify(a.pack, a.gguf, a.workers, a.max_ram)
     except S.ConvertError as e:                     # a broken source is an error of the command, not a traceback
         print(f"verify_pack: {e}", file=sys.stderr)
         return 1
