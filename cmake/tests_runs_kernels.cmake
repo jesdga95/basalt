@@ -62,6 +62,14 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(batch_spec_identity_test PROPERTIES TIMEOUT 1500)
 endif()
 
+# Qwen4 or Flash-Next: a request's bias follows its own rows in solo and shared windows.
+if(BASALT_SLOT_BIAS_MODEL AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME slot_logit_bias_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/slot_logit_bias_test.py
+                          $<TARGET_FILE:basalt> ${BASALT_SLOT_BIAS_MODEL} ${BASALT_SLOT_BIAS_ARGS})
+  set_tests_properties(slot_logit_bias_test PROPERTIES TIMEOUT 600)
+endif()
+
 # where batch invariance ends for a model with experts in RAM: a short request alone, then beside a conversation whose cache
 # grow evicts card copies (configure with -DBASALT_COPY_EVICTION_MODEL=/path/to/inkling2.basalt and optional
 # -DBASALT_COPY_EVICTION_ARGS=...)

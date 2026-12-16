@@ -117,7 +117,18 @@ int run_prefix_anchor_test() {
         for (int i = 0; i < (1 << 17) + 1; ++i) prompt.push_back(5);
         prompt[2] = 3;
         prompt.push_back(4);
-        check(meet(prompt, held).held == 0, "more than a reply's worth past the shared start: as it is");
+        check(meet(prompt, held).held == 0, "another conversation past any length: the bytes part, the prompt is as it is");
+    }
+    {   // the same bytes in other pieces at any length: a reply sent back, however long it is
+        const int64_t m = (1 << 17) + 1;
+        Ids held = {10, 11}, prompt = {10, 11};
+        for (int64_t i = 0; i < m; ++i) held.push_back(7);       // the model's newline pairs: 2m bytes
+        for (int64_t i = 0; i < 2 * m; ++i) prompt.push_back(5); // the tokenizer's single newlines
+        prompt.push_back(4);
+        const HeldMeet r = meet(prompt, held);
+        check(r.held == 2 + m && r.resume == 2 + 2 * m && r.respelled(), "a reply of any length past the shared start keeps the held ids");
+        prompt.pop_back();
+        check(meet(prompt, held).held == 0, "the held ids ending at the prompt's end leave no prompt token to start a window");
     }
     {   // the slot that holds the conversation is told from one that does not
         const Ids prompt = {10, 11, 3, 4, 5, 6};

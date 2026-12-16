@@ -5,6 +5,7 @@
 #include "batch_plan.hpp"
 #include "console_stats.hpp"
 #include "decode_gaps.hpp"
+#include "idle_expiry.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/conversation_prefault.hpp"
@@ -86,6 +87,15 @@ inline constexpr int kVramStallMib = 256;
 inline constexpr int kVramFloorMib = 128;
 inline int vram_floor_mib() { return basalt::platform::gpu_memory_pages() ? kVramStallMib : kVramFloorMib; }
 
+// At namespace scope, not nested in Runtime::BSlot: a nested type's default member initialisers are not
+// usable until the outermost class is complete, and is_constructible_v<DecodeTiming> — the constraint
+// behind std::optional::emplace() — read before that returns false and keeps it.
+struct DecodeTiming {
+    basalt::core::DecodeHostTiming::AdaptStats adapt0;
+    int64_t rows{}, first_tokens{};
+    double verify_ms{}, launch_ms{}, host_ms{}, emit_ms{};
+};
+
 // The server's state every model shares: its input, its requests' conversation chain, its slots.
 class Runtime {
 public:
@@ -120,7 +130,6 @@ public:
     /// SLEEP (`down`) or WAKE: the model gives its VRAM back, or takes it again. `reply` gets the VRAM line that
     /// answers the command; it is not written here, so the caller can send it as the last thing a SLEEP does.
     virtual void sleep_command(bool down, std::string& e, std::string& reply) = 0;
-    virtual void between_requests(const std::string& line) = 0;
     virtual Flow run_request() = 0;
     virtual void solo_draft_back(bool) {}
     /// Whether a capture or a read of `need` bytes of RAM may go ahead: only while the RAM guard reads its level as ok,
@@ -190,6 +199,13 @@ public:
     virtual void enc_command(const std::string& cmd) = 0;
     virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
     virtual bool park_idle_engine(std::string& e) = 0;
+    /// Seconds until the next conversation becomes parkable - one still inside the `kParkAfterBusy` grace - or <0
+    /// when none is waiting to ripen, 0 when one is ripe and the park ladder would not take it.  The idle wait stays
+    /// open for a positive wait rather than blocking on the pipe, where nothing parks the conversation until some
+    /// later command happens to arrive.
+    virtual double next_park_due() const { return -1.0; }
+    /// Idle conversations without a turn for --conversation-idle-seconds leave VRAM. True when one left.
+    virtual bool expire_idle_conversations() { return false; }
     virtual void kv_ceiling_note() {}   // a model with an elastic KV sends its ceiling again when it moves
     // ---- the console's figures (console_stats.hpp), once the server sends STATS
     ConsoleStats stats{};
@@ -415,11 +431,6 @@ public:
         int64_t produced = 0, max_new = 0;
         int64_t drawn0 = 0;            ///< the reply's tokens before this run: its draws count on from them
         Clock::time_point t0;
-        struct DecodeTiming {
-            basalt::core::DecodeHostTiming::AdaptStats adapt0;
-            int64_t rows{}, first_tokens{};
-            double verify_ms{}, launch_ms{}, host_ms{}, emit_ms{};
-        };
         std::optional<DecodeTiming> decode_timing;
         // the slot's own conversation cache: the tokens its sessions hold (the prompt, then every token a window
         // fed).  Kept when the request ends (`cached`), so the next turn of that conversation continues from it
@@ -428,6 +439,7 @@ public:
         bool cached = false;           ///< idle, and its sessions still hold `ids`
         double idle_busy = 0;          ///< the busy clock (busy_now) when it last became idle holding `ids`
         double park_noted = -1;        ///< the idle_busy whose stay in VRAM for want of RAM was logged
+        Clock::time_point idle_wall{}; ///< the wall clock when it last became idle (idle_expired)
         bool cvec = true;              ///< the control vector setting `ids` were read with
         std::vector<ImgKey> imgs;      ///< the pictures in `ids`: a later request reuses them only with the same ones
         // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's header): a
@@ -467,6 +479,7 @@ public:
         // rows, then the turn checkpoint at the prompt's last token when `pend_check`
         std::vector<int32_t> pend;
         bool pend_check = false;
+        bool pend_anchor = false;   ///< that turn checkpoint becomes the chain's anchor (ConversationCheckpoint::anchor)
         // the decode gap warnings (decode_gaps.hpp): the gap from this slot's previous emit.  Admission does
         // `sl = BSlot{}`, which resets these: the first window after admission is never judged
         bool gap_armed = false;
@@ -541,6 +554,7 @@ public:
     // turn reads it back like any parked conversation.  Before a prompt is refused for want of VRAM, any idle
     // conversation goes.
     static constexpr double kParkAfterBusy = 15.0;
+    static constexpr int kExpireCheckMs = 30000;   // how often a quiet engine looks for expired conversations
     /// the solo session's conversation while a request works in another slot (that request's, moved out of `live`)
     struct SoloBook {
         std::vector<int32_t> live;
@@ -570,6 +584,12 @@ public:
     bool solo_busy{};                    ///< a request reads or decodes in the solo session
     double solo_idle_busy{};             ///< the busy clock when the solo conversation last became idle
     double solo_park_noted = -1;         ///< as BSlot::park_noted
+    Clock::time_point solo_idle_wall{};  ///< as BSlot::idle_wall
+    /// Wall seconds idle conversation `b` (a batch slot, -1: the solo session's) has had no turn (idle_expiry.hpp).
+    double idle_wall_s(int b) const { return idle_wall_seconds(b >= 0 ? bs[(size_t) b].idle_wall : solo_idle_wall, Clock::now()); }
+    bool idle_expired(int b) const {
+        return idle_expired_at(b >= 0 ? bs[(size_t) b].idle_wall : solo_idle_wall, Clock::now(), o.conversation_idle_seconds);
+    }
     /// RAM stayed below the guard's floor through a whole admission wait: low is where it sits, not another program's
     /// peak, so the next requests start without waiting until the guard reads it back above the floor
     bool ram_low_steady{};

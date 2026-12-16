@@ -88,7 +88,11 @@ public:
     bool load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions,
               int window_rows, std::string& err, bool mapped_shared = false);
     /// One session's ring set, in bytes as it is allocated (one allocation).
-    uint64_t ring_set_bytes() const;
+    uint64_t ring_set_bytes() const { return ring_set_bytes(c_); }
+    /// The same from the drafter's config alone (--gpu-plan counts it).
+    static uint64_t ring_set_bytes(const Dflash2Config& c);
+    /// A ring's cells: a window and a block past it, so a block's own cells never cover a position the window still reads.
+    static int64_t ring_cells(const Dflash2Config& c) { return c.window + 64; }
     /// Session `sess` holds its ring set.
     bool has_rings(int sess) const { return sess >= 0 && (size_t) sess < rings_.size() && rings_[(size_t) sess][0].k != nullptr; }
     /// Allocates session `sess`'s ring set, zeroed before it returns, unless it holds one; on failure nothing is held. The

@@ -118,10 +118,13 @@ bool FileExpertSource::plan_cache_complement(
     uint64_t budget_room = 0;       // the room a forced budget was sized to reach (total RAM capped by a container)
     bool forced_budget = false;
     bool synthesized_budget = false;   // a budget derived here, not supplied by the caller
-    if (budget_bytes == 0 && pin && rank != nullptr && !rank->empty()) {
-        // A page-locked complement is bounded by what the machine will really pin, budget or not: free RAM is not
-        // that bound, and an oversized pin leaves the allocations that follow to fail.  The complement takes at
-        // most 45% of total RAM, which stays under the page-lock ceiling on every platform.
+    // Under the Windows driver model (Windows, and WSL2, which reaches the GPU through the Windows driver) a
+    // page-locked complement is bounded by what the machine will really pin, budget or not: free RAM is not that
+    // bound, and an oversized pin leaves the allocations that follow to fail.  The complement takes at most 45% of
+    // total RAM there, under the page-lock ceiling.  A native Linux driver pins whatever RAM is free and charges no
+    // other limit, so there the pin is bounded by the free RAM above the reserve, as any RAM copy is.
+    const bool wddm_pin = platform::kBoundHostRegistration || platform::gpu_memory_pages();
+    if (wddm_pin && budget_bytes == 0 && pin && rank != nullptr && !rank->empty()) {
         uint64_t physical = 0;
         if (available_memory_bytes(physical, pin)) {
             uint64_t room = ram_tier_room(physical, headroom_bytes, pin);

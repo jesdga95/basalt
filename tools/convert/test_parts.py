@@ -102,7 +102,7 @@ class Parts(unittest.TestCase):
         files = self.cut()
         for f in files:
             self.assertEqual(M.HEADER.unpack_from(Path(f).read_bytes()[:M.HEADER_BYTES], 0)[1], 3)
-        self.assertEqual(M.HEADER.unpack_from(self.one.read_bytes()[:M.HEADER_BYTES], 0)[1], 3)   # one file too
+        self.assertEqual(M.HEADER.unpack_from(self.one.read_bytes()[:M.HEADER_BYTES], 0)[1], 2)   # one file: version 2 (#2872)
         raw2 = bytearray(self.one.read_bytes())
         raw2[8:12] = (2).to_bytes(4, "little")           # an existing version 2 pack still reads
         v2 = self.dir / "v2.basalt"
