@@ -407,8 +407,10 @@ def _read_office(data: bytes, name: str, kind: str) -> tuple[str, str]:
                               "sheets")
             shared = [_text_of_node(si, f"{_S}t") for si in part("xl/sharedStrings.xml").iter(f"{_S}si")] \
                 if "xl/sharedStrings.xml" in names else []
-            body = "\n\n".join(f"[sheet {title}]\n" + _sheet(part(path), shared) for title, path in sheets)
-            return body, f'sheets="{len(sheets)}"'
+            room, texts = [MAX_OFFICE_BYTES], []   # characters of cell text still allowed, over all sheets
+            for title, path in sheets:
+                texts.append(f"[sheet {title}]\n" + _sheet(part(path), shared, room))
+            return "\n\n".join(texts), f'sheets="{len(sheets)}"'
     except ValueError:
         raise
     except Exception as e:  # noqa: BLE001  a damaged archive or XML part
@@ -494,20 +496,26 @@ def _docx(root) -> str:
     return _clean("\n".join(lines))
 
 
-def _sheet(root, shared: list[str]) -> str:
+def _sheet(root, shared: list[str], room: list[int]) -> str:
+    """A sheet's rows as text. `room[0]` is the characters of cell text still allowed in the whole file: a cell that
+    names a shared string is as long as the string, so the size of the file does not bound it."""
     rows = []
     for row in root.iter(f"{_S}row"):
         cells = []
         for c in row.iter(f"{_S}c"):
             kind, v = c.get("t"), c.find(f"{_S}v")
             if kind == "s" and v is not None and (v.text or "").isdigit() and int(v.text) < len(shared):
-                cells.append(shared[int(v.text)])
+                cell = shared[int(v.text)]
             elif kind == "inlineStr":
-                cells.append(_text_of_node(c, f"{_S}t"))
+                cell = _text_of_node(c, f"{_S}t")
             elif kind == "b" and v is not None:
-                cells.append("TRUE" if v.text == "1" else "FALSE")
+                cell = "TRUE" if v.text == "1" else "FALSE"
             else:
-                cells.append((v.text or "") if v is not None else "")
+                cell = (v.text or "") if v is not None else ""
+            room[0] -= len(cell) + 3
+            if room[0] < 0:
+                raise ValueError(f"the text of an Office file is larger than {MAX_OFFICE_BYTES >> 20} MiB")
+            cells.append(cell)
         if any(cells):
             rows.append(" | ".join(cells))
     return "\n".join(rows)
