@@ -78,6 +78,7 @@ bool Engine::round_begin(int running, std::string& e) {
         std::string ge;
         if (!pipe_give_back(ge) && !ge.empty()) basalt::log::warn("basalt serve", "pipe batch: chain B keeps its VRAM (%s)", ge.c_str());
     }
+    trims_due_apply();
     room_take();
     using Host = basalt::core::DecodeHostTiming;
     Host::mark(-1);
