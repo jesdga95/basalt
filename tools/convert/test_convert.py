@@ -956,6 +956,5 @@ class DryRunCliGuardTest(unittest.TestCase):
         self.assertTrue(mock_bf16.call_args[0][0].dry_run)
         self.assertFalse(out_new.exists())
 
-
 if __name__ == "__main__":
     unittest.main()
