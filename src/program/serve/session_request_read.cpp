@@ -347,6 +347,7 @@ Flow SessionRequest::read_to(int64_t to) {
         std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }
+    if (part_checkpoint(to) && to == turn_at && to != root_at && turn_anchor) mark_turn_anchor(runtime_.checks, to);
     if (after_image && can_yield && n - 1 - at > kWindowReadMax && !runtime_.halted() && yield_requested()) return park_prompt(0);
     return Flow::proceed;
 }
