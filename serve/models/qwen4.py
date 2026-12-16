@@ -118,8 +118,8 @@ class Qwen4Parser(frontend.OutputParser):
     def feed(self, delta: str, *, final: bool = False) -> list[frontend.Event]:
         return [_event_text(e) for e in super().feed(delta, final=final)]
 
-    def finish(self) -> list[frontend.Event]:
-        return [_event_text(e) for e in super().finish()]
+    def finish(self, capped: bool = False) -> list[frontend.Event]:
+        return [_event_text(e) for e in super().finish(capped)]
 
 
 class Qwen4(Qwen):

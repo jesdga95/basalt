@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 f1780c823d5022727a17f6e9e797dcaf98c3c7ef88501518d8ac1fc64ede45d6
+// table sha256 990beb98a4d428ed4e8ec914f87a88960c67860c0c12ce4b2ca8162a61d05810
 // models sha256 27409313a9addd8fc6878fe9d43672ffdec8bb84d9696dfe6da0c7adc59bfab1
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -26,6 +26,7 @@ BASALT_FLAG(conversation_cache_min_free_mib, "--conversation-cache-min-free-mib"
 BASALT_FLAG(conversation_cache_min_tokens, "--conversation-cache-min-tokens", CountI32, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_cache_prefault_mib, "--conversation-cache-prefault-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_cache_slots, "--conversation-cache-slots", CountI32, true, false, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(conversation_idle_seconds, "--conversation-idle-seconds", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(cvec_dir, "--cvec-dir", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(cvec_mode, "--cvec-mode", Choice, false, false, 0x1, 0x0, 0, "project|add", "--cvec-mode: add or project, got '{value}'", "basalt")
 BASALT_FLAG(decode_timing, "--decode-timing", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
@@ -93,9 +94,11 @@ BASALT_FLAG(mtp_window, "--mtp-window", I64, false, false, 0x1, 0x0, 0, "", "", 
 BASALT_FLAG(no_capture, "--no-capture", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(no_pool, "--no-pool", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(no_prompt_skip, "--no-prompt-skip", Switch, false, false, 0x2, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(no_prompt_split, "--no-prompt-split", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(peer_adapt_swaps, "--peer-adapt-swaps", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(peer_exclusive, "--peer-exclusive", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(peer_reserve_mib, "--peer-reserve-mib", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(peer_reserve_mib, "--peer-reserve-mib", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(plan_reclaim_mib, "--plan-reclaim-mib", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(ple_delay_us, "--ple-delay-us", F64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(ple_inflight, "--ple-inflight", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(ple_io, "--ple-io", String, false, false, 0x13, 0x0, 0, "", "", "basalt")
@@ -123,7 +126,7 @@ BASALT_FLAG(rope_scale, "--rope-scale", F64, false, false, 0xd, 0x0, 0, "", "", 
 BASALT_FLAG(rope_scaling, "--rope-scaling", String, false, false, 0xd, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(route_prior, "--route-prior", Custom, false, false, 0x53, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(route_tail_skip, "--route-tail-skip", Custom, false, false, 0x53, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(script_filter, "--script-filter", Choice, true, false, 0x0, 0x0, 0, "auto|ban-cjk|off", "--script-filter: auto, ban-cjk or off", "basalt")
+BASALT_FLAG(script_filter, "--script-filter", Choice, true, false, 0x0, 0x0, 0, "auto|ban-cjk|ban-latin|off", "--script-filter: auto, ban-cjk, ban-latin or off", "basalt")
 BASALT_FLAG(seed, "--seed", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(serve, "--serve", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(shared_expert_arena, "--shared-expert-arena", String, false, false, 0x1, 0x0, 0, "", "", "basalt")

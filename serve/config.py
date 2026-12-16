@@ -77,16 +77,24 @@ def split_engine_extras(extras: list[str]) -> list[str]:
 # engine flags that take several values, with their form; every other engine flag takes one
 # the engine flags of several values, with the names of their values
 ENGINE_VALUE_FORMS = {k: flag_table.facts(e)["parts"] for k, e in ENGINE_FLAGS.items() if flag_table.facts(e).get("form") == "two"}
+# the engine flags that take one value or a comma-separated list (form "list"): a config list is joined with commas
+ENGINE_COMMA_LISTS = frozenset(k for k, e in ENGINE_FLAGS.items() if flag_table.facts(e).get("form") == "list")
 
 
 def engine_words(key: str, value) -> list[str]:
-    """The engine words for one config entry: a switch is true (the flag) or false (nothing), a string or number is
-    one value, and a flag that takes several values (`ENGINE_VALUE_FORMS`) is a list of exactly that many. ValueError
-    otherwise."""
+    """Convert a config entry to engine CLI words.
+
+    Booleans toggle switches. Strings and numbers take one word. Lists must
+    match the flag's argument count or supply nonnegative integers joined by commas.
+    """
     name = str(key).strip().lower().replace("_", "-").removeprefix("--")
     flag = "--" + name
     if isinstance(value, bool):
         return [flag] if value else []
+    if name in ENGINE_COMMA_LISTS and isinstance(value, list):
+        if not value or not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in value):
+            raise ValueError(f"engine.{key}: expected a nonnegative integer or list of nonnegative integers, not {value!r}")
+        return [flag, ",".join(str(x) for x in value)]
     form = ENGINE_VALUE_FORMS.get(name)
     if form:
         if not isinstance(value, list) or len(value) != len(form):
@@ -377,6 +385,12 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
     for act in ap._actions:                                # a repeatable command-line option replaces the file's
         if isinstance(act, argparse._AppendAction) and getattr(a_cli, act.dest) != act.default:
             setattr(a, act.dest, getattr(a_cli, act.dest))
+    # A per-card list ("16,8", pool only) is kept aside for the replicas; everything else sees the largest count,
+    # which is also what the engine words carry until each replica swaps in its own (server.replica_configs).
+    a.max_running_cards = None
+    if isinstance(a.max_running, tuple):
+        a.max_running_cards = list(a.max_running)
+        a.max_running = max(a.max_running_cards)
     # the engine takes it as its flag (a model of one slot has none and refuses it)
     if a.max_running:
         (cli_words if a_cli.max_running else file_words).extend(["--max-running", str(a.max_running)])
@@ -393,6 +407,34 @@ def check_engine_flags(words: list[str], known: set[str] | None, where: str) -> 
             raise ValueError(f"{where}: {word[2:]} is a server setting ({word}, or \"{word[2:]}\" in a model entry)")
         if known is not None and word.startswith("--") and word not in known:
             raise ValueError(f"{where}: {word} is not an engine flag")
+
+
+INTEGER_RANGES = {"int": (-(1 << 31), (1 << 31) - 1), "i64": (-(1 << 63), (1 << 63) - 1)}
+COUNT_LIMITS = {"i32": (1 << 31) - 1, "mib": ((1 << 63) - 1) // (1024 * 1024)}
+
+
+def check_engine_values(group: list[str], where: str) -> None:
+    """ValueError for an engine flag whose whole-number word the engine would refuse, worded as the engine words it;
+    `group` is one [flag, value, ...] from engine_groups. A value below an int flag's minimum is accepted: the engine
+    raises it to that minimum."""
+    entry = ENGINE_FLAGS.get(group[0][2:]) if group and group[0].startswith("--") else None
+    facts = flag_table.facts(entry) if entry else {}
+    kind = facts.get("type")
+    if kind not in ("int", "i64", "count") or len(group) != 2:
+        return
+    flag, text = group
+    if re.fullmatch(r"-?[0-9]+", text) is None:
+        ok = False
+    else:
+        number = int(text)
+        if kind == "count":
+            ok = 0 <= number <= COUNT_LIMITS.get(facts.get("limit"), (1 << 63) - 1)
+        else:
+            low, high = INTEGER_RANGES[kind]
+            ok = low <= number <= high
+    if not ok:
+        reason = "needs a nonnegative integer within range" if kind == "count" else "needs an integer within range"
+        raise ValueError(f"{where}: {flag} {reason}")
 
 
 def engine_groups(words: list[str]) -> list[list[str]]:
@@ -538,8 +580,8 @@ def checked_sampling(req: dict) -> None:
     if rd is not None and rd is not False and not (_num(rd) and 0 <= rd <= 1):
         raise ValueError(f"relaxed_drafting: expected false or a number 0..1, not {rd!r}")
     sf_mode = req.get("script_filter")
-    if sf_mode is not None and sf_mode not in ("off", "auto", "ban-cjk"):
-        raise ValueError(f"script_filter: expected 'off', 'auto', or 'ban-cjk', not {sf_mode!r}")
+    if sf_mode is not None and sf_mode not in ("off", "auto", "ban-cjk", "ban-latin"):
+        raise ValueError(f"script_filter: expected 'off', 'auto', 'ban-cjk' or 'ban-latin', not {sf_mode!r}")
     m = req.get("mirostat")
     if m is not None and _num(m) and m > 0:
         raise ValueError("mirostat: not supported (its state spans the reply, which the speculative windows "
@@ -640,15 +682,22 @@ def kv_pool_setting(text: str) -> str:
     raise argparse.ArgumentTypeError(f"expected on, full or a count of tokens (300000, 300k, 1M; k is x1000, M is x1000000), not {text!r}")
 
 
-def running_count(text: str) -> int:
-    """argparse type: a whole number of request slots, 1..RUNNING_MAX."""
-    try:
-        n = int(text)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"expected a whole number 1..{RUNNING_MAX}, not {text!r}") from None
-    if not 1 <= n <= RUNNING_MAX:
-        raise argparse.ArgumentTypeError(f"expected 1..{RUNNING_MAX}, not {n}")
-    return n
+def running_count(text: str) -> int | tuple[int, ...]:
+    """argparse type: a whole number of request slots, 1..RUNNING_MAX; or, for `gpu-mode pool`, one such number per
+    card in the order of `gpu` ("16,8"), returned as a tuple (parse_args turns it into `max_running_cards`)."""
+    parts = [p.strip() for p in str(text).split(",")]
+    counts = []
+    for part in parts:
+        try:
+            n = int(part)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"expected a whole number 1..{RUNNING_MAX}, or one per pool card "
+                                             f"(16,8), not {text!r}") from None
+        if not 1 <= n <= RUNNING_MAX:
+            raise argparse.ArgumentTypeError(f"expected 1..{RUNNING_MAX}, not {n}")
+        counts.append(n)
+    # one number stays a plain int, so every single-count path is untouched
+    return counts[0] if len(counts) == 1 else tuple(counts)
 
 
 def budget_count(text: str) -> int:

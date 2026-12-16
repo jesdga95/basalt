@@ -268,6 +268,11 @@ struct ConversationCheckpoint {
     /// The model's running state, its parts as the model names them.
     CheckpointBytes state_a, state_b, state_c, state_d, state_e;
     uint64_t used = 0; // upstream root-pinned/LRU checkpoint retention
+    /// The turn end where the chain's latest run of exact continuations began (a request that resumed from a
+    /// checkpoint, or read from the start): a template that keeps a turn's reasoning while tool calls go on and drops
+    /// it once the next user message comes renders that next turn's history the same only up to here.  A slot keeps it
+    /// beside its root and latest turn ends.  Not stored by the disk tier.
+    bool anchor = false;
     // Ordinary layer-split checkpoints retain each device's running state.
     // Whole-session parking is currently single-GPU and rejects these parts.
     std::vector<ConversationCheckpoint> stage_parts;
@@ -291,6 +296,16 @@ inline bool conversation_keeps_latest_turn(const std::vector<ConversationCheckpo
         if (c.source == ConversationCheckpoint::kTurnEnd) turn = std::max(turn, pos);
     }
     return turn > root;
+}
+
+// The first `kept` tokens of a prompt, which the chain's conversation holds, reach the chain's anchor
+// (ConversationCheckpoint::anchor): the next user turn after a run of tool calls whose reasoning the template has since
+// dropped.  It continues that conversation from the anchor, though turn ends past it (the tool calls' own) are not on
+// its path.
+inline bool conversation_keeps_anchor(const std::vector<ConversationCheckpoint>& checkpoints, int64_t kept) {
+    for (const auto& c : checkpoints)
+        if (c.anchor && c.source == ConversationCheckpoint::kTurnEnd && (int64_t) c.ids.size() <= kept) return true;
+    return false;
 }
 
 // Identity-layout K/V pages and completed indexer rows. For streamed layers the
@@ -809,11 +824,17 @@ private:
         if (range_lock_ == nullptr) return;
         if (on) {
             const size_t cap = cap_of_ ? cap_of_() : 0;   // what the tier may hold locked, as the machine stands
+            bool refused = false;
             each_kv_range(e, [&](const void* p, size_t n) {
-                if (locked_ >= cap) return;
+                if (refused || locked_ >= cap) return;
                 const size_t ask = std::min(n, cap - locked_);
                 const size_t got = range_lock_->lock(p, ask);
-                if (got == 0) return;
+                if (got == 0) {
+                    // The OS refused to lock any bytes; stop asking for the rest of this park so a refusal
+                    // does not repeat the failing syscall for every chunk.
+                    refused = true;
+                    return;
+                }
                 locked_ranges_[p] = got;
                 locked_ += got;
             });

@@ -144,6 +144,30 @@ int run(const std::filesystem::path& dir, uint32_t rb) {
     if (!make_table(path, kRows, rb)) { std::fprintf(stderr, "cannot write %s\n", path.string().c_str()); return 2; }
     std::mt19937_64 rng(7);
 
+    // One set. Touch the oldest row, then insert a ninth. Round-robin would evict the row we touched.
+    {
+        ng::PleReader rd;
+        std::string err;
+        CHECK(!rd.open(path.string(), kHeader, kRows, 16, UINT64_MAX, err, rb), "oversized cache accepted");
+        CHECK(rd.open(path.string(), kHeader, kRows, 16, 8, err, rb), "open: %s", err.c_str());
+        auto read = [&](uint32_t row, bool hit) {
+            const auto before = rd.snapshot().cache_hits;
+            std::vector<uint8_t> out(rb);
+            auto ticket = rd.issue(&row, 1, out.data());
+            CHECK(rd.collect(ticket, err), "collect: %s", err.c_str());
+            rows_match({row}, out.data(), rb, "LRU");
+            CHECK(rd.snapshot().cache_hits == before + hit, "unexpected cache status for row %u", row);
+        };
+        for (uint32_t i = 0; i < 8; ++i) read(i, false);
+        read(0, true);
+        read(8, false);
+        read(0, true);
+        read(1, false);
+        CHECK(rd.cache_size() == 8, "eviction changed occupancy");
+        rd.close();
+        CHECK(rd.cache_size() == 0 && rd.cache_capacity() == 0, "close retained cache entries");
+    }
+
     // A window as one request, as one request per token and one per row: the same bytes.
     for (uint64_t cache : {0ull, 1ull << 14}) {
         ng::PleReader rd;
