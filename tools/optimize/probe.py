@@ -7,6 +7,7 @@ import platform
 import re
 import subprocess
 import tomllib
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -70,6 +71,7 @@ class PackInfo:
     has_mtp: bool = False
     has_dflash2: bool = False
     has_dmtp: bool = False
+    expert_types: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -458,41 +460,52 @@ _EXPERT_TYPE_NAMES: dict[int, str] = {
 }
 
 
-def _detect_quant(mf: ModelFile, meta: dict[str, Any], model_path: Path) -> str:
-    names = set(mf.names())
-    if "experts.layout" in names:
-        layout = mf.read("experts.layout").decode("utf-8", errors="replace")
-        by_type: dict[str, int] = {}
-        for line in layout.splitlines():
-            s = line.strip()
-            if not s or s.startswith("#"):
+def _iter_expert_layout(mf: ModelFile) -> Iterator[tuple[int, int, int, int]]:
+    if "experts.layout" not in set(mf.names()):
+        return
+    layout = mf.read("experts.layout").decode("utf-8", errors="replace")
+    for line in layout.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        parts = s.split()
+        if parts[0] == "e" and len(parts) >= 7:
+            try:
+                gu, down, up = int(parts[3]), int(parts[4]), int(parts[5])
+                nb = int(parts[6])
+            except ValueError:
                 continue
-            parts = s.split()
-            if parts[0] == "e" and len(parts) >= 7:
-                try:
-                    gu, down, up = int(parts[3]), int(parts[4]), int(parts[5])
-                    nb = int(parts[6])
-                except ValueError:
-                    continue
-            elif len(parts) >= 5:
-                try:
-                    gu, down = int(parts[1]), int(parts[2])
-                    nb = int(parts[4])
-                    up = int(parts[5]) if len(parts) >= 6 else gu
-                except ValueError:
-                    continue
-            else:
+        elif len(parts) >= 5:
+            try:
+                gu, down = int(parts[1]), int(parts[2])
+                nb = int(parts[4])
+                up = int(parts[5]) if len(parts) >= 6 else gu
+            except ValueError:
                 continue
-            for tid in (gu, down, up):
-                tname = _EXPERT_TYPE_NAMES.get(tid) or ("STQ" if 192 <= tid <= 220 else "")
-                if tname:
-                    by_type[tname] = by_type.get(tname, 0) + max(1, nb)
-        if by_type:
-            if len(by_type) > 1:
-                m_name = str(meta.get("name", ""))
-                if "UD-" in m_name:
-                    return m_name.split("UD-", 1)[1].split()[0]
-            return max(by_type.items(), key=lambda kv: kv[1])[0]
+        else:
+            continue
+        yield gu, down, up, nb
+
+
+def _detect_quant(
+    mf: ModelFile,
+    meta: dict[str, Any],
+    model_path: Path,
+    layout_entries: list[tuple[int, int, int, int]] | None = None,
+) -> str:
+    by_type: dict[str, int] = {}
+    entries = layout_entries if layout_entries is not None else list(_iter_expert_layout(mf))
+    for gu, down, up, nb in entries:
+        for tid in (gu, down, up):
+            tname = _EXPERT_TYPE_NAMES.get(tid) or ("STQ" if 192 <= tid <= 212 else "")
+            if tname:
+                by_type[tname] = by_type.get(tname, 0) + max(1, nb)
+    if by_type:
+        if len(by_type) > 1:
+            m_name = str(meta.get("name", ""))
+            if "UD-" in m_name:
+                return m_name.split("UD-", 1)[1].split()[0]
+        return max(by_type.items(), key=lambda kv: kv[1])[0]
 
     tensors = meta.get("tensors") or {}
     if isinstance(tensors, dict):
@@ -571,7 +584,9 @@ def _probe_pack(model_path: Path) -> PackInfo:
     info.has_dflash2 = "dflash2" in names
     info.has_dmtp = "dmtp" in names
     info.has_drafter = info.has_mtp or info.has_dflash2 or info.has_dmtp or any("draft" in n or "dfly" in n for n in names)
-    info.quant = _detect_quant(mf, meta, model_path)
+    layout_entries = list(_iter_expert_layout(mf))
+    info.quant = _detect_quant(mf, meta, model_path, layout_entries=layout_entries)
+    info.expert_types = sorted({tid for gu, down, up, _ in layout_entries for tid in (gu, down, up)})
     info.total_bytes = model_path.stat().st_size
     return info
 
@@ -588,6 +603,27 @@ def _run_gpu_plan(engine_bin: str, model_path: Path, extra_args: list[str]) -> d
             except json.JSONDecodeError:
                 pass
     return {"error": text or f"gpu-plan exited with {rc}"}
+
+
+def _is_exl3_or_stq_type(tid: int) -> bool:
+    if 192 <= tid <= 212:
+        return True
+    if 162 <= tid <= 176:
+        k2 = tid - 160
+        return k2 % 2 == 0 or k2 <= 7
+    return False
+
+
+def _qwen4exp_mode_errors(pack: PackInfo) -> dict[str, str]:
+    if pack.arch != "qwen4exp":
+        return {}
+    errors: dict[str, str] = {}
+    if any(tid == 46 for tid in pack.expert_types):
+        errors["split"] = "MXFP8 experts do not support layer split"
+    if any(_is_exl3_or_stq_type(tid) for tid in pack.expert_types):
+        errors["peer"] = "EXL3/STQ experts run on one GPU only"
+        errors["split"] = "EXL3/STQ experts run on one GPU only"
+    return errors
 
 
 def probe_system(
@@ -652,6 +688,12 @@ def probe_system(
         pool_eligible = all_fit
         if pool_eligible:
             valid_modes.append("pool")
+
+    for mode, why in _qwen4exp_mode_errors(pack).items():
+        if mode in valid_modes:
+            valid_modes.remove(mode)
+        if mode in mode_plans:
+            mode_plans[mode]["error"] = why
 
     return ProbeResult(
         hardware=hw,

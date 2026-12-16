@@ -21,7 +21,7 @@
 
 ## How it works
 
-1. **System and pack probe**: Runs `basalt doctor --json`, `basalt-bench --hardware`, `basalt --list-flags`, `data/flags.toml`, `tools/model_file.py` metadata inspection, and `basalt --gpu-plan` across single-GPU, `peer`, `split`, and `pool` topologies.
+1. **System and pack probe**: Runs `basalt doctor --json`, `basalt-bench --hardware`, `basalt --list-flags`, `data/flags.toml`, `tools/model_file.py` metadata inspection, and `basalt --gpu-plan` across single-GPU, `peer`, `split`, and `pool` topologies. Runtime mode limits that the planner does not model (for example MXFP8 experts on `qwen4exp` reject `split`, and EXL3/STQ experts reject `peer` and `split`) remove those modes from the valid list before baseline matching and factor generation.
 2. **Community baseline match**: Scores `docs/community/runs/` entries for the same model by GPU, VRAM, quant, RAM bandwidth, and topology to derive an expected throughput baseline and an anchor starting configuration. Results are filtered to the compatible topology (`single` when the pack fits in VRAM; valid multi-GPU modes otherwise); an empty filtered set is reported, not silently ignored.
 3. **Anchor trial**: Runs the baseline anchor first. If all explicit `--target-*` constraints are already met (and `--exhaustive` is not set), it finishes early.
 4. **Morris screening (`--screen`)**: Optional one-at-a-time trajectories (`mu*`, `sigma`) to identify active vs. inert knobs. Inert factors (zero effect across all elementary effects) are pinned at the anchor and active factors are ordered by effect size for the orthogonal array.

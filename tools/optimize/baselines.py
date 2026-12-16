@@ -219,10 +219,11 @@ def compare_to_baseline(
     baseline: BaselineSummary,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {"tg_pct": None, "pp_pct": None, "warnings": []}
+    best_similarity = baseline.top_matches[0].similarity if baseline.top_matches else 0.0
     if baseline.expected_decode_tps > 0 and measured_tg > 0:
         pct = 100.0 * measured_tg / baseline.expected_decode_tps
         out["tg_pct"] = round(pct, 1)
-        if pct < 75.0:
+        if pct < 75.0 and best_similarity >= 80.0:
             out["warnings"].append(
                 f"Decode {measured_tg:.1f} t/s is {pct:.0f}% of nearest community baseline "
                 f"({baseline.expected_decode_tps:.1f} t/s); check GPU power limit, PCIe link, or thermals."

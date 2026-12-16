@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from tools.optimize.baselines import match_baseline
+from tools.optimize.baselines import BaselineMatch, BaselineSummary, compare_to_baseline, match_baseline
 from tools.optimize.cli import _build_anchor, _parse_kv_pairs, discover_models, main
 from tools.optimize.doe import (
     ARRAYS,
@@ -41,9 +41,11 @@ from tools.optimize.probe import (
     PackInfo,
     ProbeResult,
     _detect_quant,
+    _iter_expert_layout,
     _kv_by_suffix,
     _lookup_models_json_max_context,
     _parse_hardware_output,
+    _probe_pack,
     classify_hardware,
     get_largest_context,
     parse_nvidia_smi_csv,
@@ -305,6 +307,78 @@ def test_quant_detection_variants():
     assert _detect_quant(FakeMF(["experts.layout"], "e 0 0 46 40 40 1000\n"), {}, Path("m.basalt")) == "NVFP4"
     dense_meta = {"tensors": {"w": {"type": "NVFP4_PLANES", "bytes": 1000}, "emb": {"type": "BF16", "bytes": 5000}}}
     assert _detect_quant(FakeMF(["gguf"]), dense_meta, Path("m.basalt")) == "NVFP4"
+
+
+def test_expert_layout_parser_probe_pack_and_exl3_boundaries(tmp_path, monkeypatch):
+    class FakeLayoutMF:
+        def __init__(self, layout):
+            self.layout = layout
+        def names(self):
+            return ["experts.layout"]
+        def read(self, name):
+            return self.layout.encode("utf-8")
+
+    assert list(_iter_expert_layout(FakeLayoutMF("0 46 40 0 1000\n"))) == [(46, 40, 46, 1000)]
+    assert list(_iter_expert_layout(FakeLayoutMF("e 0 0 46 40 40 1000\n"))) == [(46, 40, 40, 1000)]
+    assert list(_iter_expert_layout(FakeLayoutMF("# comment\n0 40 40 0 1000\n"))) == [(40, 40, 40, 1000)]
+    from tools.optimize.probe import _is_exl3_or_stq_type
+    for tid in (162, 167, 168, 176, 192, 212):
+        assert _is_exl3_or_stq_type(tid)
+    for tid in (161, 177, 191, 213):
+        assert not _is_exl3_or_stq_type(tid)
+
+    model = tmp_path / "m.basalt"
+    model.write_bytes(b"")
+    class FakePackMF:
+        def names(self):
+            return ["experts.layout"]
+        def read(self, name):
+            if name == "meta":
+                return json.dumps({"gguf_kv": {"general.architecture": "qwen4exp"}}).encode("utf-8")
+            if name == "experts.layout":
+                return b"e 0 0 46 46 46 1000\n"
+            raise KeyError(name)
+
+    monkeypatch.setattr("tools.optimize.probe.ModelFile", lambda p: FakePackMF())
+    info = _probe_pack(model)
+    assert info.quant == "MXFP8" and info.expert_types == [46]
+
+
+def test_baseline_warning_requires_similarity():
+    match = BaselineMatch(similarity=78.6, submitter="test", model="Qwen4-35B-A3B", quant="NVFP4", kv="int8",
+                          gpu_summary="2x RTX 5090", gpu_mode="peer", decode_tps=974.1, prefill_16k_tps=0.0,
+                          engine_args="--gpu 0,1 --gpu-mode peer")
+    low = BaselineSummary(model="Qwen4-35B-A3B", total_rows_for_model=1, top_matches=[match], expected_decode_tps=974.1)
+    result = compare_to_baseline(698.4, 0.0, low)
+    assert result["tg_pct"] == 71.7 and result["warnings"] == []
+    high = BaselineSummary(model="Qwen4-35B-A3B", total_rows_for_model=1,
+                           top_matches=[BaselineMatch(**{**match.__dict__, "similarity": 90.0})], expected_decode_tps=974.1)
+    assert compare_to_baseline(698.4, 0.0, high)["warnings"]
+
+
+def test_qwen4exp_expert_mode_constraints(monkeypatch):
+    from tools.optimize.probe import _qwen4exp_mode_errors, probe_system
+
+    assert _qwen4exp_mode_errors(PackInfo(path="x", arch="qwen4exp", expert_types=[46])) == {
+        "split": "MXFP8 experts do not support layer split"
+    }
+    assert _qwen4exp_mode_errors(PackInfo(path="x", arch="qwen4exp", expert_types=[192])) == {
+        "peer": "EXL3/STQ experts run on one GPU only",
+        "split": "EXL3/STQ experts run on one GPU only",
+    }
+    assert _qwen4exp_mode_errors(PackInfo(path="x", arch="deepseek41", expert_types=[192])) == {}
+
+    hw = HardwareInfo(
+        cpu_cores=16, ram_total_mib=131072, ram_available_mib=100000,
+        gpus=[GpuInfo(0, "RTX 5090", "12.0", 32607), GpuInfo(1, "RTX 5060 Ti", "12.0", 8151)],
+    )
+    monkeypatch.setattr("tools.optimize.probe._probe_hardware", lambda *a: hw)
+    monkeypatch.setattr("tools.optimize.probe._run_cmd", lambda cmd, timeout=60: (0, "--gpu\n--kv\n", ""))
+    monkeypatch.setattr("tools.optimize.probe._probe_pack", lambda p: PackInfo(path=str(p), arch="qwen4exp", model="Qwen4-35B-A3B", expert_types=[46]))
+    monkeypatch.setattr("tools.optimize.probe._run_gpu_plan", lambda engine, model, args: {"model": "Qwen4-35B-A3B", "arch": "qwen4exp", "memory": {"verdict": "fits"}, "largest_context": {}})
+    p = probe_system("/tmp/m.basalt", "engine", "bench", "device", ROOT)
+    assert "split" not in p.valid_modes and "peer" in p.valid_modes
+    assert "MXFP8" in p.mode_plans["split"]["error"]
 
 
 def test_agents_report_no_false_baseline_warning():
