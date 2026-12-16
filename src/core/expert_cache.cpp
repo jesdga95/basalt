@@ -4,6 +4,7 @@
 #include "basalt/core/expert_cache.hpp"
 
 #include <cuda_runtime.h>
+#include "basalt/core/segment_plan.hpp"
 #include "basalt/core/vmm.hpp"
 
 #include <algorithm>
@@ -316,7 +317,13 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
 }
 
 int64_t ExpertCache::elastic_bytes() const {
-    return segs_.empty() || seg_req_ > 0 ? 0 : (int64_t) reserved_ - head_end_;
+    return segs_.empty() ? 0 : (int64_t) reserved_ - head_end_;
+}
+
+std::vector<int64_t> ExpertCache::segment_ends() const {
+    std::vector<int64_t> ends(layout_.off.size());
+    for (size_t i = 0; i < ends.size(); ++i) ends[i] = layout_.off[i] + layout_.size[i];
+    return ends;
 }
 
 bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes,
