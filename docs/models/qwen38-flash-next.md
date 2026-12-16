@@ -23,8 +23,7 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
   `k8v4` and the experimental `k8v5` (928 bytes per cell against `int8`'s 1,056 and `k8v4`'s 816) trade precision for VRAM
   ([precision](../precision/qwen38-flash-next.md#measured-costs)). `--indexer-fp8` stores the QSA indexer's pooled keys
   at one byte per value, a quarter of the FP32 rows' bytes, with the decode/verify selection budget doubled as
-  compensation; measured on Qwen4-35B-A3B, accepted on this model and not measured
-  ([precision](../precision/qwen38-flash-next.md#measured-costs)).
+  compensation; measured on Qwen4-35B-A3B, accepted on this model and not measured.
 - **Experts:** the main card's cache holds the most routed ones, system RAM the rest, and an adaptive tier moves them as the
   conversation changes ([adaptive tier](../configuration/adaptive.md)).
 - **RAM:** before the RAM copy, the checkpoint blocks of one conversation (`--prompt-cache` and one for a save) are allocated
