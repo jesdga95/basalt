@@ -151,11 +151,15 @@ share per card in the order of `gpu` without changing any replica's slot count, 
 Clients use the same model alias for every request. The server sends each request to the least full replica (its
 outstanding requests over its slots, or over its pool weight when one is set; with equal denominators, the one with
 the fewest) when it has no affinity, and never to a full replica while another has a slot free. A session ID keeps the conversation on the last replica that served it.
-Without a session ID, the server prefers the replica with the longest recently seen prompt prefix. Both preferences
-yield only when the preferred replica is full and a sibling has room; when every replica is full, the request stays
-queued on the preferred one. Each response
-is generated on one GPU, so higher throughput comes from concurrent requests. `/metrics` reports the aggregate generation rate and each replica's
-GPU and state. When the router switches to another configured model, it waits for requests on every replica to finish.
+Without a session ID, the default is to prefer the replica with the longest recently seen prompt prefix. Both preferences use a
+less busy replica when the preferred replica is full and the other has room.
+
+With `--pool-spread` (config `"pool-spread": true` in `server`), requests without a session ID go to the replica
+with the fewest outstanding requests. If loads are equal, the longest shared prefix still wins. Session routing
+uses the same policy with or without this option. Spreading can require reading a prompt again on a colder replica.
+
+Each response is generated on one GPU. `/metrics` reports the aggregate generation rate and each replica's GPU and
+state. When the router switches to another configured model, it waits for requests on every replica to finish.
 
 ## Shares
 

@@ -27,6 +27,8 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
       string(APPEND CMAKE_CUDA_FLAGS " -Xcompiler=/Zc:preprocessor")
     endif()
   endif()
+  # the root project's clang-fortify pass for .cu host compiles, from the one file both configurations read
+  include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/cuda_host_flags.cmake)
   option(BUILD_TESTING "Build the parity programs" OFF)
   # the root project's `warnings` and `platform` targets, read from the one file both configurations include
   include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/platform.cmake)

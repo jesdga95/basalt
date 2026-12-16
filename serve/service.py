@@ -20,7 +20,7 @@ from serve.service_core import (KEEPALIVE_S, KV_GROW_ERR, QUOTE_CONTINUE_MAX, RA
                                 pass_effective)
 from serve.service_load import ServiceLoad
 from serve.service_status import ServiceStatus
-from serve.service_prompt import ServicePrompt
+from serve.service_prompt import ServicePrompt, continued_reply
 from serve.service_raw import ServiceRaw
 from serve.service_sleep import ServiceSleep
 from serve.service_think import ServiceThink, ThinkWatch, phase_sampling

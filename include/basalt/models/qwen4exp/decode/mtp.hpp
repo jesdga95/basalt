@@ -115,6 +115,8 @@ public:
     /// The cumulative draft rule's threshold for the next draft() chain (default: the rule's own): the device stops the
     /// chain where the rule fails with it.
     void set_cum_th(float th) { cum_th_ = th; }
+    /// At most this many drafts in the next draft() chain (0: as many as the rule keeps), on the device as on the host.
+    void set_draft_cap(int n) { draft_cap_ = n; }
     /// The threshold the host waits by: draft() returns after the drafts this rule keeps while the device (a lower
     /// `set_cum_th`) goes on with the chain; `draft_more` collects those.  Negative: the same as set_cum_th's.
     void set_host_th(float th) { host_th_ = th; }
@@ -150,6 +152,11 @@ public:
     /// `max_cells` cells, windows of `max_t` rows, load's `window` and set_stores' `stores` count: the K/V state, the
     /// working buffers and, with stores, the rows they stage. From the pack and the flags alone (--gpu-plan counts it).
     static uint64_t working_bytes(const ModelGeometry& g, int64_t k, int64_t max_cells, int max_t, int64_t window, int stores);
+    /// What load maps for set_stores' `stores` stores of `cells` cells each and the main sequence's when they are not lazy:
+    /// every page of each store's ring (store_layout), in the granules of KvArena::map_granularity. 0 without stores.
+    static uint64_t stores_bytes(const ModelGeometry& g, int64_t max_cells, int64_t cells, int stores, int max_t, int64_t window);
+    /// The page-locked host memory load's K/V state takes (qsa_state_host_bytes in the drafter's format), as working_bytes.
+    static uint64_t host_bytes(const ModelGeometry& g, int64_t max_cells, int max_t, int64_t window, int stores);
     /// The main model's embedding and head, and the verify window's final residuals (T rows, hc*n_embd each).
     bool bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err);
 
@@ -348,6 +355,7 @@ private:
     int max_t_ = 0;
     int device_ = -1;   ///< the device `load` ran on: the public calls switch to it (layer split)
     int max_drafts_ = 1 << 30;
+    int draft_cap_ = 0;   ///< set_draft_cap
     int64_t n_vocab_ = 0;
     uint64_t vram_ = 0;
     cudaStream_t cs_ = nullptr;

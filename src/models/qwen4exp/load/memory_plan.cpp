@@ -5,6 +5,7 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
@@ -444,14 +445,27 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // the MTP drafter where the block drafter does not run (run_engine): its K/V on CUDA0 counts toward the KV floor
     const core::ModelGeometry* draft_ptr = k.has_mtp ? &k.draft : nullptr;
     const bool mtp_on = draft_ptr != nullptr && spec >= 2;
+    const int64_t kv_floor_elastic = elastic_base(o, want);
     if (mtp_on && !split) {   // the draft layer, loaded before the cache (sessions): its weights, then its K/V and buffers
         c.weights += k.mtp_layer;
         c.workspace += core::MtpDrafter::working_bytes(k.draft, g.n_expert_used, want, spec, o.mtp_window, std::max(o.batch, 0));
+        // a draft K/V store per batch slot and the main sequence's, mapped whole at load unless the KV floor backs them
+        // with the slots' cells
+        if (kv_floor_elastic == 0)
+            c.workspace += core::MtpDrafter::stores_bytes(k.draft, want, want, std::max(o.batch, 0), spec, o.mtp_window);
     }
 
     // Without a layer split the solo session doubles as slot 0.
-    const int64_t kv_floor_elastic = elastic_base(o, want);
     size_sessions(c, g, want, kv_floor_elastic, o.serve ? sessions - 1 : 0);
+    // KV streaming (--kv-resident): every session's K/V, and the drafter's, page-locked in RAM. What one card's start has
+    // registered by the time it sizes its cache (the n-gram table read from RAM, the embedding, the block drafter's
+    // codebooks, those K/V copies) costs that card the mapping's page tables out of the free memory the cache is sized from.
+    if (!split) {
+        p.host.pinned += (uint64_t) (o.serve ? sessions : 1) * core::session_host_bytes(g, want) +
+                         (mtp_on ? core::MtpDrafter::host_bytes(k.draft, want, spec, o.mtp_window, std::max(o.batch, 0)) : 0);
+        const uint64_t ple = ask.req.ple_io == "ram" ? tensor_bytes(tensors, "per_layer_token_embd.weight") : 0;
+        c.workspace += core::pin_mapping_bytes(p.host.pinned + ple);
+    }
 
     // what the start allocates after the cache, beside the reserve: cache_size's late terms, from the same functions
     // (late_bytes.hpp), at the window rows the start picks from the memory free when it sizes its cache
@@ -480,6 +494,13 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                                                 (int64_t) experts_bytes, window_b);
     const uint64_t graph_budget =
         generate::batch_graph_budget(rows, sizing_free - fixed - window_b(rows) - (int64_t) experts_bytes, batch_windows);
+    // what the slots' first use takes that a cache without the elastic KV's tail leaves out for them (cache_size)
+    const uint64_t batch_first =
+        o.serve && kv_floor_elastic == 0
+            ? generate::batch_first_bytes(slot_windows, rows, graph_budget, o.batch,
+                                          batch_windows && k.dflash2 ? core::Dflash2Drafter::ring_set_bytes(k.dc) : 0,
+                                          core::vmm::granularity())
+            : 0;
     // the checkpoint pool: the conversations --prompt-cache keeps and one for a save, each a running state, up to its limit
     const uint64_t running = la.checkpoint_layers > 0 ? generate::late_bytes(la, 0, 0, false).checkpoint : 0;
     const uint64_t checkpoints = o.prompt_cache > 0 ? std::min<uint64_t>((uint64_t) o.checkpoint_pool_mib * kMiB,
@@ -491,7 +512,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         pf.pin = r.resident_pin;
         pf.expert_bytes = experts_bytes;
         const generate::LateBytes sized = generate::late_bytes(la, rows, graph_budget, false);
-        pf.cache_room = (uint64_t) std::max<int64_t>(0, sizing_free - (int64_t) c.reserve - (int64_t) (sized.held() + sized.first));
+        pf.cache_room = (uint64_t) std::max<int64_t>(0, sizing_free - (int64_t) c.reserve - (int64_t) (sized.held() + sized.first + batch_first));
         for (int64_t l = 0; l < g.n_layers; ++l)
             for (int64_t e = 0; e < g.n_expert; ++e) pf.profile_blobs.push_back((int64_t) lay.blob_size((int32_t) l, (int32_t) e));
         pf.prompt_lends = r.prefill_chunk > 0;
@@ -504,7 +525,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     const generate::LateBytes sized = generate::late_bytes(la, rows, graph_budget, false);   // what the cache is sized beside
     const generate::LateBytes held = generate::late_bytes(la, rows, graph_budget, true);    // what is out when the floor is held
-    c.runtime = serve::kPromptHandleBytes + sized.held() + sized.first;
+    c.runtime = serve::kPromptHandleBytes + sized.held() + sized.first + batch_first;
 
     int64_t on_gpus_full = 0;
     if (split) {
