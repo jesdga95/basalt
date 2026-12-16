@@ -120,7 +120,8 @@ void ram_table_shared_processes_race(const TestFile& f) {
     }
     ::close(go[0]);
     const char go_bytes[3] = {'g', 'g', 'g'};
-    (void) ::write(go[1], go_bytes, 3);
+    const ssize_t barrier_written = ::write(go[1], go_bytes, 3);
+    (void) barrier_written;
     ::close(go[1]);
     int owners = 0, attachers = 0;
     for (int i = 0; i < 3; ++i) {
