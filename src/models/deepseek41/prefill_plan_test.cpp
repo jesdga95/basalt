@@ -153,6 +153,61 @@ int main() {
         const StqPeerSplit s4 =
             plan_stq_peer_split(0.0, link, rows, rows, 16384, 5120, 24, true, 0.0, 0.0, peer_small, ram_heavy);
         CHECK(s4.pull_from_peer == 0 && s4.give_from_ram == 0);
+        // 5) Peer-side reduction: with VRAM-resident main + peer-heavy experts, pulls fewer than unreduced (P2P capped at [T])
+        const StqPeerSplit s5_unred = plan_stq_peer_split(link, link, rows, rows, 16384, 5120, 24, true, 180.0 * 550.0,
+                                                          0.0, peer_heavy, {}, /*peer_reduce=*/false);
+        const StqPeerSplit s5_red = plan_stq_peer_split(link, link, rows, rows, 16384, 5120, 24, true, 180.0 * 550.0,
+                                                        0.0, peer_heavy, {}, /*peer_reduce=*/true);
+        CHECK(s5_red.pull_from_peer < s5_unred.pull_from_peer);
+        // 6) Split-mode offload (empty peer_items, main-VRAM items with from_ram=false): offloads ~35-50% to idle partner
+        std::vector<StqPeerItem> split_vram(384, {340, blob, /*from_ram=*/false});
+        const StqPeerSplit s6 = plan_stq_peer_split(link, link, rows, rows, 16384, 5120, 24, true, 0.0, 0.0, {},
+                                                    split_vram, /*peer_reduce=*/true);
+        CHECK(s6.pull_from_peer == 0);
+        CHECK(s6.give_from_ram > 100 && s6.give_from_ram < 250);
+        // 7) Split-mode with weaker partner offloads fewer experts than symmetric partner
+        const StqPeerSplit s7 = plan_stq_peer_split(link, link * 0.5, rows, rows * 0.25, 16384, 5120, 24, true, 0.0,
+                                                    0.0, {}, split_vram, /*peer_reduce=*/true);
+        CHECK(s7.give_from_ram < s6.give_from_ram);
+    }
+
+    // STQ peer prefill reserve: covers at least the smallest chunk candidate's footprint + runtime slack + tier slack
+    // across both uniform and mixed-rate v8 packs (issue #2622).
+    {
+        StqPeerDims sp;
+        sp.n_embd = 5120;
+        sp.n_ff = 1536;
+        sp.max_tokens = kMaxChunk;
+        sp.max_rows = (int64_t) kMaxChunk * 8;
+        sp.max_blob_bytes = 10ull << 20;
+        sp.fused_scratch_bytes = 2ull << 20;
+        sp.fused_plan_bytes = 64;
+
+        const uint64_t fp_min = stq_peer_footprint(sp, kStqPeerMinChunkRows);
+        const uint64_t fp_max = stq_peer_footprint(sp, 2048);
+        const uint64_t res = stq_peer_reserve_bytes(sp);
+        CHECK(fp_min > (448ull << 20));   // the old flat 448 MiB constant was already smaller than footprint(512)
+        CHECK(fp_max > fp_min);
+        CHECK(res == fp_min + kStqPeerSlackBytes + kStqPeerTierSlackBytes);
+        // After open_slots/allocator overhead up to kStqPeerTierSlackBytes, open()'s check still passes.
+        CHECK(res - kStqPeerTierSlackBytes >= fp_min + kStqPeerSlackBytes);
+
+        // Larger mixed-rate v8 blob grows the reserve by 2 * delta (double-buffered d_blob_[2]).
+        StqPeerDims v8 = sp;
+        v8.max_blob_bytes = 35ull << 20;
+        CHECK(stq_peer_reserve_bytes(v8) - res == 2 * (v8.max_blob_bytes - sp.max_blob_bytes));
+
+        // Optional peer-side reduction buffers grow footprint(with_acc=true) without changing the required reserve.
+        const uint64_t fp_acc = stq_peer_footprint(sp, kStqPeerMinChunkRows, /*with_acc=*/true);
+        const uint64_t acc_delta = (uint64_t) sp.max_tokens * (uint64_t) sp.n_embd * 4 + 2 * (uint64_t) sp.max_rows * 4;
+        CHECK(fp_acc == fp_min + acc_delta);
+        CHECK(stq_peer_reserve_bytes(sp) == res);
+
+        // Invalid dimensions yield 0.
+        StqPeerDims bad = sp;
+        bad.max_tokens = 0;
+        CHECK(stq_peer_footprint(bad, kStqPeerMinChunkRows) == 0);
+        CHECK(stq_peer_reserve_bytes(bad) == 0);
     }
 
     if (g_fail) return 1;

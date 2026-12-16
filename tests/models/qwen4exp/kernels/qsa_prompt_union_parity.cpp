@@ -23,6 +23,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
+#include "nvfp4_oracle.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -81,41 +82,78 @@ k::QsaShapes shapes() {
     return s;
 }
 
-// random int8 K/V for ctx cells behind a shuffled page table, host and device copies
+void fwht256_host(double* x) {
+    for (int s = 1; s < 256; s *= 2)
+        for (int i = 0; i < 256; i += 2 * s)
+            for (int j = 0; j < s; ++j) {
+                const double a = x[i + j], b = x[i + j + s];
+                x[i + j] = a + b;
+                x[i + j + s] = a - b;
+            }
+    for (int i = 0; i < 256; ++i) x[i] *= (1.0 / 16.0);
+}
+
+// random int8 or NVFP4 K/V for ctx cells behind a shuffled page table, host and device copies
 struct Pools {
     int64_t ctx = 0;
+    bool fp4 = false;
     std::vector<int8_t> kq, vq;
     std::vector<uint16_t> ks, vs;
+    std::vector<k::block_q4_0> kf4, vf4;
     std::vector<int32_t> table;
     k::QsaAttnPools dev;
-    Pools(int64_t cells, uint64_t seed) : ctx(cells) {
+    Pools(int64_t cells, uint64_t seed, bool fp4_ = false) : ctx(cells), fp4(fp4_) {
         const k::QsaShapes s = shapes();
         const int64_t pages = (ctx + s.page_size - 1) / s.page_size, rows = pages * s.n_head_kv * s.page_size;
         std::mt19937_64 rng(seed);
-        kq.resize(rows * HD); vq.resize(rows * HD); ks.resize(rows * 4); vs.resize(rows * 4);
-        // codes in [-127, 127], eight from a draw
-        for (auto* v : {&kq, &vq})
-            for (size_t i = 0; i < v->size(); i += 8) {
-                uint64_t x = rng();
-                for (size_t j = 0; j < 8 && i + j < v->size(); ++j, x >>= 8)
-                    (*v)[i + j] = (int8_t) ((x & 0xff) == 0x80 ? 0x81 : (x & 0xff));
-            }
-        std::uniform_real_distribution<float> sc(0.005f, 0.03f);
-        for (auto& x : ks) x = f2h(sc(rng));
-        for (auto& x : vs) x = f2h(sc(rng));
         table.resize(pages);
         for (int64_t i = 0; i < pages; ++i) table[i] = (int32_t) i;
         std::shuffle(table.begin(), table.end(), rng);
-        dev.k_q = up(kq); dev.v_q = up(vq); dev.k_scale = up(ks); dev.v_scale = up(vs);
+        if (fp4) {
+            std::normal_distribution<float> nd(0.f, 1.f);
+            kf4.resize((size_t) rows * 8);
+            vf4.resize((size_t) rows * 8);
+            std::vector<float> vals(32);
+            for (auto* pool : {&kf4, &vf4})
+                for (auto& b : *pool) {
+                    for (auto& x : vals) x = nd(rng) * 1.5f;
+                    nvfp4::block_from_values(vals.data(), b);
+                }
+            dev.k_q4 = reinterpret_cast<uint8_t*>(up(kf4));
+            dev.v_q4 = reinterpret_cast<uint8_t*>(up(vf4));
+            dev.kv_fp4 = true;
+        } else {
+            kq.resize(rows * HD); vq.resize(rows * HD); ks.resize(rows * 4); vs.resize(rows * 4);
+            // codes in [-127, 127], eight from a draw
+            for (auto* v : {&kq, &vq})
+                for (size_t i = 0; i < v->size(); i += 8) {
+                    uint64_t x = rng();
+                    for (size_t j = 0; j < 8 && i + j < v->size(); ++j, x >>= 8)
+                        (*v)[i + j] = (int8_t) ((x & 0xff) == 0x80 ? 0x81 : (x & 0xff));
+                }
+            std::uniform_real_distribution<float> sc(0.005f, 0.03f);
+            for (auto& x : ks) x = f2h(sc(rng));
+            for (auto& x : vs) x = f2h(sc(rng));
+            dev.k_q = up(kq); dev.v_q = up(vq); dev.k_scale = up(ks); dev.v_scale = up(vs);
+        }
         dev.page_table = up(table);
     }
     ~Pools() {
         for (const void* p : {(const void*) dev.k_q, (const void*) dev.v_q, (const void*) dev.k_scale,
-                              (const void*) dev.v_scale, (const void*) dev.page_table})
+                              (const void*) dev.v_scale, (const void*) dev.k_q4, (const void*) dev.v_q4,
+                              (const void*) dev.page_table})
             cudaFree(const_cast<void*>(p));
     }
-    double val(bool key, int64_t row, int64_t d) const {
-        return (double) (key ? kq : vq)[row * HD + d] * h2f((key ? ks : vs)[row * 4 + d / 64]);
+    void row_vals(bool key, int64_t row, double* out) const {
+        if (fp4) {
+            const k::block_q4_0* blks = (key ? kf4 : vf4).data() + row * 8;
+            for (int b = 0; b < 8; ++b)
+                for (int d = 0; d < 32; ++d) out[b * 32 + d] = nvfp4::value_of(blks[b], d);
+            fwht256_host(out);
+        } else {
+            for (int64_t d = 0; d < HD; ++d)
+                out[d] = (double) (key ? kq : vq)[row * HD + d] * h2f((key ? ks : vs)[row * 4 + d / 64]);
+        }
     }
 };
 
@@ -299,13 +337,15 @@ double reference(const Call& c, const Pools& p, const std::vector<float>& q, int
     out.assign((size_t) (NH * HD), 0.0);
     double big = 0;
     std::vector<double> sco((size_t) w);
+    double row_kv[HD];
     for (int64_t h = 0; h < NH; ++h) {
         const int64_t kvh = h / (NH / NKV);
         double mx = -1e300;
         for (int64_t j = 0; j < w; ++j) {
             const int64_t cell = sel[j], row = ((int64_t) p.table[cell / PS] * NKV + kvh) * PS + cell % PS;
+            p.row_vals(true, row, row_kv);
             double a = 0;
-            for (int64_t d = 0; d < HD; ++d) a += (double) q[(i * NH + h) * HD + d] * p.val(true, row, d);
+            for (int64_t d = 0; d < HD; ++d) a += (double) q[(i * NH + h) * HD + d] * row_kv[d];
             sco[j] = a / 16.0;
             mx = std::max(mx, sco[j]);
         }
@@ -313,7 +353,8 @@ double reference(const Call& c, const Pools& p, const std::vector<float>& q, int
         for (auto& x : sco) { x = std::exp(x - mx); l += x; }
         for (int64_t j = 0; j < w; ++j) {
             const int64_t cell = sel[j], row = ((int64_t) p.table[cell / PS] * NKV + kvh) * PS + cell % PS;
-            for (int64_t d = 0; d < HD; ++d) out[h * HD + d] += sco[j] * p.val(false, row, d);
+            p.row_vals(false, row, row_kv);
+            for (int64_t d = 0; d < HD; ++d) out[h * HD + d] += sco[j] * row_kv[d];
         }
         for (int64_t d = 0; d < HD; ++d) big = std::max(big, std::fabs(out[h * HD + d] /= l));
     }
@@ -323,10 +364,10 @@ double reference(const Call& c, const Pools& p, const std::vector<float>& q, int
 enum class Expect { Both, Depth, SplitOnly, Any };
 
 // checks 1-3 on one synthetic call
-bool check(const char* name, int64_t ctx, int64_t nq, bool aligned, Expect expect, int samples) {
+bool check(const char* name, int64_t ctx, int64_t nq, bool aligned, Expect expect, int samples, bool fp4 = false) {
     std::mt19937 rng(77 + (unsigned) ctx + (unsigned) nq);
     const Call c = make_selections(ctx, nq, rng);
-    const Pools p(ctx, 1000 + (uint64_t) ctx);
+    const Pools p(ctx, 1000 + (uint64_t) ctx, fp4);
     Dev d(nq, c.cap, 2000 + (uint64_t) nq);
     d.load(c);
     const std::vector<float> rows = d.rows(p, 0, nq);
@@ -530,7 +571,7 @@ int bench(const std::string& path, const std::vector<int64_t>& layers, bool band
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::setvbuf(stdout, nullptr, _IOLBF, 0);   // a line at a time under a job's log
+    std::setvbuf(stdout, nullptr, _IONBF, 0);   // keep the progress visible when stdout is a pipe
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
         std::printf("no CUDA device: skipped\n");
@@ -572,6 +613,10 @@ int main(int argc, char** argv) {
                               {"identity edge", 2100, 120, false, Expect::Any}};             // every cell, then sparse
         for (const Case& cs : cases)
             if (!check(cs.name, cs.ctx, cs.nq, cs.aligned, sweep ? Expect::Any : cs.expect, 16)) ++fails;
+        for (int i = 0; i < 4; ++i) {
+            const char* nv4_names[] = {"nvfp4 16K", "nvfp4 tail", "nvfp4 across the depth", "nvfp4 deep"};
+            if (!check(nv4_names[i], cases[i].ctx, cases[i].nq, cases[i].aligned, Expect::Any, 16, true)) ++fails;
+        }
     }
     if (!dump.empty() && do_bench) fails += bench(dump, layers, bands, reps, max_tiles);
     std::printf("FAILURES: %d\n", fails);

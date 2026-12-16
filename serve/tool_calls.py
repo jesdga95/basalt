@@ -231,6 +231,31 @@ def _is_string_choice_union(schema: dict) -> bool:
     return True
 
 
+def _is_bare_type_union(schema: dict) -> tuple[bool, bool]:
+    """Match schema.cpp's bare_type_union(): a oneOf/anyOf union whose branches carry only type/title/description
+    and include "string", returning (True, null) like the type list it spells."""
+    forms = schema.keys() & {"oneOf", "anyOf"}
+    if len(forms) != 1 or any(k in schema for k in ("type", "enum", "const", "properties", "items", "allOf")):
+        return False, False
+    branches = schema[next(iter(forms))]
+    if not isinstance(branches, list) or not branches:
+        return False, False
+    text = null = False
+    for b in branches:
+        if not isinstance(b, dict) or (b.keys() - {"type", "title", "description"}):
+            return False, False
+        bt = b.get("type")
+        if isinstance(bt, str):
+            types = [bt]
+        elif isinstance(bt, list) and bt and all(isinstance(x, str) for x in bt):
+            types = bt
+        else:
+            return False, False
+        text = text or "string" in types
+        null = null or "null" in types
+    return (True, null) if text else (False, False)
+
+
 def _text_kinds(schema) -> tuple[bool, bool]:
     """(text, null) for a parameter schema: whether the grammar lets the model write it as raw text (an all-string
     enum, finite string choices, type "string", a type list naming "string", or a union of plain strings and null),
@@ -249,6 +274,9 @@ def _text_kinds(schema) -> tuple[bool, bool]:
         return False, False
     if _is_string_choice_union(schema):
         return True, False
+    bare_text, bare_null = _is_bare_type_union(schema)
+    if bare_text:
+        return True, bare_null
     union = [schema[k] for k in ("anyOf", "oneOf", "allOf") if isinstance(schema.get(k), list)]
     if len(union) != 1 or not union[0] or ("allOf" in schema and len(union[0]) != 1):
         return False, False

@@ -11,6 +11,7 @@
 #include "basalt/core/window_parts.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/model/kv_formats.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/model/peer_hooks.hpp"
 #include "basalt/model/prefill_yield.hpp"
@@ -105,7 +106,8 @@ struct LoadRequest {
     int pool_workers = 0;             ///< CPU pool workers (0: the start-up pick, program::auto_pool_workers)
     kernels::cpu::PoolAffinity pool_affinity = kernels::cpu::PoolAffinity::All;
     bool pool_affinity_given = false;
-    int peer_reserve_mib = 600;       ///< VRAM a second card leaves free
+    int peer_reserve_mib = 600;       ///< default reserve per peer
+    std::vector<int> peer_reserves_mib; ///< reserves in peer order
     bool prompt_skip = true;          ///< a prompt's far rows may stop at the layer a model says is the last they matter to
     int vram_reserve_mib = 0;         ///< VRAM the main card leaves free beyond what the model needs (0: none)
     bool vram_reserve_given = false;  ///< --vram-reserve-mib passed on the command line (honour even below a model's default floor)
@@ -461,13 +463,6 @@ public:
     virtual Result kv_back(int64_t positions) { (void) positions; return {}; }
     /// Gives the pool back the cells past `positions` (0: the conversation left the card).
     virtual void kv_trim(int64_t positions) { (void) positions; }
-    /// The device bytes of KV pages this session maps on card `card` to back `positions` positions (its caches' cells and fixed
-    /// regions, allocation rounding included); 0 without a KV pool. The size of a --kv-pool floor.
-    virtual uint64_t kv_floor_bytes(int card, int64_t positions) const { (void) card; (void) positions; return 0; }
-    /// The device bytes the start still places on card `card` once a --kv-pool floor is held there: the expert tier's least
-    /// placement (core::ExpertTier::least_free) and what this session stages on the card before the tier opens. 0 for a model
-    /// that holds its floor after everything else is placed.
-    virtual uint64_t kv_floor_after(int card) const { (void) card; return 0; }
     /// The pool's figures for the log, empty without a pool: its bytes, what is free and what this session backs.
     virtual std::string kv_pool_line() const { return {}; }
     /// The device bytes the model's experts want beyond what the cards have free once this session's cells back
@@ -560,6 +555,8 @@ struct TokenNames {
 
 class FlagArgs;
 struct FlagRow;     // flag_table.hpp
+struct MemoryAsk;   // memory_plan.hpp
+struct MemoryPlan;
 struct FlagValue;
 
 class ModelAdapter {
@@ -586,6 +583,9 @@ public:
         (void) o; (void) cards;
         return std::nullopt;
     }
+    /// The KV cache formats --kv takes, default first, experimental ones marked: the one list the model's flag check, the
+    /// plan answer and the bench read. Empty for a model that takes no --kv.
+    virtual KvFormats kv_formats() const { return {}; }
     /// The verify window a start with these flags runs (0: plain decode), once finish_flags() has run.
     virtual int planned_spec(const program::CommonOptions& o) const;
     /// The flags the quality gate starts this model with, space separated.
@@ -651,6 +651,10 @@ public:
     }
     /// After the last flag: what the model's flags imply; an exit code when they conflict.
     virtual std::optional<int> finish_flags(program::CommonOptions& o) const { (void) o; return std::nullopt; }
+    /// The dry run of the start `ask` describes (memory_plan.hpp): every byte it would place on each card and in host RAM,
+    /// sized by the rules the start sizes by, from the pack's meta and index sections alone. A model without one sets
+    /// `out.reason` (the default).
+    virtual void plan_memory(const MemoryAsk& ask, MemoryPlan& out) const;
 };
 
 /// Registry of adapters by architecture name. Registration is explicit (`models::register_builtin_models()`

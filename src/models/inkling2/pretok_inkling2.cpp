@@ -16,22 +16,32 @@
 #include "unicode_flags.hpp"
 
 #include <algorithm>
-#include <utility>
+#include <array>
 
 namespace basalt::models::inkling2 {
 
 using program::tokenizer::cpt_flag_table;
+using program::tokenizer::DecodedCp;
 using program::tokenizer::decode_cp;
+using program::tokenizer::is_ascii_digit;
+using program::tokenizer::is_ascii_letter;
+using program::tokenizer::kAsciiFlags;
 using program::tokenizer::kLetter;
 using program::tokenizer::kMark;
 using program::tokenizer::kNumber;
 using program::tokenizer::kWhitespace;
+using program::tokenizer::peek_cp;
 
 namespace {
 
+struct CaseRun {
+    uint32_t first;
+    uint8_t second;
+};
+
 // Runs of letter case classes: the first code point of a run and its class, 1 for Lu and Lt, 2 for Ll, 3 for Lm and Lo,
 // 0 for everything else. Derived from the Unicode Character Database 16.0 (Python's unicodedata).
-constexpr std::pair<uint32_t, uint8_t> kCaseRuns[] = {
+constexpr CaseRun kCaseRuns[] = {
     {0x000000, 0}, {0x000041, 1}, {0x00005B, 0}, {0x000061, 2}, {0x00007B, 0}, {0x0000AA, 3}, {0x0000AB, 0}, {0x0000B5, 2},
     {0x0000B6, 0}, {0x0000BA, 3}, {0x0000BB, 0}, {0x0000C0, 1}, {0x0000D7, 0}, {0x0000D8, 1}, {0x0000DF, 2}, {0x0000F7, 0},
     {0x0000F8, 2}, {0x000100, 1}, {0x000101, 2}, {0x000102, 1}, {0x000103, 2}, {0x000104, 1}, {0x000105, 2}, {0x000106, 1},
@@ -355,130 +365,307 @@ constexpr std::pair<uint32_t, uint8_t> kCaseRuns[] = {
     {0x02F800, 3}, {0x02FA1E, 0}, {0x030000, 3}, {0x03134B, 0}, {0x031350, 3}, {0x0323B0, 0},
 };
 
-uint8_t case_class(uint32_t c) {
+std::array<uint8_t, 0x10000u / 4u> build_bmp_case() {
+    std::array<uint8_t, 0x10000u / 4u> t{};
+    const size_t n = std::size(kCaseRuns);
+    for (size_t i = 0; i < n && kCaseRuns[i].first < 0x10000u; ++i) {
+        const uint32_t lo = kCaseRuns[i].first;
+        const uint32_t hi = (i + 1 < n && kCaseRuns[i + 1].first < 0x10000u) ? kCaseRuns[i + 1].first : 0x10000u;
+        const uint8_t v = kCaseRuns[i].second;
+        if (v == 0) continue;
+        for (uint32_t c = lo; c < hi; ++c) {
+            t[c >> 2] = (uint8_t) (t[c >> 2] | (uint8_t) (v << ((c & 3u) * 2u)));
+        }
+    }
+    return t;
+}
+
+const uint8_t* bmp_case_table() {
+    static const std::array<uint8_t, 0x10000u / 4u> table = build_bmp_case();
+    return table.data();
+}
+
+uint8_t case_class_non_ascii(uint32_t c, const uint8_t* bmp) {
+    if (c < 0x10000u) return (uint8_t) ((bmp[c >> 2] >> ((c & 3u) * 2u)) & 3u);
     const auto* end = std::end(kCaseRuns);
     const auto* it = std::upper_bound(std::begin(kCaseRuns), end, c,
-                                      [](uint32_t v, const std::pair<uint32_t, uint8_t>& r) { return v < r.first; });
+                                      [](uint32_t v, const CaseRun& r) { return v < r.first; });
     return it == std::begin(kCaseRuns) ? 0 : (it - 1)->second;
 }
 
-struct Text {
-    std::vector<uint32_t> cp;
-    std::vector<uint16_t> fl;
-    std::vector<uint8_t> cc;   // case class of a letter (a letter the case table does not know counts as both)
-    std::vector<size_t> off;   // byte offset of each code point, then the size
-    size_t n() const { return cp.size(); }
-    bool letter(size_t i) const { return (fl[i] & kLetter) != 0; }
-    bool mark(size_t i) const { return (fl[i] & kMark) != 0; }
-    bool number(size_t i) const { return (fl[i] & kNumber) != 0; }
-    bool space(size_t i) const { return (fl[i] & kWhitespace) != 0; }
-    bool newline(size_t i) const { return cp[i] == '\r' || cp[i] == '\n'; }
-    // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}] and [\p{Ll}\p{Lm}\p{Lo}\p{M}]
-    bool upper(size_t i) const { return mark(i) || (letter(i) && cc[i] != 2); }
-    bool lower(size_t i) const { return mark(i) || (letter(i) && cc[i] != 1); }
-    // [^\r\n\p{L}\p{N}]
-    bool lead(size_t i) const { return !newline(i) && !letter(i) && !number(i); }
-};
-
-// (?i:'s|'t|'re|'ve|'m|'ll|'d)? at i: the code points it takes
-size_t contraction(const Text& t, size_t i) {
-    if (i + 1 >= t.n() || t.cp[i] != '\'') return 0;
-    auto lc = [&](size_t j) { return j < t.n() && t.cp[j] < 128 ? (uint32_t) (t.cp[j] | 0x20) : 0u; };
-    const uint32_t a = lc(i + 1), b = lc(i + 2);
-    if (a == 's' || a == 't') return 2;
-    if ((a == 'r' || a == 'v') && b == 'e') return 3;
-    if (a == 'm') return 2;
-    if (a == 'l' && b == 'l') return 3;
-    if (a == 'd') return 2;
-    return 0;
+// 2-bit membership mask: bit 0 = upper/other/mark (A), bit 1 = lower/other/mark (B).
+inline uint8_t letter_mask_non_ascii(uint32_t c, uint16_t fl, const uint8_t* bmp) {
+    if (fl & kMark) return 3u;
+    if (!(fl & kLetter)) return 0u;
+    const uint8_t cc = case_class_non_ascii(c, bmp);
+    return cc == 1u ? 1u : cc == 2u ? 2u : 3u;
 }
 
-// The letter alternatives at j (after the optional lead): 0 when they do not match.
-size_t letters_upper_lower(const Text& t, size_t j) {   // [A]*[B]+, the A run giving back what B+ needs
-    size_t run_a = 0;
-    while (j + run_a < t.n() && t.upper(j + run_a)) ++run_a;
-    for (size_t k = run_a + 1; k-- > 0;) {
-        if (j + k >= t.n() || !t.lower(j + k)) continue;
-        size_t run_b = 0;
-        while (j + k + run_b < t.n() && t.lower(j + k + run_b)) ++run_b;
-        return k + run_b;
+inline bool is_ascii_upper(uint8_t b) { return ((uint32_t) b - 'A') <= 25u; }
+inline bool is_ascii_lower(uint8_t b) { return ((uint32_t) b - 'a') <= 25u; }
+
+// (?i:'s|'t|'re|'ve|'m|'ll|'d)? at byte offset `end`: returns updated byte offset.
+inline size_t apply_contraction(const uint8_t* s, size_t size, size_t end) {
+    if (end + 1 >= size || s[end] != '\'') return end;
+    const uint8_t b1 = s[end + 1];
+    if (b1 >= 0x80) return end;
+    const uint32_t a = (uint32_t) (b1 | 0x20);
+    if (a == 's' || a == 't' || a == 'm' || a == 'd') return end + 2;
+    if (end + 2 < size) {
+        const uint8_t b2 = s[end + 2];
+        if (b2 < 0x80) {
+            const uint32_t b = (uint32_t) (b2 | 0x20);
+            if (((a == 'r' || a == 'v') && b == 'e') || (a == 'l' && b == 'l')) return end + 3;
+        }
     }
-    return 0;
+    return end;
 }
 
-size_t letters_upper_then(const Text& t, size_t j) {   // [A]+[B]*
-    size_t run_a = 0;
-    while (j + run_a < t.n() && t.upper(j + run_a)) ++run_a;
-    if (run_a == 0) return 0;
-    size_t run_b = 0;
-    while (j + run_a + run_b < t.n() && t.lower(j + run_a + run_b)) ++run_b;
-    return run_a + run_b;
+inline size_t scan_lower_tail(const uint8_t* s, size_t size, const uint16_t* table, const uint8_t* bmp, size_t p) {
+    while (p < size) {
+        while (p < size && is_ascii_lower(s[p])) ++p;
+        if (p >= size || s[p] < 0x80) break;
+        const uint8_t b = s[p];
+        if (b >= 0xE4 && b <= 0xEA && p + 2 < size &&
+            (((uint32_t) (s[p + 1] ^ 0x80) | (uint32_t) (s[p + 2] ^ 0x80)) < 0x40u)) {
+            const uint32_t c = ((uint32_t) (b & 0x0F) << 12) | ((uint32_t) (s[p + 1] & 0x3F) << 6) |
+                               (uint32_t) (s[p + 2] & 0x3F);
+            if (c >= 0x4E00u && c < 0xA48Du) {
+                p += 3;
+                continue;
+            }
+        }
+        size_t len = 0;
+        const uint32_t c = decode_cp(s, size, p, len);
+        if (!(letter_mask_non_ascii(c, table[c], bmp) & 2u)) break;
+        p += len;
+    }
+    return p;
 }
 
-size_t match(const Text& t, size_t i) {
-    for (auto alt : {letters_upper_lower, letters_upper_then}) {
-        for (size_t lead : {(size_t) 1, (size_t) 0}) {
-            if (lead && (!t.lead(i) || i + 1 >= t.n())) continue;
-            const size_t m = alt(t, i + lead);
-            if (m == 0) continue;
-            const size_t end = i + lead + m;
-            return lead + m + contraction(t, end);
+// Matches [A]*[B]+ starting at byte offset `j` without backtracking by tracking the last char in A and B.
+// Sets `upper_run_end` to the end of the maximal [A]* prefix: if this returns 0, then no char at `upper_run_end`
+// is in B, so [A]+[B]* matches iff `upper_run_end > j` and ends at `upper_run_end`.
+inline size_t scan_upper_lower(const uint8_t* s, size_t size, const uint16_t* table, const uint8_t* bmp,
+                               size_t j, size_t& upper_run_end) {
+    if (j < size && is_ascii_lower(s[j])) {
+        upper_run_end = j;
+        size_t p = j + 1;
+        while (p < size && is_ascii_lower(s[p])) ++p;
+        if (p >= size || s[p] < 0x80) return p;
+        return scan_lower_tail(s, size, table, bmp, p);
+    }
+
+    size_t p = j;
+    size_t last_both_end = 0;
+    while (p < size) {
+        while (p < size && is_ascii_upper(s[p])) ++p;
+        if (p >= size || s[p] < 0x80) break;
+        const uint8_t b = s[p];
+        if (b >= 0xE4 && b <= 0xEA && p + 2 < size &&
+            (((uint32_t) (s[p + 1] ^ 0x80) | (uint32_t) (s[p + 2] ^ 0x80)) < 0x40u)) {
+            const uint32_t c = ((uint32_t) (b & 0x0F) << 12) | ((uint32_t) (s[p + 1] & 0x3F) << 6) |
+                               (uint32_t) (s[p + 2] & 0x3F);
+            if (c >= 0x4E00u && c < 0xA48Du) {
+                p += 3;
+                last_both_end = p;
+                continue;
+            }
+        }
+        size_t len = 0;
+        const uint32_t c = decode_cp(s, size, p, len);
+        const uint8_t m = letter_mask_non_ascii(c, table[c], bmp);
+        if (!(m & 1u)) break;
+        p += len;
+        if (m & 2u) last_both_end = p;
+    }
+    upper_run_end = p;
+
+    if (p < size) {
+        if (is_ascii_lower(s[p])) {
+            ++p;
+            while (p < size && is_ascii_lower(s[p])) ++p;
+            if (p >= size || s[p] < 0x80) return p;
+            return scan_lower_tail(s, size, table, bmp, p);
+        }
+        if (s[p] >= 0x80) {
+            size_t len = 0;
+            const uint32_t c = decode_cp(s, size, p, len);
+            if (letter_mask_non_ascii(c, table[c], bmp) & 2u) {
+                return scan_lower_tail(s, size, table, bmp, p + len);
+            }
         }
     }
-    if (t.number(i)) {   // \p{N}{1,3}
-        size_t n = 1;
-        while (n < 3 && i + n < t.n() && t.number(i + n)) ++n;
-        return n;
-    }
-    {   //  ?[^\s\p{L}\p{N}]+[\r\n/]*
-        auto other = [&](size_t j) { return j < t.n() && !t.space(j) && !t.letter(j) && !t.number(j); };
-        size_t s = (t.cp[i] == ' ' && other(i + 1)) ? 1 : 0;
-        if (other(i + s)) {
-            size_t n = s;
-            while (other(i + n)) ++n;
-            while (i + n < t.n() && (t.newline(i + n) || t.cp[i + n] == '/')) ++n;
-            return n;
-        }
-    }
-    if (t.space(i)) {
-        size_t run = 0, last_nl = 0;
-        while (i + run < t.n() && t.space(i + run)) {
-            ++run;
-            if (t.newline(i + run - 1)) last_nl = run;
-        }
-        if (last_nl) return last_nl;                  // \s*[\r\n]+
-        if (i + run == t.n()) return run;             // \s+(?!\S) at the end
-        if (run > 1) return run - 1;                  // \s+(?!\S): the last space stays for the next piece
-        return 1;                                     // \s+
-    }
-    return 0;
+    return last_both_end;
 }
 
 }  // namespace
 
 void pretok_inkling2(const char* text, size_t size, std::vector<size_t>& ends) {
     ends.clear();
-    const uint8_t* s = (const uint8_t*) text;
+    if (!text || size == 0) return;
+    if (ends.capacity() < size / 3 + 16) ends.reserve(size / 3 + 16);
+    const uint8_t* s = reinterpret_cast<const uint8_t*>(text);
     const uint16_t* table = cpt_flag_table();
-    Text t;
-    for (size_t i = 0; i < size;) {
-        size_t len = 0;
-        const uint32_t c = decode_cp(s, size, i, len);
-        const uint16_t f = c < 0x110000 ? table[c] : 0;
-        uint8_t cc = (f & kLetter) ? case_class(c) : 0;
-        if ((f & kLetter) && cc == 0) cc = 3;
-        t.cp.push_back(c);
-        t.fl.push_back(f);
-        t.cc.push_back(cc);
-        t.off.push_back(i);
-        i += len;
-    }
-    t.off.push_back(size);
-    for (size_t i = 0; i < t.n();) {
-        size_t n = match(t, i);
-        if (n == 0) n = 1;   // a code point no alternative takes is a piece of its own
-        i += n;
-        ends.push_back(t.off[i]);
+    const uint8_t* bmp = bmp_case_table();
+    constexpr uint16_t kNotOther = kWhitespace | kLetter | kNumber;
+
+    for (size_t pos = 0; pos < size;) {
+        const uint8_t b0 = s[pos];
+        if (b0 == ' ' && pos + 1 < size && is_ascii_lower(s[pos + 1])) {
+            size_t q = pos + 2;
+            while (q < size && is_ascii_lower(s[q])) ++q;
+            if (q < size && s[q] >= 0x80) q = scan_lower_tail(s, size, table, bmp, q);
+            pos = apply_contraction(s, size, q);
+            ends.push_back(pos);
+            continue;
+        }
+        if (is_ascii_lower(b0)) {
+            size_t q = pos + 1;
+            while (q < size && is_ascii_lower(s[q])) ++q;
+            if (q < size && s[q] >= 0x80) q = scan_lower_tail(s, size, table, bmp, q);
+            pos = apply_contraction(s, size, q);
+            ends.push_back(pos);
+            continue;
+        }
+        DecodedCp cur;
+        if (b0 < 0x80) {
+            cur = {b0, kAsciiFlags[b0], pos + 1};
+        } else if (b0 >= 0xE4 && b0 <= 0xEA && pos + 2 < size &&
+                   (((uint32_t) (s[pos + 1] ^ 0x80) | (uint32_t) (s[pos + 2] ^ 0x80)) < 0x40u)) {
+            const uint32_t c0 = ((uint32_t) (b0 & 0x0F) << 12) | ((uint32_t) (s[pos + 1] & 0x3F) << 6) |
+                                (uint32_t) (s[pos + 2] & 0x3F);
+            if (c0 >= 0x4E00u && c0 < 0xA48Du) {
+                cur = {c0, kLetter, pos + 3};
+            } else {
+                cur = {c0, table[c0], pos + 3};
+            }
+        } else {
+            size_t len = 0;
+            const uint32_t c0 = decode_cp(s, size, pos, len);
+            cur = {c0, table[c0], pos + len};
+        }
+
+        // Letter alternatives: [^\r\n\p{L}\p{N}]? followed by [A]*[B]+ or [A]+[B]*, plus optional contraction.
+        if (cur.fl & kLetter) {
+            size_t up_end = 0;
+            size_t end = scan_upper_lower(s, size, table, bmp, pos, up_end);
+            if (end == 0) end = up_end;
+            pos = apply_contraction(s, size, end);
+            ends.push_back(pos);
+            continue;
+        }
+        if (cur.fl & kMark) {
+            size_t dummy = 0;
+            size_t end = (cur.next < size) ? scan_upper_lower(s, size, table, bmp, cur.next, dummy) : 0;
+            if (end == 0) end = scan_upper_lower(s, size, table, bmp, pos, dummy);
+            pos = apply_contraction(s, size, end);
+            ends.push_back(pos);
+            continue;
+        }
+        if (cur.cp != '\r' && cur.cp != '\n' && !(cur.fl & kNumber)) {
+            if (cur.next < size) {
+                const uint8_t nb = s[cur.next];
+                if (is_ascii_letter(nb) || nb >= 0x80) {
+                    size_t up_end = 0;
+                    size_t end = scan_upper_lower(s, size, table, bmp, cur.next, up_end);
+                    if (end == 0 && up_end > cur.next) end = up_end;
+                    if (end != 0) {
+                        pos = apply_contraction(s, size, end);
+                        ends.push_back(pos);
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // \p{N}{1,3}
+        if (cur.fl & kNumber) {
+            size_t q = cur.next;
+            int run = 1;
+            while (run < 3 && q < size) {
+                const uint8_t nb = s[q];
+                if (nb < 0x80) {
+                    if (!is_ascii_digit(nb)) break;
+                    ++q;
+                } else {
+                    size_t len = 0;
+                    const uint32_t c = decode_cp(s, size, q, len);
+                    if (!(table[c] & kNumber)) break;
+                    q += len;
+                }
+                ++run;
+            }
+            pos = q;
+            ends.push_back(pos);
+            continue;
+        }
+
+        // ' '?[^\s\p{L}\p{N}]+[\r\n/]*
+        {
+            size_t q = 0;
+            if (cur.cp == ' ') {
+                if (cur.next < size) {
+                    const uint8_t nb = s[cur.next];
+                    if (nb < 0x80) {
+                        if (!(kAsciiFlags[nb] & kNotOther)) q = cur.next + 1;
+                    } else {
+                        size_t len = 0;
+                        const uint32_t c = decode_cp(s, size, cur.next, len);
+                        if (!(table[c] & kNotOther)) q = cur.next + len;
+                    }
+                }
+            } else if (!(cur.fl & kNotOther)) {
+                q = cur.next;
+            }
+            if (q != 0) {
+                while (q < size) {
+                    while (q < size && s[q] < 0x80 && !(kAsciiFlags[s[q]] & kNotOther)) ++q;
+                    if (q >= size || s[q] < 0x80) break;
+                    size_t len = 0;
+                    const uint32_t c = decode_cp(s, size, q, len);
+                    if (table[c] & kNotOther) break;
+                    q += len;
+                }
+                while (q < size && (s[q] == '\r' || s[q] == '\n' || s[q] == '/')) ++q;
+                pos = q;
+                ends.push_back(pos);
+                continue;
+            }
+        }
+
+        // \s*[\r\n]+ | \s+(?!\S) | \s+
+        if (cur.fl & kWhitespace) {
+            size_t ws_pos = pos;
+            size_t prev_ws_pos = pos;
+            size_t last_end_rn = 0;
+            size_t num_ws = 0;
+            while (ws_pos < size) {
+                const uint8_t b = s[ws_pos];
+                if (b < 0x80) {
+                    if (!(kAsciiFlags[b] & kWhitespace)) break;
+                    prev_ws_pos = ws_pos;
+                    ++ws_pos;
+                    if (b == '\r' || b == '\n') last_end_rn = ws_pos;
+                    ++num_ws;
+                } else {
+                    const DecodedCp w = (ws_pos == pos) ? cur : peek_cp(s, size, table, ws_pos);
+                    if (!(w.fl & kWhitespace)) break;
+                    prev_ws_pos = ws_pos;
+                    ws_pos = w.next;
+                    ++num_ws;
+                }
+            }
+            if (last_end_rn > 0) pos = last_end_rn;
+            else if (ws_pos == size) pos = ws_pos;
+            else if (num_ws > 1) pos = prev_ws_pos;
+            else pos = cur.next;
+            ends.push_back(pos);
+            continue;
+        }
+
+        pos = cur.next;
+        ends.push_back(pos);
     }
 }
 

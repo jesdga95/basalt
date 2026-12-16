@@ -13,6 +13,18 @@ if(BASALT_STDIN_STOP_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(stdin_stop_test PROPERTIES TIMEOUT 600)
 endif()
 
+# --gpu-plan's memory section reads only a pack's header, metadata and small sections: each pack is copied that far into a
+# sparse file and planned under read_guard.c, which ends the process on a read of any other byte (real packs:
+# -DBASALT_PLAN_SPARSE_MODELS="<pack>;<pack>", with python3; Linux, where LD_PRELOAD reaches the engine's reads)
+if(BASALT_PLAN_SPARSE_MODELS AND Python3_Interpreter_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_library(read_guard SHARED tests/platform/read_guard.c)
+  target_link_libraries(read_guard PRIVATE ${CMAKE_DL_LIBS})
+  basalt_gpu_test(NAME gpu_plan_sparse_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/gpu_plan_sparse_test.py
+                          $<TARGET_FILE:basalt> $<TARGET_FILE:read_guard> ${BASALT_PLAN_SPARSE_MODELS})
+  set_tests_properties(gpu_plan_sparse_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+endif()
+
 # a conversation's next turn after a sleep gives the tokens it gave before it, its state held by the driver's process
 # checkpoint meanwhile (runs the real engine on a model pack: -DBASALT_SLEEP_WAKE_MODEL=<pack>, with python3; on a
 # card that holds only a part of the experts, -DBASALT_SLEEP_WAKE_ARGS="--expert-cache;N;--adapt-swaps;0")
@@ -313,6 +325,13 @@ add_executable(mmvq_multi_parity tests/kernels/mmvq_multi_parity.cpp)
 target_include_directories(mmvq_multi_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(mmvq_multi_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME mmvq_multi_parity COMMAND mmvq_multi_parity)
+# native_mmvq's MXFP8 and BF16 tensor-core rows and MMQ's MXFP8 products against exact host sums, the columns bitwise
+# alone and batched (synthetic, GPU, no model; --bench adds decode GB/s and prompt TFLOPS)
+add_executable(mmvq_mx_parity tests/kernels/mmvq_mx_parity.cu)
+target_include_directories(mmvq_mx_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(mmvq_mx_parity PRIVATE kernels mmq ${_gpu_runtime_target})
+basalt_gpu_test(NAME mmvq_mx_parity COMMAND mmvq_mx_parity)
+set_tests_properties(mmvq_mx_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 # native_mmvq wide exact MMA path (ncols > 8) for Q8_0, Q6_K, Q5_K, Q4_K: bitwise vs T single-column calls,
 # position/width invariance, CUDA Graph capture, and L2-cold microbench (--bench)
 add_executable(mmvq_wide_parity tests/kernels/mmvq_wide_parity.cpp)

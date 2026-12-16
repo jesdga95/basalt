@@ -28,15 +28,17 @@ NativeHead::~NativeHead() {
     if (weights_) cudaFree(weights_);
 }
 
-bool NativeHead::plan_bytes(const std::vector<std::string>& shards, const ModelFile& mf, uint64_t& out,
-                            std::string& err) {
+bool NativeHead::plan_form(const std::vector<std::string>& shards, const ModelFile& mf, Form& out, std::string& err) {
+    out = Form{};
     if (const Json* rec = mf.meta().get("head_i8")) {   // the int8 rows, the head's only form
         const Json *in = rec->get("in"), *n = rec->get("out");
         if (in == nullptr || n == nullptr) {
             err = "native head: meta.head_i8 has no shape";
             return false;
         }
-        out = basalt::kernels::w8a8_plane_bytes((long long) n->u64(), (int) in->u64());
+        out.weight_bytes = basalt::kernels::w8a8_plane_bytes((long long) n->u64(), (int) in->u64());
+        out.n_out = (int64_t) n->u64();
+        out.i8 = true;
         return true;
     }
     try {
@@ -46,10 +48,13 @@ bool NativeHead::plan_bytes(const std::vector<std::string>& shards, const ModelF
             err = "native head: expected a natively supported output.weight";
             return false;
         }
-        out = basalt::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) tensor->shape[0],
-                                                        (int) tensor->shape[1]);
-        if (tensor->type == 14 && basalt::kernels::q6k_vhead_supported((int) tensor->shape[0], (int) tensor->shape[1], 1))
-            out += basalt::kernels::q6k_vproxy_bytes((int) tensor->shape[0], (int64_t) tensor->shape[1]);
+        const int n_in = (int) tensor->shape[0], n_out = (int) tensor->shape[1];
+        out.weight_bytes = basalt::kernels::native_mmvq_weight_bytes((int) tensor->type, n_in, n_out);
+        out.n_out = n_out;
+        out.type = (int) tensor->type;
+        if (out.type == 14 && basalt::kernels::q6k_vhead_supported(n_in, n_out, 1))
+            out.vproxy_bytes = basalt::kernels::q6k_vproxy_bytes(n_in, (int64_t) n_out);
+        out.planes = out.type == 8 && basalt::kernels::q80p_supported(n_in, 1);
         return true;
     } catch (const std::exception& error) {
         err = std::string("native head: ") + error.what();
@@ -121,6 +126,17 @@ bool NativeHead::load(const std::vector<std::string>& shards, const ModelFile& m
         err = std::string("native head: ") + error.what();
         return false;
     }
+}
+
+NativeHead::Form NativeHead::form() const {
+    Form f;
+    f.weight_bytes = bytes_;
+    f.vproxy_bytes = vproxy_ != nullptr ? basalt::kernels::q6k_vproxy_bytes(n_in_, (int64_t) n_out_) : 0;
+    f.n_out = n_out_;
+    f.type = type_;
+    f.i8 = i8p_ != nullptr;
+    f.planes = planes_planned();
+    return f;
 }
 
 bool NativeHead::planes_planned() const { return loaded() && type_ == 8 && basalt::kernels::q80p_supported(n_in_, 1); }
