@@ -5,7 +5,7 @@ import hashlib
 import json
 import math
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from .baselines import BaselineSummary
@@ -93,6 +93,15 @@ class Factor:
     footprint_relevant: bool = False
     description: str = ""
     lossy: bool = False
+
+
+KNOWN_FACTORS = frozenset({
+    "gpu_topology", "gpu_share", "kv", "max_context", "kv_resident", "spec", "drafter",
+    "draft_experts", "suffix_draft", "vram_reserve_mib", "peer_exclusive", "no_prompt_split",
+    "ple_io", "ple_row_cache", "resident_budget_gib", "prefill_cpu_share", "prefill",
+    "pool_affinity", "pool_workers", "adapt_every", "adapt_swaps", "max_running", "kv_pool",
+    "prompt_cache", "conversation_cache_mib", "relaxed_drafting", "route_tail_skip",
+})
 
 
 @dataclass
@@ -376,18 +385,34 @@ def build_factor_space(
     overrides = factor_overrides or {}
     pin_map = pins or {}
     by_name = {f.name: f for f in factors}
-    for name, vals in overrides.items():
-        if name in by_name:
-            by_name[name].levels = list(vals)
-        else:
-            factors.append(Factor(name, list(vals), footprint_relevant=(name in {"kv", "max_context", "gpu_topology", "kv_resident", "max_running", "kv_pool"})))
-    for name, val in pin_map.items():
-        if name in by_name:
-            by_name[name].levels = [val]
-        else:
-            factors.append(Factor(name, [val], footprint_relevant=False))
+    footprint_names = {"kv", "max_context", "gpu_topology", "kv_resident", "max_running", "kv_pool"}
 
-    return [f for f in factors if len(f.levels) >= 1]
+    def _ensure_factor(name: str) -> Factor:
+        if name in by_name:
+            return by_name[name]
+        if name not in KNOWN_FACTORS:
+            raise ValueError(f"unknown factor {name!r}")
+        factor = Factor(name, [], footprint_relevant=(name in footprint_names))
+        factors.append(factor)
+        by_name[name] = factor
+        return factor
+
+    for name, vals in overrides.items():
+        if not vals:
+            raise ValueError(f"factor {name!r} has no levels")
+        _ensure_factor(name).levels = list(vals)
+    for name, val in pin_map.items():
+        if name == "kv_pool" and val is True:
+            val = "on"
+        factor = _ensure_factor(name)
+        if not factor.levels:
+            factor.levels = [val]
+        elif val not in factor.levels:
+            raise ValueError(f"pin {name}={val!r} is not in levels {factor.levels}")
+        else:
+            factor.levels = [val]
+
+    return factors
 
 
 def config_to_engine_flags(cfg: dict[str, Any], probe: ProbeResult) -> list[str]:
@@ -483,8 +508,13 @@ def config_to_engine_flags(cfg: dict[str, Any], probe: ProbeResult) -> list[str]
     if "max_running" in cfg and int(cfg["max_running"] or 0) > 0 and _flag_supported_for_arch("max-running", probe):
         flags.extend(["--max-running", str(int(cfg["max_running"]))])
 
-    if "kv_pool" in cfg and cfg["kv_pool"] and _flag_supported_for_arch("kv-pool", probe):
-        flags.extend(["--kv-pool", str(cfg["kv_pool"])])
+    kv_pool = cfg.get("kv_pool")
+    if kv_pool is not None and kv_pool is not False and str(kv_pool).strip().lower() not in ("", "false", "off") and _flag_supported_for_arch("kv-pool", probe):
+        if kv_pool is True or str(kv_pool).strip().lower() in ("true", "on"):
+            kv_pool_value = "on"
+        else:
+            kv_pool_value = str(kv_pool)
+        flags.extend(["--kv-pool", kv_pool_value])
 
     if "prompt_cache" in cfg and _flag_supported_for_arch("prompt-cache", probe):
         flags.extend(["--prompt-cache", str(int(cfg["prompt_cache"]))])
@@ -506,6 +536,19 @@ def config_to_server_flags(cfg: dict[str, Any], probe: ProbeResult) -> list[str]
             flags.extend(["--conversation-cache-min-tokens", str(int(cfg["conversation_cache_min_tokens"]))])
         if cfg.get("conversation_cache_eviction") and _flag_supported_for_arch("conversation-cache-eviction", probe):
             flags.extend(["--conversation-cache-eviction", str(cfg["conversation_cache_eviction"])])
+    if cfg.get("fit_max_tokens"):
+        flags.append("--fit-max-tokens")
+    vision = cfg.get("vision")
+    if vision and str(vision).strip().lower() not in ("", "off"):
+        flags.extend(["--vision", str(vision)])
+        if cfg.get("media_cache") and str(vision).strip().lower() == "dynamic":
+            flags.append("--media-cache")
+    reasoning_budget = cfg.get("reasoning_budget_tokens")
+    if reasoning_budget is not None and int(reasoning_budget) > 0:
+        flags.extend(["--reasoning-budget-tokens", str(int(reasoning_budget))])
+    answer_room = cfg.get("answer_room")
+    if answer_room is not None:
+        flags.extend(["--answer-room", str(answer_room)])
     topo = str(cfg.get("gpu_topology", "single"))
     if topo == "pool" and len(probe.profile.split_gpus.split(",")) >= 2:
         out: list[str] = []
@@ -545,8 +588,14 @@ def config_to_basalt_config(cfg: dict[str, Any], model_path: str, probe: ProbeRe
         entry["max-context"] = int(cfg["max_context"])
     if cfg.get("max_running") and int(cfg["max_running"]) > 0:
         entry["max-running"] = int(cfg["max_running"])
-    if cfg.get("kv_pool"):
-        entry["kv-pool"] = True
+    kv_pool = cfg.get("kv_pool")
+    if kv_pool is not None and kv_pool is not False and str(kv_pool).strip().lower() not in ("", "false", "off"):
+        if kv_pool is True or str(kv_pool).strip().lower() in ("true", "on"):
+            entry["kv-pool"] = True
+        elif isinstance(kv_pool, int) and not isinstance(kv_pool, bool):
+            entry["kv-pool"] = kv_pool
+        else:
+            entry["kv-pool"] = str(kv_pool)
     if cfg.get("spec") is not None and int(cfg["spec"]) >= 0 and _flag_supported_for_arch("spec", probe):
         entry["spec"] = int(cfg["spec"])
     if cfg.get("drafter") and _flag_supported_for_arch("drafter", probe):
@@ -559,11 +608,21 @@ def config_to_basalt_config(cfg: dict[str, Any], model_path: str, probe: ProbeRe
         entry["pool-workers"] = int(cfg["pool_workers"])
     if cfg.get("relaxed_drafting") and float(cfg["relaxed_drafting"]) > 0:
         entry["relaxed-drafting"] = float(cfg["relaxed_drafting"])
+    if cfg.get("draft_experts") is not None and _flag_supported_for_arch("draft-experts", probe):
+        entry["draft-experts"] = int(cfg["draft_experts"])
+    if cfg.get("route_tail_skip") is not None and _flag_supported_for_arch("route-tail-skip", probe):
+        route_tail_skip = cfg["route_tail_skip"]
+        if isinstance(route_tail_skip, bool):
+            if route_tail_skip:
+                entry["route-tail-skip"] = True
+        elif int(route_tail_skip or 0) > 0:
+            entry["route-tail-skip"] = int(route_tail_skip)
     if cfg.get("fit_max_tokens"):
         entry["fit-max-tokens"] = True
-    if cfg.get("vision"):
-        entry["vision"] = str(cfg["vision"])
-        if cfg.get("media_cache"):
+    vision = cfg.get("vision")
+    if vision and str(vision).strip().lower() not in ("", "off"):
+        entry["vision"] = str(vision)
+        if cfg.get("media_cache") and str(vision).strip().lower() == "dynamic":
             entry["media-cache"] = True
     if cfg.get("reasoning_budget_tokens") and int(cfg["reasoning_budget_tokens"]) > 0:
         entry["reasoning-budget-tokens"] = int(cfg["reasoning_budget_tokens"])
@@ -608,7 +667,12 @@ def config_to_basalt_config(cfg: dict[str, Any], model_path: str, probe: ProbeRe
     if topo == "peer" and cfg.get("peer_reserve_mib"):
         pr = cfg["peer_reserve_mib"]
         engine_sec["peer-reserve-mib"] = int(pr) if isinstance(pr, int) or (isinstance(pr, str) and pr.isdigit()) else str(pr)
-    def _differs_from_default(flag_name: str, val: Any) -> bool:
+    resident_budget = cfg.get("resident_budget_gib")
+    if resident_budget is not None and str(resident_budget) != "auto" and _flag_supported_for_arch("resident-budget-gib", probe):
+        engine_sec["resident-budget-gib"] = resident_budget
+    def _differs_from_default(flag_name: str, val: Any, *, default_override: Any = None) -> bool:
+        if default_override is not None:
+            return str(val) != str(default_override)
         spec = probe.flag_specs.get(flag_name)
         if not spec or "default" not in spec:
             return True
@@ -620,7 +684,7 @@ def config_to_basalt_config(cfg: dict[str, Any], model_path: str, probe: ProbeRe
         engine_sec["prefill-cpu-share"] = float(cfg["prefill_cpu_share"])
     if cfg.get("pool_affinity") and _flag_supported_for_arch("pool-affinity", probe) and _differs_from_default("pool-affinity", cfg["pool_affinity"]):
         engine_sec["pool-affinity"] = str(cfg["pool_affinity"])
-    if cfg.get("adapt_every") is not None and _flag_supported_for_arch("adapt-every", probe) and _differs_from_default("adapt-every", int(cfg["adapt_every"])):
+    if cfg.get("adapt_every") is not None and _flag_supported_for_arch("adapt-every", probe) and _differs_from_default("adapt-every", int(cfg["adapt_every"]), default_override=1):
         engine_sec["adapt-every"] = int(cfg["adapt_every"])
     if cfg.get("adapt_swaps") is not None and _flag_supported_for_arch("adapt-swaps", probe) and _differs_from_default("adapt-swaps", int(cfg["adapt_swaps"])):
         engine_sec["adapt-swaps"] = int(cfg["adapt_swaps"])
@@ -651,9 +715,14 @@ def recommend_instant_config(
     model_max = resolve_model_max_context(probe, max_ctx_cap)
 
     # Topology: keep single when the model already fits on the main GPU; use peer/split only when needed
+    slow_pcie_peer = len(probe.hardware.gpus) >= 2 and any(
+        0.0 < g.h2d_gbps < 10.0 for i, g in enumerate(probe.hardware.gpus) if i != prof.main_gpu
+    )
     topo = "single"
     if verdict != "fits":
-        if baseline.recommended_gpu_mode in probe.valid_modes and baseline.recommended_gpu_mode != "single":
+        if (prof.heterogeneous_gpus or slow_pcie_peer) and "peer" in probe.valid_modes:
+            topo = "peer"
+        elif baseline.recommended_gpu_mode in probe.valid_modes and baseline.recommended_gpu_mode != "single":
             topo = baseline.recommended_gpu_mode
         elif verdict == "ram" and "peer" in probe.valid_modes:
             topo = "peer"
@@ -687,7 +756,7 @@ def recommend_instant_config(
     if use_case.driver == "server":
         cfg["max_running"] = parallel_override or use_case.parallel
         if _flag_supported_for_arch("kv-pool", probe):
-            cfg["kv_pool"] = True
+            cfg["kv_pool"] = "on"
         cfg["fit_max_tokens"] = True
         if probe.hardware.ram_available_mib >= 131072:
             cfg["conversation_cache_mib"] = 32768
@@ -697,11 +766,9 @@ def recommend_instant_config(
             cfg["conversation_cache_mib"] = 13312
             cfg["conversation_cache_min_tokens"] = 8192
             cfg["conversation_cache_eviction"] = "value"
+    cfg["answer_room"] = "auto"
     if probe.pack.arch in ("hy4flash", "inkling2"):
-        cfg["answer_room"] = "auto"
         cfg["reasoning_budget_tokens"] = 4096
-    else:
-        cfg["answer_room"] = 0
     if probe.pack.has_vision:
         cfg["vision"] = "dynamic"
         cfg["media_cache"] = True
@@ -711,9 +778,6 @@ def recommend_instant_config(
         cfg["gpu_share"] = _vram_share_ratio(probe, prof.peer_gpus if topo == "peer" else prof.split_gpus)
     if topo == "peer" and prof.ram_tier in ("tight", "mid") and _flag_supported_for_arch("peer-exclusive", probe):
         cfg["peer_exclusive"] = True
-    slow_pcie_peer = len(probe.hardware.gpus) >= 2 and any(
-        0.0 < g.h2d_gbps < 10.0 for i, g in enumerate(probe.hardware.gpus) if i != prof.main_gpu
-    )
     if topo == "peer" and (prof.heterogeneous_gpus or slow_pcie_peer) and _flag_supported_for_arch("no-prompt-split", probe):
         cfg["no_prompt_split"] = True
     if _flag_supported_for_arch("ple-io", probe) and probe.pack.has_ple:
@@ -727,25 +791,33 @@ def recommend_instant_config(
             cfg["vram_reserve_mib"] = 512 if probe.hardware.os_name in ("Windows", "WSL2") else 256
         else:
             cfg["vram_reserve_mib"] = 500
-    if fit_cache is not None and not fit_cache.check(cfg).ok:
-        compact_order = [k for k in ("int8", "fp8", "nvfp4", "k8v4") if k in kv_levels and k != cfg["kv"]]
-        for alt_kv in compact_order:
-            cand = dict(cfg)
-            cand["kv"] = alt_kv
-            if fit_cache.check(cand).ok:
-                cfg = cand
-                break
-        else:
-            ctx_try = int(cfg["max_context"])
-            while ctx_try > use_case.ctx_floor:
-                ctx_try = max(use_case.ctx_floor, ((ctx_try // 2) // 1024) * 1024)
+    if fit_cache is not None:
+        verdict = fit_cache.check(cfg)
+        if not verdict.ok:
+            why = verdict.why or "fit pruner rejected config"
+            fitted = False
+            compact_order = [k for k in ("int8", "fp8", "nvfp4", "k8v4") if k in kv_levels and k != cfg["kv"]]
+            for alt_kv in compact_order:
                 cand = dict(cfg)
-                cand["max_context"] = ctx_try
+                cand["kv"] = alt_kv
                 if fit_cache.check(cand).ok:
                     cfg = cand
+                    fitted = True
                     break
-                if ctx_try == use_case.ctx_floor:
-                    break
+            if not fitted:
+                ctx_try = int(cfg["max_context"])
+                while ctx_try > use_case.ctx_floor:
+                    ctx_try = max(use_case.ctx_floor, ((ctx_try // 2) // 1024) * 1024)
+                    cand = dict(cfg)
+                    cand["max_context"] = ctx_try
+                    if fit_cache.check(cand).ok:
+                        cfg = cand
+                        fitted = True
+                        break
+                    if ctx_try == use_case.ctx_floor:
+                        break
+            if not fitted:
+                raise RuntimeError(f"no fitting config found: {why}")
     return cfg
 
 
@@ -759,7 +831,7 @@ class FitCache:
         self._cache: dict[str, FitVerdict] = {}
 
     @staticmethod
-    def footprint_flags_for(cfg: dict[str, Any], probe: ProbeResult) -> list[str]:
+    def footprint_flags_for(cfg: dict[str, Any], probe: ProbeResult, *, gpu_override: str | None = None) -> list[str]:
         all_flags = config_to_engine_flags(cfg, probe)
         footprint_value_flags = {
             "--gpu", "--gpu-mode", "--gpu-share", "--kv", "--max-context", "--kv-resident",
@@ -771,7 +843,10 @@ class FitCache:
         i = 0
         while i < len(all_flags):
             f = all_flags[i]
-            if f in footprint_switches:
+            if f == "--gpu" and gpu_override is not None and i + 1 < len(all_flags):
+                out.extend([f, gpu_override])
+                i += 2
+            elif f in footprint_switches:
                 out.append(f)
                 i += 1
             elif f in footprint_value_flags and i + 1 < len(all_flags):
@@ -784,16 +859,15 @@ class FitCache:
     def cache_key(self, cfg: dict[str, Any]) -> str:
         topo = str(cfg.get("gpu_topology", "single"))
         flags = self.footprint_flags_for(cfg, self.probe)
-        return hashlib.sha1(json.dumps({"topo": topo, "flags": flags}).encode("utf-8")).hexdigest()[:16]
+        pool_cards = [c.strip() for c in self.probe.profile.split_gpus.split(",") if c.strip()] if topo == "pool" else []
+        return hashlib.sha1(json.dumps({"topo": topo, "flags": flags, "pool_cards": pool_cards}).encode("utf-8")).hexdigest()[:16]
 
-    def check(self, cfg: dict[str, Any]) -> FitVerdict:
-        key = self.cache_key(cfg)
-        if key in self._cache:
-            return self._cache[key]
-
-        flags = self.footprint_flags_for(cfg, self.probe)
+    def _run_plan(self, flags: list[str]) -> FitVerdict:
         cmd = [self.engine_bin, "--model", self.model_path, "--serve", *flags, "--gpu-plan"]
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return FitVerdict(ok=False, verdict="error", why=str(exc))
         text = p.stdout.strip() or p.stderr.strip()
         plan: dict[str, Any] = {}
         for line in reversed(text.splitlines()):
@@ -804,25 +878,21 @@ class FitCache:
                     break
                 except json.JSONDecodeError:
                     pass
-
+        if p.returncode != 0:
+            why = str(plan.get("error") or (text.splitlines()[-1] if text else f"exit {p.returncode}"))
+            return FitVerdict(ok=False, verdict="no", why=why)
         if plan.get("error"):
-            v = FitVerdict(ok=False, verdict="no", why=str(plan["error"]))
-            self._cache[key] = v
-            return v
-
+            return FitVerdict(ok=False, verdict="no", why=str(plan["error"]))
         mem = plan.get("memory")
         if not isinstance(mem, dict):
-            v = FitVerdict(ok=True, verdict="unknown")
-            self._cache[key] = v
-            return v
-
+            return FitVerdict(ok=True, verdict="unknown")
         verdict_str = str(mem.get("verdict", "fits"))
         why = str(mem.get("why", ""))
         cards = mem.get("cards") or []
         free_min = min((int(c.get("free", 0) or 0) - int(c.get("used", 0) or 0) for c in cards), default=0) // (1024 * 1024)
         share_sum = sum(float((c.get("experts") or {}).get("share", 0.0) or 0.0) for c in cards)
         host_mib = int((mem.get("host") or {}).get("total", 0) or 0) // (1024 * 1024)
-        v = FitVerdict(
+        return FitVerdict(
             ok=(verdict_str != "no"),
             verdict=verdict_str,
             why=why,
@@ -830,5 +900,34 @@ class FitCache:
             experts_on_gpu_share=round(share_sum, 4),
             host_ram_mib=host_mib,
         )
+
+    def check(self, cfg: dict[str, Any]) -> FitVerdict:
+        key = self.cache_key(cfg)
+        if key in self._cache:
+            return self._cache[key]
+
+        topo = str(cfg.get("gpu_topology", "single"))
+        cards = [c.strip() for c in self.probe.profile.split_gpus.split(",") if c.strip()] if topo == "pool" else []
+        if topo == "pool" and len(cards) >= 2:
+            verdicts: list[FitVerdict] = []
+            for card in cards:
+                flags = self.footprint_flags_for(cfg, self.probe, gpu_override=card)
+                v = self._run_plan(flags)
+                if not v.ok:
+                    self._cache[key] = v
+                    return v
+                verdicts.append(v)
+            v = FitVerdict(
+                ok=True,
+                verdict="fits" if all(x.verdict == "fits" for x in verdicts) else "unknown",
+                why="",
+                free_vram_min_mib=min(x.free_vram_min_mib for x in verdicts),
+                experts_on_gpu_share=max(x.experts_on_gpu_share for x in verdicts),
+                host_ram_mib=max(x.host_ram_mib for x in verdicts),
+            )
+            self._cache[key] = v
+            return v
+
+        v = self._run_plan(self.footprint_flags_for(cfg, self.probe))
         self._cache[key] = v
         return v

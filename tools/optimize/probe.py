@@ -6,7 +6,6 @@ import os
 import platform
 import re
 import subprocess
-import time
 import tomllib
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -25,6 +24,7 @@ class GpuInfo:
     h2d_gbps: float = 0.0
     power_limit_w: float = 0.0
     free_vram_mib: int = 0
+    smi_index: int = -1
 
 
 @dataclass
@@ -177,12 +177,25 @@ def classify_hardware(hw: HardwareInfo) -> HardwareProfile:
 
 
 def _run_cmd(cmd: list[str], timeout: int = 60) -> tuple[int, str, str]:
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timed out after {timeout}s"
+    except OSError as exc:
+        return 127, "", str(exc)
     return p.returncode, p.stdout, p.stderr
 
 
+def _norm_gpu_name(name: str) -> str:
+    value = re.sub(r"\s+", " ", name.strip().lower())
+    for prefix in ("nvidia ", "geforce "):
+        if value.startswith(prefix):
+            value = value[len(prefix):]
+    return value.strip()
+
+
 def _parse_hardware_output(text: str, hw: HardwareInfo) -> None:
-    gpu_idx = 0
+    used: set[int] = set()
     for line in text.splitlines():
         s = line.strip()
         if s.startswith("CPU "):
@@ -198,18 +211,77 @@ def _parse_hardware_output(text: str, hw: HardwareInfo) -> None:
             if m:
                 hw.ram_gbps = float(m.group(1))
         elif s.startswith("GPU "):
+            m_where = re.search(r"\s(PCIe\s+[0-9.]+\s+x\d+|integrated)\s+host-to-device", s)
+            name = s[4:m_where.start()].strip() if m_where else ""
             m_pcie = re.search(r"PCIe\s+([0-9.]+\s+x\d+)", s)
             m_h2d = re.search(r"host-to-device\s+([\d.]+)\s*GB/s", s)
-            if gpu_idx < len(hw.gpus):
+            target = None
+            norm = _norm_gpu_name(name)
+            if norm:
+                for i, gpu in enumerate(hw.gpus):
+                    if i not in used and _norm_gpu_name(gpu.name) == norm:
+                        target = gpu
+                        used.add(i)
+                        break
+                if target is None:
+                    for i, gpu in enumerate(hw.gpus):
+                        if i in used:
+                            continue
+                        gname = _norm_gpu_name(gpu.name)
+                        if gname and (norm in gname or gname in norm):
+                            target = gpu
+                            used.add(i)
+                            break
+            if target is not None:
                 if m_pcie:
-                    hw.gpus[gpu_idx].pcie = m_pcie.group(1)
+                    target.pcie = m_pcie.group(1)
                 if m_h2d:
-                    hw.gpus[gpu_idx].h2d_gbps = float(m_h2d.group(1))
-            gpu_idx += 1
+                    target.h2d_gbps = float(m_h2d.group(1))
+
+
+def _names_compatible(a: str, b: str) -> bool:
+    na, nb = _norm_gpu_name(a), _norm_gpu_name(b)
+    if not na or not nb:
+        return True
+    return na == nb or na in nb or nb in na
+
+
+def _visible_smi_map() -> dict[int, int] | None:
+    env = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if env is None:
+        return None
+    tokens = [t.strip() for t in env.split(",") if t.strip()]
+    if not tokens:
+        return {}
+    if all(t.isdigit() for t in tokens):
+        return {int(t): pos for pos, t in enumerate(tokens)}
+    return None
+
+
+def _find_gpu_for_smi(hw: HardwareInfo, idx: int, smi_name: str = "") -> GpuInfo | None:
+    for gpu in hw.gpus:
+        if gpu.smi_index == idx:
+            return gpu
+    if any(gpu.smi_index >= 0 for gpu in hw.gpus):
+        return None
+    vis_map = _visible_smi_map()
+    if vis_map is not None:
+        if idx not in vis_map:
+            return None
+        pos = vis_map[idx]
+        if pos < 0 or pos >= len(hw.gpus):
+            return None
+        gpu = hw.gpus[pos]
+        return gpu if _names_compatible(gpu.name, smi_name) else None
+    for gpu in hw.gpus:
+        if gpu.index == idx and _names_compatible(gpu.name, smi_name):
+            return gpu
+    return None
 
 
 def parse_nvidia_smi_csv(text: str, hw: HardwareInfo) -> None:
     """Enrich HardwareInfo from nvidia-smi CSV output (works on Windows and Linux)."""
+    was_empty = not hw.gpus
     for line in text.splitlines():
         parts = [p.strip() for p in line.split(",")]
         if len(parts) < 8:
@@ -232,10 +304,20 @@ def parse_nvidia_smi_csv(text: str, hw: HardwareInfo) -> None:
         drv = parts[7]
         if drv and not hw.driver:
             hw.driver = drv
-        gpu = next((g for g in hw.gpus if g.index == idx), None)
-        if gpu is None:
-            gpu = GpuInfo(index=idx, name=name, arch="", vram_mib=total_mib)
+        if was_empty:
+            vis_map = _visible_smi_map()
+            if vis_map is not None:
+                if idx not in vis_map:
+                    continue
+                visible_idx = vis_map[idx]
+            else:
+                visible_idx = idx
+            gpu = GpuInfo(index=visible_idx, name=name, arch="", vram_mib=total_mib, smi_index=idx)
             hw.gpus.append(gpu)
+        else:
+            gpu = _find_gpu_for_smi(hw, idx, name)
+            if gpu is None:
+                continue
         if name and not gpu.name:
             gpu.name = name
         if total_mib > 0 and gpu.vram_mib <= 0:
@@ -246,49 +328,11 @@ def parse_nvidia_smi_csv(text: str, hw: HardwareInfo) -> None:
             gpu.power_limit_w = power_w
         if gen.isdigit() and width.isdigit() and not gpu.pcie:
             gpu.pcie = f"{gen}.0 x{width}"
-
-
-def _hw_cache_path() -> Path:
-    return Path.home() / ".cache" / "basalt" / "optimize_hw.json"
-
-
-def _cuda_env_key() -> str:
-    return f"{os.environ.get('CUDA_VISIBLE_DEVICES', '')}|{os.environ.get('CUDA_DEVICE_ORDER', '')}"
-
-
-def _load_cached_hardware(max_age_s: float = 86400.0) -> HardwareInfo | None:
-    if os.environ.get("BASALT_NO_HW_CACHE"):
-        return None
-    p = _hw_cache_path()
-    try:
-        if not p.is_file() or (time.time() - p.stat().st_mtime) > max_age_s:
-            return None
-        d = json.loads(p.read_text(encoding="utf-8"))
-        if d.get("cuda_env_key", "") != _cuda_env_key():
-            return None
-        gpus = [GpuInfo(**g) for g in d.get("gpus", [])]
-        return HardwareInfo(**{k: v for k, v in d.items() if k not in ("gpus", "cuda_env_key")}, gpus=gpus)
-    except (OSError, json.JSONDecodeError, TypeError, ValueError):
-        return None
-
-
-def _save_cached_hardware(hw: HardwareInfo) -> None:
-    if os.environ.get("BASALT_NO_HW_CACHE"):
-        return
-    p = _hw_cache_path()
-    try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        payload = asdict(hw)
-        payload["cuda_env_key"] = _cuda_env_key()
-        p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    except OSError:
-        pass
+    if was_empty and hw.gpus:
+        hw.gpus.sort(key=lambda g: g.index)
 
 
 def _probe_hardware(engine_bin: str, bench_bin: str, device_bin: str) -> HardwareInfo:
-    cached = _load_cached_hardware()
-    if cached is not None and cached.gpus:
-        return cached
     hw = HardwareInfo()
     rc, out, _ = _run_cmd([engine_bin, "doctor", "--json"], timeout=30)
     if out.strip():
@@ -301,12 +345,15 @@ def _probe_hardware(engine_bin: str, bench_bin: str, device_bin: str) -> Hardwar
             hw.ram_total_mib = int(ram.get("total_mib", 0))
             hw.ram_available_mib = int(ram.get("available_mib", 0))
             for vis_idx, g in enumerate(doc.get("gpus") or []):
+                smi = g.get("index")
+                smi_idx = int(smi) if isinstance(smi, int) and not isinstance(smi, bool) else vis_idx
                 hw.gpus.append(
                     GpuInfo(
                         index=vis_idx,
                         name=str(g.get("name", "")),
                         arch=str(g.get("arch", "")),
                         vram_mib=int(g.get("vram_mib", 0)),
+                        smi_index=smi_idx,
                     )
                 )
         except json.JSONDecodeError:
@@ -364,8 +411,6 @@ def _probe_hardware(engine_bin: str, bench_bin: str, device_bin: str) -> Hardwar
         hw.cpu_name = platform.processor() or platform.machine() or "CPU"
     hw.os_name = _detect_os_name()
     hw.unified_memory = any(g.arch == "12.1" or "gb10" in g.name.lower() for g in hw.gpus)
-    if hw.gpus:
-        _save_cached_hardware(hw)
     return hw
 
 
@@ -423,23 +468,25 @@ def _detect_quant(mf: ModelFile, meta: dict[str, Any], model_path: Path) -> str:
             if not s or s.startswith("#"):
                 continue
             parts = s.split()
-            if parts[0] == "e" and len(parts) >= 6:
+            if parts[0] == "e" and len(parts) >= 7:
                 try:
-                    tid = int(parts[3])
-                    nb = int(parts[5])
+                    gu, down, up = int(parts[3]), int(parts[4]), int(parts[5])
+                    nb = int(parts[6])
                 except ValueError:
                     continue
             elif len(parts) >= 5:
                 try:
-                    tid = int(parts[1])
+                    gu, down = int(parts[1]), int(parts[2])
                     nb = int(parts[4])
+                    up = int(parts[5]) if len(parts) >= 6 else gu
                 except ValueError:
                     continue
             else:
                 continue
-            tname = _EXPERT_TYPE_NAMES.get(tid) or ("STQ" if 192 <= tid <= 220 else "")
-            if tname:
-                by_type[tname] = by_type.get(tname, 0) + max(1, nb)
+            for tid in (gu, down, up):
+                tname = _EXPERT_TYPE_NAMES.get(tid) or ("STQ" if 192 <= tid <= 220 else "")
+                if tname:
+                    by_type[tname] = by_type.get(tname, 0) + max(1, nb)
         if by_type:
             if len(by_type) > 1:
                 m_name = str(meta.get("name", ""))

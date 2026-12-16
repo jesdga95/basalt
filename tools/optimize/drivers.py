@@ -5,6 +5,7 @@ import http.client
 import json
 import math
 import os
+import re
 import signal
 import socket
 import statistics
@@ -100,6 +101,8 @@ def run_bench_trial(
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
     except subprocess.TimeoutExpired:
         return {"status": "TIMEOUT", "tg_tps": 0.0, "pp_tps": 0.0, "elapsed_s": round(time.monotonic() - t0, 1), "error": f"timed out after {timeout_s}s"}
+    except OSError as exc:
+        return {"status": "ERROR", "tg_tps": 0.0, "pp_tps": 0.0, "elapsed_s": round(time.monotonic() - t0, 1), "error": str(exc)}
 
     elapsed = round(time.monotonic() - t0, 2)
     if p.returncode != 0:
@@ -118,7 +121,7 @@ def run_bench_trial(
 
     results = doc.get("results") or []
     by_rep_tg: dict[int, tuple[float, float]] = {}
-    pp_samples: list[dict[str, float]] = []
+    pp_by_depth: dict[int, list[dict[str, float]]] = {}
     acc_vals: list[float] = []
     ms_win_vals: list[float] = []
     sm_clocks: list[int] = []
@@ -130,7 +133,9 @@ def run_bench_trial(
         if sm_val:
             sm_clocks.append(int(sm_val))
         if test.startswith("pp"):
-            pp_samples.append({
+            m_depth = re.search(r"(\d+)", test)
+            depth = int(m_depth.group(1)) if m_depth else 0
+            pp_by_depth.setdefault(depth, []).append({
                 "tps": float(r.get("engine_tok_s", 0.0) or 0.0),
                 "tokens": float(r.get("prompt_tokens", 0.0) or 0.0),
                 "wall_s": float(r.get("wall_s", 0.0) or 0.0),
@@ -153,7 +158,12 @@ def run_bench_trial(
     if tg_med <= 0.0:
         return {"status": "IMPLAUSIBLE", "tg_tps": 0.0, "pp_tps": 0.0, "elapsed_s": elapsed, "error": tg_reason}
 
-    pp_med, _, _, _ = validate_measurements(pp_samples, max_ceiling=MAX_PLAUSIBLE_PP_TPS)
+    pp_by_depth_med: dict[str, float] = {}
+    for depth in sorted(pp_by_depth):
+        med_depth, _, _, _ = validate_measurements(pp_by_depth[depth], max_ceiling=MAX_PLAUSIBLE_PP_TPS)
+        if med_depth > 0:
+            pp_by_depth_med[str(depth)] = med_depth
+    pp_med = pp_by_depth_med.get("16384", next(iter(pp_by_depth_med.values()), 0.0))
     if min_tgs > 0 and tg_med < min_tgs:
         return {"status": "SLOW", "tg_tps": tg_med, "pp_tps": pp_med, "elapsed_s": elapsed, "error": f"below --min-tgs {min_tgs}"}
 
@@ -161,6 +171,7 @@ def run_bench_trial(
         "status": "OK",
         "tg_tps": tg_med,
         "pp_tps": pp_med,
+        "pp_by_depth": pp_by_depth_med,
         "spread_pct": tg_spread,
         "rejected_reps": tg_rej,
         "acceptance_pct": round(statistics.mean(acc_vals), 1) if acc_vals else 0.0,
@@ -250,7 +261,11 @@ def run_server_trial(
         popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
     else:
         popen_kw["start_new_session"] = True
-    proc = subprocess.Popen(cmd, **popen_kw)
+    try:
+        proc = subprocess.Popen(cmd, **popen_kw)
+    except OSError as exc:
+        stderr_f.close()
+        return {"status": "ERROR", "tg_tps": 0.0, "agg_tps": 0.0, "pp_tps": 0.0, "elapsed_s": round(time.monotonic() - t0, 1), "error": str(exc)}
     try:
         # Poll /health until loaded
         deadline = time.monotonic() + min(180, timeout_s)
@@ -285,10 +300,18 @@ def run_server_trial(
 
         # Query served model id
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-        conn.request("GET", "/v1/models")
-        models_doc = json.loads(conn.getresponse().read().decode("utf-8"))
-        conn.close()
-        model_id = models_doc["data"][0]["id"]
+        try:
+            conn.request("GET", "/v1/models")
+            resp = conn.getresponse()
+            body = resp.read().decode("utf-8", errors="replace")
+            if resp.status != 200:
+                raise ValueError(f"HTTP {resp.status} from /v1/models")
+            models_doc = json.loads(body)
+            model_id = models_doc["data"][0]["id"]
+        except (OSError, http.client.HTTPException, json.JSONDecodeError, ValueError, KeyError, IndexError, TypeError) as exc:
+            return {"status": "ERROR", "tg_tps": 0.0, "agg_tps": 0.0, "pp_tps": 0.0, "elapsed_s": round(time.monotonic() - t0, 1), "error": f"model discovery failed: {exc}"}
+        finally:
+            conn.close()
 
         n_streams = parallel or use_case.parallel
         results: list[dict[str, Any]] = [{} for _ in range(n_streams)]
@@ -353,6 +376,7 @@ def run_server_trial(
                     "prompt_tokens": prompt_toks,
                     "cached_tokens": cached_toks,
                     "wall_s": wall,
+                    "gen_s": gen_s,
                     "ttft_s": ttft,
                     "tps": toks / gen_s,
                 }
@@ -383,6 +407,7 @@ def run_server_trial(
         wave_ttft_mins: list[float] = []
         wave_ttft_maxs: list[float] = []
         wave_hits: list[float] = []
+        wave_samples: list[dict[str, float]] = []
         last_ok_count = 0
         for _ in range(max(1, reps)):
             results[:] = [{} for _ in range(n_streams)]
@@ -394,12 +419,41 @@ def run_server_trial(
                 th.join()
             w_wall = max(0.01, time.monotonic() - w_start)
             ok_streams = [r for r in results if r.get("ok")]
-            if not ok_streams:
-                return {"status": "ERROR", "tg_tps": 0.0, "agg_tps": 0.0, "pp_tps": 0.0, "elapsed_s": round(time.monotonic() - t0, 1), "error": str(results[0].get("error", "all streams failed"))}
+            if len(ok_streams) != n_streams:
+                failed = [str(r.get("error", "failed")) for r in results if not r.get("ok")]
+                return {
+                    "status": "ERROR",
+                    "tg_tps": 0.0,
+                    "agg_tps": 0.0,
+                    "pp_tps": 0.0,
+                    "streams_ok": len(ok_streams),
+                    "streams_total": n_streams,
+                    "elapsed_s": round(time.monotonic() - t0, 1),
+                    "error": f"{len(ok_streams)}/{n_streams} streams succeeded: {'; '.join(failed[:3])}",
+                }
+            stream_samples = [
+                {
+                    "tps": float(r["tps"]),
+                    "tokens": float(r["tokens"]),
+                    "wall_s": float(r.get("gen_s", r["wall_s"])),
+                }
+                for r in ok_streams
+            ]
+            _, _, stream_rej, stream_reason = validate_measurements(stream_samples, max_ceiling=MAX_PLAUSIBLE_TG_TPS)
+            if stream_rej > 0:
+                return {
+                    "status": "IMPLAUSIBLE",
+                    "tg_tps": 0.0,
+                    "agg_tps": 0.0,
+                    "pp_tps": 0.0,
+                    "elapsed_s": round(time.monotonic() - t0, 1),
+                    "error": stream_reason or "implausible stream measurement",
+                }
             last_ok_count = len(ok_streams)
             stream_tps = [float(r["tps"]) for r in ok_streams]
             total_toks = sum(int(r["tokens"]) for r in ok_streams)
             wave_aggs.append(total_toks / w_wall)
+            wave_samples.append({"tps": total_toks / w_wall, "tokens": float(total_toks), "wall_s": w_wall})
             wave_mins.append(min(stream_tps))
             wave_meds.append(statistics.median(stream_tps))
             ttfts_ms = [float(r["ttft_s"]) * 1000.0 for r in ok_streams]
@@ -410,6 +464,18 @@ def run_server_trial(
             tot_cached = sum(int(r.get("cached_tokens", 0) or 0) for r in ok_streams)
             wave_hits.append(100.0 * tot_cached / tot_prompt if tot_prompt > 0 else 0.0)
 
+        agg_med, _, agg_rej, agg_reason = validate_measurements(
+            wave_samples, max_ceiling=MAX_PLAUSIBLE_TG_TPS * max(1, n_streams)
+        )
+        if agg_med <= 0 or agg_rej > 0:
+            return {
+                "status": "IMPLAUSIBLE",
+                "tg_tps": 0.0,
+                "agg_tps": 0.0,
+                "pp_tps": 0.0,
+                "elapsed_s": round(time.monotonic() - t0, 1),
+                "error": agg_reason or "implausible aggregate measurement",
+            }
         agg_tps = round(statistics.median(wave_aggs), 2)
         min_s = round(statistics.median(wave_mins), 2)
         med_s = round(statistics.median(wave_meds), 2)
@@ -493,6 +559,7 @@ def probe_context_ceiling(
             "config": hi_cfg,
         }
 
+    floor_ctx = lo
     best_ctx = lo
     best_tg = 0.0
     best_cfg = dict(base_cfg, max_context=lo)
@@ -505,19 +572,23 @@ def probe_context_ceiling(
             break
         cand = dict(base_cfg, max_context=mid)
         res = run_bench_trial(bench_bin, model_path, cand, probe, small_uc, reps=1, timeout_s=timeout_s)
-        if res.get("status") == "OK":
+        status = res.get("status")
+        if status == "OK":
             best_ctx = mid
             best_tg = float(res.get("tg_tps", 0.0))
             best_cfg = cand
             lo = mid
-        else:
+        elif status == "OOM":
             hi = mid
+        else:
+            break
 
-    rec = (int(best_ctx * 0.95) // 1024) * 1024
+    rec = max(floor_ctx, (int(best_ctx * 0.95) // 1024) * 1024)
+    rec_cfg = dict(best_cfg, max_context=rec)
     return {
         "ceiling_ctx": best_ctx,
-        "recommended_ctx": max(lo, rec),
+        "recommended_ctx": rec,
         "tg_tps": best_tg,
         "at_model_max": False,
-        "config": best_cfg,
+        "config": rec_cfg,
     }

@@ -12,8 +12,16 @@
 namespace {
 
 bool is_path_flag(const std::string& a) {
-    return a == "--model" || a == "--models" || a == "--out" || a == "--resume" || a == "--html" ||
-           a == "--config-out" || a == "--instant-config" || a == "--community-dir";
+    return a == "--model" || a == "--out" || a == "--resume" || a == "--html" ||
+           a == "--config-out" || a == "--instant-config" || a == "--community-dir" ||
+           a == "--engine-bin" || a == "--bench-bin" || a == "--device-bin";
+}
+
+bool is_value_flag(const std::string& a) {
+    return a == "--use-case" || a == "--iterate" || a == "--target-tps" || a == "--target-pp-tps" ||
+           a == "--target-ctx" || a == "--min-stream-tps" || a == "--min-tgs" || a == "--parallel" ||
+           a == "--max-ctx" || a == "--levels" || a == "--reps" || a == "--max-runs" || a == "--timeout" ||
+           a == "--min-kv" || a == "--factor" || a == "--pin";
 }
 
 std::string sibling_bin(const std::string& exe, const char* name) {
@@ -53,26 +61,34 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--python" && i + 1 < argc) {
-            python = argv[++i];
+            python = resolve_arg(argv[++i]);
             continue;
         }
         const size_t eq = a.find('=');
         if (eq != std::string::npos) {
             const std::string flag = a.substr(0, eq);
+            if (flag == "--python") {
+                python = resolve_arg(a.substr(eq + 1));
+                continue;
+            }
             if (is_path_flag(flag)) {
-                if (flag == "--model" || flag == "--models") have_model = true;
-                const std::string out_flag = (flag == "--models") ? "--model" : flag;
-                forwarded.push_back(out_flag + "=" + resolve_arg(a.substr(eq + 1)));
+                if (flag == "--model") have_model = true;
+                forwarded.push_back(flag + "=" + resolve_arg(a.substr(eq + 1)));
                 continue;
             }
         }
         if (is_path_flag(a) && i + 1 < argc) {
-            if (a == "--model" || a == "--models") have_model = true;
-            forwarded.push_back(a == "--models" ? "--model" : a);
+            if (a == "--model") have_model = true;
+            forwarded.push_back(a);
             forwarded.push_back(resolve_arg(argv[++i]));
             continue;
         }
-        if (i == 1 && !have_model && !a.empty() && a[0] != '-') {
+        if (is_value_flag(a) && i + 1 < argc) {
+            forwarded.push_back(a);
+            forwarded.push_back(argv[++i]);
+            continue;
+        }
+        if (!have_model && !a.empty() && a[0] != '-') {
             have_model = true;
             forwarded.push_back("--model");
             forwarded.push_back(resolve_arg(a));

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import re
-import statistics
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -22,12 +21,9 @@ class BaselineMatch:
     gpu_mode: str
     decode_tps: float
     prefill_16k_tps: float
-    prefill_64k_tps: float
     engine_args: str
     ram_gbps: float = 0.0
     ram_gib: float = 0.0
-    sm_mhz: int = 0
-    mem_mhz: int = 0
     file_path: str = ""
 
 
@@ -38,11 +34,9 @@ class BaselineSummary:
     top_matches: list[BaselineMatch] = field(default_factory=list)
     expected_decode_tps: float = 0.0
     expected_prefill_16k_tps: float = 0.0
-    expected_prefill_64k_tps: float = 0.0
     recommended_kv: str = ""
     recommended_gpu_mode: str = "single"
     anchor_config: dict[str, Any] = field(default_factory=dict)
-    topology_summary: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -163,12 +157,9 @@ def _score_row(row: dict[str, Any], probe: ProbeResult) -> tuple[float, Baseline
         gpu_mode=r_mode,
         decode_tps=float(row.get("decode_tps", 0) or 0),
         prefill_16k_tps=float(row.get("prefill_16k_tps", 0) or 0),
-        prefill_64k_tps=float(row.get("prefill_64k_tps", 0) or 0),
         engine_args=str(row.get("engine_args", "")),
         ram_gbps=r_ram_gbps,
         ram_gib=r_ram_gib,
-        sm_mhz=int(r_gpu0.get("sm_mhz", 0) or 0),
-        mem_mhz=int(r_gpu0.get("mem_mhz", 0) or 0),
         file_path=str(row.get("_file_path", "")),
     )
     return score, match
@@ -181,35 +172,21 @@ def match_baseline(probe: ProbeResult, community_dir: str | Path, *, gpu_mode_fi
 
     scored = [_score_row(r, probe) for r in matched_rows]
     if gpu_mode_filter:
-        filtered = [x for x in scored if x[1].gpu_mode == gpu_mode_filter]
-        if filtered:
-            scored = filtered
+        scored = [x for x in scored if x[1].gpu_mode == gpu_mode_filter]
+    else:
+        verdict = str((probe.gpu_plan.get("memory") or {}).get("verdict", "fits"))
+        if verdict == "fits":
+            scored = [x for x in scored if x[1].gpu_mode == "single"]
+        elif probe.valid_modes:
+            allowed = set(probe.valid_modes)
+            scored = [x for x in scored if x[1].gpu_mode in allowed]
     scored.sort(key=lambda x: (-x[0], -x[1].decode_tps))
     top = [m for _, m in scored[:5]]
-
-    topo_groups: dict[str, list[BaselineMatch]] = {}
-    for _, m in scored:
-        topo_groups.setdefault(m.gpu_mode, []).append(m)
-    topo_summary: dict[str, dict[str, Any]] = {}
-    for mode, ms in topo_groups.items():
-        tgs = [m.decode_tps for m in ms if m.decode_tps > 0]
-        kv_counts: dict[str, int] = {}
-        for m in ms:
-            if m.kv:
-                kv_counts[m.kv] = kv_counts.get(m.kv, 0) + 1
-        dom_kv = max(kv_counts.items(), key=lambda kv: kv[1])[0] if kv_counts else ""
-        topo_summary[mode] = {
-            "count": len(ms),
-            "median_decode_tps": round(statistics.median(tgs), 1) if tgs else 0.0,
-            "max_decode_tps": round(max(tgs), 1) if tgs else 0.0,
-            "dominant_kv": dom_kv,
-        }
 
     summary = BaselineSummary(
         model=probe.pack.model or str(probe.gpu_plan.get("model", "unknown")),
         total_rows_for_model=len(matched_rows),
         top_matches=top,
-        topology_summary=topo_summary,
     )
 
     kv_info = probe.gpu_plan.get("kv") or {}
@@ -220,7 +197,6 @@ def match_baseline(probe: ProbeResult, community_dir: str | Path, *, gpu_mode_fi
         best = top[0]
         summary.expected_decode_tps = best.decode_tps
         summary.expected_prefill_16k_tps = best.prefill_16k_tps
-        summary.expected_prefill_64k_tps = best.prefill_64k_tps
         kv_cand = best.kv.split("+")[0] if "+" in best.kv else best.kv
         summary.recommended_kv = kv_cand if kv_cand in supported_kv else default_kv
         summary.recommended_gpu_mode = best.gpu_mode if best.gpu_mode in probe.valid_modes else "single"

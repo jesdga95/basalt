@@ -11,7 +11,7 @@ import numpy as np
 from .factors import Factor
 
 # Verified Taguchi orthogonal arrays (0-indexed level integers).
-# L4(2^3), L8(2^7), L9(3^4), L12(2^11), L16(4^5), L18(2^1 x 3^7), L25(5^6), L27(3^13)
+# L4(2^3), L8(2^7), L9(3^4), L12(2^11), L16(4^5), L25(5^6), L27(3^13)
 def _l4() -> np.ndarray:
     return np.array([[0, 0, 0], [0, 1, 1], [1, 0, 1], [1, 1, 0]], dtype=int)
 
@@ -51,34 +51,6 @@ def _l16_4() -> np.ndarray:
     for a in range(4):
         for b in range(4):
             rows.append([a, b, add[a][b], add[a][mul[2][b]], add[a][mul[3][b]]])
-    return np.array(rows, dtype=int)
-
-
-def _l18() -> np.ndarray:
-    # Standard Taguchi L18(2^1 x 3^7)
-    base3 = [
-        [0, 0, 0, 0, 0, 0, 0],
-        [0, 1, 1, 1, 1, 1, 1],
-        [0, 2, 2, 2, 2, 2, 2],
-        [1, 0, 0, 1, 1, 2, 2],
-        [1, 1, 1, 2, 2, 0, 0],
-        [1, 2, 2, 0, 0, 1, 1],
-        [2, 0, 1, 0, 2, 1, 2],
-        [2, 1, 2, 1, 0, 2, 0],
-        [2, 2, 0, 2, 1, 0, 1],
-    ]
-    rows = []
-    for i, r in enumerate(base3):
-        rows.append([0] + r)
-    for i, r in enumerate(base3):
-        # Shift last 3 columns for second half to maintain orthogonality
-        if i < 3:
-            r2 = [r[0], r[1], (r[2] + 2) % 3, (r[3] + 1) % 3, (r[4] + 2) % 3, (r[5] + 1) % 3, r[6]]
-        elif i < 6:
-            r2 = [r[0], r[1], (r[2] + 1) % 3, (r[3] + 2) % 3, (r[4] + 1) % 3, (r[5] + 2) % 3, r[6]]
-        else:
-            r2 = [r[0], r[1], r[2], r[3], r[4], r[5], r[6]]
-        rows.append([1] + r2)
     return np.array(rows, dtype=int)
 
 
@@ -140,42 +112,82 @@ def verify_orthogonality(arr: np.ndarray) -> bool:
     return True
 
 
+def verify_mapped_orthogonality(factors: list[Factor], configs: list[dict[str, Any]]) -> bool:
+    """Check equal level counts and equal pair counts on the mapped configs, not only the raw array."""
+    if not configs:
+        return True
+    varying: list[Factor] = []
+    for f in factors:
+        vals = {str(c.get(f.name)) for c in configs if f.name in c}
+        if len(vals) > 1:
+            varying.append(f)
+    n_rows = len(configs)
+    for f in varying:
+        counts: dict[str, int] = {}
+        for c in configs:
+            key = str(c.get(f.name))
+            counts[key] = counts.get(key, 0) + 1
+        if len(set(counts.values())) != 1:
+            return False
+    for i, f1 in enumerate(varying):
+        for f2 in varying[i + 1:]:
+            k1 = len({str(c.get(f1.name)) for c in configs})
+            k2 = len({str(c.get(f2.name)) for c in configs})
+            if n_rows % (k1 * k2) != 0:
+                return False
+            expected = n_rows // (k1 * k2)
+            pairs: dict[tuple[str, str], int] = {}
+            for c in configs:
+                key = (str(c.get(f1.name)), str(c.get(f2.name)))
+                pairs[key] = pairs.get(key, 0) + 1
+            if len(pairs) != k1 * k2 or any(v != expected for v in pairs.values()):
+                return False
+    return True
+
+
 def select_orthogonal_array(
     factors: list[Factor],
     max_levels: int | None = None,
     defaults: dict[str, Any] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Select the smallest orthogonal array covering `factors` and map to unique configs."""
+    """Select the smallest compatible orthogonal array and map to unique configs."""
     active = [f for f in factors if len(f.levels) > 1]
     pinned = {f.name: f.levels[0] for f in factors if len(f.levels) == 1}
     if not active:
         return "SINGLE", [pinned]
 
-    max_l = max(len(f.levels) for f in active)
     if max_levels is not None:
-        max_l = min(max_l, max_levels)
+        max_levels = max(2, max_levels)
+    targets = [min(len(f.levels), max_levels) if max_levels is not None else len(f.levels) for f in active]
+    min_target = min(targets)
     n_f = len(active)
 
-    candidates: list[tuple[int, str, np.ndarray]] = []
+    compatible: list[tuple[str, int, int, np.ndarray]] = []
     for name, ((col_levels, max_cols), builder) in ARRAYS.items():
-        if col_levels >= max_l and max_cols >= n_f:
-            mat = builder()
-            candidates.append((mat.shape[0], name, mat))
+        if col_levels <= min_target:
+            compatible.append((name, col_levels, max_cols, builder()))
+    if not compatible:
+        raise ValueError(f"no orthogonal array supports {min_target}-level factors")
 
-    if not candidates:
-        # Fall back to L27 (13 columns, 3 levels) — never wrap columns onto each other.
-        mat = _l27()
-        oa_name = "L27"
+    covering = [x for x in compatible if x[2] >= n_f]
+    if covering:
+        best_col_levels = max(x[1] for x in covering)
+        pool = [x for x in covering if x[1] == best_col_levels]
+        pool.sort(key=lambda x: (x[3].shape[0], x[0]))
     else:
-        candidates.sort(key=lambda x: x[0])
-        _, oa_name, mat = candidates[0]
+        best_max_cols = max(x[2] for x in compatible)
+        pool = [x for x in compatible if x[2] == best_max_cols]
+        best_col_levels = max(x[1] for x in pool)
+        pool = [x for x in pool if x[1] == best_col_levels]
+        pool.sort(key=lambda x: (x[3].shape[0], x[0]))
+    oa_name, _, _, mat = pool[0]
 
     defs = defaults or {}
     n_cols = mat.shape[1]
     swept = active[:n_cols]
     overflow = active[n_cols:]
     for f in overflow:
-        pinned[f.name] = defs[f.name] if f.name in defs else f.levels[0]
+        pinned[f.name] = defs[f.name] if f.name in defs and defs[f.name] in f.levels else f.levels[0]
 
     # Pick levels: center-outward around known default for categoricals (so peer/int8 aren't dropped),
     # endpoint-preserving spread for wide numeric ladders (e.g. max_context).
@@ -183,7 +195,9 @@ def select_orthogonal_array(
     for c, f in enumerate(swept):
         col_k = int(mat[:, c].max()) + 1
         lvls = f.levels
-        if len(lvls) > col_k and col_k >= 2:
+        if len(lvls) < col_k:
+            raise ValueError(f"orthogonal array column has {col_k} levels but factor {f.name} has {len(lvls)}")
+        if len(lvls) > col_k:
             is_numeric_ladder = all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in lvls)
             if not is_numeric_ladder:
                 center = lvls.index(defs[f.name]) if f.name in defs and defs[f.name] in lvls else min(1, len(lvls) - 1)
@@ -201,7 +215,7 @@ def select_orthogonal_array(
                 idxs = [round(j * (len(lvls) - 1) / (col_k - 1)) for j in range(col_k)]
                 col_maps.append([lvls[i] for i in idxs])
         else:
-            col_maps.append([lvls[j % len(lvls)] for j in range(col_k)])
+            col_maps.append(list(lvls))
 
     configs: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -213,6 +227,8 @@ def select_orthogonal_array(
         if sig not in seen:
             seen.add(sig)
             configs.append(cfg)
+    if not verify_mapped_orthogonality(factors, configs):
+        raise ValueError(f"{oa_name} does not give an orthogonal design for these factors")
     return oa_name, configs
 
 
@@ -240,7 +256,7 @@ def taguchi_main_effects(
             predicted[f.name] = f.levels[0]
 
     # Fit ridge-regularized additive model on one-hot factor indicators to avoid survivorship bias
-    # when FitCache/OOM prunes infeasible rows or modulo folding unbalances a column.
+    # when FitCache/OOM prunes infeasible rows.
     adjusted: dict[tuple[str, str], float] = {}
     if len(ok_trials) >= 3 and active:
         col_map: list[tuple[str, str]] = []
@@ -353,6 +369,7 @@ class MorrisEffect:
     mu_star: float
     mu: float
     sigma: float
+    n_effects: int = 0
 
 
 def analyze_morris(
@@ -383,7 +400,7 @@ def analyze_morris(
     for f in active:
         ees = ee_map[f.name]
         if not ees:
-            out.append(MorrisEffect(factor=f.name, mu_star=0.0, mu=0.0, sigma=0.0))
+            out.append(MorrisEffect(factor=f.name, mu_star=0.0, mu=0.0, sigma=0.0, n_effects=0))
             continue
         arr = np.array(ees, dtype=float)
         out.append(
@@ -392,6 +409,7 @@ def analyze_morris(
                 mu_star=round(float(np.mean(np.abs(arr))), 3),
                 mu=round(float(np.mean(arr)), 3),
                 sigma=round(float(np.std(arr, ddof=1)) if len(arr) > 1 else 0.0, 3),
+                n_effects=len(ees),
             )
         )
     out.sort(key=lambda e: -e.mu_star)

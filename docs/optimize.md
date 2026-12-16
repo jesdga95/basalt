@@ -22,12 +22,12 @@
 ## How it works
 
 1. **System and pack probe**: Runs `basalt doctor --json`, `basalt-bench --hardware`, `basalt --list-flags`, `data/flags.toml`, `tools/model_file.py` metadata inspection, and `basalt --gpu-plan` across single-GPU, `peer`, `split`, and `pool` topologies.
-2. **Community baseline match**: Scores `docs/community/runs/` entries for the same model by GPU, VRAM, quant, RAM bandwidth, and topology to derive an expected throughput baseline and an anchor starting configuration.
+2. **Community baseline match**: Scores `docs/community/runs/` entries for the same model by GPU, VRAM, quant, RAM bandwidth, and topology to derive an expected throughput baseline and an anchor starting configuration. Results are filtered to the compatible topology (`single` when the pack fits in VRAM; valid multi-GPU modes otherwise); an empty filtered set is reported, not silently ignored.
 3. **Anchor trial**: Runs the baseline anchor first. If all explicit `--target-*` constraints are already met (and `--exhaustive` is not set), it finishes early.
-4. **Morris screening (`--screen`)**: Optional one-at-a-time trajectories (`mu*`, `sigma`) to identify active vs. inert knobs.
-5. **Taguchi orthogonal array**: Selects the smallest orthogonal array (`L4`, `L8`, `L9`, `L12`, `L16`, `L25`, `L27`) covering the active factors, pruning OOM/invalid combinations via `FitCache` (`basalt --gpu-plan`) before launching.
+4. **Morris screening (`--screen`)**: Optional one-at-a-time trajectories (`mu*`, `sigma`) to identify active vs. inert knobs. Inert factors (zero effect across all elementary effects) are pinned at the anchor and active factors are ordered by effect size for the orthogonal array.
+5. **Taguchi orthogonal array**: Selects the smallest orthogonal array (`L4`, `L8`, `L9`, `L12`, `L16`, `L25`, `L27`) whose column levels fit every active factor and whose columns cover as many factors as possible; overflow factors are pinned, never modulo-mapped. Prunes OOM/invalid combinations via `FitCache` (`basalt --gpu-plan`) before launching and verifies mapped orthogonality.
 6. **Iterative refinement (`--iterate N`)**: Marks levels that failed 100% of `>= 2` trials as `OUT OF BOUNDS`, narrows wide numeric grids around top levels, and optionally confirms the predicted optimum (`--confirm` or `--full`).
-7. **Context ceiling probe (`--probe-ceiling`)**: Tests the model's native max context (resolved from `*.context_length` in the pack, `docs/models/models.json`, or `largest_context` in `--gpu-plan`) first; if it fits, recommends the full native max, otherwise binary-searches down.
+7. **Context ceiling probe (`--probe-ceiling`)**: Tests the model's native max context (resolved from `*.context_length` in the pack, `docs/models/models.json`, or `largest_context` in `--gpu-plan`) first; if it fits, recommends the full native max. Otherwise it binary-searches down, shrinking only on confirmed `OOM` results and returning a recommended context with a 5% safety margin below the highest confirmed fit.
 
 ## Use-case runbooks
 
@@ -51,14 +51,14 @@ Every factor is gated by `basalt --list-flags`, `data/flags.toml`, `basalt --gpu
 - **Speculation (`spec`, `drafter`, `draft_experts`, `suffix_draft`)**: `drafter` is included only when multiple drafter sections (`dmtp`, `dflash2`, `mtp`) exist in the pack; `dmtp` falls back to `mtp` under `gpu-mode split` while `dflash2` runs on splits.
 - **MoE / RAM-tier (`ple_io`, `ple_row_cache`, `prefill_cpu_share`, `pool_affinity`, `pool_workers`, `adapt_every`, `adapt_swaps`)**: Swept when experts spill to RAM (`verdict == "ram"`); `ple_io` and `ple_row_cache` also apply when an n-gram table is present.
 - **Server concurrency (`max_running`, `kv_pool`, `prompt_cache`, `conversation_cache_mib`)**: Swept and sized for `agents` and `multi-user`, alongside `fit-max-tokens`, `vision`/`media-cache`, and model-appropriate `answer-room` / `reasoning-budget-tokens` defaults.
-- **Instant config (`--instant-config`)**: Honors `--max-ctx`, `--parallel`, and `--min-kv`, and validates fit with `FitCache` (`basalt --gpu-plan`) before writing `basalt_config.json`.
+- **Instant config (`--instant-config`)**: Honors `--max-ctx`, `--parallel`, `--min-kv`, and `--pin`, and validates fit with `FitCache` (`basalt --gpu-plan`; pool mode plans each card) before writing `basalt_config.json`. If no configuration fits, it exits with an error instead of writing an invalid config.
 - **Lossy routing/drafting (`relaxed_drafting`, `route_tail_skip`)**: Off by default; enabled only with `--allow-lossy`.
 
 ## Validity, safety, and outputs
 
-- **Measurement validity**: Rejects non-positive tokens, non-finite rates, or speeds exceeding wall-clock bounds (`IMPLAUSIBLE`), and aggregates surviving repetitions by median and spread.
-- **Crash-safe ledger**: `trials.jsonl` flushes and fsyncs `PENDING` before each run and `RESULT` after. On `--resume`, unfinished `PENDING` entries become `CRASHED_PREV` and are never retried.
-- **Artifacts**: Writes `probe.json`, `baseline.json`, `trials.jsonl`, `summary.json`, optional `--html` report (with inline SVG Pareto frontier and main-effects chart), and optional `--config-out` (`basalt_config.json` v2, verifiable with `basalt config check`).
+- **Measurement validity**: Rejects non-positive tokens, non-finite rates, or speeds exceeding wall-clock bounds (`IMPLAUSIBLE`), and aggregates surviving repetitions by median and spread. Server trials require every stream in every wave to succeed and validate both per-stream decode rates and aggregate wave samples. Prefill throughput (`pp_tps`) is reported from the 16k depth when available, with per-depth values recorded.
+- **Crash-safe ledger**: `trials.jsonl` flushes and fsyncs `PENDING` before each run and `RESULT` after. Results are keyed by configuration plus run context (model, use case, driver, repetitions, parallelism, targets, timeouts, binaries, and gating options) so reuse does not cross use cases or changed run settings. On `--resume`, unfinished `PENDING` entries become `CRASHED_PREV` and are never retried.
+- **Artifacts**: Writes `probe.json`, `baseline.json`, `trials.jsonl`, `summary.json` (all trials plus per-use-case trials), optional `--html` report (with inline SVG Pareto frontier and main-effects chart), and optional `--config-out` (`basalt_config.json` v2, verifiable with `basalt config check`). Multi-use-case runs keep separate trials, effects, and picks per use case; the final report and selected config describe the last use case. With `--json`, stdout holds only the JSON document; progress messages go to stderr.
 
 ## CLI reference
 
