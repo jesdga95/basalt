@@ -27,8 +27,8 @@ in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode poo
 gpus: peer; RTX 5090 (nvidia-smi 0) main, share 0.80; RTX 5060 Ti (nvidia-smi 1) peer, share 0.20 (bandwidth)
 ```
 
-The start prints this line before the load and each card's part after it. `--gpu-plan` prints the choice as JSON, with the mode and
-the shares, and checks the model's modes without loading it.
+The start prints this line before the load and each card's part after it. The direct engine's `--gpu-plan` checks the model's modes,
+prints the choice and shares as one JSON object, and exits. The `basalt serve` subcommand starts the Python server.
 
 ### What fits: the plan's memory section
 
@@ -38,6 +38,8 @@ would place there with the same sizes the start uses. No weight is read, so the 
 ranges. Pass the flags you would start with (`--max-context`, `--kv`, `--gpu`, `--gpu-mode`, `--ple-io`, `--vram-reserve-mib`,
 `--expert-cache`); the plan answers for them, and for every `--kv` value gives the largest context that starts and the largest that
 keeps all routed experts on the cards with the whole context in use.
+
+To plan the dynamic image reader, add the bare engine switch `--vision`. The server launcher spells it `--vision dynamic`.
 
 ```
 basalt --model pack.basalt --serve --kv int8 --max-context 262144 --gpu 1 --gpu-plan
