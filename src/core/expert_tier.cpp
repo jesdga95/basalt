@@ -230,9 +230,12 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // physical pool: main_homes is not allocated yet, so subtract its planned bytes and full-context prompt reserve
     // before sizing the RAM tier, and keep homes on the GPU rather than duplicating every expert into copies-only.
     // Subtract only the excess of vram_floor over ram_reserve here since ram_tier_room subtracts ram_reserve itself.
-    const uint64_t unified_gpu_reserve = homes_room(main_homes) + (unified ? vram_floor - ram_reserve : 0);
+    // The homes' bytes count the staging of the experts they leave off the card, so a count that falls later (the file
+    // ring, the carve) adds the staging it moves off.
+    auto homes_commit = [&](int homes) { return main_homes_bytes(homes) + homes_room(homes) - reserve.homes; };
+    const uint64_t unified_gpu_reserve = reserve.homes + (unified ? vram_floor - ram_reserve : 0);
     auto ram_avail_for = [&](uint64_t host_avail, int homes) -> uint64_t {
-        return unified ? core::policy::unified_ram_available_bytes(host_avail, main_homes_bytes(homes), unified_gpu_reserve)
+        return unified ? core::policy::unified_ram_available_bytes(host_avail, homes_commit(homes), unified_gpu_reserve)
                        : host_avail;
     };
     // places per layer above the reserve, less the spare each layer keeps, in `bytes` of RAM.
@@ -334,8 +337,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                 if (s_.resident_budget > 0)
                     want_ram = (int) std::min<uint64_t>((uint64_t) want_ram, s_.resident_budget / one_each_ram);
             }
-            const int carve = any_per_expert
-                ? core::policy::unified_carve_homes_by_bytes(avail, main_homes, main_homes_bytes, one_each_ram,
+            const int carve = any_per_expert || reserve.per_off > 0
+                ? core::policy::unified_carve_homes_by_bytes(avail, main_homes, homes_commit, one_each_ram,
                                                              unified_gpu_reserve, tier_reserve, want_ram, min_main)
                 : core::policy::unified_carve_homes(avail, main_homes, one_each, one_each_ram, unified_gpu_reserve,
                                                     tier_reserve, want_ram, min_main);
