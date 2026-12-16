@@ -181,8 +181,8 @@ void weighted_sum_rows(const float* rows, const float* w, int n_rows, int n, flo
     k_wsum<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out);
 }
 
-void rms_norm(const float* x, const float* w, int n_tokens, int n, float eps, float* out, void* stream) {
-    rms_norm_rows(x, w, n_tokens, n, eps, out, stream);
+void rms_norm(const float* x, const float* w, int n_tokens, int n, float eps, float* out, void* stream, void* q8) {
+    rms_norm_rows(x, w, n_tokens, n, eps, out, stream, q8);
 }
 
 void add_inplace(float* out, const float* a, int n, void* stream) { add(out, a, out, n, stream); }

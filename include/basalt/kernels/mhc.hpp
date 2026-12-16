@@ -43,10 +43,11 @@ void hc_mixes_prompt(const float* x, const float* hc_fn, const float* hc_scale, 
 /// (the single-pass mHC uses the previous sublayer's pre).
 void hc_pre(const float* x, const float* pre, int pre_stride, int n_tokens, int n_embd, float* out, void* stream);
 
+/// With collapsed, also form hc_pre(out, coef) in the same order, before dropping the four streams.
 /// out[T][dst][d] = post[dst]*f[t][d] + sum_src comb[src*4+dst]*x[t][src][d]. post and comb are read from coef
 /// (post at +4, comb at +8, `coef_stride` floats per token). `out` must not alias x or f.
 void hc_post(const float* f, const float* x, const float* coef, int coef_stride, int n_tokens, int n_embd,
-             float* out, void* stream);
+             float* out, void* stream, float* collapsed = nullptr);
 
 // ---- identity connections ---------------------------------------------------------------------------------------------
 // The identity-connection form: a sublayer has 8 mixes (pre 4, post 4) and no cross-stream mix: stream i keeps its own residual,

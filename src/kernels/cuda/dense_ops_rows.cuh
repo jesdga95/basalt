@@ -101,6 +101,18 @@ __global__ void swiglu_clamped_kernel(const float* g, const float* u, float limi
     h[i] = gv / (1.0f + expf(-gv)) * uv;
 }
 
+// swiglu_clamped_kernel's value of a packed [rows * width] run (width a multiple of 32) straight into its q8_1 blocks:
+// the bits of swiglu_clamped followed by native_quantize_q8_1 (one value a lane, a warp a block, the same butterflies).
+__global__ void swiglu_clamped_q8_1_kernel(const float* __restrict__ g, const float* __restrict__ u, float limit,
+                                           Q81Fm* __restrict__ y, int64_t n_total) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_total) return;   // n_total is a multiple of 32: only whole warps return
+    const float gv = fminf(g[i], limit), uv = fminf(fmaxf(u[i], -limit), limit);
+    q8_1_store_fm(gv / (1.0f + expf(-gv)) * uv, y, (size_t) (i / 32), (int) (i % 32));
+}
+
 // y[t][n] = sum_k x[t][k] w[n][k], x fp32, w BF16, on tf32 tensor cores (mma m16n8k8): a warp per 16 rows x 48 outputs.
 // x is split into two tf32 terms (hi + lo: about fp32's precision; BF16 weights are exact in tf32), fp32 accumulation.  In each 8-value step thread c's k-slots c and
 // c + 4 take values 2c and 2c + 1, so its loads are contiguous pairs (the sum is the same dot product).

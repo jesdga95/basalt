@@ -288,7 +288,7 @@ private:
     bool take_row0(int32_t token, int64_t pos);
     void drop_row0();
     bool enqueue_head(int il, int64_t pos, int32_t token, void* st, bool with_prev_tail, int T = 1);
-    bool enqueue_tail(int il, int64_t pos, void* st, int T = 1);
+    bool enqueue_tail(int il, int64_t pos, void* st, int T = 1, float* collapsed = nullptr);
 
     // Captures `body` once into a graph and launches it; later calls launch the instance.
     template <class F>

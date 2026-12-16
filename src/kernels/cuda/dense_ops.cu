@@ -4,6 +4,7 @@
 #include "basalt/kernels/kv_cells.cuh"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q8_1_fm.cuh"
 #define GGML_COMMON_DECL_CUDA
 #include "basalt/ggml/ggml_common.h"
 #include "philox.cuh"
@@ -95,6 +96,14 @@ void swiglu_clamped(const float* g, const float* u, float limit, float* h, int64
     launch_pdl(swiglu_clamped_kernel, blocks_for(rows * width), dim3(256), 0, (cudaStream_t) stream, g, u, limit, h, rows,
                width, ld_gu);
     check("swiglu_clamped");
+}
+
+void swiglu_clamped_q8_1(const float* g, const float* u, float limit, void* xq, int64_t n_total, void* stream) {
+    if (n_total <= 0) return;
+    if (n_total % 32) { basalt::log::error("basalt", "swiglu_clamped_q8_1: %lld values", (long long) n_total); std::exit(1); }
+    launch_pdl(swiglu_clamped_q8_1_kernel, blocks_for(n_total), dim3(256), 0, (cudaStream_t) stream, g, u, limit,
+               (Q81Fm*) xq, n_total);
+    check("swiglu_clamped_q8_1");
 }
 
 void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K, void* stream, bool tiles) {

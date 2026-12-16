@@ -92,7 +92,10 @@ void Session::drop_row0() {
 // layer's tail. Everything here is capturable: positions are read from device memory.
 bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool with_prev_tail, int T) {
     const size_t n = (size_t) g_.n_embd;
-    if (with_prev_tail && !enqueue_tail(il - 1, pos, st, T)) return false;
+    const bool compact = exp_fuse() && fused_ && T == 1;
+    // Only adjacent post/pre pairs share registers. Engram writes the four streams before the collapse.
+    const bool collapse = compact && with_prev_tail && !engram_at(il);
+    if (with_prev_tail && !enqueue_tail(il - 1, pos, st, T, collapse ? cur_ : nullptr)) return false;
     if (with_prev_tail && engram_ahead(il)) {
         const std::vector<int>& el = m_.pack().engram.layers;
         for (size_t k = 0; k < el.size(); ++k) {
@@ -128,12 +131,17 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     // each sublayer's mixes run beside its collapse: only its expansion reads them (captured after the collapse, so a
     // graph launch starts the collapse's branch first)
     DS_CUDA(cudaEventRecord(mix_ev_[0], stream_));
-    if (pre_prev) {
-        hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, cur_, normed_, st);
+    // the fused form stores the normed row's q8_1 blocks where the attention reads them
+    void* attn_q8 = compact ? ops_->q8_input(false) : nullptr;
+    if (collapse) {
+        rms_norm(cur_, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, normed_, st, attn_q8);
+    } else if (pre_prev) {
+        hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, cur_, normed_, st,
+                        attn_q8);
     } else {
         // the collapse of layer 0 is stream 0 of each row (kernels: a graph's copy nodes start late)
         for (int t = 0; t < T; ++t) copy_rows(x_ + (size_t) t * kHcMult * n, cur_ + (size_t) t * n, (int) n, st);
-        rms_norm(cur_, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, normed_, st);
+        rms_norm(cur_, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, normed_, st, attn_q8);
     }
     DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[0], 0));
     hc_mixes(x_, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"), wf(il, "hc_attn_base.weight"), T, hca,
@@ -145,7 +153,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
         return false;
     dump("attn_out", il, pos, attn_out_, n * sizeof(float));
     DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[1], 0));
-    hc_post(attn_out_, x_, coef_a_, kHcCoef, T, (int) n, x2_, st);
+    hc_post(attn_out_, x_, coef_a_, kHcCoef, T, (int) n, x2_, st, compact ? cur_ : nullptr);
     dump("hc_attn_post", il, pos, x2_, 4 * n * sizeof(float));
 
     // FFN sublayer (the collapse uses the attention sublayer's pre-mix: single-pass mHC); its mixes are read by the
@@ -155,7 +163,8 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     hc_mixes(x2_, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"), wf(il, "hc_ffn_base.weight"), T, hca,
              hc_ws_, coef_f, mix_st_);
     DS_CUDA(cudaEventRecord(mix_ev_[3], mix_st_));
-    hc_pre_rms_norm(x2_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), T, (int) n, g_.rms_eps, cur_, normed_, st);
+    if (compact) rms_norm(cur_, wf(il, "ffn_norm.weight"), T, (int) n, g_.rms_eps, normed_, st, ops_->q8_input(true));
+    else hc_pre_rms_norm(x2_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), T, (int) n, g_.rms_eps, cur_, normed_, st);
     dump("hc_ffn_pre", il, pos, cur_, n * sizeof(float));
     // the routed experts' rows go out beside the router; the ids follow both
     DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
@@ -171,15 +180,18 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     dump("ffn_moe_weights_scaled", il, pos, rw_, (size_t) g_.n_used * sizeof(float));
     DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
     ops_->stage_ids(T, ids_, st);
-    DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
+    if (!compact) DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
     // it needs no routing: it runs while the host finds the routed experts' places
     if (!fused_) return true;
-    return T == 1 ? ops_->shared_expert(il, normed_, sh_out_, st, err_) : ops_->shared_expert_window(il, T, normed_, sh_out_, st, err_);
+    const bool ok = T == 1 ? ops_->shared_expert(il, normed_, sh_out_, st, err_)
+                           : ops_->shared_expert_window(il, T, normed_, sh_out_, st, err_);
+    if (compact) DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
+    return ok;
 }
 
 // Shared expert and its sum with the routed result (unless the head and the experts' call already did both), expansion into
 // the next layer's input.
-bool Session::enqueue_tail(int il, int64_t pos, void* st, int T) {
+bool Session::enqueue_tail(int il, int64_t pos, void* st, int T, float* collapsed) {
     const size_t n = (size_t) g_.n_embd;
     dump("ffn_moe_out", il, pos, moe_out_, n * sizeof(float));
     if (!fused_) {
@@ -187,7 +199,7 @@ bool Session::enqueue_tail(int il, int64_t pos, void* st, int T) {
         dump("ffn_shexp", il, pos, sh_out_, n * sizeof(float));
         add(moe_out_, sh_out_, ffn_sum_, (int) n, st);
     }
-    hc_post(ffn_sum_, x2_, coef_f_[il & 1], kHcCoef, T, (int) n, x_, st);
+    hc_post(ffn_sum_, x2_, coef_f_[il & 1], kHcCoef, T, (int) n, x_, st, collapsed);
     dump("l_out", il, pos, x_, 4 * n * sizeof(float));
     return true;
 }

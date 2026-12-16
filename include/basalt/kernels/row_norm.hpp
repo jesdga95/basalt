@@ -8,11 +8,14 @@
 namespace basalt::kernels {
 
 /// out[t][i] = x[t][i] * rsqrt(mean(x[t]^2) + eps) * w[i], one fp32 row of n (multiple of 4, at most 8192) per token.
-void rms_norm_rows(const float* x, const float* w, int n_tokens, int n, float eps, float* out, void* stream);
+/// With q8, out's rows are also stored there as q8_1 blocks (n a multiple of 32), the bits native_quantize_q8_1 gives.
+void rms_norm_rows(const float* x, const float* w, int n_tokens, int n, float eps, float* out, void* stream,
+                   void* q8 = nullptr);
 
-/// hc_pre followed by rms_norm_rows in one launch: cur = hc_pre(x, pre) is stored, out = rms_norm(cur) * w.
+/// hc_pre followed by rms_norm_rows in one launch: cur = hc_pre(x, pre) is stored, out = rms_norm(cur) * w (and its q8_1
+/// rows into q8, as rms_norm_rows does).
 void hc_pre_rms_norm(const float* x, const float* pre, int pre_stride, const float* w, int n_tokens, int n, float eps,
-                     float* cur, float* out, void* stream);
+                     float* cur, float* out, void* stream, void* q8 = nullptr);
 
 /// out[t][i] = (x[t][i] - mean) * rsqrt(var + eps) * w[i] + b[i], with mean and var over the row in double, in index
 /// order: the arithmetic a host reference does term for term. One thread a row (n up to 4096).

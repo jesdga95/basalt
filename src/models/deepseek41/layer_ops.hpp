@@ -8,6 +8,7 @@
 #include "models/deepseek41/pack.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
 
@@ -16,6 +17,16 @@ class ExpertTier;
 }
 
 namespace basalt::models::deepseek41 {
+
+/// BASALT_EXP_FUSE=1: one-token decode fuses the hyper-connection expansion with the next collapse, stores the normed
+/// sublayer inputs as q8_1 in the norm, and the shared expert's SwiGLU with its quantize (the same bits either way).
+inline bool exp_fuse() {
+    static const bool on = [] {
+        const char* v = std::getenv("BASALT_EXP_FUSE");
+        return v && v[0] == '1' && !v[1];
+    }();
+    return on;
+}
 
 class DsModel;
 
@@ -41,6 +52,10 @@ inline int index_source(int il) {
 class LayerOps {
 public:
     virtual ~LayerOps() = default;
+    /// The q8_1 buffer the next one-token attention (ffn false) or shared expert (ffn true) reads its quantized input
+    /// from, for a caller that stores x's q8_1 rows there itself before that call (which then skips its own quantize).
+    /// Null when the ops quantize their input themselves.
+    virtual void* q8_input(bool ffn) { (void) ffn; return nullptr; }
     /// Attention of `layer` for the token at `pos`. `x` is the normed sublayer input [n_embd] (device); the result
     /// goes to `out` [n_embd] (device), after the output projection.
     virtual bool attention(int layer, int64_t pos, int32_t token, const float* x, float* out, void* stream,

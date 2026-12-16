@@ -7,7 +7,7 @@
 namespace basalt::models::deepseek41 {
 
 /// out[t][i] = x[t][i] / sqrt(mean(x[t]^2) + eps) * w[i] for n_tokens rows of n floats (out may alias x).
-void rms_norm(const float* x, const float* w, int n_tokens, int n, float eps, float* out, void* stream);
+void rms_norm(const float* x, const float* w, int n_tokens, int n, float eps, float* out, void* stream, void* q8 = nullptr);
 
 /// out[i] += a[i].
 void add_inplace(float* out, const float* a, int n, void* stream);

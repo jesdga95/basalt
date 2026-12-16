@@ -285,6 +285,10 @@ public:
         return shared_impl(il, 1, x, out, stream, err);
     }
     bool shared_impl(int il, int T, const float* x, float* out, void* stream, std::string& err);
+    void* q8_input(bool ffn) override {
+        q8_given_[ffn ? 1 : 0] = true;
+        return ffn ? sh_q1_ : xq_;
+    }
 
 private:
     /// The rows layer `il`'s caches hold for `positions` positions.
@@ -336,6 +340,7 @@ private:
     static constexpr int kMaxK = 8;                 // routed experts of a token
     float *sh_g_ = nullptr, *sh_u_ = nullptr, *sh_h_ = nullptr;
     void *sh_q1_ = nullptr, *sh_q2_ = nullptr;
+    bool q8_given_[2] = {false, false};   // q8_input: the next attention's / shared expert's q8_1 rows are in place
     static constexpr int kPosStride = 4 * kMaxT;   // per layer: pos, window start, window rows, visible compressed rows
     std::vector<void*> cws_l_;                      // [layer] compressor workspace of a window, kept until its commit
     int staged_T_ = 1;

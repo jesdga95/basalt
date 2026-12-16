@@ -89,7 +89,8 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     const auto dpos = [&](int i) { return seg[i]->dpos_ + il * kPosStride; };   // pos, window start, rows, visible rows
 
     // window latents, beside the query path: one product over every row, each segment's rows into its ring
-    kernels::native_quantize_q8_1(x, xq_, kAttnEmbd, R, stream);
+    if (q8_given_[0]) q8_given_[0] = false;   // the caller's norm stored them
+    else kernels::native_quantize_q8_1(x, xq_, kAttnEmbd, R, stream);
     if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
     kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
     if (n_segs == 1) {
