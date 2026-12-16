@@ -488,7 +488,7 @@ core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     // beside the homes a prompt keeps the full context's caches and a kHomeChunk chunk, and a shorter prompt (whose
     // caches are small) the largest chunk the context allows
     const uint64_t prompt_room = std::max(caches + prefillp::workspace_bytes(d, prefillp::kHomeChunk),
-                                          prefillp::workspace_bytes(d, (int) std::min<int64_t>(prefillp::kMaxChunk, context())));
+                                          prefillp::workspace_bytes(d, (int) std::min<int64_t>(prefillp::max_chunk(), context())));
     r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + mod_room + (card == 0 && pack_.vision.bytes ? kVisionRoom : 0);
     r.beside_homes = prefillp::workspace_bytes(d, prefillp::kShortChunk) + prefillp::kShortMargin;
     r.modules = mod_room;

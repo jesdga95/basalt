@@ -316,7 +316,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
 
 uint64_t Session::prefill_lend_bytes(int tokens) const {
     const prefillp::Dims d = m_.prompt_dims();
-    int c = prefillp::kMaxChunk;
+    int c = prefillp::max_chunk();
     while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
     return prefillp::chunk_bytes(d, c, tokens) + prefillp::kMargin + (256ull << 20);
 }

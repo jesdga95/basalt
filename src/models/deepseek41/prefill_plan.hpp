@@ -6,12 +6,23 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
 namespace basalt::models::deepseek41::prefillp {
 
 constexpr int kMaxChunk = 16384;
+/// The longest prompt chunk: kMaxChunk, or 32768 / 65536 under BASALT_EXP_MAX_CHUNK (experiment: each streamed expert
+/// serves more tokens per bus copy, for more workspace memory).
+inline int max_chunk() {
+    static const int v = [] {
+        const char* e = std::getenv("BASALT_EXP_MAX_CHUNK");
+        const int c = e ? std::atoi(e) : 0;
+        return c == 32768 || c == 65536 ? c : kMaxChunk;
+    }();
+    return v;
+}
 constexpr int kHomeChunk = 8192;                   // the chunk a prompt keeps at the full context beside a tier's homes
 constexpr int kMinChunk = 256;
 constexpr int kGridChunk = 4096;                   // the canonical grid of a slot's prompt reads: its chunks end at multiples of it
@@ -102,7 +113,7 @@ inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
 }
 
 /// The largest chunk a prompt of `tokens` can use (halving from `max_chunk`, never below `min_chunk`) that leaves `margin` free.
-inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int tokens, int max_chunk = kMaxChunk, int min_chunk = kMinChunk) {
+inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int tokens, int max_chunk = prefillp::max_chunk(), int min_chunk = kMinChunk) {
     Fit f;
     for (int c = max_chunk; c >= min_chunk; c /= 2) {
         if (c / 2 >= tokens && c / 2 >= min_chunk) continue;   // half of it holds the prompt
