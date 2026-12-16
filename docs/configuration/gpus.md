@@ -162,8 +162,7 @@ With `basalt serve --gpu 0,1 --gpu-mode pool`, the server runs one single-GPU en
 set `"gpu": "0,1", "gpu-mode": "pool"` in the model entry. `gpu: all` uses every visible card. Each card needs room for
 its own model and KV cache. The slot limit `max-running` applies per replica; a list gives each card its own, in the
 order of `gpu` (`"max-running": "16,8"` runs 16 slots on the first card and 8 on the second), for cards of different
-sizes. Pool mode has no `gpu-share` setting. Separately, `pool-weights` (`"pool-weights": "6,6,2"`) steers the request
-share per card in the order of `gpu` without changing any replica's slot count, for cards of different speeds.
+sizes; `pool-weights` (`"6,6,2"`) steers request share per card in `gpu` order, slots unchanged. Pool mode has no `gpu-share` setting.
 A cold pool load may start its replicas at once (Linux, when memory
 headroom covers a private copy per replica); otherwise replicas load one after another, as before.
 
@@ -180,8 +179,8 @@ When every replica is full, a request waits in the server's queue without a repl
 on its preferred replica when that one has room, else on the replica that freed it.
 
 With `--pool-spread` (config `"pool-spread": true` in `server`), requests without a session ID go to a replica with
-room, one reading no prompt first, then the one with the fewest outstanding requests. If those are equal, the longest
-shared prefix still wins. Session routing
+room, one reading no prompt first, then the least full by the same denominator (pool weight when set, else slots); if
+loads are equal, the longest shared prefix still wins. Session routing
 uses the same policy with or without this option. Spreading can require reading a prompt again on a colder replica.
 
 Each response is generated on one GPU. `/metrics` reports the aggregate generation rate and each replica's GPU and

@@ -290,8 +290,8 @@ class ConfigFile(unittest.TestCase):
         self.assertIsNone(a.pool_weights_cards)
 
     def test_pool_weights_out_of_range(self):
-        # the running-count bounds apply: 0, negative and over-64 weights are refused at parse
-        for bad in ("0,4", "-1,4", "65,4"):
+        # the running-count bounds apply: 0, negative, fractional and over-64 weights are refused at parse
+        for bad in ("0,4", "-1,4", "1.5,2", "65,4"):
             p = conf({"models": [{"model": "a.basalt", "gpu": "1,0", "gpu-mode": "pool", "pool-weights": bad}]})
             with self.assertRaises(SystemExit):
                 model_settings(build_parser(), ["--config", p])

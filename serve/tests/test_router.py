@@ -462,6 +462,22 @@ class PoolRouting(Base):
         for turn in turns:
             self.router.leave(turn)
 
+    def test_pool_weights_round_an_unsaturated_split(self):
+        # weights 3:2 with three grants: ideal 1.8/1.2 lands 2/1, not an exact-ratio split
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        primary.engine.batch, replica.engine.batch = 4, 4
+        primary.pool_weight, replica.pool_weight = 3, 2
+        turns = []
+        for _ in range(3):
+            turn = self.router.join(primary, generation=True)
+            self.assertTrue(self.router.wait(turn, 5))
+            turns.append(turn)
+        landed = [t.replica for t in turns]
+        self.assertEqual((landed.count(primary), landed.count(replica)), (2, 1))
+        for turn in turns:
+            self.router.leave(turn)
+
     def test_full_replica_never_wins_over_a_free_one(self):
         # weights alone would pick the full replica (2/6 < 1/1); the free-slot tier must win first
         primary = self.svcs["A"]
