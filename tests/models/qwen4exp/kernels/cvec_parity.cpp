@@ -6,6 +6,8 @@
 //   4. a layer without a direction is untouched.
 //   7. joint (n_embd * hc wide, a token's streams as one vector, as a GLP file's): project h - s (h.v) v over the
 //      whole token, with and without the pending write; off with a write is bitwise the fused read's write; add.
+//   8. BF16 rows (a prompt chunk's): bitwise widen to FP32, cvec_apply, round to nearest even; per stream and joint,
+//      at any window width.
 
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
@@ -376,6 +378,67 @@ int main() {
                 for (int64_t j = 0; j < D; ++j) same = same && got[(size_t) (t * D + j)] == R[(size_t) (t * D + j)] + v[j];
             check(same, "joint add is h + d over the token (bitwise)");
         }
+    }
+
+    // ---- 8. BF16 rows: bitwise widen, steer in FP32, round to nearest even
+    std::printf("bf16 rows\n");
+    {
+        auto rne = [](float x) { uint32_t u; std::memcpy(&u, &x, 4); u += 0x7fffu + ((u >> 16) & 1u); return (uint16_t) (u >> 16); };
+        auto wide = [](uint16_t h) { const uint32_t u = (uint32_t) h << 16; float x; std::memcpy(&x, &u, 4); return x; };
+        std::vector<uint16_t> Rh((size_t) (T * D));
+        for (auto& h : Rh) h = rne(nd(rng) * 3.0f);
+        std::vector<float> Rw(Rh.size());
+        for (size_t i = 0; i < Rh.size(); ++i) Rw[i] = wide(Rh[i]);
+        uint16_t* dRh = dalloc<uint16_t>(Rh.size());
+        // per stream (the s = 1 projection), then joint
+        std::vector<float> pdir((size_t) (L * N), 0.0f), ps((size_t) L, 0.0f);
+        {
+            double nrm = 0.0;
+            for (int64_t j = 0; j < N; ++j) { const float x = nd(rng); pdir[(size_t) (kLayer * N + j)] = x; nrm += (double) x * x; }
+            for (int64_t j = 0; j < N; ++j) pdir[(size_t) (kLayer * N + j)] = (float) (pdir[(size_t) (kLayer * N + j)] / std::sqrt(nrm));
+            ps[(size_t) kLayer] = 1.0f;
+        }
+        std::vector<float> jdir((size_t) (L * D), 0.0f), js((size_t) L, 0.0f);
+        {
+            double nrm = 0.0;
+            for (int64_t j = 0; j < D; ++j) { const float x = nd(rng); jdir[(size_t) (kLayer * D + j)] = x; nrm += (double) x * x; }
+            for (int64_t j = 0; j < D; ++j) jdir[(size_t) (kLayer * D + j)] = (float) (jdir[(size_t) (kLayer * D + j)] / std::sqrt(nrm));
+            js[(size_t) kLayer] = 1.0f;
+        }
+        for (const bool joint : {false, true}) {
+            if (!k::cvec_upload(joint ? jdir : pdir, joint ? js : ps, 0, 4, 44, N, HC, joint, err)) return 2;
+            up(dR, Rw);
+            k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+            ck(cudaDeviceSynchronize(), "fp32 reference");
+            const auto ref = down(dR, Rw.size());
+            up(dRh, Rh);
+            k::cvec_apply_bf16(dRh, kLayer, T, D, nullptr);
+            ck(cudaDeviceSynchronize(), "bf16");
+            const auto got = down(dRh, Rh.size());
+            bool same = true;
+            for (size_t i = 0; i < Rh.size(); ++i) same = same && got[i] == rne(ref[i]);
+            check(same, joint ? "bf16 joint: bitwise widen, steer, round to nearest even" : "bf16 per stream: bitwise widen, steer, round to nearest even");
+            // a token alone is bitwise its row of the wider window
+            bool alone = true;
+            uint16_t* d1 = dalloc<uint16_t>((size_t) D);
+            for (int64_t t = 0; t < T; ++t) {
+                std::vector<uint16_t> one(Rh.begin() + t * D, Rh.begin() + (t + 1) * D);
+                up(d1, one);
+                k::cvec_apply_bf16(d1, kLayer, 1, D, nullptr);
+                ck(cudaDeviceSynchronize(), "bf16 one token");
+                alone = alone && std::memcmp(down(d1, (size_t) D).data(), got.data() + t * D, (size_t) D * 2) == 0;
+            }
+            ck(cudaFree(d1), "free");
+            check(alone, joint ? "bf16 joint: a token alone is bitwise its row of a wider window" : "bf16 per stream: a token alone is bitwise its row of a wider window");
+            // switched off: the BF16 rows are untouched
+            k::cvec_set_enabled(false);
+            up(dRh, Rh);
+            k::cvec_apply_bf16(dRh, kLayer, T, D, nullptr);
+            ck(cudaDeviceSynchronize(), "bf16 off");
+            check(std::memcmp(down(dRh, Rh.size()).data(), Rh.data(), Rh.size() * 2) == 0, joint ? "bf16 joint, off: rows unchanged" : "bf16 per stream, off: rows unchanged");
+            k::cvec_set_enabled(true);
+        }
+        ck(cudaFree(dRh), "free");
     }
 
     std::printf(g_fail ? "cvec_parity: %d FAILED\n" : "cvec_parity: all passed\n", g_fail);

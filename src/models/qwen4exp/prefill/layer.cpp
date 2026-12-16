@@ -168,11 +168,8 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             gr_write(m.Rb, m.bo, m.inj, T, m.cs);
         }
         m.comb = HcCombine{};
-        if (half == 1 && basalt::kernels::cvec().covers(l)) {   // --control-vector-scaled, over the FP32 rows
-            r_widen(m.Rb, T * D, m.cs);
-            basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
-            r_narrow(m.Rb, T * D, m.cs);
-        }
+        if (half == 1 && basalt::kernels::cvec().covers(l))   // --control-vector-scaled, over the chunk's BF16 rows
+            basalt::kernels::cvec_apply_bf16(m.Rb, l, T, D, m.cs);
     }
     // the block drafter's tap of the last layer: the chunk's final hc read over its last rows (the mix entering the
     // final norm), what the drafter's context rows hold at their positions

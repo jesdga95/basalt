@@ -62,4 +62,8 @@ bool cvec_enabled();
 void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld, const float* inj,
                 int64_t inj_ld, bool write, void* stream);
 
+/// The same on T tokens' BF16 rows (a prompt chunk's), with no pending write: bitwise what widening them to FP32,
+/// cvec_apply and narrowing back (round to nearest even) give, in one pass.
+void cvec_apply_bf16(uint16_t* R, int64_t layer, int64_t T, int64_t r_ld, void* stream);
+
 }  // namespace basalt::kernels

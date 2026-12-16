@@ -46,15 +46,27 @@ bool upload_here(std::string& err) {
 // the fused hyper-connection read's gate (fused_gr.cu), so a write done here is bitwise the one it would have folded
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf(-x)); }
 
+// The rows are FP32, or BF16 inside a prompt chunk: a BF16 row is read as FP32 and the result rounds to nearest even,
+// as the chunk's own narrowing does, so steering the BF16 rows is bitwise widen, steer, narrow.
+__device__ __forceinline__ float ld(const float* p) { return *p; }
+__device__ __forceinline__ float ld(const uint16_t* p) { return __uint_as_float((uint32_t) *p << 16); }
+__device__ __forceinline__ void st(float* p, float x) { *p = x; }
+__device__ __forceinline__ void st(uint16_t* p, float x) {
+    uint32_t u = __float_as_uint(x);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    *p = (uint16_t) (u >> 16);
+}
+
 // one block per (token, stream): the pending write, then h . v over the stream, then the update.  The tokens ride the
 // grid's x, whose limit is 2^31 - 1: grid y stops at 65535, a prompt chunk of 65536 rows and more.
-__global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir, const float* __restrict__ s_l,
+template <typename E>
+__global__ void cvec_kernel(E* __restrict__ R, const float* __restrict__ dir, const float* __restrict__ s_l,
                             const int* __restrict__ on, int mode, int64_t layer, int n, int hc, int64_t r_ld,
                             const float* __restrict__ bo, int64_t bo_ld, const float* __restrict__ inj,
                             int64_t inj_ld, int write) {
     const int64_t t = blockIdx.x;
     const int c = blockIdx.y;
-    float* r = R + t * r_ld + (int64_t) c * n;
+    E* r = R + t * r_ld + (int64_t) c * n;
     const float s = s_l[layer];
     const bool steer = *on != 0 && s != 0.0f;   // uniform over the block
     if (!steer && !write) return;
@@ -67,7 +79,7 @@ __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir
     for (int k = 0; k < MAXK; ++k) {
         const int d = threadIdx.x + k * THREADS;
         if (d < n) {
-            float xv = r[d];
+            float xv = ld(r + d);
             if (write) xv = fmaf(b[d], w, xv);
             x[k] = xv;
             if (steer && mode == 0) dot = fmaf(xv, v[d], dot);
@@ -94,7 +106,7 @@ __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir
         if (d < n) {
             float xv = x[k];
             if (steer) xv = mode == 0 ? fmaf(-dot, v[d], xv) : xv + v[d];
-            r[d] = xv;
+            st(r + d, xv);
         }
     }
 }
@@ -102,12 +114,13 @@ __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir
 // A joint vector: one block per token over all hc streams (stream c at R + t * r_ld + c * n, direction c * n on), the
 // dot product over the whole token, then the update.  The streams do not fit in registers, so the second pass reads
 // R again and repeats the pending write with the same arithmetic.
-__global__ void cvec_joint_kernel(float* __restrict__ R, const float* __restrict__ dir, const float* __restrict__ s_l,
+template <typename E>
+__global__ void cvec_joint_kernel(E* __restrict__ R, const float* __restrict__ dir, const float* __restrict__ s_l,
                                   const int* __restrict__ on, int mode, int64_t layer, int n, int hc, int64_t r_ld,
                                   const float* __restrict__ bo, int64_t bo_ld, const float* __restrict__ inj,
                                   int64_t inj_ld, int write) {
     const int64_t t = blockIdx.x;
-    float* r = R + t * r_ld;
+    E* r = R + t * r_ld;
     const float s = s_l[layer];
     const bool steer = *on != 0 && s != 0.0f;
     if (!steer && !write) return;
@@ -119,7 +132,7 @@ __global__ void cvec_joint_kernel(float* __restrict__ R, const float* __restrict
         for (int c = 0; c < hc; ++c) {
             const float w = write ? 2.0f * sigmoidf_(inj[t * inj_ld + c] / (float) hc) : 0.0f;
             for (int d = threadIdx.x; d < n; d += THREADS) {
-                float xv = r[(int64_t) c * n + d];
+                float xv = ld(r + (int64_t) c * n + d);
                 if (write) xv = fmaf(b[d], w, xv);
                 dot = fmaf(xv, v[(int64_t) c * n + d], dot);
             }
@@ -142,10 +155,10 @@ __global__ void cvec_joint_kernel(float* __restrict__ R, const float* __restrict
         const float w = write ? 2.0f * sigmoidf_(inj[t * inj_ld + c] / (float) hc) : 0.0f;
         for (int d = threadIdx.x; d < n; d += THREADS) {
             const int64_t i = (int64_t) c * n + d;
-            float xv = r[i];
+            float xv = ld(r + i);
             if (write) xv = fmaf(b[d], w, xv);
             if (steer) xv = mode == 0 ? fmaf(-dot, v[i], xv) : xv + v[i];
-            r[i] = xv;
+            st(r + i, xv);
         }
     }
 }
@@ -215,22 +228,34 @@ void cvec_set_enabled(bool on) {
 
 bool cvec_enabled() { return g_cvec.loaded() && g_on_host; }
 
-void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld, const float* inj,
-                int64_t inj_ld, bool write, void* stream) {
+namespace {
+template <typename E>
+void launch(E* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld, const float* inj,
+            int64_t inj_ld, bool write, void* stream) {
     if (!g_cvec.loaded() || T < 1) return;
     const DevTables& t = g_dev[cur_device()];
     if (t.dir == nullptr) throw std::runtime_error("cvec_apply: the control vector is not on this device (cvec_replicate)");
     if (g_cvec.joint) {
-        cvec_joint_kernel<<<dim3((unsigned) T), THREADS, 0, (cudaStream_t) stream>>>(
+        cvec_joint_kernel<E><<<dim3((unsigned) T), THREADS, 0, (cudaStream_t) stream>>>(
             R, t.dir, t.s, t.on, g_cvec.mode, layer, (int) g_cvec.n_embd, (int) g_cvec.hc, r_ld, bo, bo_ld, inj, inj_ld,
             write ? 1 : 0);
     } else {
         const dim3 grid((unsigned) T, (unsigned) g_cvec.hc);
-        cvec_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(R, t.dir, t.s, t.on, g_cvec.mode, layer,
-                                                                (int) g_cvec.n_embd, (int) g_cvec.hc, r_ld, bo, bo_ld,
-                                                                inj, inj_ld, write ? 1 : 0);
+        cvec_kernel<E><<<grid, THREADS, 0, (cudaStream_t) stream>>>(R, t.dir, t.s, t.on, g_cvec.mode, layer,
+                                                                   (int) g_cvec.n_embd, (int) g_cvec.hc, r_ld, bo, bo_ld,
+                                                                   inj, inj_ld, write ? 1 : 0);
     }
     if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("cvec_apply: launch failed");
+}
+}  // namespace
+
+void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld, const float* inj,
+                int64_t inj_ld, bool write, void* stream) {
+    launch(R, layer, T, r_ld, bo, bo_ld, inj, inj_ld, write, stream);
+}
+
+void cvec_apply_bf16(uint16_t* R, int64_t layer, int64_t T, int64_t r_ld, void* stream) {
+    launch(R, layer, T, r_ld, nullptr, 0, nullptr, 0, false, stream);
 }
 
 }  // namespace basalt::kernels
