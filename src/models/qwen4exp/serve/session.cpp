@@ -677,12 +677,13 @@ Result Session::set_history(const int32_t* tokens, int64_t n) {
 // cache's tail and the CPU pool the windows use, so a chunk never reads beside them on another thread. With a layer split
 // or a K/V format whose windows run solo, a read stays one part, and so does one of two chunks or less
 // (prefill_between_min_rows): its stall is about a split read's longest anyway (measured: 1.3 s against ~1.8 s for 16K).
-// With one non-exclusive peer card, chunks of kBetweenRowsPeer read on CUDA0 alone (slot_read skips read_split), leaving
-// the peer tier whole for the windows between chunks.
+// With one non-exclusive peer card whose start left the prompt split off, chunks of kBetweenRowsPeer read on CUDA0 (as
+// every read there does) and the windows run between them. With the split on, a read stays one part across the cards:
+// chunks on CUDA0 alone would read the queued prompts of a burst about three times slower than the split does.
 int Session::prefill_window_rows() const {
     if (e_.o.batch <= 1 || !e_.stages.empty() || e_.turns) return 0;
     if (!e_.peer.valid()) return kBetweenRows;
-    return e_.xpeers.empty() && !e_.o.peer_exclusive ? kBetweenRowsPeer : 0;
+    return e_.xpeers.empty() && !e_.o.peer_exclusive && !e_.split_ready ? kBetweenRowsPeer : 0;
 }
 
 // Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are
