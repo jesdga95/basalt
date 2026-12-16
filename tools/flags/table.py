@@ -24,7 +24,7 @@ FLAG_KEYS = {
     "server": {"value", "type", "action", "const", "choices", "max", "default", "default_none", "scope", "path",
                "hidden", "forward"},
 }
-FORMS = {"optional", "two"}
+FORMS = {"optional", "two", "list"}
 SCOPES = {"server", "entry", "model-entry", "command-line"}
 ACTIONS = {"switch", "append", "on-off", "optional"}
 DOC_KEYS = {"where", "binary", "type", "default", "text"}
