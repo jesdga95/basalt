@@ -158,14 +158,25 @@ bool SharedMemoryRegion::pid_alive(uint64_t pid) {
     return w == WAIT_TIMEOUT;
 #else
     if ((pid_t) pid == getpid()) return true;
-    // a zombie answers kill(pid, 0) but will never load anything: its state field is 'Z'
-    if (FILE* fh = std::fopen(("/proc/" + std::to_string(pid) + "/stat").c_str(), "r")) {
-        char buf[512];
-        const size_t n = std::fread(buf, 1, sizeof(buf) - 1, fh);
-        std::fclose(fh);
-        const std::string stat(buf, n);
-        const auto close_paren = stat.rfind(')');
-        if (close_paren != std::string::npos && close_paren + 2 < stat.size() && stat[close_paren + 2] == 'Z') return false;
+    // A zombie answers kill(pid, 0) but will never load anything: its state field is 'Z'. Read /proc
+    // until the entry is readable or the pid is gone -- a process that just exited may not have its
+    // /proc entry yet (or may still be mid-teardown), and treating that transient miss as "alive"
+    // would stall the attacher until its timeout. Only a readable non-Z state counts as alive here;
+    // if /proc is unavailable entirely, fall back to kill(pid, 0).
+    const std::string stat_path = "/proc/" + std::to_string(pid) + "/stat";
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        if (FILE* fh = std::fopen(stat_path.c_str(), "r")) {
+            char buf[512];
+            const size_t n = std::fread(buf, 1, sizeof(buf) - 1, fh);
+            std::fclose(fh);
+            const std::string stat(buf, n);
+            const auto close_paren = stat.rfind(')');
+            if (close_paren != std::string::npos && close_paren + 2 < stat.size())
+                return stat[close_paren + 2] != 'Z';
+            return kill((pid_t) pid, 0) == 0 || errno != ESRCH;
+        }
+        if (errno != ENOENT) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     return kill((pid_t) pid, 0) == 0 || errno != ESRCH;
 #endif
