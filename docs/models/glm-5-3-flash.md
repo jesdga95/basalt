@@ -173,6 +173,18 @@ The pinned arm, `--diag-tier-vram 8`, reads the same way: conv 12.53 against **1
 **19.74**, +33.5% and +49.4%, two processes of one arm 0.3% apart with byte-identical `TIER final` lines. So the cap is
 not what makes the peer look good; prose reads larger only because the cap costs the one-card run 18-21%.
 
+## Images
+
+`--vision dynamic` only ([vision](../running.md#vision---vision)): the encoder lives in the engine, so a GPU number or
+`cpu` is refused. The pack carries the projector as its `vision/mmproj` section (the conversion's `--mmproj`) and its
+width must be the model's embedding width; a pack converted with `--no-vision` has no pictures to read.
+
+The encoder builds on the process's first picture: a request's pictures borrow room on the main card from the expert
+tier while they are encoded, and the tier takes it back. A picture is resized (aspect kept, bicubic) to between the
+projector's own minimum and 8,000 merged tokens, then zero-padded to a canvas aligned to 28 pixels (patch 14 by merge
+2); its patch rows are normalised by the projector's mean and std. The encoded rows enter the prompt as embeddings,
+chunked like any other window. No video: the encoder reads pictures only.
+
 ## Parity
 
 - Against the original checkpoint, tensor by tensor: every F32 tensor of all 46 blocks (norms, conv taps,

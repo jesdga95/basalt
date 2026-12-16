@@ -72,6 +72,7 @@ struct Pack {
     /// router gate and its index projection are named nowhere else. `shape` is the index's own [ne0, ne1]: the pool
     /// flattens every axis past the first, which is how the products read them anyway.
     std::map<std::string, TensorRef> mtp_tensors;
+    core::FileRange vision;                   ///< the vision/mmproj section (empty when the pack carries none)
 
     const TensorRef* find(const std::string& n) const {
         auto it = tensors.find(n);

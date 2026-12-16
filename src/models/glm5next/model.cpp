@@ -300,6 +300,8 @@ model::Result GlmModel::plan(const model::LoadRequest& req, core::LoadPlan& read
     req_.sessions = 1;
     cache_bytes_ = cache_bytes(dims, (uint64_t) context, 1);
     footprint_ = forward_footprint_bytes(g, pack_, wide_windows_asked());
+    if (req_.vision && pack_.vision.bytes > 0 && !vision_blas_.open(err))
+        return {model::Status::Error, "glm5next: " + err};
     if (!ensure_tier(reads, err)) return {model::Status::Error, "glm5next: " + err};
     // A drafter that cannot open its tier is a loss of speed, not of correctness: every draft the engine would verify
     // simply never happens, and the pass says so once at load.
@@ -487,6 +489,21 @@ model::Result GlmModel::attach(const model::LoadRequest&, std::vector<std::uniqu
 const DevTensor* GlmModel::tensor(const std::string& name) const {
     auto it = dev_.find(name);
     return it == dev_.end() ? nullptr : &it->second;
+}
+
+bool GlmModel::open_mmproj(vision::Mmproj& mp, std::string& err) const {
+    if (pack_.vision.empty() || pack_.vision.bytes == 0) {
+        err = "this pack carries no vision projector (convert with --mmproj)";
+        return false;
+    }
+    if (mp.open(pack_.vision, err, "glm5v")) return true;
+    std::string err2;
+    if (mp.open(pack_.vision, err2, "glm5next")) {
+        err.clear();
+        return true;
+    }
+    err = err2;
+    return false;
 }
 
 }  // namespace basalt::models::glm5next

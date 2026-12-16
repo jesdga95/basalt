@@ -80,8 +80,18 @@ void GlmCaches::reset(int seq, cudaStream_t stream) {
     if (!state_ || seq < 0 || seq >= n_seq_) return;
     const size_t f_state = (size_t) dims_.n_kda * state_stride_;    // one sequence's state, all its KDA layers
     const size_t f_conv = (size_t) dims_.n_kda * conv_stride_;
-    if (cudaMemsetAsync(state_ + (size_t) seq * f_state, 0, f_state * sizeof(float), stream) != cudaSuccess ||
-        (f_conv && cudaMemsetAsync(conv_ + (size_t) seq * f_conv, 0, f_conv * sizeof(float), stream) != cudaSuccess)) {
+    bool ok = cudaMemsetAsync(state_ + (size_t) seq * f_state, 0, f_state * sizeof(float), stream) == cudaSuccess &&
+              (!f_conv || cudaMemsetAsync(conv_ + (size_t) seq * f_conv, 0, f_conv * sizeof(float), stream) == cudaSuccess);
+    // Draft row 0 has no (hidden, embedding) pair any window can write it from, but the indexer tail always names
+    // cell 0, so it reads as defined zeros here rather than the last conversation's bytes. Rows past 0 are written
+    // by the windows that carry their next embedding, in order, like the model's own latent rows.
+    if (ok && dlat_ && dims_.kv_lora > 0) {
+        for (int l = 0; l < dims_.n_mla_draft && ok; ++l) {
+            ok = cudaMemsetAsync(dlat_ + ((size_t) seq * dims_.n_mla_draft + l) * dlat_stride_, 0,
+                                 (size_t) dims_.kv_lora * sizeof(float), stream) == cudaSuccess;
+        }
+    }
+    if (!ok) {
         basalt::log::warn("basalt glm5next caches", "reset of sequence %d did not run: %s", seq,
                           cudaGetErrorString(cudaGetLastError()));
     }

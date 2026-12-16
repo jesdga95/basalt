@@ -7,6 +7,7 @@
 
 #include "basalt/model/adapter.hpp"
 #include "models/glm5next/cache_buf.hpp"
+#include "models/glm5next/vision.hpp"
 
 #include <cuda_runtime.h>
 #include <cstddef>
@@ -88,6 +89,10 @@ public:
     /// A read of a few thousand tokens streams every expert over the bus, as on deepseek41, so a conversation that long
     /// is worth keeping on disk.
     int64_t disk_min_tokens() const override { return 2048; }
+    model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+                               model::ImageGrid& grid) override;
+    void images_done() override;
+    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid) override;
 
 private:
     /// How many tokens a window can carry in the device memory free right now: the plan's chunk for that much memory,
@@ -124,6 +129,12 @@ private:
     float draft_conf_ = 0.f;  ///< ... and its probability under the drafter's head
     bool draft_ready_ = false;
     bool lent_ = false;       ///< a window made the expert tier give up card copies, which end_prompt takes back
+    std::unique_ptr<VisionEncoder> vis_;
+    int vis_merge_ = 2;
+    int vis_min_pixels_ = 0;
+    float vis_mean_[3] = {0.48145466f, 0.4578275f, 0.40821073f};
+    float vis_std_[3] = {0.26862954f, 0.26130258f, 0.27577711f};
+    bool vis_borrowed_ = false;
 };
 
 /// Factory mirroring ds41's `make_session_impl`: builds one ready session, or null with `err` set.

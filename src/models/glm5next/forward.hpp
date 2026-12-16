@@ -57,6 +57,8 @@ public:
     /// many of the window's last rows get logits: 1, the pick after the window, is what a plain decode asks for; more is
     /// what a drafted window needs, one pick per row.
     bool run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, std::string& err, int logit_rows = 1);
+    /// Same as `run`, reading pre-computed FP32 embedding rows [n_tokens][n_embd] instead of token_embd.
+    bool run_embeddings(int seq, const float* emb_rows, int n_tokens, int64_t pos, std::string& err, int logit_rows = 1);
 
     /// The session's device logits into host `out` (n_vocab floats).
     bool copy_logits(float* out, std::string& err);
@@ -138,6 +140,8 @@ private:
     /// Sizes the wide window's activation and row-map block for `rows` tokens, outside the window's scratch budget.
     bool grow_mmq(int rows, std::string& err);
 
+    bool run_impl(int seq, const int32_t* tokens, const float* emb_rows, int n_tokens, int64_t pos, std::string& err,
+                  int logit_rows);
     bool embed(const int32_t* tokens, int T, float* out, std::string& err);
     bool kda_attention(int layer, int kda_layer, float* normed, int T, std::string& err);
     bool mla_attention(int layer, int mla_layer, float* normed, int T, int64_t pos, std::string& err);
@@ -168,7 +172,9 @@ private:
                    std::string& err);
     /// The drafter's cache rows a window completes: every position whose next token the window carries, plus the one
     /// the pass kept from the window before. Without these the block's attention would read cache it never wrote.
-    bool mtp_rows(const int32_t* tokens, int T, int64_t pos, std::string& err);
+    /// `emb_next` is the staged [T][E] embeddings of the positions pos..pos+T-1 (token or image rows alike): draft
+    /// row p is the block over (hidden p-1, embedding p), so row 0 has no pair to write from and `reset` zeroes it.
+    bool mtp_rows(const float* emb_next, int T, int64_t pos, std::string& err);
     /// The block's index, and whether the pack, the card and the tier all let this pass run it.
     int mtp_layer() const { return geo_.n_layers - geo_.nextn; }
     bool drafts_ = false;

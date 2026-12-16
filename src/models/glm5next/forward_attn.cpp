@@ -356,20 +356,20 @@ bool GlmForward::mtp_block(const float* h, const float* emb_next, int T, int64_t
 /// indexer names, so those rows have to have been written: for each position the window carries the token after, the
 /// block can run - and for the one before the window, the hidden and the cells the pass kept last time round are
 /// enough. A position the block never ran leaves a stale row, never a wrong one that survives: the same position is
-/// computed again the moment the window that carries its next token arrives.
-bool GlmForward::mtp_rows(const int32_t* tokens, int T, int64_t pos, std::string& err) {
+/// computed again the moment the window that carries its next token arrives - except position 0, which no window can
+/// write (no hidden before it) and `reset` zeroes so the indexer tail that names cell 0 reads defined zeros.
+bool GlmForward::mtp_rows(const float* emb_next, int T, int64_t pos, std::string& err) {
     const int E = geo_.n_embd;
     Scratch* s = s_;
-    if (!embed(tokens, T, s->mtp_e, err)) return false;   // row t wants the token after position pos+t-1: tokens[t]
     // The row before the window, as long as a kept hidden still covers that position.
     if (const int row = mtp_keep_row(pos - 1); row >= 0) {
-        if (!mtp_block(mtp_prev_h_ + (size_t) row * E, s->mtp_e, 1, pos,
+        if (!mtp_block(mtp_prev_h_ + (size_t) row * E, emb_next, 1, pos,
                        mtp_prev_ids_ + (size_t) row * mtp_sel_stride_, mtp_prev_n_sel_[row], err))
             return false;
     }
-    // The window's own rows: hsum row t is position pos+t, the token after it is tokens[t+1], and the indexer's row t
+    // The window's own rows: hsum row t is position pos+t, the token after it is emb_next row t+1, and the indexer's row t
     // is the cells that position attended - all three in the same row order.
-    if (T > 1 && !mtp_block(s->hsum, s->mtp_e + (size_t) E, T - 1, pos + 1, s->ids, last_n_sel_, err)) return false;
+    if (T > 1 && !mtp_block(s->hsum, emb_next + (size_t) E, T - 1, pos + 1, s->ids, last_n_sel_, err)) return false;
 
     // Keep this window's last rows for the one after it - and for a draft that follows a rejected draft, whose anchor
     // is the row before the last one the pass ran.
