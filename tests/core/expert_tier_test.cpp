@@ -951,8 +951,7 @@ int main() {
         spec.top_k = 1;
         spec.n_embd = kDim;
         spec.n_ff = kDim;
-        for (int l = 0; l < kLayers; ++l)
-            spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+        for (int l = 0; l < kLayers; ++l) spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
         spec.path = path;
         spec.fd = fd;
         spec.range = core::FileRange(path, 0, data.size());
@@ -967,12 +966,11 @@ int main() {
         CHECK(ok);
         if (!ok) std::fprintf(stderr, "startup placement: %s\n", err.c_str());
         std::vector<uint8_t> startup((size_t) kLayers * kExperts);
-        for (int l = 0; l < kLayers; ++l)
-            for (int e = 0; e < kExperts; ++e) {
-                const size_t i = (size_t) l * kExperts + e;
-                startup[i] = tier.startup_pinned(l, e);
-                CHECK(startup[i] == (tier.locate(l, e).pinned != nullptr));
-            }
+        for (size_t i = 0; i < startup.size(); ++i) {
+            const int l = (int) i / kExperts, e = (int) i % kExperts;
+            startup[i] = tier.startup_pinned(l, e);
+            CHECK(startup[i] == (tier.locate(l, e).pinned != nullptr));
+        }
         for (int t = 0; ok && t < 2 * kExperts; ++t) {
             tier.begin_token();
             for (int l = 0; l < kLayers; ++l) {
@@ -983,19 +981,17 @@ int main() {
             }
         }
         bool moved = false, stable = true;
-        for (int l = 0; l < kLayers; ++l)
-            for (int e = 0; e < kExperts; ++e) {
-                const size_t i = (size_t) l * kExperts + e;
-                stable = stable && tier.startup_pinned(l, e) == startup[i];
-                moved = moved || ((tier.locate(l, e).pinned != nullptr) != (startup[i] != 0));
-                if (startup[i]) {
-                    const uint8_t* host = tier.host_blob(l, e);
-                    CHECK(host != nullptr);
-                    if (host) CHECK(std::memcmp(host, data.data() + i * blob, blob) == 0);
-                }
+        for (size_t i = 0; i < startup.size(); ++i) {
+            const int l = (int) i / kExperts, e = (int) i % kExperts;
+            stable = stable && tier.startup_pinned(l, e) == startup[i];
+            moved = moved || ((tier.locate(l, e).pinned != nullptr) != (startup[i] != 0));
+            if (startup[i]) {
+                const uint8_t* host = tier.host_blob(l, e);
+                CHECK(host != nullptr);
+                if (host) CHECK(std::memcmp(host, data.data() + i * blob, blob) == 0);
             }
-        CHECK(stable);
-        CHECK(moved);
+        }
+        CHECK(stable && moved);
         tier.settle();
     }
     platform::close_fd(fd);
