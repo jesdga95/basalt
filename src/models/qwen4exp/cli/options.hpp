@@ -1,6 +1,7 @@
 #pragma once
 
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/program/options.hpp"
 #include <optional>
 #include <string>
 #include <vector>
@@ -25,6 +26,9 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu);
 std::optional<int> prepare_input_options(Options& o);
 
 std::optional<int> validate_kv_streaming(const Options& o);
+
+// The verifier width when prompt lookup gives the MTP its own cap.
+std::optional<int> lookup_window(const CommonOptions& o);
 
 // Normalize the draft window options; returns whether serving uses one-token windows.
 bool normalize_speculation_options(Options& o);

@@ -386,7 +386,7 @@ template <bool GATE> void launch(const Args& a, int map_rows, size_t w_off, int6
     const EncodeFn f = encode_fn();
     if (f == nullptr) {
         basalt::log::error("basalt", "prefill fp4: cuTensorMapEncodeTiled is unavailable");
-        std::exit(1);
+        core::end_engine(1);
     }
     static thread_local Maps maps;
     const uint64_t row_bytes = (uint64_t) a.k / 64 * 36;
@@ -398,7 +398,7 @@ template <bool GATE> void launch(const Args& a, int map_rows, size_t w_off, int6
         const uint8_t* base = a.blob[j] + w_off;
         if (((uintptr_t) base & 15u) != 0) {
             basalt::log::error("basalt", "prefill fp4: an expert matrix is not 16-byte aligned");
-            std::exit(1);
+            core::end_engine(1);
         }
         const cuuint64_t dim[2] = {row_bytes, (cuuint64_t) map_rows}, str[1] = {row_bytes};
         const cuuint32_t box[2] = {(cuuint32_t) kStepBytes, (cuuint32_t) S::features}, es[2] = {1, 1};

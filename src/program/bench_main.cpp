@@ -18,7 +18,10 @@ Hardware measure_hardware() {
     h.ram_gbps = basalt::program::measure_ram_read_gbps();
     const std::string dev = device_default();
     if (!dev.empty() && fs::exists(dev))
-        if (const auto out = basalt::platform::capture_output({dev, "--link-rates"}, false)) h.h2d = basalt::program::parse_link_rates(*out);
+        if (const auto out = basalt::platform::capture_output({dev, "--link-rates"}, false)) {
+            h.h2d = basalt::program::parse_link_rates(*out);
+            h.integrated = basalt::program::parse_integrated_devices(*out);
+        }
     return h;
 }
 

@@ -11,8 +11,11 @@ namespace basalt::core {
 /// its copies go through page-locked host memory. Returns the pairs enabled; `tried` gets the pairs that could be.
 int enable_peer_access(int n, int& tried);
 
-/// The current device's host->device bandwidth in GB/s from page-locked memory, the fastest of four timed bursts (a
-/// disturbance only slows a copy); -1 when the probe cannot run. `samples`, when given, gets every burst's reading.
+/// The current device's host->device bandwidth in GB/s from page-locked memory: the fastest burst over up to sixteen
+/// rounds of four timed bursts (a disturbance only slows a copy); rounds repeat while the round best keeps moving
+/// by more than a tenth, and a plateau counts only after a second of rounds, so a link still stepping up from idle
+/// reaches its top speed. -1 when the probe cannot
+/// run. `samples`, when given, gets every accepted burst's reading, rounds separated by |.
 double probe_h2d_gbps(std::string* samples = nullptr);
 
 /// Bytes free on `device` now; 0 when it cannot be read.

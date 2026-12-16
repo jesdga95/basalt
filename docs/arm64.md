@@ -46,7 +46,7 @@ itself. Serve it with an Arm64 Python.
 ## What an Arm64 build changes
 
 - **CPU kernels are NEON.** The dot products and activation quantizers of every format a pack uses are generated from llama.cpp's
-  Arm code (`tools/port/extract_ggml_neon.py`), NVFP4, MXFP8 and Q2_0 rows are Basalt's own, and the vision encoder's CPU product folds its
+  Arm code (`tools/port/extract_ggml_neon.py`), NVFP4, MXFP4, MXFP8 and Q2_0 rows are Basalt's own, and the vision encoder's CPU product folds its
   lanes in the AVX2 file's order. They need the Armv8.2 dot product: GCC and Clang are passed `-march=armv8.2-a+dotprod`, MSVC has
   no such switch, so its gate is the run-time probe (`cpu_has_arm_dotprod`) the dispatch already consults.
 - **No fused multiply-add the source did not ask for.** The build sets `-ffp-contract=off`, so a scalar reference rounds as it does
@@ -83,11 +83,13 @@ driver grants, as on Linux.
 
 ## Benchmarks
 
-NVML reads little of an integrated GPU: on Linux its name only, no memory size, power limit or PCIe link.
-`basalt-bench --hardware` shows such a card as `integrated`, and an Arm CPU is named by its core types from `/proc/cpuinfo`
-(`10x Cortex-A725 + 10x Cortex-X925`); Windows names it from the registry instead (`NVIDIA RTX Spark N1X, 20 cores`). A
-`--community` row records the machine's memory as the GPU's and takes its power from `--power-label W`, which it requires on an
-integrated GPU (the SoC's limit is the system's, not the GPU's) and refuses beside a discrete card.
+NVML reads little of an integrated GPU: no power limit or real PCIe link, and on Linux no memory size (on Windows it reports the
+carve-out alone). `basalt-bench` detects an integrated GPU from CUDA's `cudaDevAttrIntegrated` via `basalt-device`, falling back
+to the missing NVML memory size when `basalt-device` is absent. `basalt-bench --hardware` shows such a card as `integrated`, and
+an Arm CPU is named by its core types from `/proc/cpuinfo` (`10x Cortex-A725 + 10x Cortex-X925`); Windows names it from the
+registry instead (`NVIDIA RTX Spark N1X, 20 cores`). A `--community` row records the machine's unified memory (host RAM plus any
+carve-out the OS excludes) as both `ram_gib` and the GPU's `vram_gib`, and takes its power from `--power-label W`, which it
+requires on an integrated GPU (the SoC's limit is the system's, not the GPU's) and refuses beside a discrete card.
 
 ## Quality
 
@@ -96,13 +98,10 @@ experts are not bit-identical to an x86 build.
 
 ## Limits
 
-- Windows on Arm's quality is not measured. `basalt-bench --community` writes no row there: NVML gives the N1X a memory size, so
-  the bench takes it for a discrete card, whose power limit NVML cannot read, and `--hardware` shows the link it invents for a
-  card that hangs off none (`PCIe 1.0 x1`) rather than the word `integrated`.
+- Windows on Arm's quality is not measured.
 - Windows on Arm: with the display off (Modern Standby) the driver moves the GPU's memory out to RAM and the page file, and a
   running engine stalls. Keep the display on while Basalt serves.
 - The GPU kernels are the ones of the discrete card, compiled for 12.1; nothing is tuned for the integrated GPU's memory.
 - Output of the NEON kernels is not bit-identical to the x86 kernels: greedy tokens can differ from an x86 build of the same pack
   when experts run on the CPU.
 - No NEON EXL3 kernels: an EXL3 pack is refused on Arm64.
-- No NEON MXFP4 dot: a pack with MXFP4 experts (DeepSeek UD-Q2_K_XL) needs them on the GPU on Arm64.

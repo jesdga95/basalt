@@ -106,7 +106,8 @@ struct LoadRequest {
     int pool_workers = 0;             ///< CPU pool workers (0: the start-up pick, program::auto_pool_workers)
     kernels::cpu::PoolAffinity pool_affinity = kernels::cpu::PoolAffinity::All;
     bool pool_affinity_given = false;
-    int peer_reserve_mib = 600;       ///< VRAM a second card leaves free
+    int peer_reserve_mib = 600;       ///< default reserve per peer
+    std::vector<int> peer_reserves_mib; ///< reserves in peer order
     bool prompt_skip = true;          ///< a prompt's far rows may stop at the layer a model says is the last they matter to
     int vram_reserve_mib = 0;         ///< VRAM the main card leaves free beyond what the model needs (0: none)
     bool vram_reserve_given = false;  ///< --vram-reserve-mib passed on the command line (honour even below a model's default floor)
@@ -460,13 +461,6 @@ public:
     virtual Result kv_back(int64_t positions) { (void) positions; return {}; }
     /// Gives the pool back the cells past `positions` (0: the conversation left the card).
     virtual void kv_trim(int64_t positions) { (void) positions; }
-    /// The device bytes of KV pages this session maps on card `card` to back `positions` positions (its caches' cells and fixed
-    /// regions, allocation rounding included); 0 without a KV pool. The size of a --kv-pool floor.
-    virtual uint64_t kv_floor_bytes(int card, int64_t positions) const { (void) card; (void) positions; return 0; }
-    /// The device bytes the start still places on card `card` once a --kv-pool floor is held there: the expert tier's least
-    /// placement (core::ExpertTier::least_free) and what this session stages on the card before the tier opens. 0 for a model
-    /// that holds its floor after everything else is placed.
-    virtual uint64_t kv_floor_after(int card) const { (void) card; return 0; }
     /// The pool's figures for the log, empty without a pool: its bytes, what is free and what this session backs.
     virtual std::string kv_pool_line() const { return {}; }
     /// The device bytes the model's experts want beyond what the cards have free once this session's cells back

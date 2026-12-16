@@ -30,7 +30,8 @@ constexpr int kShareRows = 2048;                   // rows a layer of a short re
 constexpr int kStepPrompt = 12;                    // a prompt this short reads one decode step at a time, faster than a chunk's bus copies
 constexpr int kShortPrompt = 2048;                 // a prompt this short takes no staged groups and reads beside a tier's copies
 constexpr int kShortChunk = 1024;                  // ... in chunks of this many tokens
-constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (measured)
+constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (MMQ dense)
+constexpr double kPreRouteCyclesMxfp8 = 1.5e6;      // main card SM-cycles a token takes before routing (MXFP8 dense, measured)
 constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from which a chunk stages its groups ahead: past a short chunk
 
 /// The first position that stops a read's rows short of the last layers. Each layer past `skip_layer` looks one window further
@@ -146,22 +147,24 @@ inline int plan_chunk_tokens(int reopen_plan, int total_tokens, int n_tokens, bo
 struct StqPeerItem {
     int64_t rows = 0;
     uint64_t bytes = 0;
+    bool from_ram = true;  ///< false when offloading a main-VRAM expert to an idle split partner
 };
 
 struct StqPeerSplit {
     bool peer_f16_ok = false;      ///< true when peer receives zero fused (<= fused_rows) experts and can copy FP16 x
     size_t pull_from_peer = 0;     ///< largest-row peer experts pulled to main (after descending-row sort)
-    size_t give_from_ram = 0;      ///< smallest-row eligible RAM experts handed to peer (after ascending-row sort)
+    size_t give_from_ram = 0;      ///< eligible RAM/offload experts handed to peer (prefix of `ram_items`)
 };
 
 /// Prices the main-vs-peer split of one STQ/EXL3 prefill layer from measured link/compute rates (`link0`, `link1`,
 /// `rows0`, `rows1`). `peer_items` must be sorted descending by `rows` (only large experts when `peer_f16_ok` pulled
-/// fused ones out); `ram_items` must be sorted ascending by `rows`. `main_work` and `main_bytes` cover experts
-/// already committed to main (VRAM-resident, file-backed, or fused experts kept on main).
+/// fused ones out); `ram_items` is sorted ascending by `rows` when `!peer_reduce` (or descending by `rows` with
+/// `from_ram` items first when `peer_reduce`, maximizing compute per transferred blob). `main_work` and `main_bytes`
+/// cover experts already committed to main (VRAM-resident, file-backed, or fused experts kept on main).
 inline StqPeerSplit plan_stq_peer_split(double link0, double link1, double rows0, double rows1, int n_tokens,
                                         int n_embd, int fused_rows, bool peer_f16_ok, double main_work,
                                         double main_bytes, const std::vector<StqPeerItem>& peer_items,
-                                        const std::vector<StqPeerItem>& ram_items) {
+                                        const std::vector<StqPeerItem>& ram_items, bool peer_reduce = false) {
     StqPeerSplit out;
     out.peer_f16_ok = peer_f16_ok;
     if (link0 <= 0.0 || link1 <= 0.0 || rows0 <= 0.0 || rows1 <= 0.0) return out;
@@ -177,13 +180,18 @@ inline StqPeerSplit plan_stq_peer_split(double link0, double link1, double rows0
     const double inv_l0 = 1.0 / (0.70 * link0);
     const double inv_l1_rx = 1.0 / (0.55 * link1);
     const double inv_p2p_out = 1.0 / (0.35 * p2p_raw);
+    const double inv_l0_red = 1.0 / (0.80 * link0);
+    const double inv_l1_red = 1.0 / (0.80 * link1);
+    const double inv_p2p_red = 1.0 / (0.80 * p2p_raw);
     const double x_bytes = (double) n_tokens * (double) n_embd * (peer_f16_ok ? 2.0 : 4.0);
     const double t_x_base = x_bytes / (0.70 * p2p_raw);
+    const double t_x_red = x_bytes * inv_p2p_red;
+    const double t_out_red = (double) n_tokens * out_row * inv_p2p_red;
 
     double m_work0 = main_work, m_ram_b0 = main_bytes;
     for (const StqPeerItem& it : ram_items) {
         m_work0 += exp_work(it.rows);
-        m_ram_b0 += (double) it.bytes;
+        if (it.from_ram) m_ram_b0 += (double) it.bytes;
     }
     double p_work0 = 0.0;
     int64_t p_rows0 = 0;
@@ -193,12 +201,19 @@ inline StqPeerSplit plan_stq_peer_split(double link0, double link1, double rows0
     }
     auto eval_times = [&](double mw, double mb, double pw, double prb, int64_t pr, bool has_peer,
                           double& tm, double& tp) {
-        const double p_out = (double) pr * out_row;
-        tm = std::max(mw * inv_r0, (mb + p_out) * inv_l0);
         if (!has_peer) {
+            tm = std::max(mw * inv_r0, mb * (peer_reduce ? inv_l0_red : inv_l0));
             tp = 0.0;
             return;
         }
+        if (peer_reduce && pr > n_tokens) {
+            // Peer accumulates weighted outputs locally while H2D blobs stream uncontended, then copies [n_tokens] once.
+            tm = std::max(mw * inv_r0, mb * inv_l0_red);
+            tp = t_x_red + std::max(pw * inv_r1, prb * inv_l1_red) + t_out_red;
+            return;
+        }
+        const double p_out = (double) pr * out_row;
+        tm = std::max(mw * inv_r0, (mb + p_out) * inv_l0);
         tp = std::max({t_x_base + pw * inv_r1, t_x_base + p_out * inv_p2p_out, (x_bytes + prb) * inv_l1_rx});
     };
 
@@ -227,14 +242,14 @@ inline StqPeerSplit plan_stq_peer_split(double link0, double link1, double rows0
             if (tm >= tp) break;
         }
     } else if (tm0 > tp0 && !ram_items.empty()) {
-        // Main is heavier: hand smallest-row RAM experts to peer.
+        // Main is heavier: hand RAM / offload experts to peer.
         double mw = m_work0, mb = m_ram_b0, pw = p_work0, prb = 0.0;
         int64_t pr = p_rows0;
         for (size_t k = 1; k <= ram_items.size(); ++k) {
             const StqPeerItem& it = ram_items[k - 1];
             const double w = exp_work(it.rows);
             mw -= w;
-            mb -= (double) it.bytes;
+            if (it.from_ram) mb -= (double) it.bytes;
             pw += w;
             prb += (double) it.bytes;
             pr += it.rows;
@@ -249,6 +264,53 @@ inline StqPeerSplit plan_stq_peer_split(double link0, double link1, double rows0
         }
     }
     return out;
+}
+
+constexpr int kStqPeerFusedRows = 24;
+constexpr int64_t kStqPeerMinChunkRows = 512;
+constexpr uint64_t kStqPeerSlackBytes = 64ull << 20;       // streams, events and driver headroom checked in open()
+constexpr uint64_t kStqPeerTierSlackBytes = 64ull << 20;   // peer slot/scratch allocation granularity between plan and open()
+
+struct StqPeerDims {
+    int64_t n_embd = 0, n_ff = 0;
+    int64_t max_tokens = 0, max_rows = 0;
+    uint64_t max_blob_bytes = 0;
+    uint64_t fused_scratch_bytes = 0;
+    uint64_t fused_plan_bytes = 0;
+};
+
+/// Exact peer-device buffer footprint of StqPeerPrefill for one `chunk_rows` candidate (clamped to `max_rows`).
+/// When `with_acc` is true, adds the optional peer-side weighted-sum reduction buffers (`d_acc_`, `d_w_`, `d_pair_`).
+inline uint64_t stq_peer_footprint(const StqPeerDims& d, int64_t chunk_rows, bool with_acc = false) {
+    if (d.n_embd <= 0 || d.n_ff <= 0 || d.max_tokens <= 0 || d.max_rows <= 0) return 0;
+    const int64_t cr = std::max<int64_t>(1, std::min<int64_t>(chunk_rows, d.max_rows));
+    const uint64_t n = (uint64_t) d.n_embd, ff = (uint64_t) d.n_ff;
+    uint64_t b = 0;
+    b += (uint64_t) d.max_tokens * n * 4;     // d_x_
+    b += (uint64_t) d.max_rows * 4;           // d_tok_
+    b += (uint64_t) cr * 4;                   // d_ident_
+    b += (uint64_t) cr * n * 2;               // d_xq1_
+    b += (uint64_t) cr * ff * 2;              // d_xq2_
+    b += (uint64_t) cr * 2 * ff * 4;          // d_gu_
+    b += 2 * d.max_blob_bytes;                // d_blob_[2]
+    b += 2 * 2 * ff * n * 2;                  // dq_gu_[2]
+    b += 2 * n * ff * 2;                      // dq_dn_[2]
+    b += 2 * (uint64_t) cr * n * 4;           // d_out_[2]
+    b += d.fused_scratch_bytes;               // d_fused_scr_
+    b += d.fused_plan_bytes;                  // d_fused_plan_[2]
+    if (with_acc) {
+        b += (uint64_t) d.max_tokens * n * 4; // d_acc_
+        b += (uint64_t) d.max_rows * 4;       // d_w_
+        b += (uint64_t) d.max_rows * 4;       // d_pair_
+    }
+    return b;
+}
+
+/// Peer VRAM ExpertTier must hold back beside peer-reserve-mib so StqPeerPrefill::open() fits at least its smallest
+/// chunk candidate (`kStqPeerMinChunkRows`) plus runtime slack after peer slot and scratch allocations.
+inline uint64_t stq_peer_reserve_bytes(const StqPeerDims& d) {
+    const uint64_t fp = stq_peer_footprint(d, kStqPeerMinChunkRows);
+    return fp > 0 ? fp + kStqPeerSlackBytes + kStqPeerTierSlackBytes : 0;
 }
 
 }  // namespace basalt::models::deepseek41::prefillp

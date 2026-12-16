@@ -6,7 +6,7 @@
 
 namespace basalt::kernels::wgemm::detail {
 
-/// The kernel for windows of up to 8 (nt 1), 16 (nt 2), 32 (nt 4) or 64 (nt 8: two warps a row tile, four tiles each) rows.  Every nt of a kind has the same block shape;
+/// The kernel for windows of up to 8 (nt 1), 16 (nt 2), 32 (nt 4) or 64 (nt 8: bf16/q8 split across four warps per row tile, two tiles each) rows.  Every nt of a kind has the same block shape;
 /// F8 with kw warps on K slices (window_gemm_sliced.cuh).
 const Kernel& f8(int kw, int nt);
 const Kernel& bf16(int nt);
