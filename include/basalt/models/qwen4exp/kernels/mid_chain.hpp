@@ -4,8 +4,9 @@
 // dec_gdn_rec and dense_tc in sequence.  It runs between the layer's two hc reads (which stay hc_fused_read): its input
 // is the first read's q8_1 rows and mixed output, its result the output projection's `bo`, which the second read adds.
 // Its output projection adds a row in dense_tc_one's order (Q8_0: the two-warp-group chunks'), dense_tc's bits only
-// where dense_tc takes that kernel for the shape (mid_chain_out_exact); elsewhere the chain stops after the recurrence
-// (`out` false) and the projection runs as dense_tc, so a solo window and a batch window give a row the same bits.
+// where dense_tc takes that kernel for the shape, or for int8-row weights 4096 values wide, where dense_tc runs dense_sk
+// in the same order (mid_chain_out_exact); elsewhere the chain stops after the recurrence (`out` false) and the
+// projection runs as dense_tc, so a solo window and a batch window give a row the same bits.
 // One CTA per SM (a device with fewer than 170 SMs runs fewer, each taking more tiles and heads); the phases hand over through counters in global memory.  The kernel needs every CTA resident, so it
 // must be launched with the stream drained of kernels that wait on later work (it is a programmatic dependent of the
 // first read and the second read is its dependent).  A hand-off wait that passes its bound sets the abort word and
