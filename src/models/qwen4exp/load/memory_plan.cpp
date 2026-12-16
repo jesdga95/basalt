@@ -470,14 +470,21 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
 
     // Without a layer split the solo session doubles as slot 0.
     size_sessions(c, g, want, kv_floor_elastic, o.serve ? sessions - 1 : 0);
-    // KV streaming (--kv-resident): every session's K/V, and the drafter's, page-locked in RAM. What one card's start has
-    // registered by the time it sizes its cache (the n-gram table read from RAM, the embedding, the block drafter's
-    // codebooks, those K/V copies) costs that card the mapping's page tables out of the free memory the cache is sized from.
+    // KV streaming (--kv-resident / --kv-ssd): every session's K/V + tier overhead, the drafter's, and
+    // the shared RAM L2 + prompt ring, page-locked in RAM. What one card's start has registered by the time it
+    // sizes its cache (the n-gram table, the embedding, the block drafter's codebooks, those K/V copies) costs
+    // that card the mapping's page tables out of the free memory the cache is sized from.
+    const bool kv_ssd_active = o.kv_ssd && want > kv_resident && (ask.kv == "int8" || ask.kv == "nvfp4");
+    const uint64_t kv_ssd_extra_pinned =
+        kv_ssd_active ? (core::qsa_kv_ssd_shared_bytes() +
+                         (r.prefill_chunk > 0 ? core::qsa_kv_ssd_prompt_ring_bytes(r.prefill_chunk) : 0))
+                      : 0;
+    const uint64_t kv_pinned_host =
+        (uint64_t) (o.serve ? sessions : 1) * core::session_host_bytes(g, want) +
+        (mtp_on ? core::MtpDrafter::host_bytes(k.draft, want, spec, o.mtp_window, std::max(o.batch, 0)) : 0) +
+        kv_ssd_extra_pinned;
     if (!split) {
-        p.host.pinned += (uint64_t) (o.serve ? sessions : 1) * core::session_host_bytes(g, want) +
-                         (mtp_on ? core::MtpDrafter::host_bytes(k.draft, want, spec, o.mtp_window, std::max(o.batch, 0)) : 0);
-        if (o.kv_ssd && want > kv_resident && (ask.kv == "int8" || ask.kv == "nvfp4"))
-            p.host.pinned += (uint64_t) o.kv_ram_mib * kMiB;
+        p.host.pinned += kv_pinned_host;
         const uint64_t ple = ask.req.ple_io == "ram" ? tensor_bytes(tensors, "per_layer_token_embd.weight") : 0;
         c.workspace += core::pin_mapping_bytes(p.host.pinned + ple);
     }
@@ -601,6 +608,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // adaptive swaps' spares); the start refuses a machine whose RAM cannot hold every expert (weights)
     p.host.experts = n_experts - on_gpus_full;
     p.host.expert_bytes = experts_bytes;
+    if (split) p.host.pinned += kv_pinned_host;
     p.host.pinned += checkpoints;
     if (const uint64_t ple = tensor_bytes(tensors, "per_layer_token_embd.weight"); ple > 0) {
         p.host.ple_mode = ask.req.ple_io;

@@ -63,6 +63,10 @@ std::string g_kv_ssd_dir;
 int64_t g_kv_ram_mib = 2048;
 int64_t g_kv_ssd_ring_blocks = 1024;
 uint64_t g_kv_host_bytes = 0;
+uint64_t g_kv_ssd_scales_bytes = 0;
+uint64_t g_kv_ssd_staging_tables_bytes = 0;
+uint64_t g_kv_ssd_write_ring_bytes = 0;
+int64_t g_kv_ssd_tiers = 0;
 // the elastic KV's floor (0: off)
 int64_t g_kv_elastic = 0;
 bool g_kv_lazy = false;
@@ -173,7 +177,33 @@ bool qsa_ssd_rewind(const QsaState& st, const ModelGeometry& g, int64_t pos_cell
     return cudaGetLastError() == cudaSuccess;
 }
 int64_t qsa_kv_resident_min() { return 20480; }
-uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
+uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes + basalt::kernels::KvSsdTier::shared_ram_pinned_bytes(); }
+basalt::kernels::KvSsdPinnedBytes qsa_kv_ssd_pinned() {
+    basalt::kernels::KvSsdPinnedBytes p;
+    p.shared_l2 = basalt::kernels::KvSsdTier::shared_ram_pinned_bytes();
+    p.scales = g_kv_ssd_scales_bytes;
+    p.staging_tables = g_kv_ssd_staging_tables_bytes;
+    p.write_rings = g_kv_ssd_write_ring_bytes;
+    p.tiers = g_kv_ssd_tiers;
+    return p;
+}
+uint64_t qsa_kv_ssd_shared_bytes() {
+    if (!g_kv_ssd || !(g_kv_int8 || (g_kv_q4 && g_kv_fp4))) return 0;
+    const basalt::kernels::KvSsdLayout layout =
+        (g_kv_q4 && g_kv_fp4) ? basalt::kernels::KvSsdLayout::fp4() : basalt::kernels::KvSsdLayout::int8();
+    const int64_t shared_total_slots =
+        std::max<int64_t>(1024, (int64_t) ((uint64_t) g_kv_ram_mib * 1024ULL * 1024ULL / layout.code_bytes()));
+    return basalt::kernels::KvSsdTier::estimate_shared_ram_pinned_bytes(shared_total_slots, layout);
+}
+uint64_t qsa_kv_ssd_prompt_ring_bytes(int64_t chunk_tokens) {
+    if (!g_kv_ssd || chunk_tokens <= 0 || !(g_kv_int8 || (g_kv_q4 && g_kv_fp4))) return 0;
+    const basalt::kernels::KvSsdLayout layout =
+        (g_kv_q4 && g_kv_fp4) ? basalt::kernels::KvSsdLayout::fp4() : basalt::kernels::KvSsdLayout::int8();
+    const int64_t want = (chunk_tokens + 3) / 4 + 2;
+    const uint64_t per_block =
+        (uint64_t) layout.code_bytes() + (layout.has_scales ? 2 * basalt::kernels::kKvSsdScaleBytes : 0);
+    return (uint64_t) want * per_block;
+}
 
 uint64_t qsa_kv_floor_bytes(const ModelGeometry& g, int64_t max_cells, int64_t states, bool owns_rope, uint64_t gran, int64_t cells,
                             bool draft) {
@@ -222,9 +252,11 @@ uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t
                               : basalt::kernels::kKvF16;
     if (p.mode == 1 && g_kv_ssd && (g_kv_int8 || (g_kv_q4 && g_kv_fp4))) {
         const int64_t ring_blocks = ssd_ring_blocks(g, s, fmt, p.pages);
-        // INT8 scales (128 B/block) stay resident in pinned host RAM; NVFP4 packs inline E4M3 scales inside each block.
-        const uint64_t scale_bytes = g_kv_int8 ? (uint64_t) p.pages * 128ULL : 0ULL;
-        return (uint64_t) ring_blocks * basalt::kernels::kv_block_bytes(s, fmt) + 4 * 256 + scale_bytes;
+        const basalt::kernels::KvSsdLayout layout =
+            (g_kv_q4 && g_kv_fp4) ? basalt::kernels::KvSsdLayout::fp4() : basalt::kernels::KvSsdLayout::int8();
+        const int64_t max_miss = std::min<int64_t>(p.slots, 2048);
+        return (uint64_t) ring_blocks * basalt::kernels::kv_block_bytes(s, fmt) + 4 * 256 +
+               basalt::kernels::KvSsdTier::estimate_tier_pinned_bytes(p.pages, max_miss, layout);
     }
     return (uint64_t) p.pages * basalt::kernels::kv_block_bytes(s, fmt) + 4 * 256;
 }
@@ -526,7 +558,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             return 0;
         }
         st.host_pinned = h;
+        st.host_pinned_bytes = bytes;
         g_kv_host_bytes += bytes;
+        g_kv_ssd_write_ring_bytes += bytes;
         Cursor hc{d};
         Cursor hh{h};
         st.host.ring_blocks = ring_blocks;
@@ -576,6 +610,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         }
         tier->attach_write_ring(st.host, hk, hv, hks, hvs);
         st.ssd_tier = tier;
+        g_kv_ssd_scales_bytes += tier->pinned_scales_bytes();
+        g_kv_ssd_staging_tables_bytes += tier->pinned_staging_tables_bytes();
+        g_kv_host_bytes += tier->pinned_bytes();
+        ++g_kv_ssd_tiers;
         static bool g_logged_ssd = false;
         if (!g_logged_ssd) {
             g_logged_ssd = true;
@@ -604,6 +642,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             return 0;
         }
         st.host_pinned = h;
+        st.host_pinned_bytes = bytes;
         g_kv_host_bytes += bytes;
         Cursor hc{d};
         if (st.kv_k8v5) {
@@ -655,15 +694,30 @@ void qsa_set_kv_lazy(bool lazy) { g_kv_lazy = lazy; }
 void qsa_set_kv_group(QsaKvGroup* group) { g_kv_group = group; }
 
 void qsa_state_release(QsaState& st) {
-    delete st.ssd_tier;
-    st.ssd_tier = nullptr;
+    const bool had_ssd = st.ssd_tier != nullptr;
+    if (st.ssd_tier != nullptr) {
+        const uint64_t sc = st.ssd_tier->pinned_scales_bytes();
+        const uint64_t sg = st.ssd_tier->pinned_staging_tables_bytes();
+        const uint64_t tb = st.ssd_tier->pinned_bytes();
+        g_kv_ssd_scales_bytes -= std::min(g_kv_ssd_scales_bytes, sc);
+        g_kv_ssd_staging_tables_bytes -= std::min(g_kv_ssd_staging_tables_bytes, sg);
+        g_kv_host_bytes -= std::min(g_kv_host_bytes, tb);
+        if (g_kv_ssd_tiers > 0) --g_kv_ssd_tiers;
+        delete st.ssd_tier;
+        st.ssd_tier = nullptr;
+    }
     delete st.kv_arena;
     st.kv_arena = nullptr;
     if (st.host_step != nullptr) { cudaFreeHost(st.host_step); st.host_step = nullptr; }
     if (st.host_pos != nullptr) { cudaFreeHost(st.host_pos); st.host_pos = nullptr; }
     if (st.host_pinned != nullptr) {
+        g_kv_host_bytes -= std::min(g_kv_host_bytes, st.host_pinned_bytes);
+        if (had_ssd) {
+            g_kv_ssd_write_ring_bytes -= std::min(g_kv_ssd_write_ring_bytes, st.host_pinned_bytes);
+        }
         cudaFreeHost(st.host_pinned);
         st.host_pinned = nullptr;
+        st.host_pinned_bytes = 0;
         st.host = basalt::kernels::KvHostPools{};
     }
 }

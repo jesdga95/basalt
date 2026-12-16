@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
@@ -590,6 +591,38 @@ int sessions(Context& context) {
     }
 
     if (o.serve && !slot_limit.empty()) std::printf("INFO %s\n", slot_limit.c_str());
+
+    if (basalt::core::qsa_kv_ssd_enabled()) {
+        const auto pb = basalt::core::qsa_kv_ssd_pinned();
+        if (pb.total() > 0) {
+            const uint64_t prompt_ring =
+                o.prefill_chunk > 0 ? basalt::core::qsa_kv_ssd_prompt_ring_bytes(o.prefill_chunk) : 0;
+            uint64_t pin_left = 0;
+            std::string pin_why;
+            if (basalt::core::host_pin_budget(pin_left, pin_why)) {
+                basalt::log::info("basalt generate",
+                    "KV SSD pinned RAM: %.2f GiB total (shared L2 %.0f MiB, scales %.0f MiB, staging/tables %.0f MiB, "
+                    "write rings %.0f MiB across %lld tiers; +%.0f MiB prompt ring on first read; %.2f GiB pin budget left)",
+                    (double) pb.total() / 1073741824.0, (double) pb.shared_l2 / 1048576.0,
+                    (double) pb.scales / 1048576.0, (double) pb.staging_tables / 1048576.0,
+                    (double) pb.write_rings / 1048576.0, (long long) pb.tiers,
+                    (double) prompt_ring / 1048576.0, (double) pin_left / 1073741824.0);
+                if (prompt_ring > 0 && pin_left < prompt_ring) {
+                    basalt::log::warn("basalt generate",
+                        "KV SSD prompt write-ring (~%.0f MiB) may exceed remaining page-lock budget (%.0f MiB left)",
+                        (double) prompt_ring / 1048576.0, (double) pin_left / 1048576.0);
+                }
+            } else {
+                basalt::log::info("basalt generate",
+                    "KV SSD pinned RAM: %.2f GiB total (shared L2 %.0f MiB, scales %.0f MiB, staging/tables %.0f MiB, "
+                    "write rings %.0f MiB across %lld tiers; +%.0f MiB prompt ring on first read)",
+                    (double) pb.total() / 1073741824.0, (double) pb.shared_l2 / 1048576.0,
+                    (double) pb.scales / 1048576.0, (double) pb.staging_tables / 1048576.0,
+                    (double) pb.write_rings / 1048576.0, (long long) pb.tiers,
+                    (double) prompt_ring / 1048576.0);
+            }
+        }
+    }
 
     // the drafter's K/V is elastic like the sessions' (MtpDrafter::load keeps it whole with a K/V per batch slot)
     basalt::core::qsa_set_kv_elastic(kv_floor);

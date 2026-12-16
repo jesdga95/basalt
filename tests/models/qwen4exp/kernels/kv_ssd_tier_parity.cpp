@@ -7,6 +7,7 @@ int part_reads(bool fp4);
 int deferred_evict_reads(bool fp4);
 int targeted_drain(bool fp4);
 int ring_budget_cap();
+int store_short_read_rejected();
 int ram_ref_bits(bool fp4);
 int flush_growth(bool fp4);
 int reset_vs_inflight_drain(bool fp4);
@@ -27,6 +28,8 @@ int main() {
         return 77;
     }
     int rc = 0;
+    std::printf("store_short_read_rejected...\n");
+    if (store_short_read_rejected() != 0) rc = 1;
     for (const bool fp4 : {false, true}) {
         std::printf("--- %s ---\n", fp4 ? "nvfp4" : "int8");
         std::printf("host_roundtrip...\n"); if (host_roundtrip(fp4) != 0) rc = 1;

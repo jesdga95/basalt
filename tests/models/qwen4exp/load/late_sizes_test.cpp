@@ -196,6 +196,20 @@ int main() {
           "the drafter's K/V copy is pinned only when its window is a ring");
     core::qsa_set_kv_resident(0);
     check(core::session_host_bytes(g, 262144) == 0, "without --kv-resident nothing is pinned");
+
+    // ---- --kv-ssd pinned-RAM accounting: scales, staging/tables, write ring, shared L2 and prompt ring
+    core::qsa_set_kv_resident(20480);
+    core::qsa_set_kv_ssd(true, "", 512, 256);
+    const uint64_t ssd_layer_b = core::qsa_state_host_bytes(g, 262144);
+    const uint64_t pages = 262144 / 4;
+    const uint64_t scale_plus_ring_min = 256ull * 4224ull + pages * 128ull;
+    check(ssd_layer_b > scale_plus_ring_min,
+          "kv_ssd state host bytes counts tier staging/tables beside scales and write ring");
+    check(core::qsa_kv_ssd_shared_bytes() >= (512ull << 20),
+          "kv_ssd shared L2 estimate includes pool and CLOCK ref bits");
+    check(core::qsa_kv_ssd_prompt_ring_bytes(4096) > 0, "kv_ssd prompt ring estimate is non-zero");
+    core::qsa_set_kv_ssd(false, "", 2048, 1024);
+    core::qsa_set_kv_resident(0);
     core::qsa_set_kv_int8(false);
     if (failures) std::printf("%d failure(s)\n", failures);
     return failures ? 1 : 0;

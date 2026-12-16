@@ -763,7 +763,7 @@ basalt_gpu_test(NAME kv_ssd_tier_parity COMMAND kv_ssd_tier_parity)
 # kv-ssd ring handoff: GPU ring -> store handoff path between tier and SSD store
 add_executable(kv_ssd_ring_handoff tests/models/qwen4exp/kernels/kv_ssd_ring_handoff.cpp)
 target_include_directories(kv_ssd_ring_handoff PRIVATE ${_gpu_include_directories})
-target_link_libraries(kv_ssd_ring_handoff PRIVATE model_qwen4exp_kernels platform Threads::Threads ${_gpu_runtime_target})
+target_link_libraries(kv_ssd_ring_handoff PRIVATE model_qwen4exp_kernels model_qwen4exp_prefill platform Threads::Threads ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_ssd_ring_handoff COMMAND kv_ssd_ring_handoff)
 
 # kv-ssd microbench: us per call and achieved GB/s for resolve and drain paths

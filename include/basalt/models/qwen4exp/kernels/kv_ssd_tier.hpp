@@ -126,6 +126,15 @@ struct KvSsdCounters {
     const char* backend = nullptr;   ///< the store's backend name ("IoRing", "IOCP", "POSIX pread")
 };
 
+struct KvSsdPinnedBytes {
+    uint64_t shared_l2 = 0;       ///< process-wide shared RAM L2 codes + CLOCK ref bits
+    uint64_t scales = 0;          ///< INT8 per-block fp16 scale arrays (0 for NVFP4)
+    uint64_t staging_tables = 0;  ///< staging_codes + ram_table + req_* + KvSsdRing (+ private L2)
+    uint64_t write_rings = 0;     ///< attached pinned write-rings across active tiers
+    int64_t tiers = 0;            ///< active KvSsdTier count
+    uint64_t total() const { return shared_l2 + scales + staging_tables + write_rings; }
+};
+
 /// Owns the backing SSD file (KvSsdStore), pinned RAM L2 cache, scales (INT8), staging buffer, and CPU I/O thread
 /// for one streamed INT8 or NVFP4 QSA layer.
 class KvSsdTier {
@@ -209,6 +218,15 @@ public:
 
     /// Read cumulative counters.
     KvSsdCounters counters() const;
+    /// Page-locked host memory held by this tier instance (4 KiB-rounded mapped allocations; excludes shared L2).
+    uint64_t pinned_scales_bytes() const { return pinned_scales_bytes_; }
+    uint64_t pinned_staging_tables_bytes() const { return pinned_staging_tables_bytes_; }
+    uint64_t pinned_bytes() const { return pinned_scales_bytes_ + pinned_staging_tables_bytes_; }
+    /// Process-wide shared RAM L2 pool pinned bytes currently allocated (0 when released / unused).
+    static uint64_t shared_ram_pinned_bytes();
+    /// Exact 4 KiB-rounded pinned-RAM estimators shared between KvSsdTier::init() and memory planning.
+    static uint64_t estimate_shared_ram_pinned_bytes(int64_t total_slots, KvSsdLayout layout);
+    static uint64_t estimate_tier_pinned_bytes(int64_t n_blocks, int64_t max_miss, KvSsdLayout layout);
     bool is_gpu_ram_busy() const { return h_ring_ && h_ring_->ram_busy != 0; }
     void clear_ram_table_entry(int32_t block) {
         if (h_ram_table_ && block >= 0 && block < dev_.n_blocks) h_ram_table_[block] = -1;
@@ -387,6 +405,8 @@ private:
     std::function<void()> drain_pre_io_hook_;
     // Test-only: overrides the next finished read's result (see set_read_fail_test).
     std::atomic<bool> read_fail_test_{false};
+    uint64_t pinned_scales_bytes_ = 0;
+    uint64_t pinned_staging_tables_bytes_ = 0;
     uint64_t pending_total_ = 0;   ///< lifetime queued count, for stats (guarded by pending_mu_)
     // Bumped by reset(): a drain that started before the reset must not erase new entries after it.
     uint64_t pending_gen_ = 0;

@@ -337,13 +337,21 @@ public:
         return d_slot_ref_;
     }
 
+    uint64_t pinned_bytes() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (ref_count_ <= 0 || n_slots_ <= 0) return 0;
+        const uint64_t codes = (((uint64_t) n_slots_ * slot_bytes_) + 4095ull) & ~4095ull;
+        const uint64_t refs = ((uint64_t) n_slots_ + 4095ull) & ~4095ull;
+        return codes + refs;
+    }
+
     ~KvSsdSharedRamPool() {
         free_mapped_4k(h_codes_, d_codes_);
         free_mapped_4k(h_slot_ref_, d_slot_ref_);
     }
 
 private:
-    std::mutex mu_;
+    mutable std::mutex mu_;
     int ref_count_ = 0;
     int64_t n_slots_ = 0;
     uint32_t slot_bytes_ = 0;

@@ -25,6 +25,33 @@
 
 namespace basalt::kernels {
 
+namespace {
+inline uint64_t page_round_4k(uint64_t n) {
+    return (n + 4095ull) & ~4095ull;
+}
+}  // namespace
+
+uint64_t KvSsdTier::shared_ram_pinned_bytes() {
+    return KvSsdSharedRamPool::get().pinned_bytes();
+}
+
+uint64_t KvSsdTier::estimate_shared_ram_pinned_bytes(int64_t total_slots, KvSsdLayout layout) {
+    if (total_slots <= 0) return 0;
+    const int64_t want = std::max<int64_t>(1024, total_slots);
+    return page_round_4k((uint64_t) want * layout.code_bytes()) + page_round_4k((uint64_t) want);
+}
+
+uint64_t KvSsdTier::estimate_tier_pinned_bytes(int64_t n_blocks, int64_t max_miss, KvSsdLayout layout) {
+    if (n_blocks <= 0 || max_miss <= 0) return 0;
+    uint64_t b = 0;
+    b += page_round_4k(sizeof(KvSsdRing));
+    b += page_round_4k((uint64_t) n_blocks * sizeof(int32_t));
+    if (layout.has_scales) b += 2 * page_round_4k((uint64_t) n_blocks * 32 * sizeof(uint16_t));
+    b += page_round_4k((uint64_t) max_miss * kKvSsdDiskBytes);
+    b += 2 * page_round_4k((uint64_t) max_miss * sizeof(int32_t));
+    return b;
+}
+
 KvSsdTier::~KvSsdTier() {
     shutdown();
 }
@@ -130,6 +157,16 @@ bool KvSsdTier::init(const std::string& ssd_dir, int64_t n_blocks, int64_t n_ram
     inflight_submit_ok_ = true;
     worker_reqs_.reserve(256);
     io_errors_.store(0, std::memory_order_release);
+    pinned_scales_bytes_ =
+        layout.has_scales ? 2 * page_round_4k((uint64_t) n_blocks * 32 * sizeof(uint16_t)) : 0;
+    uint64_t st_bytes = page_round_4k(sizeof(KvSsdRing)) +
+                        page_round_4k((uint64_t) n_blocks * sizeof(int32_t)) +
+                        page_round_4k((uint64_t) max_miss * kKvSsdDiskBytes) +
+                        2 * page_round_4k((uint64_t) max_miss * sizeof(int32_t));
+    if (!use_shared_ram_) {
+        st_bytes += page_round_4k((uint64_t) n_ram_slots * code_bytes) + page_round_4k((uint64_t) n_ram_slots);
+    }
+    pinned_staging_tables_bytes_ = st_bytes;
     ready_ = true;
     KvSsdSharedWorker::get().add(this);
     return true;
@@ -203,6 +240,8 @@ void KvSsdTier::shutdown() {
     ram_slot_dirty_.clear();
     h_ring_k_q_ = h_ring_v_q_ = nullptr;
     h_ring_k_scale_ = h_ring_v_scale_ = nullptr;
+    pinned_scales_bytes_ = 0;
+    pinned_staging_tables_bytes_ = 0;
     ready_ = false;
 }
 

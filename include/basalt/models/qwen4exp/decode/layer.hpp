@@ -274,6 +274,7 @@ struct QsaState {
     int32_t* host_step = nullptr;    ///< (kStepCount,) pinned
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
     void* host_pinned = nullptr;     ///< pinned backing for `host` pools (kv_mode != 0)
+    uint64_t host_pinned_bytes = 0;  ///< size of `host_pinned` for accurate release accounting
     basalt::kernels::KvSsdTier* ssd_tier = nullptr;  ///< 3-tier NVMe backing when --kv-ssd is enabled (kv_mode == 1, int8 or nvfp4)
 };
 
@@ -311,8 +312,14 @@ bool qsa_ssd_rewind(const QsaState& st, const ModelGeometry& g, int64_t pos_cell
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
 /// in whole blocks) must fit at once, with room to spare.
 int64_t qsa_kv_resident_min();
-/// Pinned host bytes the streamed states hold (their host copies).
+/// Pinned host bytes the streamed states hold (including KV SSD tier metadata/scales/staging/shared L2).
 uint64_t qsa_kv_host_bytes();
+/// Live breakdown of page-locked host memory held across active --kv-ssd tiers + shared RAM L2.
+basalt::kernels::KvSsdPinnedBytes qsa_kv_ssd_pinned();
+/// Estimated process-wide shared RAM L2 pinned bytes under the active --kv-ssd / --kv-ram-mib / KV format switches.
+uint64_t qsa_kv_ssd_shared_bytes();
+/// Estimated lazy prompt chunk write-ring pinned bytes for `chunk_tokens` under --kv-ssd.
+uint64_t qsa_kv_ssd_prompt_ring_bytes(int64_t chunk_tokens);
 /// What the elastic K/V of `states` QSA layers of a session of `max_cells` cells maps to back `cells` cells, as their
 /// arenas lay it out in the format set now (its pool arrays, pooled keys and, for the session that owns it, the rope
 /// table; whole pages and granules of `gran` bytes): a pure function of the geometry, for the KV floor. 0 when such a

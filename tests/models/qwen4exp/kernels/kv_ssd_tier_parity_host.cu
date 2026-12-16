@@ -429,6 +429,63 @@ int ring_budget_cap() {
     return ok ? 0 : 1;
 }
 
-// Perf P4 (M1) determinism guard: the resolve kernel must set the RAM L2 CLOCK ref bits on GPU-side RAM hits,
-// or the CPU eviction scan degrades RAM L2 to near-FIFO. Exercises both non-shared and shared RAM L2 modes,
-// updating and reading ref bits cleanly via cudaMemset/cudaMemcpy (no direct host deref of device pointers).
+// Short/EOF reads on Windows IoRing & IOCP must fail rather than returning partial or stale data.
+int store_short_read_rejected() {
+    constexpr uint64_t kBlk = k::kKvSsdDiskBytes;
+    basalt::platform::KvSsdStore store;
+    std::string err;
+    if (!store.open("", kBlk, 16, &err)) {
+        std::fprintf(stderr, "store_short_read_rejected: open failed: %s\n", err.c_str());
+        return 1;
+    }
+    void* w_raw = basalt::platform::DirectFile::alloc_aligned(4 * kBlk);
+    void* r_raw = basalt::platform::DirectFile::alloc_aligned(4 * kBlk);
+    if (!w_raw || !r_raw) {
+        if (w_raw) basalt::platform::DirectFile::free_aligned(w_raw);
+        if (r_raw) basalt::platform::DirectFile::free_aligned(r_raw);
+        store.close();
+        return 1;
+    }
+    auto* wbuf = static_cast<uint8_t*>(w_raw);
+    auto* rbuf = static_cast<uint8_t*>(r_raw);
+    for (size_t i = 0; i < 4 * kBlk; ++i) wbuf[i] = (uint8_t) ((i * 131u + 17u) & 0xFFu);
+
+    bool ok = store.register_read_buffer(rbuf, 4 * kBlk) && store.write_blocks(0, wbuf, 4);
+
+    // Full valid reads succeed before short-read failures.
+    basalt::platform::KvSsdStore::ReadReq good_req{0, rbuf, 4};
+    std::memset(rbuf, 0, 4 * kBlk);
+    ok = ok && store.read_blocks_batch(&good_req, 1) && std::memcmp(rbuf, wbuf, 4 * kBlk) == 0;
+    std::memset(rbuf, 0, 4 * kBlk);
+    ok = ok && store.submit_read_batch(&good_req, 1) && store.wait_read_batch() &&
+         std::memcmp(rbuf, wbuf, 4 * kBlk) == 0;
+
+    // Straddling EOF: only block 3 exists (4 KiB), requesting 2 blocks (8 KiB) must be rejected.
+    basalt::platform::KvSsdStore::ReadReq straddle_req{3, rbuf, 2};
+    const bool sync_straddle_rejected = !store.read_blocks_batch(&straddle_req, 1);
+    const bool async_sub_ok = store.submit_read_batch(&straddle_req, 1);
+    const bool async_straddle_rejected = !async_sub_ok || !store.wait_read_batch();
+
+    // Past EOF: requesting unallocated block 8 must be rejected.
+    basalt::platform::KvSsdStore::ReadReq eof_req{8, rbuf, 1};
+    const bool sync_eof_rejected = !store.read_blocks_batch(&eof_req, 1);
+    const bool async_eof_sub = store.submit_read_batch(&eof_req, 1);
+    const bool async_eof_rejected = !async_eof_sub || !store.wait_read_batch();
+
+    // Store recovers cleanly and still serves valid reads after short-read errors.
+    std::memset(rbuf, 0, 4 * kBlk);
+    const bool recover_ok =
+        store.read_blocks_batch(&good_req, 1) && std::memcmp(rbuf, wbuf, 4 * kBlk) == 0;
+
+    const char* backend = store.backend_name();
+    store.register_read_buffer(nullptr, 0);
+    store.close();
+    basalt::platform::DirectFile::free_aligned(w_raw);
+    basalt::platform::DirectFile::free_aligned(r_raw);
+    const bool pass = ok && sync_straddle_rejected && async_straddle_rejected &&
+                      sync_eof_rejected && async_eof_rejected && recover_ok;
+    std::printf("store_short_read_rejected [%s]: straddle=%d/%d eof=%d/%d recover=%d: %s\n",
+                backend, sync_straddle_rejected, async_straddle_rejected,
+                sync_eof_rejected, async_eof_rejected, recover_ok, pass ? "PASS" : "FAIL");
+    return pass ? 0 : 1;
+}

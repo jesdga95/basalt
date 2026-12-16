@@ -124,6 +124,7 @@ struct KvSsdStore::Impl {
     void* saved_reg_buf_base = nullptr;
     size_t saved_reg_buf_bytes = 0;
     size_t inflight_count = 0;
+    std::vector<uint32_t> inflight_lens;
 #endif
     bool sync_fallback_ok = true;
     std::vector<OVERLAPPED> ovs;
@@ -144,6 +145,7 @@ struct KvSsdStore::Impl {
         reg_buf_base = nullptr;
         reg_buf_bytes = 0;
         inflight_count = 0;
+        inflight_lens.clear();
 
         if (api.loaded && h_rw != INVALID_HANDLE_VALUE) {
             IORING_CREATE_FLAGS cf{};
@@ -226,12 +228,21 @@ struct KvSsdStore::Impl {
                     reset_ioring_locked();
                     return false;
                 }
+                bool ok = true;
                 for (size_t i = 0; i < chunk; ++i) {
                     IORING_CQE cqe{};
-                    if (FAILED(api.pop(ring, &cqe)) || FAILED(cqe.ResultCode)) {
+                    if (FAILED(api.pop(ring, &cqe))) {
                         reset_ioring_locked();
                         return false;
                     }
+                    if (FAILED(cqe.ResultCode) || cqe.UserData < pos || cqe.UserData >= pos + chunk ||
+                        cqe.Information != reqs[cqe.UserData].n_blocks * block_bytes) {
+                        ok = false;
+                    }
+                }
+                if (!ok) {
+                    reset_ioring_locked();
+                    return false;
                 }
                 pos += chunk;
             }
@@ -243,6 +254,7 @@ struct KvSsdStore::Impl {
         if (ovs.size() < count) ovs.resize(count);
         if (entries.size() < count) entries.resize(count);
 
+        size_t submitted = 0;
         for (size_t i = 0; i < count; ++i) {
             const ReadReq& r = reqs[i];
             const uint64_t off = r.block_id * block_bytes;
@@ -253,10 +265,24 @@ struct KvSsdStore::Impl {
             ov.OffsetHigh = static_cast<DWORD>(off >> 32);
             const BOOL ok = ReadFile(h_rw, r.dst_aligned, len, nullptr, &ov);
             if (!ok && GetLastError() != ERROR_IO_PENDING) {
+                if (submitted > 0) {
+                    CancelIoEx(h_rw, nullptr);
+                    size_t drained = 0;
+                    while (drained < submitted) {
+                        ULONG removed = 0;
+                        if (!GetQueuedCompletionStatusEx(h_iocp, entries.data(),
+                                                         static_cast<ULONG>(submitted - drained), &removed, INFINITE, FALSE)) {
+                            break;
+                        }
+                        drained += removed;
+                    }
+                }
                 return false;
             }
+            ++submitted;
         }
 
+        bool ok = true;
         size_t done = 0;
         while (done < count) {
             ULONG removed = 0;
@@ -265,13 +291,21 @@ struct KvSsdStore::Impl {
                 return false;
             }
             for (ULONG i = 0; i < removed; ++i) {
-                if (entries[i].Internal != 0) {
-                    if (static_cast<LONG>(entries[i].Internal) < 0) return false;
+                const OVERLAPPED* ovp = entries[i].lpOverlapped;
+                if (ovp == nullptr || ovp < ovs.data() || ovp >= ovs.data() + count) {
+                    ok = false;
+                    continue;
+                }
+                const size_t idx = static_cast<size_t>(ovp - ovs.data());
+                const DWORD want = static_cast<DWORD>(reqs[idx].n_blocks * block_bytes);
+                if ((entries[i].Internal != 0 && static_cast<LONG>(entries[i].Internal) < 0) ||
+                    entries[i].dwNumberOfBytesTransferred != want) {
+                    ok = false;
                 }
             }
             done += removed;
         }
-        return true;
+        return ok;
 #else
         for (size_t i = 0; i < count; ++i) {
             const ReadReq& r = reqs[i];
@@ -645,10 +679,12 @@ bool KvSsdStore::submit_read_batch(const ReadReq* reqs, size_t count) {
         const IORING_HANDLE_REF file_ref = impl_->file_registered
             ? IoRingHandleRefFromIndex(0)
             : IoRingHandleRefFromHandle(impl_->h_rw);
+        impl_->inflight_lens.resize(count);
         for (size_t i = 0; i < count; ++i) {
             const ReadReq& r = reqs[i];
             const uint64_t off = r.block_id * block_bytes_;
             const uint32_t len = static_cast<uint32_t>(r.n_blocks * block_bytes_);
+            impl_->inflight_lens[i] = len;
             const auto* dst_bytes = static_cast<const uint8_t*>(r.dst_aligned);
             const bool in_reg = impl_->reg_buf_base != nullptr &&
                                 dst_bytes >= impl_->reg_buf_base &&
@@ -699,10 +735,17 @@ bool KvSsdStore::wait_read_batch() {
         bool ok = true;
         for (size_t i = 0; i < n; ++i) {
             IORING_CQE cqe{};
-            if (FAILED(api.pop(impl_->ring, &cqe)) || FAILED(cqe.ResultCode)) {
+            if (FAILED(api.pop(impl_->ring, &cqe))) {
+                impl_->inflight_lens.clear();
+                impl_->reset_ioring_locked();
+                return false;
+            }
+            if (FAILED(cqe.ResultCode) || cqe.UserData >= n ||
+                cqe.Information != impl_->inflight_lens[cqe.UserData]) {
                 ok = false;
             }
         }
+        impl_->inflight_lens.clear();
         if (!ok) impl_->reset_ioring_locked();
         return ok;
     }
