@@ -89,7 +89,7 @@ int cache_size(Context& context) {
         const int64_t hs = native_head.loaded()
             ? basalt::core::Verifier::hs_peer_bytes(native_head.row_bytes(), native_head.type(), n_vocab, g.n_embd, max_t,
                                                     d0, o.peer_device) : 0;
-        const int64_t peer_room = (int64_t) f1 - (((int64_t) std::max(o.peer_reserve_mib, 128) << 20) +
+        const int64_t peer_room = (int64_t) f1 - (((int64_t) std::max(o.peer_reserve_for(0), 128) << 20) +
                                                   (int64_t) basalt::core::PeerExperts::device_overhead_bytes(g.n_embd, g.n_ff) + hs +
                                                   (int64_t) peer_prompt_bytes());
         // CUDA0's cache: its free memory less the reserve and what loads after the cache
@@ -138,9 +138,9 @@ int cache_size(Context& context) {
             ((!o.mtp.empty() && (multi_gpu ? mtp_head : native_head).loaded())
                  ? (int64_t) basalt::core::MtpDrafter::bind_bytes(basalt::core::MtpFiles::from(*context.srcs), g.n_embd, o.spec,
                                                                   draft_form, n_vocab) : 0) +
-            ((o.serve && *context.df_on && native_head.loaded())
+            ((o.serve && *context.df_on && (multi_gpu ? mtp_head : native_head).loaded())
                  ? (int64_t) basalt::core::Dflash2Drafter::bind_bytes(context.dflash2->config(), context.srcs->mtp_draft_vocab,
-                                                                      g.n_embd, std::max(o.batch, 1), head_form, n_vocab) : 0) +
+                                                                      g.n_embd, std::max(o.batch, 1), draft_form, n_vocab) : 0) +
             ((o.serve && *context.dm_on && native_head.loaded())
                  ? (int64_t) basalt::core::DmtpDrafter::bind_bytes(context.dmtp->config(), context.srcs->mtp_draft_vocab, g.n_embd,
                                                                    head_form, n_vocab) : 0);
