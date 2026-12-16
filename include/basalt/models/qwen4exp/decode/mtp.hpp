@@ -150,6 +150,11 @@ public:
     /// `max_cells` cells, windows of `max_t` rows, load's `window` and set_stores' `stores` count: the K/V state, the
     /// working buffers and, with stores, the rows they stage. From the pack and the flags alone (--gpu-plan counts it).
     static uint64_t working_bytes(const ModelGeometry& g, int64_t k, int64_t max_cells, int max_t, int64_t window, int stores);
+    /// What load maps for set_stores' `stores` stores of `cells` cells each and the main sequence's when they are not lazy:
+    /// every page of each store's ring (store_layout), in the granules of KvArena::map_granularity. 0 without stores.
+    static uint64_t stores_bytes(const ModelGeometry& g, int64_t max_cells, int64_t cells, int stores, int max_t, int64_t window);
+    /// The page-locked host memory load's K/V state takes (qsa_state_host_bytes in the drafter's format), as working_bytes.
+    static uint64_t host_bytes(const ModelGeometry& g, int64_t max_cells, int max_t, int64_t window, int stores);
     /// The main model's embedding and head, and the verify window's final residuals (T rows, hc*n_embd each).
     bool bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err);
 
