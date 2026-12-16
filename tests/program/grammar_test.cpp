@@ -726,6 +726,7 @@ int run_grammar_test() {
     test_partial_utf8();
     test_utf8_walk_parity();
     test_lazy_word_bitmask_parity();
+    test_self_loop_subtree_parity();
     test_forced_prefix_and_longest_match();
     if (std::getenv("BASALT_GRAMMAR_BENCH")) bench();
     if (g_fail) { std::printf("grammar_test: %d failures\n", g_fail); return 1; }

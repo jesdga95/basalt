@@ -30,6 +30,7 @@ namespace {
 
 namespace mmq = basalt::prefill::mmq;
 using basalt::kernels::native_mmvq;
+using basalt::kernels::native_mxfp8_mmvq_pair;
 using basalt::kernels::native_quantize_q8_1;
 
 int failures = 0;
@@ -190,7 +191,7 @@ void native_case(const Matrix& m, int max_cols, bool bench) {
     const char* tn = m.type == 46 ? "MXFP8" : "BF16";
     // single columns: the references
     std::vector<std::vector<float>> single(max_cols);
-    double worst = 0.0;
+    double worst = 0.0, worst_abs = 0.0;
     for (int c = 0; c < max_cols; ++c) {
         native_mmvq(m.type, d_w, (const uint8_t*) d_q + c * qrow, d_y1, n_in, n_out, 1, s);
         single[c] = host(d_y1, n_out);
@@ -201,16 +202,18 @@ void native_case(const Matrix& m, int max_cols, bool bench) {
                 sum += p;
                 mag += std::fabs(p);
             }
-            const double err = std::fabs((double) single[c][r] - sum) / std::max(mag, 1e-30);
+            const double diff = std::fabs((double) single[c][r] - sum);
+            const double err = diff / std::max(mag, 1e-30);
+            worst_abs = std::max(worst_abs, std::isfinite(single[c][r]) ? diff : 1e9);
             worst = std::max(worst, std::isfinite(single[c][r]) ? err : 1e9);
         }
     }
     char what[160];
-    std::snprintf(what, sizeof what, "%s [%d x %d] vs exact sums, %d columns (worst %.2e of |sum|)", tn, n_out, n_in,
-                  max_cols, worst);
+    std::snprintf(what, sizeof what, "%s [%d x %d] vs exact, %d cols (abs %.2e, rel %.2e)", tn, n_out, n_in,
+                  max_cols, worst_abs, worst);
     check(worst < std::ldexp(1.0, -20), what);
     bool same = true;
-    for (int T : {2, 3, 8, 9, 16, 17, 31, 33, 40}) {
+    for (int T : {2, 3, 6, 8, 9, 16, 17, 31, 33, 40}) {
         if (T > max_cols) continue;
         native_mmvq(m.type, d_w, d_q, d_y, n_in, n_out, T, s);
         const std::vector<float> y = host(d_y, (size_t) n_out * T);
@@ -218,8 +221,27 @@ void native_case(const Matrix& m, int max_cols, bool bench) {
     }
     std::snprintf(what, sizeof what, "%s [%d x %d]: T-column calls bitwise equal to single-column calls", tn, n_out, n_in);
     check(same, what);
+    if (m.type == 30) {
+        // 8-byte-aligned (non-16-byte-aligned) pointer fallback must match 16-byte-aligned path bit for bit
+        uint8_t* d_w8 = nullptr;
+        ck(cudaMalloc(&d_w8, m.bytes.size() + 8), "malloc w8");
+        ck(cudaMemcpy(d_w8 + 8, m.bytes.data(), m.bytes.size(), cudaMemcpyHostToDevice), "upload w8");
+        bool align_same = true;
+        for (int T : {1, 6, 9, 16, 33}) {
+            if (T > max_cols) continue;
+            native_mmvq(m.type, d_w8 + 8, d_q, d_y, n_in, n_out, T, s);
+            const std::vector<float> y = host(d_y, (size_t) n_out * T);
+            for (int c = 0; c < T && align_same; ++c)
+                align_same = std::memcmp(y.data() + (size_t) c * n_out, single[c].data(), 4 * n_out) == 0;
+        }
+        cudaFree(d_w8);
+        std::snprintf(what, sizeof what, "BF16 [%d x %d]: 8-byte-aligned weights bitwise equal to 16-byte-aligned", n_out,
+                      n_in);
+        check(align_same, what);
+    }
     if (bench) {
-        for (int T : {1, 8}) {
+        for (int T : {1, 6, 8}) {
+            if (T > max_cols) continue;
             const double us = cold_us([&] { native_mmvq(m.type, d_w, d_q, d_y, n_in, n_out, T, s); }, s);
             std::printf("  bench %-5s [%6d x %5d] T=%d  %8.1f us  %7.1f GB/s of weights (L2 cold)\n", tn, n_out, n_in, T,
                         us, (double) m.bytes.size() / (us * 1e3));
@@ -230,6 +252,69 @@ void native_case(const Matrix& m, int max_cols, bool bench) {
     cudaFree(d_q);
     cudaFree(d_y);
     cudaFree(d_y1);
+    cudaStreamDestroy(s);
+}
+
+void pair_case(int n_out, int n_in, int max_cols, bool bench) {
+    const Matrix m0 = make_matrix(46, n_out, n_in, 21 + n_out);
+    const Matrix m1 = make_matrix(46, n_out, n_in, 31 + n_out);
+    if (bench) max_cols = std::max(max_cols, 8);
+    std::mt19937 rng(17 + n_in);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> x((size_t) max_cols * n_in);
+    for (float& f : x) f = nd(rng);
+    uint8_t *d_w0 = dev(m0.bytes), *d_w1 = dev(m1.bytes);
+    float* d_x = dev(x);
+    const size_t qrow = basalt::kernels::native_q8_1_bytes(n_in, 1);
+    void* d_q = nullptr;
+    ck(cudaMalloc(&d_q, qrow * max_cols), "malloc q");
+    float *d_y0 = nullptr, *d_y1 = nullptr, *d_r0 = nullptr, *d_r1 = nullptr;
+    const size_t ybytes = sizeof(float) * (size_t) n_out * max_cols;
+    ck(cudaMalloc(&d_y0, ybytes), "malloc y0");
+    ck(cudaMalloc(&d_y1, ybytes), "malloc y1");
+    ck(cudaMalloc(&d_r0, ybytes), "malloc r0");
+    ck(cudaMalloc(&d_r1, ybytes), "malloc r1");
+    cudaStream_t s;
+    ck(cudaStreamCreate(&s), "stream");
+    native_quantize_q8_1(d_x, d_q, n_in, max_cols, s);
+    bool same = true;
+    for (int T : {1, 2, 6, 8, 9, 16, 17, 32, 40}) {
+        if (T > max_cols) continue;
+        native_mmvq(46, d_w0, d_q, d_r0, n_in, n_out, T, s);
+        native_mmvq(46, d_w1, d_q, d_r1, n_in, n_out, T, s);
+        native_mxfp8_mmvq_pair(d_w0, d_w1, d_q, d_y0, d_y1, n_in, n_out, T, s);
+        const size_t n = (size_t) n_out * T;
+        const std::vector<float> r0 = host(d_r0, n), r1 = host(d_r1, n), y0 = host(d_y0, n), y1 = host(d_y1, n);
+        same = same && std::memcmp(r0.data(), y0.data(), 4 * n) == 0 && std::memcmp(r1.data(), y1.data(), 4 * n) == 0;
+    }
+    char what[160];
+    std::snprintf(what, sizeof what, "MXFP8 pair 2x[%d x %d] (T<=%d): bitwise equal to two native_mmvq calls", n_out,
+                  n_in, max_cols);
+    check(same, what);
+    if (bench) {
+        const double bytes = 2.0 * (double) m0.bytes.size();
+        for (int T : {1, 6, 8}) {
+            const double us_sep = cold_us(
+                [&] {
+                    native_mmvq(46, d_w0, d_q, d_r0, n_in, n_out, T, s);
+                    native_mmvq(46, d_w1, d_q, d_r1, n_in, n_out, T, s);
+                },
+                s);
+            const double us_pair = cold_us(
+                [&] { native_mxfp8_mmvq_pair(d_w0, d_w1, d_q, d_y0, d_y1, n_in, n_out, T, s); }, s);
+            std::printf("  bench PAIR  2x[%4d x %4d] T=%d  sep %6.1f us (%6.1f GB/s)  pair %6.1f us (%6.1f GB/s, %.2fx)\n",
+                        n_out, n_in, T, us_sep, bytes / (us_sep * 1e3), us_pair, bytes / (us_pair * 1e3),
+                        us_sep / us_pair);
+        }
+    }
+    cudaFree(d_w0);
+    cudaFree(d_w1);
+    cudaFree(d_x);
+    cudaFree(d_q);
+    cudaFree(d_y0);
+    cudaFree(d_y1);
+    cudaFree(d_r0);
+    cudaFree(d_r1);
     cudaStreamDestroy(s);
 }
 
@@ -356,9 +441,14 @@ int main(int argc, char** argv) {
     std::printf("native_mmvq MXFP8 / BF16 (tensor cores, Q8_1 activations)\n");
     // DeepSeek-V4.1's projections: q_a [1280 x 5120], kv [512 x 5120], q_b [32768 x 1280], o_b [5120 x 8192]
     native_case(make_matrix(46, 1280, 5120, 1), 40, bench);
-    native_case(make_matrix(46, 512, 5120, 2), 9, bench);
+    native_case(make_matrix(46, 512, 5120, 2), 17, bench);
     native_case(make_matrix(46, 4096, 1280, 3), 17, bench);
+    native_case(make_matrix(46, 256, 4224, 8), 17, false);       // 32-warp path with non-multiple-of-32 block tail
     native_case(make_matrix(30, 1024, 5120, 4), 33, bench);
+    native_case(make_matrix(30, 128, 160, 9), 17, false);        // short-K BF16 (nb < 128)
+    native_case(make_matrix(30, 256, 4192, 10), 17, false);      // 32-warp BF16 with non-multiple-of-32 block tail
+    pair_case(2304, 5120, 40, bench);                             // shared-expert gate + up (32-warp CT<=2, 8-warp CT=4)
+    pair_case(512, 256, 33, false);                               // 8-warp pair path across CT=1,2,4
     if (bench) {
         native_case(make_matrix(46, 32768, 1280, 5), 1, true);
         native_case(make_matrix(46, 5120, 8192, 6), 1, true);
