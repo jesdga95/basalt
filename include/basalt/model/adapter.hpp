@@ -656,8 +656,10 @@ public:
 };
 
 /// Registry of adapters by architecture name. Registration is explicit (`models::register_builtin_models()`
-/// from the program's main), so linking order never decides what exists.
-void register_adapter(std::unique_ptr<ModelAdapter> a);
+/// from the program's main), so linking order never decides what exists. `file_arch`: the name the adapter is found
+/// by when it is not its own arch() - a pack converted from another tool's file keeps that file's architecture name;
+/// the adapter still reports its own, which the flag table, the plans and the start key by.
+void register_adapter(std::unique_ptr<ModelAdapter> a, const char* file_arch = nullptr);
 /// Null when no adapter has that architecture.
 const ModelAdapter* find_adapter(const std::string& arch);
 std::vector<std::string> adapter_names();
