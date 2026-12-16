@@ -36,8 +36,8 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
         err = "KvArena: empty layout";
         return false;
     }
-    flat_ = !vmm::supported() || (gran_ = vmm::granularity()) == 0;
-    if (flat_) gran_ = 2ull << 20;   // the same rounding as a typical VMM granularity
+    flat_ = !vmm::supported() || vmm::granularity() == 0;
+    gran_ = map_granularity();
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -76,6 +76,11 @@ void KvArena::close() {
     arrays_.clear();   // each range gives its backing back (to the reservoir, the pages it took from it)
     cells_ = 0;
     pages_ = 0;
+}
+
+uint64_t KvArena::map_granularity() {
+    const uint64_t g = vmm::supported() ? vmm::granularity() : 0;
+    return g != 0 ? g : 2ull << 20;   // a flat arena: the same rounding as a typical VMM granularity
 }
 
 uint64_t KvArena::array_bytes(uint64_t page_bytes, uint64_t tail_bytes, int64_t pages, int64_t page_cells, int64_t margin_cells,

@@ -409,6 +409,34 @@ def check_engine_flags(words: list[str], known: set[str] | None, where: str) -> 
             raise ValueError(f"{where}: {word} is not an engine flag")
 
 
+INTEGER_RANGES = {"int": (-(1 << 31), (1 << 31) - 1), "i64": (-(1 << 63), (1 << 63) - 1)}
+COUNT_LIMITS = {"i32": (1 << 31) - 1, "mib": ((1 << 63) - 1) // (1024 * 1024)}
+
+
+def check_engine_values(group: list[str], where: str) -> None:
+    """ValueError for an engine flag whose whole-number word the engine would refuse, worded as the engine words it;
+    `group` is one [flag, value, ...] from engine_groups. A value below an int flag's minimum is accepted: the engine
+    raises it to that minimum."""
+    entry = ENGINE_FLAGS.get(group[0][2:]) if group and group[0].startswith("--") else None
+    facts = flag_table.facts(entry) if entry else {}
+    kind = facts.get("type")
+    if kind not in ("int", "i64", "count") or len(group) != 2:
+        return
+    flag, text = group
+    if re.fullmatch(r"-?[0-9]+", text) is None:
+        ok = False
+    else:
+        number = int(text)
+        if kind == "count":
+            ok = 0 <= number <= COUNT_LIMITS.get(facts.get("limit"), (1 << 63) - 1)
+        else:
+            low, high = INTEGER_RANGES[kind]
+            ok = low <= number <= high
+    if not ok:
+        reason = "needs a nonnegative integer within range" if kind == "count" else "needs an integer within range"
+        raise ValueError(f"{where}: {flag} {reason}")
+
+
 def engine_groups(words: list[str]) -> list[list[str]]:
     """`words` as [flag, value, ...] groups, each starting at a word that begins with `--`."""
     groups: list[list[str]] = []
