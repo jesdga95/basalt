@@ -67,7 +67,7 @@ __global__ void __launch_bounds__(256, 2)
 #pragma unroll
             for (int k = 0; k < 8; ++k) reg[k] = qp[32 * k + lane];
         }
-        fwht256_regs(reg, lane, 1.0f / 16.0f);
+        if (p.kv_rot) fwht256_regs(reg, lane, 1.0f / 16.0f);   // rotated `--kv nvfp4`; nvfp4-direct's codes are as stored
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
             const int e = u_q_position(32 * k + lane);
@@ -324,7 +324,7 @@ __global__ void __launch_bounds__(256, 2)
             for (int w = 0; w < 4; ++w) a = __fmaf_rn(wt[w], s.fin.out[(w * UHEADS + h) * 256 + i * 32 + lane], a);
             v[i] = a * inv;
         }
-        fwht256_regs(v, lane, 1.0f / 16.0f);
+        if (p.kv_rot) fwht256_regs(v, lane, 1.0f / 16.0f);   // rotated pools: back to the model's space before the gate
         const int hh = head * UHEADS + h;
         const size_t at_base = ((size_t) qi * n_head + hh) * 256;
         if constexpr (GATE) {

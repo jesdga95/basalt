@@ -92,13 +92,13 @@ void fwht256_host(double* x) {
 // random int8 or NVFP4 K/V for ctx cells behind a shuffled page table, host and device copies
 struct Pools {
     int64_t ctx = 0;
-    bool fp4 = false;
+    bool fp4 = false, rot = false;
     std::vector<int8_t> kq, vq;
     std::vector<uint16_t> ks, vs;
     std::vector<k::block_q4_0> kf4, vf4;
     std::vector<int32_t> table;
     k::QsaAttnPools dev;
-    Pools(int64_t cells, uint64_t seed, bool fp4_ = false) : ctx(cells), fp4(fp4_) {
+    Pools(int64_t cells, uint64_t seed, bool fp4_ = false, bool rot_ = true) : ctx(cells), fp4(fp4_), rot(rot_) {
         const k::QsaShapes s = shapes();
         const int64_t pages = (ctx + s.page_size - 1) / s.page_size, rows = pages * s.n_head_kv * s.page_size;
         std::mt19937_64 rng(seed);
@@ -118,6 +118,7 @@ struct Pools {
             dev.k_q4 = reinterpret_cast<uint8_t*>(up(kf4));
             dev.v_q4 = reinterpret_cast<uint8_t*>(up(vf4));
             dev.kv_fp4 = true;
+            dev.kv_rot = rot;
         } else {
             kq.resize(rows * HD); vq.resize(rows * HD); ks.resize(rows * 4); vs.resize(rows * 4);
             // codes in [-127, 127], eight from a draw
@@ -145,7 +146,7 @@ struct Pools {
             const k::block_q4_0* blks = (key ? kf4 : vf4).data() + row * 8;
             for (int b = 0; b < 8; ++b)
                 for (int d = 0; d < 32; ++d) out[b * 32 + d] = nvfp4::value_of(blks[b], d);
-            fwht256_host(out);
+            if (rot) fwht256_host(out);   // rotated pools store FWHT(K/V): decode back to the model's space
         } else {
             for (int64_t d = 0; d < HD; ++d)
                 out[d] = (double) (key ? kq : vq)[row * HD + d] * h2f((key ? ks : vs)[row * 4 + d / 64]);
@@ -360,10 +361,11 @@ double reference(const Call& c, const Pools& p, const std::vector<float>& q, int
 enum class Expect { Both, SplitOnly, Any };
 
 // checks 1-3 on one synthetic call
-bool check(const char* name, int64_t ctx, int64_t nq, bool aligned, Expect expect, int samples, bool fp4 = false) {
+bool check(const char* name, int64_t ctx, int64_t nq, bool aligned, Expect expect, int samples, bool fp4 = false,
+           bool rot = true) {
     std::mt19937 rng(77 + (unsigned) ctx + (unsigned) nq);
     const Call c = make_selections(ctx, nq, rng);
-    const Pools p(ctx, 1000 + (uint64_t) ctx, fp4);
+    const Pools p(ctx, 1000 + (uint64_t) ctx, fp4, rot);
     Dev d(nq, c.cap, 2000 + (uint64_t) nq);
     d.load(c);
     const std::vector<float> rows = d.rows(p, 0, nq);
@@ -607,6 +609,12 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 4; ++i) {
             const char* nv4_names[] = {"nvfp4 16K", "nvfp4 tail", "nvfp4 across the depth", "nvfp4 deep"};
             if (!check(nv4_names[i], cases[i].ctx, cases[i].nq, cases[i].aligned, Expect::Any, 16, true)) ++fails;
+        }
+        for (int i = 0; i < 4; ++i) {
+            const char* direct_names[] = {"nvfp4-direct 16K", "nvfp4-direct tail", "nvfp4-direct across the depth",
+                                          "nvfp4-direct deep"};
+            if (!check(direct_names[i], cases[i].ctx, cases[i].nq, cases[i].aligned, Expect::Any, 16, true, false))
+                ++fails;
         }
     }
     if (!dump.empty() && do_bench) fails += bench(dump, layers, bands, reps, max_tiles);

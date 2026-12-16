@@ -405,6 +405,31 @@ int main() {
         } else {
             std::printf("  -> kv_append_fp4_bf16 bitwise equal across VRAM, host, and staging (OK)\n");
         }
+
+        // the unrotated domain (--kv nvfp4-direct): no fwht256 on the reference side, rot=false on the fused kernel
+        ck(cudaMemcpy(d_kf, h_kf.data(), h_kf.size() * sizeof(float), cudaMemcpyHostToDevice), "memcpy kf");
+        ck(cudaMemcpy(d_vf, h_vf.data(), h_vf.size() * sizeof(float), cudaMemcpyHostToDevice), "memcpy vf");
+        k::kv_append_q4(d_k_ref, d_v_ref, d_table, pos0, T, d_kf, d_vf, s, nullptr, &host_ref, &stage_ref, true);
+        k::kv_append_fp4_bf16(d_k_new, d_v_new, d_table, pos0, T, d_kb, d_vb, s, nullptr, &host_new, &stage_new, false);
+        ck(cudaDeviceSynchronize(), "kv_append_fp4_bf16 direct");
+        ck(cudaMemcpy(vram_k_ref.data(), d_k_ref, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(vram_v_ref.data(), d_v_ref, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(vram_k_new.data(), d_k_new, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(vram_v_new.data(), d_v_new, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(stg_k_ref.data(), d_ks_ref, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(stg_v_ref.data(), d_vs_ref, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(stg_k_new.data(), d_ks_new, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(stg_v_new.data(), d_vs_new, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
+        const bool eq_direct_vram = vram_k_ref == vram_k_new && vram_v_ref == vram_v_new;
+        const bool eq_direct_host = h_kh_ref == h_kh_new && h_vh_ref == h_vh_new;
+        const bool eq_direct_stg = stg_k_ref == stg_k_new && stg_v_ref == stg_v_new;
+        if (!eq_direct_vram || !eq_direct_host || !eq_direct_stg) {
+            std::fprintf(stderr, "FAIL: kv_append_fp4_bf16 (direct) differs from kv_append_q4 (vram=%d host=%d stage=%d)\n",
+                         (int) eq_direct_vram, (int) eq_direct_host, (int) eq_direct_stg);
+            ++g_fail;
+        } else {
+            std::printf("  -> kv_append_fp4_bf16 unrotated (nvfp4-direct) bitwise equal across VRAM, host, and staging (OK)\n");
+        }
         for (void* p : {(void*) d_kb, (void*) d_vb, (void*) d_kf, (void*) d_vf, (void*) d_k_ref, (void*) d_v_ref,
                         (void*) d_k_new, (void*) d_v_new, (void*) d_ks_ref, (void*) d_vs_ref, (void*) d_ks_new,
                         (void*) d_vs_new})

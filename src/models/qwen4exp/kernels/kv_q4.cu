@@ -135,7 +135,7 @@ __global__ void kv_append_fp4_bf16_kernel(uint8_t* __restrict__ k_q4, uint8_t* _
                                           const int32_t* __restrict__ table, int64_t pos0,
                                           const uint16_t* __restrict__ K_bf16, const uint16_t* __restrict__ V_bf16,
                                           int kv_heads, int head_dim, int page_size, int64_t total_rows,
-                                          KvHostPools host, KvHostPools stage) {
+                                          KvHostPools host, KvHostPools stage, bool rot) {
     const int64_t row_idx = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
     if (row_idx >= total_rows) return;
     const bool is_v = (row_idx & 1) != 0;
@@ -151,7 +151,7 @@ __global__ void kv_append_fp4_bf16_kernel(uint8_t* __restrict__ k_q4, uint8_t* _
     for (int b = 0; b < 8; ++b) {
         reg[b] = __uint_as_float((uint32_t) src[b * 32 + lane] << 16);
     }
-    fwht256_regs(reg, lane, 1.0f / 16.0f);
+    if (rot) fwht256_regs(reg, lane, 1.0f / 16.0f);
 
     const long long page = (long long) table[pos / page_size];
     const long long vram_row = (page * kv_heads + h) * page_size + (pos % page_size);
@@ -277,7 +277,7 @@ void kv_append_q4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64
 
 void kv_append_fp4_bf16(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64_t pos0, int64_t T,
                         const uint16_t* K_bf16, const uint16_t* V_bf16, const QsaShapes& s, void* stream,
-                        const KvHostPools* host, const KvHostPools* stage) {
+                        const KvHostPools* host, const KvHostPools* stage, bool rot) {
     if (T <= 0) return;
     need_256(s, "kv_append_fp4_bf16");
     const int64_t total_rows = T * s.n_head_kv * 2;
@@ -285,7 +285,7 @@ void kv_append_fp4_bf16(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table,
     const KvHostPools h = host ? *host : KvHostPools{}, st = stage ? *stage : KvHostPools{};
     kv_append_fp4_bf16_kernel<<<dim3((unsigned) num_blocks), dim3(32, 4), 0, (cudaStream_t) stream>>>(
         k_q4, v_q4, page_table, pos0, K_bf16, V_bf16, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
-        total_rows, h, st);
+        total_rows, h, st, rot);
     check("kv_append_fp4_bf16 launch");
 }
 

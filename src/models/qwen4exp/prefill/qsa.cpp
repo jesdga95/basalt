@@ -84,7 +84,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (m.qsa_bf16) {   // the default int8 / FP16 KV or NVFP4
         if (st.kv_fp4)
             basalt::kernels::kv_append_fp4_bf16(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kb, m.Vb, s, m.cs,
-                                                host_w, staged ? &m.stage : nullptr);
+                                                host_w, staged ? &m.stage : nullptr, st.kv_rot);
         else
             kv_append(m.Kb, m.Vb, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
