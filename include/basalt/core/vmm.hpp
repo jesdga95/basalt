@@ -43,6 +43,10 @@ bool host_mappable(int dev);
 /// free_host; no portable registration is involved.
 uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped);
 void free_host(uint8_t* ptr, uint64_t mapped);
+/// Backs `[va, va + bytes)` of a reserved range (`bytes` a multiple of host_granularity()) with such memory. False with
+/// nothing left mapped there. `unmap_host` unmaps and frees it; the caller has made sure no work reads it.
+bool map_host(uint8_t* va, uint64_t bytes);
+bool unmap_host(uint8_t* va, uint64_t bytes);
 /// Reserves `bytes` of address space (a multiple of the granularity); null on failure.
 uint8_t* reserve(uint64_t bytes);
 bool release_range(uint8_t* va, uint64_t bytes);
