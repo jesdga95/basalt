@@ -1,6 +1,9 @@
 // src/models/deepseek41/prefill_ffn_ahead.cpp - PrefillFfnImpl peer share, expert read-ahead and the prefetch loop.
 #include "models/deepseek41/prefill_ffn_internal.hpp"
 #include "basalt/ggml/ggml.h"
+#include "basalt/log.hpp"
+
+#include <cstdlib>
 
 namespace basalt::models::deepseek41 {
 
@@ -490,6 +493,47 @@ bool PrefillFfnImpl::issue_next(std::string& err) {
 // The routed experts of one layer for a long chunk: every group of experts is staged ahead of its products, across
 // layer boundaries, so the bus copies overlap the attention and the products of the layers before. The second card
 // computes its share beside them.
+// EXPERIMENT (BASALT_EXP_BALANCE): room for kBalMax moved experts on the main card, its copy stream and events; false
+// (and no balance from then on) when the card has no room for them.
+bool PrefillFfnImpl::bal_buffers() {
+    if (bal_buf_) return true;
+    if (bal_off_) return false;
+    size_t free_b = 0, total_b = 0;
+    constexpr size_t kLeave = 768ull << 20;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) free_b = 0;
+    bal_n_ = free_b > kLeave ? (int) std::min<size_t>((size_t) kBalMax, (free_b - kLeave) / slot_) : 0;
+    if (bal_n_ < 4 || cudaMalloc((void**) &bal_buf_, slot_ * (size_t) bal_n_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        bal_buf_ = nullptr;
+        bal_off_ = true;
+        basalt::log::info("basalt deepseek41", "balance: no room on the main card (%.0f MiB free), off", free_b / 1048576.0);
+        return false;
+    }
+    cudaGetDevice(&bal_dev_);
+    bool ok = bal_st_ || cudaStreamCreateWithFlags(&bal_st_, cudaStreamNonBlocking) == cudaSuccess;
+    for (int i = 0; ok && i < kBalMax; ++i)
+        ok = bal_ev_[i] || cudaEventCreateWithFlags(&bal_ev_[i], cudaEventDisableTiming) == cudaSuccess;
+    ok = ok && (bal_done_ || cudaEventCreateWithFlags(&bal_done_, cudaEventDisableTiming) == cudaSuccess);
+    if (!ok) {
+        (void) cudaGetLastError();
+        bal_off_ = true;
+        return false;
+    }
+    static bool said = false;
+    if (!said) basalt::log::info("basalt deepseek41", "balance: room for %d of the second card's experts on card %d (%.0f MiB free, from card %d)", bal_n_,
+                                   bal_dev_, free_b / 1048576.0, bal_src_dev_);
+    said = true;
+    return true;
+}
+
+void PrefillFfnImpl::bal_release() {
+    if (!bal_buf_) return;
+    if (bal_st_) cudaStreamSynchronize(bal_st_);
+    if (bal_done_) cudaEventSynchronize(bal_done_);
+    cudaFree(bal_buf_);
+    bal_buf_ = nullptr;
+}
+
 bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, cudaStream_t st,
                   std::string& err) {
     namespace mmq = basalt::prefill::mmq;
@@ -535,11 +579,79 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
         }
         start[(size_t) e + 1] = (int64_t) tok_n;
     }
-    const std::vector<int> peer = peer_order(il - tier_lo_);
+    std::vector<int> peer = peer_order(il - tier_lo_);
+    // EXPERIMENT (BASALT_EXP_BALANCE=1): with the layer's rows known, the main card also computes the second card's
+    // experts with the most rows, until the two cards' rows are about equal: their blobs are copied card to card on a
+    // stream of their own while the main card computes its own experts, and their products run after those. The first
+    // experts of the second card's order stay there (their staging started before the routing, `prepare_peer`).
+    std::vector<int> moved;
+    // BASALT_EXP_BALANCE=R: the main card's rows target R times the second card's (its products run R times faster).
+    static const double balance = [] {
+        const char* v = std::getenv("BASALT_EXP_BALANCE");
+        return v != nullptr ? std::atof(v) : 0.0;
+    }();
+    if (balance > 0 && !peer.empty() && bal_buffers()) {
+        int64_t m_rows = 0, p_rows = 0;
+        for (int e = 0; e < NE; ++e) m_rows += here(e);
+        for (int e : peer) p_rows += (int64_t) by[(size_t) e].size();
+        constexpr size_t kKeep = 12;   // 2 stage buffers x 6 launch_experts, as prepare_peer stages them
+        std::vector<int> cand;
+        for (size_t i = std::min(kKeep, peer.size()); i < peer.size(); ++i) {
+            const core::ExpertTier::Source src = tier_->locate(il - tier_lo_, peer[i]);
+            if (src.peer && !src.dev && !by[(size_t) peer[i]].empty()) cand.push_back(peer[i]);
+        }
+        std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return by[(size_t) a].size() > by[(size_t) b].size(); });
+        for (int e : cand) {
+            const int64_t r = (int64_t) by[(size_t) e].size();
+            if ((int) moved.size() == bal_n_) break;
+            if ((double) (m_rows + r) > balance * (double) (p_rows - r)) continue;
+            moved.push_back(e);
+            m_rows += r;
+            p_rows -= r;
+        }
+        if (!moved.empty()) {
+            std::vector<uint8_t> out((size_t) NE, 0);
+            for (int e : moved) out[(size_t) e] = 1;
+            peer.erase(std::remove_if(peer.begin(), peer.end(), [&](int e) { return out[(size_t) e] != 0; }), peer.end());
+            {
+                cudaPointerAttributes pa{};
+                if (cudaPointerGetAttributes(&pa, tier_->locate(il - tier_lo_, moved[0]).peer) == cudaSuccess) bal_src_dev_ = pa.device;
+            }
+            cudaStreamWaitEvent(bal_st_, bal_done_, 0);   // the last layer's moved products have read the buffer
+            for (size_t i = 0; i < moved.size(); ++i) {   // one event per blob: each launch waits for its own
+                cudaMemcpyPeerAsync(bal_buf_ + staged_stride(el) * i, bal_dev_, tier_->locate(il - tier_lo_, moved[i]).peer,
+                                    bal_src_dev_, el.blob_bytes, bal_st_);
+                cudaEventRecord(bal_ev_[i], bal_st_);
+            }
+        }
+    }
+    const int32_t moved_at = tok_n;
+    std::vector<int64_t> mstart(moved.size() + 1, 0);
+    for (size_t i = 0; i < moved.size(); ++i) {
+        for (int32_t p : by[(size_t) moved[i]]) {
+            map_h[(size_t) p] = tok_n;
+            tok_h[tok_n++] = p / K;
+        }
+        mstart[i + 1] = (int64_t) (tok_n - moved_at);
+    }
     int64_t end = 0;
     const float* peer_acc = nullptr;
     if (!peer.empty() && !start_peer(il, T, x, w, by, peer, (int64_t) tok_n, end, map_h, peer_acc, st, err)) return false;
     if (il + 1 - tier_lo_ < run_layers_) prepare_peer(il + 1);
+    if (static const bool share_log = std::getenv("BASALT_EXP_SHARE_LOG") != nullptr; share_log) {   // EXPERIMENT: the split
+        int main_e = 0, peer_e = 0, n_dev = 0, n_peer = 0, n_pin = 0;
+        for (int e = 0; e < NE; ++e) {
+            if (!by[(size_t) e].empty()) ++(away[(size_t) e] ? peer_e : main_e);
+            const core::ExpertTier::Source src = tier_->locate(il - tier_lo_, e);
+            n_dev += src.dev != nullptr;
+            n_peer += src.peer != nullptr;
+            n_pin += src.pinned != nullptr;
+        }
+        basalt::log::info("basalt deepseek41", "share layer %d: %d tokens, main card %d rows of %d experts, second card %lld rows of %d experts%s; "
+                          "located: main VRAM %d, second card %d, RAM %d; moved to the main card %zu",
+                          il, T, tok_n, main_e, (long long) (end - tok_n), peer_e, peer_acc ? ", reduced there" : "", n_dev, n_peer, n_pin,
+                          moved.size());
+    }
 
     // Precompute every group's sub-range bounds and upload tok_all_, map_ and bnd_all_ together before the loop so the
     // compute stream never stalls behind copy_'s H2D prefetches mid-layer or right before weighted_sum_tokens.
@@ -572,6 +684,31 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
             bnd_total += (size_t) (q1 - q0 + 1);
             q0 = q1;
         }
+    }
+    // the moved experts' launches, after the ring's ranges: at most max_rows_ rows each
+    struct MRange {
+        size_t a = 0, b = 0;
+        int64_t rows = 0, max_rows = 0;
+        size_t bnd_off = 0;
+    };
+    std::vector<MRange> mranges;
+    for (size_t a = 0; a < moved.size();) {
+        size_t b = a;
+        int64_t rows = 0, mx = 0;
+        while (b < moved.size() && (b == a || rows + (mstart[b + 1] - mstart[b]) <= max_rows_)) {
+            rows += mstart[b + 1] - mstart[b];
+            mx = std::max<int64_t>(mx, mstart[b + 1] - mstart[b]);
+            ++b;
+        }
+        if (rows > max_rows_ || bnd_total + (b - a + 1) > 2 * (size_t) NE + 16) {
+            err = "deepseek41: a moved expert does not fit one launch";
+            return false;
+        }
+        int32_t* const bnd_h = h_bnd_[buf] + bnd_total;
+        for (size_t q = a; q <= b; ++q) bnd_h[q - a] = (int32_t) (mstart[q] - mstart[a]);
+        mranges.push_back({a, b, rows, mx, bnd_total});
+        bnd_total += b - a + 1;
+        a = b;
     }
     if (tok_n > 0) cudaMemcpyAsync(tok_all_, tok_h, (size_t) tok_n * 4, cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st);
@@ -638,8 +775,51 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
         while (issued_ < std::min<int64_t>(consumed_ + prefillp::kAheadSlots, (int64_t) run_layers_ * G))
             if (!issue_next(err)) return false;
     }
+    if (!mranges.empty()) {   // EXPERIMENT (BASALT_EXP_BALANCE): the moved experts, once their blobs have landed
+        for (const MRange& rg : mranges) {
+            cudaStreamWaitEvent(st, bal_ev_[rg.b - 1], 0);
+            const int64_t r0 = (int64_t) moved_at + mstart[rg.a];
+            const int32_t* const bnd_d = bnd_all_ + rg.bnd_off;
+            uint8_t* blobs = bal_buf_ + staged_stride(el) * rg.a;
+            mmq::gather_q8(xq_tok_, T, tok_all_ + r0, xq1_, rg.rows, g_.n_embd, st);
+            mmq::Product p;
+            p.w = blobs;
+            p.type = el.gu_type;
+            p.w_rows = 2 * (int64_t) g_.n_ff_exp;
+            p.w_cols = g_.n_embd;
+            p.expert_bytes = staged_stride(el);
+            p.n = (int) (rg.b - rg.a);
+            p.xq = xq1_;
+            p.bounds = bnd_d;
+            p.ids = ident_;
+            p.total_rows = rg.rows;
+            p.max_rows = rg.max_rows;
+            p.dst = gu_;
+            p.ld_dst = p.w_rows;
+            ctx_.run(p, st);
+            const mmq::ClampedTails tails = clamped_tails_of(el, nullptr, blobs, bnd_d, (int) (rg.b - rg.a));
+            mmq::swiglu_clamped_quantize(gu_, nullptr, xq2_, el.d_type, rg.rows, g_.n_ff_exp, g_.clamp_exp[(size_t) il], st, &tails);
+            mmq::Product d;
+            d.w = blobs + L.down_off;
+            d.type = el.d_type;
+            d.w_rows = g_.n_embd;
+            d.w_cols = g_.n_ff_exp;
+            d.expert_bytes = staged_stride(el);
+            d.n = (int) (rg.b - rg.a);
+            d.xq = xq2_;
+            d.bounds = bnd_d;
+            d.ids = ident_ + r0;
+            d.total_rows = rg.rows;
+            d.max_rows = rg.max_rows;
+            d.dst = rows_;
+            d.ld_dst = g_.n_embd;
+            ctx_.run(d, st);
+        }
+        cudaEventRecord(bal_done_, st);
+    }
     if (!peer.empty() && !active_share(il - tier_lo_)->join(st, err)) return false;
     weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st, peer_acc);
+    if (il == tier_lo_ + run_layers_ - 1) bal_release();   // EXPERIMENT: the room goes back after the chunk
     if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1) {   // the pinned ring is shared: this card leaves no
         stop_prefetch();                                       // read of it queued for the other card's turn
         cudaStreamSynchronize(copy_);

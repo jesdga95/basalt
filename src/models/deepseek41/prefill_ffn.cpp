@@ -8,6 +8,11 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     for (auto& p : stq_peers_)
         if (p) p->close();
     stop_prefetch();
+    bal_release();
+    if (bal_st_) cudaStreamDestroy(bal_st_);
+    for (cudaEvent_t e : bal_ev_)
+        if (e) cudaEventDestroy(e);
+    if (bal_done_) cudaEventDestroy(bal_done_);
     if (copy_) cudaStreamSynchronize(copy_);
     if (dq_st_) cudaStreamSynchronize(dq_st_);
     if (ids_st_) cudaStreamSynchronize(ids_st_);
