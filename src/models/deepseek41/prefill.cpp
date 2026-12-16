@@ -11,6 +11,7 @@
 #include "models/deepseek41/prefill.hpp"
 
 #include "basalt/artifact/dequant.hpp"
+#include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/engram_rows.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/dense_ops.hpp"
@@ -945,14 +946,19 @@ private:
                     const std::vector<uint8_t>& staged, bool* held, float*& pre_prev) {
         (void) tokens;
         (void) cut;
-        if (!pipe_env() || nc_ != 1 || pictures || layer_tap || !dump_dir_.empty() || !cd_[0].ffn) return 0;
+        if (!pipe_env() || nc_ != 1 || pictures || !dump_dir_.empty() || !cd_[0].ffn) return 0;
         const int P = yl > 0 ? std::min(yl, n_run) : n_run;
         const int r = ((T / 2 + 512) / 1024) * 1024;
         if (P < 2 || r < 1024 || T - r < 1024) return 0;
         Card& cd = cd_[0];
         cudaStream_t st = st_[0];
         core::OnDevice here(dev_[0]);
-        if (!cd.ffn->pipe_open(T, r, P)) return 0;
+        if (T - r < kDsparkWindow || !cd.ffn->pipe_open(T, r, P)) {
+            basalt::log::info("basalt deepseek41", "prefill chunk of %d tokens: not pipelined", T);
+            return 0;
+        }
+        basalt::log::info("basalt deepseek41", "prefill chunk of %d tokens: layers 0..%d pipelined as %d + %d rows", T, P - 1,
+                          r, T - r);
         const size_t n = (size_t) g_.n_embd;
         const int K = g_.n_used, NE = g_.n_expert;
         const EngramInfo& en = m_.pack().engram;
@@ -996,6 +1002,8 @@ private:
                     if (!stage_ahead(il)) return false;
                 }
             }
+            // the drafter's features are the chunk's last rows: sub-chunk 1's
+            if (s == 1 && layer_tap) layer_tap(il, x, Tx, st);
             hc_mixes_prompt(x, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"), wf(il, "hc_attn_base.weight"), Tx,
                             hca, cd.hc_ws, cd.coef_a + (size_t) r0 * kHcCoef, st);
             if (il > 0) {
