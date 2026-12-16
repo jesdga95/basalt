@@ -209,14 +209,16 @@ def _kill_pg(proc: subprocess.Popen[str]) -> None:
             pass
 
 
-def _build_prompt(target_tokens: int, reuse_fraction: float, stream_id: int) -> str:
-    # ~4 chars per token
+def _build_messages(target_tokens: int, reuse_fraction: float, stream_id: int) -> list[dict[str, str]]:
+    # ~4 chars per token; put shared prefix in system role so Basalt's prompt-cache-root can reuse it.
     total_chars = max(128, target_tokens * 4)
     shared_chars = int(total_chars * max(0.0, min(0.95, reuse_fraction)))
     unique_chars = max(64, total_chars - shared_chars)
-    shared_block = ("System context block for agentic tool execution and code analysis. " * ((shared_chars // 66) + 1))[:shared_chars]
     unique_block = (f"Stream {stream_id} task: summarize key invariants and return concise bullet points. " * ((unique_chars // 78) + 1))[:unique_chars]
-    return f"{shared_block}\n\n{unique_block}"
+    if shared_chars >= 256:
+        shared_block = ("System context block for agentic tool execution and code analysis. " * ((shared_chars // 66) + 1))[:shared_chars]
+        return [{"role": "system", "content": shared_block}, {"role": "user", "content": unique_block}]
+    return [{"role": "user", "content": unique_block}]
 
 
 def run_server_trial(
@@ -227,6 +229,7 @@ def run_server_trial(
     use_case: UseCaseSpec,
     *,
     parallel: int | None = None,
+    reps: int = 1,
     timeout_s: int = 600,
     min_tgs: float = 0.0,
 ) -> dict[str, Any]:
@@ -291,10 +294,10 @@ def run_server_trial(
         results: list[dict[str, Any]] = [{} for _ in range(n_streams)]
 
         def worker(idx: int) -> None:
-            prompt = _build_prompt(use_case.prompt_tokens, use_case.reuse, idx)
+            messages = _build_messages(use_case.prompt_tokens, use_case.reuse, idx)
             req_body = json.dumps({
                 "model": model_id,
-                "messages": [{"role": "user", "content": prompt}],
+                "messages": messages,
                 "max_tokens": use_case.gen_tokens,
                 "temperature": 0.0,
                 "stream": True,
@@ -308,7 +311,12 @@ def run_server_trial(
             cached_toks = 0
             chunks = 0
             try:
-                c.request("POST", "/v1/chat/completions", req_body, {"Content-Type": "application/json"})
+                c.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    req_body,
+                    {"Content-Type": "application/json", "X-Session-Id": f"basalt-opt-stream-{idx}"},
+                )
                 r = c.getresponse()
                 if r.status != 200:
                     results[idx] = {"ok": False, "error": f"HTTP {r.status}"}
@@ -353,49 +361,65 @@ def run_server_trial(
             finally:
                 c.close()
 
-        # Warmup 1 short request so CUDA graphs / pool replicas / prefix caches are primed
+        # Warmup 1 short request with the shared system prompt so CUDA graphs / pool replicas / prompt-cache-root are primed
         try:
             warm_body = json.dumps({
                 "model": model_id,
-                "messages": [{"role": "user", "content": _build_prompt(min(256, use_case.prompt_tokens), 0.0, 0)}],
+                "messages": _build_messages(use_case.prompt_tokens, use_case.reuse, 0),
                 "max_tokens": 16,
                 "temperature": 0.0,
             })
             wc = http.client.HTTPConnection("127.0.0.1", port, timeout=min(60, timeout_s))
-            wc.request("POST", "/v1/chat/completions", warm_body, {"Content-Type": "application/json"})
+            wc.request("POST", "/v1/chat/completions", warm_body, {"Content-Type": "application/json", "X-Session-Id": "basalt-opt-warmup"})
             wc.getresponse().read()
             wc.close()
         except (OSError, http.client.HTTPException, ValueError):
             pass
 
-        threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_streams)]
-        w_start = time.monotonic()
-        for th in threads:
-            th.start()
-        for th in threads:
-            th.join()
-        w_wall = max(0.01, time.monotonic() - w_start)
+        wave_aggs: list[float] = []
+        wave_meds: list[float] = []
+        wave_mins: list[float] = []
+        wave_ttfts: list[float] = []
+        wave_ttft_mins: list[float] = []
+        wave_ttft_maxs: list[float] = []
+        wave_hits: list[float] = []
+        last_ok_count = 0
+        for _ in range(max(1, reps)):
+            results[:] = [{} for _ in range(n_streams)]
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_streams)]
+            w_start = time.monotonic()
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+            w_wall = max(0.01, time.monotonic() - w_start)
+            ok_streams = [r for r in results if r.get("ok")]
+            if not ok_streams:
+                return {"status": "ERROR", "tg_tps": 0.0, "agg_tps": 0.0, "pp_tps": 0.0, "elapsed_s": round(time.monotonic() - t0, 1), "error": str(results[0].get("error", "all streams failed"))}
+            last_ok_count = len(ok_streams)
+            stream_tps = [float(r["tps"]) for r in ok_streams]
+            total_toks = sum(int(r["tokens"]) for r in ok_streams)
+            wave_aggs.append(total_toks / w_wall)
+            wave_mins.append(min(stream_tps))
+            wave_meds.append(statistics.median(stream_tps))
+            ttfts_ms = [float(r["ttft_s"]) * 1000.0 for r in ok_streams]
+            wave_ttfts.append(statistics.median(ttfts_ms))
+            wave_ttft_mins.append(min(ttfts_ms))
+            wave_ttft_maxs.append(max(ttfts_ms))
+            tot_prompt = sum(int(r.get("prompt_tokens", 0) or 0) for r in ok_streams)
+            tot_cached = sum(int(r.get("cached_tokens", 0) or 0) for r in ok_streams)
+            wave_hits.append(100.0 * tot_cached / tot_prompt if tot_prompt > 0 else 0.0)
 
-        ok_streams = [r for r in results if r.get("ok")]
-        if not ok_streams:
-            return {"status": "ERROR", "tg_tps": 0.0, "agg_tps": 0.0, "pp_tps": 0.0, "elapsed_s": round(time.monotonic() - t0, 1), "error": str(results[0].get("error", "all streams failed"))}
-
-        stream_tps = [float(r["tps"]) for r in ok_streams]
-        total_toks = sum(int(r["tokens"]) for r in ok_streams)
-        agg_tps = round(total_toks / w_wall, 2)
-        min_s = round(min(stream_tps), 2)
-        med_s = round(statistics.median(stream_tps), 2)
-        ttfts_ms = [float(r["ttft_s"]) * 1000.0 for r in ok_streams]
-        ttft_ms = round(statistics.median(ttfts_ms), 1)
-        ttft_min_ms = round(min(ttfts_ms), 1)
-        ttft_max_ms = round(max(ttfts_ms), 1)
+        agg_tps = round(statistics.median(wave_aggs), 2)
+        min_s = round(statistics.median(wave_mins), 2)
+        med_s = round(statistics.median(wave_meds), 2)
+        ttft_ms = round(statistics.median(wave_ttfts), 1)
+        ttft_min_ms = round(statistics.median(wave_ttft_mins), 1)
+        ttft_max_ms = round(statistics.median(wave_ttft_maxs), 1)
+        cache_hit_pct = round(statistics.median(wave_hits), 1)
 
         if min_tgs > 0 and min_s < min_tgs:
             return {"status": "SLOW", "tg_tps": med_s, "agg_tps": agg_tps, "min_stream_tps": min_s, "pp_tps": 0.0, "elapsed_s": round(time.monotonic() - t0, 1), "error": f"min_stream_tps {min_s} < {min_tgs}"}
-
-        tot_prompt = sum(int(r.get("prompt_tokens", 0) or 0) for r in ok_streams)
-        tot_cached = sum(int(r.get("cached_tokens", 0) or 0) for r in ok_streams)
-        cache_hit_pct = round(100.0 * tot_cached / tot_prompt, 1) if tot_prompt > 0 else 0.0
 
         return {
             "status": "OK",
@@ -407,7 +431,7 @@ def run_server_trial(
             "ttft_max_ms": ttft_max_ms,
             "cache_hit_pct": cache_hit_pct,
             "pp_tps": 0.0,
-            "streams_ok": len(ok_streams),
+            "streams_ok": last_ok_count,
             "streams_total": n_streams,
             "context": int(cfg.get("max_context") or probe.gpu_plan.get("max_context") or 8192),
             "elapsed_s": round(time.monotonic() - t0, 2),

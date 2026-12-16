@@ -304,7 +304,10 @@ def main(argv: list[str] | None = None) -> int:
             factor_overrides=factor_overrides,
             pins=pins,
         )
-        oa_name, cfgs = select_orthogonal_array(factors, max_levels=max_levels)
+        inst_plan = recommend_instant_config(
+            probe, baseline, uc, max_ctx_cap=a.max_ctx, parallel_override=a.parallel or None, min_kv=a.min_kv
+        )
+        oa_name, cfgs = select_orthogonal_array(factors, max_levels=max_levels, defaults={**inst_plan, **baseline.anchor_config, **pins})
         plan_doc = {
             "mode": "plan-only",
             "model": probe.pack.model or probe.pack.arch,
@@ -376,7 +379,7 @@ def main(argv: list[str] | None = None) -> int:
         if uc.driver == "server":
             res = run_server_trial(
                 engine_bin, str(Path(model_path).resolve()), cfg, probe, uc,
-                parallel=a.parallel or None, timeout_s=a.timeout, min_tgs=a.min_tgs,
+                parallel=a.parallel or None, reps=reps, timeout_s=a.timeout, min_tgs=a.min_tgs,
             )
         else:
             res = run_bench_trial(
@@ -488,8 +491,8 @@ def main(argv: list[str] | None = None) -> int:
                     bench_bin, str(Path(model_path).resolve()),
                     picks["max_context"]["config"], probe, uc, max_ctx_cap=a.max_ctx, timeout_s=a.timeout,
                 )
-                if ceiling_info and float(ceiling_info.get("spot_tg", 0) or 0) <= 0:
-                    ceiling_info["spot_tg"] = float(picks["max_context"].get("tg_tps", 0) or 0)
+                if ceiling_info and float(ceiling_info.get("tg_tps", 0) or 0) <= 0:
+                    ceiling_info["tg_tps"] = float(picks["max_context"].get("tg_tps", 0) or 0)
 
     oob_final = detect_out_of_bounds(factors, all_trials)
     uc_final = USE_CASES[uc_names[-1]]

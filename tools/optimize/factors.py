@@ -60,7 +60,7 @@ USE_CASES: dict[str, UseCaseSpec] = {
         fixtures="conv,struct",
         prefill_depths=(16384,),
         parallel=4,
-        ctx_floor=32768,
+        ctx_floor=65536,
         prompt_tokens=4096,
         gen_tokens=256,
         reuse=0.75,
@@ -209,7 +209,9 @@ def build_factor_space(
     slow_pcie_peer = len(probe.hardware.gpus) >= 2 and any(
         0.0 < g.h2d_gbps < 10.0 for i, g in enumerate(probe.hardware.gpus) if i != prof.main_gpu
     )
-    for m in probe.valid_modes:
+    mode_order = ("peer", "pool", "split") if use_case.driver == "server" else ("peer", "split", "pool")
+    ordered_modes = [m for m in mode_order if m in probe.valid_modes] + [m for m in probe.valid_modes if m not in mode_order]
+    for m in ordered_modes:
         if m == "pool" and use_case.driver != "server":
             continue
         if m == "split" and slow_pcie_peer and verdict == "fits":
@@ -606,15 +608,21 @@ def config_to_basalt_config(cfg: dict[str, Any], model_path: str, probe: ProbeRe
     if topo == "peer" and cfg.get("peer_reserve_mib"):
         pr = cfg["peer_reserve_mib"]
         engine_sec["peer-reserve-mib"] = int(pr) if isinstance(pr, int) or (isinstance(pr, str) and pr.isdigit()) else str(pr)
-    if cfg.get("prefill") and _flag_supported_for_arch("prefill", probe):
+    def _differs_from_default(flag_name: str, val: Any) -> bool:
+        spec = probe.flag_specs.get(flag_name)
+        if not spec or "default" not in spec:
+            return True
+        return str(val) != str(spec["default"])
+
+    if cfg.get("prefill") and _flag_supported_for_arch("prefill", probe) and _differs_from_default("prefill", cfg["prefill"]):
         engine_sec["prefill"] = str(cfg["prefill"])
-    if cfg.get("prefill_cpu_share") is not None and _flag_supported_for_arch("prefill-cpu-share", probe):
+    if cfg.get("prefill_cpu_share") is not None and _flag_supported_for_arch("prefill-cpu-share", probe) and _differs_from_default("prefill-cpu-share", float(cfg["prefill_cpu_share"])):
         engine_sec["prefill-cpu-share"] = float(cfg["prefill_cpu_share"])
-    if cfg.get("pool_affinity") and _flag_supported_for_arch("pool-affinity", probe):
+    if cfg.get("pool_affinity") and _flag_supported_for_arch("pool-affinity", probe) and _differs_from_default("pool-affinity", cfg["pool_affinity"]):
         engine_sec["pool-affinity"] = str(cfg["pool_affinity"])
-    if cfg.get("adapt_every") is not None and _flag_supported_for_arch("adapt-every", probe):
+    if cfg.get("adapt_every") is not None and _flag_supported_for_arch("adapt-every", probe) and _differs_from_default("adapt-every", int(cfg["adapt_every"])):
         engine_sec["adapt-every"] = int(cfg["adapt_every"])
-    if cfg.get("adapt_swaps") is not None and _flag_supported_for_arch("adapt-swaps", probe):
+    if cfg.get("adapt_swaps") is not None and _flag_supported_for_arch("adapt-swaps", probe) and _differs_from_default("adapt-swaps", int(cfg["adapt_swaps"])):
         engine_sec["adapt-swaps"] = int(cfg["adapt_swaps"])
     if engine_sec:
         doc["engine"] = engine_sec
