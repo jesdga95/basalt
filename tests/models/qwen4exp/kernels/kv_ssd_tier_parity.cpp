@@ -11,6 +11,11 @@ int ram_ref_bits(bool fp4);
 int flush_growth(bool fp4);
 int reset_vs_inflight_drain(bool fp4);
 int rewind_partial_tail(bool fp4);
+int failed_read_zeroes_staging(bool fp4);
+int failed_read_then_success(bool fp4);
+int rewind_clears_abort(bool fp4);
+int shared_flush_int8_scales();
+int ram_pool_concurrency(bool fp4, bool shared);
 int run(bool fp4);
 
 int main() {
@@ -31,6 +36,17 @@ int main() {
         std::printf("ring_budget_cap...\n");      if (ring_budget_cap() != 0) rc = 1;
         std::printf("reset_vs_inflight_drain...\n"); if (reset_vs_inflight_drain(fp4) != 0) rc = 1;
         std::printf("rewind_partial_tail...\n"); if (rewind_partial_tail(fp4) != 0) rc = 1;
+        std::printf("failed_read_zeroes_staging...\n"); if (failed_read_zeroes_staging(fp4) != 0) rc = 1;
+        std::printf("failed_read_then_success...\n"); if (failed_read_then_success(fp4) != 0) rc = 1;
+        std::printf("rewind_clears_abort...\n"); if (rewind_clears_abort(fp4) != 0) rc = 1;
+        if (!fp4) {
+            std::printf("shared_flush_int8_scales...\n");
+            if (shared_flush_int8_scales() != 0) rc = 1;
+        }
+        std::printf("ram_pool_concurrency [private]...\n");
+        if (ram_pool_concurrency(fp4, false) != 0) rc = 1;
+        std::printf("ram_pool_concurrency [shared]...\n");
+        if (ram_pool_concurrency(fp4, true) != 0) rc = 1;
         std::printf("flush_growth...\n");   if (flush_growth(fp4) != 0) rc = 1;
         std::printf("ram_ref_bits...\n");   if (ram_ref_bits(fp4) != 0) rc = 1;
         std::printf("run...\n");            if (run(fp4) != 0) rc = 1;

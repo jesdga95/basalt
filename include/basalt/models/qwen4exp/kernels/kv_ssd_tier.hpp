@@ -81,7 +81,8 @@ struct alignas(64) KvSsdRing {
     volatile uint32_t done_seq = 0;     ///< CPU -> GPU: set to req_seq once staging_codes is filled
     volatile uint32_t ack_seq = 0;      ///< GPU -> CPU: set to req_seq once GPU finished reading staging_codes
     volatile uint32_t promote_seq = 0;  ///< CPU -> GPU: set to req_seq once staging_codes is promoted to RAM L2
-    volatile uint32_t abort = 0;        ///< CPU -> GPU: non-zero aborts spin wait on error/shutdown
+    volatile uint32_t abort = 0;        ///< CPU -> GPU: permanent shutdown kill-switch (1 = tier shutting down;
+                                        ///< shutdown also sets done_seq and promote_seq to gpu_seq)
     volatile int32_t committed_blocks = 0; ///< CPU -> GPU: blocks < committed_blocks are on SSD/RAM L2; >= are in write_ring
     volatile uint32_t gpu_seq = 0;      ///< GPU-private monotonic counter (allows infinite graph replay)
     uint32_t ram_hit_count = 0;         ///< GPU-private: misses served from RAM L2 in this call
@@ -265,8 +266,16 @@ public:
     /// guarded by pending_mu_. See reset_vs_inflight_drain in kv_ssd_tier_parity.cpp.
     void set_drain_pre_io_hook(std::function<void()> h);
 
+    /// @brief Test-only seam: overrides the next finished read's result so a test can exercise the read-failure
+    /// recovery path deterministically (zeros staging and advances done_seq/promote_seq without promoting into
+    /// RAM L2; the store's own I/O still runs and completes). Null in production: false.
+    void set_read_fail_test(bool f);
+
 private:
-    int32_t alloc_ram_slot_and_evict(int32_t new_block, bool dirty = false);
+    int32_t alloc_ram_slot_and_evict_locked(int32_t new_block, bool dirty = false);
+    void ram_slot_put_packed_private(int32_t block, const uint8_t* packed_codes, bool dirty, bool overwrite_existing);
+    void ram_slot_put_split_range_private(int64_t first, int64_t n, const uint8_t* k_base, const uint8_t* v_base,
+                                          int64_t rb, bool dirty);
     /// Write one RAM L2 slot to its disk slot (through an aligned bounce buffer when `code_bytes` is not 4 KiB).
     bool write_ram_slot_to_ssd(int32_t block, int32_t rsl);
 
@@ -323,6 +332,9 @@ private:
 
     // CPU-side RAM L2 CLOCK eviction state (used when !use_shared_ram_)
     bool use_shared_ram_ = false;
+    // Guards private-pool RAM L2 metadata/slots when !use_shared_ram_; lock order:
+    // sh.mu -> drain_busy_ -> ram_l2_mu_ -> pending_mu_. mutable because read_committed_chunk is const.
+    mutable std::mutex ram_l2_mu_;
     std::vector<int32_t> ram_slot_block_;
     uint8_t* h_ram_slot_ref_ = nullptr;   // mapped CLOCK ref bits (perf P4): kernel + scan share one view
     std::vector<uint8_t> ram_slot_dirty_;
@@ -373,6 +385,8 @@ private:
     std::atomic<bool> read_inflight_{false};
     // Test-only seam invoked inside drain_locked() before any write_blocks I/O (see set_drain_pre_io_hook).
     std::function<void()> drain_pre_io_hook_;
+    // Test-only: overrides the next finished read's result (see set_read_fail_test).
+    std::atomic<bool> read_fail_test_{false};
     uint64_t pending_total_ = 0;   ///< lifetime queued count, for stats (guarded by pending_mu_)
     // Bumped by reset(): a drain that started before the reset must not erase new entries after it.
     uint64_t pending_gen_ = 0;

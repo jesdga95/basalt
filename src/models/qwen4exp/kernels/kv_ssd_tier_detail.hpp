@@ -168,8 +168,11 @@ public:
         }
     }
 
-    void clear_owner(KvSsdTier* owner) {
+    void clear_owner(KvSsdTier* owner, int32_t* ram_table, int64_t n_blocks) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (ram_table && n_blocks > 0) {
+            std::fill_n(ram_table, (size_t) n_blocks, -1);
+        }
         for (int64_t i = 0; i < n_slots_; ++i) {
             if (slot_owner_[(size_t) i] == owner) {
                 slot_owner_[(size_t) i] = nullptr;
@@ -180,8 +183,12 @@ public:
         }
     }
 
-    void invalidate_from(KvSsdTier* owner, int64_t from_block) {
+    void invalidate_from(KvSsdTier* owner, int32_t* ram_table, int64_t n_blocks, int64_t from_block) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (ram_table && n_blocks > 0) {
+            const int64_t clamped = std::max<int64_t>(0, std::min<int64_t>(from_block, n_blocks));
+            std::fill(ram_table + clamped, ram_table + n_blocks, -1);
+        }
         for (int64_t i = 0; i < n_slots_; ++i) {
             if (slot_owner_[(size_t) i] == owner && slot_block_[(size_t) i] >= from_block) {
                 slot_owner_[(size_t) i] = nullptr;
@@ -250,11 +257,29 @@ public:
         return true;
     }
 
-    int32_t alloc_slot_and_evict(KvSsdTier* owner, int32_t new_block, bool dirty) {
+    bool put_slot_packed(KvSsdTier* owner, int32_t* ram_table_entry, int32_t block,
+                         const uint8_t* packed_codes, bool dirty, bool overwrite_existing) {
         std::lock_guard<std::mutex> lk(mu_);
-        return alloc_slot_and_evict_locked(owner, new_block, dirty);
+        int32_t rsl = *ram_table_entry;
+        const bool resident =
+            rsl >= 0 && rsl < n_slots_ && slot_owner_[(size_t) rsl] == owner && slot_block_[(size_t) rsl] == block;
+        if (resident) {
+            if (!overwrite_existing) {
+                h_slot_ref_[(size_t) rsl] = 1;
+                return true;
+            }
+            slot_dirty_[(size_t) rsl] = dirty ? 1 : 0;
+            h_slot_ref_[(size_t) rsl] = 1;
+        } else {
+            rsl = alloc_slot_and_evict_locked(owner, block, dirty);
+        }
+        std::memcpy(h_codes_ + (size_t) rsl * slot_bytes_, packed_codes, slot_bytes_);
+        std::atomic_thread_fence(std::memory_order_release);
+        *ram_table_entry = rsl;
+        return true;
     }
 
+    private:
     int32_t alloc_slot_and_evict_locked(KvSsdTier* owner, int32_t new_block, bool dirty) {
         const int64_t n = n_slots_;
         int64_t busy_skips = 0;
@@ -303,6 +328,9 @@ public:
         }
     }
 
+    // Perf P4: device-mapped view of the CLOCK ref bits, read/written by the resolve kernel on RAM L2 hits.
+    // Null when the pool has not been acquired.
+public:
     // Perf P4: device-mapped view of the CLOCK ref bits, read/written by the resolve kernel on RAM L2 hits.
     // Null when the pool has not been acquired.
     const uint8_t* dev_slot_refs() const {

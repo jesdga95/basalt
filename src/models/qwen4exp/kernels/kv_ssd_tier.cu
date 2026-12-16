@@ -137,7 +137,13 @@ bool KvSsdTier::init(const std::string& ssd_dir, int64_t n_blocks, int64_t n_ram
 
 void KvSsdTier::shutdown() {
     if (h_ring_) {
+        // Release any GPU wait kernel already spinning: abort is the permanent shutdown kill-switch, and setting
+        // done_seq = promote_seq = gpu_seq unblocks both ssd_wait_kernel and ssd_resolve_and_ring_kernel.
         h_ring_->abort = 1;
+        const uint32_t gseq = h_ring_->gpu_seq;
+        h_ring_->promote_seq = gseq;
+        h_ring_->done_seq = gseq;
+        std::atomic_thread_fence(std::memory_order_release);
     }
     if (ready_) {
         KvSsdSharedWorker::get().remove(this);
@@ -227,10 +233,7 @@ void KvSsdTier::on_shared_evict(int32_t old_block, int32_t rsl, bool dirty) {
     }
 }
 
-int32_t KvSsdTier::alloc_ram_slot_and_evict(int32_t new_block, bool dirty) {
-    if (use_shared_ram_) {
-        return KvSsdSharedRamPool::get().alloc_slot_and_evict(this, new_block, dirty);
-    }
+int32_t KvSsdTier::alloc_ram_slot_and_evict_locked(int32_t new_block, bool dirty) {
     const int64_t n = dev_.n_ram_slots;
     uint8_t* refs = h_ram_slot_ref_;   // mapped (perf P4): the kernel sets bits on RAM L2 hits
     int64_t busy_skips = 0;
@@ -279,6 +282,53 @@ int32_t KvSsdTier::alloc_ram_slot_and_evict(int32_t new_block, bool dirty) {
     }
 }
 
+void KvSsdTier::ram_slot_put_packed_private(int32_t block, const uint8_t* packed_codes, bool dirty,
+                                            bool overwrite_existing) {
+    std::lock_guard<std::mutex> lk(ram_l2_mu_);
+    int32_t rsl = h_ram_table_[block];
+    const bool resident =
+        rsl >= 0 && rsl < dev_.n_ram_slots && ram_slot_block_[(size_t) rsl] == block;
+    if (resident) {
+        if (!overwrite_existing) {
+            h_ram_slot_ref_[(size_t) rsl] = 1;
+            return;
+        }
+        ram_slot_dirty_[(size_t) rsl] = dirty ? 1 : 0;
+        h_ram_slot_ref_[(size_t) rsl] = 1;
+    } else {
+        rsl = alloc_ram_slot_and_evict_locked(block, dirty);
+    }
+    const uint32_t cb = layout_.code_bytes();
+    std::memcpy(h_ram_codes_ + (size_t) rsl * cb, packed_codes, cb);
+    std::atomic_thread_fence(std::memory_order_release);
+    h_ram_table_[block] = rsl;
+}
+
+void KvSsdTier::ram_slot_put_split_range_private(int64_t first, int64_t n, const uint8_t* k_base,
+                                                 const uint8_t* v_base, int64_t rb, bool dirty) {
+    std::lock_guard<std::mutex> lk(ram_l2_mu_);
+    const size_t half = layout_.half_bytes;
+    const size_t cb = layout_.code_bytes();
+    for (int64_t i = 0; i < n; ++i) {
+        const int64_t b = first + i;
+        const int64_t wr = b % rb;
+        int32_t rsl = h_ram_table_[b];
+        const bool resident =
+            rsl >= 0 && rsl < dev_.n_ram_slots && ram_slot_block_[(size_t) rsl] == (int32_t) b;
+        if (resident) {
+            ram_slot_dirty_[(size_t) rsl] = dirty ? 1 : 0;
+            h_ram_slot_ref_[(size_t) rsl] = 1;
+        } else {
+            rsl = alloc_ram_slot_and_evict_locked((int32_t) b, dirty);
+        }
+        uint8_t* dst = h_ram_codes_ + (size_t) rsl * cb;
+        std::memcpy(dst, k_base + (size_t) wr * half, half);
+        std::memcpy(dst + half, v_base + (size_t) wr * half, half);
+        std::atomic_thread_fence(std::memory_order_release);
+        h_ram_table_[b] = rsl;
+    }
+}
+
 // Perf H2: the eviction write is split into (1) queue_evict_write -- a bounded memcpy of the dirty slot into a
 // pending-write bounce, safe to run under the shared RAM pool's global mutex on the decode commit path -- and
 // (2) drain_evict_writes -- the actual store_.write_blocks on the shard worker thread, outside every lock the
@@ -321,6 +371,10 @@ bool KvSsdTier::find_pending(int64_t block, uint8_t* dst, size_t bytes) const {
 void KvSsdTier::set_drain_pre_io_hook(std::function<void()> h) {
     std::lock_guard<std::mutex> lk(pending_mu_);
     drain_pre_io_hook_ = std::move(h);
+}
+
+void KvSsdTier::set_read_fail_test(bool f) {
+    read_fail_test_.store(f, std::memory_order_release);
 }
 
 bool KvSsdTier::drain_evict_writes(bool force) {
@@ -477,12 +531,13 @@ bool KvSsdTier::poll_promote() {
     for (uint32_t i = 0; i < pending_promote_count_; ++i) {
         const int32_t b = h_req_blocks_[i];
         if (b < 0 || b >= dev_.n_blocks) continue;
-        if (h_ram_table_[b] >= 0) continue;
-        const int32_t rsl = alloc_ram_slot_and_evict(b);
-        const uint32_t cb = layout_.code_bytes();
-        std::memcpy(h_ram_codes_ + (size_t) rsl * cb, h_staging_codes_ + (size_t) i * kKvSsdDiskBytes, cb);
-        std::atomic_thread_fence(std::memory_order_release);
-        h_ram_table_[b] = rsl;
+        const uint8_t* src = h_staging_codes_ + (size_t) i * kKvSsdDiskBytes;
+        if (use_shared_ram_) {
+            KvSsdSharedRamPool::get().put_slot_packed(this, &h_ram_table_[b], b, src,
+                                                      /*dirty=*/false, /*overwrite_existing=*/false);
+        } else {
+            ram_slot_put_packed_private(b, src, /*dirty=*/false, /*overwrite_existing=*/false);
+        }
     }
     std::atomic_thread_fence(std::memory_order_release);
     h_ring_->promote_seq = pending_promote_seq_;
@@ -502,12 +557,16 @@ bool KvSsdTier::submit_pending_read() {
     const uint32_t n_req = h_ring_->req_count;
 
     // Perf H2 stale-KV guard: the GPU resolve path reads SSD directly (bypassing the host find_pending check).
-    // Perf O1: drain only the blocks about to be read (not the whole queue) before issuing the SSD read; abort
-    // on failure rather than serving pre-eviction stale SSD bytes.
+    // Perf O1: drain only the blocks about to be read (not the whole queue) before issuing the SSD read; on
+    // failure zero staging and publish done_seq + promote_seq rather than setting abort, so we never promote
+    // zeroed bytes into RAM L2 and never race with the next window's wait kernel.
     if (n_req > 0 && !drain_blocks(h_req_blocks_, n_req, /*force=*/true)) {
         io_errors_.fetch_add(1, std::memory_order_relaxed);
-        h_ring_->abort = 1;
+        const uint32_t z_n = std::min<uint32_t>(n_req, (uint32_t) dev_.max_miss);
+        std::memset(h_staging_codes_, 0, (size_t) z_n * kKvSsdDiskBytes);
         std::atomic_thread_fence(std::memory_order_release);
+        h_ring_->promote_seq = cur_seq;
+        h_ring_->done_seq = cur_seq;
         worker_last_seq_ = cur_seq;
         return false;
     }
@@ -560,11 +619,19 @@ bool KvSsdTier::submit_pending_read() {
 }
 
 void KvSsdTier::finish_pending_read() {
-    const bool ok = inflight_submit_ok_ && store_.wait_read_batch();
+    // The test seam overrides the result AFTER the store's wait completes, so the store's in-flight batch is
+    // still reaped and the next submit is not desynced by leftover CQEs.
+    const bool ok = inflight_submit_ok_ && store_.wait_read_batch() && !read_fail_test_.load(std::memory_order_acquire);
     if (!ok) {
         io_errors_.fetch_add(1, std::memory_order_relaxed);
-        h_ring_->abort = 1;
+        // Zero the miss region before advancing done_seq so the GPU's staging copy cannot pull stale bytes,
+        // and advance promote_seq directly without setting pending_promote_seq_ so zeroed blocks are never
+        // promoted into RAM L2. Keep `abort` strictly shutdown-only so back-to-back windows cannot race.
+        const uint32_t z_n = std::min<uint32_t>(inflight_count_, (uint32_t) dev_.max_miss);
+        std::memset(h_staging_codes_, 0, (size_t) z_n * kKvSsdDiskBytes);
         std::atomic_thread_fence(std::memory_order_release);
+        h_ring_->promote_seq = inflight_seq_;
+        h_ring_->done_seq = inflight_seq_;
         worker_last_seq_ = inflight_seq_;
         read_inflight_.store(false, std::memory_order_release);
         return;
