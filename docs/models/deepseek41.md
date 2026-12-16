@@ -78,9 +78,10 @@ bin/basalt serve DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt --gpu 0,1 -
   is freed after them (the largest picture takes a few hundred MiB); with `--vision dynamic` nothing is held for pictures at rest, so the RAM tier,
   the homes and the copies are planned exactly as with `--vision off`. The tier then leaves `--ram-reserve-mib` free beside the driver's tracking of its
   pinned pages (`RAM floor X GiB of N GiB free`). In a split each card's tier reads the free RAM less what the tiers
-  before it planned, so the two share one machine's RAM: the second sizes itself against what is left, and what still
-  falls short goes to the file. N places short puts N experts of every layer in the file, with a warning naming
-  the RAM to free.
+  before it allocated without pinning (those spans take RAM only when the load reads them; a pinned span is committed
+  already, so the free RAM lacks it once), so the two share one machine's RAM: the second sizes itself against what is
+  left, and what still falls short goes to the file. N places short puts N experts of every layer in the file, with a
+  warning naming the RAM to free.
 - **Engram table:** read by row from the pack by default (`--ple-io direct`), so it takes no RAM of its own; `--ple-io ram`
   reserves its RAM before the expert tier is sized, then stages the table sequentially into 2 MiB-aligned anonymous memory
   (hugetlb / transparent huge pages via `MADV_HUGEPAGE`, reading unbuffered where supported) and locks it in RAM once the

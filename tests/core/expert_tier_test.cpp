@@ -7,6 +7,7 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 
@@ -917,17 +918,34 @@ int main() {
                     return sp;
                 };
                 core::ExpertTier t0(make_split_spec(0)), t1(make_split_spec(1));
-                core::LoadPlan pl0, pl1;
+                // one plan for both stages, as a split start writes it: the second stage opens after the first one
+                // has allocated its spans and before the loader reads any of them
+                core::LoadPlan split_plan;
                 core::ExpertTier::Reserve r0, r1;
                 std::string e0, e1;
                 CHECK(cudaSetDevice(0) == cudaSuccess);
-                bool ok0 = t0.open(r0, h_rows, pl0, e0);
-                if (ok0) { core::Loader ld; ok0 = ld.run(pl0, e0) && t0.attach(e0); }
+                bool ok0 = t0.open(r0, h_rows, split_plan, e0);
+                const uint64_t pending0 = split_plan.pending_ram_bytes;
                 CHECK(cudaSetDevice(1) == cudaSuccess);
-                bool ok1 = t1.open(r1, h_rows, pl1, e1);
-                if (ok1) { core::Loader ld; ok1 = ld.run(pl1, e1) && t1.attach(e1); }
+                bool ok1 = t1.open(r1, h_rows, split_plan, e1);
+                if (ok0 && ok1) {
+                    core::Loader ld;
+                    CHECK(cudaSetDevice(0) == cudaSuccess);
+                    ok0 = ld.run(split_plan, e0) && t0.attach(e0);
+                    CHECK(cudaSetDevice(1) == cudaSuccess);
+                    ok1 = ok0 && t1.attach(e1);
+                }
                 CHECK(ok0 && ok1);
                 if (ok0 && ok1) {
+                    // only the spans an allocation did not pin are pending for the next stage: a pinned span is
+                    // committed already, so the free RAM the next stage reads lacks it once (not twice)
+                    if (platform::kPreferHostVmm && core::vmm::host_mappable(0) && core::vmm::host_mappable(1)) {
+                        CHECK(pending0 == 0 && split_plan.pending_ram_bytes == 0);
+                    } else {
+                        CHECK(pending0 > 0 && split_plan.pending_ram_bytes == 2 * pending0);
+                    }
+                    std::printf("expert_tier_test: split pending RAM %llu + %llu bytes\n", (unsigned long long) pending0,
+                                (unsigned long long) (split_plan.pending_ram_bytes - pending0));
                     for (int active : {0, 1}) {
                         CHECK(cudaSetDevice(active) == cudaSuccess);
                         const auto c0 = t0.slots_by_card();
