@@ -196,9 +196,32 @@ bool launch_split_d(const void* q, const QsaAttnPools& pools, const int32_t* ids
                     uint16_t* o16, RowQ rq, cudaStream_t st) {
     if (!split_d_ready<Q8, GATE, BF>()) return false;
     const int bytes = (int) sizeof(SplitSmem<Q8>);
-    // one KV head's pages stay resident across neighboring query CTAs (z is the head)
-    split_d_kernel<Q8, GATE, BF><<<dim3((unsigned) n_q, 1, (unsigned) s.n_head_kv), 256, bytes, st>>>(
-        q, pools, ids, steps, (int) cap, tiles, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
+    // One KV head's pages stay resident across neighboring query CTAs (z is the head).  Launched as a programmatic
+    // dependent of the union walk just before it: the two share no bytes (split-D reads the tiles the union kernel
+    // wrote before the walk began, and writes only the rows of the tiles the walk skips), so it needs no grid
+    // dependency wait and fills the SMs a call of few union tiles leaves idle while their CTAs walk.  A query's bits
+    // are its kernel's alone, as with a plain launch.
+    const dim3 grid((unsigned) n_q, 1, (unsigned) s.n_head_kv);
+    auto* kernel = split_d_kernel<Q8, GATE, BF>;
+#if defined(PDL_LAUNCH)
+    if (pdl_kernel_ok((const void*) kernel)) {
+        cudaLaunchAttribute at[1];
+        at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        at[0].val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = grid;
+        cfg.blockDim = dim3(256);
+        cfg.dynamicSmemBytes = (size_t) bytes;
+        cfg.stream = st;
+        cfg.attrs = at;
+        cfg.numAttrs = 1;
+        (void) cudaLaunchKernelEx(&cfg, kernel, q, pools, ids, steps, (int) cap, tiles, (int) n_q, (int) s.n_head_kv,
+                                  (int) s.page_size, attn, qf, o16, rq);   // an error stays for the caller's check
+        return true;
+    }
+#endif
+    kernel<<<grid, 256, bytes, st>>>(q, pools, ids, steps, (int) cap, tiles, (int) n_q, (int) s.n_head_kv,
+                                     (int) s.page_size, attn, qf, o16, rq);
     return true;
 }
 
