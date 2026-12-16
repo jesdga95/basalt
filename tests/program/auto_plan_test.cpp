@@ -93,8 +93,13 @@ int main() {
         in.cpu_quota = 0;
         CHECK(auto_pool_workers(in, AutoAffinity::All) == 23 && auto_pool_workers(in, AutoAffinity::Auto) == 23);
         CHECK(auto_pool_workers(in, AutoAffinity::PCores) == 7);
+        CHECK(auto_pool_workers(in, AutoAffinity::ECores) == 16);   // every E-core: the host keeps a P-core
         in.p_cores = 6; in.e_cores = 4; in.worker_cores = 9;
         CHECK(auto_pool_workers(in, AutoAffinity::Auto) == 9);   // 5 P-cores and the 4 E-cores
+        CHECK(auto_pool_workers(in, AutoAffinity::ECores) == 4);
+        in.cpu_quota = 2.0;
+        CHECK(auto_pool_workers(in, AutoAffinity::ECores) == 1);   // a quota caps the workers and the host together
+        in.cpu_quota = 0;
         in.p_cores = 1; in.e_cores = 8; in.worker_cores = 8;
         CHECK(auto_pool_workers(in, AutoAffinity::Auto) == 8);   // one P-core, the host's: the E-cores alone
     }

@@ -104,9 +104,10 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::pool_workers: o.pool_workers = (int) v.number; o.pool_workers_given = true; break;
     case Flag::pool_affinity:
         o.pool_affinity_given = true;
-        o.pool_affinity = text == "auto" ? basalt::kernels::cpu::PoolAffinity::Auto
-                          : text == "all" ? basalt::kernels::cpu::PoolAffinity::All
-                                          : basalt::kernels::cpu::PoolAffinity::PCores;   // p-cores
+        o.pool_affinity = text == "auto"      ? basalt::kernels::cpu::PoolAffinity::Auto
+                          : text == "all"     ? basalt::kernels::cpu::PoolAffinity::All
+                          : text == "e-cores" ? basalt::kernels::cpu::PoolAffinity::ECores
+                                              : basalt::kernels::cpu::PoolAffinity::PCores;   // p-cores
         break;
     case Flag::expert_cache: {
         const char* value = args.next(row.name);

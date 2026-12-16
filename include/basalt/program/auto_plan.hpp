@@ -10,7 +10,7 @@
 
 namespace basalt::program {
 
-enum class AutoAffinity { All, Auto, PCores };
+enum class AutoAffinity { All, Auto, PCores, ECores };
 
 /// Which settings the user set (config file or command line), and the values they gave.
 struct AutoGiven {
