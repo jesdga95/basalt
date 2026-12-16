@@ -123,7 +123,7 @@ int main(int argc, char** argv) {
         k::QsaAttnPools a;
         a.page_table = p.table;
         if (mode == 1) { a.k_q = p.kq; a.v_q = p.vq; a.k_scale = p.ks; a.v_scale = p.vs; }
-        else if (mode == 6) { a.k_q4 = fp4_pool[0]; a.v_q4 = fp4_pool[1]; a.kv_fp4 = true; }
+        else if (mode == 6) { a.k_q4 = fp4_pool[0]; a.v_q4 = fp4_pool[1]; a.kv_fp4 = true; a.kv_rot = false; }   // the pools hold the encoder's raw values: unrotated
         else { a.k_pool = p.kp; a.v_pool = p.vp; }
         return a;
     };

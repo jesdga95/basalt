@@ -173,8 +173,9 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
         pl.v_q4 = reinterpret_cast<uint8_t*>(up(vf4));
         pl.kv_fp4 = true;
         pl.kv_rot = true;
-    } else if (fmt == 4) {   // nvfp4-direct: kv_fp4 with kv_rot false (the struct's default)
+    } else if (fmt == 4) {   // nvfp4-direct: the unrotated domain, spelled out against the struct's rotated default
         pl.k_q4 = up(k4); pl.v_q4 = up(v4); pl.kv_fp4 = true;
+        pl.kv_rot = false;
     }
     else if (fmt == 1) { pl.k_q = up(kq); pl.v_q = up(vq); pl.k_scale = up(ks); pl.v_scale = up(vs); }
     else { pl.k_pool = up(kh); pl.v_pool = up(vh); }
