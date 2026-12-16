@@ -70,7 +70,7 @@ uint64_t MtpDrafter::carve_buffers(uint8_t* base, const ModelGeometry& g, uint64
     Bump b;
     b.base = base;
 
-        tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(R2 * 4); pos_ = b.take<int32_t>(R2 * NH); row_ = b.take<int32_t>(4 + kDraftRuleWords);
+        tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(R2 * 4); pos_ = b.take<int32_t>(R2 * NH); row_ = b.take<int32_t>(5 + kDraftRuleWords);
         ident_ = b.take<int32_t>(T * (uint64_t) cap_);
         Rin_ = b.take<float>(T * HC * N); R_ = b.take<float>(T * HC * N);
         emb_ = b.take<float>(T * N); en_ = b.take<float>(T * N); e2_ = b.take<float>(T * N);
@@ -115,6 +115,11 @@ uint64_t MtpDrafter::working_bytes(const ModelGeometry& g, int64_t k, int64_t ma
         n += ((uint64_t) max_t + (uint64_t) basalt::kernels::kVerifyMaxT + (uint64_t) (stores + 1) * kPendRows) * row;
     }
     return n;
+}
+
+uint64_t MtpDrafter::host_bytes(const ModelGeometry& g, int64_t max_cells, int max_t, int64_t window, int stores) {
+    const DraftKvFormat kv_flags(stores > 0);
+    return qsa_state_host_bytes(g, max_cells, state_ring(g, max_cells, max_t, window, stores));
 }
 
 bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionState& ss, int max_t, LoadPlan& plan, std::string& err,

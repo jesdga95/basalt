@@ -34,8 +34,9 @@ def sections(path):
     return out
 
 
-def plan(basalt, model, env=None):
-    r = subprocess.run([basalt, "--model", model, "--serve", "--gpu-plan"], capture_output=True, text=True, env=env, timeout=300)
+def plan(basalt, model, env=None, *args):
+    r = subprocess.run([basalt, "--model", model, "--serve", "--gpu-plan", *args],
+                       capture_output=True, text=True, env=env, timeout=300)
     if r.returncode != 0:
         raise SystemExit(f"--gpu-plan on {model} exited {r.returncode}: {r.stderr.strip()[-2000:]}")
     return json.loads(r.stdout), r.stderr
@@ -51,6 +52,16 @@ def over_read(stderr):
             if int(n) > MOST_READS * (b - a):
                 out.append(f"{a}-{b} read {int(n)} bytes")
     return out
+
+
+def qwen_kv_bytes(basalt, model, env, resident, slots=1):
+    p, _ = plan(basalt, model, env, "--gpu", "0", "--kv", "int8", "--spec", "0", "--max-running", str(slots),
+                "--max-context", "262144", "--kv-resident", str(resident))
+    # The alternative formats inherit the requested window. K8V4 cannot stream.
+    k8v4 = p["memory"]["largest_context"]["k8v4"]
+    if resident > 0 and (k8v4["starts"] or k8v4["fits"]):
+        raise SystemExit(f"FAIL {model}: --kv-resident {resident} offered K8V4 contexts {k8v4}")
+    return sum(c["kv"]["bytes"] for c in p["memory"]["cards"])
 
 
 def main():
@@ -95,6 +106,28 @@ def main():
                 failed += 1
             else:
                 print(f"ok {pack}: {m['verdict']}, weights {[c['weights'] for c in m['cards']]}")
+                if sparse["arch"] == "qwen4exp":
+                    args = ("--gpu", "0", "--kv", "k8v4", "--spec", "0", "--max-context", "262144", "--kv-resident")
+                    unstreamed, _ = plan(basalt, copy, env, *args, "0")
+                    if unstreamed["memory"] is None:
+                        print(f"FAIL {pack}: K8V4 without streaming has no plan")
+                        failed += 1
+                    invalid, _ = plan(basalt, copy, env, *args, "65536")
+                    if invalid["memory"] is not None or "--kv-resident" not in invalid["memory_reason"]:
+                        print(f"FAIL {pack}: K8V4 with streaming should be unavailable")
+                        failed += 1
+                    # Two positive windows keep elastic KV out of the comparison.
+                    streamed = qwen_kv_bytes(basalt, copy, env, 65536)
+                    full = qwen_kv_bytes(basalt, copy, env, 262144)
+                    if not 0 < streamed < full:
+                        print(f"FAIL {pack}: streamed KV {streamed} bytes, fully resident KV {full} bytes")
+                        failed += 1
+                    # Each additional slot keeps its own state and borrows the solo session's scratch and RoPE.
+                    two = qwen_kv_bytes(basalt, copy, env, 65536, 2)
+                    four = qwen_kv_bytes(basalt, copy, env, 65536, 4)
+                    if not 0 < two - streamed < streamed or four - streamed != 3 * (two - streamed):
+                        print(f"FAIL {pack}: KV bytes for 1, 2 and 4 slots: {streamed}, {two}, {four}")
+                        failed += 1
             os.remove(copy)
     return 1 if failed else 0
 

@@ -233,7 +233,10 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
             }
         }
         if (!xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; release_quota_homes(); return false; }
-        for (const Fill& f : fills) host_res[(size_t) f.pick] = f.slot;
+        for (const Fill& f : fills) {
+            host_res[(size_t) f.pick] = f.slot;
+            xcache.restore(f.pick / g.n_expert, f.pick % g.n_expert, f.slot);   // the shrink retired the cache's entry
+        }
         vram_evicted.swap(keep_out);
         res_upload();
         relend();

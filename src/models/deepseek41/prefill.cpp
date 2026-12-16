@@ -286,6 +286,7 @@ public:
                 d.max_blob_bytes = (size_t) max_stq_blob[c];
                 d.peer_reserve_bytes = std::max(kSplitShareHeadroom, floor_c[p]);
                 d.enable_reduce = true;
+                d.allow_fp16_x = true;
                 auto sp = std::make_unique<StqPeerPrefill>();
                 std::string ignore;
                 if (!sp->open(d, ignore)) continue;
