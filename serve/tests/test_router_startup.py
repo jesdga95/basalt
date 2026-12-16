@@ -103,6 +103,16 @@ class Startup(unittest.TestCase):
         self.assertEqual([s.state for s in reg.slots], ["ready", "failed"])
         self.assertIn("unknown argument: --spec", reg.slots[1].error)
 
+    def test_the_kv_formats_in_the_engines_plan_reach_the_models_row(self):
+        kv = {"supported": ["fp16", "int8", "k8v5"], "default": "fp16", "experimental": ["k8v5"]}
+
+        def plan(engine_bin, path, gpu, words, mode=None, share=None):
+            return {"devices": "0", "cards": [], **({"kv": kv} if path.endswith("a.basalt") else {})}
+        code, _, _, reg = self.run_main({"models": [{"model": "a.basalt"}, {"model": "b.basalt"}]}, plan)
+        self.assertEqual(code, 0)
+        self.assertEqual(reg.slots[0].svc.model_entry()["kv"], kv)
+        self.assertNotIn("kv", reg.slots[1].svc.model_entry())      # a model that takes no --kv: the plan names none
+
     def test_every_model_failing_stops_the_start(self):
         def plan(engine_bin, path, gpu, words, mode=None, share=None):
             raise ValueError("unknown argument: --spec")

@@ -330,7 +330,13 @@ Flow SessionRequest::read_to(int64_t to) {
             std::printf("ERR %s\n", r.message.c_str());
             return Flow::error;
         }
-        if (runtime_.halted()) { cancelled = true; return Flow::quit; }
+        if (runtime_.halted()) {
+            // STOP, EOF and critical RAM are otherwise silent: say which one ended the read
+            basalt::log::info("basalt serve", "a prompt read was halted: stop %d, stdin lost %d, ram %d",
+                              (int) runtime_.stop_req.load(), (int) runtime_.stdin_lost.load(), (int) runtime_.ram_stop.load());
+            cancelled = true;
+            return Flow::quit;
+        }
         runtime_.pp_reached = std::max(runtime_.pp_reached, at);
         progress_line("PP", at);
         // The full projected block has landed. Keep the image and its state together.
@@ -341,6 +347,7 @@ Flow SessionRequest::read_to(int64_t to) {
         std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }
+    if (part_checkpoint(to) && to == turn_at && to != root_at && turn_anchor) mark_turn_anchor(runtime_.checks, to);
     if (after_image && can_yield && n - 1 - at > kWindowReadMax && !runtime_.halted() && yield_requested()) return park_prompt(0);
     return Flow::proceed;
 }
@@ -423,6 +430,7 @@ bool SessionRequest::yield_admission() {
     sb.partial_imgs = runtime_.req_imgs;
     sb.checks = runtime_.checks;
     sb.idle_busy = runtime_.busy_now();
+    sb.idle_wall = Clock::now();
     if (b == 0 && runtime_.slot0_solo()) {
         runtime_.live = sb.ids;
         runtime_.live_imgs = sb.imgs;
@@ -466,6 +474,9 @@ Flow SessionRequest::complete_begin() {
 Flow SessionRequest::read_windows(int64_t to, int fw) {
     int32_t pick = 0;
     basalt::model::ModelSession* s = &rt_.session();
+    // Return any open prompt-path cache loan before running verifier windows (mirrors slot_read's read_window path),
+    // so folded prompt tail tokens run with the full resident expert cache instead of spilling to the doorbell graph.
+    if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;
     while (at < to) {
         int keep = (int) std::min<int64_t>(fw, to - at);
         basalt::model::DecodeRequest d;

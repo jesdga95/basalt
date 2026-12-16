@@ -383,13 +383,25 @@ public:
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     bool hold_kv_floor(std::string& err);
+    /// The KV floor (--kv-pool full|N) on card `card` of `m` (core::KvFloorShape) from the pack and the flags alone, the
+    /// one the start holds and --gpu-plan lays out: a conversation maps its MLA-DSA caches' rows on the card; the expert
+    /// tier, opened after it, keeps its least placement (planned_reserve).
+    static core::KvFloorShape kv_floor_shape(ErnieModel& m, int card);
+    /// What a card's expert tier leaves free beside its slots (sized for the card set current).
+    core::ExpertTier::Reserve tier_reserve();
+    /// tier_reserve of a session of `m` before any card is set up (the dry run's): the prompt buffers counted, nothing allocated.
+    static core::ExpertTier::Reserve planned_reserve(ErnieModel& m) {
+        ErnieSession s(m);
+        s.stride_ = m.expert_stride();
+        return s.tier_reserve();
+    }
 
     // ---- elastic MLA-DSA KV (core/elastic_kv.hpp): with context > kv_base(), each session backs its first
     // kv_base() positions at start (kElasticKvBase solo, kElasticKvBaseBatch batch); more come out of the expert tier
     // in steps of kGrowPositions (4096) when a prompt or generation needs them (ensure_positions), and trim_kv() gives
     // them back to the expert tier when a shorter prompt starts or a conversation is parked.
-    // (--kv-pool full|N raises the base to the floor: those positions are held from start and never trimmed)
-    int64_t kv_base() const { return ctxp::dsa_base_positions(m_.context(), m_.sessions(), m_.flags().kv_floor); }
+    // (--kv-pool full|N holds the model's floor of pages beside them: a trim gives pages back to it, never to the driver)
+    int64_t kv_base() const { return ctxp::dsa_base_positions(m_.context(), m_.sessions()); }
     bool elastic() const { return m_.context() > kv_base(); }
     bool kv_above_base() const override { return elastic() && backed_ > kv_base(); }
 
