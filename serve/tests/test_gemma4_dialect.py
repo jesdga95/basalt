@@ -246,6 +246,23 @@ class Parse(unittest.TestCase):
         reply = call("f", 'o:{<|"|>a b<|"|>:1,c:<|"|>d<|"|>}')
         self.agree(reply, [("args", '{"o":{"a b":1,"c":"d"}}'), ("call", "f", {"o": {"a b": 1, "c": "d"}})])
 
+    def test_json_quoted_array_and_whitespace_values(self):
+        # Regression for #2791: Gemma 4 can emit JSON-quoted array items and whitespace inside calls.
+        for body, args in (
+            ('tool_names:["m365read__check_new_unread"]', {"tool_names": ["m365read__check_new_unread"]}),
+            ('tool_names: ["a", "b"]', {"tool_names": ["a", "b"]}),
+            ('o:{"k": ["v1", "v2"]}', {"o": {"k": ["v1", "v2"]}}),
+        ):
+            for chunk in splits(body):
+                events = parse(call("enable_tools", body), chunk)
+                streamed = "".join(e.text for e in events if e.kind == "tool_args")
+                self.assertEqual(json.loads(streamed), args, (body, chunk))
+                self.assertEqual(
+                    [(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"],
+                    [("enable_tools", args)],
+                    (body, chunk),
+                )
+
     def test_a_string_is_streamed_as_it_arrives(self):
         reply = call("f", 'a:<|"|>one two<|"|>')
         events = parse(reply, 1)

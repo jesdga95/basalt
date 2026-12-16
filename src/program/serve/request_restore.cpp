@@ -492,6 +492,9 @@ Flow Request::restore() {
         runtime_.checks.clear();
     }
     draft_begin();
+    // a request that continues the conversation it found exactly (tool calls: the client sends every reply back as it
+    // came, reasoning and all) leaves the anchor where the run began; any other starts a run at its own turn end
+    turn_anchor = !from_live || resume == 0 || (slot_source >= 0 && slot_ck != nullptr);
     read_from = resume;
     drop_stale_reuse();   // another session may have overwritten the cells since
     runtime_.conversations->limit_reuse(read_from);

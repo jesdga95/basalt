@@ -153,6 +153,22 @@ int main() {
         const StqPeerSplit s4 =
             plan_stq_peer_split(0.0, link, rows, rows, 16384, 5120, 24, true, 0.0, 0.0, peer_small, ram_heavy);
         CHECK(s4.pull_from_peer == 0 && s4.give_from_ram == 0);
+        // 5) Peer-side reduction: with VRAM-resident main + peer-heavy experts, pulls fewer than unreduced (P2P capped at [T])
+        const StqPeerSplit s5_unred = plan_stq_peer_split(link, link, rows, rows, 16384, 5120, 24, true, 180.0 * 550.0,
+                                                          0.0, peer_heavy, {}, /*peer_reduce=*/false);
+        const StqPeerSplit s5_red = plan_stq_peer_split(link, link, rows, rows, 16384, 5120, 24, true, 180.0 * 550.0,
+                                                        0.0, peer_heavy, {}, /*peer_reduce=*/true);
+        CHECK(s5_red.pull_from_peer < s5_unred.pull_from_peer);
+        // 6) Split-mode offload (empty peer_items, main-VRAM items with from_ram=false): offloads ~35-50% to idle partner
+        std::vector<StqPeerItem> split_vram(384, {340, blob, /*from_ram=*/false});
+        const StqPeerSplit s6 = plan_stq_peer_split(link, link, rows, rows, 16384, 5120, 24, true, 0.0, 0.0, {},
+                                                    split_vram, /*peer_reduce=*/true);
+        CHECK(s6.pull_from_peer == 0);
+        CHECK(s6.give_from_ram > 100 && s6.give_from_ram < 250);
+        // 7) Split-mode with weaker partner offloads fewer experts than symmetric partner
+        const StqPeerSplit s7 = plan_stq_peer_split(link, link * 0.5, rows, rows * 0.25, 16384, 5120, 24, true, 0.0,
+                                                    0.0, {}, split_vram, /*peer_reduce=*/true);
+        CHECK(s7.give_from_ram < s6.give_from_ram);
     }
 
     // STQ peer prefill reserve: covers at least the smallest chunk candidate's footprint + runtime slack + tier slack
@@ -181,11 +197,59 @@ int main() {
         v8.max_blob_bytes = 35ull << 20;
         CHECK(stq_peer_reserve_bytes(v8) - res == 2 * (v8.max_blob_bytes - sp.max_blob_bytes));
 
+        // Optional peer-side reduction buffers grow footprint(with_acc=true) without changing the required reserve.
+        const uint64_t fp_acc = stq_peer_footprint(sp, kStqPeerMinChunkRows, /*with_acc=*/true);
+        const uint64_t acc_delta = (uint64_t) sp.max_tokens * (uint64_t) sp.n_embd * 4 + 2 * (uint64_t) sp.max_rows * 4;
+        CHECK(fp_acc == fp_min + acc_delta);
+        CHECK(stq_peer_reserve_bytes(sp) == res);
+
+        // FP16-only activation mode halves d_x_ and omits the FP32-only fused scratch/plan buffers.
+        const uint64_t fp_f16 = stq_peer_footprint(sp, kStqPeerMinChunkRows, /*with_acc=*/false, /*fp16_x=*/true);
+        const uint64_t f16_save =
+            (uint64_t) sp.max_tokens * (uint64_t) sp.n_embd * 2 + sp.fused_scratch_bytes + sp.fused_plan_bytes;
+        CHECK(fp_min - fp_f16 == f16_save);
+
+        // Tight peer VRAM geometry: 5120 x 2304, 16384-token chunk, 11 MiB max blob, with available peer VRAM slightly
+        // below the FP32 512-row footprint + slack. Without fp16_x fallback open() declines; with allow_fp16_x=true it
+        // opens at full 2048 chunk_rows without costing any peer decode slots.
+        StqPeerDims ds = sp;
+        ds.n_ff = 2304;
+        ds.max_blob_bytes = 11ull << 20;
+        const uint64_t avail_tight = 562ull << 20;
+        const uint64_t ds_fp32_min = stq_peer_footprint(ds, kStqPeerMinChunkRows, false, false);
+        CHECK(ds_fp32_min + kStqPeerSlackBytes > avail_tight);
+        const StqPeerConfig no_fb = stq_peer_pick_config(ds, avail_tight, /*enable_reduce=*/false, /*allow_fp16_x=*/false);
+        CHECK(no_fb.chunk_rows == 0);
+        const StqPeerConfig with_fb = stq_peer_pick_config(ds, avail_tight, /*enable_reduce=*/false, /*allow_fp16_x=*/true);
+        CHECK(with_fb.chunk_rows == 2048);
+        CHECK(!with_fb.with_acc);
+        CHECK(with_fb.fp16_x);
+
+        // When ample VRAM is free, FP32 d_x_ is still chosen (unchanged behavior).
+        const StqPeerConfig ample = stq_peer_pick_config(ds, 1024ull << 20, /*enable_reduce=*/false, /*allow_fp16_x=*/true);
+        CHECK(ample.chunk_rows == 2048);
+        CHECK(!ample.fp16_x);
+
+        // With enable_reduce=true, keeps peer-side reduction via fp16_x when FP32+acc would spill over avail.
+        const uint64_t fp_acc_f16 = stq_peer_footprint(ds, 512, /*with_acc=*/true, /*fp16_x=*/true);
+        const uint64_t fp_acc_f32 = stq_peer_footprint(ds, 512, /*with_acc=*/true, /*fp16_x=*/false);
+        CHECK(fp_acc_f16 < fp_acc_f32);
+        const StqPeerConfig red_fb =
+            stq_peer_pick_config(ds, fp_acc_f16 + kStqPeerSlackBytes, /*enable_reduce=*/true, /*allow_fp16_x=*/true);
+        CHECK(red_fb.chunk_rows == 512);
+        CHECK(red_fb.with_acc);
+        CHECK(red_fb.fp16_x);
+
+        // Truly insufficient VRAM still declines cleanly.
+        const StqPeerConfig oom = stq_peer_pick_config(ds, 128ull << 20, /*enable_reduce=*/true, /*allow_fp16_x=*/true);
+        CHECK(oom.chunk_rows == 0);
+
         // Invalid dimensions yield 0.
         StqPeerDims bad = sp;
         bad.max_tokens = 0;
         CHECK(stq_peer_footprint(bad, kStqPeerMinChunkRows) == 0);
         CHECK(stq_peer_reserve_bytes(bad) == 0);
+        CHECK(stq_peer_pick_config(bad, 1024ull << 20, true, true).chunk_rows == 0);
     }
 
     if (g_fail) return 1;

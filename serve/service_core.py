@@ -187,6 +187,7 @@ class ServiceCore:
     kv_formats = None                                   # the engine's --kv list for this model: supported, default, experimental
     card = None                                         # the console's model-menu facts: cards, KV type, slots
     vision_card = None                                  # the card of a numbered vision sidecar, beside the engine's
+    _effort_probe = None                                # (template, dialect, effort) -> effort_tiers()'s answer
     boot_error = None                                   # the start-up load's failure, for the requests queued behind it
     start_tries = None                                  # tries of a load other than the start-up's (None: the engine's)
 
@@ -204,7 +205,7 @@ class ServiceCore:
                "architecture": {"input_modalities": ["text", "image"] + (["video"] if self.video_on() else [])
                                 if self.vision is not None else ["text"],
                                 "output_modalities": ["text"]},
-               "reasoning": {"supported_efforts": self.dialect.supported_efforts()}}
+               "reasoning": self.reasoning_entry()}
         if self.kv_formats:
             row["kv"] = dict(self.kv_formats)
         if self.card:

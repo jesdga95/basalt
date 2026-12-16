@@ -18,6 +18,7 @@
 
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
@@ -31,6 +32,7 @@
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
+#include "models/deepseek41/vhead_policy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/tier_reports.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
@@ -112,6 +114,7 @@ public:
     ~Session() override;
     void free_card(int c);
     bool init(std::string& err);
+    void attach_vhead();
     bool init_card(int card, std::string& err);
     bool init_drafter(std::string& err);
 
@@ -264,6 +267,8 @@ private:
     bool flush_features(int64_t upto, std::string& err);
     // session_decode.cpp
     core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }   // on the head card
+    bool can_use_vhead(int ncols, bool want_logits) const;
+    bool ensure_exact_head(std::string& err);
     bool prepare_draw(const model::DecodeRequest& r, std::string& err);
     bool fail(const std::string& s);
     const float* wf(int layer, const char* suffix);
@@ -316,6 +321,7 @@ private:
     bool step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err);
     void sync_rewind(int64_t pos);
     // session_batch.cpp
+    bool run_batch_head(const model::BatchView& v, int R, void* st);
     bool batch_prologue(const int32_t* tokens, int T, int64_t pos, bool card0_only);
     bool batch_layers_range(const model::BatchView& v, int il_lo, int il_hi, bool allow_cross_stage);
     bool batch_layers(const model::BatchView& v);
@@ -446,7 +452,9 @@ private:
     int32_t row0_prev_[8] = {};
     int32_t* ids_ = nullptr;
     int32_t *am_dev_ = nullptr, *h_next_ = nullptr;
-    void* am_ws_ = nullptr;
+    void *am_ws_ = nullptr, *head_q8_ = nullptr;
+    VheadLazyState head_vstate_{};
+    bool batch_head_approx_ = false;
     float* h_emb4_ = nullptr;   // a window's embeddings in the four streams, pinned
     bool fused_ = false;
     void* q8_ = nullptr;
