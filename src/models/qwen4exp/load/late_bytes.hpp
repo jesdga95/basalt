@@ -59,4 +59,10 @@ uint64_t batch_graph_budget(int rows, int64_t left, bool batch_windows);
 /// budget) rather than as the budget it sizes beside.
 LateBytes late_bytes(const LateAsk& a, int rows, uint64_t graph_budget, bool taken);
 
+/// What a server of `batch` >= 2 slots whose cache has no elastic KV tail leaves out of that cache for the slots' first use
+/// (it cannot shrink later): the batch windows' graphs (`slot_windows`) past the `graph_budget` the start captures within,
+/// and the other slots' block-drafter rings of `ring_set` bytes each (0: no block drafter on the batch windows), in whole
+/// granules of `gran`. Counted beside `LateBytes::first`.
+uint64_t batch_first_bytes(bool slot_windows, int rows, uint64_t graph_budget, int batch, uint64_t ring_set, uint64_t gran);
+
 }  // namespace basalt::models::qwen4exp::generate

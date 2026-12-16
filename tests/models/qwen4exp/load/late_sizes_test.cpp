@@ -4,7 +4,11 @@
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
+#include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include "basalt/models/qwen4exp/decode/layer.hpp"
+#include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
+#include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "models/qwen4exp/load/late_bytes.hpp"
 #include "models/qwen4exp/meta.hpp"
 #include "models/qwen4exp/serve/pool_floor_room.hpp"
@@ -157,6 +161,42 @@ int main() {
     check(sized.checkpoint == core::conversation_checkpoint_bytes(g, 0, g.n_layers) + core::kRunningHeadBytes, "the spare running state");
     check(sized.pin_map == core::pin_mapping_bytes(la.pinned), "the locked memory's mapping");
     check(generate::batch_graph_budget(32, 1ll << 40, false) == 0, "no batch windows, no graph budget");
+
+    // ---- what a batch start without the elastic KV's tail leaves out of its cache for the slots' first use
+    const uint64_t counts = (uint64_t) core::Verifier::batch_graph_count(32), per = 8ull << 20;
+    check(generate::batch_first_bytes(true, 32, 0, 1, 10ull << 20, gran) == 0, "one slot: nothing for later slots");
+    check(generate::batch_first_bytes(true, 32, 0, 4, 0, gran) == counts * per, "no graph budget: every count's graphs");
+    check(generate::batch_first_bytes(true, 32, 5ull << 20, 4, 0, gran) == counts * per - (5ull << 20), "the graphs past the budget");
+    check(generate::batch_first_bytes(true, 32, counts * per, 4, 0, gran) == 0, "a budget that covers them leaves nothing");
+    check(generate::batch_first_bytes(false, 32, 0, 4, 0, gran) == 0, "no slot windows, no graphs");
+    check(generate::batch_first_bytes(false, 32, 0, 4, (10ull << 20) + 1, gran) == 3 * (12ull << 20),
+          "the other slots' block-drafter rings, in whole granules");
+
+    // ---- KV streaming's page-locked copies and the drafter's stores: the bytes the start's allocators take
+    core::qsa_set_kv_int8(true);
+    core::qsa_set_kv_resident(65536);
+    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+    check(core::session_host_bytes(g, 262144) == (uint64_t) (g.n_layers / I) * core::qsa_state_host_bytes(g, 262144) &&
+              core::qsa_state_host_bytes(g, 262144) > 0, "a streamed session pins every QSA layer's K/V");
+    check(core::session_host_bytes(g, 65536) == 0, "a context the resident cells hold pins nothing");
+    check(core::session_host_bytes(g, 262144, 0, 22) == (uint64_t) (22 / I) * core::qsa_state_host_bytes(g, 262144),
+          "a layer range pins its own QSA layers");
+    const uint64_t mg = core::KvArena::map_granularity();
+    bool stores = true;
+    for (const int64_t ctx : {(int64_t) 32768, (int64_t) 262144}) {
+        const auto whole = [&](int64_t cells) {
+            const core::MtpDrafter::StoreLayout l = core::MtpDrafter::store_layout(g, ctx, cells, 8, 32768);
+            return (l.page_bytes * (uint64_t) l.pages + mg - 1) / mg * mg;
+        };
+        if (core::MtpDrafter::stores_bytes(g, ctx, ctx, 4, 8, 32768) != 4 * whole(ctx) + whole(-1) || whole(ctx) == 0) stores = false;
+        if (core::MtpDrafter::stores_bytes(g, ctx, ctx, 0, 8, 32768) != 0) stores = false;
+    }
+    check(stores, "the draft stores: every page of each slot's ring and the main sequence's");
+    check(core::MtpDrafter::host_bytes(g, 262144, 8, 32768, 4) > 0 && core::MtpDrafter::host_bytes(g, 32768, 8, 32768, 4) == 0,
+          "the drafter's K/V copy is pinned only when its window is a ring");
+    core::qsa_set_kv_resident(0);
+    check(core::session_host_bytes(g, 262144) == 0, "without --kv-resident nothing is pinned");
+    core::qsa_set_kv_int8(false);
     if (failures) std::printf("%d failure(s)\n", failures);
     return failures ? 1 : 0;
 }

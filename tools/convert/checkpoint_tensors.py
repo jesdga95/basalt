@@ -9,6 +9,7 @@ import model_sections as S
 import qwen4moe_spec as Q
 from checkpoint_file import (E2M1, E4M3, FP8_BLOCK, SKIP, TYPE_ID, VALUES_PER_JOB, Checkpoint, bounded_imap, f32,
                              fp8_block_dequant)
+from fp8_fp4_codecs import _E4M3_CHUNK, _FP8_ROW_CHUNK, _e4m3_f32_into
 
 
 # ------------------------------------------------------------------ every other language-model tensor
@@ -492,34 +493,57 @@ class HeadInt8:
                 "from": "the checkpoint's BF16 lm_head.weight, rounded once"}
 
 
-_E4M3_POS = E4M3[:0x7F].astype(np.float32)   # the finite non-negative E4M3FN values, ascending by code
-
-
 def fp8_row_quantize(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """NInfer's row-scaled FP8 rounding (tools/convert/quantization/fp8_row.py, Apache-2.0): per row the BF16 scale
     RNE(amax / 448) (the smallest subnormal when that underflows), each value times the scale's FP32 reciprocal, clamped
     to +-448 and rounded to the nearest E4M3FN code, ties to even; an all-zero row is zero codes and a zero scale.
     x float32 [rows, cols] -> (codes uint8 [rows, cols], scales as BF16 words uint16 [rows])."""
-    amax = np.max(np.abs(x), axis=1)
-    zero = amax == np.float32(0.0)
-    raw = (amax.astype(np.float64) / 448.0).astype(np.float32)
-    bits = raw.view(np.uint32).astype(np.uint64)
-    words = ((bits + np.uint64(0x7FFF) + ((bits >> np.uint64(16)) & np.uint64(1))) >> np.uint64(16)).astype(np.uint16)
-    words[(words == 0) & ~zero] = 1
-    scale = (words.astype(np.uint32) << 16).view(np.float32)
-    recip = np.zeros(scale.shape, dtype=np.float32)
-    recip[~zero] = (1.0 / scale[~zero].astype(np.float64)).astype(np.float32)
-    v = np.clip((x.astype(np.float64) * recip[:, None].astype(np.float64)).astype(np.float32), -448.0, 448.0)
-    mag = np.abs(v)
-    upper = np.minimum(np.searchsorted(_E4M3_POS, mag, side="left").astype(np.int16), 0x7E)
-    lower = np.maximum(upper - 1, 0)
-    dl = mag - _E4M3_POS[lower]
-    du = _E4M3_POS[upper] - mag
-    up = (du < dl) | ((du == dl) & ((upper & 1) == 0))
-    codes = np.where(up, upper, lower).astype(np.uint8)
-    codes |= np.where(np.signbit(v), 0x80, 0).astype(np.uint8)
-    codes[zero] = 0
-    words[zero] = 0
+    rows, cols = x.shape
+    codes = np.empty((rows, cols), dtype=np.uint8)
+    words = np.empty((rows,), dtype=np.uint16)
+    if rows == 0 or cols == 0:
+        words.fill(0)
+        return codes, words
+    chunk_rows = max(1, min(rows, _FP8_ROW_CHUNK // cols))
+    e4m3_step = min(_E4M3_CHUNK, chunk_rows * cols)
+    mag_buf = np.empty(e4m3_step, dtype=np.uint32)
+    tmp_buf = np.empty(e4m3_step, dtype=np.uint32)
+    lsb_buf = np.empty(e4m3_step, dtype=np.uint32)
+    sub_buf = np.empty(e4m3_step, dtype=np.bool_)
+    v_buf = np.empty((chunk_rows, cols), dtype=np.float32)
+    is_f32 = x.dtype == np.float32
+    for r0 in range(0, rows, chunk_rows):
+        r1 = min(r0 + chunk_rows, rows)
+        nr = r1 - r0
+        xr = np.ascontiguousarray(x[r0:r1], dtype=np.float32) if is_f32 else x[r0:r1]
+        v = v_buf[:nr]
+        if is_f32:
+            np.abs(xr, out=v)
+            amax = v.max(axis=1)
+        else:
+            amax = np.max(np.abs(xr), axis=1)
+        zero = amax == np.float32(0.0)
+        raw = (amax.astype(np.float64) / 448.0).astype(np.float32)
+        bits = raw.view(np.uint32).astype(np.uint64)
+        w = ((bits + np.uint64(0x7FFF) + ((bits >> np.uint64(16)) & np.uint64(1))) >> np.uint64(16)).astype(np.uint16)
+        w[(w == 0) & ~zero] = 1
+        scale = (w.astype(np.uint32) << np.uint32(16)).view(np.float32)
+        recip = np.zeros(scale.shape, dtype=np.float32)
+        recip[~zero] = (1.0 / scale[~zero].astype(np.float64)).astype(np.float32)
+        if is_f32:
+            np.multiply(xr, recip[:, None], out=v)
+        else:
+            np.copyto(v, (xr.astype(np.float64) * recip[:, None].astype(np.float64)).astype(np.float32))
+        c_slice = codes[r0:r1]
+        _e4m3_f32_into(v.reshape(-1), c_slice.reshape(-1), mag_buf, tmp_buf, lsb_buf, sub_buf, keep_neg_zero=True)
+        if not np.isfinite(recip).all():
+            nan = np.isnan(v)
+            if nan.any():
+                c_slice[nan] = np.uint8(0x7D) | np.where(np.signbit(v[nan]), np.uint8(0x80), np.uint8(0))
+        if zero.any():
+            c_slice[zero] = 0
+            w[zero] = 0
+        words[r0:r1] = w
     return codes, words
 
 

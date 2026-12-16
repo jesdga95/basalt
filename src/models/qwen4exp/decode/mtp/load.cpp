@@ -117,6 +117,11 @@ uint64_t MtpDrafter::working_bytes(const ModelGeometry& g, int64_t k, int64_t ma
     return n;
 }
 
+uint64_t MtpDrafter::host_bytes(const ModelGeometry& g, int64_t max_cells, int max_t, int64_t window, int stores) {
+    const DraftKvFormat kv_flags(stores > 0);
+    return qsa_state_host_bytes(g, max_cells, state_ring(g, max_cells, max_t, window, stores));
+}
+
 bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionState& ss, int max_t, LoadPlan& plan, std::string& err,
                       int64_t window) {
     cudaGetDevice(&device_);   // a layer split's last stage on another GPU: the drafter lives there
