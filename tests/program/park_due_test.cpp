@@ -3,7 +3,7 @@
 // the candidate list meet.
 //
 // These are the arithmetic the runtime runs, called directly: SessionRuntime::next_park_due() is
-// park_due_after(idle_slots(-1, /*any=*/true), busy_now(), kParkAfterBusy) (src/program/serve/session_park.cpp), and
+// park_due_after(idle_slots(-1, /*any=*/true), busy_now(), park_after_busy()) (src/program/serve/session_park.cpp), and
 // the idle loop sizes its wait with park_wait_ms_for and ends the wait the moment that returns 0
 // (src/program/serve/commands.cpp). The park ladder past that point needs a loaded model, and which conversations
 // idle_slots offers at all is the model hook kv_above_base()'s decision - every model that keeps it false reaches
@@ -27,7 +27,7 @@ void check(bool ok, const std::string& what, const std::string& got = "") {
 
 std::string f(double v) { return std::to_string(v); }
 
-constexpr double kGrace = 15.0;   // Runtime::kParkAfterBusy
+constexpr double kGrace = 15.0;   // the default of --park-after-busy (Runtime::park_after_busy())
 const std::vector<std::pair<double, int>> none;
 }  // namespace
 
@@ -54,7 +54,7 @@ int main() {
     check(park_due_after({{80.0, 0}}, 100.0, kGrace) == 0.0, "a ripe untaken candidate ends the wait",
           f(park_due_after({{80.0, 0}}, 100.0, kGrace)));
 
-    // The grace boundary, matching idle_slots' `now - since >= kParkAfterBusy`: exactly at the grace is ripe.
+    // The grace boundary, matching idle_slots' `now - since >= park_after_busy()`: exactly at the grace is ripe.
     check(park_due_after({{85.0, 0}}, 100.0, kGrace) == 0.0, "a candidate at exactly the grace is ripe",
           f(park_due_after({{85.0, 0}}, 100.0, kGrace)));
 

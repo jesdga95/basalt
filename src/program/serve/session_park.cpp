@@ -70,7 +70,7 @@ std::vector<std::pair<double, int>> SessionRuntime::idle_slots(int exclude_sessi
     std::vector<std::pair<double, int>> idle;
     const double now = busy_now();
     auto holds = [&](int idx, double since) {
-        return idx != exclude_session && (any || now - since >= kParkAfterBusy) &&
+        return idx != exclude_session && (any || now - since >= park_after_busy()) &&
                sessions_[(size_t) idx]->kv_above_base();
     };
     const bool solo = solo_out != nullptr ? solo_out->live_ok && !solo_out->live.empty()
@@ -88,11 +88,11 @@ std::vector<std::pair<double, int>> SessionRuntime::idle_slots(int exclude_sessi
     return idle;
 }
 
-// The earliest conversation that could be parked but is not ripe yet: the `kParkAfterBusy` grace still running on
+// The earliest conversation that could be parked but is not ripe yet: the `park_after_busy()` grace still running on
 // the least-idle candidate.  0 when something is ripe and `park_idle_engine` would not take it (the tiers refused
 // it, or its KV is no more than its base), which is no reason to keep the idle wait open.
 double SessionRuntime::next_park_due() const {
-    return park_due_after(idle_slots(-1, /*any=*/true), busy_now(), kParkAfterBusy);
+    return park_due_after(idle_slots(-1, /*any=*/true), busy_now(), park_after_busy());
 }
 // Move an idle elastic-KV session's conversation out of VRAM (to RAM, or disk if already stored) and trim its KV to base.
 bool SessionRuntime::park_idle_slot(int b) {
