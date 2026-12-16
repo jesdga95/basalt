@@ -509,8 +509,16 @@ struct VisionEncoder::Impl {
             const TensorRef* t1 = m.find("v.patch_embd.weight.1");
             const int64_t elems = (int64_t) E * kVisionPatchValues;
             // The patch values run contiguously inside each embedding row, so the file may spell the patch axis as
-            // one dim or as 14 x 14 x 3; what must hold is that E is the last (slowest) axis.
-            if (!t0 || t0->elems() != elems || t0->ne.back() != E || !t1 || t1->elems() != elems || t1->ne.back() != E) {
+            // one dim or as 14 x 14 x 3; what must hold is that E is the last (slowest) axis and the three patch dims
+            // keep their channel-major order — a channel-fast {3,14,14,E} reorders every row's values and would embed
+            // silently wrong, so it is refused here rather than summed.
+            auto spelled = [](const TensorRef* t) {
+                const std::vector<int64_t>& ne = t->ne;
+                return (ne.size() == 2 && ne[0] == kVisionPatchValues) ||
+                       (ne.size() == 4 && ne[0] == kVisionPatch && ne[1] == kVisionPatch && ne[2] == 3);
+            };
+            if (!t0 || t0->elems() != elems || t0->ne.back() != E || !spelled(t0) ||
+                !t1 || t1->elems() != elems || t1->ne.back() != E || !spelled(t1)) {
                 e = "missing or mismatched v.patch_embd.weight(.1)";
                 return false;
             }
