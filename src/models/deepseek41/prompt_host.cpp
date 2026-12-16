@@ -1,12 +1,14 @@
 // src/models/deepseek41/prompt_host.cpp - see prompt_host.hpp.
 #include "models/deepseek41/prompt_host.hpp"
 
+#include "basalt/core/device_copy.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 #include "basalt/platform/memory.hpp"
+#include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 
@@ -44,11 +46,13 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
     bool all_stq = !m.pack().experts.empty();
     for (const ExpertLayer& e : m.pack().experts) {
         slot = std::max<size_t>(slot, (size_t) staged_stride(e));
-        const bool is_stq = kernels::cpu::exl3_supported(e.gu_type) || kernels::cpu::stq_pair_supported(e.gu_type);
-        all_stq = all_stq && is_stq;
+        all_stq = all_stq && layer_is_exl3(e);
     }
     const size_t stage_cap = all_stq ? 1 : (size_t) prefillp::kStageExperts;
-    share_rows = (int) ((prefillp::kAheadPairs + g.n_used - 1) / g.n_used);   // a read past this stages its groups ahead
+    const int short_rows = (int) ((prefillp::kAheadPairs + g.n_used - 1) / g.n_used);
+    const bool single_card = m.cards() == 1 && m.tiers().gpus.cards.size() <= 1;
+    const bool wide_cpu = !all_stq && single_card && m.tiers().pool_workers != 1 && !m.tiers().reproducible &&
+                          !core::any_integrated_device();
     auto pin = [&](auto*& p, size_t bytes, unsigned flags) {
         if (bytes == 0) return true;
         void* v = nullptr;
@@ -57,13 +61,35 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
         pinned_ += bytes;
         return true;
     };
-    constexpr unsigned kPortable = cudaHostAllocPortable, kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
+    constexpr unsigned kPortable = cudaHostAllocPortable;
     ring_pieces = pieces;
     bool ok = pin(ring, (size_t) pieces * slot, kPortable) &&
               pin(stage[0], stage_cap * slot, kPortable) &&
-              pin(stage[1], stage_cap * slot, kPortable) &&
-              pin(hx, (size_t) share_rows * n * 4, kPortable) && pin(hrows, (size_t) prefillp::kShareRows * n * 4, kMapped);
-    act = ok ? (uint8_t*) platform::alloc_aligned(kernels::cpu::kNativeActBytes * (size_t) share_rows, 64) : nullptr;
+              pin(stage[1], stage_cap * slot, kPortable);
+    auto alloc_cpu_bufs = [&](int tok_cap, int row_cap) -> bool {
+        const uint64_t saved_pinned = pinned_;
+        bool lok = pin(hx, (size_t) tok_cap * n * 4, kPortable) && pin(hrows, (size_t) row_cap * n * 4, kPortable);
+        if (lok) act = (uint8_t*) platform::alloc_aligned(kernels::cpu::kNativeActBytes * (size_t) tok_cap, 64);
+        if (lok && act) {
+            share_rows = tok_cap;
+            hrows_cap = row_cap;
+            return true;
+        }
+        cudaGetLastError();
+        if (hx) { cudaFreeHost(hx); hx = nullptr; }
+        if (hrows) { cudaFreeHost(hrows); hrows = nullptr; }
+        platform::free_aligned(act);
+        act = nullptr;
+        pinned_ = saved_pinned;
+        return false;
+    };
+    if (ok) {
+        if (wide_cpu) {
+            ok = alloc_cpu_bufs(short_rows, prefillp::kCpuShareRows) || alloc_cpu_bufs(short_rows, prefillp::kShareRows);
+        } else {
+            ok = alloc_cpu_bufs(short_rows, prefillp::kShareRows);
+        }
+    }
     if (!ok || !act) {
         cudaGetLastError();
         err = "deepseek41: out of host memory for the prompt path's buffers";

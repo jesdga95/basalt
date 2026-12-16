@@ -142,6 +142,10 @@ modes it runs.
   bandwidth: largest on multi-channel workstations (quad- or octa-channel DDR5 with dual x16 PCIe links and ample VRAM headroom),
   and smaller on dual-channel desktop systems or x8+x8 split topologies where host RAM or shared PCIe root bandwidth caps
   concurrent expert streaming.
+- On a single discrete card (without a peer helper or `--reproducible`), non-read-ahead prompt chunks of at least 128 tokens
+  split pinned RAM experts between the GPU and the CPU expert pool: the CPU takes the smallest-row RAM experts priced from the
+  card's PCIe/SM rates and a one-time per-format CPU calibration, overlapping activation quantization and expert compute with
+  the GPU's PCIe staging and MMQ launches (`routed_ahead` chunks and decode stay unchanged).
 - Short prompts and chunk tails under 48 tokens run through batched decode windows beside the hot VRAM expert tier without
   lending it (`lends=0`), avoiding tier eviction and refill overhead on short multi-turn or agentic follow-ups.
 - `--no-prompt-skip` runs every row through every layer. Without it, rows further than 2,668 positions from the read's end stop

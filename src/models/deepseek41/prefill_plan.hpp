@@ -27,6 +27,7 @@ constexpr int kEmbedRows = 512;                    // token embeddings a chunk s
 constexpr int kEngramRows = 2048;                  // tokens of Engram rows a chunk dequantizes in host RAM at a time
 constexpr int kAheadSlots = 6;                     // staged groups of experts in flight in a long chunk
 constexpr int kShareRows = 2048;                   // rows a layer of a short read may compute on the CPU
+constexpr int kCpuShareRows = 12288;               // pre-allocated pinned CPU output rows for heterogeneous prefill
 constexpr int kStepPrompt = 12;                    // a prompt this short reads one decode step at a time, faster than a chunk's bus copies
 constexpr int kShortPrompt = 2048;                 // a prompt this short takes no staged groups and reads beside a tier's copies
 constexpr int kShortChunk = 1024;                  // ... in chunks of this many tokens
@@ -311,6 +312,57 @@ inline uint64_t stq_peer_footprint(const StqPeerDims& d, int64_t chunk_rows, boo
 inline uint64_t stq_peer_reserve_bytes(const StqPeerDims& d) {
     const uint64_t fp = stq_peer_footprint(d, kStqPeerMinChunkRows);
     return fp > 0 ? fp + kStqPeerSlackBytes + kStqPeerTierSlackBytes : 0;
+}
+
+/// Hardware rates for heterogeneous CPU+GPU prefill of pinned RAM experts.
+struct CpuPrefillRates {
+    double link0 = 0.0;        ///< main GPU effective pinned H2D/D2H bytes/s
+    double rows0 = 0.0;        ///< main GPU MMQ rows/s
+    double batch_base_s = 0.0; ///< CPU fixed seconds per ExpertJobMulti batch (<= max_t rows)
+    double batch_row_s = 0.0;  ///< CPU incremental seconds per row within a batch
+    double quant_tok_s = 0.0;  ///< CPU activation quantize seconds per token (parallelized)
+    int max_t = 8;             ///< rows per CPU multi-token batch (kernels::cpu::MAXT)
+};
+
+/// Prices how many pinned RAM experts from the front of `ram_rows` the CPU should compute beside the main GPU in a
+/// non-read-ahead chunk (`routed()`) so `max(t_gpu(k), t_cpu(k)) + t_ret(k)` is minimized without exceeding
+/// `max_cpu_rows`. Mirrors `prefill::peer_plan`: each expert moved to CPU sheds `blob` H2D bytes and `c` GPU rows
+/// while adding `ceil(c/max_t)*batch_base_s + c*batch_row_s` CPU compute and `c*out_row_bytes` serialized H2D return
+/// bytes queued in `finish_share()` after `cpu_thread.join()`. Pure and deterministic for fixed rates and routing.
+inline int cpu_prefill_take(const CpuPrefillRates& r, const std::vector<int64_t>& ram_rows, int64_t main_rows,
+                            double main_bytes, double blob, int tokens, double x_row_bytes, double out_row_bytes,
+                            int max_cpu_rows, bool keep_one_gpu = false) {
+    if (r.link0 <= 0.0 || r.rows0 <= 0.0 || (r.batch_base_s <= 0.0 && r.batch_row_s <= 0.0) || r.max_t <= 0 ||
+        tokens <= 0 || max_cpu_rows <= 0 || ram_rows.empty())
+        return 0;
+    const size_t N = ram_rows.size();
+    const size_t max_k = keep_one_gpu ? (N > 0 ? N - 1 : 0) : N;
+    if (max_k == 0) return 0;
+    int64_t all = 0;
+    for (int64_t c : ram_rows) all += c;
+    const double t_x = (double) tokens * (x_row_bytes / r.link0 + r.quant_tok_s);
+    int best = 0;
+    double best_t = std::max((main_bytes + (double) N * blob) / r.link0, (double) (main_rows + all) / r.rows0);
+    int64_t taken = 0;
+    double cpu_compute = 0.0;
+    for (size_t k = 1; k <= max_k; ++k) {
+        const int64_t c = ram_rows[k - 1];
+        if (taken + c > max_cpu_rows) break;
+        taken += c;
+        const int64_t batches = (c + r.max_t - 1) / r.max_t;
+        cpu_compute += (double) batches * r.batch_base_s + (double) c * r.batch_row_s;
+        const int64_t m_rows = main_rows + (all - taken);
+        const double m_bytes = main_bytes + (double) (N - k) * blob;
+        const double t_gpu = std::max(m_bytes / r.link0, (double) m_rows / r.rows0);
+        const double t_cpu = t_x + cpu_compute;
+        const double t_ret = (double) taken * out_row_bytes / r.link0;
+        const double t = std::max(t_gpu, t_cpu) + t_ret;
+        if (t < best_t) {
+            best_t = t;
+            best = (int) k;
+        }
+    }
+    return best;
 }
 
 }  // namespace basalt::models::deepseek41::prefillp

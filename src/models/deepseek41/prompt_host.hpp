@@ -3,6 +3,7 @@
 
 #include "basalt/vision/preprocess.hpp"
 #include "models/deepseek41/pack.hpp"
+#include "models/deepseek41/prefill_plan.hpp"
 
 #include <cstdint>
 #include <string>
@@ -38,10 +39,19 @@ public:
     uint8_t* ring = nullptr;            ///< [ring_pieces][slot], pinned
     int ring_pieces = 0;
     uint8_t* stage[2] = {};             ///< [kStageExperts][slot] each, pinned: a short read's two launches
-    float* hx = nullptr;                ///< [share_rows][n_embd] a short read's activations, pinned
-    float* hrows = nullptr;             ///< [kShareRows][n_embd] rows the CPU returns, pinned and mapped
+    float* hx = nullptr;                ///< [share_rows][n_embd] CPU prefill input activations, pinned
+    float* hrows = nullptr;             ///< [hrows_cap][n_embd] rows the CPU returns, pinned
     uint8_t* act = nullptr;             ///< [share_rows][kNativeActBytes] the CPU's quantized activations
-    int share_rows = 0;                 ///< most tokens of a short read
+    int share_rows = 0;                 ///< max tokens the pre-allocated hx/act buffers cover
+    int hrows_cap = 0;                  ///< max output rows the pre-allocated hrows buffer covers
+    struct CpuFormatRates {
+        uint32_t fmt_key = 0;           ///< ((uint32_t) gu_type << 16) | ((uint32_t) d_type & 0xffffu)
+        bool valid = false;
+        double batch_base_s = 0.0;      ///< per-process calibrated fixed seconds per ExpertJobMulti batch (<= MAXT)
+        double batch_row_s = 0.0;       ///< per-process calibrated incremental seconds per row within a batch
+        double quant_tok_s = 0.0;       ///< per-process calibrated parallel activation quantize seconds per token
+    };
+    std::vector<CpuFormatRates> cpu_rates; ///< per-format CPU prefill rates calibrated once per process
     std::vector<float> embed;           ///< [kEmbedRows][4 streams][n_embd]
     float* engram_rows = nullptr;       ///< [kEngramRows * n_cols][row_values] dequantized, pinned: two staging pieces
     std::vector<uint8_t> engram_raw[2]; ///< a chunk's Engram reads and the next one's: [layer][kMaxChunk * n_cols][row_bytes]
