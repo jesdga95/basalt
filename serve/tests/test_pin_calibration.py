@@ -19,9 +19,9 @@ class ProbePasses(unittest.TestCase):
 
     def test_fractional_progress_and_retry(self):
         with patch("builtins.print") as output:
-            result = pin.probe_output(["PIN_PROGRESS 23.20 41 1234", "PIN_REFINE 23", "PIN_PEAK_BYTES 1234"])
+            result = pin.probe_output(["PIN_PROGRESS 23.10 41 1234", "PIN_REFINE 23", "PIN_PEAK_BYTES 1234"])
         self.assertEqual(result, ([1234], False, "refine-23"))
-        self.assertIn("23.2/41", output.call_args_list[0].args[0])
+        self.assertIn("23.1/41", output.call_args_list[0].args[0])
 
     def test_bulk_oom_then_refine(self):
         with patch.object(pin, "_measure_pass", side_effect=[

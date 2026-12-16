@@ -127,11 +127,11 @@ def measure(binary, args, cwd, env, timeout, log):
             print("[server] ram      Quarter-RAM probe failed. Retrying one layer at a time.", flush=True)
         elif mode in ("probe", "probe-small") and followup.startswith("refine-"):
             followup = f"{followup}:{peak}"
-            print(f"[server] ram      Refining from {peak / GIB:.2f} GiB in 0.2-layer steps.", flush=True)
+            print(f"[server] ram      Refining from {peak / GIB:.2f} GiB in 0.1-layer steps.", flush=True)
         elif mode.startswith("refine-") and ":" in mode and followup == "probe-small":
             # The measured prefix no longer fits. Try once more without a bulk allocation.
             followup = "refine-0"
-            print("[server] ram      Previous peak did not fit. Retrying in 0.2-layer steps from zero.", flush=True)
+            print("[server] ram      Previous peak did not fit. Retrying in 0.1-layer steps from zero.", flush=True)
         else:
             raise EngineStartError("Unexpected expert pin probe retry", log)
         mode = followup

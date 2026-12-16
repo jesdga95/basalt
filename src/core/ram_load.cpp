@@ -419,14 +419,15 @@ static std::vector<PinStep> pin_steps(const std::vector<uint64_t>& spans, const 
             }
             steps.push_back({bytes, i, static_cast<unsigned>(100.0 * double(done) / double(units)), true});
         }
-        // The quarter-RAM start can end inside a layer. Count fifths from that exact offset.
+        // The quarter-RAM start can end inside a layer. Count tenths from that exact offset.
         if (done == units) continue;
         const uint64_t offset = done;
-        const unsigned stride = i >= pin.refine_layer ? 1 : 5;
-        for (unsigned f = stride; f <= 5 && done < units; f += stride) {
-            const uint64_t delta = units / 5 * f + (units % 5 * f) / 5;
+        constexpr unsigned parts = 10;
+        const unsigned stride = i >= pin.refine_layer ? 1 : parts;
+        for (unsigned f = stride; f <= parts && done < units; f += stride) {
+            const uint64_t delta = units / parts * f + (units % parts * f) / parts;
             const uint64_t end = offset + std::min(delta, units - offset);
-            const unsigned percent = offset ? static_cast<unsigned>(100.0 * double(end) / double(units)) : f * 20;
+            const unsigned percent = offset ? static_cast<unsigned>(100.0 * double(end) / double(units)) : f * 100 / parts;
             if (end > done) steps.push_back({(end - done) * granularity, i, percent, false});
             done = end;
         }
