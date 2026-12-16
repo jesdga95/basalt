@@ -129,7 +129,7 @@ A card the plan does not use is left out; the flag is refused without `--gpu-pla
 | Model | peer | split | tensor |
 | --- | --- | --- | --- |
 | [Qwen3.8-Flash-Next](../models/qwen38-flash-next.md#memory) | up to 4 cards: experts and prompt layers | up to 8 cards | refused |
-| [DeepSeek-V4.1-Flash](../models/deepseek41.md#cards) | up to 5 cards: experts, a block of layers each | 2 cards | refused |
+| [DeepSeek-V4.1-Flash](../models/deepseek41.md#cards) | up to 6 cards: experts, a block of layers each | 2 cards | refused |
 | [Hy4-flash](../models/hy4-flash.md#cards) | up to 4 cards: experts, a block of layers each | 2 cards: layers up to a cut, the rest with the head | refused |
 | [Qwen3.8-27B](../models/qwen38-27b.md#cards) | 2 cards: the last layers of long prompts | up to 8 cards | refused |
 | [Inkling 2 Mini](../models/inkling2.md#two-cards) | 2 cards: the experts that spill from the main card | 2 cards | refused |
@@ -294,5 +294,5 @@ What such a peer does:
   Split and tensor need sm_120 cards
   (`gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on sm_120 cards`).
 
-Three or more cards are community-tested: the path is checked on two cards. Reports from machines with three or four cards are
+Three or more cards are community-tested: the path is checked on two cards. Reports from machines with three to six cards are
 welcome ([community](../community.md)).
