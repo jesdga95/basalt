@@ -6,10 +6,12 @@ namespace basalt::dense {
 
 Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
     if (save) {
+        if (pos < 0 || pos > cells_valid_) return fail(m_.o.arch + ": checkpoint past valid KV cells");
         if (Result r = settle(pos); !r.ok()) return r;
         const int64_t W = block_ ? std::min<int64_t>(m_.w.dflash.window, st_.dctx_cap) : 0;
         const int64_t valid = std::clamp<int64_t>(pos - st_.dctx_from, 0, std::min<int64_t>(W, pos));
-        const int64_t head[4] = {st_.rope_delta, pos, st_.tail_cell, valid};
+        const int64_t head[8] = {st_.rope_delta, pos, st_.tail_cell, valid,
+                                st_.tail_pos3[0], st_.tail_pos3[1], st_.tail_pos3[2], wide_ ? 1 : 0};
         s.head.assign((const uint8_t*) head, (const uint8_t*) head + sizeof head);
     } else {
         s.head.assign(kHeadBytes, 0);
@@ -47,17 +49,98 @@ Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
 
 Result Session::running_restored(int64_t pos, const uint8_t* head) {
     pend_T_ = 0;
-    int64_t h[4];
+    n_draft_ = 0;
+    has_tree_ = batch_use_tree_ = commit_pending_ = false;
+    hist_out_ = nullptr;
+    for (SessionState* p = &st_; p != nullptr; p = p->peer.get()) p->alt_ready = p->state_written = false;
+    int64_t h[8];
     std::memcpy(h, head, sizeof h);
     const int64_t W = block_ ? std::min<int64_t>(m_.w.dflash.window, st_.dctx_cap) : 0;
-    if (h[1] != pos || h[3] < 0 || h[3] > W || h[3] > pos) {
+    const bool coordinates = std::all_of(h + 4, h + 7, [](int64_t n) { return n >= INT32_MIN && n <= INT32_MAX; });
+    if (pos < 0 || pos > cells_valid_ || h[1] != pos || h[3] < 0 || h[3] > W || h[3] > pos ||
+        !coordinates || (h[7] != 0 && h[7] != 1)) {
+        cells_valid_ = 0;
         st_.dctx_from = pos;   // the block drafter's cells are not this conversation's
         return fail("restoring the state failed: its head does not match the position");
     }
     st_.rope_delta = h[0];
     st_.tail_cell = h[2];
-    st_.tail_pos3[0] = st_.tail_pos3[1] = st_.tail_pos3[2] = (int32_t) (st_.tail_cell + st_.rope_delta);
+    for (int i = 0; i < 3; ++i) st_.tail_pos3[i] = (int32_t) h[4 + i];
     st_.dctx_from = pos - h[3];
+    wide_ = h[7] != 0;
+    cells_valid_ = pos;
+    return {};
+}
+
+bool Session::cells_plan(const Session& from, int64_t positions, core::CellCopyPlan& plan) const {
+    if (&from == this || &from.m_ != &m_ || positions < 0 || positions > from.cells_valid_ || positions > m_.o.max_context ||
+        drafter_ != from.drafter_ || block_ != from.block_ || st_.dctx_cap != from.st_.dctx_cap ||
+        st_.dk.size() != from.st_.dk.size() || st_.dv.size() != from.st_.dv.size()) return false;
+    const SessionState* a = &st_;
+    const SessionState* b = &from.st_;
+    for (; a != nullptr && b != nullptr; a = a->peer.get(), b = b->peer.get()) {
+        if (a->dev != b->dev || a->kc.size() != b->kc.size() || a->vc.size() != b->vc.size() ||
+            a->kq.size() != a->kc.size() || b->kq.size() != b->kc.size() ||
+            a->far_kv.size() != a->kc.size() || b->far_kv.size() != b->kc.size() ||
+            !a->pooled.usable() || !b->pooled.usable() ||
+            (!b->pooled.empty() && positions > b->pooled.backed())) return false;
+        plan.add_stream(a->dev, a->stream);
+        plan.add_stream(a->dev, a->side);
+        plan.add_stream(b->dev, b->stream);
+        plan.add_stream(b->dev, b->side);
+        for (size_t l = 0; l < a->kc.size(); ++l) {
+            // Streamed cells are host-authoritative; only the resident prefix supports a device-to-device transfer.
+            if (positions > a->far_kv[l].at || positions > b->far_kv[l].at) return false;
+            const auto& aq = a->kq[l];
+            const auto& bq = b->kq[l];
+            if (aq.fp4 != bq.fp4 || aq.k8v5 != bq.k8v5 || aq.cs != bq.cs) return false;
+            const auto rows = [&](void* to, const void* src, size_t row) {
+                plan.rows(to, src, row, positions, aq.cs, bq.cs, a->dev, a->stream, b->stream);
+            };
+            if (m_.o.kv_quantized()) {
+                rows(aq.k, bq.k, q_row());
+                rows(aq.v, bq.v, v_row());
+                if (!m_.o.kv_k8v5) {
+                    rows(aq.ks, bq.ks, q_row() / q_per_scale());
+                    rows(aq.vs, bq.vs, q_row() / q_per_scale());
+                }
+            } else {
+                rows(a->kc[l], b->kc[l], row_bytes(false));
+                rows(a->vc[l], b->vc[l], row_bytes(false));
+            }
+        }
+    }
+    if (a != nullptr || b != nullptr) return false;
+    if (drafter_) {
+        plan.rows(st_.mtp_kc, from.st_.mtp_kc, row_bytes(false), positions, st_.pooled.stride(), from.st_.pooled.stride(),
+                  st_.dev, st_.stream, from.st_.stream);
+        plan.rows(st_.mtp_vc, from.st_.mtp_vc, row_bytes(false), positions, st_.pooled.stride(), from.st_.pooled.stride(),
+                  st_.dev, st_.stream, from.st_.stream);
+    }
+    std::string err;
+    return plan.valid(err);
+}
+
+bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
+    const auto* src = dynamic_cast<const Session*>(&from);
+    core::CellCopyPlan plan;
+    return src != nullptr && cells_plan(*src, positions, plan);
+}
+
+Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    const auto* src = dynamic_cast<const Session*>(&from);
+    core::CellCopyPlan plan;
+    if (src == nullptr || !cells_plan(*src, positions, plan))
+        return {Status::NotImplemented, m_.o.arch + ": incompatible positional caches"};
+    std::string err;
+    if (!plan.drain(err)) {
+        cells_valid_ = 0;
+        return fail(m_.o.arch + ": " + err);
+    }
+    if (Result r = kv_back(positions); !r.ok()) return r;
+    cells_valid_ = 0;
+    if (!plan.copy(err)) return fail(m_.o.arch + ": " + err);
+    cells_valid_ = positions;
     return {};
 }
 
@@ -103,6 +186,7 @@ Result Session::kv_back(int64_t positions) {
 
 // a slot that holds nothing gives back its own buffers and its window graphs (their memory is counted in the pool's)
 void Session::kv_trim(int64_t positions) {
+    cells_valid_ = std::min(cells_valid_, std::max<int64_t>(positions, 0));
     const core::OnDevice on(m_.dev);
     if (positions <= 0 && !st_.pooled.empty()) {
         if (!sync_chain(st_)) return;
@@ -128,7 +212,7 @@ size_t Session::cells_bytes(int64_t positions) const {
 }
 
 Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
-    if (positions < 0 || positions > m_.o.max_context) return fail(m_.o.arch + ": invalid cell count");
+    if (positions < 0 || positions > cells_valid_ || positions > m_.o.max_context) return fail(m_.o.arch + ": invalid cell count");
     if (!sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
     kv.clear();
     // a layer's array: its first `split` bytes on the card (`dev`, cells cs_now apart), the rest streamed (`far`, host memory)
@@ -179,10 +263,14 @@ Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positi
 }
 
 Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
-    if (!sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+    if (!sync_chain(st_)) {
+        cells_valid_ = 0;
+        return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+    }
     if (kv.size() != kv_layers() + (drafter_ ? 1 : 0)) return fail(m_.o.arch + ": a parked conversation has other caches");
     if (positions < 0 || positions > m_.o.max_context) return fail(m_.o.arch + ": a parked conversation is longer than the context");
     if (Result b = kv_back(positions); !b.ok()) return b;
+    cells_valid_ = 0;
     int64_t cs_now = 0;
     const auto up = [&](void* dev, void* far_buf, size_t split, const core::ConversationBuffer& from, size_t bytes, size_t row) {
         return from.size() >= bytes && from.visit(0, bytes, [&](const uint8_t* p, size_t n, size_t at) {
@@ -222,6 +310,7 @@ Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64
         if (!ok) return fail(m_.o.arch + ": a parked conversation has other caches");
     }
     pend_T_ = 0;
+    cells_valid_ = positions;
     return {};
 }
 

@@ -42,7 +42,12 @@ nopp = "--nopp" in args               # no PP lines while a prompt is read: a re
 bwait = int(args[args.index("--bwait") + 1]) if "--bwait" in args else 0   # admissions beside a running slot answered BWAIT
 STEP = 0.02
 s0 = "--slot0solo" in args           # slot 0 is the solo session: GEN copies the best slot's conversation over slot 0
-CH = 4096 if s0 else 32
+prefix = "--prefix" in args
+CH = 4096 if s0 or prefix else 32
+prefill_gate = threading.Event()
+if "--prefill-gate" not in args:
+    prefill_gate.set()
+prefill_result = "ok"
 sstore = {}                           # slot -> the stream its storage holds (s0 only)
 pms = "--pms" in args                 # a run that extends an earlier prompt re-reads next to nothing (0.4 ms), else 500 ms
 seen = []                             # prompts (as id lists) of earlier runs
@@ -54,6 +59,9 @@ def lcp(a, b):
     while k < min(len(a), len(b)) and a[k] == b[k]:
         k += 1
     return k
+def cached_head(ids, held):
+    shared = lcp(ids, held)
+    return shared if shared >= 2048 or shared >= min(len(ids) - 1, len(held)) else 0
 lines, stop = queue.Queue(), threading.Event()
 SPECIALS = ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>", "<|video_pad|>"]
 def tok(text):             # the engine's tokenizer: one id per UTF-8 byte, the specials as ids >= 256
@@ -72,9 +80,12 @@ prompts, hseq = {}, 0   # the prompts held by handle
 def hold(pids):         # the input thread answers a prompt as soon as it is in, as the engine does
     global hseq
     hseq += 1
+    while len(prompts) >= 64 + 4 * fit:
+        prompts.pop(next(iter(prompts)))
     prompts[hseq] = pids
     print(f"PROMPT {hseq} {len(pids)}", flush=True)
 def reader():
+    global prefill_result
     rd = sys.stdin.buffer
     while True:
         raw = rd.readline()
@@ -83,6 +94,24 @@ def reader():
         l = raw.decode().strip()
         if l == "STOP":
             stop.set()
+            continue
+        if l.startswith("PREFILL "):
+            prefill_result = l.split()[1]
+            if prefill_result == "hold":
+                prefill_gate.clear()
+            else:
+                prefill_gate.set()
+            continue
+        if l.startswith("PHEAD "):
+            f = l.split()
+            own = prompts.get(int(f[1]), [])
+            pairs = [f"{h}:{lcp(own, prompts.get(int(h), []))}" for h in f[2].split(",")] if len(f) > 2 else []
+            print("PHEAD " + f[1] + (" " + " ".join(pairs) if pairs else ""), flush=True)
+            continue
+        if l.startswith("PFREE "):
+            prompts.pop(int(l.split()[1]), None)
+            if log:
+                open(args[args.index("--log") + 1] + ".free", "a").write("PFREE\n")
             continue
         if l.startswith("PROMPT "):                # PROMPT <nbytes> [plain=..] and the text after the line: held at once
             hold(tok(rd.read(int(l.split()[1])).decode()))
@@ -94,9 +123,12 @@ def reader():
         lines.put(l)
     lines.put(None)
 threading.Thread(target=reader, daemon=True).start()
-print("INFO engine=0.0.1" + (" text_prompt=1" if fit >= 2 else "") + (f" batch_slots={fit}" if fit >= 2 else "") +
+print("INFO engine=0.0.1" + (" text_prompt=1" if fit >= 2 or prefix and fit == 1 else "") +
+      (f" batch_slots={fit}" if fit >= 2 or prefix and fit == 1 else "") +
       (" slot_cache=1" if "--slotcache" in args else "") + (" slot0_solo=1" if s0 else "") +
       (" solo_any_slot=1" if s0 and "--soloany" in args else "") + (" continuous=1" if "--continuous" in args else ""), flush=True)
+if prefix:
+    print("INFO prefix_min=2048", flush=True)
 print(f"READY {ready} stop", flush=True)
 LONG = list(b"LONGREPLY")
 def reply(ids):            # the rest of the reply after what the prompt already ends with (a request continued)
@@ -172,11 +204,6 @@ while True:
             active[b][1] = 0
             stopped.add(b)
         continue
-    if line.startswith("PFREE "):
-        prompts.pop(int(line.split()[1]), None)
-        if log:
-            open(args[args.index("--log") + 1] + ".free", "a").write("PFREE\n")
-        continue
     if line.startswith("PMATCH "):
         pids = prompts[int(line.split()[1])]
         pairs = " ".join(f"{match(b, pids)}:{len(held_slot.get(b, []))}" for b in range(fit))
@@ -212,18 +239,34 @@ while True:
         if log:
             log.write(f"{f[0]} {slot} {len(ids)} {max(len(active), 0)}\n"); log.flush()
         toks = reply(ids)
-        reused = min(max([lcp([int(x) for x in ids], h) for h in held], default=0), len(ids) - 1) if keep else 0
+        reused = min(max([cached_head([int(x) for x in ids], h) for h in held], default=0), len(ids) - 1) if keep else 0
         if s0:
             src = [sstore.get(slot, [])] if slot is not None else list(sstore.values())
             reused = min(max([lcp([int(x) for x in ids], h) for h in src], default=0), len(ids) - 1)
         stop.clear()
+        if prefix:
+            if log:
+                log.write(f"READ {f[-1]} {len(ids)} {reused}\n"); log.flush()
+            while not prefill_gate.wait(0.01) and not stop.is_set():
+                pass
+            result, prefill_result = prefill_result, "ok"
+            if result == "error":
+                print("ERR prompt prefill failed", flush=True)
+                continue
+            if result == "wait" and bslot is not None:
+                if log:
+                    log.write(f"BWAIT {slot}\n"); log.flush()
+                print(f"BWAIT {slot}", flush=True)
+                continue
         # the prompt read: CH tokens a chunk, a PP line each; a BYIELD <s> gives way at a chunk boundary
         given = None
-        for q in range(CH * (reused // CH + 1) if s0 else CH, len(ids) - 1, CH):
+        for q in range(CH * (reused // CH + 1) if s0 or prefix else CH, len(ids) - 1, CH):
+            if prefix and stop.is_set():
+                break
             time.sleep(STEP / 2)
             if not nopp:
                 print(f"PP {q} {len(ids)} 1 1", flush=True)
-            held = []
+            queued = []
             while True:
                 try:
                     l2 = lines.get_nowait()
@@ -234,8 +277,8 @@ while True:
                     if len(ids) - 1 - q > CH and (slot is None or ys == slot) and given is None:
                         given = (ys, q)
                 else:
-                    held.append(l2)
-            for l2 in held:
+                    queued.append(l2)
+            for l2 in queued:
                 lines.put(l2)
             if given:
                 break
@@ -246,6 +289,8 @@ while True:
                 log.write(f"YIELD {given[0]} {given[1]}\n"); log.flush()
             if slot is not None:
                 held_slot[slot] = [int(x) for x in ids][:given[1]]     # the part read so far stays in the slot
+            if prefix and keep:
+                held.append([int(x) for x in ids][:given[1]])
             print(f"YIELDED {given[0]} {given[1]}", flush=True)
             print(f"DONE 0 {len(ids)} 5.0 0.0 cancel 0 0 0", flush=True)
             if bslot is not None:
@@ -272,7 +317,7 @@ while True:
             held_slot[slot] = [int(x) for x in ids] + toks[:out][:-1]
         if s0:
             sstore[0 if slot is None else slot] = [int(x) for x in ids] + toks[:-1]
-        if keep:
+        if keep and out:
             mine = [int(x) for x in ids] + toks[:out]
             held[:] = [h for h in held if mine[:len(h)] != h] + [mine]
         if bslot is not None:
@@ -379,7 +424,7 @@ class ParallelCase(unittest.TestCase):
 
     def start(self, slots, fit=None, slot_cache=False, fail=False, ready=None, multi=None, drafts=False, counts=False,
               nopp=False, reuse=False, slot0_solo=False, solo_any=False, pms=False, windows=False, bwait=0,
-              continuous=False, share_head=False):
+              continuous=False, share_head=False, prefix=False, prefill_gate=False):
         self.tmp = tempfile.TemporaryDirectory()
         script = Path(self.tmp.name) / "fake_engine.py"
         script.write_text(FAKE_BATCH, encoding="utf-8")
@@ -401,6 +446,8 @@ class ParallelCase(unittest.TestCase):
         extra += ["--bwait", str(bwait)] if bwait else []
         extra += ["--continuous"] if continuous else []
         extra += ["--share-head"] if share_head else []
+        extra += ["--prefix"] if prefix else []
+        extra += ["--prefill-gate"] if prefill_gate else []
         with mock.patch.object(subprocess, "Popen",
                                lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
             self.engine = ProcessEngine("basalt", extra)

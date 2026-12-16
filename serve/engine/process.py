@@ -31,6 +31,8 @@ Protocol (one line each):
     and the tokens it holds. A partial match marked `turn` keeps the slot's latest turn checkpoint.
     `BGEN`/`SGEN` then name the prompt where the ids go: `#<handle>[+<id>,...]` (the ids a request that ran in several
     engine runs adds after it); `PFREE <handle>` drops it.
+    With `INFO prefix_min=N`, `PHEAD <handle> <other,...>` replies at once with `PHEAD <handle> <other>:<shared> ...`:
+    exact token starts of held prompts, independent of slots and control lines.
   * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> <n> <finish> <ms> [<drafts accepted> <drafts offered> [<windows> [<expert hits> <expert lookups> <offloaded> [<ssd lookups>]]]]`
     (finish `room`: the KV pool had no room for the slot to go on); `BWAIT <slot>` instead of BADM: the KV pool has no
     room for the request now, it waits for a slot's BDONE and asks again; with
@@ -85,6 +87,7 @@ from serve.engine.process_control import EngineControl
 from serve.engine.process_control import WakeEvent, _WAKE, _attach_wake  # noqa: F401
 from serve.engine.process_slots import EngineSlots
 from serve.engine.process_batch import EngineBatch
+from serve.engine.process_prefix import EnginePrefixes
 from serve.engine.process_batch import SLOT_MARGIN  # noqa: F401
 from serve.engine.process_solo import EngineSolo
 
@@ -111,7 +114,7 @@ FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed ou
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished")
 
 
-class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
+class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EnginePrefixes):
     """The resident engine process. Per-request sampling goes as `k=v` keys between max_new and the ids;
     an absent or zero temperature is greedy and not forwarded."""
     silence_s = ENGINE_SILENCE_S         # kept across restart()
@@ -513,7 +516,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                     except OSError:
                         pass
                     break                                   # publish EOF, never the trailing DONE
-                if line.startswith("PROMPT "):              # the answer to a held prompt, for whoever sent it
+                if line.startswith(("PROMPT ", "PHEAD ")):  # input-thread answers, for whoever sent them
                     prompt_q.put(line)
                     continue
                 if slot_q and self.proc is proc:
@@ -543,6 +546,8 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             cache_q.put(None)
             for q in slot_q:
                 q.put(None)
+            with self.slot_cv:
+                self.slot_cv.notify_all()
 
     _NT_CRASH_CODES = {
         0x40000015: "STATUS_FATAL_APP_EXIT",

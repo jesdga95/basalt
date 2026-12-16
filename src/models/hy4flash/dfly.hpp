@@ -235,7 +235,7 @@ public:
     void release() { tap_.reset(); runner_.reset(); row0_ = -1; pending_ = 0; }
     bool on() const { return runner_ != nullptr; }
     void begin_window(int64_t pos0) { if (tap_) tap_->begin_window(pos0); }
-    void invalidate() { if (tap_) tap_->invalidate(); }
+    void invalidate() { if (tap_) tap_->invalidate(); row0_ = -1; pending_ = 0; }
     void run(int row0) { row0_ = row0; }   ///< the next run of rows starts at this row of the window (-1: none is kept)
     /// The run's rows `first` .. `first` + n - 1 have the hidden states fin[0..n) (rows of E floats).
     void hidden(int first, int n, const float* fin, void* stream) {

@@ -1,5 +1,6 @@
 // src/models/ernie55/session_state.cpp - ERNIE-5.5-Flash session: running state, cached cells, the KV floor and ceiling, position growth and trims, expert counts and memory limits.
 #include "models/ernie55/session_internal.hpp"
+#include "basalt/core/cell_copy.hpp"
 
 namespace basalt::models::ernie55 {
 
@@ -39,6 +40,12 @@ model::Result ErnieSession::running_state(int64_t, bool, core::RunningState& rs)
 }
 
 model::Result ErnieSession::running_restored(int64_t pos, const uint8_t*) {
+    if (pos < 0 || pos > cells_valid_) return {model::Status::Error, "ernie55: checkpoint exceeds valid cells"};
+    cells_valid_ = pos;
+    feat_n_ = 0;
+    draft_pending_ = false;
+    last_draft_ = {};
+    last_window_n_ = 0;
     if (drafter_) drafter_->forget_from(dwin_, pos);
     return {};
 }
@@ -62,6 +69,75 @@ size_t ErnieSession::cells_bytes(int64_t positions) const {
         }
     }
     return tot;
+}
+
+bool ErnieSession::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
+    const auto* src = dynamic_cast<const ErnieSession*>(&from);
+    if (!src || src == this || &src->m_ != &m_ || positions < 0 || positions > m_.context() ||
+        positions > src->cells_valid_ || positions > src->backed_ || nc_ != src->nc_ ||
+        split_ != src->split_ || cut_ != src->cut_ || hca_.size() != src->hca_.size() ||
+        dsa_.size() != src->dsa_.size()) return false;
+    for (int l = 0; l < g_.n_layers; ++l) {
+        if (g_.is_dsa(l)) {
+            const auto& a = dsa_[(size_t) l];
+            const auto& b = src->dsa_[(size_t) l];
+            if (!a.kv_cache || !a.idx_k_cache || !b.kv_cache || !b.idx_k_cache) return false;
+        } else {
+            const auto& a = hca_[(size_t) l];
+            const auto& b = src->hca_[(size_t) l];
+            const size_t bytes = (size_t) (positions / std::max(1, g_.compress_ratios[(size_t) l]) + 1) * hca_row_bytes();
+            if (!a.comp_cache || !b.comp_cache || bytes > a.comp_bytes || bytes > b.comp_bytes) return false;
+        }
+    }
+    return true;
+}
+
+model::Result ErnieSession::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    if (!can_copy_cells_from(from, positions))
+        return {model::Status::Refused, "ernie55: incompatible positional cache copy"};
+    auto& src = static_cast<ErnieSession&>(from);
+    const auto stream = [](const ErnieSession& s, int c) {
+        return !s.split_ || s.card_ == c ? s.stream_ : s.cs_[(size_t) c].stream;
+    };
+    core::CellCopyPlan plan;
+    for (int c = 0; c < nc_; ++c) {
+        const int dev = m_.card_device(c);
+        for (ErnieSession* owner : {this, &src}) {
+            const bool live = !owner->split_ || owner->card_ == c;
+            const auto& card = owner->cs_[(size_t) c];
+            plan.add_stream(dev, stream(*owner, c));
+            plan.add_stream(dev, live ? owner->copy_stream_ : card.copy_stream);
+            plan.add_stream(dev, live ? owner->ra_stream_ : card.ra_stream);
+            plan.add_stream(dev, live ? owner->ring_stream_ : card.ring_stream);
+        }
+    }
+    for (int l = 0; l < g_.n_layers; ++l) {
+        const int c = m_.card_of(l), dev = m_.card_device(c);
+        const auto rows = [&](void* to, const void* from_cells, size_t bytes, int64_t n) {
+            plan.rows(to, from_cells, bytes, n, 0, 0, dev, stream(*this, c), stream(src, c));
+        };
+        if (g_.is_dsa(l)) {
+            rows(dsa_[(size_t) l].kv_cache, src.dsa_[(size_t) l].kv_cache, dsa_row_bytes(), positions);
+            rows(dsa_[(size_t) l].idx_k_cache, src.dsa_[(size_t) l].idx_k_cache, idx_row_bytes(), positions);
+        } else {
+            rows(hca_[(size_t) l].comp_cache, src.hca_[(size_t) l].comp_cache, hca_row_bytes(),
+                 positions / std::max(1, g_.compress_ratios[(size_t) l]) + 1);
+        }
+    }
+    std::string err;
+    if (!plan.valid(err) || !src.join_moe(err) || !join_moe(err) || !plan.drain(err))
+        return {model::Status::Error, err};
+    if (!ensure_positions(positions, err))
+        return {grow_failed_ ? model::Status::Refused : model::Status::Error, "ernie55: " + err};
+    cells_valid_ = 0;
+    if (!plan.copy(err)) return {model::Status::Error, err};
+    cells_valid_ = positions;
+    feat_n_ = 0;
+    draft_pending_ = false;
+    last_draft_ = {};
+    last_window_n_ = 0;
+    if (drafter_) drafter_->reset(dwin_);
+    return {};
 }
 
 model::Result ErnieSession::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
@@ -119,6 +195,7 @@ model::Result ErnieSession::restore_cells(const std::vector<core::ConversationKv
     if (positions < 0 || positions > m_.context())
         return {model::Status::Error, "ernie55: positions past context"};
     if (positions == 0) {
+        cells_valid_ = 0;
         if (drafter_) drafter_->reset(dwin_);
         draft_pending_ = false;
         return {};
@@ -137,6 +214,7 @@ model::Result ErnieSession::restore_cells(const std::vector<core::ConversationKv
             return {model::Status::Error, err};
     }
     const size_t hca_r = hca_row_bytes(), dsa_r = dsa_row_bytes(), idx_r = idx_row_bytes();
+    cells_valid_ = 0;
     const auto up = [](uint8_t* dev, const core::ConversationBuffer& from) {
         return from.visit(0, from.size(), [&](const uint8_t* p, size_t n, size_t at) {
             return basalt::core::device_copy(dev + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
@@ -166,6 +244,7 @@ model::Result ErnieSession::restore_cells(const std::vector<core::ConversationKv
     }
     if (drafter_) drafter_->reset(dwin_);
     draft_pending_ = false;
+    cells_valid_ = positions;
     return {};
 }
 
@@ -288,6 +367,7 @@ bool ErnieSession::ensure_positions(int64_t positions, std::string& err) {
     for (int attempt = 0; attempt < 4; ++attempt) {
         std::string e;
         bool ok = true;
+        bool no_room = false;
         for (int l = 0; ok && l < g_.n_layers; ++l) {
             if (!g_.is_dsa(l)) continue;
             const int c = m_.card_of(l);
@@ -296,8 +376,19 @@ bool ErnieSession::ensure_positions(int64_t positions, std::string& err) {
             const uint64_t keep = tier ? tier->free_floor() : (256ull << 20);
             auto& s = dsa_[(size_t) l];
             core::KvReservoir* pages = &m_.kv_hold(c).reservoir;
-            ok = s.kv_ea->ensure((uint64_t) target * dsa_r, keep, e, nullptr, pages) &&
-                 s.idx_ea->ensure((uint64_t) target * idx_r, keep, e, nullptr, pages);
+            ok = s.kv_ea->ensure((uint64_t) target * dsa_r, keep, e, nullptr, pages);
+            no_room = !ok && s.kv_ea->out_of_memory();
+            if (ok) {
+                ok = s.idx_ea->ensure((uint64_t) target * idx_r, keep, e, nullptr, pages);
+                no_room = !ok && s.idx_ea->out_of_memory();
+            }
+            if (!ok) {
+                if (!s.kv_ea->usable() || !s.idx_ea->usable()) {
+                    reclaim_lent();
+                    err = "elastic KV mapping failed: " + e;
+                    return false;
+                }
+            }
         }
         if (ok) {
             backed_ = target;
@@ -308,7 +399,7 @@ bool ErnieSession::ensure_positions(int64_t positions, std::string& err) {
             reclaim_lent();
             err = "elastic KV cannot grow to " + std::to_string(target) + " positions: " + e +
                   "; a smaller --max-context leaves more for the expert tier";
-            grow_failed_ = true;
+            grow_failed_ = no_room;
             return false;
         }
         for (int c = 0; c < nc_; ++c) {
@@ -356,6 +447,7 @@ int64_t ErnieSession::trim_kv(int64_t keep) {
     basalt::log::info("basalt ernie55", "elastic KV: %lld -> %lld positions backed", (long long) backed_,
                       (long long) target);
     backed_ = target;
+    cells_valid_ = std::min(cells_valid_, target);
     if (prompt_rows_ == 0) {
         for (int c = 0; c < nc_; ++c) {
             core::ExpertTier* tier = m_.shared_tier(c).tier.get();

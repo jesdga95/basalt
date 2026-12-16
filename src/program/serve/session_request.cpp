@@ -255,6 +255,7 @@ Flow SessionRequest::restore_image() {
     rt_.conversations->limit_reuse(0);   // a restore replaced this session's former positional state
     if (!r.ok()) {
         basalt::log::warn("basalt serve", "conversation cache: restoring a parked conversation failed (%s); reading the prompt from the start", r.message.c_str());
+        if (sized) return_incoming();
         drop_incoming();
         runtime_.live.clear();
         runtime_.live_imgs.clear();

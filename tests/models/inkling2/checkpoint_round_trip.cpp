@@ -17,6 +17,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/adapter.hpp"
 #include "models/inkling2/adapter.hpp"
+#include "../../common/session_copy.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -34,18 +35,6 @@ int failures = 0;
 void check(bool ok, const std::string& what) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
     if (!ok) ++failures;
-}
-
-bool kv_equal(const std::vector<core::ConversationKv>& a, const std::vector<core::ConversationKv>& b) {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-        const auto &x = a[i], &y = b[i];
-        if (x.format != y.format || x.cells != y.cells || x.heads != y.heads || x.head_dim != y.head_dim ||
-            x.page_size != y.page_size || x.k != y.k || x.v != y.v || x.k_scale != y.k_scale || x.v_scale != y.v_scale ||
-            x.pooled != y.pooled)
-            return false;
-    }
-    return true;
 }
 
 std::vector<int32_t> greedy(model::ModelSession& s, int32_t tok, int64_t pos, int n) {
@@ -152,7 +141,7 @@ void clobber_with_short_conversation(model::ModelSession& s) {
     (void) greedy(s, other.back(), p.n_tokens, 4);
 }
 
-void exercise_length(model::ModelSession& s, int n_prompt, bool draft) {
+void exercise_length(model::ModelSession& s, model::ModelSession& copy, int64_t vocab, int n_prompt, bool draft) {
     const int64_t at = (n_prompt - 1) + 8;
     const std::string tag = (draft ? " (drafter on, at=" : " (plain, at=") + std::to_string(at) + ")";
     const bool has_drafter = draft && s.max_window() > 1;
@@ -185,6 +174,29 @@ void exercise_length(model::ModelSession& s, int n_prompt, bool draft) {
     size_t kv_payload = 0;
     for (const auto& k : kv) kv_payload += k.k.size() + k.v.size() + k.k_scale.size() + k.v_scale.size();
     check(kv_payload == s.cells_bytes(at), "save_cells payload matches cells_bytes()" + tag);
+
+    clobber_with_short_conversation(copy);
+    check(copy.copies_cells() && !copy.can_copy_cells_from(copy, at), "cell copy rejects its own session" + tag);
+    check(!copy.can_copy_cells_from(s, -1) && !copy.can_copy_cells_from(s, 4097), "cell copy rejects invalid bounds" + tag);
+    check(copy.can_copy_cells_from(s, at), "the checkpoint's cells can be copied" + tag);
+    const model::Result copied = copy.copy_cells_from(s, at);
+    check(copied.ok(), "positional cells copy to the other session: " + copied.message + tag);
+    if (copied.ok()) {
+        check(restore_running(copy, state, at) && copy.set_history(hist_a.data(), at).ok(),
+              "the copied session restores its rings, drafter and history" + tag);
+        check(save_running(copy, at) == state, "the copied checkpoint's bytes are identical" + tag);
+        std::vector<core::ConversationKv> copied_cells;
+        check(copy.save_cells(copied_cells, at).ok() && test::same_cells(kv, copied_cells),
+              "copied positional cells are byte-identical" + tag);
+        std::string err;
+        check(test::same_drafts(s, copy, anchor, at, err), "copied drafts and confidences are bit-identical: " + err + tag);
+        check(restore_running(s, state, at) && restore_running(copy, state, at), "both checkpoints restore after draft probes" + tag);
+        err.clear();
+        check(model::same_continuation(s, copy, anchor, at, 24, vocab, err),
+              "copied continuation tokens, logits and log probabilities are bit-identical: " + err + tag);
+        check(restore_running(s, state, at) && s.set_history(hist_a.data(), at).ok(),
+              "the original checkpoint restores after copy comparison" + tag);
+    }
 
     DraftOut ref_d0, ref_d1;
     if (has_drafter && head_bytes > 0) {
@@ -224,7 +236,7 @@ void exercise_length(model::ModelSession& s, int n_prompt, bool draft) {
 
     check(save_running(s, at) == state, "re-saved running_state is byte-identical" + tag);
     std::vector<core::ConversationKv> kv_again;
-    check(s.save_cells(kv_again, at).ok() && kv_equal(kv, kv_again), "re-saved save_cells is byte-identical" + tag);
+    check(s.save_cells(kv_again, at).ok() && test::same_cells(kv, kv_again), "re-saved save_cells is byte-identical" + tag);
 
     if (has_drafter && head_bytes > 0) {
         const DraftOut got_d0 = draft_at(s, anchor, at, 7);
@@ -246,6 +258,7 @@ void round_trip(const model::ModelAdapter& a, const std::string& pack, bool draf
     model::LoadRequest req;
     req.paths = {pack};
     req.max_context = 4096;
+    req.sessions = 2;
     req.draft = draft;
     req.spec = draft ? 8 : 0;
     model::Started started;
@@ -258,8 +271,10 @@ void round_trip(const model::ModelAdapter& a, const std::string& pack, bool draf
         std::fprintf(stderr, "session: %s\n", e.message.c_str());
         std::exit(1);
     }
-    exercise_length(*s, 777, draft);
-    if (draft) exercise_length(*s, 2297, true);   // past the 2048-cell sliding window (ring wraparound)
+    model::ModelSession& copy = *started.sessions[1];
+    check(copy.prepare().ok(), "the second session prepares");
+    exercise_length(*s, copy, started.model->desc().n_vocab, 777, draft);
+    if (draft) exercise_length(*s, copy, started.model->desc().n_vocab, 2297, true);   // past the sliding window
 }
 
 }  // namespace

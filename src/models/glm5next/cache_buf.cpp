@@ -56,6 +56,13 @@ bool GlmCaches::alloc(const CacheDims& d, uint64_t context, int n_seq, std::stri
     // a fresh sequence: the recurrent state and conv history start empty
     cudaMemset(state_, 0, f_state * sizeof(float));
     if (conv_stride_) cudaMemset(conv_, 0, f_conv * sizeof(float));
+    // The first drafter latent has no predecessor hidden and remains the empty causal origin.
+    for (int seq = 0; seq < n_seq; ++seq)
+        for (int layer = 0; layer < d.n_mla_draft; ++layer)
+            if (cudaMemset(draft_latent(seq, layer), 0, (size_t) d.kv_lora * sizeof(float)) != cudaSuccess) {
+                err = "glm5next: the empty drafter latent could not be initialized";
+                goto fail;
+            }
     return true;
 
 fail:

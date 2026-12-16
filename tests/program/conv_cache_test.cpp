@@ -89,6 +89,18 @@ int run_conv_cache_test() {
         const auto e = pool_victim({{}, {}});
         check(e.first == 2, "every chain empty: none");
     }
+    {
+        const uint64_t stamps[]{3, 1, 2, 4};
+        check(eviction_victim(stamps, 4, 3, 1, 0) == 2,
+              "the system root and an earlier anchor survive while turn ends rotate");
+        check(eviction_victim(stamps, 4, 2, 1, 0) == 2,
+              "a two-checkpoint budget still protects the declared system root");
+        const uint64_t two[]{1, 2, 3};
+        check(eviction_victim(two, 3, 2, 1, 0) == 0,
+              "a two-checkpoint budget gives the system root priority over the early anchor");
+        check(pool_victim({{1, 0, 3}, {2}}, {1, 0}) == std::pair<size_t, size_t>{0, 0},
+              "global pool pressure evicts an early anchor before a declared system root");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

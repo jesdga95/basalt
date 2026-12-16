@@ -278,6 +278,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "hy4flash: the prompt failed"};
+    cells_valid_ = (int64_t) hist_.size();
     if (!r.more) release_prompt();
     return {};
 }
@@ -351,6 +352,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         if (!ok) return {model::Status::Error, "hy4flash: " + err};
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "hy4flash: the image rows failed"};
+    cells_valid_ = pos + n_rows;
     return {};
 }
 

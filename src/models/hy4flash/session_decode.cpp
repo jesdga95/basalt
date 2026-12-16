@@ -77,6 +77,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     }
     if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "hy4flash: the window failed"};
     if (split_ && card_ != 0) cudaStreamSynchronize(cs_[0].stream);   // card 0's tail (idle by now) before the next call
+    cells_valid_ = r.pos + r.n_tokens;
     turn_count(r.n_tokens);
     return {};
 }

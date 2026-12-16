@@ -267,7 +267,7 @@ class ResumeProtocolTests(unittest.TestCase):
                 eng.slot_q[0].put("BDONE 0 7 length 1.0 0 0 1")
 
         eng._send = fake_send
-        eng._hold_prompt = lambda ids, emb: (1, canon_n)
+        eng._hold_prompt = lambda ids, emb, expected_gen=None: (1, canon_n, eng.gen)
 
         held = {"handle": 1, "gen": 1}
         out = [x for x in eng._generate_batched([65] * canon_n, held, canon_n, 50, {CLIP_KEY: True},
@@ -309,7 +309,7 @@ class ResumeProtocolTests(unittest.TestCase):
                             eng.slot_q[0].put("BDONE 0 50 length 2.0 0 0 1")
 
                 eng._send = fake_send
-                eng._hold_prompt = lambda ids, emb: (1, canon_n)
+                eng._hold_prompt = lambda ids, emb, expected_gen=None: (1, canon_n, eng.gen)
 
                 held = {"handle": 1, "gen": 1}
                 out = [x for x in eng._generate_batched([65] * canon_n, held, canon_n, 50, {CLIP_KEY: True},
@@ -347,7 +347,7 @@ class ResumeProtocolTests(unittest.TestCase):
                     eng.slot_q[0].put("BDONE 0 50 length 2.0 0 0 1")
 
         eng._send = fake_send
-        eng._hold_prompt = lambda ids, emb: (1, canon_n)
+        eng._hold_prompt = lambda ids, emb, expected_gen=None: (1, canon_n, eng.gen)
 
         held = {"handle": 1, "gen": 1}
         out = [x for x in eng._generate_batched([65] * canon_n, held, canon_n, 50, {CLIP_KEY: True},
@@ -383,7 +383,7 @@ class ResumeProtocolTests(unittest.TestCase):
                         eng.slot_q[0].put("BDONE 0 177 length 2.0 0 0 29")
 
                 eng._send = fake_send
-                eng._hold_prompt = lambda ids, emb: (1, 7964)
+                eng._hold_prompt = lambda ids, emb, expected_gen=None: (1, 7964, eng.gen)
                 prior = eng.last
                 out = [x for x in eng._generate_batched([65] * 7964, {"handle": 1, "gen": 1}, 7964, 180,
                                                         {CLIP_KEY: True}, threading.Event(), None, None, None)
@@ -423,7 +423,7 @@ class ResumeProtocolTests(unittest.TestCase):
                         eng.slot_q[0].put("BDONE 0 151 cancel 1.0 0 0 1")
 
                 eng._send = fake_send
-                eng._hold_prompt = lambda ids, emb: (1, canon_n)
+                eng._hold_prompt = lambda ids, emb, expected_gen=None: (1, canon_n, eng.gen)
                 prior = eng.last
                 gen = eng._generate_batched([65] * canon_n, {"handle": 1, "gen": 1}, canon_n, 482,
                                             {CLIP_KEY: True}, threading.Event(), None, None, None)

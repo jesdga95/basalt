@@ -42,6 +42,9 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
             err = "token " + std::to_string(t) + " is out of the vocabulary";
             return false;
         }
+    batch_cells_.clear();
+    for (int i = 0; i < v.n; ++i)
+        batch_cells_.emplace_back(static_cast<Session*>(v.ss[i]), v.reqs[i].pos + v.reqs[i].n_tokens);
     return true;
 }
 
@@ -54,6 +57,7 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
         const model::DecodeRequest& r = v.reqs[i];
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
         bsegs_.push_back({s, sg.row0, sg.rows, r.pos, v.head[i]});
+        s->cells_valid_ = std::min(s->cells_valid_, r.pos);
         s->hist_.resize((size_t) r.pos);   // a position before the end drops the rows after it
         s->hist_.insert(s->hist_.end(), r.tokens, r.tokens + r.n_tokens);
         s->place_rope(r.pos, r.n_tokens);   // [vision]
@@ -91,6 +95,7 @@ bool Session::batch_forward_stage0(const model::BatchView& v, std::string& err) 
         const model::DecodeRequest& r = v.reqs[i];
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
         bsegs_.push_back({s, sg.row0, sg.rows, r.pos, v.head[i]});
+        s->cells_valid_ = std::min(s->cells_valid_, r.pos);
         s->hist_.resize((size_t) r.pos);
         s->hist_.insert(s->hist_.end(), r.tokens, r.tokens + r.n_tokens);
         s->place_rope(r.pos, r.n_tokens);
@@ -171,6 +176,9 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
 // End every batch (successful or early) with card_ and the current device back on card 0: the engine is served
 // from there and the next call on this session must not start with a stale card_/device pair.
 bool Session::batch_end(std::optional<cudaError_t> synced) {
+    if (synced == cudaSuccess)
+        for (const auto& [session, end] : batch_cells_) session->cells_valid_ = end;
+    batch_cells_.clear();
     pipe_counted_ = false;
     bsegs_.clear();
     if (wide_bufs_) {   // back on the session's own window buffers, on each card
