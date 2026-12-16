@@ -354,6 +354,19 @@ int main() {
         CHECK(slots_beside(tier_free, keep + (uint64_t) (n - h_plan) * per_off, one, n) == h_plan - 1);
         const int64_t h = homes_beside(tier_free, keep, one, per_off, n);
         CHECK(h == 49 && tier_free - (uint64_t) h * one - keep >= (uint64_t) (n - h) * per_off);
+        // On unified memory a carve moves homes to RAM and each adds its staging. Counted in the homes' bytes, the carve
+        // takes enough homes for the RAM slots; with the start's staging as a fixed reserve it takes one too few
+        const uint64_t ram_one = 1000, gpu_res = 5000, ram_res = 1000;
+        const int start = 50, want = 2, min_main = 6;
+        auto commit = [&](int k) { return (uint64_t) k * one + (uint64_t) (n - k) * per_off; };
+        const uint64_t need = unified_ram_need_avail(ram_res, ram_one, want);
+        const uint64_t host = commit(start) + gpu_res + need - 2950;   // short by less than a home, more than its net
+        const int old_carve = unified_carve_homes(host, start, one, ram_one, gpu_res + (uint64_t) (n - start) * per_off,
+                                                  ram_res, want, min_main);
+        CHECK(old_carve == 1 && unified_ram_available_bytes(host, commit(start - old_carve), gpu_res) < need);
+        const int c = unified_carve_homes_by_bytes(host, start, commit, ram_one, gpu_res, ram_res, want, min_main);
+        CHECK(c == 2 && unified_ram_available_bytes(host, commit(start - c), gpu_res) >= need);
+        CHECK(unified_ram_available_bytes(host, commit(start - c + 1), gpu_res) < need);
     }
 
     // the admission threshold is a parameter: k uses admit, and the count starts over
