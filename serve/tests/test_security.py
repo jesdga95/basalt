@@ -16,7 +16,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
-from serve.handler import CONTROL_BODY_MAX, Server, make_handler, serve  # noqa: E402
+from serve.handler import CONTROL_BODY_MAX, POST_ONLY_PATHS, Server, make_handler, serve  # noqa: E402
 from serve.handler_chat import HOSTED_TOOLS_NOTED_MAX  # noqa: E402
 from serve.security import (allowed_hosts_of, api_key_from_file, api_key_of, host_allowed, host_name,  # noqa: E402
                             host_names_for, key_matches, origin_allowed)
@@ -289,6 +289,31 @@ class OverHttp(unittest.TestCase):
                                       {"Content-Type": "Application/JSON; charset=utf-8",
                                        "Origin": f"http://127.0.0.1:{self.port}"})[0], 200, path)
 
+    def test_compat_routes_refuse_foreign_pages_and_non_json(self):
+        # every POST route that reaches a model sits behind the same Origin and JSON check, whatever its prefix
+        self.start()
+        own = f"http://127.0.0.1:{self.port}"
+        bodies = {"/api/v1/generate": {"prompt": "hi", "max_length": 4},
+                  "/api/extra/generate/stream": {"prompt": "hi", "max_length": 4},
+                  "/api/extra/tokencount": {"prompt": "hi"},
+                  "/apply-template": {"messages": [{"role": "user", "content": "hi"}]}}
+        for path in sorted(POST_ONLY_PATHS | set(bodies)):
+            body = bodies.get(path, {})
+            with self.subTest(path=path):
+                for ctype in ("application/json", "text/plain"):
+                    code, _, log = self.req("POST", path, body,
+                                            {"Content-Type": ctype, "Origin": "http://evil.example.com"})
+                    self.assertEqual(code, 403, ctype)
+                    self.assertIn("evil.example.com", log)
+                self.assertEqual(self.req("POST", path, body, {"Content-Type": "text/plain", "Origin": "null"})[0], 403)
+        for path, body in bodies.items():
+            with self.subTest(path=path, own_page=True):
+                self.assertEqual(self.req("POST", path, body, {"Content-Type": "text/plain", "Origin": own})[0], 415)
+                self.assertEqual(self.req("POST", path, body, {"Content-Type": "application/json", "Origin": own})[0], 200)
+                # a client that sends no Origin (a Kobold horde worker, curl) is unchanged
+                self.assertEqual(self.req("POST", path, body, {"Content-Type": "text/plain"})[0], 200)
+                self.assertEqual(self.req("POST", path, body, {"Content-Type": "application/json"})[0], 200)
+
     def test_own_page_case_insensitive_and_scheme_checked(self):
         self.start(trusted_origins=["https://trusted.example.com"])
         # uppercase Content-Type and case-insensitive Host/Origin match
@@ -327,6 +352,27 @@ class OverHttp(unittest.TestCase):
                            f"Content-Length: {CONTROL_BODY_MAX + 1}\r\n\r\n").encode())
                 head = s.recv(4096)
             self.assertTrue(head.startswith(b"HTTP/1.0 413"), (path, head[:80]))
+
+    def test_html_pages_name_who_may_frame_them(self):
+        # a foreign site must not frame the page (its buttons load, unload and reset the server); the server's own
+        # origin, local apps and the --trusted-origin pages may
+        self.start(trusted_origins=["https://host.example.com"])
+        for path in ("/", "/api-monitor", "/docs", "/redoc"):
+            with self.subTest(path=path):
+                c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+                try:
+                    c.request("GET", path)
+                    r = c.getresponse()
+                    r.read()
+                finally:
+                    c.close()
+                self.assertEqual(r.status, 200)
+                policy = [d.split() for d in r.getheader("Content-Security-Policy", "").split(";")]
+                ancestors = next((d[1:] for d in policy if d[:1] == ["frame-ancestors"]), None)
+                self.assertIsNotNone(ancestors, "no frame-ancestors")
+                self.assertEqual(sorted(ancestors), sorted(["'self'", "http://localhost:*", "http://127.0.0.1:*",
+                                                            "https://localhost:*", "https://127.0.0.1:*",
+                                                            "https://host.example.com"]))
 
     def test_cors_rejects_control_chars_in_requested_headers(self):
         self.start(cors_origins=["https://chat.example.com"])

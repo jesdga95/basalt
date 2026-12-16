@@ -139,6 +139,14 @@ uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool k8v5, bool hybrid
     return int8 ? (uint64_t) pages * s.page_size * basalt::kernels::kv_q8_bytes_per_cell(s) + 64
                 : (uint64_t) pages * s.n_head_kv * s.page_size * s.head_dim * 2 * 2;
 }
+int64_t ssd_ring_blocks(const ModelGeometry& g, const QsaShapes& s, int fmt, int64_t pages) {
+    // Cap write-ring by pinned-RAM budget across QSA layers, floored at 64 blocks to cover decode flush + tail.
+    const int64_t n_qsa_ring = std::max<int64_t>(1, g.n_layers - g.n_gdn_layers());
+    const int64_t ring_budget = (int64_t) ((uint64_t) g_kv_ram_mib * 1024ULL * 1024ULL /
+                                           (uint64_t) basalt::kernels::kv_block_bytes(s, fmt) /
+                                           (uint64_t) n_qsa_ring);
+    return std::min<int64_t>(pages, std::max<int64_t>(64, std::min<int64_t>(g_kv_ssd_ring_blocks, ring_budget)));
+}
 }  // namespace
 
 void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0; }
@@ -201,6 +209,24 @@ uint64_t qsa_kv_floor_bytes(const ModelGeometry& g, int64_t max_cells, int64_t s
     if (!pooled_grouped) b += (uint64_t) states * arr((uint64_t) (s.page_size / s.idx_block) * row, 2 * row);
     if (owns_rope) b += 2 * arr((uint64_t) s.page_size * rope_row, 0);
     return b;
+}
+
+uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t ring_cells) {
+    const QsaShapes s = qsa_shapes(g);
+    const KvPlan p = kv_plan(s, max_cells, ring_cells);
+    if (p.mode == 0) return 0;
+    // the state's format as qsa_state_init sets it (a hybrid K8V4 state never streams)
+    const int fmt = g_kv_k8v5 ? basalt::kernels::kKvK8V5
+                  : g_kv_q4   ? basalt::kernels::kKvQ4
+                  : g_kv_int8 ? basalt::kernels::kKvInt8
+                              : basalt::kernels::kKvF16;
+    if (p.mode == 1 && g_kv_ssd && (g_kv_int8 || (g_kv_q4 && g_kv_fp4))) {
+        const int64_t ring_blocks = ssd_ring_blocks(g, s, fmt, p.pages);
+        // INT8 scales (128 B/block) stay resident in pinned host RAM; NVFP4 packs inline E4M3 scales inside each block.
+        const uint64_t scale_bytes = g_kv_int8 ? (uint64_t) p.pages * 128ULL : 0ULL;
+        return (uint64_t) ring_blocks * basalt::kernels::kv_block_bytes(s, fmt) + 4 * 256 + scale_bytes;
+    }
+    return (uint64_t) p.pages * basalt::kernels::kv_block_bytes(s, fmt) + 4 * 256;
 }
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
@@ -488,14 +514,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.host = basalt::kernels::KvHostPools{};
     const bool ssd_fp4 = st.kv_q4 && st.kv_fp4;
     if (p.mode == 1 && g_kv_ssd && (st.kv_int8 || ssd_fp4)) {
-        // Perf P3: cap the write-ring by the pinned-RAM budget so a small --kv-ram-mib (or many QSA layers) does
-        // not pin a fixed 1024 blocks/layer. The ring must still hold the 16-block decode flush batch plus the
-        // uncommitted tail, so floor it at 64; the budget is split across the QSA layers that share it.
-        const int64_t n_qsa_ring = std::max<int64_t>(1, g.n_layers - g.n_gdn_layers());
-        const int64_t ring_budget = (int64_t) ((uint64_t) g_kv_ram_mib * 1024ULL * 1024ULL /
-                                               (uint64_t) basalt::kernels::kv_block_bytes(s, qsa_kv_format(st)) /
-                                               (uint64_t) n_qsa_ring);
-        const int64_t ring_blocks = std::min<int64_t>(pages, std::max<int64_t>(64, std::min<int64_t>(g_kv_ssd_ring_blocks, ring_budget)));
+        const int64_t ring_blocks = ssd_ring_blocks(g, s, qsa_kv_format(st), pages);
         const uint64_t rrows = (uint64_t) ring_blocks * s.n_head_kv * s.page_size;
         const uint64_t bytes = (uint64_t) ring_blocks * basalt::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
         uint8_t* h = nullptr;
@@ -570,7 +589,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         }
     } else if (p.mode != 0) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
-        const uint64_t bytes = (uint64_t) pages * basalt::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
+        const uint64_t bytes = qsa_state_host_bytes(g, max_cells, ring_cells);
         uint8_t* h = nullptr;
         uint8_t* d = nullptr;
         if (cudaHostAlloc((void**) &h, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
