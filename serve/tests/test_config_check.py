@@ -63,6 +63,25 @@ class ConfigCheck(unittest.TestCase):
         errors = self.check({"version": 2, "models": [{"model": "m", "max-context": "1.5"}]})
         self.assertEqual([e["path"] for e in errors], ["models[0]"])
 
+    def test_a_negative_int_is_left_to_the_engines_minimum(self):
+        # the engine raises a value under the flag's minimum to it; the check must not refuse it
+        self.assertEqual(self.check({"version": 2, "engine": {"prompt-cache": -4},
+                                     "models": [{"model": "m"}]}), [])
+
+    def test_an_engine_integer_overflow_or_non_decimal_word_is_refused(self):
+        for bad in ("999999999999999999999999", "+2", "1_000"):
+            errors = self.check({"version": 2, "engine": {"max-new": bad}, "models": [{"model": "m"}]})
+            self.assertEqual([(e["path"], e["message"]) for e in errors],
+                             [("engine", "--max-new needs an integer within range")], bad)
+
+    def test_an_engine_count_uses_the_nonnegative_message(self):
+        for bad in ("8k", -1, 9999999999999):
+            errors = self.check({"version": 2, "engine": {"ram-reserve-mib": bad}, "models": [{"model": "m"}]})
+            self.assertEqual([(e["path"], e["message"]) for e in errors],
+                             [("engine", "--ram-reserve-mib needs a nonnegative integer within range")], bad)
+        self.assertEqual(self.check({"version": 2, "engine": {"ram-reserve-mib": 0, "conversation-cache-slots": 4},
+                                     "models": [{"model": "m"}]}), [])
+
     def test_a_file_that_cannot_be_read(self):
         self.assertEqual(self.check("{")[0]["path"], None)
         self.assertIn("not valid JSON", self.check("{")[0]["message"])
