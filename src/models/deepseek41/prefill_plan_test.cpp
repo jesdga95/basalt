@@ -46,6 +46,24 @@ int main() {
     CHECK(fixed_bytes(d, 1024) < fixed_bytes(d, 4096));
 
     constexpr int kLong = 1 << 20;   // tokens of a prompt longer than any chunk
+    // When 16K cannot fit even after releasing every slot, borrow for 8K without crossing the staging threshold.
+    {
+        const uint64_t full = chunk_bytes(d, 16384, kLong);
+        const uint64_t half = chunk_bytes(d, 8192, kLong);
+        constexpr uint64_t target = 512ull << 20;
+        int chunk = 0;
+        CHECK(prompt_loan(d, kLong, full + target, 0, chunk) == full + target && chunk == 16384);
+        CHECK(prompt_loan(d, kLong, full + target - 1, 0, chunk) == half + target && chunk == 8192);
+        for (const uint64_t reserve : {target / 2, target, 2 * target}) {
+            const uint64_t room = full + target + reserve;
+            CHECK(retained_margin(reserve) == target + reserve);
+            CHECK(prompt_loan(d, kLong, room, reserve, chunk) == full + target && chunk == 16384);
+            CHECK(prompt_loan(d, kLong, room - 1, reserve, chunk) == half + target && chunk == 8192);
+            CHECK(prompt_loan(d, kLong, target + reserve, reserve, chunk) == 0 && chunk == 0);
+        }
+        CHECK(prompt_loan(d, 8192, 24 * GiB, 0, chunk) == half + target);
+        CHECK(prompt_loan(d, kLong, target, 0, chunk) == 0 && chunk == 0);
+    }
     // plenty of memory: the full chunk
     Fit f = plan_chunk(d, 24 * GiB, kMargin, kLong);
     CHECK(f.chunk == kMaxChunk && f.error.empty());

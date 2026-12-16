@@ -117,6 +117,19 @@ inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int t
     return f;
 }
 
+// Extra headroom above the configured reserve for bounded prompt loans and optional decode copies.
+constexpr uint64_t kRetainedMargin = 512ull << 20;
+
+constexpr uint64_t retained_margin(uint64_t floor) { return floor + kRetainedMargin; }
+
+/// Include the floor when sizing the chunk. ExpertTier::lend adds it to the loan request itself.
+/// Zero asks the caller to use the full-lend fallback. The allocator checks free memory again after KV growth.
+inline uint64_t prompt_loan(const Dims& d, int tokens, uint64_t room, uint64_t floor, int& chunk) {
+    const uint64_t margin = retained_margin(floor);
+    chunk = plan_chunk(d, room, margin, tokens).chunk;
+    return chunk ? chunk_bytes(d, chunk, tokens) + kRetainedMargin : 0;
+}
+
 /// Positions the caches keep when a new sequence starts with `backed` positions mapped: all of them when giving the
 /// rest back would free little, else `kKeepPositions`.
 inline int64_t keep_positions(int64_t backed, const std::vector<int>& ratios, CacheFormat f) {

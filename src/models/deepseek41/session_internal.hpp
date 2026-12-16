@@ -60,7 +60,7 @@ namespace basalt::models::deepseek41 {
 
 namespace session_detail {
 
-constexpr int kLendTierTokens = 4096;   // a prompt this long reads without the VRAM tier, in larger chunks
+constexpr int kLendTierTokens = 4096;   // a prompt this long may borrow VRAM from the expert tier
 constexpr int kStepTailTokens = 48;     // a short prompt/tail below this runs decode windows beside the tier instead of lending it
 constexpr int kStqStepTailTokens = 128; // STQ/EXL3 packs use a wider decode-window tail threshold to avoid lending the VRAM tier
 
@@ -250,8 +250,8 @@ protected:
 public:
 private:
     // session_prompt.cpp
-    bool make_prefill_fit(int tokens, std::string& err);
-    uint64_t prefill_lend_bytes(int tokens) const;
+    bool make_prefill_fit(int tokens, std::string& err, int retained_chunk = 0);
+    uint64_t prefill_lend_bytes(int tokens, int* retained_chunk = nullptr) const;
     void lend_tiers(uint64_t need_bytes = 0);
     bool ensure_positions(int64_t positions, std::string& err);
     model::Result prompt_failed(const std::string& err, model::Status status = model::Status::Error);

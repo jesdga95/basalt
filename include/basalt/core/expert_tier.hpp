@@ -255,6 +255,12 @@ public:
     /// First the most recently used experts of each layer move into the slots it keeps. False, with nothing given up,
     /// when all of them would not free that much (or without partial_lend). reclaim() maps them again (refilled with restore).
     bool lend(uint64_t bytes);
+    /// Upper bound on local bytes released by lend_all(), including fetch scratch but excluding peer memory.
+    uint64_t lendable_bytes() const {
+        if (!partial_lend()) return 0;
+        return (uint64_t) cache_.mapped_bytes() + (uint64_t) ext_.mapped_bytes() +
+               (uint64_t) fetch_scratch_banks_ * fetch_scratch_bank_bytes_;
+    }
     /// An explicit new --vram-reserve-mib (`mib` < 0: the start's): the one time the size is planned again after the
     /// start. The slots that fit above the new reserve are opened; the response reports them.
     bool replan(int64_t mib, std::string& err);

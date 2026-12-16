@@ -38,10 +38,13 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         {
             if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
             open_prompt_path(plan_tokens);
-            if (plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
+            int retained_chunk = 0;
+            // A continuing non-split read already owns its workspace.
+            if (plan_tokens >= kLendTierTokens && (!prefill_ || split_))
+                lend_tiers(prefill_lend_bytes(plan_tokens, &retained_chunk));
             // the caches take their memory before the prompt workspaces do
             if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
-            if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
+            if (!prefill_ && !make_prefill_fit(plan_tokens, err, retained_chunk)) {
                 // a long context's caches left no room: a short prompt/tail runs decode windows
                 // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
                 if (r.n_tokens < step_tail) {
@@ -258,7 +261,7 @@ model::Result Session::kv_back(int64_t positions) {
 // which it gives back before the next prompt allocates them again.
 // The prompt workspaces for the largest chunk the free memory carries (a long context's caches have taken part of
 // the card). The estimate picks the first size to try, and the free memory left after the allocation confirms it.
-bool Session::make_prefill_fit(int tokens, std::string& err) {
+bool Session::make_prefill_fit(int tokens, std::string& err, int retained_chunk) {
     // one session at a time keeps a short read's workspaces (the tier plans for one set): the holder's go first
     void*& holder = m_.short_prompt_holder();
     if (holder && holder != this) static_cast<Session*>(holder)->release_short_prompt();
@@ -280,7 +283,10 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
     for (int c = 0; c < nc_; ++c)
         if (const core::ExpertTier* tier = op_[(size_t) c]->expert_tier(te)) floor_b = std::max(floor_b, tier->free_floor());
     const bool beside = short_prompt_;
-    const uint64_t margin = std::max(beside ? prefillp::kShortMargin : prefillp::kMargin, floor_b);
+    const auto* main_tier = retained_chunk ? ops_->expert_tier(te) : nullptr;
+    const bool bounded = main_tier && main_tier->partial_lend() && main_tier->slots() > 0;
+    const uint64_t margin = bounded && !beside ? prefillp::retained_margin(floor_b)
+                                              : std::max(beside ? prefillp::kShortMargin : prefillp::kMargin, floor_b);
     // a short read keeps its reusable 1024-token workspace when the tiers leave room for it; when they do not,
     // plan for its own size: the chunk this prompt needs may be smaller and still fit beside them, so the run
     // reads it without lending the VRAM expert tier
@@ -289,6 +295,11 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
     if (beside && !fit.chunk && tokens < plan_t) {
         plan_t = tokens;
         fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
+    }
+    // If KV growth used the headroom, retry with more slots released before reducing the chunk.
+    if (bounded && fit.chunk < retained_chunk) {
+        err = "deepseek41: insufficient room for the planned chunk beside retained experts";
+        return false;
     }
     if (!fit.chunk) {
         err = "deepseek41: " + fit.error;
@@ -300,26 +311,43 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         void* sts[2] = {stream_on(0), stream_on(head_)};
         prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e) : make_prefill(m_, *op_[0], stream_on(0), cap, e);
         const uint64_t after = prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + margin;
+        uint64_t remaining = 0;
         bool fits = prefill_ != nullptr;
         for (int c = 0; fits && c < nc_; ++c) {
             uint64_t f = 0;
             std::string w;
             fits = core::device_memory(m_.card_device(c), f, total_b, w) && f >= after;
+            remaining = f;
         }
         if (fits) {
             cudaGetLastError();   // a larger size that did not fit left its error behind
+            if (!split_ && tokens >= kLendTierTokens) {
+                if (const core::ExpertTier* tier = ops_->expert_tier(te))
+                    basalt::log::info("basalt deepseek41", "prefill workspace: %d tokens, %lld main GPU expert slots retained, "
+                                      "%llu MiB free, %llu MiB margin", cap, (long long) tier->slots(),
+                                      (unsigned long long) (remaining >> 20), (unsigned long long) (margin >> 20));
+            }
             if (short_prompt_) holder = this;
             return true;
         }
         prefill_.reset();
         if (!e.empty()) err = e;
+        if (bounded && cap == retained_chunk) break;
     }
     if (err.empty()) err = "deepseek41: not enough free device memory for the prompt workspaces";
     return false;
 }
 
-uint64_t Session::prefill_lend_bytes(int tokens) const {
+uint64_t Session::prefill_lend_bytes(int tokens, int* retained_chunk) const {
     const prefillp::Dims d = m_.prompt_dims();
+    // Only the first estimate can keep extra copies. Retries must still be able to release the entire tier.
+    if (retained_chunk && !split_) {
+        std::string why;
+        const core::ExpertTier* tier = ops_->expert_tier(why);
+        uint64_t free_b = 0, total_b = 0;
+        if (tier && tier->partial_lend() && core::device_memory(m_.card_device(0), free_b, total_b, why))
+            return prefillp::prompt_loan(d, tokens, free_b + tier->lendable_bytes(), tier->free_floor(), *retained_chunk);
+    }
     int c = prefillp::kMaxChunk;
     while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
     return prefillp::chunk_bytes(d, c, tokens) + prefillp::kMargin + (256ull << 20);
