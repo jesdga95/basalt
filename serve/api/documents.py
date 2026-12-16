@@ -363,15 +363,21 @@ _R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 _PR = "{http://schemas.openxmlformats.org/package/2006/relationships}"
 
 
+def _archive(data: bytes) -> zipfile.ZipFile:
+    """The zip archive of `data`, refused before its central directory is read when it lists too many entries:
+    reading it allocates an object for every record, and the count in the end record is only a claim. Every record
+    starts with its signature, so the signatures are an upper bound on the entries."""
+    if data.count(b"PK\x01\x02") > MAX_OFFICE_ENTRIES:
+        raise ValueError(f"an Office archive has too many entries (more than {MAX_OFFICE_ENTRIES})")
+    return zipfile.ZipFile(io.BytesIO(data))
+
+
 def _office_kind(data: bytes) -> str | None:
     if not data.startswith(b"PK\x03\x04"):
         return None
     try:
-        with zipfile.ZipFile(io.BytesIO(data)) as z:
-            infos = z.infolist()
-            if len(infos) > MAX_OFFICE_ENTRIES:
-                raise ValueError(f"an Office archive has too many entries (more than {MAX_OFFICE_ENTRIES})")
-            names = {i.filename for i in infos}
+        with _archive(data) as z:
+            names = {i.filename for i in z.infolist()}
     except (zipfile.BadZipFile, ValueError) as e:
         if isinstance(e, ValueError) and "too many entries" in str(e):
             raise
@@ -385,11 +391,8 @@ def _office_kind(data: bytes) -> str | None:
 def _read_office(data: bytes, name: str, kind: str) -> tuple[str, str]:
     """(text, the frame's count attribute) of a Word, PowerPoint or Excel file."""
     try:
-        with zipfile.ZipFile(io.BytesIO(data)) as z:
-            infos = z.infolist()
-            if len(infos) > MAX_OFFICE_ENTRIES:
-                raise ValueError(f"document {name!r}: too many entries in the {kind} archive (limit {MAX_OFFICE_ENTRIES})")
-            names = {i.filename for i in infos}
+        with _archive(data) as z:
+            names = {i.filename for i in z.infolist()}
             state = [0, 0]   # [cumulative unpacked bytes read, XML parts read]
             part = lambda path: _xml(z, path, state)   # noqa: E731
             if kind == "docx":
