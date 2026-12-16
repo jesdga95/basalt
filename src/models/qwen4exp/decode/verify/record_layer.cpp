@@ -265,8 +265,7 @@ bool Verifier::WindowRecorder::pre(size_t k) {
     for (size_t j = 0; j < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++j)
         if (v_.df_layers_[j] + 1 == l && (!v_.loop_ || (k > 0 && steps[k - 1].layer == v_.df_layers_[j] &&
             steps[k - 1].final)))
-            cudaMemcpy2DAsync(v_.df_taps_ + j * N, (size_t) v_.df_ld_ * sizeof(float), v_.mixed_, (size_t) N * sizeof(float),
-                              (size_t) N * sizeof(float), (size_t) n, cudaMemcpyDeviceToDevice, cs);
+            copy_2d_to_mapped(v_.df_taps_ + j * N, v_.df_ld_, v_.mixed_, N, n, cs);
     if (gs_ring) {
         if (!read_q8) native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);
         const int64_t r = (int64_t) k;
