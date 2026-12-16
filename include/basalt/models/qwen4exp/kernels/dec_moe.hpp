@@ -21,6 +21,7 @@
 namespace basalt::kernels {
 
 constexpr int kDmCap = 256;          ///< entries per window (one entry per thread of a 256-thread block)
+constexpr int kDmMixMaxT = 12;       ///< rows of a solo window the peer's GDN mixer split holds (the recurrence block keeps a register row a token)
 constexpr int kDmMaxX = 2;           ///< peer cards past the first, each with its own ring, doorbell and done word
 
 /// One ring (layer) as the route kernel publishes it to mapped memory.
@@ -55,7 +56,11 @@ struct DmRouteArgs {
     DmRing* ring_m = nullptr;        ///< mapped: this ring's header
     float* x_m = nullptr;            ///< mapped: this ring's FFN input (written when the CPU has entries)
     void* xq_m = nullptr;            ///< mapped: this ring's q8_1 rows (written when the peer has entries, or `rows`)
-    bool rows = false;               ///< publish the q8_1 rows in every ring (the peer's warm-up predicts from them)
+    bool rows = false;               ///< publish the rows in every ring (the peer's warm-up predicts from them)
+    /// the peers' rows are f16 (the tensor-core experts' activations, DmPeerArgs::xh_m) instead of q8_1: the ring's rows go
+    /// to xh_m as the pairs xt::xh_pos names, rounded to nearest from the FFN input `x`
+    void* xh_m = nullptr;            ///< mapped: this ring's f16 rows
+    bool xh = false;
     uint32_t* host_seq_m = nullptr;  ///< mapped doorbells: the ring is stored once everything above has landed
     uint32_t* peer_seq_m = nullptr;
     uint32_t ring = 0;
@@ -130,6 +135,8 @@ struct DmPeerArgs {
     const DmRing* rings_m = nullptr;             ///< mapped: ring s at rings_m[s]
     const uint8_t* xq_m = nullptr;               ///< mapped: ring s's q8_1 rows at xq_m + s * xq_stride
     size_t xq_stride = 0;
+    const uint8_t* xh_m = nullptr;               ///< mapped (the tile kernel): ring s's f16 rows at xh_m + s * xh_stride
+    size_t xh_stride = 0;
     const volatile uint32_t* seq_m = nullptr;    ///< mapped: low 16 bits the last ring CUDA0 published, bits 16-23 its
                                                  ///< tokens, bit 28 set when it has peer entries, bit 29 when its q8_1
                                                  ///< rows were published anyway (the warm-up's input); UINT32_MAX: stop
@@ -181,9 +188,13 @@ constexpr int kDmDiagWords = 16;
 /// The abort record in words (empty when diag[0] is 0).
 std::string dec_moe_peer_diag(const uint32_t* diag);
 size_t dec_moe_peer_scratch_bytes(int n_embd, int n_ff);
+/// Bytes of a ring's f16 rows (kVerifyDmMaxRows rows of n_embd).
+size_t dec_moe_xh_bytes(int n_embd);
+/// Whether the peer window's tensor-core kernel (DmPeerArgs::xh_m) runs on the current device.
+bool dec_moe_peer_tile_ok();
 /// Blocks the peer kernel runs with on the current device (all co-resident); 0 when it cannot run there.  q2: the
 /// kernel for a model with Q2_0 gate/up layers.
-int dec_moe_peer_blocks(bool q2 = false);
+int dec_moe_peer_blocks(bool q2 = false, bool tile = false);
 /// Whether the persistent kernels cover this layer's expert formats (`up_type`: the up rows' type, -1 for gu_type's).
 /// `peer`: the peer card's kernel too (experts up to 640 wide, in 32-value steps); without it CUDA0's grouped kernels
 /// take any width they support.
@@ -193,7 +204,7 @@ bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, i
 /// without a peer. The route kernel needs whole 256-value rows.
 bool dec_moe_layer_ok(const basalt::kernels::cpu::NativeFmt& f, bool has_peer);
 /// Launches the peer window (cooperative) on `stream` of the current device; false on a launch error.
-bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool q2 = false);
+bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool q2 = false, bool tile = false);
 /// Entries one dec_moe_table_put launch carries in its arguments.
 constexpr int kDmTablePutMax = 320;
 /// Changes to a device table of blob addresses: tab[idx[i]] = val[i] for i < n.

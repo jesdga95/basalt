@@ -1,58 +1,22 @@
 // src/models/deepseek41/pack.cpp - reads the DeepSeek-V4.1 pack's meta section.
 #include "models/deepseek41/pack.hpp"
 
+#include "basalt/model/pack_json.hpp"
 #include "models/deepseek41/engram_rows.hpp"
 
 #include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
+#include <string_view>
 
 namespace basalt::models::deepseek41 {
 namespace {
 
 using core::Json;
-
-double num_or(const Json* j, double d) { return j && j->is_number() ? j->num() : d; }
+using namespace basalt::model::pack_json;
 
 const Json* member(const Json& o, const char* k) { return o.get(k); }
-
-std::vector<double> numbers(const Json* j) {
-    std::vector<double> v;
-    if (j && j->is_array())
-        for (const Json& x : j->items) v.push_back(x.num());
-    return v;
-}
-
-std::vector<uint64_t> unsigneds(const Json* j) {
-    std::vector<uint64_t> v;
-    if (j && j->is_array())
-        for (const Json& x : j->items) v.push_back(x.u64());
-    return v;
-}
-
-// The meta parser keeps only the head of long arrays; the Engram token map (one entry per vocabulary id) is read
-// from the raw text.
-bool read_int_array(const std::string& text, const char* key, std::vector<int32_t>& out) {
-    const std::string needle = std::string("\"") + key + "\"";
-    size_t p = text.find(needle);
-    if (p == std::string::npos) return false;
-    p = text.find('[', p);
-    if (p == std::string::npos) return false;
-    ++p;
-    out.clear();
-    const char* s = text.c_str();
-    while (p < text.size()) {
-        while (p < text.size() && (s[p] == ' ' || s[p] == ',' || s[p] == '\n')) ++p;
-        if (p >= text.size() || s[p] == ']') break;
-        char* end = nullptr;
-        const long long v = std::strtoll(s + p, &end, 10);
-        if (end == s + p) return false;
-        out.push_back((int32_t) v);
-        p = (size_t) (end - s);
-    }
-    return !out.empty();
-}
 
 }  // namespace
 
@@ -62,9 +26,11 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     p.experts.clear();
     p.experts_range = {};
     p.engram = {};
+    p.gguf_path.clear();
     p.vision = {};
     p.dspark = {};
-    if (!p.file.open(path, err) || !p.file.load_meta(err)) return false;
+    if (!p.file.open(path, err, true) || !p.file.load_meta(err)) return false;
+    p.gguf_path = p.file.find("gguf") != nullptr ? p.file.find("gguf")->path : path;
     const Json& meta = p.file.meta();
     const Json* arch = meta.get("arch");
     if (!arch || !arch->is_string() || arch->s != "deepseek41") {
@@ -133,6 +99,45 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         return false;
     }
 
+    // Tensors whose kernels read raw F32 (type 0) or BF16 (type 30) directly without a quantized matvec path.
+    // Keep in sync with F32_GLOBAL / F32_LAYER / F32_OR_BF16_LAYER / BF16_LAYER in tools/convert/arch/deepseek41.py.
+    const auto validate_tensor_type = [&](const std::string& name, int type) -> bool {
+        const char* want = nullptr;
+        bool ok = true;
+        if (name == "output_norm.weight") {
+            ok = type == 0;
+            want = "F32 (type 0)";
+        } else if (name.compare(0, 4, "blk.") == 0) {
+            size_t i = 4;
+            while (i < name.size() && name[i] >= '0' && name[i] <= '9') ++i;
+            if (i > 4 && i < name.size() && name[i] == '.') {
+                const std::string_view suf(name.data() + i + 1, name.size() - i - 1);
+                if (suf == "attn_norm.weight" || suf == "ffn_norm.weight" || suf == "attn_kv_a_norm.weight" ||
+                    suf == "attn_q_a_norm.weight" || suf == "attn_compressor_norm.weight" || suf == "indexer.k_norm.weight" ||
+                    suf == "attn_sinks.weight" || suf == "engram_gate.weight" || suf == "exp_probs_b.bias" ||
+                    suf == "exp_probs_b_vl.bias" || suf == "hc_attn_fn.weight" || suf == "hc_attn_scale.weight" ||
+                    suf == "hc_attn_base.weight" || suf == "hc_ffn_fn.weight" || suf == "hc_ffn_scale.weight" ||
+                    suf == "hc_ffn_base.weight") {
+                    ok = type == 0;
+                    want = "F32 (type 0)";
+                } else if (suf == "ffn_gate_inp.weight") {
+                    ok = type == 0 || type == 30;
+                    want = "F32 (type 0) or BF16 (type 30)";
+                } else if (suf == "attn_compressor_kv.weight" || suf == "attn_compressor_gate.weight" ||
+                           suf == "indexer.attn_k.weight" || suf == "indexer.attn_q_b.weight" ||
+                           suf == "indexer.proj.weight") {
+                    ok = type == 30;
+                    want = "BF16 (type 30)";
+                }
+            }
+        }
+        if (!ok) {
+            err = path + ": tensor " + name + " has ggml type " + std::to_string(type) + ", expected " + want;
+            return false;
+        }
+        return true;
+    };
+
     // tensors; offsets are relative to the section a tensor names (the GGUF section by default)
     for (const auto& [name, t] : tj->members) {
         if (!t.is_object()) {
@@ -147,6 +152,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         TensorRef r;
         r.name = name;
         r.type = (int) num_or(t.get("type_id"), 0);
+        if (!validate_tensor_type(name, r.type)) return false;
         if (const Json* sh = t.get("shape"); sh && sh->is_array())
             for (const Json& d : sh->items) r.shape.push_back(d.u64());
         const Json* bytes_j = t.get("bytes");
@@ -312,6 +318,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": meta.engram is missing rows, row_bytes or row_values";
             return false;
         }
+        e.path = sec->path;
         e.file_offset = sec->offset;
         e.rows = rows_j->u64();
         const uint64_t row_bytes_u = rb_j->u64();
@@ -370,7 +377,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         }
         std::vector<uint8_t> raw;
         if (!p.file.read("meta", raw, err)) return false;
-        if (!read_int_array(std::string(raw.begin(), raw.end()), "deepseek41.engram.token_map", h.token_map)) {
+        if (!int_array(std::string(raw.begin(), raw.end()), "deepseek41.engram.token_map", h.token_map)) {
             err = path + ": the Engram token map is missing";
             return false;
         }

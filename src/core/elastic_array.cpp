@@ -29,7 +29,13 @@ ElasticArray::~ElasticArray() {
         return;
     }
     if (cudaDeviceSynchronize() != cudaSuccess) return;
-    for (const Extent& e : extents_) vmm::unmap(base_ + e.off, e.bytes, e.handle);
+    for (const Extent& e : extents_) {
+        if (reservoir_) {
+            if (vmm::unmap_only(base_ + e.off, e.bytes)) reservoir_->give(e.handle);
+        } else {
+            vmm::unmap(base_ + e.off, e.bytes, e.handle);
+        }
+    }
     if (host_mapped_) vmm::unmap_host(base_ + device_end_, reserved_ - device_end_);
     vmm::release_range(base_, reserved_);
 }
@@ -91,6 +97,13 @@ bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules
     return true;
 }
 
+uint64_t ElasticArray::span(uint64_t bytes) const {
+    if (!base_ || plain_ || gran_ == 0 || step_ == 0 || bytes == 0 || bytes > reserved_) return 0;
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    const uint64_t rounded = bytes <= kMax - (step_ - 1) ? (bytes + step_ - 1) / step_ * step_ : reserved_;
+    return std::min(device_end_, rounded);
+}
+
 uint64_t ElasticArray::growth(uint64_t bytes) const {
     if (!base_ || plain_ || gran_ == 0 || step_ == 0 || bytes <= backed_ || bytes > reserved_) return 0;
     constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
@@ -119,7 +132,7 @@ bool ElasticArray::back_host(uint64_t bytes, std::string& err, void* stream) {
     return true;
 }
 
-bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream) {
+bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream, KvReservoir* reservoir) {
     out_of_memory_ = false;
     if (unusable_) {
         err = "the array's backing is uncertain";
@@ -134,6 +147,13 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
     if (n == 0) return back_host(bytes, err, stream);
     const OnDevice on_device(device_);
     const uint64_t want = backed_ + n;
+    // the first extent decides where the array's pages come from until it holds none again: its extents are all the
+    // reservoir's one-granule pages or all its own mappings
+    if (extents_.empty()) reservoir_ = reservoir != nullptr && reservoir->active() && reservoir->granule() == gran_ ? reservoir : nullptr;
+    if (reservoir_) {
+        if (!ensure_paged(n, keep_free, err, stream, *reservoir_)) return false;
+        return back_host(bytes, err, stream);
+    }
     if (keep_free > 0) {
         uint64_t free_b = 0, total_b = 0;
         std::string why;
@@ -164,7 +184,64 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
     return back_host(bytes, err, stream);
 }
 
-void ElasticArray::trim(uint64_t bytes) {
+bool ElasticArray::ensure_paged(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir& res) {
+    const uint64_t pages = n / gran_;
+    if (keep_free > 0) {   // only the pages the floor cannot give are new device memory
+        const uint64_t fresh = pages > res.free_pages() ? (pages - res.free_pages()) * gran_ : 0;
+        uint64_t free_b = 0, total_b = 0;
+        std::string why;
+        if (fresh > 0) {
+            if (!device_memory(-1, free_b, total_b, why)) {
+                err = "cannot read the free device memory: " + why;
+                return false;
+            }
+            if (keep_free > free_b || fresh > free_b - keep_free) {
+                err = "the VRAM reserve of " + std::to_string(keep_free >> 20) + " MiB stays free";
+                return false;
+            }
+        }
+    }
+    const uint64_t start = backed_;
+    const size_t first = extents_.size();
+    const auto undo = [&] {   // the pages mapped so far go back; the extents past `first` are this call's
+        while (extents_.size() > first) {
+            const Extent& e = extents_.back();
+            if (!vmm::unmap_only(base_ + e.off, e.bytes)) {   // still mapped: its record stays and its page is not given back
+                unusable_ = true;
+                return;
+            }
+            res.give(e.handle);
+            extents_.pop_back();
+        }
+    };
+    for (uint64_t i = 0; i < pages; ++i) {
+        const unsigned long long h = res.take(&out_of_memory_);
+        if (!h) {
+            undo();
+            err = out_of_memory_ ? "out of device memory for the array" : "the array's new backing could not be created";
+            return false;
+        }
+        if (!vmm::map_handle(base_ + start + i * gran_, gran_, h)) {
+            res.give(h);
+            undo();
+            unusable_ = true;   // a failed map may leave the range in an unknown state
+            err = "the array's new backing could not be mapped";
+            return false;
+        }
+        extents_.push_back({start + i * gran_, gran_, h});
+    }
+    bool idle = false;
+    if (!clear_extent(base_ + start, n, idle, (cudaStream_t) stream)) {
+        if (!idle) unusable_ = true;   // work may still touch the pages: they stay mapped and recorded
+        else undo();
+        err = "cannot initialize the array's new backing";
+        return false;
+    }
+    backed_ = start + n;
+    return true;
+}
+
+void ElasticArray::trim(uint64_t bytes, KvReservoir*) {
     if (unusable_ || plain_ || !base_) return;
     const bool host_goes = host_mapped_ && bytes <= device_end_;
     if (!host_goes && (extents_.empty() || extents_.back().off < bytes)) return;
@@ -182,10 +259,11 @@ void ElasticArray::trim(uint64_t bytes) {
     }
     while (!extents_.empty() && extents_.back().off >= bytes) {
         const Extent& e = extents_.back();
-        if (!vmm::unmap(base_ + e.off, e.bytes, e.handle)) {   // its record stays: the range is not reused
+        if (reservoir_ ? !vmm::unmap_only(base_ + e.off, e.bytes) : !vmm::unmap(base_ + e.off, e.bytes, e.handle)) {   // its record stays: the range is not reused
             unusable_ = true;
             break;
         }
+        if (reservoir_) reservoir_->give(e.handle);
         extents_.pop_back();
     }
     backed_ = std::min(backed_, extents_.empty() ? 0 : extents_.back().off + extents_.back().bytes);

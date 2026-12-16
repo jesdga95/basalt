@@ -1,7 +1,7 @@
 // tests/models/qwen4exp/kernels/qsa_prompt_attn_parity.cpp - the tensor-core prompt attention (qsa_prompt_attn.hpp)
 // against the FP32 kernel it replaces (`qsa_decode_attn_batch`) and an FP64 host reference (GPU, synthetic, no model).
 //
-// Int8, FP16 and Q4_0 pools with random codes, scales and queries; selections shaped like the prompt path's (the 2,051
+// Int8, FP16 and NVFP4 pools with random codes, scales and queries; selections shaped like the prompt path's (the 2,051
 // widest, a recent window plus older cells that drift slowly from one query to the next, so neighbours share most
 // of them as they do in a real prompt; short contexts take every cell). Checks:
 //   1. against FP64, the new kernel's error is no larger than a small multiple of the old kernel's (both FP32 math);
@@ -12,10 +12,16 @@
 //   4. int8, fp16 and NVFP4 KV: the gated entry (`qsa_prompt_attn_gated`) is bitwise the unfused sequence - for
 //      NVFP4 rotate q, the warp kernel on the rotated copy, rotate the output back, `gate_attn` - and for NVFP4
 //      both sides are timed;
+//   5. int8: the union prompt kernel reads a group stored with an inf scale as zero - every output value finite;
 // then times both over a prompt chunk (the old one in batches of 32, as src/models/qwen4exp/prefill/qsa.cpp calls it).
 // NVFP4 KV runs once per case on the v3 warp kernel with int8/fp16's thresholds (vs FP64 <= 1.5e-3 x scale,
 // new vs old <= 2e-3 x scale). It takes batch independence bitwise and prints its output hash; the other
 // formats' hashes must not move.
+// Non-finite outputs are a FAIL, not samples the max() comparisons would silently skip (std::max(a, NaN) keeps
+// a): every kernel output - the fp32 buffers, the sub-batch copies and the gated FP16 buffers - is counted, and
+// any non-finite value fails the case. The self-test hook below (BASALT_PARITY_MUTATE_NAN_Q) poisons one query's
+// input so the kernels produce NaN on purpose: the case must FAIL, where the max() comparisons alone would pass
+// it (both sides NaN, every difference NaN, memcmp sees identical bits).
 // Usage: qsa_prompt_attn_parity [context=32768] [queries=2048] [reps=5]
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
@@ -32,6 +38,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -62,14 +69,14 @@ uint64_t fnv1a(const void* p, size_t bytes) {
 }
 
 int run(int fmt, int64_t ctx, int64_t nq, int reps) {
-    // fmt 1 int8, 0 fp16, 2 q4_0, 3 NVFP4
-    if (fmt == 2 || fmt == 3) {   // Q4_0 and NVFP4 KV need int8 tensor cores: without them the dispatcher keeps the old kernel
+    // fmt 1 int8, 0 fp16, 3 NVFP4
+    if (fmt == 3) {
         int dev = 0, major = 0;
         ck(cudaGetDevice(&dev), "device");
         ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cc");
         if (major < 8) {
             std::printf("SKIP %s ctx %lld: the tensor-core kernel needs int8 tensor cores (this device: compute capability major %d)\n",
-                        fmt == 3 ? "nvfp4" : "q4_0",
+                        "nvfp4",
                         (long long) ctx, major);
             return 0;
         }
@@ -84,31 +91,14 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
     // pools; page table a shuffled permutation (the readers must follow it)
     std::vector<int8_t> kq, vq;
     std::vector<uint16_t> ks, vs, kh, vh;
-    std::vector<uint8_t> k4, v4;   // q4_0 / NVFP4: 8 blocks of 18 bytes per row (kv_q4.hpp)
-    std::vector<k::block_q4_0> kf4, vf4;   // NVFP4: the same slots holding valid blocks (nvfp4_oracle.hpp)
-    constexpr int64_t B4 = 18, ROW4 = 8 * B4;
-    if (fmt == 2 || fmt == 3) {
-        std::uniform_int_distribution<int> byte(0, 255);
-        // the scales as a q4_0 pool holds them: signed (ggml's d = max / -8) and spread over two decades, so a chunk's
-        // cells mix signs and magnitudes (a positive-only bound on them overflowed FP16 on real K/V)
-        std::uniform_real_distribution<float> lg(std::log(0.01f), std::log(1.0f));
-        auto sc4 = [&](std::mt19937& r) { return std::exp(lg(r)) * (byte(r) & 1 ? -1.0f : 1.0f); };
-        if (fmt == 3) {   // NVFP4: random normals packed with the encoder the append kernels use, so the pools hold
-                          // what a real run would (nvfp4_oracle.hpp mirrors kv4_group_scale / kv4_group_code)
-            kf4.resize(rows * 8); vf4.resize(rows * 8);
-            std::vector<float> vals(32);
-            for (auto* pool : {&kf4, &vf4})
-                for (auto& b : *pool) {
-                    for (auto& x : vals) x = nd(rng) * 1.5f;
-                    nvfp4::block_from_values(vals.data(), b);
-                }
-        }
-        k4.resize(rows * ROW4); v4.resize(rows * ROW4);
-        for (auto* pool : {&k4, &v4})
-            for (int64_t b = 0; b < rows * 8; ++b) {
-                const uint16_t d = f2h(sc4(rng));
-                std::memcpy(pool->data() + b * B4, &d, 2);
-                for (int j = 0; j < 16; ++j) (*pool)[b * B4 + 2 + j] = (uint8_t) byte(rng);
+    std::vector<k::block_q4_0> kf4, vf4;
+    if (fmt == 3) {
+        kf4.resize(rows * 8); vf4.resize(rows * 8);
+        std::vector<float> vals(32);
+        for (auto* pool : {&kf4, &vf4})
+            for (auto& b : *pool) {
+                for (auto& x : vals) x = nd(rng) * 1.5f;
+                nvfp4::block_from_values(vals.data(), b);
             }
     } else if (fmt == 1) {
         kq.resize(rows * HD); vq.resize(rows * HD); ks.resize(rows * 4); vs.resize(rows * 4);
@@ -129,6 +119,10 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
     std::vector<int32_t> ids((size_t) (nq * cap), 0), steps((size_t) (nq * k::kStepCount), 0);
     std::vector<float> q((size_t) (nq * NH * HD));
     for (auto& x : q) x = nd(rng) * 2.0f;
+    // mutation self-test (BASALT_PARITY_MUTATE_NAN_Q): one poisoned query reaches every kernel input path - the
+    // max-prescale skips it (fmaxf ignores NaN), the products stay NaN, and the outputs come back non-finite.
+    // The finite checks below must FAIL this run; without them it PASSES (see the header note).
+    if (std::getenv("BASALT_PARITY_MUTATE_NAN_Q") != nullptr) q[0] = std::numeric_limits<float>::quiet_NaN();
     std::vector<int32_t> old_cells;
     for (int64_t i = 0; i < nq; ++i) {
         const int64_t pos = ctx - nq + i, nkv = pos + 1;
@@ -158,24 +152,13 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
         std::copy(v.begin(), v.end(), sel);
     }
     k::QsaAttnPools pl;
-    if (fmt == 2) { pl.k_q4 = up(k4); pl.v_q4 = up(v4); }
-    else if (fmt == 3) {
+    if (fmt == 3) {
         pl.k_q4 = reinterpret_cast<uint8_t*>(up(kf4));
         pl.v_q4 = reinterpret_cast<uint8_t*>(up(vf4));
         pl.kv_fp4 = true;
     }
     else if (fmt == 1) { pl.k_q = up(kq); pl.v_q = up(vq); pl.k_scale = up(ks); pl.v_scale = up(vs); }
     else { pl.k_pool = up(kh); pl.v_pool = up(vh); }
-    // a q4_0 value: block d / 32 of the row, element j = d % 32 in the low nibble of byte j (j < 16), else the high
-    // nibble of byte j - 16, minus 8, times the block's scale
-    auto q4v = [&](const std::vector<uint8_t>& pool, int64_t row, int64_t d) {
-        const uint8_t* blk = pool.data() + row * ROW4 + (d / 32) * B4;
-        uint16_t sc;
-        std::memcpy(&sc, blk, 2);
-        const int j = (int) (d % 32);
-        const int code = j < 16 ? (blk[2 + j] & 0x0F) : (blk[2 + j - 16] >> 4);
-        return (double) (code - 8) * h2f(sc);
-    };
     // an NVFP4 value: decoded the way a reader does (nvfp4_oracle.hpp value_of, mirroring the gather/attention decode)
     auto f4v = [&](const std::vector<k::block_q4_0>& pool, int64_t row, int64_t d) {
         return nvfp4::value_of(pool[row * 8 + d / 32], (int) (d % 32));
@@ -206,6 +189,13 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
     std::vector<float> o((size_t) (nq * NH * HD)), nw(o.size());
     ck(cudaMemcpy(o.data(), d_old, o.size() * 4, cudaMemcpyDeviceToHost), "down");
     ck(cudaMemcpy(nw.data(), d_new, nw.size() * 4, cudaMemcpyDeviceToHost), "down");
+    // a non-finite kernel output fails the case: the max() comparisons below would silently skip it
+    const auto nonfinite = [](const std::vector<float>& v) {
+        size_t k = 0;
+        for (float x : v) k += std::isfinite(x) ? 0 : 1;
+        return k;
+    };
+    const size_t bad_new = nonfinite(nw), bad_old = nonfinite(o);
     // 1. FP64 reference on a sample of queries
     double err_old = 0, err_new = 0, ref_scale = 0;
     for (int64_t i = 0; i < nq; i += std::max<int64_t>(1, nq / 16)) {
@@ -220,7 +210,6 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
                 double a = 0;
                 for (int64_t d = 0; d < HD; ++d) {
                     const double kv = fmt == 3 ? f4v(kf4, row, d)
-                                      : fmt == 2 ? q4v(k4, row, d)
                                       : fmt == 1 ? (double) kq[row * HD + d] * h2f(ks[row * 4 + d / 64]) : h2f(kh[row * HD + d]);
                     a += (double) q[(i * NH + h) * HD + d] * kv;
                 }
@@ -234,7 +223,6 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
                 for (int64_t c = 0; c < w; ++c) {
                     const int64_t cell = sel[c], row = ((int64_t) table[cell / PS] * NKV + kvh) * PS + cell % PS;
                     const double vv = fmt == 3 ? f4v(vf4, row, d)
-                                      : fmt == 2 ? q4v(v4, row, d)
                                       : fmt == 1 ? (double) vq[row * HD + d] * h2f(vs[row * 4 + d / 64]) : h2f(vh[row * HD + d]);
                     a += sco[c] * vv;
                 }
@@ -281,8 +269,10 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
             std::exit(2);
         std::vector<float> sub((size_t) (m * NH * HD));
         ck(cudaMemcpy(sub.data(), d_sub, sub.size() * 4, cudaMemcpyDeviceToHost), "down");
-        const bool eq = std::memcmp(sub.data(), nw.data() + at * NH * HD, sub.size() * 4) == 0;
-        if (!eq) std::printf("  batch of %lld queries from %lld differs from the full chunk\n", (long long) m, (long long) at);
+        const size_t bad_sub = nonfinite(sub);
+        const bool eq = std::memcmp(sub.data(), nw.data() + at * NH * HD, sub.size() * 4) == 0 && bad_sub == 0;
+        if (!eq) std::printf("  batch of %lld queries from %lld differs from the full chunk%s\n", (long long) m,
+                             (long long) at, bad_sub ? " (non-finite values)" : "");
         same &= eq;
         cudaFree(d_sub);
     }
@@ -326,8 +316,19 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
         std::vector<uint16_t> ga((size_t) (nq * NH * HD)), gb(ga.size());
         ck(cudaMemcpy(ga.data(), d_a, ga.size() * 2, cudaMemcpyDeviceToHost), "down");
         ck(cudaMemcpy(gb.data(), d_b, gb.size() * 2, cudaMemcpyDeviceToHost), "down");
-        const bool eq = ga == gb;
-        if (!eq) std::printf("  the gated entry differs from attention + gate_attn\n");
+        const auto nonfinite16 = [](const std::vector<uint16_t>& v) {
+            size_t k = 0;
+            for (uint16_t b : v) {
+                __half h;
+                *reinterpret_cast<uint16_t*>(&h) = b;
+                k += std::isfinite(__half2float(h)) ? 0 : 1;
+            }
+            return k;
+        };
+        const size_t bad_ga = nonfinite16(ga), bad_gb = nonfinite16(gb);
+        const bool eq = ga == gb && bad_ga == 0 && bad_gb == 0;
+        if (!eq) std::printf("  the gated entry differs from attention + gate_attn%s\n",
+                             bad_ga || bad_gb ? " (non-finite values)" : "");
         gate_same = eq;
         if (fmt == 3) {   // reps of each, interleaved, so any other load on the GPU hits both sides alike
             cudaEvent_t g0, g1;
@@ -355,23 +356,66 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
         }
         cudaFree((void*) d_qf); cudaFree(d_a); cudaFree(d_b); cudaFree(d_qr); cudaFree(d_at);
     }
-    const bool tc_bounds = fmt != 2;   // int8, fp16 and NVFP4 take the tensor-core bounds, q4_0 the looser 4-bit ones
-    const bool ok1 = tc_bounds ? err_new <= 1.5e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale);
-    const bool ok2 = (tc_bounds ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same && gate_same;
+    // 5. int8: the union prompt kernel (the fast path for the 16-query-head shapes) must read a group stored with
+    //    an inf scale as zero, not as 0 * inf = NaN. The union takes 16 query heads over 2 KV heads and refuses
+    //    other geometries, so the check runs on that shape (the default shapes are Flash-Next's, 24 heads).
+    //    Poison one selected cell's K and V scales, run the union kernel, and require every output value finite.
+    bool union_ok = true;
+    if (fmt == 1) {
+        k::QsaShapes us = s;
+        us.n_head = 16;
+        std::vector<float> uq((size_t) nq * us.n_head * HD);
+        for (auto& x : uq) x = nd(rng) * 2.0f;
+        const float* d_uq = up(uq);
+        const int32_t cell = ids[0];   // query 0's first selected cell: in tile 0's union, KV head 0
+        const int64_t row = ((int64_t) table[cell / PS] * NKV + 0) * PS + cell % PS;
+        const uint16_t inf_scale = 0x7C00;
+        ck(cudaMemcpy((char*) pl.k_scale + row * 4 * 2, &inf_scale, 2, cudaMemcpyHostToDevice), "poison k scale");
+        ck(cudaMemcpy((char*) pl.v_scale + row * 4 * 2, &inf_scale, 2, cudaMemcpyHostToDevice), "poison v scale");
+        float* d_union = nullptr;
+        ck(cudaMalloc(&d_union, (size_t) nq * us.n_head * HD * 4), "malloc");
+        void* d_uscratch = nullptr;
+        const uint64_t uscratch = k::qsa_prompt_union_scratch_bytes(nq);
+        ck(cudaMalloc(&d_uscratch, uscratch), "malloc");
+        if (!k::qsa_prompt_attn_union(d_uq, pl, d_ids, d_steps, cap, us, d_union, nullptr, nullptr, nq, d_uscratch,
+                                      uscratch, nullptr)) {
+            std::fprintf(stderr, "qsa_prompt_attn_union refused the pools\n");
+            std::exit(2);
+        }
+        ck(cudaDeviceSynchronize(), "union");
+        std::vector<float> un((size_t) nq * us.n_head * HD);
+        ck(cudaMemcpy(un.data(), d_union, un.size() * 4, cudaMemcpyDeviceToHost), "down");
+        long badu = 0;
+        for (float f : un) badu += std::isfinite(f) ? 0 : 1;
+        if (badu) {
+            std::printf("  the union kernel read %ld non-finite value(s) from a poisoned group\n", badu);
+            union_ok = false;
+        }
+        cudaFree((void*) d_uq);
+        cudaFree(d_union);
+        cudaFree(d_uscratch);
+    }
+    const bool ok1 = err_new <= 1.5e-3 * ref_scale;
+    const bool ok2 = diff <= 2e-3 * scale && same && gate_same;
+    const bool okf = bad_new == 0 && bad_old == 0;   // every output sample must be finite to mean anything
     const uint64_t hash = fnv1a(nw.data(), nw.size() * sizeof(float));
-    const char* name = fmt == 3 ? "nvfp4" : fmt == 2 ? "q4_0" : fmt == 1 ? "int8" : "fp16";
+    const char* name = fmt == 3 ? "nvfp4" : fmt == 1 ? "int8" : "fp16";
     std::printf("%s %s ctx %lld, %lld queries: vs FP64 old %.3g new %.3g (output scale %.3g); new vs old %.3g (%.2g of "
-                "scale); batch-independent %s; %.3f -> %.3f ms per chunk (%.2fx) hash 0x%016llx\n",
-                ok1 && ok2 ? "PASS" : "FAIL", name,
+                "scale); batch-independent %s; %.3f -> %.3f ms per chunk (%.2fx) hash 0x%016llx%s\n",
+                ok1 && ok2 && okf ? "PASS" : "FAIL", name,
                 (long long) ctx, (long long) nq, err_old,
                 err_new, ref_scale, diff, diff / scale, same ? "yes" : "NO", ms_old / reps, ms_new / reps, ms_old / ms_new,
-                (unsigned long long) hash);
+                (unsigned long long) hash,
+                bad_new || bad_old ? " NON-FINITE OUTPUT" : "");
+    if (bad_new || bad_old)
+        std::printf("  %zu non-finite new-kernel values, %zu old-kernel (a non-finite output is a failure, the "
+                    "error maxima cannot see it)\n", bad_new, bad_old);
     cudaFree((void*) d_ids); cudaFree((void*) d_steps); cudaFree((void*) d_q); cudaFree(d_old); cudaFree(d_new);
     cudaFree(scratch);
     cudaFree((void*) pl.k_q); cudaFree((void*) pl.v_q); cudaFree((void*) pl.k_scale); cudaFree((void*) pl.v_scale);
     cudaFree((void*) pl.k_pool); cudaFree((void*) pl.v_pool); cudaFree((void*) pl.page_table);
     cudaFree((void*) pl.k_q4); cudaFree((void*) pl.v_q4);
-    return ok1 && ok2 ? 0 : 1;
+    return ok1 && ok2 && okf && union_ok ? 0 : 1;
 }
 }  // namespace
 
@@ -387,8 +431,6 @@ int main(int argc, char** argv) {
     int fails = 0;
     fails += run(1, ctx, nq, reps);
     fails += run(0, ctx, nq, reps);   // FP16 KV
-    fails += run(2, ctx, nq, reps);   // Q4_0 KV (mode 4)
-    fails += run(2, 1500, std::min<int64_t>(nq, 1500), reps);
     // NVFP4 KV: the v3 warp kernel, bounded by int8/fp16's thresholds.
     fails += run(3, ctx, nq, reps);
     fails += run(3, 1500, std::min<int64_t>(nq, 1500), reps);

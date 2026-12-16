@@ -4,8 +4,12 @@ Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/basalt
 
 ## Start-up
 
-The page is up at once and the model loads behind it. The header reads `Loading` with the percent over one progress bar for the whole start, which runs from 0 to 100 once; choosing a model in the picker loads it, and the Unload button beside the model name unloads the loaded one until the next request; each reads `Loading…` or `Unloading…` until the server shows the change, and a refused one shows its error in the header. `/health` and `/metrics`
-show the load: `load.percent` and `load.gib`, the GiB placed so far in one figure over every byte the model loads (a card, a second card, RAM, an n-gram table kept in RAM with `ple-io ram`). A failed start-up load ends the server. Requests wait during a load and get a 503 if it fails.
+The page is up at once and the model loads behind it. The top bar reads the model name and its state in one line (`· Ready`, `· 42%` while it loads, `· Offline`); choosing a model in the picker loads it, and each model's row there has a power icon to load or unload it and a sleep icon to sleep or wake it; a refused load or unload shows its error in the bar. `/health` and `/metrics`
+show the load: `load.percent` and `load.gib`, the GiB placed so far in one figure over every byte the model loads (a card, a second card, RAM, an n-gram table kept in RAM with `ple-io ram`). With [`--health-loading 503`](configuration/index.md), `/health` answers 503 with `progress`, `message` and `Retry-After` while a load runs, for a proxy in front that takes any 200 as ready. A failed start-up load ends the server. Requests wait during a load and get a 503 if it fails.
+
+A start refused for its settings (a KV floor, the context or the slots do not fit) exits with code 78, and the server does not
+retry it: the same flags would be refused again. Any other failed start of a later load (a load from the picker, a swap, a
+restart after the engine died) is retried after 15 s: once with several models configured, twice with one.
 
 ## Concurrent requests
 
@@ -17,8 +21,16 @@ reserve less than 64 and one slot reserves least (the start log's expert cache o
 lone request reaches the whole context as a single slot does; the start log's `KV pool` line states the pool's size and the positions
 it holds. When the pool runs short, idle conversations move to the conversation cache first (the longest idle first), then a new request
 waits for a running one to end, and a running slot that cannot grow is preempted (its cells go to RAM and come back as they were).
-`--no-kv-pool` (config `"kv-pool": false`) gives each of `--max-running` slots (2 or more) its own KV for the whole `--max-context`,
-fixed at start: no slot waits for room or parks, at N times the KV.
+`--kv-pool` (config `"kv-pool"`) sets how much of the pool is held from start. `on` (the default) grows and shrinks the pool with its
+conversations. `--kv-pool N` (a count of tokens: `300000`, `300k` or `1M`; k is x1000, M is x1000000) allocates the KV of N tokens at start
+and holds it until exit, a floor: above N the pool grows and shrinks as with `on`, never below N. `--kv-pool full` holds everything the
+pool could need, `--max-running` x `--max-context`, all allocated at start and never trimmed: no slot waits for room or parks, at N times the
+KV, and the process's VRAM stays flat. `--max-context` still caps every conversation, whatever N is. A start whose floor does not fit is
+refused with the numbers and the largest N that does (with that N the start runs). A floor held from start is VRAM the expert tier does not get:
+a small one fits the room the tier leaves for prompts and caches and changes nothing else, a larger one makes the tier smaller (the
+start log says by how much). Qwen4 and Qwen3.8-Flash-Next hold the floor at the end of the start, once the expert cache is placed: a floor
+that fits the VRAM left free beside the cache changes nothing else, a larger one takes the cache's last slots, as the conversations it
+stands for would (the start log says how many), and one that does not fit is refused there.
 
 A request's tokens are the same alone and batched (greedy) when every routed expert is computed on one side: all on the GPU
 (Qwen4-35B-A3B resident) or all on the CPU. With experts split between VRAM and RAM (an expert cache, the CPU pool, the PCIe
@@ -34,6 +46,10 @@ from the turn before it. With one slot and no conversation cache (`--conversatio
 prefix moves the conversation it displaces to RAM, one at a time, if free RAM stays above the larger of
 `--conversation-cache-min-free-mib` (default 2560) and `--ram-reserve-mib`. The conversation's
 next turn resumes from it.
+
+A park the RAM tier has no room for sheds parked conversations first, the ones the eviction policy picks, until its own physical-RAM
+check passes; it is refused only when even an empty tier leaves too little free. The same shed serves an idle slot's conversation
+leaving VRAM. A conversation written to the disk tier is preferred over shedding a park in RAM.
 
 With neither conversation tier enabled, Qwen4 can feed full host K/V allocations from the old park into its replacement
 and prepare missing allocations during decode or idle time. The spare storage is bounded by the live image's
@@ -52,7 +68,9 @@ slot's own tokens even when the model wrote it in other pieces than the tokenize
 ### Session affinity
 
 With several slots, a request that names its session goes to the slot that session's conversation sits in, so the next turn continues
-the K/V already there. The session is the first of these headers that is set, then the request body's `session_id`: `x-llm-flow-id`,
+the K/V already there. A text turn that omits the previous reply's thinking still prefers its session's slot when it
+keeps the latest turn checkpoint. Sharing only the system prompt does not suffice.
+The session is the first of these headers that is set, then the request body's `session_id`: `x-llm-flow-id`,
 `x-claude-code-session-id`, `x-session-id`, `x-session-affinity`, `x-grok-conv-id`, `x-grok-session-id`. A request with none picks a
 slot by the longest shared prefix, then the least recently used. A session may hold several slots: a client may send one session id for a
 session and its parallel subagents (Claude Code's `x-claude-code-session-id`, OpenCode's `X-Session-Id` and `x-session-affinity`, which
@@ -70,7 +88,8 @@ borrows the cache's last slots, and a reply decoding beside it can then differ b
 ## The console log
 
 Every line starts with `[server]`. Values are `key=value`. Start-up prints a legend, a line per model, `ready`, `loaded`, `kv`, `slots`.
-While a prompt is read, a slot prints `pp=<read>/<total>` with the rate. While requests generate, a `live` line appears every 2 s.
+While a prompt is read, a slot prints `pp=<read>/<total>` with the rate. While requests generate, a `live` line appears every 2 s:
+each slot's `t/s` is its mean rate since its first token, and `total` is the slots' rates summed.
 The `kv` line gives the session state (KV cache and recurrent state) each card backs. A model whose slots hold their whole
 context from the start prints its size and tokens. A model whose KV grows with the conversations prints `elastic`:
 
@@ -121,24 +140,31 @@ view, not a transaction across all engine and router state; `/metrics`, `/slots`
 for external clients. Each SSE endpoint permits up to eight concurrent clients. The Logs tab receives live console
 lines from `/api/logs/stream`, reconnects from its last cursor, and reports server restarts or lines lost from the
 bounded buffer. Both log endpoints require the API key when one is configured; the page sends it in the Authorization
-header. The top of the page always shows:
+header. The chat, Salty, the Benchmark, the Share card and the Requests page are on [the web console](console.md). The top of
+the page always shows:
 
 
 - Decode and prefill: the live rate with a 60 s chart; when idle, the last request's decode and the last prompt read of at least 512
-  new tokens (a cached follow-up has no meaningful read rate). The decode number's tooltip has the best decode and the conversation
-  cache; the prefill number's has the last prompt, its prefix cache hit and the best prefill (the fastest read listed when the
-  server has none yet).
-- Experts: where the last request's expert lookups were served (VRAM, a peer card, CPU and RAM, the SSD), as a legend, and a map
+  new tokens (a cached follow-up has no meaningful read rate). While generating, the decode figure is the tokens of the last 2 s
+  summed over every generating request, and the header labels it with the window and the scope; the log's `live` line differs by
+  design: its per-slot rates are means since each request's first token. The decode number's tooltip has the best decode and the
+  conversation cache; the prefill number's has the last prompt, its prefix cache hit and the best prefill (the fastest read listed
+  when the server has none yet).
+- Experts: where the last request's expert lookups were served (VRAM, a peer card, CPU and RAM, the SSD), as a legend that adds up to 100% (the SSD is the share of the request's routed lookups
+  whose expert had to be read from the file, counted once per read; a later lookup of that RAM copy counts as CPU and RAM), and a map
   of 640 experts sampled evenly from every layer (`experts_map`): its colour is where the expert lives now, its brightness how often
   decode looked it up lately, an ember edge a lookup off the GPUs in the last second. A dense model shows its weights by bytes.
   Experts on the SSD turn the heading amber.
 - With no model loaded, a slow field of basalt columns on its own (8 frames a second, paused while the tab is hidden, one still
   frame under reduced motion).
 
-Under it, four tabs (keys `1` to `4`, `L` for the logs, or `#tab=req|slots|hw|logs` in the address):
+Under it, the tabs (the number keys in order, `L` for the logs, or `#tab=req|stats|slots|hw|logs` in the address):
 
-- Requests: the queue, the recent requests, tokens per request, the last request, the best since the server started, the
-  conversation cache (`conversation`: `parked`, `bytes`, `evictions`, `refused`, `restored`, `restored_ms`) and the totals (`totals`).
+- Requests: the queue (each waiting request's API, prompt tokens and wait) and the recent requests, one row each: time, id,
+  the model (several loaded) and slot (several slots), endpoint, duration, prompt tokens, the share from cache, prefill rate,
+  time to first token, output tokens and rate, and with a drafter or routed experts, drafting and where the experts were served.
+- Stats: tokens per request, the last request, the best since the server started, the conversation cache (`conversation`:
+  `parked`, `bytes`, `evictions`, `refused`, `restored`, `restored_ms`) and the totals (`totals`), including when counting began. Saved totals can span previous runs.
 - Slots: a card per slot with its current request, or for an idle slot its last one, its context and its drafting; past four
   slots, compact rows. With no model loaded the cards stay, empty.
 - Hardware: each card's load, power, temperature, VRAM and PCIe traffic, and the CPU, RAM, disk reads, experts in VRAM, driver and
@@ -166,11 +192,39 @@ The engine's own figures, which the server asks for with `STATS` once the engine
   last request boundary. An eviction can still be mapped, and a refill can own a slot before its mapping is published.
   `unaccounted` subtracts the union of mapped and transferring slots and the loaned slots from the allocation. The cumulative
   `skipped_refills` counts cover refusals during primary-to-peer reassignment and reset with the engine.
-- **Prometheus:** `GET /metrics` returns Prometheus text exposition format (`text/plain; version=0.0.4`) when `Accept` asks for `text/plain` or `application/openmetrics-text`, or with `?format=prometheus` (JSON otherwise, so the stats page is unchanged). Every metric is named `basalt_*` (requests, tokens, latency histograms, draft acceptance overall and per position, expert lookups by tier, conversation cache, engine state, GPU/VRAM parts and RAM parts); a dashboard made for another engine's names can use Prometheus relabeling.
+- **Prometheus:** `GET /metrics` returns Prometheus text exposition format (`text/plain; version=0.0.4`) when `Accept` asks for `text/plain` or `application/openmetrics-text`, or with `?format=prometheus` (JSON otherwise, so the stats page is unchanged). Every metric is named `basalt_*` (requests, tokens, latency histograms, draft acceptance overall and per position, expert lookups by tier, conversation cache, engine state, GPU/VRAM parts and RAM parts); a dashboard made for another engine's names can use Prometheus relabeling. [Metrics for sizing a server](metrics.md) lists the queue time, KV refusal, preemption, KV fill and high-water-mark metrics, with ready queries for sizing context against concurrency.
 
 The header word reads `Thinking`, `Answering` or `Tool call` (`live.phase`) while exactly one request runs. The conversation cache
 figures come from the engine's `conversation cache:` lines and clear when the engine unloads, sleeps or restarts; a model that prints
 no line when it parks (DeepSeek) shows them after its first restore, without evictions.
+
+## The page on its own port: `--web-port`
+
+`--web-port N` puts the page on a listener of its own (`--web-host`, default `127.0.0.1`), so the APIs
+can be published (a tunnel, `--host 0.0.0.0`) while the page stays on this PC. The page's port serves the page, `/web/*`,
+the fonts, `/api-monitor`, `/status`, the page's data (`/api/state/stream`, `/api/logs`, `/api/monitor`, the chat's docs routes) and
+the model controls (`/load`, `/unload`, `/sleep`, `/wake`, `/v1/load`, `/v1/unload`, `/models/load`, `/models/unload`,
+`/v1/vram`, `/v1/trace`, `/v1/cache/clear`, `/api/pricing`, `/api/totals-reset`). `--port` serves everything else: `/v1/*`, the Anthropic
+paths, Kobold, the tokenizer routes, `/metrics`, `/props`, `/slots`. Each answers 404 for the other's routes;
+`/health` and `/api/health` answer on both. `--api-key` guards both as on one port: the page loads without it, its data
+needs it. The chat, Salty and the Benchmark call `--port` at the host the browser opened the page by (or at `--host` when
+that is one address other than `--web-host`), and the API port lets the page in through CORS without a `--cors-origin`.
+`--open` opens the page's port. A port in use stops the start, naming its flag, and so do `--web-port` equal to `--port`
+and `--web-host` without `--web-port`.
+
+## Parked conversations hold their RAM
+
+The tier `--conversation-cache-mib` parks conversations in is ordinary host memory, and left alone the OS compresses it to swap the
+moment the machine needs room: the resident expert copy is page-locked through the driver and the checkpoint pool is page-locked for
+its device copies, so parked K/V was the one large host region here that reclaim was free to take. On a 59 GiB box serving one
+220k-token chat beside a 24 GiB resident expert copy, 8.63 of the engine's own 10.64 GiB in swap were parked K/V, and each conversation
+switch came back as 0.45-0.81 GiB/s of major faults for a few seconds (peak 212k pages/s), with memory pressure `full` at up to 33 %
+and the audio daemons faulting beside it. Parked K/V is now page-locked for as long as it stays parked, up to the tier's own size less
+whatever the RAM budget will not spare, and the lock goes back the moment that conversation is restored, evicted or cleared, so the
+locked total follows the parked set. A range the OS refuses (`RLIMIT_MEMLOCK`, or RAM already committed elsewhere) simply stays
+pageable: the conversation parks identically, only slower to bring back, and the park line names the tier's page-locked
+total beside the bytes it parked. The cost is explicit: reclaim goes to the model's page cache instead, so a cold prefill waits on the disk a little
+more; what stops hurting is the switch.
 
 ## Conversations on disk: `--conversation-cache-disk-mib`
 
@@ -204,13 +258,14 @@ them already. A step that still finds no room is refused.
 
 After the given seconds without requests, the engine frees its VRAM (the driver moves the GPU state to host memory). The process and its
 RAM copy of the experts stay (a dense model has no cache to give back first: the driver moves all its GPU state, both cards' on two cards). The next request wakes it in seconds. Linux only. The server stays awake when the GPU state would not fit in
-free RAM with 8 GiB to spare. `--idle-unload` ends the process instead.
+free RAM with 8 GiB to spare. `--idle-unload` ends the process instead. With several models loaded at once, each sleeps or
+unloads after its own idle time.
 
 With several models, [`--model-cache-mib`](configuration/models.md#parking-models-in-ram) keeps a model the router switches away from asleep in RAM in the same way, so its next turn wakes it instead of loading it.
 
 ### External GPU ownership: `POST /sleep` and `POST /wake`
 
-Send an empty JSON object (`{}`), with `Content-Type: application/json` and the configured API key. These controls use
+Send an empty JSON object (`{}`) to hold every loaded model (a model name sleeps one instead, below), with `Content-Type: application/json` and the configured API key. These controls use
 same-origin/trusted-origin checks as `/load`. `/sleep` checkpoints the current model through the same Linux driver
 suspend path as idle sleep and stops its vision sidecar. `200 {"status": "asleep"}` confirms that both have released
 their VRAM. Its process, RAM and conversations remain. Repeated sleep/wake calls are idempotent.
@@ -221,7 +276,19 @@ After explicit sleep, inference, automatic model swaps and `/load` return `503` 
 continues to wake on the next request. An external GPU owner must wait for sleep's `200` before taking the cards and
 release the cards before waking. `/wake` restores the model, its expert cache and its sidecar before replying
 `200 {"status": "awake"}`. It can reload if the process ended; a failed wake retains the external ownership hold.
-With several configured models the hold covers the router, and wake returns to the model that was explicitly slept.
+With several configured models the hold covers the router, and wake returns to the model that was explicitly slept. With
+[several models loaded](configuration/models.md#several-models-loaded-at-once), `/sleep` and `/wake` cover every loaded model.
+
+### One model: `POST /sleep` and `POST /wake` with `{"model": NAME}`
+
+Naming a model sleeps or wakes that model alone, as `--idle-sleep` does it: its VRAM is freed, its process, RAM and
+conversations stay, and its next request wakes it. There is no hold: the other models keep serving, and inference,
+swaps and `/load` go on as usual. Every replica of a pooled model sleeps or wakes. The router runs it between that
+model's requests, never during a swap, an unload, a load or another sleep. The answers are those above: `200` with
+`asleep` or `awake`, `409 busy` while the model has a request running or queued (or another model is swapping or
+unloading), `501 unsupported` when its engine cannot sleep, `503 not loaded` for a model that is not loaded (a wake does
+not load it; a model parked in RAM wakes through `/v1/load` or its next request), and `404` for a name no model answers
+to. The Console's model menu sends these.
 
 `409 {"status": "busy"}` means a request or transition is in progress; retry after it finishes. `501` means suspend
 is unsupported; `503` means insufficient RAM, an unloaded model, or an engine operation failure. Neither confirms
@@ -237,7 +304,8 @@ queued and answered `202 {"status": "pending"}`: it applies when the running req
 wait for it, so steady traffic cannot hold it off. A later POST replaces a queued one (`"replaced": true`). A malformed body is a
 `400`. While the model sleeps, the reserve is kept and applied at the wake (`200 {"status": "asleep"}`), as when it is not loaded.
 `GET /v1/status` shows `vram.pending` (the queued reserve, or `null`), `vram.applied` and `vram.error` (the engine refused
-the queued one).
+the queued one). With [several models loaded](configuration/models.md#several-models-loaded-at-once), every loaded model applies
+the reserve and the answer lists each one's in `models`.
 
 ## Flight recorder: `POST /v1/trace`
 
@@ -255,6 +323,25 @@ and `504` when it did not answer in time. `basalt serve --debug` turns the recor
 says where the dumps go, and `--trace-gap-ms` lets a long decode gap dump it on its own
 ([diagnostics](configuration/diagnostics.md)).
 
+## Emptying the conversation cache: `POST /v1/cache/clear`
+
+The [conversation cache](configuration/index.md#conversation-cache) keeps parked conversations in RAM (`--conversation-cache-mib`)
+and, with `--conversation-cache-dir`, on disk (`--conversation-cache-disk-mib`), so a returning chat does not read its prompt
+again. `POST /v1/cache/clear` with a JSON body (`{}`, `Content-Type: application/json`) empties both tiers of every loaded model
+without stopping the engine, and answers the totals and each model's figures:
+
+```bash
+curl -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8080/v1/cache/clear
+# {"status": "ok", "conversations": 3, "ram_mib": 120, "disk_conversations": 2, "disk_mib": 900, "models": [...]}
+```
+
+Nothing is written to disk on the way. The engine empties the cache between requests, so a request in flight is not touched and
+runs to its end first (between two batch windows when slots decode): the call waits for it. A conversation that left the cache is
+read again by the turn that would have resumed it. What the cache does not hold stays: a slot's own conversation, kept in VRAM for its
+next turn, and the checkpoints of the live conversation. Files of other settings in the same `--conversation-cache-dir` stay too.
+`409` says the model is not loaded or asleep, or has no cache; `503` that the engine cannot be asked and `504` that it did not answer in
+time (it then clears when it reaches the command).
+
 ## Memory floors
 
 Basalt refuses settings that would leave the machine without memory, and never shrinks what you asked for:
@@ -270,7 +357,9 @@ Basalt refuses settings that would leave the machine without memory, and never s
 - While serving, the RAM guard holds the reserve: below it, it parks conversations to disk or drops them. A request waits up to 30 s
   for RAM to return; when it stays low through a whole wait, the next requests start without waiting until it is back above
   the reserve. A running request stops with an error only when RAM is critical (under 1 GiB free, or half the reserve when smaller,
-  or below the reserve under memory pressure). `--ram-reserve-mib 0` turns the guard off.
+  or below the reserve under memory pressure: on Linux, tasks stalling on memory per `/proc/pressure/memory`; on Windows,
+  which keeps no such reading, below the reserve for 10 s straight). The stop names what grew since the engine was ready:
+  other programs, or the engine's own RAM (then lower `--resident-budget-gib`). `--ram-reserve-mib 0` turns the guard off.
 - Experts on the SSD give one warning, the same for every model: `N experts on SSD (X GiB) · free X GiB RAM`. The console
   repeats it and the stats page adds an SSD tier and turns its Experts heading amber.
 - The disk tier keeps its floor a GiB above the reserve.
@@ -278,10 +367,18 @@ Basalt refuses settings that would leave the machine without memory, and never s
 - The automatic RAM copy leaves the adaptive swaps' free places room beside the experts, so they need no setting of
   their own. An explicit `--resident-budget-gib` within the places' own size of the RAM room gives back the coldest
   experts for them: an evicted expert with nowhere to go is not evicted at all, and the tier moves nothing.
+- A page-locked RAM copy plans against what the machine will pin, not only the free RAM: the automatic copy (no
+  `--resident-budget-gib`) also caps its whole arena (the experts, the adaptive swaps' free places and the prompt
+  path's lend region) at 45% of the machine's total RAM. When the cap holds the whole expert set and the places, the
+  lend region stays in what the cap leaves, on a single card only (with `--gpu-mode peer` or another card's experts the
+  complement and the places are pinned alone under the cap, no lend region); otherwise the hottest experts are kept up to the cap, the rest are read
+  from the mapped files and there is no lend region. The start log names the bound (`page-locked complement bounded
+  to ... GiB`). An explicit `--resident-budget-gib` is not lowered by that roof; it is still bounded by the free RAM
+  above the reserve.
 
 ## Vision: `--vision`
 
-`--vision off | dynamic | cpu | <GPU number>` (config: `"vision"` in `server`). The encoder is Basalt's own, and all modes give bitwise
+`--vision off | dynamic | cpu | <GPU number>` (config: `"vision"` in a model entry or in the top-level `engine`; not in `server`). The encoder is Basalt's own, and all modes give bitwise
 identical embeddings. All of them read the projector in place from the model file's `vision/mmproj` section. The text can still
 differ between modes: the sidecar's VRAM cost shrinks the expert cache, and which experts run on the GPU or the CPU shifts the
 last bits of the logits, so a greedy answer can fork after some tokens (`dynamic` does the same with a different cache size).

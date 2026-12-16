@@ -31,8 +31,5 @@ int main() {
     }
     check(!plan_context(512, 1 << 20, 40 * gib, 12).error.empty(), "below the least refused");
     check(!plan_context(2 << 20, 1 << 20, 40 * gib, 12).error.empty(), "past the native maximum refused");
-    // the default spare by card count (an explicit --vram-reserve-mib is flag_rules_test's)
-    check(default_vram_reserve_mib(1) == kDefaultSingleCardReserveMib, "reserve omitted, single card: 1536 MiB default");
-    check(default_vram_reserve_mib(2) == kDefaultSplitCardReserveMib, "reserve omitted, split: 512 MiB/card default");
     return failures ? 1 : 0;
 }

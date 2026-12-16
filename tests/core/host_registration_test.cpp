@@ -168,14 +168,21 @@ int main() {
             require(spanning.allocate(boundary + chunk) && spanning.allocation_pinned(), "multi-piece host mapping");
             std::memset(spanning.data() + boundary - chunk, 0x2b, 2 * chunk);
             roundtrip(spanning.data() + boundary - chunk, 2 * chunk, cards);
-            int32_t* gpu = nullptr;
-            ck(cudaMalloc(&gpu, 128));
+            // A kernel on every card that can map host VMM memory reads the range, not only the card that made it: a
+            // layer split's later stages read the experts' RAM copy on their own cards.
             const auto* src = spanning.data() + boundary - 64;
-            basalt::kernels::copy_i32_from_mapped(gpu, (const int32_t*) src, 32, nullptr);
-            int32_t back[32]{};
-            ck(cudaMemcpy(back, gpu, sizeof back, cudaMemcpyDeviceToHost));
-            require(std::memcmp(back, src, sizeof back) == 0, "GPU read across physical backing boundary");
-            ck(cudaFree(gpu));
+            for (int d = 0; d < cards; ++d) {
+                if (!vmm::host_mappable(d)) continue;
+                ck(cudaSetDevice(d));
+                int32_t* gpu = nullptr;
+                ck(cudaMalloc(&gpu, 128));
+                basalt::kernels::copy_i32_from_mapped(gpu, (const int32_t*) src, 32, nullptr);
+                int32_t back[32]{};
+                ck(cudaMemcpy(back, gpu, sizeof back, cudaMemcpyDeviceToHost));
+                require(std::memcmp(back, src, sizeof back) == 0, "GPU read across physical backing boundary");
+                ck(cudaFree(gpu));
+            }
+            ck(cudaSetDevice(0));
         }
         for (int i = 0; host_vmm && i < 3; ++i) {
             uint64_t mapped = 0;

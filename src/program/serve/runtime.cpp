@@ -5,6 +5,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/trace_recorder.hpp"
 #include "basalt/platform/cpu.hpp"
+#include "basalt/platform/process.hpp"
 
 #include <system_error>
 
@@ -125,18 +126,23 @@ void Runtime::set_park_prefault_target(int64_t positions, bool exact, int slot) 
         // One reserve across all slots. Its complete plan is charged before the producer starts;
         // the worker never reads mutable cache or slot accounting.
         if (park_prefault_ || conversations->segment_pool().bytes()) {
-            // A short request keeps a useful larger reserve. A substantially longer
-            // prompt replaces a warmup's plan before its first expensive read starts.
+            // Keep a useful reserve for nearby positions. A consumed reserve has
+            // neither a producer nor ready bytes, so repeated parks replenish it.
             if (park_prefault_pos_ >= 0 && positions <= park_prefault_pos_ + 256) return;
-            shed_park_pool();
+            finish_park_prefault(true);
         }
         if (!check_park_pool_ram()) return;
+        auto sizes = conversations->segment_pool().retain_for(slot_session(slot).park_prefault_sizes(positions));
+        report_park_pool();
+        if (sizes.empty()) {
+            park_prefault_pos_ = positions;
+            return;
+        }
         const size_t cap = (size_t) o.conversation_cache_prefault_mib << 20;
         const size_t outstanding = conversations->prefault_bytes();
         size_t limit = cap - std::min(cap, outstanding);
         if (conversations->enabled()) limit = std::min(limit, conversations->prefault_room());
         if (limit == 0) return;
-        auto sizes = slot_session(slot).park_prefault_sizes(positions);
         for (size_t& n : sizes) n += std::min<size_t>(65536, basalt::core::ConversationBuffer::segment_bytes - n);
         size_t held = 0;
         sizes.erase(std::remove_if(sizes.begin(), sizes.end(), [&](size_t n) {
@@ -235,9 +241,6 @@ void Runtime::start_guard() {
     guard_floor = basalt::platform::ram_reserve();
     if (guard_floor > 0) basalt::platform::start_ram_guard(guard_floor);
     disk_floor = guard_floor + (1ull << 30);
-    // what a stop's error compares against, to tell the engine's own growth from other programs'
-    ready_avail = basalt::platform::available_memory();
-    ready_rss = (uint64_t) basalt::platform::process_memory().rss_mib << 20;
     shed_drop = 0;
     // Shed stale RAM right after the start when the load left the box below its floor, so the
     // RAM guard does not flag a dip that the load itself caused: parked conversations,
@@ -254,6 +257,9 @@ void Runtime::start_guard() {
         if (freed > 0)
             basalt::log::info("basalt serve", "RAM guard at start: %zu parked conversations (%zu MiB) leave RAM, %zu of them "
                               "to disk", parked, freed >> 20, to_disk);
+        // The tier's figures leave the engine on report_conversations()'s line and nowhere else, so a conversation this
+        // wrote to the disk tier is invisible to the server until some later, unrelated event reports.
+        if (to_disk > 0) report_conversations();
         if (const size_t pooled = basalt::core::CheckpointBytes::allocator_type::release_pooled(); pooled > 0)
             basalt::log::info("basalt serve", "RAM guard at start: freed %zu MiB of checkpoint blocks kept for reuse",
                               pooled >> 20);
@@ -263,6 +269,27 @@ void Runtime::start_guard() {
         basalt::log::info("basalt serve", "RAM guard at start: free heap returned to the OS, %lld MiB free now (%+lld MiB)",
                           (long long) (after >> 20), ((long long) after - (long long) before) / (1ll << 20));
     }
+    // what a stop's error compares against, to tell the engine's own growth from other programs'
+    ready_avail = basalt::platform::available_memory();
+    ready_footprint = (uint64_t) basalt::platform::process_memory().footprint_mib << 20;
+}
+
+void Runtime::clear_conversation_cache() {
+    finish_park_prefault(false);   // no job fills a block of the pool while it is emptied
+    size_t parked = 0, ram_bytes = 0;
+    if (conversations) {
+        parked = conversations->size();
+        ram_bytes = conversations->clear();
+        (void) conversations->take_spilled();   // what leaves is not written to the disk tier
+        conversations->segment_pool().clear();
+    }
+    const basalt::core::ConversationStore::Cleared gone = disk.clear();
+    basalt::log::info("basalt serve", "conversation cache cleared: %zu parked conversations (%zu MiB) and %zu on disk "
+                      "(%llu MiB)", parked, ram_bytes >> 20, gone.conversations, (unsigned long long) (gone.bytes >> 20));
+    std::printf("CACHE conversations=%zu ram_mib=%zu disk_conversations=%zu disk_mib=%llu\n", parked, ram_bytes >> 20,
+                gone.conversations, (unsigned long long) (gone.bytes >> 20));
+    std::fflush(stdout);
+    report_conversations();
 }
 
 void Runtime::shed_if_low() {
@@ -290,6 +317,7 @@ void Runtime::shed_if_low() {
         if (freed > 0)
             basalt::log::info("basalt serve", "RAM guard: %zu parked conversations (%zu MiB) leave RAM, %zu of them "
                               "to disk", parked, freed >> 20, to_disk);
+        if (to_disk > 0) report_conversations();   // as above: nothing else carries the disk tier's figures out
     }
     if (const size_t pooled = basalt::core::CheckpointBytes::allocator_type::release_pooled(); pooled > 0)
         basalt::log::info("basalt serve", "RAM guard: freed %zu MiB of checkpoint blocks kept for reuse",
@@ -322,11 +350,16 @@ bool Runtime::admit_streamed(uint64_t need, uint64_t floor, basalt::core::Admiss
             return capture_admit(need, floor, verdict);
         },
         beat);
-    if (moved.left > 0)
+    if (moved.left > 0) {
         basalt::log::info("basalt serve", "conversation cache: %zu parked conversations (%zu MiB) leave RAM to admit "
                           "%llu MiB above the %llu MiB floor, %zu of them written to disk in %.0f ms", moved.left,
                           moved.bytes >> 20, (unsigned long long) (need >> 20), (unsigned long long) (floor >> 20),
                           moved.written, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        // Conversations this wrote to disk are counted in the store, and the store's figures leave the engine only on
+        // report_conversations()'s line: without this the RAM tier's pressure emptying itself onto the disk tier is
+        // a write the disk tier never tells anyone about.
+        if (moved.written > 0) report_conversations();
+    }
     return moved.admitted;
 }
 
@@ -551,8 +584,8 @@ void Runtime::trim_check_pool() {
 void Runtime::trace_error_dump() {
     auto& rec = basalt::core::trace::Recorder::get();
     if (!rec.running()) return;   // no recorder, or none left: a dump here would push the useful ones out
-    if (!basalt::core::take_last_look()) return;   // this process's one look: an exit reached after this dump (an
-                                                   // _Exit calling last_look) must not write a second one
+    if (!basalt::core::take_last_look()) return;   // this process's one look: an exit reached after this dump (a
+                                                   // hard_exit calling last_look) must not write a second one
     rec.stop();   // dump_now wants the recorder's thread stopped; its last drain is the rings' last
     std::string path, e;
     if (rec.dump_now("error", path, e)) basalt::log::warn("basalt trace", "error dump %s", path.c_str());
@@ -571,7 +604,7 @@ int Runtime::execute() {
         basalt::log::warn("basalt serve", "--trace-gap-ms without --trace-ring: the gap trigger needs "
                           "--trace-ring and stays off");
     }
-    // every abrupt exit (end_engine, a GPU-left-running _Exit, a CUDA fault) gets its one bounded last look at the
+    // every abrupt exit (end_engine, a GPU-left-running hard_exit, a CUDA fault) gets its one bounded last look at the
     // rings through core::last_look; with no recorder running the dump returns at once
     basalt::core::last_look_fn().store(&last_look_dump);
     if (const int code = init_before_input()) { trace_error_dump(); return code; }
@@ -591,7 +624,8 @@ int Runtime::run_requests() {
                 basalt::log::error("basalt serve", "the GPU did not finish a released window: ending without the CUDA teardown");
                 basalt::core::last_look("error");   // the recorder's last look before the process is gone
                 std::fflush(stdout);
-                std::_Exit(1);
+                std::fflush(basalt::log::stream());
+                basalt::platform::hard_exit(1);
             }
             return 1;
         }
@@ -618,7 +652,8 @@ int Runtime::shutdown() {
         basalt::log::error("basalt serve", "the GPU did not confirm earlier work: ending without the CUDA teardown");
         basalt::core::last_look("error");   // the recorder's last look before the process is gone
         std::fflush(stdout);
-        std::_Exit(1);
+        std::fflush(basalt::log::stream());
+        basalt::platform::hard_exit(1);
     }
     (void) drain_split_pipeline();
     stop_split_pipeline();

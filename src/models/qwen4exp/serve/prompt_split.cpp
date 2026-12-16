@@ -2,11 +2,11 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "qfn_read.hpp"
+#include "prompt_read.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
-QfnRead::SplitPlan QfnRead::split_plan(int64_t a0, int64_t b0, const char* no_split) {
+PromptRead::SplitPlan PromptRead::split_plan(int64_t a0, int64_t b0, const char* no_split) {
     SplitPlan plan;
     if (!rt_.split_ready) return plan;   // (the start line said why)
     // every part longer than a chunk that is not read across says why, with its numbers
@@ -59,7 +59,7 @@ QfnRead::SplitPlan QfnRead::split_plan(int64_t a0, int64_t b0, const char* no_sp
 // main card keeps the last chunk and reads its later layers once the stages' state is back.  Main's loan is
 // made by `lend`.
 // `ran` stays false when it stopped before reading anything (the caller reads the part on the main card)
-bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ran, std::string& e) {
+bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ran, std::string& e) {
     ran = false;
     const auto t0 = Clock::now();
     const int64_t n_tok = b0 - a0, chunk = plan.chunk, head = plan.head;
@@ -331,7 +331,8 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
         if (!ok || !rt_.mtp_on) break;
         std::vector<int32_t> nxt((size_t) rl.n);
         for (int64_t t = 0; t < rl.n; ++t) nxt[(size_t) t] = (int32_t) ids[(size_t) (rl.cell0 + t + 1)];
-        const bool batched = rt_.sp.draft_kv(rt_.mtp, rl.rows, nxt.data(), rl.n, rl.cell0, e);
+        const bool batched = rt_.sp.draft_kv(rt_.mtp, rt_.mtp.main_store(), rt_.mtp.first_needed(),
+                                             rl.rows, nxt.data(), rl.n, rl.cell0, e);
         ok = e.empty() && (batched || rt_.mtp.prefill(rl.rows, nxt.data(), rl.n, rl.cell0, e));
     }
     relays.clear();

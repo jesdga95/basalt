@@ -24,6 +24,38 @@ int main() {
     EXPECT(conversation_line(5, 12000000000ull, 1, 2, 187342, 912.34), "CONV parked=5 bytes=12000000000 evictions=1 refused=2 restored=187342 restored_ms=912.3\n");
     EXPECT(conversation_line(1, 2, 3, 4, 0, 0.0), "CONV parked=1 bytes=2 evictions=3 refused=4 restored=0 restored_ms=0.0\n");
 
+    // a disk tier adds its own figures, under their own names: a disk write or read is not the RAM tier's
+    DiskFigures disk;
+    disk.files = 7;
+    disk.bytes = 3082856832ull;
+    disk.counted = 16647847936ull;
+    disk.budget = 68719476736ull;
+    disk.written = 11;
+    disk.written_bytes = 24117248000ull;
+    disk.whole_bytes = 26018865152ull;
+    disk.read_bytes = 4692988416ull;
+    disk.restored = 9;
+    disk.evicted = 2;
+    disk.dropped = 1;
+    disk.streamed = 6;
+    disk.streamed_bytes = 17179869184ull;
+    disk.kv_in_files = 5;
+    disk.refused_volume = 3;
+    EXPECT(conversation_line(1, 2, 3, 4, -1, 0.0, &disk),
+           "CONV parked=1 bytes=2 evictions=3 refused=4"
+           " disk_files=7 disk_bytes=3082856832 disk_counted=16647847936 disk_budget=68719476736"
+           " disk_written=11 disk_written_bytes=24117248000 disk_whole_bytes=26018865152 disk_read_bytes=4692988416"
+           " disk_restored=9 disk_evicted=2 disk_dropped=1 disk_streamed=6 disk_streamed_bytes=17179869184"
+           " disk_kv_in_files=5 disk_refused_budget=0 disk_refused_volume=3 disk_refused_queue=0\n");
+    // ... and the restore's pair still comes after them
+    EXPECT(conversation_line(1, 2, 3, 4, 173984, 99.75, &disk),
+           "CONV parked=1 bytes=2 evictions=3 refused=4"
+           " disk_files=7 disk_bytes=3082856832 disk_counted=16647847936 disk_budget=68719476736"
+           " disk_written=11 disk_written_bytes=24117248000 disk_whole_bytes=26018865152 disk_read_bytes=4692988416"
+           " disk_restored=9 disk_evicted=2 disk_dropped=1 disk_streamed=6 disk_streamed_bytes=17179869184"
+           " disk_kv_in_files=5 disk_refused_budget=0 disk_refused_volume=3 disk_refused_queue=0"
+           " restored=173984 restored_ms=99.8\n");
+
     // the context-overflow ERR: fields for the server, the sentence for people
     EXPECT(context_overflow_line(3000, 500, 3200),
            "ERR context_overflow prompt=3000 max_new=500 context=3200: prompt (3000 tokens) + max_new (500) exceeds the context (3200)\n");

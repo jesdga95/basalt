@@ -19,6 +19,10 @@ protected:
     char* endp{};
     long long max_new{};
     float req_temperature{};
+    float req_think_temperature{-1.0f};   // think_temp=F: the thinking block's temperature (<0 disables the phase)
+    int32_t req_think_close{-1};          // think_close=N: the `</think>` token id (<0 disables the phase)
+    int32_t req_think_close_seq[4]{-1, -1, -1, -1};   // think_close_seq=a,b,c: the tag spelled as ordinary tokens
+    int32_t req_think_close_seq_n{0};
     float req_top_p{};
     int req_top_k{};
     unsigned long long req_seed{};
@@ -53,6 +57,8 @@ protected:
     float req_relax{};
     int req_ppl{};
     int req_ppl_t{};
+    int req_ppl_score{};   ///< ppl_score=0: force the same windows without scoring or writing rows (a timing mode)
+    int req_ppl_force{};   ///< ppl_force=1: draft and size windows as decode does, judged against the chunk's tokens
     long long req_score{};
     int req_score_top{};
     int req_clip{};

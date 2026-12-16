@@ -109,6 +109,34 @@ class UnitPrometheus(unittest.TestCase):
         del m["conversation"]
         self.assertNotIn("parking_refused", render_prometheus([(m, p)]))
 
+    def test_the_disk_tier_figures(self):
+        p = PromStats().snapshot()
+        conv = {"parked": 0, "bytes": 0, "evictions": 0, "refused": 0,
+                "disk_files": 7, "disk_bytes": 3082856832, "disk_counted": 16647847936, "disk_budget": 68719476736,
+                "disk_written": 11, "disk_written_bytes": 24117248000, "disk_whole_bytes": 26018865152,
+                "disk_read_bytes": 4692988416, "disk_restored": 9, "disk_evicted": 2, "disk_dropped": 1,
+                "disk_streamed": 6, "disk_streamed_bytes": 17179869184, "disk_kv_in_files": 5,
+                "disk_refused_budget": 0, "disk_refused_volume": 3, "disk_refused_queue": 0}
+        m = {"engine": {"model": "M", "max_context": 4096}, "live": {"state": "idle"}, "totals": {},
+             "conversation": dict(conv)}
+        text = render_prometheus([(m, p)])
+        assert_valid_prometheus(self, text)
+        self.assertIn('basalt_conversation_disk_conversations{model_name="M"} 7', text)
+        self.assertIn('basalt_conversation_disk_bytes{model_name="M"} 3082856832', text)
+        self.assertIn('basalt_conversation_disk_counted_bytes{model_name="M"} 16647847936', text)
+        self.assertIn('basalt_conversation_disk_budget_bytes{model_name="M"} 68719476736', text)
+        self.assertIn('basalt_conversation_disk_writes_total{model_name="M"} 11', text)
+        self.assertIn('basalt_conversation_disk_written_bytes_total{model_name="M"} 24117248000', text)
+        self.assertIn('basalt_conversation_disk_streamed_writes_total{model_name="M"} 6', text)
+        self.assertIn('basalt_conversation_disk_streamed_written_bytes_total{model_name="M"} 17179869184', text)
+        self.assertIn('basalt_conversation_disk_kv_in_files_reads_total{model_name="M"} 5', text)
+        self.assertIn('basalt_conversation_disk_refusals_total{model_name="M",gate="volume"} 3', text)
+        self.assertIn('basalt_conversation_disk_refusals_total{model_name="M",gate="budget"} 0', text)
+        self.assertEqual(len(re.findall(r"^basalt_conversation_disk_refusals_total\{", text, re.M)), 3)
+        # no disk tier: none of these lines
+        m["conversation"] = {k: v for k, v in conv.items() if not k.startswith("disk_")}
+        self.assertNotIn("basalt_conversation_disk", render_prometheus([(m, p)]))
+
     def test_the_decode_gap_metrics(self):
         p = PromStats().snapshot()
         m = {"engine": {"model": "M", "max_context": 4096}, "live": {"state": "idle"}, "totals": {},
@@ -187,6 +215,32 @@ class SingleModelMetrics(unittest.TestCase):
         data = json.loads(raw)
         self.assertEqual(data["engine"]["model"], "TestModel")
 
+    def test_resident_expert_amount_and_requested_budget_are_distinct(self):
+        from serve.engine.process import info_facts
+
+        path = "/metrics?format=prometheus"
+        status, _, text = self.request("GET", path)
+        self.assertEqual(status, 200)
+        self.assertNotIn("basalt_ram_experts_bytes", text)
+        self.assertNotIn("basalt_resident_budget_requested_bytes", text)
+        self.engine.info = info_facts("INFO ram_experts_mib=0")
+        status, _, text = self.request("GET", path)
+        self.assertEqual(status, 200)
+        self.assertIn('basalt_ram_experts_bytes{model_name="TestModel"} 0', text)
+        self.assertNotIn("basalt_resident_budget_requested_bytes", text)
+
+        self.engine.info.update(info_facts("INFO ram_experts_mib=8192 resident_budget_requested_bytes=25769803776"))
+        status, _, raw = self.request("GET", "/metrics")
+        self.assertEqual(status, 200)
+        engine = json.loads(raw)["engine"]
+        self.assertEqual(engine["resident_budget_requested_bytes"], 24 << 30)
+        self.assertEqual(engine["ram_experts_mib"], 8192)
+        status, _, text = self.request("GET", path)
+        self.assertEqual(status, 200)
+        assert_valid_prometheus(self, text)
+        self.assertIn('basalt_ram_experts_bytes{model_name="TestModel"} 8589934592', text)
+        self.assertIn('basalt_resident_budget_requested_bytes{model_name="TestModel"} 25769803776', text)
+
     def test_prometheus_via_accept_and_query(self):
         # Run one completion so counters & histograms are populated
         st, _, _ = self.request("POST", "/v1/chat/completions", {
@@ -216,6 +270,44 @@ class SingleModelMetrics(unittest.TestCase):
                 self.assertIn('basalt_requests_finished_total{model_name="TestModel",finished_reason="stop"} 1', text)
                 self.assertIn('basalt_request_duration_seconds_count{model_name="TestModel"} 1', text)
                 self.assertIn('basalt_max_context_tokens{model_name="TestModel"} 4096', text)
+
+    def test_raw_completions_record_request_metrics(self):
+        generate = self.engine.generate
+
+        def generate_with_timings(*args, **kwargs):
+            try:
+                yield from generate(*args, **kwargs)
+            finally:  # the service closes the generator on the end token
+                self.engine.last = {"generated": 12, "prompt_ms": 5.0, "decode_ms": 120.0, "finish": "stop",
+                                    "drafts_offered": 8, "drafts_accepted": 5}
+
+        self.engine.generate = generate_with_timings
+        model = '{model_name="TestModel"}'
+        for count, (path, options, stream) in enumerate((
+            ("/v1/completions", {"max_tokens": 16}, False),
+            ("/v1/completions", {"max_tokens": 16, "stream": True}, True),
+            ("/api/v1/generate", {"max_length": 16}, False),
+            ("/api/extra/generate/stream", {"max_length": 16}, True),
+        ), 1):
+            with self.subTest(path=path, stream=stream):
+                status, ct, _ = self.request("POST", path, {"prompt": "hi", **options})
+                self.assertEqual(status, 200)
+                self.assertIn("text/event-stream" if stream else "application/json", ct)
+
+                status, ct, text = self.request("GET", "/metrics?format=prometheus")
+                self.assertEqual(status, 200)
+                self.assertEqual(ct, CONTENT_TYPE)
+                fams = assert_valid_prometheus(self, text)
+                self.assertEqual(fams.get("basalt_requests_finished_total"), [
+                    f'basalt_requests_finished_total{{model_name="TestModel",finished_reason="stop"}} {count}'])
+                for family in ("basalt_time_to_first_token_seconds", "basalt_request_duration_seconds",
+                               "basalt_time_per_output_token_seconds"):
+                    self.assertIn(f"{family}_count{model} {count}", fams[family])
+                self.assertIn(f"basalt_time_per_output_token_seconds_sum{model} {0.01 * count:g}",
+                              fams["basalt_time_per_output_token_seconds"])
+                self.assertEqual(fams["basalt_draft_tokens_total"], [f"basalt_draft_tokens_total{model} {8 * count}"])
+                self.assertEqual(fams["basalt_draft_tokens_accepted_total"],
+                                 [f"basalt_draft_tokens_accepted_total{model} {5 * count}"])
 
 
 class MultiModelAndAuthMetrics(unittest.TestCase):

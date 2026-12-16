@@ -46,6 +46,12 @@ class EngineInfo(unittest.TestCase):
     def test_the_facts_parse_as_numbers_where_they_are(self):
         self.assertEqual(info_facts("INFO a=1 b=-2 kv=int8 c=\n"), {"a": 1, "b": -2, "kv": "int8", "c": ""})
 
+    def test_the_speculation_words_of_the_session_banner_keep_their_values(self):
+        line = "INFO logit_bias=151936 context=32768 spec=8 mtp_max=6 lookup=3 batch_slots=2 engine=0.7.2\n"
+        self.assertEqual(info_facts(line)["mtp_max"], 6)
+        self.assertEqual(info_facts(line)["lookup"], 3)
+        self.assertEqual(info_facts(line)["spec"], 8)
+
     def test_a_later_info_line_updates_the_fact_and_stays_out_of_the_reply(self):
         with tempfile.TemporaryDirectory() as d:
             script, log = Path(d) / "fake_engine.py", Path(d) / "engine.log"

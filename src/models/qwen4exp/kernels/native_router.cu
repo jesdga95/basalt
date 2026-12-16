@@ -42,6 +42,13 @@ __device__ __forceinline__ float warp_max(float value) {
     for (int mask = 16; mask; mask >>= 1) value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, mask, 32));
     return value;
 }
+// a float's bits as an unsigned key in the floats' order
+__device__ __forceinline__ uint32_t ordered_bits(float v) {
+    const uint32_t b = __float_as_uint(v);
+    return (b & 0x80000000u) != 0 ? ~b : (b | 0x80000000u);
+}
+// the float of ordered_bits' key
+__device__ __forceinline__ float ordered_float(uint32_t k) { return __uint_as_float((k & 0x80000000u) != 0 ? k ^ 0x80000000u : ~k); }
 // REG = experts / 32 (16: 512 experts, 8: 256), KT = experts picked
 // one token's selection by one warp (`lane` its lane)
 template <int REG, int KT, bool NORM>
@@ -54,7 +61,9 @@ __device__ __forceinline__ int route_row(const float* __restrict__ logits, int32
     float maximum = -INFINITY;
 #pragma unroll
     for (int i = 0; i < REG; ++i) maximum = max(maximum, values[i]);
-    maximum = warp_max(maximum);
+    // the warp's largest logit as one integer reduction over the ordered bits (a lane's maximum is never a NaN; +0 and -0
+    // subtract alike below)
+    maximum = ordered_float(__reduce_max_sync(0xffffffffu, ordered_bits(maximum)));
     float sum = 0.0f;
 #pragma unroll
     for (int i = 0; i < REG; ++i) {
@@ -62,28 +71,44 @@ __device__ __forceinline__ int route_row(const float* __restrict__ logits, int32
         sum += values[i];
     }
     const float reciprocal = 1.0f / warp_sum(sum);
+    // the lane's experts sorted once, largest probability first and the lower expert first on a tie: a key holds the
+    // value's ordered bits over the expert's complement, so the picks below only pop the winning lane's head
+    unsigned long long key[REG];
 #pragma unroll
     for (int i = 0; i < REG; ++i) {
         values[i] *= reciprocal;
         if (__isnanf(values[i])) values[i] = -FLT_MAX;
+        key[i] = (unsigned long long) ordered_bits(values[i]) << 32 | (uint32_t) ~(lane + i * 32);
+    }
+#pragma unroll
+    for (int k = 2; k <= REG; k <<= 1) {
+#pragma unroll
+        for (int j = k >> 1; j > 0; j >>= 1) {
+#pragma unroll
+            for (int i = 0; i < REG; ++i) {
+                const int l = i ^ j;
+                if (l > i) {
+                    const unsigned long long a = key[i], b = key[l];
+                    const bool swap = (i & k) == 0 ? a < b : a > b;
+                    key[i] = swap ? b : a;
+                    key[l] = swap ? a : b;
+                }
+            }
+        }
     }
     float selected = 0.0f, selected_sum = 0.0f;
     int mine = 0;   // lane < KT: the expert of rank `lane`
     for (int rank = 0; rank < KT; ++rank) {
-        float best = values[0];
-        int expert = lane;
-#pragma unroll
-        for (int i = 1; i < REG; ++i) {
-            if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
-        }
-#pragma unroll
-        for (int mask = 16; mask; mask >>= 1) {
-            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
-            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
-            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
-        }
+        // the warp's largest value, the lowest expert on a tie: two integer reductions on the heads' ordered bits (a value
+        // here is a softmax probability or -FLT_MAX, never a NaN or a denormal, so the bits order as the floats)
+        const uint32_t head = (uint32_t) (key[0] >> 32);
+        const uint32_t top = __reduce_max_sync(0xffffffffu, head);
+        const int expert = (int) __reduce_min_sync(0xffffffffu, head == top ? ~(uint32_t) key[0] : 0xffffffffu);
+        const float best = ordered_float(top);
         if ((expert & 31) == lane) {
-            values[expert / 32] = -INFINITY;
+#pragma unroll
+            for (int i = 0; i + 1 < REG; ++i) key[i] = key[i + 1];
+            key[REG - 1] = 0ull;   // below every value: a drained lane never wins
             ids[rank] = expert;
             // Deliberately accumulate by WINNING EXPERT lane, not output rank.
             // Multiple selected experts in one lane add in selection order.
@@ -119,7 +144,7 @@ __global__ void route_plan(const float* __restrict__ logits, int32_t* __restrict
                                  threadIdx.x);
     __syncthreads();   // the ids the block wrote, read back by other threads of the block
     resident_plan_block((int) (threadIdx.y * blockDim.x + threadIdx.x), ids, n_tok * KT, KT, p.res, p.n_expert,
-                        p.cache_base, p.slot_off, p.blob, p.plan, p.capx, nullptr, 0, p.plan_err);
+                        p.cache_base, p.slot_off, p.blob, p.plan, p.capx, nullptr, 0, p.plan_err, p.tally);
 }
 // One token: route_plan's output for n_tok == 1 from one warp. The picks are distinct experts, so every expert has one entry
 // and one group: entry j is group j (pointer of its slot, start j), dst j, token 0; the same bits as resident_plan_block's
@@ -135,6 +160,7 @@ __global__ void route_plan1(const float* __restrict__ logits, int32_t* __restric
     const int lane = (int) threadIdx.x;
     const int expert = route_row<REG, KT, NORM>(logits, ids, weights, lane);
     const int32_t slot = lane < KT && expert >= 0 && expert < p.n_expert ? p.res[expert] : -1;
+    if (p.tally != nullptr && slot >= 0) atomicAdd(&p.tally[expert], 1u);   // the expert map's routed counts
     if (__ballot_sync(0xffffffffu, lane < KT && slot < 0) != 0u) {   // an expert not in VRAM: the empty plan, and the host is told
         if (lane == 0) {
             p.plan[0] = 0; p.plan[1] = 0; p.plan[2] = 0;
@@ -180,6 +206,7 @@ __global__ void route_plan_few(const float* __restrict__ logits, int32_t* __rest
     const int n = n_tok * KT;
     const int x = lane < n ? ids[lane] : -1;
     const int32_t slot = lane < n && x >= 0 && x < p.n_expert ? p.res[x] : -1;
+    if (p.tally != nullptr && slot >= 0) atomicAdd(&p.tally[x], 1u);   // the expert map's routed counts
     if (__ballot_sync(0xffffffffu, lane < n && slot < 0) != 0u) {   // an expert not in VRAM: the empty plan, and the host is told
         if (lane == 0) {
             p.plan[0] = 0; p.plan[1] = 0; p.plan[2] = 0;

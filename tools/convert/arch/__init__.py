@@ -73,6 +73,9 @@ class Arch:
     def check(self, kv: dict, own: dict) -> None:
         """Raise ConvertError when the source does not fit this architecture."""
 
+    def check_tensors(self, tensors: dict) -> None:
+        """Raise ConvertError when any source tensor's type or layout does not fit this architecture."""
+
 
 REGISTRY: dict[str, Arch] = {}
 

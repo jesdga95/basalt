@@ -7,8 +7,10 @@
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/elastic_array.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
@@ -19,11 +21,8 @@
 
 #include <cuda_runtime.h>
 
-#include <charconv>
 #include <cstdint>
 #include <cstdlib>
-#include <string>
-#include <system_error>
 #include <vector>
 
 namespace basalt::models::deepseek41 {
@@ -77,53 +76,35 @@ public:
 
     /// Peer: the second cards hold experts, each a contiguous block of layers. Split: the layers divide between two cards.
     int max_slots() const override { return kMaxRows; }   // one row each of a batch window
-    // the compressed caches always back from each card's pool (--kv-pool off is refused at the flags)
+    // the compressed caches always back from each card's pool (--kv-pool full|N holds a floor of it)
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // a prompt reads on the serving thread with the windows between its chunks (Session::prefill_beside_rows)
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer/split; peer_ada: prefill_ffn.cu builds for sm_89
+    void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { DsModel::plan_memory(ask, out); }
 
 
-    bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
-        if (model::parse_route_flag(a, args, o.route, code)) {}
-        else if (a == "--no-prompt-skip") o.no_prompt_skip = true;
-        else if (a == "--spec") { o.spec = std::atoi(args.next("--spec")); o.spec_given = true; }
-        else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
-        else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
-        else if (a == "--kv") o.kv = args.next("--kv");
-        else if (a == "--kv-resident") {
-            const std::string v = args.next("--kv-resident");
-            const auto r = std::from_chars(v.data(), v.data() + v.size(), o.kv_resident);
-            if (r.ec != std::errc{} || r.ptr != v.data() + v.size() || o.kv_resident < 0) {
-                basalt::log::error("basalt deepseek41", "--kv-resident %s: positions whose compressed latents stay in VRAM, "
-                                   "a whole number, or 0 (all)", v.c_str());
-                code = 2;
-            }
-        }
-        else if (a == "--ple-io") o.ple_io = args.next("--ple-io");
-        else if (a == "--draft-experts") o.draft_experts = std::atoi(args.next("--draft-experts"));
-        else if (a == "--diag-drafter-gpu") o.drafter_device = std::atoi(args.next("--diag-drafter-gpu"));
-        else if (a == "--diag-teacher") o.diag_teacher = true;
-        else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
-        else return false;
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
+        if (row.id != model::Flag::draft_experts) return false;
+        o.draft_experts = (int) value.number;
         return true;
     }
+
+    model::KvFormats kv_formats() const override { return {{"fp8"}, {"fp16"}}; }
 
     // A context the pack refuses is refused with the flags, before anything loads; the memory check needs the card.
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         CacheFormat fmt = CacheFormat::Fp8;
-        if (o.kv.empty()) o.kv = "fp8";
-        if (!ctxp::cache_format(o.kv, fmt)) {
-            basalt::log::error("basalt deepseek41", "--kv %s: DeepSeek's caches are fp8 (the default: FP8 window rows, FP4 "
-                               "compressed rows and index keys) or fp16", o.kv.c_str());
-            return 2;
-        }
+        if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt deepseek41")) return code;
+        if (o.kv.empty()) o.kv = model::kv_default(kv_formats());
+        (void) ctxp::cache_format(o.kv, fmt);   // the list took the name
         if (o.ple_io != "direct" && o.ple_io != "ram") {
             basalt::log::error("basalt deepseek41", "--ple-io %s: direct (the default) or ram", o.ple_io.c_str());
             return 2;
         }
-        if (!o.kv_pool) {
-            basalt::log::error("basalt deepseek41", "--kv-pool off: DeepSeek's caches always back from each card's KV pool");
+        if (o.kv_resident < 0) {
+            basalt::log::error("basalt deepseek41", "--kv-resident %lld: positions whose compressed latents stay in VRAM, "
+                               "a whole number, or 0 (all)", (long long) o.kv_resident);
             return 2;
         }
         if (o.draft_experts < 0 || o.draft_experts > 128 || o.draft_experts % 32 != 0) {
@@ -132,7 +113,7 @@ public:
         }
         core::ModelFile file;
         std::string err;
-        const bool opened = !o.model.empty() && file.open(o.model, err);
+        const bool opened = !o.model.empty() && file.open(o.model, err, true);
         const bool drafter = opened && file.find("dspark/gguf") != nullptr;
         // the pack's drafter offers a whole block (the window policy takes the rows that pay) unless --spec caps it;
         // a token file drafts in its place
@@ -153,7 +134,8 @@ public:
             return c;
         if (!meta) return std::nullopt;
         const core::Json* native = kv ? kv->get("deepseek41.context_length") : nullptr;
-        const ctxp::Plan p = ctxp::plan_context(o.max_context, native ? (int64_t) native->u64() : 0, UINT64_MAX, {}, fmt);
+        const ctxp::Plan p = ctxp::plan_context(o.max_context, native ? (int64_t) native->u64() : 0, UINT64_MAX, {}, fmt,
+                                                o.kv_resident, core::ElasticArray::host_granule());
         if (p.error.empty()) return std::nullopt;
         basalt::log::error("basalt deepseek41", "%s", p.error.c_str());
         return 2;

@@ -29,6 +29,7 @@ public:
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<Gemma4Model>(); }
+    void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { gemma4::plan_memory(ask, out); }
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "gemma4"}; }
     // the 26B A4B's routing order (the experts the card keeps first); a dense pack routes nothing
     std::vector<std::string> shipped_profiles(const std::string& key) const override {
@@ -70,37 +71,17 @@ public:
     program::GpuModes gpu_modes() const override { return {0, 0, 0}; }
     // the slots back their caches from the KV pool and pack into batch windows of kBatchRows rows
     int max_slots() const override { return kMaxSlots; }
-    bool pooled_slots(const program::CommonOptions& o) const override { return o.kv_pool; }
+    bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // one architecture for every size: the pack's experts and layer count name it
-    // --kv: attention caches as fp16 (default) or fp8; --spec, --suffix-draft, --draft-log: the drafter's windows
-    bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
-        if (a == "--kv") {
-            o.kv = args.next("--kv");
-        } else if (a == "--spec") {
-            o.spec = std::atoi(args.next("--spec"));
-            o.spec_given = true;
-        } else if (a == "--suffix-draft") {
-            o.suffix_draft = std::atoi(args.next("--suffix-draft"));
-        } else if (a == "--draft-log") {
-            core::diagnostics().draft_log = args.next("--draft-log");
-        } else {
-            return false;
-        }
-        return true;
-    }
+    // --kv: the attention caches; --spec, --suffix-draft, --draft-log: the drafter's windows
+    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}}; }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        if (!o.kv.empty() && o.kv != "fp16" && o.kv != "fp8") {
-            basalt::log::error("basalt gemma4", "--kv %s: the attention caches are fp16 (the default) or fp8", o.kv.c_str());
-            return 2;
-        }
+        if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt gemma4")) return code;
         // the pack's assistant drafter offers its own draft count plus the anchor unless --spec caps it
         core::ModelFile file;
         std::string err;
         const core::Json* kv = !o.model.empty() && file.open(o.model, err) && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
         const core::Json* n = kv ? kv->get("gemma4.assistant.draft_tokens") : nullptr;
-        const bool moe = kv != nullptr && kv->get("gemma4.expert_count") != nullptr;
-        // without the pool a pack with experts keeps at most kRows slots, each with caches of the whole context
-        if (moe && !o.kv_pool) o.batch = std::min(o.batch, kRows);
         if (!o.spec_given) o.spec = n ? std::min(kRows, (int) n->num() + 1) : 0;
         if (o.spec >= 2 && !n) {
             basalt::log::warn("basalt gemma4", "--spec %d off: the pack has no drafter", o.spec);

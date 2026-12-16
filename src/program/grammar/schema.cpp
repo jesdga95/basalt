@@ -146,6 +146,82 @@ bool text_union(const JsonValue* ps, const JsonValue* root) {
     return has_text;
 }
 
+// A union whose every branch is only a type ({"anyOf":[{"type":"number"},{"type":"string"}]}) is the type list it
+// spells (["number","string"]), and takes raw text like that list (is_text_type) when one of its types is "string".
+// Clients that cannot send type arrays write every type list this way. Any other key in a branch (enum, items, a
+// bound) keeps the union a JSON value. The parser decodes the raw text as JSON when it parses.
+bool bare_type_union(const JsonValue* ps, const JsonValue* root) {
+    if (!ps || !ps->is(Type::Object) || ps->get("type") || ps->get("enum") || ps->get("const") ||
+        ps->get("properties") || ps->get("items") || ps->get("allOf"))
+        return false;
+    const JsonValue* one = ps->get("oneOf");
+    const JsonValue* any = ps->get("anyOf");
+    if ((one != nullptr) == (any != nullptr)) return false;
+    const JsonValue* u = one ? one : any;
+    if (!u->is(Type::Array) || u->items.empty()) return false;
+    bool has_text = false;
+    for (const JsonValue& item : u->items) {
+        const JsonValue* b = deref(root, &item);
+        if (!b || !b->is(Type::Object)) return false;
+        for (const auto& m : b->members)
+            if (m.first != "type" && m.first != "title" && m.first != "description") return false;
+        const JsonValue* t = b->get("type");
+        if (!t) return false;
+        if (t->is(Type::String)) {
+            if (t->s == "string") has_text = true;
+        } else if (t->is(Type::Array) && !t->items.empty()) {
+            for (const JsonValue& v : t->items) {
+                if (!v.is(Type::String)) return false;
+                if (v.s == "string") has_text = true;
+            }
+        } else {
+            return false;
+        }
+    }
+    return has_text;
+}
+
+// A union of finite string literal branches takes the same raw form as an all-string enum.
+std::vector<std::string> string_choice_union(const JsonValue& schema) {
+    const JsonValue* one = schema.get("oneOf");
+    const JsonValue* any = schema.get("anyOf");
+    if ((one != nullptr) == (any != nullptr)) return {};
+    const JsonValue* branches = one ? one : any;
+    if (!branches->is(Type::Array) || branches->items.empty()) return {};
+    for (const auto& m : schema.members)
+        if (m.first != "oneOf" && m.first != "anyOf" && m.first != "title" && m.first != "description") return {};
+
+    std::set<std::string> seen;
+    std::vector<std::string> choices;
+    for (const JsonValue& branch : branches->items) {
+        if (!branch.is(Type::Object)) return {};
+        for (const auto& m : branch.members)
+            if (m.first != "type" && m.first != "enum" && m.first != "const" &&
+                m.first != "title" && m.first != "description") return {};
+        const JsonValue* type = branch.get("type");
+        if (type && (!type->is(Type::String) || type->s != "string")) return {};
+        const JsonValue* en = branch.get("enum");
+        const JsonValue* cn = branch.get("const");
+        if ((en != nullptr) == (cn != nullptr) || (en && (!en->is(Type::Array) || en->items.empty()))) return {};
+        auto add = [&](const JsonValue& v) {
+            // Keep choices that need escaping out of the raw parameter form.
+            if (!v.is(Type::String) || v.s.empty() || std::any_of(v.s.begin(), v.s.end(), [](unsigned char c) {
+                    return c < ' ' || c == 127 || c == '<';
+                })) return false;
+            if (!seen.insert(v.s).second) return !one;
+            choices.push_back(literal(v.s));
+            return true;
+        };
+        if (en) {
+            for (const JsonValue& v : en->items)
+                if (!add(v)) return {};
+        } else if (!add(*cn)) {
+            return {};
+        }
+    }
+    return choices;
+}
+
 // Splits plain-string branches out of a parameter schema for tool forms whose text and JSON delimiters differ.
 // Sets `has_text` when at least one unconstrained string branch is found, and returns true with `out` holding
 // the remaining non-text JSON branches (false when no JSON branch remains).
@@ -526,6 +602,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                 bool typed = ps && ps->is(Type::Object) &&
                              (ps->get("anyOf") || ps->get("oneOf") || ps->get("allOf") || ps->get("const") ||
                               ps->get("properties") || ps->get("items"));
+                const auto choices = ps->is(Type::Object) ? string_choice_union(*ps) : std::vector<std::string>{};
                 if (en && en->is(Type::Array) && !en->items.empty()) {
                     bool all_str = std::all_of(en->items.begin(), en->items.end(),
                                                [](const JsonValue& v) { return v.is(Type::String); });
@@ -535,6 +612,9 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                         value = c.add_rule(fn_id + "-" + m.first + "-enum", "(" + join(vals, " | ") + ")");
                         raw = true;
                     }
+                } else if (!choices.empty()) {
+                    value = c.add_rule(fn_id + "-" + m.first + "-choices", "(" + join(choices, " | ") + ")");
+                    raw = true;
                 } else if (split_mids) {
                     bool has_text = false;
                     std::set<const JsonValue*> visiting;
@@ -555,7 +635,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                     }
                 } else if (ty && is_text_type(*ty)) {
                     raw = true;
-                } else if (text_union(ps, params)) {
+                } else if (text_union(ps, params) || bare_type_union(ps, params)) {
                     raw = true;
                 } else if (!ty && !typed) {
                     raw = true;
@@ -643,7 +723,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             if (extra_raw) extra_value = text_rule;    // an untyped addition takes free text, like an untyped parameter
         }
         auto make_extra_param = [&]() {
-            const std::string name = c.add_rule(fn_id + "-extra-name", "[a-zA-Z_][a-zA-Z0-9_.-]*");
+            const std::string name = c.add_extra_parameter_name(fn_id + "-extra-name", props);
             if (extra_split) {
                 return c.add_rule(fn_id + "-extra-param",
                                   literal(form.param_open) + " " + name + " (" + literal(form.param_mid_text) + " " +

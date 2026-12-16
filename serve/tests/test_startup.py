@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import json
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -168,14 +169,49 @@ class RegistryRules(unittest.TestCase):
         r = Registry([("A", "a", 524288), ("B", "b")])
         self.assertEqual(r.placeholder(r.slots[0], 0)["meta"]["n_ctx"], 524288)
         self.assertEqual(r.placeholder(r.slots[1], 0)["meta"]["n_ctx"], 0)
+        # the context also as the top-level field OpenAI-shaped clients read; a model not checked yet says only
+        # what the config knows
+        self.assertEqual(r.placeholder(r.slots[0], 0)["context_length"], 524288)
+        self.assertNotIn("context_length", r.placeholder(r.slots[1], 0))
         svc = service("A")
         svc.loading = True
         svc.engine.max_context = 0
         svc.engine.configured_ctx = 524288
         self.assertEqual(svc.model_entry()["status"]["value"], "loading")
         self.assertEqual(svc.model_entry()["meta"]["n_ctx"], 524288)
+        self.assertEqual(svc.model_entry()["context_length"], 524288)
         svc.engine.known_ctx = 262144
         self.assertEqual(svc.model_entry()["meta"]["n_ctx"], 262144)
+        self.assertEqual(svc.model_entry()["context_length"], 262144)
+
+    def test_model_entry_names_the_effort_tiers_the_template_takes(self):
+        svc = service("A")
+        reasoning = svc.model_entry()["reasoning"]      # dialect_for(None) is the Qwen one
+        self.assertEqual(reasoning, {"supported_efforts": ["max", "medium", "low", "none"], "default_effort": "max"})
+        svc.reasoning_effort = "low"
+        self.assertEqual(svc.model_entry()["reasoning"]["default_effort"], "low")
+        svc.reasoning_effort = "none"
+        self.assertEqual(svc.model_entry()["reasoning"]["default_effort"], "none")
+
+    def test_model_entry_names_the_kv_formats_the_engine_declared(self):
+        svc = service("A")
+        self.assertNotIn("kv", svc.model_entry())                  # a model that takes no --kv, or one without a plan, has none
+        svc.kv_formats = {"supported": ["fp16", "int8", "k8v5"], "default": "fp16", "experimental": ["k8v5"]}
+        self.assertEqual(svc.model_entry()["kv"],
+                         {"supported": ["fp16", "int8", "k8v5"], "default": "fp16", "experimental": ["k8v5"]})
+        svc.kv_formats = {"supported": ["fp8", "fp16"], "default": "fp8", "experimental": []}
+        self.assertEqual(svc.model_entry()["kv"]["experimental"], [])
+
+    def test_a_model_not_checked_yet_lists_no_kv(self):
+        r = Registry([("A", "a", 524288), ("B", "b")])
+        self.assertNotIn("kv", r.placeholder(r.slots[0], 0))
+
+    def test_model_entry_omits_an_unknown_context(self):
+        svc = service("A")
+        svc.engine.max_context = 0          # the mock engine knows no configured context either
+        row = svc.model_entry()
+        self.assertEqual(row["meta"]["n_ctx"], 0)
+        self.assertNotIn("context_length", row)
 
 
 class BackgroundChecks(unittest.TestCase):
@@ -222,6 +258,12 @@ class BackgroundChecks(unittest.TestCase):
     def test_a_pack_without_its_tokenizer_fails_at_the_start(self):
         cfg = {"tokenizer": {"vocab.json": b"{}"}, "items": [], "start_lines": []}
         with self.assertRaisesRegex(server.ModelError, "tokenizer missing: merges.txt, token_type.json"):
+            server.build_model(self.a(), cfg, None, False, set())
+
+    def test_a_python_without_regex_fails_at_the_start(self):
+        cfg = {"tokenizer": {n: b"{}" for n in server.TOKENIZER_NEEDED}, "items": [], "start_lines": []}
+        with mock.patch.dict(sys.modules, {"regex": None}), self.assertRaisesRegex(server.ModelError, "package regex"):
+            sys.modules.pop("tokenizer", None)
             server.build_model(self.a(), cfg, None, False, set())
 
     def test_no_model_plan_without_an_engine_to_ask(self):
