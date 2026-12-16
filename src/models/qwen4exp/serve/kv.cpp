@@ -377,6 +377,7 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
         return peer.valid() && peer.has(j / g.n_expert, j % g.n_expert) ? u * kPeerHeldWeight : u;
     };
     std::vector<std::pair<int32_t, int32_t>> keep_out;
+    std::vector<std::pair<int64_t, int32_t>> refilled;   // (layer * n_expert + expert, slot)
     std::string ferr;
     for (const auto& [i, slot] : *sd.evicted) {
         if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
@@ -407,9 +408,12 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
             return false;
         }
         host_res[(size_t) pick] = slot;
+        refilled.emplace_back(pick, slot);
     }
     sd.evicted->swap(keep_out);
     if (!xc.sync_queued(ferr)) { e = "elastic KV: " + ferr; return false; }
+    // the copies are in: the cache's own table names the refilled experts again (the shrink retired their entries)
+    for (const auto& [j, slot] : refilled) xc.restore(j / g.n_expert, j % g.n_expert, slot);
     {   // res_upload() and relend() work on CUDA0
         const basalt::core::OnDevice on0(home_dev());
         res_upload();
