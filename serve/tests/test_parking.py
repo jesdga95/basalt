@@ -381,7 +381,7 @@ class Off(Base):
 
 class Setting(unittest.TestCase):
     def services(self, n=2, reserve=None):
-        return [SimpleNamespace(engine=SimpleNamespace(spawn=(None, ["--ram-reserve-mib", str(reserve)] if reserve else [])))
+        return [SimpleNamespace(engine=SimpleNamespace(spawn=(None, ["--ram-reserve-mib", str(reserve)] if reserve is not None else [])))
                 for _ in range(n)]
 
     def plan(self, mib, services, mock_engine=False, linux=True, total=65536):
@@ -406,6 +406,7 @@ class Setting(unittest.TestCase):
         self.assertIn("up to 20000 MiB", line)
         self.assertIn("under 3072 MiB", line)
         self.assertEqual(self.plan(20000, self.services(reserve=8192))[0], (20000, 9216))
+        self.assertEqual(self.plan(20000, self.services(reserve=0))[0], (20000, 1024))
 
     def test_a_setting_that_cannot_work_stops_the_start(self):
         self.assertIn("0 (off) or more", self.refused(-1, self.services()))

@@ -7,8 +7,12 @@ import math
 import os
 import re
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+
+if __name__ == "__main__":  # basalt-bench runs this file from the caller's working directory
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from serve import ROOT, flag_table
 from serve.engine.image_source import parse_url_host
@@ -409,6 +413,34 @@ def check_engine_flags(words: list[str], known: set[str] | None, where: str) -> 
             raise ValueError(f"{where}: {word} is not an engine flag")
 
 
+INTEGER_RANGES = {"int": (-(1 << 31), (1 << 31) - 1), "i64": (-(1 << 63), (1 << 63) - 1)}
+COUNT_LIMITS = {"i32": (1 << 31) - 1, "mib": ((1 << 63) - 1) // (1024 * 1024)}
+
+
+def check_engine_values(group: list[str], where: str) -> None:
+    """ValueError for an engine flag whose whole-number word the engine would refuse, worded as the engine words it;
+    `group` is one [flag, value, ...] from engine_groups. A value below an int flag's minimum is accepted: the engine
+    raises it to that minimum."""
+    entry = ENGINE_FLAGS.get(group[0][2:]) if group and group[0].startswith("--") else None
+    facts = flag_table.facts(entry) if entry else {}
+    kind = facts.get("type")
+    if kind not in ("int", "i64", "count") or len(group) != 2:
+        return
+    flag, text = group
+    if re.fullmatch(r"-?[0-9]+", text) is None:
+        ok = False
+    else:
+        number = int(text)
+        if kind == "count":
+            ok = 0 <= number <= COUNT_LIMITS.get(facts.get("limit"), (1 << 63) - 1)
+        else:
+            low, high = INTEGER_RANGES[kind]
+            ok = low <= number <= high
+    if not ok:
+        reason = "needs a nonnegative integer within range" if kind == "count" else "needs an integer within range"
+        raise ValueError(f"{where}: {flag} {reason}")
+
+
 def engine_groups(words: list[str]) -> list[list[str]]:
     """`words` as [flag, value, ...] groups, each starting at a word that begins with `--`."""
     groups: list[list[str]] = []
@@ -457,8 +489,20 @@ def slots_text(slots: int, per_slot: int, kv_pool: str) -> str:
 
 
 def with_spec(items: list[str], spec) -> list[str]:
-    """A model's items with `spec=N` the window the engine will run (its --gpu-plan answer), not the flag as given."""
-    return items if not isinstance(spec, int) else [x for x in items if not x.startswith("spec=")] + [f"spec={spec}"]
+    """A model's items with `verify-window=N` the window the engine will run (its --gpu-plan answer) in place of the
+    flag as given, and `requested-spec=M` when an explicit --spec differs from it: with prompt lookup the window is
+    wider than --spec, so naming it `spec` read as a changed flag."""
+    if not isinstance(spec, int):
+        return items
+    requested = next((x.split("=", 1)[1] for x in reversed(items) if x.startswith("spec=")), None)
+    kept = [x for x in items if not x.startswith("spec=")] + [f"verify-window={spec}"]
+    if not requested:
+        return kept
+    try:
+        differs = int(requested) != spec
+    except ValueError:
+        differs = True
+    return kept + [f"requested-spec={requested}"] if differs else kept
 
 
 def shared_line(shared: list[str], sleeps: list) -> tuple[str, bool]:
@@ -757,3 +801,32 @@ def build_parser() -> argparse.ArgumentParser:
     for key, entry in SERVER_FLAGS.items():
         ap.add_argument(f"--{key}", **parser_arguments(key, entry))
     return ap
+
+
+def bench_args(path: str, engine_bin: str) -> list[str]:
+    """Engine arguments for a benchmark. Server options and request settings stay with the server."""
+    settings = model_settings(build_parser(), ["--config", path])
+    if len(settings) != 1:
+        raise ValueError("basalt-bench needs exactly one model in the config file")
+    args, _, words, _ = settings[0]
+    known = engine_flags_of(engine_bin)
+    if known is None:
+        raise ValueError(f"cannot run {engine_bin} --list-flags")
+    check_engine_flags(words, known, "engine")
+    out = ["--model", args.model]
+    for flag, value in (("--gpu", args.gpu), ("--gpu-mode", args.gpu_mode), ("--gpu-share", args.gpu_share)):
+        if value is not None:
+            out += [flag, value]
+    out += words
+    if any(not word or "\0" in word for word in out):
+        raise ValueError("empty argument or NUL in an engine argument")
+    return out
+
+
+if __name__ == "__main__":
+    try:
+        words = bench_args(*sys.argv[1:])
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
+    # Preserve spaces and newlines in paths. An empty final word marks a complete reply.
+    sys.stdout.buffer.write(("\0".join(words) + "\0\0").encode("utf-8"))

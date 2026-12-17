@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -132,6 +133,51 @@ int main() {
             !one.unmap(2 * kGrid + 1, err) || one.mapped_bytes() != one.bytes_for(8 * kGrid))
             return fail("one mapping per call stays", err);
     }
+    // segments of one owner's ranges (the drafter's stores in place): each borrower backs its own pages at its offset,
+    // independently of the others, and gives them back without releasing the owner's range
+    {
+        const std::vector<uint64_t>& seg_pb = page_bytes;
+        const uint64_t gran = basalt::core::vmm::granularity();
+        const uint64_t per = std::lcm(gran / std::gcd(seg_pb[0], gran), gran / std::gcd(seg_pb[2], gran));
+        const int64_t kSeg = (int64_t) ((1024 + per - 1) / per * per);   // pages a segment: whole granules of both arrays
+        basalt::core::KvArena owner;
+        if (!owner.open(seg_pb, 3 * kSeg, kPage, err)) return fail("open owner", err);
+        basalt::core::KvArena seg[2];
+        for (int k = 0; k < 2; ++k) {
+            const uint64_t at = (uint64_t) (k + 1) * kSeg;
+            std::vector<uint8_t*> bases;
+            for (size_t i = 0; i < seg_pb.size(); ++i) bases.push_back(owner.array(i) + at * seg_pb[i]);
+            if (!seg[k].open_at(bases, seg_pb, kSeg, kPage, err))
+                return fail("open a segment", err);
+        }
+        if (seg[0].array(1) != owner.array(1) + kSeg * seg_pb[1]) return fail("segment address");
+        if (!seg[0].map(100 * kPage, err) || !seg[1].map(700 * kPage, err)) return fail("map segments", err);
+        if (seg[0].mapped_bytes() != seg[0].bytes_for(100 * kPage) ||
+            seg[0].mapped_bytes(2) != basalt::core::KvArena::array_bytes(seg_pb[2], 0, kSeg, kPage, 0, gran, 100 * kPage) ||
+            seg[1].cells() < 700 * kPage ||
+            owner.mapped_bytes() != 0)
+            return fail("segments back their own pages");
+        if (cudaMemset(seg[0].array(0), 0x11, (size_t) (100 * seg_pb[0])) != cudaSuccess ||
+            cudaMemset(seg[1].array(0), 0x22, (size_t) (700 * seg_pb[0])) != cudaSuccess ||
+            cudaMemset(seg[1].array(2), 0x23, (size_t) (700 * seg_pb[2])) != cudaSuccess)
+            return fail("write segments");
+        if (!seg[0].unmap(0, err) || seg[0].mapped_bytes() != 0) return fail("unmap a segment", err);
+        if (!all(seg[1].array(0), 700 * seg_pb[0], 0x22) ||
+            !all(seg[1].array(2), 700 * seg_pb[2], 0x23)) return fail("the other segment kept");
+        if (!seg[0].map(kPage, err) || !all(seg[0].array(0), seg_pb[0], 0) ||
+            !all(seg[0].array(2), seg_pb[2], 0)) return fail("a segment remapped zero", err);
+        basalt::core::KvArena odd;
+        if (odd.open_at({owner.array(0) + seg_pb[0], owner.array(1) + seg_pb[1]}, seg_pb, kSeg, kPage, err))
+            return fail("a segment off a granule refused");
+        if (odd.open_at({owner.array(0) + kSeg * seg_pb[0], owner.array(1) + kSeg * seg_pb[1]}, {seg_pb[0], 0}, kSeg, kPage, err))
+            return fail("a zero page pitch refused");
+        seg[0].close();
+        seg[1].close();
+        // the owner's range outlives its borrowers, and it backs the whole span itself once they are gone
+        if (!owner.map(3 * kSeg * kPage, err) || !all(owner.array(0) + 2 * kSeg * seg_pb[0], kSeg * seg_pb[0], 0))
+            return fail("the owner maps the span again", err);
+        owner.close();
+    }
     // unmap_bytes predicts what unmap gives back: 0 inside the last mapping, the whole mappings at or above the cut,
     // and an extent that starts one cell past a cut stays
     {
@@ -209,6 +255,6 @@ int main() {
         if (!r.map(4 * kGrid, err) || !all(r.array(0), 4 * b1, 0) || !near(free_beside(), held)) return fail("a page taken again is zero", err);
     }
     std::puts("kv arena: whole pages backed and zeroed on demand, given back past the cut, addresses fixed, mappings "
-              "on a grid, a floor's pages kept");
+              "on a grid, segments of a borrowed range, a floor's pages kept");
     return 0;
 }

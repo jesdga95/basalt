@@ -116,6 +116,8 @@ uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t lay
 /// entries are separate on purpose: a `bool` fifth argument and an `Adapter *` fifth argument convert to each
 /// other, so one call could silently price the wrong layout.
 uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi, bool elastic_kv);
+/// The page-locked host memory a session's or a slot's QSA states of a layer range take (qsa_state_host_bytes each).
+uint64_t session_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo = 0, int64_t layer_hi = -1);
 uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
                          const SessionState& rope_from, int64_t layer_lo = 0, int64_t layer_hi = -1,
                          const model::loop::Adapter* loop = nullptr);

@@ -353,12 +353,6 @@ Flow Request::decode_loop(B& b) {
         p += keep;
         b.stamp_loop_end();
     }
-    if (gguard != nullptr)
-        basalt::log::info("basalt grammar",
-                          "%lld windows checked, %lld masked resamples, %lld drafts pruned, %lld forced, %.3f ms in grammar code (%.2f us/window)",
-                          (long long) gguard->windows(), (long long) grammar_resamples,
-                          (long long) gguard->drafts_pruned(), (long long) gguard->drafts_proposed(), gguard->ms(),
-                          gguard->windows() > 0 ? gguard->ms() * 1000.0 / (double) gguard->windows() : 0.0);
     b.decode_end();
     if (ppl != nullptr && !ppl->finish(runtime_.err)) {
         std::printf("ERR %s\n", runtime_.err.c_str());

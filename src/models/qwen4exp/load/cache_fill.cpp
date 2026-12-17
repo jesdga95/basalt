@@ -270,7 +270,8 @@ int cache_fill(Context& context) {
             };
             add(st.ss);
             if (bk < context.bslot_ss->size())
-                for (const auto& u : (*context.bslot_ss)[bk]) add(*u);
+                for (const auto& u : (*context.bslot_ss)[bk])
+                    if (u.get() != &st.ss) add(*u);   // (slot 0 is the stage's own session)
             // as CUDA0's tail (cache_size.cpp): the reserve and the window graphs' headroom come out of it, and the request
             // is rounded up to a granule
             st.cache.set_elastic_tail(basalt::program::kv_tail_bytes(
