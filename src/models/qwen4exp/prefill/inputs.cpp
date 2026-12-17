@@ -16,6 +16,8 @@ namespace basalt::prefill {
 using namespace detail;
 
 bool Prefill::Run::Chunk::inputs() {
+    if (first_stage && !owner.df_taps_ring_.empty())
+        owner.df_taps_ = owner.df_taps_ring_[owner.df_tap_slot_];
     // ---- the QSA step records of every position in the chunk, first on the stream: this copy comes from pageable memory,
     // so it reaches the copy engine only when the stream does, and the expert stream's copies (started right after the
     // inputs) would be ahead of it there - the layer would wait for a whole layer of experts before its first kernel
