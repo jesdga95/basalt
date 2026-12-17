@@ -399,7 +399,6 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         }
     }
     if (in_place) {
-        pass_tried_ = true;
         std::string e;
         if (!pass_alloc(e)) basalt::log::warn("basalt mtp", "%s; slots draft one by one", e.c_str());
     }

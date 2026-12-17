@@ -22,22 +22,22 @@ uint64_t MtpDrafter::carve_pass_buffers(uint8_t* base, const ModelGeometry& g) {
     const int wide = (int) std::max<uint64_t>(N, NH * HD);
     Bump b;
     b.base = base;
-        pb_.tok = b.take<int32_t>(R); pb_.step = b.take<int32_t>(R * 4); pb_.pos = b.take<int32_t>(R * NH);
-        pb_.out = b.take<int32_t>(2 * S); pb_.prob = b.take<float>(2 * S);   // a tier's picks first apart, then in slot order
-        pb_.Rin = b.take<float>(R * HC * N); pb_.R = b.take<float>(R * HC * N);
-        pb_.emb = b.take<float>(R * N); pb_.en = b.take<float>(R * N); pb_.e2 = b.take<float>(R * N);
-        pb_.hn = b.take<float>(R * HC * N); pb_.h2 = b.take<float>(R * HC * N);
-        pb_.mixed = b.take<float>(R * N); pb_.inj = b.take<float>(R * HC); pb_.lo = b.take<float>(R * (uint64_t) g.hc_lr);
-        pb_.rs = b.take<float>(R * HC); pb_.kcur = b.take<float>(R * NKV * HD); pb_.vcur = b.take<float>(R * NKV * HD);
-        pb_.xq = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes(wide, 8));
-        pb_.inj2 = b.take<float>(S * HC);
-        pb_.mixedf = b.take<float>(S * N); pb_.qfull = b.take<float>(S * NH * 2 * HD); pb_.qcur = b.take<float>(S * NH * HD);
-        pb_.attn = b.take<float>(S * NH * HD); pb_.attn32 = b.take<float>(S * NH * HD); pb_.bo = b.take<float>(S * N);
-        pb_.shared = b.take<float>(S * N); pb_.y = b.take<float>(S * N); pb_.sample = b.take<float>(S * N);
-        pb_.hs = b.take<float>(S * N);
-        pb_.xqf = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) (NH * HD), (int) S));
-        pb_.carry = b.take<float>(S * HC * N);
-        neg_ids_ = b.take<int32_t>((uint64_t) kDraftCtxRows);
+    pb_.tok = b.take<int32_t>(R); pb_.step = b.take<int32_t>(R * 4); pb_.pos = b.take<int32_t>(R * NH);
+    pb_.out = b.take<int32_t>(2 * S); pb_.prob = b.take<float>(2 * S);   // a tier's picks first apart, then in slot order
+    pb_.Rin = b.take<float>(R * HC * N); pb_.R = b.take<float>(R * HC * N);
+    pb_.emb = b.take<float>(R * N); pb_.en = b.take<float>(R * N); pb_.e2 = b.take<float>(R * N);
+    pb_.hn = b.take<float>(R * HC * N); pb_.h2 = b.take<float>(R * HC * N);
+    pb_.mixed = b.take<float>(R * N); pb_.inj = b.take<float>(R * HC); pb_.lo = b.take<float>(R * (uint64_t) g.hc_lr);
+    pb_.rs = b.take<float>(R * HC); pb_.kcur = b.take<float>(R * NKV * HD); pb_.vcur = b.take<float>(R * NKV * HD);
+    pb_.xq = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes(wide, 8));
+    pb_.inj2 = b.take<float>(S * HC);
+    pb_.mixedf = b.take<float>(S * N); pb_.qfull = b.take<float>(S * NH * 2 * HD); pb_.qcur = b.take<float>(S * NH * HD);
+    pb_.attn = b.take<float>(S * NH * HD); pb_.attn32 = b.take<float>(S * NH * HD); pb_.bo = b.take<float>(S * N);
+    pb_.shared = b.take<float>(S * N); pb_.y = b.take<float>(S * N); pb_.sample = b.take<float>(S * N);
+    pb_.hs = b.take<float>(S * N);
+    pb_.xqf = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) (NH * HD), (int) S));
+    pb_.carry = b.take<float>(S * HC * N);
+    neg_ids_ = b.take<int32_t>((uint64_t) kDraftCtxRows);
     return b.used;
 }
 
@@ -102,12 +102,6 @@ bool MtpDrafter::slots_ok(const SlotDraft* s, int n) {
     }
     if (!chains_ok(s, n)) { ++pass_count_[4]; return false; }
     if (n > kPassSlots) { ++pass_count_[5]; return false; }   // one carried row and one head row per slot
-    if (pass_arena_ == nullptr && !pass_tried_) {   // the buffers on the first round that can use them
-        pass_tried_ = true;
-        const OnDevice on_device(device_);
-        std::string e;
-        if (!pass_alloc(e)) basalt::log::warn("basalt mtp", "%s; slots draft one by one", e.c_str());
-    }
     if (pass_arena_ == nullptr) { ++pass_count_[2]; return false; }
     return true;
 }

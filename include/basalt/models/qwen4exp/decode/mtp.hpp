@@ -461,13 +461,13 @@ private:
     // In place (INT8 K/V whole in VRAM, two or more slots): the working K/V (the first `view_pages_` pages) and each
     // slot's store (`view_pages_` pages from view_at(id)) are pages of one range per array, so the draft graphs read and
     // write a slot's store through st_'s page table (view_tabs_: the working K/V's table, then each store's) instead of a
-    // copy into the working K/V.  Every segment of the codes starts on an allocation granule.  The main store keeps its
+    // copy into the working K/V. Every code and scale segment starts on an allocation granule. The main store keeps its
     // own range and goes through the working K/V.
     KvArena* view_ranges_ = nullptr;   ///< K/V code and scale ranges, backed by the arenas borrowing their segments
     KvArena* view_work_ = nullptr;     ///< segment 0: the working K/V's, backed whole
     int32_t* view_tabs_ = nullptr;     ///< per segment, st_'s page table holding it
     int32_t* view_live_ = nullptr;     ///< st_'s own page table (a copy of one of view_tabs_)
-    int64_t view_pages_ = 0;           ///< pages a segment, whole granules of the codes; 0: none in place
+    int64_t view_pages_ = 0;           ///< pages a segment, whole granules of codes and scales; 0: none in place
     int64_t view_at(int id) const { return (int64_t) (id + 1) * view_pages_; }
     uint64_t view_pb_[4] = {};
     bool view_ = false;                ///< st_'s table holds store cur_ in place; the working K/V holds no sequence
@@ -618,7 +618,6 @@ private:
         float* carry = nullptr;   ///< per slot of the round: its last row's final residual, the next chain step's input
     };
     void* pass_arena_ = nullptr;
-    bool pass_tried_ = false;      ///< pass_alloc ran (on the first round that could use the pass)
     PassBufs pb_;
     int32_t* neg_ids_ = nullptr;   ///< kDraftCtxRows ids -1: the context rows filled after a slot's turn, unseen by it
     int32_t* h_pout_ = nullptr;    ///< pinned: a pass's drafts, then their probabilities
