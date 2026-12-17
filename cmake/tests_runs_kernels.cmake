@@ -62,6 +62,17 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(batch_spec_identity_test PROPERTIES TIMEOUT 1500)
 endif()
 
+# a control vector at strength 0 is the stock model bit for bit, tokens and logits, whether the command line or a GLP
+# file's alpha gives the 0, and at strength 1 it changes them (runs the real engine on a Qwen4 or Flash-Next pack:
+# -DBASALT_CVEC_ZERO_MODEL=<pack> -DBASALT_CVEC_ZERO_FILE=<control vector GGUF>, with python3; on a card that holds only
+# a part of the experts, -DBASALT_CVEC_ZERO_ARGS="--expert-cache;N;--adapt-swaps;0")
+if(BASALT_CVEC_ZERO_MODEL AND BASALT_CVEC_ZERO_FILE AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME cvec_zero_identity_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/cvec_zero_identity_test.py
+                          $<TARGET_FILE:basalt> ${BASALT_CVEC_ZERO_MODEL} ${BASALT_CVEC_ZERO_FILE} -- ${BASALT_CVEC_ZERO_ARGS})
+  set_tests_properties(cvec_zero_identity_test PROPERTIES TIMEOUT 900)
+endif()
+
 # Qwen4 or Flash-Next: a request's bias follows its own rows in solo and shared windows.
 if(BASALT_SLOT_BIAS_MODEL AND Python3_Interpreter_FOUND)
   basalt_gpu_test(NAME slot_logit_bias_test
