@@ -59,13 +59,15 @@ tp_allreduce_f32_1blk_kernel(const float* __restrict__ in_local, float* __restri
     }
 
     __syncthreads();
+    // Single resident CTA: trigger PDL before spinning on the peer so downstream kernels (e.g., HC FP8 mix) can
+    // stage constant weights during the PCIe wait; they still block at pdl_wait() before reading `out`.
+    pdl_launch_dependents();
     if (tid == 0) {
         __threadfence_system();
         st_release_sys_u64(peer_sig, ep);
         spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
     }
     __syncthreads();
-    pdl_launch_dependents();
 
     r_idx = 0;
     for (int i = tid; i < n_vec; i += kThreads) {
@@ -566,8 +568,8 @@ bool tp_sliced_fits(const TpSync& sync, int rows, int row_elems) {
 int tp_sliced_count(int rows) {
     // slices of more than 256 rows: the hc down product (fp8_a8_gemm_f32, fp8_gemm.cu) takes one schedule for every
     // token count above 256, and the token tiling leaves each output's k reduction alone, so its rows come out as an
-    // unsliced call's.  Slices of 2048 rows, at most four.
-    return std::max(1, std::min({rows / 2048, 4, rows / 257}));
+    // unsliced call's.  Slices of 1024 rows (up to four) overlap more of the PCIe transfer with produce + hc.
+    return std::max(1, std::min({rows / 1024, 4, rows / 257}));
 }
 
 void tp_sliced_rows(const TpSliced& p, int s, int& r0, int& nr) {
