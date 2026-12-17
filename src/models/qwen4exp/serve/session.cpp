@@ -692,7 +692,10 @@ Result Session::copy_idle_end(basalt::model::ModelSession& from, int64_t positio
             return {Status::Error, "copying idle slot state failed"};
         }
     }
-    return running_restored(positions, src.head.data());
+    const auto r = running_restored(positions, src.head.data());
+    // A failed restore can fall back to reading the prompt while the copies are still queued.
+    if (!r.ok()) (void) cudaStreamSynchronize(nullptr);
+    return r;
 }
 
 // a layer split's later stages hold cells these do not reach
