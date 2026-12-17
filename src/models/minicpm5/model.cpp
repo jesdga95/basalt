@@ -42,6 +42,7 @@ void read_layout(const core::ModelFile& file, core::ExpertTierSpec& spec) {
 Model::~Model() {
     if (stream) cudaStreamSynchronize(stream);
     tier.reset();
+    if (routes_ready) cudaEventDestroy(routes_ready);
     if (host) cudaFreeHost(host);
     for (void* p : owned) cudaFree(p);
     if (stream) cudaStreamDestroy(stream);
@@ -120,31 +121,31 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
         workspace.tickets_n = std::max(workspace.tickets_n, tickets);
     };
 
-    input = alloc<int32_t>(1);
-    pos3 = alloc<int32_t>(3);
+    input = alloc<int32_t>(Window);
+    pos3 = alloc<int32_t>(3 * Window);
     pick = alloc<int32_t>(1);
     history = alloc<int32_t>(capacity);
     logits = alloc<float>(Vocab);
     lp_out = alloc<float>(kernels::kLogprobStride);
     lp_scratch = alloc<float>(kernels::row_logprobs_scratch_floats(1, Vocab));
-    residual = alloc<uint16_t>(H);
+    residual = alloc<uint16_t>(Window * H);
     act = take(wg::act_bytes(H));
     intermediate = take(wg::act_bytes(Dense));
-    x = alloc<float>(H);
-    qgate = alloc<float>(2 * Q);
-    k = alloc<float>(KV);
-    v = alloc<float>(KV);
-    query = alloc<float>(Q);
-    scratch = alloc<float>(kernels::gqa_decode_scratch_floats(capacity, 1, Heads, D));
-    scores = alloc<float>(Experts);
-    weights = alloc<float>(Used);
-    ids = alloc<int32_t>(Used);
-    pairs = alloc<float>(Used * H);
-    shared = alloc<float>(H);
-    xh = alloc<uint16_t>(H);
-    hidden = alloc<uint16_t>(Used * FF);
-    groups = alloc<Groups>(2);
+    x = alloc<float>(Window * H);
+    qgate = alloc<float>(Window * 2 * Q);
+    k = alloc<float>(Window * KV);
+    v = alloc<float>(Window * KV);
+    query = alloc<float>(Window * Q);
+    check(cudaEventCreateWithFlags(&routes_ready, cudaEventDisableTiming));
+    scores = alloc<float>(Window * Experts);
+    weights = alloc<float>(Window * Used);
+    ids = alloc<int32_t>(Window * Used);
+    shared = alloc<float>(Window * H);
+    xh = alloc<uint16_t>(Window * H);
+    hidden = alloc<uint16_t>(Window * Used * FF);
+    groups = alloc<Groups<MaxPairs>>(2);
     check(cudaHostAlloc(&host, sizeof(Staging), cudaHostAllocMapped));
+    check(cudaHostGetDevicePointer(&mapped, host, 0));
 
     embedding = load("token_embd.weight", 30, H, Vocab);
     final_norm = norm("output_norm");
@@ -153,8 +154,8 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
     budget(head);
     const int shared_type = tensors->get("blk.1.ffn_gate_shexp.scale") ? 45 : 30;
     if (shared_type == 30) {
-        gate = alloc<float>(FF);
-        up = alloc<float>(FF);
+        gate = alloc<float>(Window * FF);
+        up = alloc<float>(Window * FF);
     }
     for (int i = 0; i < Layers; ++i) {
         auto& l = layers[i];
@@ -187,6 +188,10 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
     std::sort(spans.begin(), spans.end());
     for (size_t i = 1; i < spans.size(); ++i)
         if (spans[i].first < spans[i - 1].second) return error("overlapping dense tensors");
+    // Split-K reductions, attention scratch and routed outputs have disjoint
+    // lifetimes on the same stream. The shared FFN runs before routed tiles.
+    const auto attn = kernels::gqa_decode_scratch_floats(capacity, AttentionRows, Heads, D);
+    workspace.partial_floats = std::max({attn, workspace.partial_floats, size_t(MaxPairs) * H});
     workspace.partial = alloc<float>(workspace.partial_floats);
     workspace.tickets = alloc<int32_t>(workspace.tickets_n);
     check(cudaMemsetAsync(workspace.tickets, 0, workspace.tickets_n * sizeof(int32_t), stream));

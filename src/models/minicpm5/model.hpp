@@ -35,16 +35,23 @@ struct Layer {
     uint16_t *keys = nullptr, *values = nullptr;
 };
 
-// For a single row each selected expert is its own group. dst keeps the router's slot order.
-struct Groups {
-    unsigned long long ptr[Used];
-    int32_t start[Used + 1], dst[Used], tok[Used], count;
+constexpr int Window = wg::kRows, AttentionRows = 8;
+static_assert(Window <= core::ExpertTier::kMaxRows);
+constexpr int MaxPairs = Window * Used;
+
+// Each expert appears once per bank. dst restores token and router slot order.
+template<int N> struct Groups {
+    static constexpr int Limit = N < Experts ? N : Experts;
+    unsigned long long ptr[Limit];
+    int32_t start[Limit + 1], dst[N], tok[N], count;
 };
 
 struct Staging {
-    int32_t ids[Used];
-    float x[H], rows[Used * H];
-    Groups groups[2];
+    int32_t ids[MaxPairs], cpu_dst[MaxPairs];
+    float x[Window * H];
+    alignas(16) float rows[MaxPairs * H];
+    Groups<Used> single[2];
+    Groups<MaxPairs> batch[2];
 };
 
 class Model final : public model::LoadedModel {
@@ -55,7 +62,7 @@ public:
     Result plan(const model::LoadRequest&, core::LoadPlan&, Sessions&) override;
     Result attach(const model::LoadRequest&, Sessions&) override;
     const Layer& layer(size_t i) const { return layers[i]; }
-    void forward(int32_t token, int pos, bool head);
+    void forward(const int32_t* tokens, int n, int pos, bool head);
     void* take(size_t bytes);
     template<class T> T* alloc(size_t n) { return static_cast<T*>(take(n * sizeof(T))); }
 
@@ -65,8 +72,8 @@ public:
     float *logits = nullptr, *lp_scratch = nullptr, *lp_out = nullptr;
     int32_t *history = nullptr, *pick = nullptr;
 private:
-    void routed(int layer);
-    void tiles(int bank);
+    template<int N> void routed(int layer, int n, Groups<N>* plans);
+    template<int N> void tiles(int bank, int n, const Groups<N>& plan);
     model::ModelDesc desc_ = description();
     std::vector<void*> owned;
     int fd = -1;
@@ -75,13 +82,15 @@ private:
     wg::Call head;
     const void* embedding = nullptr;
     const float* final_norm = nullptr;
+    cudaEvent_t routes_ready = nullptr;
     Staging* host = nullptr;
-    Groups* groups = nullptr;
+    Staging* mapped = nullptr;
+    Groups<MaxPairs>* groups = nullptr;
     int32_t *input = nullptr, *pos3 = nullptr, *ids = nullptr;
     uint16_t *residual = nullptr, *xh = nullptr, *hidden = nullptr;
     void *act = nullptr, *intermediate = nullptr;
-    float *x = nullptr, *qgate = nullptr, *k = nullptr, *v = nullptr, *query = nullptr, *scratch = nullptr;
-    float *scores = nullptr, *weights = nullptr, *shared = nullptr, *pairs = nullptr, *gate = nullptr, *up = nullptr;
+    float *x = nullptr, *qgate = nullptr, *k = nullptr, *v = nullptr, *query = nullptr;
+    float *scores = nullptr, *weights = nullptr, *shared = nullptr, *gate = nullptr, *up = nullptr;
 };
 
 class Session final : public model::ModelSession {
