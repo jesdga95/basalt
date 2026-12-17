@@ -3,12 +3,14 @@ effort vocabulary rendered by both models' templates. No engine, no pack."""
 from __future__ import annotations
 
 import http.client
+import importlib
 import json
+import pkgutil
 import unittest
 from pathlib import Path
 
 from serve.engine.mock import MockEngine
-from serve.frontend import ChatTemplate, anthropic_to_messages, openai_to_messages
+from serve.frontend import EFFORT_TIERS, ChatTemplate, anthropic_to_messages, effort_kwargs, openai_to_messages
 from serve.handler import serve
 from serve.models.deepseek41 import DeepSeek41, DeepseekTemplate
 from serve.models.ernie55 import Ernie55
@@ -18,6 +20,7 @@ from serve.models.hy4flash import Hy4Flash
 from serve.models.inkling2 import Inkling2
 from serve.models.qwen import Qwen
 from serve.models.qwen4 import Qwen4
+from serve.models import Dialect
 from serve.router import Router
 from serve.service import Service
 from serve.util.text import ByteTokenizer
@@ -105,31 +108,137 @@ class Caps(unittest.TestCase):
             httpd.server_close()
 
 
+FIXTURES = ROOT / "serve/tests/fixtures"
+
+
+def fixture(name):
+    return (FIXTURES / name).read_text(encoding="utf-8")
+
+
+def tier_service(dialect, source="", effort=None):
+    """A service whose template is the dialect's own (the release's, where it ships as a jinja file)."""
+    tok = ByteTokenizer()
+    svc = Service(MockEngine(tok, "ok", max_context=4096), tok, dialect.template(source), model_name="m", dialect=dialect)
+    svc.reasoning_effort = effort
+    return svc
+
+
+def dialect_services(effort=None):
+    return [(name, tier_service(dialect, source, effort)) for name, dialect, source in (
+        ("qwen", Qwen(), TEMPLATE.read_text(encoding="utf-8")), ("qwen4", Qwen4(), ""), ("deepseek41", DeepSeek41(), ""),
+        ("ernie55", Ernie55(), ""),
+        ("glm5next", Glm5Next(), fixture("glm5next_chat_template.jinja")),
+        ("hy4flash", Hy4Flash(), fixture("hy4_flash_chat_template.jinja")),
+        ("inkling2", Inkling2(), fixture("inkling2_chat_template.jinja")),
+        ("gemma4", Gemma4(), fixture("gemma4_chat_template.jinja")))]
+
+
+def concrete_dialects():
+    """Every Dialect subclass defined in a serve/models module (the base class itself lives in the package and is
+    skipped; no module defines an abstract intermediate, so each subclass is a model's dialect)."""
+    for info in pkgutil.iter_modules(importlib.import_module("serve.models").__path__):
+        importlib.import_module(f"serve.models.{info.name}")
+    found, todo = set(), [Dialect]
+    while todo:
+        for sub in todo.pop().__subclasses__():
+            todo.append(sub)
+            if sub.__module__.startswith("serve.models."):
+                found.add(sub)
+    return found
+
+
+def rendered(svc, spelling):
+    """The prompt a request naming `spelling` renders (None: no effort named), by the request's own path."""
+    kwargs = svc.thinking_kwargs(effort_kwargs(spelling) if spelling else {})
+    return svc.render_text([{"role": "user", "content": "hi"}], None, kwargs)[0]
+
+
 class EffortTiers(unittest.TestCase):
-    """The effort tiers each dialect's template takes, as /v1/models lists them in reasoning.supported_efforts:
-    the frontend tiers the template maps a level to, highest first as OpenRouter's /models lists them, then `none`
-    (the thinking switch) last. `minimal` is listed only where the template has that level; elsewhere it is
-    thinking off, which `none` already is."""
+    """/v1/models `reasoning.supported_efforts` and `default_effort`, read from what each model's template does with
+    a request's effort (Service.effort_tiers), not listed per dialect."""
 
-    TIERS = ("max", "xhigh", "high", "medium", "low")
+    def test_every_dialect_is_in_dialect_services(self):
+        covered = {type(svc.dialect) for _, svc in dialect_services()}
+        for dialect in sorted(concrete_dialects() - covered, key=lambda c: c.__name__):
+            self.fail(f"{dialect.__module__}.{dialect.__name__} is not in dialect_services(): add its chat template "
+                      f"there so the effort tier checks cover it")
 
-    def test_every_dialect_lists_the_tiers_its_template_takes(self):
-        for dialect in (Qwen(), Qwen4(), DeepSeek41(), Ernie55(), Glm5Next(), Hy4Flash()):
-            self.assertEqual(dialect.supported_efforts(), [*self.TIERS, "none"], dialect.name)
+    def test_every_listed_tier_is_a_distinct_level_and_none_is_last(self):
+        for name, svc in dialect_services():
+            if not svc.dialect.caps["supports_reasoning_effort"]:
+                continue
+            tiers = svc.supported_efforts()
+            self.assertEqual(tiers[-1], "none", name)
+            self.assertEqual(len({rendered(svc, t) for t in tiers[:-1]}), len(tiers) - 1, name)
+            self.assertEqual([t for t in EFFORT_TIERS if t in tiers], tiers[:-1], name)    # highest first
 
-    def test_inkling2_has_a_minimal_level_of_its_own(self):
-        self.assertEqual(Inkling2().supported_efforts(), [*self.TIERS, "minimal", "none"])
+    def test_every_client_tier_lands_in_a_listed_level_or_is_thinking_off(self):
+        for name, svc in dialect_services():
+            if not svc.dialect.caps["supports_reasoning_effort"]:
+                continue
+            levels = {rendered(svc, t) for t in svc.supported_efforts()[:-1]}
+            for tier in EFFORT_TIERS:
+                if svc.thinking_kwargs(effort_kwargs(tier)).get("enable_thinking") is False:
+                    continue
+                self.assertIn(rendered(svc, tier), levels, f"{name} {tier}")
+
+    def test_a_tier_is_spelled_as_the_highest_client_tier_of_its_level(self):
+        for name, svc in dialect_services():
+            if not svc.dialect.caps["supports_reasoning_effort"]:
+                continue
+            for tier in svc.supported_efforts()[:-1]:
+                above = EFFORT_TIERS[:EFFORT_TIERS.index(tier)]
+                self.assertNotIn(rendered(svc, tier), {rendered(svc, t) for t in above}, f"{name} {tier}")
+
+    def test_the_default_is_a_listed_tier_and_renders_as_a_request_naming_no_effort(self):
+        for name, svc in dialect_services():
+            default = svc.default_effort()
+            if not svc.dialect.caps["supports_reasoning_effort"]:
+                self.assertIsNone(default, name)
+                continue
+            self.assertIn(default, svc.supported_efforts(), name)
+            if default != "none":
+                self.assertEqual(rendered(svc, default), rendered(svc, None), name)
+
+    def test_minimal_is_a_tier_only_where_the_template_has_the_level(self):
+        for name, svc in dialect_services():
+            self.assertEqual("minimal" in svc.supported_efforts(), svc.dialect.minimal_effort, name)
 
     def test_gemma4_takes_no_levels_only_the_switch(self):
-        self.assertFalse(Gemma4.caps["supports_reasoning_effort"])
-        self.assertEqual(Gemma4().supported_efforts(), ["none"])
+        svc = tier_service(Gemma4(), fixture("gemma4_chat_template.jinja"))
+        self.assertEqual(svc.supported_efforts(), ["none"])
+        self.assertIsNone(svc.default_effort())
+        self.assertEqual(svc.model_entry()["reasoning"], {"supported_efforts": ["none"], "default_effort": None})
 
-    def test_an_aliased_tier_is_listed_as_the_client_spells_it(self):
-        # Qwen4's encoder knows xhigh, high and low: `medium` runs as its `high`, `max` and `xhigh` as its `xhigh`,
-        # and the listing says the tiers a client may name, not the template's own names
+    def test_derived_values_of_qwen4_and_deepseek41(self):
+        qwen4 = tier_service(Qwen4())
+        self.assertEqual(qwen4.supported_efforts(), ["max", "high", "low", "none"])     # medium runs as its high
+        self.assertEqual(qwen4.default_effort(), "high")
+        deepseek = tier_service(DeepSeek41())
+        self.assertEqual(deepseek.supported_efforts(), ["max", "high", "low", "none"])  # its medium renders as high
+        self.assertEqual(deepseek.default_effort(), "high")
+        inkling = tier_service(Inkling2(), fixture("inkling2_chat_template.jinja"))
+        self.assertEqual(inkling.supported_efforts(), ["max", "high", "medium", "low", "minimal", "none"])   # xhigh is max
+
+    def test_the_servers_reasoning_effort_is_the_default(self):
+        for name, svc in dialect_services("low"):
+            if svc.dialect.caps["supports_reasoning_effort"]:
+                self.assertEqual(svc.default_effort(), "low" if name != "hy4flash" else "high", name)   # Hy4's low is high
+        for name, svc in dialect_services("none"):
+            if svc.dialect.caps["supports_reasoning_effort"]:
+                self.assertEqual(svc.default_effort(), "none", name)
+                self.assertIn("none", svc.supported_efforts(), name)
+
+    def test_the_reasoning_row_follows_the_server_setting(self):
+        svc = tier_service(Qwen4())
+        self.assertEqual(svc.model_entry()["reasoning"],
+                         {"supported_efforts": ["max", "high", "low", "none"], "default_effort": "high"})
+        svc.reasoning_effort = "low"
+        self.assertEqual(svc.model_entry()["reasoning"]["default_effort"], "low")
+
+    def test_an_aliased_tier_is_still_accepted_at_request_time(self):
         self.assertEqual(Qwen4().effort_level("medium"), "high")
         self.assertEqual(Qwen4().effort_level("max"), "xhigh")
-        self.assertIn("medium", Qwen4().supported_efforts())
 
 
 class Budget(unittest.TestCase):

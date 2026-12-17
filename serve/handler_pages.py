@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from serve.api.responses import error_body as responses_error_body
 from serve.engine.errors import EngineDied, EngineStuck, GpuBusy
 from serve.docs_api import INDEX as DOCS_INDEX, DocsError
-from serve.service import LOG_FIRST_LINES, LOG_MAX_LINES
+from serve.service_core import LOG_FIRST_LINES, LOG_MAX_LINES
 from serve.handler_body import BadBody
 
 
@@ -93,6 +93,7 @@ def page_routes(router, shared):
         def _own_page(self, what) -> bool:
             """Require a JSON body and no foreign Origin, so another site's page cannot control the model."""
             if not self._is_json_content_type():
+                self._drain_body()
                 self._json(415, {"error": {"message": "send application/json"}})
                 return False
             # Origin must be this server's address (http/https) or a trusted origin; proxy-added headers prove nothing
@@ -103,6 +104,7 @@ def page_routes(router, shared):
                 same_host = bool(sep and host and scheme in ("http", "https") and rest == host)
                 trusted = any(origin.lower() == t.strip().rstrip("/").lower() for t in shared.trusted_origins)
                 if not same_host and not trusted:
+                    self._drain_body()
                     self._json(403, {"error": {"message": f"{what} only from the server's own page"}})
                     return False
             return True
