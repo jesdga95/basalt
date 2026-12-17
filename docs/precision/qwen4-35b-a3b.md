@@ -11,6 +11,8 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
   differ; `--relaxed-drafting` gives no such guarantee). When a request starts from another slot's checkpoint, DFlash 2 leaves out the draft history that was not copied; a
   prompt chunk that commits only its tail moves that floor past the gap. One-slot serving keeps the usual draft window
   for checkpoint resumes and conversation restores.
+  A verify window wider than 16 rows (opt-in `--spec`, up to 32) runs the recurrence in the 32-row tree kernel;
+  `dec_gdn_parity_wide` checks its rows bitwise equal across T = 1..32 (the default window stays 8).
 - **MTP prompt K/V:** a prompt chunk that needs at least 64 of the drafter's cells computes their K/V in batched
   passes sized to the prompt workspace; a smaller chunk takes the drafter's own decode pass. Where MMQ is built and fits,
   the batched pass's input branches and K/V projections use the drafter's Q8_0 matrices through MMQ, where the drafter's
@@ -29,21 +31,21 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 
 ## Where each stage rounds
 
-| Stage | Format |
-| --- | --- |
-| Routed experts | NVFP4 (E2M1 codes, UE4M3 scales per 16 values, an FP32 scale per matrix): from BF16, rounded against statistics of each expert's inputs (`--expert-stats`: weighted scales and GPTQ error feedback, the published pack), else per 16 values the scale of least squared error; or the checkpoint's own codes and scales for an NVFP4 checkpoint |
-| Routed experts, MXFP8 pack (`--experts-mxfp8`) | MXFP8 (E4M3 codes, a UE8M0 scale per 32 values), rounded once from BF16, the scale bringing each block's largest magnitude within 448: 2.66% relative RMS against BF16 per matrix (Q8_0 0.56%, the published NVFP4 9.2%); a least-squared-error scale search gives the same codes. Decode reads them with bf16 activations, the prompt path with MXFP8 activations |
-| Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles (types 192..212, 1.50 to 4.00 bpw): fp32 activations with fp16x2 codebook decode and fp32 accumulation on GPU (`exl3_expert_grouped_v8_dev`), Hadamard-128 rotated integer activations on CPU, fp16 dequant and fp16 GEMM on prompt |
-| Routed experts (GGUF packs) | GGUF blocks kept as stored (e.g. `IQ4_XS` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0`): `q8_1` activations on the GPU grouped and device-planned decode tail kernels (`Q4_K` down covered on the tail at `2048 x 512`), fused int8 v2 prompt kernels (`IQ2`..`IQ4_XS`, `Q4_K`, `Q8_0` gate/up and `Q2_0`, `IQ4_NL`, `Q4_K`, `Q8_0` down) or MMQ, and `ggml` dot products on the CPU tier |
-| Dense projections (attention, GDN, QSA, shared expert), indexer q and k | int8 rows, one FP32 scale per row (amax / 127), the only copy of the layers' attention, GDN and shared-expert projections (`--dense-i8 only`); a pack built without it holds Q6_K or Q8_0. The prompt path runs Q8_0 on the int8 tensor cores, its 16-bit activations rounded per 32 values (amax / 127), and Q6_K as FP16 products |
-| Router, GDN alpha/beta, indexer, PLE key/value | BF16 as stored |
-| Hyper-connection down and up matrices | E4M3 rows with one BF16 scale each (`hc_fp8`), rounded once from BF16, their only copy; the prompt path rounds its activations to E4M3 per token (amax / 448) |
-| n-gram table (PLE) | IQ4_NL (`--ple-q iq4_nl`): one signed fp16 scale per 32 values, the best of 16 candidates by least squares weighted by x², so a positive peak can take the codebook's -127 end; else Q8_0 |
-| Output head | int8 rows, one FP32 scale per row (amax / 127), rounded once from BF16 (`head_i8`), its only copy |
-| Token embedding | Q8_0 |
-| MTP drafter | Q8_0 and BF16 dense; Q2_0 experts |
-| DFlash 2 drafter | fc, q, k, v, o, gate, up, down Q8_0; the convolutions' kernel projections and the selector BF16 (drafts only: the target verifies every draft) |
-| KV cache | fp16 (default), int8, or nvfp4 (rotated by a FWHT-256, then E2M1 codes with an E4M3 scale per 16 values; [KV cache](#kv-cache)); `k8v4` and `k8v5` are accepted and not measured on this model |
+| Stage                                                                   | Format                                                                                                                                                                                                                                                                                                                                                                           |
+| ----------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Routed experts                                                          | NVFP4 (E2M1 codes, UE4M3 scales per 16 values, an FP32 scale per matrix): from BF16, rounded against statistics of each expert's inputs (`--expert-stats`: weighted scales and GPTQ error feedback, the published pack), else per 16 values the scale of least squared error; or the checkpoint's own codes and scales for an NVFP4 checkpoint                                   |
+| Routed experts, MXFP8 pack (`--experts-mxfp8`)                          | MXFP8 (E4M3 codes, a UE8M0 scale per 32 values), rounded once from BF16, the scale bringing each block's largest magnitude within 448: 2.66% relative RMS against BF16 per matrix (Q8_0 0.56%, the published NVFP4 9.2%); a least-squared-error scale search gives the same codes. Decode reads them with bf16 activations, the prompt path with MXFP8 activations               |
+| Routed experts (STQ PAIR1, layout v8)                                   | 16x16 Hadamard-128 rotated PAIR1 trellis tiles (types 192..212, 1.50 to 4.00 bpw): fp32 activations with fp16x2 codebook decode and fp32 accumulation on GPU (`exl3_expert_grouped_v8_dev`), Hadamard-128 rotated integer activations on CPU, fp16 dequant and fp16 GEMM on prompt                                                                                               |
+| Routed experts (GGUF packs)                                             | GGUF blocks kept as stored (e.g. `IQ4_XS` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0`): `q8_1` activations on the GPU grouped and device-planned decode tail kernels (`Q4_K` down covered on the tail at `2048 x 512`), fused int8 v2 prompt kernels (`IQ2`..`IQ4_XS`, `Q4_K`, `Q8_0` gate/up and `Q2_0`, `IQ4_NL`, `Q4_K`, `Q8_0` down) or MMQ, and `ggml` dot products on the CPU tier |
+| Dense projections (attention, GDN, QSA, shared expert), indexer q and k | int8 rows, one FP32 scale per row (amax / 127), the only copy of the layers' attention, GDN and shared-expert projections (`--dense-i8 only`); a pack built without it holds Q6_K or Q8_0. The prompt path runs Q8_0 on the int8 tensor cores, its 16-bit activations rounded per 32 values (amax / 127), and Q6_K as FP16 products                                              |
+| Router, GDN alpha/beta, indexer, PLE key/value                          | BF16 as stored                                                                                                                                                                                                                                                                                                                                                                   |
+| Hyper-connection down and up matrices                                   | E4M3 rows with one BF16 scale each (`hc_fp8`), rounded once from BF16, their only copy; the prompt path rounds its activations to E4M3 per token (amax / 448)                                                                                                                                                                                                                    |
+| n-gram table (PLE)                                                      | IQ4_NL (`--ple-q iq4_nl`): one signed fp16 scale per 32 values, the best of 16 candidates by least squares weighted by x², so a positive peak can take the codebook's -127 end; else Q8_0                                                                                                                                                                                        |
+| Output head                                                             | int8 rows, one FP32 scale per row (amax / 127), rounded once from BF16 (`head_i8`), its only copy                                                                                                                                                                                                                                                                                |
+| Token embedding                                                         | Q8_0                                                                                                                                                                                                                                                                                                                                                                             |
+| MTP drafter                                                             | Q8_0 and BF16 dense; Q2_0 experts                                                                                                                                                                                                                                                                                                                                                |
+| DFlash 2 drafter                                                        | fc, q, k, v, o, gate, up, down Q8_0; the convolutions' kernel projections and the selector BF16 (drafts only: the target verifies every draft)                                                                                                                                                                                                                                   |
+| KV cache                                                                | fp16 (default), int8, or nvfp4 (rotated by a FWHT-256, then E2M1 codes with an E4M3 scale per 16 values; [KV cache](#kv-cache)); `k8v4` and `k8v5` are accepted and not measured on this model                                                                                                                                                                                   |
 
 ## Quality against BF16
 
@@ -54,13 +56,13 @@ multilingual sets and 20 code conversations, 139,711 assistant rows): its top-K 
 score through the decode path on the RTX 5090, `--ple-io ram`. They differ only in how the routed experts are rounded and in the
 n-gram table's format; their dense projections are Q6_K or Q8_0, where the published pack holds int8 rows.
 
-| Experts | n-gram table | KLD mean | Top-1 | chat KLD | multi KLD | code KLD |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Model Optimizer's rule (scale amax / 6) | Q8_0 | 0.1191 | 90.87% | 0.1230 | 0.1488 | 0.0197 |
-| least-squares scales | Q8_0 | 0.1037 | 91.43% | 0.1074 | 0.1288 | 0.0178 |
-| weighted scales | Q8_0 | 0.1016 | 91.56% | 0.1055 | 0.1255 | 0.0171 |
-| weighted scales | IQ4_NL | 0.1029 | 91.56% | 0.1064 | 0.1281 | 0.0176 |
-| error feedback (gate and up: the layer's input correlation, down: the expert's own) | IQ4_NL | 0.0966 | 91.86% | 0.0980 | 0.1256 | 0.0157 |
+| Experts                                                                             | n-gram table | KLD mean |  Top-1 | chat KLD | multi KLD | code KLD |
+| ----------------------------------------------------------------------------------- | ------------ | -------: | -----: | -------: | --------: | -------: |
+| Model Optimizer's rule (scale amax / 6)                                             | Q8_0         |   0.1191 | 90.87% |   0.1230 |    0.1488 |   0.0197 |
+| least-squares scales                                                                | Q8_0         |   0.1037 | 91.43% |   0.1074 |    0.1288 |   0.0178 |
+| weighted scales                                                                     | Q8_0         |   0.1016 | 91.56% |   0.1055 |    0.1255 |   0.0171 |
+| weighted scales                                                                     | IQ4_NL       |   0.1029 | 91.56% |   0.1064 |    0.1281 |   0.0176 |
+| error feedback (gate and up: the layer's input correlation, down: the expert's own) | IQ4_NL       |   0.0966 | 91.86% |   0.0980 |    0.1256 |   0.0157 |
 
 Paired against the first row, error feedback lowers KLD by 0.0225 ± 0.0013 and raises top-1 by 0.99 ± 0.08 points. The last row is
 the published pack's expert rounding and table format. The calibration conversations come from smoltalk (chat), aya_dataset (its
@@ -71,15 +73,15 @@ non-English rows) and self-oss-instruct-sc2 (code), none of them a quality-suite
 The published pack over the whole quality suite (417 conversations, 205,459 assistant rows), same reference, `--kv int8`,
 `--ple-io ram`:
 
-| Kind | Rows | KLD mean | Top-1 | PPL ratio |
-| --- | ---: | ---: | ---: | ---: |
-| chat | 92,124 | 0.0970 ± 0.0055 | 91.44 ± 0.36% | 1.0661 |
-| multilingual | 33,823 | 0.1273 ± 0.0089 | 91.18 ± 0.47% | 1.0834 |
-| code | 59,558 | 0.0144 ± 0.0008 | 97.63 ± 0.11% | 1.0087 |
-| reasoning | 10,732 | 0.0188 ± 0.0016 | 97.76 ± 0.18% | 1.0090 |
-| tools | 5,211 | 0.0525 ± 0.0039 | 96.60 ± 0.27% | 1.0235 |
-| long | 4,011 | 0.0590 ± 0.0027 | 94.54 ± 0.19% | 1.0404 |
-| all | 205,459 | 0.0721 ± 0.0037 | 93.71 ± 0.25% | 1.0473 |
+| Kind         |    Rows |        KLD mean |         Top-1 | PPL ratio |
+| ------------ | ------: | --------------: | ------------: | --------: |
+| chat         |  92,124 | 0.0970 ± 0.0055 | 91.44 ± 0.36% |    1.0661 |
+| multilingual |  33,823 | 0.1273 ± 0.0089 | 91.18 ± 0.47% |    1.0834 |
+| code         |  59,558 | 0.0144 ± 0.0008 | 97.63 ± 0.11% |    1.0087 |
+| reasoning    |  10,732 | 0.0188 ± 0.0016 | 97.76 ± 0.18% |    1.0090 |
+| tools        |   5,211 | 0.0525 ± 0.0039 | 96.60 ± 0.27% |    1.0235 |
+| long         |   4,011 | 0.0590 ± 0.0027 | 94.54 ± 0.19% |    1.0404 |
+| all          | 205,459 | 0.0721 ± 0.0037 | 93.71 ± 0.25% |    1.0473 |
 
 ### 8-bit packs on one ruler
 
@@ -89,12 +91,12 @@ ubatches of 2,048, `--kv f16`, experts and n-gram table in host memory, RTX 5060
 the difference to the quoted figure is the method, not the weights. Basalt packs as in the table above (`--kv int8`,
 `--ple-io ram`, RTX 5090):
 
-| Pack | Routed experts | Dense projections | Hyper-connections | Output head | KLD mean | Top-1 |
-| --- | --- | --- | --- | --- | ---: | ---: |
-| Unsloth UD-Q8_K_XL (llama.cpp) | Q8_0 | BF16 | BF16 up, Q8_0 down | Q8_0 | 0.0330 ± 0.0019 | 95.78 ± 0.17% |
-| Basalt Q8_0 dense | Q8_0 | Q8_0 | int8, an fp16 scale per 32 values | int8 rows | 0.0345 ± 0.0018 | 95.69 ± 0.17% |
-| Basalt int8-row dense | Q8_0 | int8 rows | E4M3 rows | int8 rows | 0.0401 ± 0.0021 | 95.27% |
-| Basalt MXFP8 experts, Q8_0 dense | MXFP8 | Q8_0 | int8, an fp16 scale per 32 values | int8 rows | 0.0390 ± 0.0020 | 95.37 ± 0.19% |
+| Pack                             | Routed experts | Dense projections | Hyper-connections                 | Output head |        KLD mean |         Top-1 |
+| -------------------------------- | -------------- | ----------------- | --------------------------------- | ----------- | --------------: | ------------: |
+| Unsloth UD-Q8_K_XL (llama.cpp)   | Q8_0           | BF16              | BF16 up, Q8_0 down                | Q8_0        | 0.0330 ± 0.0019 | 95.78 ± 0.17% |
+| Basalt Q8_0 dense                | Q8_0           | Q8_0              | int8, an fp16 scale per 32 values | int8 rows   | 0.0345 ± 0.0018 | 95.69 ± 0.17% |
+| Basalt int8-row dense            | Q8_0           | int8 rows         | E4M3 rows                         | int8 rows   | 0.0401 ± 0.0021 |        95.27% |
+| Basalt MXFP8 experts, Q8_0 dense | MXFP8          | Q8_0              | int8, an fp16 scale per 32 values | int8 rows   | 0.0390 ± 0.0020 | 95.37 ± 0.19% |
 
 The last row is the 8-bit pack `convert.py --experts-mxfp8 0-39 --dense-q8-0 --ple-q q8_0 --head-i8` builds (docs/model-file/qwen4-35b-a3b.md);
 paired on the same rows against the Q8_0-expert pack above it, the MXFP8 experts cost KLD +0.0046 ± 0.0004 (chat +0.0065,
@@ -128,10 +130,10 @@ BF16 comes from the NVFP4 weights, not the cache.
 201,448 assistant rows), through the decode path with each conversation's prompt read by the prompt path, RTX PRO 4500 Blackwell
 at 200 W, all experts in VRAM:
 
-| `--kv` | KLD mean | KLD median | KLD p99 | Top-1 | PPL ratio |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| int8 | 0.0773 ± 0.0039 | 0.00045 | 1.265 | 93.24 ± 0.26% | 1.0531 ± 0.0029 |
-| nvfp4 | 0.0836 ± 0.0043 | 0.00051 | 1.354 | 93.02 ± 0.27% | 1.0593 ± 0.0032 |
+| `--kv` |        KLD mean | KLD median | KLD p99 |         Top-1 |       PPL ratio |
+| ------ | --------------: | ---------: | ------: | ------------: | --------------: |
+| int8   | 0.0773 ± 0.0039 |    0.00045 |   1.265 | 93.24 ± 0.26% | 1.0531 ± 0.0029 |
+| nvfp4  | 0.0836 ± 0.0043 |    0.00051 |   1.354 | 93.02 ± 0.27% | 1.0593 ± 0.0032 |
 
 Paired on the same rows, nvfp4 costs KLD +0.0063 ± 0.0005 and top-1 -0.23 ± 0.04 points against int8: the price of its
 half-size cache. nvfp4 is opt-in for that reason. On quality suite v2 with the published pack the price against int8 is about +0.004 to +0.008 KLD (int8 is nearly free there); its speed is in the [guide](../models/qwen4-35b-a3b.md#kv-cache-formats).
@@ -144,11 +146,11 @@ The published `Qwen4-35B-A3B-NVFP4.basalt` pack, scored against the `Qwen/Qwen4-
 than the context limit were skipped. All experts fit in VRAM. This is the release build at `403d679576`; scoring used the
 decode path with prompt-path reads, assistant rows only, 2,000 conversation-bootstrap resamples, and `--spec 0`.
 
-| `--kv` | KLD mean | KLD median | KLD p99 | Top-1 | PPL ratio |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| int8 | 0.07141 ± 0.00381 | 0.000409 | 1.188 | 93.66 ± 0.26% | 1.0468 ± 0.0027 |
-| nvfp4 | 0.07862 ± 0.00408 | 0.000466 | 1.286 | 93.38 ± 0.26% | 1.0544 ± 0.0030 |
-| k8v5 | 0.07165 ± 0.00378 | 0.000416 | 1.194 | 93.62 ± 0.25% | 1.0475 ± 0.0028 |
+| `--kv` |          KLD mean | KLD median | KLD p99 |         Top-1 |       PPL ratio |
+| ------ | ----------------: | ---------: | ------: | ------------: | --------------: |
+| int8   | 0.07141 ± 0.00381 |   0.000409 |   1.188 | 93.66 ± 0.26% | 1.0468 ± 0.0027 |
+| nvfp4  | 0.07862 ± 0.00408 |   0.000466 |   1.286 | 93.38 ± 0.26% | 1.0544 ± 0.0030 |
+| k8v5   | 0.07165 ± 0.00378 |   0.000416 |   1.194 | 93.62 ± 0.25% | 1.0475 ± 0.0028 |
 
 INT8 and K8V5 have nearly identical point scores here; NVFP4's mean is 0.00720 higher than INT8's. The per-mode error bars
 are marginal conversation-bootstrap errors, not a paired interval for the difference. The engine scores the
@@ -171,10 +173,10 @@ Teacher-forced over 28 written conversations (chat, code and reasoning turns, th
 reference being the BF16 model in transformers, `--kv fp16`, RTX 5090 alone. These packs hold Model Optimizer's rule experts
 and Q8_0 n-gram tables.
 
-| Pack | Conversations, rows | KLD mean | KLD median | KLD p99 | Top-1 | PPL ratio |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| From Qwen's BF16 checkpoint | 28, 12,383 | 0.0230 ± 0.0028 | 0.0033 | 0.260 | 95.19 ± 0.29% | 1.0015 |
-| From RadixArk's NVFP4 checkpoint (calibrated expert scales) | 28, 12,383 | 0.0196 ± 0.0022 | 0.0027 | 0.223 | 95.69 ± 0.28% | 1.0009 |
+| Pack                                                        | Conversations, rows |        KLD mean | KLD median | KLD p99 |         Top-1 | PPL ratio |
+| ----------------------------------------------------------- | ------------------- | --------------: | ---------: | ------: | ------------: | --------: |
+| From Qwen's BF16 checkpoint                                 | 28, 12,383          | 0.0230 ± 0.0028 |     0.0033 |   0.260 | 95.19 ± 0.29% |    1.0015 |
+| From RadixArk's NVFP4 checkpoint (calibrated expert scales) | 28, 12,383          | 0.0196 ± 0.0022 |     0.0027 |   0.223 | 95.69 ± 0.28% |    1.0009 |
 
 Qwen's FP8 checkpoint ([Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)) converts to a pack that scores the
 same as the BF16 route within the error bars: its experts are dequantized from block FP8 and rounded to NVFP4 once, so they
@@ -192,10 +194,10 @@ by BASE. KLD is the [wikitext KLD](quality.md#wikitext-kld) gate, 100 chunks, ag
 is the GGUF route's; the EXL3 rounding is the same in both, so the difference is the n-gram table. The ± is the 95% interval
 over the chunks.
 
-| BASE | Pack | n-gram table | KLD, drafting off / DFlash 2 | Same top-1, drafting off / DFlash 2 |
-|---|---|---|---|---|
-| Published pack | 39.0 GiB | IQ4_NL, 10.7 GiB | 0.0360 ± 0.0023 / 0.0357 ± 0.0021 | 92.30% / 92.17% |
-| Q8_0 pack from the GGUF | 48.6 GiB | Q8_0, 20.3 GiB | 0.0321 ± 0.0021 / 0.0314 ± 0.0018 | 92.50% / 92.84% |
+| BASE                    | Pack     | n-gram table     | KLD, drafting off / DFlash 2      | Same top-1, drafting off / DFlash 2 |
+| ----------------------- | -------- | ---------------- | --------------------------------- | ----------------------------------- |
+| Published pack          | 39.0 GiB | IQ4_NL, 10.7 GiB | 0.0360 ± 0.0023 / 0.0357 ± 0.0021 | 92.30% / 92.17%                     |
+| Q8_0 pack from the GGUF | 48.6 GiB | Q8_0, 20.3 GiB   | 0.0321 ± 0.0021 / 0.0314 ± 0.0018 | 92.50% / 92.84%                     |
 
 Paired over the same chunks, the IQ4_NL table adds 0.0040 ± 0.0013 KLD with drafting off. Decode without drafting is the same:
 180 and 179 tok/s from a short prompt, 162 and 162 after 126K tokens. With DFlash 2 the Q8_0 table's drafts are accepted more
@@ -207,22 +209,22 @@ runs of each pack in ABBA order on one build, with the same expert placement.
 
 STQ packs are opt-in and cost KLD and top-1 accuracy against the published NVFP4 pack in exchange for a smaller routed-expert VRAM footprint. Community [STQ-Trellis `v8` packs](https://huggingface.co/florian862-art/Qwen4-35B-A3B-STQ-Basalt) keep the published pack's non-expert weights (`dense_i8`, `head_i8`, `hc_fp8`, `IQ4_NL` PLE, DFlash 2, MTP) and quantize routed experts per expert directly from BF16 in the PAIR1 format (1.50 to 4.00 bpw) on a single GPU. Measured over the whole [quality suite](quality-suite.md) (`417` conversations, `205,459` assistant rows, same BF16 reference in [jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2), `--quality-max-context 36864`, `--kv int8`, `--ple-io ram`, single RTX 5070 Ti 16 GB at 300 W):
 
-| Pack | Avg bpw | Experts | KLD mean | KLD median | KLD p99 | Top-1 | PPL ratio |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Published `NVFP4` pack (above) | ~4.5 | 16.88 GiB | 0.0721 ± 0.0037 | — | — | 93.71 ± 0.25% | 1.0473 |
-| `Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt` | 2.999 | 11.39 GiB | 0.1330 ± 0.0065 | 0.0009 | 2.120 | 91.22 ± 0.33% | 1.1190 ± 0.0064 |
-| `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` | 2.750 | 10.46 GiB | 0.1707 ± 0.0084 | 0.0014 | 2.668 | 90.00 ± 0.38% | 1.1656 ± 0.0088 |
-| `Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt` | 2.500 | 9.52 GiB | 0.2118 ± 0.0103 | 0.0018 | 3.202 | 88.78 ± 0.42% | 1.2210 ± 0.0119 |
+| Pack                                     | Avg bpw |   Experts |        KLD mean | KLD median | KLD p99 |         Top-1 |       PPL ratio |
+| ---------------------------------------- | ------: | --------: | --------------: | ---------: | ------: | ------------: | --------------: |
+| Published `NVFP4` pack (above)           |    ~4.5 | 16.88 GiB | 0.0721 ± 0.0037 |          — |       — | 93.71 ± 0.25% |          1.0473 |
+| `Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt` |   2.999 | 11.39 GiB | 0.1330 ± 0.0065 |     0.0009 |   2.120 | 91.22 ± 0.33% | 1.1190 ± 0.0064 |
+| `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` |   2.750 | 10.46 GiB | 0.1707 ± 0.0084 |     0.0014 |   2.668 | 90.00 ± 0.38% | 1.1656 ± 0.0088 |
+| `Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt`  |   2.500 |  9.52 GiB | 0.2118 ± 0.0103 |     0.0018 |   3.202 | 88.78 ± 0.42% | 1.2210 ± 0.0119 |
 
 ### Native GGUF `UD-IQ4_XS` (fused int8 v2 prefill and `Q4_K` decode tail)
 
 Scored over the full [quality suite](quality-suite.md) (`417` conversations, `205,459` assistant rows, `--max-context 36864`, all experts resident, `2,000` conversation-bootstrap resamples) against `ref_qwen4_35b_assistant.safetensors` (SHA-256 `6ad492ae43420865c5fa0fb73b1fab16a71a2c285f7ed9028a2293cf3dee3957`), comparing the fused int8 v2 prompt path and `Q4_K` device-planned decode tail against the MMQ prompt path and host-planned tail on the same `UD-IQ4_XS` pack (`IQ4_XS` gate/up, `Q4_K` down across all 40 layers):
 
-| Path | Scope | KLD mean | Top-1 | PPL ratio |
-| --- | --- | ---: | ---: | ---: |
-| MMQ prefill + grouped decode | all 417 convs (205,459 rows) | 0.06702 ± 0.00357 | 93.85 ± 0.25% | 1.04326 ± 0.00253 |
-| Fused int8 v2 prefill + `Q4_K` tail | all 417 convs (205,459 rows) | 0.06706 ± 0.00357 | 93.85 ± 0.25% | 1.04337 ± 0.00253 |
-| MMQ prefill (prompts >= 2,048) | 7 long convs (4,011 rows) | 0.05056 ± 0.00426 | 94.71 ± 0.28% | 1.02763 ± 0.00416 |
-| Fused int8 v2 prefill (prompts >= 2,048) | 7 long convs (4,011 rows) | 0.05258 ± 0.00403 | 94.47 ± 0.24% | — |
+| Path                                     | Scope                        |          KLD mean |         Top-1 |         PPL ratio |
+| ---------------------------------------- | ---------------------------- | ----------------: | ------------: | ----------------: |
+| MMQ prefill + grouped decode             | all 417 convs (205,459 rows) | 0.06702 ± 0.00357 | 93.85 ± 0.25% | 1.04326 ± 0.00253 |
+| Fused int8 v2 prefill + `Q4_K` tail      | all 417 convs (205,459 rows) | 0.06706 ± 0.00357 | 93.85 ± 0.25% | 1.04337 ± 0.00253 |
+| MMQ prefill (prompts >= 2,048)           | 7 long convs (4,011 rows)    | 0.05056 ± 0.00426 | 94.71 ± 0.28% | 1.02763 ± 0.00416 |
+| Fused int8 v2 prefill (prompts >= 2,048) | 7 long convs (4,011 rows)    | 0.05258 ± 0.00403 | 94.47 ± 0.24% |                 — |
 
 Paired on the same rows, fused int8 v2 against MMQ is `dKLD +0.000039 ± 0.000032` and `dtop-1 -0.005 ± 0.004` points over all 417 conversations (`+0.0020 ± 0.0013` KLD and `-0.25 ± 0.18` points on the 7 long-prompt conversations, 3 lower and 4 higher, within 95% CI); the 410 shorter conversations match identically.
