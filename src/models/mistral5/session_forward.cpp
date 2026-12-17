@@ -111,11 +111,13 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window) {
         float* conv = rec_conv_ + (size_t) b.state * kRows * cc;
         cudaMemcpy2DAsync(in, (size_t) cc * 4, w.proj, (size_t) P * 4, (size_t) cc * 4, (size_t) rows, cudaMemcpyDeviceToDevice, stream_);
         gdp_conv(in, cc, b.gdp.conv, cst, rows, s, conv, stream_);
-        gdp_scan(conv, ab, abw, b.gdp.a_log, b.gdp.dt_bias, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);
+        gdp_prep(conv, ab, abw, b.gdp.a_log, b.gdp.dt_bias, rows, s, stream_);   // the records keep the prepared rows
+        gdp_scan(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);
     } else {
         gdp_conv(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, stream_);
         gdp_conv_commit(w.proj, P, 0, cst, 1, rows, s, stream_);
-        gdp_scan(w.conv, ab, abw, b.gdp.a_log, b.gdp.dt_bias, st, st, rows, s, w.go, stream_);
+        gdp_prep(w.conv, ab, abw, b.gdp.a_log, b.gdp.dt_bias, rows, s, stream_);
+        gdp_scan(w.conv, ab, abw, st, st, rows, s, w.go, stream_);
     }
     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.gn, stream_);
     mx8(w, b.gdp.out, w.gn, rows, w.upd);
@@ -146,8 +148,9 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows;
     const int H = g_.idx_heads;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
-    for (int r0 = 0; r0 < rows; r0 += kRows) {   // the scores' scratch holds kRows rows
-        const int n = std::min(kRows, rows - r0);
+    const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(keys, 1)));
+    for (int r0 = 0; r0 < rows; r0 += pass) {   // the scores' scratch holds a pass
+        const int n = std::min(pass, rows - r0);
         idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, c, keys, w.scores, keys,
                    stream_);
         idx_topk(w.scores, keys, pos + r0, n, g_.top_k, keys, w.sel, stream_);

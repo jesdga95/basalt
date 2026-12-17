@@ -93,13 +93,18 @@ void gdp_conv(const float* proj, int64_t ld, const float* w, const float* state,
 /// one after another) moved on by `rows` inputs.
 void gdp_conv_commit(const float* in, int64_t ld, int64_t in_stride, float* state, int layers, int rows, const GdpShape& s,
                      void* stream);
+/// The rows' scan inputs made ready in place: in `conv` (gdp_conv's output) each head's q and each step's k L2-normed (a
+/// 1e-6 floor under the squared norm); in `ab` (rows `ld_ab` apart) the decay input of head h to its decay
+/// exp(-exp(a_log[h]) softplus(ab[r][h] + dt_bias[h])) and the step inputs ab[r][heads + h * n + j] to their betas
+/// sigmoid(.). Run once a row, before any scan of it.
+void gdp_prep(float* conv, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, int rows, const GdpShape& s,
+              void* stream);
 /// The recurrence over the call's rows in order from `state` (fp32 [heads][kGdpV][kGdpK]), the state after the last row
-/// into `state_out` (it may be `state`): each row decays the state by exp(-exp(a_log) softplus(ab[r][h] + dt_bias)), then
-/// for each step j moves it toward v_j along the L2-normed k_j by sigmoid(ab[r][heads + h * n + j]); the row's output is
-/// state . normed q / sqrt(kGdpK) into out [rows][heads][kGdpV] (null: none). conv is gdp_conv's output; ab rows `ld_ab`
-/// apart.
-void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias,
-              const float* state, float* state_out, int rows, const GdpShape& s, float* out, void* stream);
+/// into `state_out` (it may be `state`): each row decays the state by its decay, then for each step j moves it toward v_j
+/// along k_j by beta_j; the row's output is state . q / sqrt(kGdpK) into out [rows][heads][kGdpV] (null: none). conv and
+/// ab as gdp_prep leaves them.
+void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
+              const GdpShape& s, float* out, void* stream);
 /// y[r][h] = rms(x[r][h] * silu(gate[r][h])) * w[h] per head of kGdpV values (the gated group norm, eps); gate rows `ld`
 /// apart.
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
@@ -143,8 +148,8 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
 /// position order; a row with at most top_k keys takes keys 0..pos[r]. `max_keys` bounds pos[r] + 1.
 void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys, int32_t* sel,
               void* stream);
-/// Bytes of attention scratch for `rows` rows over at most `max_keys` keys.
-size_t attn_scratch_bytes(int rows, int heads, int64_t max_keys);
+/// Bytes of attention scratch for `rows` rows attending to at most top_k of at most `max_keys` keys.
+size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys);
 /// Each row's attention over its keys (sel's top_k when pos[r] + 1 > top_k, else 0..pos[r]): q [rows][heads][256] at
 /// `ld_q` floats a row, scores q . k * scale, softmax in fp32, into out [rows][heads][256]. The keys go in fixed chunks,
 /// each a block, merged in order by a second kernel.

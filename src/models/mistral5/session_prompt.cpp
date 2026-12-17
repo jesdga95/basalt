@@ -12,7 +12,7 @@ namespace basalt::models::mistral5 {
 // `rows` rows at pos0 through the prompt path (tokens, or picture rows `embeds` on the host): the DeltaProduct states
 // kept as they go, the MTP block's caches of the rows whose next token is known, the conversation at pos0 + rows.
 bool Session::chunk(const int32_t* tokens, const float* embeds, int rows, int64_t pos0, std::string& err) {
-    if (!prompt_->begin(stream_, err)) return false;
+    if (!prompt_->begin(stream_, rows, err)) return false;
     Work& w = prompt_->work();
     const int E = g_.n_embd;
     prompt_->stage(tokens, rows, pos0, stream_);
@@ -48,7 +48,7 @@ bool Session::chunk(const int32_t* tokens, const float* embeds, int rows, int64_
 // The prompt path's room back to the tier, before windows decode.
 bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); }
 
-// A prompt piece: chunks of up to PromptPath::kChunk rows, a short tail in windows of kRows rows (each window's rows
+// A prompt piece: chunks of up to PromptPath::kMaxChunk rows (the path's buffers sized to the piece), a short tail in windows of kRows rows (each window's rows
 // kept before the next one).
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (stale_ && r.pos > 0) return stale();
@@ -62,7 +62,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
         const int left = r.n_tokens - t0;
-        const int n = left > 2 * kRows ? std::min(PromptPath::kChunk, left) : std::min(kRows, left);
+        const int n = left > 2 * kRows ? std::min(PromptPath::kMaxChunk, left) : std::min(kRows, left);
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
         const bool ok = n > kRows ? chunk(r.tokens + t0, nullptr, n, at, err) : forward(r.tokens + t0, n, at, 0, nullptr, err);
         if (!ok) return {model::Status::Error, "mistral5: " + err};
@@ -121,7 +121,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     const int E = g_.n_embd;
     for (int t0 = 0; t0 < n_rows;) {
         const int left = n_rows - t0;
-        const int n = left > 2 * kRows ? std::min(PromptPath::kChunk, left) : std::min(kRows, left);
+        const int n = left > 2 * kRows ? std::min(PromptPath::kMaxChunk, left) : std::min(kRows, left);
         if (t0 > 0 && !settle(pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
         bool ok;
         if (n > kRows) {

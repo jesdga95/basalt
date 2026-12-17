@@ -45,8 +45,10 @@ struct Work {
     unsigned long long* ex_ptr = nullptr;
     int32_t *ex_start = nullptr, *ex_ng = nullptr, *ex_dst = nullptr, *ex_tok = nullptr;
     void* ex_scr = nullptr;
-    float* scores = nullptr;                                    // [kRows][context]
-    int32_t* sel = nullptr;                                     // [kRows][top_k]
+    float* scores = nullptr;                                    // score_cap floats: a pass's rows of scores
+    int64_t score_cap = 0;
+    int pass = 0;                                               // rows an attention pass takes at most
+    int32_t* sel = nullptr;                                     // [pass][top_k]
     void* attn_scr = nullptr;
     int32_t* io = nullptr;                                      // tokens [R], positions [R]
 };

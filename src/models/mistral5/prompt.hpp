@@ -1,5 +1,5 @@
 // src/models/mistral5/prompt.hpp - a Mistral 5 session's prompt path: a read of more rows than a window runs in chunks of
-// up to kChunk rows, each one forward of the session's blocks over chunk-wide buffers (the DeltaProduct states kept as
+// up to kMaxChunk rows (fewer for a shorter read: the buffers are sized to it), each one forward of the session's blocks over chunk-wide buffers (the DeltaProduct states kept as
 // the rows go). The MXFP8 products run on the FP8 block-scaled tensor cores (prefill/moe_mxfp8.hpp, through MMQ's
 // Product), the routed experts MXFP4 x q8_1 on the int8 tensor cores (prefill/moe_mmq.hpp) grouped by expert and read in
 // place: the card's from the tier, the others copied from the RAM tier into a staging two layers ahead. The path's
@@ -29,7 +29,8 @@ struct Work;
 
 class PromptPath {
 public:
-    static constexpr int kChunk = 2048;
+    static constexpr int kMaxChunk = 8192;
+    static constexpr int kMinChunk = 512;
 
     PromptPath(Mistral5Model& m, Session& s);
     ~PromptPath();
@@ -37,9 +38,11 @@ public:
     /// The device bytes it keeps for good (the rest is borrowed while prompts are read).
     static uint64_t bytes(const Geometry&, int64_t) { return 0; }
 
-    /// Before a call's chunks: the tier lends the room, the buffers and the staging open and the experts' tables are
-    /// written. Nothing when already begun.
-    bool begin(cudaStream_t st, std::string& err);
+    /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
+    /// staging open and the experts' tables are written. Nothing when already begun with buffers that wide.
+    bool begin(cudaStream_t st, int rows, std::string& err);
+    /// The rows a chunk of the open buffers takes.
+    int chunk_rows() const { return rows_; }
     /// The room back to the tier (its copies refilled); before a window decodes.
     bool end(cudaStream_t st, std::string& err);
     bool began() const { return began_; }
@@ -59,7 +62,7 @@ private:
     void issue(int l);
     bool alloc_all(std::string& err);
     void free_all();
-    uint64_t work_bytes() const;
+    uint64_t work_bytes(int R) const;
 
     Mistral5Model& m_;
     Session& s_;
@@ -68,16 +71,17 @@ private:
     std::set<std::pair<int, int64_t>> loaded_;
     cudaStream_t copy_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
-    int32_t* io_h_ = nullptr;           // pinned [2][kChunk]
+    int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
     std::vector<void*> bufs_;
     bool began_ = false;
+    int rows_ = 0;                      // the open buffers' rows
     // the buffers of the products
-    int32_t *iota_ = nullptr, *bounds1_ = nullptr;   // 0.. kChunk * k; {0, rows}
+    int32_t *iota_ = nullptr, *bounds1_ = nullptr;   // 0.. rows_ * k; {0, rows}
     void* xq_ = nullptr;                             // q8_1 or MXFP8 planes of a product's input
     void* sort_scr_ = nullptr;
     int32_t *bounds_ = nullptr, *tok_ = nullptr, *dst_ = nullptr, *exp_ = nullptr;
     void *xq_lat_ = nullptr, *xq_h_ = nullptr;
-    float* h_ = nullptr;                             // [kChunk * k][n_ff_exp]
+    float* h_ = nullptr;                             // [rows_ * k][n_ff_exp]
     // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of two layers' experts off the card
     const void** up_ptrs_ = nullptr;
     const void** dn_ptrs_ = nullptr;

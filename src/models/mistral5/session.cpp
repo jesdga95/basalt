@@ -56,10 +56,12 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a) {
         w.ex_scr = a(bk::native_expert_scratch_bytes(L, P));
     }
     w.ex_rows = f(P * g.n_latent);
-    const int slice = std::min(R, kRows);
-    w.scores = f((int64_t) slice * context);
-    w.sel = (int32_t*) a((size_t) slice * g.top_k * 4);
-    w.attn_scr = a(attn_scratch_bytes(slice, g.n_head, context));
+    // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
+    w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, R > kRows ? (int64_t) 1 << 24 : 0);
+    w.pass = (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
+    w.scores = f(w.score_cap);
+    w.sel = (int32_t*) a((size_t) w.pass * g.top_k * 4);
+    w.attn_scr = a(attn_scratch_bytes(w.pass, g.n_head, g.top_k, context));
     w.io = (int32_t*) a((size_t) 2 * R * 4);
 }
 
@@ -276,8 +278,8 @@ bool Session::settle(int64_t pos, std::string& err) {
     } else {
         for (const BlockWeights& b : m_.blocks())
             if (b.b.kind == Kind::Gdp)
-                gdp_scan(rec_conv_ + (size_t) b.state * kRows * cc, rec_ab_ + (size_t) b.state * kRows * abw, abw, b.gdp.a_log,
-                         b.gdp.dt_bias, gs_ + (size_t) b.state * sf, gs_ + (size_t) b.state * sf, n, gs, nullptr, stream_);
+                gdp_scan(rec_conv_ + (size_t) b.state * kRows * cc, rec_ab_ + (size_t) b.state * kRows * abw, abw,
+                         gs_ + (size_t) b.state * sf, gs_ + (size_t) b.state * sf, n, gs, nullptr, stream_);
     }
     gdp_conv_commit(rec_in_, cc, (int64_t) kRows * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
     if (m_.mtp()) {

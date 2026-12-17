@@ -17,8 +17,6 @@
 namespace basalt::models::mistral5 {
 
 constexpr int64_t kDefaultContext = 32768;
-/// Rows of a prompt chunk on the prompt path.
-constexpr int kChunk = 1024;
 /// MTP drafts after an anchor at most (the pack's depth caps it).
 constexpr int kMaxDrafts = 3;
 
