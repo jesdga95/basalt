@@ -6,7 +6,7 @@ Every setting: server options, engine flags, and the sampling fields. Effects on
 - [How settings are given](#how-settings-are-given) · [Automatic settings](#automatic-settings) · [Server](#server) · [Model and GPUs](#model-and-gpus)
 - [Context and KV](#context-and-kv-cache) · [Expert cache](#expert-cache-and-memory) · [Prompt](#prompt-processing) · [Drafting](#drafting)
 - [Slots](#slots) · [Conversation cache](#conversation-cache) · [Vision](#vision) · [Control vectors](#control-vectors)
-- Pages: [models and the router](models.md), [sampling](sampling.md), [adaptive tier](adaptive.md), [examples](examples.md), [checking a config file](config-check.md), [doctor's JSON report](doctor-json.md), [diagnostics](diagnostics.md) (diagnostic and measurement flags, `basalt-bench`, `basalt-plan`, environment variables)
+- Pages: [models and the router](models.md), [sampling](sampling.md), [adaptive tier](adaptive.md), [examples](examples.md), [checking a config file](config-check.md), [doctor's JSON report](doctor-json.md), [control vectors](control-vectors.md), [diagnostics](diagnostics.md) (diagnostic and measurement flags, `basalt-bench`, `basalt-plan`, environment variables)
 
 ## How settings are given
 
@@ -268,32 +268,16 @@ Diagnostic flags: [diagnostics](diagnostics.md).
 
 ## Control vectors
 
-A GGUF control vector added to the residual stream. The server's `sampling.experimental_speed_projection` switches it for
-its requests: `false` runs them as the stock model, bit for bit. One engine has one switch, which every running slot shares.
-A split or a peer's prompt stage keeps it on every card: each stage applies the vector to the steered layers it reads.
-A direction one stream wide (`n_embd`) applies to each hyper-connection stream on its own. On Qwen4-35B-A3B a direction
-of every stream's width (`n_embd` times the streams, 8,192) takes a token's streams as one vector, stream-major, with one
-dot product for the whole token.
-
-A [GLP](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md) file (a control vector GGUF with `glp.*` keys,
-spec version 1) is applied only as it says: its `glp.mode` must be the `cvec-mode`, its hook point
-`residual_stream_post_layer`, rank 1, every direction F32, unit length, one width, named `direction.N` with N from 1 in
-plain decimal (`direction.01` is refused) and matching `glp.layer_ids_zero_based`, and `glp.content_sha256`, when present,
-must match. `glp.*` keys without `glp.spec_version`, and keys of a later spec version (`glp.dir_scales`, `glp.clamp`,
-`glp.stream_convention`, `probe.*` and the others), are refused. `control-vector` without a scale takes the file's
-`glp.alpha_default`, which must be a finite number. A project file's alpha is never folded into its directions: the
-stored unit directions apply as `h -= alpha (h.d) d`, a negative alpha keeps its sign, and alpha 0 steers no layer, so
-the engine runs the stock model bit for bit. A project file is not merged with another vector, and on Qwen4-35B-A3B a
-direction one stream wide (the streams' mean in GLP) is refused. A file that breaks a rule does not start the engine.
+How a vector or a GLP file is read and applied: [control vectors](control-vectors.md).
 
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `control-vector` | entry or engine | file | off | Flash-Next only. A vector at scale 1, or a GLP file at its `glp.alpha_default`. |
-| `control-vector-scaled` | entry or engine | `FILE:SCALE[,...]` | off | Flash-Next only. Vectors with their scales. |
-| `control-vector-layer-range` | entry or engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
-| `cvec-mode` | entry or engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
-| `cvec-dir` | entry or engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
+| `control-vector` | entry or engine | file | off | Qwen4 and Flash-Next only. A vector at scale 1, or a GLP file at its `glp.alpha_default`. |
+| `control-vector-scaled` | entry or engine | `FILE:SCALE[,...]` | off | Qwen4 and Flash-Next only. Vectors with their scales. |
+| `control-vector-layer-range` | entry or engine | `A B` | 1 to last layer | Qwen4 and Flash-Next only. Layers it applies to, inclusive. |
+| `cvec-mode` | entry or engine | `add`, `project` | `add` | Qwen4 and Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
+| `cvec-dir` | entry or engine | `per-layer`, `single:L` | `per-layer` | Qwen4 and Flash-Next only. Each layer's own direction, or layer L's everywhere. |
 
 ## Imported Responses history
 
