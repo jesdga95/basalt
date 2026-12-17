@@ -101,6 +101,41 @@ __device__ __forceinline__ void m_fill(const MP& p, MPerm& P, const PSplit& ps, 
     bulk_w2s(sm + (size_t) sl * P.geo.slotb, s, by, &P.slot[sl]);
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+// the out phase's x fragments of logical warp lw, from the rows staged in smem (OXS) or from L2 through L1. The source is
+// a template argument: with a run-time choice per load each load sits in its own branch and waits for the one before it
+template <bool OXS>
+__device__ __forceinline__ void out_xfrag(XFrag (&xf)[2], const uint8_t* xsm, int lw, int hb, int g, int t, int nb32, int T) {
+#pragma unroll
+    for (int cc = 0; cc < 2; ++cc) {
+        const int cch = (lw >> 2) + cc * (O_NLW / 4);
+        if (cch >= O_NIN / 512) break;   // a narrower value width: the logical warp's second chunk is past it
+#pragma unroll
+        for (int k4 = 0; k4 < 4; ++k4) {
+            const int k = 16 * cch + 4 * hb + k4;
+            xf[cc].b0[k4] = xf[cc].b1[k4] = 0;
+            if (g < T) {
+                const uint8_t* xb = xsm + ((size_t) g * nb32 + k) * kQ81;
+                if constexpr (OXS) {
+                    xf[cc].b0[k4] = *(reinterpret_cast<const unsigned int*>(xb + 4) + t);
+                    xf[cc].b1[k4] = *(reinterpret_cast<const unsigned int*>(xb + 20) + t);
+                } else {
+                    xf[cc].b0[k4] = ldca32(xb + 4 + 4 * t);
+                    xf[cc].b1[k4] = ldca32(xb + 20 + 4 * t);
+                }
+            }
+#pragma unroll
+            for (int e2 = 0; e2 < 2; ++e2) {
+                const int col = 2 * t + e2;
+                const uint8_t* xd = xsm + ((size_t) col * nb32 + k) * kQ81;
+                if constexpr (OXS) xf[cc].d8[k4][e2] = col < T ? __low2float(*reinterpret_cast<const half2*>(xd)) : 0.0f;
+                else xf[cc].d8[k4][e2] = col < T ? __half2float(__ushort_as_half(ldca16(xd))) : 0.0f;
+            }
+        }
+    }
+}
+#endif
+
 __device__ __forceinline__ void stamp_at(const MP& p, int b, int pt) {
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
@@ -500,32 +535,8 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                 const uint8_t* rowB = slot + (g + 8) * ors + sbi * osb;
                 float acc[4] = {0.f, 0.f, 0.f, 0.f};
                 XFrag xf[2];
-    #pragma unroll
-                for (int cc = 0; cc < 2; ++cc) {
-                    const int cch = (lw >> 2) + cc * (O_NLW / 4);
-                    if (cch >= O_NIN / 512) break;   // a narrower value width: the logical warp's second chunk is past it
-    #pragma unroll
-                    for (int k4 = 0; k4 < 4; ++k4) {
-                        const int k = 16 * cch + 4 * hb + k4;
-                        xf[cc].b0[k4] = xf[cc].b1[k4] = 0;
-                        if (g < T) {
-                            const uint8_t* xb = xsm + ((size_t) g * nb32 + k) * kQ81;
-                            if (oxs) {
-                                xf[cc].b0[k4] = *(reinterpret_cast<const unsigned int*>(xb + 4) + t);
-                                xf[cc].b1[k4] = *(reinterpret_cast<const unsigned int*>(xb + 20) + t);
-                            } else {
-                                xf[cc].b0[k4] = ldca32(xb + 4 + 4 * t);
-                                xf[cc].b1[k4] = ldca32(xb + 20 + 4 * t);
-                            }
-                        }
-    #pragma unroll
-                        for (int e2 = 0; e2 < 2; ++e2) {
-                            const int col = 2 * t + e2;
-                            const uint8_t* xd = xsm + ((size_t) col * nb32 + k) * kQ81;
-                            xf[cc].d8[k4][e2] = col < T ? (oxs ? __low2float(*reinterpret_cast<const half2*>(xd)) : __half2float(__ushort_as_half(ldca16(xd)))) : 0.0f;
-                        }
-                    }
-                }
+                if (oxs) out_xfrag<true>(xf, xsm, lw, hb, g, t, nb32, T);   // one source a tile: the loads issue together
+                else out_xfrag<false>(xf, xsm, lw, hb, g, t, nb32, T);
                 by_to<FO>(P.geo.to, [&](auto TY) {
                     constexpr int TT = decltype(TY)::value, SB = Fmt<TT>::SB;
                     uint32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
