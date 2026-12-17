@@ -82,7 +82,9 @@ inline uint64_t per_token_bytes(const Dims& d) {
 /// (token, slot) rows one expert launch of a chunk handles.
 inline int64_t stage_rows(int64_t n_used, int chunk) {
     const int64_t rows = (int64_t) chunk * n_used, least = (int64_t) kShortChunk * n_used;
-    return rows < least ? least : rows > kStageRows ? kStageRows : rows;
+    // past kMaxChunk one expert's rows can pass kStageRows: a launch must still hold the largest (every token of the chunk)
+    const int64_t most = chunk > kMaxChunk ? (int64_t) chunk : kStageRows;
+    return rows < least ? least : rows > most ? most : rows;
 }
 
 /// Device bytes that do not: the expert launch buffers and the staged blobs, the attention's sub-chunk buffers.
