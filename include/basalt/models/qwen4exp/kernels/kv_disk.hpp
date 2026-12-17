@@ -50,7 +50,7 @@ struct KvDiskDev {
     uint16_t* stage_scales = nullptr;  ///< mapped host [staging_blocks * 2 * half_scale_elems]
     int64_t max_blocks = 0;
     int64_t staging_blocks = 0;
-    int64_t flushed_blocks = 0;
+    const volatile int64_t* flushed_blocks = nullptr;   ///< mapped [1] device pointer for this layer
     int half_code_bytes = 0;
     int half_scale_bytes = 0;
 };
@@ -82,15 +82,28 @@ public:
     void release();
 
     /// Registers one layer's host circular ring pointers (CPU-accessible host addresses) and allocates scale tables.
-    bool register_layer(int layer, const int8_t* ring_k, const int8_t* ring_v, const uint16_t* ring_ks,
-                        const uint16_t* ring_vs, std::string& err);
+    bool register_layer(int layer, int8_t* ring_k, int8_t* ring_v, uint16_t* ring_ks, uint16_t* ring_vs,
+                        std::string& err);
 
     /// Flushes committed blocks `[flushed_blocks, upto_blocks)` from layer's host circular ring to disk.
     bool flush_committed(int layer, int64_t upto_blocks, std::string& err);
 
-    /// Packs `[b0, b0 + count)` from GPU staging `stage` and writes them synchronously to disk for `layer`.
+    /// Flushes committed blocks `[flushed_blocks, upto_blocks)` for all registered layers.
+    bool flush_all_layers(int64_t upto_blocks, std::string& err);
+
+    /// Packs `[b0, b0 + count)` from GPU staging `stage[0..count)` and writes them synchronously to disk for `layer`.
     bool flush_from_stage(int layer, const QsaAttnPools& stage, int64_t b0, int64_t count, void* stream,
                           std::string& err);
+
+    /// Loads committed blocks `[0, n_blocks)` from disk/ring into GPU staging `stage[0..n_blocks)` for prefill.
+    bool stage_to_device(int layer, const QsaAttnPools& stage, int64_t n_blocks, void* stream, std::string& err);
+
+    /// Copies one partial tail block `block_id` from GPU staging `stage` into layer's host circular ring.
+    bool copy_tail_block_to_ring(int layer, const QsaAttnPools& stage, int64_t block_id, void* stream,
+                                 std::string& err);
+
+    /// Ensures decode at token `pos` has un-flushed state in the ring; rewinds `flushed_blocks` if `pos` steps back.
+    bool prepare_decode_pos(int64_t pos, int64_t page_size, bool& rewound, std::string& err);
 
     /// Resets conversation state (flushed counts, latched errors, doorbell fail flag) without reallocating buffers.
     void reset_state();
@@ -119,16 +132,17 @@ public:
 
 private:
     struct LayerState {
-        const int8_t* ring_k = nullptr;
-        const int8_t* ring_v = nullptr;
-        const uint16_t* ring_ks = nullptr;
-        const uint16_t* ring_vs = nullptr;
+        int8_t* ring_k = nullptr;
+        int8_t* ring_v = nullptr;
+        uint16_t* ring_ks = nullptr;
+        uint16_t* ring_vs = nullptr;
         std::vector<uint16_t> h_k_scale;
         std::vector<uint16_t> h_v_scale;
         int64_t flushed_blocks = 0;
         bool registered = false;
     };
 
+    void publish_flushed(int layer, int64_t blocks);
     uint64_t file_offset(int layer, int64_t block_id) const;
     void worker_loop();
     void handle_read_batch(uint32_t layer, uint32_t count);
@@ -156,6 +170,8 @@ private:
     uint8_t* d_stage_codes_ = nullptr;
     uint16_t* h_stage_scales_ = nullptr;
     uint16_t* d_stage_scales_ = nullptr;
+    int64_t* h_flushed_blocks_ = nullptr;
+    int64_t* d_flushed_blocks_ = nullptr;
 
     // Device-only scratch for in-ring copy indices.
     int32_t* d_ring_blocks_ = nullptr;

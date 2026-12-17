@@ -11,6 +11,7 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -113,6 +114,15 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
+    if (ss.kv_disk != nullptr) {
+        if (ss.kv_disk->has_error()) { err = "verify: kv_disk: " + ss.kv_disk->last_error(); return false; }
+        bool rewound = false;
+        if (!ss.kv_disk->prepare_decode_pos(pos0, shapes_of(g).page_size, rewound, err)) return false;
+        if (rewound) {
+            for (int64_t j = 0; j < ss.qsa_alloc; ++j)
+                kv_stream_reset(ss.qsa_states[ss.qsa_ord0 + j].map, cs_);
+        }
+    }
     if (!refresh_ar(err) || !capture(T, err) || !capture_commit(err)) return false;
     DecodeGaps& gm = decode_gaps();
     gm.mark(11);
@@ -416,6 +426,10 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     gm.mark(-1);
     const bool dm_ok = dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;
+    if (ss_->kv_disk != nullptr && ss_->kv_disk->has_error()) {
+        err = "verify: kv_disk failed: " + ss_->kv_disk->last_error();
+        return false;
+    }
     if (hs_two_ && head_screened_ && basalt::kernels::q80p_vhead_link_failed(hs_link_)) {
         err = "verify: the peer's share of the head did not answer; the window is discarded; restart the engine";
         return false;

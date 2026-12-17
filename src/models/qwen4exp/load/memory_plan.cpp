@@ -36,12 +36,13 @@ constexpr uint64_t kMiB = 1ull << 20;
 
 // The session sizes use the same KV format and resident window as run_engine. Clear both on the way out.
 struct KvSwitches {
-    KvSwitches(const std::string& kv, int64_t resident) {
+    KvSwitches(const std::string& kv, int64_t resident, const std::string& disk_dir) {
         basalt::core::qsa_set_kv_int8(kv == "int8");
         basalt::core::qsa_set_kv_fp4(kv == "nvfp4");
         basalt::core::qsa_set_kv_hybrid(kv == "k8v4");
         basalt::core::qsa_set_kv_k8v5(kv == "k8v5");
         basalt::core::qsa_set_kv_resident(resident);
+        basalt::core::qsa_set_kv_disk_dir(disk_dir);
     }
     ~KvSwitches() {
         basalt::core::qsa_set_kv_int8(false);
@@ -49,6 +50,7 @@ struct KvSwitches {
         basalt::core::qsa_set_kv_hybrid(false);
         basalt::core::qsa_set_kv_k8v5(false);
         basalt::core::qsa_set_kv_resident(0);
+        basalt::core::qsa_set_kv_disk_dir("");
     }
 };
 
@@ -379,9 +381,17 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = std::string("qwen4exp: ") + reason;
         return;
     }
+    {
+        Options ask_o = o;
+        ask_o.kv = ask.kv;
+        if (const char* reason = cli::kv_disk_error(ask_o, split)) {
+            p.reason = std::string("qwen4exp: ") + reason;
+            return;
+        }
+    }
     // every size below is the asked KV format's: the sessions', the floor's conversations' (read by plan_kv_floor) and the
     // drafter's
-    const KvSwitches kv_switches(ask.kv, o.kv_resident);
+    const KvSwitches kv_switches(ask.kv, o.kv_resident, o.kv_disk);
     const PlanPack& k = ask.reads->get<PlanPack>([&](PlanPack& t) { read_pack(ask, o, split, t); });
     if (!k.reason.empty()) {
         p.reason = k.reason;

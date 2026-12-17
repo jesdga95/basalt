@@ -483,8 +483,12 @@ int test_failed_read_aborts(const std::string& dir) {
     ck(cudaMemcpy(ids, hids.data(), hids.size() * 4, cudaMemcpyHostToDevice), "ids");
     ck(cudaMemcpy(steps, hst, sizeof(hst), cudaMemcpyHostToDevice), "steps");
 
+    int64_t* h_bad_flushed = nullptr;
+    int64_t* d_bad_flushed = nullptr;
+    halloc_pair<int64_t>(1, &h_bad_flushed, &d_bad_flushed);
+    *h_bad_flushed = 128;   // claims block 100 is on disk when only 4 blocks were flushed
     k::KvDiskDev bad_dev = disk.dev_for_layer(0);
-    bad_dev.flushed_blocks = 128;   // claims block 100 is on disk when only 4 blocks were flushed
+    bad_dev.flushed_blocks = d_bad_flushed;
     k::kv_stream_resolve_disk(m, slots.attn(m.page_table), host_ring.dev, bad_dev, 0, ids, steps, 1, cap, s, nullptr);
     ck(cudaDeviceSynchronize(), "fail resolve sync");
 
@@ -504,6 +508,7 @@ int test_failed_read_aborts(const std::string& dir) {
     int bad = (detected && untouched) ? 0 : 1;
     k::wait_abort_clear();
     disk.release();
+    cudaFreeHost(h_bad_flushed);
     free_map(m);
     cudaFree(ident);
     cudaFree(ids);

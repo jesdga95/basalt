@@ -406,10 +406,12 @@ __device__ __forceinline__ void copy_vec16(void* dst, const void* src, int bytes
 
 __global__ void disk_prepare_kernel(KvStreamMap m, KvDiskDev d, int layer) {
     __shared__ int s_placed, s_overflow, s_disk_n, s_ring_n, s_invalid, s_already_failed;
+    __shared__ int64_t s_flushed;
     if (threadIdx.x == 0) {
         s_already_failed = d.doorbell->failed != 0 ? 1 : 0;
         s_placed = m.ctl[2];
         s_overflow = m.ctl[3];
+        s_flushed = d.flushed_blocks != nullptr ? *d.flushed_blocks : 0;
         s_disk_n = 0;
         s_ring_n = 0;
         s_invalid = 0;
@@ -454,7 +456,7 @@ __global__ void disk_prepare_kernel(KvStreamMap m, KvDiskDev d, int layer) {
             atomicExch(&s_invalid, 1);
             continue;
         }
-        if ((int64_t) blk < d.flushed_blocks) {
+        if ((int64_t) blk < s_flushed) {
             const int idx = atomicAdd(&s_disk_n, 1);
             d.miss_blocks[idx] = blk;
             d.miss_slots[idx] = slot;
