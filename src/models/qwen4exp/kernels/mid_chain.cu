@@ -205,12 +205,16 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         pf_l2(hist + (size_t) (qk + qh * S) * 3, (size_t) S * 3 * 4);
         pf_l2(hist + (size_t) (2 * qk + head * S) * 3, (size_t) S * 3 * 4);
     }
-    if (tid == 64 && P.geo.tq == kNativeI8Row) {   // the scales of this CTA's pair and out tiles (one 64-byte line a tile) to L2
+    if (tid == 64 && (P.geo.tq == kNativeI8Row || P.geo.tz == kNativeI8Row || P.geo.to == kNativeI8Row)) {
+        // the int8-row scales of this CTA's pair and out tiles to L2 (64 bytes a tile)
+        const int rb = (P_NIN / 256) * sb_bytes(kNativeI8Row);
         for (int k = 0; k < mine; ++k) {
-            const int tl = ps.tile(k), rb = (P_NIN / 256) * sb_bytes(kNativeI8Row);
-            pf_l2(tl < P_NTQ ? i8row_scale(P.lwq, P_NQ, rb, tl * 16) : i8row_scale(P.lwz, P_NZ, rb, (tl - P_NTQ) * 16), 64);
+            const int tl = ps.tile(k);
+            if (tl < P_NTQ ? P.geo.tq == kNativeI8Row : P.geo.tz == kNativeI8Row)
+                pf_l2(tl < P_NTQ ? i8row_scale(P.lwq, P_NQ, rb, tl * 16) : i8row_scale(P.lwz, P_NZ, rb, (tl - P_NTQ) * 16), 64);
         }
-        for (int oj = 0; oj < n_out; ++oj) pf_l2(i8row_scale(P.lwo, O_NOUT, P.geo.orow, (b + oj * G) * 16), 64);
+        if (P.geo.to == kNativeI8Row)
+            for (int oj = 0; oj < n_out; ++oj) pf_l2(i8row_scale(P.lwo, O_NOUT, P.geo.orow, (b + oj * G) * 16), 64);
     }
     // the out tile `ot` (16 rows) into the tile region; the next one is prefetched to L2
     auto out_req = [&](int ot) {
