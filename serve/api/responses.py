@@ -8,7 +8,8 @@ typed SSE events.
     `/cancel` route are a 404 (`not_found`) naming the stateless contract. A `store: true` is not refused (OpenAI's
     SDKs send `store: false`; a client that asks is served the answer it wants and just cannot retrieve it later).
   * Leading `instructions`/`developer` messages merge into one system message so the cache prefix is stable.
-  * Function, `namespace` and `custom` tools are supported; hosted tools are dropped; `additional_tools` items,
+  * Function, `namespace` and `custom` tools are supported; hosted tools are dropped except `tool_search`, which
+    Codex serves itself (its calls leave as dedicated `tool_search_call` items); `additional_tools` items,
     the tool declarations Codex replays from a session's history, are skipped.
   * Replayed agent messages retain explicit input text as assistant history. Encrypted parts are unavailable.
   * Foreign compaction items are skipped. Visible history before and after them is retained.
@@ -392,6 +393,26 @@ def request_tools(req: dict):
                 if not isinstance(member, dict) or member.get("type", "function") not in ("function", "custom"):
                     raise ResponsesError("a namespace holds function tools", f"{param}.tools[{j}]")
                 add({"type": "function", **member}, f"{param}.tools[{j}]", ns_name, ns_desc or "")
+        elif kind == "tool_search":
+            # Codex loads its deferred tool namespaces (goals, apps, MCP) through tool_search and
+            # serves the call itself. The declaration goes to the model as a plain function tool,
+            # but its calls must leave as dedicated tool_search_call items (execution "client"):
+            # the client's tool_search handler rejects plain function_call items as an unsupported
+            # payload, so a passthrough function_call would kill the turn.
+            params = tool.get("parameters")
+            if not isinstance(params, dict):
+                params = {"type": "object",
+                          "properties": {"query": {"type": "string",
+                                                   "description": "Search query for deferred tools."},
+                                         "limit": {"type": "number",
+                                                   "description": "Maximum number of tools to return."}},
+                          "required": ["query"]}
+            ts_name = tool.get("name") or "tool_search"
+            add({"type": "function", "name": ts_name,
+                 "description": tool.get("description")
+                                or "Search the available deferred tools (apps, namespaces) by keyword",
+                 "parameters": params}, param)
+            names[ts_name] = (None, ts_name, "tool_search")
         elif kind in HOSTED_TOOLS or isinstance(kind, str):
             skipped.append(kind)                     # the model cannot run OpenAI's hosted tools: left out
         else:
