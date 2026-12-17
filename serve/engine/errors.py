@@ -85,6 +85,10 @@ class GpuBusy(RuntimeError):
     """The model is unloaded and free VRAM is below min_free_vram_mib, so the engine is not started."""
 
 
+class ServerPaused(RuntimeError):
+    """The server is paused (POST /pause), so this request is refused until POST /wake (a 503 with Retry-After)."""
+
+
 class QueueFull(RuntimeError):
     """The router's queue holds `max-queue` waiting requests already, so this one is refused (a 429 with Retry-After)."""
 
