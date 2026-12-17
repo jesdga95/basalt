@@ -6,6 +6,7 @@
 #include "models/mistral5/experts.hpp"
 
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/peer_experts.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/mapped_table.hpp"
@@ -354,6 +355,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
         err = "cannot pin the experts' host rows";
         return false;
     }
+    core::PeerExperts::set_capacity(kMoePairs);
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
     core::ExpertTier::Reserve res;
     res.copies = res.homes = res.beside_homes = need;

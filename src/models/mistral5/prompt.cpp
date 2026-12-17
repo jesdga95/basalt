@@ -203,10 +203,12 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
     for (int l = 0; l < NL; ++l) {
         int k = 0;
         for (int e = 0; e < NE; ++e) {
-            const uint8_t* dev = tier->locate(l, e).dev;
+            const core::ExpertTier::Source src = tier->locate(l, e);
+            const uint8_t* dev = src.dev;
             if (!dev) {
                 dev = staging_ + ((size_t) (l & 1) * stage_n_ + k) * slot;
-                ram_[(size_t) l].push_back({k++, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes});
+                const uint8_t* from = src.peer ? src.peer : tier->host_blob(l, e);
+                ram_[(size_t) l].push_back({k++, from, m_.pack().experts[(size_t) l].blob_bytes});
             }
             up[(size_t) l * NE + e] = dev;
             dn[(size_t) l * NE + e] = dev + L.down_off;
@@ -252,7 +254,7 @@ void PromptPath::issue(int l) {
     const uint64_t slot = m_.stage_slot();
     cudaStreamWaitEvent(copy_, done_[b], 0);
     for (const Staged& x : ram_[(size_t) l])
-        cudaMemcpyAsync(staging_ + ((size_t) b * stage_n_ + x.k) * slot, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
+        cudaMemcpyAsync(staging_ + ((size_t) b * stage_n_ + x.k) * slot, x.host, x.bytes, cudaMemcpyDefault, copy_);
     cudaEventRecord(copied_[b], copy_);
 }
 
