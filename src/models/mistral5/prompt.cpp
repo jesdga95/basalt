@@ -77,7 +77,7 @@ uint64_t PromptPath::work_bytes(int rows) const {
     uint64_t sum = 0;
     work_layout(w, g, rows, m_.context(), nullptr, &sum);
     sum += mx::act_bytes(R, wide);
-    sum += 16 + ExpertBufs::bytes(g, std::max(P, (int64_t) (g.n_ff + F - 1) / F * R));   // its H planes hold an MLP's too
+    sum += 16 + ExpertBufs::bytes(g, std::max(P, (int64_t) (g.n_ff + F - 1) / F * R), P);   // its H planes hold an MLP's too
     sum += mx::act_bytes(R, LT);
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += (uint64_t) R * g.n_embd * 2 + kBlasWorkspace;
@@ -339,9 +339,9 @@ void PromptPath::route(const float* x, int rows, const uint16_t* router, const f
     bk::router_select(rlog, bias, rows, ra, ids, rw, st);
 }
 
-uint64_t ExpertBufs::bytes(const Geometry& g, int64_t max_pairs) {
+uint64_t ExpertBufs::bytes(const Geometry& g, int64_t max_pairs, int64_t choices) {
     const int64_t P = max_pairs;
-    return bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 +
+    return bk::moe_sort_scratch((int) std::max(P, choices), g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 +
            mx::act_bytes(P, g.n_ff_exp) + 6 * 256;   // and the allocations' alignment
 }
 
