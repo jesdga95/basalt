@@ -3,7 +3,7 @@ import json
 
 
 def load_config_json(path: str):
-    with open(path, encoding="utf-8") as f:
+    with open(path, encoding="utf-8-sig") as f:
         text = f.read()
     if "//" not in text:
         return json.loads(text)

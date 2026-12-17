@@ -56,6 +56,15 @@ constexpr int kNvfp4 = 40;          // ggml's NVFP4: its blob ends in the FP32 s
 constexpr int kStqChunkRows = 2048; // row sub-chunk for STQ/EXL3 FP16 GEMM (fits inside xq1_/xq2_/gu_)
 constexpr int kStqFusedRows = 24;   // experts with <= this many rows run fused exl3_expert_grouped (avoids 70 MiB FP16 materialization)
 
+struct CpuRows {
+    std::vector<kernels::cpu::ExpertJobMulti> jobs;
+    std::vector<int32_t> act_tokens, pair;   // distinct input tokens, then one (token, slot) pair per output
+
+    void add(const Geometry& g, const PromptHost& host, const uint8_t* blob, const std::vector<int32_t>& pairs,
+             std::vector<int32_t>& tok_row);
+    void run(const PromptHost& host, const kernels::cpu::NativeFmt& fmt, kernels::cpu::ExpertPool& pool);
+};
+
 struct alignas(32) StqFusedPlan {
     unsigned long long ptr;
     int32_t start[2];
@@ -111,9 +120,7 @@ private:
                     std::string& err);
 
     struct Share {
-        std::vector<kernels::cpu::ExpertJobMulti> jobs;
-        std::vector<int32_t> act_tokens, pair;   // tokens whose activations the CPU needs; each CPU row's (token, slot) pair
-        int cpu_rows = 0;
+        CpuRows cpu;
         int64_t cpu_at = 0;                      // the CPU rows' first row in the layer's rows
         bool peer = false;                       // the second card took a share
         const float* peer_acc = nullptr;         // non-null when PeerShare reduced into [T, n_embd] on main
@@ -162,7 +169,6 @@ private:
     void prepare_peer(int il);
     int peer_count(int layer, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes, int64_t peer_rows,
                    int tokens = 0, bool use_lead = false) const;
-    bool share_buffers(std::string& err);
     bool plan_share(int il, int T, const float* x, const float* w, const std::vector<std::vector<int32_t>>& by,
                     std::vector<int>& used, Share& s, int32_t* map_h, void* stream, std::string& err);
     bool finish_share(Share& s, void* stream, std::string& err);
@@ -249,11 +255,9 @@ private:
     uint16_t* x_f16_ = nullptr;
     int32_t *ident_ = nullptr, *sbnd_ = nullptr;
     float *gu_ = nullptr, *rows_ = nullptr;
-    float *hx_ = nullptr, *hrows_ = nullptr;
     int32_t* map_ = nullptr;                 // [pair] the row of the layer's rows that holds it
     int32_t *h_ids_ = nullptr, *h_tok_[2] = {nullptr, nullptr}, *h_map_[2] = {nullptr, nullptr}, *h_bnd_[2] = {nullptr, nullptr};
     cudaEvent_t h_done_[2] = {nullptr, nullptr};
-    uint8_t* act_ = nullptr;
     basalt::prefill::mmq::Context ctx_;
     bool has_stq_ = false, all_stq_ = false;
     cublasHandle_t blas_ = nullptr;

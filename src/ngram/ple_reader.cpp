@@ -282,7 +282,8 @@ struct PleReader::Impl {
             return true;
         }
         if (!c.ok) {
-            error = "PleReader: a table read failed";
+            error = "PleReader: a table read failed at offset " + std::to_string(j.offset) + " (" +
+                    platform::os_error_text(c.os_error) + ")";
             cancel_queued();
             j.uses.clear();
             auto it = tickets.find(j.ticket);

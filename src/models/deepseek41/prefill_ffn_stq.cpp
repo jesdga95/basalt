@@ -123,7 +123,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
             const uint64_t x_f16_bytes = (uint64_t) T * (uint64_t) n * sizeof(uint16_t);
             if (fused_peer_bytes == 0) {
                 peer_f16_ok = true;
-            } else if (fused_peer_bytes * 2 < x_f16_bytes) {
+            } else if (sp->fp16_x_only() || fused_peer_bytes * 2 < x_f16_bytes) {
                 size_t w = 0;
                 for (size_t i = 0; i < peer_list.size(); ++i) {
                     if (peer_list[i].ne <= kStqFusedRows) {

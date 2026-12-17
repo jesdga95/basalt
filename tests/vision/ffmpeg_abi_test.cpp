@@ -68,6 +68,7 @@ int main() {
     eq(SWS_ACCURATE_RND, ff::kSwsAccurateRnd, "SWS_ACCURATE_RND");
     eq(AVERROR_EOF, ff::kErrorEof, "AVERROR_EOF");
     eq(AVERROR(EAGAIN), ff::kErrorEagain, "AVERROR(EAGAIN)");
+    eq(AVERROR(EINVAL), ff::kErrorInval, "AVERROR(EINVAL)");
     eq(AV_LOG_QUIET, ff::kLogQuiet, "AV_LOG_QUIET");
     eq(AV_NUM_DATA_POINTERS, ff::kNumDataPointers, "AV_NUM_DATA_POINTERS");
     std::printf("ffmpeg_abi: libavformat %d headers %s the table\n", LIBAVFORMAT_VERSION_MAJOR, bad ? "DIFFER FROM" : "match");
