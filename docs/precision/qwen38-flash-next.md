@@ -239,6 +239,10 @@ Quality: the Q6_K against Q8_0 dense row of [measured costs](#measured-costs).
 The drafter proposes; verify decides. A window runs T rows (default 8) through the same kernels. Each row's logits equal plain decode's
 at any width, and a rejected row leaves no trace.
 
+Windows wider than 16 rows (the opt-in `--spec` path, up to 32 rows) run the recurrence in the 32-row tree kernel
+(`rec_tree32_kernel<8>`, `<10>`, `<20>`); the narrow kernels serve 16 rows or fewer. `dec_gdn_parity_wide` checks every row bitwise
+equal across T = 1..32, so the width identity covers those opt-in widths too; the default window stays 8.
+
 - **Exactness:** 275 prompts, 256 greedy tokens, `--spec 0` against `--spec 7`, tiers pinned. IQ3_XXS: 275 identical, 62,271 of 62,271
   logit rows bit-identical, 69.9% of drafts accepted, 183.9 to 319.8 tok/s. IQ3_S: 275 identical, 60,878 of 60,878 rows, 70.1% accepted,
   145.1 to 239.5 tok/s. Prompts are short (19 to 395 tokens); this is the decode path, not long context.
