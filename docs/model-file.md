@@ -37,6 +37,10 @@ python3 tools/resplit.py PACK.basalt --in-place --max-part-gb 480       # cut on
 - **Tools.** `verify_pack.py`, `tools/model_file.py` and the server read a pack of parts through part 1 and count it once, with its
   size the parts together. Tools that add a section to a pack (`--into`) or take a pack as input (`--sections-from`, `--splice`)
   read one file: join the parts first with `resplit.py`.
+- **Verification memory.** `python3 tools/convert/verify_pack.py PACK.basalt --gguf SOURCE.gguf --max-ram 4G`
+  checks a standard pack without mapping its files into memory. The budget limits worker buffers (at least `64M`),
+  with interpreter and metadata overhead additional; Windows also caps the process working set. Packs converted from
+  the special BF16 source format use a separate verifier and require omitting `--max-ram`.
 
 ## Build a pack from a GGUF
 
@@ -46,7 +50,9 @@ python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPRO
 ```
 
 `--help` describes every input. `--compat-bf16` converts GGUF projections stored as BF16 in another type. A pack built this way
-without the official tuned drafter is slower than the official file.
+without the official tuned drafter is slower than the official file. `--mmproj` takes the projector as llama.cpp's converter
+writes it: a model whose encoder reads its matrices as BF16 or F32 (qwen4exp) gets them rewritten on the way into the pack
+(`pack_vision.projector_target_type`), so an F16 projector is not a problem.
 
 Each pack's sections, inputs and converter command are on the page for its model.
 

@@ -429,6 +429,98 @@ int run_grammar_guard_test() {
         Guard g(pv);
         CHECK(!g.begin("{", nullptr, 0, err));
     }
+    {   // redraw() caps mask to forced_prefix tokens so multi-byte punctuation (e.g. "\",", "\":") cannot leak on quote redraw
+        const char* kStrVocab =
+            "{\"{\": 0, \"}\": 1, \"\xC4\xA0\": 2, \"\\\"\": 3, \"\\\",\": 4, \"\\\":\": 5, \"\xC4\xA0\\\"\": 6, "
+            "\"a\": 7, \"1\": 8, \",\": 9, \":\": 10, \"<|im_end|>\": 11}";
+        const char* kStrTypes = "[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3]";
+        PackVocab pv_str;
+        CHECK(vocab_from_pack(kStrVocab, kStrTypes, 12, {11}, pv_str, err));
+        CHECK(pv_str.vocab->bytes(2) == " " && pv_str.vocab->bytes(3) == "\"" &&
+              pv_str.vocab->bytes(4) == "\"," && pv_str.vocab->bytes(5) == "\":" &&
+              pv_str.vocab->bytes(6) == " \"");
+
+        // 1. Vocab::prefix_matches returns only exact byte prefixes of text
+        std::vector<int32_t> prefs;
+        pv_str.vocab->prefix_matches("\"", prefs);
+        CHECK(prefs.size() == 1 && prefs[0] == 3);
+        pv_str.vocab->prefix_matches("\",", prefs);
+        CHECK(prefs.size() == 2 &&
+              std::find(prefs.begin(), prefs.end(), 3) != prefs.end() &&
+              std::find(prefs.begin(), prefs.end(), 4) != prefs.end());
+        pv_str.vocab->prefix_matches("", prefs);
+        CHECK(prefs.empty());
+        pv_str.vocab->prefix_matches("z", prefs);
+        CHECK(prefs.empty());
+
+        const std::string str_schema =
+            R"({"kind":"json_schema","schema":{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false}})";
+        const int32_t hdr[] = {0, 3, 7, 5, 2};   // `{"a": ` -> space rule done, forced_prefix == "\""
+        const int32_t bad_digit[] = {8};         // unquoted `1` refused after `{"a": `
+
+        // 2. Guard::redraw() restricts mask to `"` (token 3), excluding `",` (4), `":` (5), `1` (8)
+        {
+            Guard g(pv_str);
+            CHECK(g.begin(str_schema, nullptr, 0, err));
+            CHECK(g.scan(hdr, 5, 0) == -1);
+            CHECK(g.scan(bad_digit, 1, 0) == 0);
+            Draws d{{3}, {}, {}};
+            int32_t tok = -1;
+            CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 3);
+            CHECK(d.allows(3) && !d.allows(4) && !d.allows(5) && !d.allows(8));
+            const int32_t rest[] = {8, 3, 1};   // `1"}`
+            CHECK(g.scan(rest, 3, 0) == -1);
+        }
+
+        // 3. Intentional leading punctuation still passes cleanly
+        {   // (a) direct scan() with `",` (token 4) without redraw
+            Guard g(pv_str);
+            CHECK(g.begin(str_schema, nullptr, 0, err));
+            const int32_t seq[] = {0, 3, 7, 5, 2, 4, 7, 3, 1};   // `{"a": ",a"}`
+            CHECK(g.scan(seq, 9, 0) == -1);
+        }
+        {   // (b) direct scan() through ` "` (token 6) + `,` (token 9) without redraw
+            Guard g(pv_str);
+            CHECK(g.begin(str_schema, nullptr, 0, err));
+            const int32_t seq[] = {0, 3, 7, 5, 6, 9, 7, 3, 1};   // `{"a": ",a"}`
+            CHECK(g.scan(seq, 9, 0) == -1);
+        }
+        {   // (c) after redraw emits `"` (token 3), leading `,` (9) or `:` (10) works
+            Guard g1(pv_str);
+            CHECK(g1.begin(str_schema, nullptr, 0, err));
+            CHECK(g1.scan(hdr, 5, 0) == -1);
+            CHECK(g1.scan(bad_digit, 1, 0) == 0);
+            Draws d1{{3}, {}, {}};
+            int32_t tok1 = -1;
+            CHECK(g1.redraw({}, d1.draw(), d1.read(), tok1) == Redraw::drawn && tok1 == 3);
+            const int32_t comma_val[] = {9, 7, 3, 1};   // `,a"}`
+            CHECK(g1.scan(comma_val, 4, 0) == -1);
+
+            Guard g2(pv_str);
+            CHECK(g2.begin(str_schema, nullptr, 0, err));
+            CHECK(g2.scan(hdr, 5, 0) == -1);
+            CHECK(g2.scan(bad_digit, 1, 0) == 0);
+            Draws d2{{3}, {}, {}};
+            int32_t tok2 = -1;
+            CHECK(g2.redraw({}, d2.draw(), d2.read(), tok2) == Redraw::drawn && tok2 == 3);
+            const int32_t colon_val[] = {10, 7, 3, 1};   // `:a"}`
+            CHECK(g2.scan(colon_val, 4, 0) == -1);
+        }
+
+        // 4. Fallback: when user_bias rules out all forced_prefix tokens, the full grammar mask is kept
+        {
+            Guard g(pv_str);
+            CHECK(g.begin(str_schema, nullptr, 0, err));
+            CHECK(g.scan(hdr, 5, 0) == -1);
+            CHECK(g.scan(bad_digit, 1, 0) == 0);
+            std::vector<float> ub(pv_str.vocab->size(), 0.0f);
+            ub[3] = -INFINITY;
+            Draws d{{4}, {}, {}};
+            int32_t tok = -1;
+            CHECK(g.redraw(ub, d.draw(), d.read(), tok) == Redraw::drawn && tok == 4);
+            CHECK(d.allows(4) && d.allows(5));
+        }
+    }
     guard_forms_cases(jo, err);
     guard_drafts_cases(pv, jo, err);
     if (g_fail == 0) std::printf("grammar_guard_test: ok\n");
