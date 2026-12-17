@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 36aa58c48808d62cd2aa030a44c74284afa05110651358553aea68f668ac50bf
+// table sha256 5802e7ad97dc74b445168ea7cf9f2f5ebaf5f8cee776401e139eab971ea950dc
 // models sha256 27409313a9addd8fc6878fe9d43672ffdec8bb84d9696dfe6da0c7adc59bfab1
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -20,7 +20,6 @@ BASALT_FLAG(conversation_cache_dir, "--conversation-cache-dir", String, true, fa
 BASALT_FLAG(conversation_cache_disk_mib, "--conversation-cache-disk-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_cache_disk_min_tokens, "--conversation-cache-disk-min-tokens", CountI32, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_cache_disk_queue_mib, "--conversation-cache-disk-queue-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(conversation_cache_disk_staging_mib, "--conversation-cache-disk-staging-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_cache_eviction, "--conversation-cache-eviction", Choice, true, false, 0x0, 0x0, 0, "lru|value", "--conversation-cache-eviction: lru or value", "basalt")
 BASALT_FLAG(conversation_cache_mib, "--conversation-cache-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_cache_min_free_mib, "--conversation-cache-min-free-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")

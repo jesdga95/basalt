@@ -193,9 +193,6 @@ conversation-cache-disk-mib.doc = {type = "MiB", default = "0 (off)", text = "Di
 conversation-cache-disk-queue-mib.flag = {value = "N", type = "count", limit = "mib", default = 4096}
 conversation-cache-disk-queue-mib.help = "--serve: the conversations on their way to the disk hold at\nmost N MiB of RAM at one time (default {default}); a larger one is not written"
 conversation-cache-disk-queue-mib.doc = {type = "MiB", default = "4096", text = "Most RAM the conversations on their way to the disk hold at one time; a conversation larger than this is not stored. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib)"}
-conversation-cache-disk-staging-mib.flag = {value = "N", type = "count", limit = "mib", default = 512}
-conversation-cache-disk-staging-mib.help = "--serve: the RAM a captured conversation on its way to the disk may\nhold at one time (default {default}); a larger one is written from the session instead"
-conversation-cache-disk-staging-mib.doc = {type = "MiB", default = "512", text = "Most RAM one captured conversation on its way to the disk may hold at one time; a larger one is written from the session a buffer at a time instead, with no image of it in RAM. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib)"}
 conversation-cache-eviction.flag = {value = "NAME", type = "choice", choices = ["lru", "value"], default = "lru", error = "--conversation-cache-eviction: lru or value"}
 conversation-cache-eviction.help = "--serve: which parked conversation leaves the RAM cache first when\nit is under pressure: lru (default, the oldest) or value (the least expected\nprefill saved per MiB of RAM kept)"
 conversation-cache-eviction.doc = {type = "`lru` or `value`", default = "`lru`", text = "Which parked conversation leaves the RAM cache first under pressure: the oldest, or the one whose reuse saves the least prompt reading per MiB kept."}

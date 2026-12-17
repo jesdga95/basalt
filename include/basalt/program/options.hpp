@@ -195,9 +195,6 @@ struct CommonOptions {
     /// --serve: the RAM, in MiB, the conversations on their way to the disk hold at one time (each is whole in RAM from
     /// its copy off the card until its files are written).  A conversation whose image is larger is not written.
     int64_t conversation_cache_disk_queue_mib = model::flag_default::conversation_cache_disk_queue_mib;
-    /// --serve: the RAM, in MiB, one captured conversation on its way to the disk may hold at one time.  A larger one
-    /// is written from the session a buffer at a time instead, with no image of it in RAM (0: no staging limit).
-    int64_t conversation_cache_disk_staging_mib = model::flag_default::conversation_cache_disk_staging_mib;
     /// --serve: which parked conversation leaves the RAM cache first when it is under pressure: Lru (the default,
     /// the oldest) or Value (the one expected to save the least prefill per MiB of RAM it keeps, weighted by how
     /// often it was reused and how long it has sat idle since)
