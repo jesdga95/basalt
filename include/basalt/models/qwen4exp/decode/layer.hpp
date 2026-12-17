@@ -293,6 +293,9 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 /// The page-locked host memory such a state takes, in the format set now: every cell's K/V when the state streams it or
 /// keeps a ring (--kv-resident), else 0.
 uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t ring_cells = 0);
+/// With the RAM pool (qsa_set_kv_host_pool): the pinned RAM a streamed state's host copy backs for its first `cells`
+/// cells, in granules of `gran` (vmm::host_granularity), in the format set now; 0 when the state does not stream.
+uint64_t qsa_state_host_pool_bytes(const ModelGeometry& g, int64_t max_cells, int64_t cells, uint64_t gran);
 /// KV streaming: keep `cells` cells of each QSA layer in VRAM and the rest in pinned host memory (0: all in VRAM,
 /// the default). Set before sizing and initializing the session; a context that fits in `cells` is not streamed.
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully

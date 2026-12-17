@@ -191,6 +191,25 @@ uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t
     return (uint64_t) p.pages * basalt::kernels::kv_block_bytes(s, fmt) + 4 * 256;
 }
 
+uint64_t qsa_state_host_pool_bytes(const ModelGeometry& g, int64_t max_cells, int64_t cells, uint64_t gran) {
+    const QsaShapes s = qsa_shapes(g);
+    const KvPlan p = kv_plan(s, max_cells, 0);
+    if (p.mode != 1 || gran == 0) return 0;
+    // the host copy's arrays as qsa_state_init opens them in the RAM pool, each backed up to `cells` (KvArena::need)
+    const uint64_t pr = (uint64_t) s.n_head_kv * s.page_size;
+    const uint64_t code = pr * s.head_dim, scale = pr * (s.head_dim / basalt::kernels::KV_Q8_GROUP) * 2;
+    const uint64_t q4_row = basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+    std::vector<uint64_t> page_bytes;
+    if (g_kv_k8v5) page_bytes = {pr * basalt::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim),
+                                 pr * basalt::kernels::kv_k8v5_value_bytes_per_head((int) s.head_dim)};
+    else if (g_kv_q4) page_bytes = {pr * q4_row, pr * q4_row};
+    else if (g_kv_int8) page_bytes = {code, code, scale, scale};
+    else page_bytes = {code * 2, code * 2};
+    uint64_t b = 0;
+    for (const uint64_t pb : page_bytes) b += KvArena::array_bytes(pb, 0, p.pages, s.page_size, 0, gran, cells);
+    return b;
+}
+
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     return qsa_state_bytes(g, max_cells, with_rope, ring_cells, g_kv_elastic > 0);
 }
