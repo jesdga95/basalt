@@ -3,8 +3,7 @@
 //   - weights of 256 rows (the plain tiles) and of 200 (rows not a multiple of 128: the "fallback" tiles);
 //   - every tile width: the rows the launch sizes its tile against run from 8 to 128 in steps of 8, and MMQ takes its
 //     narrowest tile of at least that many;
-//   - two launch shapes: five experts (stream-k: the tiles split over every SM, and the fix-up kernel) and an expert an
-//     SM (two tiles an SM: a tile a block, no fix-up);
+//   - five experts for split reductions, one per SM for whole tiles, and skewed groups inside a longer row array;
 //   - the weights addressed both ways: one buffer with the experts a stride apart, and a pointer an expert to matrices
 //     that lie elsewhere, in another order.
 // Each expert has its own random blocks with sane scales; the experts of a launch have no rows, one row, a few and a
@@ -12,7 +11,7 @@
 //   - against the reference (the weights dequantized by ggml's to_float, times the FP32 activations): MMQ rounds the
 //     activations to int8 per 32 values, so relative RMS 2e-2, worst row 0.1, and no value further from the
 //     reference than 0.2 of its row's RMS (a value of another row, column or expert is about 1.4 away);
-//   - the two ways to address the weights give the same bits;
+//   - both weight layouts give the same bits, and the skewed groups keep them in a shorter batch at a new position;
 //   - every value of a row is written, and nothing beside the rows' w_rows values.
 // A line a format: its launches, the largest and the mean relative RMS, the worst row and value, a hash of every
 // output.  --list: a line a launch with its hash (two builds that print the same lines compute the same bits).
@@ -44,6 +43,7 @@ namespace mmq = basalt::prefill::mmq;
 constexpr int C = 768;     // values a weight row: three of the kernel's 256-value steps
 constexpr int LD = 256;    // floats from an output row to the next; a row's values are its first w_rows
 constexpr int FEW = 5;     // the experts of the stream-k launch
+constexpr int GROUP = 32;  // one warp reads the expert boundaries
 
 const ggml_type kFormats[] = {
     GGML_TYPE_Q2_0,  GGML_TYPE_Q8_0,    GGML_TYPE_Q5_0,   GGML_TYPE_Q5_1,  GGML_TYPE_Q2_K,    GGML_TYPE_Q3_K,  GGML_TYPE_Q4_K,
@@ -159,14 +159,14 @@ struct Stats {
 };
 
 struct Rig {
-    int sms, rows_max;
+    int sms, rows_max, skip = 0;
     std::vector<float> x;   // [rows_max][C]
     Dev x_dev, xq, dst, bounds, ident;
     mmq::Context ctx;
     cudaStream_t s;
     Rig(int sms, cudaStream_t s)
         : sms(sms), rows_max(std::max(2 * 128 + 2, 128 + 3 * sms)), x((size_t) rows_max * C), x_dev(x.size() * 4),
-          xq(mmq::q8_bytes(rows_max, C)), dst((size_t) rows_max * LD * 4), bounds((size_t) (std::max(sms, FEW) + 1) * 4),
+          xq(mmq::q8_bytes(rows_max, C)), dst((size_t) rows_max * LD * 4), bounds((size_t) (std::max(sms, GROUP) + 1) * 4),
           ident((size_t) rows_max * 4), s(s) {
         std::mt19937 rng(4242);
         std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -175,17 +175,23 @@ struct Rig {
         mmq::iota(ident.as<int32_t>(), rows_max, s);
     }
 
-    // One launch shape against `w`, both ways to address the weights.  `cnt`: the rows of each expert.
-    void launch(const Weights& w, const std::vector<int32_t>& cnt, int opt, const char* shape, bool list, Stats& st) {
+    void quantize(ggml_type t, int start = 0) {
+        skip = start;
+        mmq::quantize(x_dev.as<float>() + (size_t) skip * C, nullptr, xq.p, (int) t, C, C, rows_max - skip, s);
+    }
+
+    // The batch starts at x[skip]. The group starts at row first of this batch.
+    uint64_t launch(const Weights& w, const std::vector<int32_t>& cnt, int opt, const char* shape, bool list, Stats& st,
+                    int first = 0) {
         const int n = (int) cnt.size(), W = w.W;
-        std::vector<int32_t> b((size_t) n + 1, 0);
+        std::vector<int32_t> b((size_t) n + 1, first);
         int32_t most = 0;
         for (int e = 0; e < n; ++e) {
             b[(size_t) e + 1] = b[(size_t) e] + cnt[(size_t) e];
             most = std::max(most, cnt[(size_t) e]);
         }
         const int rows = b[(size_t) n];
-        if (rows > rows_max) throw std::runtime_error("a launch of more rows than the rig holds");
+        if (rows + skip > rows_max) throw std::runtime_error("a launch of more rows than the rig holds");
         ck(cudaMemcpyAsync(bounds.p, b.data(), b.size() * 4, cudaMemcpyHostToDevice, s), "bounds");
         std::vector<float> out[2];
         for (int ptr = 0; ptr < 2; ++ptr) {
@@ -193,7 +199,7 @@ struct Rig {
             mmq::Product p;
             p.w = ptr ? nullptr : w.flat.p; p.type = (int) w.t; p.w_rows = W; p.w_cols = C; p.expert_bytes = w.mb;
             p.n = n; p.xq = xq.p; p.bounds = bounds.as<int32_t>(); p.ids = ident.as<int32_t>();
-            p.total_rows = rows_max; p.max_rows = most; p.dst = dst.as<float>(); p.ld_dst = LD;
+            p.total_rows = rows_max - skip; p.max_rows = most; p.dst = dst.as<float>(); p.ld_dst = LD;
             p.opt_rows = opt;
             if (ptr) p.w_ptrs = w.ptrs.as<const void*>();
             ctx.run(p, s);
@@ -210,15 +216,15 @@ struct Rig {
         std::vector<char> bad((size_t) rows_max, 0);
         parallel(rows_max, [&](int r) {
             const float* dr = d.data() + (size_t) r * LD;
-            const int written = r < rows ? W : 0;
+            const int written = r >= first && r < rows ? W : 0;
             uint32_t nan;
             for (int i = written; i < LD; ++i) {
                 std::memcpy(&nan, dr + i, 4);
                 if (nan != 0xFFFFFFFFu) bad[(size_t) r] = 1;
             }
-            if (r >= rows) return;
+            if (r < first || r >= rows) return;
             const float* wf = w.f.data() + (size_t) expert[(size_t) r] * W * C;
-            const float* xr = x.data() + (size_t) r * C;
+            const float* xr = x.data() + (size_t) (r + skip) * C;
             double e2 = 0.0, r2 = 0.0, worst = 0.0;
             for (int i = 0; i < W; ++i) {
                 const float* wr = wf + (size_t) i * C;
@@ -242,7 +248,7 @@ struct Rig {
         double e2 = 0.0, r2 = 0.0, row = 0.0, val = 0.0;
         bool wrote = true;
         for (int r = 0; r < rows_max; ++r) wrote = wrote && !bad[(size_t) r];
-        for (int r = 0; r < rows; ++r) {
+        for (int r = first; r < rows; ++r) {
             e2 += num[(size_t) r];
             r2 += den[(size_t) r];
             if (den[(size_t) r] > 0.0) row = std::max(row, std::sqrt(num[(size_t) r] / den[(size_t) r]));
@@ -251,11 +257,11 @@ struct Rig {
         const double rms = r2 > 0.0 ? std::sqrt(e2 / r2) : 0.0;
         const bool same = std::memcmp(out[0].data(), out[1].data(), out[0].size() * 4) == 0;
         uint64_t h = 1469598103934665603ull;
-        for (int r = 0; r < rows; ++r) h = fnv(h, d.data() + (size_t) r * LD, (size_t) W * 4);
-        const bool ok = wrote && same && rows > 0 && rms <= 2e-2 && row <= 0.1 && val <= 0.2;
+        for (int r = first; r < rows; ++r) h = fnv(h, d.data() + (size_t) r * LD, (size_t) W * 4);
+        const bool ok = wrote && same && rows > first && rms <= 2e-2 && row <= 0.1 && val <= 0.2;
         if (list || !ok)
             std::printf("%s %d rows, tile for %d, %s (%d experts, %d rows): relative RMS %.2e, worst row %.2e, worst value %.3f%s%s "
-                        "hash %016llx%s\n", ggml_type_name(w.t), W, opt, shape, n, rows, rms, row, val,
+                        "hash %016llx%s\n", ggml_type_name(w.t), W, opt, shape, n, rows - first, rms, row, val,
                         wrote ? "" : ", WRITES beside the rows or leaves a value", same ? "" : ", the two addressings DIFFER,",
                         (unsigned long long) h, ok ? "" : "  FAIL");
         ++st.launches;
@@ -265,6 +271,7 @@ struct Rig {
         st.val_max = std::max(st.val_max, val);
         st.hash = fnv(st.hash, &h, 8);
         st.ok = st.ok && ok;
+        return h;
     }
 };
 
@@ -277,9 +284,9 @@ bool format(Rig& rig, ggml_type t, bool list) {
             return false;
         }
         const int many = std::max(rig.sms, FEW);
-        const Weights w(t, W, many, rng);
+        const Weights w(t, W, std::max(many, GROUP), rng);
         mmq::load((int) t, W, true);
-        mmq::quantize(rig.x_dev.as<float>(), nullptr, rig.xq.p, (int) t, C, C, rig.rows_max, rig.s);
+        rig.quantize(t);
         for (int opt = 8; opt <= 128; opt += 8) {
             // stream-k: a full tile, no rows, one row, a row less than the tile, two rows
             rig.launch(w, {opt, 0, 1, opt - 1, 2}, opt, "five experts", list, st);
@@ -287,6 +294,19 @@ bool format(Rig& rig, ggml_type t, bool list) {
             std::vector<int32_t> cnt((size_t) many);
             for (int e = 0; e < many; ++e) cnt[(size_t) e] = e == 0 ? opt : e == 1 ? 0 : 1 + e % 3;
             rig.launch(w, cnt, opt, "an expert an SM", list, st);
+        }
+        // Cover both ends of a group inside a longer batch, then remove its prefix and compare the same rows.
+        for (int n : {16, GROUP}) {
+            std::vector<int32_t> cnt((size_t) n);
+            cnt[1] = 1;
+            cnt[3] = 129;
+            cnt[(size_t) n / 2] = 8;
+            cnt.back() = 33;
+            rig.quantize(t);
+            const uint64_t full = rig.launch(w, cnt, 8, "skewed group", list, st, 17);
+            rig.quantize(t, 17);
+            const uint64_t part = rig.launch(w, cnt, 8, "without prefix", list, st);
+            if (full != part) throw std::runtime_error(std::string(ggml_type_name(t)) + " group changed without prefix");
         }
     }
     std::printf("%s: %d launches, relative RMS at most %.2e (mean %.2e), worst row %.2e, worst value %.3f of its row's RMS, "
