@@ -179,12 +179,12 @@ bool rendezvous(TpDmaBarrier& bar, std::atomic<uint64_t> TpDmaBarrier::Rank::*fi
 // four at a time.  Every access is local VRAM: the copy engine moves the sums to the peer, so no store waits on the link.
 template <int kThreads>
 __global__ void __launch_bounds__(kThreads)
-tp_sliced_sum_kernel(const float* __restrict__ in_local, const float* __restrict__ recv, int recv_pitch, int recv_c0,
+tp_sliced_sum_kernel(const float* __restrict__ in_local, const float* __restrict__ recv,
                      uint16_t* __restrict__ out16, int nr, int row_elems, int c0, int h, int rank) {
     const int hv = h >> 2;
     for (int row = (int) blockIdx.x; row < nr; row += (int) gridDim.x) {
         const int64_t row_off = (int64_t) row * row_elems + c0;
-        const int64_t recv_off = (int64_t) row * recv_pitch + recv_c0;
+        const int64_t recv_off = (int64_t) row * h;
         for (int vi = (int) threadIdx.x; vi < hv; vi += kThreads) {
             const int col = vi << 2;
             const int64_t at = row_off + col;
@@ -242,8 +242,10 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
     const bool head = !prompt && max_f32_elems >= 65536;   // the verifier's pair: rank 0's head top-k inbox
     auto up = [](size_t b) { return (b + 255) & ~(size_t) 255; };
     const size_t f32_bytes = max_f32_elems > 0 ? up((size_t) TpSync::kSlots * (size_t) max_f32_elems * sizeof(float)) : 0;
-    const size_t sl_bytes = prompt ? up((size_t) sliced_elems * sizeof(float)) : 0;
-    const size_t ag_bytes = prompt ? up((size_t) sliced_elems * sizeof(uint16_t)) : 0;
+    // Each rank only receives its own half of every row (h = row_elems / 2), packed contiguously [rows][h].
+    const size_t sl_half_elems = prompt ? (size_t) (sliced_elems / 2) : 0;
+    const size_t sl_bytes = prompt ? up(sl_half_elems * sizeof(float)) : 0;
+    const size_t ag_bytes = prompt ? up(sl_half_elems * sizeof(uint16_t)) : 0;
     const size_t topk_bytes = head ? up((size_t) TpSync::kSlots * TpSync::kHeadMaxT * TpSync::kHeadSub * TpSync::kHeadMaxK *
                                         sizeof(uint64_t)) : 0;
     // [abort][timeout][sig0][sig1][hsig0][hsig1] 256 B each; with host memory then inbox 0, inbox 1, rank 0's top-k,
@@ -608,9 +610,10 @@ TpSliced tp_sliced_begin(const float* in_local, uint16_t* out16, int rows, int r
     for (int s = 0; s < p.slices; ++s) {
         int r0 = 0, nr = 0;
         tp_sliced_rows(p, s, r0, nr);
-        const size_t off = (size_t) r0 * (size_t) row_elems + peer_c0;
+        const size_t src_off = (size_t) r0 * (size_t) row_elems + peer_c0;
+        const size_t dst_off = (size_t) r0 * (size_t) h;
         cudaStreamWaitEvent(cp, static_cast<cudaEvent_t>(sync.sl_in_ev[s]), 0);
-        cudaMemcpy2DAsync(sync.peer_recv_sl + off, (size_t) row_elems * sizeof(float), in_local + off,
+        cudaMemcpy2DAsync(sync.peer_recv_sl + dst_off, (size_t) h * sizeof(float), in_local + src_off,
                           (size_t) row_elems * sizeof(float), (size_t) h * sizeof(float), (size_t) nr, cudaMemcpyDefault,
                           cp);
         cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_sent_ev[s]), cp);
@@ -624,24 +627,21 @@ TpSliced tp_sliced_begin(const float* in_local, uint16_t* out16, int rows, int r
         int r0 = 0, nr = 0;
         tp_sliced_rows(p, s, r0, nr);
         const size_t off = (size_t) r0 * (size_t) row_elems;
+        const size_t half_off = (size_t) r0 * (size_t) h;
         cudaStreamWaitEvent(ss, static_cast<cudaEvent_t>(sync.sl_in_ev[s]), 0);
         cudaStreamWaitEvent(ss, static_cast<cudaEvent_t>(sync.peer_sl_sent_ev[s]), 0);
         const int blocks = std::max(1, std::min(256, nr));
-        const float* recv = sync.my_recv_sl + off;
-        int recv_pitch = row_elems, recv_c0 = sync.rank * h;
+        const float* recv = sync.my_recv_sl + half_off;
         if (sync.sl_stage != nullptr) {
-            float* const st = sync.sl_stage + (size_t) r0 * (size_t) h;
-            cudaMemcpy2DAsync(st, (size_t) h * sizeof(float), recv + recv_c0, (size_t) row_elems * sizeof(float),
-                              (size_t) h * sizeof(float), (size_t) nr, cudaMemcpyDefault, ss);
+            float* const st = sync.sl_stage + half_off;
+            cudaMemcpyAsync(st, recv, (size_t) nr * (size_t) h * sizeof(float), cudaMemcpyDefault, ss);
             recv = st;
-            recv_pitch = h;
-            recv_c0 = 0;
         }
-        tp_sliced_sum_kernel<256><<<blocks, 256, 0, ss>>>(in_local + off, recv, recv_pitch, recv_c0, out16 + off,
+        tp_sliced_sum_kernel<256><<<blocks, 256, 0, ss>>>(in_local + off, recv, out16 + off,
                                                           nr, row_elems, sync.rank * h, h, sync.rank);
         cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_sum_ev[s]), ss);
         cudaStreamWaitEvent(ps, static_cast<cudaEvent_t>(sync.sl_sum_ev[s]), 0);
-        cudaMemcpy2DAsync(sync.peer_recv_ag + off + my_c0, (size_t) row_elems * sizeof(uint16_t), out16 + off + my_c0,
+        cudaMemcpy2DAsync(sync.peer_recv_ag + half_off, (size_t) h * sizeof(uint16_t), out16 + off + my_c0,
                           (size_t) row_elems * sizeof(uint16_t), (size_t) h * sizeof(uint16_t), (size_t) nr,
                           cudaMemcpyDefault, ps);
         cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_push_ev[s]), ps);
@@ -654,9 +654,10 @@ TpSliced tp_sliced_begin(const float* in_local, uint16_t* out16, int rows, int r
         int r0 = 0, nr = 0;
         tp_sliced_rows(p, s, r0, nr);
         const size_t pc = (size_t) r0 * (size_t) row_elems + peer_c0;
+        const size_t half_off = (size_t) r0 * (size_t) h;
         cudaStreamWaitEvent(as, static_cast<cudaEvent_t>(sync.peer_sl_push_ev[s]), 0);
-        cudaMemcpy2DAsync(out16 + pc, (size_t) row_elems * sizeof(uint16_t), sync.my_recv_ag + pc,
-                          (size_t) row_elems * sizeof(uint16_t), (size_t) h * sizeof(uint16_t), (size_t) nr,
+        cudaMemcpy2DAsync(out16 + pc, (size_t) row_elems * sizeof(uint16_t), sync.my_recv_ag + half_off,
+                          (size_t) h * sizeof(uint16_t), (size_t) h * sizeof(uint16_t), (size_t) nr,
                           cudaMemcpyDefault, as);
         cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_ag_ev[s]), as);
     }

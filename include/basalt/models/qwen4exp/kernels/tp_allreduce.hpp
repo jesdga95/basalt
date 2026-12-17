@@ -63,11 +63,11 @@ struct TpSync {
     // sums.  This rank's FP32 sends run on their own copy stream, so the caller's per-slice work overlaps the copies
     // still in flight; the receive areas are flat [rows][row_elems], apart from the all-reduce inboxes so a peer
     // ahead by an all-reduce never writes into a slice still being read
-    float* my_recv_sl = nullptr;            ///< [sl_elems] FP32: the peer's partial of this rank's columns
+    float* my_recv_sl = nullptr;            ///< [sl_elems / 2] FP32: the peer's partial of this rank's columns (packed [rows][h])
     float* peer_recv_sl = nullptr;          ///< the peer's my_recv_sl
     float* sl_stage = nullptr;              ///< host memory only: [sl_elems / 2] FP32 in VRAM, this rank's columns of
                                             ///< my_recv_sl brought over by the copy engine before the sum reads them
-    uint16_t* my_recv_ag = nullptr;         ///< [sl_elems] BF16: the peer's sums of its columns
+    uint16_t* my_recv_ag = nullptr;         ///< [sl_elems / 2] BF16: the peer's sums of its columns (packed [rows][h])
     uint16_t* peer_recv_ag = nullptr;       ///< the peer's my_recv_ag
     int64_t sl_elems = 0;
     static constexpr int kMaxSlices = 8;
