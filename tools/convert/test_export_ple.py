@@ -55,6 +55,17 @@ class ExportPleTest(unittest.TestCase):
             export(self.src, self.dest)
         self.assertFalse(self.dest.exists())
 
+    def test_malformed_data_offsets(self):
+        for offsets in (None, [0], ["0", "4"], [0.0, 4.0], [False, 4]):
+            with self.subTest(offsets=offsets):
+                tensor = dict(dtype="BF16", shape=[1, 2])
+                if offsets is not None:
+                    tensor["data_offsets"] = offsets
+                self.write_file("a.safetensors", {"ngram_embedding.shard_0.weight": tensor}, bytes(4))
+                with self.assertRaisesRegex(ConvertError, "data offsets"):
+                    export(self.src, self.dest)
+                self.assertFalse(self.dest.exists())
+
     def test_unsharded_table(self):
         tensor = dict(dtype="BF16", shape=[1, 2], data_offsets=[0, 4])
         self.write_file("a.safetensors", {"ngram_embedding.weight": tensor}, bytes(4))

@@ -2,6 +2,7 @@
 #include "slot_window.hpp"
 #include "batch_plan.hpp"
 #include "logprobs.hpp"
+#include "prompt_parts.hpp"
 #include "state.hpp"
 
 #include "basalt/core/diag.hpp"
@@ -23,7 +24,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     basalt::model::ModelSession& s = slot_session(b);
     w.reading = !sl.pend.empty();
     if (w.reading) {   // forced rows as the solo request reads them (SessionRequest::read_windows): the anchor and the next ones
-        w.T = (int) std::min<int64_t>((int64_t) s.max_window(), (int64_t) sl.pend.size());
+        w.T = folded_prompt_rows(sl.p, (int64_t) sl.pend.size(), sl.pend_check, s.max_window());
         w.from_sfx = false;
         w.from_grammar = false;
         w.n_neural = 0;
@@ -335,9 +336,13 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     const int T = w.T, a = w.a;
     const char* fin = w.fin;
     if (w.reading) {   // the prompt read: its turn checkpoint, as the solo request takes it
-        if (sl.pend.empty() && sl.pend_check && !slot_turn_checkpoint(b)) {
-            std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
-            return false;
+        if (sl.p == sl.pend_check) {
+            if (!slot_turn_checkpoint(b)) {
+                std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
+                return false;
+            }
+            // The reply header can advance the same state on a different stream. Let the snapshot land first.
+            if (!sl.pend.empty()) ckd_finish();
         }
         sl.gap_armed = false;   // the first window after a read is not judged
         return true;
@@ -456,9 +461,9 @@ void Runtime::end_slot(int b, const char* fin) {
     const SlotTally* tl = stats.slot(b);
     const LookupCounts lc = tl != nullptr ? tl->look : LookupCounts{};
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-    std::printf("BDONE %d %lld %s %.1f %lld %lld %lld %lld %lld %lld\n", b, (long long) sl.produced, fin, ms,
+    std::printf("BDONE %d %lld %s %.1f %lld %lld %lld %lld %lld %lld %lld\n", b, (long long) sl.produced, fin, ms,
                 (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows,
-                (long long) lc.hits, (long long) lc.lookups, (long long) lc.offloaded);
+                (long long) lc.hits, (long long) lc.lookups, (long long) lc.offloaded, (long long) lc.files);
     if (sl.decode_timing && sl.windows > 0) {
         const auto& timing = *sl.decode_timing;
         const auto adapt = slot_session(b).decode_adapt_stats();
@@ -490,6 +495,7 @@ void Runtime::end_slot(int b, const char* fin) {
     sl.cached = !was_swapped && o.prompt_cache > 0;
     if (!sl.cached) drop_slot(b);
     sl.idle_busy = busy_now();
+    sl.idle_wall = Clock::now();
     sl.guard.reset();
     sl.decode_timing.reset();
 }

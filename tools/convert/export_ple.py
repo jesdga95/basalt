@@ -23,7 +23,10 @@ def plan(directory):
     shards = {}
     prefix = width = None
     for path in sorted(directory.glob("*.safetensors")):
-        header, base = read_safetensors_header(path)
+        try:
+            header, base = read_safetensors_header(path)
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise ConvertError(f"{path}: invalid safetensors header or data offsets") from exc
         for name, t in header.items():
             if name.endswith("ngram_embedding.weight"):
                 raise ConvertError(f"{name}: unsharded n-gram tables are not supported")
@@ -39,6 +42,8 @@ def plan(directory):
             if t.get("dtype") != "BF16":
                 raise ConvertError(f"{name}: expected BF16 weights")
             start, end = t["data_offsets"]
+            if type(start) is not int or type(end) is not int:
+                raise ConvertError(f"{name}: expected integer data offsets")
             if width not in (None, shape[1]) or end - start != 2 * shape[0] * shape[1]:
                 raise ConvertError(f"{name}: inconsistent row width or byte count")
             prefix, width = match[1], shape[1]

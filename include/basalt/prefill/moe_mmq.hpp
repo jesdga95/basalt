@@ -12,7 +12,8 @@ namespace basalt::prefill::mmq {
 
 /// This build has the MMQ path (the ggml sources were available to the build).
 bool built();
-/// MMQ covers this ggml type (the i-quants, Q2_0, NVFP4, the K-quants Q2_K to Q6_K, and Q5_0 / Q5_1 / Q8_0).
+/// MMQ covers this ggml type (the i-quants, Q2_0, NVFP4, MXFP4, the K-quants Q2_K to Q6_K, and Q5_0 / Q5_1 / Q8_0), and
+/// MXFP8 (type 46) on prefill/moe_mxfp8.hpp's FP8 block-scaled GEMM: its activations are MXFP8 planes in the same buffers.
 bool supported(int ggml_type);
 /// `supported`, and on every visible GPU llama.cpp's MMQ has a tile for this type and a weight matrix of
 /// `w_rows` rows that fits the card's shared memory - the same test its tile choice makes, which aborts the process
@@ -82,8 +83,11 @@ void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d
 
 /// Readies on the current device every tile `Context::run` may launch for weights of `ggml_type` with `w_rows` rows (its
 /// kernels loaded, their shared memory limit raised): done at a tile's first launch, that waits for the copies queued on
-/// the card.
-void load(int ggml_type, int64_t w_rows);
+/// the card. Set `pointer_weights` when the prompt path can launch products using per-expert pointers as well.
+void load(int ggml_type, int64_t w_rows, bool pointer_weights = false);
+
+/// The most matrices one MXFP8 product takes.
+constexpr int kMxfp8Experts = 1024;
 
 /// The launch context (llama.cpp's MMQ keeps a small scratch pool for its stream-k fixup).  One per prompt path.
 class Context {
@@ -96,6 +100,7 @@ public:
 
 private:
     void* ctx_ = nullptr;
+    void* blk_off_ = nullptr;   // MXFP8 products' block plan (kMxfp8Experts + 1 entries)
 };
 
 /// A GGUF-native expert (gate at `gate`, up at `up`, down at `down`, each its GGUF rows) into a group buffer's
@@ -139,6 +144,8 @@ struct SwigluForm {
     float gate_softcap = 0.0f, up_softcap = 0.0f;
     const int32_t* row_expert = nullptr;
     size_t tail_stride = 0;
+    // A mixed expert stores the full tail, but only the scaled projections consume their entries.
+    bool scale_gu = true, scale_down = true;
 };
 void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream,
             const float* tail = nullptr, const int32_t* bounds = nullptr, int n = 0, const SwigluForm& form = {});

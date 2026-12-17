@@ -25,7 +25,7 @@ void usage() {
                  "    reads a --config file as the server does, without starting it, and names every setting the server\n"
                  "    would refuse (an unknown key, a value that is not valid, an engine flag the binary lacks).  The exit\n"
                  "    code is 0 when the file is fine and 1 when it has errors; --json writes them as one JSON object\n"
-                 "basalt generate --model FILE.basalt --tokens \"1,2,3\" [options]\n"
+                 "basalt --model FILE.basalt --tokens \"1,2,3\" [options]\n"
                  "\n"
 #include "flag_help.inc"
     );

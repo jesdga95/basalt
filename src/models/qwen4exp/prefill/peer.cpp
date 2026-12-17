@@ -1,4 +1,5 @@
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "state.hpp"
 #include "layout.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
@@ -46,15 +47,15 @@ void Prefill::set_stage(int64_t layer_begin, int64_t layer_end, Prefill* next) {
 
 // The peer card's prompt buffers for routed-only chunks of up to `Tp` tokens in groups of `G` rows: the shared
 // transport's dimensions, in one place so that the tier's reserve and the allocation count the same bytes.
-static PeerShare::Dims share_dims(int64_t Tp, int64_t G, const MmqPlan& mp) {
+static PeerShare::Dims share_dims(const core::ModelGeometry& g, int64_t Tp, int64_t G, const MmqPlan& mp) {
     PeerShare::Dims d;
-    d.n_embd = N;
-    d.n_ff = FF;
+    d.n_embd = g.n_embd;
+    d.n_ff = g.n_ff;
     d.group_bytes = peer_down_at(mp) + MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES;
-    d.act_bytes = mmq::q8_bytes(Tp, N);
+    d.act_bytes = mmq::q8_bytes(Tp, g.n_embd);
     d.max_tokens = (int) Tp;
-    d.max_rows = Tp * K;   // no row cap: only the row tables grow with it
-    d.n_expert = (int) NE;
+    d.max_rows = Tp * g.n_expert_used;   // no row cap: only the row tables grow with it
+    d.n_expert = (int) g.n_expert;
     d.launch_experts = MMQ_GROUP;
     d.launch_rows = G;
     // one group buffer, as many as its own gathers had: the group's gather follows the last group's products
@@ -69,13 +70,16 @@ static int64_t peer_tokens(int64_t chunk, int dev) {
     int major = 0;
     const bool no_fp4 = fp4_pack() && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         major < 10;
-    return std::min<int64_t>({chunk, no_fp4 ? kPeerNoFp4Rows : kPeerSlowRows, stream_all_min() - 1});
+    return std::min<int64_t>({chunk, no_fp4 ? kPeerNoFp4Rows : kPeerSlowRows, Prefill::kStreamAllMinPeer - 1});
 }
 
-uint64_t Prefill::peer_bytes(int64_t chunk, int peer_dev) {
-    if (!mmq_plan().any) return 0;
+Prefill::PeerMemory Prefill::peer_memory(const core::ModelGeometry& g, int64_t chunk, int peer_dev) {
+    if (!mmq_plan().any || chunk <= 0) return {};
     const int64_t Tp = peer_tokens(chunk, peer_dev);
-    return PeerShare::peer_bytes(share_dims(Tp, Tp, mmq_plan()));
+    const auto dims = share_dims(g, Tp, Tp, mmq_plan());
+    const uint64_t host = PeerShare::host_bytes(dims);
+    const uint64_t mappings = core::pin_mapping_bytes(host);
+    return {PeerShare::main_bytes(dims) + mappings, PeerShare::peer_bytes(dims) + mappings, host};
 }
 
 bool Prefill::set_peer(core::PeerExperts* peer, std::string& err) {
@@ -100,7 +104,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, std::string& err) {
     pp->dev = peer->device();
     pp->share = std::make_unique<PeerShare>();
     std::string e2;
-    const bool ok = pp->share->open(prim, pp->dev, share_dims(pp->T_max, pp->G, mmq_plan()), e2);
+    const bool ok = pp->share->open(prim, pp->dev, share_dims(*m.g, pp->T_max, pp->G, mmq_plan()), e2);
     size_t fb = 0, tb = 0;
     {
         const core::OnDevice od(pp->dev);

@@ -16,6 +16,10 @@
 
 using namespace conversation_store_test;
 
+namespace conversation_store_test {
+void xxh64_and_parallel_hash_parity();
+}  // namespace conversation_store_test
+
 
 // The test's operator new: one allocation of `fail_new_of` bytes fails (0: none), or of up to kFailSlack bytes more,
 // which a standard library may add to align a large block.  Its delete frees through a pointer, which the compiler
@@ -37,8 +41,10 @@ void operator delete(void* p) noexcept { release(p); }
 void operator delete(void* p, std::size_t) noexcept { release(p); }
 
 int main() {
-    const std::string dir = basalt::platform::temp_dir() + "/basalt-store-test-" +
-                            std::to_string((long long) basalt::platform::process_id());
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("basalt-store-test-" + std::to_string((long long) basalt::platform::process_id()));
+    const auto utf8_path = path.u8string();
+    const std::string dir(utf8_path.begin(), utf8_path.end());
     std::vector<int32_t> ids(10000);
     for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i * 7 + 3);
     const SavedConversation src = [&] {   // its live end far past the last checkpoint
@@ -342,6 +348,7 @@ int main() {
     written_within_budget(dir + "-budget", id);
     same_name_again(dir + "-again", id);
     interrupted_write(dir + "-interrupted", id);
+    xxh64_and_parallel_hash_parity();
     write_within_a_write(dir + "-within", id);
     ram_tier_to_store(dir + "-tiers", id);
     read_without_buffers(dir + "-buffers", id);

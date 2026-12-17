@@ -65,8 +65,9 @@ inline size_t integrated_free_bytes(size_t runtime_free, size_t total, uint64_t 
 ///
 /// A discrete card whose driver pages device memory out to system memory reports a per-process runtime budget rather
 /// than the card's own free memory: it can underreport an idle card by the fallback reserve and overreport when other
-/// processes already hold VRAM. NVML reports the card's own free memory, so that reading, at most the total, is what a
-/// plan can spend; without NVML, and everywhere else, the card is reported as the runtime reports it.
+/// processes already hold VRAM. Cap the plan at both the runtime budget and NVML's card-wide free memory, never above
+/// total. This can leave space unused on an idle card, but planning above either limit can make the load fail.
+/// Without NVML or paging, keep the runtime reading.
 ///
 /// An integrated GPU with a carve-out of its own, which the OS does not see, has its size in NVML: cudaMemGetInfo adds
 /// a shared segment of the OS's RAM to it and leaves out what the virtual memory API maps, so each figure is at most NVML's.
@@ -77,7 +78,9 @@ inline cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes) {
         if (basalt::platform::gpu_memory_pages()) {
             size_t nvml_free = 0, nvml_total = 0;
             if (nvml_device_memory(nvml_free, nvml_total)) {
-                *free_bytes = std::min(nvml_free, *total_bytes);
+                // WDDM's per-process budget is the runtime reading; NVML reports the card's free memory and can be
+                // larger than what this process may still allocate.  Never plan above either figure.
+                *free_bytes = std::min({*free_bytes, nvml_free, *total_bytes});
             }
         }
         return e;

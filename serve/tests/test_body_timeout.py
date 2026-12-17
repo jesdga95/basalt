@@ -1,5 +1,6 @@
 """A request body that stops arriving is a 408 and gives the handler thread back; a client that keeps sending,
-however slowly, is never cut off.  handler.HTTP_BODY_S is a per-read deadline, not a total one."""
+however slowly, is never cut off.  handler.HTTP_BODY_S is a per-read deadline, not a total one.  The request line and
+headers, which come before any authentication, have a total deadline: handler_body.HTTP_HEAD_S."""
 from __future__ import annotations
 
 import json
@@ -9,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from serve import handler
+from serve import handler, handler_body
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
@@ -22,11 +23,12 @@ REQ = json.dumps({"model": "basalt", "messages": [{"role": "user", "content": "h
 
 
 class BodyTimeout(unittest.TestCase):
-    def start(self, body_s: float):
+    def start(self, body_s: float, api_key: str = ""):
         """A server whose connection deadline is `body_s` seconds (the handler reads the constant when it is built)."""
         tok = ByteTokenizer()
         svc = Service(MockEngine(tok, "hello there", max_context=4096), tok,
                       ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        svc.api_key = api_key
         with mock.patch.object(handler, "HTTP_BODY_S", body_s):
             return serve(svc, port=0)
 
@@ -91,6 +93,67 @@ class BodyTimeout(unittest.TestCase):
         try:
             with socket.create_connection(("127.0.0.1", httpd.server_address[1]), timeout=20) as s:
                 self.assertEqual(self.status(s), -1)                            # closed, not held
+        finally:
+            self.stop(httpd)
+
+
+    def test_headers_that_drip_are_cut_off_at_the_head_deadline(self):
+        """Before any authentication, a head sent a byte at a time is no slow link: every read is within the
+        connection's deadline, but the head as a whole is not."""
+        httpd = self.start(1.0)
+        try:
+            with mock.patch.object(handler_body, "HTTP_HEAD_S", 1.5), \
+                    socket.create_connection(("127.0.0.1", httpd.server_address[1]), timeout=20) as s:
+                s.settimeout(0.3)
+                t0, gone = time.monotonic(), False
+                for byte in self.head([b"Content-Length: 0"]):
+                    try:
+                        s.sendall(bytes([byte]))
+                        if s.recv(1) == b"":
+                            gone = True
+                    except TimeoutError:                                        # the pace: one byte per 0.3 s
+                        pass
+                    except OSError:
+                        gone = True
+                    if gone or time.monotonic() - t0 > 6:
+                        break
+                self.assertTrue(gone, "the connection is still open after the head's deadline")
+                self.assertLess(time.monotonic() - t0, 4)
+        finally:
+            self.stop(httpd)
+
+    def test_a_head_that_arrives_in_pieces_within_the_deadline_is_served(self):
+        httpd = self.start(1.0)
+        try:
+            with socket.create_connection(("127.0.0.1", httpd.server_address[1]), timeout=20) as s:
+                head = self.head([f"Content-Length: {len(REQ)}".encode()])
+                s.sendall(head[:20])
+                time.sleep(0.3)
+                s.sendall(head[20:] + REQ)
+                self.assertEqual(self.status(s), 200)
+        finally:
+            self.stop(httpd)
+
+    def test_a_refusal_does_not_drain_a_body_that_drips(self):
+        """A wrong key is answered after its body is drained; a body of bytes that keep coming is not held for
+        longer than the drain deadline."""
+        httpd = self.start(30.0, api_key="secret")
+        try:
+            with mock.patch.object(handler, "DRAIN_BODY_S", 1.0), \
+                    socket.create_connection(("127.0.0.1", httpd.server_address[1]), timeout=20) as s:
+                s.sendall(self.head([b"Content-Length: 60", b"Authorization: Bearer wrong"]))
+                t0 = time.monotonic()
+                s.settimeout(0.3)
+                while time.monotonic() - t0 < 5:
+                    try:
+                        s.sendall(b"x")
+                        s.recv(1)
+                    except TimeoutError:                                        # one byte per 0.3 s
+                        continue
+                    except OSError:
+                        break
+                    break
+                self.assertLess(time.monotonic() - t0, 3.5)
         finally:
             self.stop(httpd)
 

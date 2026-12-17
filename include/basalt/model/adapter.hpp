@@ -11,6 +11,7 @@
 #include "basalt/core/window_parts.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/model/kv_formats.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/model/peer_hooks.hpp"
 #include "basalt/model/prefill_yield.hpp"
@@ -105,7 +106,8 @@ struct LoadRequest {
     int pool_workers = 0;             ///< CPU pool workers (0: the start-up pick, program::auto_pool_workers)
     kernels::cpu::PoolAffinity pool_affinity = kernels::cpu::PoolAffinity::All;
     bool pool_affinity_given = false;
-    int peer_reserve_mib = 600;       ///< VRAM a second card leaves free
+    int peer_reserve_mib = 600;       ///< default reserve per peer
+    std::vector<int> peer_reserves_mib; ///< reserves in peer order
     bool prompt_skip = true;          ///< a prompt's far rows may stop at the layer a model says is the last they matter to
     int vram_reserve_mib = 0;         ///< VRAM the main card leaves free beyond what the model needs (0: none)
     bool vram_reserve_given = false;  ///< --vram-reserve-mib passed on the command line (honour even below a model's default floor)
@@ -196,6 +198,9 @@ public:
     /// prefill_window_rows(); streaming-MoE models can return a wider chunk here so solo reads on slots >= 1 do not
     /// stream their RAM expert tier twice as often.
     virtual int prefill_alone_rows() const { return prefill_window_rows(); }
+    /// The fewest rows a chunk of that grid holds; a shorter first or last one is read with its neighbor (a model whose
+    /// prompt path computes a short chunk in another precision). 0: the first and last chunks are what the grid leaves.
+    virtual int prefill_alone_min_rows() const { return 0; }
     /// The fewest rows of such a chunk that read beside the windows; a shorter chunk is read on the serving thread between
     /// rounds (a model that reads it as decode windows on the windows' scratch).
     virtual int prefill_beside_rows() const { return 1; }
@@ -288,6 +293,8 @@ public:
     }
     /// Takes the memory the session will hold (expert tiers), so the first request does not wait for it.
     virtual Result prepare() { return {}; }
+    /// Called once on the first session when a request finishes with no slot still decoding.
+    virtual void between_requests() {}
     /// The prompt is read: workspaces a part kept with `more` go back.
     virtual void end_prompt() {}
     /// Another admission's prompt read follows at once (until the next end_prompt): buffers the read holds may stay for it.
@@ -319,6 +326,8 @@ public:
     /// Totals for adaptive copies into the devices that run layers, evictions to RAM, and the copy worker.
     virtual core::DecodeHostTiming::AdaptStats decode_adapt_stats() const { return {}; }
     virtual int prompt_fold_window() const { return 1; }
+    /// With prompt folding on, how many rows before a fresh turn checkpoint already use the same verify windows.
+    virtual int64_t prompt_fold_turn_limit() const { return 0; }
     /// The most rows a decode window starting at `pos` may hold, so that it ends at a position where the session changes
     /// state between windows (0: no limit). Only drafted windows are shortened; a row gives the same bits in any window.
     virtual int window_limit(int64_t pos) const { (void) pos; return 0; }
@@ -405,6 +414,9 @@ public:
     /// Check source eligibility without changing either session or issuing device work.
     virtual bool can_copy_cells_from(const ModelSession&, int64_t) const { return copies_cells(); }
     virtual Result copy_cells_from(ModelSession& from, int64_t positions) { (void) from; (void) positions; return {Status::NotImplemented, "this model copies no cells"}; }
+    /// Copy an idle conversation's committed end, including its running state. Never used for a decoding source.
+    virtual int64_t idle_copy_limit() const { return 0; }   ///< largest suffix the normal read takes through decode windows
+    virtual Result copy_idle_end(ModelSession&, int64_t) { return {Status::NotImplemented, "this model copies only checkpoints"}; }
     /// Whether the session gives its cells where they are (cells_source) and takes them from a disk read that left them
     /// in its files (restore_cells_read): a conversation RAM does not admit whole then goes to and from the disk tier a
     /// buffer at a time.
@@ -459,13 +471,6 @@ public:
     virtual Result kv_back(int64_t positions) { (void) positions; return {}; }
     /// Gives the pool back the cells past `positions` (0: the conversation left the card).
     virtual void kv_trim(int64_t positions) { (void) positions; }
-    /// The device bytes of KV pages this session maps on card `card` to back `positions` positions (its caches' cells and fixed
-    /// regions, allocation rounding included); 0 without a KV pool. The size of a --kv-pool floor.
-    virtual uint64_t kv_floor_bytes(int card, int64_t positions) const { (void) card; (void) positions; return 0; }
-    /// The device bytes the start still places on card `card` once a --kv-pool floor is held there: the expert tier's least
-    /// placement (core::ExpertTier::least_free) and what this session stages on the card before the tier opens. 0 for a model
-    /// that holds its floor after everything else is placed.
-    virtual uint64_t kv_floor_after(int card) const { (void) card; return 0; }
     /// The pool's figures for the log, empty without a pool: its bytes, what is free and what this session backs.
     virtual std::string kv_pool_line() const { return {}; }
     /// The device bytes the model's experts want beyond what the cards have free once this session's cells back
@@ -504,6 +509,10 @@ public:
         return {Status::NotImplemented, "this model reads no video"};
     }
     virtual bool reads_patches() const { return false; }
+    /// The sessions' positions to keep while encoding pictures, indexed by slot. The encoder may borrow spare KV
+    /// backing; active sessions also keep room for their next window.
+    struct ImageKvHold { int64_t positions = 0; bool active = false; };
+    virtual void images_begin(const std::vector<ImageKvHold>& holds) { (void) holds; }
     /// A request's pictures are encoded: the encoder gives its memory back.
     virtual void images_done() {}
     /// Feeds `n_rows` embedding rows (from encode_image) at positions pos.. instead of token embeddings; `grid` as
@@ -558,6 +567,8 @@ struct TokenNames {
 
 class FlagArgs;
 struct FlagRow;     // flag_table.hpp
+struct MemoryAsk;   // memory_plan.hpp
+struct MemoryPlan;
 struct FlagValue;
 
 class ModelAdapter {
@@ -584,6 +595,9 @@ public:
         (void) o; (void) cards;
         return std::nullopt;
     }
+    /// The KV cache formats --kv takes, default first, experimental ones marked: the one list the model's flag check, the
+    /// plan answer and the bench read. Empty for a model that takes no --kv.
+    virtual KvFormats kv_formats() const { return {}; }
     /// The verify window a start with these flags runs (0: plain decode), once finish_flags() has run.
     virtual int planned_spec(const program::CommonOptions& o) const;
     /// The flags the quality gate starts this model with, space separated.
@@ -649,11 +663,17 @@ public:
     }
     /// After the last flag: what the model's flags imply; an exit code when they conflict.
     virtual std::optional<int> finish_flags(program::CommonOptions& o) const { (void) o; return std::nullopt; }
+    /// The dry run of the start `ask` describes (memory_plan.hpp): every byte it would place on each card and in host RAM,
+    /// sized by the rules the start sizes by, from the pack's meta and index sections alone. A model without one sets
+    /// `out.reason` (the default).
+    virtual void plan_memory(const MemoryAsk& ask, MemoryPlan& out) const;
 };
 
 /// Registry of adapters by architecture name. Registration is explicit (`models::register_builtin_models()`
-/// from the program's main), so linking order never decides what exists.
-void register_adapter(std::unique_ptr<ModelAdapter> a);
+/// from the program's main), so linking order never decides what exists. `file_arch`: the name the adapter is found
+/// by when it is not its own arch() - a pack converted from another tool's file keeps that file's architecture name;
+/// the adapter still reports its own, which the flag table, the plans and the start key by.
+void register_adapter(std::unique_ptr<ModelAdapter> a, const char* file_arch = nullptr);
 /// Null when no adapter has that architecture.
 const ModelAdapter* find_adapter(const std::string& arch);
 std::vector<std::string> adapter_names();
