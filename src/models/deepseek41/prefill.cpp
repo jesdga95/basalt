@@ -278,15 +278,6 @@ public:
                 std::string te;
                 if (const core::ExpertTier* t = op_[c] ? op_[c]->expert_tier(te) : nullptr; t && t->peer()) continue;
                 const int p = 1 - c;
-                // Prompt-chunk expert rows stay off a card below sm_80 (docs/models/deepseek41.md). StqPeerPrefill's
-                // exl3 kernels do build for sm_75, but the peer path refuses it too so both split paths agree; a failed
-                // query counts as unsupported.
-                int major = 0, minor = 0;
-                const bool have_cc =
-                    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev_[p]) == cudaSuccess &&
-                    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev_[p]) == cudaSuccess;
-                if (!have_cc) (void) cudaGetLastError();
-                if (!have_cc || major * 10 + minor < 80) continue;
                 StqPeerPrefill::Dims d;
                 d.main_device = dev_[c];
                 d.peer_device = dev_[p];
@@ -353,14 +344,6 @@ public:
         for (int c = 0; c < 2; ++c) {
             std::string te;
             if (const core::ExpertTier* t = op_[c] ? op_[c]->expert_tier(te) : nullptr; t && t->peer_share()) continue;
-            // the share's products are the MMQ kernels, which are not built below sm_80; a query that fails counts
-            // as unsupported, since the share would launch a kernel the card has no image for
-            int major = 0, minor = 0;
-            const bool have_cc =
-                cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev_[1 - c]) == cudaSuccess &&
-                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev_[1 - c]) == cudaSuccess;
-            if (!have_cc) (void) cudaGetLastError();
-            if (!have_cc || major * 10 + minor < 80) continue;
             if (!try_open(c, 2048, 3)) (void) try_open(c, 1024, 2);
         }
         if (split_share_[0] || split_share_[1])
