@@ -3,18 +3,20 @@
 namespace Q4_NS {
 namespace {
 
-// This template serves K8V4 and K8V5; int8 and fp16 KV are `prompt_attn_warp_kernel`'s.
+// This template serves K8V4, K8V5 and nvfp4-direct; int8, fp16 and rotated nvfp4 KV are `prompt_attn_warp_kernel`'s.
 // KV_MODE 3 (hybrid K8V4): K as int8 codes with an fp16 scale per 64 values, V from q4_0 blocks dequantized to fp16 at
 // gather; the caller un-rotates the output.
+// KV_MODE 5 (nvfp4-direct): K and V are unrotated E2M1 codes with an E4M3 scale per 16 values, decoded to exact fp16
+// pairs at gather; the caller neither rotates q nor un-rotates the output.
 // KV_MODE 7 (K8V5): K's Q8_0 blocks enter as exact int8 with their per-32 scale, V's Q5_1 blocks are dequantized to
 // fp16 tiles (d*code + m); the caller rotates q and un-rotates the output (kv_k8v5.hpp).
 template <int KV_MODE>
 struct Smem {
     using KElem = int8_t;
-    using VElem = __half;
+    using VElem = typename std::conditional<KV_MODE == 5, int8_t, __half>::type;
     static constexpr int KROW = HD + 16;   // elements; 16-byte aligned rows, banks spread
-    static constexpr int VROW = HD + 8;
-    static constexpr int NG = KV_MODE == 7 ? HD / QK4_0 : 4;
+    static constexpr int VROW = KV_MODE == 5 ? HD + 16 : HD + 8;
+    static constexpr int NG = KV_MODE == 5 ? HD / 16 : (KV_MODE == 7 ? HD / QK4_0 : 4);
     __half qh[16][QS];
     __half ql[16][QS];
     KElem k[CH][KROW];
@@ -36,18 +38,26 @@ struct Smem {
     long long row[CH];
 };
 
-template <int KV_MODE>
-__global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __restrict__ q, QsaAttnPools p,
-                                                              const int32_t* __restrict__ ids,
-                                                              const int32_t* __restrict__ steps, int n_kv_heads,
-                                                              int page_size, float scale_log2, float* __restrict__ attn,
-                                                              int cap) {
+// GATE: the output gated by q_full's gate half straight into the fp16 rows (o16), gate_attn's expression - the fp32
+// rows in attn are not written then
+template <int KV_MODE, bool GATE = false>
+__global__ void __launch_bounds__(THREADS, KV_MODE == 5 ? 2 : 1) prompt_attn_kernel(const float* __restrict__ q, QsaAttnPools p,
+                                                                 const int32_t* __restrict__ ids,
+                                                                 const int32_t* __restrict__ steps, int n_kv_heads,
+                                                                 int page_size, float scale_log2,
+                                                                 float* __restrict__ attn, int cap,
+                                                                 const float* __restrict__ qf = nullptr,
+                                                                 uint16_t* __restrict__ o16 = nullptr) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     Smem<KV_MODE>& S = *reinterpret_cast<Smem<KV_MODE>*>(smem_raw);
     const int qi = blockIdx.x, kvh = blockIdx.y;
     const int n_head = n_kv_heads * G;
     q += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
     attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+    if constexpr (GATE) {
+        o16 += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+        qf += (size_t) qi * n_head * 2 * HD + (size_t) kvh * G * 2 * HD + HD;   // this KV head's first head's gate half
+    }
     ids += (size_t) qi * cap;
     const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -92,7 +102,41 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
         __syncthreads();   // rows ready; the previous chunk's p.v is done with k, v, s
         // gather the chunk's K and V rows (16-byte pieces; K8V4's V as q4_0 blocks dequantized to fp16)
         // and their scales
-        if constexpr (KV_MODE == 7) {
+        if constexpr (KV_MODE == 5) {
+            // NVFP4 K and V: two 16-value groups per 18-byte block_q4_0; each E2M1 code * 2 is an exact int8 in
+            // [-12, 12]. The codes' 16 bytes (2-byte aligned) read as eight u16 and every u32's 4 nibbles map to
+            // their signed magnitudes in registers (e2m1x2_bytes), the whole block leaving as two uint4 stores.
+            constexpr int BLKS = HD / QK4_0;
+            constexpr int BYTES = BLKS * (int) sizeof(block_q4_0);
+            for (int i = t; i < 2 * CH * BLKS; i += THREADS) {
+                const int kv = i / (CH * BLKS), rem = i % (CH * BLKS), c = rem / BLKS, b = rem % BLKS;
+                const long long r = S.row[c];
+                uint4 lo = make_uint4(0, 0, 0, 0), hi = make_uint4(0, 0, 0, 0);
+                float d0 = 0.0f, d1 = 0.0f;
+                if (r >= 0) {
+                    const block_q4_0* blk = reinterpret_cast<const block_q4_0*>((kv == 0 ? p.k_q4 : p.v_q4) + r * BYTES) + b;
+                    const uint16_t db = __ldg(&blk->d);
+                    d0 = kv4_e4m3_value(db & 0xffu) * 0.5f;
+                    d1 = kv4_e4m3_value(db >> 8) * 0.5f;
+                    const uint16_t* q16 = reinterpret_cast<const uint16_t*>(blk->qs);
+                    uint32_t w[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        w[j] = (uint32_t) __ldg(q16 + 2 * j) | ((uint32_t) __ldg(q16 + 2 * j + 1) << 16);
+                    // per byte: the low nibble is element j (times two), the high one element j + 16
+                    lo = make_uint4(e2m1x2_bytes(w[0] & 0x0F0F0F0Fu), e2m1x2_bytes(w[1] & 0x0F0F0F0Fu),
+                                    e2m1x2_bytes(w[2] & 0x0F0F0F0Fu), e2m1x2_bytes(w[3] & 0x0F0F0F0Fu));
+                    hi = make_uint4(e2m1x2_bytes((w[0] >> 4) & 0x0F0F0F0Fu), e2m1x2_bytes((w[1] >> 4) & 0x0F0F0F0Fu),
+                                    e2m1x2_bytes((w[2] >> 4) & 0x0F0F0F0Fu), e2m1x2_bytes((w[3] >> 4) & 0x0F0F0F0Fu));
+                }
+                int8_t* dst = kv == 0 ? &S.k[c][b * QK4_0] : &S.v[c][b * QK4_0];
+                reinterpret_cast<uint4*>(dst)[0] = lo;
+                reinterpret_cast<uint4*>(dst)[1] = hi;
+                auto& sc = (kv == 0 ? S.ks : S.vs)[c];
+                sc[2 * b] = d0;
+                sc[2 * b + 1] = d1;
+            }
+        } else if constexpr (KV_MODE == 7) {
             // K8V5: K from its Q8_0 blocks (exact int8 codes, a scale per 32); V from its Q5_1 blocks dequantized to
             // fp16 (d*code + m: the affine min cannot fold into p, so it is applied here and vs stays 1)
             constexpr int KB = HD / K8V5_BLOCK;
@@ -289,10 +333,17 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                     const int j = gi * JPG + jj;
                     const int d = warp * 64 + j * 8 + gid;
                     uint32_t b[2];
-                    const __half2 h0 = __halves2half2(S.v[cA][d], S.v[cA + 1][d]);
-                    const __half2 h1 = __halves2half2(S.v[cB][d], S.v[cB + 1][d]);
-                    b[0] = *reinterpret_cast<const uint32_t*>(&h0);
-                    b[1] = *reinterpret_cast<const uint32_t*>(&h1);
+                    if constexpr (KV_MODE == 5) {   // the int8 codes (times two) meet fp16 through i8x2_to_h2
+                        const uint32_t x0 = (uint8_t) S.v[cA][d] | ((uint32_t) (uint8_t) S.v[cA + 1][d] << 8);
+                        const uint32_t x1 = (uint8_t) S.v[cB][d] | ((uint32_t) (uint8_t) S.v[cB + 1][d] << 8);
+                        b[0] = i8x2_to_h2(x0);
+                        b[1] = i8x2_to_h2(x1);
+                    } else {
+                        const __half2 h0 = __halves2half2(S.v[cA][d], S.v[cA + 1][d]);
+                        const __half2 h1 = __halves2half2(S.v[cB][d], S.v[cB + 1][d]);
+                        b[0] = *reinterpret_cast<const uint32_t*>(&h0);
+                        b[1] = *reinterpret_cast<const uint32_t*>(&h1);
+                    }
                     mma16816(tmp[j], ah, b);
 #ifndef D1_NO_PLO
                     mma16816(tmp[j], al, b);
@@ -314,12 +365,27 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
     __syncthreads();
     const float l0 = S.lsum[gid], l1 = S.lsum[gid + 8];
     const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+    const auto gate = [](float x, float y) {   // gate_attn's expression, x the kernel's own fp32 output
+        return __half_as_ushort(__float2half_rn(x * (1.0f / (1.0f + expf(-y)))));
+    };
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int d = warp * 64 + j * 8 + 2 * tig;
-        *reinterpret_cast<float2*>(attn + (size_t) gid * HD + d) = make_float2(acc[j][0] * i0, acc[j][1] * i0);
-        if (gid + 8 < G)
-            *reinterpret_cast<float2*>(attn + (size_t) (gid + 8) * HD + d) = make_float2(acc[j][2] * i1, acc[j][3] * i1);
+        if constexpr (GATE) {
+            const float2 g0 = *reinterpret_cast<const float2*>(qf + (size_t) gid * 2 * HD + d);
+            *reinterpret_cast<uint32_t*>(o16 + (size_t) gid * HD + d) =
+                gate(acc[j][0] * i0, g0.x) | ((uint32_t) gate(acc[j][1] * i0, g0.y) << 16);
+            if (gid + 8 < G) {
+                const float2 g1 = *reinterpret_cast<const float2*>(qf + (size_t) (gid + 8) * 2 * HD + d);
+                *reinterpret_cast<uint32_t*>(o16 + (size_t) (gid + 8) * HD + d) =
+                    gate(acc[j][2] * i1, g1.x) | ((uint32_t) gate(acc[j][3] * i1, g1.y) << 16);
+            }
+        } else {
+            *reinterpret_cast<float2*>(attn + (size_t) gid * HD + d) = make_float2(acc[j][0] * i0, acc[j][1] * i0);
+            if (gid + 8 < G)
+                *reinterpret_cast<float2*>(attn + (size_t) (gid + 8) * HD + d) =
+                    make_float2(acc[j][2] * i1, acc[j][3] * i1);
+        }
     }
 }
 

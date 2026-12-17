@@ -35,8 +35,11 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::ple_delay_us: o.ple_delay_us = value.real; break;
     case Flag::no_capture: o.no_capture = true; break;
     case Flag::no_pool: o.no_pool = true; break;
+    case Flag::indexer_fp8: o.indexer_fp8 = true; break;
     case Flag::diag_main_card_bits: diag.main_card_bits = true; break;
     case Flag::diag_fixed_experts: o.diag_fixed_experts = true; break;
+    case Flag::diag_qsa_watch: o.diag_qsa_watch_block = value.number; break;
+    case Flag::diag_qsa_watch_scores: o.diag_qsa_watch_scores = true; break;
     case Flag::stage_timing: o.stage_timing = true; break;
     case Flag::graph_only: o.graph_only = true; o.generates = false; break;
     case Flag::gpu_only_full: o.gpu_only_full = true; break;
@@ -157,7 +160,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
 }
 
 const model::KvFormats& kv_formats() {
-    static const model::KvFormats formats = {{"fp16"}, {"int8"}, {"nvfp4"}, {"k8v4"}, {"k8v5", true}};
+    static const model::KvFormats formats = {{"fp16"}, {"int8"}, {"nvfp4"}, {"nvfp4-direct"}, {"k8v4"}, {"k8v5", true}};
     return formats;
 }
 

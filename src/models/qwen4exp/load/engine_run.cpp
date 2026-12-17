@@ -10,6 +10,7 @@
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
@@ -265,11 +266,23 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     }
     if (const auto code = cli::prepare_input_options(o)) return *code;
     basalt::core::qsa_set_kv_int8(o.kv == "int8");
-    basalt::core::qsa_set_kv_fp4(o.kv == "nvfp4");
+    basalt::core::qsa_set_kv_fp4(o.kv == "nvfp4" || o.kv == "nvfp4-direct");
+    // nvfp4-direct keeps the codes unrotated: the post-RoPE values as they are - the domain the official
+    // engines' nvfp4 KV runs this model in
+    // (vLLM's --kv-cache-dtype nvfp4, SGLang's fp4_e4m3_block16); --kv nvfp4 rotates them first (kv_q4.hpp)
+    basalt::core::qsa_set_kv_fp4_rot(o.kv != "nvfp4-direct");
     basalt::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
     basalt::core::qsa_set_kv_k8v5(o.kv == "k8v5");     // K8V5: rotated Q8_0 K + rotated Q5_1 V, 928 B/cell
+    // the indexer's pooled keys as plain E4M3 codes, one byte per value and no scale (vLLM's
+    // --attention-config.indexer_kv_dtype fp8, SGLang's --qsa-indexer-dtype fp8_e4m3): a quarter of the FP32
+    // rows' bytes.  The raw tail and spare key stay FP32, as the official engines' own (bf16) ring does.
+    // With the KV formats above: before any session or drafter state is sized or created.
+    basalt::core::qsa_set_indexer_fp8(o.indexer_fp8);
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
     basalt::core::qsa_set_kv_resident(o.kv_resident);
+    // the selection watch (--diag-qsa-watch): its mapped rows must never be allocated inside a graph
+    // capture, so the allocation's first-use gate is armed here, before any capture can run
+    basalt::kernels::qsa_watch_configure(o.diag_qsa_watch_block, o.diag_qsa_watch_scores);
     const bool no_spec = cli::normalize_speculation_options(o);
     basalt::core::layer_set_shared_early(true);
     {
