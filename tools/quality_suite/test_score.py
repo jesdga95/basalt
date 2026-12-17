@@ -1,10 +1,11 @@
 """Tests for tools/quality_suite: the scorer's KLD, top-1 and PPL on a toy reference with known values, the Basalt rows
-reader, the role masks (Gemma 4, Qwen4) and the smoke slice. CPU only; vLLM is not needed."""
+reader, the role masks (Gemma 4, Qwen4, MiniCPM5) and the smoke slice. CPU only; vLLM is not needed."""
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock
 from pathlib import Path
 
 import numpy as np
@@ -290,6 +291,33 @@ class RolesTest(unittest.TestCase):
         self.assertTrue(all(r == 2 for r in roles[22:35]))     # newline, the tool turn, the next header and think block
         self.assertEqual(roles[35:37], [1, 1])                 # text and the end of turn
         self.assertEqual(roles[37], 2)                         # the newline after <|im_end|>
+
+    def test_minicpm5_prompt_tool_result_and_stops(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "config.json").write_text('{"model_type":"minicpm5_moe"}')
+            self.assertEqual(common.chat_family(d), "minicpm5")
+        header = [130072, 130071, 220, 8, 130063, 9, 130063]
+        hello = [0, 130072, 8448, 220, 36417, 130073, 220] + header
+        result = [130072, 8448, 220, 10, 220, 42, 220, 11, 130073, 220] + header
+        tok = Mock(bos_token_id=0, eos_token_id=1)
+        tok.convert_tokens_to_ids.side_effect = {"<|im_end|>": 130073, "<function": 18}.__getitem__
+        tok.apply_chat_template.side_effect = ["hello", "result"]
+        tokens = {"<|im_start|>assistant\n<think>\n\n</think>\n\n": header, "hello": hello,
+                  "result": [0] + result, "\n": [220]}
+        tok.encode.side_effect = lambda text, *, add_special_tokens: ([0] if add_special_tokens else []) + tokens[text]
+        chat = common.MiniCPM5Chat(tok)
+        messages = [{"role": "user", "content": "Hello"}]
+        self.assertEqual(chat.prompt_ids(messages), hello)
+        tok.apply_chat_template.assert_called_once_with(messages, tools=None, tokenize=False,
+                                                       add_generation_prompt=True, enable_thinking=False)
+        turn = chat.next_turn("tool", "42")
+        self.assertEqual(turn, [220] + result)
+        call = [18, 50, 19, 130073]
+        roles = common.chat_roles("minicpm5", tok)
+        for reply in ([60, 1], [60, 130073], [60]):
+            ids = hello + call + turn + reply
+            self.assertEqual(roles(ids).tolist(), [0] + [2] * (len(hello) - 1) + [1] * len(call)
+                             + [2] * len(turn) + [1] * len(reply))
 
     def test_smoke_slice(self):
         off = np.cumsum([0] + [100] * 41 + [6000])             # 42 conversations, the last one long
