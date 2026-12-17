@@ -281,9 +281,10 @@ bool KvDiskBacking::flush_committed(int layer, int64_t upto_blocks, std::string&
     return true;
 }
 
-bool KvDiskBacking::flush_all_layers(int64_t upto_blocks, std::string& err) {
+bool KvDiskBacking::flush_all_layers(int64_t upto_blocks, std::string& err, int64_t min_batch) {
     for (int l = 0; l < n_layers_; ++l) {
         if (!layers_[(size_t) l].registered) continue;
+        if (upto_blocks - layers_[(size_t) l].flushed_blocks < min_batch) continue;
         if (!flush_committed(l, upto_blocks, err)) return false;
     }
     return true;
@@ -571,16 +572,25 @@ void KvDiskBacking::latch_error(const std::string& msg) {
 }
 
 void KvDiskBacking::worker_loop() {
+    constexpr auto kYieldEvery = std::chrono::microseconds(50);
+    constexpr auto kSpinBeforeSleep = std::chrono::milliseconds(200);
     uint64_t handled_seq = 0;
-    int idle_spins = 0;
+    uint32_t idle_spins = 0;
+    auto idle_since = std::chrono::steady_clock::now();
+    auto yield_at = idle_since + kYieldEvery;
     while (!stop_requested_.load(std::memory_order_acquire)) {
         const uint64_t req = h_doorbell_->req_seq;
         if (req == handled_seq) {
-            if (idle_spins < 128) {
-                ++idle_spins;
-                platform::cpu_relax();
+            platform::cpu_relax();
+            if ((++idle_spins & 63u) != 0) continue;
+            const auto now = std::chrono::steady_clock::now();
+            if (now - idle_since < kSpinBeforeSleep) {
+                if (now >= yield_at) {
+                    std::this_thread::yield();
+                    yield_at = now + kYieldEvery;
+                }
             } else {
-                std::this_thread::sleep_for(std::chrono::microseconds(50));
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
             continue;
         }
@@ -592,6 +602,8 @@ void KvDiskBacking::worker_loop() {
         handled_seq = req;
         std::atomic_thread_fence(std::memory_order_release);
         h_doorbell_->done_seq = req;
+        idle_since = std::chrono::steady_clock::now();
+        yield_at = idle_since + kYieldEvery;
     }
 }
 

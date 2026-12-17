@@ -28,15 +28,19 @@ inline constexpr int64_t kKvDiskMaxWindowBlocks = 4112;
 inline constexpr uint64_t kKvDiskWaitTimeoutNs = 30000000000ull;
 
 /// Pinned mapped host doorbell shared between the GPU disk-resolve kernels and the CPU I/O worker.
+/// Padded so req_seq and done_seq sit on separate 64-byte cache lines.
 struct KvDiskDoorbell {
     uint64_t gpu_seq;
     uint64_t active_seq;
-    volatile uint64_t req_seq;
-    volatile uint64_t done_seq;
     volatile uint32_t layer;
     volatile uint32_t miss_count;
     volatile uint32_t ring_count;
     volatile uint32_t failed;
+    uint64_t pad0_[4];
+    volatile uint64_t req_seq;
+    uint64_t pad1_[7];
+    volatile uint64_t done_seq;
+    uint64_t pad2_[7];
 };
 
 /// Plain device-side descriptor passed by value to kv_stream disk kernels.
@@ -88,8 +92,9 @@ public:
     /// Flushes committed blocks `[flushed_blocks, upto_blocks)` from layer's host circular ring to disk.
     bool flush_committed(int layer, int64_t upto_blocks, std::string& err);
 
-    /// Flushes committed blocks `[flushed_blocks, upto_blocks)` for all registered layers.
-    bool flush_all_layers(int64_t upto_blocks, std::string& err);
+    /// Flushes committed blocks `[flushed_blocks, upto_blocks)` for all registered layers when at least `min_batch`
+    /// new blocks are pending.
+    bool flush_all_layers(int64_t upto_blocks, std::string& err, int64_t min_batch = 1);
 
     /// Packs `[b0, b0 + count)` from GPU staging `stage[0..count)` and writes them synchronously to disk for `layer`.
     bool flush_from_stage(int layer, const QsaAttnPools& stage, int64_t b0, int64_t count, void* stream,

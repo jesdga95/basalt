@@ -228,6 +228,14 @@ int weights(Context& context) {
     }
 
     basalt::core::SessionState ss;
+    struct SessionReleaseGuard {
+        basalt::core::SessionState& s;
+        ~SessionReleaseGuard() {
+            basalt::core::session_release(s);
+            delete[] s.qsa_states;
+            s.qsa_states = nullptr;
+        }
+    } ss_guard{ss};
     void* sbuf = nullptr;   // allocated after the layer-split search, sized to CUDA0's own layer range (the carve)
     // The engine runs its captured graphs and kernels on its own stream, not the legacy default stream: every
     // session call - `session_capture`, `session_replay`, `session_token` and `session_loop` - is handed that stream,

@@ -330,7 +330,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
 // outside the RAM tier's budget, one at a time, while RAM stays above its floor. The turn after a request on another
 // prefix then resumes from it instead of reading it again.
 bool SessionRuntime::park_untiered() {
-    if (bs.size() != 1) return true;
+    if (bs.size() != 1 || o.conversation_cache_slots == 0) return true;
     const auto t0 = Clock::now();
     size_t full_segments = 0;
     const size_t cells = session().park_cells_bytes((int64_t) live.size(), full_segments);

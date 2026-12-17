@@ -126,6 +126,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         const int64_t b_complete = (p0 + T) / s.page_size;
         if (b0 < st.kv_disk->flushed_blocks(st.kv_disk_layer))
             st.kv_disk->rewind_blocks(st.kv_disk_layer, b0);
+        else if (b0 > st.kv_disk->flushed_blocks(st.kv_disk_layer)) {
+            if (!st.kv_disk->flush_committed(st.kv_disk_layer, b0, err)) return false;
+        }
         if (b_complete > b0) {
             // stage[0..b_complete) holds blocks [0, b_complete); flush only the newly completed range [b0, b_complete).
             basalt::kernels::QsaAttnPools src = pools_of(m.stage, m.ident_table);
