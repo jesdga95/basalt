@@ -101,11 +101,12 @@ def _expert_job(args):
         tail = []
         for path, off, rows, cols in mats:
             nb = rows * cols * 2
-            x = bf16_values(pread(path, off + e * nb, nb)).reshape(rows, cols)
+            u = np.frombuffer(pread(path, off + e * nb, nb), dtype="<u2")
+            x = S._bf16_to_f32(u).reshape(rows, cols)
             if not np.isfinite(x).all():
                 return f"expert {e}: a non-finite value"
             gs = Q.fp4q_global(float(np.abs(x).max()))
-            codes, sc = Q.fp4q_rows(x, gs)
+            codes, sc = Q.fp4q_bf16(u, x, gs)
             out.append(C.nvfp4_rows(codes, sc).tobytes())
             tail.append(gs)
         out.append(np.array(tail + [0.0], dtype="<f4").tobytes())

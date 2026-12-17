@@ -21,9 +21,6 @@ constexpr int UWIN = 32768;           // blocks per bitmap window
 constexpr int UWORDS = UWIN / 32;
 constexpr int ULIMIT = 2048;          // the default cap: a wider union walks mostly masked keys (split-D instead)
 constexpr int UCAP = ULIMIT;          // blocks a tile's union holds: the largest cap
-// the deepest context (cells, the tile's last query's) a tile walks its union at: deeper unions are wide enough that
-// split-D is cheaper per tile, and a call with few union tiles leaves the card idle behind their serial walks
-constexpr int UDEPTH = 32768;
 constexpr int UFALLBACK = -1;         // UnionTile::count of a tile left to the split-D kernel
 
 struct UnionBlock {
