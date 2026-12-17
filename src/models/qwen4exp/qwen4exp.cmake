@@ -137,8 +137,21 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/decode/mtp/draft.cpp
   src/models/qwen4exp/decode/mtp/stores.cpp
   src/models/qwen4exp/decode/mtp/batching.cpp
+  src/models/qwen4exp/decode/mtp/slots.cpp
   src/models/qwen4exp/conversation/conversation_snapshot.cpp
   src/models/qwen4exp/conversation/conversation_state.cpp)
+if(BUILD_TESTING)
+  option(BASALT_MTP_SLOT_CHECKS "Build the MTP slot comparison and fault-injection engine" OFF)
+  if(BASALT_MTP_SLOT_CHECKS)
+    target_sources(model_qwen4exp_engine PRIVATE src/models/qwen4exp/decode/mtp/slot_check.cpp)
+    set_source_files_properties(
+      src/models/qwen4exp/decode/mtp/draft.cpp
+      src/models/qwen4exp/decode/mtp/lifecycle.cpp
+      src/models/qwen4exp/decode/mtp/slots.cpp
+      src/models/qwen4exp/serve/session.cpp
+      PROPERTIES COMPILE_DEFINITIONS BASALT_MTP_SLOT_CHECKS)
+  endif()
+endif()
 target_include_directories(model_qwen4exp_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(model_qwen4exp_engine PUBLIC core model tiers model_qwen4exp_kernels kernels_cpu window_gemm ${_gpu_runtime_target})
 

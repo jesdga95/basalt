@@ -426,10 +426,26 @@ bool Session::join_commit() {
     return true;
 }
 
+// The rows a window keeps go into its session's recurrent state as soon as they are known: they wait for it in the window
+// scratch, where the next window of any session writes its own.
+Result Session::decode_kept(model::ModelSession* const* sessions, const int* kept, int n) {
+    for (int i = 0; i < n; ++i) {
+        Session* s = dynamic_cast<Session*>(sessions[i]);
+        if (!s || &s->m_ != &m_) return fail(m_.o.arch + ": the rows of a session of another model");
+        if (s->pend_T_ == 0 || s->committed_ >= 0) continue;   // no window since the last commit
+        if (kept[i] < 0 || kept[i] > s->pend_T_) return fail(m_.o.arch + ": a window does not hold the rows it keeps");
+        if (Result r = s->commit_rows(kept[i], s->pend_T_); !r.ok()) return r;
+        s->committed_ = kept[i];
+    }
+    return {};
+}
+
 // `defer`: the commit's join is left to the caller (join_commit), which queues work beside it first
 Result Session::settle(int64_t pos, bool defer) {
     if (pos == 0) {   // a new conversation: the running state starts empty
+        if (!join_commit()) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");   // after decode_kept's commit
         pend_T_ = 0;
+        committed_ = -1;
         st_.rope_delta = 0;
         st_.tail_cell = -1;
         st_.tail_pos3[0] = st_.tail_pos3[1] = st_.tail_pos3[2] = 0;
@@ -454,51 +470,20 @@ Result Session::settle(int64_t pos, bool defer) {
     }
     if (pend_T_ == 0) {
         st_.alt_ready = false;
+        if (!defer && !join_commit()) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
         if (!each_later_card([&](Model&, SessionState& ss, int) { ss.alt_ready = false; }))
             return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
         return {};
     }
     const int64_t n = pos - pend_pos_;
-    pend_T_ = std::max(pend_T_, 0);
-    const int T = pend_T_;
+    const int T = pend_T_, committed = committed_;
     pend_T_ = 0;
-    if (n < 0 || n > T) return fail(m_.o.arch + ": position " + std::to_string((long long) pos) + " is not reachable from the last window");
+    committed_ = -1;
+    if (committed >= 0 ? n != committed : n < 0 || n > T)
+        return fail(m_.o.arch + ": position " + std::to_string((long long) pos) + " is not reachable from the last window");
+    if (committed < 0)
+        if (Result r = commit_rows((int) n, T); !r.ok()) return r;
     wide_ = n >= std::max(2, m_.w.dflash.block - 2);
-    // a one-row window wrote the state after the row into the other buffer; keeping the row swaps it in
-    const bool keep_row = T == 1 && n == 1;
-    const auto take_row = [&](SessionState& s) {
-        if (!(keep_row && s.alt_ready)) return false;
-        std::swap(s.gdn, s.gdn_alt);
-        return true;
-    };
-    const bool swapped = take_row(st_);
-    st_.alt_ready = false;
-    // a batch window of one row wrote its state in place: the row is kept (it cannot be undone) and only the conv
-    // history is committed
-    const bool written = st_.state_written;
-    st_.state_written = false;
-    if (written && n != 1) return fail(m_.o.arch + ": a one-row window's state was written in place and its row is not kept");
-    if (n > 0 && !swapped && m_.n_gdn) {
-        cudaEventRecord(st_.fork, st_.stream);
-        cudaStreamWaitEvent(st_.side, st_.fork, 0);
-        commit_window(m_, st_, (int) n, st_.side, written);
-        cudaEventRecord(st_.join, st_.side);
-        commit_pending_ = true;
-    }
-    if (!each_later_card([&](Model& card, SessionState& ss, int dev) {
-        const core::OnDevice on(dev);
-        const bool card_swapped = take_row(ss);
-        ss.alt_ready = false;
-        const bool card_written = ss.state_written;
-        ss.state_written = false;
-        if (n > 0 && !card_swapped && card.n_gdn) {
-            cudaEventRecord(ss.fork, ss.stream);
-            cudaStreamWaitEvent(ss.side, ss.fork, 0);
-            commit_window(card, ss, (int) n, ss.side, card_written);
-            cudaEventRecord(ss.join, ss.side);
-            commit_pending_ = true;
-        }
-    })) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
     if (commit_pending_ && !defer && !join_commit()) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
     if (block_ && n > 0) {   // the kept rows become the block drafter's context
         std::string err;
@@ -522,6 +507,46 @@ Result Session::settle(int64_t pos, bool defer) {
         st_.tail_cell = pend_pos_ + n - 1;
         st_.tail_pos3[0] = st_.tail_pos3[1] = st_.tail_pos3[2] = (int32_t) (st_.tail_cell + st_.rope_delta);
     }
+    return {};
+}
+
+// The first n of the last window's T rows into the recurrent state, on the side streams (join_commit joins them).
+Result Session::commit_rows(int n, int T) {
+    // a one-row window wrote the state after the row into the other buffer; keeping the row swaps it in
+    const bool keep_row = T == 1 && n == 1;
+    const auto take_row = [&](SessionState& s) {
+        if (!(keep_row && s.alt_ready)) return false;
+        std::swap(s.gdn, s.gdn_alt);
+        return true;
+    };
+    const bool swapped = take_row(st_);
+    st_.alt_ready = false;
+    // a batch window of one row wrote its state in place: the row is kept (it cannot be undone) and only the conv
+    // history is committed
+    const bool written = st_.state_written;
+    st_.state_written = false;
+    if (written && n != 1) return fail(m_.o.arch + ": a one-row window's state was written in place and its row is not kept");
+    if (n > 0 && !swapped && m_.n_gdn) {
+        cudaEventRecord(st_.fork, st_.stream);
+        cudaStreamWaitEvent(st_.side, st_.fork, 0);
+        commit_window(m_, st_, n, st_.side, written);
+        cudaEventRecord(st_.join, st_.side);
+        commit_pending_ = true;
+    }
+    if (!each_later_card([&](Model& card, SessionState& ss, int dev) {
+        const core::OnDevice on(dev);
+        const bool card_swapped = take_row(ss);
+        ss.alt_ready = false;
+        const bool card_written = ss.state_written;
+        ss.state_written = false;
+        if (n > 0 && !card_swapped && card.n_gdn) {
+            cudaEventRecord(ss.fork, ss.stream);
+            cudaStreamWaitEvent(ss.side, ss.fork, 0);
+            commit_window(card, ss, n, ss.side, card_written);
+            cudaEventRecord(ss.join, ss.side);
+            commit_pending_ = true;
+        }
+    })) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
     return {};
 }
 

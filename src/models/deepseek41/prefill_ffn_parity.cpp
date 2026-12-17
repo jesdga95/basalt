@@ -14,6 +14,8 @@
 #include "models/deepseek41/kernels/test_util.hpp"
 #include "models/deepseek41/pack.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
+#include "models/deepseek41/prefill_ffn_parity_cpu.hpp"
+#include "models/deepseek41/prefill_plan.hpp"
 #include "models/deepseek41/prompt_host.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
 
@@ -345,24 +347,26 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
     dims.max_blob_bytes = max_blob;
     dims.peer_reserve_bytes = 0;
     dims.enable_reduce = true;
+    std::vector<StqPeerPrefill::Expert> pex_meta;
+    for (int i = 0; i < 6; ++i) {
+        const PE& pe = pes[(size_t) i];
+        StqPeerPrefill::Expert xe;
+        xe.blob = pex[i].on_peer ? pe.peer_blob : pe.pin_blob;
+        xe.on_peer = pex[i].on_peer;
+        xe.L = pe.L;
+        xe.ebytes = pe.L.bytes;
+        xe.tok = pe.tok.data();
+        xe.n = pex[i].rows;
+        xe.out_off = pe.row_off;
+        pex_meta.push_back(xe);
+    }
+    Dev<uint16_t> dx2_f16((size_t) T2 * H);
+    cast_f32_to_f16(dx2.p, dx2_f16.p, (int64_t) T2 * H, st2);
     std::string perr;
     const bool opened = sp.open(dims, perr);
     if (!opened) std::printf("StqPeerPrefill open failed: %s\n", perr.c_str());
     v.expect(opened, "StqPeerPrefill open");
     if (opened) {
-        std::vector<StqPeerPrefill::Expert> pex_meta;
-        for (int i = 0; i < 6; ++i) {
-            const PE& pe = pes[(size_t) i];
-            StqPeerPrefill::Expert xe;
-            xe.blob = pex[i].on_peer ? pe.peer_blob : pe.pin_blob;
-            xe.on_peer = pex[i].on_peer;
-            xe.L = pe.L;
-            xe.ebytes = pe.L.bytes;
-            xe.tok = pe.tok.data();
-            xe.n = pex[i].rows;
-            xe.out_off = pe.row_off;
-            pex_meta.push_back(xe);
-        }
         for (int pass = 0; pass < 2; ++pass) {   // a second back-to-back call verifies stream/event reuse
             if (!sp.run(dx2.p, T2, kLimit2, pex_meta, peer_out.p, st2, perr)) {
                 std::printf("StqPeerPrefill run failed: %s\n", perr.c_str());
@@ -384,8 +388,6 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
         }
         // Pre-converted FP16 activation path: cast_f32_to_f16 + StqPeerPrefill::run(..., x_f16)
         // (1) Mixed fused+large falls back cleanly to FP32 x_main and matches reference.
-        Dev<uint16_t> dx2_f16((size_t) T2 * H);
-        cast_f32_to_f16(dx2.p, dx2_f16.p, (int64_t) T2 * H, st2);
         {
             if (!sp.run(dx2.p, T2, kLimit2, pex_meta, peer_out.p, st2, perr, dx2_f16.p) || !sp.join(st2, perr)) {
                 v.expect(false, "StqPeerPrefill mixed fallback with x_f16");
@@ -527,6 +529,49 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
         v.expect(sp2.open(d2, e3), "the refused instance opens cleanly afterwards");
         v.expect(!sp2.has_reduce(), "enable_reduce=false skips peer reduction buffer");
         sp2.close();
+
+        // Tight peer VRAM between FP16-x and FP32-x footprints: declines without allow_fp16_x, opens in fp16_x_only
+        // mode with allow_fp16_x, rejects null x_f16, and matches the single-card reference.
+        prefillp::StqPeerDims pd{H, FF, T2, total_rows, max_blob,
+                                 kg::exl3_expert_scratch_bytes(prefillp::kStqPeerFusedRows, H, FF), 64};
+        const uint64_t fp32 = prefillp::stq_peer_footprint(pd, prefillp::kStqPeerMinChunkRows, false, false);
+        const uint64_t fp16 = prefillp::stq_peer_footprint(pd, prefillp::kStqPeerMinChunkRows, false, true);
+        if (free_b > fp32 + prefillp::kStqPeerSlackBytes) {
+            StqPeerPrefill::Dims dt = dims;
+            dt.enable_reduce = false;
+            dt.peer_reserve_bytes = (uint64_t) free_b - (fp16 + prefillp::kStqPeerSlackBytes + (fp32 - fp16) / 2);
+            dt.allow_fp16_x = false;
+            std::string et;
+            v.expect(!sp2.open(dt, et), "tight peer VRAM refuses without allow_fp16_x");
+            dt.allow_fp16_x = true;
+            const bool ok_f16 = sp2.open(dt, et);
+            v.expect(ok_f16 && sp2.fp16_x_only(), "tight peer VRAM opens in fp16_x_only mode");
+            if (ok_f16) {
+                v.expect(!sp2.run(dx2.p, T2, kLimit2, pex_meta, peer_out.p, st2, et, nullptr),
+                         "fp16_x_only rejects null x_f16_main");
+                Dev<float> f16_out((size_t) total_rows * H);
+                check(cudaMemsetAsync(f16_out.p, 0, (size_t) total_rows * H * sizeof(float), st2), "zero f16_out");
+                if (!sp2.run(dx2.p, T2, kLimit2, pex_meta, f16_out.p, st2, et, dx2_f16.p) || !sp2.join(st2, et)) {
+                    v.expect(false, "fp16_x_only run");
+                } else {
+                    check(cudaStreamSynchronize(st2), "peer fp16_x_only sync");
+                    const std::vector<float> got_f = f16_out.down(), ref_f = ref_out.down();
+                    double large_max = 0.0;
+                    for (const auto& xe : pex_meta)
+                        if (xe.n > 24)
+                            for (int64_t r = 0; r < xe.n; ++r)
+                                for (int c = 0; c < H; ++c)
+                                    large_max = std::max(large_max, (double) std::fabs(
+                                        got_f[(size_t) (xe.out_off + r) * H + c] -
+                                        ref_f[(size_t) (xe.out_off + r) * H + c]));
+                    std::printf("stq peer prefill fp16_x_only (tight VRAM): large max abs %.2e\n", large_max);
+                    v.expect(large_max < 1e-4, "fp16_x_only large experts match single-card reference");
+                    v.expect(std::all_of(got_f.begin(), got_f.end(), [](float f) { return std::isfinite(f); }),
+                             "fp16_x_only outputs finite");
+                }
+                sp2.close();
+            }
+        }
     }
 
     for (PE& pe : pes) {
@@ -570,6 +615,7 @@ int main() {
     for (int b = 0; b < NB; ++b) ex.push_back(make_expert(rng));
     std::vector<uint8_t> staged(stride * NB, 0);
     for (int b = 0; b < NB; ++b) std::memcpy(staged.data() + stride * b, ex[(size_t) b].blob.data(), L.bytes);
+    dstest::test_cpu_rows(v, st, H, FF, kLimit, staged.data(), stride);
     Dev<uint8_t> blobs(staged);
 
     // rows per expert (expert 2 takes none), tokens in a mixed order
