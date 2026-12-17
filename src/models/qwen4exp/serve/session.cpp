@@ -781,6 +781,17 @@ int Session::prefill_window_rows() const {
     return e_.xpeers.empty() && !e_.o.peer_exclusive && !e_.split_ready ? kBetweenRowsPeer : 0;
 }
 
+int Session::prefill_alone_rows() const {
+    if (prefill_window_rows() <= 0 || e_.peer.valid() || !e_.xpeers.empty() || !e_.ver.zero_doorbell()) return 0;
+    const int64_t experts = e_.g.n_layers * e_.g.n_expert;
+    // A forced zero-doorbell verifier or a transient loan is not a guarantee that every expert is resident.
+    if (experts <= 0 || (int64_t) e_.host_res.size() != experts || !experts_home(e_.host_res, 0, experts)) return 0;
+    // Yield only while the single-card prompt can keep its full-sized inner chunk in memory of its own.
+    const int64_t chunk = e_.read_cap();
+    if (chunk <= 0 || e_.own_chunk_shortfall(chunk) != std::optional<uint64_t>(0)) return 0;
+    return kAloneRows;
+}
+
 // Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are
 // lent from the expert cache for the part and stay lent until end_prompt, while the read goes on in more parts.
 Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
