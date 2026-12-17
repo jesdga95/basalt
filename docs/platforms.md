@@ -117,6 +117,10 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
 - The driver charges every GPU allocation and all page-locked RAM to the commit charge (RAM plus page file), so a model
   with experts in RAM can need more commit than it uses RAM. A load that cannot pin its memory says how much commit was
   free; when that is near zero, a larger page file lets it load.
+- A layer split's stage or a tier with peer cards whose RAM tier is sized automatically refills file experts around the
+  file cache, so the cache does not grow into the RAM reserve between requests (NTFS runs those reads one at a time,
+  since the pack is also mapped). A failed direct read falls back to the file cache. With `--resident-budget-gib` the
+  refills stay cached and concurrent: leave room for the file cache when choosing the budget.
 - Large pages need "Lock pages in memory" (Administrators). Without it the engine uses 4 KiB pages and says so at start.
 - No shared arena files and no cgroup limits. `--ple-io direct` reads through the file cache.
 - `basalt serve` runs the Python server as a child.

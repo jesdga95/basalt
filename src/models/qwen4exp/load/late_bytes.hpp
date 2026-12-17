@@ -26,6 +26,7 @@ struct LateAsk {
     int64_t checkpoint_layers = 0;   ///< the first card's layers with a prompt cache (its spare running state); 0: none
     uint64_t draft_bind = 0;     ///< the drafter's bind (MtpDrafter, Dflash2Drafter, DmtpDrafter::bind_bytes)
     uint64_t pinned = 0;         ///< the host bytes locked after the cache (pinned_after_cache)
+    uint64_t peer_prompt = 0;    ///< the main card's peer prompt-share buffers and host mappings
 };
 
 /// The verify windows' device buffers at `rows` rows: the window arena and, beside it, the slots' (init_slots).

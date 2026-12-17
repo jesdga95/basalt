@@ -6,7 +6,8 @@ Protocol (one line each):
     <target> (`cuda<N>`) can still take beyond what the load's `basalt load: kv` lines backed there, and the tokens its
     sessions hold together then (the ceiling of the start's `kv` line).
   * solo: `GEN <max_new> [k=v ...] <ids>` (GENI with embeddings) -> `T <id>`, `PP <read> <total> ...`,
-    `RESUME <n> [<prompt> <max_new>]`, then `DONE ...` (its last field: the run's decode windows); `STOP` ends it early. With `logprobs=K` each `T` line follows its
+    `RESUME <n> [<prompt> <max_new>]`, then `DONE ...` (its last fields: the run's decode windows, then its net
+    prompt-read ms); `STOP` ends it early. With `logprobs=K` each `T` line follows its
     `P <id> <lp> [<id>:<lp> ...]` line (the pick's log probability and the K likeliest tokens). `ERR ...` is a failure; a prompt that does not fit the
     context is `ERR <context_overflow|context_no_room> prompt=N [max_new=N] context=N [slot=N]: <message>`, one the KV
     pool cannot back with nothing running that could give room back `ERR context_kv_room prompt=N: <message>` (the
@@ -81,7 +82,7 @@ from serve.engine.process_lines import (AUTO_FLAGS, PreemptClock, conversation_f
                                         info_facts, info_kv_rooms, log_unparsed, pump_lines, relay_auto_flags,
                                         stamped_writer)
 from serve.engine.process_lines import request_err  # noqa: F401
-from serve.engine.process_control import EngineControl
+from serve.engine.process_control import EngineControl, slot_progress
 from serve.engine.process_control import WakeEvent, _WAKE, _attach_wake  # noqa: F401
 from serve.engine.process_slots import EngineSlots
 from serve.engine.process_batch import EngineBatch
@@ -167,6 +168,20 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self.__dict__["_read_ms"] = value
         if self.batch:
             self.__dict__.setdefault("_tl", threading.local()).read_ms = value
+
+    # Net read milliseconds and tokens across the request's reporting runs. None means no run reported them.
+    @property
+    def net_read(self) -> tuple[float, int] | None:
+        if self.batch:
+            return getattr(self.__dict__.setdefault("_tl", threading.local()), "net_read", None)
+        return self.__dict__.get("_net_read")
+
+    @net_read.setter
+    def net_read(self, value: tuple[float, int] | None):
+        if self.batch:
+            self.__dict__.setdefault("_tl", threading.local()).net_read = value
+        else:
+            self.__dict__["_net_read"] = value
 
     # The prompt read of the request in progress on this thread (`progress` is the last line of any request):
     # {"read", "total", "ms"} from its PP/PL lines and "cache" from its RESUME line.
@@ -518,7 +533,9 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                 if line.startswith("PROMPT "):              # the answer to a held prompt, for whoever sent it
                     prompt_q.put(line)
                     continue
-                if slot_q and self.proc is proc:
+                if slot_q and self.proc is proc and slot_progress(line):
+                    # only a real slot window (BT with tokens) or a completion (BDONE) is shared progress; BP and an
+                    # empty BT are not, so a waiting request cannot be kept alive by them
                     self.batch_progress = time.monotonic()
                 if line.startswith(("BT ", "BP ", "BDONE ")) and slot_q:   # a batch slot's own lines (BT <slot> <id> [<id> ..])
                     try:
@@ -735,6 +752,11 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             self.last.update(offloaded=int(f[15]))
         if len(f) >= 17:                                  # decode windows of this run
             self.last.update(windows=int(f[16]))
+        if len(f) >= 18:                                  # the run's net prompt read: RESUME to the read's end
+            read_ms, read_n = float(f[17]), self.last["prompt_read"]
+            self.last.update(read_ms=read_ms, read_n=read_n)
+            prior_ms, prior_n = self.net_read or (0.0, 0)
+            self.net_read = prior_ms + read_ms, prior_n + read_n
         if REQUEST_LINES:
             self._echo_request()
 
