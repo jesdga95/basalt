@@ -30,7 +30,9 @@ struct PeerSpec {
     /// until its room is gone, its bytes on a card (empty: no expert to deal).
     std::vector<uint64_t> unit;
     int block_most = 0;             ///< Blocks: the most experts a layer gives its peer (its experts)
-    uint64_t reserve = 0;           ///< what each peer leaves free past what it is dealt
+    uint64_t reserve = 0;           ///< default reserve per peer in bytes
+    std::vector<uint64_t> reserves; ///< reserve bytes in peer order
+    uint64_t reserve_for(size_t peer) const { return peer < reserves.size() ? reserves[peer] : reserve; }
     bool main_holds_all = false;    ///< Blocks: the main card holds every expert, why a peer dealt nothing is refused
     /// A long prompt's chunk read in stages: a stage reads within layers [stage_lo, stage_layers); 0: no stages.
     int stage_layers = 0, stage_lo = 0;

@@ -363,15 +363,21 @@ _R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 _PR = "{http://schemas.openxmlformats.org/package/2006/relationships}"
 
 
+def _archive(data: bytes) -> zipfile.ZipFile:
+    """The zip archive of `data`, refused before its central directory is read when it lists too many entries:
+    reading it allocates an object for every record, and the count in the end record is only a claim. Every record
+    starts with its signature, so the signatures are an upper bound on the entries."""
+    if data.count(b"PK\x01\x02") > MAX_OFFICE_ENTRIES:
+        raise ValueError(f"an Office archive has too many entries (more than {MAX_OFFICE_ENTRIES})")
+    return zipfile.ZipFile(io.BytesIO(data))
+
+
 def _office_kind(data: bytes) -> str | None:
     if not data.startswith(b"PK\x03\x04"):
         return None
     try:
-        with zipfile.ZipFile(io.BytesIO(data)) as z:
-            infos = z.infolist()
-            if len(infos) > MAX_OFFICE_ENTRIES:
-                raise ValueError(f"an Office archive has too many entries (more than {MAX_OFFICE_ENTRIES})")
-            names = {i.filename for i in infos}
+        with _archive(data) as z:
+            names = {i.filename for i in z.infolist()}
     except (zipfile.BadZipFile, ValueError) as e:
         if isinstance(e, ValueError) and "too many entries" in str(e):
             raise
@@ -385,11 +391,8 @@ def _office_kind(data: bytes) -> str | None:
 def _read_office(data: bytes, name: str, kind: str) -> tuple[str, str]:
     """(text, the frame's count attribute) of a Word, PowerPoint or Excel file."""
     try:
-        with zipfile.ZipFile(io.BytesIO(data)) as z:
-            infos = z.infolist()
-            if len(infos) > MAX_OFFICE_ENTRIES:
-                raise ValueError(f"document {name!r}: too many entries in the {kind} archive (limit {MAX_OFFICE_ENTRIES})")
-            names = {i.filename for i in infos}
+        with _archive(data) as z:
+            names = {i.filename for i in z.infolist()}
             state = [0, 0]   # [cumulative unpacked bytes read, XML parts read]
             part = lambda path: _xml(z, path, state)   # noqa: E731
             if kind == "docx":
@@ -404,8 +407,10 @@ def _read_office(data: bytes, name: str, kind: str) -> tuple[str, str]:
                               "sheets")
             shared = [_text_of_node(si, f"{_S}t") for si in part("xl/sharedStrings.xml").iter(f"{_S}si")] \
                 if "xl/sharedStrings.xml" in names else []
-            body = "\n\n".join(f"[sheet {title}]\n" + _sheet(part(path), shared) for title, path in sheets)
-            return body, f'sheets="{len(sheets)}"'
+            room, texts = [MAX_OFFICE_BYTES], []   # characters of cell text still allowed, over all sheets
+            for title, path in sheets:
+                texts.append(f"[sheet {title}]\n" + _sheet(part(path), shared, room))
+            return "\n\n".join(texts), f'sheets="{len(sheets)}"'
     except ValueError:
         raise
     except Exception as e:  # noqa: BLE001  a damaged archive or XML part
@@ -491,20 +496,26 @@ def _docx(root) -> str:
     return _clean("\n".join(lines))
 
 
-def _sheet(root, shared: list[str]) -> str:
+def _sheet(root, shared: list[str], room: list[int]) -> str:
+    """A sheet's rows as text. `room[0]` is the characters of cell text still allowed in the whole file: a cell that
+    names a shared string is as long as the string, so the size of the file does not bound it."""
     rows = []
     for row in root.iter(f"{_S}row"):
         cells = []
         for c in row.iter(f"{_S}c"):
             kind, v = c.get("t"), c.find(f"{_S}v")
             if kind == "s" and v is not None and (v.text or "").isdigit() and int(v.text) < len(shared):
-                cells.append(shared[int(v.text)])
+                cell = shared[int(v.text)]
             elif kind == "inlineStr":
-                cells.append(_text_of_node(c, f"{_S}t"))
+                cell = _text_of_node(c, f"{_S}t")
             elif kind == "b" and v is not None:
-                cells.append("TRUE" if v.text == "1" else "FALSE")
+                cell = "TRUE" if v.text == "1" else "FALSE"
             else:
-                cells.append((v.text or "") if v is not None else "")
+                cell = (v.text or "") if v is not None else ""
+            room[0] -= len(cell) + 3
+            if room[0] < 0:
+                raise ValueError(f"the text of an Office file is larger than {MAX_OFFICE_BYTES >> 20} MiB")
+            cells.append(cell)
         if any(cells):
             rows.append(" | ".join(cells))
     return "\n".join(rows)

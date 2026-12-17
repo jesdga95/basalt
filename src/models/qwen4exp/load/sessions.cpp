@@ -359,6 +359,10 @@ int sessions(Context& context) {
     std::vector<int64_t> slot_cap;   // each batch slot's context (cells)
     uint64_t slot_kv_cuda0 = 0;      // the batch slots' sessions on CUDA0 beyond the solo one: VRAM the expert cache does not get
     bool slot0_is_solo = false;      // slot 0 is the solo session (no separate solo state)
+    // slot 0's state on every card is that card's own session: one GPU's solo session, and in a layer split each stage's
+    // too (a split never runs the solo windows, so a slot 0 of its own beside them would hold a second whole-context KV
+    // on each card that nothing reads - #2825). slot0_is_solo keeps its one-GPU meaning for the solo windows' graphs.
+    bool slot0_shared = false;
     if (o.batch != 0) {
         // one slot of a KV format batch windows cannot read is no slot: requests run one at a time, as with one slot
         const char* off = !o.serve ? "it needs --serve" : o.batch < 1 ? "it needs 1 or more slots"
@@ -372,6 +376,7 @@ int sessions(Context& context) {
         bslot_ss.resize(1 + stages.size());
         slot_cap.assign((size_t) o.batch, o.max_context);
         slot0_is_solo = stages.empty();   // one GPU: the solo session's state is slot 0's
+        slot0_shared = true;
         const basalt::core::WeightRef* wo0 = wt.find("output.weight");
         const int64_t n_vocab0 = wo0 != nullptr ? wo0->ne1 : 0;
         const bool slot_windows = cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
@@ -386,7 +391,7 @@ int sessions(Context& context) {
             const basalt::core::OnDevice on_k(dev);
             const auto& stage_prof = k == 0 ? profile : stages[k - 1]->profile;
             const basalt::core::WeightTable& stage_wt = k == 0 ? wt : stages[k - 1]->wt;
-            const basalt::core::SessionState& stage_ss = k == 0 ? ss : stages[k - 1]->ss;
+            basalt::core::SessionState& stage_ss = k == 0 ? ss : stages[k - 1]->ss;
             const basalt::core::NativeHead* stage_head =
                 k == 0 ? nullptr : (stages[k - 1]->head.loaded() ? &stages[k - 1]->head : nullptr);
             const basalt::core::NativeHead::Form stage_form = stage_head != nullptr ? stage_head->form() : basalt::core::NativeHead::Form{};
@@ -467,13 +472,13 @@ int sessions(Context& context) {
             uint64_t total = 0;
             for (int b = 0; b < fit; ++b) {
                 // a slot past the first keeps only the state a sequence has (the scratch a window runs on is the verifier's)
-                const uint64_t bytes = k == 0 && b == 0 && slot0_is_solo
+                const uint64_t bytes = b == 0 && slot0_shared
                                            ? basalt::core::session_bytes(g, slot_cap[(size_t) b], K, lo, hi)
                                            : basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], lo, hi);
-                if (k == 0 && b == 0 && slot0_is_solo) {
-                    bslot_ss[0].push_back(SlotSession(&ss, SlotDelete{false}));
-                    basalt::log::info("basalt generate", "slots: slot 0 on CUDA%d is the solo session (%.2f GiB)", dev,
-                                 (double) bytes / 1073741824.0);
+                if (b == 0 && slot0_shared) {
+                    bslot_ss[k].push_back(SlotSession(&stage_ss, SlotDelete{false}));
+                    basalt::log::info("basalt generate", "slots: slot 0 on CUDA%d is %s session (%.2f GiB)", dev,
+                                      k == 0 ? "the solo" : "the stage's", (double) bytes / 1073741824.0);
                     continue;
                 }
                 void* buf = nullptr;
@@ -552,11 +557,13 @@ int sessions(Context& context) {
             slot_cap.clear();
             o.batch = 0;
             slot0_is_solo = false;
+            slot0_shared = false;
         } else {
             o.batch = fit;
             for (size_t k = 0; k < bslot_ss.size(); ++k)   // every slot session's state, the solo one's included
                 for (int b = 0; b < o.batch; ++b)
                 {
+                    if (k > 0 && b == 0 && slot0_shared) continue;   // the stage's own session, reported with the stage
                     // what the slot backs now: its state, unless that is a range its first request maps, and its cells
                     const SlotSession& u = bslot_ss[k][(size_t) b];
                     const uint64_t sb = u.get_deleter().arena != nullptr ? 0
@@ -570,7 +577,7 @@ int sessions(Context& context) {
             // the sessions' VRAM is the expert cache's: say what it costs (the slots carved on CUDA0 may be fewer than
             // were first carved when a later stage ran out)
             uint64_t kept = 0;
-            for (int b = slot0_is_solo ? 1 : 0; b < o.batch; ++b)
+            for (int b = slot0_shared ? 1 : 0; b < o.batch; ++b)
                 kept += basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], 0, multi_gpu ? split_at[0] : -1);
             slot_kv_cuda0 = kept;
             const uint64_t per_slot = basalt::core::slot_state_bytes(g, slot_cap[0], 0, multi_gpu ? split_at[0] : -1);
@@ -586,7 +593,7 @@ int sessions(Context& context) {
 
     // the drafter's K/V is elastic like the sessions' (MtpDrafter::load keeps it whole with a K/V per batch slot)
     basalt::core::qsa_set_kv_elastic(kv_floor);
-    if (!slot0_is_solo)
+    if (!slot0_shared)
         basalt::core::LoadProgress::kv(basalt::core::LoadProgress::cuda(0),
                                        solo_kv_bytes + basalt::core::session_kv_mapped_bytes(ss), o.max_context);
     // Secure MTP's CUDA0 allocations before the large host arena is registered with both CUDA contexts: the driver can
@@ -634,7 +641,7 @@ int sessions(Context& context) {
     basalt::core::Dflash2Drafter dflash2;
     if (!o.dflash2.empty() && o.spec >= 2 &&
         !dflash2.load(srcs.dflash2, srcs.mtp_draft_vocab, model_file.meta(), g, std::max(o.batch, 1),
-                      basalt::models::qwen4exp::window_rows(o), err)) {
+                      basalt::models::qwen4exp::window_rows(o), err, multi_gpu)) {
         basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
         return 1;
     }
@@ -677,7 +684,7 @@ int sessions(Context& context) {
     }
     basalt::core::NativeHead native_head;
     basalt::core::NativeHead mtp_head;   // a layer split: the drafter's copy of the head on CUDA0
-    if (multi_gpu && mtp_on) {
+    if (multi_gpu && (mtp_on || df_on)) {
         if (!mtp_head.load(o.native_shards, *context.model_file, g.n_embd, n_vocab, *context.reads, err)) {
             basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
             return 1;

@@ -2,6 +2,7 @@
 #include "slot_window.hpp"
 #include "batch_plan.hpp"
 #include "logprobs.hpp"
+#include "prompt_parts.hpp"
 #include "state.hpp"
 
 #include "basalt/core/diag.hpp"
@@ -44,7 +45,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         return;
     }
     if (w.reading) {   // forced rows as the solo request reads them (SessionRequest::read_windows): the anchor and the next ones
-        w.T = (int) std::min<int64_t>((int64_t) s.max_window(), (int64_t) sl.pend.size());
+        w.T = folded_prompt_rows(sl.p, (int64_t) sl.pend.size(), sl.pend_check, s.max_window());
         w.from_sfx = false;
         w.from_grammar = false;
         w.n_neural = 0;
@@ -297,6 +298,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             }
             out_[(size_t) miss] = y;
             emit_a = a = miss;
+            ++sl.grammar_resamples;
             // If the masked pick equals the next already-verified linear draft token, rows miss+1.. ran on the exact
             // same prefix, KV state, penalty history, and RNG counter; keep accepting and scanning them in this pass.
             const bool y_eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
@@ -400,9 +402,14 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             end_slot(b, "length");
             return true;
         }
-        if (sl.pend.empty() && sl.pend_check && !slot_turn_checkpoint(b)) {
-            std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
-            return false;
+        if (sl.p == sl.pend_check) {
+            if (!slot_turn_checkpoint(b)) {
+                std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
+                return false;
+            }
+            // The reply header can advance the same state on a different stream. Let the snapshot land first.
+            if (!sl.pend.empty()) ckd_finish();
+        }
         }
         sl.gap_armed = false;   // the first window after a read is not judged
         return true;
@@ -556,7 +563,10 @@ void Runtime::end_slot(int b, const char* fin) {
     sl.cached = !was_swapped && o.prompt_cache > 0;
     if (!sl.cached) drop_slot(b);
     sl.idle_busy = busy_now();
+    sl.idle_wall = Clock::now();
+    if (sl.guard != nullptr) log_grammar_counts(*sl.guard, sl.grammar_resamples);
     sl.guard.reset();
+    sl.grammar_resamples = 0;
     sl.decode_timing.reset();
 }
 
@@ -575,6 +585,14 @@ void Runtime::release_unheld_slots() {
         if (sl.active || sl.cached || (b == 0 && slot0_solo() && (live_ok || !checks.empty()))) continue;
         drop_slot(b);
     }
+}
+
+void Runtime::log_grammar_counts(const basalt::program::grammar::Guard& g, int64_t resamples) {
+    basalt::log::info("basalt grammar",
+                      "%lld windows checked, %lld masked resamples, %lld drafts pruned, %lld forced, %.3f ms in grammar code (%.2f us/window)",
+                      (long long) g.windows(), (long long) resamples,
+                      (long long) g.drafts_pruned(), (long long) g.drafts_proposed(), g.ms(),
+                      g.windows() > 0 ? g.ms() * 1000.0 / (double) g.windows() : 0.0);
 }
 
 }  // namespace basalt::program::serve

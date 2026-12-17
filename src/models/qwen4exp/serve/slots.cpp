@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "pool_floor_room.hpp"
 #include "prompt_read.hpp"
+#include "regrow_refill.hpp"
 #include "session.hpp"
 #include "slot_read.hpp"
 
@@ -52,7 +53,7 @@ bool Engine::zero_slot(int b, std::string& e) {
     for (size_t k = 0; k <= stages.size(); ++k) {
         basalt::core::SessionState& u = stage_state(k, b);
         const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
-        if (&u == &ss || bslot_ss.empty()) basalt::core::session_zero(u, g, nullptr, k == 0 ? main_cs : (void*) stages[k - 1]->stream);
+        if (&u == (k == 0 ? &ss : &stages[k - 1]->ss) || bslot_ss.empty()) basalt::core::session_zero(u, g, nullptr, k == 0 ? main_cs : (void*) stages[k - 1]->stream);
         else basalt::core::slot_state_zero(u, g, k == 0 ? main_cs : (void*) stages[k - 1]->stream);
         if (cudaStreamSynchronize(k == 0 ? main_stream : stages[k - 1]->stream) != cudaSuccess) {
             e = std::string("zeroing slot ") + std::to_string(b) + "'s state: " + cudaGetErrorString(cudaGetLastError());
@@ -88,6 +89,9 @@ int64_t Engine::slot_cells(const basalt::core::SessionState& u, int64_t position
 }
 
 Result Engine::slot_kv_back(int b, int64_t positions) {
+    // the slot backs cells again: a trim still held back for it would take them; the others' free room first
+    if ((size_t) b < trim_due_.size()) trim_due_[(size_t) b] = -1;
+    trims_due_apply();
     // a slot's first request brings its drafter ring set at admission: short of room it waits or is refused like its KV
     if (std::string re; !df_rings(b, re)) return {kv_short ? Status::Refused : Status::Error, re};
     if (kv_floor <= 0) return {};
@@ -145,6 +149,17 @@ void Engine::slot_kv_trim(int b, int64_t positions) {
     std::string e;
     if (positions <= 0 && !mrope_host.empty()) vis_set(b, {}, false, e);
     if (kv_floor <= 0) return;
+    // A prompt's loan is out (a read between its batched part and its window part, which parks idle conversations for
+    // it): the KV cannot move until the loan is back. The trim waits for it (trims_due_apply), so a parked conversation's
+    // cells go back to the expert cache then instead of staying backed for a conversation the slot no longer holds.
+    bool lent = false;
+    for (const PfPart& p : pf_parts) lent = lent || !p.lent.empty();
+    if (b >= 0 && lent) {
+        if (trim_due_.size() <= (size_t) b) trim_due_.resize((size_t) b + 1, -1);
+        trim_due_[(size_t) b] = positions;
+        return;
+    }
+    if ((size_t) b < trim_due_.size()) trim_due_[(size_t) b] = -1;
     for (int k = 0; k <= (int) stages.size(); ++k) {
         e.clear();
         basalt::core::SessionState& u = stage_state((size_t) k, b);
@@ -160,10 +175,30 @@ void Engine::slot_kv_trim(int b, int64_t positions) {
 }
 
 // the cache maps its tail again where the cells left room, on every side (best effort: a side that fails is logged, the others still map)
+// the trims a loan held back, once it is back (between rounds and before a slot backs cells)
+void Engine::trims_due_apply() {
+    for (const PfPart& p : pf_parts)
+        if (!p.lent.empty()) return;
+    for (size_t b = 0; b < trim_due_.size(); ++b) {
+        if (trim_due_[b] < 0) continue;
+        const int64_t keep = trim_due_[b];
+        trim_due_[b] = -1;
+        slot_kv_trim((int) b, keep);
+    }
+}
+
 void Engine::room_take() {
     if (loan_return_.state.active()) return;   // keep the return's slot addresses fixed until it lands
     if (!stages.empty() && !pending.empty()) return;   // a swap in flight owns its slot: regrow after it lands (regrow_due_ stays set)
-    if (!regrow_due_) return;
+    if (!regrow_due_) {
+        // one card: an earlier regrow fell short of the evicted experts (no room then). Try again now and then, and only
+        // with no read open and no loan out, so the retry never moves the cache under a prompt's layout.
+        if (!regrow_short_ || --regrow_wait_ > 0) return;
+        regrow_wait_ = kRegrowRetryRounds;
+        if (!reading_claims.empty()) return;
+        for (const PfPart& p : pf_parts)
+            if (!p.lent.empty()) return;
+    }
     // a prompt's loan is out between its parts: its experts are not home yet, so regrow waits (regrow_due_ stays set)
     for (const PfPart& p : pf_parts)
         if (!stages.empty() && !p.lent.empty()) return;
@@ -176,6 +211,14 @@ void Engine::room_take() {
         }
     }
     regrow_due_ = !stages.empty() && !all;   // a split side that failed stays due, so the next room_take retries it
+    // A single card retries while its slots still need their experts, including failed refills after a successful map.
+    const bool was_short = regrow_short_;
+    regrow_short_ = stages.empty() && xcache.segmented() && !vram_evicted.empty() &&
+                    (xcache.mapped_bytes() < xcache.full_bytes() || regrow_refill_due(vram_evicted, xcache.slots()));
+    if (regrow_short_ && (!was_short || regrow_wait_ <= 0)) regrow_wait_ = kRegrowRetryRounds;
+    if (was_short && !regrow_short_)
+        basalt::log::info("basalt serve", "elastic KV: the expert cache is whole again after a deferred regrow (%lld slots)",
+                          (long long) xcache.slots());
 }
 
 // the most VRAM any one side's device is short of for slot b's grow (each device has its own room, so the sides do not add up)

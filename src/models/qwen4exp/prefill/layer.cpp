@@ -1,4 +1,5 @@
 #include "basalt/kernels/fp8_gemm.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "run.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
@@ -125,9 +126,8 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                         mixed32, mixed_bf, m.mixed_h, T, m.cs);
         if (tap >= 0) {   // the chunk's last rows
             const int64_t nt = owner.dflash2_tap_rows(T);
-            cudaMemcpy2DAsync(owner.df_taps_ + (size_t) tap * N, (size_t) owner.df_ld_ * sizeof(float),
-                              m.mixed + (size_t) (T - nt) * N, (size_t) N * sizeof(float), (size_t) N * sizeof(float),
-                              (size_t) nt, cudaMemcpyDeviceToDevice, m.cs);
+            basalt::kernels::copy_2d_to_mapped(owner.df_taps_ + (size_t) tap * N, owner.df_ld_,
+                                               m.mixed + (size_t) (T - nt) * N, N, nt, m.cs);
         }
 
         if (half == 0 && !core::is_qsa_layer(g, l)) {
@@ -234,9 +234,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                             gr_up_mix_q(m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), nt, LR),
                                         (const int8_t*) hu->i8, (const float*) hu->i8_scales, rb, m.grs,
                                         (const float*) hn->data, mx, m.mixed_bf + (T - nt) * N, m.mixed_h + (T - nt) * N, nt, m.cs);
-                        cudaMemcpy2DAsync(owner.df_taps_ + (size_t) k * N, (size_t) owner.df_ld_ * sizeof(float), mx,
-                                          (size_t) N * sizeof(float), (size_t) N * sizeof(float), (size_t) nt,
-                                          cudaMemcpyDeviceToDevice, m.cs);
+                        basalt::kernels::copy_2d_to_mapped(owner.df_taps_ + (size_t) k * N, owner.df_ld_, mx, N, nt, m.cs);
                     }
                 }
                 break;

@@ -10,6 +10,10 @@
 // the history grows, up to 128 to 256 bytes per token of capacity (8 more per token used); appends are amortized O(1).
 // A proposal checks the candidates of both, extends each match backwards up to `max_match`, and takes the longest
 // (most recent on ties). Matches shorter than `min_match` propose nothing.
+// A generation that quotes its input follows one source position for hundreds of tokens, so the drafter also keeps
+// the position its last proposal read from and reads on from it while the history keeps reproducing it: a cursor
+// hit needs no search and cannot answer with another occurrence of the same suffix. The cursor is state like
+// last_match, and every rebuild of the history clears it.
 #pragma once
 
 #include <cstddef>
@@ -47,6 +51,7 @@ public:
     void append(int32_t token) { append(&token, 1); }
 
     /// Write up to `max_k` proposed next tokens to `out`; returns how many (0 = no match of at least min_match).
+    /// Idempotent: repeated calls without an append() in between return the same proposals.
     int propose(int max_k, int32_t* out);
     /// Propose next tokens as if `extra[0..extra_n)` were appended to the history, without mutating the index.
     int propose_after(const int32_t* extra, size_t extra_n, int max_k, int32_t* out, int* match_out = nullptr) const;
@@ -80,6 +85,10 @@ private:
     size_t max_cap_ = 1;
     size_t used_[2] = {0, 0};   // the slots in use in table_ and long_
     int last_match_ = 0;
+    /// Where the last proposal read from: the index in hist_ of the next expected continuation token, advanced one
+    /// per accepted token by append() and re-verified backwards by every proposal. 0 means no active cursor, which
+    /// is a safe sentinel: a search locks only a source min_match_ deep or deeper, and that leaves next >= min_match_.
+    size_t cursor_next_ = 0;
 };
 
 }  // namespace basalt::spec

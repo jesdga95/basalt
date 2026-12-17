@@ -84,6 +84,18 @@ class Parser(unittest.TestCase):
         self.assertEqual(answer, "Checking both.")
         self.assertEqual([c.arguments for c in calls], [{"city": "Paris"}, {"city": "Nice", "days": 2}])
 
+    def test_string_or_object_parameter_keeps_its_type(self):
+        tools = [{"name": "send", "parameters": {"type": "object", "properties": {
+            "message": {"anyOf": [{"type": "string"},
+                                  {"type": "object", "properties": {"type": {"const": "stop"}}}]}}}}]
+        for raw, want in (("a\n\nb", "a\n\nb"), ("42", "42"), ("true", "true"),
+                          ('{"type": "stop"}', {"type": "stop"})):
+            text = call("send", message=raw)
+            for cuts in ((), range(1, len(text))):
+                _, _, calls, streamed = parse(text, thinking=False, tools=tools, cuts=cuts)
+                self.assertEqual([c.arguments for c in calls], [{"message": want}])
+                self.assertEqual(json.loads(streamed), {"message": want})
+
     def test_a_call_that_takes_no_arguments_is_still_a_call(self):
         _, _, calls, streamed = parse(THINK + "just do it" + THINK_END + call("ping"))
         self.assertEqual([(c.name, c.arguments) for c in calls], [("ping", {})])

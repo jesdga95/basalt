@@ -27,7 +27,7 @@ Test setup: RTX 5090 at 400 W with an RTX 5060 Ti at 180 W, 121 GiB of RAM. Geom
 | Window rows (the latest 128 latents) | E4M3, a power-of-two scale per 32 values (`--kv fp16`: fp16) | decoded to fp16; fp16 tensor-core MMA flushed to fp32 per 32-dim / 16-key tile, fp32 softmax and merge (~3e-4 rel RMS vs fp32) |
 | Compressed rows | E2M1, an E4M3 scale per 16 values (`--kv fp16`: fp16) | decoded to fp16; fp16 tensor-core MMA flushed to fp32 per 32-dim / 16-key tile, fp32 softmax and merge (~3e-4 rel RMS vs fp32) |
 | Indexer keys and queries | E2M1, a power-of-two scale per 32 values (`--kv fp16`: fp16 keys, fp32 queries) | fp32 scores |
-| Output head | Q6_K | fp32 logits |
+| Output head | Q6_K | q8_1 activations, fp32 logits; when all experts on the head card are GPU-resident with spare VRAM headroom, greedy and narrow `top_k <= 64` decode (and DSpark) use a two-stage verify head (`q6k_vhead`: 2-bit proxy screening top-256 candidates, exact `Q6_K` `native_mmvq` rescoring on candidates, matching full `native_mmvq` on target top candidates; in DSpark, `q6k_vhead` runs before `dspark_markov_bias`, so proposals can differ if Markov bias would lift a token outside the raw top-64 while target verification remains lossless); full exact `native_mmvq` runs directly for wide sampling, logit bias, penalties, or `--diag-logits`, and lazily recomputes before `resample_row`, `row_logprobs`, or `copy_logits` |
 
 The NVFP4 pack differs in four rows: routed experts NVFP4 (E2M1 codes, an E4M3 scale per 16 values, an FP32 scale per matrix;
 q8_1 activations on the GPU, Q8_0 on the CPU), attention and shared-expert projections Q8_0 of NVIDIA's FP8 values, the Engram

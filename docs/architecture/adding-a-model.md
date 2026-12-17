@@ -23,7 +23,11 @@ A model lives in `src/models/<arch>/` and `include/basalt/models/<arch>/`. Share
   every position a window reaches cannot serve a stale row, and neither can a handoff keyed by absolute position that every window
   rewrites (`glm5next`'s MLA latents and indexer pool, and the drafter's kept tail in `mtp_prev_*`, which `mtp_keep_row` selects by
   position and `mtp_rows` overwrites on every drafting window).
-- A dialect in `serve/models/`: prompt rendering, output parsing, stop texts.
+- A dialect in `serve/models/`: prompt rendering, output parsing, stop texts. The effort tiers and default effort in `/v1/models`
+  are read from what the template renders for each client tier, so the dialect lists none: it maps a client tier to its template's
+  level in `effort_level` (and sets `minimal_effort` and `none_effort` when the template has those levels). Add its chat template to
+  `dialect_services()` in `serve/tests/test_reasoning_effort.py` (as a fixture under `serve/tests/fixtures` if the pack's template is
+  not built in); a test fails for a dialect missing there.
 
 Registering it is one word: the id in `BASALT_BUILTIN_MODELS` (`cmake/models.cmake`), which adds it to `-DBASALT_MODELS`
 ([building](../building.md#building-only-some-models)) and to the registration in `src/models/builtin.cpp`. Everything of the model in

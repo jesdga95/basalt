@@ -66,19 +66,32 @@ struct Blk {
     __m256 sa, sb;
 };
 
+#if !BASALT_NVFP4_VNNI_INT8
+// Magnitude lookup matching |kvalues_fp4[i]| so aa/ab shuffle in parallel with wa/wb (no dependent vpsignb).
+static constexpr int8_t kabs_fp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, 1, 2, 3, 4, 6, 8, 12};
+#endif
+
+template <bool UseAbsLut>
 inline Blk decode(const block_nvfp4* x) {
-    const __m128i v128 = _mm_loadu_si128((const __m128i*) kvalues_fp4);
-    const __m256i values = _mm256_inserti128_si256(_mm256_castsi128_si256(v128), v128, 1);
+    const __m256i values = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kvalues_fp4));
     const __m256i m4b = _mm256_set1_epi8(0x0f);
     const __m256i q = _mm256_loadu_si256((const __m256i*) x->qs);
     const __m256i lo = _mm256_and_si256(q, m4b);
     const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4b);
+    const __m256i ia = _mm256_unpacklo_epi64(lo, hi);
+    const __m256i ib = _mm256_unpackhi_epi64(lo, hi);
     Blk b;
-    b.wa = _mm256_shuffle_epi8(values, _mm256_unpacklo_epi64(lo, hi));
-    b.wb = _mm256_shuffle_epi8(values, _mm256_unpackhi_epi64(lo, hi));
+    b.wa = _mm256_shuffle_epi8(values, ia);
+    b.wb = _mm256_shuffle_epi8(values, ib);
 #if !BASALT_NVFP4_VNNI_INT8
-    b.aa = _mm256_sign_epi8(b.wa, b.wa);
-    b.ab = _mm256_sign_epi8(b.wb, b.wb);
+    if constexpr (UseAbsLut) {
+        const __m256i abs_vals = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kabs_fp4));
+        b.aa = _mm256_shuffle_epi8(abs_vals, ia);
+        b.ab = _mm256_shuffle_epi8(abs_vals, ib);
+    } else {
+        b.aa = _mm256_sign_epi8(b.wa, b.wa);
+        b.ab = _mm256_sign_epi8(b.wb, b.wb);
+    }
 #endif
     const float s0 = kLut.v[x->d[0] & 0x7F], s1 = kLut.v[x->d[1] & 0x7F], s2 = kLut.v[x->d[2] & 0x7F],
                 s3 = kLut.v[x->d[3] & 0x7F];
@@ -113,7 +126,7 @@ inline void rows_dot(const block_nvfp4* const* w, int nb, const TokBlk* tb, floa
         for (int t = 0; t < NT; ++t) acc1[k][t] = acc2[k][t] = _mm256_setzero_ps();
     for (int ib = 0; ib < nb; ++ib) {
         Blk b[R];
-        for (int k = 0; k < R; ++k) b[k] = decode(w[k] + ib);
+        for (int k = 0; k < R; ++k) b[k] = decode<(NT >= 2)>(w[k] + ib);
         const TokBlk* tk = tb + (size_t) ib * NT;
         for (int t = 0; t < NT; ++t) {
             const __m256i ya = tk[t].ya;

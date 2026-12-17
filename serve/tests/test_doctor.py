@@ -62,6 +62,30 @@ class Packages(unittest.TestCase):
         self.assertNotIn("regex", line)
         self.assertNotIn("\n", line)
 
+    def test_an_externally_managed_python_takes_other_versions(self):
+        have = {"numpy": "2.4.0", "pillow": "12.0.0", "regex": "2026.9.10"}
+        self.assertIsNone(doctor.package_problem(self.WANTED, have.get, managed=True))
+
+    def test_an_externally_managed_python_names_the_package_manager(self):
+        have = {"numpy": "2.4.0", "regex": "2026.9.10"}
+        line = doctor.package_problem(self.WANTED, have.get, managed=True)
+        self.assertIn("lacks pillow", line)
+        self.assertNotIn("numpy", line)
+        self.assertIn("system's package manager", line)
+        self.assertNotIn("uv sync", line)
+
+    def test_a_virtual_environment_is_not_externally_managed(self):
+        with mock.patch.object(doctor.sys, "prefix", "/somewhere/.venv"), \
+             mock.patch.object(doctor.sys, "base_prefix", "/usr"):
+            self.assertFalse(doctor.externally_managed())
+
+    def test_the_marker_makes_a_system_python_externally_managed(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(doctor.sys, "base_prefix", doctor.sys.prefix), \
+             mock.patch("sysconfig.get_path", return_value=d):
+            self.assertFalse(doctor.externally_managed())
+            Path(d, "EXTERNALLY-MANAGED").write_text("[externally-managed]\n")
+            self.assertTrue(doctor.externally_managed())
+
 
 class Settings(unittest.TestCase):
     def setUp(self):

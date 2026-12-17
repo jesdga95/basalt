@@ -15,6 +15,8 @@
 #include <cuda_runtime.h>
 
 #include <cstdlib>
+#include <utility>
+#include <vector>
 
 namespace basalt::kernels::moe {
 namespace {
@@ -115,17 +117,28 @@ NativeExpertLayout layout_of(const Experts& e) {
     return L;
 }
 
-// the kernel's shared memory set, once per device (grids of the call's work items: blocks past its tiles return)
-template<class C>
-void set_smem(const void* kern) {
-    static thread_local int set_dev = -1;
+// Launches a tile kernel in the mode its waits assume: the PDL instantiation (which waits on the
+// programmatic dependency) only when launch_pdl will carry the attribute, the plain one otherwise
+// (a plain kernel's griddepcontrol.wait never returns).
+template<typename KT, typename KF, typename... Args>
+void launch_tile(KT kt, KF kf, dim3 grid, dim3 block, size_t smem, cudaStream_t s, Args... args) {
+    const bool pdl = pdl_will_launch((const void*) kt);
+    const void* kern = pdl ? (const void*) kt : (const void*) kf;
+    static thread_local std::vector<std::pair<const void*, int>> set_kerns;
     int dev = 0;
     check_err(cudaGetDevice(&dev), "moe tile device");
-    if (set_dev != dev) {
-        if (C::SMEM > 48 * 1024) {
-            check_err(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM), "moe tile smem");
-        }
-        set_dev = dev;
+    bool set_done = false;
+    for (const auto& kd : set_kerns) set_done = set_done || (kd.first == kern && kd.second == dev);
+    if (!set_done) {
+        if (smem > 48 * 1024)
+            check_err(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, smem), "moe tile smem");
+        set_kerns.emplace_back(kern, dev);
+    }
+    if (pdl)
+        launch_pdl(kt, grid, block, smem, s, args...);
+    else {
+        (void) pdl_consume_plain();   // the plain launch takes one plain allowance, as launch_pdl's plain branch does
+        kf<<<grid, block, smem, s>>>(args...);
     }
 }
 
@@ -156,19 +169,16 @@ bool compact_sm() {
 
 template<class C>
 void mx_gate_up_one(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h, cudaStream_t s) {
-    auto* kern = xt::gate_up_kernel<xt::kMxfp8, kHidden, C>;
-    set_smem<C>((const void*) kern);
     const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * kFf / C::ROWS);
-    launch_pdl(kern, dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), xh, h);
+    launch_tile(xt::gate_up_kernel<xt::kMxfp8, kHidden, C, true>, xt::gate_up_kernel<xt::kMxfp8, kHidden, C, false>,
+                dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), xh, h);
 }
 
 template<class C>
 void mx_down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
-    auto* kern = xt::down_kernel<xt::kMxfp8, kFf, C, NoFinish>;
-    set_smem<C>((const void*) kern);
     const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (kHidden / C::ROWS);
-    launch_pdl(kern, dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), h, y, NoFinish{},
-               false);
+    launch_tile(xt::down_kernel<xt::kMxfp8, kFf, C, NoFinish, true>, xt::down_kernel<xt::kMxfp8, kFf, C, NoFinish, false>,
+                dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), h, y, NoFinish{}, false);
 }
 
 // the kernel's shared memory set and its persistent grid (resident blocks on every SM), once per device
@@ -195,9 +205,10 @@ int gate_up_items(const Experts& e, const TilePlan& p) { return xt::max_tiles(p.
 
 template<class C>
 void gate_up_one(const Experts& e, const TilePlan& p, const void* xh, uint16_t* h, cudaStream_t s) {
-    auto* kern = xt::gate_up_tma<kHidden, C>;
-    launch_pdl(kern, dim3((unsigned) grid_of<C>((const void*) kern, gate_up_items<C>(e, p))), dim3(C::NT), (size_t) C::SMEM, s,
-               plan_of(p), layout_of(e), xh, h);
+    auto* kern = xt::gate_up_tma<kHidden, C, true>;
+    launch_tile(kern, xt::gate_up_tma<kHidden, C, false>,
+                dim3((unsigned) grid_of<C>((const void*) kern, gate_up_items<C>(e, p))), dim3(C::NT), (size_t) C::SMEM, s,
+                plan_of(p), layout_of(e), xh, h);
 }
 
 void check_shape(const Experts& e, const TilePlan& p, const char* what) {
@@ -242,10 +253,11 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
 namespace {
 template<class C>
 void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
-    auto* kern = xt::down_tma<kFf, C>;
+    auto* kern = xt::down_tma<kFf, C, true>;
     const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (kHidden / C::ROWS);
-    launch_pdl(kern, dim3((unsigned) grid_of<C>((const void*) kern, items)), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p),
-               layout_of(e), h, y);
+    launch_tile(kern, xt::down_tma<kFf, C, false>,
+                dim3((unsigned) grid_of<C>((const void*) kern, items)), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p),
+                layout_of(e), h, y);
 }
 }  // namespace
 
@@ -289,18 +301,16 @@ template<int TY, int K> using LWide = xt::Cfg<TY, K, 32, TY == xt::kNvfp4 ? 128 
 template<int TY, int KH, int KF, class C>
 void layout_gate_up_one(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* xh, uint16_t* h,
                         cudaStream_t s) {
-    auto* kern = xt::gate_up_kernel<TY, KH, C>;
-    set_smem<C>((const void*) kern);
     const int items = xt::max_tiles(p.pairs, n_expert, C::TT) * (2 * KF / C::ROWS);
-    launch_pdl(kern, dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), L, xh, h);
+    launch_tile(xt::gate_up_kernel<TY, KH, C, true>, xt::gate_up_kernel<TY, KH, C, false>, dim3((unsigned) items),
+                dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), L, xh, h);
 }
 
 template<int TY, int KH, int KF, class C>
 void layout_down_one(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
-    auto* kern = xt::down_kernel<TY, KF, C, NoFinish>;
-    set_smem<C>((const void*) kern);
     const int items = xt::max_tiles(p.pairs, n_expert, C::TT) * (KH / C::ROWS);
-    launch_pdl(kern, dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), L, h, y, NoFinish{}, false);
+    launch_tile(xt::down_kernel<TY, KF, C, NoFinish, true>, xt::down_kernel<TY, KF, C, NoFinish, false>,
+                dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), L, h, y, NoFinish{}, false);
 }
 
 template<int TY, int KH, int KF>

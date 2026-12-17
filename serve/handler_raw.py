@@ -6,10 +6,10 @@ import time
 import uuid
 
 from serve.engine.errors import ClientGone
-from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
+from serve.api.grammar import GBNF_MAX_GROUP_DEPTH, REQUEST_KEY as GRAMMAR_KEY, gbnf_group_depth
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
-from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
+from serve.frontend import anthropic_to_messages, forced_call, media_of, openai_to_messages
 from serve.api.openai import checked_n, finish_reason
 from serve.prompt import CTX_SLACK, PromptText
 from serve.util.text import stop_strings
@@ -31,6 +31,8 @@ class RawRoutes:
         if text is not None:
             if not isinstance(text, str) or not text.strip():
                 raise ValueError("grammar: a GBNF string")
+            if gbnf_group_depth(text) > GBNF_MAX_GROUP_DEPTH:
+                raise ValueError(f"grammar: groups nested more than {GBNF_MAX_GROUP_DEPTH} deep")
             return {"kind": "gbnf", "bnf": text}
         if isinstance(schema, str):
             try:
@@ -295,8 +297,13 @@ class RawRoutes:
         self._json(200, {"prompt": prompt})
 
     def _count_tokens(self, req):
-        """Anthropic's token count: the rendered, tokenized prompt, without running the model."""
+        """Anthropic's token count: include visual rows without generating a reply."""
         messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked)
-        tools, _ = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # same 400 as the request itself ("none": no tools)
+        tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # same 400 as the request itself ("none": no tools)
         stop_strings(req)                                 # same 400 as the request itself
-        self._json(200, {"input_tokens": len(self.svc.encode_prompt(messages, tools, kw))})
+        if media := media_of(messages):
+            self._take_turn()
+            count = self.svc.count_media_tokens(messages, tools, kw, force, self._image_access(), media)
+        else:
+            count = len(self.svc.encode_prompt(messages, tools, kw, force=force))
+        self._json(200, {"input_tokens": count})

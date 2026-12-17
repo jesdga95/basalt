@@ -6,26 +6,18 @@
 // symbol 0x40, control 0x80, undefined 0x01. A run ends where the next one starts.
 #include "unicode_flags.hpp"
 
-#include <mutex>
-#include <string_view>
-#include <utility>
-
 namespace basalt::program::tokenizer {
 
 namespace {
 
 constexpr uint32_t kCodePoints = 0x110000;
 
-constexpr uint16_t kPunctuation = 0x0020, kSymbol = 0x0040;
+struct FlagRange {
+    uint32_t first;
+    uint8_t second;
+};
 
-bool ascii_punct(uint32_t c) {
-    return c < 0x80 && c != 0 &&
-           std::string_view("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~").find((char) c) != std::string_view::npos;
-}
-
-bool ascii_letter(uint32_t c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
-
-const std::pair<uint32_t, uint8_t> kRanges[] = {
+constexpr FlagRange kRanges[] = {
     {0x000000, 0x80}, {0x000020, 0x08}, {0x000021, 0x20}, {0x000024, 0x40}, {0x000025, 0x20}, {0x00002B, 0x40},
     {0x00002C, 0x20}, {0x000030, 0x02}, {0x00003A, 0x20}, {0x00003C, 0x40}, {0x00003F, 0x20}, {0x000041, 0x04},
     {0x00005B, 0x20}, {0x00005E, 0x40}, {0x00005F, 0x20}, {0x000060, 0x40}, {0x000061, 0x04}, {0x00007B, 0x20},
@@ -422,6 +414,373 @@ std::vector<uint16_t> build_table() {
     return t;
 }
 
+template <bool StopAtBoundary>
+DecodedCp peek_seg(const uint8_t* s, size_t limit, const uint16_t* table, size_t i) {
+    if (i >= limit) return {kOutOfRange, 0, limit};
+    const uint8_t b = s[i];
+    if (b < 0x80) {
+        const uint16_t fl = kAsciiFlags[b];
+        if constexpr (StopAtBoundary) {
+            if (fl & kNumber) return {kOutOfRange, 0, i};
+        }
+        return {b, fl, i + 1};
+    }
+    size_t len = 0;
+    const uint32_t c = decode_cp(s, limit, i, len);
+    const uint16_t fl = table[c];
+    if constexpr (StopAtBoundary) {
+        if ((fl & kNumber) || is_cjk_kana(c)) return {kOutOfRange, 0, i};
+    }
+    return {c, fl, i + len};
+}
+
+template <bool StopAtBoundary>
+inline size_t extend_word_non_ascii(const uint8_t* s, size_t limit, const uint16_t* table, size_t q) {
+    constexpr uint16_t kLetterOrMark = kLetter | kMark;
+    while (q < limit) {
+        while (q < limit && is_ascii_letter(s[q])) ++q;
+        if (q >= limit || s[q] < 0x80) break;
+        const DecodedCp nxt = peek_seg<StopAtBoundary>(s, limit, table, q);
+        if (!(nxt.fl & kLetterOrMark)) break;
+        q = nxt.next;
+    }
+    return q;
+}
+
+template <bool StopAtBoundary>
+inline size_t extend_punct_non_ascii(const uint8_t* s, size_t limit, const uint16_t* table, size_t q) {
+    constexpr uint16_t kPunctSym = kPunctuation | kSymbol;
+    while (q < limit) {
+        while (q < limit && s[q] < 0x80 && (kAsciiFlags[s[q]] & kPunctSym)) ++q;
+        if (q >= limit || s[q] < 0x80) break;
+        const DecodedCp nxt = peek_seg<StopAtBoundary>(s, limit, table, q);
+        if (!(nxt.fl & kPunctSym)) break;
+        q = nxt.next;
+    }
+    return q;
+}
+
+template <bool StopAtBoundary>
+inline size_t match_words_at(const uint8_t* s, size_t limit, const uint16_t* table, size_t pos, DecodedCp cur) {
+    constexpr uint16_t kLetterOrMark = kLetter | kMark;
+    constexpr uint16_t kPunctSym = kPunctuation | kSymbol;
+
+    // [ASCII punctuation][A-Za-z]+
+    if (cur.cp < 0x80u && (cur.fl & kPunctSym)) {
+        if (cur.next < limit && is_ascii_letter(s[cur.next])) {
+            size_t q = cur.next + 1;
+            while (q < limit && is_ascii_letter(s[q])) ++q;
+            return q;
+        }
+    }
+
+    // [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+    if (cur.cp != '\r' && cur.cp != '\n' && !(cur.fl & (kLetter | kPunctSym))) {
+        size_t q = 0;
+        if (cur.next < limit) {
+            const uint8_t nb = s[cur.next];
+            if (is_ascii_letter(nb)) {
+                q = cur.next + 1;
+            } else if (nb >= 0x80) {
+                const DecodedCp nxt = peek_seg<StopAtBoundary>(s, limit, table, cur.next);
+                if (nxt.fl & kLetterOrMark) q = nxt.next;
+            }
+        }
+        if (q != 0) return extend_word_non_ascii<StopAtBoundary>(s, limit, table, q);
+    }
+    if (cur.fl & kLetterOrMark) {
+        return extend_word_non_ascii<StopAtBoundary>(s, limit, table, cur.next);
+    }
+
+    // ' '?[\p{P}\p{S}]+[\r\n]*
+    {
+        size_t q = 0;
+        if (cur.cp == ' ') {
+            if (cur.next < limit) {
+                const uint8_t nb = s[cur.next];
+                if (nb < 0x80) {
+                    if (kAsciiFlags[nb] & kPunctSym) q = cur.next + 1;
+                } else {
+                    const DecodedCp nxt = peek_seg<StopAtBoundary>(s, limit, table, cur.next);
+                    if (nxt.fl & kPunctSym) q = nxt.next;
+                }
+            }
+        } else if (cur.fl & kPunctSym) {
+            q = cur.next;
+        }
+        if (q != 0) {
+            q = extend_punct_non_ascii<StopAtBoundary>(s, limit, table, q);
+            while (q < limit && (s[q] == '\r' || s[q] == '\n')) ++q;
+            return q;
+        }
+    }
+
+    // \s*[\r\n]+ | \s+(?!\S) | \s+
+    if (cur.fl & kWhitespace) {
+        size_t ws_pos = pos;
+        size_t prev_ws_pos = pos;
+        size_t last_end_rn = 0;
+        size_t num_ws = 0;
+        bool at_seg_end = false;
+        while (ws_pos < limit) {
+            const uint8_t b = s[ws_pos];
+            if (b < 0x80) {
+                const uint16_t fl = kAsciiFlags[b];
+                if (!(fl & kWhitespace)) {
+                    at_seg_end = StopAtBoundary && ((fl & kNumber) != 0);
+                    break;
+                }
+                prev_ws_pos = ws_pos;
+                ++ws_pos;
+                if (b == '\r' || b == '\n') last_end_rn = ws_pos;
+                ++num_ws;
+            } else {
+                const DecodedCp w = (ws_pos == pos) ? cur : peek_seg<StopAtBoundary>(s, limit, table, ws_pos);
+                if (!(w.fl & kWhitespace)) {
+                    at_seg_end = (w.cp == kOutOfRange);
+                    break;
+                }
+                prev_ws_pos = ws_pos;
+                ws_pos = w.next;
+                ++num_ws;
+            }
+        }
+        if (ws_pos >= limit) at_seg_end = true;
+        if (last_end_rn > 0) return last_end_rn;
+        if (at_seg_end) return ws_pos;
+        return num_ws >= 2 ? prev_ws_pos : ws_pos;
+    }
+
+    return pos;
+}
+
+size_t emit_digits_left3(const uint8_t* s, size_t size, const uint16_t* table,
+                         size_t next_pos, std::vector<size_t>& ends) {
+    size_t q = next_pos;
+    int cnt = 1;
+    while (cnt < 3 && q < size) {
+        const uint8_t nb = s[q];
+        if (nb < 0x80) {
+            if (!is_ascii_digit(nb)) break;
+            ++q;
+        } else {
+            size_t len = 0;
+            const uint32_t c = decode_cp(s, size, q, len);
+            if (!(table[c] & kNumber)) break;
+            q += len;
+        }
+        ++cnt;
+    }
+    ends.push_back(q);
+    return q;
+}
+
+size_t emit_digits_right3(const uint8_t* s, size_t size, const uint16_t* table,
+                          size_t start, size_t next_pos, std::vector<size_t>& ends) {
+    size_t q = next_pos;
+    if (next_pos == start + 1) {
+        while (q < size && is_ascii_digit(s[q])) ++q;
+        if (q >= size || s[q] < 0x80) {
+            size_t p = start;
+            const size_t lead = (q - start) % 3;
+            if (lead != 0) {
+                p += lead;
+                ends.push_back(p);
+            }
+            while (p < q) {
+                p += 3;
+                ends.push_back(p);
+            }
+            return q;
+        }
+    }
+    size_t count = (next_pos == start + 1) ? (q - start) : 1;
+    while (q < size) {
+        const uint8_t nb = s[q];
+        if (nb < 0x80) {
+            if (!is_ascii_digit(nb)) break;
+            ++q;
+        } else {
+            size_t len = 0;
+            const uint32_t c = decode_cp(s, size, q, len);
+            if (!(table[c] & kNumber)) break;
+            q += len;
+        }
+        ++count;
+    }
+    const size_t lead = count % 3;
+    size_t step = lead != 0 ? lead : 3;
+    size_t p = start;
+    size_t rem = count;
+    while (rem > 0) {
+        for (size_t k = 0; k < step; ++k) {
+            if (s[p] < 0x80) {
+                ++p;
+            } else {
+                size_t len = 0;
+                (void) decode_cp(s, size, p, len);
+                p += len;
+            }
+        }
+        ends.push_back(p);
+        rem -= step;
+        step = 3;
+    }
+    return q;
+}
+
+template <bool RightAlignDigits, bool ResplitCjk, bool GroupUnmatched>
+void pretok_cjk_stream(const char* text, size_t size, std::vector<size_t>& ends) {
+    ends.clear();
+    if (!text || size == 0) return;
+    if (ends.capacity() < size / 3 + 16) ends.reserve(size / 3 + 16);
+    const uint8_t* s = reinterpret_cast<const uint8_t*>(text);
+    const uint16_t* table = cpt_flag_table();
+    [[maybe_unused]] constexpr uint16_t kLetterOrMark = kLetter | kMark;
+    constexpr uint16_t kPunctSym = kPunctuation | kSymbol;
+
+    [[maybe_unused]] bool in_gap = false;
+    auto flush_gap = [&](size_t at) {
+        if constexpr (GroupUnmatched) {
+            if (in_gap) {
+                ends.push_back(at);
+                in_gap = false;
+            }
+        } else {
+            (void) at;
+        }
+    };
+
+    for (size_t pos = 0; pos < size;) {
+        const uint8_t b0 = s[pos];
+        DecodedCp cur;
+        if (b0 < 0x80) {
+            // Fast paths for the dominant ASCII tokens: " word", "word", punctuation/symbol, digits.
+            if (b0 == ' ' && pos + 1 < size && is_ascii_letter(s[pos + 1])) {
+                flush_gap(pos);
+                size_t q = pos + 2;
+                while (q < size && is_ascii_letter(s[q])) ++q;
+                if (q < size && s[q] >= 0x80) q = extend_word_non_ascii<true>(s, size, table, q);
+                pos = q;
+                ends.push_back(pos);
+                continue;
+            }
+            if (is_ascii_letter(b0)) {
+                flush_gap(pos);
+                size_t q = pos + 1;
+                while (q < size && is_ascii_letter(s[q])) ++q;
+                if (q < size && s[q] >= 0x80) q = extend_word_non_ascii<true>(s, size, table, q);
+                pos = q;
+                ends.push_back(pos);
+                continue;
+            }
+            const uint16_t fl0 = kAsciiFlags[b0];
+            if (fl0 & kPunctSym) {
+                flush_gap(pos);
+                size_t q = pos + 1;
+                if (q < size && is_ascii_letter(s[q])) {
+                    ++q;
+                    while (q < size && is_ascii_letter(s[q])) ++q;
+                } else {
+                    while (q < size && s[q] < 0x80 && (kAsciiFlags[s[q]] & kPunctSym)) ++q;
+                    if (q < size && s[q] >= 0x80) q = extend_punct_non_ascii<true>(s, size, table, q);
+                    while (q < size && (s[q] == '\r' || s[q] == '\n')) ++q;
+                }
+                pos = q;
+                ends.push_back(pos);
+                continue;
+            }
+            if (fl0 & kNumber) {
+                flush_gap(pos);
+                if constexpr (RightAlignDigits) {
+                    pos = emit_digits_right3(s, size, table, pos, pos + 1, ends);
+                } else {
+                    pos = emit_digits_left3(s, size, table, pos + 1, ends);
+                }
+                continue;
+            }
+            cur = {b0, fl0, pos + 1};
+        } else {
+            size_t len0 = 0;
+            const uint32_t c0 = decode_cp(s, size, pos, len0);
+            if (is_cjk_kana(c0)) {
+                flush_gap(pos);
+                [[maybe_unused]] const size_t cjk_start = pos;
+                [[maybe_unused]] bool all_word = true;
+                if constexpr (ResplitCjk) {
+                    all_word = (c0 >= 0x4E00u) || ((table[c0] & kLetterOrMark) != 0);
+                }
+                size_t q = pos + len0;
+                while (q < size) {
+                    const uint8_t nb = s[q];
+                    if (nb < 0xE3 || nb > 0xE9 || q + 2 >= size) break;
+                    if (((uint32_t) (s[q + 1] ^ 0x80) | (uint32_t) (s[q + 2] ^ 0x80)) >= 0x40u) break;
+                    const uint32_t nc = ((uint32_t) (nb & 0x0F) << 12) | ((uint32_t) (s[q + 1] & 0x3F) << 6) |
+                                        (uint32_t) (s[q + 2] & 0x3F);
+                    if (!is_cjk_kana(nc)) break;
+                    if constexpr (ResplitCjk) {
+                        if (nc < 0x4E00u && !(table[nc] & kLetterOrMark)) all_word = false;
+                    }
+                    q += 3;
+                }
+                if constexpr (ResplitCjk) {
+                    if (!all_word) {
+                        bool cjk_gap = false;
+                        size_t p = cjk_start;
+                        while (p < q) {
+                            const DecodedCp cc = peek_cp(s, q, table, p);
+                            const size_t nxt = match_words_at<false>(s, q, table, p, cc);
+                            if (nxt > p) {
+                                if (cjk_gap) {
+                                    ends.push_back(p);
+                                    cjk_gap = false;
+                                }
+                                ends.push_back(nxt);
+                                p = nxt;
+                            } else {
+                                cjk_gap = true;
+                                p = cc.next;
+                            }
+                        }
+                        if (cjk_gap) ends.push_back(q);
+                        pos = q;
+                        continue;
+                    }
+                }
+                pos = q;
+                ends.push_back(pos);
+                continue;
+            }
+            const uint16_t fl0 = table[c0];
+            if (fl0 & kNumber) {
+                flush_gap(pos);
+                if constexpr (RightAlignDigits) {
+                    pos = emit_digits_right3(s, size, table, pos, pos + len0, ends);
+                } else {
+                    pos = emit_digits_left3(s, size, table, pos + len0, ends);
+                }
+                continue;
+            }
+            cur = {c0, fl0, pos + len0};
+        }
+
+        const size_t nxt = match_words_at<true>(s, size, table, pos, cur);
+        if (nxt > pos) {
+            flush_gap(pos);
+            ends.push_back(nxt);
+            pos = nxt;
+        } else {
+            if constexpr (GroupUnmatched) {
+                in_gap = true;
+            } else {
+                ends.push_back(cur.next);
+            }
+            pos = cur.next;
+        }
+    }
+    flush_gap(size);
+}
+
 }  // namespace
 
 const uint16_t* cpt_flag_table() {
@@ -429,45 +788,12 @@ const uint16_t* cpt_flag_table() {
     return table.data();
 }
 
-size_t match_words(const std::vector<uint32_t>& cps, const std::vector<uint16_t>& fl, size_t p, size_t end) {
-    const auto word = [&](size_t i) { return i < end && (fl[i] & (kLetter | kMark)) != 0; };
-    const auto mark = [&](size_t i) { return i < end && (fl[i] & (kPunctuation | kSymbol)) != 0; };
-    const auto space = [&](size_t i) { return i < end && (fl[i] & kWhitespace) != 0; };
-    const auto newline = [&](size_t i) { return i < end && (cps[i] == '\r' || cps[i] == '\n'); };
-    const uint32_t c0 = cps[p];
-    if (ascii_punct(c0) && p + 1 < end && ascii_letter(cps[p + 1])) {
-        size_t q = p + 1;
-        while (q < end && ascii_letter(cps[q])) ++q;
-        return q;
+void pretok_cjk_words(const char* text, size_t size, std::vector<size_t>& ends, CjkWordMode mode) {
+    if (mode == CjkWordMode::Right3Direct) {
+        pretok_cjk_stream<true, false, false>(text, size, ends);
+    } else {
+        pretok_cjk_stream<false, true, true>(text, size, ends);
     }
-    const bool lead = c0 != '\r' && c0 != '\n' && (fl[p] & (kLetter | kPunctuation | kSymbol)) == 0;
-    if (lead && word(p + 1)) {
-        size_t q = p + 1;
-        while (word(q)) ++q;
-        return q;
-    }
-    if (word(p)) {
-        size_t q = p;
-        while (word(q)) ++q;
-        return q;
-    }
-    const size_t m = c0 == ' ' && mark(p + 1) ? p + 1 : p;
-    if (mark(m)) {
-        size_t q = m;
-        while (mark(q)) ++q;
-        while (newline(q)) ++q;
-        return q;
-    }
-    if (!space(p)) return p;
-    size_t run = p;
-    size_t last_newline = end;
-    while (space(run)) {
-        if (newline(run)) last_newline = run;
-        ++run;
-    }
-    if (last_newline != end) return last_newline + 1;
-    if (run == end) return run;
-    return run - p >= 2 ? run - 1 : run;
 }
 
 }  // namespace basalt::program::tokenizer

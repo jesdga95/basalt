@@ -24,6 +24,7 @@
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
+#include "models/deepseek41/stq_peer_prefill.hpp"
 #include "basalt/core/expert_tier.hpp"
 
 #include <cuda_runtime.h>
@@ -111,10 +112,12 @@ public:
             int can = 0;
             cudaDeviceCanAccessPeer(&can, dev_[0], dev_[1]);
             peer_ = can != 0;
-            if (cudaMallocHost((void**) &h_x_, C * kHcMult * n * sizeof(float)) != cudaSuccess ||
-                cudaMallocHost((void**) &h_c_, C * kHcCoef * sizeof(float)) != cudaSuccess) {
-                err = "out of pinned memory for the split hand-off";
-                return false;
+            if (!peer_ && dev_[0] != dev_[1]) {
+                if (cudaMallocHost((void**) &h_x_, C * kHcMult * n * sizeof(float)) != cudaSuccess ||
+                    cudaMallocHost((void**) &h_c_, C * kHcCoef * sizeof(float)) != cudaSuccess) {
+                    err = "out of pinned memory for the split hand-off";
+                    return false;
+                }
             }
         }
         const size_t q8 = std::max<size_t>(kernels::native_q8_1_bytes((int) std::max<size_t>(cols, n), 8), 1 << 16);
@@ -231,19 +234,27 @@ public:
 
     void open_split_shares(int total_tokens) override {
         if (nc_ < 2 || dev_[0] == dev_[1] || total_tokens < kMinSplitShareTokens) return;
-        if (split_share_[0] || split_share_[1]) return;
+        if (split_share_[0] || split_share_[1] || split_stq_[0] || split_stq_[1]) return;
         const size_t slot = m_.prompt_host().slot;
         if (slot == 0) return;
-        // EXL3/STQ layers run their own prompt path instead of MMQ PeerShare; skip unused staging.
         bool all_exl3 = !m_.pack().experts.empty();
-        for (const ExpertLayer& e : m_.pack().experts) {
+        bool any_exl3 = false;
+        uint64_t max_stq_blob[2] = {0, 0};
+        for (size_t il = 0; il < m_.pack().experts.size(); ++il) {
+            const ExpertLayer& e = m_.pack().experts[il];
             bool exl3 = kernels::cpu::exl3_supported(e.gu_type) || kernels::cpu::stq_pair_supported(e.gu_type);
             if (!exl3)
                 for (int t : e.expert_gu_type)
                     if (kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t)) { exl3 = true; break; }
-            if (!exl3) { all_exl3 = false; break; }
+            if (exl3) {
+                any_exl3 = true;
+                const int c = m_.card_of((int) il);
+                for (int i = 0; i < g_.n_expert; ++i)
+                    max_stq_blob[(size_t) c] = std::max<uint64_t>(max_stq_blob[(size_t) c], e.blob_size(i));
+            } else {
+                all_exl3 = false;
+            }
         }
-        if (all_exl3) return;
         const double macs = 3.0 * (double) g_.n_embd * (double) g_.n_ff_exp;
         const core::DeviceRates r[2] = {core::device_rates(dev_[0]), core::device_rates(dev_[1])};
         prefill::ShareRates rates[2]{};
@@ -255,14 +266,48 @@ public:
             rates[c].rows1 = rp.sm_hz * prefill::kMmqMacsPerSmCycle / macs;
             rates[c].sm_hz0 = rm.sm_hz;
         }
-        const int64_t pairs = (int64_t) std::min(cap_, total_tokens) * (int64_t) g_.n_used;
-        uint64_t ahead_need[2] = {0, 0};
         uint64_t floor_c[2] = {0, 0};
         for (int c = 0; c < 2; ++c) {
-            if (pairs >= prefillp::kAheadPairs) ahead_need[c] = prefillp::ahead_bytes(m_.prompt_dims());
             std::string te;
             if (const core::ExpertTier* t = op_[c] ? op_[c]->expert_tier(te) : nullptr) floor_c[c] = t->free_floor();
         }
+        if (any_exl3) {
+            const int max_t = std::min(cap_, total_tokens);
+            for (int c = 0; c < 2; ++c) {
+                if (max_stq_blob[c] == 0) continue;
+                std::string te;
+                if (const core::ExpertTier* t = op_[c] ? op_[c]->expert_tier(te) : nullptr; t && t->peer()) continue;
+                const int p = 1 - c;
+                StqPeerPrefill::Dims d;
+                d.main_device = dev_[c];
+                d.peer_device = dev_[p];
+                d.n_embd = g_.n_embd;
+                d.n_ff = g_.n_ff_exp;
+                d.max_tokens = max_t;
+                d.max_rows = (int64_t) max_t * g_.n_used;
+                d.max_blob_bytes = (size_t) max_stq_blob[c];
+                d.peer_reserve_bytes = std::max(kSplitShareHeadroom, floor_c[p]);
+                d.enable_reduce = true;
+                d.allow_fp16_x = true;
+                auto sp = std::make_unique<StqPeerPrefill>();
+                std::string ignore;
+                if (!sp->open(d, ignore)) continue;
+                split_stq_[c] = std::move(sp);
+                if (cd_[c].ffn) cd_[c].ffn->set_split_stq(split_stq_[c].get(), rates[c]);
+            }
+            if (split_stq_[0] || split_stq_[1])
+                basalt::log::info("basalt deepseek41",
+                                  "split prompt StqPeerPrefill: card 0->1 %s%s, card 1->0 %s%s (up to %d tokens)",
+                                  split_stq_[0] ? "active" : "off",
+                                  (split_stq_[0] && split_stq_[0]->has_reduce()) ? "+reduce" : "",
+                                  split_stq_[1] ? "active" : "off",
+                                  (split_stq_[1] && split_stq_[1]->has_reduce()) ? "+reduce" : "", max_t);
+        }
+        if (all_exl3) return;
+        const int64_t pairs = (int64_t) std::min(cap_, total_tokens) * (int64_t) g_.n_used;
+        uint64_t ahead_need[2] = {0, 0};
+        for (int c = 0; c < 2; ++c)
+            if (pairs >= prefillp::kAheadPairs) ahead_need[c] = prefillp::ahead_bytes(m_.prompt_dims());
         const auto make_dims = [&](int lrows, int bufs) {
             prefill::PeerShare::Dims d;
             d.n_embd = g_.n_embd;
@@ -307,12 +352,18 @@ public:
     }
 
     void close_split_shares() override {
-        if (!split_share_[0] && !split_share_[1]) return;
+        if (!split_share_[0] && !split_share_[1] && !split_stq_[0] && !split_stq_[1]) return;
         sync_streams();
-        for (int c = 0; c < nc_; ++c)
-            if (cd_[c].ffn) cd_[c].ffn->set_split_share(nullptr, {});
+        for (int c = 0; c < nc_; ++c) {
+            if (cd_[c].ffn) {
+                cd_[c].ffn->set_split_share(nullptr, {});
+                cd_[c].ffn->set_split_stq(nullptr, {});
+            }
+        }
         split_share_[0].reset();
         split_share_[1].reset();
+        split_stq_[0].reset();
+        split_stq_[1].reset();
     }
 
     bool left_rows() const override { return left_rows_; }
@@ -790,7 +841,7 @@ private:
                     router(nx, wf(il, "ffn_gate_inp.weight"), bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st);
                 }
                 if (cd.ffn) {
-                    cd.ffn->prepare_routed(il, Tf, cd.ids, st);
+                    cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx);
                     if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
                     if (!cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
                 } else {
@@ -889,6 +940,7 @@ private:
     int dev_[2] = {0, 0};
     Card cd_[2];
     std::unique_ptr<prefill::PeerShare> split_share_[2];   // [0]: card 0->1, [1]: card 1->0 temporary prompt helpers
+    std::unique_ptr<StqPeerPrefill> split_stq_[2];         // [0]: card 0->1, [1]: card 1->0 temporary STQ prompt helpers
     std::vector<cudaEvent_t> ev_;
     cudaEvent_t ev_link_ = nullptr;   // card 0's part, queued to the hand-off (recorded on card 0)
     cudaEvent_t ev_in_ = nullptr;     // card 1's part: its span's start (recorded and timed on card 1)

@@ -166,6 +166,15 @@ void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
 /// times d_x d_w into fp32, in one fixed order (src/kernels/cuda/native_mmvq_mx.cu). n_out a multiple of 16, any ncols;
 /// every column bitwise equal to a single-column call.
 void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+/// Two equal-shape MXFP8 matrices sharing one Q8_1 activation buffer in one launch: each output is bitwise equal to its
+/// own native_mxfp8_mmvq call.
+void native_mxfp8_mmvq_pair(const void* weights0, const void* weights1, const void* x_q8_1, float* y0, float* y1,
+                            int n_in, int n_out, int ncols, void* stream);
+/// Block-diagonal MXFP8 (type 46): n_groups contiguous [n_out x n_in] matrices in `weights`, each multiplied by its
+/// own slice of each column of `x_q8_1` (column c, group g at (c * n_groups + g) * (n_in / 32) blocks) and written to
+/// y[c * n_groups * n_out + g * n_out .. + n_out). Bitwise equal to one native_mxfp8_mmvq call per (column, group).
+void native_mxfp8_mmvq_grouped(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int n_groups,
+                               int ncols, void* stream);
 void native_bf16_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 
 bool native_mmvq_supported(int ggml_type) noexcept;

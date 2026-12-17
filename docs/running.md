@@ -62,8 +62,8 @@ park the same conversation again. On displacement the RAM cache can reuse an ima
 images and checkpoints. It becomes the newest park; restoring it uses the older capture's running state, which need
 not be bitwise identical to the outgoing state.
 
-The engine tokenizes every prompt and matches it against what each slot holds. A reply the client sends back unchanged continues the
-slot's own tokens even when the model wrote it in other pieces than the tokenizer cuts the same bytes into (not with images).
+The engine tokenizes every prompt and matches it against what each slot holds, its checkpoints and the parked conversations. A reply
+the client sends back unchanged continues them even when the model wrote it in other pieces than the tokenizer cuts (not with images).
 
 ### Session affinity
 
@@ -122,11 +122,17 @@ The API's `timings` object and the matching `done`-line values are request-level
 
 When the engine reports decode windows, `timings.decode_windows` counts them and `timings.decode_window_tokens` counts output tokens from those passes. Dividing the latter by the former gives the server log's `dl` before rounding. The counts include prompt-lookup windows and are independent of draft acceptance.
 
+When the engine reports its net read time, `timings.read_ms` is the prompt read from the engine's RESUME to the read's end, the conversation restore's time left out, summed over the request's engine runs, and `timings.read_per_second` counts the newly read tokens per second of it. An engine that reports no read time leaves both out.
+
 The engine's own `basalt ...` lines go to `~/.cache/basalt/<id>/engine.log`, one folder per model file (`<id>` is 16 hex digits
 taken from the file); `[server] engine log: PATH` names it at start. A log of 10 MiB or more moves to `engine.log.1` at the
 next start. Each line starts with the local time the server received it, `MM-DD HH:MM:SS`. When RAM admission closes, the engine says so once
 at warn level with the free RAM, the amount it needed and which tier closed, and again when it opens, with the count of refusals; the
-stats page and `/metrics` (`basalt_conversation_parking_refused_total`) carry the count since startup. An engine that dies of a fault or an unhandled exception writes a `basalt crash: error: ...` line (the fault, the stage
+stats page and `/metrics` (`basalt_conversation_parking_refused_total`) carry the count since startup, and
+`basalt_conversation_parking_decisions_total{decision=...}` names which gate turned each park away, in the words the
+engine's own `CONV` line prints. `/metrics` also carries the page-lock: `basalt_conversation_cache_locked_bytes` what
+the tier holds locked now, and `basalt_conversation_cache_lock_skipped_bytes_total` what the cap or the OS left
+unlocked since startup - a park whose lock was refused still parked, only slower to bring back. An engine that dies of a fault or an unhandled exception writes a `basalt crash: error: ...` line (the fault, the stage
 it was in) and the server's warning quotes it with the exit status. The folder also holds the conversation
 cache. Nothing is unpacked from the model file: the server reads the tokenizer from its sections, and the engine and `basalt-vision`
 read the vision projector inside it.
@@ -234,13 +240,14 @@ they were made with, and checked by hash; a bad file is deleted. The folder is c
 write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
 A model that goes to sleep writes its conversations first.
 
-A conversation is whole in RAM on its way to the disk, from its copy off the card until its files are written, and again when it is
-read back. `--conversation-cache-disk-queue-mib` (default 4096, about 350K tokens of Qwen4-35B-A3B with int8 KV) is the most RAM the conversations on their way to the disk hold at
-one time; one larger than that is not stored. Raise it for a longer context (a million tokens of Qwen4-35B-A3B with int8 KV are about
-12 GiB), or lower it to keep that RAM free. It is a ceiling, not a reservation: a conversation is copied only while that much RAM is
-free above `conversation-cache-min-free-mib`, and the RAM is given back once the files are written. A conversation larger than the
-whole budget is not stored either. The log says so when the queue or the budget (it names the setting), the RAM or the volume keeps a
-conversation off the disk.
+The disk budget and the write queue have separate limits. `--conversation-cache-disk-queue-mib` (default 4096)
+caps the RAM held by all queued snapshots, including the one being written. A whole snapshot must fit in the
+queue and in free RAM above the guard. The writer releases that RAM after the write. For example, a million
+Qwen4-35B-A3B tokens with int8 KV take about 12 GiB. A queue of 16384 MiB can hold one such snapshot if enough
+RAM and disk space are available. The limit reserves no memory.
+
+Zero disables queueing. A supported session can still write directly under memory pressure as described below.
+To disable disk caching, set `--conversation-cache-disk-mib 0`. Check the log for the limit that prevented a save.
 
 Qwen3.8-Flash-Next writes a conversation whose whole image free RAM does not admit to the disk tier from the session a few MiB at a
 time, and reads one that does not fit whole in free RAM with its K/V going from the files straight into the session: neither needs RAM
@@ -367,8 +374,8 @@ Basalt refuses settings that would leave the machine without memory, and never s
 - The automatic RAM copy leaves the adaptive swaps' free places room beside the experts, so they need no setting of
   their own. An explicit `--resident-budget-gib` within the places' own size of the RAM room gives back the coldest
   experts for them: an evicted expert with nowhere to go is not evicted at all, and the tier moves nothing.
-- A page-locked RAM copy plans against what the machine will pin, not only the free RAM: the automatic copy (no
-  `--resident-budget-gib`) also caps its whole arena (the experts, the adaptive swaps' free places and the prompt
+- On Windows and WSL2, a page-locked RAM copy plans against what the machine will pin, not only the free RAM: the automatic
+  copy (no `--resident-budget-gib`) also caps its whole arena (the experts, the adaptive swaps' free places and the prompt
   path's lend region) at 45% of the machine's total RAM. When the cap holds the whole expert set and the places, the
   lend region stays in what the cap leaves, on a single card only (with `--gpu-mode peer` or another card's experts the
   complement and the places are pinned alone under the cap, no lend region); otherwise the hottest experts are kept up to the cap, the rest are read
@@ -417,7 +424,8 @@ video budget, 12,288 image tokens for Qwen4-35B-A3B, else 8192), and each pair o
 phone's portrait clip arrives sideways.
 
 Decoding uses FFmpeg 6, 7, 8 or 9 from the machine ([platforms](platforms.md#ffmpeg-for-video)). At start the server prints
-`video  on, FFmpeg 8 (...)`, or `video  off` with the reason, and then a video is refused with that reason. A video may be 1 GiB.
+`video  on, FFmpeg 8 (...)`, or `video  off` with the reason, and then a video is refused with that reason. A video may be 1 GiB, in a container that holds the whole video (MP4/MOV,
+Matroska/WebM, AVI, MPEG-PS/TS, Ogg, FLV, WMV, MXF, raw H.264/HEVC/AV1 and similar); playlists, manifests and scripts are refused.
 
 Qwen3.8-Flash-Next's frames decode on the encoder's GPU with NVDEC (H.264, HEVC, AV1, VP9 and the older codecs FFmpeg's NVDEC takes); a stream NVDEC
 refuses decodes on the CPU, with the same pixels. Qwen3.8-27B's frames always decode on the CPU. With `dynamic` the expert cache lends NVDEC the memory for the decode when no

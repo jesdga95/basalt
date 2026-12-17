@@ -16,6 +16,7 @@
 #include "basalt/kernels/cpu/swiglu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/compiler.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -124,16 +125,19 @@ const uint8_t kExl3Slot[32] = {
 bool exl3_isa_ok(Exl3Isa isa) {
     if (isa == Exl3Isa::scalar) return true;
     if (isa == Exl3Isa::avx2) return cpu_avx2_ok();
-    return cpu_avx512_ok();
+    if (isa == Exl3Isa::avx512) return cpu_avx512_ok();
+    if (isa == Exl3Isa::neon) return platform::kArm64;
+    return false;
 }
 Exl3Isa exl3_isa() {
     static const Exl3Isa isa = exl3_isa_ok(Exl3Isa::avx512) ? Exl3Isa::avx512
                              : exl3_isa_ok(Exl3Isa::avx2)   ? Exl3Isa::avx2
+                             : exl3_isa_ok(Exl3Isa::neon)   ? Exl3Isa::neon
                                                             : Exl3Isa::scalar;
     return isa;
 }
 const char* exl3_isa_name(Exl3Isa isa) {
-    return isa == Exl3Isa::avx512 ? "avx512" : isa == Exl3Isa::avx2 ? "avx2" : "scalar";
+    return isa == Exl3Isa::avx512 ? "avx512" : isa == Exl3Isa::avx2 ? "avx2" : isa == Exl3Isa::neon ? "neon" : "scalar";
 }
 
 int exl3_step_end(int k2, int t) noexcept {
@@ -171,7 +175,7 @@ void exl3_dequant_inner(int type, const uint8_t* w, int n_in, int n_out, float* 
 }
 
 void exl3_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
-    if (isa != Exl3Isa::scalar) {
+    if (isa == Exl3Isa::avx2 || isa == Exl3Isa::avx512) {
         exl3_detail::prep_avx2(x, suh_f16, n, a);
         return;
     }
@@ -207,7 +211,13 @@ void exl3_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3A
 }
 
 void stq_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
-    if (isa != Exl3Isa::scalar) {
+    if constexpr (platform::kArm64) {
+        if (isa == Exl3Isa::neon) {
+            exl3_detail::prep_stq_neon(x, suh_f16, n, a);
+            return;
+        }
+    }
+    if (isa == Exl3Isa::avx2 || isa == Exl3Isa::avx512) {
         exl3_detail::prep_stq_avx2(x, suh_f16, n, a);
         return;
     }
@@ -229,7 +239,13 @@ void stq_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3Ac
 }
 
 void exl3_finish(Exl3Isa isa, float* v, const uint8_t* svh_f16, int r0, int r1) {
-    if (isa != Exl3Isa::scalar) {
+    if constexpr (platform::kArm64) {
+        if (isa == Exl3Isa::neon) {
+            exl3_detail::finish_neon(v, svh_f16, r0, r1);
+            return;
+        }
+    }
+    if (isa == Exl3Isa::avx2 || isa == Exl3Isa::avx512) {
         exl3_detail::finish_avx2(v, svh_f16, r0, r1);
         return;
     }

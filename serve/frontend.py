@@ -24,7 +24,7 @@ from serve.output_parser import CodeTracker, JsonPrefix, OutputParser, ends_in_a
 from serve.tool_calls import (CALL_END, CALL_START, FUNC_END, FUNC_START, PARAM_END, PARAM_START,  # noqa: F401
                               THINK_END, THINK_QUOTE_WINDOW, Event, ToolCall, _APOSTROPHE, _DQUOTE, _QUOTE_OPENERS,
                               _QUOTED_OPEN, _closes_again, _decode_param, _deref, _full_close_end, _hold_prefixes,
-                              _is_string_choice_union, _param_end_info, _tail, _text_kinds, _tool_properties,
+                              _is_string_choice_union, _param_end_info, _string_object_union, _tail, _text_kinds, _tool_properties,
                               _union_variants, call_end, forced_call, hold_back, param_end, parse_tool_call,
                               tool_choice_of)
 
@@ -115,6 +115,7 @@ VIDEO_OPTIONS = ("fps", "max_frames")         # a video part's own sampling, as 
 # for each (minimal is thinking off for a template with no such level: Service.thinking_kwargs)
 EFFORT = {"none": None, "off": None, "minimal": "minimal", "disabled": None, "false": None, "no_think": None,
           "low": "low", "medium": "medium", "high": "high", "xhigh": "max", "max": "max", "maximum": "max"}
+EFFORT_TIERS = ("max", "xhigh", "high", "medium", "low", "minimal")   # the tiers a client names, highest first
 
 
 def effort_kwargs(value) -> dict:
