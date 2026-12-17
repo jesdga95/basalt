@@ -516,14 +516,25 @@ int guard_pause_cases() {
     ram_guard_pause(true);
     ram_guard_pause(false);
     check("floor 0, unpaused: the level is ok", ram_guard_level() == RamLevel::Ok);
+    constexpr uint64_t high_floor = ~0ull >> 1;
     ram_guard_pause(true);
-    start_ram_guard(~0ull >> 1);   // every reading below the floor
+    start_ram_guard(high_floor);   // every reading below the floor
     std::this_thread::sleep_for(std::chrono::milliseconds(350));
-    check("paused, readings below the floor: the level stays ok", ram_guard_level() == RamLevel::Ok);
+    uint64_t avail = 0;
+    uint64_t sampled_floor = high_floor;
+    uint64_t configured_floor = 0;
+    const RamLevel paused_level = ram_guard_level(&avail, &sampled_floor);
+    ram_guard_level(nullptr, &configured_floor);
+    check("paused, readings below the floor: the level stays ok", paused_level == RamLevel::Ok);
+    check("... configured floor is high", configured_floor == high_floor);
+    check("... sampled floor stays zero", sampled_floor == 0);
     const uint64_t drops = ram_guard_drops();
     ram_guard_pause(false);
-    check("unpaused below the floor: low at once", ram_guard_level() != RamLevel::Ok);
+    sampled_floor = 0;
+    const RamLevel unpaused_level = ram_guard_level(&avail, &sampled_floor);
+    check("unpaused below the floor: low at once", unpaused_level != RamLevel::Ok);
     check("... counted as one drop", ram_guard_drops() == drops + 1);
+    check("... sampled floor changes to high", sampled_floor == high_floor);
     start_ram_guard(0);
     ram_guard_pause(true);
     ram_guard_pause(false);

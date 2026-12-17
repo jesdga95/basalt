@@ -167,10 +167,10 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 | `ple-inflight` | entry or engine | integer, at least 1 | 256 | Qwen4-35B-A3B. Outstanding SSD reads of the n-gram table with `ple-io direct`. |
 | `expert-cache` | entry or engine | `auto` or a count | `auto` | Expert blobs kept in VRAM. `auto` takes what fits after weights, session and reserve. A count is honoured exactly or the start is refused with a one-line message (what fits, the free VRAM, the reserve); it is never trimmed. |
 | `ram-reserve-mib` | entry or engine | MiB | 2048 | RAM left free for the rest of the system. The expert tiers take what is above it after the engine's own host buffers, and the serving RAM guard holds it. `0` keeps nothing and turns the guard off. [memory floors](../running.md#memory-floors) |
-| `adapt-every` | entry or engine | windows | 1 on a server, 4 with `gpu-mode split` (`0` = off) | Flash-Next only. An adaptive round every N windows. [adaptive](adaptive.md) |
-| `adapt-swaps` | entry or engine | integer | 96 (`0` = off) | Flash-Next only. Most experts one round swaps into the main GPU. [adaptive](adaptive.md) |
-| `peer-adapt-swaps` | entry or engine | integer | `adapt-swaps` | Flash-Next only. Most experts one round swaps into the peer card. |
-| `adapt-decay` | entry or engine | number | 0.85 (0.7 with `gpu-mode split`) | Flash-Next only. Factor applied to routing counts after each round. [adaptive](adaptive.md) |
+| `adapt-every` | entry or engine | windows | 1 on a server, 4 with `gpu-mode split` (`0` = off) | Qwen3.8-Flash-Next and Qwen4-35B-A3B. An adaptive round every N windows. [adaptive](adaptive.md) |
+| `adapt-swaps` | entry or engine | integer | 96 (`0` = off) | Qwen3.8-Flash-Next and Qwen4-35B-A3B. Most experts one round swaps into the main GPU. [adaptive](adaptive.md) |
+| `peer-adapt-swaps` | entry or engine | integer | `adapt-swaps` | Qwen3.8-Flash-Next and Qwen4-35B-A3B. Most experts one round swaps into the peer card. |
+| `adapt-decay` | entry or engine | number | 0.85 (0.7 with `gpu-mode split`) | Qwen3.8-Flash-Next and Qwen4-35B-A3B. Factor applied to routing counts after each round. [adaptive](adaptive.md) |
 
 ## Prompt processing
 

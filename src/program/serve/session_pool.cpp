@@ -154,6 +154,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     const uint64_t floor = std::max({(uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0,
                                      basalt::platform::ram_reserve()});
     const bool keep = o.conversation_cache_min_tokens <= 0 || tokens >= o.conversation_cache_min_tokens;
+    if (!keep) ++park_figures.not_stored;   // below the token minimum: never stored, and until now silent
     const size_t warm_credit = park_warm_credit(tokens, active_slot());
     const bool merge_solo = b == 0 && slot0_solo() && solo_cvec() == cvec;
     bool to_ram = keep && slot_park_fits(est, cks, merge_solo, warm_credit) &&
@@ -177,7 +178,12 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
                     });
             }
             bytes = image.bytes();
-            conversations->put_slot(std::move(image), bs.size());
+            const auto lock = conversations->put_slot(std::move(image), bs.size());
+            if (lock.skipped)
+                basalt::log::warn("basalt serve", "KV pool: %s's parked conversation page-locked %llu MiB of the %llu MiB asked; %llu MiB skipped (the lock cap or the OS refused it)",
+                                  who.c_str(), (unsigned long long) (lock.locked >> 20),
+                                  (unsigned long long) ((lock.locked + lock.skipped) >> 20),
+                                  (unsigned long long) (lock.skipped >> 20));
             for (auto& sc : conversations->take_spilled())
                 if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec)) disk.put(std::move(sc), disk_queue_cap());
         } else {
@@ -255,9 +261,11 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
     if (r.status != basalt::model::Status::Refused) return r;
     bool noted = false;
     for (const auto& idle : pool_idle(b, solo)) {
-        if (!noted)
+        if (!noted) {
             basalt::log::info("basalt serve", "KV pool short: slot %d needs %lld positions; idle conversations leave VRAM (%s)", b,
                               (long long) positions, s.kv_pool_line().c_str());
+            ++park_figures.yield_short;
+        }
         noted = true;
         bool beside_failed = false;
         pool_park(idle.second, false, &beside_failed);
