@@ -85,7 +85,7 @@ model::KvFloorAt floor_at(const Options& o, const core::ModelGeometry& g, const 
         if (draft == nullptr) return 0;
         const auto store = [&](int64_t slot) { return core::MtpDrafter::store_floor_bytes(*draft, want, slot, o.spec, o.mtp_window, gran, cells); };
         if (stores) return store(want) + (own ? store(-1) : 0);
-        return own ? core::qsa_kv_floor_bytes(*draft, want, 1, false, gran, cells, true) : 0;
+        return own ? core::MtpDrafter::working_floor_bytes(*draft, want, o.spec, o.mtp_window, gran, cells) : 0;
     };
     const auto conv = [&o, &g, drafter, elastic, want, lo, hi, gran](bool own) {
         return [&o, &g, drafter, elastic, want, lo, hi, gran, own](int64_t q) {
@@ -101,7 +101,7 @@ model::KvFloorAt floor_at(const Options& o, const core::ModelGeometry& g, const 
     const int64_t base = std::min(elastic, want);
     c.held = core::session_kv_floor_bytes(g, want, lo, hi, true, gran, base) +
              (draft == nullptr ? 0 : stores ? core::MtpDrafter::store_floor_bytes(*draft, want, -1, o.spec, o.mtp_window, gran, base)
-                                            : core::qsa_kv_floor_bytes(*draft, want, 1, false, gran, base, true));
+                                            : core::MtpDrafter::working_floor_bytes(*draft, want, o.spec, o.mtp_window, gran, base));
     return c;
 }
 
@@ -457,12 +457,12 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
 
     // Without a layer split the solo session doubles as slot 0.
     size_sessions(c, g, want, kv_floor_elastic, o.serve ? sessions - 1 : 0);
-    // KV streaming (--kv-resident): every session's K/V, and the drafter's, page-locked in RAM. What one card's start has
+    // Streamed target K/V and the MTP ring's backing are page-locked in RAM. What one card's start has
     // registered by the time it sizes its cache (the n-gram table read from RAM, the embedding, the block drafter's
     // codebooks, those K/V copies) costs that card the mapping's page tables out of the free memory the cache is sized from.
+    if (mtp_on) p.host.pinned += core::MtpDrafter::host_bytes(k.draft, want, spec, o.mtp_window, std::max(o.batch, 0));
     if (!split) {
-        p.host.pinned += (uint64_t) (o.serve ? sessions : 1) * core::session_host_bytes(g, want) +
-                         (mtp_on ? core::MtpDrafter::host_bytes(k.draft, want, spec, o.mtp_window, std::max(o.batch, 0)) : 0);
+        p.host.pinned += (uint64_t) (o.serve ? sessions : 1) * core::session_host_bytes(g, want);
         const uint64_t ple = ask.req.ple_io == "ram" ? tensor_bytes(tensors, "per_layer_token_embd.weight") : 0;
         c.workspace += core::pin_mapping_bytes(p.host.pinned + ple);
     }

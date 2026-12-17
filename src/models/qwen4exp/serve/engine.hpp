@@ -391,6 +391,7 @@ private:
     bool vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e);
     basalt::model::Result slot_embeddings(int b, const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid);
     int64_t vis_attached_tokens = 0;
+    std::vector<basalt::model::ModelSession::ImageKvHold> vis_kv_holds;
     std::vector<std::pair<int32_t, int32_t>> vram_evicted{};   // (residency index, slot) the shrinks took
     // the stage sides' counterpart of vram_evicted, one per stage (stages[k - 1]); sized in init_verify (kv_side() guards it)
     std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_evicted{};
@@ -557,7 +558,8 @@ private:
     int32_t loan_plan(const PfPart& p, int64_t live, int64_t& chunk);
     void relend();
     bool home_given_up(int64_t live, std::string& e);
-    bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr);
+    bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr,
+                      const std::function<bool(std::string&)>& before_reclaim = {});
     int64_t min_loan_chunk() const;   // the smallest chunk a prompt loan is planned for
     int64_t cache_floor_slots();
     int64_t lend_floor_slots(const PfPart& p, int64_t chunk, const basalt::core::ExpertCache& cache);

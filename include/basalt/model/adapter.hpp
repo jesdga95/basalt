@@ -501,6 +501,10 @@ public:
         return {Status::NotImplemented, "this model reads no video"};
     }
     virtual bool reads_patches() const { return false; }
+    /// The sessions' positions to keep while encoding pictures, indexed by slot. The encoder may borrow spare KV
+    /// backing; active sessions also keep room for their next window.
+    struct ImageKvHold { int64_t positions = 0; bool active = false; };
+    virtual void images_begin(const std::vector<ImageKvHold>& holds) { (void) holds; }
     /// A request's pictures are encoded: the encoder gives its memory back.
     virtual void images_done() {}
     /// Feeds `n_rows` embedding rows (from encode_image) at positions pos.. instead of token embeddings; `grid` as
