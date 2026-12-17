@@ -480,7 +480,7 @@ std::atomic<bool> g_guard_on{false};
 std::atomic<RamLevel> g_guard_level{RamLevel::Ok};
 std::atomic<uint64_t> g_guard_floor{0};
 std::atomic<uint64_t> g_guard_drops{0};
-std::atomic<bool> g_guard_paused{false};
+RamGuardEpoch g_guard_epoch;
 std::mutex g_guard_mu;   // the reading behind the level
 uint64_t g_guard_avail = 0;
 MemoryStalls g_guard_stalls;
@@ -488,9 +488,8 @@ std::mutex g_judge_mu;   // one judgement at a time: the guard's thread, or an u
 RamLevel g_judged = RamLevel::Ok;   // the level the last judgement left (under g_judge_mu)
 BelowFloorClock g_below;            // how long the reading has been below the floor (under g_judge_mu)
 
-// Judges the reading `avail` against the floor: sets the level, counts a drop below the floor, logs a change.
+// Judges the reading against the floor under g_judge_mu: sets the level, counts drops and logs changes.
 void guard_judge(uint64_t avail) {
-    std::lock_guard<std::mutex> judge(g_judge_mu);
     const uint64_t floor = g_guard_floor.load();
     const uint64_t hard = ram_hard_floor(floor);
     // the stall reading only matters below the floor
@@ -572,7 +571,8 @@ void start_ram_guard(uint64_t floor_bytes) {
         auto last_reclaim = std::chrono::steady_clock::now();
 #endif
         for (;;) {
-            if (g_guard_paused.load()) {
+            const uint64_t epoch = g_guard_epoch.sample();
+            if (RamGuardEpoch::paused(epoch)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 continue;
             }
@@ -601,7 +601,10 @@ void start_ram_guard(uint64_t floor_bytes) {
                 }
             }
 #endif
-            guard_judge(avail);
+            {
+                std::lock_guard<std::mutex> judge(g_judge_mu);
+                if (g_guard_epoch.accepts(epoch)) guard_judge(avail);
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     }).detach();   // runs for the life of the process
@@ -620,15 +623,14 @@ RamLevel ram_guard_level(uint64_t* avail, uint64_t* floor, MemoryStalls* stalls)
 uint64_t ram_guard_drops() { return g_guard_drops.load(); }
 
 void ram_guard_pause(bool paused) {
-    if (paused) {
-        g_guard_paused = true;
-        return;
-    }
-    if (g_guard_paused.load()) {
-        std::lock_guard<std::mutex> judge(g_judge_mu);
+    std::lock_guard<std::mutex> judge(g_judge_mu);
+    if (paused == RamGuardEpoch::paused(g_guard_epoch.sample())) return;
+    if (!paused) {
         g_below = BelowFloorClock{};   // a sleep is not time spent below the floor
+        // Publish the fresh judgement before a new polling period begins.
+        if (g_guard_on.load()) guard_judge(available_memory());
     }
-    if (g_guard_paused.exchange(false) && g_guard_on.load()) guard_judge(available_memory());
+    g_guard_epoch.set_paused(paused);
 }
 
 }  // namespace basalt::platform

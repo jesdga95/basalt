@@ -2,6 +2,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
+#include "pool_floor_room.hpp"
 #include "../cli/kv_batch.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/log.hpp"
@@ -200,10 +201,9 @@ int Engine::init_verify() {
     for (const auto& xpe : xpeers)
         if (xpe->valid()) ver.add_peer(xpe.get());
     ver.set_cpu_warm(drive.d.pool, drive.d.src);
-    const basalt::core::NativeHead* df_head = last_st != nullptr ? &last_st->head : &native_head;
     if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o), err) ||
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err)) ||
-        (df_on && !dflash2.bind(df_head, n_vocab, err)) ||
+        (df_on && !dflash2.bind(multi_gpu ? &mtp_head : &native_head, n_vocab, err)) ||
         (dm_on && !dmtp.bind(&native_head, n_vocab, err))) {
         basalt::log::error("basalt serve", "%s", err.c_str());
         return 1;
@@ -226,6 +226,49 @@ int Engine::init_verify() {
     if (window_arena_planned != 0 && ver.arena_held() != window_arena_planned)
         basalt::log::warn("basalt serve", "verify window arena %.1f MiB, the expert cache was sized for %.1f MiB",
                           (double) ver.arena_held() / 1048576.0, (double) window_arena_planned / 1048576.0);
+    if (df_on) {   // the windows and the prompt chunks write the block drafter's taps
+        if (!multi_gpu) {
+            for (int st = 0; st < n_stages; ++st)
+                stage_ver(st).set_dflash2_taps(dflash2.taps(0), dflash2.tap_ld(), dflash2.config().targets);
+            sp.set_dflash2_taps(dflash2.taps(1), dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets);
+            if (tp.active && dflash2.tp_on()) {
+                tp.ver.set_dflash2_taps(dflash2.tp_taps(0), dflash2.tap_ld(), dflash2.config().targets, false);
+                tp.sp.set_dflash2_taps(dflash2.tp_taps(1), dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets, false);
+            }
+        } else {
+            auto alloc_mapped_taps = [&](size_t bytes, float*& dev_out) -> bool {
+                float* host = nullptr;
+                if (cudaHostAlloc((void**) &host, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+                    basalt::log::error("basalt serve", "dflash2: layer-split tap allocation failed");
+                    return false;
+                }
+                if (cudaHostGetDevicePointer((void**) &dev_out, host, 0) != cudaSuccess) {
+                    cudaFreeHost(host);
+                    basalt::log::error("basalt serve", "dflash2: layer-split tap mapping failed");
+                    return false;
+                }
+                std::memset(host, 0, bytes);
+                df_tap_hosts.push_back(host);
+                return true;
+            };
+            const size_t dec_bytes = (size_t) ver.max_t() * (size_t) dflash2.tap_ld() * sizeof(float);
+            if (!alloc_mapped_taps(dec_bytes, df_tap_dev[0])) return 1;
+            if (pipe_batch_on && !alloc_mapped_taps(dec_bytes, df_tap_dev[1])) return 1;
+            for (int st = 0; st < n_stages; ++st) {
+                const basalt::core::OnDevice on(st == 0 ? 0 : stages[(size_t) st - 1]->dev);
+                stage_ver(st).set_dflash2_taps(df_tap_dev[0], dflash2.tap_ld(), dflash2.config().targets);
+            }
+            const size_t pf_bytes = (size_t) basalt::core::Dflash2Drafter::kTapRows * (size_t) dflash2.tap_ld() * sizeof(float);
+            df_pf_tap_dev.assign((size_t) n_stages, nullptr);
+            for (int st = 0; st < n_stages; ++st)
+                if (!alloc_mapped_taps(pf_bytes, df_pf_tap_dev[(size_t) st])) return 1;
+            sp.set_dflash2_taps_ring(df_pf_tap_dev, dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets);
+            for (int st = 1; st < n_stages; ++st) {
+                const basalt::core::OnDevice on(stages[(size_t) st - 1]->dev);
+                stages[(size_t) st - 1]->sp.set_dflash2_taps(nullptr, dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets);
+            }
+        }
+    }
     if (dm_on) {   // the DMTP drafter's taps take the same wiring (the two block drafters never load together)
         ver.set_dmtp_taps(dmtp.taps(0), dmtp.tap_ld(), dmtp.config().targets);
         sp.set_dmtp_taps(dmtp.taps(1), dmtp.tap_ld(), basalt::core::DmtpDrafter::kTapRows, dmtp.config().targets);
@@ -237,61 +280,14 @@ int Engine::init_verify() {
         basalt::log::error("basalt serve", "pipelined windows: %s", err.c_str());
         return 1;
     }
+    if (pipe_batch_on && df_on && multi_gpu) {
+        ver_b.set_dflash2_taps(df_tap_dev[1], dflash2.tap_ld(), dflash2.config().targets);
+        const basalt::core::OnDevice on(stages[0]->dev);
+        stage_verb(1).set_dflash2_taps(df_tap_dev[1], dflash2.tap_ld(), dflash2.config().targets);
+    }
     // the window chains: chain A is ver with its stage partner; chain B is ver_b with stages[0]->ver_b (pipe_batch_on only)
     chains_[0] = Chain{&ver, n_stages > 1 ? &stage_ver(1) : nullptr};
     if (pipe_batch_on) chains_[1] = Chain{&ver_b, &stages[0]->ver_b};
-    if (df_on) {   // the windows and the prompt chunks write the block drafter's taps
-        const std::vector<int>& targets = dflash2.config().targets;
-        uint64_t remote_mask = 0;
-        if (multi_gpu) {
-            for (size_t k = 0; k < targets.size() && k < 64; ++k) {
-                const int st = stage_of(targets[k] + 1);
-                const int sdev = st == 0 ? 0 : stages[(size_t) st - 1]->dev;
-                if (sdev != dflash2.device()) remote_mask |= (1ull << k);
-            }
-            if (!dflash2.setup_remote_taps(remote_mask, n_stages, err, pipe_batch_on ? 2 : 1)) {
-                basalt::log::error("basalt serve", "%s", err.c_str());
-                return 1;
-            }
-        }
-        for (int st = 0; st < n_stages; ++st) {
-            const int sdev = (st == 0 || split_same) ? 0 : stages[(size_t) st - 1]->dev;
-            const int64_t lb = st == 0 ? 0 : split_at[(size_t) st - 1];
-            const int64_t le = st + 1 < n_stages ? split_at[(size_t) st] : g.n_layers;
-            const bool local = sdev == dflash2.device();
-            if (local) {
-                stage_ver(st).set_dflash2_taps(dflash2.taps(0), dflash2.tap_ld(), targets, false);
-                if (pipe_batch_on) stage_verb(st).set_dflash2_taps(dflash2.taps(0), dflash2.tap_ld(), targets, false);
-            } else {
-                bool any = false;
-                for (int t : dflash2.remote_targets()) any = any || (t + 1 >= lb && t + 1 < le);
-                if (any) {
-                    stage_ver(st).set_dflash2_taps(dflash2.relay_ver(0), dflash2.remote_tap_ld(), dflash2.remote_targets(), true);
-                    if (pipe_batch_on)
-                        stage_verb(st).set_dflash2_taps(dflash2.relay_ver(1), dflash2.remote_tap_ld(), dflash2.remote_targets(), true);
-                }
-            }
-            if (!split_same || st == 0) {
-                basalt::prefill::Prefill& st_sp = st == 0 ? sp : stages[(size_t) st - 1]->sp;
-                if (local) {
-                    st_sp.set_dflash2_taps(dflash2.taps(1), dflash2.tap_ld(), dflash2.tap_rows(), targets, false);
-                    if (remote_mask != 0) st_sp.set_dflash2_n_slots(n_stages);
-                } else {
-                    bool any = false;
-                    for (int t : dflash2.remote_targets()) any = any || (t + 1 >= lb && t + 1 < le);
-                    if (any)
-                        st_sp.set_dflash2_tap_slots(dflash2.relay_prefill(), dflash2.remote_tap_ld(),
-                                                    dflash2.tap_rows(), dflash2.remote_targets());
-                    else if (remote_mask != 0)
-                        st_sp.set_dflash2_n_slots(n_stages);
-                }
-            }
-        }
-        if (tp.active && dflash2.tp_on()) {
-            tp.ver.set_dflash2_taps(dflash2.tp_taps(0), dflash2.tap_ld(), targets, false);
-            tp.sp.set_dflash2_taps(dflash2.tp_taps(1), dflash2.tap_ld(), dflash2.tap_rows(), targets, false);
-        }
-    }
     // each stage's verifier gets its stage's slot sessions (a K/V without batch kernels has none: the slots take turns)
     turns = o.batch > 0 && !cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
     if (turns && o.batch >= 2)
@@ -404,7 +400,7 @@ int Engine::capture_windows() {
     // pools map that VRAM, zeroed.  `kv_release` gives a session's cells past `cells` back and the cache maps its
     // tail again, each returned slot refilled from RAM.  Both run between windows, never inside one.
     // a request's room past its prompt, and each later step (batch slots: a smaller step, as their base)
-    kKvGrowCells = o.batch > 0 ? 4096 : 16384;
+    kKvGrowCells = kv_grow_cells(o.batch);
     kv_moves = 0;
 
     kv_short = false;   // the last kv_fit refused: the cells would take the cache below its floor

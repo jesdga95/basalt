@@ -11,7 +11,6 @@ int layer_plan(Context& context) {
     auto& split_devs = *context.split_devs;
     auto& multi_gpu = *context.multi_gpu;
     auto& pipe_batch_want = *context.pipe_batch_want;
-    auto& kPairMibLater = *context.kPairMibLater;
     auto& err = *context.err;
     auto& g = *context.g;
     auto& K = *context.K;
@@ -37,18 +36,14 @@ int layer_plan(Context& context) {
         (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 + split_ring_mib : 0;
     // Initial free-VRAM estimate per card used only to choose the layer-split cut before weights and sessions exist.
     // Once sessions and heads are allocated, cache_fill prices each stage's post-cache buffers from their exact shapes.
-    const int64_t kWindowMib = 96;       // initial cut estimate for verify windows
-    const int64_t kDrafterMib = 1000;    // the MTP drafter and its copy of the head on the first stage, or DFlash 2 on the last
-    const int64_t kHeadMib = 600;        // the head, on the last stage
     const bool split_df = !o.dflash2.empty() && o.spec >= 2;
-    const bool split_mtp = !o.mtp.empty() && o.spec >= 2;
     auto stage_room = [&](int dev, bool later, int64_t extra_mib) -> int64_t {
         const basalt::core::OnDevice on(dev);
         size_t fb = 0, tb = 0;
         if (const cudaError_t e = basalt::core::gpu_mem_info(&fb, &tb); e != cudaSuccess)
             basalt::log::warn("basalt generate", "layer split: CUDA%d free memory: %s", dev < 0 ? 0 : dev,
                          cudaGetErrorString(e));
-        const int64_t reserve = ((int64_t) o.vram_reserve_mib + split_pf_mib + (later ? kWindowMib + (pipe_batch_want ? kPairMibLater : 0) : 0) +
+        const int64_t reserve = ((int64_t) o.vram_reserve_mib + split_pf_mib + (later ? engine_local::kSplitWindowMib + (pipe_batch_want ? engine_local::kSplitPairLaterMib : 0) : 0) +
                                  extra_mib) << 20;
         return std::max<int64_t>((int64_t) fb - reserve, 0);
     };
@@ -70,10 +65,7 @@ int layer_plan(Context& context) {
         in.extra_slots = (o.serve && o.batch > 1 && !o.gpus.diag_same) ? o.batch - 1 : 0;
         in.balance_experts = split_df;
         in.room = [&, ns](size_t i) -> uint64_t {
-            const int64_t extra = i == 0 ? (split_mtp ? kDrafterMib : 0)
-                                : i + 1 == ns ? kHeadMib + (split_df ? kDrafterMib : 0)
-                                              : 0;
-            return (uint64_t) stage_room(i == 0 ? -1 : o.gpus.cards[i].device, i > 0, extra);
+            return (uint64_t) stage_room(i == 0 ? -1 : o.gpus.cards[i].device, i > 0, i == 0 ? engine_local::kSplitDrafterMib : i + 1 == ns ? engine_local::kSplitHeadMib : 0);
         };
         in.total_vram = [&](size_t i) -> uint64_t {
             const int dev = i == 0 ? -1 : o.gpus.cards[i].device;

@@ -382,12 +382,22 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         check(cache.put(padded({7, 8, 9})), "RAM-shed: park C");
         cache.put_slot(padded({10, 11}), 4);            // an idle slot's park
         const size_t slot_pinned = cache.slot_size();
+        ConversationKv layer;
+        layer.k.resize(64);
+        std::vector<ConversationKv> retained;
+        retained.push_back(std::move(layer));
+        cache.retain(std::move(retained), 16);
+        const size_t reclaimable = cache.evictable_bytes();
+        check(cache.retained_bytes() > 0 && cache.slot_bytes() > 0 &&
+              reclaimable == cache.bytes() - cache.slot_bytes() - cache.retained_bytes(),
+              "RAM-shed: reclaimable bytes exclude idle slots and retained K/V");
         size_t calls = 0;
         const size_t shed = cache.evict_until_fits([&] { ++calls; return calls >= 3; });
         check(shed == 2, "RAM-shed: two oldest parks shed before the caller passes");
         check(cache.evictions() == 2, "RAM-shed: the sheds count as evictions");
         check(cache.slot_size() == slot_pinned, "RAM-shed: an idle slot's park stays while a budgeted one can go");
         check(cache.size() == 2, "RAM-shed: newest park and the slot survive");
+        check(cache.evictable_bytes() < reclaimable, "RAM-shed: evicted parks no longer contribute to reclaimable bytes");
     }
     {
         // A tier that holds only idle slots' parks (every park of a shared KV pool is one): the caller's RAM check
@@ -537,6 +547,78 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         cache.clear();
         check(cache.locked_bytes() == 0 && g_unlocked == 2 * both,
               "clearing the tier hands back what both locked images hold");
+    }
+    {   // a refused lock (0 bytes locked) stops asking for the remaining chunks of that park
+        static int zero_calls = 0;
+        static const HostRangeLock kZeroLock = {
+            [](const void*, size_t) -> size_t { ++zero_calls; return 0; },
+            fake_unlock,
+        };
+        zero_calls = 0;
+        ConversationCache cache(1 << 20, 4);
+        cache.set_lock(&kZeroLock, 1 << 20);
+        check(cache.put(kv_image({1, 2}, 64 << 10)) && cache.locked_bytes() == 0,
+              "a refused lock still parks the image pageable");
+        check(zero_calls == 1, "a refused lock stops asking after the first 0-byte refusal");
+    }
+    {   // untiered prefault credits recyclable 16 MiB segments already held by the sole parked slot
+        constexpr size_t seg = ConversationBuffer::segment_bytes;
+        ConversationCache off(0, 4);
+        check(off.recyclable_slot_segments() == 0 && off.untiered_prefault_target(3) == 3,
+              "empty untiered cache prefaults the full segment count");
+        SavedConversation parked = image({1, 2, 3});
+        ConversationKv layer;
+        layer.k.resize_for_overwrite(2 * seg + (64 << 10));   // 2 full segments + 1 tail segment
+        layer.v.resize_for_overwrite(64 << 10);               // tail only
+        parked.kv.push_back(std::move(layer));
+        parked.recycle_segments = true;
+        off.put_slot(std::move(parked), 1);
+        check(off.recyclable_slot_segments() == 2,
+              "recyclable_slot_segments counts only full 16 MiB segments in the sole untiered slot");
+        check(off.untiered_prefault_target(1) == 0 && off.untiered_prefault_target(2) == 0,
+              "no extra segments prefaulted when the parked slot already covers the replacement");
+        check(off.untiered_prefault_target(3) == 1,
+              "only the delta above the parked slot's recyclable segments is prefaulted");
+
+        // Prefaulting only the delta (1 segment) + drop_untiered_park(3 * seg) yields all 3 segments in the pool.
+        ConversationPrefault prefault(0);
+        prefault.grow_to(off.untiered_prefault_target(3));
+        while (prefault.fill_one([](size_t) { return true; })) {}
+        prefault.close(&off.segment_pool());
+        check(off.segment_pool().bytes() == seg, "pool holds only the 1 delta segment before replacement");
+        check(off.drop_untiered_park(3 * seg), "drop_untiered_park releases the parked slot");
+        check(off.segment_pool().bytes() == 3 * seg,
+              "drop_untiered_park tops up the delta pool with the 2 recycled segments");
+        check(off.recyclable_slot_segments() == 0 && off.untiered_prefault_target(3) == 3,
+              "after dropping the parked slot, no recyclable slot segments remain");
+
+        // Non-recyclable, tiered, or spilling caches report 0 recyclable slot segments.
+        SavedConversation non_recyclable = image({4, 5});
+        ConversationKv nr_layer;
+        nr_layer.k.resize_for_overwrite(seg);
+        non_recyclable.kv.push_back(std::move(nr_layer));
+        non_recyclable.recycle_segments = false;
+        off.put_slot(std::move(non_recyclable), 1);
+        check(off.recyclable_slot_segments() == 0, "non-recyclable slot reports 0 recyclable segments");
+
+        ConversationCache tiered(64 << 20, 4);
+        SavedConversation tiered_slot = image({6, 7});
+        ConversationKv t_layer;
+        t_layer.k.resize_for_overwrite(seg);
+        tiered_slot.kv.push_back(std::move(t_layer));
+        tiered_slot.recycle_segments = true;
+        tiered.put_slot(std::move(tiered_slot), 1);
+        check(tiered.recyclable_slot_segments() == 0, "tiered cache reports 0 untiered recyclable segments");
+
+        ConversationCache spilling(0, 4);
+        spilling.set_spill(true);
+        SavedConversation spill_slot = image({8, 9});
+        ConversationKv s_layer;
+        s_layer.k.resize_for_overwrite(seg);
+        spill_slot.kv.push_back(std::move(s_layer));
+        spill_slot.recycle_segments = true;
+        spilling.put_slot(std::move(spill_slot), 1);
+        check(spilling.recyclable_slot_segments() == 0, "spilling cache reports 0 untiered recyclable segments");
     }
 }
 }  // namespace conversation_cache_test

@@ -130,6 +130,13 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (own_) cudaStreamDestroy(own_);
     if (early_) cudaStreamDestroy(early_);
     if (early_done_) cudaEventDestroy(early_done_);
+    if (lane0_ev_) cudaEventDestroy(lane0_ev_);
+    if (solo_ids_host_) cudaFreeHost(solo_ids_host_);
+    for (int b = 0; b < kOutBanks; ++b) {
+        if (ids_host_[b]) cudaFreeHost(ids_host_[b]);
+        if (q_ids_host_[b]) cudaFreeHost(q_ids_host_[b]);
+        if (q_p_host_[b]) cudaFreeHost(q_p_host_[b]);
+    }
 }
 
 void* Dflash2Drafter::dev(size_t bytes, bool& ok) {
@@ -158,10 +165,11 @@ void Dflash2Drafter::head_logits(const void* x_q8_1, int rows, cudaStream_t s) {
         kernels::native_mmvq(head_->type(), head_->weights(), x_q8_1, logits_, (int) n_embd_, (int) n_vocab_, rows, s);
 }
 
-uint64_t Dflash2Drafter::bind_bytes(const NativeHead& head, int64_t n_vocab) const {
-    if (head.i8p() != nullptr && n_embd_ == kernels::head_topk::kHidden && c_.top_k <= kernels::head_topk::kTop)
-        return Dflash2VocabMap::plan_bytes(vocab_, n_vocab, c_.top_k, rows_max_);
-    return (uint64_t) c_.block * (uint64_t) n_vocab * 4 + kernels::row_logprobs_scratch_floats(c_.block, (int) n_vocab) * 4;
+uint64_t Dflash2Drafter::bind_bytes(const Dflash2Config& c, const FileRange& vocab, int64_t n_embd, int sessions,
+                                    const NativeHead::Form& head, int64_t n_vocab) {
+    if (head.i8 && n_embd == kernels::head_topk::kHidden && c.top_k <= kernels::head_topk::kTop)
+        return Dflash2VocabMap::plan_bytes(vocab, n_vocab, c.top_k, c.block * std::min(std::max(sessions, 1), kBatchSlots));
+    return (uint64_t) c.block * (uint64_t) n_vocab * 4 + kernels::row_logprobs_scratch_floats(c.block, (int) n_vocab) * 4;
 }
 
 bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& err) {
@@ -408,6 +416,10 @@ uint64_t Dflash2Drafter::ring_set_bytes() const {
     return (uint64_t) c_.layers * 2 * (uint64_t) cap_ * (uint64_t) n_kv_local_ * (uint64_t) c_.head_dim * 2;
 }
 
+uint64_t Dflash2Drafter::ring_set_bytes(const Dflash2Config& c) {
+    return (uint64_t) c.layers * 2 * (uint64_t) ring_cells(c) * (uint64_t) c.n_kv * (uint64_t) c.head_dim * 2;
+}
+
 void Dflash2Drafter::forget_before(int sess, int64_t pos) {
     std::lock_guard<std::mutex> guard(from_mu_);
     if (sess >= 0 && (size_t) sess < from_.size()) from_[(size_t) sess] = std::max<int64_t>(pos, 0);
@@ -461,7 +473,8 @@ bool Dflash2Drafter::rings_for(int sess, std::string& err) {
     return true;
 }
 
-void Dflash2Drafter::commit_rank(int rank, int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, int relay_slot) {
+void Dflash2Drafter::commit_rank(int rank, int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, int relay_slot,
+                                 const float* taps_override) {
     Lane& ln = rank == 1 ? tp_.lane[lane] : lane_[lane];
     const Mat& fc = rank == 1 ? tp_.fc : fc_;
     const float* hnorm = rank == 1 ? tp_.hidden_norm : hidden_norm_;
@@ -477,7 +490,8 @@ void Dflash2Drafter::commit_rank(int rank, int lane, int sess, int row0, int n, 
     cudaMemcpyAsync(ln.pos3, hp, (size_t) n * 3 * 4, cudaMemcpyHostToDevice, s);
     if (rank == 0) copy_remote_taps(lane, row0, n, relay_slot, s);
     std::optional<kernels::PdlScope> pdl(std::in_place, true, true);
-    wg::pack(ln.taps + (size_t) row0 * K, K, K, n, ln.act, s);
+    const float* src_taps = taps_override != nullptr ? taps_override : ln.taps;
+    wg::pack(src_taps + (size_t) row0 * K, K, K, n, ln.act, s);
     {
         const Mat* w[1] = {&fc};
         const int64_t r[1] = {N};
@@ -504,7 +518,7 @@ void Dflash2Drafter::commit_rank(int rank, int lane, int sess, int row0, int n, 
 }
 
 bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err,
-                            int relay_slot) {
+                            const float* taps_override, int relay_slot) {
     if (n <= 0) return true;
     if (lane < 0 || lane > 1 || sess < 0 || (size_t) sess >= rings_.size() || row0 < 0 || row0 + n > lane_[lane].rows) {
         err = "dflash2: a commit outside the drafter's rows";
@@ -522,7 +536,7 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
     {
         const OnDevice on0(device_);
         cudaStream_t s0 = lane == 1 ? own_ : s;
-        commit_rank(0, lane, sess, row0, n, pos, s0, relay_slot);
+        commit_rank(0, lane, sess, row0, n, pos, s0, relay_slot, taps_override);
         if (lane == 1 && cudaStreamSynchronize(s0) != cudaSuccess) { err = "dflash2: a prompt commit failed"; return false; }
         if (cudaGetLastError() != cudaSuccess) { err = "dflash2: commit failed on the device"; return false; }
     }
@@ -572,7 +586,7 @@ bool Dflash2Drafter::commit_after(cudaEvent_t after, int sess, int n, int64_t po
 }
 
 bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* n, const int64_t* pos, int count,
-                                   cudaStream_t s, std::string& err, int ver_slot) {
+                                   cudaStream_t s, std::string& err, const float* taps_override, int ver_slot) {
     int T = 0;
     for (int i = 0; i < count; ++i) {
         if (sess[i] < 0 || (size_t) sess[i] >= rings_.size() || row0[i] < 0 || n[i] < 0 || row0[i] + n[i] > lane_[0].rows) {
@@ -583,6 +597,15 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
         T = std::max(T, row0[i] + n[i]);
     }
     if (T == 0) return true;
+    if (count > kernels::kWindowSegsMax || row0[0] != 0) {
+        err = "dflash2: a commit's windows do not start at row 0 or exceed the segments of a launch";
+        return false;
+    }
+    for (int i = 0; i + 1 < count; ++i)
+        if (row0[i + 1] <= row0[i]) {
+            err = "dflash2: a commit's windows are not in row order";
+            return false;
+        }
     {
         std::lock_guard<std::mutex> guard(from_mu_);
         for (int i = 0; i < count; ++i)
@@ -596,19 +619,32 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
         const std::vector<Layer>& layers = rank == 1 ? tp_.L : L_;
         const auto& all_rings = rank == 1 ? tp_.rings : rings_;
         const int64_t N = n_embd_, KV = (int64_t) n_kv_local_ * c_.head_dim, K = tap_ld();
-        if (ln.at + T > (int64_t) kStages * ln.rows) ln.at = 0;
+        if (ln.at + T > (int64_t) kStages * ln.rows) {
+            if (rank == 0 && lane0_ev_recorded_ && lane0_ev_ != nullptr) {
+                const cudaError_t q = cudaEventQuery(lane0_ev_);
+                if (q == cudaErrorNotReady) {
+                    if (cudaEventSynchronize(lane0_ev_) != cudaSuccess) return false;
+                } else if (q != cudaSuccess) {
+                    return false;
+                }
+            }
+            ln.at = 0;
+        }
         int32_t* hp = ln.h_pos + (size_t) ln.at * 3;
         ln.at += T;
-        for (int t = 0; t < T; ++t) hp[t * 3] = hp[t * 3 + 1] = hp[t * 3 + 2] = 0;   // rows no slot keeps: projected, not stored
+        for (int t = 0; t < T; ++t) hp[t * 3] = hp[t * 3 + 1] = hp[t * 3 + 2] = 0;
         for (int i = 0; i < count; ++i)
             for (int t = 0; t < n[i]; ++t) {
                 int32_t* h = hp + (size_t) (row0[i] + t) * 3;
                 h[0] = h[1] = h[2] = (int32_t) (pos[i] + t);
             }
+        if (rank == 0 && lane0_ev_recorded_ && lane0_ev_ != nullptr && cudaStreamWaitEvent(sr, lane0_ev_, 0) != cudaSuccess)
+            return false;
         cudaMemcpyAsync(ln.pos3, hp, (size_t) T * 3 * 4, cudaMemcpyHostToDevice, sr);
-        if (rank == 0) copy_remote_taps(0, 0, T, ver_slot, sr);
+        if (rank == 0 && taps_override == nullptr) copy_remote_taps(0, 0, T, ver_slot, sr);
         const kernels::PdlScope pdl(true, true);
-        wg::pack(ln.taps, K, K, T, ln.act, sr);
+        const float* src_taps = (rank == 0 && taps_override != nullptr) ? taps_override : ln.taps;
+        wg::pack(src_taps, K, K, T, ln.act, sr);
         {
             const Mat* w[1] = {&fc};
             const int64_t r[1] = {N};
@@ -626,13 +662,22 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
             if (l == l0) kv_project(ln, layers, T, l0, std::min(c_.layers, l0 + per), sr);
             const float* kb = ln.kb + (size_t) (l - l0) * T * KV;
             const float* vb = ln.vb + (size_t) (l - l0) * T * KV;
+            kernels::PrepSegs ps;
+            ps.n = count;
             for (int i = 0; i < count; ++i) {
-                if (n[i] <= 0) continue;
                 const Ring& rg = all_rings[(size_t) sess[i]][(size_t) l];
-                kernels::attn_qk_prepare(nullptr, kb + (size_t) row0[i] * KV, vb + (size_t) row0[i] * KV, nullptr, D.k_norm,
-                                         c_.eps, rope, ln.pos3 + (size_t) row0[i] * 3, n[i], 0, n_kv_local_, nullptr, rg.k, rg.v,
-                                         pos[i], sr, c_.head_dim, false, cap_);
+                ps.row0[i] = row0[i];
+                ps.kc[i] = rg.k;
+                ps.vc[i] = rg.v;
+                ps.cell_host[i] = pos[i];
             }
+            ps.row0[count] = T;
+            kernels::attn_qk_prepare_segs(nullptr, kb, vb, nullptr, D.k_norm, c_.eps, rope, ln.pos3, 0, n_kv_local_, nullptr, ps, sr,
+                                          c_.head_dim, false, cap_);
+        }
+        if (rank == 0 && lane0_ev_ != nullptr) {
+            if (cudaEventRecord(lane0_ev_, sr) != cudaSuccess) return false;
+            lane0_ev_recorded_ = true;
         }
         return cudaGetLastError() == cudaSuccess;
     };

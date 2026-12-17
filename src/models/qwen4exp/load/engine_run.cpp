@@ -84,13 +84,11 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                              o.gpus.mode != basalt::program::GpuMode::Split &&
                              o.gpus.mode != basalt::program::GpuMode::Tensor &&
                              (o.drafter == "dmtp" || (o.drafter.empty() && whole_stack));
-        // the pack's plain block drafter where one card runs the whole stack (one card, beside a peer, or TP=2), or
-        // explicitly with --drafter dflash2 across a layer split; otherwise the MTP when available
+        // the pack's plain block drafter (one card, beside a peer, TP=2, or across a layer split), or the MTP when --drafter mtp asks for it
         const bool block = !dmtp_on && !srcs.dflash2.empty() &&
-                           (o.drafter == "dflash2" ||
-                            (o.drafter.empty() && (whole_stack || o.gpus.mode == basalt::program::GpuMode::Tensor || !has_mtp)));
+                           (o.drafter == "dflash2" || o.drafter.empty());
         if (o.drafter == "dflash2" && !block)
-            return fatal_start_error(o.model + " has no dflash2 section");
+            return fatal_start_error(o.model + (srcs.dflash2.empty() ? " has no dflash2 section" : ": --drafter dflash2 is unavailable"));
         if (o.drafter == "dmtp") {
             if (!has_dmtp) return fatal_start_error(o.model + " has no dmtp section");
             if (!has_mtp) return fatal_start_error(o.model + " has no MTP drafter: the dmtp drafter needs it for its first token");
@@ -270,7 +268,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
     }
     bool multi_gpu = split_mode && !split_same;
-    constexpr int kPairMib0 = serve::kPipeReserveMib, kPairMibLater = 160;
+    constexpr int kPairMib0 = serve::kPipeReserveMib;
     {   // the unset value is the model's default spare: Qwen4-35B-A3B's own where a full card fails an allocation (a
         // driver that pages device memory stalls well above the floor, so it keeps qwen4exp's)
         const bool a3b_default = a3b_pack && !basalt::platform::gpu_memory_pages();
@@ -283,8 +281,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     if (const auto code = cli::resolve_model_options(o, multi_gpu)) return *code;
     // chain B for batch windows (batch > 1 takes no pair): on by rule, no flag. The first-card reserve is added here
     // and taken back by chain_b_off when the experts would not fit beside it.
-    bool pipe_batch_want = multi_gpu && o.gpus.cards.size() == 2 && !o.mtp.empty() && o.serve && o.batch > 1 &&
-                           o.dflash2.empty() && o.dmtp.empty() && !o.reproducible && !o.vision &&
+    bool pipe_batch_want = multi_gpu && o.gpus.cards.size() == 2 && (!o.mtp.empty() || !o.dflash2.empty()) && o.serve && o.batch > 1 &&
+                           o.dmtp.empty() && !o.reproducible && !o.vision &&
                            cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
     if (pipe_batch_want) o.vram_reserve_mib += kPairMib0;
     if (o.serve) basalt::platform::watch_resident_ram(o.resident_cpu_experts, 0);
@@ -525,7 +523,6 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     context.multi_gpu = &multi_gpu;
     context.pipe_batch_want = &pipe_batch_want;
     context.kPairMib0 = &kPairMib0;
-    context.kPairMibLater = &kPairMibLater;
     context.no_spec = &no_spec;
     context.rope_cfg = &rope_cfg;
     context.err = &err;

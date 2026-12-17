@@ -1,0 +1,137 @@
+# The web console
+
+The server's address opens the console. The live numbers and the tabs are on [the stats page](running.md#the-stats-page);
+this page covers the rest: the top bar, the chat, Salty, the Benchmark, the Share card, pricing and totals and the Requests
+page. With `--web-port`, the console and the Requests page answer on the page's own port, not the API's
+([its own port](running.md#the-page-on-its-own-port---web-port)).
+
+## The top bar
+
+From the left: the model control, the two pages (Console and Requests, with a count of the requests running), Chat, Share
+and the `...` menu.
+
+- **The model control** names the model and its state; its menu lists every configured model with a power icon (load or
+  unload) and a sleep icon ([start-up](running.md#start-up)). Each row has a facts line, the context, the cards and an icon
+  for image or video input, with the KV type and slots in its tooltip; click the name to copy it. Unload and Sleep are off, with
+  the reason, while the model has a request running or queued. With several loaded, the control counts them.
+- **`...`:** the server's address, with a copy button, and the language, one of the console's languages. The choice
+  changes every label, the chat's included, and nothing the model reads.
+- **The API key:** a server started with `api-key` shows a lock screen until the key is pasted; the console keeps it for the
+  browser tab and sends it in the `Authorization` header, never in the address.
+
+The footer has the totals (below) and a heart that opens Support Basalt: the project's sponsorship links, and a community
+benchmark run as the way to help without money. It never opens by itself.
+
+## The chat
+
+Chat in the top bar opens a drawer on the right, a test bench for the loaded model: one conversation, streamed from
+`POST /v1/chat/completions`. Enter sends, Shift+Enter starts a new line, Stop ends a reply, `+` starts a new chat and Escape
+closes the drawer. The conversation and both toggles are kept for the browser tab, so a reload keeps them and a new tab starts
+fresh.
+
+- **Thinking on or off:** sends `enable_thinking` to the chat template; off also sends `reasoning_effort: "none"`. A reply's
+  thinking folds into a Thinking row above the answer.
+- **Salty on or off:** the console's assistant (below). Off, a request carries no system message and no tools, only the
+  conversation's user and assistant text.
+- **The context meter:** `~used / context`, a rough estimate from the characters of the conversation, the draft and, with
+  Salty on, his prompt and tools.
+- **Several models loaded:** the header is a menu of them. The chat talks to the one picked while it stays loaded, else the
+  first one loaded and awake; an asleep model wakes for the request, and a model parked in RAM is not offered.
+- Each reply ends with its tokens, decode rate and time to first token.
+
+## Salty
+
+Salty is the assistant built into the console: a little basalt wizard, a hexagonal stone with lava in its cracks, a
+rune-banded hat and a crystal staff, who reads the running server and these docs before he answers.
+His greeting calls him a Hexpert: a wizard's expert in hexes, and in hexagons, the shape basalt columns cool into. Ask him why a model is slow, which settings fit your cards, which KV type buys a longer context, or what a flag does.
+
+He runs on the loaded model itself, so he is as good as that model is at calling tools. He has three, all read-only:
+
+- **`live_state`:** the server as the console sees it now. The version and commit; each GPU with its VRAM used and how much
+  of it is experts and KV cache; every configured model with its status (loaded, asleep, parked in RAM, unloaded, failed), its
+  cards, context, slots and own decode rate; the model the chat talks to; the shown model's context and slots, recent and best
+  decode and prefill, the last prompt and its cache hit, and where the last request's expert lookups were served (VRAM, a
+  peer card, CPU and RAM, the SSD); the last Benchmark run in this tab; and the `--config` file as written and the command line,
+  with secrets left out (`GET /api/salty/config`).
+- **`search_docs`:** the best-matching sections of `docs/` for a query, each with a short snippet (`GET /api/docs/search?q=`). A
+  section needs one of the words; one that matches more of them, or matches in its heading or file name, ranks first.
+- **`read_doc`:** one page, or the section under one heading (`GET /api/docs/read?path=&section=`); a long one is cut.
+
+His prompt has him check `live_state` before he answers about this server, its model or its speed, and search the docs before
+he explains a feature or suggests a setting, never from memory. A config change comes as a JSON snippet of the model entry,
+using only keys he saw in the docs or in the server's own config and command line. If the tools do not show it, he says he
+does not know.
+
+What he does not do: change settings, load or unload a model, read the console log, or see other requests' text. He reads;
+the change is yours to make.
+
+He gets a fixed number of rounds of tool calls per question, and calls several tools in a round when he can. After the last
+round the request offers no tools and asks him to answer from what he has; one that still calls a tool ends with "Salty stopped
+after too many tool calls". His tool calls fold into a Worked row above the answer, each with its argument and, opened, its
+result.
+
+With Salty on, the header reads `Salty on · ~N tokens`: what his prompt and tools add to every request. He needs the `docs/`
+folder the server ships beside `serve/`; without it his toggle is off and says why. With Salty on and the chat empty, he
+waits at the foot of the drawer with a tip; click him for the next one.
+
+## Benchmark
+
+Share, then Benchmark, measures the loaded model's decode and prefill speed: fixed prompts, run once, with thinking off.
+
+| Fixture | Prompt | Output |
+| --- | --- | --- |
+| Conversation | a technical explanation | decode rate, sampled |
+| Structured JSON | a long JSON array | decode rate, greedy |
+| Prose | an essay | decode rate, sampled |
+| Prefill | a long fixed prompt and one question | the prompt read rate; the reply is a few tokens |
+
+The order is fixed: the drafter's proposal width carries over from one request to the next, so a single fixture or another
+order does not compare. The prefill prompt starts with a fresh nonce, so the prompt cache never serves it. The run needs an
+idle server. A generation row reports decode tokens a second and, with a drafter, the acceptance and the tokens per
+verify pass; rates come from the server's `timings`, else from the wall clock, and the panel says so.
+
+It is one pass, a quick look at this machine. A number to publish comes from `basalt-bench`
+([community runs](community.md)). The result stays with the tab; Salty's `live_state` includes it.
+
+## Share card
+
+Share in the top bar draws a share card, a PNG to post, of two kinds:
+
+- **Best this session:** the best decode and best prefill since the server started, with the model, cards, CPU and engine
+  build. It needs a loaded model with a measured speed.
+- **Bench:** the Benchmark's results, with Run again.
+
+Switch style flips a card to Salty's look, a trading card in one of his poses. Copy image needs HTTPS or `localhost`;
+Download works anywhere. The card is always in English, whatever the console's language.
+
+## Pricing and totals
+
+The footer counts the work done: requests, prompt tokens and output tokens, and with prices set, what an API would have
+charged for it. Its tooltip splits the prompt tokens into new and reused (from cache) and gives the time spent reading and
+generating. A click opens Pricing and totals: type the API prices to compare against, in US dollars per million tokens
+(input, output, and optionally cache write and cache hit), and the dialog shows the dollar figure as you type. Save keeps them.
+
+The figure is new prompt tokens at the cache-write price, reused ones at the cache-hit price and output tokens at the output
+price; an empty cache price charges like input, as an API without prompt caching would. It counts this server's tokens, so it
+is what the same work would have cost at those prices, not a bill: roughly the money running it here saved against that API,
+before the cost of the hardware and its power.
+
+The counts and prices are kept in a totals file beside the config (with several models, one per model), so they survive
+a restart; with no config file and no `totals-file` they last until the server stops. Reset totals starts the count fresh and keeps the old file
+as `.prev.json`. The same prices can be set at start, where the command line wins over the saved ones, or changed with
+`POST /api/pricing`: the `cost-*` and `totals-*` [settings](configuration/index.md).
+
+## The Requests page
+
+Requests in the top bar (`/api-monitor`) is the request monitor: the recent API calls, with a count of those running. Pick one to
+read it:
+
+- **Read:** the conversation as sent, then the thinking, the answer and any tool calls, with a line for its timing (time to
+  first token, how much of it went to reading the prompt, the tokens from cache, then the decode rate).
+- **Tools:** the tools the request offered, with their parameters.
+- **Request:** the body as it arrived.
+- **Response:** the JSON body the server replied with; a streamed reply has none, its text is under Read.
+
+Keys: `j`/`k` or the arrows step through the list, the number keys pick the view, `c` copies it, `/` filters by id, path or model.
+All, Active and Errors filter the list. The server keeps each model's recent requests in memory until it restarts, long
+fields cut; Clear all empties it.

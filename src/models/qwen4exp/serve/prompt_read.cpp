@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/prompt_read.cpp - how Flash-Next lends the prompt path its buffers: slots of the expert cache, or
 // memory of its own, and gives them back.
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -280,6 +281,8 @@ bool Engine::finish_loan_return(bool wait, std::string& e) {
 // full ring depth): the free memory it wants beyond what the card has.  0 where lend would not take memory of its own.
 uint64_t Engine::read_room_wanted(int64_t tokens) {
     if (tokens <= 0 || pf_parts.size() != 1 || !stages.empty() || pf_parts[0].first < 0) return 0;
+    // a part the verify windows read (slot_read's short read) lays out no prompt buffers: no room is wanted for them
+    if (tokens <= o.short_read) return 0;
     static const bool keep_loan = basalt::core::exp_flag("beside_loan", 0) == 1;
     if (keep_loan) return 0;
     // with a KV floor held (--kv-pool full|N) and no page out above it, an idle conversation's cells go back to the floor,
@@ -306,6 +309,12 @@ uint64_t Engine::read_room_wanted(int64_t tokens) {
 // participant's own cache, and marking only that participant's own layers
 // `chunk` > 0: that chunk (a split read's), its first one `head` tokens (0: none)
 bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) {
+    // As at the chunk boundaries: the latch is drained so an error is named where it was first seen, and the
+    // read fails on it.
+    if (!basalt::core::cuda_drain_error("an error was first seen at the prompt read's lend")) {
+        e = "a CUDA error was pending at the prompt read's lend";
+        return false;
+    }
     // whether the slots decode while this part is read: it decides the layout, and read_part() reads the part alone
     // when it is false.  On a layer split the read is always exclusive so the windows wait and the loan sizes as on
     // an idle engine.
@@ -335,7 +344,7 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
         loan_lim = rt_.kLendCapDecoding;
         // the RAM-backed slots are the cache's last ones: those still live after the KV took its share
         if (rt_.src.complement_ready())
-            loan_lim = std::min<int64_t>(loan_lim, std::max<int64_t>(0, rt_.src.resident_lent_slots() -
+            loan_lim = std::min<int64_t>(loan_lim, std::max<int64_t>(0, rt_.src.resident_backed_top() -
                                                                          (rt_.xcache.full_slots() - rt_.xcache.slots())));
     }
     if (loan_lim != std::numeric_limits<int64_t>::max() && !rt_.pf_parts.empty() && rt_.pf_parts[0].first >= 0) {
@@ -521,6 +530,8 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
         // from its window on: the rows before it (cut to whole prefill groups) are never read, so they are not copied;
         // the rest go over in blocks through one pinned buffer, cut at the same group boundaries as one call would use.
         bool bounced = false;
+        const int owner = rt_.mtp_store_for_slot(slot_);
+        const int64_t first_needed = rt_.mtp.prompt_first_needed(last + 1);
         if (rt_.multi_gpu && rt_.mtp_on && !rt_.stages.empty()) {
             static constexpr int64_t kBounceRows = 2048;   // a multiple of the prefill group (kVerifySegMaxT at most)
             static_assert(kBounceRows % basalt::kernels::kVerifySegMaxT == 0, "a block holds whole prefill groups");
@@ -528,11 +539,11 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
             const bool ok = drafter_prefill_at_base(rt_.vis_sel_off_,
                 [&](int32_t off) { rt_.vis_table_shift(off); },
                 [&] {
-                    if (!rt_.mtp.use_main(ce)) return false;   // first_needed() is the main store's
                     const int64_t HCN = (int64_t) rt_.g.hc * rt_.g.n_embd;
                     const int64_t G = rt_.mtp.prefill_group();
-                    const int64_t r0 = basalt::core::split_bounce_first_row(rt_.mtp.first_needed(), p0, T, G);
-                    if (r0 > 0 && !rt_.mtp.prefill(R_rows_in, nxt.data(), r0, p0, ce)) return false;   // never dereferenced, as on main
+                    const int64_t r0 = basalt::core::split_bounce_first_row(first_needed, p0, T, G);
+                    if (r0 > 0 && !rt_.mtp.prefill_store(owner, R_rows_in, nxt.data(), r0, p0, ce, first_needed))
+                        return false;   // skipped rows are never dereferenced
                     const int64_t blk = kBounceRows / G * G;
                     const size_t cap = (size_t) (kBounceRows * HCN) * sizeof(float);
                     if (cap > rt_.rows_host_bytes_) {
@@ -559,29 +570,30 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
                                 return false;
                             }
                         }
-                        if (!rt_.mtp.prefill(static_cast<const float*>(rt_.rows_host_), nxt.data() + off, n, p0 + off, ce)) return false;
+                        if (!rt_.mtp.prefill_store(owner, static_cast<const float*>(rt_.rows_host_), nxt.data() + off,
+                                                   n, p0 + off, ce, first_needed)) return false;
                     }
                     return true;
                 });
             if (!ok) return false;
             bounced = true;
         }
-        // batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
-        const bool batched = rt_.mtp_on && !rt_.multi_gpu && rt_.sp.draft_kv(rt_.mtp, R_rows, nxt.data(), T, p0, ce);
         if (!ce.empty()) return false;
-        if (rt_.mtp_on && !batched && !bounced) {
-            // The drafter stages offset + cell (the base table's convention), while its prefill graphs bake the
-            // table pointer they are given - and a picture read has moved it (see drafter_prefill_at_base).
-            const bool ok = drafter_prefill_at_base(rt_.vis_sel_off_,
-                [&](int32_t off) { rt_.vis_table_shift(off); },
-                [&] { return rt_.mtp.prefill(R_rows, nxt.data(), T, p0, ce); });
-            if (!ok) return false;
+        if (rt_.mtp_on && !bounced) {
+            const auto set_table = [&](int32_t off) { rt_.vis_table_shift(off); };
+            if (!rt_.multi_gpu) {
+                if (!prompt_draft_kv_write(rt_.sp, rt_.mtp, owner, first_needed, R_rows, nxt.data(), T, p0, ce,
+                                           rt_.vis_sel_off_, set_table)) return false;
+            } else if (!drafter_prefill_at_base(rt_.vis_sel_off_, set_table,
+                           [&] { return rt_.mtp.prefill_store(owner, R_rows, nxt.data(), T, p0, ce, first_needed); })) return false;
         }
         if (rt_.df_on) {   // the block drafter's context: the chunk's last rows, the ones its window can still reach
             const int64_t nt = head.dflash2_tap_rows(T);
             const int64_t tail = p0 + T - nt;
             if (nt < T) rt_.dflash2.skip_prompt_gap(rt_.df_read_sess, tail);
-            if (!rt_.dflash2.commit(1, rt_.df_read_sess, 0, (int) nt, tail, nullptr, ce, head.dflash2_tap_slot()))
+            const basalt::core::OnDevice on_df(0);
+            if (!rt_.dflash2.commit(1, rt_.df_read_sess, 0, (int) nt, tail, nullptr, ce,
+                                    rt_.multi_gpu ? head.last_dflash2_taps() : nullptr, head.dflash2_tap_slot()))
                 return false;
         }
         if (rt_.dm_on) {   // the DMTP drafter's context: the same chunk rows
@@ -639,6 +651,10 @@ bool PromptRead::read_part(int64_t a0, int64_t b0, std::string& e) {
                 cv.wait(lk, [&] { return aborted || epoch != my_ep; });
                 return aborted ? true : stop;
             }
+            bool coordinated_stop() {
+                std::lock_guard<std::mutex> lk(mu);
+                return stop && !aborted;
+            }
             void abort() {
                 std::lock_guard<std::mutex> lk(mu);
                 aborted = true;
@@ -675,19 +691,36 @@ bool PromptRead::read_part(int64_t a0, int64_t b0, std::string& e) {
         rt_.tp.pf_runner.run([this, a0, total, &ok1, &e1, &barrier, &ple_share] {
             const basalt::core::OnDevice on1(rt_.tp.dev);
             ok1 = rt_.tp.sp.run(ids + a0, total, a0, e1);
-            if (!ok1) {
+            if (!ok1 && !(barrier.coordinated_stop() && e1 == "cancelled")) {
                 ple_share.abort();
                 barrier.abort();
                 basalt::kernels::tp_sync_abort(rt_.tp.pf_sync[0]);
             }
         });
         const bool ok0 = rt_.sp.run(ids + a0, total, a0, e);
-        if (!ok0) {
+        if (!ok0 && !(barrier.coordinated_stop() && e == "cancelled")) {
             ple_share.abort();
             barrier.abort();
             basalt::kernels::tp_sync_abort(rt_.tp.pf_sync[1]);
         }
         rt_.tp.pf_runner.join();
+        if ((!ok0 || !ok1) && barrier.coordinated_stop() && e == "cancelled" && e1 == "cancelled") {
+            // Both ranks stopped together at the chunk barrier; drain both cards (including sliced-AR
+            // helper streams) before reusing pf_sync without tripping the permanent abort flag.
+            const cudaError_t s0 = cudaDeviceSynchronize();
+            cudaError_t s1 = cudaSuccess;
+            {
+                const basalt::core::OnDevice on1(rt_.tp.dev);
+                s1 = cudaDeviceSynchronize();
+            }
+            if (s0 != cudaSuccess || s1 != cudaSuccess) {
+                basalt::kernels::tp_sync_abort(rt_.tp.pf_sync[0]);
+                basalt::kernels::tp_sync_abort(rt_.tp.pf_sync[1]);
+                e = std::string("TP=2 prefill cancel drain: ") +
+                    cudaGetErrorString(s0 != cudaSuccess ? s0 : s1);
+            }
+            return false;
+        }
         if (!ok0) return false;
         if (!ok1) { e = e1.empty() ? "TP=2 rank 1 prefill failed" : e1; return false; }
         return true;
@@ -725,6 +758,25 @@ void Engine::release_kept_own() {
 }
 
 bool PromptRead::finish(const std::vector<uint32_t>& hist, std::string& e, bool release_own) {
+    // A stopped or failed read returns without Run::finish()'s stream syncs, and the loan return overwrites its
+    // buffers from the legacy stream, which does not wait for non-blocking streams: drain first.  A completed
+    // single-card read has synchronised its streams, so it keeps the async return's overlap.
+    if (!rt_.loan_part_complete_ || !rt_.stages.empty() || rt_.pf_parts.size() > 1) {
+        for (PfPart& p : rt_.pf_parts) {
+            if (p.lent.empty()) continue;
+            // a -1 part is CUDA0, whose number startup captured: the thread may sit on a stage's device
+            const basalt::core::OnDevice on(p.dev >= 0 ? p.dev : rt_.home_dev());
+            // an ordinary split read's drain is steady-state traffic and stays quiet; an unfinished read's is
+            // named - the line is the witness that the device was drained before the loan went back
+            if (!rt_.loan_part_complete_)
+                basalt::log::info("basalt batch", "draining the device before a stopped or failed read's loan goes back");
+            const cudaError_t s = cudaDeviceSynchronize();
+            if (s != cudaSuccess) {
+                e = std::string("the read's own work, before the loan return: ") + cudaGetErrorString(s);
+                return false;
+            }
+        }
+    }
     if (!(rt_.pf_parts.size() == 1 && rt_.begin_loan_return(rt_.pf_parts[0], hist)) && !refill(e)) return false;
     rt_.loan_part_complete_ = false;
     // a read's own memory goes back: the elastic KV prices its ceiling on the free VRAM, so between requests it must not hold any
