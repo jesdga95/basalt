@@ -1,6 +1,9 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/vmm.hpp"
 #include "common.hpp"
+
+#include <numeric>
 
 namespace basalt::core {
 
@@ -8,24 +11,14 @@ using namespace mtp_detail;
 
 namespace {
 
-struct Bump {
-    uint8_t* base = nullptr;
-    uint64_t used = 0;
-    template <typename T> T* take(uint64_t n) {
-        T* p = base ? (T*) (base + used) : nullptr;
-        used += (n * sizeof(T) + 255) & ~255ull;
-        return p;
-    }
-};
-
 // The KV format the draft layer's state is laid out in, for its life: K8V4 never applies to it, K8V5 neither (its own
-// attention paths handle whole formats only: plain INT8 under either), and with a store per batch slot its K/V is not
-// elastic (the stores copy whole pools). The flags go back on the way out.
+// attention paths handle whole formats only: plain INT8 under either). With a store per batch slot, the working
+// K/V stays fully backed for fallback. The flags go back on the way out.
 struct DraftKvFormat {
-    bool hybrid, int8, k8v5;
+    bool hybrid, int8, k8v5, external;
     int64_t elastic;
     explicit DraftKvFormat(bool stores)
-        : hybrid(qsa_kv_hybrid()), int8(qsa_kv_int8()), k8v5(qsa_kv_k8v5()), elastic(qsa_kv_elastic()) {
+        : hybrid(qsa_kv_hybrid()), int8(qsa_kv_int8()), k8v5(qsa_kv_k8v5()), external(qsa_kv_external()), elastic(qsa_kv_elastic()) {
         qsa_set_kv_hybrid(false);
         qsa_set_kv_k8v5(false);
         if (hybrid || k8v5) qsa_set_kv_int8(true);
@@ -36,6 +29,7 @@ struct DraftKvFormat {
         qsa_set_kv_hybrid(hybrid);
         qsa_set_kv_k8v5(k8v5);
         qsa_set_kv_elastic(elastic);
+        qsa_set_kv_external(external);
     }
 };
 
@@ -103,13 +97,21 @@ uint64_t MtpDrafter::carve_buffers(uint8_t* base, const ModelGeometry& g, uint64
 
 uint64_t MtpDrafter::working_bytes(const ModelGeometry& g, int64_t k, int64_t max_cells, int max_t, int64_t window, int stores) {
     uint64_t n = 0;
+    const bool view = view_stores_possible(max_cells, window, stores);
     {
         const DraftKvFormat kv_flags(stores > 0);
+        qsa_set_kv_external(view);
         n += qsa_state_bytes(g, max_cells, false, state_ring(g, max_cells, max_t, window, stores));
     }
     MtpDrafter d;
     d.size_buffers(g, max_cells, window);
     n += d.carve_buffers(nullptr, g, (uint64_t) max_t, (uint64_t) k);
+    if (view) {
+        const auto l = store_layout(g, max_cells, -1, max_t, window);
+        n += store_floor_bytes(g, max_cells, -1, max_t, window, KvArena::map_granularity(), max_cells, true);
+        n += (uint64_t) (stores + 2) * l.pages * sizeof(int32_t);
+        n += d.carve_pass_buffers(nullptr, g);
+    }
     if (stores > 0) {   // the row staging, the row copy and each store's pending rows
         const uint64_t row = (uint64_t) g.hc * (uint64_t) g.n_embd * sizeof(float);
         n += ((uint64_t) max_t + (uint64_t) basalt::kernels::kVerifyMaxT + (uint64_t) (stores + 1) * kPendRows) * row;
@@ -232,8 +234,10 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     // K8V4 never applies to the drafter: its own attention paths (below, and src/core/verify/) handle whole formats
     // only, whatever ring shape it takes (a window, or -1: fully resident).
     uint64_t sb = 0;
+    const bool in_place = view_stores_possible(max_cells, window, n_stores_);
     {
         const DraftKvFormat kv_flags(n_stores_ > 0);
+        qsa_set_kv_external(in_place);   // the pools come from the stores' ranges (below)
         sb = qsa_state_bytes(g, max_cells, false, ring);
         if (cudaMalloc(&state_arena_, sb) != cudaSuccess) {
             state_arena_ = nullptr;
@@ -262,6 +266,33 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         }
     }
     if (st_.kv_arena != nullptr) ss.kv_extra.push_back(st_.kv_arena);
+    if (in_place) {
+        // One range per array, with each slot beginning on an allocation granule.
+        // Only the working segment is fully backed: each slot backs codes and scales together as its sequence grows.
+        if (st_.kv_mode != 0 || !st_.kv_int8 || st_.kv_q4 || st_.kv_rot) { err = "mtp: in-place stores need whole INT8 K/V"; return false; }
+        const auto s = shapes_of(g);
+        const uint64_t pr = (uint64_t) s.n_head_kv * (uint64_t) s.page_size;
+        const uint64_t code = pr * (uint64_t) s.head_dim, scale = pr * (uint64_t) (s.head_dim / basalt::kernels::KV_Q8_GROUP) * 2;
+        const uint64_t gran = basalt::core::vmm::granularity();
+        const uint64_t per = std::lcm(gran / std::gcd(code, gran), gran / std::gcd(scale, gran));
+        const auto whole = [&](int64_t pages) { return (pages + (int64_t) per - 1) / (int64_t) per * (int64_t) per; };
+        view_pages_ = whole(st_.n_pages);
+        view_pb_[0] = view_pb_[1] = code;
+        view_pb_[2] = view_pb_[3] = scale;
+        const int64_t all = view_at(n_stores_);
+        view_ranges_ = new KvArena();
+        view_work_ = new KvArena();
+        if (!view_ranges_->open({code, code, scale, scale}, all, s.page_size, err) ||
+            !view_work_->open_at({view_base(0), view_base(1), view_base(2), view_base(3)},
+                                 {code, code, scale, scale}, st_.n_pages, s.page_size, err) ||
+            !view_work_->map(max_cells, err))
+            return false;
+        st_.k_q = (int8_t*) view_base(0);
+        st_.v_q = (int8_t*) view_base(1);
+        st_.k_scale = (uint16_t*) view_base(2);
+        st_.v_scale = (uint16_t*) view_base(3);
+        vram_ += view_work_->mapped_bytes();
+    }
     qsa_state_zero(st_, g, nullptr);
     cudaDeviceSynchronize();
     vram_ += sb;
@@ -296,12 +327,41 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
                 }
                 store_ring_[id] = l.pages;
                 KvArena* a = new KvArena();
-                if (!a->open({store_ps_}, store_ring_[id], ps0, err)) { delete a; return false; }
+                const uint64_t at = (uint64_t) view_at((int) id);
+                if (in_place && (int) id < n_stores_
+                        ? !a->open_at({view_base(0) + at * view_pb_[0], view_base(1) + at * view_pb_[1],
+                                       view_base(2) + at * view_pb_[2], view_base(3) + at * view_pb_[3]},
+                                      {view_pb_[0], view_pb_[1], view_pb_[2], view_pb_[3]}, store_ring_[id], ps0, err)
+                        : !a->open({store_ps_}, store_ring_[id], ps0, err)) {
+                    delete a;
+                    return false;
+                }
                 a->set_ring(l.ahead);
                 store_arena_[id] = a;
                 if (!lazy_stores_ && !a->map(a->max_cells(), err)) return false;
                 draft_kv_bytes += a->mapped_bytes();
                 vram_ += a->mapped_bytes();
+            }
+            if (in_place) {   // the working K/V's page table, each store's (its pages are a ring of its own), and st_'s copy
+                const int64_t np = st_.n_pages, segs = (int64_t) n_stores_ + 1;
+                std::vector<int32_t> tab((size_t) (segs * np));
+                for (int64_t sg = 0; sg < segs; ++sg)
+                    for (int64_t pg = 0; pg < np; ++pg)
+                        tab[(size_t) (sg * np + pg)] = (int32_t) (sg == 0 ? pg : view_at((int) sg - 1) + pg % store_ring_[(size_t) sg - 1]);
+                if (cudaMalloc((void**) &view_tabs_, tab.size() * 4) != cudaSuccess ||
+                    cudaMalloc((void**) &view_live_, (size_t) np * 4) != cudaSuccess ||
+                    device_copy(view_tabs_, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+                    device_copy(view_live_, tab.data(), (size_t) np * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = "mtp: the stores' page tables do not fit";
+                    return false;
+                }
+                st_.page_table = st_.map.page_table = view_live_;
+                const uint64_t tb = (tab.size() + (size_t) np) * 4, vb = view_work_->mapped_bytes();
+                draft_kv_bytes += vb + tb;
+                vram_ += tb;
+                basalt::log::info("basalt mtp", "draft K/V: %d slot stores in place, %lld pages apart; %.1f MiB of "
+                                  "working K/V backed whole, %.1f MiB of page tables", n_stores_, (long long) view_pages_,
+                                  (double) vb / 1048576.0, (double) tb / 1048576.0);
             }
         }
     }
@@ -337,6 +397,10 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
             if (cudaMalloc((void**) &r, (size_t) kPendRows * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row staging"; return false; }
             vram_ += (uint64_t) kPendRows * HC * N * sizeof(float);
         }
+    }
+    if (in_place) {
+        std::string e;
+        if (!pass_alloc(e)) basalt::log::warn("basalt mtp", "%s; slots draft one by one", e.c_str());
     }
     {
         std::vector<int32_t> id((size_t) (T * (uint64_t) cap_));
