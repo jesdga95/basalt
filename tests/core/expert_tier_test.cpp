@@ -823,8 +823,120 @@ int main() {
                         std::printf("expert_tier_test: v8 3-class VRAM cache ok (vram=%llu < 2class=%llu < uniform=%llu)\n",
                                     (unsigned long long) actual_3, (unsigned long long) two_class_3, (unsigned long long) uniform_3);
                     }
+                    // v8 compact peer slots (homes_.file == 0) and spill fallback (homes_.file > 0) on 2+ GPUs
+                    if (n_dev >= 2) {
+                        size_t f1 = 0, t1 = 0;
+                        cudaSetDevice(1);
+                        const bool mem1_ok = core::gpu_mem_info(&f1, &t1) == cudaSuccess;
+                        cudaSetDevice(0);
+                        const int64_t f1_mib = (int64_t) (f1 >> 20);
+                        // Leave ~24 MiB above reserve on GPU 1 (after open_plain's ~16 MiB scratch): enough for
+                        // a handful of uniform slots (1.2 MiB/slot) and strictly more compact slots (0.65 MiB/slot).
+                        if (mem1_ok && f1_mib > 64) {
+                            const int tight_reserve = (int) (f1_mib - 24);
+                            auto run_peer_case = [&](int diag_ram, bool expect_compact, int& out_homes) {
+                                core::ExpertTierSpec sp = s3;
+                                sp.name = expect_compact ? "test-v8-peer-compact" : "test-v8-peer-spill";
+                                sp.diag_tier_ram = diag_ram;
+                                sp.diag_tier_vram = 8;
+                                sp.layer_weights.clear();
+                                sp.lend_segment = 0;
+                                sp.peer_reserve_mib = tight_reserve;
+                                sp.gpus.mode = program::GpuMode::Peer;
+                                sp.gpus.cards.resize(2);
+                                sp.gpus.cards[0].device = 0;
+                                sp.gpus.cards[1].device = 1;
+                                core::ExpertTier tp(sp);
+                                core::LoadPlan pl;
+                                core::ExpertTier::Reserve rp;
+                                std::string perr;
+                                bool okp = tp.open(rp, h_rows, pl, perr);
+                                if (okp) {
+                                    core::Loader ld;
+                                    okp = ld.run(pl, perr) && tp.attach(perr);
+                                }
+                                if (!okp) std::fprintf(stderr, "%s: %s\n", sp.name.c_str(), perr.c_str());
+                                CHECK(okp);
+                                if (!okp) return;
+                                out_homes = tp.peer_homes();
+                                CHECK(tp.peer_compact() == expect_compact);
+                                CHECK(out_homes > 0 && out_homes <= kExperts);
+                                // Verify every peer-homed expert's bytes on GPU 1 are bit-exact against v3_data.
+                                std::vector<uint8_t> buf(L_xl.bytes);
+                                int checked_peer = 0;
+                                for (int l = 0; l < k3Layers; ++l) {
+                                    const auto& ly = v3_layers[(size_t) l];
+                                    for (int e = 0; e < kExperts; ++e) {
+                                        const core::ExpertTier::Source src = tp.locate(l, e);
+                                        if (!src.peer) continue;
+                                        const uint64_t sz = ly.expert_bytes[(size_t) e];
+                                        const uint8_t* want = v3_data.data() + ly.offset + ly.expert_offset[(size_t) e];
+                                        cudaSetDevice(1);
+                                        CHECK(cudaMemcpy(buf.data(), src.peer, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                                        cudaSetDevice(0);
+                                        CHECK(std::memcmp(buf.data(), want, sz) == 0);
+                                        ++checked_peer;
+                                    }
+                                }
+                                CHECK(checked_peer == k3Layers * out_homes);
+                            };
+                            int compact_h = 0, spill_h = 0;
+                            run_peer_case(kExperts, /*expect_compact=*/true, compact_h);
+                            run_peer_case(2, /*expect_compact=*/false, spill_h);
+                            CHECK(compact_h > spill_h);
+                            std::printf("expert_tier_test: v8 peer compact ok (compact=%d > spill_uniform=%d homes/layer)\n",
+                                        compact_h, spill_h);
+                        }
+                    }
                     platform::close_fd(v3_fd);
                 }
+            }
+            // Split-mode card attribution (issue #2632): each tier opened on its own GPU must report that device
+            // from slots_by_card() regardless of which CUDA device is current when the metrics are polled.
+            if (n_dev >= 2) {
+                auto make_split_spec = [&](int dev) {
+                    core::ExpertTierSpec sp;
+                    sp.area = "basalt test";
+                    sp.name = "split-card-test";
+                    sp.n_layers = kLayers;
+                    sp.n_expert = kExperts;
+                    sp.top_k = 1;
+                    sp.n_embd = kDim;
+                    sp.n_ff = kDim;
+                    for (int l = 0; l < kLayers; ++l)
+                        sp.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+                    sp.path = path;
+                    sp.fd = fd;
+                    sp.range = core::FileRange(path, 0, data.size());
+                    sp.diag_tier_ram = kExperts;
+                    sp.diag_tier_vram = kSlots;
+                    sp.diag_tier_frozen = true;
+                    sp.gpus.mode = program::GpuMode::One;
+                    sp.gpus.cards.push_back({});
+                    sp.gpus.cards.back().device = dev;
+                    return sp;
+                };
+                core::ExpertTier t0(make_split_spec(0)), t1(make_split_spec(1));
+                core::LoadPlan pl0, pl1;
+                core::ExpertTier::Reserve r0, r1;
+                std::string e0, e1;
+                CHECK(cudaSetDevice(0) == cudaSuccess);
+                bool ok0 = t0.open(r0, h_rows, pl0, e0);
+                if (ok0) { core::Loader ld; ok0 = ld.run(pl0, e0) && t0.attach(e0); }
+                CHECK(cudaSetDevice(1) == cudaSuccess);
+                bool ok1 = t1.open(r1, h_rows, pl1, e1);
+                if (ok1) { core::Loader ld; ok1 = ld.run(pl1, e1) && t1.attach(e1); }
+                CHECK(ok0 && ok1);
+                if (ok0 && ok1) {
+                    for (int active : {0, 1}) {
+                        CHECK(cudaSetDevice(active) == cudaSuccess);
+                        const auto c0 = t0.slots_by_card();
+                        const auto c1 = t1.slots_by_card();
+                        CHECK(c0.size() == 1 && c0[0].device == 0 && c0[0].slots > 0 && c0[0].bytes > 0);
+                        CHECK(c1.size() == 1 && c1[0].device == 1 && c1[0].slots > 0 && c1[0].bytes > 0);
+                    }
+                }
+                CHECK(cudaSetDevice(0) == cudaSuccess);
             }
             cudaFreeHost(h_rows);
             platform::close_fd(v8_fd);
