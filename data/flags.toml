@@ -322,7 +322,7 @@ trace-gap-ms.doc = {binary = "serve", text = "A decode gap of MS ms or more dump
 decode-timing.flag = {models = ["qwen4exp"]}
 decode-timing.help = "decode windows, host phases and adaptive swap bytes (serve path)"
 decode-timing.doc = {binary = "serve", text = "Qwen4: decode windows, host phases and adaptive swap bytes."}
-draft-log.flag = {value = "FILE", type = "string", models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "inkling2", "ernie55", "gemma4", "glm5next"]}
+draft-log.flag = {value = "FILE", type = "string", models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "inkling2", "ernie55", "gemma4", "glm5next", "mistral5"]}
 draft-log.help = "one line per decode window for draft-policy study"
 draft-log.doc = {binary = "serve", text = "One line per verify window (width, accepted, time), and a `K` line each time prompt lookup skips the drafter launch (match, proposals, window)."}
 reproducible.help = "decisions use fixed costs instead of measured times, so greedy requests replayed\none at a time repeat their text and expert placement (benchmarks)"
