@@ -201,20 +201,20 @@ __global__ void __launch_bounds__(kPrepThreads) gdp_prep_kernel(float* __restric
 // gdp_conv and gdp_prep of a window's rows in one launch: a block a 128-column vector of a row (its channels' convolution;
 // a q or k vector then L2-normed by warp 0 in gdp_prep's lane order, so the bits are the two calls'), the row's last
 // block its decay and betas.
-__global__ void __launch_bounds__(kGdpK) gdp_conv_prep_kernel(const float* __restrict__ proj, int64_t ld,
-                                                              const float* __restrict__ w, const float* __restrict__ state,
-                                                              int cols, int taps, float* __restrict__ out,
-                                                              float* __restrict__ in_copy, float* __restrict__ ab,
-                                                              int64_t ld_ab, const float* __restrict__ a_log,
-                                                              const float* __restrict__ dt_bias, int heads, int n) {
-    bk::pdl_wait();
-    __shared__ float v[kGdpK];
-    const int r = blockIdx.y, vec = blockIdx.x, t = threadIdx.x;
+// Row r of a window (proj, state, out, in_copy and ab its own; the raw decay inputs and betas at ab_in, prepared into
+// ab): the block's vector `vec`.
+__device__ __forceinline__ void conv_prep_row(const float* __restrict__ proj, int64_t ld, const float* __restrict__ w,
+                                              const float* __restrict__ state, int cols, int taps, float* __restrict__ out,
+                                              float* __restrict__ in_copy, const float* ab_in, float* ab, int64_t ld_ab,
+                                              const float* __restrict__ a_log, const float* __restrict__ dt_bias, int heads,
+                                              int n, int r, int vec, float* v) {
+    const int t = threadIdx.x;
     const int nvec = cols / kGdpK;
     if (vec == nvec) {   // the decay and the betas
+        const float* abi = ab_in + (size_t) r * ld_ab;
         float* abr = ab + (size_t) r * ld_ab;
         for (int i = t; i < heads * (1 + n); i += kGdpK) {
-            const float x = abr[i];
+            const float x = abi[i];
             abr[i] = i < heads ? expf(-expf(a_log[i]) * softplusf(x + dt_bias[i])) : 1.0f / (1.0f + expf(-x));
         }
         return;
@@ -244,6 +244,36 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_kernel(const float* __res
     out[(size_t) r * cols + c] = y;
 }
 
+__global__ void __launch_bounds__(kGdpK) gdp_conv_prep_kernel(const float* __restrict__ proj, int64_t ld,
+                                                              const float* __restrict__ w, const float* __restrict__ state,
+                                                              int cols, int taps, float* __restrict__ out,
+                                                              float* __restrict__ in_copy, float* __restrict__ ab,
+                                                              int64_t ld_ab, const float* __restrict__ a_log,
+                                                              const float* __restrict__ dt_bias, int heads, int n) {
+    bk::pdl_wait();
+    __shared__ float v[kGdpK];
+    conv_prep_row(proj, ld, w, state, cols, taps, out, in_copy, ab, ab, ld_ab, a_log, dt_bias, heads, n, blockIdx.y, blockIdx.x, v);
+}
+
+// A batch window's rows, each segment's on its own session's state and records (layer offsets `off`): a block resolves
+// its row's segment, then runs the row as its own window's.
+__global__ void __launch_bounds__(kGdpK) gdp_conv_prep_segs_kernel(const float* __restrict__ proj, int64_t ld,
+                                                                   const float* __restrict__ w, int cols, int taps,
+                                                                   const float* __restrict__ ab_in, int64_t ld_ab,
+                                                                   const float* __restrict__ a_log,
+                                                                   const float* __restrict__ dt_bias, int heads, int n,
+                                                                   const GdpSeg* __restrict__ segs, int nseg, GdpOff off) {
+    bk::pdl_wait();
+    __shared__ float v[kGdpK];
+    const int rg = blockIdx.y;
+    int k = 0;
+    while (k + 1 < nseg && rg >= segs[k + 1].row0) ++k;
+    const GdpSeg sg = segs[k];
+    conv_prep_row(proj + (size_t) sg.row0 * ld, ld, w, sg.conv_state + off.conv_state, cols, taps, sg.rec_conv + off.rec,
+                  sg.rec_in + off.rec, ab_in + (size_t) sg.row0 * ld_ab, sg.rec_ab + off.ab, ld_ab, a_log, dt_bias, heads, n,
+                  rg - sg.row0, blockIdx.x, v);
+}
+
 // The inputs of one row for one (head, value row) warp, in registers.
 template <int N>
 struct ScanRow {
@@ -270,11 +300,9 @@ __device__ __forceinline__ void scan_load(ScanRow<N>& x, const float* __restrict
 // next row's inputs loaded while this one runs.
 constexpr int kScanWarps = 8;
 template <int N>
-__global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_kernel(const float* __restrict__ conv, const float* __restrict__ ab,
-                                                                   int64_t ld_ab, const float* __restrict__ state,
-                                                                   float* __restrict__ state_out, int rows, int heads,
-                                                                   float* __restrict__ out) {
-    bk::pdl_wait();
+__device__ __forceinline__ void scan_rows(const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab,
+                                          const float* __restrict__ state, float* __restrict__ state_out, int rows, int heads,
+                                          float* __restrict__ out) {
     const int lane = threadIdx.x & 31;
     const int gw = blockIdx.x * kScanWarps + (threadIdx.x >> 5);   // head * kGdpV + v
     if (gw >= heads * kGdpV) return;
@@ -311,6 +339,25 @@ __global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_kernel(const float* 
     }
 #pragma unroll
     for (int i = 0; i < 4; ++i) orow[lane + 32 * i] = s[i];
+}
+
+template <int N>
+__global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_kernel(const float* __restrict__ conv, const float* __restrict__ ab,
+                                                                   int64_t ld_ab, const float* __restrict__ state,
+                                                                   float* __restrict__ state_out, int rows, int heads,
+                                                                   float* __restrict__ out) {
+    bk::pdl_wait();
+    scan_rows<N>(conv, ab, ld_ab, state, state_out, rows, heads, out);
+}
+
+// A batch window's segments (blockIdx.y), each its rows on its own session's records and state as its own window's.
+template <int N>
+__global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_segs_kernel(int64_t ld_ab, int heads, float* __restrict__ out,
+                                                                        const GdpSeg* __restrict__ segs, GdpOff off) {
+    bk::pdl_wait();
+    const GdpSeg sg = segs[blockIdx.y];
+    scan_rows<N>(sg.rec_conv + off.rec, sg.rec_ab + off.ab, ld_ab, sg.state + off.state, sg.state_win + off.state, sg.rows,
+                 heads, out + (size_t) sg.row0 * heads * kGdpV);
 }
 
 // A warp per (row, head): kGdpV values, 2 a lane.
@@ -499,6 +546,32 @@ void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* s
                    (cudaStream_t) stream, proj, ld, w, state, cols, s.conv, out, in_copy, ab, ld_ab, a_log, dt_bias,
                    s.heads, s.n);
     check("gdp_conv_prep");
+}
+
+void gdp_conv_prep_segs(const float* proj, int64_t ld, const float* w, int rows, const GdpShape& s, const float* ab_in,
+                        int64_t ld_ab, const float* a_log, const float* dt_bias, const GdpSeg* segs, int nseg, const GdpOff& off,
+                        void* stream) {
+    if (rows <= 0 || nseg <= 0) return;
+    if (s.conv < 2 || s.conv > 9) throw std::runtime_error("mistral5 gdp_conv_prep: 2 to 9 taps");
+    const int cols = s.conv_cols();
+    bk::launch_pdl(gdp_conv_prep_segs_kernel, dim3((unsigned) (cols / kGdpK + 1), (unsigned) rows), dim3(kGdpK), 0,
+                   (cudaStream_t) stream, proj, ld, w, cols, s.conv, ab_in, ld_ab, a_log, dt_bias, s.heads, s.n, segs, nseg, off);
+    check("gdp_conv_prep_segs");
+}
+
+void gdp_scan_segs(int64_t ld_ab, const GdpShape& s, float* out, const GdpSeg* segs, int nseg, const GdpOff& off, void* stream) {
+    if (nseg <= 0) return;
+    const int warps = s.heads * kGdpV;
+    const dim3 grid((unsigned) ((warps + kScanWarps - 1) / kScanWarps), (unsigned) nseg);
+    const cudaStream_t st = (cudaStream_t) stream;
+    switch (s.n) {
+    case 1: bk::launch_pdl(gdp_scan_segs_kernel<1>, grid, dim3(kScanWarps * 32), 0, st, ld_ab, s.heads, out, segs, off); break;
+    case 2: bk::launch_pdl(gdp_scan_segs_kernel<2>, grid, dim3(kScanWarps * 32), 0, st, ld_ab, s.heads, out, segs, off); break;
+    case 3: bk::launch_pdl(gdp_scan_segs_kernel<3>, grid, dim3(kScanWarps * 32), 0, st, ld_ab, s.heads, out, segs, off); break;
+    case 4: bk::launch_pdl(gdp_scan_segs_kernel<4>, grid, dim3(kScanWarps * 32), 0, st, ld_ab, s.heads, out, segs, off); break;
+    default: throw std::runtime_error("mistral5 gdp_scan: 1 to 4 Householder steps");
+    }
+    check("gdp_scan_segs");
 }
 
 void gdp_prep(float* conv, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, int rows, const GdpShape& s,

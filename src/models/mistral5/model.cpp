@@ -343,10 +343,11 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     slots_ = std::max(1, req.sessions);
     batch_rows_ = slots_ > 1 ? std::max(kRows, model::batch_window_rows(slots_, drafts_ + 1, kBatchCap)) : 0;
     // the KV pool: one conversation of the whole context's cells and every slot's own state (a few allocation granules
-    // each beside), beside the shared scratch; the tier takes what that leaves
+    // each beside). The start's placement leaves room for one slot's (continuous.md): the others' map as they run, out of
+    // the expert tier's slots when the card is short (Session::ensure).
     const uint64_t cells = cell_bytes(g, kv_, mtp_) * (uint64_t) want + (uint64_t) slots_ * (4ull << 20);
     kv_pool_.pool.set_budget(cells + (uint64_t) slots_ * slot_bytes(g, mtp_));
-    const uint64_t need = cells + (uint64_t) slots_ * slot_bytes(g, mtp_) + batch_bytes(g, batch_rows_, want) + kModuleRoom + vision_room;
+    const uint64_t need = cells + slot_bytes(g, mtp_) + batch_bytes(g, batch_rows_, want) + kModuleRoom + vision_room;
     reserve_mib_ = reserve.mib;
     basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
                       slots_, slots_ > 1 ? "s" : "", (double) kv_pool_.pool.budget() / 1048576.0, (double) cells / 1048576.0,

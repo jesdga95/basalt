@@ -1,6 +1,7 @@
 // Mistral 5 adapter: registers the architecture, validates and describes the file from its `mistral5.*` metadata, and
 // loads the pack into a Mistral5Model.
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/kernels/window_segs.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/program/options.hpp"
@@ -60,7 +61,7 @@ public:
     }
     // one card, or the experts' blocks of layers on peer cards
     program::GpuModes gpu_modes() const override { return {2, 0, 0}; }
-    int max_slots() const override { return 32; }   // a round of more rows than a batch window holds runs several
+    int max_slots() const override { return basalt::kernels::kWindowSegsMax; }   // segments of one batch window; a round of more rows runs several windows
     // every slot's cells and state come from the model's KV pool (session_state.cpp)
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // a prompt reads alone or between the slots' windows: its path lends the expert tier the windows read

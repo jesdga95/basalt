@@ -65,8 +65,8 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);
     w.pass = batch ? kRows : (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
     w.scores = f(w.score_cap);
-    w.sel = (int32_t*) a((size_t) w.pass * g.top_k * 4);
-    w.attn_scr = a(attn_scratch_bytes(std::min(w.pass, kRows), g.n_head, g.top_k, context));   // windows only: a chunk's rows take sdsa_attend_rows
+    w.sel = (int32_t*) a((size_t) (batch ? R : w.pass) * g.top_k * 4);   // a batch window's rows' picks side by side
+    w.attn_scr = a(attn_scratch_bytes(batch ? R : std::min(w.pass, kRows), g.n_head, g.top_k, context));   // windows only: a chunk's rows take sdsa_attend_rows
     w.io = (int32_t*) a((size_t) 2 * R * 4);
 }
 
@@ -171,6 +171,24 @@ uint64_t slot_bytes(const Geometry& g, bool mtp) {
     return fixed_bytes(g, mtp) + (64ull << 20);   // and its windows' graphs
 }
 
+// The batched drafter's rows (BatchScratch::dr), `rows` at most.
+template <class A>
+void lay_batch_drafts(BatchScratch& b, const Geometry& g, int rows, A&& a) {
+    auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
+    const int64_t E = g.n_embd;
+    b.dr.io = (int32_t*) a((size_t) (2 * kMaxDrafts + 1) * rows * 4);
+    b.dr.hin = f(rows * E), b.dr.cat = f(rows * 2 * E), b.dr.x = f(rows * E), b.dr.res = f(rows * E);
+    b.dr.lp = f((int64_t) kMaxDrafts * rows * bk::kLogprobStride);
+    b.dr.lp_scr = f((int64_t) bk::row_logprobs_scratch_floats(rows, g.n_vocab));
+}
+
+// The batch's row tables: each sparse attention layer's (and the MTP block's) cache of every row.
+template <class A>
+void lay_row_kv(BatchScratch& b, const Geometry& g, A&& a) {
+    b.row_kv = (const uint8_t**) a((size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*));
+    b.gseg = (GdpSeg*) a((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
+}
+
 uint64_t batch_bytes(const Geometry& g, int rows, int64_t context) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
@@ -186,6 +204,9 @@ uint64_t batch_bytes(const Geometry& g, int rows, int64_t context) {
     if (rows > 0) {
         lay_work(w, g, rows, context, count, true);
         count((size_t) rows * g.n_vocab * 4);
+        BatchScratch b;
+        lay_batch_drafts(b, g, rows, count);
+        lay_row_kv(b, g, count);
     }
     return sum + PromptPath::bytes(g, context) + (rows > 0 ? 256ull << 20 : 0);   // and the batch windows' graphs
 }
@@ -196,6 +217,9 @@ BatchScratch::~BatchScratch() {
     shared.graphs.clear();
     for (void* p : bufs) cudaFree(p);
     if (io_h) cudaFreeHost(io_h);
+    if (dr.io_h) cudaFreeHost(dr.io_h);
+    if (row_kv_h) cudaFreeHost(row_kv_h);
+    if (gseg_h) cudaFreeHost(gseg_h);
 }
 
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, int slots, bool mtp, std::string& err) {
@@ -208,6 +232,8 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
     if (ok && rows > 0) {
         lay_work(b.w, g, rows, context, a, true);
         b.logits = (float*) a((size_t) rows * g.n_vocab * 4);
+        if (mtp) lay_batch_drafts(b, g, rows, a);
+        lay_row_kv(b, g, a);
     }
     if (!ok) {
         cudaGetLastError();
@@ -223,6 +249,22 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
     if (cudaHostAlloc((void**) &b.io_h, (size_t) kStage * 2 * rows * 4, cudaHostAllocDefault) != cudaSuccess) {
         b.io_h = nullptr;
         err = "cannot pin the batch window's staging";
+        return false;
+    }
+    if (cudaHostAlloc((void**) &b.gseg_h, (size_t) kStage * bk::kWindowSegsMax * sizeof(GdpSeg), cudaHostAllocDefault) != cudaSuccess) {
+        b.gseg_h = nullptr;
+        err = "cannot pin the batch's segment tables";
+        return false;
+    }
+    if (cudaHostAlloc((void**) &b.row_kv_h, (size_t) kStage * (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*), cudaHostAllocDefault) !=
+        cudaSuccess) {
+        b.row_kv_h = nullptr;
+        err = "cannot pin the batch's row tables";
+        return false;
+    }
+    if (mtp && cudaHostAlloc((void**) &b.dr.io_h, (size_t) (2 * kMaxDrafts + 1) * rows * 4, cudaHostAllocDefault) != cudaSuccess) {
+        b.dr.io_h = nullptr;
+        err = "cannot pin the batched drafter's staging";
         return false;
     }
     return true;

@@ -120,19 +120,19 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     float* st = gs_ + (size_t) b.state * sf;
     float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
     if (window) {
-        const Seg one{this, 0, rows, 0, 0};
-        for (const Seg& sg : batch ? segs_ : std::vector<Seg>{one}) {
-            Session& t = *sg.s;
-            float* tab = t.rec_ab_ + (size_t) b.state * kRows * abw;
-            if (batch)
-                cudaMemcpyAsync(tab, w.ab + (size_t) sg.row0 * abw, (size_t) sg.rows * abw * 4, cudaMemcpyDeviceToDevice, stream_);
-            float* in = t.rec_in_ + (size_t) b.state * kRows * cc;
-            float* conv = t.rec_conv_ + (size_t) b.state * kRows * cc;
+        if (batch) {   // every segment in one launch each, on its own session's history, records and states
+            const GdpOff off{(int64_t) b.state * (s.conv - 1) * cc, (int64_t) b.state * kRows * cc, (int64_t) b.state * kRows * abw,
+                             (int64_t) b.state * (int64_t) sf};
+            const int nseg = (int) segs_.size();
+            gdp_conv_prep_segs(w.proj, P, b.gdp.conv, rows, s, w.ab, abw, b.gdp.a_log, b.gdp.dt_bias, m_.batch().gseg, nseg, off,
+                               stream_);
+            gdp_scan_segs(abw, s, w.go, m_.batch().gseg, nseg, off, stream_);
+        } else {
+            float* in = rec_in_ + (size_t) b.state * kRows * cc;
+            float* conv = rec_conv_ + (size_t) b.state * kRows * cc;
             // the records keep the inputs and the prepared rows
-            gdp_conv_prep(w.proj + (size_t) sg.row0 * P, P, b.gdp.conv, t.gconv_ + (size_t) b.state * (s.conv - 1) * cc, sg.rows, s,
-                          conv, in, tab, abw, b.gdp.a_log, b.gdp.dt_bias, stream_);
-            gdp_scan(conv, tab, abw, t.gs_ + (size_t) b.state * sf, t.gs_win_ + (size_t) b.state * sf, sg.rows, s,
-                     w.go + (size_t) sg.row0 * s.out_cols(), stream_);
+            gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, conv, in, ab, abw, b.gdp.a_log, b.gdp.dt_bias, stream_);
+            gdp_scan(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);
         }
     } else {
         gdp_conv(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, nullptr, stream_);
@@ -142,6 +142,10 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     }
     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.gn, prompt_rows(rows) ? nullptr : w.xq, stream_);
     mx8(w, b.gdp.out, w.gn, rows, w.upd, prompt_rows(rows));
+}
+
+const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
+    return state == kMtpState ? sg.s->mtp_cache_ : sg.s->caches_[(size_t) state];
 }
 
 // The keys, values and indexer keys of the rows' attention inputs `x` into the cache; the indexer's query codes and head
@@ -165,9 +169,9 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
                     g_.idx_eps, pos + r0, n, H, head_scale, sc, w.qf + (size_t) r0 * g_.idx_heads * g_.idx_dim,
                     w.qw + (size_t) r0 * g_.idx_heads, stream_);
     };
-    if (segs_.empty() || state < 0) keys_of_rows(c, 0, rows);
+    if (segs_.empty() || state == -1) keys_of_rows(c, 0, rows);
     else
-        for (const Seg& sg : segs_) keys_of_rows(sg.s->caches_[(size_t) state], sg.row0, sg.rows);
+        for (const Seg& sg : segs_) keys_of_rows(seg_cache(sg, state), sg.row0, sg.rows);
 }
 
 // The sparse attention of the rows' inputs `x` (positions `pos`, keys below `keys`) into `out`. In a batch window each
@@ -193,9 +197,23 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                             w.att + (size_t) r0 * qd, stream_);
         }
     };
-    if (segs_.empty() || state < 0) attend(c, 0, rows, keys);
-    else
-        for (const Seg& sg : segs_) attend(sg.s->caches_[(size_t) state], sg.row0, sg.rows, sg.keys);
+    if (segs_.empty() || state == -1) {
+        attend(c, 0, rows, keys);
+    } else {
+        // each segment's indexer picks into its rows of w.sel, then one attention over every row, each on its own
+        // session's cache (the batch's row table): a row's chunks and merge are what its own window's are
+        int64_t most = 1;
+        for (const Seg& sg : segs_) {
+            const SdsaCache& sc = seg_cache(sg, state);
+            idx_scores(w.qf + (size_t) sg.row0 * H * g_.idx_dim, w.qw + (size_t) sg.row0 * H, pos + sg.row0, sg.rows, H, g_.top_k,
+                       sc, sg.keys, w.scores, sg.keys, stream_);
+            idx_topk(w.scores, sg.keys, pos + sg.row0, sg.rows, g_.top_k, sg.keys, w.sel + (size_t) sg.row0 * g_.top_k, stream_);
+            most = std::max(most, sg.keys);
+        }
+        const SdsaCache& c0 = seg_cache(segs_[0], state);
+        sdsa_attend(w.proj, ld, pos, w.sel, rows, g_.n_head, g_.top_k, scale, c0, most, w.attn_scr, w.att, stream_,
+                    m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
+    }
     mx8(w, s.out, w.att, rows, out);
 }
 

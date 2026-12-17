@@ -12,6 +12,7 @@
 #include "basalt/core/graph.hpp"
 #include "basalt/core/head_draws.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/kernels/window_segs.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -89,7 +90,18 @@ struct BatchScratch {
     Work w;
     float* logits = nullptr;      // [rows][V]
     int32_t* io_h = nullptr;      // pinned [kStage][2][rows]
+    /// The slots' drafts in one chain (draft_batch), a row a slot, on w and the logits: each step's positions, tokens and
+    /// picks [2 kMaxDrafts + 1][slots] (and their pinned staging), the first step's states, the block's rows, the picks' log
+    /// probabilities [kMaxDrafts][slots][kLogprobStride].
+    struct {
+        int32_t *io = nullptr, *io_h = nullptr;
+        float *hin = nullptr, *cat = nullptr, *x = nullptr, *res = nullptr, *lp = nullptr, *lp_scr = nullptr;
+    } dr;
     cudaEvent_t stage_ev[kStage] = {};
+    const uint8_t** row_kv = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: each row's cache
+    const uint8_t** row_kv_h = nullptr;   // pinned [kStage][...]: its staging
+    GdpSeg* gseg = nullptr;               // device [kWindowSegsMax]: the segments' DeltaProduct buffers
+    GdpSeg* gseg_h = nullptr;             // pinned [kStage][kWindowSegsMax]
     uint64_t stage_n = 0;
     std::vector<void*> bufs;
     model::BatchShared shared;
@@ -119,6 +131,12 @@ public:
     int max_verify_window() const override { return kRows; }
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_used, g_.n_expert}; }
+    // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's
+    // history follows every kept row, drafted or not)
+    bool measured_rounds() const override { return true; }
+    // a batch window runs its launches directly: its composition (each slot's rows and keys' bound) rarely repeats, and a
+    // graph's capture and instantiation cost more than the launches it saves
+    bool batch_captured() const override { return false; }
 
     // session_state.cpp: the cells from the model's KV pool, the conversation's state for checkpoints and swaps
     model::Result kv_back(int64_t positions) override;
@@ -135,6 +153,9 @@ public:
     // session_mtp.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
+    /// The slots' drafts in one chain, a row a slot (the window kernels: each row's picks are its own chain's).
+    model::Result draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
+                              int count) override;
 
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
@@ -162,11 +183,15 @@ protected:
 private:
     friend class PromptPath;
     /// A batch window's segment: its session's rows [row0, row0 + rows) at pos, its keys' bound.
+    /// sdsa's `state` for each segment's MTP cache (a batch of drafts); -1: the caller's cache `c` for every row.
+    static constexpr int kMtpState = -2;
     struct Seg {
         Session* s;
         int row0, rows;
         int64_t pos, keys;
     };
+    const SdsaCache& seg_cache(const Seg& sg, int state) const;
+    void stage_row_kv(int slot, bool mtp);
     /// Whether `rows` rows run the prompt path's products: a prompt chunk's, never a window's (a batch window's rows run
     /// the window kernels at any count, each row bitwise what it is alone).
     bool prompt_rows(int rows) const { return rows > kRows && segs_.empty(); }
@@ -210,6 +235,9 @@ private:
     // session_mtp.cpp
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
     void draft_chain(int n);
+    /// The checks before a chain of `n` drafts at `pos` (its state settled to pos): the drafts it can make (0: none).
+    model::Result draft_ready(int64_t pos, int& n);
+    void draft_rows(int rows, int n);
 
     Mistral5Model& m_;
     const Geometry& g_;

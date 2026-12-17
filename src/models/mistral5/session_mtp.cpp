@@ -2,6 +2,7 @@
 // reads the next token's embedding and the model's final state there) and its chain of drafts after an anchor.
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -33,6 +34,107 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
         sdsa_keys(w, mt.sdsa, mtp_cache_, w.xa, n, w.io + w.R, true);
     }
     return check(err);
+}
+
+// The chain of `n` drafts of `rows` slots, a row each (the segments segs_ name, launches only), on the batch window's scratch:
+// draft_chain's steps on the window kernels, each slot's attention on its own MTP cache.
+void Session::draft_rows(int rows, int n) {
+    const MtpWeights& mt = *m_.mtp();
+    BatchScratch& b = m_.batch();
+    Work& w = b.w;
+    const int E = g_.n_embd, S = m_.batch_rows();
+    const float eps = g_.rms_eps;
+    bk::SamplerParams greedy;
+    greedy.greedy = true;
+    greedy.temperature = 0.f;
+    for (int j = 0; j < n; ++j) {
+        const int32_t* pos = b.dr.io + (size_t) j * S;
+        const int32_t* tok = b.dr.io + (size_t) (kMaxDrafts + j) * S;
+        int32_t* pick = b.dr.io + (size_t) (kMaxDrafts + 1 + j) * S;
+        embed_rows(m_.embedding(), tok, rows, E, w.xa, stream_);
+        mtp_concat(w.xa, j == 0 ? b.dr.hin : w.hn, mt.enorm, mt.hnorm, eps, rows, E, b.dr.cat, stream_);
+        mx8(w, mt.eh, b.dr.cat, rows, b.dr.x);
+        bk::rms_norm_rows(b.dr.x, mt.moe.norm, rows, E, eps, w.xr, stream_);
+        bk::rms_norm_rows(b.dr.x, mt.attn_norm, rows, E, eps, w.xa, stream_);
+        sdsa(w, mt.sdsa, mtp_cache_, w.xa, rows, pos, m_.context(), w.upd, false, kMtpState);
+        add(b.dr.x, w.upd, b.dr.res, (int64_t) rows * E, stream_);
+        bk::rms_norm_rows(b.dr.res, mt.ffn_norm, rows, E, eps, w.xf, stream_);
+        shared_expert(w, mt.moe, w.xf, rows, w.upd);
+        moe(w, mt.moe, w.xr, rows, false, w.routed);
+        add(w.routed, w.upd, w.upd, (int64_t) rows * E, stream_);
+        add(w.upd, b.dr.res, w.upd, (int64_t) rows * E, stream_);
+        bk::rms_norm_rows(w.upd, mt.norm, rows, E, eps, w.hn, stream_);
+        mx8(w, m_.head(), w.hn, rows, b.logits);
+        bk::sample_tokens(b.logits, rows, g_.n_vocab, nullptr, 0, greedy, pick, stream_);
+        bk::row_logprobs(b.logits, rows, g_.n_vocab, pick, 0, b.dr.lp + (size_t) j * S * bk::kLogprobStride, b.dr.lp_scr,
+                         stream_);
+    }
+}
+
+model::Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
+                                   int count) {
+    if (count <= 1 || !m_.mtp() || m_.batch_rows() < count) return model::ModelSession::draft_batch(peers, anchors, pos, n, count);
+    BatchScratch& b = m_.batch();
+    const int S = m_.batch_rows();
+    std::vector<Session*> on;
+    std::vector<int> at;   // the peers' indices
+    int most = 0;
+    for (int i = 0; i < count; ++i) {
+        Session* s = static_cast<Session*>(peers[i]);
+        int k = n[i];
+        if (model::Result r = s->draft_ready(pos[i], k); !r.ok()) return r;
+        if (k == 0) continue;
+        s->ds_.pending = k;
+        on.push_back(s), at.push_back(i);
+        most = std::max(most, k);
+    }
+    // a row of fewer drafts runs the chain's later steps too, its keys at positions its cells must back
+    for (size_t r = 0; r < on.size();) {
+        const int i = at[r];
+        if (on[r]->ds_.pending == most || (pos[i] + most <= m_.context() && on[r]->ensured(pos[i] + most).ok())) {
+            ++r;
+            continue;
+        }
+        on[r]->ds_.pending = 0;
+        on.erase(on.begin() + (std::ptrdiff_t) r), at.erase(at.begin() + (std::ptrdiff_t) r);
+    }
+    for (size_t r = 0; r < on.size(); ++r) {
+        const int i = at[r];
+        for (int j = 0; j < kMaxDrafts; ++j) b.dr.io_h[(size_t) j * S + r] = (int32_t) (pos[i] - 1 + j);
+        b.dr.io_h[(size_t) kMaxDrafts * S + r] = anchors[i];
+        cudaMemcpyAsync(b.dr.hin + r * (size_t) g_.n_embd, on[r]->h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
+        segs_.push_back({on[r], (int) r, 1, pos[i], m_.context()});
+    }
+    if (on.empty()) return {};
+    const int rows = (int) on.size();
+    std::string err;
+    const auto fail = [&](const std::string& e) {
+        segs_.clear();
+        for (Session* s : on) s->ds_.pending = 0;
+        return model::Result{model::Status::Error, "mistral5: the drafter: " + e};
+    };
+    cudaMemcpyAsync(b.dr.io, b.dr.io_h, (size_t) (kMaxDrafts + 1) * S * 4, cudaMemcpyHostToDevice, stream_);
+    const int slot = (int) (b.stage_n++ % kStage);   // the MTP caches' row table, staged as a window's
+    core::window_sync::host_sync(b.stage_ev[slot]);
+    stage_row_kv(slot, true);
+    cudaEventRecord(b.stage_ev[slot], stream_);
+    if (!m_.experts()->begin_window(stream_, err)) return fail(err);
+    try {
+        const bk::PdlScope pdl(true, true);
+        draft_rows(rows, most);
+    } catch (const std::exception& e) {
+        return fail(e.what());
+    }
+    segs_.clear();
+    for (int r = 0; r < rows; ++r) {   // each slot's picks and their log probabilities, read by its draft_end
+        Drafts& d = on[(size_t) r]->ds_;
+        cudaMemcpy2DAsync(d.io_h + kMaxDrafts + 1, 4, b.dr.io + (size_t) (kMaxDrafts + 1) * S + r, (size_t) S * 4, 4,
+                          (size_t) d.pending, cudaMemcpyDeviceToHost, stream_);
+        cudaMemcpy2DAsync(d.lp_h, bk::kLogprobStride * 4, b.dr.lp + (size_t) r * bk::kLogprobStride,
+                          (size_t) S * bk::kLogprobStride * 4, bk::kLogprobStride * 4, (size_t) d.pending, cudaMemcpyDeviceToHost,
+                          stream_);
+    }
+    return {};
 }
 
 // `n` drafts in a chain (launches only): step j at position io[j] embeds token io[kMaxDrafts + j] beside the state (the
@@ -75,15 +177,23 @@ void Session::draft_chain(int n) {
     }
 }
 
-model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
+model::Result Session::draft_ready(int64_t pos, int& n) {
     ds_.pending = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
     n = std::min({n, m_.drafts(), kMaxDrafts});
-    if (n < 1 || pos < 1 || pos + n > m_.context() || !ensured(pos + n).ok()) return {};   // unbacked: no drafts
+    if (n < 1 || pos < 1 || pos + n > m_.context() || !ensured(pos + n).ok()) {   // unbacked: no drafts
+        n = 0;
+        return {};
+    }
     std::string err;
     if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
-    if (stale_ || !settle(pos, err)) return {};   // the next window reports what is wrong
-    if (mtp_next_ != pos - 1) return {};          // no state for the row before the anchor
+    if (stale_ || !settle(pos, err) || mtp_next_ != pos - 1) n = 0;   // the next window reports what is wrong; no state for
+    return {};                                                        // the row before the anchor
+}
+
+model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
+    if (model::Result r = draft_ready(pos, n); !r.ok() || n == 0) return r;
+    std::string err;
     for (int j = 0; j < kMaxDrafts; ++j) ds_.io_h[j] = (int32_t) (pos - 1 + j);
     ds_.io_h[kMaxDrafts] = anchor;
     cudaMemcpyAsync(ds_.io, ds_.io_h, (size_t) (kMaxDrafts + 1) * 4, cudaMemcpyHostToDevice, stream_);

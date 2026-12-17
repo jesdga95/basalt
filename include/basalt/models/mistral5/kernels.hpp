@@ -123,6 +123,25 @@ void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* s
 /// ab as gdp_prep leaves them.
 void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
               const GdpShape& s, float* out, void* stream);
+/// A batch window's segment: its rows (row0 .. row0 + rows of the window) and its session's DeltaProduct buffers (layer 0's;
+/// GdpOff adds a layer's offset, the same for every session).
+struct GdpSeg {
+    const float* conv_state = nullptr;   // the convolution histories
+    float *rec_in = nullptr, *rec_conv = nullptr, *rec_ab = nullptr;   // the window's records
+    const float* state = nullptr;        // the kept states
+    float* state_win = nullptr;          // the window's final states
+    int row0 = 0, rows = 0;
+};
+struct GdpOff {
+    int64_t conv_state = 0, rec = 0, ab = 0, state = 0;
+};
+/// gdp_conv_prep of a batch window's `rows` rows (proj and ab_in the window's rows), each segment's on its session's
+/// history into its records (the prepared decays and betas into rec_ab): each row the bits of its own window's.
+void gdp_conv_prep_segs(const float* proj, int64_t ld, const float* w, int rows, const GdpShape& s, const float* ab_in,
+                        int64_t ld_ab, const float* a_log, const float* dt_bias, const GdpSeg* segs, int nseg, const GdpOff& off,
+                        void* stream);
+/// gdp_scan of each segment's records from its kept state into its window's state, its rows' outputs into out at row0.
+void gdp_scan_segs(int64_t ld_ab, const GdpShape& s, float* out, const GdpSeg* segs, int nseg, const GdpOff& off, void* stream);
 /// y[r][h] = rms(x[r][h] * silu(gate[r][h])) * w[h] per head of kGdpV values (the gated group norm, eps); gate rows `ld`
 /// apart. With `yq`, also y's q8_1 codes (the bits of basalt::kernels::native_quantize_q8_1 of y).
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
@@ -175,9 +194,11 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
 size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys);
 /// Each row's attention over its keys (sel's top_k when pos[r] + 1 > top_k, else 0..pos[r]): q [rows][heads][256] at
 /// `ld_q` floats a row, scores q . k * scale, softmax in fp32, into out [rows][heads][256]. The keys go in fixed chunks,
-/// each a block, merged in order by a second kernel.
+/// each a block, merged in order by a second kernel. With `row_kv` (device [rows]) row r reads its keys and values at
+/// row_kv[r] (c's format and stride), not at c.kv: the rows of several conversations in one launch, each as alone.
 void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
-                 float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out, void* stream);
+                 float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out, void* stream,
+                 const uint8_t* const* row_kv = nullptr);
 /// The same attention for a prompt chunk's rows: a block per row over all its keys in one online softmax (the same tiles,
 /// no chunk split), no scratch.
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,

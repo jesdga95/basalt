@@ -385,10 +385,12 @@ struct AttnSmem {
 __global__ void __launch_bounds__(kAttnThreads) attend_kernel(const float* __restrict__ q, int64_t ld_q,
                                                               const int32_t* __restrict__ pos, const int32_t* __restrict__ sel,
                                                               int heads, int top_k, float scale,
-                                                              const uint8_t* __restrict__ cache, int64_t cs, int fmt, int chunks,
-                                                              Part* __restrict__ parts, float* __restrict__ outs, int r0) {
+                                                              const uint8_t* __restrict__ cache0,
+                                                              const uint8_t* const* __restrict__ row_cache, int64_t cs, int fmt,
+                                                              int chunks, Part* __restrict__ parts, float* __restrict__ outs, int r0) {
     bk::pdl_wait();
     const int r = r0 + blockIdx.y, c = blockIdx.x, rs = blockIdx.y;
+    const uint8_t* __restrict__ cache = row_cache ? row_cache[r] : cache0;
     const int64_t n = (int64_t) pos[r] + 1;
     const int64_t nk = n > top_k ? top_k : n;
     const int64_t k0 = (int64_t) c * kAttnChunk;
@@ -767,7 +769,8 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
 }
 
 void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
-                 float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out, void* stream) {
+                 float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out, void* stream,
+                 const uint8_t* const* row_kv) {
     if (rows <= 0) return;
     if (heads > kSdsaMaxHeads) throw std::runtime_error("mistral5 sdsa_attend: too many heads");
     const int chunks = attn_chunks(top_k, max_keys);
@@ -779,7 +782,7 @@ void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t
     for (int r0 = 0; r0 < rows; r0 += slice) {
         const int n = std::min(slice, rows - r0);
         bk::launch_pdl(attend_kernel, dim3((unsigned) chunks, (unsigned) n), dim3(kAttnThreads), 0, st, q, ld_q, pos,
-            sel, heads, top_k, scale, c.kv, kv_stride(c), (int) c.fmt, chunks, parts, outs, r0);
+            sel, heads, top_k, scale, c.kv, row_kv, kv_stride(c), (int) c.fmt, chunks, parts, outs, r0);
         bk::launch_pdl(merge_kernel, dim3((unsigned) n), dim3(kAttnThreads), 0, st, pos, heads, top_k, chunks, parts,
             outs, out, r0);
     }

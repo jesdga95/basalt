@@ -310,6 +310,46 @@ void test_gdp() {
         expect(host(f_ab, ab.size()) == host(p_ab, ab.size()), "gdp_conv_prep: decays and betas are bitwise");
         for (void* p : {(void*) f_conv, (void*) f_ab, (void*) f_in, (void*) p_conv, (void*) p_ab}) cudaFree(p);
     }
+    {   // a batch window's segments in one launch each (gdp_conv_prep_segs, gdp_scan_segs): each segment the bits of its own
+        // window's calls on its own buffers
+        const int row0[2] = {0, 16}, rows[2] = {16, R - 16};
+        GdpSeg sg_h[2];
+        std::vector<void*> own;
+        float* d_abin = dev(ab);
+        float* d_go = zeros<float>((size_t) R * H * kGdpV);
+        float* d_go_ref = zeros<float>((size_t) R * H * kGdpV);
+        bool same = true;
+        std::vector<float*> refs;
+        for (int k = 0; k < 2; ++k) {
+            float *in = zeros<float>((size_t) rows[k] * C), *cv = zeros<float>((size_t) rows[k] * C), *abk = zeros<float>((size_t) rows[k] * ABW);
+            float *st = dev(S0), *sw = zeros<float>(S0.size());
+            sg_h[k] = GdpSeg{d_st0, in, cv, abk, st, sw, row0[k], rows[k]};
+            // the reference: the segment's own window
+            float *rin = zeros<float>((size_t) rows[k] * C), *rcv = zeros<float>((size_t) rows[k] * C);
+            float* rab = dev(std::vector<float>(ab.begin() + (size_t) row0[k] * ABW, ab.begin() + (size_t) (row0[k] + rows[k]) * ABW));
+            float* rsw = zeros<float>(S0.size());
+            gdp_conv_prep(d_proj + (size_t) row0[k] * ld, ld, d_w, d_st0, rows[k], s, rcv, rin, rab, ABW, d_al, d_dt, nullptr);
+            gdp_scan(rcv, rab, ABW, st, rsw, rows[k], s, d_go_ref + (size_t) row0[k] * H * kGdpV, nullptr);
+            refs.insert(refs.end(), {rin, rcv, rab, rsw});
+            own.insert(own.end(), {in, cv, abk, st, sw, rin, rcv, rab, rsw});
+        }
+        GdpSeg* d_sg = nullptr;
+        cudaMalloc((void**) &d_sg, sizeof sg_h);
+        cudaMemcpy(d_sg, sg_h, sizeof sg_h, cudaMemcpyHostToDevice);
+        gdp_conv_prep_segs(d_proj, ld, d_w, R, s, d_abin, ABW, d_al, d_dt, d_sg, 2, GdpOff{}, nullptr);
+        gdp_scan_segs(ABW, s, d_go, d_sg, 2, GdpOff{}, nullptr);
+        for (int k = 0; k < 2; ++k) {
+            same = same && host(sg_h[k].rec_in, (size_t) rows[k] * C) == host(refs[4 * k], (size_t) rows[k] * C);
+            same = same && host(sg_h[k].rec_conv, (size_t) rows[k] * C) == host(refs[4 * k + 1], (size_t) rows[k] * C);
+            same = same && host(sg_h[k].rec_ab, (size_t) rows[k] * ABW) == host(refs[4 * k + 2], (size_t) rows[k] * ABW);
+            same = same && host(sg_h[k].state_win, S0.size()) == host(refs[4 * k + 3], S0.size());
+        }
+        same = same && host(d_go, (size_t) R * H * kGdpV) == host(d_go_ref, (size_t) R * H * kGdpV);
+        std::printf("gdp segments in one launch: %s\n", same ? "each the bits of its own window" : "DIFFER");
+        expect(same, "gdp_conv_prep_segs / gdp_scan_segs");
+        own.insert(own.end(), {(void*) d_sg, (void*) d_abin, (void*) d_go, (void*) d_go_ref});
+        for (void* p : own) cudaFree(p);
+    }
     gdp_prep(d_conv, d_ab, ABW, d_al, d_dt, R, s, nullptr);
     gdp_scan(d_conv, d_ab, ABW, d_S, d_S, R, s, d_out, nullptr);
     const auto out = host(d_out, oref.size());
@@ -535,6 +575,20 @@ void test_sdsa(KvFmt fmt) {
             float* d_o5 = zeros<float>((size_t) R * heads * D);
             sdsa_attend_rows(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads, topk, scale, c, d_o5, nullptr);
             const auto o5 = host(d_o5, (size_t) R * heads * D), sc2 = host(d_sc2, (size_t) P * lds);
+            // a launch's rows from a table of caches (as a batch's conversations): each row the same bits
+            const uint8_t* tab_h[64];
+            for (int r = 0; r < R; ++r) tab_h[r] = c2.kv;
+            const uint8_t** tab = nullptr;
+            cudaMalloc((void**) &tab, sizeof(void*) * (size_t) R);
+            cudaMemcpy(tab, tab_h, sizeof(void*) * (size_t) R, cudaMemcpyHostToDevice);
+            float* d_o6 = zeros<float>((size_t) R * heads * D);
+            SdsaCache none = c2;
+            none.kv = nullptr;
+            sdsa_attend(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads, topk, scale, none, P, scr, d_o6, nullptr, tab);
+            const bool rows_same = host(d_o6, (size_t) R * heads * D) == o3;
+            std::printf("sdsa_attend with a row table: %s\n", rows_same ? "the same bits" : "DIFFER");
+            expect(rows_same, "sdsa_attend row table");
+            for (void* q : {(void*) tab, (void*) d_o6}) cudaFree(q);
             const bool same = o3 == op && o4 == o5 && sc2 == sc;
             std::printf("sdsa cells %lld bytes apart in one range: %s\n", (long long) cs, same ? "the same bits" : "DIFFER");
             expect(same, "sdsa caches in one range");
