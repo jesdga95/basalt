@@ -141,6 +141,7 @@ struct ExpertTierSpec {
     int ring_pieces = 0;
     uint64_t share_stride = 0;   ///< bytes between experts in a second card's prompt staging (the largest layer's)
     int share_max_tokens = 0;    ///< most tokens of a prompt chunk
+    int share_stage_bufs = 2;    ///< groups a second card's prompt share stages at once (PeerShare::Dims::stage_bufs)
     /// Main card slots that RAM-homed experts leave empty take copies of the second card's homes (seed_peer_copies),
     /// for a model whose prompt path can run a second card's expert on the main card.
     bool peer_copies = false;

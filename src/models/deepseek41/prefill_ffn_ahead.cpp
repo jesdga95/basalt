@@ -107,7 +107,7 @@ std::vector<int> PrefillFfnImpl::peer_order(int tl) const {
         if (tier_->locate(tl, e).peer) home.push_back(e);
         else ram.push_back(e);
     }
-    constexpr size_t kPreStage = 12;   // 2 stage buffers x 6 launch_experts
+    constexpr size_t kPreStage = 12;   // two groups of 6 launch_experts
     std::vector<int> out;
     out.reserve(ram.size() + home.size());
     const size_t lead = std::min(ram.size(), kPreStage);
