@@ -103,7 +103,7 @@ Result Session::validate(int64_t pos, const int32_t* tokens, int n) const {
 Result Session::prefill_chunk(const model::PrefillRequest& r) try {
     if (r.n_images) return error("text only");
     if (auto result = validate(r.pos, r.tokens, r.n_tokens); !result.ok()) return result;
-    rows = {};
+    reset_prefix((int) r.pos);
     for (int i = 0; i < r.n_tokens;) {
         if (r.stop && r.stop()) return {};
         const int n = std::min(Window, r.n_tokens - i);
@@ -121,7 +121,7 @@ Result Session::decode_window(const model::DecodeRequest& r) try {
     if (auto result = validate(r.pos, r.tokens, n); !result.ok()) return result;
     const int len = r.history ? r.history_len : 0;
     if (len < 0 || len > m.capacity) return error("invalid history length");
-    rows = {};
+    reset_prefix((int) r.pos);
     m.forward(r.tokens, n, (int) r.pos, true);
     valid = (int) r.pos + n;
     row_count = n;

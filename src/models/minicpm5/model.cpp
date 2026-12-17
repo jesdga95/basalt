@@ -1,5 +1,6 @@
 #include "model.hpp"
 
+#include "basalt/core/conversation_store.hpp"
 #include "basalt/core/device_take.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -69,6 +70,8 @@ Result Model::plan(const model::LoadRequest& r, core::LoadPlan& reads, Sessions&
     core::ModelFile file;
     std::string err;
     if (!file.open(r.paths.front(), err) || !file.load_meta(err)) return error(err);
+    // Single-file packs have a zero pack_id. The store fingerprint includes the section hashes.
+    pack_identity = core::conversation_store_hash_file(file.path(), 1);
     const auto* tensors = file.meta().get("tensors");
     const auto* arch = file.meta().get("arch");
     if (!arch || arch->s != "minicpm5" || !tensors || !tensors->is_object()) return error("invalid pack metadata");

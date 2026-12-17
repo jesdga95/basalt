@@ -98,6 +98,7 @@ public:
     std::unique_ptr<core::ExpertTier> tier;
     int device = 0;
     bool int8_kv = false;
+    int cache_format() const { return int8_kv ? 2 : 1; }
     size_t data_bytes(size_t n) const { return n * KV * (int8_kv ? 1 : sizeof(uint16_t)); }
     size_t scale_bytes(size_t n) const { return int8_kv ? kernels::kv_scale_bytes(n * KV, false) : 0; }
     int capacity = 0;
@@ -109,6 +110,7 @@ private:
     template<int N> void tiles(int bank, int n, const Groups<N>& plan);
     model::ModelDesc desc_ = description();
     std::vector<void*> owned;
+    uint64_t pack_identity = 0;
     int fd = -1;
     std::array<Layer, Layers> layers{};
     wg::Workspace workspace;
@@ -136,7 +138,7 @@ public:
     Result draft_end(int32_t*, float*, int, int&, const DraftNeed&) override;
     Result decode_window(const model::DecodeRequest&) override;
     Result prefill_chunk(const model::PrefillRequest&) override;
-    size_t running_bytes() const override { return 2 * sizeof(int64_t); }
+    size_t running_bytes() const override;
     Result running_state(int64_t, bool, core::RunningState&) override;
     Result running_restored(int64_t, const uint8_t*) override;
     size_t cells_bytes(int64_t positions) const override {
@@ -163,6 +165,14 @@ private:
     core::HeadRows rows;
     kernels::SamplerParams sampling;
     int valid = 0, row_count = 0;
+    int staged_cells = -1;  // A parked prefix awaits its running-state header.
+    void reset_prefix(int pos) {
+        valid = pos;
+        staged_cells = -1;
+        rows = {};
+        row_count = 0;
+        if (m.draft) m.draft->pending = 0;
+    }
     Result validate(int64_t pos, const int32_t* tokens, int n) const;
 };
 

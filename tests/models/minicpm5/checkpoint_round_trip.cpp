@@ -143,12 +143,34 @@ static int run(const char* pack, bool int8) {
     if (decode() == before) return 1;
     if (session.running_restored(n + 1, state.head.data()).ok() || session.restore_cells(kv, n + 1).ok()) return 1;
     require(session.restore_cells(kv, n));
+    core::RunningState probe;
+    if (session.running_state(n, true, probe).ok()) return 1;
+    auto foreign = state.head;
+    foreign.back() ^= 1;  // Pack fingerprint, with the same position and KV layout.
+    if (session.running_restored(n, foreign.data()).ok() || session.running_state(n, true, probe).ok() ||
+        session.running_restored(n, state.head.data()).ok()) return 1;
+    require(session.restore_cells(kv, n));
+    require(session.running_state(n, false, probe));
     require(session.running_restored(n, state.head.data()));
     if (propose() != block) return 1;
     if (decode() != before) {
         std::fprintf(stderr, "MiniCPM5 logits changed after KV restore\n");
         return 1;
     }
+    // Rewinding without writing must invalidate both old logits and the suffix.
+    model::PrefillRequest rewind;
+    rewind.pos = 4;
+    require(session.prefill_chunk(rewind));
+    require(session.running_state(4, true, probe));
+    if (session.running_state(5, true, probe).ok() || session.running_restored(n, state.head.data()).ok() ||
+        session.decode_window(window).ok() || session.copy_logits(0, bias.data()).ok()) return 1;
+    rewind.pos = 0;
+    rewind.tokens = prompt;
+    rewind.n_tokens = n;
+    rewind.stop = [] { return true; };
+    require(session.prefill_chunk(rewind));
+    require(session.running_state(0, true, probe));
+    if (session.running_state(1, true, probe).ok()) return 1;
     pre.tokens = prompt;
     pre.n_tokens = 4;
     require(session.prefill_chunk(pre));
