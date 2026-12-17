@@ -1,6 +1,8 @@
 // src/models/mistral5/experts.cpp - see experts.hpp.
 #include "models/mistral5/experts.hpp"
 
+#include "basalt/core/peer_experts.hpp"
+#include "basalt/core/tier_policy.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/log.hpp"
@@ -34,7 +36,9 @@ struct TierExperts::Impl {
     unsigned long long* d_tab = nullptr;
     unsigned long long* h_tab = nullptr;
     std::vector<uint8_t> on_card;        // [layer * n_expert + e]
+    std::vector<uint8_t> on_peer;        // [layer * n_expert + e]
     std::vector<const uint8_t*> blob;    // [layer * n_expert + e] the host blob of an expert off the card
+    kernels::NativeExpertLayout peer_layout_{};
     bool tables = false;
     // the windows' choices: device [layer][kMoePairs] and pinned host; the rows of the window whose log is pending
     int32_t* d_log = nullptr;
@@ -96,12 +100,32 @@ struct TierExperts::Impl {
     void run(int layer, int rows) {
         const int n = rows * k;
         const size_t base = (size_t) layer * n_expert;
+        core::PeerExperts* peer = tier->peer_for(layer);
+        bool peer_used = false;
+        int32_t kind[kMoePairs] = {};
+        if (peer) {
+            for (int p = 0; p < n; ++p) {
+                const int e = ids_m[p];
+                if (e >= 0 && e < n_expert && on_peer[base + e]) {
+                    kind[p] = 2;
+                    peer_used = true;
+                }
+            }
+            if (peer_used) {
+                std::string pe;
+                if (!peer->arm(peer_layout_, x_m, rows, k, core::policy::peer_groups(rows), pe) ||
+                    !peer->raise(layer, ids_m, kind, pe)) {
+                    fail(pe);
+                    return;
+                }
+            }
+        }
         std::fill(job_of.begin(), job_of.end(), -1);
         bool quant[kRows] = {};
         int nj = 0;
         for (int p = 0; p < n; ++p) {
             const int e = ids_m[p], r = p / k;
-            if (e < 0 || e >= n_expert || on_card[base + e]) continue;
+            if (e < 0 || e >= n_expert || on_card[base + e] || on_peer[base + e]) continue;
             int& j = job_of[(size_t) e];
             if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
                 j = nj++;
@@ -116,9 +140,12 @@ struct TierExperts::Impl {
         const cpu::NativeFmt& f = tier->fmt(layer);
         for (int r = 0; r < rows; ++r)
             if (quant[r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
-        if (nj == 0) return;
-        tier->pool()->start_split_multi_native(f, jobs.data(), nj);
-        tier->pool()->finish_split_multi_native();
+        if (nj > 0) tier->pool()->start_split_multi_native(f, jobs.data(), nj);
+        if (peer_used) {
+            std::string pe;
+            if (!peer->finish(out_m, pe)) fail(pe);
+        }
+        if (nj > 0) tier->pool()->finish_split_multi_native();
     }
 
     void serve() {
@@ -169,8 +196,10 @@ struct TierExperts::Impl {
             for (int e = 0; e < n_expert; ++e) {
                 const core::ExpertTier::Source s = tier->locate(l, e);
                 unsigned long long t = 0;
+                uint8_t peer_res = 0;
                 const uint8_t* hb = nullptr;
                 if (s.dev) t = (unsigned long long) s.dev;
+                else if (s.peer) peer_res = 1;
                 else if (!(hb = tier->host_blob(l, e))) {
                     err = "mistral5: expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no place";
                     return false;
@@ -178,6 +207,7 @@ struct TierExperts::Impl {
                 changed = changed || h_tab[base + e] != t;
                 h_tab[base + e] = t;
                 on_card[base + e] = t != 0;
+                on_peer[base + e] = peer_res;
                 blob[base + e] = hb;
             }
         }
@@ -240,7 +270,10 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.width = g.n_latent;
     const size_t tab_n = (size_t) p.n_layers * p.n_expert;
     p.on_card.assign(tab_n, 0);
+    p.on_peer.assign(tab_n, 0);
     p.blob.assign(tab_n, nullptr);
+    p.peer_layout_ = kernels::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
+    kernels::native_expert_gateless(p.peer_layout_, g.clamp);
     p.jobs.resize((size_t) kMoePairs);
     p.job_of.assign((size_t) g.n_expert, -1);
     p.acts = (uint8_t*) platform::alloc_aligned((size_t) kRows * cpu::kNativeActBytes, 64);

@@ -51,7 +51,7 @@ public:
         return p;
     }
     // one card, or the experts' blocks of layers on peer cards
-    program::GpuModes gpu_modes() const override { return {2, 0, 0}; }
+    program::GpuModes gpu_modes() const override { return {5, 0, 0}; }
     int max_slots() const override { return 1; }
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
