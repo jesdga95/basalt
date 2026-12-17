@@ -213,7 +213,7 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
         ver.set_taps_hook([this, sess, n, pos] {
             if (df_on) {
                 const cudaEvent_t tp_ev = (tp.active && dflash2.tp_on()) ? tp.ver.df_taps_event() : nullptr;
-                solo_early_ = dflash2.commit_after(ver.df_taps_event(), sess, n, pos, df_stream(), solo_early_err_, 0, tp_ev);
+                solo_early_ = dflash2.commit_after(ver.df_taps_event(), sess, n, pos, ver.stream(), solo_early_err_, 0, tp_ev);
             } else {
                 solo_early_ = dmtp.commit_after(ver.df_taps_event(), sess, n, pos, ver.stream(), solo_early_err_);
             }
@@ -269,7 +269,7 @@ Result Engine::solo_kept(int keep) {
         if (ver.row_logprobs(0, 1, solo_out, 1, lp, true)) solo_rule_.top1 = expf(lp[3]);
     }
     // the block drafter's context takes every window's kept rows, drafted after or not
-    if (df_on && !solo_early_ && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, df_stream(), e,
+    if (df_on && !solo_early_ && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e,
                                                  multi_gpu ? df_tap_dev[0] : nullptr))
         return {Status::Error, e};
     if (dm_on && !solo_early_ && !dmtp.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
@@ -343,7 +343,7 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
     clear_solo_proposal();
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
     const int sess = solo_b_ >= 0 ? solo_b_ : 0;
-    const cudaStream_t s = df_stream();
+    const cudaStream_t s = ver.stream();
     const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
     basalt::kernels::CandidateDraw draw{};
     const basalt::kernels::CandidateDraw* draw_ptr = nullptr;

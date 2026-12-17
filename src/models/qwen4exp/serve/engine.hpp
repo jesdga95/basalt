@@ -605,8 +605,6 @@ private:
     /// Slot b's drafter ring set, on its first use (its admission, else a read or a window): room for it out of the expert
     /// cache's budget first, at the bytes the allocation takes on the device.
     bool df_rings(int b, std::string& e);
-    /// The stream on the block drafter's device (the last stage's verifier stream in a layer split, else CUDA0's).
-    cudaStream_t df_stream() const { return (last_st != nullptr ? last_st->ver : ver).stream(); }
     /// Land any open pipelined stage-1 work and wait for commits on all verifier chains.
     bool wait_all_commits(std::string& e);
     /// Tensor mode, before a window (`prompt` false: the windows' and the drafter's links) or a prompt read (the prompt

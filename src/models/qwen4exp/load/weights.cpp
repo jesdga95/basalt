@@ -83,20 +83,19 @@ int weights(Context& context) {
                                                          basalt::core::dmtp_weights_of(o.dmtp_weights));
     }
     if (planned) {
-        // a layer split loads each stage's layers (the dense bytes partition); MTP keeps a head copy on CUDA0,
-        // while DFlash 2 lives on the last stage beside its head
+        // a layer split loads each stage's layers (the dense bytes partition) and the drafter's own copy of the head
         const bool draft_head = multi_gpu && !o.mtp.empty() && o.spec >= 2;
         context.cuda0_post_sessions_bytes =
-            mtp_bytes + (multi_gpu ? (draft_head ? head_bytes : 0) : head_bytes) + (multi_gpu ? 0 : df_bytes) + dm_bytes;
-        cuda0_fixed_bytes = pool_bytes + dense_bytes + head_bytes + (draft_head ? head_bytes : 0) + mtp_bytes +
-                            (multi_gpu ? 0 : df_bytes) + dm_bytes +
+            mtp_bytes + (multi_gpu ? (draft_head ? head_bytes : 0) : head_bytes) + df_bytes + dm_bytes;
+        cuda0_fixed_bytes = pool_bytes + dense_bytes + head_bytes + (draft_head ? head_bytes : 0) + mtp_bytes + df_bytes +
+                            dm_bytes +
                             (tp_on ? dense_i8.bytes_tp2(g) : dense_i8.bytes(0, i8_hi, true)) +
                             basalt::core::Verifier::hc8_plan_bytes(
                                 [&](const std::string& n) {
                                     return basalt::core::hc_fp8_loaded() ? n.rfind("blk.", 0) != 0 || std::atoll(n.c_str() + 4) < i8_hi
                                                            : index_names.count(n) > 0;
                                 }, g);
-        model_bytes = cuda0_fixed_bytes + (multi_gpu ? df_bytes : 0) + expert_total_bytes;
+        model_bytes = cuda0_fixed_bytes + expert_total_bytes;
     } else {
         basalt::log::warn("basalt generate", "the model's size not computed: %s", err.c_str());
     }

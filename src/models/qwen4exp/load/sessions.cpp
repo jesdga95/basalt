@@ -690,8 +690,7 @@ int sessions(Context& context) {
             }
         }
     }
-    // the block drafter (the pack's dflash2 section) in place of the MTP: one ring set per slot;
-    // with a layer split it sits on the last stage beside the output head (no second head copy)
+    // the block drafter (the pack's dflash2 section) in place of the MTP: one ring set per slot
     basalt::core::Dflash2Drafter dflash2;
     if (!o.dflash2.empty() && o.spec >= 2) {
         const basalt::core::ModelGeometry& df_g = tp_on ? context.tp->g_full : g;

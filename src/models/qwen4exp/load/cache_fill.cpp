@@ -61,9 +61,6 @@ int cache_fill(Context& context) {
     auto& cuda0_fixed_bytes = *context.cuda0_fixed_bytes;
     auto& wt = *context.wt;
     auto& stages = *context.stages;
-    auto& last_st = *context.last_st;
-    auto& dflash2 = *context.dflash2;
-    auto& df_on = *context.df_on;
     auto& n_vocab = *context.n_vocab;
     auto& native_head = *context.native_head;
     auto& srcp = *context.srcp;
@@ -282,11 +279,7 @@ int cache_fill(Context& context) {
             spc.pin_map = context.pin_map_bytes > 0
                 ? context.pin_map_bytes
                 : (o.resident_cpu_experts && o.resident_pin ? basalt::core::pin_mapping_bytes(expert_total_bytes) : 0);
-            // on the last stage with DFlash 2, bind scratch plus extra slots' ring sets load after the cache
-            const uint64_t df_extra = (df_on && &st == last_st)
-                ? (24ull << 20) + (o.batch > 1 ? (uint64_t) (o.batch - 1) * dflash2.ring_set_bytes() : 0ull)
-                : 0ull;
-            return stage_post_cache_bytes(spc) + df_extra;
+            return stage_post_cache_bytes(spc);
         };
         uint64_t post_b = 0;
         int64_t reserve_b = 0, room = 0;

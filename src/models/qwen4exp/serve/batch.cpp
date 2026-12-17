@@ -306,7 +306,7 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
         const cudaEvent_t tp_ev = dflash2.tp_on() ? tp.ver.df_taps_event() : nullptr;
         const int ver_slot = w.chain;
         last_v->set_taps_hook([this, ev, tp_ev, sess, R, p0, ver_slot] {
-            batch_early_ = dflash2.commit_after(ev, sess, R, p0, df_stream(), batch_early_err_, ver_slot, tp_ev);
+            batch_early_ = dflash2.commit_after(ev, sess, R, p0, ver.stream(), batch_early_err_, ver_slot, tp_ev);
             if (!batch_early_ && batch_early_err_.empty()) batch_early_err_ = "dflash2: the early commit failed";
         });
     }

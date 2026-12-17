@@ -36,7 +36,6 @@ int layer_plan(Context& context) {
         (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 + split_ring_mib : 0;
     // Initial free-VRAM estimate per card used only to choose the layer-split cut before weights and sessions exist.
     // Once sessions and heads are allocated, cache_fill prices each stage's post-cache buffers from their exact shapes.
-    const bool split_df = !o.dflash2.empty() && o.spec >= 2;
     auto stage_room = [&](int dev, bool later, int64_t extra_mib) -> int64_t {
         const basalt::core::OnDevice on(dev);
         size_t fb = 0, tb = 0;
@@ -62,16 +61,8 @@ int layer_plan(Context& context) {
         // the cut counts each session at the elastic KV's base cells when that is on (approximate: the rest is the tail)
         const int64_t kv_cells = elastic_kv_floor(context);
         in.max_context = kv_cells > 0 ? kv_cells : o.max_context;
-        in.extra_slots = (o.serve && o.batch > 1 && !o.gpus.diag_same) ? o.batch - 1 : 0;
-        in.balance_experts = split_df;
         in.room = [&, ns](size_t i) -> uint64_t {
             return (uint64_t) stage_room(i == 0 ? -1 : o.gpus.cards[i].device, i > 0, i == 0 ? engine_local::kSplitDrafterMib : i + 1 == ns ? engine_local::kSplitHeadMib : 0);
-        };
-        in.total_vram = [&](size_t i) -> uint64_t {
-            const int dev = i == 0 ? -1 : o.gpus.cards[i].device;
-            const basalt::core::OnDevice on(dev);
-            size_t fb = 0, tb = 0;
-            return basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess ? (uint64_t) tb : 0;
         };
         in.split_at = &split_at;
         in.split_devs = &split_devs;
