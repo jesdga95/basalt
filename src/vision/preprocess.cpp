@@ -1,8 +1,14 @@
 // src/vision/preprocess.cpp - see basalt/vision/preprocess.hpp.
 #include "basalt/vision/preprocess.hpp"
 
+#include "basalt/platform/compiler.hpp"
+#include "preprocess_internal.hpp"
+
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <memory>
 #include <stdexcept>
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -21,11 +27,11 @@ bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
     int w = 0, h = 0, c = 0;
     // The header first: a file that claims more pixels than the guard allows is refused before the decode allocates
     // anything.  stb's own size checks still apply afterwards.
-    if (!stbi_info_from_memory(data, n, &w, &h, &c)) {
+    if (!stbi_info_from_memory(data, n, &w, &h, &c) || w <= 0 || h <= 0) {
         err = stbi_failure_reason() ? stbi_failure_reason() : "unreadable image";
         return false;
     }
-    if ((int64_t) w * (int64_t) h > max_pixels) {
+    if (max_pixels <= 0 || (int64_t) w * (int64_t) h > max_pixels) {
         const std::string limit = max_pixels >= (1 << 20) ? std::to_string(max_pixels >> 20) + " megapixels"
                                                           : std::to_string(max_pixels) + " pixels";
         err = "the image is " + std::to_string(w) + "x" + std::to_string(h) + " pixels; the limit is " + limit;
@@ -58,35 +64,49 @@ bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
 }
 
 Size fit_size(int w, int h, const Geometry& g) {
-    if (w <= 0 || h <= 0) return {0, 0};
-    const int f = g.patch * g.merge;
-    const int64_t min_px = (int64_t) g.min_tokens * f * f, max_px = (int64_t) g.max_tokens * f * f;
+    if (w <= 0 || h <= 0 || g.patch <= 0 || g.merge <= 0 || g.max_tokens <= 0) return {0, 0};
+    const int64_t f = (int64_t) g.patch * g.merge;
+    const int64_t min_px = (int64_t) std::max(0, g.min_tokens) * f * f, max_px = (int64_t) g.max_tokens * f * f;
     // the reference smart_resize's arithmetic: doubles, and Python round() (nearbyint rounds half to even in the
     // default rounding mode)
-    auto round_f = [f](double x) { return (int) std::nearbyint(x / (double) f) * f; };
-    auto ceil_f = [f](double x) { return (int) std::ceil(x / (double) f) * f; };
-    auto floor_f = [f](double x) { return (int) std::floor(x / (double) f) * f; };
-    int wb = round_f((double) w), hb = round_f((double) h);
-    if ((int64_t) hb * wb > max_px) {
+    auto round_f = [f](double x) { return (int64_t) std::nearbyint(x / (double) f) * f; };
+    auto ceil_f = [f](double x) { return (int64_t) std::ceil(x / (double) f) * f; };
+    auto floor_f = [f](double x) { return (int64_t) std::floor(x / (double) f) * f; };
+    int64_t wb = round_f((double) w), hb = round_f((double) h);
+    if (hb * wb > max_px) {
         const double beta = std::sqrt((double) h * (double) w / (double) max_px);
         hb = std::max(f, floor_f((double) h / beta));
         wb = std::max(f, floor_f((double) w / beta));
-    } else if ((int64_t) hb * wb < min_px) {
+    } else if (hb * wb < min_px) {
         const double beta = std::sqrt((double) min_px / ((double) h * (double) w));
         hb = ceil_f((double) h * beta);
         wb = ceil_f((double) w * beta);
     }
-    return {wb, hb};
+    hb = std::max(f, hb);
+    wb = std::max(f, wb);
+    // Clamping one axis up to `f` (or extreme aspect ratios) can push the product past max_tokens; shrink until it fits.
+    while ((hb / f) * (wb / f) > g.max_tokens) {
+        if (hb == f && wb == f) break;
+        if (hb == f) {
+            wb = std::max(f, (int64_t) g.max_tokens * f);
+        } else if (wb == f) {
+            hb = std::max(f, (int64_t) g.max_tokens * f);
+        } else {
+            const double beta = std::sqrt((double) hb * (double) wb / (double) max_px);
+            const int64_t h2 = std::max(f, floor_f((double) hb / beta));
+            const int64_t w2 = std::max(f, floor_f((double) wb / beta));
+            if (h2 == hb && w2 == wb) {
+                if (hb > wb) hb -= f; else wb -= f;
+            } else {
+                hb = h2;
+                wb = w2;
+            }
+        }
+    }
+    return {(int) wb, (int) hb};
 }
 
 namespace {
-
-// Taps of a separable bicubic resample (a = -0.5) from `in` to `out` samples, 22-bit fixed point.
-struct Taps {
-    int ksize = 0;
-    std::vector<int> start, count;
-    std::vector<int32_t> w;
-};
 
 double cubic(double x) {
     constexpr double a = -0.5;
@@ -96,8 +116,20 @@ double cubic(double x) {
     return 0.0;
 }
 
+inline uint8_t clip8(int v) { return (uint8_t) (v < 0 ? 0 : v > 255 ? 255 : v); }
+
+#if defined(BASALT_ARCH_X86)
+bool use_avx2() {
+    static const bool ok = basalt::platform::cpu_has_avx2();
+    return ok;
+}
+#endif
+
+}  // namespace
+
+namespace detail {
+
 Taps make_taps(int in, int out) {
-    constexpr int kBits = 22;
     const double scale = (double) in / out;
     const double fscale = std::max(1.0, scale);
     const double support = 2.0 * fscale;
@@ -107,6 +139,7 @@ Taps make_taps(int in, int out) {
     t.count.resize(out);
     t.w.assign((size_t) out * t.ksize, 0);
     std::vector<double> tmp(t.ksize);
+    int max_cnt = 0;
     for (int o = 0; o < out; ++o) {
         const double center = (o + 0.5) * scale;
         int lo = (int) (center - support + 0.5);
@@ -121,55 +154,107 @@ Taps make_taps(int in, int out) {
         }
         for (int i = 0; i < hi; ++i) {
             const double v = sum != 0.0 ? tmp[i] / sum : tmp[i];
-            const double s = v * (double) (1 << kBits);
+            const double s = v * (double) (1 << kBicubicBits);
             t.w[(size_t) o * t.ksize + i] = (int32_t) (s + (v < 0 ? -0.5 : 0.5));
         }
         t.start[o] = lo;
         t.count[o] = hi;
+        if (hi > max_cnt) max_cnt = hi;
     }
+    t.max_count = max_cnt;
     return t;
 }
 
-uint8_t clip8(int v) { return (uint8_t) (v < 0 ? 0 : v > 255 ? 255 : v); }
-
-std::vector<uint8_t> resample_x(const uint8_t* src, int iw, int ih, int ow, const Taps& t) {
-    constexpr int kBits = 22;
-    std::vector<uint8_t> dst((size_t) ow * ih * 3);
+void resample_x_scalar(const uint8_t* src, uint8_t* dst, int iw, int ih, int ow, const Taps& t) {
     for (int y = 0; y < ih; ++y) {
         const uint8_t* row = src + (size_t) y * iw * 3;
-        uint8_t* d = dst.data() + (size_t) y * ow * 3;
+        uint8_t* d = dst + (size_t) y * ow * 3;
         for (int x = 0; x < ow; ++x) {
             const int32_t* k = &t.w[(size_t) x * t.ksize];
             const uint8_t* p = row + (size_t) t.start[x] * 3;
-            int32_t s0 = 1 << (kBits - 1), s1 = s0, s2 = s0;
+            int32_t s0 = 1 << (kBicubicBits - 1), s1 = s0, s2 = s0;
             for (int i = 0; i < t.count[x]; ++i, p += 3) {
-                s0 += p[0] * k[i];
-                s1 += p[1] * k[i];
-                s2 += p[2] * k[i];
+                const int32_t w = k[i];
+                s0 += p[0] * w;
+                s1 += p[1] * w;
+                s2 += p[2] * w;
             }
-            d[x * 3] = clip8(s0 >> kBits);
-            d[x * 3 + 1] = clip8(s1 >> kBits);
-            d[x * 3 + 2] = clip8(s2 >> kBits);
+            d[x * 3] = clip8(s0 >> kBicubicBits);
+            d[x * 3 + 1] = clip8(s1 >> kBicubicBits);
+            d[x * 3 + 2] = clip8(s2 >> kBicubicBits);
         }
     }
-    return dst;
 }
 
-std::vector<uint8_t> resample_y(const uint8_t* src, int iw, int oh, const Taps& t) {
-    constexpr int kBits = 22;
-    const size_t row = (size_t) iw * 3;
-    std::vector<uint8_t> dst(row * oh);
-    std::vector<int32_t> acc(row);
-    for (int y = 0; y < oh; ++y) {
-        std::fill(acc.begin(), acc.end(), 1 << (kBits - 1));
-        const int32_t* k = &t.w[(size_t) y * t.ksize];
-        for (int i = 0; i < t.count[y]; ++i) {
-            const uint8_t* s = src + (size_t) (t.start[y] + i) * row;
-            for (size_t j = 0; j < row; ++j) acc[j] += s[j] * k[i];
-        }
-        for (size_t j = 0; j < row; ++j) dst[(size_t) y * row + j] = clip8(acc[j] >> kBits);
+void resample_y_row_ring_scalar(const uint8_t* ring, int ring_cap, int start_slot, int cnt,
+                                const int32_t* k, uint8_t* dst_row, size_t row_bytes) {
+    constexpr size_t kTile = 256;
+    const int n0 = std::min(cnt, ring_cap - start_slot);
+    const int n1 = cnt - n0;
+    const uint8_t* base0 = ring + (size_t) start_slot * row_bytes;
+    int32_t acc[kTile];
+    for (size_t j0 = 0; j0 < row_bytes; j0 += kTile) {
+        const size_t len = std::min(kTile, row_bytes - j0);
+        for (size_t j = 0; j < len; ++j) acc[j] = 1 << (kBicubicBits - 1);
+        auto accum_seg = [&](const uint8_t* base, const int32_t* ks, int n) {
+            int i = 0;
+            for (; i + 4 <= n; i += 4) {
+                const uint8_t* s0 = base + (size_t) i * row_bytes + j0;
+                const uint8_t* s1 = s0 + row_bytes;
+                const uint8_t* s2 = s1 + row_bytes;
+                const uint8_t* s3 = s2 + row_bytes;
+                const int32_t k0 = ks[i], k1 = ks[i + 1], k2 = ks[i + 2], k3 = ks[i + 3];
+                for (size_t j = 0; j < len; ++j)
+                    acc[j] += s0[j] * k0 + s1[j] * k1 + s2[j] * k2 + s3[j] * k3;
+            }
+            for (; i < n; ++i) {
+                const uint8_t* s = base + (size_t) i * row_bytes + j0;
+                const int32_t ki = ks[i];
+                for (size_t j = 0; j < len; ++j) acc[j] += s[j] * ki;
+            }
+        };
+        accum_seg(base0, k, n0);
+        if (n1 > 0) accum_seg(ring, k + n0, n1);
+        for (size_t j = 0; j < len; ++j) dst_row[j0 + j] = clip8(acc[j] >> kBicubicBits);
     }
-    return dst;
+}
+
+void resample_y_scalar(const uint8_t* src, uint8_t* dst, int iw, int oh, const Taps& t) {
+    const size_t row = (size_t) iw * 3;
+    for (int y = 0; y < oh; ++y) {
+        const uint8_t* base = src + (size_t) t.start[y] * row;
+        resample_y_row_ring_scalar(base, t.count[y], 0, t.count[y],
+                                   &t.w[(size_t) y * t.ksize], dst + (size_t) y * row, row);
+    }
+}
+
+}  // namespace detail
+
+namespace {
+
+void resample_x(const uint8_t* src, uint8_t* dst, int iw, int ih, int ow, const detail::Taps& t) {
+#if defined(BASALT_ARCH_X86)
+    if (use_avx2()) { detail::resample_x_avx2(src, dst, iw, ih, ow, t); return; }
+#endif
+    detail::resample_x_scalar(src, dst, iw, ih, ow, t);
+}
+
+void resample_y(const uint8_t* src, uint8_t* dst, int iw, int oh, const detail::Taps& t) {
+#if defined(BASALT_ARCH_X86)
+    if (use_avx2()) { detail::resample_y_avx2(src, dst, iw, oh, t); return; }
+#endif
+    detail::resample_y_scalar(src, dst, iw, oh, t);
+}
+
+void resample_y_row_ring(const uint8_t* ring, int ring_cap, int start_slot, int cnt,
+                         const int32_t* k, uint8_t* dst_row, size_t row_bytes) {
+#if defined(BASALT_ARCH_X86)
+    if (use_avx2()) {
+        detail::resample_y_row_ring_avx2(ring, ring_cap, start_slot, cnt, k, dst_row, row_bytes);
+        return;
+    }
+#endif
+    detail::resample_y_row_ring_scalar(ring, ring_cap, start_slot, cnt, k, dst_row, row_bytes);
 }
 
 Image resize_bicubic(const Image& s, int ow, int oh) {
@@ -178,12 +263,37 @@ Image resize_bicubic(const Image& s, int ow, int oh) {
     d.h = oh;
     const bool hx = ow != s.w, hy = oh != s.h;
     if (hx && hy) {
-        const auto mid = resample_x(s.rgb.data(), s.w, s.h, ow, make_taps(s.w, ow));
-        d.rgb = resample_y(mid.data(), ow, oh, make_taps(s.h, oh));
+        // horizontal pass first, as torchvision's resize (the processors' own) and Pillow up to 12.3 do; Pillow 13 runs
+        // the vertical pass first when the height shrinks by more than twice what the width does.
+        // Stream 8-row horizontal batches through an L2-resident ring buffer instead of materialising the full ow x s.h
+        // intermediate image, keeping the exact same uint8 intermediate values byte for byte.
+        const auto tx = detail::make_taps(s.w, ow);
+        const auto ty = detail::make_taps(s.h, oh);
+        d.rgb.resize((size_t) ow * oh * 3);
+        if (s.w <= 0 || s.h <= 0 || ow <= 0 || oh <= 0) return d;
+        const int ring_cap = std::min(s.h, (ty.max_count + 15) & ~7);
+        const size_t src_row = (size_t) s.w * 3;
+        const size_t mid_row = (size_t) ow * 3;
+        auto ring = std::make_unique_for_overwrite<uint8_t[]>((size_t) ring_cap * mid_row);
+        int produced = 0;
+        for (int y = 0; y < oh; ++y) {
+            const int need = ty.start[y] + ty.count[y];
+            while (produced < need) {
+                const int batch = std::min(8, s.h - produced);
+                const int slot = produced % ring_cap;
+                resample_x(s.rgb.data() + (size_t) produced * src_row,
+                           ring.get() + (size_t) slot * mid_row, s.w, batch, ow, tx);
+                produced += batch;
+            }
+            resample_y_row_ring(ring.get(), ring_cap, ty.start[y] % ring_cap, ty.count[y],
+                                &ty.w[(size_t) y * ty.ksize], d.rgb.data() + (size_t) y * mid_row, mid_row);
+        }
     } else if (hx) {
-        d.rgb = resample_x(s.rgb.data(), s.w, s.h, ow, make_taps(s.w, ow));
+        d.rgb.resize((size_t) ow * s.h * 3);
+        resample_x(s.rgb.data(), d.rgb.data(), s.w, s.h, ow, detail::make_taps(s.w, ow));
     } else if (hy) {
-        d.rgb = resample_y(s.rgb.data(), s.w, oh, make_taps(s.h, oh));
+        d.rgb.resize((size_t) s.w * oh * 3);
+        resample_y(s.rgb.data(), d.rgb.data(), s.w, oh, detail::make_taps(s.h, oh));
     } else {
         d.rgb = s.rgb;
     }
@@ -202,7 +312,7 @@ void normalize_planar(const Image& c, std::vector<float>& out) {
     const size_t n = (size_t) c.w * c.h;
     out.resize(n * 3);
     for (size_t i = 0; i < n; ++i)
-        for (int ch = 0; ch < 3; ++ch) out[ch * n + i] = ((float) c.rgb[i * 3 + ch] / 255.0f - 0.5f) / 0.5f;
+        for (int ch = 0; ch < 3; ++ch) out[ch * n + i] = ((float) c.rgb[i * 3 + ch] - 127.5f) / 127.5f;
 }
 
 void patchify(const std::vector<float>& planar, Size canvas, const Geometry& g, std::vector<float>& out) {
@@ -231,8 +341,16 @@ void patchify_padded(const Image& img, const Geometry& g, const float mean[3], c
     const Size canvas = padded_canvas(img.w, img.h, g);
     const int P = g.patch, gx = canvas.w / P, gy = canvas.h / P, m = g.merge;
     const size_t row = (size_t) 3 * P * P;
-    float m255[3], s255[3];
-    for (int c = 0; c < 3; ++c) { m255[c] = mean[c] * 255.0f; s255[c] = std[c] * 255.0f; }
+    // round to nearest even bf16, as the device's __float2bfloat16_rn (no NaN reaches here)
+    const auto bf16 = [](float f) {
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        u = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+    float cm[3], cs[3];
+    for (int c = 0; c < 3; ++c) { cm[c] = bf16(kClipMean[c]); cs[c] = bf16(kClipStd[c]); }
     out.resize((size_t) gx * gy * row);
     size_t n = 0;
     for (int yb = 0; yb < gy; yb += m)
@@ -245,7 +363,8 @@ void patchify_padded(const Image& img, const Geometry& g, const float mean[3], c
                             for (int kx = 0; kx < P; ++kx) {
                                 const int X = (xb + dx) * P + kx, Y = (yb + dy) * P + ky;
                                 const float v = X < img.w && Y < img.h ? (float) img.rgb[((size_t) Y * img.w + X) * 3 + c] : -1.0f;
-                                d[((size_t) c * P + ky) * P + kx] = (v - m255[c]) / s255[c];
+                                const float x = bf16((v / 255.0f - kClipMean[c]) / kClipStd[c]);
+                                d[((size_t) c * P + ky) * P + kx] = bf16((x * cs[c] + cm[c] - mean[c]) / std[c]);
                             }
                 }
 }

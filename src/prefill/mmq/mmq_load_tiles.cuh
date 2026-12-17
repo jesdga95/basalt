@@ -8,6 +8,8 @@
 
 #include "mmq.cuh"
 
+#include "basalt/kernels/mxfp4_scale.hpp"
+
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q2_0(
         const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
@@ -149,14 +151,12 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_iq1_s * bxi = (const block_iq1_s *) x + kbx0 + i*stride;
 
-        const int       qs_packed = get_int_b2(bxi->qs, kqsx);
-        const uint8_t * qs        = (const uint8_t *) &qs_packed;
-
+        const int qs_packed = get_int_b2(bxi->qs, kqsx);
         const int qh = bxi->qh[kqsx];
 
 #pragma unroll
         for (int l = 0; l < QR1_S/2; ++l) {
-            const int grid = iq1s_grid_gpu[qs[l] | (((qh >> (3*l)) & 0x07) << 8)];
+            const int grid = iq1s_grid_gpu[packed_byte(qs_packed, l) | (((qh >> (3*l)) & 0x07) << 8)];
 
             const int grid0 = (grid >> 0) & 0x0F0F0F0F;
             const int grid1 = (grid >> 4) & 0x0F0F0F0F;
@@ -198,13 +198,12 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_iq1_m * bxi = (const block_iq1_m *) x + kbx0 + i*stride;
 
-        const int       qs_packed = get_int_b4(bxi->qs, kqsx);
-        const uint8_t * qs        = (const uint8_t *) &qs_packed;
+        const int qs_packed = get_int_b4(bxi->qs, kqsx);
 
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const int qhl  = bxi->qh[2*kqsx + l/2] >> (4*(l%2));
-            const int grid = iq1s_grid_gpu[qs[l] | ((qhl & 0x07) << 8)];
+            const int grid = iq1s_grid_gpu[packed_byte(qs_packed, l) | ((qhl & 0x07) << 8)];
             const int sub  = (qhl & 0x08) ? 0xF7F7F7F7 : 0xF9F9F9F9;   // -9 or -7 in every byte
 
             x_qs[i*sram_stride + 8*kqsx + (2*l+0)] = __vadd4(((grid >> 0) & 0x0F0F0F0F) << 3, sub);
@@ -295,12 +294,12 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const block_iq2_xs * bxi = (const block_iq2_xs *) x + kbx0 + i*stride;
 
         const int2 q2_packed = make_int2(get_int_b2(bxi->qs, 2*kqsx+0), get_int_b2(bxi->qs, 2*kqsx+1));
-        const uint16_t * q2 = (const uint16_t *) &q2_packed;
 
     #pragma unroll
         for (int l = 0; l < QR2_XS; ++l) {
-            const uint2 grid_pos = ((const uint2*)iq2xs_grid)[q2[l] & 0x1FF];
-            const uint32_t signs = unpack_ksigns(q2[l] >> 9);
+            const uint32_t q2l = packed_u16(q2_packed, l);
+            const uint2 grid_pos = ((const uint2*)iq2xs_grid)[q2l & 0x1FF];
+            const uint32_t signs = unpack_ksigns(q2l >> 9);
 
             const int signs0 = __vcmpne4(signs & 0x08040201, 0);
             const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
@@ -572,6 +571,60 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const block_iq4_nl * bxi = (const block_iq4_nl *) x + kbx0 + i*stride + kbxd;
 
         x_df[i*sram_stride                       + kbxd] = __half2float(bxi->d);
+    }
+}
+
+// MXFP4 (Basalt): the IQ4_NL tile layout and dot (one float scale per 32-value block) - same traits (QK 32, QI 4),
+// same nibble layout.  The blocks are 17 bytes, so their qs is unaligned and goes through get_int_b1.
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_mxfp4(
+        const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
+    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback);
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback);
+
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + MMQ_TILE_NE_K*2);
+
+    constexpr int threads_per_row = MMQ_ITER_K / (4 * QR_MXFP4);
+    constexpr int nrows = warp_size / threads_per_row;
+    const int txi = warp_size > threads_per_row ? threadIdx.x % threads_per_row : threadIdx.x;
+    const int kbx  = txi / QI_MXFP4;
+    const int kqsx = txi % QI_MXFP4;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
+        int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y*nrows + threadIdx.x/threads_per_row);
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_mxfp4 * bxi = (const block_mxfp4 *) x + kbx0 + i*stride + kbx;
+
+        const int aux_q4 = get_int_b1(bxi->qs, kqsx);
+        const int2 v = get_int_from_table_16(aux_q4, kvalues_mxfp4);
+        const int k0 = kbx * (2 * QI_MXFP4) + kqsx;
+
+        x_qs[i*sram_stride + k0 + 0]      = v.x;
+        x_qs[i*sram_stride + k0 + QI_MXFP4] = v.y;
+    }
+
+    constexpr int blocks_per_tile_x_row = MMQ_TILE_NE_K / QI_MXFP4;
+    constexpr int rows_per_warp = warp_size / blocks_per_tile_x_row;
+    const int kbxd = threadIdx.x % blocks_per_tile_x_row;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
+        int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / blocks_per_tile_x_row;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_mxfp4 * bxi = (const block_mxfp4 *) x + kbx0 + i*stride + kbxd;
+
+        x_df[i*sram_stride                       + kbxd] = mxfp4_scale(bxi->e);
     }
 }
 
@@ -860,13 +913,11 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const int sc_high = ((get_int_b2(bxi->scales, ksc_high) >> shift_high) << 4) & 0x30303030;
 
         const int sc = __vsubss4(sc_low | sc_high, 0x20202020);
-
-        const int8_t * sc8 = (const int8_t *) &sc;
         const float d = bxi->d;
 
 #pragma unroll
         for (int l = 0; l < int(sizeof(int)); ++l) {
-            x_df[i*sram_stride + sizeof(int)*ksc + l] = d*sc8[l];
+            x_df[i*sram_stride + sizeof(int)*ksc + l] = d*packed_s8(sc, l);
         }
     }
 }

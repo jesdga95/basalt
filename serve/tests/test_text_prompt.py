@@ -5,6 +5,8 @@ A fake engine speaks the protocol: it reads the GENT header, then exactly nbytes
 from __future__ import annotations
 
 import subprocess
+import contextlib
+import io
 import sys
 import tempfile
 import threading
@@ -82,10 +84,15 @@ class TextPrompt(unittest.TestCase):
 
     def test_clip_cuts_the_cap_to_the_room_and_the_server_never_sends_ids(self):
         prompt = PromptText(ByteTokenizer(), "a b c", clip=True)
+        prompt.asked_max_new = 100000
+        out = io.StringIO()
         with tempfile.TemporaryDirectory() as d:
             engine, _ = self.engine(d)
-            list(engine.generate(prompt, 100000, {}, threading.Event()))
+            with contextlib.redirect_stdout(out):
+                list(engine.generate(prompt, 100000, {}, threading.Event()))
         self.assertEqual(prompt.max_new, 4096 - 8 - 3)
+        self.assertEqual(out.getvalue().count("shortened to"), 1)
+        self.assertIn("max_tokens 100000 shortened to 4085", out.getvalue())
 
     def test_an_overflow_comes_back_in_the_servers_words(self):
         prompt = PromptText(ByteTokenizer(), " ".join(["w"] * 4001))
@@ -131,6 +138,21 @@ class TextPrompt(unittest.TestCase):
         with self.assertRaises(ValueError):
             primed(failing(), PromptText(ByteTokenizer(), "hi"))
         self.assertIs(primed(iter(()), [1, 2]).__class__, iter(()).__class__)
+
+    def test_byte_spans_handles_ascii_non_ascii_unsorted_overlapping_and_edge_indices(self):
+        tok = ByteTokenizer()
+        self.assertEqual(PromptText(tok, "hello", []).byte_spans(), [])
+        cases = [
+            ("plain ascii <think> and </think> text",
+             [(12, 19), (24, 32), (0, 0), (19, 12), (10, 26), (-4, 100), (-100, -1), (32, 24)]),
+            ("héllo 你好 🚀 <think> wörld </think> 終わり",
+             [(18, 11), (0, 1), (11, 18), (6, 12), (25, 33), (25, 33), (10, 10), (-5, 200), (-999, 3), (34, 37)]),
+            ("🚀" * 20, [(15, 20), (0, 5), (3, 12), (10, 10), (-3, -1)]),
+        ]
+        for body, plain in cases:
+            with self.subTest(body=body[:20]):
+                expected = [(len(body[:a].encode("utf-8")), len(body[:b].encode("utf-8"))) for a, b in plain]
+                self.assertEqual(PromptText(tok, body, plain).byte_spans(), expected)
 
 
 if __name__ == "__main__":

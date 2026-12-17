@@ -1,0 +1,16 @@
+{
+  "models": [
+    {"id": "Qwen3.8-Flash-Next", "name": "Qwen3.8 Flash-Next", "type": "moe", "maxContext": 262144, "input": ["text", "image", "video"], "maxGpus": 8, "expertsInRam": true, "pack": "https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt", "guide": "qwen38-flash-next.md"},
+    {"id": "DeepSeek-V4.1-Flash", "name": "DeepSeek V4.1 Flash", "type": "moe", "maxContext": 1048576, "input": ["text", "image"], "maxGpus": 5, "expertsInRam": true, "pack": "https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt", "guide": "deepseek41.md"},
+    {"id": "Qwen3.8-27B", "name": "Qwen3.8 27B", "type": "dense", "maxContext": 262144, "input": ["text", "image", "video"], "maxGpus": 8, "expertsInRam": false, "pack": "https://huggingface.co/jesdga/Qwen3.8-27B-Basalt", "guide": "qwen38-27b.md"},
+    {"id": "Qwen4-35B-A3B", "name": "Qwen4 35B A3B", "type": "moe", "maxContext": 1048576, "input": ["text", "image", "video"], "maxGpus": 1, "expertsInRam": true, "pack": "https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt", "guide": "qwen4-35b-a3b.md"},
+    {"id": "Qwen3.6-35B-A3B", "name": "Qwen3.6 35B A3B", "type": "moe", "maxContext": 262144, "input": ["text", "image", "video"], "maxGpus": 1, "expertsInRam": false, "pack": "https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt", "guide": "qwen36-35b-a3b.md"},
+    {"id": "Hy4-flash", "name": "Hy4-flash", "type": "moe", "maxContext": 1048576, "input": ["text", "image"], "maxGpus": 4, "expertsInRam": true, "pack": "https://huggingface.co/jesdga/Hy4-flash-Basalt", "guide": "hy4-flash.md"},
+    {"id": "Inkling-2-Mini", "name": "Inkling 2 Mini", "type": "moe", "maxContext": 1048576, "input": ["text", "image"], "maxGpus": 2, "expertsInRam": true, "pack": "https://huggingface.co/jesdga/Inkling-2-Mini-Basalt", "guide": "inkling2.md"},
+    {"id": "ERNIE-5.5-Flash", "name": "ERNIE 5.5 Flash", "type": "moe", "maxContext": 1048576, "input": ["text"], "maxGpus": 4, "expertsInRam": true, "pack": "https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-Basalt", "guide": "ernie55.md"},
+    {"id": "Gemma-4-26B-A4B", "name": "Gemma 4 26B A4B", "type": "moe", "maxContext": 262144, "input": ["text", "image"], "maxGpus": 1, "expertsInRam": true, "pack": "https://huggingface.co/jesdga/Gemma-4-Basalt", "guide": "gemma4.md"},
+    {"id": "Gemma-4-31B", "name": "Gemma 4 31B", "type": "dense", "maxContext": 262144, "input": ["text", "image"], "maxGpus": 1, "expertsInRam": false, "pack": "https://huggingface.co/jesdga/Gemma-4-Basalt", "guide": "gemma4.md"},
+    {"id": "Gemma-4-12B", "name": "Gemma 4 12B", "type": "dense", "maxContext": 262144, "input": ["text"], "maxGpus": 1, "expertsInRam": false, "pack": "https://huggingface.co/jesdga/Gemma-4-Basalt", "guide": "gemma4.md"},
+    {"id": "GLM-5.3-Flash", "name": "GLM-5.3-Flash", "type": "moe", "maxContext": 1048576, "input": ["text"], "maxGpus": 2, "expertsInRam": true, "pack": null, "guide": "glm-5-3-flash.md"}
+  ]
+}

@@ -7,6 +7,7 @@ import http.client
 import io
 import json
 import os
+import struct
 import tempfile
 import unittest
 import zipfile
@@ -333,6 +334,82 @@ class OfficeFiles(unittest.TestCase):
                 self.read(office({"word/document.xml": f"<w:document {W}>" + " " * 200 + "</w:document>"}))
             self.assertIn("larger than", str(e.exception))
 
+    def test_relative_ooxml_targets_and_external_links_ignored(self):
+        rel_pptx = office({
+            "ppt/presentation.xml": f'<p:presentation xmlns:p="x" {R}><p:sldIdLst>'
+            '<p:sldId r:id="rId1"/><p:sldId r:id="rId2"/><p:sldId r:id="rIdExt"/>'
+            '<p:sldId r:id="rIdEsc"/></p:sldIdLst></p:presentation>',
+            "ppt/_rels/presentation.xml.rels": f'<Relationships {PR}>'
+            '<Relationship Id="rId1" Target="./slides/slide1.xml"/>'
+            '<Relationship Id="rId2" Target="../ppt/slides/slide2.xml"/>'
+            '<Relationship Id="rIdExt" Target="https://example.com/x.xml" TargetMode="External"/>'
+            '<Relationship Id="rIdEsc" Target="../../outside.xml"/></Relationships>',
+            "ppt/slides/slide1.xml": f'<p:sld xmlns:p="x" {A}><a:p><a:r><a:t>One</a:t></a:r></a:p></p:sld>',
+            "ppt/slides/slide2.xml": f'<p:sld xmlns:p="x" {A}><a:p><a:r><a:t>Two</a:t></a:r></a:p></p:sld>',
+        })
+        self.assertEqual(self.read(rel_pptx, name="rel.pptx"),
+                         '<document name="rel.pptx" slides="2">\n[slide 1]\nOne\n\n[slide 2]\nTwo\n</document>')
+
+    def test_zip_bomb_cumulative_bytes_parts_and_entries_caps(self):
+        # Cumulative unpacked bytes across multiple slides (each < MAX_PART_BYTES) exceeds MAX_OFFICE_BYTES
+        slide_xml = f'<p:sld xmlns:p="x" {A}><a:p><a:r><a:t>' + ("A" * 200) + '</a:t></a:r></a:p></p:sld>'
+        multi_slide = office({
+            "ppt/presentation.xml": f'<p:presentation xmlns:p="x" {R}><p:sldIdLst>'
+            + "".join(f'<p:sldId r:id="rId{k}"/>' for k in range(1, 5)) + '</p:sldIdLst></p:presentation>',
+            "ppt/_rels/presentation.xml.rels": f'<Relationships {PR}>'
+            + "".join(f'<Relationship Id="rId{k}" Target="slides/slide{k}.xml"/>' for k in range(1, 5))
+            + '</Relationships>',
+            **{f"ppt/slides/slide{k}.xml": slide_xml for k in range(1, 5)},
+        })
+        with mock.patch.object(documents, "MAX_OFFICE_BYTES", 800):
+            with self.assertRaises(ValueError) as e:
+                self.read(multi_slide, name="bomb.pptx")
+            self.assertIn("larger than", str(e.exception))
+        # Repeated references to the same slide hit MAX_OFFICE_PARTS
+        with mock.patch.object(documents, "MAX_OFFICE_PARTS", 4):
+            with self.assertRaises(ValueError) as e:
+                self.read(multi_slide, name="many.pptx")
+            self.assertIn("more than", str(e.exception))
+        # Archive entry count cap
+        with mock.patch.object(documents, "MAX_OFFICE_ENTRIES", 3):
+            with self.assertRaises(ValueError) as e:
+                self.read(multi_slide, name="entries.pptx")
+            self.assertIn("too many entries", str(e.exception))
+
+    def test_the_entry_cap_holds_before_the_central_directory_is_read(self):
+        # A central directory of 12000 records whose end record claims one: the cap is on what is in the
+        # directory, and no entry object is made for an archive that is over it.
+        records = b"".join(struct.pack("<I6H3I5H2I", 0x02014B50, 20, 20, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0) + b"x"
+                           for _ in range(12000))
+        end = struct.pack("<I4H2IH", 0x06054B50, 0, 0, 1, 1, len(records), 0, 0)
+        bomb = b"PK\x03\x04" + records + end
+        self.assertEqual(len(zipfile.ZipFile(io.BytesIO(bomb)).infolist()), 12000)
+        with mock.patch.object(documents.zipfile, "ZipFile", side_effect=AssertionError("the directory was read")):
+            with self.assertRaises(ValueError) as e:
+                self.read(bomb, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "bomb.xlsx")
+        self.assertIn("too many entries", str(e.exception))
+
+    def test_repeated_shared_strings_cannot_outgrow_the_text_cap(self):
+        # One 1000-character shared string named by every cell: the file stays a few KB while its text is 100 KB,
+        # and the cap on the text holds for the whole workbook, not for each sheet of it.
+        def book(sheets: int, cells: int) -> bytes:
+            names = "".join(f'<sheet name="S{k}" r:id="rId1"/>' for k in range(sheets))
+            return office({
+                "xl/workbook.xml": f'<workbook {S} {R}><sheets>{names}</sheets></workbook>',
+                "xl/_rels/workbook.xml.rels": f'<Relationships {PR}><Relationship Id="rId1" '
+                'Target="worksheets/sheet1.xml"/></Relationships>',
+                "xl/sharedStrings.xml": f'<sst {S}><si><t>{"A" * 1000}</t></si></sst>',
+                "xl/worksheets/sheet1.xml": f'<worksheet {S}><sheetData><row>' + '<c t="s"><v>0</v></c>' * cells
+                + '</row></sheetData></worksheet>'})
+        media = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        with mock.patch.object(documents, "MAX_OFFICE_BYTES", 20000):
+            self.assertIn("A" * 1000, self.read(book(1, 15), media))
+            for sheets, cells in ((1, 100), (3, 15)):
+                with self.subTest(sheets=sheets, cells=cells):
+                    with self.assertRaises(ValueError) as e:
+                        self.read(book(sheets, cells), media)
+                    self.assertIn("text of an Office file is larger", str(e.exception))
+
 
 class Refusals(unittest.TestCase):
     def refused(self, block: dict, words: str):
@@ -377,6 +454,29 @@ class Refusals(unittest.TestCase):
         with mock.patch.object(documents, "MAX_PAGES", 1):
             documents._cache.clear()
             self.refused(anthropic_doc(PAPER), "2 pages; at most 1 are read")
+
+    def test_malformed_types_context_nul_and_case_insensitive_data_url(self):
+        # non-str media_type raises ValueError, not AttributeError
+        self.refused({"type": "document", "source": {"type": "base64", "media_type": 123, "data": b64(b"hi")}},
+                     "media_type must be a string")
+        # non-str text inside content document raises ValueError
+        self.refused({"type": "document", "source": {"type": "content", "content": [{"type": "text", "text": 99}]}},
+                     "string text")
+        # NUL inside context does not crash content document framing
+        msgs, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [
+            {"type": "document", "title": "deck", "context": "a\0b",
+             "source": {"type": "content", "content": [{"type": "text", "text": "slide 1"}]}}]}]})
+        self.assertIn("<context>a\0b</context>", msgs[0]["content"])
+        self.assertIn("slide 1", msgs[0]["content"])
+        # case-insensitive data: URL scheme and ;BASE64 parameter
+        upper_url = "DATA:TEXT/PLAIN;charset=utf-8;BASE64," + b64(b"hello case")
+        chat, _, _ = openai_to_messages({"messages": [{"role": "user", "content": [
+            {"type": "file", "file": {"filename": "a.txt", "file_data": upper_url}}]}]})
+        self.assertEqual(chat[0]["content"], '<document name="a.txt">\nhello case\n</document>')
+        plain_url = "Data:text/plain,hello%20world"
+        chat2, _, _ = openai_to_messages({"messages": [{"role": "user", "content": [
+            {"type": "file", "file": {"filename": "b.txt", "file_data": plain_url}}]}]})
+        self.assertEqual(chat2[0]["content"], '<document name="b.txt">\nhello world\n</document>')
 
 
 class ByUrlOrPath(unittest.TestCase):

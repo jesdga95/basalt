@@ -460,6 +460,70 @@ int main(int argc, char** argv) {
         cudaFree(d_p); cudaFree(d_w); cudaFree(d_s); cudaFree(d_y);
     }
 
+    // the fused one-token native Q6_K path (two launches) against the multi-token chain's first token, bitwise: the
+    // multi-token MMVQ, MMVF and scale are each bit-identical per column to their one-token launches
+    {
+        std::printf("\nnative Q6_K shared expert, one token fused vs the unfused chain\n");
+        for (const auto& shape : {std::make_pair(2048, 512), std::make_pair(1024, 1024), std::make_pair(3072, 768)}) {
+            const int ne = shape.first, nf = shape.second;
+            std::mt19937 r2(1234 + ne);
+            std::normal_distribution<float> gn(0.0f, 1.0f);
+            auto q6k = [&](int n_in, int n_out) {
+                std::vector<uint8_t> w((size_t) n_out * (n_in / 256) * 210);
+                for (size_t b = 0; b < w.size(); b += 210) {
+                    for (int i = 0; i < 208; ++i) w[b + i] = (uint8_t) (r2() & 0xFF);
+                    for (int i = 192; i < 208; ++i) w[b + i] = (uint8_t) ((int8_t) ((int) (r2() % 64) - 32));
+                    const uint16_t d = f32_to_f16(0.002f * (1.0f + (float) (r2() % 100) / 100.0f));
+                    std::memcpy(&w[b + 208], &d, 2);
+                }
+                return w;
+            };
+            const std::vector<uint8_t> wg = q6k(ne, nf), wu = q6k(ne, nf), wd = q6k(nf, ne);
+            std::vector<float> x2((size_t) 2 * ne);
+            for (int i = 0; i < ne; ++i) x2[(size_t) i] = x2[(size_t) ne + i] = gn(r2);
+            std::vector<uint16_t> gi((size_t) ne);
+            for (auto& v : gi) v = basalt::kernels::bf16_from_f32(0.05f * gn(r2));
+            void *d_wg, *d_wu, *d_wd, *d_q;
+            float *d_x, *d_gate, *d_up, *d_g, *d_o1, *d_o2;
+            uint16_t* d_gi;
+            check(cudaMalloc(&d_wg, wg.size()), "sx wg"); check(cudaMalloc(&d_wu, wu.size()), "sx wu");
+            check(cudaMalloc(&d_wd, wd.size()), "sx wd"); check(cudaMalloc(&d_q, (size_t) 2 * (ne + nf) * 2), "sx q");
+            check(cudaMalloc(&d_x, x2.size() * 4), "sx x"); check(cudaMalloc(&d_gi, gi.size() * 2), "sx gi");
+            check(cudaMalloc(&d_gate, (size_t) 2 * nf * 4), "sx gate"); check(cudaMalloc(&d_up, (size_t) 2 * nf * 4), "sx up");
+            check(cudaMalloc(&d_g, 2 * 4), "sx g");
+            check(cudaMalloc(&d_o1, (size_t) ne * 4), "sx o1"); check(cudaMalloc(&d_o2, (size_t) 2 * ne * 4), "sx o2");
+            check(cudaMemcpy(d_wg, wg.data(), wg.size(), cudaMemcpyHostToDevice), "sx cwg");
+            check(cudaMemcpy(d_wu, wu.data(), wu.size(), cudaMemcpyHostToDevice), "sx cwu");
+            check(cudaMemcpy(d_wd, wd.data(), wd.size(), cudaMemcpyHostToDevice), "sx cwd");
+            check(cudaMemcpy(d_x, x2.data(), x2.size() * 4, cudaMemcpyHostToDevice), "sx cx");
+            check(cudaMemcpy(d_gi, gi.data(), gi.size() * 2, cudaMemcpyHostToDevice), "sx cgi");
+            cudaStream_t st;
+            check(cudaStreamCreate(&st), "sx stream");
+            basalt::kernels::NativeSharedWeights nw;
+            nw.gate_type = nw.up_type = nw.down_type = 14;
+            nw.gate_data = d_wg; nw.up_data = d_wu; nw.down_data = d_wd; nw.q8_1 = d_q;
+            basalt::kernels::shared_expert_multi(1, d_x, nw, d_gi, d_gate, d_up, d_g, d_o1, ne, nf, st);
+            basalt::kernels::shared_expert_multi(2, d_x, nw, d_gi, d_gate, d_up, d_g, d_o2, ne, nf, st);
+            check(cudaStreamSynchronize(st), "sx sync");
+            std::vector<float> o1((size_t) ne), o2((size_t) 2 * ne);
+            check(cudaMemcpy(o1.data(), d_o1, o1.size() * 4, cudaMemcpyDeviceToHost), "sx co1");
+            check(cudaMemcpy(o2.data(), d_o2, o2.size() * 4, cudaMemcpyDeviceToHost), "sx co2");
+            int diff = 0;
+            double mag = 0;
+            for (int i = 0; i < ne; ++i) {
+                diff += std::memcmp(&o1[(size_t) i], &o2[(size_t) i], 4) != 0;
+                mag += std::fabs(o1[(size_t) i]);
+            }
+            const bool ok = diff == 0 && mag > 0 && std::isfinite(mag);
+            std::printf("  n_embd %5d n_ff %5d: %d of %d outputs differ (mean |y| %.3g) %s\n", ne, nf, diff, ne,
+                        mag / ne, ok ? "ok" : "*** FAIL ***");
+            if (!ok) ++bad;
+            cudaStreamDestroy(st);
+            cudaFree(d_wg); cudaFree(d_wu); cudaFree(d_wd); cudaFree(d_q); cudaFree(d_x); cudaFree(d_gi);
+            cudaFree(d_gate); cudaFree(d_up); cudaFree(d_g); cudaFree(d_o1); cudaFree(d_o2);
+        }
+    }
+
     std::printf("\nshared_expert: %d failures\n", bad);
     if (bad) return 1;
     if (selftest) std::printf("shared_expert_parity OK\n");

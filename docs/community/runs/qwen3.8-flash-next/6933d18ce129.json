@@ -1,0 +1,35 @@
+{
+  "submitter": "krabokiller",
+  "date": "2026-12-02",
+  "commit": "5d7ebe38f8",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "3.0 x8"
+    }
+  ],
+  "ram_gib": 171,
+  "cpu": "Intel Xeon CPU E5-2680 v4, 16 cores",
+  "ram_gbps": 57.9,
+  "os": "Linux",
+  "quant": "IQ3_S",
+  "kv": "int8",
+  "prefill_16k_tps": 1763.6,
+  "prefill_64k_tps": 1996.8,
+  "decode_tps": 80.8,
+  "decode_conv_tps": 59.7,
+  "decode_struct_tps": 90.0,
+  "decode_prose_tps": 60.8,
+  "accept_conv_pct": 74.1,
+  "accept_struct_pct": 94.8,
+  "accept_prose_pct": 63.3,
+  "draft_len_conv": 2.3,
+  "draft_len_struct": 6.7,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "ESXi virtual machine with GPU passthrough, PCIe 3.0 x8; pack self-converted from ISTA GSQ-RCO IQ3_S GGUFs (v0.6.1 tools/convert); MTP drafter embedded; experts pinned, no SSD spill."
+}

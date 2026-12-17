@@ -17,15 +17,17 @@ HISTORY = 60
 
 
 # ------------------------------------------------------------------------------------------------ NVML
-class _Nvml:
-    class Util(ctypes.Structure):
-        _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+_nvml_lock = threading.Lock()
+_nvml_lib = None
+_nvml_ready = False
 
-    class Mem(ctypes.Structure):
-        _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
 
-    def __init__(self, index=0):
-        self.lib = self.dev = None
+def _load_nvml():
+    """Load and initialize the NVML shared library once per process; None when unavailable."""
+    global _nvml_lib, _nvml_ready
+    with _nvml_lock:
+        if _nvml_ready:
+            return _nvml_lib
         names = ["libnvidia-ml.so.1", "libnvidia-ml.so"]
         if sys.platform == "win32":
             # Windows ships NVML as nvml.dll (System32); the .so names never load there, which left
@@ -34,19 +36,45 @@ class _Nvml:
             nvml_dll = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "System32", "nvml.dll")
             if os.path.exists(nvml_dll):
                 names.insert(0, nvml_dll)
+        lib = None
         for n in names:
             try:
-                self.lib = ctypes.CDLL(n)
+                lib = ctypes.CDLL(n)
                 break
             except OSError:
                 continue
+        if lib is None:
+            _nvml_ready = True
+            return None
+        try:
+            init = getattr(lib, "nvmlInit_v2", None) or lib.nvmlInit
+            if init() != 0:
+                return None                             # transient init failure: may retry later
+        except (AttributeError, OSError):
+            _nvml_ready = True
+            return None
+        _nvml_lib = lib
+        _nvml_ready = True
+        return lib
+
+
+class _Nvml:
+    class Util(ctypes.Structure):
+        _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+    class Mem(ctypes.Structure):
+        _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
+
+    class MemV2(ctypes.Structure):
+        _fields_ = [("version", ctypes.c_uint), ("total", ctypes.c_ulonglong), ("reserved", ctypes.c_ulonglong),
+                    ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
+
+    def __init__(self, index=0):
+        self.lib = _load_nvml()
+        self.dev = None
         if self.lib is None:
             return
         try:
-            init = getattr(self.lib, "nvmlInit_v2", None) or self.lib.nvmlInit
-            if init() != 0:
-                self.lib = None
-                return
             h = ctypes.c_void_p()
             get = getattr(self.lib, "nvmlDeviceGetHandleByIndex_v2", None) or self.lib.nvmlDeviceGetHandleByIndex
             if get(ctypes.c_uint(index), ctypes.byref(h)) != 0:
@@ -135,12 +163,23 @@ class _Nvml:
                 out["util"] = u.gpu
         except (AttributeError, OSError):
             pass
-        m = self.Mem()
-        try:
-            if self.lib.nvmlDeviceGetMemoryInfo(self.dev, ctypes.byref(m)) == 0:
-                out["mem_used"], out["mem_total"] = m.used, m.total
-        except (AttributeError, OSError):
-            pass
+        mem_ok = False
+        fn_v2 = getattr(self.lib, "nvmlDeviceGetMemoryInfo_v2", None)
+        if fn_v2 is not None:
+            m2 = self.MemV2(version=ctypes.sizeof(self.MemV2) | (2 << 24))
+            try:
+                if fn_v2(self.dev, ctypes.byref(m2)) == 0:
+                    out["mem_used"], out["mem_total"] = m2.used, m2.total
+                    mem_ok = True
+            except (AttributeError, OSError):
+                pass
+        if not mem_ok:
+            m = self.Mem()
+            try:
+                if self.lib.nvmlDeviceGetMemoryInfo(self.dev, ctypes.byref(m)) == 0:
+                    out["mem_used"], out["mem_total"] = m.used, m.total
+            except (AttributeError, OSError):
+                pass
         out["temp"] = self._uint("nvmlDeviceGetTemperature", ctypes.c_uint(0))          # NVML_TEMPERATURE_GPU
         mw = self._uint("nvmlDeviceGetPowerUsage")
         out["power"] = mw / 1000.0 if mw is not None else None
@@ -172,9 +211,13 @@ def gpu_reader(index=0):
 # ------------------------------------------------------------------------------------------------ CPU / RAM
 def _cpu_name():
     if os.path.exists("/proc/cpuinfo"):
-        for line in open("/proc/cpuinfo", encoding="utf-8", errors="replace"):
-            if line.startswith("model name"):
-                return line.split(":", 1)[1].strip()
+        try:
+            with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as fp:
+                for line in fp:
+                    if line.startswith("model name"):
+                        return line.split(":", 1)[1].strip()
+        except OSError:
+            pass
     return platform.processor() or None
 
 
@@ -186,9 +229,10 @@ class _CpuRamFallback:
 
     def _times(self):
         try:
-            f = [int(x) for x in open("/proc/stat").readline().split()[1:]]
+            with open("/proc/stat", encoding="ascii", errors="replace") as fp:
+                f = [int(x) for x in fp.readline().split()[1:]]
             return f[3] + f[4], sum(f)
-        except (OSError, ValueError):
+        except (OSError, ValueError, IndexError):
             return None
 
     def cpu(self):
@@ -201,11 +245,12 @@ class _CpuRamFallback:
     @staticmethod
     def ram():
         try:
-            info = dict(line.split(":", 1) for line in open("/proc/meminfo"))
+            with open("/proc/meminfo", encoding="ascii", errors="replace") as fp:
+                info = dict(line.split(":", 1) for line in fp if ":" in line)
             total = int(info["MemTotal"].split()[0]) * 1024
             avail = int(info["MemAvailable"].split()[0]) * 1024
             return total - avail, total
-        except (OSError, KeyError, ValueError):
+        except (OSError, KeyError, ValueError, IndexError):
             return None, None
 
 
@@ -213,7 +258,7 @@ class _CpuRamFallback:
 GPU_KEYS = ("util", "mem_used", "mem_total", "temp", "power", "power_limit", "pcie_gen", "pcie_gen_max", "pcie_width",
             "pcie_rx_mb", "pcie_tx_mb", "sm_clock", "mem_clock", "throttle")
 SERIES = ("tok_s", "prefill_tok_s_mean", "disk_read_mb")      # series kept as history
-GPU_SERIES = ("util", "power", "temp")         # per-card series kept as history
+GPU_SERIES = ("util", "power", "temp", "mem_used", "pcie_rx_mb", "pcie_tx_mb")     # per-card series kept as history
 
 
 def _r2(v):
@@ -221,11 +266,12 @@ def _r2(v):
 
 
 class Telemetry:
-    def __init__(self, extra=None, gpu_indices=None, gpu_factory=gpu_reader):
+    def __init__(self, extra=None, gpu_indices=None, gpu_factory=gpu_reader, tick=None):
         """`extra()` returns the server's own speeds, recorded each second. `gpu_indices`: the engine's cards
         (NVML numbering); `gpu_factory(index)` returns a reader with ok(), read(), name() and optionally
-        driver_version(), cuda_version()."""
-        self.extra = extra
+        driver_version(), cuda_version(). `tick()` runs after each sample (the server's high-water marks)."""
+        self.extra, self.tick = extra, tick
+        self.mem_peak: dict[int, int] = {}              # each card's most memory used since the sampler started
         self.lock = threading.Lock()
         self.now: dict = {"gpus": [], "cpu": None, "cpu_cores": None, "ram_used": None, "ram_total": None, "ram_cached": None,
                           "disk_read_mb": None}       # a sample's keys, before the first sample
@@ -268,11 +314,13 @@ class Telemetry:
             c = self.ps.disk_io_counters()
         except (OSError, RuntimeError):
             return None
-        t = time.time()
+        if c is None:
+            return None
+        t = time.monotonic()
         prev, self._disk_prev = self._disk_prev, (t, c.read_bytes)
         if prev is None or t <= prev[0]:
             return None
-        return (c.read_bytes - prev[1]) / (t - prev[0]) / 2**20
+        return max(0.0, (c.read_bytes - prev[1]) / (t - prev[0]) / 2**20)
 
     def sample(self):
         s = {"gpus": []}
@@ -307,6 +355,11 @@ class Telemetry:
     def record(self, s: dict) -> None:
         """Make sample `s` the current reading and add it to the history."""
         with self.lock:
+            for g in s["gpus"]:                         # each reading carries its card's high-water mark
+                if isinstance(g.get("mem_used"), int):
+                    self.mem_peak[g["index"]] = max(self.mem_peak.get(g["index"], 0), g["mem_used"])
+                if g["index"] in self.mem_peak:
+                    g["mem_used_peak"] = self.mem_peak[g["index"]]
             self.now = s
             for k in SERIES:
                 self.hist[k].append(_r2(s.get(k)))
@@ -321,6 +374,11 @@ class Telemetry:
     def _loop(self):
         while not self._stopped.is_set():
             self.record(self.sample())
+            if self.tick:
+                try:
+                    self.tick()
+                except Exception:  # noqa: BLE001 - telemetry must never take the server down
+                    pass
             self._stopped.wait(1.0)
 
     def snapshot(self):

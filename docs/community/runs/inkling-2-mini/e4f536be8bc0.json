@@ -1,0 +1,35 @@
+{
+  "submitter": "lulowondemand",
+  "date": "2026-12-04",
+  "commit": "0a603b553c",
+  "preset": "community-1",
+  "model": "Inkling-2-Mini",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 569,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.8
+    }
+  ],
+  "ram_gib": 126,
+  "cpu": "AMD Ryzen 9 9950X3D, 16 cores",
+  "ram_gbps": 56.3,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 17566.7,
+  "prefill_64k_tps": 13636.0,
+  "decode_tps": 534.0,
+  "decode_conv_tps": 319.6,
+  "decode_struct_tps": 664.1,
+  "decode_prose_tps": 264.8,
+  "accept_conv_pct": 52.8,
+  "accept_struct_pct": 84.1,
+  "accept_prose_pct": 42.8,
+  "draft_len_conv": 2.8,
+  "draft_len_struct": 7.7,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0 --max-context 63233 --kv int8"
+}

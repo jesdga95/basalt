@@ -14,69 +14,61 @@
 
 namespace basalt::program::grammar {
 
+struct Member;
+
 struct JsonValue {
     enum class Type { Null, Bool, Number, String, Array, Object };
     Type type = Type::Null;
     bool b = false;
     std::string s;                                          ///< String text, or the Number's source text
     std::vector<JsonValue> items;                           ///< Array
-    std::vector<std::pair<std::string, JsonValue>> members; ///< Object, in source order
+    std::vector<Member> members;                            ///< Object, in source order
 
     bool is(Type t) const { return type == t; }
-    const JsonValue* get(const std::string& key) const {
-        for (const auto& m : members) if (m.first == key) return &m.second;
-        return nullptr;
-    }
+    const JsonValue* get(const std::string& key) const;
     bool contains(const std::string& key) const { return get(key) != nullptr; }
     /// Replaces the member, or appends it.
-    void set(const std::string& key, JsonValue v) {
-        for (auto& m : members) {
-            if (m.first == key) { m.second = std::move(v); return; }
-        }
-        members.emplace_back(key, std::move(v));
-    }
+    void set(const std::string& key, JsonValue v);
     /// A number written without a fraction or an exponent.
     bool is_integer() const {
         return type == Type::Number && s.find_first_of(".eE") == std::string::npos;
+    }
+    /// Strict 64-bit signed integer parse: checks errno == 0 and full string consumption.
+    bool parse_int64(int64_t& out) const {
+        if (!is_integer() || s.empty()) return false;
+        if (s[0] != '-' && (s[0] < '0' || s[0] > '9')) return false;
+        errno = 0;
+        char* end = nullptr;
+        const long long v = std::strtoll(s.c_str(), &end, 10);
+        if (errno != 0 || end != s.c_str() + s.size()) return false;
+        out = (int64_t) v;
+        return true;
     }
     int64_t as_int() const { return (int64_t) std::strtoll(s.c_str(), nullptr, 10); }
     double as_double() const { return std::strtod(s.c_str(), nullptr); }
     bool is_true() const { return type == Type::Bool && b; }
     /// Compact JSON text, as a grammar constant for this value (numbers are written back the way a JSON library
     /// prints them: integers as integers, others in the shortest form that reads back the same).
-    std::string dump() const {
-        switch (type) {
-            case Type::Null: return "null";
-            case Type::Bool: return b ? "true" : "false";
-            case Type::Number: return number_text();
-            case Type::String: return quote(s);
-            case Type::Array: {
-                std::string o = "[";
-                for (size_t i = 0; i < items.size(); ++i) o += (i ? "," : "") + items[i].dump();
-                return o + "]";
-            }
-            case Type::Object: {
-                std::string o = "{";
-                for (size_t i = 0; i < members.size(); ++i)
-                    o += (i ? "," : "") + quote(members[i].first) + ":" + members[i].second.dump();
-                return o + "}";
-            }
-        }
-        return "null";
-    }
+    std::string dump() const;
     std::string number_text() const {
         if (is_integer()) {
-            if (s.size() < 19) return std::to_string(std::strtoll(s.c_str(), nullptr, 10));
-            if (s[0] != '-') {
-                unsigned long long u = std::strtoull(s.c_str(), nullptr, 10);
-                if (u != ULLONG_MAX) return std::to_string(u);
+            char* endp = nullptr;
+            if (s.size() < 19) {
+                errno = 0;
+                long long i = std::strtoll(s.c_str(), &endp, 10);
+                if (errno == 0 && endp == s.c_str() + s.size()) return std::to_string(i);
+            } else if (s[0] != '-') {
+                errno = 0;
+                unsigned long long u = std::strtoull(s.c_str(), &endp, 10);
+                if (errno == 0 && endp == s.c_str() + s.size()) return std::to_string(u);
             } else {
                 errno = 0;
-                long long i = std::strtoll(s.c_str(), nullptr, 10);
-                if (errno == 0) return std::to_string(i);
+                long long i = std::strtoll(s.c_str(), &endp, 10);
+                if (errno == 0 && endp == s.c_str() + s.size()) return std::to_string(i);
             }
         }
         double d = std::strtod(s.c_str(), nullptr);
+        if (!std::isfinite(d)) return s.empty() ? "0" : s;
         if (d == 0) return std::signbit(d) ? "-0.0" : "0.0";
         char buf[64];
         int prec = 0;
@@ -87,6 +79,7 @@ struct JsonValue {
         // digits and decimal exponent from d.ddde+XX
         std::string mant(buf), digits;
         size_t epos = mant.find('e');
+        if (epos == std::string::npos) return s.empty() ? "0" : s;
         int exp10 = std::atoi(mant.c_str() + epos + 1);
         for (size_t i = 0; i < epos; ++i) if (mant[i] != '.') digits += mant[i];
         while (digits.size() > 1 && digits.back() == '0') digits.pop_back();
@@ -136,6 +129,48 @@ struct JsonValue {
         return o + "\"";
     }
 };
+
+// One object member. A named aggregate, not std::pair<std::string, JsonValue>: libstdc++'s constrained
+// pair default constructor evaluates __is_implicitly_default_constructible<JsonValue> (so JsonValue{}
+// and its destructor, which destroys this very vector) while pair is still being defined, a cycle clang
+// rejects. An aggregate has no constrained constructor to evaluate.
+struct Member {
+    std::string first;
+    JsonValue second;
+};
+
+inline const JsonValue* JsonValue::get(const std::string& key) const {
+    for (const auto& m : members) if (m.first == key) return &m.second;
+    return nullptr;
+}
+
+inline void JsonValue::set(const std::string& key, JsonValue v) {
+    for (auto& m : members) {
+        if (m.first == key) { m.second = std::move(v); return; }
+    }
+    members.emplace_back(key, std::move(v));
+}
+
+inline std::string JsonValue::dump() const {
+    switch (type) {
+        case Type::Null: return "null";
+        case Type::Bool: return b ? "true" : "false";
+        case Type::Number: return number_text();
+        case Type::String: return quote(s);
+        case Type::Array: {
+            std::string o = "[";
+            for (size_t i = 0; i < items.size(); ++i) o += (i ? "," : "") + items[i].dump();
+            return o + "]";
+        }
+        case Type::Object: {
+            std::string o = "{";
+            for (size_t i = 0; i < members.size(); ++i)
+                o += (i ? "," : "") + quote(members[i].first) + ":" + members[i].second.dump();
+            return o + "}";
+        }
+    }
+    return "null";
+}
 
 class JsonReader {
 public:
@@ -266,8 +301,24 @@ private:
         if (lit("null")) { v.type = JsonValue::Type::Null; return true; }
         if (c == '-' || (c >= '0' && c <= '9')) {
             const char* s = p;
-            ++p;
-            while (p < end && ((*p >= '0' && *p <= '9') || *p == '.' || *p == 'e' || *p == 'E' || *p == '+' || *p == '-')) ++p;
+            if (*p == '-') ++p;
+            if (p >= end || *p < '0' || *p > '9') return fail("bad number");
+            if (*p == '0') {
+                ++p;
+            } else {
+                while (p < end && *p >= '0' && *p <= '9') ++p;
+            }
+            if (p < end && *p == '.') {
+                ++p;
+                if (p >= end || *p < '0' || *p > '9') return fail("bad number");
+                while (p < end && *p >= '0' && *p <= '9') ++p;
+            }
+            if (p < end && (*p == 'e' || *p == 'E')) {
+                ++p;
+                if (p < end && (*p == '+' || *p == '-')) ++p;
+                if (p >= end || *p < '0' || *p > '9') return fail("bad number");
+                while (p < end && *p >= '0' && *p <= '9') ++p;
+            }
             v.type = JsonValue::Type::Number;
             v.s.assign(s, p);
             return true;

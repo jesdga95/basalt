@@ -42,7 +42,7 @@ __device__ __forceinline__ float warp_sum(float x) {
     return x;
 }
 
-// native_mmvq.cu's Q5KTraits load and q5_q8_dot_impl: the weight half of one virtual thread's dot, then one column's
+// native_mmvq_multi.cuh's Q5KTraits load and native_mmvq_single.cuh's q5_q8_dot_impl: the weight half of one virtual thread's dot, then one column's
 struct W5 {
     int v[2][2];        // the 5-bit values of sub-blocks i = 0, 1 (two ints each)
     int sc[2], m[2];    // their 6-bit scales and mins
@@ -157,24 +157,36 @@ struct Top {
         s = 0.0f;
     }
     __device__ __forceinline__ void take(float l, int row) {
-        if (l > m) {
+        if (idx == 0x7fffffff) {
+            s = 1.0f;
+            m = l;
+            idx = row;
+        } else if (l > m) {
             s = s * __expf(m - l) + 1.0f;
             m = l;
             idx = row;
+        } else if (l == m) {
+            s += 1.0f;
+            if (row < idx) idx = row;
         } else {
             s += __expf(l - m);
-            if (l == m && row < idx) idx = row;
         }
     }
     __device__ __forceinline__ void merge(const Top& o) {
         if (o.idx == 0x7fffffff) return;   // no rows
-        if (idx == 0x7fffffff || o.m > m) {
+        if (idx == 0x7fffffff) {
+            s = o.s;
+            m = o.m;
+            idx = o.idx;
+        } else if (o.m > m) {
             s = o.s + s * __expf(m - o.m);
             m = o.m;
             idx = o.idx;
+        } else if (o.m == m) {
+            s += o.s;
+            if (o.idx < idx) idx = o.idx;
         } else {
             s += o.s * __expf(o.m - m);
-            if (o.m == m && o.idx < idx) idx = o.idx;
         }
     }
 };
@@ -380,18 +392,20 @@ size_t q5k_head_top1_scratch_bytes() { return 4096 * 3 * sizeof(float) + 256; }
 bool q5k_head_top1(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, const int32_t* map,
                    int* out_id, float* out_prob, void* scratch, void* stream) {
     if (n_in != 2560 || n_out <= 0 || !weights || !x_q8_1 || !y || !out_id || !out_prob || !scratch) return false;
-    static int grid_max[64] = {};
+    static std::atomic<int> grid_max[64];
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) dev = 0;
-    if (grid_max[dev] == 0) {
+    int gm = grid_max[dev].load(std::memory_order_acquire);
+    if (gm == 0) {
         int sms = 0, per_sm = 0;
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, q5k_head_top1_kernel, WPB * WARP, 0);
-        grid_max[dev] = (sms > 0 ? sms : 1) * (per_sm > 0 ? per_sm : 1);
-        if (grid_max[dev] > 4096) grid_max[dev] = 4096;
+        gm = (sms > 0 ? sms : 1) * (per_sm > 0 ? per_sm : 1);
+        if (gm > 4096) gm = 4096;
+        grid_max[dev].store(gm, std::memory_order_release);
     }
     const long long want = ((long long) n_out + WPB - 1) / WPB;
-    const unsigned grid = (unsigned) (want < grid_max[dev] ? want : grid_max[dev]);
+    const unsigned grid = (unsigned) (want < gm ? want : gm);
     float* part = (float*) scratch;
     unsigned* count = (unsigned*) ((char*) scratch + 4096 * 3 * sizeof(float));
     launch_pdl(q5k_head_top1_kernel, dim3(grid), dim3(WPB * WARP), 0, (cudaStream_t) stream, (const Q5KBlock*) weights,
@@ -517,6 +531,8 @@ __global__ void __launch_bounds__(512) q5k_proxy_final_kernel(const Q5KBlock* __
 }  // namespace
 
 size_t q5k_proxy_bytes(int64_t n_cap) { return px::bytes(n_cap, kProxyIn); }
+
+bool q5k_proxy_supported(int n_in) { return n_in == kProxyIn; }
 
 size_t q5k_proxy_scratch_bytes(int64_t n_cap) { return px::scratch_bytes(n_cap); }
 

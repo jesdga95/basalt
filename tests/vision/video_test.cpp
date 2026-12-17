@@ -1,7 +1,9 @@
 // tests/vision/video_test.cpp - video sampling, sizing, timestamps and patches against the reference processor
-// (transformers Qwen3VLVideoProcessor, fps 2, 4..768 frames), and decoding the committed clip (CPU only).
+// (transformers Qwen3VLVideoProcessor, fps 2, 4..768 frames), decoding the committed clip, and refusing files that
+// name other files for FFmpeg to open (CPU only).
 //
-//   video_test <fixture.mp4>                 the rules, then the clip when this machine has FFmpeg (else skipped)
+//   video_test <fixture.mp4>                 the rules, then the clip and the refusals when this machine has FFmpeg
+//                                            (else skipped)
 //   video_test <clip> <reference dir>        parity with a reference dump (meta.txt, frames.u8, pixels.f32)
 //
 // The reference numbers below come from transformers 5.22.2 with its pyav loader; the clip is tests/data/video/
@@ -10,9 +12,11 @@
 #include "basalt/vision/video.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -52,12 +56,29 @@ void rules() {
     const Fit fits[] = {
         {5, 96, 64, 96, 64}, {12, 320, 240, 320, 256}, {10, 640, 360, 640, 352}, {20, 720, 358, 704, 352},
         {768, 1920, 1080, 192, 96}, {4, 3840, 2160, 2720, 1536}, {4, 20, 20, 32, 32},
+        {1, 1920, 1080, 1920, 1088}, {1, 3840, 2160, 2720, 1536},
     };
     for (const Fit& f : fits) {
         const Size s = fit_video(f.n, f.w, f.h, o);
         check(s.w == f.ow && s.h == f.oh, std::to_string(f.n) + " frames of " + std::to_string(f.w) + "x" + std::to_string(f.h) +
                                               " fit " + std::to_string(f.ow) + "x" + std::to_string(f.oh) + " (got " +
                                               std::to_string(s.w) + "x" + std::to_string(s.h) + ")");
+    }
+    // an odd frame count is rounded up to whole two-frame groups before the budget check (sizes from transformers 5.26's
+    // Qwen3VLVideoProcessor smart_resize with factor 32, min volume 4096)
+    struct Budget { int n, w, h, max_tokens, ow, oh; };
+    const Budget budgets[] = {
+        {5, 1920, 1080, 1000, 768, 416}, {7, 1280, 720, 800, 576, 320}, {3, 640, 480, 300, 448, 320},
+        {5, 1920, 1080, 8192, 1920, 1088}, {9, 640, 360, 200, 256, 128},
+    };
+    for (const Budget& b : budgets) {
+        VideoOptions ob = o;
+        ob.max_tokens = b.max_tokens;
+        ob.group_tokens = 1 << 30;
+        const Size s = fit_video(b.n, b.w, b.h, ob);
+        check(s.w == b.ow && s.h == b.oh, std::to_string(b.n) + " frames of " + std::to_string(b.w) + "x" + std::to_string(b.h) +
+                                              " in " + std::to_string(b.max_tokens) + " tokens fit " + std::to_string(b.ow) + "x" +
+                                              std::to_string(b.oh) + " (got " + std::to_string(s.w) + "x" + std::to_string(s.h) + ")");
     }
     check(fit_video(4, 4000, 10, o).w == 0, "an aspect ratio past 200 is refused");
     // the patch row: channel, frame of the pair, row, column; a lone last frame pairs with itself
@@ -71,6 +92,47 @@ void rules() {
     check(p[0] == px(0, 0, 0, 0) && p[256] == px(1, 0, 0, 0) && p[512] == px(0, 0, 0, 1) && p[1536 + 17] == px(0, 1, 17, 0),
           "row order: channel, then frame, then pixel; then the next patch in merge order");
     check(p[(size_t) 4 * 1536] == px(2, 0, 0, 0) && p[(size_t) 4 * 1536 + 256] == px(2, 0, 0, 0), "the odd last frame is repeated");
+}
+
+// Uploads are saved under a name that says nothing of their format, so FFmpeg goes by the content. The clip saved that
+// way still decodes. A concatenation script and a DASH manifest, which name a file for FFmpeg to open, are refused: the
+// script by the container check, the manifest by it where this FFmpeg has the DASH demuxer, else as unreadable.
+void uploads(const std::string& clip) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path dir = fs::temp_directory_path(ec) /
+                         ("basalt_video_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    if (ec || !fs::create_directories(dir, ec)) { check(false, "a scratch folder for the uploads"); return; }
+    auto utf8 = [](const fs::path& p) {   // read_video takes UTF-8
+        const std::u8string u = p.u8string();
+        return std::string(reinterpret_cast<const char*>(u.data()), u.size());
+    };
+    auto save = [&](const char* name, const std::string& text) {
+        std::ofstream(dir / name, std::ios::binary) << text;
+        return utf8(dir / name);
+    };
+    fs::copy_file(clip, dir / "clip.vid", ec);
+    const std::string upload = utf8(dir / "clip.vid");
+    const std::string script = save("concat.vid", "ffconcat version 1.0\nfile clip.vid\n");
+    const std::string manifest = save("dash.vid",
+        "<?xml version=\"1.0\"?>\n<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" mediaPresentationDuration=\"PT3S\" "
+        "minBufferTime=\"PT1S\" profiles=\"urn:mpeg:dash:profile:isoff-on-demand:2011\"><Period><AdaptationSet "
+        "mimeType=\"video/mp4\"><Representation id=\"1\" bandwidth=\"1000\" width=\"96\" height=\"64\"><BaseURL>clip.vid"
+        "</BaseURL></Representation></AdaptationSet></Period></MPD>\n");
+    Video v;
+    std::string err;
+    check(read_video(upload, VideoOptions{}, v, err) && v.total == 25, "the clip saved as an upload decodes" + (err.empty() ? "" : ": " + err));
+    check(video_nvdec_bytes(upload) > 0, "and its NVDEC size is known");
+    const std::string refused = "the video is not in a container read here";
+    err.clear();
+    bool read = read_video(script, VideoOptions{}, v, err);
+    check(!read && err.rfind(refused, 0) == 0, "a concatenation script is refused: " + err);
+    check(video_nvdec_bytes(script) == -1, "a concatenation script has no NVDEC size");
+    err.clear();
+    read = read_video(manifest, VideoOptions{}, v, err);
+    check(!read, "a DASH manifest is refused: " + err);
+    check(video_nvdec_bytes(manifest) == -1, "a DASH manifest has no NVDEC size");
+    fs::remove_all(dir, ec);
 }
 
 void fixture(const std::string& clip) {
@@ -96,6 +158,7 @@ void fixture(const std::string& clip) {
                      std::to_string(got[1]) + "," + std::to_string(got[2]) + ")");
     Video bad;
     check(!read_video(clip + ".missing", VideoOptions{}, bad, err) && !err.empty(), "a missing file is refused with a reason");
+    uploads(clip);
 }
 
 // Parity with a reference dump: sampling and canvas exact, pixels within one uint8 step after normalisation.

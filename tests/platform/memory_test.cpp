@@ -1,8 +1,11 @@
 // tests/platform/memory_test.cpp - lock_resident on 256 MiB (or what the locked-memory limit allows), the RAM floor, the
 // file cache decisions and the read-ahead hint on a mapped file view (CPU only, no GPU, no model; one temp file).
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/working_set.hpp"
 
 #include "basalt/platform/file.hpp"
+
+#include "memory_test_fixture.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -21,12 +24,12 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
 
-namespace {
-uint64_t gib(double g) { return (uint64_t) (g * 1073741824.0); }
+namespace memory_test {
 
 // The file tier's unbuffered choice (true = the file cache keeps its reads, so they stay buffered)
 int file_cache_keeps_cases() {
@@ -223,6 +226,7 @@ int drop_view_cases() {
         {"zero length", 5, 0, true},
         {"range past the end of the view", bytes - 100, 200, false},
         {"offset past the end of the view", bytes + 1, 1, false},
+        {"wrapping uint64 off + bytes overflow", UINT64_MAX - 10, 20, false},
     };
     for (const Case& c : cases) {
         volatile uint8_t sink = 0;
@@ -496,18 +500,41 @@ int guard_pause_cases() {
         std::printf("guard pause %-59s %s\n", what, ok ? "ok" : "   <-- WRONG");
         fail |= !ok;
     };
+    RamGuardEpoch epoch;
+    const uint64_t before_pause = epoch.sample();
+    check("a sample in the current running period is accepted", epoch.accepts(before_pause));
+    epoch.set_paused(true);
+    const uint64_t during_pause = epoch.sample();
+    check("a sample in flight is rejected while paused", !epoch.accepts(before_pause));
+    epoch.set_paused(false);
+    check("the same in-flight sample is rejected after wake", !epoch.accepts(before_pause));
+    check("a sample captured while paused is rejected after wake", !epoch.accepts(during_pause));
+    const uint64_t after_wake = epoch.sample();
+    epoch.set_paused(false);
+    check("a duplicate unpause keeps a fresh sample eligible", epoch.accepts(after_wake));
     start_ram_guard(0);
     ram_guard_pause(true);
     ram_guard_pause(false);
     check("floor 0, unpaused: the level is ok", ram_guard_level() == RamLevel::Ok);
+    constexpr uint64_t high_floor = ~0ull >> 1;
     ram_guard_pause(true);
-    start_ram_guard(~0ull >> 1);   // every reading below the floor
+    start_ram_guard(high_floor);   // every reading below the floor
     std::this_thread::sleep_for(std::chrono::milliseconds(350));
-    check("paused, readings below the floor: the level stays ok", ram_guard_level() == RamLevel::Ok);
+    uint64_t avail = 0;
+    uint64_t sampled_floor = high_floor;
+    uint64_t configured_floor = 0;
+    const RamLevel paused_level = ram_guard_level(&avail, &sampled_floor);
+    ram_guard_level(nullptr, &configured_floor);
+    check("paused, readings below the floor: the level stays ok", paused_level == RamLevel::Ok);
+    check("... configured floor is high", configured_floor == high_floor);
+    check("... sampled floor stays zero", sampled_floor == 0);
     const uint64_t drops = ram_guard_drops();
     ram_guard_pause(false);
-    check("unpaused below the floor: low at once", ram_guard_level() != RamLevel::Ok);
+    sampled_floor = 0;
+    const RamLevel unpaused_level = ram_guard_level(&avail, &sampled_floor);
+    check("unpaused below the floor: low at once", unpaused_level != RamLevel::Ok);
     check("... counted as one drop", ram_guard_drops() == drops + 1);
+    check("... sampled floor changes to high", sampled_floor == high_floor);
     start_ram_guard(0);
     ram_guard_pause(true);
     ram_guard_pause(false);
@@ -570,6 +597,8 @@ int stop_message_cases() {
         {"stalls, other programs", 2.5, stalled, 3.0, 0.5, "and the system stalls on memory (some 75%, full 45%)", false},
         {"no stall reading, the engine grew", 3139.0 / 1024, none, 0.5, 1.5, "RAM low (3139 MiB free < 3161 MiB guard)", true},
         {"other programs' share named", 0.9, calm, 2.0, 0.1, "other programs took 2048 MiB", false},
+        {"engine grew 222 MiB of a 1399 MiB drop", 0.9, calm, 1177.0 / 1024, 222.0 / 1024, "other programs took 1177 MiB", false},
+        {"engine grew 600 MiB of an 800 MiB drop", 0.9, calm, 200.0 / 1024, 600.0 / 1024, "lower --resident-budget-gib", true},
         {"nothing measured", 0.9, calm, 0.0, 0.0, "request stopped", false},
     };
     for (const Case& c : cases) {
@@ -578,6 +607,32 @@ int stop_message_cases() {
         const bool ok = m.find(c.has) != std::string::npos && budget == c.budget;
         std::printf("ram stop %-50s -> %s%s\n", c.what, m.c_str(), ok ? "" : "   <-- WRONG");
         fail |= !ok;
+    }
+    // Small explicit reserve (--ram-reserve-mib 1024): hard floor scales to floor / 2 (512 MiB) so Low -> Critical
+    // keeps a grace window and stop messages distinguish the guard from the scaled hard floor.
+    {
+        const uint64_t f0 = 0, f512 = 512ull << 20, f1024 = 1024ull << 20, f2048 = 2048ull << 20, f3072 = 3072ull << 20;
+        const bool scales = ram_hard_floor(f0) == 0 && ram_hard_floor(f512) == (256ull << 20) &&
+                            ram_hard_floor(f1024) == (512ull << 20) && ram_hard_floor(f2048) == kRamHardFloor &&
+                            ram_hard_floor(f3072) == kRamHardFloor;
+        std::printf("ram hard floor scaling                                      -> %s\n", scales ? "ok" : "   <-- WRONG");
+        fail |= !scales;
+
+        const uint64_t small_hard = ram_hard_floor(f1024);
+        const bool grace_ok =
+            ram_level(700ull << 20, f1024, small_hard, none, 0) == RamLevel::Low &&
+            ram_level(700ull << 20, f1024, small_hard, calm, 30000) == RamLevel::Low &&
+            ram_level(700ull << 20, f1024, small_hard, none, kRamSustainedMs) == RamLevel::Critical &&
+            ram_level(400ull << 20, f1024, small_hard, none, 0) == RamLevel::Critical;
+        std::printf("ram level --ram-reserve-mib 1024 grace window               -> %s\n", grace_ok ? "ok" : "   <-- WRONG");
+        fail |= !grace_ok;
+
+        const std::string m_low = ram_stop_message(700ull << 20, f1024, small_hard, none, 0, 0);
+        const std::string m_hard = ram_stop_message(400ull << 20, f1024, small_hard, none, 0, 0);
+        const bool msgs_ok = m_low.find("RAM low (700 MiB free < 1024 MiB guard)") != std::string::npos &&
+                             m_hard.find("RAM critical (400 MiB free < 512 MiB hard floor)") != std::string::npos;
+        std::printf("ram stop --ram-reserve-mib 1024 messages                    -> %s\n", msgs_ok ? "ok" : "   <-- WRONG");
+        fail |= !msgs_ok;
     }
     return fail;
 }
@@ -600,12 +655,55 @@ uint64_t lock_test_bytes(bool& reduced) {
     return half >= 16 * page ? half : 0;
 #endif
 }
-}  // namespace
+#if !defined(_WIN32)
+// A child process with the given locked-memory limits locks 64 MiB: a soft limit below a hard one that holds the
+// region is raised and the lock completes; a hard limit below the region stops it with the limit and the fix named.
+int memlock_limit_cases() {
+    int fail = 0;
+    struct Case { const char* name; uint64_t soft, hard; bool want_ok; };
+    const uint64_t MiB = 1ull << 20;
+    const Case cases[] = {{"soft 8 MiB, hard unlimited", 8 * MiB, ~0ull, true},
+                          {"soft and hard 8 MiB", 8 * MiB, 8 * MiB, false}};
+    for (const Case& c : cases) {
+        const pid_t pid = fork();
+        if (pid == 0) {
+            struct rlimit rl {};
+            rl.rlim_cur = c.soft == ~0ull ? RLIM_INFINITY : (rlim_t) c.soft;
+            rl.rlim_max = c.hard == ~0ull ? RLIM_INFINITY : (rlim_t) c.hard;
+            if (setrlimit(RLIMIT_MEMLOCK, &rl) != 0) _exit(3);   // the parent's own hard limit is below the case
+            const uint64_t bytes = 64 * MiB;
+            void* p = std::malloc(bytes);
+            std::memset(p, 1, bytes);
+            const basalt::platform::LockResult r = basalt::platform::lock_resident(p, bytes);
+            std::printf("memlock %-28s -> ok=%d locked=%llu MiB (%s)\n", c.name, (int) r.ok,
+                        (unsigned long long) (r.locked_bytes >> 20), r.note.c_str());
+            std::fflush(stdout);
+            const bool good = c.want_ok ? (r.ok && r.locked_bytes == bytes)
+                                        : (r.locked_bytes < bytes && r.note.find("ulimit -l") != std::string::npos &&
+                                           r.note.find("LimitMEMLOCK") != std::string::npos);
+            _exit(good ? 0 : 1);
+        }
+        int st = 0;
+        waitpid(pid, &st, 0);
+        const int code = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+        if (code == 3) { std::printf("memlock %-28s -> SKIPPED (this process's hard limit is lower)\n", c.name); continue; }
+        if (code != 0) { std::printf("memlock %-28s -> WRONG\n", c.name); fail = 1; }
+    }
+    return fail;
+}
+#endif
+}  // namespace memory_test
+
+using namespace memory_test;
 
 int main() {
     int fail_keeps = file_cache_keeps_cases() | ram_reserve_cases() | read_ahead_cases() | drop_view_cases() |
-                    guard_reclaim_cases() | reclaim_due_cases() | exhausted_message_cases() | ram_level_cases() |
-                    admit_wait_cases() | guard_pause_cases() | stall_parse_cases() | stop_message_cases();
+                    working_set_ledger_cases() | guard_reclaim_cases() | reclaim_due_cases() | exhausted_message_cases() | ram_level_cases() |
+                    admit_wait_cases() | guard_pause_cases() | stall_parse_cases() | stop_message_cases() |
+#if !defined(_WIN32)
+                    memlock_limit_cases() |
+#endif
+                    hugepages_hint_cases() | thp_defrag_cases() | thp_budget_cases() | collapse_cases();
     bool reduced = false;
     const uint64_t bytes = lock_test_bytes(reduced);
     if (bytes == 0) {
@@ -623,7 +721,6 @@ int main() {
     std::printf("lock_resident: ok=%d locked=%llu KiB of %llu KiB (%s)\n", (int) r.ok,
                 (unsigned long long) (r.locked_bytes >> 10), (unsigned long long) (bytes >> 10), r.note.c_str());
     int fail = !(r.ok && r.locked_bytes == bytes) || fail_keeps;
-    basalt::platform::unlock_resident(p, bytes);
 #if defined(_WIN32)
     // A successful lock proves nothing on its own: an elevated token locks the region with a soft minimum too. The
     // flag readback is what shows the quota call set the minimum as hard, and only a hard minimum keeps the locked
@@ -635,6 +732,17 @@ int main() {
     std::printf("working set: min=%llu KiB max=%llu KiB hard-min=%d%s\n", (unsigned long long) (ws_min >> 10),
                 (unsigned long long) (ws_max >> 10), (int) hard_min, hard_min ? "" : "   <-- WRONG");
     fail |= r.ok && !hard_min;
+#endif
+    basalt::platform::unlock_resident(p, bytes);
+#if defined(_WIN32)
+    // Released, the process's own minimum is back: the locked bytes took their room with them.
+    SIZE_T back_min = 0, back_max = 0;
+    DWORD back_flags = 0;
+    const bool restored = GetProcessWorkingSetSizeEx(GetCurrentProcess(), &back_min, &back_max, &back_flags) &&
+                          back_min < ws_min && !(back_flags & QUOTA_LIMITS_HARDWS_MIN_ENABLE);
+    std::printf("working set after unlock: min=%llu KiB%s\n", (unsigned long long) (back_min >> 10),
+                restored ? "" : "   <-- WRONG");
+    fail |= !restored;
 #endif
     // With a progress callback the lock runs in chunks: the counts only rise and the last one is the whole region.
     std::vector<uint64_t> seen;
@@ -648,5 +756,10 @@ int main() {
     basalt::platform::unlock_resident(p, bytes);
     std::free(p);
     std::printf("platform_memory_test: %s\n", fail ? "FAILED" : "OK");
+    // Watchdog rapid start/stop/restart cycling must join cleanly without racing or leaking threads.
+    for (int i = 0; i < 5; ++i) {
+        basalt::platform::start_memory_watchdog(1);
+        basalt::platform::stop_memory_watchdog();
+    }
     return fail;
 }

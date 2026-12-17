@@ -36,20 +36,14 @@ std::vector<std::string> models_of(const std::string& csv) {
 bool contains(const std::vector<std::string>& v, const std::string& s) { return std::find(v.begin(), v.end(), s) != v.end(); }
 }  // namespace
 
-void register_adapter(std::unique_ptr<ModelAdapter> a) {
-    const std::string name = a->arch();
+void register_adapter(std::unique_ptr<ModelAdapter> a, const char* file_arch) {
+    const std::string name = file_arch != nullptr ? file_arch : a->arch();
     table()[name] = std::move(a);
 }
 
 const ModelAdapter* find_adapter(const std::string& arch) {
     const auto it = table().find(arch);
     return it == table().end() ? nullptr : it->second.get();
-}
-
-int max_expert_cards() {
-    int most = 0;
-    for (const std::string& name : adapter_names()) most = std::max(most, find_adapter(name)->max_expert_cards());
-    return most;
 }
 
 std::vector<std::string> adapter_names() {

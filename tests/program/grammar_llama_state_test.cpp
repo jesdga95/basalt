@@ -19,6 +19,8 @@
 
 using namespace basalt::program::grammar;
 
+namespace {
+
 enum llama_gretype {
     LLAMA_GRETYPE_END = 0,
     LLAMA_GRETYPE_ALT = 1,
@@ -34,7 +36,9 @@ struct llama_grammar_element {
     uint32_t value;
 };
 
-int main()
+}  // namespace
+
+int run_grammar_llama_state_test()
 {
     int n_checks = 0;
     std::vector<std::pair<std::string, uint32_t>> expected = {

@@ -29,6 +29,8 @@ bool q5k_head_top1(const void* weights, const void* x_q8_1, float* y, int n_in, 
 /// a half scale, laid out in tiles of 32 rows (one row per lane) so a warp's loads are coalesced and its lanes need no
 /// reduction.  `n_cap` rows of capacity; rows are packed from the Q5_K rows (row r at r * 1760 bytes) in any order.
 size_t q5k_proxy_bytes(int64_t n_cap);
+/// Whether the copy (this one and q6k_head.hpp's) is built for a head n_in wide; its kernels assume 2560.
+bool q5k_proxy_supported(int n_in);
 void q5k_proxy_pack(const void* q5k_rows, int64_t row0, int64_t n, void* proxy, int64_t n_cap, void* stream);
 
 /// The head's argmax and its softmax probability over rows [0, n_rows) (rows with a negative `map` entry are skipped),

@@ -1,0 +1,36 @@
+{
+  "submitter": "jamesfrier",
+  "date": "2026-12-06",
+  "commit": "d1e7056572",
+  "engine_version": "0.7.1",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.1
+    }
+  ],
+  "ram_gib": 123,
+  "cpu": "12th Gen Intel Core i9-12900K, 8 cores",
+  "ram_gbps": 43.4,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 14084.5,
+  "prefill_64k_tps": 16141.7,
+  "decode_tps": 540.8,
+  "decode_conv_tps": 359.6,
+  "decode_struct_tps": 715.6,
+  "decode_prose_tps": 265.2,
+  "accept_conv_pct": 71.4,
+  "accept_struct_pct": 94.0,
+  "accept_prose_pct": 61.3,
+  "draft_len_conv": 3.1,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

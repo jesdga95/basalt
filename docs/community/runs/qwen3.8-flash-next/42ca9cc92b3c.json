@@ -1,0 +1,35 @@
+{
+  "submitter": "Hunting4you",
+  "date": "2026-11-29",
+  "commit": "111b050dac",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti Laptop GPU",
+      "vram_gib": 12,
+      "power_w": 140,
+      "pcie": "4.0 x8"
+    }
+  ],
+  "ram_gib": 62,
+  "cpu": "AMD Ryzen 9 9955HX, 16 cores",
+  "ram_gbps": 55.7,
+  "os": "Windows",
+  "quant": "BF16-engram",
+  "kv": "int8",
+  "prefill_16k_tps": 1784.3,
+  "prefill_64k_tps": 1871.7,
+  "decode_tps": 104.9,
+  "decode_conv_tps": 82.1,
+  "decode_struct_tps": 116.5,
+  "decode_prose_tps": 76.8,
+  "accept_conv_pct": 76.4,
+  "accept_struct_pct": 94.2,
+  "accept_prose_pct": 64.4,
+  "draft_len_conv": 2.8,
+  "draft_len_struct": 6.7,
+  "draft_len_prose": 1.6,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "self-converted from Unsloth UD-IQ2_XS GGUF (--compat-bf16) + BF16 engram; no SSD spill (experts in VRAM+RAM); engram table read via direct SSD IO"
+}

@@ -15,60 +15,9 @@
 // may change, the bits may not), on a fixture made from the raw generator output only, so it is the same on every
 // standard library. The AVX-512 quantizer must match to the bit and its Q2_0 rows to rounding, where the CPU has them. A token's rows must not depend on how many tokens share the call. `--print` prints the hashes,
 // `--bench` one row range per format on each build.
-#include "basalt/models/qwen4exp/geometry.hpp"
-#include "basalt/ggml/ggml.h"
-#include "basalt/kernels/cpu/expert.hpp"
-#include "basalt/kernels/cpu/expert_layout.hpp"
-#include "basalt/kernels/cpu/iq_avx2.hpp"
-#include "basalt/kernels/cpu/native_expert.hpp"
+#include "iq_avx2_test.hpp"
 
-#include <algorithm>
-#include <chrono>
-#include <cmath>
-#include <cstdint>
-#include <cstdio>
-#include <cstring>
-#include <random>
-#include <string>
-#include <vector>
-
-namespace cpu = basalt::kernels::cpu;
-
-namespace {
-
-constexpr int H = cpu::H, FF = cpu::FF, MAXT = cpu::MAXT;
-
-// Random bytes with a valid small fp16 scale at the start of each block; mode 1 pins every code to its extreme.
-void fill(std::vector<uint8_t>& v, int type, uint64_t seed, int mode) {
-    std::mt19937_64 rng(seed);
-    for (size_t i = 0; i + 8 <= v.size(); i += 8) {
-        const uint64_t x = mode == 1 ? ~0ull : rng();
-        std::memcpy(v.data() + i, &x, 8);
-    }
-    const size_t bs = ggml_type_size((ggml_type) type);
-    for (size_t b = 0; b + bs <= v.size(); b += bs) {
-        const uint16_t d = (uint16_t) (0x2800 + (v[b] & 0xff));
-        std::memcpy(&v[b], &d, 2);
-    }
-}
-
-struct Stats {
-    double max_abs = 0, max_rel = 0;
-    void add(double got, double want) {
-        const double a = std::fabs(got - want);
-        max_abs = std::max(max_abs, a);
-        max_rel = std::max(max_rel, a / std::max(1e-3, std::fabs(want)));
-    }
-};
-
-// block_q8_K: float d, int8 qs[256], int16 bsums[16]
-void dequant_q8_K(const uint8_t* p, float* y, int n) {
-    for (int b = 0; b < n / 256; ++b, p += 292) {
-        float d;
-        std::memcpy(&d, p, 4);
-        for (int i = 0; i < 256; ++i) *y++ = d * (float) (int8_t) p[4 + i];
-    }
-}
+namespace iq_avx2_test {
 
 // FNV-1a over every output word of every mode, token count and kernel, in the order frozen_rows() computes them
 struct Frozen {
@@ -89,8 +38,6 @@ void fnv(uint64_t& h, const float* p, size_t n) {
     for (size_t i = 0; i < 4 * n; ++i) h = (h ^ b[i]) * 1099511628211ull;
 }
 
-using GuFn = void (*)(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int);
-using DotFn = void (*)(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int);
 
 // One build's rows against the frozen hashes: mode 0 random codes, 1 every code bit set, 2 random codes with saturating
 // activations, 3 every code bit clear; 1 to MAXT tokens over all FF rows. Returns the number of failures.
@@ -162,8 +109,9 @@ int frozen_rows(const char* build, GuFn gu, DotFn dot, bool print) {
 double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+}  // namespace iq_avx2_test
 
-}  // namespace
+using namespace iq_avx2_test;
 
 int main(int argc, char** argv) {
     bool print = false, bench = false;
@@ -461,112 +409,10 @@ int main(int argc, char** argv) {
     }
     std::printf("iq_avx2_test: %d base/vnni and gathered-row comparisons, %d failures\n", compared, bad);
 
-    // ---- Q2_0 down rows (the pool's ActQ activations): 64-value blocks of 18 bytes, value i in byte i/4 bits 2*(i%4)
-    {
-        constexpr int NB = FF / 64;
-        constexpr size_t ROW = (size_t) NB * 18;
-        Stats st, st512;
-        int q2_512_diff = 0;
-        for (int mode = 0; mode < 3; ++mode) {   // random, all codes 3, random codes with activations at +-127
-            std::vector<uint8_t> blob(ROW * (size_t) H);
-            std::mt19937_64 wr(2300 + (uint64_t) mode);
-            for (auto& b : blob) b = mode == 1 ? 0xFF : (uint8_t) wr();
-            for (size_t b = 0; b + 18 <= blob.size(); b += 18) {
-                const uint16_t d = (uint16_t) (0x2800 + (blob[b] & 0xff));
-                std::memcpy(&blob[b], &d, 2);
-            }
-            std::vector<cpu::ActQ> a(MAXT);
-            std::vector<float> h(FF);
-            for (int t = 0; t < MAXT; ++t) {
-                for (auto& v : h) v = mode == 2 ? (rng() & 1 ? 1.f : -1.f) : nd(rng);
-                cpu::act_quant_q8_1_avx2(h.data(), FF, a[(size_t) t]);
-                if (avx512) {   // the AVX-512 quantizer is the same rule
-                    cpu::ActQ a512;
-                    cpu::act_quant_q8_1(h.data(), FF, a512);
-                    ++compared;
-                    const cpu::ActQ& a2 = a[(size_t) t];
-                    bool same = a512.nchunks == a2.nchunks && !std::memcmp(a512.q, a2.q, FF);
-                    for (int c = 0; same && c < a2.nchunks; ++c)
-                        same = !std::memcmp(&a512.scale[c], &a2.scale[c], 4) && a512.sum[c] == a2.sum[c];
-                    if (!same) {
-                        std::printf("MISMATCH act_quant avx512 mode %d token %d\n", mode, t);
-                        ++bad;
-                    }
-                }
-            }
-            const cpu::ActQ* ap[MAXT];
-            for (int t = 0; t < MAXT; ++t) ap[t] = &a[(size_t) t];
-            for (int nt = 1; nt <= MAXT; ++nt) {
-                std::vector<std::vector<float>> ob(nt, std::vector<float>(H)), ov(nt, std::vector<float>(H));
-                float *pb[MAXT], *pv[MAXT];
-                for (int t = 0; t < nt; ++t) { pb[t] = ob[(size_t) t].data(); pv[t] = ov[(size_t) t].data(); }
-                cpu::q2_0_gguf_rows_multi_avx2_base(blob.data(), ROW, NB, ap, nt, pb, 0, H);
-                if (avx512) {   // the AVX-512 rows give the same bits
-                    std::vector<std::vector<float>> oa(nt, std::vector<float>(H));
-                    float* pa[MAXT];
-                    for (int t = 0; t < nt; ++t) pa[t] = oa[(size_t) t].data();
-                    cpu::q2_0_gguf_rows_multi(blob.data(), ROW, NB, ap, nt, pa, 0, H);
-                    for (int t = 0; t < nt; ++t) {
-                        ++compared;
-                        if (std::memcmp(pa[t], pb[t], H * 4)) ++q2_512_diff;
-                        for (int r = 0; r < H; ++r) st512.add(pa[t][r], pb[t][r]);
-                    }
-                }
-                if (vnni) {
-                    cpu::q2_0_gguf_rows_multi_avx2_vnni(blob.data(), ROW, NB, ap, nt, pv, 0, H);
-                    for (int t = 0; t < nt; ++t) {
-                        ++compared;
-                        if (std::memcmp(pb[t], pv[t], H * 4)) { std::printf("MISMATCH Q2_0 down nt %d mode %d token %d\n", nt, mode, t); ++bad; }
-                    }
-                }
-                for (int v = 0; v < (vnni ? 2 : 1); ++v) {
-                    auto fn = v ? cpu::q2_0_gguf_rows_multi_avx2_vnni : cpu::q2_0_gguf_rows_multi_avx2_base;
-                    float* const* full = v ? pv : pb;
-                    std::vector<float> one(H, 0.f);
-                    for (int t = 0; t < nt; ++t) {
-                        float* op[1] = {one.data()};
-                        fn(blob.data(), ROW, NB, ap + t, 1, op, 0, H);
-                        ++compared;
-                        if (std::memcmp(op[0], full[t], H * 4)) { std::printf("MISMATCH Q2_0 down %s token %d alone vs nt %d\n", v ? "vnni" : "base", t, nt); ++bad; }
-                    }
-                    std::vector<std::vector<float>> part(nt, std::vector<float>(H, 0.f));
-                    float* pp[MAXT];
-                    for (int t = 0; t < nt; ++t) pp[t] = part[(size_t) t].data();
-                    for (int r = 0; r < H;) {
-                        const int r1 = std::min(H, r + 1 + (r * 7 + nt) % 13);
-                        fn(blob.data(), ROW, NB, ap, nt, pp, r, r1);
-                        r = r1;
-                    }
-                    for (int t = 0; t < nt; ++t) {
-                        ++compared;
-                        if (std::memcmp(pp[t], full[t], H * 4)) { std::printf("MISMATCH Q2_0 down %s row ranges nt %d token %d\n", v ? "vnni" : "base", nt, t); ++bad; }
-                    }
-                }
-                for (int r : {0, 5, 1234, H - 1}) {   // (code - 1) * d_w * q * scale, in double
-                    const uint8_t* row = blob.data() + (size_t) r * ROW;
-                    for (int t = 0; t < nt; ++t) {
-                        double want = 0;
-                        for (int b = 0; b < NB; ++b) {
-                            uint16_t dh;
-                            std::memcpy(&dh, row + b * 18, 2);
-                            const double dw = ggml_fp16_to_fp32(dh);
-                            for (int i = 0; i < 64; ++i) {
-                                const int code = (row[b * 18 + 2 + i / 4] >> (2 * (i % 4))) & 3;
-                                want += dw * (code - 1) * (double) a[(size_t) t].q[b * 64 + i] * (double) a[(size_t) t].scale[(b * 64 + i) / 32];
-                            }
-                        }
-                        st.add(pb[t][r], want);
-                    }
-                }
-            }
-        }
-        std::printf("  Q2_0 down rows: vs double reference: max abs %.3g rel %.3g\n", st.max_abs, st.max_rel);
-        if (st.max_rel > 1e-3) { std::printf("REFERENCE ERROR too large for Q2_0 down\n"); ++bad; }
-        if (avx512) {
-            std::printf("  Q2_0 down rows: avx512 vs avx2: %d tokens differ, max abs %.3g rel %.3g\n", q2_512_diff, st512.max_abs, st512.max_rel);
-            if (st512.max_rel > 1e-3) { std::printf("AVX-512 Q2_0 down rows too far from AVX2\n"); ++bad; }
-        }
-    }
+    if (int rc = iq_rows_cases(vnni, avx512, bad, compared, rng, nd)) return rc;
+    bad += check_q8_1_finite(avx512);
+    bad += check_q8_k_edge(avx512);
+    bad += check_multitoken_bounds(vnni, avx512);
     std::printf("iq_avx2_test: %d base/vnni and gathered-row comparisons, %d failures\n", compared, bad);
 
     if (bench) {   // 200 gate/up rows (the pool's task) per call, the arena far larger than the caches
@@ -614,7 +460,21 @@ int main(int argc, char** argv) {
         for (auto& v : h) v = nd(rng);
         cpu::native_quant_h(f, h.data(), hq.data());
         cpu::act_quant_q8_1_avx2(h.data(), FF, a);
-        for (int nt : {1, 2, 4}) {
+        {
+            cpu::ActQ aq;
+            std::vector<float> hx(H);
+            for (auto& v : hx) v = nd(rng);
+            for (int n : {FF, H}) {
+                for (int r = 0; r < 100; ++r) cpu::act_quant_q8_1_avx2(hx.data(), n, aq);
+                const double t0 = now_ms();
+                constexpr int qreps = 20000;
+                for (int r = 0; r < qreps; ++r) cpu::act_quant_q8_1_avx2(hx.data(), n, aq);
+                const double qus = (now_ms() - t0) * 1e3 / qreps;
+                std::printf("  bench act_quant_q8_1_avx2 (cols=%d): %.3f us (%.2f GB/s)\n", n, qus,
+                            (double) n * sizeof(float) / qus / 1e3);
+            }
+        }
+        for (int nt : {1, 2, 4, 5, 6, 8}) {
             const void* hp[MAXT];
             const cpu::ActQ* ap[MAXT];
             for (int t = 0; t < nt; ++t) { hp[t] = hq.data(); ap[t] = &a; }
@@ -635,6 +495,102 @@ int main(int argc, char** argv) {
                 const double uq = (now_ms() - t0) * 1e3 / reps;
                 std::printf("  down nt %d %s: IQ4_NL %.1f us (%.2f GB/s), Q2_0 %.1f us (%.2f GB/s) per expert (in cache, one thread)\n",
                             nt, v ? "vnni" : "base", ui, (double) blob.size() / ui / 1e3, uq, (double) q2blob.size() / uq / 1e3);
+            }
+        }
+        // exact AVX2/VNNI IQ down rows & Q8_K quant_h (5120x2304, DeepSeek-V4.1-Flash expert down shape)
+        constexpr int kBenchRows = 5120, kBenchCols = 2304;
+        const ggml_type_traits_cpu* tq8k = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K);
+        std::vector<float> hq_src(kBenchCols);
+        for (auto& v : hq_src) v = nd(rng);
+        std::vector<uint8_t> q8_buf(cpu::kNativeHBytes);
+        for (int r = 0; r < 50; ++r) tq8k->from_float(hq_src.data(), q8_buf.data(), kBenchCols);
+        double t0 = now_ms();
+        for (int r = 0; r < 5000; ++r) tq8k->from_float(hq_src.data(), q8_buf.data(), kBenchCols);
+        const double q_ggml_us = (now_ms() - t0) * 1e3 / 5000.0;
+        for (int r = 0; r < 50; ++r) cpu::quantize_q8_K_avx2(hq_src.data(), q8_buf.data(), kBenchCols);
+        t0 = now_ms();
+        for (int r = 0; r < 5000; ++r) cpu::quantize_q8_K_avx2(hq_src.data(), q8_buf.data(), kBenchCols);
+        const double q_avx2_us = (now_ms() - t0) * 1e3 / 5000.0;
+        std::printf("  bench quant_h Q8_K (cols=%d): ggml %.2f us, avx2 %.2f us (%.2fx)\n", kBenchCols, q_ggml_us,
+                    q_avx2_us, q_ggml_us / q_avx2_us);
+        for (int type : {16, 17, 18, 21, 22, 23}) {
+            cpu::NativeFmt df;
+            if (!cpu::native_fmt(16, type, kBenchRows, kBenchCols, df, err)) continue;
+            const ggml_type_traits_cpu* tr = ggml_get_type_traits_cpu((ggml_type) type);
+            std::vector<uint8_t> dblob((size_t) kBenchRows * df.d_row);
+            fill(dblob, type, 1700 + (uint64_t) type, 0);
+            std::vector<std::vector<uint8_t>> acts(6, std::vector<uint8_t>(cpu::kNativeHBytes));
+            for (int t = 0; t < 6; ++t) cpu::quantize_q8_K_avx2(hq_src.data(), acts[(size_t) t].data(), kBenchCols);
+            for (int nt : {2, 4, 6}) {
+                const void* hp2[6];
+                std::vector<std::vector<float>> out2(nt, std::vector<float>(kBenchRows));
+                float* op2[6];
+                for (int t = 0; t < nt; ++t) { hp2[t] = acts[(size_t) t].data(); op2[t] = out2[(size_t) t].data(); }
+                const int reps = 20;
+                t0 = now_ms();
+                for (int r = 0; r < reps; ++r)
+                    for (int row = 0; row < kBenchRows; ++row) {
+                        const uint8_t* dr = dblob.data() + (size_t) row * df.d_row;
+                        for (int t = 0; t < nt; ++t) tr->vec_dot(kBenchCols, &op2[t][row], 0, dr, 0, hp2[t], 0, 1);
+                    }
+                const double ggml_us = (now_ms() - t0) * 1e3 / reps;
+                for (int v = 0; v < (vnni ? 2 : 1); ++v) {
+                    auto fn = v ? cpu::iq_exact_256_rows_vnni : cpu::iq_exact_256_rows_base;
+                    fn(type, dblob.data(), df.d_row, kBenchCols, hp2, nt, op2, 0, kBenchRows);
+                    t0 = now_ms();
+                    for (int r = 0; r < reps; ++r) fn(type, dblob.data(), df.d_row, kBenchCols, hp2, nt, op2, 0, kBenchRows);
+                    const double us = (now_ms() - t0) * 1e3 / reps;
+                    std::printf("  bench down type %2d (%dx%d) nt=%d %s: ggml %7.1f us, exact %7.1f us (%.2fx, %.2f GB/s)\n",
+                                type, kBenchRows, kBenchCols, nt, v ? "vnni" : "base", ggml_us, us, ggml_us / us,
+                                (double) dblob.size() / us / 1e3);
+                }
+            }
+        }
+        // Exact AVX2 IQ gate/up benchmark (2304x5120, limit=7.0, single thread)
+        constexpr int kGuCols = 5120, kGuRows = 2304;
+        std::vector<float> gx(kGuCols);
+        for (auto& v : gx) v = nd(rng);
+        std::vector<std::vector<uint8_t>> gacts(MAXT, std::vector<uint8_t>(cpu::kNativeActBytes));
+        const void* gap[MAXT];
+        for (int t = 0; t < MAXT; ++t) {
+            cpu::quantize_q8_K_avx2(gx.data(), gacts[(size_t) t].data(), kGuCols);
+            gap[t] = gacts[(size_t) t].data();
+        }
+        const cpu::SwiGlu glu7{7.f, 0.f, 0.f, false};
+        for (int type : {16, 17, 18, 21, 22, 23}) {
+            cpu::NativeFmt gf{};
+            if (!cpu::native_fmt(type, type, kGuCols, kGuRows, gf, err, 7.f)) continue;
+            const auto* tr = ggml_get_type_traits_cpu((ggml_type) type);
+            std::vector<uint8_t> gblob(2 * gf.up_off);
+            fill(gblob, type, 2100 + (uint64_t) type, 0);
+            for (int nt : {1, 2, 4, 6, 8}) {
+                std::vector<std::vector<float>> out(nt, std::vector<float>(kGuRows));
+                float* op[MAXT];
+                for (int t = 0; t < nt; ++t) op[t] = out[(size_t) t].data();
+                const int reps = 5;
+                auto run_ggml = [&] {
+                    for (int row = 0; row < kGuRows; ++row) {
+                        const uint8_t* gr = gblob.data() + (size_t) row * gf.gu_row;
+                        const uint8_t* ur = gblob.data() + gf.up_off + (size_t) row * gf.up_row;
+                        for (int t = 0; t < nt; ++t) {
+                            float g = 0.f, u = 0.f;
+                            tr->vec_dot(kGuCols, &g, 0, gr, 0, gap[t], 0, 1);
+                            tr->vec_dot(kGuCols, &u, 0, ur, 0, gap[t], 0, 1);
+                            op[t][row] = cpu::swiglu(glu7, g, u);
+                        }
+                    }
+                };
+                run_ggml();
+                double t0 = now_ms();
+                for (int r = 0; r < reps; ++r) run_ggml();
+                const double ggml_us = (now_ms() - t0) * 1e3 / reps;
+                cpu::native_gu_rows(gf, gblob.data(), gap, nt, op, 0, kGuRows);
+                t0 = now_ms();
+                for (int r = 0; r < reps; ++r) cpu::native_gu_rows(gf, gblob.data(), gap, nt, op, 0, kGuRows);
+                const double fast_us = (now_ms() - t0) * 1e3 / reps;
+                std::printf("  bench exact gu type %2d (%dx%d limit=7) nt=%d: ggml %8.1f us, native %8.1f us (%.2fx, %.2f GB/s)\n",
+                            type, kGuRows, kGuCols, nt, ggml_us, fast_us, ggml_us / fast_us,
+                            (double) gblob.size() / fast_us / 1e3);
             }
         }
     }

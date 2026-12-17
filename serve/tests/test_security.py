@@ -5,6 +5,7 @@ import contextlib
 import http.client
 import io
 import json
+import os
 import socket
 import sys
 import tempfile
@@ -15,9 +16,10 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
-from serve.handler import serve  # noqa: E402
+from serve.handler import CONTROL_BODY_MAX, POST_ONLY_PATHS, Server, make_handler, serve  # noqa: E402
+from serve.handler_chat import HOSTED_TOOLS_NOTED_MAX  # noqa: E402
 from serve.security import (allowed_hosts_of, api_key_from_file, api_key_of, host_allowed, host_name,  # noqa: E402
-                            host_names_for, key_matches, origin_allowed)
+                            host_names_for, key_matches, origin_allowed, page_origin)
 from serve.service import Service  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
 
@@ -32,7 +34,9 @@ class HostNames(unittest.TestCase):
         self.assertEqual(host_name("[::1]:8095"), "::1")
         self.assertEqual(host_name("[::1]"), "::1")
         self.assertEqual(host_name("host.example.com."), "host.example.com")
-        for bad in ("", "a:b", "[::1", "[::1]x", "a b", "evil.com/x"):
+        self.assertEqual(host_name("localhost:" + "9" * 5000), "localhost")
+        for bad in ("", "a:b", "[]", "[]:80", "[::1", "[::1]x", "[::1]:", "localhost:",
+                    "localhost:\xb2", "[::1]:\xb2", "a b", "evil.com/x"):
             self.assertEqual(host_name(bad), "", bad)
 
     def test_allowed_hosts_of(self):
@@ -95,6 +99,41 @@ class OriginCheck(unittest.TestCase):
             self.assertFalse(origin_allowed(origin, "127.0.0.1:8095", names, ["https://chat.example.com"]), origin)
 
 
+class PageOrigin(unittest.TestCase):
+    def test_default_and_explicit_ports(self):
+        names = LOCAL | {".example.org"}
+        for origin, host, port in (
+            ("http://localhost", "localhost:8095", 80),
+            ("http://localhost:80", "localhost:8095", 80),
+            ("https://localhost", "localhost:8095", 443),
+            ("https://localhost:443", "localhost:8095", 443),
+            ("http://127.0.0.1", "127.0.0.1:8095", 80),
+            ("http://[::1]", "[::1]:8095", 80),
+            ("https://[::1]", "[::1]:8095", 443),
+            ("http://[::1]:8080", "[::1]:8095", 8080),
+            ("http://box.lan", "box.lan:8095", 80),
+            ("https://app.example.org", "127.0.0.1:8095", 443),
+            ("http://LOCALHOST", "localhost:8095", 80),
+            ("http://localhost.:80", "localhost:8095", 80),
+            ("http://localhost:443", "localhost:8095", 443),
+            ("https://localhost:80", "localhost:8095", 80),
+        ):
+            self.assertTrue(page_origin(origin, host, names, port), (origin, host, port))
+        for origin, host, port in (
+            ("https://localhost", "localhost:8095", 80),
+            ("http://localhost", "localhost:8095", 443),
+            ("http://localhost", "localhost:8095", 8080),
+            ("http://localhost:8080", "localhost:8095", 80),
+            ("http://localhost:080", "localhost:8095", 80),
+            ("http://localhost:08080", "localhost:8095", 8080),
+            ("http://evil.example.com", "localhost:8095", 80),
+            ("http://::1", "[::1]:8095", 80),
+            ("http://fe80::8080", "fe80::8080", 8080),
+            ("http://localhost:" + "9" * 5000, "localhost:8095", 80),
+        ):
+            self.assertFalse(page_origin(origin, host, names, port), (origin, host, port))
+
+
 class OverHttp(unittest.TestCase):
     """The checks in the running server, as a browser and as curl/the SDKs send their requests."""
 
@@ -153,6 +192,14 @@ class OverHttp(unittest.TestCase):
         for host in (f"127.0.0.1:{self.port}", f"localhost:{self.port}", f"[::1]:{self.port}",
                      f"192.168.1.20:{self.port}"):
             self.assertEqual(self.req("GET", "/status", host=host)[0], 200, host)
+
+    def test_oversized_port_does_not_crash_handler(self):
+        self.start()
+        huge = "9" * 5000
+        self.assertEqual(self.req("GET", "/status", host=f"localhost:{huge}")[0], 200)
+        self.assertEqual(self.req("POST", "/v1/chat/completions", self.chat_body(),
+                                  {"Content-Type": "application/json",
+                                   "Origin": f"http://evil.example.com:{huge}"})[0], 403)
 
     def test_no_host_header_passes(self):
         self.start()
@@ -276,6 +323,223 @@ class OverHttp(unittest.TestCase):
         self.assertEqual(self.req("POST", "/load", {}, {"Content-Type": "application/json",
                                                         "Origin": f"http://127.0.0.1:{self.port}"})[0], 200)
 
+    def test_tokenize_and_detokenize_refuse_foreign_pages_and_non_json(self):
+        self.start()
+        for path, body in (("/tokenize", {"content": "hi"}), ("/detokenize", {"tokens": [65]})):
+            self.assertEqual(self.req("POST", path, body,
+                                      {"Content-Type": "application/json", "Origin": "http://evil.example.com"})[0], 403, path)
+            self.assertEqual(self.req("POST", path, body,
+                                      {"Content-Type": "text/plain", "Origin": f"http://127.0.0.1:{self.port}"})[0], 415, path)
+            self.assertEqual(self.req("POST", path, body,
+                                      {"Content-Type": "Application/JSON; charset=utf-8",
+                                       "Origin": f"http://127.0.0.1:{self.port}"})[0], 200, path)
+
+    def test_compat_routes_refuse_foreign_pages_and_non_json(self):
+        # every POST route that reaches a model sits behind the same Origin and JSON check, whatever its prefix
+        self.start()
+        own = f"http://127.0.0.1:{self.port}"
+        bodies = {"/api/v1/generate": {"prompt": "hi", "max_length": 4},
+                  "/api/extra/generate/stream": {"prompt": "hi", "max_length": 4},
+                  "/api/extra/tokencount": {"prompt": "hi"},
+                  "/apply-template": {"messages": [{"role": "user", "content": "hi"}]}}
+        for path in sorted(POST_ONLY_PATHS | set(bodies)):
+            body = bodies.get(path, {})
+            with self.subTest(path=path):
+                for ctype in ("application/json", "text/plain"):
+                    code, _, log = self.req("POST", path, body,
+                                            {"Content-Type": ctype, "Origin": "http://evil.example.com"})
+                    self.assertEqual(code, 403, ctype)
+                    self.assertIn("evil.example.com", log)
+                self.assertEqual(self.req("POST", path, body, {"Content-Type": "text/plain", "Origin": "null"})[0], 403)
+        for path, body in bodies.items():
+            with self.subTest(path=path, own_page=True):
+                self.assertEqual(self.req("POST", path, body, {"Content-Type": "text/plain", "Origin": own})[0], 415)
+                self.assertEqual(self.req("POST", path, body, {"Content-Type": "application/json", "Origin": own})[0], 200)
+                # a client that sends no Origin (a Kobold horde worker, curl) is unchanged
+                self.assertEqual(self.req("POST", path, body, {"Content-Type": "text/plain"})[0], 200)
+                self.assertEqual(self.req("POST", path, body, {"Content-Type": "application/json"})[0], 200)
+
+    def test_own_page_case_insensitive_and_scheme_checked(self):
+        self.start(trusted_origins=["https://trusted.example.com"])
+        # uppercase Content-Type and case-insensitive Host/Origin match
+        self.assertEqual(self.req("POST", "/api/pricing", {},
+                                  {"Content-Type": "APPLICATION/JSON; charset=utf-8",
+                                   "Origin": f"HTTP://LOCALHOST:{self.port}"},
+                                  host=f"localhost:{self.port}")[0], 200)
+        self.assertEqual(self.req("POST", "/api/pricing", {},
+                                  {"Content-Type": "Application/Json",
+                                   "Origin": "HTTPS://TRUSTED.EXAMPLE.COM"})[0], 200)
+        # non-http(s) schemes or schemeless Origin matching Host must be refused
+        for bad_origin in (f"ftp://127.0.0.1:{self.port}", f"javascript://127.0.0.1:{self.port}",
+                           f"127.0.0.1:{self.port}", "null"):
+            self.assertEqual(self.req("POST", "/api/pricing", {},
+                                      {"Content-Type": "application/json", "Origin": bad_origin},
+                                      host=f"127.0.0.1:{self.port}")[0], 403, bad_origin)
+
+    def test_control_routes_check_csrf_before_reading_body_and_cap_size(self):
+        self.start()
+        for path in ("/v1/load", "/v1/unload", "/models/load", "/models/unload",
+                     "/api/pricing", "/api/totals-reset", "/v1/vram", "/v1/trace", "/v1/cache/clear"):
+            # non-JSON form POST must get 415 (not 400 from JSON parse)
+            self.assertEqual(self.req("POST", path, b"a=1",
+                                      {"Content-Type": "application/x-www-form-urlencoded"})[0], 415, path)
+            # foreign Origin with huge Content-Length is rejected before reading the body
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+                s.sendall((f"POST {path} HTTP/1.0\r\nHost: 127.0.0.1:{self.port}\r\n"
+                           f"Content-Type: application/json\r\nOrigin: http://evil.example.com\r\n"
+                           f"Content-Length: 100000000\r\n\r\n").encode())
+                head = s.recv(4096)
+            self.assertTrue(head.startswith(b"HTTP/1.0 403"), (path, head[:80]))
+            # oversized control body gets 413
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+                s.sendall((f"POST {path} HTTP/1.0\r\nHost: 127.0.0.1:{self.port}\r\n"
+                           f"Content-Type: application/json\r\n"
+                           f"Content-Length: {CONTROL_BODY_MAX + 1}\r\n\r\n").encode())
+                head = s.recv(4096)
+            self.assertTrue(head.startswith(b"HTTP/1.0 413"), (path, head[:80]))
+
+    def test_html_pages_name_who_may_frame_them(self):
+        # a foreign site must not frame the page (its buttons load, unload and reset the server); the server's own
+        # origin, local apps and the --trusted-origin pages may
+        self.start(trusted_origins=["https://host.example.com"])
+        for path in ("/", "/api-monitor", "/docs", "/redoc"):
+            with self.subTest(path=path):
+                c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+                try:
+                    c.request("GET", path)
+                    r = c.getresponse()
+                    r.read()
+                finally:
+                    c.close()
+                self.assertEqual(r.status, 200)
+                policy = [d.split() for d in r.getheader("Content-Security-Policy", "").split(";")]
+                ancestors = next((d[1:] for d in policy if d[:1] == ["frame-ancestors"]), None)
+                self.assertIsNotNone(ancestors, "no frame-ancestors")
+                self.assertEqual(sorted(ancestors), sorted(["'self'", "http://localhost:*", "http://127.0.0.1:*",
+                                                            "https://localhost:*", "https://127.0.0.1:*",
+                                                            "https://host.example.com"]))
+
+    def test_cors_rejects_control_chars_in_requested_headers(self):
+        self.start(cors_origins=["https://chat.example.com"])
+        for bad in (b"X-Foo\x00Bar", b"X-Foo\x0bBar", b"X-Foo\x7fBar", b"X-Foo\r\n X-Bar"):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+                s.sendall((f"OPTIONS /v1/chat/completions HTTP/1.0\r\nHost: 127.0.0.1:{self.port}\r\n"
+                           f"Origin: https://chat.example.com\r\n"
+                           f"Access-Control-Request-Headers: ").encode() + bad + b"\r\n\r\n")
+                raw = b""
+                while chunk := s.recv(4096):
+                    raw += chunk
+            text = raw.decode("latin-1")
+            self.assertIn("Access-Control-Allow-Headers: Authorization, Content-Type", text, bad)
+            self.assertNotIn("X-Foo", text, bad)
+        # Direct _cors() check for raw CR/LF in Access-Control-Request-Headers
+        cls = make_handler(self.svc)
+        h = cls.__new__(cls)
+        h.path = "/v1/chat/completions"
+        h.headers = {"Origin": "https://chat.example.com",
+                     "Access-Control-Request-Headers": "X-Foo\r\nX-Injected: 1"}
+        sent = []
+        h.send_header = lambda k, v: sent.append((k, v))
+        h._cors()
+        allow_hdrs = dict(sent).get("Access-Control-Allow-Headers", "")
+        self.assertTrue(allow_hdrs.startswith("Authorization, Content-Type"), allow_hdrs)
+        self.assertNotIn("\r", allow_hdrs)
+        self.assertNotIn("\n", allow_hdrs)
+        self.assertNotIn("X-Injected", allow_hdrs)
+        # Valid requested headers are still echoed
+        h.headers = {"Origin": "https://chat.example.com",
+                     "Access-Control-Request-Headers": "Authorization, X-Custom-Header"}
+        sent.clear()
+        h._cors()
+        self.assertEqual(dict(sent).get("Access-Control-Allow-Headers"), "Authorization, X-Custom-Header")
+
+    def test_api_pricing_is_atomic_on_validation_error(self):
+        self.start()
+        self.svc.cost_input_per_million = 1.25
+        self.svc.cost_output_per_million = 2.5
+        code, body, _ = self.req("POST", "/api/pricing",
+                                 {"cost_input_per_million": 9.5, "cost_output_per_million": -1},
+                                 {"Content-Type": "application/json"})
+        self.assertEqual(code, 400, body)
+        self.assertEqual(self.svc.cost_input_per_million, 1.25)
+        self.assertEqual(self.svc.cost_output_per_million, 2.5)
+
+    def test_api_totals_reset_locks_around_file_rename(self):
+        self.start()
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "t.totals.json"
+            p.write_text('{"requests": 2}', encoding="utf-8")
+            self.svc.totals_path = str(p)
+            locked_during_reset = []
+            from serve import totals as totals_mod
+            real_reset = totals_mod.totals_reset_file
+
+            def spy_reset(path):
+                locked_during_reset.append(self.svc.status_lock.locked())
+                return real_reset(path)
+
+            with mock.patch.object(totals_mod, "totals_reset_file", side_effect=spy_reset):
+                code, body, _ = self.req("POST", "/api/totals-reset", {}, {"Content-Type": "application/json"})
+            self.assertEqual(code, 200, body)
+            self.assertEqual(locked_during_reset, [True])
+
+    def test_malformed_max_tokens_returns_400(self):
+        self.start()
+        for bad in ({"a": 1}, [1], True, False, 1.5, "50", -2):
+            for field in ("max_tokens", "max_completion_tokens"):
+                code, _, _ = self.req("POST", "/v1/chat/completions",
+                                      {"model": "basalt", "messages": [{"role": "user", "content": "hi"}], field: bad},
+                                      {"Content-Type": "application/json"})
+                self.assertEqual(code, 400, (field, bad))
+            code, _, _ = self.req("POST", "/v1/messages",
+                                  {"model": "basalt", "messages": [{"role": "user", "content": "hi"}], "max_tokens": bad},
+                                  {"Content-Type": "application/json"})
+            self.assertEqual(code, 400, ("anthropic", bad))
+
+    def test_hosted_tools_noted_is_bounded_and_sanitized(self):
+        self.start()
+        code, _, log = self.req("POST", "/v1/responses",
+                                {"model": "basalt", "input": "hi",
+                                 "tools": [{"type": "evil\r\n[server] forged"}]},
+                                {"Content-Type": "application/json"})
+        self.assertEqual(code, 200)
+        lines = [l for l in log.splitlines() if "ignores hosted tools" in l]
+        self.assertEqual(len(lines), 1)
+        self.assertNotIn("\n[server] forged", log)
+        # flooding distinct unknown tool names never grows hosted_tools_noted unboundedly
+        extra = [{"type": f"custom_unknown_{i}"} for i in range(HOSTED_TOOLS_NOTED_MAX + 20)]
+        code, _, _ = self.req("POST", "/v1/responses", {"model": "basalt", "input": "hi", "tools": extra},
+                              {"Content-Type": "application/json"})
+        self.assertEqual(code, 200)
+        self.assertLessEqual(len(self.svc.hosted_tools_noted), HOSTED_TOOLS_NOTED_MAX)
+        # known hosted tools are still logged even after unknown cap is reached
+        code, _, log = self.req("POST", "/v1/responses",
+                                {"model": "basalt", "input": "hi", "tools": [{"type": "web_search"}]},
+                                {"Content-Type": "application/json"})
+        self.assertEqual(code, 200)
+        self.assertIn("web_search", log)
+
+
+class ServerBind(unittest.TestCase):
+    def test_duplicate_bind_fails_and_rebind_after_close_succeeds(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok", max_context=4096), tok,
+                      ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        self.assertEqual(Server.allow_reuse_address, os.name != "nt")
+        first = Server(("127.0.0.1", 0), make_handler(svc))
+        port = first.server_address[1]
+        try:
+            with self.assertRaises(OSError):
+                second = Server(("127.0.0.1", port), make_handler(svc))
+                second.server_close()
+        finally:
+            first.server_close()
+        rebound = Server(("127.0.0.1", port), make_handler(svc))
+        try:
+            self.assertEqual(rebound.server_address[1], port)
+        finally:
+            rebound.server_close()
+
 
 class ApiKeyForms(unittest.TestCase):
     """A key no client could send (spaces or a line end around it), and a key outside ASCII."""
@@ -303,6 +567,22 @@ class ApiKeyForms(unittest.TestCase):
                 api_key_from_file(str(path))
             with self.assertRaisesRegex(ValueError, "--api-key-file"):
                 api_key_from_file(str(path) + ".missing")
+
+    def test_a_key_file_with_utf8_bom(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "key-bom.txt"
+            path.write_bytes(b"\xef\xbb\xbfs3cret\r\nnotes\r\n")
+            key = api_key_of(api_key_from_file(str(path)))
+            self.assertEqual(key, "s3cret")
+            self.assertTrue(key_matches("s3cret", key))
+            path.write_bytes(b"\xef\xbb\xbf" + "clé".encode("utf-8"))
+            key = api_key_of(api_key_from_file(str(path)))
+            self.assertEqual(key, "clé")
+            self.assertTrue(key_matches("clé".encode("utf-8").decode("latin-1"), key))
+            for blank in (b"\xef\xbb\xbf\r\ns3cret\n", b"\xef\xbb\xbf \t \r\ns3cret\n", b"\xef\xbb\xbf"):
+                path.write_bytes(blank)
+                with self.assertRaisesRegex(ValueError, "no key in its first line"):
+                    api_key_from_file(str(path))
 
     def test_a_key_outside_ascii_matches_as_utf8_and_as_latin1(self):
         def as_read(key, enc):                                    # what http.server hands the handler

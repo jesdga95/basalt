@@ -21,6 +21,7 @@
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
 
 #include <cuda_runtime.h>
+#include <algorithm>
 
 #include <cmath>
 #include <cstdio>
@@ -40,9 +41,9 @@ bool overlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
     return aa < bb ? bb - aa < a_bytes : aa - bb < b_bytes;
 }
 
-__global__ void history_advance_kernel(float* __restrict__ history, const float* __restrict__ normalized) {
+__global__ void history_advance_kernel(float* __restrict__ history, const float* __restrict__ normalized, int hc_dim) {
     const int channel = blockIdx.x * blockDim.x + threadIdx.x;
-    if (channel >= NG_HC_DIM) return;
+    if (channel >= hc_dim) return;
     float* column = history + (size_t) channel * NG_HIST;
     for (int row = 0; row + 1 < NG_HIST; ++row) column[row] = column[row + 1];
     column[NG_HIST - 1] = normalized[channel];
@@ -60,10 +61,10 @@ void ck(cudaError_t e, const char* what) {
 void ple_history_advance(float* hist, const float* normalized, void* stream) {
     if (hist == nullptr || normalized == nullptr)
         throw std::invalid_argument("ple_history_advance: null history or normalized input");
-    if (overlap(hist, (size_t) NG_HIST * NG_HC_DIM * sizeof(float),
-                normalized, (size_t) NG_HC_DIM * sizeof(float)))
+    if (overlap(hist, (size_t) NG_HIST * ple_hc_dim() * sizeof(float),
+                normalized, (size_t) ple_hc_dim() * sizeof(float)))
         throw std::invalid_argument("ple_history_advance: history and normalized input overlap");
-    history_advance_kernel<<<(NG_HC_DIM + THREADS - 1) / THREADS, THREADS, 0, (cudaStream_t) stream>>>(hist, normalized);
+    history_advance_kernel<<<(ple_hc_dim() + THREADS - 1) / THREADS, THREADS, 0, (cudaStream_t) stream>>>(hist, normalized, ple_hc_dim());
     ck(cudaGetLastError(), "history advance launch");
 }
 
@@ -75,8 +76,8 @@ bool ple_block_available() {
 uint64_t ple_block_scratch_bytes() {
     // five hc_dim floats + n_embd + hc, then the Q8 activation image, each 16-byte aligned because `d_scratch` is
     // cast to `float*` and `d_act` to `uint8_t*` at those offsets.
-    const size_t f = (size_t) (5 * NG_HC_DIM + NG_N_EMBD + NG_HC) * sizeof(float);
-    const size_t q = (size_t) (NG_N_EMBD / 32) * 34;
+    const size_t f = (size_t) (5 * ple_hc_dim() + ple_n_embd() + NG_HC) * sizeof(float);
+    const size_t q = (size_t) (ple_n_embd() / 32) * 34;
     return ((f + 15) & ~(size_t) 15) + ((q + 15) & ~(size_t) 15) + 256;
 }
 
@@ -89,8 +90,7 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
                         w.key_native_type != 8)))
         throw std::invalid_argument("ple_block: native key requires Q2_0, IQ3_XXS, IQ4_XS or Q8_0 weights, input/output, private scratch and explicit stream");
     if (emb == nullptr || hidden == nullptr || hist_rows == nullptr || out.result == nullptr) return;
-    const int n_embd = NG_N_EMBD, hc = NG_HC, hc_dim = NG_HC_DIM;
-    static_assert(NG_N_EMBD == 2560 && NG_HC_DIM == 10240, "native PLE key geometry changed");
+    const int n_embd = ple_n_embd(), hc = NG_HC, hc_dim = ple_hc_dim();
     const size_t float_bytes = (size_t) (5 * hc_dim + n_embd + hc) * sizeof(float);
     cudaStream_t st = (cudaStream_t) stream;
 
@@ -186,7 +186,7 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
 void ple_block_projected(const float* projected_key, const float* projected_value, const float* hidden,
                          const float* hist_rows, const PleWeights& w, PleOut& out, void* scratch, void* stream) {
     if (!projected_key || !projected_value || !hidden || !hist_rows || !out.result || !scratch) return;
-    const int n_embd = NG_N_EMBD, hc_dim = NG_HC_DIM;
+    const int n_embd = ple_n_embd(), hc_dim = ple_hc_dim();
     float* d_scratch = (float*) scratch;
     float* d_key = d_scratch;
     float* d_query = d_key + hc_dim;
@@ -201,17 +201,23 @@ void ple_block_projected(const float* projected_key, const float* projected_valu
 }
 
 void ple_key_rows(const float* emb, int T, const PleWeights& w, float* key, void* q8_1, void* stream) {
-    if (!emb || !key || !stream || T < 1 || T > 8) throw std::invalid_argument("ple_key_rows: null input or rows outside 1..8");
+    if (T > 64) {   // a wider window by calls of 64 rows: every row's arithmetic is its own
+        for (int t0 = 0; t0 < T; t0 += 64)
+            ple_key_rows(emb + (size_t) t0 * ple_n_embd(), std::min(64, T - t0), w, key + (size_t) t0 * ple_hc_dim(),
+                         q8_1 != nullptr ? static_cast<char*>(q8_1) + (size_t) t0 * (ple_n_embd() / 32) * 36 : nullptr, stream);
+        return;
+    }
+    if (!emb || !key || !stream || T < 1) throw std::invalid_argument("ple_key_rows: null input or no rows");
     if (w.key_bf16 != nullptr) {
-        bf16_gemv_fp32_mmvf_multi(emb, NG_N_EMBD, w.key_bf16, key, NG_HC_DIM, NG_N_EMBD, NG_HC_DIM, T, stream);
+        bf16_gemv_fp32_mmvf_multi(emb, ple_n_embd(), w.key_bf16, key, ple_hc_dim(), ple_n_embd(), ple_hc_dim(), T, stream);
         return;
     }
     if (!w.key_native_data || !q8_1 || !native_mmvq_multi_exact() ||
         (w.key_native_type != 42 && w.key_native_type != 18 && w.key_native_type != 23 && w.key_native_type != 8))
         throw std::invalid_argument("ple_key_rows: the key needs BF16 or a Q2_0, IQ3_XXS, IQ4_XS or Q8_0 native key, "
                                     "q8_1 scratch and the exact multi-column layout");
-    native_quantize_q8_1(emb, q8_1, NG_N_EMBD, T, stream);
-    native_mmvq(w.key_native_type, w.key_native_data, q8_1, key, NG_N_EMBD, NG_HC_DIM, T, stream);
+    native_quantize_q8_1(emb, q8_1, ple_n_embd(), T, stream);
+    native_mmvq(w.key_native_type, w.key_native_data, q8_1, key, ple_n_embd(), ple_hc_dim(), T, stream);
 }
 
 }  // namespace basalt::kernels

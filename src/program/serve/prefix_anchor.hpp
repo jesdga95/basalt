@@ -9,7 +9,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <string>
 #include <string_view>
 #include <vector>
 
@@ -23,39 +22,126 @@ struct HeldMeet {
     bool respelled() const { return held > 0 && !exact; }
 };
 
-/// The held ids past the common prefix that may be respelled: a reply's worth.
-constexpr int64_t kRespellMax = 1 << 17;
+/// Whether a respelled held prefix ends before the first image (`-1` means no image).
+inline bool respell_before_media(const HeldMeet& meet, int64_t media_start) {
+    return meet.respelled() && (media_start < 0 || meet.resume <= media_start);
+}
 
 /// `bytes(id)` is the raw bytes a token stands for (empty when it has none). An exact prefix meets a prompt only when it is
 /// shorter than it: the prompt's last token always starts the first window. With `respell` false only an exact
-/// prefix meets the prompt.
+/// prefix meets the prompt. The held ids past the common prefix are walked as a byte stream against the prompt's,
+/// at any length: a prompt token may span held ids and the other way, but an id without bytes meets only its
+/// equal at a token boundary on both sides.
 template <class Bytes>
 HeldMeet meet_held(const int32_t* prompt, int64_t n, const int32_t* held, int64_t h, bool respell, Bytes bytes) {
     if (h < 1 || n < 1) return {};
     const int64_t k = std::mismatch(held, held + std::min(h, n), prompt).first - held;
     if (k == h) return h < n ? HeldMeet{h, h, true} : HeldMeet{};
-    if (!respell || k == 0 || h - k > kRespellMax) return {};
-    std::string want;
-    for (int64_t i = k; i < h; ++i) {
-        const std::string_view b = bytes(held[i]);
-        if (b.empty()) return {};
-        want.append(b);
+    if (!respell || k == 0) return {};
+    int64_t i = k, j = k;
+    size_t ioff = 0, joff = 0;
+    while (i < h) {
+        if (j >= n) return {};
+        const std::string_view hb = bytes(held[i]);
+        const std::string_view pb = bytes(prompt[j]);
+        if (ioff == 0 && joff == 0) {
+            // An id without bytes (e.g. a chat-template turn marker): match by exact id so a respelled reply
+            // from an earlier turn stays matched across subsequent turns.
+            if (hb.empty() || pb.empty()) {
+                if (!hb.empty() || !pb.empty() || prompt[j] != held[i]) return {};
+                ++i;
+                ++j;
+                continue;
+            }
+        } else if (hb.empty() || pb.empty()) {
+            return {};
+        }
+        const size_t take = std::min(hb.size() - ioff, pb.size() - joff);
+        if (hb.compare(ioff, take, pb.data() + joff, take) != 0) return {};
+        ioff += take;
+        joff += take;
+        if (ioff == hb.size()) {
+            ioff = 0;
+            ++i;
+        }
+        if (joff == pb.size()) {
+            joff = 0;
+            ++j;
+        }
     }
-    size_t got = 0;
-    int64_t j = k;
-    while (got < want.size() && j < n) {
-        const std::string_view piece = bytes(prompt[j]);
-        if (piece.empty() || piece.size() > want.size() - got || want.compare(got, piece.size(), piece) != 0) return {};
-        got += piece.size();
-        ++j;
-    }
-    if (got != want.size() || j >= n) return {};
+    if (joff != 0 || j >= n) return {};
     return {h, j, false};
 }
 
-/// Whether a prompt that grows from `n` to `grown` tokens still leaves `want` tokens of answer in a context of `ctx`
-/// (the engine keeps 8 free). A prompt that does not grow always fits: the request was admitted with it.
-inline bool respell_fits(int64_t grown, int64_t n, int64_t want, int64_t ctx) { return grown <= n || grown + want + 8 <= ctx; }
+/// Answer tokens after respelling, or zero to keep the admitted prompt. Only a pass asking for all remaining
+/// room with clipping enabled can give any of it up. A thinking budget or a fixed answer must still fit in full.
+inline int64_t respell_cap(int64_t grown, int64_t n, int64_t want, int64_t ctx, bool clip) {
+    if (grown <= n) return want;
+    if (ctx <= 8 || grown >= ctx - 8) return 0;
+    const int64_t room = ctx - 8 - grown;
+    if (want <= room) return want;
+    return clip && want == ctx - 8 - n ? room : 0;
+}
+
+// Keep the longest eligible spelling and its answer cap together. An ineligible longer prefix cannot hide a shorter one.
+inline bool respell_offer(const HeldMeet& candidate, int64_t n, int64_t want, int64_t ctx, bool clip,
+                         int64_t first_image, HeldMeet& best, int64_t& best_cap) {
+    if (candidate.held <= best.held || (first_image >= 0 && candidate.resume > first_image)) return false;
+    const int64_t cap = respell_cap(candidate.held + n - candidate.resume, n, want, ctx, clip);
+    if (!cap) return false;
+    best = candidate;
+    best_cap = cap;
+    return true;
+}
+
+/// The ids two sequences share from the start.
+inline int64_t shared_start(const int32_t* a, int64_t an, const int32_t* b, int64_t bn) {
+    const int64_t lim = std::min(an, bn);
+    return lim > 0 ? std::mismatch(a, a + lim, b).first - a : 0;
+}
+
+/// Whether the held ids from `k` on spell the bytes of the prompt's tokens from `k` on: the model wrote the start of
+/// the prompt in other pieces than the tokenizer cuts it into (a reply the client sends back), so the ids part where
+/// the bytes agree.  The prompt may end inside the held ids' last token, or run on past them into the next message.
+template <class Bytes>
+bool spells_the_prompt(const int32_t* prompt, int64_t n, const int32_t* held, int64_t h, int64_t k, Bytes bytes) {
+    int64_t hi = k;
+    size_t hoff = 0;
+    for (int64_t j = k; j < n; ++j) {
+        const std::string_view pb = bytes(prompt[j]);
+        if (pb.empty()) return false;
+        size_t po = 0;
+        while (po < pb.size()) {
+            if (hi == h) return true;                       // the held ids end inside this prompt token
+            const std::string_view hb = bytes(held[hi]);
+            if (hb.empty()) return false;
+            const size_t take = std::min(hb.size() - hoff, pb.size() - po);
+            if (hb.compare(hoff, take, pb.data() + po, take) != 0) return false;
+            po += take;
+            hoff += take;
+            if (hoff == hb.size()) {
+                hoff = 0;
+                ++hi;
+            }
+        }
+    }
+    return true;                                            // the prompt ends inside (or at) the held ids: they spell it
+}
+
+/// The prompt tokens a slot's held conversation continues: the ids the two share from the start when the slot's
+/// conversation goes on as this prompt (its reply the client sent back, cut into other pieces - `meet_held`, or the
+/// bytes of its tail spelling the prompt's; `shared` is the ids the two share), else 0 - two conversations that share
+/// a system prompt continue nothing of each other.  Never the prompt's last token, which starts the first window.
+template <class Bytes>
+int64_t slot_cover(const int32_t* prompt, int64_t n, const int32_t* held, int64_t h, int64_t shared, bool respell,
+                   Bytes bytes) {
+    if (n <= 0 || h <= 0) return 0;
+    const HeldMeet m = meet_held(prompt, n, held, h, respell, bytes);
+    if (m.held > 0) return std::min(m.held, n - 1);
+    if (shared >= n) return n - 1;                          // the prompt is the start of the slot's conversation
+    if (respell && shared > 0 && spells_the_prompt(prompt, n, held, h, shared, bytes)) return std::min(shared, n - 1);
+    return 0;
+}
 
 /// The prompt with the held ids standing for the tokens they spell: the held sequence, then the prompt from `m.resume`.
 template <class Out>

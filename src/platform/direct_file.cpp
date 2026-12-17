@@ -3,6 +3,7 @@
 
 #include "basalt/platform/file.hpp"
 
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -46,6 +47,21 @@ void DirectFile::free_aligned(void* p) {
 #else
     std::free(p);
 #endif
+}
+
+std::string os_error_text(uint32_t code) {
+    std::string text;
+#if defined(_WIN32)
+    char buf[512];
+    const DWORD n = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, (DWORD) code,
+                                   0, buf, (DWORD) sizeof buf, nullptr);
+    text.assign(buf, n);
+#else
+    text = std::strerror((int) code);
+#endif
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == ' ' || text.back() == '.'))
+        text.pop_back();
+    return "error " + std::to_string(code) + (text.empty() ? "" : ": " + text);
 }
 
 namespace {
@@ -132,7 +148,8 @@ struct DirectFile::Impl {
                 free_reqs.push_back(r);
                 --inflight;   // a read the kernel never took produces no packet
                 // at or past end of file: a zero-byte completion; anything else: a failed one
-                immediate.push_back(Completion{p.tag, 0, e == ERROR_HANDLE_EOF});
+                const bool eof = e == ERROR_HANDLE_EOF;
+                immediate.push_back(Completion{p.tag, 0, eof, eof ? 0u : (uint32_t) e});
                 PostQueuedCompletionStatus(port, 0, NUDGE_KEY, nullptr);   // tell a waiter the buffer has work
                 return;
             }
@@ -210,7 +227,7 @@ bool DirectFile::open(const std::string& path, std::string& err, int workers, bo
     impl_->file = CreateFileW(to_wide_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                               buffering | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
     if (impl_->file == INVALID_HANDLE_VALUE) {
-        err = "DirectFile: cannot open " + path + " (error " + std::to_string(GetLastError()) + ")";
+        err = "DirectFile: cannot open " + path + " (" + os_error_text((uint32_t) GetLastError()) + ")";
         return false;
     }
     return finish_open(path, err, workers);
@@ -319,6 +336,12 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
             c.bytes = entries[i].dwNumberOfBytesTransferred;
             // STATUS_END_OF_FILE is a legal short read at the table's last page.
             c.ok = status == 0 || status == 0xC0000011u;
+            if (!c.ok) {
+                // The packet carries an NTSTATUS; asking for the finished request's result turns it into the
+                // system error code the message can name.
+                DWORD b = 0;
+                c.os_error = GetOverlappedResult(impl_->file, &r->ov, &b, FALSE) ? 0u : (uint32_t) GetLastError();
+            }
             if (n < max) out[n++] = c;
             else impl_->immediate.push_back(c);
             impl_->free_reqs.push_back(r);
@@ -340,6 +363,7 @@ void DirectFile::wake() {
 // count is the queue depth).
 struct DirectFile::Impl {
     int fd = -1;
+    bool no_buffering = false;
     uint64_t size = 0;
     std::mutex mu;
     std::condition_variable cv_work, cv_done;
@@ -356,11 +380,27 @@ struct DirectFile::Impl {
             const Pending p = queue.front();
             queue.pop_front();
             lk.unlock();
-            const ssize_t got = pread(fd, p.buffer, p.length, (off_t) p.offset);
+            uint32_t total = 0;
+            bool ok = true;
+            uint32_t os_error = 0;
+            auto* dst = static_cast<uint8_t*>(p.buffer);
+            while (total < p.length) {
+                const ssize_t got = pread(fd, dst + total, p.length - total, (off_t) (p.offset + total));
+                if (got < 0) {
+                    if (errno == EINTR) continue;
+                    ok = false;
+                    os_error = (uint32_t) errno;
+                    total = 0;
+                    break;
+                }
+                if (got == 0) break;   // end of file
+                total += (uint32_t) got;
+                if (no_buffering && (total % DirectFile::alignment()) != 0) break;   // unaligned short O_DIRECT read is EOF
+            }
             lk.lock();
             // only a waiter that found the list empty is blocked, so only the first completion needs to wake it
             const bool was_empty = done.empty();
-            done.push_back(Completion{p.tag, got < 0 ? 0u : (uint32_t) got, got >= 0});
+            done.push_back(Completion{p.tag, total, ok, os_error});
             if (was_empty) cv_done.notify_all();
         }
     }
@@ -384,8 +424,19 @@ bool DirectFile::open(const std::string& path, std::string& err, int workers, bo
     close();
     if (!valid_workers(workers, err)) return false;
     (void) mapped_elsewhere;   // a mapping of the file does not hold up O_DIRECT reads of it here
+    impl_->no_buffering = true;
     impl_->fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
-    if (impl_->fd < 0) { err = "DirectFile: cannot open " + path; return false; }
+    if (impl_->fd < 0 && errno == EINVAL) {
+        // File systems without O_DIRECT (such as tmpfs, FUSE, or some ZFS/overlayfs mounts) return EINVAL: fall back
+        // to buffered reads and report bypasses_cache() == false.
+        impl_->no_buffering = false;
+        impl_->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    }
+    if (impl_->fd < 0) {
+        impl_->no_buffering = false;
+        err = "DirectFile: cannot open " + path + " (" + os_error_text((uint32_t) errno) + ")";
+        return false;
+    }
     return finish_open(path, err, workers);
 }
 
@@ -410,13 +461,14 @@ void DirectFile::close() {
     impl_->stop_pool();
     if (impl_->fd >= 0) ::close(impl_->fd);
     impl_->fd = -1;
+    impl_->no_buffering = false;
     impl_->size = 0;
     impl_->done.clear();
     impl_->queue.clear();
 }
 
 bool DirectFile::is_open() const { return impl_->fd >= 0; }
-bool DirectFile::bypasses_cache() const { return is_open(); }
+bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
 uint64_t DirectFile::size() const { return impl_->size; }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {

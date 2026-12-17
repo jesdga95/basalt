@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from serve.util.logbuf import CAPACITY, MAX_LINE, ColorStream, LogBuffer, TeeStream, tail_file
+from serve.tests.support import Tty
 from serve.util.loglevel import LevelReader, engine_line
 
 
@@ -24,6 +25,13 @@ class Levels(unittest.TestCase):
                                    "basalt: error: CUDA out of memory", "basalt batch adapt: window 3: 2 swaps",
                                    "basalt-bench: warning: NVML is unavailable"),
                          ["info", "warn", "err", "err", "info", "warn"])
+
+    def test_a_stamp_before_the_line_changes_nothing(self):
+        self.assertEqual(self.read("11-26 09:15:02 basalt serve: warning: low", "11-26 09:15:03 basalt serve: ready",
+                                   "11-26 09:15:04 Traceback (most recent call last):", "11-26 09:15:04   File x", "11-26 09:15:04 ValueError: x", "11-26 09:15:05 basalt serve: ready"),
+                         ["warn", "info", "err", "err", "err", "info"])
+        e = engine_line("11-26 09:15:02 basalt serve: warning: low")
+        self.assertEqual((e.tag, e.level, e.text), ("basalt serve", "warn", "low"))
 
     def test_older_engine_markers(self):
         self.assertEqual(self.read("basalt error: boom", "basalt warning: slow disk"), ["err", "warn"])
@@ -75,6 +83,28 @@ class Levels(unittest.TestCase):
 
 
 class Buffer(unittest.TestCase):
+    def test_stream_pages_without_skipping_and_reports_overflow(self):
+        b = LogBuffer(capacity=4)
+        for i in range(6):
+            b.add("srv", str(i))
+        first = b.snapshot(0, 2)
+        self.assertTrue(first["dropped"])
+        self.assertEqual([x["id"] for x in first["lines"]], [3, 4])
+        self.assertEqual((first["next"], first["last"]), (4, 6))
+        second = b.snapshot(first["next"], 2, first["instance_id"])
+        self.assertFalse(second["dropped"])
+        self.assertEqual([x["id"] for x in second["lines"]], [5, 6])
+        self.assertEqual([x["id"] for x in b.snapshot(None, 2)["lines"]], [5, 6])
+
+    def test_stream_restart_detected_even_after_ids_catch_up(self):
+        b = LogBuffer()
+        for i in range(10):
+            b.add("srv", str(i))
+        data = b.snapshot(2, 3, "previous-server")
+        self.assertTrue(data["reset"])
+        self.assertEqual([x["id"] for x in data["lines"]], [8, 9, 10])
+        self.assertTrue(b.snapshot(99, 3)["reset"])
+
     def test_ids_lines_and_fields(self):
         b = LogBuffer()
         b.add("srv", "one\ntwo\n\n   \nthree")
@@ -191,7 +221,22 @@ class Tail(unittest.TestCase):
             with open(log, "a", encoding="utf-8") as f:
                 f.write("basalt serve: warning: hot\n")
             self.wait_for(b, 1)
-            self.assertEqual(seen, [("basalt serve: warning: hot", len("before\nbasalt serve: warning: hot\n"))])
+            self.assertEqual(seen, [("basalt serve: warning: hot", log.stat().st_size)])
+
+    def test_crlf_lines_strip_cr_and_keep_byte_offsets(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "crlf.log"
+            log.write_bytes(b"before\r\n")
+            b = LogBuffer()
+            seen = []
+            threading.Thread(target=tail_file, args=(b, str(log), "eng", 0.02),
+                             kwargs={"on_line": lambda text, pos: seen.append((text, pos))}, daemon=True).start()
+            time.sleep(0.1)
+            with open(log, "ab") as f:
+                f.write(b"basalt serve: warning: hot\r\n")
+            self.wait_for(b, 1)
+            self.assertEqual(seen, [("basalt serve: warning: hot", len(b"before\r\nbasalt serve: warning: hot\r\n"))])
+            self.assertEqual(b.since(0)[0][0]["msg"], "basalt serve: warning: hot")
 
     def test_skip_omits_matching_lines_from_buffer(self):
         with tempfile.TemporaryDirectory() as d:
@@ -207,18 +252,13 @@ class Tail(unittest.TestCase):
             self.assertEqual([x["msg"] for x in b.since(0)[0]], ["basalt: system: Linux"])
 
 
-class Tty(io.StringIO):
-    def isatty(self):
-        return True
-
-
 LINES = ("[server] warning: model 76.9 GiB\nbasalt generate: error: boom\n[server] error: refused Host 'x'\n"
          "[server] listening\nbasalt serve: warning: low\nbasalt serve: no error here\n")
 
 
 class Color(unittest.TestCase):
     def wrapped(self, stream, env=None):
-        with mock.patch.dict(os.environ, env or {}, clear=False):
+        with mock.patch.dict(os.environ, {"TERM": "xterm", "COLORTERM": "", **(env or {})}, clear=False):
             if env is None:
                 os.environ.pop("NO_COLOR", None)
             return ColorStream.wrap(stream)
@@ -236,10 +276,20 @@ class Color(unittest.TestCase):
         for ch in LINES:                                 # print() style: pieces, newline apart
             w.write(ch)
         w.flush()
-        y, r, z = "\x1b[33m", "\x1b[31m", "\x1b[0m"
+        y, r, g, z = "\x1b[1;93m", "\x1b[1;91m", "\x1b[90m", "\x1b[0m"
         self.assertEqual(out.getvalue(), f"{y}[server] warning: model 76.9 GiB{z}\n{r}basalt generate: error: boom{z}\n"
-                         f"{r}[server] error: refused Host 'x'{z}\n[server] listening\n{y}basalt serve: warning: low{z}\n"
-                         f"basalt serve: no error here\n")
+                         f"{r}[server] error: refused Host 'x'{z}\n{g}[server]{z} listening\n"
+                         f"{y}basalt serve: warning: low{z}\nbasalt serve: no error here\n")
+
+    def test_the_repeated_prefix_is_dimmed_and_a_painted_line_is_left_alone(self):
+        out = Tty()
+        w = self.wrapped(out)
+        w.write("[server] engine log: /tmp/e.log\n")
+        w.write("\x1b[31mbasalt serve: error: stall\x1b[0m\n")
+        w.write("\x1b[32m[server] s1 done  tg=20\x1b[0m\n")     # the writer's color: green, not dimmed
+        self.assertEqual(out.getvalue(), "\x1b[90m[server]\x1b[0m \x1b[1mengine log:\x1b[0m /tmp/e.log\n"
+                         "\x1b[31mbasalt serve: error: stall\x1b[0m\n"
+                         "\x1b[32m[server] s1 done  tg=20\x1b[0m\n")
 
     def test_no_color_disables(self):
         out = Tty()

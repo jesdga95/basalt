@@ -1,0 +1,37 @@
+{
+  "submitter": "C4AdL",
+  "date": "2026-12-11",
+  "commit": "fc721dec25",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 600,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.9
+    }
+  ],
+  "ram_gib": 123,
+  "cpu": "AMD Ryzen 9 9950X3D, 16 cores",
+  "ram_gbps": 71.4,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 12454.1,
+  "prefill_64k_tps": 14916.5,
+  "decode_tps": 395.5,
+  "decode_conv_tps": 236.1,
+  "decode_struct_tps": 498.9,
+  "decode_prose_tps": 243.5,
+  "accept_conv_pct": 68.9,
+  "accept_struct_pct": 98.3,
+  "accept_prose_pct": 65.1,
+  "draft_len_conv": 2.3,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Pack: Qwen3.8-FN-NVFP4-DQ8.basalt (quant reads NVFP4). Single RTX 5090, 123 GiB DDR5, resident experts, no SSD spill."
+}

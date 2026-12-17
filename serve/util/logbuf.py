@@ -6,7 +6,9 @@ import os
 import re
 import threading
 import time
+import uuid
 
+from serve.util import console
 from serve.util.loglevel import ERR, WARN, LevelReader
 
 CAPACITY = 2000
@@ -22,6 +24,8 @@ class LogBuffer:
         self.lock = threading.Lock()
         self.lines: collections.deque = collections.deque(maxlen=capacity)
         self.last = 0
+        self.instance_id = uuid.uuid4().hex
+        self.clients = threading.BoundedSemaphore(8)
         self.readers: dict[str, LevelReader] = {}      # per source: a traceback spans lines
 
     def add(self, src: str, text: str) -> None:
@@ -44,6 +48,20 @@ class LogBuffer:
             fresh = [dict(x) for x in self.lines if x["id"] > after_id]
             last = self.last
         return (fresh[-limit:] if limit > 0 else []), last
+
+    def snapshot(self, after: int | None, limit: int, instance: str | None = None) -> dict:
+        """Stream cursor: page forward without skipping lines; detect restarts and ring overflow."""
+        with self.lock:
+            reset = (instance is not None and instance != self.instance_id) or \
+                (after is not None and after > self.last)
+            if reset:
+                after = None
+            dropped = after is not None and bool(self.lines) and after < self.lines[0]["id"] - 1
+            lines = list(self.lines)
+            lines = lines[-limit:] if after is None else [x for x in lines if x["id"] > after][:limit]
+            return {"lines": [dict(x) for x in lines], "last": self.last,
+                    "next": lines[-1]["id"] if lines else self.last,
+                    "instance_id": self.instance_id, "reset": reset, "dropped": dropped}
 
 
 class TeeStream:
@@ -69,30 +87,39 @@ class TeeStream:
 
 
 class ColorStream:
-    """Wraps a terminal stream: error lines are red and warning lines yellow, by the markers of serve/util/loglevel.py.
-    Off a terminal, or with NO_COLOR set, the stream is returned unwrapped. Text that moves the cursor (escape
-    codes, carriage returns) is passed through at once so in-place redraws keep working."""
-
-    RED, YELLOW, RESET = "\x1b[31m", "\x1b[33m", "\x1b[0m"
+    """Wraps a terminal stream: colors severity lines (warnings yellow, errors red, including indented lines of an
+    engine error report) and styles `[server]` lines by their shape via `serve/util/console.py`. Off a terminal, or
+    with NO_COLOR / TERM=dumb set, the stream is returned unwrapped. Text that moves the cursor (escape codes, carriage
+    returns) is passed through at once so in-place redraws keep working."""
 
     @classmethod
     def wrap(cls, stream):
-        try:
-            tty = stream.isatty()
-        except (AttributeError, ValueError):
-            tty = False
-        return cls(stream) if tty and not os.environ.get("NO_COLOR") else stream
+        return cls(stream) if console.color_on(stream) else stream
 
     def __init__(self, stream):
         self._stream = stream
         self._partial = ""
         self._lock = threading.Lock()
         self._reader = LevelReader()
+        self._in_err_block = False
+        self._colors = console.palette()
 
     def paint(self, line: str) -> str:
-        lvl = self._reader.read(ANSI.sub("", line))
-        color = self.RED if lvl == ERR else self.YELLOW if lvl == WARN else ""
-        return color + line + self.RESET if color else line
+        prefix = "\x1b[2K" if line.startswith("\x1b[2K") else ""
+        body = line[len(prefix):]
+        plain = ANSI.sub("", body)
+        lvl = self._reader.read(plain)
+        if lvl == ERR:
+            self._in_err_block = True
+        elif self._in_err_block and plain.startswith(("  ", "\t")) and plain.strip():
+            lvl = ERR
+        else:
+            self._in_err_block = False
+        if "\x1b" in body:  # its writer chose the color
+            return line
+        if lvl in (ERR, WARN):
+            return prefix + self._colors[lvl] + body + console.RESET
+        return prefix + console.style_line(body, self._colors, has_erase=bool(prefix))
 
     def write(self, text):
         if not isinstance(text, str):
@@ -143,7 +170,7 @@ def tail_file(buffer: LogBuffer, path: str, src: str = "eng", poll_s: float = 0.
                 *done, partial = (partial + data).split(b"\n")
                 for line in done:
                     line_end += len(line) + 1
-                    text = line.decode("utf-8", "replace")
+                    text = line.rstrip(b"\r").decode("utf-8", "replace")
                     if skip is not None and skip(text):
                         continue
                     buffer.add(src, text)

@@ -1,6 +1,7 @@
 // src/kernels/cuda/elementwise.cu - the glue kernels.  See the header for why each exists.
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/dp4a.hpp"
+#include "basalt/kernels/doorbell.cuh"
 
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/f16_bits.hpp"
@@ -10,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 #include "basalt/log.hpp"
 
 namespace basalt::kernels {
@@ -39,13 +41,11 @@ __global__ void embedding_gather_kernel(const uint8_t* __restrict__ codes,
 __device__ __forceinline__ float softplus_dev(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
 
 __global__ void gdn_gate_kernel(const float* __restrict__ alpha, const float* __restrict__ dt,
-                                const float* __restrict__ ssm_a, float* __restrict__ gate, int64_t h_v) {
+                                const float* __restrict__ ssm_a, float* __restrict__ gate, int64_t n, int64_t h_v) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= h_v) return;
-    const int64_t t = i / h_v;      // `n_tokens` is the leading dim; the real call has one token
+    if (i >= n) return;
     const int64_t h = i % h_v;
     gate[i] = softplus_dev(alpha[i] + dt[h]) * ssm_a[h];
-    (void) t;
 }
 
 __global__ void scale_kernel(float* __restrict__ x, int64_t n, float s) {
@@ -95,8 +95,8 @@ __global__ void rms_norm_weighted_kernel(float* __restrict__ x, const float* __r
     // whole 4-warp blocks, so a call with `rows` = 2 - the QSA k-norm, the only non-multiple-of-4 row count in
     // the engine - runs EIGHT warps: rows 0 and 1 are the data, and rows 2 and 3 write 2*cols floats PAST the
     // end of `b.kcur`, which in the arena is exactly where `b.vcur` begins.  `b.vcur` was therefore silently
-    // replaced by two rows of `rms_norm(...) * attn_k_norm`: a normalized vector with l2 ~20.6 against V's
-    // ~5.7, which the attention then attended to.  `rope_neox_kernel` has had this guard all along.
+    // replaced by two rows of `rms_norm(...) * attn_k_norm`, which the attention then attended to.
+    // `rope_neox_kernel` has the same guard.
     if (row >= rows) return;
     float* r = x + row * cols;
     float acc = 0.0f;
@@ -144,7 +144,7 @@ void gdn_gate(const float* alpha, const float* dt, const float* ssm_a, float* ga
               int64_t h_v, void* stream) {
     if (n_tokens <= 0 || h_v <= 0) return;
     const int64_t n = n_tokens * h_v;
-    gdn_gate_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(alpha, dt, ssm_a, gate, h_v);
+    gdn_gate_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(alpha, dt, ssm_a, gate, n, h_v);
     check_launch("gdn_gate");
     sync_if_needed(stream, "gdn_gate");
 }
@@ -193,6 +193,16 @@ __global__ void doorbell_wait_kernel(const volatile uint32_t* flag, const volati
 void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream) {
     if (d_flag == nullptr || d_seq == nullptr) return;
     doorbell_wait_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(d_flag, d_seq);
+    check_launch("doorbell_wait");
+}
+
+__global__ void doorbell_abort_wait_kernel(const uint32_t* flag, const uint32_t* seq, const uint32_t* abort) {
+    doorbell_spin(flag, *seq, abort, 1);
+}
+
+void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, const uint32_t* d_abort, void* stream) {
+    if (d_flag == nullptr || d_seq == nullptr) return;
+    doorbell_abort_wait_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(d_flag, d_seq, d_abort);
     check_launch("doorbell_wait");
 }
 
@@ -292,18 +302,78 @@ void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
         std::exit(1);
     }
     const int64_t n4 = n / 4;
-    const int blocks = (int) ((n4 + 255) / 256 < 64 ? (n4 + 255) / 256 : 64);
+    const int blocks = (int) ((n4 + 255) / 256 < 16 ? (n4 + 255) / 256 : 16);
     copy_from_mapped_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src, n4);
     check_launch("copy_from_mapped");
+}
+
+__device__ __forceinline__ void accum_weighted_row_stage(float4* __restrict__ acc, const float4* __restrict__ rows,
+                                                         const int32_t* __restrict__ tok, const float* __restrict__ w,
+                                                         const int32_t* __restrict__ pair, int64_t width4, int64_t r,
+                                                         int64_t c) {
+    const float wt = w[pair[r]];
+    const int64_t dst_i = (int64_t) tok[r] * width4 + c;
+    const float4 a = acc[dst_i];
+    const float4 v = rows[r * width4 + c];
+    acc[dst_i] = make_float4(a.x + wt * v.x, a.y + wt * v.y, a.z + wt * v.z, a.w + wt * v.w);
+}
+
+__global__ void accum_weighted_rows_kernel(float4* __restrict__ acc, const float4* __restrict__ rows,
+                                           const int32_t* __restrict__ tok, const float* __restrict__ w,
+                                           const int32_t* __restrict__ pair, int64_t rows_n, int64_t width4) {
+    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t r = (int64_t) blockIdx.y;
+    if (r < rows_n && c < width4) accum_weighted_row_stage(acc, rows, tok, w, pair, width4, r, c);
+}
+
+void accum_weighted_rows(float* acc, const float* rows, const int32_t* tok, const float* w, const int32_t* pair,
+                         int64_t rows_n, int64_t width, void* stream) {
+    if (rows_n <= 0 || width <= 0) return;
+    if ((width & 3) != 0 || ((uintptr_t) acc & 15) != 0 || ((uintptr_t) rows & 15) != 0) {
+        basalt::log::error("basalt", "accum_weighted_rows: width must be a multiple of 4 and buffers 16-byte aligned");
+        std::exit(1);
+    }
+    const int64_t width4 = width / 4;
+    accum_weighted_rows_kernel<<<dim3((unsigned) ((width4 + 255) / 256), (unsigned) rows_n), 256, 0,
+                                 (cudaStream_t) stream>>>(
+        (float4*) acc, (const float4*) rows, tok, w, pair, rows_n, width4);
+    check_launch("accum_weighted_rows");
+}
+
+__global__ void copy_2d_to_mapped_kernel(float4* __restrict__ dst, const float4* __restrict__ src,
+                                         int64_t dst_ld4, int64_t cols4, int64_t total_f4) {
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < total_f4; i += stride) {
+        const int64_t r = i / cols4;
+        const int64_t c4 = i - r * cols4;
+        dst[r * dst_ld4 + c4] = src[i];
+    }
+}
+
+void copy_2d_to_mapped(float* dst, int64_t dst_ld, const float* src, int64_t cols, int64_t rows, void* stream) {
+    if (rows <= 0 || cols <= 0) return;
+    if ((cols & 3) != 0 || (dst_ld & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
+        basalt::log::error("basalt", "copy_2d_to_mapped: cols and dst_ld must be multiples of 4 and both pointers 16-byte aligned");
+        std::exit(1);
+    }
+    const int64_t cols4 = cols / 4;
+    const int64_t dst_ld4 = dst_ld / 4;
+    const int64_t total_f4 = rows * cols4;
+    int64_t blocks = (total_f4 + 255) / 256;
+    if (blocks > 64) blocks = 64;
+    if (blocks < 1) blocks = 1;
+    copy_2d_to_mapped_kernel<<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
+        (float4*) dst, (const float4*) src, dst_ld4, cols4, total_f4);
+    check_launch("copy_2d_to_mapped");
 }
 
 __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
                                         const float* __restrict__ w, int n, int k, float* x_out, int32_t* ids_out,
                                         float* w_out, uint32_t* seq) {
     for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
-    if ((int) threadIdx.x < k) {
-        ids_out[threadIdx.x] = ids[threadIdx.x];
-        if (w_out != nullptr) w_out[threadIdx.x] = w[threadIdx.x];
+    for (int i = threadIdx.x; i < k; i += blockDim.x) {
+        ids_out[i] = ids[i];
+        if (w_out != nullptr) w_out[i] = w[i];
     }
     __threadfence_system();
     __syncthreads();
@@ -316,9 +386,9 @@ __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const i
                                             const int32_t* __restrict__ d_res, int n_expert, int n, int k,
                                             float* x_out, int32_t* ids_out, uint32_t* seq) {
     int any_miss = 0;
-    if ((int) threadIdx.x < k) {
-        const int32_t id = ids[threadIdx.x];
-        ids_out[threadIdx.x] = id;
+    for (int i = threadIdx.x; i < k; i += blockDim.x) {
+        const int32_t id = ids[i];
+        ids_out[i] = id;
         if (d_res == nullptr || id < 0 || id >= n_expert || d_res[id] < 0) any_miss = 1;
     }
     if (__syncthreads_or(any_miss)) {
@@ -333,25 +403,8 @@ __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const i
     }
 }
 
-// The same publish, but the ring is STORED (the step's own number, known at
-// capture) instead of read-modify-written over PCIe - one store, no read of host memory from the GPU.
-__global__ void doorbell_publish_value_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
-                                              const float* __restrict__ w, int n, int k, float* x_out, int32_t* ids_out,
-                                              float* w_out, uint32_t* seq, uint32_t value) {
-    for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
-    if ((int) threadIdx.x < k) { ids_out[threadIdx.x] = ids[threadIdx.x]; w_out[threadIdx.x] = w[threadIdx.x]; }
-    __threadfence_system();
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        __threadfence_system();
-        *(volatile uint32_t*) seq = value;
-        __threadfence_system();
-    }
-}
-
 void doorbell_publish(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t k, float* x_out,
                       int32_t* ids_out, float* weights_out, uint32_t* d_seq, void* stream) {
-    if (k > 1024) { basalt::log::error("basalt", "doorbell_publish: k too large"); std::exit(1); }
     doorbell_publish_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(x, ids, weights, (int) n, (int) k, x_out, ids_out,
                                                                     weights_out, d_seq);
     check_launch("doorbell_publish");
@@ -359,7 +412,6 @@ void doorbell_publish(const float* x, const int32_t* ids, const float* weights, 
 
 void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert, int64_t n, int64_t k,
                           float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream) {
-    if (k > 1024) { basalt::log::error("basalt", "doorbell_publish_res: k too large"); std::exit(1); }
     doorbell_publish_res_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(x, ids, d_res, n_expert, (int) n, (int) k,
                                                                         x_out, ids_out, d_seq);
     check_launch("doorbell_publish_res");
@@ -393,6 +445,26 @@ void copy_i32x3_from_mapped(int32_t* d0, const int32_t* s0, int64_t n0, int32_t*
         d0, (const volatile int32_t*) s0, (int) n0, d1, (const volatile int32_t*) s1, (int) n1, d2,
         (const volatile int32_t*) s2, (int) n2);
     check_launch("copy_i32x3_from_mapped");
+}
+
+__global__ void copy_i32_segs_from_mapped_kernel(MappedSegs s) {
+    int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    for (int k = 0; k < s.count; ++k) {
+        if (i < s.n[k]) {
+            s.dst[k][i] = ((const volatile int32_t*) s.src[k])[i];
+            return;
+        }
+        i -= s.n[k];
+    }
+}
+
+void copy_i32_segs_from_mapped(const MappedSegs& s, void* stream) {
+    if (s.count < 1 || s.count > kMappedSegs) throw std::invalid_argument("copy_i32_segs_from_mapped: 1 to 6 segments");
+    int64_t n = 0;
+    for (int k = 0; k < s.count; ++k) n += s.n[k];
+    if (n <= 0) return;
+    copy_i32_segs_from_mapped_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(s);
+    check_launch("copy_i32_segs_from_mapped");
 }
 
 void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, float eps, void* stream) {

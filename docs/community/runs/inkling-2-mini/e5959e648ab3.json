@@ -1,0 +1,36 @@
+{
+  "submitter": "giveen",
+  "date": "2026-12-17",
+  "commit": "e9411f12b2",
+  "engine_version": "0.8.0",
+  "preset": "community-1",
+  "model": "Inkling-2-Mini",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 475,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 26.7
+    }
+  ],
+  "ram_gib": 247,
+  "cpu": "Intel Core Ultra 9 285K, 24 cores",
+  "ram_gbps": 65.7,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 19836.9,
+  "prefill_64k_tps": 15797.2,
+  "decode_tps": 595.5,
+  "decode_conv_tps": 348.1,
+  "decode_struct_tps": 747.9,
+  "decode_prose_tps": 293.4,
+  "accept_conv_pct": 49.4,
+  "accept_struct_pct": 86.9,
+  "accept_prose_pct": 37.0,
+  "draft_len_conv": 2.9,
+  "draft_len_struct": 7.0,
+  "draft_len_prose": 2.1,
+  "engine_args": "--gpu 0 --max-context 63233 --kv int8"
+}

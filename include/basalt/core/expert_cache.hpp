@@ -50,6 +50,53 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
                                                               const std::vector<double>& heat,
                                                               const std::vector<std::pair<int32_t, int32_t>>& prior);
 
+/// Builds the flat `[n_layers][n_expert]` rank table (rank -> expert, in the order the profile's pairs come) for
+/// the layers `[layer_lo, layer_lo + n_layers)` of a full profile's ranked `(layer, expert)` pairs covering
+/// `total_layers`.  `layer_lo == 0, n_layers == total_layers`: the whole profile's table.  A `--gpu-mode split`
+/// card's tier passes its own layer slice so every tier seeds and restores from the ranking of ITS layers.
+/// `ExpertTier::load_rank()` and the CPU unit tests call this exact same code.
+inline bool build_expert_rank(const std::vector<std::pair<int32_t, int32_t>>& pairs, int total_layers,
+                              int layer_lo, int n_layers, int n_expert, std::vector<int32_t>& rank,
+                              std::string& err) {
+    if (total_layers <= 0 || n_layers <= 0 || n_expert <= 0 || layer_lo < 0 || layer_lo + n_layers > total_layers) {
+        err = "expert profile: layers [" + std::to_string(layer_lo) + ", " + std::to_string(layer_lo + n_layers) +
+              ") are outside the profile's " + std::to_string(total_layers) + " layers";
+        return false;
+    }
+    if (pairs.size() != (size_t) total_layers * (size_t) n_expert) {
+        err = "expert profile: " + std::to_string(pairs.size()) + " ranked pairs, not the " +
+              std::to_string((size_t) total_layers * (size_t) n_expert) + " of a " + std::to_string(total_layers) +
+              "x" + std::to_string(n_expert) + " profile";
+        return false;
+    }
+    rank.assign((size_t) n_layers * (size_t) n_expert, kNotResident);
+    std::vector<int> next((size_t) n_layers, 0);
+    for (const auto& [layer, e] : pairs) {
+        if (layer < 0 || layer >= total_layers || e < 0 || e >= n_expert) {
+            err = "expert profile: a ranked pair (layer " + std::to_string(layer) + ", expert " +
+                  std::to_string(e) + ") is out of range";
+            rank.clear();
+            return false;
+        }
+        const int local = layer - layer_lo;
+        if (local < 0 || local >= n_layers) continue;   // a layer of another tier's slice
+        if (next[(size_t) local] >= n_expert) {         // unreachable with the size check; never write past the row
+            err = "expert profile: its layer " + std::to_string(layer) + " ranks more than " +
+                  std::to_string(n_expert) + " experts";
+            rank.clear();
+            return false;
+        }
+        rank[(size_t) local * (size_t) n_expert + next[(size_t) local]++] = e;
+    }
+    for (int l = 0; l < n_layers; ++l)
+        if (next[(size_t) l] != n_expert) {
+            err = "expert profile: its layer " + std::to_string(layer_lo + l) + " does not rank every expert";
+            rank.clear();
+            return false;
+        }
+    return true;
+}
+
 /// Writes `ranked` in the profile format: `1, n_layers, n_expert, n_ranked, n_ranked` (uint32), the pairs (uint16
 /// layer, uint16 expert), then the n_layers x n_expert int32 table of each pair's rank (-1: not ranked).  Atomically: a `<path>.tmp` beside it, renamed over `path` once complete, so a reader (the
 /// next start) never sees half a file.  False with `err` when it could not be written.
@@ -58,6 +105,7 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
 
 class ExpertCache {
 public:
+    static constexpr uint64_t kReadPast = 4096;   ///< bytes after the last slot of open_sized's arena (the kernels' last loads)
     ExpertCache() = default;
     ~ExpertCache();
     ExpertCache(const ExpertCache&) = delete;
@@ -67,10 +115,12 @@ public:
     /// **CHECKS THE ALLOCATION AGAINST WHAT THE CARD ACTUALLY HAS** rather than assuming the planner was right.
     /// A cache that silently allocates less than it was asked for would report a hit rate for slots it does
     /// not have, which is the shape of error this project keeps paying for.
-    bool open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes, std::string& err);
+    bool open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes, std::string& err,
+              void* zero_stream = nullptr);
     /// slots of the given sizes, back to back (a native pack's blobs differ per layer, and a profile-filled tier never
     /// moves an expert to another layer's slot, so each slot keeps its first size).
-    bool open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_layers, int64_t n_expert, std::string& err);
+    bool open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_layers, int64_t n_expert, std::string& err,
+                    void* zero_stream = nullptr);
     /// Byte offset of each slot in the arena (null for uniform slots).
     const uint64_t* slot_offsets() const { return off_.empty() ? nullptr : off_.data(); }
     void close();
@@ -93,8 +143,10 @@ public:
     /// one reserved address range backed by physical segments of that size (CUDA virtual memory management) instead of
     /// one cudaMalloc, so `shrink` can give the tail's VRAM back to the driver - for another program - and `grow` can
     /// take it again, while every slot keeps its address (the captured graphs, the verify plan's pointers and the
-    /// prompt path's loan all hold addresses into it).  0 (the default): one cudaMalloc.  The slots past `slots()`
-    /// after a shrink must hold no resident expert and no loan: the CALLER evicts them first (they become CPU misses).
+    /// prompt path's loan all hold addresses into it).  0 (the default): one cudaMalloc.  A shrink retires every
+    /// residency entry in the tail, so a new admission never takes an unmapped slot and a lookup misses until a grow
+    /// maps the tail again; the caller still removes those experts from its own host table, and after the grow's
+    /// refill names each refilled expert again (`restore`).
     void set_segment_bytes(int64_t seg_bytes) { seg_req_ = seg_bytes > 0 ? seg_bytes : 0; }
     /// **THE ELASTIC TAIL.**  With `tail_bytes` set before `open`/`open_sized` (and no segment size), the arena is
     /// segmented too: large segments up to the last `tail_bytes`, then segments of the driver's granularity, so the
@@ -102,6 +154,20 @@ public:
     void set_elastic_tail(int64_t tail_bytes) { tail_req_ = tail_bytes > 0 ? tail_bytes : 0; }
     /// The bytes of the granule-sized tail (0 when there is none).
     int64_t elastic_bytes() const;
+    /// The physical segments a segmented arena of `want` bytes is opened with (set_segment_bytes' `seg_bytes`,
+    /// set_elastic_tail's `tail_bytes`, the driver's granularity `gran`): each one's offset and size, in order. Pure: what
+    /// the open maps, and what --gpu-plan cuts the cache along.
+    struct Segments {
+        uint64_t total = 0;
+        int64_t seg = 0, head_end = 0;
+        std::vector<int64_t> off, size;
+        /// The bytes a shrink to `keep_bytes` keeps (the segments starting below it) with the first `mapped` mapped; -1 when
+        /// it keeps every mapped one.
+        int64_t kept_after_shrink(int64_t keep_bytes, int64_t mapped) const;
+        /// The largest start below `pos` among the first `mapped` segments; -1 when there is none.
+        int64_t start_below(int64_t pos, int64_t mapped) const;
+    };
+    static Segments segments(uint64_t want, int64_t seg_bytes, int64_t tail_bytes, uint64_t gran);
     bool segmented() const { return !segs_.empty(); }
     int64_t segment_bytes() const { return seg_; }
     /// Bytes of the arena backed by VRAM now (a whole number of segments; the arena when not segmented).
@@ -112,6 +178,10 @@ public:
     bool shrink(int64_t keep_bytes, std::string& err);
     /// `slots()` after `shrink(keep_bytes)`, without shrinking.
     int64_t slots_after_shrink(int64_t keep_bytes) const;
+    /// The largest segment start below `pos` among the segments mapped now (the last mapped segment's own
+    /// start when `pos` is the mapped end), or -1 when there is none.  The same `layout_.off[i] < pos` rule
+    /// `shrink` selects with.  Read-only.
+    int64_t seg_start_below(int64_t pos) const;
     /// Maps segments again up to `want_bytes` (rounded DOWN to a segment, at most the arena; the last, shorter
     /// segment only when `want_bytes` covers the arena).  Stops at the first segment the driver cannot back (false,
     /// `err`: what was mapped by then stays).  The new slots are empty until the caller fills them.
@@ -129,12 +199,9 @@ public:
     /// rate that everything downstream is then sized against.
     int32_t admit(int64_t layer, int64_t expert);
 
-    /// Publish a same-layer replacement after its slot copy has completed.
-    void replace(int64_t layer, int32_t old_expert, int32_t new_expert) {
-        auto& old = residency_[(size_t) layer * n_expert_ + old_expert];
-        residency_[(size_t) layer * n_expert_ + new_expert] = old;
-        old = kNotResident;
-    }
+    /// A grow's refill put `(layer, expert)` back into `slot` (a live slot, the copy completed): the table names it
+    /// again, as the shrink's retirement had cleared it.  False for a bad index or a slot past the live count.
+    bool restore(int64_t layer, int64_t expert, int32_t slot);
 
     /// **GIVE EACH LAYER ITS OWN SLOTS.**
     ///
@@ -155,7 +222,8 @@ public:
     /// The slot range layer `l` may admit into under per-layer admission.  Exposed so a test can check it.
     void layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) const;
 
-    /// The device address of one slot.
+    /// The device address of one slot, or null at or past the live count: a shrunk tail keeps its addresses
+    /// but holds no segments (the caller evicts those slots first - see `set_segment_bytes`).
     uint8_t* device_slot(int32_t slot);
     const uint8_t* device_slot(int32_t slot) const;
 
@@ -196,8 +264,7 @@ private:
     int64_t seg_ = 0;   // the segment size used (a multiple of the driver's granularity)
     uint64_t reserved_ = 0;   // the reserved address range's size
     std::vector<unsigned long long> segs_;   // each segment's physical handle (0: unmapped)
-    std::vector<int64_t> seg_size_;   // each segment's size (the last one may be shorter)
-    std::vector<int64_t> seg_off_;    // each segment's offset in the arena
+    Segments layout_;   // the segments: each one's offset and size in the arena (the last may be shorter)
     int64_t tail_req_ = 0;   // the elastic tail asked for (0: none)
     int64_t head_end_ = 0;   // where the granule-sized tail segments start
     int64_t mapped_segs_ = 0;   // segments [0, mapped_segs_) are backed

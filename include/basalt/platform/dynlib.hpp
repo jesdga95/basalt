@@ -28,10 +28,17 @@ public:
     /// each tried by full path so the library's own dependencies resolve beside it; never the current directory.
     /// Empty when no such library loads.
     static DynLib open_app(const std::string& file);
+    /// Like `open_app`, trying `prefer_dir` (when non-empty) before the default search locations so companion
+    /// libraries resolve beside a library loaded from `prefer_dir`.
+    static DynLib open_app(const std::string& file, const std::string& prefer_dir);
 
     /// The file name a library built with its major version in the name has here: `libNAME.so.MAJOR` on Linux,
     /// `NAME-MAJOR.dll` on Windows (FFmpeg's names on both).
     static std::string versioned_name(const char* name, int major);
+
+    /// Why the last `open_app` on this thread found no library, as the platform's loader says it ("libcublas.so.13:
+    /// cannot open shared object file: No such file or directory"); on Windows, the places that were searched.
+    static std::string open_error();
 
     /// The file the library was loaded from; empty when the platform does not say.
     std::string path() const;

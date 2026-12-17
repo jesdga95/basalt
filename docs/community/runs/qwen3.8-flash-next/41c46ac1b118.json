@@ -1,0 +1,43 @@
+{
+  "submitter": "countzerox",
+  "date": "2026-12-02",
+  "commit": "c4556f219e",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.9
+    },
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 320,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.9
+    }
+  ],
+  "ram_gib": 94,
+  "cpu": "AMD Ryzen 9 9950X3D, 16 cores",
+  "ram_gbps": 71.4,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 2968.6,
+  "prefill_64k_tps": 3364.0,
+  "decode_tps": 214.2,
+  "decode_conv_tps": 132.9,
+  "decode_struct_tps": 269.6,
+  "decode_prose_tps": 124.9,
+  "accept_conv_pct": 73.7,
+  "accept_struct_pct": 98.1,
+  "accept_prose_pct": 65.6,
+  "draft_len_conv": 2.1,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 66661 --kv int8",
+  "notes": "Windows 11; NVFP4-DQ8 pack (Q8_0 dense); 2x48 GB DDR5-6600 CL32; main card drives no display, the peer drives the desktop; slots x8/x8; expert RAM page-locked, no SSD spill."
+}

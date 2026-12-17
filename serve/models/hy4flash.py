@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+from json.encoder import encode_basestring as _encode_str
 
 from serve import frontend
 from serve.frontend import Event, ToolCall
@@ -17,6 +18,7 @@ from serve.models import Dialect
 OFFICIAL_SUFFIX = ":opensource"
 SUFFIX = re.compile(r"""\{%-?\s*set\s+HYTK\s*=\s*(['"])(.*?)\1""")
 MARK0 = 0xF2100                         # the marks of the dialect's own tokens while a message is rendered
+_JSON_ENCODE = json.JSONEncoder(ensure_ascii=False).encode
 
 
 def suffix_of(source: str) -> str:
@@ -60,8 +62,16 @@ class Hy4Parser:
         self.call: ToolCall | None = None
         self.args: dict = {}
         self.first = True               # no argument written yet
-        self.key, self.schema, self.text_value, self.raw = "", None, False, ""
-        self.calls_seen = False
+        self.key, self.schema, self.text_value = "", None, False
+        self._raw_parts: list[str] = []
+        self.block_called = False
+        self._reasoning_hold = (tags.think_end, tags.calls)
+        self._content_hold = (tags.calls,)
+        self._value_hold = (tags.value_end,)
+
+    @property
+    def raw(self) -> str:
+        return "".join(self._raw_parts)
 
     # ------------------------------------------------------------------ helpers
     def _args(self, out: list, piece: str) -> None:
@@ -76,61 +86,118 @@ class Hy4Parser:
     # ------------------------------------------------------------------ text outside the call block
     def _reasoning(self, out: list) -> bool:
         """Advance reasoning; True when the state changed."""
+        buf = self.buf
+        if not buf:
+            return False
+        if "<" not in buf:
+            out.append(Event("reasoning", buf))
+            self.buf = ""
+            return False
         t = self.t
-        end, calls = self.buf.find(t.think_end), self.buf.find(t.calls)
+        end, calls = buf.find(t.think_end), buf.find(t.calls)
         if end >= 0 and (calls < 0 or end < calls):
             if end:
-                out.append(Event("reasoning", self.buf[:end]))
-            self.buf, self.state = self.buf[end + len(t.think_end):], "content"
+                out.append(Event("reasoning", buf[:end]))
+            self.buf, self.state = buf[end + len(t.think_end):], "content"
             return True
         if calls >= 0:                  # the thinking ran straight into the calls
             if calls:
-                out.append(Event("reasoning", self.buf[:calls]))
-            self.buf, self.state = self.buf[calls + len(t.calls):], "call"
+                out.append(Event("reasoning", buf[:calls]))
+            self.buf, self.state, self.sub, self.block_called = buf[calls + len(t.calls):], "call", "between", False
             return True
-        keep = frontend.hold_back(self.buf, (t.think_end, t.calls))
-        if len(self.buf) > keep:
-            out.append(Event("reasoning", self.buf[:len(self.buf) - keep]))
-            self.buf = self.buf[len(self.buf) - keep:]
+        keep = frontend.hold_back(buf, self._reasoning_hold)
+        if len(buf) > keep:
+            out.append(Event("reasoning", buf[:len(buf) - keep]))
+            self.buf = buf[len(buf) - keep:]
         return False
 
     def _content(self, out: list) -> bool:
-        calls = self.buf.find(self.t.calls)
+        buf = self.buf
+        if not buf:
+            return False
+        if "<" not in buf:
+            out.append(Event("content", buf))
+            self.buf = ""
+            return False
+        calls = buf.find(self.t.calls)
         if calls >= 0:
             if calls:
-                out.append(Event("content", self.buf[:calls]))
-            self.buf, self.state = self.buf[calls + len(self.t.calls):], "call"
+                out.append(Event("content", buf[:calls]))
+            self.buf, self.state, self.sub, self.block_called = buf[calls + len(self.t.calls):], "call", "between", False
             return True
-        keep = frontend.hold_back(self.buf, (self.t.calls,))
-        if len(self.buf) > keep:
-            out.append(Event("content", self.buf[:len(self.buf) - keep]))
-            self.buf = self.buf[len(self.buf) - keep:]
+        keep = frontend.hold_back(buf, self._content_hold)
+        if len(buf) > keep:
+            out.append(Event("content", buf[:len(buf) - keep]))
+            self.buf = buf[len(buf) - keep:]
         return False
 
     # ------------------------------------------------------------------ the call block
     def _call(self, out: list) -> bool:
         """Advance inside the call block; True when more may follow in the buffer."""
+        if self.sub == "value":
+            buf = self.buf
+            if "<" not in buf:
+                if buf:
+                    self._raw_parts.append(buf)
+                    if self.text_value and self.stream_tools:
+                        out.append(Event("tool_args", _encode_str(buf)[1:-1], self.call))
+                    self.buf = ""
+                return False
+            t = self.t
+            end = buf.find(t.value_end)
+            if end >= 0:
+                text = buf[:end]
+                if text:
+                    self._raw_parts.append(text)
+                raw = "".join(self._raw_parts)
+                self._raw_parts = []
+                self.args[self.key] = frontend._decode_param(raw, self.schema)
+                if self.stream_tools:
+                    if self.text_value:
+                        self._args(out, _encode_str(text)[1:-1] + '"')
+                    else:
+                        self._args(out, _JSON_ENCODE(self.args[self.key]))
+                self.buf, self.sub = buf[end + len(t.value_end):], "args"
+                return True
+            keep = frontend.hold_back(buf, self._value_hold)
+            cut = len(buf) - keep
+            if cut:
+                text = buf[:cut]
+                self.buf = buf[cut:]
+                self._raw_parts.append(text)
+                if self.text_value and self.stream_tools:
+                    out.append(Event("tool_args", _encode_str(text)[1:-1], self.call))
+            return False
         t = self.t
         if self.sub == "between":
             s = self.buf.lstrip()
             if s.startswith(t.calls_end):
-                self.buf, self.state, self.calls_seen = s[len(t.calls_end):], "content", True
+                self.buf, self.state = s[len(t.calls_end):], "content"
                 return True
             if s.startswith(t.call):
                 self.buf, self.sub = s[len(t.call):], "name"
                 return True
             if s and not (t.calls_end.startswith(s) or t.call.startswith(s)):
-                self.buf, self.state, self.calls_seen = t.calls + self.buf, "content", True     # not a call block: text
-                out.append(Event("content", self.buf))
-                self.buf = ""
+                if not self.block_called:
+                    out.append(Event("content", t.calls))        # not a call block: the opener is text
+                else:
+                    self.buf = s
+                self.state, self.sub = "content", "between"
+                return True
             return False
         if self.sub == "name":          # the name ends at the first argument or at the close of the call
-            ends = [i for i in (self.buf.find(t.key), self.buf.find(t.call_end)) if i >= 0]
-            if not ends:
+            marks = [(i, tag) for tag in (t.key, t.call_end, t.calls_end, t.call) if (i := self.buf.find(tag)) >= 0]
+            if not marks:
                 return False
-            end = min(ends)
+            end, tag = min(marks)
+            if tag == t.calls_end:      # block closed before any valid call header: recover to content
+                self.buf, self.state, self.sub = self.buf[end + len(t.calls_end):], "content", "between"
+                return True
+            if tag == t.call:           # a new call opened before this one ended: skip the broken name
+                self.buf = self.buf[end + len(t.call):]
+                return True
             self.call = ToolCall(name=self.buf[:end].strip(), arguments={})
-            self.args, self.first, self.sub, self.buf = {}, True, "args", self.buf[end:]
+            self.args, self.first, self.sub, self.block_called, self.buf = {}, True, "args", True, self.buf[end:]
             if self.stream_tools:
                 out.append(Event("tool_start", call=self.call))
             self._args(out, "{")
@@ -144,48 +211,60 @@ class Hy4Parser:
             if s.startswith(t.key):
                 self.buf, self.sub, self.key = s[len(t.key):], "key", ""
                 return True
-            return False                # a tag still arriving
+            if not s or t.call_end.startswith(s) or t.key.startswith(s):
+                return False                # a tag still arriving
+            # malformed tag or unexpected text inside a call: close streamed JSON (no tool_call) and recover
+            self._args(out, "}")
+            self.call = None
+            if s.startswith(t.calls_end) or t.calls_end.startswith(s) or s.startswith(t.call) or t.call.startswith(s):
+                self.buf, self.sub = s, "between"
+                return True
+            self.state, self.sub = "content", "between"
+            return True
         if self.sub == "key":
-            end = self.buf.find(t.key_end)
-            if end < 0:
+            marks = [(i, tag) for tag in (t.key_end, t.call_end, t.calls_end) if (i := self.buf.find(tag)) >= 0]
+            if not marks:
                 return False
-            self.key, self.buf, self.sub = self.buf[:end], self.buf[end + len(t.key_end):], "open"
-            return True
-        if self.sub == "open":          # the value's opening follows the key
-            s = self.buf.lstrip()
-            if not s.startswith(t.value):
-                if s and not t.value.startswith(s):     # a key with no value: skip it
-                    self.buf, self.sub = s, "args"
-                    return True
-                return False
-            self.buf, self.sub, self.raw = s[len(t.value):], "value", ""
-            self.schema = self.props.get(self.call.name, {}).get(self.key)
-            text, null = frontend._text_kinds(self.schema)
-            self.text_value = text and not null         # streamed as the text it is; any other value is decoded whole
-            self._args(out, ("" if self.first else ",") + json.dumps(self.key, ensure_ascii=False) + ":")
-            self.first = False
-            if self.text_value:
-                self._args(out, '"')
-            return True
-        end = self.buf.find(t.value_end)    # a value
-        if end >= 0:
-            self.raw += self.buf[:end]
-            self.args[self.key] = frontend._decode_param(self.raw, self.schema)
-            if self.text_value:
-                self._args(out, json.dumps(self.buf[:end], ensure_ascii=False)[1:-1] + '"')
+            end, tag = min(marks)
+            if tag == t.key_end:
+                self.key, self.buf, self.sub = self.buf[:end], self.buf[end + len(t.key_end):], "open"
+                return True
+            self._args(out, "}")
+            self.call = None
+            if tag == t.calls_end:
+                self.buf, self.state, self.sub = self.buf[end + len(t.calls_end):], "content", "between"
             else:
-                self._args(out, json.dumps(self.args[self.key], ensure_ascii=False))
-            self.buf, self.sub = self.buf[end + len(t.value_end):], "args"
+                self.buf, self.sub = self.buf[end + len(t.call_end):], "between"
             return True
-        keep = frontend.hold_back(self.buf, (t.value_end,))
-        text, self.buf = self.buf[:len(self.buf) - keep], self.buf[len(self.buf) - keep:]
-        self.raw += text
+        s = self.buf.lstrip()           # open: the value's opening follows the key
+        if not s.startswith(t.value):
+            if s and not t.value.startswith(s):     # a key with no value: skip it
+                self.buf, self.sub = s, "args"
+                return True
+            return False
+        self.buf, self.sub = s[len(t.value):], "value"
+        self._raw_parts = []
+        self.schema = self.props.get(self.call.name, {}).get(self.key)
+        text, null = frontend._text_kinds(self.schema)
+        self.text_value = text and not null         # streamed as the text it is; any other value is decoded whole
+        if self.stream_tools:
+            self._args(out, ("" if self.first else ",") + _encode_str(self.key) + ":")
+        self.first = False
         if self.text_value:
-            self._args(out, json.dumps(text, ensure_ascii=False)[1:-1])
-        return False
+            self._args(out, '"')
+        return True
 
     # ------------------------------------------------------------------ interface
     def feed(self, delta: str) -> list[Event]:
+        if not self.buf and delta and "<" not in delta:
+            if self.state == "call":
+                if self.sub == "value":
+                    self._raw_parts.append(delta)
+                    if self.text_value and self.stream_tools:
+                        return [Event("tool_args", _encode_str(delta)[1:-1], self.call)]
+                    return []
+            else:
+                return [Event(self.state, delta)]
         self.buf += delta
         out: list[Event] = []
         while True:
@@ -205,15 +284,19 @@ class Hy4Parser:
         if self.state == "call":
             if self.call is not None:
                 if self.sub == "value":
-                    self.raw += self.buf
-                    if self.text_value:
-                        self._args(out, json.dumps(self.buf, ensure_ascii=False)[1:-1] + '"')
-                    else:
-                        self._args(out, json.dumps(frontend._decode_param(self.raw, self.schema), ensure_ascii=False))
+                    if self.buf:
+                        self._raw_parts.append(self.buf)
+                    if self.stream_tools:
+                        if self.text_value:
+                            self._args(out, _encode_str(self.buf)[1:-1] + '"')
+                        else:
+                            self._args(out, _JSON_ENCODE(frontend._decode_param("".join(self._raw_parts), self.schema)))
+                    self._raw_parts = []
                 self._args(out, "}")
                 self.call = None
-            elif self.buf.strip() and not self.calls_seen:
-                out.append(Event("content", self.t.calls + self.buf))
+            elif not self.block_called:
+                prefix = self.t.calls + (self.t.call if self.sub == "name" else "")
+                out.append(Event("content", prefix + self.buf))
         elif self.buf:
             out.append(Event("reasoning" if self.state == "reasoning" else "content", self.buf))
         self.buf = ""

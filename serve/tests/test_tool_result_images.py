@@ -212,20 +212,15 @@ class Placement(Base):
                                    dialect.result_close)
 
     def test_results_sent_out_of_call_order(self):
-        # OpenAI and Responses restore the call order; Anthropic's results keep the order sent. Either way the
-        # pictures go to the markers in prompt order.
+        # OpenAI, Responses and Anthropic restore the call order, and the pictures go to the markers in prompt order.
         for dialect, api, path, build in CASES:
             with self.subTest(dialect=dialect.name, api=api):
                 post, engine, vision = self.serve(dialect)
                 status, raw = post(path, build({"b": [text("RB"), image(B)], "a": [text("RA"), image(A)]}))
                 self.assertEqual(status, 200, raw)
                 prompt = self.view(dialect, engine.requests[-1][0])
-                if api == "anthropic":
-                    self.assertEqual(vision.got, [PNG + b"B", PNG + b"A"])
-                    self.assertInOrder(prompt, "RB", "[3]", "RA", "[2]")
-                else:
-                    self.assertEqual(vision.got, [PNG + b"A", PNG + b"B"])
-                    self.assertInOrder(prompt, "RA", "[2]", "RB", "[3]")
+                self.assertEqual(vision.got, [PNG + b"A", PNG + b"B"])
+                self.assertInOrder(prompt, "RA", "[2]", "RB", "[3]")
 
     def test_a_user_image_beside_a_result_image(self):
         for dialect, api, path, build in CASES:
@@ -471,6 +466,51 @@ class LiteralMarkers(Base):
         self.assertEqual(parts[1], picture)
         marked, _, _ = mark_think_literals([{"role": "user", "content": [*kept, picture]}], None)
         self.assertNotIn("<tool_response>", marked[0]["content"][0]["text"])
+
+
+class AnthropicToolResultOrdering(unittest.TestCase):
+    """anthropic_to_messages preserves call IDs and reorders parallel tool_result blocks."""
+
+    def test_reversed_tool_results_are_reordered_to_match_tool_use_ids(self):
+        from serve.frontend import anthropic_to_messages
+
+        req = {"messages": [
+            {"role": "user", "content": "Read both files."},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "Reading."},
+                {"type": "tool_use", "id": "tu_a", "name": "read", "input": {"path": "a.txt"}},
+                {"type": "tool_use", "id": "tu_b", "name": "read", "input": {"path": "b.txt"}},
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu_b", "content": "CONTENT_B"},
+                {"type": "tool_result", "tool_use_id": "tu_a", "content": "CONTENT_A"},
+                {"type": "text", "text": "Now summarize."},
+            ]},
+        ]}
+        msgs, _, _ = anthropic_to_messages(req)
+        self.assertEqual([m["role"] for m in msgs], ["user", "assistant", "tool", "tool", "user"])
+        self.assertEqual([msgs[2]["content"], msgs[3]["content"]], ["CONTENT_A", "CONTENT_B"])
+        self.assertEqual(msgs[4]["content"], "Now summarize.")
+        for m in msgs:
+            self.assertNotIn("_call_id", m)
+            for c in m.get("tool_calls") or []:
+                self.assertNotIn("_call_id", c)
+
+    def test_missing_or_ambiguous_ids_keep_received_order(self):
+        from serve.frontend import anthropic_to_messages
+
+        req = {"messages": [
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "tu_a", "name": "read", "input": {}},
+                {"type": "tool_use", "name": "read", "input": {}},
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu_b", "content": "FIRST"},
+                {"type": "tool_result", "tool_use_id": "tu_a", "content": "SECOND"},
+            ]},
+        ]}
+        msgs, _, _ = anthropic_to_messages(req)
+        self.assertEqual([m["content"] for m in msgs if m["role"] == "tool"], ["FIRST", "SECOND"])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,36 @@
+{
+  "submitter": "xyehya",
+  "date": "2026-12-02",
+  "commit": "28b0a38b46",
+  "preset": "community-1",
+  "model": "Inkling-2-Mini",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.5
+    }
+  ],
+  "ram_gib": 62,
+  "cpu": "Intel Core Ultra 9 285K, 24 cores",
+  "ram_gbps": 108.8,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 11226.3,
+  "prefill_64k_tps": 9382.9,
+  "decode_tps": 428.4,
+  "decode_conv_tps": 239.9,
+  "decode_struct_tps": 536.0,
+  "decode_prose_tps": 207.8,
+  "accept_conv_pct": 47.8,
+  "accept_struct_pct": 86.7,
+  "accept_prose_pct": 41.7,
+  "draft_len_conv": 2.6,
+  "draft_len_struct": 7.9,
+  "draft_len_prose": 1.9,
+  "engine_args": "--gpu 0 --max-context 63233 --kv int8",
+  "notes": "Commit 28b0a38b4 is before the continuous-batching merge; current main 18f4b09c gives 162.5 tok/s on this box: a served pack now runs 64 slots and experts spill to RAM."
+}

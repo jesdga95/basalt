@@ -20,7 +20,9 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from gguf_reader import GGUF_MAGIC, GGUFFile  # noqa: E402
 
 # writable ggml_type ids, matching GGML_TYPES in gguf_reader.py
-TYPE_IDS = {"F32": 0, "F16": 1, "Q5_K": 13, "Q6_K": 14, "Q8_0": 8, "Q2_0": 42, "IQ2_XXS": 16, "IQ1_S": 19, "IQ4_NL": 20, "BF16": 30, "Q4_K": 12, "F8_E4M3_RAW": 43}
+TYPE_IDS = {"F32": 0, "F16": 1, "Q5_K": 13, "Q6_K": 14, "Q8_0": 8, "Q2_0": 42, "NVFP4": 40, "IQ2_XXS": 16, "IQ1_S": 19, "IQ4_NL": 20,
+            "MXFP4": 39, "BF16": 30, "Q4_K": 12, "F8_E4M3_RAW": 43, "MXFP8": 46,
+            "IQ2_XS": 17, "IQ3_XXS": 18, "IQ3_S": 21, "IQ2_S": 22, "IQ4_XS": 23, "IQ1_M": 29}
 DEFAULT_ALIGNMENT = 32
 
 _META_IDS = {"u8": 0, "i8": 1, "u16": 2, "i16": 3, "u32": 4, "i32": 5, "f32": 6,
@@ -69,7 +71,10 @@ class _Tensor:
     name: str
     shape: list[int]          # GGUF order: dim 0 varies fastest
     type_name: str
-    data: bytes
+    data: bytes | pathlib.Path    # the stored blocks, or a file holding them (read when the GGUF is written)
+
+    def nbytes(self) -> int:
+        return len(self.data) if isinstance(self.data, (bytes, bytearray)) else self.data.stat().st_size
 
 
 class GGUFWriter:
@@ -101,6 +106,10 @@ class GGUFWriter:
         """A tensor whose blocks are given as they are stored (shape in GGUF order)."""
         self.tensors.append(_Tensor(name, list(shape), type_name, bytes(data)))
 
+    def add_file(self, name: str, shape: list[int], type_name: str, path) -> None:
+        """A tensor whose stored blocks are the file at `path`, streamed into the GGUF when it is written."""
+        self.tensors.append(_Tensor(name, list(shape), type_name, pathlib.Path(path)))
+
     def add_q2_0(self, name: str, arr: np.ndarray, shape: list[int]) -> None:
         """`arr` is (rows, in_features) row-major; `shape` is the full GGUF shape, passed explicitly because a
         fused expert tensor is [in, out, experts] and cannot be inferred. Blocks run along dim 0 only.
@@ -117,7 +126,8 @@ class GGUFWriter:
     # ---- serialisation
     def _kv_bytes(self, key: str, type_name: str, value) -> bytes:
         out = bytearray()
-        out += struct.pack("<Q", len(key)) + key.encode("utf-8")
+        kb = key.encode("utf-8")
+        out += struct.pack("<Q", len(kb)) + kb
         if type_name.startswith("array:"):
             elem = type_name.split(":", 1)[1]
             out += struct.pack("<I", _META_IDS["array"])
@@ -139,8 +149,8 @@ class GGUFWriter:
                "f32": "<f", "bool": "<?", "u64": "<Q", "i64": "<q", "f64": "<d"}[type_name]
         return struct.pack(fmt, v)
 
-    def write(self, path) -> pathlib.Path:
-        path = pathlib.Path(path)
+    def chunks(self, block: int = 1 << 26):
+        """The GGUF file as successive byte strings: the header, then each tensor's blocks padded to the alignment."""
         body = bytearray()
         body += struct.pack("<I", GGUF_MAGIC)
         body += struct.pack("<I", 3)                       # GGUF v3
@@ -151,25 +161,41 @@ class GGUFWriter:
 
         # tensor directory: offsets are relative to the data section
         offset = 0
-        infos = bytearray()
         for t in self.tensors:
-            infos += struct.pack("<Q", len(t.name)) + t.name.encode("utf-8")
-            infos += struct.pack("<I", len(t.shape))
-            infos += struct.pack(f"<{len(t.shape)}Q", *t.shape)
-            infos += struct.pack("<I", TYPE_IDS[t.type_name])
-            infos += struct.pack("<Q", offset)
-            offset += len(t.data)
+            nb = t.name.encode("utf-8")
+            body += struct.pack("<Q", len(nb)) + nb
+            body += struct.pack("<I", len(t.shape))
+            body += struct.pack(f"<{len(t.shape)}Q", *t.shape)
+            body += struct.pack("<I", TYPE_IDS[t.type_name])
+            body += struct.pack("<Q", offset)
+            offset += t.nbytes()
             offset = (offset + self.alignment - 1) // self.alignment * self.alignment
-        body += infos
-
-        pad = (-len(body)) % self.alignment
-        body += b"\0" * pad
+        body += b"\0" * ((-len(body)) % self.alignment)
+        yield bytes(body)
         for t in self.tensors:
-            body += t.data
-            pad = (-len(t.data)) % self.alignment
-            body += b"\0" * pad
+            if isinstance(t.data, (bytes, bytearray)):
+                yield bytes(t.data)
+            else:
+                with t.data.open("rb") as f:
+                    while b := f.read(block):
+                        yield b
+            pad = (-t.nbytes()) % self.alignment
+            if pad:
+                yield b"\0" * pad
 
-        path.write_bytes(bytes(body))
+    def to_bytes(self) -> bytes:
+        return b"".join(self.chunks())
+
+    def size(self) -> int:
+        """The bytes `chunks` yields."""
+        head = next(self.chunks())
+        return len(head) + sum(t.nbytes() + (-t.nbytes()) % self.alignment for t in self.tensors)
+
+    def write(self, path) -> pathlib.Path:
+        path = pathlib.Path(path)
+        with path.open("wb") as f:
+            for b in self.chunks():
+                f.write(b)
         return path
 
 

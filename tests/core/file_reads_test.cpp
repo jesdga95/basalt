@@ -2,6 +2,7 @@
 #include "basalt/core/file_reads.hpp"
 
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -66,6 +67,65 @@ int main() {
     CHECK(std::memcmp(again.data(), data.data() + 10, 5000) == 0);
     CHECK(reads.wait(err));   // nothing out: returns at once
 
+    // the same blobs read around the file cache, as a split stage or a peer tier sized by itself refills them (on
+    // Windows too): the misaligned pieces go through the staging buffer and the last one is a short read at the end of
+    // the file
+    {
+        FileReads around;
+        CHECK(around.open(path, fd, err, /*mapped_elsewhere=*/false));
+        std::printf("file_reads_test: refills %s\n", around.unbuffered() ? "unbuffered" : "through the file cache");
+        std::vector<std::vector<uint8_t>> dst;
+        std::vector<FileReads::Blob> blobs;
+        for (size_t i = 0; i < sizeof(offs) / sizeof(offs[0]); ++i) dst.emplace_back(lens[i], 0);
+        for (size_t i = 0; i < dst.size(); ++i) blobs.push_back({offs[i], lens[i], dst[i].data()});
+        around.start(blobs);
+        CHECK(around.wait(err));
+        for (size_t i = 0; i < dst.size(); ++i) CHECK(std::memcmp(dst[i].data(), data.data() + offs[i], lens[i]) == 0);
+    }
+
+    // the direct path: 4096-aligned offsets, lengths and destinations land in place, no staging copy
+    const std::string apath = std::string(BASALT_TEST_TMPDIR) + "/file_reads_test_aligned.bin";
+    constexpr size_t kABytes = 6u << 20;   // a whole number of pages: every blob can go direct
+    std::vector<uint8_t> adata(kABytes);
+    for (uint8_t& b : adata) b = (uint8_t) rng();
+    {
+        std::FILE* f = std::fopen(apath.c_str(), "wb");
+        CHECK(f && std::fwrite(adata.data(), 1, adata.size(), f) == adata.size());
+        if (f) std::fclose(f);
+    }
+    const int afd = basalt::platform::open_fd_utf8(apath);
+    CHECK(afd >= 0);
+    FileReads areads;
+    CHECK(areads.open(apath, afd, err, /*mapped_elsewhere=*/false));   // direct on Windows too
+    const uint64_t aoffs[] = {0, 4096, 1u << 20, kABytes - (2u << 20)};
+    const uint64_t alens[] = {4096, (1u << 20) + 4096, 2u << 20, 2u << 20};   // multiples of 4096; the last ends at EOF
+    std::vector<uint8_t*> adst;
+    for (size_t i = 0; i < sizeof(alens) / sizeof(alens[0]); ++i)
+        adst.push_back((uint8_t*) basalt::platform::alloc_aligned(alens[i], 4096));
+    std::vector<FileReads::Blob> ablobs;
+    for (size_t i = 0; i < adst.size(); ++i) ablobs.push_back({aoffs[i], alens[i], adst[i]});
+    areads.start(ablobs);
+    CHECK(areads.wait(err));
+    for (size_t i = 0; i < adst.size(); ++i) {
+        CHECK(std::memcmp(adst[i], adata.data() + aoffs[i], alens[i]) == 0);
+        basalt::platform::free_aligned(adst[i]);
+    }
+    // a direct candidate past the end of the file fails the batch, and the next batch works again
+    uint8_t* past_al = (uint8_t*) basalt::platform::alloc_aligned(8192, 4096);
+    areads.start({{kABytes - 4096, 8192, past_al}});
+    CHECK(!areads.wait(err));
+    basalt::platform::free_aligned(past_al);
+    uint8_t* again_al = (uint8_t*) basalt::platform::alloc_aligned(4096, 4096);
+    areads.start({{0, 4096, again_al}});
+    CHECK(areads.wait(err));
+    CHECK(std::memcmp(again_al, adata.data(), 4096) == 0);
+    basalt::platform::free_aligned(again_al);
+    // an empty batch completes at once
+    areads.start({});
+    CHECK(areads.wait(err));
+
+    basalt::platform::close_fd(afd);
+    std::remove(apath.c_str());
     basalt::platform::close_fd(fd);
     std::remove(path.c_str());
     if (g_fail) return 1;
