@@ -186,7 +186,7 @@ private:
     std::array<std::unique_ptr<TierExperts>, 2> experts_;
     std::array<float*, 2> tier_rows_{};
     std::array<int, 2> stage_experts_{};
-    std::array<uint64_t, 2> stage_slot_{}, tier_base_vram_{};
+    std::array<uint64_t, 2> stage_slot_{};
     std::array<int, 2> tier_lo_{}, tier_n_{};
     mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;
     std::array<std::weak_ptr<void>, 2> shared_;

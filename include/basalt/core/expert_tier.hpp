@@ -232,8 +232,9 @@ public:
     /// rows a second card shares with the CPU pool.
     bool open(const Reserve& reserve, float* h_rows, core::LoadPlan& reads, std::string& err);
     /// Once the experts have landed: the RAM tier pinned, the main card's copies seeded, and the slots beside the base arena
-    /// planned once (an exact --expert-cache that does not fit stops the start here) and opened.
-    bool attach(std::string& err);
+    /// planned once (an exact --expert-cache that does not fit stops the start here) and opened. `beside` is extra room
+    /// to keep beside the copy slots once the caller knows the actual placement.
+    bool attach(std::string& err, uint64_t beside = 0);
     /// True when every expert's MXFP4 down matrix is stored in the unified column-major sparse layout.
     bool sparse_down() const { return sparse_down_; }
 

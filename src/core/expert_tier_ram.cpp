@@ -190,7 +190,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     return true;
 }
 
-bool ExpertTier::attach(std::string& err) {
+bool ExpertTier::attach(std::string& err, uint64_t beside) {
     if (!land_ram(err)) return false;
     init_sparse_down();
     if (homes_.main == 0 && !seed_copies(0, /*base_shares=*/true)) {
@@ -198,6 +198,7 @@ bool ExpertTier::attach(std::string& err) {
         return false;
     }
     promoted_ = 0;
+    reserve_ += beside;
     if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
     open_fetch_scratch();
     return true;

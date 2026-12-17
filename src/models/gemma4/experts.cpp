@@ -234,6 +234,11 @@ struct TierExperts::Impl {
 TierExperts::TierExperts() : impl_(std::make_unique<Impl>()) {}
 TierExperts::~TierExperts() = default;
 
+uint64_t TierExperts::device_bytes(int layers, int experts, uint64_t gran) {
+    return core::kv_pages((uint64_t) layers * experts * sizeof(unsigned long long), gran) +
+           core::kv_pages((uint64_t) layers * kMoePairs * sizeof(int32_t), gran) + core::kv_pages(sizeof(uint32_t), gran);
+}
+
 std::unique_ptr<TierExperts> TierExperts::make(const Gemma4Model& m, core::ExpertTier& tier, int part, float* rows,
                                              std::string& err) {
     const Geometry& g = m.geo();

@@ -29,6 +29,8 @@ class Gemma4Model;
 class TierExperts {
 public:
     ~TierExperts();
+    /// Device pages for the pointer table, choice log, and hand-off sequence.
+    static uint64_t device_bytes(int layers, int experts, uint64_t gran);
     /// `rows`: mapped host rows [kMoePairs][n_embd] the host's pairs land in. `part`'s tier covers the model's layers
     /// [tier_lo(part), tier_lo(part) + tier_n(part)) (a split card's slice; one card: every layer).
     static std::unique_ptr<TierExperts> make(const Gemma4Model& m, core::ExpertTier& tier, int part, float* rows,

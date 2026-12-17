@@ -175,6 +175,7 @@ Gemma4Model::RangeBudget Gemma4Model::range_budget(int part, int cut) const {
     b.floor.label = "CUDA" + std::to_string(part);
     b.work = attach_bytes(pack_, n_ff_pad_, mlp_nvfp4_, ctx_, kv_, mxfp8_experts_, drafter, sessions(), lo, hi,
                           part == 0, gemma4::window_rows(sessions(), true), false) + pool_spare_[part];
+    if (geo().moe()) b.work += TierExperts::device_bytes(hi - lo, geo().n_expert, gran_[part]);
     const uint64_t floor = b.floor.plan.bytes(kv_floor_), one = b.floor.plan.conv(ctx_);
     b.extra = floor > one ? floor - one : 0;
     return b;
@@ -194,6 +195,8 @@ model::SplitSpec Gemma4Model::split_spec(const model::GpuCards& cards) const {
         rope += core::cuda_malloc_bytes(rope_lo_floats(hd) * sizeof(float)) + core::cuda_malloc_bytes(rope_hi_floats(hd, ctx_) * sizeof(float));
     const uint64_t vector = core::cuda_malloc_bytes((uint64_t) g.n_embd * sizeof(float));
     std::array<uint64_t, 2> fixed{rope + 2 * vector + embd, rope + (g.moe() ? vector : 0) + (drafter && !cards.diag_same ? embd : 0)};
+    // Owned buffers exclude the driver's pages for small allocations and the slots' streams and events.
+    for (int part = 0; part < 2; ++part) fixed[part] += 4 * gran_[part] + (uint64_t) sessions() * kMiB;
     std::vector<uint64_t> prefix((size_t) g.n_layers + 1, 0);
     for (const auto& [name, t] : pack_.tensors) {
         const int l = model::pack_json::tensor_layer(name);
@@ -371,8 +374,6 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, int part, uint64_t ne
     res.per_off = 2 * (uint64_t) room.slot;
     if (!tier_[(size_t) part]->open(res, tier_rows_[(size_t) part], reads, err)) return false;
     stage_experts_[(size_t) part] = (int) (g.n_expert - tier_[(size_t) part]->main_card_homes());
-    if (split())
-        for (const auto& c : tier_[part]->slots_by_card()) tier_base_vram_[part] += c.bytes;
     return true;
 }
 
@@ -847,15 +848,12 @@ model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std
         if (tier_[part]) {
             core::OnDevice here(card_device(part));
             std::string err;
-            if (!tier_[part]->attach(err) || !(experts_[part] = TierExperts::make(*this, *tier_[part], part, tier_rows_[part], err)))
+            // Keep the staging of the actual off-card experts free for prompts even when the KV pool fills.
+            const uint64_t staging = split() && stage_experts_[part] > 0
+                ? core::cuda_malloc_bytes(2ull * stage_experts_[part] * stage_slot_[part] + 4096) : 0;
+            if (!tier_[part]->attach(err, staging) || !(experts_[part] = TierExperts::make(*this, *tier_[part], part, tier_rows_[part], err)))
                 return {model::Status::Error, "gemma4: " + err};
-            if (split() && stage_experts_[part] > 0) {
-                uint64_t bytes = 0;
-                for (const auto& c : tier_[part]->slots_by_card()) bytes += c.bytes;
-                const uint64_t copies = bytes - std::min(bytes, tier_base_vram_[part]);
-                const uint64_t staging = core::cuda_malloc_bytes(2ull * stage_experts_[part] * stage_slot_[part] + 4096);
-                pool_spare_[part] += staging - std::min(staging, copies);
-            }
+            pool_spare_[part] += staging;
         }
         {
             core::OnDevice here(card_device(part));
