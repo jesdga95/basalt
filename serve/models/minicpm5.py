@@ -75,6 +75,8 @@ class MiniCPM5Parser(frontend.OutputParser):
             if not match:
                 raise ValueError("invalid function parameter")
             key, value = match.groups()
+            if key in args:
+                raise ValueError("duplicate function parameter")
             if value.startswith("<![CDATA["):
                 if not value.endswith("]]>"):
                     raise ValueError("unterminated CDATA parameter")
@@ -84,6 +86,14 @@ class MiniCPM5Parser(frontend.OutputParser):
                         raise ValueError("ambiguous CDATA split")
                     sections[i] = sections[i][9:]
                 value = "".join(sections)
-            args[key] = _decode_param(value, schema.get(key))
+            elif "<" in value:
+                raise ValueError("unescaped markup in function parameter")
+            prop = schema.get(key)
+            decoded = _decode_param(value, prop)
+            if isinstance(prop, dict) and prop.get("type") in ("array", "object"):
+                expected = list if prop["type"] == "array" else dict
+                if not isinstance(decoded, expected):
+                    raise ValueError("invalid JSON container parameter")
+            args[key] = decoded
             pos = match.end()
         return ToolCall(name=name, arguments=args)

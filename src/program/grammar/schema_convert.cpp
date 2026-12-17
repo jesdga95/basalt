@@ -29,10 +29,33 @@ void SchemaConverter::Impl::set_excluded_string_tag(const std::string& tag) {
     excl_tag_pts = std::move(pts);
 }
 
+// A one-character delimiter can be escaped directly, including in constant values and property names.
+std::string SchemaConverter::Impl::escape_json(std::string json) const {
+    if (excl_tag_pts.size() != 1 || excl_tag_pts.front() >= 128) return json;
+    const char ch = static_cast<char>(excl_tag_pts.front());
+    const std::string escaped = "\\u00" + class_hex_escape(ch).substr(2);
+    bool quoted = false;
+    for (size_t pos = 0; pos < json.size(); ++pos) {
+        if (json[pos] == '\\') ++pos;
+        else if (json[pos] == '"') quoted = !quoted;
+        else if (quoted && json[pos] == ch) {
+            json.replace(pos, 1, escaped);
+            pos += escaped.size() - 1;
+        }
+    }
+    return json;
+}
+
 std::string SchemaConverter::Impl::ensure_excl_string(bool nonempty) {
     if (!excl_string_rule.empty() && rules.find(excl_string_rule) != rules.end())
         return nonempty ? excl_string1_rule : excl_string_rule;
     const size_t n = excl_tag_pts.size();
+    if (n == 1) {
+        const auto ch = prim("char");
+        excl_string_rule = add_rule("param-string", "\"\\\"\" " + ch + "* \"\\\"\"");
+        excl_string1_rule = add_rule("param-string-1", "\"\\\"\" " + ch + "+ \"\\\"\"");
+        return nonempty ? excl_string1_rule : excl_string_rule;
+    }
     std::vector<uint32_t> alpha;
     for (uint32_t cp : excl_tag_pts) {
         if (std::find(alpha.begin(), alpha.end(), cp) == alpha.end()) alpha.push_back(cp);
@@ -73,9 +96,10 @@ std::string SchemaConverter::Impl::excl_prim(const std::string& name) {
         const std::string num = add_primitive("number", primitive_rules().at("number"));
         const std::string boo = add_primitive("boolean", primitive_rules().at("boolean"));
         const std::string nul = add_primitive("null", primitive_rules().at("null"));
-        excl_object_rule = "param-object";
-        excl_array_rule = "param-array";
-        excl_value_rule = "param-value";
+        const std::string prefix = excl_tag_pts.size() == 1 ? "param-" + std::to_string(excl_tag_pts.front()) + "-" : "param-";
+        excl_object_rule = prefix + "object";
+        excl_array_rule = prefix + "array";
+        excl_value_rule = prefix + "value";
         add_rule(excl_object_rule,
                  "\"{\" space ( " + s + " \":\" space " + excl_value_rule +
                      " (\",\" space " + s + " \":\" space " + excl_value_rule + ")* )? space \"}\"");
@@ -119,6 +143,8 @@ std::string SchemaConverter::Impl::add_primitive(const std::string& name, const 
 }
 
 std::string SchemaConverter::Impl::prim(const std::string& name) {
+    if (name == "char" && excl_tag_pts.size() == 1)
+        return add_rule("param-char", json_char_rule(class_hex_escape(excl_tag_pts.front())));
     if (!excl_tag_pts.empty() && is_excl_prim_name(name)) return excl_prim(name);
     return add_primitive(name, primitive_rules().at(name));
 }
@@ -133,6 +159,10 @@ std::string SchemaConverter::Impl::generate_union_rule(const std::string& name, 
 }
 
 std::string SchemaConverter::Impl::visit_pattern(const std::string& pattern, const std::string& name) {
+    if (excl_tag_pts.size() == 1) {
+        errors.push_back("cannot safely constrain a pattern inside a delimited JSON parameter");
+        return "";
+    }
     auto rules_snapshot = rules;
     try {
         return pattern_to_rule(pattern, name);

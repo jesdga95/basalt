@@ -72,13 +72,12 @@ public:
         f.call_close = "</function>";
         f.fn_mid = "\">";
         f.param_open = "<param name=\"";
-        f.param_mid_text = "\"><![CDATA[";
+        f.param_mid_text = "\">";
         f.param_mid_value = "\">";
-        f.param_close_text = "]]></param>";
         f.param_close = "</param>";
         f.text_end = "]]>";
         f.text_reopen = "<![CDATA[";
-        f.trigger = "<function";
+        f.trigger = f.call_open;
         return f;
     }
 };
