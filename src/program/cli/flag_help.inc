@@ -168,7 +168,7 @@
 "                       the largest N that does. --max-context still caps each conversation.\n"
 "  --mtp-max-t M        cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)\n"
 "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
-"                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
+"                       format, or GLP; --control-vector FILE = scale 1, or a GLP file's alpha).  --serve: requests switch it (cvec=0|1)\n"
 "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
 "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
 "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"

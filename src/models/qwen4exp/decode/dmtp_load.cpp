@@ -133,8 +133,8 @@ void lane_workspace(int64_t N, int64_t lr, int64_t cr, int64_t wide, int64_t NT,
 // The models a published DMTP draft exists for; a pack of any other model does not take one.
 const char* const draft_models[] = {"Qwen4-35B-A3B"};
 
-// The pack's model, read from the GGUF metadata's general.name; a trailing parenthesized part (the
-// projector's tag) is not the model's name, and an unnamed pack reads as empty.
+}  // namespace
+
 std::string pack_model(const Json& meta) {
     const Json* kv = meta.get("gguf_kv");
     const Json* n = kv ? kv->get("general.name") : nullptr;
@@ -145,8 +145,6 @@ std::string pack_model(const Json& meta) {
     if (paren != std::string::npos) name.resize(paren);
     return name;
 }
-
-}  // namespace
 
 bool DmtpConfig::from_meta(const Json& meta, const ModelGeometry& g, uint64_t section_bytes, DmtpConfig& c, std::string& err) {
     const std::string model = pack_model(meta);

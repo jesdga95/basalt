@@ -143,6 +143,13 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_kv_batch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_kv_batch_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_kv_batch_test COMMAND qwen4exp_kv_batch_test)
+  # control vector files into the kernels' tables: a GLP file's signed alpha beside its stored directions, zero
+  # strength steers no layer, plain llama.cpp vectors as before (synthetic files, host only)
+  add_executable(qwen4exp_cvec_tables_test tests/models/qwen4exp/cli/cvec_tables_test.cpp)
+  target_include_directories(qwen4exp_cvec_tables_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include
+                             ${CMAKE_CURRENT_SOURCE_DIR}/tests/artifact)
+  target_link_libraries(qwen4exp_cvec_tables_test PRIVATE artifact warnings)
+  basalt_cpu_test(NAME qwen4exp_cvec_tables_test COMMAND qwen4exp_cvec_tables_test ${BASALT_GLP_FILES})
   # auto-sized batch window row bounds (full-resident vs partial-resident cards, host only)
   add_executable(qwen4exp_window_rows_test tests/models/qwen4exp/load/window_rows_test.cpp)
   target_include_directories(qwen4exp_window_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)

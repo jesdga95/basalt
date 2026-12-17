@@ -99,14 +99,66 @@ __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir
     }
 }
 
+// A joint vector: one block per token over all hc streams (stream c at R + t * r_ld + c * n, direction c * n on), the
+// dot product over the whole token, then the update.  The streams do not fit in registers, so the second pass reads
+// R again and repeats the pending write with the same arithmetic.
+__global__ void cvec_joint_kernel(float* __restrict__ R, const float* __restrict__ dir, const float* __restrict__ s_l,
+                                  const int* __restrict__ on, int mode, int64_t layer, int n, int hc, int64_t r_ld,
+                                  const float* __restrict__ bo, int64_t bo_ld, const float* __restrict__ inj,
+                                  int64_t inj_ld, int write) {
+    const int64_t t = blockIdx.x;
+    float* r = R + t * r_ld;
+    const float s = s_l[layer];
+    const bool steer = *on != 0 && s != 0.0f;
+    if (!steer && !write) return;
+    const int64_t width = (int64_t) n * hc;
+    const float* v = dir + layer * width;
+    const float* b = write ? bo + t * bo_ld : nullptr;
+    float dot = 0.0f;
+    if (steer && mode == 0) {
+        for (int c = 0; c < hc; ++c) {
+            const float w = write ? 2.0f * sigmoidf_(inj[t * inj_ld + c] / (float) hc) : 0.0f;
+            for (int d = threadIdx.x; d < n; d += THREADS) {
+                float xv = r[(int64_t) c * n + d];
+                if (write) xv = fmaf(b[d], w, xv);
+                dot = fmaf(xv, v[(int64_t) c * n + d], dot);
+            }
+        }
+        __shared__ float part[THREADS / 32];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+        if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = dot;
+        __syncthreads();
+        if (threadIdx.x < 32) {
+            float p = threadIdx.x < THREADS / 32 ? part[threadIdx.x] : 0.0f;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) p += __shfl_xor_sync(0xffffffffu, p, o);
+            if (threadIdx.x == 0) part[0] = p;
+        }
+        __syncthreads();
+        dot = part[0] * s;
+    }
+    for (int c = 0; c < hc; ++c) {
+        const float w = write ? 2.0f * sigmoidf_(inj[t * inj_ld + c] / (float) hc) : 0.0f;
+        for (int d = threadIdx.x; d < n; d += THREADS) {
+            const int64_t i = (int64_t) c * n + d;
+            float xv = r[i];
+            if (write) xv = fmaf(b[d], w, xv);
+            if (steer) xv = mode == 0 ? fmaf(-dot, v[i], xv) : xv + v[i];
+            r[i] = xv;
+        }
+    }
+}
+
 }  // namespace
 
 const Cvec& cvec() { return g_cvec; }
 
 bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int mode, int first, int last,
-                 int64_t n_embd, int64_t hc, std::string& err) {
+                 int64_t n_embd, int64_t hc, bool joint, std::string& err) {
     if (n_embd < 1 || n_embd > (int64_t) THREADS * MAXK) { err = "control vector: unsupported n_embd"; return false; }
-    if (s.empty() || dir.size() != s.size() * (size_t) n_embd) { err = "control vector: bad table sizes"; return false; }
+    const int64_t width = joint ? n_embd * hc : n_embd;
+    if (s.empty() || dir.size() != s.size() * (size_t) width) { err = "control vector: bad table sizes"; return false; }
     int prev = 0;   // a new vector replaces the old one on every device
     cudaGetDevice(&prev);
     for (int d = 0; d < kDevices; ++d) {
@@ -138,6 +190,18 @@ bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int
     g_cvec.last = last;
     g_cvec.n_embd = n_embd;
     g_cvec.hc = hc;
+    g_cvec.joint = joint;
+    {   // FNV-1a over everything that decides the steered rows
+        uint64_t h = 1469598103934665603ull;
+        const auto mix = [&h](const void* p, size_t n) {
+            for (size_t i = 0; i < n; ++i) h = (h ^ static_cast<const unsigned char*>(p)[i]) * 1099511628211ull;
+        };
+        const int64_t head[6] = {mode, first, last, n_embd, hc, joint ? 1 : 0};
+        mix(head, sizeof head);
+        mix(dir.data(), dir.size() * sizeof(float));
+        mix(s.data(), s.size() * sizeof(float));
+        g_cvec.identity = h;
+    }
     g_cvec.steered.assign(s.size(), false);
     for (size_t l = 0; l < s.size(); ++l) g_cvec.steered[l] = s[l] != 0.0f;
     return true;
@@ -167,10 +231,16 @@ void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* b
     if (!g_cvec.loaded() || T < 1) return;
     const DevTables& t = g_dev[cur_device()];
     if (t.dir == nullptr) throw std::runtime_error("cvec_apply: the control vector is not on this device (cvec_replicate)");
-    const dim3 grid((unsigned) T, (unsigned) g_cvec.hc);
-    cvec_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(R, t.dir, t.s, t.on, g_cvec.mode, layer,
-                                                            (int) g_cvec.n_embd, (int) g_cvec.hc, r_ld, bo, bo_ld,
-                                                            inj, inj_ld, write ? 1 : 0);
+    if (g_cvec.joint) {
+        cvec_joint_kernel<<<dim3((unsigned) T), THREADS, 0, (cudaStream_t) stream>>>(
+            R, t.dir, t.s, t.on, g_cvec.mode, layer, (int) g_cvec.n_embd, (int) g_cvec.hc, r_ld, bo, bo_ld, inj, inj_ld,
+            write ? 1 : 0);
+    } else {
+        const dim3 grid((unsigned) T, (unsigned) g_cvec.hc);
+        cvec_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(R, t.dir, t.s, t.on, g_cvec.mode, layer,
+                                                                (int) g_cvec.n_embd, (int) g_cvec.hc, r_ld, bo, bo_ld,
+                                                                inj, inj_ld, write ? 1 : 0);
+    }
     if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("cvec_apply: launch failed");
 }
 

@@ -434,6 +434,9 @@ public:
     virtual int64_t disk_min_tokens() const { return 8192; }
     /// Positions per pooled indexer row in the conversation disk store (1 when the model has no pooled rows).
     virtual int64_t disk_row_cells() const { return 1; }
+    /// What besides the model file decides a conversation's KV (a loaded control vector): part of the conversation disk
+    /// store's identity, so conversations stored under other settings are not read back. Empty when nothing does.
+    virtual std::string disk_state_identity() const { return {}; }
     /// The routed experts of decode so far: `lookups` the main card or the CPU served, `hits` the main card's share of
     /// those, `offloaded` what a bus copy or another card served, `files` those of `lookups`
     /// read from the file.

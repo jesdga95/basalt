@@ -216,7 +216,7 @@ int weights(Context& context) {
     std::string cvec_summary = "0";
     if (!o.cvec_files.empty()) {
         std::string ce;
-        if (!cli::load_control_vectors(o, g, cvec_summary, ce)) {
+        if (!cli::load_control_vectors(o, g, basalt::core::pack_model(context.model_file->meta()), cvec_summary, ce)) {
             basalt::log::error("basalt generate", "control vector: %s", ce.c_str());
             return 2;
         }
