@@ -163,6 +163,8 @@ endif()
 
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/model_libs.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/artifact_tools.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/expert_cache_tools.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/expert_policy.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/core_libs.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/programs.cmake)
 if(BUILD_TESTING)

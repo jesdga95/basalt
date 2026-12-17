@@ -97,6 +97,8 @@ std::string DynLib::open_error() { return t_open_error; }
 
 std::string DynLib::versioned_name(const char* name, int major) { return std::string(name) + "-" + std::to_string(major) + ".dll"; }
 
+std::string DynLib::unversioned_name(const std::string& name) { return name + ".dll"; }
+
 std::string DynLib::path() const {
     if (h_ == nullptr) return std::string();
     wchar_t buf[4096];
@@ -141,6 +143,8 @@ DynLib DynLib::open_app(const std::string& file, const std::string& prefer_dir) 
 std::string DynLib::open_error() { return t_open_error; }
 
 std::string DynLib::versioned_name(const char* name, int major) { return "lib" + std::string(name) + ".so." + std::to_string(major); }
+
+std::string DynLib::unversioned_name(const std::string& name) { return name + ".so"; }
 
 std::string DynLib::path() const {
     struct link_map* lm = nullptr;

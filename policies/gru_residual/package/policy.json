@@ -1,0 +1,15 @@
+{
+  "format": 1,
+  "runtime": {
+    "abi": "1",
+    "library": "basalt_expert_policy_gru_residual",
+    "weights": "weights.rmodel"
+  },
+  "architecture": {
+    "name": "gru-residual-v1",
+    "definition": "architecture.json"
+  },
+  "training": {
+    "definition": "training.json"
+  }
+}

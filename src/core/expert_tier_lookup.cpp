@@ -107,6 +107,8 @@ void ExpertTier::settle() {
         if (const cudaError_t ce = cudaStreamSynchronize(st); ce != cudaSuccess)
             basalt::log::error(s_.area.c_str(), "tier settle %s sync: %s", name, cudaGetErrorString(ce));
     }
+    trace_add(TraceBoundary);
+    trace_flush();
 }
 
 void ExpertTier::begin_token(int n_tokens) {
@@ -115,18 +117,88 @@ void ExpertTier::begin_token(int n_tokens) {
     if (!looks_.empty() && core::policy::crosses(token_, (uint64_t) n_tokens, (uint64_t) s_.victim_half_life))
         for (uint16_t& u : looks_) u >>= 1;
     token_ += (uint64_t) n_tokens;
+    if (learned_.enabled()) {
+        if (!learned_.needs_context()) learned_.begin_token(token_);
+        else if (policy_active_) {
+            if (context_token_ > 0 && context_token_ % 32 == 0) {
+                const auto now = std::chrono::steady_clock::now();
+                const uint64_t window_ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(now - guard_started_).count();
+                const uint64_t policy_ns = policy_layer_ns_ + policy_victim_ns_ + policy_projection_ns_ - guard_policy_ns_;
+                const uint64_t reads = (uint64_t) read_ - guard_read_;
+                if (!guard_.observe(window_ns, 32, policy_ns, reads)) {
+                    policy_active_ = false;
+                    basalt::log::warn(s_.area.c_str(), "context expert policy fallback to LRU after degraded throughput");
+                }
+                guard_started_ = now;
+                guard_policy_ns_ = policy_layer_ns_ + policy_victim_ns_ + policy_projection_ns_;
+                guard_read_ = (uint64_t) read_;
+            }
+            if (policy_active_) {
+                context_token_ += (uint64_t) n_tokens;
+                learned_.begin_token(context_token_);
+            }
+        }
+    }
     claims_ = 0;
     claim_cap_ = s_.claims_per_row > 0 ? s_.claims_per_row * std::max(n_tokens, 1) : (int) kMaxPending;
     window_tokens_.store(std::max(n_tokens, 1), std::memory_order_relaxed);
+    if (trace_) {
+        ++trace_window_;
+        const uint32_t stride = (uint32_t) std::max(s_.diag_tier_trace_stride, 1);
+        trace_sample_ = trace_window_ <= 64 || trace_window_ % stride == 0;
+    }
+    if (trace_sample_) trace_add(TraceBegin, -1, -1, -1, 0, 0, 0, (uint32_t) std::max(n_tokens, 1));
 }
 
-void ExpertTier::forget_use() { std::fill(looks_.begin(), looks_.end(), (uint16_t) 0); }
+void ExpertTier::forget_use() {
+    std::fill(looks_.begin(), looks_.end(), (uint16_t) 0);
+    learned_.reset();
+    policy_active_ = !learned_.needs_context();
+    context_token_ = 0;
+    guard_.reset();
+    std::fill(policy_prompt_.begin(), policy_prompt_.end(), 0.0f);
+    trace_add(TraceReset);
+}
 
-bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
+bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err,
+                        const float* router_logits, const float* router_bias, bool scalar_window,
+                        const float* router_context) {
     land(layer);
     const uint64_t now = ++tick_;
     lk.k = k;
-    if (reads_.is_open() && !read_misses(layer, ids, k, lk.reading, err)) return false;
+    const bool policy_running = learned_.enabled() && policy_active_ && (!learned_.scalar_only() || scalar_window);
+    if (policy_running) {
+        const auto started = std::chrono::steady_clock::now();
+        if (learned_.needs_router_scores() && scalar_window && (!router_logits || !router_bias)) {
+            err = "expert policy: scalar router scores were not staged";
+            return false;
+        }
+        if (learned_.router_context_count() && scalar_window && !router_context) {
+            err = "expert policy: scalar router-input projection was not staged";
+            return false;
+        }
+        learned_.start_layer(layer, ids, k, router_logits, router_bias, router_context, policy_prompt_.data());
+        if (!learned_.valid()) {
+            err = learned_.error();
+            return false;
+        }
+        policy_layer_ns_ += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count();
+        ++policy_layers_;
+    }
+    uint32_t before[kMaxK];
+    int32_t victims[kMaxK];
+    if (trace_ && trace_sample_) {
+        for (int i = 0; i < k; ++i) {
+            const int e = ids[i];
+            victims[i] = -1;
+            before[i] = (uint32_t) ExpertHome::File;
+            if (e < 0 || e >= n_expert_) continue;
+            if (res_[(size_t) layer * n_expert_ + e] >= 0) before[i] = (uint32_t) ExpertHome::Vram;
+            else if (!peers_.empty() && peer_for(layer)->slot_ptr(layer, e)) before[i] = (uint32_t) ExpertHome::Peer;
+            else if (pinned(layer, e)) before[i] = (uint32_t) ExpertHome::Ram;
+        }
+    }
+    if (reads_.is_open() && !read_misses(layer, ids, k, lk.reading, trace_ && trace_sample_ ? victims : nullptr, err)) return false;
     for (int i = 0; i < k; ++i) {
         const int e = ids[i];
         lk.experts[i] = e;
@@ -144,6 +216,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         const size_t idx = (size_t) layer * n_expert_ + e;
         stamp_[idx] = now;
         map_.note(layer, e);
+        if (policy_running) learned_.note(layer, e);
         if (!looks_.empty()) core::policy::count_look(looks_[idx]);
         const int32_t s = res_[idx];
         lk.peer[i] = nullptr;
@@ -165,6 +238,17 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             ++cpu_;
         }
     }
+    if (trace_ && trace_sample_) {
+        for (int i = 0; i < k; ++i) {
+            const int e = lk.experts[i];
+            const uint32_t after = lk.dev[i] ? (uint32_t) ExpertHome::Vram
+                : lk.peer[i] ? (uint32_t) ExpertHome::Peer
+                : e >= 0 && e < n_expert_ && pinned(layer, e) ? (uint32_t) ExpertHome::Ram : (uint32_t) ExpertHome::File;
+            trace_add(TraceLookup, layer, e, victims[i], before[i], after, lk.reading[i] ? 1u : 0u, (uint32_t) k,
+                      e >= 0 && e < n_expert_ ? blob_bytes_at(layer, e) : 0);
+        }
+    }
+    if (policy_running) learned_.finish_layer(layer);
     return true;
 }
 

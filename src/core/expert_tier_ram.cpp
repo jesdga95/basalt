@@ -190,6 +190,16 @@ bool ExpertTier::attach(std::string& err) {
     promoted_ = 0;
     if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
     open_fetch_scratch();
+    if (!s_.diag_tier_package.empty() &&
+        !learned_.open(s_.diag_tier_package, n_layers_, n_expert_, rank_, homes_.main,
+                       (int) (per_layer_ + ext_per_layer_), err)) return false;
+    policy_active_ = !learned_.needs_context();
+    policy_prompt_.assign(learned_.prompt_feature_count(), 0.0f);
+    context_token_ = 0;
+    guard_.set_enabled(s_.diag_tier_guard && learned_.needs_context());
+    startup_pinned_.resize(ram_idx_.size());
+    for (int l = 0; l < n_layers_; ++l)
+        for (int e = 0; e < n_expert_; ++e) startup_pinned_[(size_t) l * n_expert_ + e] = locate(l, e).pinned != nullptr;
     return true;
 }
 

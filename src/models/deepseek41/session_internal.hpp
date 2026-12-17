@@ -34,6 +34,7 @@
 #include "models/deepseek41/prefill_plan.hpp"
 #include "models/deepseek41/vhead_policy.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/prompt_features.hpp"
 #include "basalt/core/tier_reports.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 
@@ -261,6 +262,8 @@ private:
     void open_prompt_path(int n_tokens);
     void settle_tier();
     void forget_tier_use();
+    bool context_policy() const { return op_[0] && op_[0]->policy_context_required(); }
+    void complete_policy_prompt(bool more);
     void release_short_prompt();
     void close_prompt_path(bool reset_prompt = true);
     void tap_features();
@@ -379,6 +382,7 @@ private:
 
     DsModel& m_;
     const Geometry& g_;
+    core::PromptFeatures policy_prompt_;
     std::vector<cudaGraphExec_t> head_g_, tail_g_;
     core::ExpertTier* lossy_ = nullptr;   ///< in a decode window with --route-tail-skip / --route-prior on: the tier
     static constexpr int kHistoryCap = 4096;

@@ -1,0 +1,47 @@
+{
+  "format": 1,
+  "name": "gru-residual-v1",
+  "inputs": "basalt.expert-cache.observations.v1",
+  "geometry": {
+    "layers": 40,
+    "experts": 384
+  },
+  "state": {
+    "type": "GRUCell",
+    "per_layer": true,
+    "width": 16,
+    "hidden": 32,
+    "inputs": [
+      "mean_selected_expert_embedding",
+      "router_context_projection",
+      "prompt_features",
+      "layer_embedding"
+    ]
+  },
+  "reuse_head": {
+    "type": "embedding_dot_plus_history",
+    "horizons": [
+      1,
+      4,
+      16,
+      64
+    ],
+    "cumulative_probability": true
+  },
+  "residual": {
+    "type": "dense_relu_dense_tanh_logit",
+    "input_features": 128,
+    "hidden": 64,
+    "scale": 4
+  },
+  "eviction": {
+    "objective": "inverse_expected_reuse_distance",
+    "tie_break": "least_recently_used"
+  },
+  "tensor_file": {
+    "magic": "BSTGRU01",
+    "version": 6,
+    "dtype": "float32",
+    "tensor_order": "sorted_name"
+  }
+}

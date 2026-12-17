@@ -21,6 +21,7 @@
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 #include "models/deepseek41/ops.hpp"
+#include "models/deepseek41/router_trace.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
@@ -29,6 +30,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -213,9 +215,17 @@ public:
     void turn_restored() override { win_n_ = 0; }
     void reset() override;
 
-    void begin_token(int64_t, int n_tokens) override {
-        if (tier_) tier_->begin_token(n_tokens);
+    void begin_token(int64_t pos, int n_tokens) override {
+        router_position_ = pos;
+        router_rows_ = n_tokens;
+        trace_.mark_window();
+        if (tier_) {
+            tier_->set_policy_context(policy_active_ && n_tokens == 1, policy_prompt_.data());
+            tier_->begin_token(n_tokens);
+        }
     }
+    void set_policy_features(const float* features, bool active) override;
+    bool policy_context_required() const override { return context_runtime_; }
     void end_window() override {
         if (tier_) tier_->pump(-1, core::ExpertTier::kAllPieces);
     }
@@ -261,6 +271,7 @@ public:
 
     core::ExpertTier* expert_tier(std::string& err) override { return ensure_tier(err) ? tier_.get() : nullptr; }
     void stage_rows(int T, const float* x, void* stream) override;
+    void stage_router_scores(int layer, int n_tokens, const float* logits, const float* bias, void* stream) override;
 
     void stage_ids(int T, const int32_t* ids, void* stream) override {
         copy_words(ids, d_ids_host_, T * g_.n_used, stream);   // after the rows: the host goes on once all of them landed
@@ -283,6 +294,19 @@ public:
     bool shared_impl(int il, int T, const float* x, float* out, void* stream, std::string& err);
 
 private:
+    bool policy_inputs(std::string& err);
+    bool router_trace_inputs(std::string& err);
+    bool write_router_trace(int layer, std::string& err);
+    RouterScoreTrace trace_;
+    RouterInputProjection context_projection_;
+    std::vector<float> context_values_;
+    std::vector<float*> router_logits_host_, router_bias_host_, router_logits_dev_, router_bias_dev_;
+    int64_t router_position_ = 0;
+    int router_rows_ = 1;
+    bool router_runtime_ = false, context_runtime_ = false;
+    int policy_router_dimensions_ = 0;
+    bool policy_active_ = false;
+    std::array<float, 56> policy_prompt_{};
     /// The rows layer `il`'s caches hold for `positions` positions.
     int64_t rows_of(int il, int64_t positions) const { return (int64_t) ctxp::cache_rows(positions, g_.compress_ratio[(size_t) il]); }
     /// What `to` queues from now on runs after what `from` has queued so far (a branch's fork or join).

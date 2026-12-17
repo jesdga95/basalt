@@ -35,6 +35,8 @@ public:
     /// The file name a library built with its major version in the name has here: `libNAME.so.MAJOR` on Linux,
     /// `NAME-MAJOR.dll` on Windows (FFmpeg's names on both).
     static std::string versioned_name(const char* name, int major);
+    /// A library's file name on this platform without a version suffix.
+    static std::string unversioned_name(const std::string& name);
 
     /// Why the last `open_app` on this thread found no library, as the platform's loader says it ("libcublas.so.13:
     /// cannot open shared object file: No such file or directory"); on Windows, the places that were searched.

@@ -72,7 +72,7 @@ other slots' work and must not be summed across slots.
 | `--diag-rows N` | CLI | Hy4-flash and ERNIE-5.5-Flash: read the prompt in windows of exactly N rows. |
 | `--diag-tree-verify` | CLI | Qwen3.8-27B: also run each plain verify window as a chain-shaped tree window and compare the two. |
 | `--diag-teacher` | CLI | DeepSeek with `--spec-oracle`: teacher-forces the file's tokens and counts differing picks. |
-| `--diag-tier-frozen` | CLI, serve | Expert tier: no bus fetches and no promotions, so which experts run on the card never changes after load. A repeatability knob for reproducing or bisecting a run, not a way to fit more or go faster. One flag for every model. |
+| `--diag-tier-frozen` | CLI, serve | Expert tier: no bus fetches and no promotions, so which experts run on the card never changes after load. The RAM file cache still changes victims. A repeatability knob for reproducing or bisecting a run, not a way to fit more or go faster. One flag for every model. |
 | `--diag-drafter-gpu DEV` | CLI, serve | DeepSeek: the card the drafter runs on. |
 | `--force-zero-doorbell` | serve | Scheduling test on a card that cannot hold every expert. The output is wrong by design. |
 
@@ -83,6 +83,15 @@ other slots' work and must not be summed across slots.
 |---|---|---|---|
 | `--ple-delay-us U` | engine | 0 | Fault injection: each n-gram row read completes no earlier than U microseconds. Settings of the table's reads (`ple-io`, `ple-row-cache`, `ple-inflight`) are in [configuration](index.md#expert-cache-and-memory). |
 | `--diag-tier-ram N`, `--diag-tier-vram N` | CLI, serve | off | Hold N experts per layer in the RAM tier, and at most N per layer in the VRAM tier, whatever fits. For reproducing and bisecting placements. |
+| `--diag-tier-homes N` | CLI, serve | off | DeepSeek: hold exactly N permanent main-card expert homes per layer. For matched placement diagnostics. |
+| `--diag-tier-package DIR` | CLI, serve | off | DeepSeek: use the cache-eviction policy in DIR instead of LRU. The directory contains policy.json, its native runtime and weights. |
+| `--diag-tier-guard` | CLI, serve | off | DeepSeek: with a context policy, fall back to LRU after repeated degradation. Best-effort, not a counterfactual LRU comparison. |
+| `--diag-tier-trace FILE` | CLI, serve | off | DeepSeek: write bounded expert routing and file-read events to FILE. Explicit diagnostic writes only. |
+| `--diag-tier-trace-stride N` | CLI, serve | 1 | DeepSeek: after the first 64 windows, record one window in N. |
+| `--diag-tier-trace-events N` | CLI, serve | 65536 | DeepSeek: stop the expert trace after N events. |
+| `--diag-router-trace FILE` | CLI, serve | off | DeepSeek: write bounded raw router logits and selection bias for scalar decode rows. |
+| `--diag-router-trace-limit N` | CLI, serve | 65536 | DeepSeek: stop the router trace after N layer records. |
+| `--diag-router-context N` | CLI, serve | 0 | DeepSeek: add an N-dimensional router-input projection to the router trace (16 or 32). |
 
 ## Quality suite, KLD gate and bench
 
