@@ -252,6 +252,7 @@ class Http(unittest.TestCase):
             self.assertEqual(first["engine"], self.call("/metrics")[1]["engine"])
             self.assertIn("models", first)
             self.assertIn("history", first)
+            self.assertIs(first["monitor"], True)          # the state says whether the bar shows the Requests link
             self.state_event(r)  # periodic snapshot on the same connection
             self.httpd.ui_state.close()
             self.assertEqual(r.read(), b"")

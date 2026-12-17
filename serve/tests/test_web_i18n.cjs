@@ -299,6 +299,11 @@ for (const f of ["index.html"]) {
   ctx.BTBar.init(bar, "console");
   ctx.BTBar.update({ live: { state: "idle", slots: {} }, engine: {}, models: [] });
   assert.ok(bar.innerHTML.includes(">Console<") && bar.innerHTML.includes(">Requests<"), bar.innerHTML);
+  // the state's monitor flag hides the Requests link, and its absence shows it again
+  ctx.BTBar.update({ live: { state: "idle", slots: {} }, engine: {}, models: [], monitor: false });
+  assert.ok(!bar.innerHTML.includes('data-view="requests"'), bar.innerHTML);
+  ctx.BTBar.update({ live: { state: "idle", slots: {} }, engine: {}, models: [], monitor: true });
+  assert.ok(bar.innerHTML.includes(">Requests<"), bar.innerHTML);
   ctx.BTI18N.setLang("es");
   assert.ok(!bar.innerHTML.includes(">Console<"), "the bar redrew on the language signal");
   assert.ok(bar.innerHTML.includes(`>${ctx.BTI18N.t("topbar.console")}<`) && bar.innerHTML.includes(`aria-label="${ctx.BTI18N.t("topbar.menu")}"`), bar.innerHTML);

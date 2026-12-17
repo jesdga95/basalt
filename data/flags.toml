@@ -506,6 +506,9 @@ web-host.doc = {type = "address", default = "`127.0.0.1`", text = "The page's li
 web-port.flag = {type = "int"}
 web-port.help = "give the page a port of its own: the page, its data, /status and the model controls listen on --web-host/--web-port, the client APIs (/v1, Anthropic, Kobold, /metrics) on --host/--port, and each port answers 404 for the other's routes (/health answers on both). Must differ from --port. Omitted: one port serves everything"
 web-port.doc = {type = "integer, not `port`", default = "none (one port)", text = "The page's own port. The page, its data, `/status` and the model controls listen on `web-host`/`web-port` and the client APIs (`/v1/*`, Anthropic, Kobold, `/metrics`) on `host`/`port`; each answers 404 for the other's routes, `/health` answers on both, and `api-key` guards both. Omitted: one port serves everything. [running](../running.md#the-page-on-its-own-port---web-port)"}
+web-monitor.flag = {action = "on-off", default = true}
+web-monitor.help = "serve the Requests page and its data (on by default); --no-web-monitor hides them: the topbar link goes and /api-monitor, /api/monitor and /api/monitor/clear answer 404"
+web-monitor.doc = {type = "switch (`--no-web-monitor`)", default = "on", text = "Serve the Requests page (`/api-monitor`), its data (`/api/monitor`) and the clear route. `--no-web-monitor` hides them: the topbar link goes and the three routes answer 404, so the request payloads stay unreachable from the page. [console](../console.md)"}
 gpu.flag = {scope = "entry"}
 gpu.help = "the GPUs to use, as nvidia-smi numbers them: a number (0), a list whose first is the main card (0,1), or all (default: GPU 0 alone)"
 gpu.doc = {type = "`\"0\"`, `\"0,1\"`, `\"all\"`", default = "GPU 0 alone", text = "Cards, numbered as `nvidia-smi`. The first is the main card; `all` is every visible card in order. Unset with more cards visible: one warning at start. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md)"}

@@ -332,6 +332,7 @@ class ServiceCore:
         self.stopping = threading.Event()               # set at shutdown: nothing starts the engine again
         self.embeddings = threading.local()           # this request's image embeddings file
         self.api_key = ""                              # when set, /v1/* requires it
+        self.web_monitor = True                        # when off, the Requests page and its data answer 404
         self.image_sources = ImageSources()             # --image-url-host and --image-dir; remote, as is any default
         self.images_lock = threading.Lock()
         self.images_waiting = 0                         # bytes of read images waiting for their turn to encode

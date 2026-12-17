@@ -22,6 +22,7 @@
     "port": {"type": ["string", "number"], "description": "TCP port."},
     "web-host": {"type": ["string", "number"], "description": "The page's listen address. Needs `web-port`."},
     "web-port": {"type": ["string", "number"], "description": "The page's own port. The page, its data, `/status` and the model controls listen on `web-host`/`web-port` and the client APIs (`/v1/*`, Anthropic, Kobold, `/metrics`) on `host`/`port`; each answers 404 for the other's routes, `/health` answers on both, and `api-key` guards both. Omitted: one port serves everything. [running](../running.md#the-page-on-its-own-port---web-port)"},
+    "web-monitor": {"type": "boolean", "description": "Serve the Requests page (`/api-monitor`), its data (`/api/monitor`) and the clear route. `--no-web-monitor` hides them: the topbar link goes and the three routes answer 404, so the request payloads stay unreachable from the page. [console](../console.md)"},
     "tokenizer": {"type": ["string", "number"], "description": "The mock engine's tokenizer (a byte tokenizer if absent)."},
     "open": {"type": "boolean", "description": "Open the web page when ready."},
     "more-samplers": {"enum": ["on", "off"], "description": "`on`: a request may set `tfs`, `typical`, `top_a`, `xtc_*`, `dynatemp_*` and `smoothing_*` (they need `top_k` 1 to 64); off: such a request gets a 400. [sampling](sampling.md#the-optional-samplers-and-raw-grammars)"},

@@ -135,3 +135,6 @@ read it:
 Keys: `j`/`k` or the arrows step through the list, the number keys pick the view, `c` copies it, `/` filters by id, path or model.
 All, Active and Errors filter the list. The server keeps each model's recent requests in memory until it restarts, long
 fields cut; Clear all empties it.
+
+With `--no-web-monitor` (or `"web-monitor": false` in a config file) the Requests link is gone and `/api-monitor`,
+`/api/monitor` and `/api/monitor/clear` answer 404: the request payloads stay unreachable from the page.

@@ -76,6 +76,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `pool-spread` | server | switch | off | In request pools, route requests without a session ID by load first, with prompt-prefix matching as the tie-break. |
 | `web-host` | server | address | `127.0.0.1` | The page's listen address. Needs `web-port`. |
 | `web-port` | server | integer, not `port` | none (one port) | The page's own port. The page, its data, `/status` and the model controls listen on `web-host`/`web-port` and the client APIs (`/v1/*`, Anthropic, Kobold, `/metrics`) on `host`/`port`; each answers 404 for the other's routes, `/health` answers on both, and `api-key` guards both. Omitted: one port serves everything. [running](../running.md#the-page-on-its-own-port---web-port) |
+| `web-monitor` | server | switch (`--no-web-monitor`) | on | Serve the Requests page (`/api-monitor`), its data (`/api/monitor`) and the clear route. `--no-web-monitor` hides them: the topbar link goes and the three routes answer 404, so the request payloads stay unreachable from the page. [console](../console.md) |
 | `api-key` | command line | string | none | Require this key on `/v1/*` (`Authorization: Bearer` or `x-api-key`). Command line only. |
 | `api-key-file` | command line | path | none | Read that key from the first line of this file, which keeps it out of the process list. Not with `api-key`. Command line only. |
 | `allowed-host` | server | string, repeatable | none | Also answer to this `Host` name; `"*"` turns the check off. |

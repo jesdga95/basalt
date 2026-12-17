@@ -439,11 +439,15 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             if path in ("/docs", "/redoc"):
                 return self._html(docs_page(path).encode())
             if path in ("", "/api-monitor"):                # one shell serves both views; it is inert without the data, so it needs no key
+                if path == "/api-monitor" and not shared.web_monitor:
+                    return self._json(404, {"error": {"message": "not found"}})
                 body = (ROOT / "serve" / "web" / "index.html").read_bytes()
                 if api_script:                              # split ports: before any script, where the client APIs are
                     body = body.replace(b"<script", api_script + b"<script", 1)
                 return self._html(body)
             if path == "/api/monitor":
+                if not shared.web_monitor:
+                    return self._json(404, {"error": {"message": "not found"}})
                 if not self._authorized():
                     return
                 q = parse_qs(urlsplit(self.path).query)
@@ -589,6 +593,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             if path in ("/unload", "/load", "/api/monitor/clear") and not self._control_body():
                 return
             if path == "/api/monitor/clear":
+                if not shared.web_monitor:
+                    return self._json(404, {"error": {"message": "not found"}})
                 return self._json(200, clear_monitor(router.services))
             if path == "/unload":                            # unload between requests
                 try:

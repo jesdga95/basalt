@@ -277,6 +277,44 @@ class MonitorTest(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_hidden_monitor_answers_404_and_keeps_the_console(self):
+        from pathlib import Path
+
+        from serve.engine.mock import MockEngine
+        from serve.frontend import ChatTemplate
+        from serve.handler import serve
+        from serve.service import Service
+        from serve.util.text import ByteTokenizer
+        tok = ByteTokenizer()
+        root = Path(__file__).resolve().parents[2]
+        svc = Service(MockEngine(tok, "ok", max_context=4096), tok, ChatTemplate.from_file(root / "serve/chat_template.jinja"))
+        svc.monitor.begin("/v1/chat/completions", {"messages": []})
+        svc.monitor.finish()
+        svc.web_monitor = False
+        httpd = serve(svc, port=0)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        try:
+            for method, path, body in (("GET", "/api-monitor", None), ("GET", "/api/monitor", None),
+                                       ("GET", "/api/monitor?id=deadbeef0000", None),
+                                       ("POST", "/api/monitor/clear", b"{}")):
+                req = urllib.request.Request(base + path, data=body, method=method,
+                                             headers={"Content-Type": "application/json"} if body else {})
+                with self.assertRaises(urllib.error.HTTPError) as e:
+                    urllib.request.urlopen(req, timeout=10)
+                self.assertEqual(e.exception.code, 404, path)
+                e.exception.close()
+            with urllib.request.urlopen(base + "/", timeout=10) as r:       # the console itself stays
+                self.assertEqual(r.status, 200)
+                self.assertIn(b'id="view-requests"', r.read())
+            with urllib.request.urlopen(base + "/api/state/stream", timeout=5) as r:
+                self.assertEqual(r.readline(), b"event: state\n")
+                frame = json.loads(r.readline().removeprefix(b"data: "))
+                self.assertIs(frame["monitor"], False)     # the bar drops the Requests link on the state
+            self.assertEqual(len(svc.monitor.snapshot()["requests"]), 1)    # the records stay; only the routes are gone
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
     def test_a_refusal_with_a_body_keeps_its_answer(self):
         # A refusal answered without reading the request's body leaves unread bytes in the receive buffer;
         # a connection closed that way is reset on Windows and the client can lose the answer (the flake

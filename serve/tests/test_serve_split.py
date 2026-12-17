@@ -82,6 +82,17 @@ class ParserAndConfig(unittest.TestCase):
             self.assertIn("--web-port", cfg.server_argv)
             self.assertEqual(cfg.server_argv[cfg.server_argv.index("--web-port") + 1], "9001")
 
+    def test_web_monitor_defaults_on_and_the_config_file_turns_it_off(self):
+        self.assertTrue(build_parser().parse_args([]).web_monitor)
+        self.assertTrue(build_parser().parse_args(["--web-monitor"]).web_monitor)
+        self.assertFalse(build_parser().parse_args(["--no-web-monitor"]).web_monitor)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "basalt.json"
+            path.write_text(json.dumps({"version": 2, "server": {"web-monitor": False},
+                                        "models": [{"model": "m.basalt"}]}), encoding="utf-8")
+            cfg = load_config_file(str(path), build_parser())
+            self.assertIn("--no-web-monitor", cfg.server_argv)
+
 
 def _start_refused(*argv):
     """A mock-engine start with `argv`: its exit status and stderr."""
