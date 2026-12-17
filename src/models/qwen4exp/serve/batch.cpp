@@ -78,6 +78,7 @@ bool Engine::round_begin(int running, std::string& e) {
         std::string ge;
         if (!pipe_give_back(ge) && !ge.empty()) basalt::log::warn("basalt serve", "pipe batch: chain B keeps its VRAM (%s)", ge.c_str());
     }
+    trims_due_apply();
     room_take();
     using Host = basalt::core::DecodeHostTiming;
     Host::mark(-1);
@@ -230,9 +231,7 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
         s.chain_ = c & 1;
         slots[i] = s.b_;
         {   // the slot's draws: the request's sampling and its draw counter (greedy without one)
-            basalt::kernels::SamplerParams sp;
-            sp.greedy = true;
-            if (r.sampling != nullptr) sp = *r.sampling;
+            basalt::kernels::SamplerParams sp = s.sampling(r);
             s.last_sp_ = sp;
             sp.n_drawn = 0;
             sp.drafts = nullptr;

@@ -72,10 +72,10 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         cache.put_slot(std::move(turn), 4);
         check(cache.superseded() == 1 && cache.slot_size() == 1, "a later turn of the same conversation supersedes its copy");
     }
-    {   // REVIEWER CASE (MarrasFederico, #2758): a single image larger than the whole budget, in an empty cache,
+    {   // A single image larger than the whole budget, in an empty cache,
         // must not be inserted over the budget. With spilling on it is routed to the tier below (kept, not lost);
         // with spilling off it is refused outright. Both leave bytes() at or under the budget.
-        const size_t budget = image({1, 2, 3}).bytes();   // 76 B in the fixture: the reviewers' budget
+        const size_t budget = image({1, 2, 3}).bytes();
         auto oversized = [&](size_t pad) {
             SavedConversation s;
             s.live.ids = {1, 2, 3};
@@ -95,7 +95,7 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
             check(cache.bytes() <= budget && cache.size() == 0 && cache.slot_size() == 0,
                   "an oversized single image is not inserted over the budget (spill on)");
             auto spilled = cache.take_spilled();
-            check(spilled.size() == 1 && spilled[0].live.ids == std::vector<int32_t>({1, 2, 3}) &&
+            check(spilled.size() == 1 && spilled[0].from_slot && spilled[0].live.ids == std::vector<int32_t>({1, 2, 3}) &&
                   spilled[0].checkpoints.size() == 1 && spilled[0].checkpoints[0].ids == std::vector<int32_t>({1, 2}),
                   "the oversized image is routed to the tier below, its conversation identity and checkpoints kept (spill on)");
         }
@@ -112,8 +112,28 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
             check(!cache.put(oversized(budget + 528)) && cache.bytes() <= budget && cache.size() == 0,
                   "put() refuses an oversized single image, staying under the budget");
         }
+        {   // Reject before eviction; an unrelated useful park remains available.
+            ConversationCache cache(budget, 4);
+            cache.set_spill(true);
+            cache.put_slot(image({9, 8, 7}), 1);
+            check(!cache.can_fit_slot(oversized(budget + 528).bytes()), "an oversized slot capture cannot fit");
+            cache.put_slot(oversized(budget + 528), 1);
+            check(cache.size() == 1 && cache.evictions() == 0 && cache.best(b, {}, true).tokens == 3 &&
+                      cache.take_spilled().size() == 1,
+                  "an oversized incoming slot spills without evicting the unrelated resident image");
+        }
+        {   // Ready and in-flight prefault allocations already consume this global budget.
+            ConversationCache cache(budget, 4);
+            auto reserved = cache.prefault_counter();
+            reserved->store(budget);
+            check(!cache.can_fit_slot(budget) && cache.can_fit_slot(budget, budget),
+                  "a slot capture may only credit prefault bytes that it will consume");
+            cache.put_slot(image({1, 2, 3}), 1);
+            check(cache.size() == 0 && cache.bytes() + cache.prefault_bytes() <= budget,
+                  "idle parks also leave room for reserved prefault buffers");
+        }
     }
-    {   // REVIEWER CASE (aresstokrat, #2758): admission (can_fit/retain) counts accounted_bytes() = bytes_ + retained
+    {   // Admission (can_fit/retain) counts accounted_bytes() = bytes_ + retained
         // K/V, but eviction ran on bytes_ alone, so a slot whose retained K/V was accounted at admission was not
         // counted when evicting. Eviction now speaks the same currency: the retained buffers are dropped (never
         // spilled) to make room, so bytes() stays at or under the budget.
@@ -122,7 +142,6 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
             for (auto& l : v) l.k.resize(n, 1);
             return v;
         };
-        const size_t one = image({1, 2, 3}).bytes();   // 76 B: the reviewers' fitting slot image
         ConversationCache probe(1 << 20, 4);
         probe.retain(kv(152), 16);
         const size_t retained = probe.retained_bytes();

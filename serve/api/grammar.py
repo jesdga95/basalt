@@ -79,6 +79,37 @@ def grammar_spec(enabled: bool, tools, tool_choice, raw_tools, response_format) 
     return {"kind": "tools", "tools": calls, "tool_choice": tc}
 
 
+GBNF_MAX_GROUP_DEPTH = 100      # nested ( ... ) groups a request's own GBNF may hold; the engine parses them by recursion
+
+
+def gbnf_group_depth(text: str) -> int:
+    """The deepest nesting of ( ... ) groups in a GBNF text, read as the engine's parser reads it: a "string", a [class]
+    and a <token> hold no groups (a backslash escapes the next character in the first two), and # starts a comment."""
+    depth = deepest = 0
+    i, n = 0, len(text)
+    close = {'"': '"', "[": "]", "<": ">"}
+    while i < n:
+        c = text[i]
+        if c == "#":
+            while i < n and text[i] not in "\r\n":
+                i += 1
+            continue
+        if c in close:
+            end = close[c]
+            i += 1
+            while i < n and text[i] != end:
+                i += 2 if text[i] == "\\" and c != "<" else 1
+            i += 1
+            continue
+        if c == "(":
+            depth += 1
+            deepest = max(deepest, depth)
+        elif c == ")" and depth:
+            depth -= 1
+        i += 1
+    return deepest
+
+
 def unenforced(enabled: bool, response_format) -> bool:
     """True when response_format asks for JSON output but the request would get no grammar key."""
     kind = response_format.get("type") if isinstance(response_format, dict) else None

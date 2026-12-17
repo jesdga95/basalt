@@ -24,6 +24,19 @@ void sort_small(int* v, int n, Less less) {
 }
 }  // namespace
 
+Session::Session(Engine& e, int b) : e_(e), b_(b) {
+    draws_.init((int) e_.n_vocab, [this](size_t bytes) -> void* {
+        return cudaMalloc(&bias_buffer_, bytes) == cudaSuccess ? bias_buffer_ : nullptr;
+    });
+}
+
+Session::~Session() {
+    if (bias_buffer_ != nullptr) {
+        const basalt::core::OnDevice head(e_.hist_dev);
+        cudaFree(bias_buffer_);
+    }
+}
+
 void Session::reset() {
     cum_ = basalt::core::DraftCumAdapt(e_.draft_table());
     acc_ = 0.6;
@@ -179,7 +192,7 @@ Result Session::decode_window(const basalt::model::DecodeRequest& r) {
     // a lone running slot takes the verifier's solo windows (captured graphs, no segment tables): faster than a batch window of one
     solo_win_ = e_.solo() || e_.solo_enter(b_, r.pos);
     if (solo_win_ || r.pos == 0) clear_drawn();
-    if (solo_win_) return e_.solo_window(b_, r);
+    if (solo_win_) return e_.solo_window(*this, r);
     if (e_.turns) return {Status::Error, "qwen4exp: the slot's solo windows could not start (no room for their graphs?)"};
     if (r.pos == 0 && !e_.commit_settle(err)) return {Status::Error, err};
     if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
@@ -259,7 +272,7 @@ Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
 // The next windows' drafts of the slots that go on, one slot at a time on its own draft K/V, beside the last window's
 // commit.  When not every slot can verify drafts (the window holds as many rows as slots), the slots likeliest to use
 // them draft and the others only advance their draft K/V.
-Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int*, int count) {
+Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* want, int count) {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
     Engine& rt = e_;
     if (count < 1 || count > MR) return {Status::Error, "qwen4exp: drafts for more slots than a window holds"};
@@ -427,9 +440,11 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         s.n_dr_ = 0;
         if (ci < nfull) {
             rt.mtp.set_cum_th(s.cum_.th());
+            rt.mtp.set_draft_cap(want != nullptr ? want[ord[ci]] : 0);   // the drafts the next round can take
             int nd = 0;
-            if (!rt.mtp.draft_seq(s.b_, rows, s.rows_, picks, s.pos0_, s.kept_ - 1, s.dr_, err, s.dp_, &nd))
-                return {Status::Error, err};
+            const bool ok = rt.mtp.draft_seq(s.b_, rows, s.rows_, picks, s.pos0_, s.kept_ - 1, s.dr_, err, s.dp_, &nd);
+            rt.mtp.set_draft_cap(0);
+            if (!ok) return {Status::Error, err};
             s.n_dr_ = nd;
             s.since_draft_ = 0;
         } else {
@@ -516,10 +531,14 @@ Result Session::resample_row(int row, const uint32_t* allow_mask, const float* b
 
 
 Result Session::set_logit_bias(const float* bias) {
-    if (e_.turns) return e_.slot_bias(b_, bias);   // each slot's own bias, set before its window
-    if (solo_now()) return e_.solo_bias(bias);
-    // the verifier's bias is one for every row of a window, so a slot cannot take its own beside the others
-    if (bias != nullptr) return {Status::NotImplemented, "this model takes no logit_bias"};
+    if (bias == nullptr && !draws_.bias_on()) return {};
+    const basalt::core::OnDevice head(e_.hist_dev);
+    const cudaStream_t stream = e_.stage_ver(e_.n_stages - 1).stream();
+    std::string err;
+    if (!draws_.set_bias(bias, stream, err)) return {Status::Error, err};
+    // A pipelined slot can draw on either chain's head stream after admission.
+    if (bias != nullptr && e_.pipe_batch_on && cudaStreamSynchronize(stream) != cudaSuccess)
+        return {Status::Error, "qwen4exp: the logit bias upload failed"};
     return {};
 }
 

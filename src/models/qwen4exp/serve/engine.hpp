@@ -14,7 +14,6 @@
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/program/community_row.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
-#include "basalt/core/logit_bias.hpp"
 #include "basalt/core/window_parts.hpp"
 #include "basalt/program/grammar/guard.hpp"
 #include "basalt/core/device.hpp"
@@ -669,7 +668,7 @@ private:
     bool draft_cells() const { return mtp_on && (batch_spec || solo()); }
     int mtp_store_for_slot(int b) const;
     int df_read_sess = 0;   ///< the block drafter's session a prompt read commits to (its slot)
-    basalt::model::Result solo_window(int b, const basalt::model::DecodeRequest& r);
+    basalt::model::Result solo_window(const Session& slot, const basalt::model::DecodeRequest& r);
     /// A lone running slot's window on the solo path: binds the slot's view, its draft K/V; false: take a batch window
     const std::function<void()>* solo_hook_ = nullptr;   ///< run once the lone slot's draft kernels are launched
     bool solo_enter(int b, int64_t pos);
@@ -684,11 +683,6 @@ private:
     basalt::model::Result solo_draft_block(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_dmtp(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_end(int32_t* ids, float* conf, int max_n, int& n);
-    basalt::model::Result solo_bias(const float* bias);
-    basalt::model::Result slot_bias(int b, const float* bias);
-    std::vector<std::vector<float>> slot_bias_;   ///< (turns) each slot's logit bias, empty: none
-    int bias_bound_ = -1;                         ///< the slot whose bias the verifier holds, -1: none set
-    bool bias_any_ = false;                       ///< some slot has had a bias
     int32_t solo_out[basalt::kernels::kVerifySegMaxT] = {};
     int solo_rows_ = 0, solo_T_ = 0;
     int64_t solo_pos_ = 0;
@@ -725,6 +719,7 @@ private:
     bool zero_slot(int b, std::string& e);
     basalt::model::Result slot_kv_back(int b, int64_t positions);
     void slot_kv_trim(int b, int64_t positions);
+    void trims_due_apply();
     void room_take();
     uint64_t slot_room_wanted(int b, int64_t positions);
     uint64_t read_room_wanted(int64_t tokens);   ///< prompt_read.cpp: what a read of `tokens` lacks for buffers of its own
@@ -765,6 +760,9 @@ private:
     ReadingClaims reading_claims{};    ///< the slots whose prompt read is open: a read claims its slot, the serving round reclaims the kept regions only when none is open
     std::string vram_line_;            ///< the last VRAM, SLEEP or WAKE reply line, for the session to write once
     bool regrow_due_ = false;          ///< the cells gave room back that the expert cache has not mapped again
+    /// per slot: the positions a trim refused while a prompt's loan was out keeps (-1: none); applied once the loan is
+    /// back, dropped when the slot backs cells again
+    std::vector<int64_t> trim_due_;
     bool give_back_due_ = false;   ///< chain B's give-back waits for round_begin (a window of it was not kept)
     Clock::time_point last_window_end_{};
     double bt_gap{}, bt_up{};

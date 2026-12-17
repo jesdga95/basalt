@@ -95,7 +95,13 @@ class EngineSlots:
     def _note_bdone(self, slot: int, f: list[str]):
         """Keep a slot's draft counts from its BDONE line (optional trailing accepted, offered; None when absent)."""
         known = len(f) >= 7 and f[5].isdigit() and f[6].isdigit()
-        self.slot_drafts[slot] = (int(f[5]) if known else None, int(f[6]) if known else None, time.time())
+        counts = (int(f[5]) if known else None, int(f[6]) if known else None, time.time())
+        lock = getattr(self, "_slot_drafts_lock", None)
+        if lock is not None:
+            with lock:
+                self.slot_drafts[slot] = counts
+        else:
+            self.slot_drafts[slot] = counts
 
     def _bdone_last(self, f: list[str]):
         """This thread's `last` after a BDONE: finish, decode ms and the request's own draft counts and windows
@@ -173,9 +179,15 @@ class EngineSlots:
     YIELDS_MAX = 2   # times one prompt read may give way to a shorter waiting one
 
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
-        """Wait for the control lines, yielding None heartbeats; False when cancelled. `after_epoch`: let requests
-        already waiting go first."""
-        entry = [plen]
+        """Wait for the control lines, yielding None heartbeats; False when cancelled. `after_epoch`: this read gave
+        way. Requests under half its length pass it; longer ones wait for it, so long reads do not take turns."""
+        entry = [plen, int(after_epoch is not None)]
+
+        def shorter() -> bool:      # a much shorter request waits (slot_cv held)
+            return any(e is not entry and e[0] * 2 <= plen for e in self.wait_lens)
+
+        def gave_way() -> bool:     # a read this request may not pass waits (slot_cv held)
+            return not entry[1] and any(e[1] and e[0] < plen * 2 for e in self.wait_lens)
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
@@ -187,15 +199,15 @@ class EngineSlots:
                     # engine gone and not restarting: end now rather than wait for lines nobody will answer
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
-                    turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
+                    turn = after_epoch is None or self.ctl_epoch > after_epoch or not shorter()
                 if turn and self.ctl.acquire(timeout=0.5):
                     # a much shorter waiting request goes first: a decoder asking again is not held behind long reads
                     with self.slot_cv:
-                        shorter = any(e is not entry and e[0] * 2 <= plen for e in self.wait_lens)
-                    if self.alive() and not shorter:
+                        behind = shorter() or gave_way()
+                    if self.alive() and not behind:
                         acquired = True
                         break
-                    self.ctl.release()                  # died or restarting while acquiring, or a shorter one goes first
+                    self.ctl.release()                  # died or restarting while acquiring, or another goes first
                     turn = False
                 if not turn:
                     with self.slot_cv:
@@ -381,6 +393,35 @@ class EngineSlots:
         if unowned:
             return best(unowned)
         return best(mine or free)
+
+    def slot_choice_note(self, slot: int, meet: list[int], size: int, session: str | None = None,
+                         turns=()) -> str | None:
+        """Why a prompt of `size` tokens went to `slot` while another slot of this session (or one no session owns) holds
+        a longer start of it (at least SHARED_HEAD_MIN tokens), else None. Moving off that slot reads the start again unless the engine can copy it
+        from there, so the server log says which rule moved it."""
+        if not meet:
+            return None
+        best = max(range(len(meet)), key=lambda b: meet[b])
+        m = meet[best]
+        if best == slot or m < SHARED_HEAD_MIN or m <= meet[slot]:
+            return None
+        held = self.slot_held[best]
+        owner = self.slot_owner.get(best)
+        if owner is not None and owner != session:
+            return None   # another session's conversation: kept, by design
+        if self.slot_busy[best]:
+            why = "it is busy"
+        elif m < held and best not in turns:
+            why = f"the prompt parts from it at token {m} of {held} and no turn checkpoint of it ends there"
+        else:
+            why = "a slot that holds less of it ranks first"
+        return (f"slot {slot} takes a prompt of {size} tokens (holds {meet[slot]} of it); slot {best} holds {m} of "
+                f"them ({held} held) but is not continued: {why}")
+
+    def note_slot_choice(self, slot: int, meet: list[int], size: int, session: str | None = None, turns=()) -> None:
+        line = self.slot_choice_note(slot, meet, size, session, turns)
+        if line is not None:
+            print(f"[server] {line}", flush=True)
 
     def claim_slot(self, slot: int, session: str | None) -> None:
         """Bind `slot` to `session` (caller holds slot_cv), dropping whoever held it: one slot, one owner.  A session

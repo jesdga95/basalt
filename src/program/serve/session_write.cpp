@@ -72,6 +72,24 @@ bool SessionRuntime::capture(basalt::core::SavedConversation& image, const std::
     return true;
 }
 
+bool SessionRuntime::slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& cks, bool merge_solo, size_t warm_credit) {
+    if (!conversations->enabled()) return true;
+    // Charge the checkpoints before moving them out of a still-live conversation. The solo prefix merge can
+    // retain at most all its checkpoints; reserve their metadata so capture cannot exceed this bound on append.
+    if (merge_solo) {
+        try {
+            cks.reserve(cks.size() + solo_checks().size());
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+    }
+    bytes += cks.capacity() * sizeof(ConvCheckpoint);
+    for (const auto& c : cks) bytes += c.bytes();
+    if (merge_solo)
+        for (const auto& c : solo_checks()) bytes += c.bytes();
+    return conversations->can_fit_slot(bytes, warm_credit);
+}
+
 /// The session's conversation written to the disk tier from where it is, a write buffer at a time: its running state
 /// copied out, its cells read from the session's buffers (ModelSession::cells_source), no image of it in RAM.  The
 /// request waits for the write, whose progress is its heartbeat.  With `failed` the batch slots decode beside it

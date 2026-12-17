@@ -268,6 +268,11 @@ struct ConversationCheckpoint {
     /// The model's running state, its parts as the model names them.
     CheckpointBytes state_a, state_b, state_c, state_d, state_e;
     uint64_t used = 0; // upstream root-pinned/LRU checkpoint retention
+    /// The turn end where the chain's latest run of exact continuations began (a request that resumed from a
+    /// checkpoint, or read from the start): a template that keeps a turn's reasoning while tool calls go on and drops
+    /// it once the next user message comes renders that next turn's history the same only up to here.  A slot keeps it
+    /// beside its root and latest turn ends.  Not stored by the disk tier.
+    bool anchor = false;
     // Ordinary layer-split checkpoints retain each device's running state.
     // Whole-session parking is currently single-GPU and rejects these parts.
     std::vector<ConversationCheckpoint> stage_parts;
@@ -291,6 +296,16 @@ inline bool conversation_keeps_latest_turn(const std::vector<ConversationCheckpo
         if (c.source == ConversationCheckpoint::kTurnEnd) turn = std::max(turn, pos);
     }
     return turn > root;
+}
+
+// The first `kept` tokens of a prompt, which the chain's conversation holds, reach the chain's anchor
+// (ConversationCheckpoint::anchor): the next user turn after a run of tool calls whose reasoning the template has since
+// dropped.  It continues that conversation from the anchor, though turn ends past it (the tool calls' own) are not on
+// its path.
+inline bool conversation_keeps_anchor(const std::vector<ConversationCheckpoint>& checkpoints, int64_t kept) {
+    for (const auto& c : checkpoints)
+        if (c.anchor && c.source == ConversationCheckpoint::kTurnEnd && (int64_t) c.ids.size() <= kept) return true;
+    return false;
 }
 
 // Identity-layout K/V pages and completed indexer rows. For streamed layers the
@@ -419,7 +434,7 @@ bool conversation_ids_equal_linear(const int32_t* ids, size_t n, const Token* pr
 /// so that case compares in bulk (`memcmp` over the slice); any other token width falls back to the element-wise loop.
 template<class Token>
 bool conversation_ids_equal(const int32_t* ids, size_t n, const Token* prompt) {
-    if constexpr (std::is_same_v<Token, int32_t>) return std::memcmp(ids, prompt, n * sizeof(int32_t)) == 0;
+    if constexpr (std::is_same_v<Token, int32_t>) return n == 0 || std::memcmp(ids, prompt, n * sizeof(int32_t)) == 0;
     else return conversation_ids_equal_linear(ids, n, prompt);
 }
 
@@ -545,9 +560,7 @@ public:
         reuse_owner_ = owner;
         ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}};
         for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}});
-        // Every parked conversation counts toward the budget, idle slots' included (a slot's park is RAM the cache
-        // holds): the retained buffers are admitted into what is left of it after every entry.  One park larger than
-        // the budget (a deep conversation the tier cannot hold) leaves the cache over it: nothing is admitted then.
+        // Retained buffers are admitted into what remains after every park, including idle slots.
         if (enabled() && bytes_ <= budget_ && prefault_bytes() <= budget_ - bytes_ &&
             candidate.bytes() <= budget_ - bytes_ - prefault_bytes()) reuse_ = std::move(candidate);
     }
@@ -678,6 +691,15 @@ public:
         return true;
     }
 
+    /// Whether the RAM tier could hold this slot image after evicting other parks. Warm bytes used by the capture
+    /// are already counted as part of the image.
+    bool can_fit_slot(size_t incoming, size_t warm_credit = 0) const {
+        if (!enabled()) return true;
+        const size_t warm = prefault_bytes();
+        const size_t extra = warm - std::min(warm, warm_credit);
+        return incoming <= budget_ && extra <= budget_ - incoming;
+    }
+
     /// An idle batch slot's conversation, out of VRAM: kept up to `keep` slots when the cache is disabled (the caller
     /// has admitted its RAM), and when the cache is enabled (`conversation-cache-mib > 0`) up to `max(keep, slots_)`
     /// distinct conversations within `budget_` so serial multi-session workflows (e.g. planner/worker hand-offs with
@@ -685,9 +707,15 @@ public:
     /// With the cache enabled every slot park counts toward the global budget: over it, the oldest parked
     /// conversation leaves first across both kinds (budgeted before slots'), to the tier below when spilling.
     void put_slot(SavedConversation&& image, size_t keep, size_t recycle_limit = 0) {
-        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, recycle_limit);
         const size_t limit = keep == 0 ? 0 : (enabled() ? std::max(keep, slots_) : keep);
         const size_t n = image.bytes();
+        image.from_slot = true;
+        // Refuse or spill an image which cannot fit before evicting unrelated parks.
+        if (limit != 0 && !can_fit_slot(n)) {
+            if (spill_) spilled_.push_back(std::move(image));
+            return;
+        }
+        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, recycle_limit);
         if (limit == 0) {   // the slot tier is not kept: the idle slots' own conversations leave, the incoming one with them
             while (slot_count_ > 0 && evict_oldest(true, recycle_limit)) {}
             if (spill_) spilled_.push_back(std::move(image));
@@ -702,21 +730,13 @@ public:
         // Retained K/V is optional active storage: dropped FIRST, before any parked conversation (the RAM-shed
         // contract). Eviction then runs on accounted_bytes() - the same currency admission uses - so a slot whose
         // K/V was accounted at admission is counted when making room for this park.
-        if (enabled() && accounted_bytes() + n > budget_) reuse_ = {};
-        while (enabled() && accounted_bytes() + n > budget_) {
+        const size_t room = enabled() ? budget_ - n - prefault_bytes() : 0;
+        if (enabled() && accounted_bytes() > room) reuse_ = {};
+        while (enabled() && accounted_bytes() > room) {
             if (evict_oldest(false, recycle_limit)) continue;
             if (evict_oldest(true, recycle_limit)) continue;
             break;
         }
-        // A single image larger than the whole budget cannot stay resident without exceeding it (nothing is
-        // evictable to make room). Route it to the tier below when spilling is on; otherwise refuse it outright -
-        // never insert it over the budget - so the budget stays a true bound and the conversation is not silently
-        // lost from a cache that claims to hold it (both reviewers' cases).
-        if (enabled() && n > budget_) {
-            if (spill_) spilled_.push_back(std::move(image));
-            return;
-        }
-        image.from_slot = true;
         image.parked_at = image.last_hit = conversation_monotonic_ns();
         entries_.push_back(std::move(image));
         bytes_ += n;

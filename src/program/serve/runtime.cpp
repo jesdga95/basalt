@@ -534,12 +534,17 @@ bool Runtime::slot_turn_checkpoint(int b) {
     const bool has_media_end = media_end != media_prefix && std::any_of(sl.checks.begin(), sl.checks.end(), [&](const ConvCheckpoint& k) {
         return (int64_t) k.ids.size() == media_end && k.imgs == sl.imgs;
     });
-    const size_t most =
-        basalt::program::conv_cache::kSlotCheckpoints + (has_media_prefix ? 1 : 0) + (has_media_end ? 1 : 0);
+    // the anchor stays beside the root and the latest turn ends; a new one replaces it
+    if (sl.pend_anchor)
+        for (ConvCheckpoint& k : sl.checks) k.anchor = false;
+    const bool has_anchor = std::any_of(sl.checks.begin(), sl.checks.end(), [](const ConvCheckpoint& k) { return k.anchor; });
+    const size_t most = basalt::program::conv_cache::kSlotCheckpoints + (has_media_prefix ? 1 : 0) +
+                        (has_media_end ? 1 : 0) + (has_anchor ? 1 : 0);
     while (sl.checks.size() >= most) {
         const size_t oldest = slot_checkpoint_victim(sl.checks, media_prefix, media_end);
         sl.checks.erase(sl.checks.begin() + (std::ptrdiff_t) oldest);
     }
+    c.anchor = sl.pend_anchor;
     sl.checks.push_back(std::move(c));
     trim_check_pool();
     return true;
@@ -593,6 +598,7 @@ void Runtime::trace_error_dump() {
 }
 
 int Runtime::execute() {
+    init_stay_awake();
     basalt::core::trace::bind_lane(0);   // this thread's events are lane 0's, the recorder's "command" lane
     if (const double s = basalt::core::diagnostics().trace_ring_s; s > 0) {
         std::string rerr;
