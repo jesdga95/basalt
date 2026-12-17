@@ -86,7 +86,29 @@ __global__ void engram_kernel(const float* __restrict__ kv, const float* __restr
                 keep ? keep[t] : 1.f, n_embd, rms_eps, x + ((size_t) t * kHcMult + c) * n_embd, red);
 }
 
+// One value a thread: ue8m0_to_fp32(scale) * e4m3_to_fp32(code), both exact, so one rounding as on the host.
+__global__ void engram_mxfp8_f32_kernel(const uint8_t* __restrict__ raw, int64_t n, float* __restrict__ out) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const uint8_t* blk = raw + (i >> 5) * 33;
+    const uint8_t s = blk[0], b = blk[1 + (i & 31)];
+    const float sc = s == 0xFFu ? 0.0f : __uint_as_float(s == 0u ? 0x00400000u : (uint32_t) s << 23);
+    const int e = (b >> 3) & 0xF, m = b & 0x7;
+    float v = 0.0f;   // the NaN code reads as +0, its sign dropped
+    if (!(e == 15 && m == 7)) {
+        v = e == 0 ? ldexpf((float) m, -9) : ldexpf(1.0f + (float) m * 0.125f, e - 7);
+        if (b & 0x80) v = -v;
+    }
+    out[i] = __fmul_rn(v, sc);
+}
+
 }  // namespace
+
+void engram_mxfp8_f32(const uint8_t* raw, int64_t n_blocks, float* out, void* stream) {
+    const int64_t n = n_blocks * 32;
+    if (n <= 0) return;
+    engram_mxfp8_f32_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(raw, n, out);
+}
 
 void engram_apply(const float* kv, const float* gate_w, const float* keep, int n_tokens, const EngramArgs& a,
                   float* x, void* stream) {

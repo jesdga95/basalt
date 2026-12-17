@@ -517,10 +517,14 @@ private:
         t.io += ms_since(io0, std::chrono::steady_clock::now());
         const size_t raw_bytes = nr * en.row_bytes;
         DS_CUDA(cudaStreamWaitEvent(cd.stage_st, cd.stage_free, 0));
-        if (nr > 0 && en.row_values == 256 && en.row_bytes == kernels::iq_row_bytes(en.type, 256) &&
-            kernels::embed_type_supported(en.type) && raw_bytes <= cd.stage_raw_bytes) {
+        // a table the card expands crosses as its own bytes: the i-quant rows, and MXFP8 (engram_mxfp8_f32 gives the
+        // host's engram_row_f32 values bit for bit)
+        const bool iq = en.row_bytes == kernels::iq_row_bytes(en.type, 256) && kernels::embed_type_supported(en.type);
+        const bool mx8 = en.type == kEngramMxfp8 && en.row_bytes == engram_row_bytes(en.type, 256);
+        if (nr > 0 && en.row_values == 256 && (iq || mx8) && raw_bytes <= cd.stage_raw_bytes) {
             DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
-            kernels::iq_dequant_f32(en.type, cd.stage_raw, (int64_t) nr * 256, cd.rows_all, cd.stage_st);
+            if (mx8) engram_mxfp8_f32(cd.stage_raw, (int64_t) nr * 256 / 32, cd.rows_all, cd.stage_st);
+            else kernels::iq_dequant_f32(en.type, cd.stage_raw, (int64_t) nr * 256, cd.rows_all, cd.stage_st);
             DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
             return true;
         }

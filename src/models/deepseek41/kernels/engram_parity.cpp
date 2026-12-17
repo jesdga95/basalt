@@ -98,6 +98,26 @@ int main(int argc, char** argv) {
     std::printf("window/position independence: %s\n", bitwise ? "bitwise identical" : "DIFFERS");
     v.expect(bitwise, "output depends on window width or position");
 
+    {   // engram_mxfp8_f32: every scale byte and every code, against the host's engram_row_f32, bit for bit
+        constexpr int kBlocks = 256 * 8;   // each scale byte with all 256 codes over 8 blocks
+        std::vector<uint8_t> raw((size_t) kBlocks * 33);
+        for (int b = 0; b < kBlocks; ++b) {
+            raw[(size_t) b * 33] = (uint8_t) (b / 8);
+            for (int j = 0; j < 32; ++j) raw[(size_t) b * 33 + 1 + j] = (uint8_t) ((b % 8) * 32 + j);
+        }
+        std::vector<float> want((size_t) kBlocks * 32);
+        for (int r = 0; r < kBlocks / 8; ++r)
+            engram_row_f32(kEngramMxfp8, 256, raw.data() + (size_t) r * 8 * 33, want.data() + (size_t) r * 256);
+        Dev<uint8_t> draw(raw);
+        Dev<float> dout(want.size());
+        engram_mxfp8_f32(draw.p, kBlocks, dout.p, nullptr);
+        dstest::check(cudaDeviceSynchronize(), "engram_mxfp8_f32");
+        const auto got = dout.down();
+        const bool same = std::memcmp(got.data(), want.data(), want.size() * 4) == 0;
+        std::printf("engram_mxfp8_f32: every scale and code %s the host rows\n", same ? "bitwise equal to" : "DIFFERS from");
+        v.expect(same, "engram_mxfp8_f32 differs from engram_row_f32");
+    }
+
     // ---- hash: a window-by-window pass equals a whole-sequence pass; dead tokens and the sequence start pad
     EngramHashParams hp;
     hp.token_map.resize(1000);
